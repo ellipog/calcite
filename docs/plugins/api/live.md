@@ -1301,7 +1301,7 @@ Returns 0 on success.
 
 ## live_container
 
-The container of the block at a position, such as a chest, with both halves of a double one, or another plugin's block whose definition has `container` and `container_shared`, which that plugin's live instance answers for as it does a hopper. Gives the number of slots, or `not_found` where there's none, for a container of the plugin's own, and for another plugin's while this one answers such a call itself. Reaching another plugin's containers is from plugin API 1.64; a caller that supports older servers should check first that `abi_version()` is at least `0x10040` (1.64).
+The container of the block at a position, such as a chest, with both halves of a double one, or another plugin's block whose definition has `container` and `container_shared`, which that plugin's live instance answers for as it does a hopper. Gives the number of slots, or `not_found` where there's none, for a container of the plugin's own, and for another plugin's while this one answers such a call itself. This and the other calls for containers give `budget_exceeded` where the tick's time for other plugins was used up, so the other one wasn't asked, and `service_failed` where it was asked and failed. A plugin whose `api_version` is below 1.138 gets `not_found` for both. Reaching another plugin's containers is from plugin API 1.64; a caller that supports older servers should check first that `abi_version()` is at least `0x10040` (1.64).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Result: `bytes`. For each slot with a stack its number and the stack's length as
 
 ## live_container_set
 
-Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards it, or either half of a double chest. `not_found` too where the plugin whose container it is failed to take the stack, though it may already have stored it first.
+Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards it, or either half of a double chest. `service_failed` where the plugin whose container it is failed to take the stack, though it may already have stored it first.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Returns 0 on success.
 
 ## live_storage_read
 
-Other plugins' resource storage at a position, reached through a side, as Fabric's Transfer API reads a `Storage<T>`. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_read`. The side is 0 to 5, or 6 for none. The kind is an item, fluid or energy storage (`StorageKind`). Gives `not_found` where there is no storage of that kind there, the block's instance doesn't answer, a third plugin's storage would be reached, the resource IDs aren't known, or the time allowed in the tick for other plugins' storage was used up. Gives each view the side reaches, in order, with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
+Other plugins' resource storage at a position, reached through a side, as Fabric's Transfer API reads a `Storage<T>`. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_read`. The side is 0 to 5, or 6 for none. The kind is an item, fluid or energy storage (`StorageKind`). Gives `not_found` where there is no storage of that kind there or a third plugin's storage would be reached, `budget_exceeded` where the tick's time for other plugins was used up, so the block's instance wasn't asked, and `service_failed` where it was asked and failed or answered what can't be. Gives each view the side reaches, in order, with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Result: `bytes`. Each view the side reaches, in order: its length as a little-en
 
 ## live_storage_move
 
-Puts a resource into, or takes it out of, other plugins' storage at a position, as Fabric's Transfer API's `Storage.insert` and `Storage.extract` do. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_move`. `kind` is what the storage holds. `variant` is empty for energy; for an item or a fluid it's the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Only the same resource and components move. `amount` is the most to move: item counts, fluid droplets (81000 to a bucket), or energy units. `take` true takes out, false puts in. With `simulate` true nothing changes and the answer is only how much would move, as `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or that would move. Gives `bad_argument` for a negative amount, a side above 6, an unknown kind or resource, a malformed variant or an empty one for an item or a fluid, `conflict` where another plugin guards the block and a real move is asked, and `not_found` where there is no such storage, the block's instance fails, a third plugin's storage would be reached, or the time allowed in the tick was used up. An owner may move the resource and then fail; there is no transaction to undo it. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
+Puts a resource into, or takes it out of, other plugins' storage at a position, as Fabric's Transfer API's `Storage.insert` and `Storage.extract` do. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_move`. `kind` is what the storage holds. `variant` is empty for energy; for an item or a fluid it's the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Only the same resource and components move. `amount` is the most to move: item counts, fluid droplets (81000 to a bucket), or energy units. `take` true takes out, false puts in. With `simulate` true nothing changes and the answer is only how much would move, as `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or that would move. Gives `bad_argument` for a negative amount, a side above 6, an unknown kind or resource, a malformed variant or an empty one for an item or a fluid, `conflict` where another plugin guards the block and a real move is asked, `not_found` where there is no such storage or a third plugin's storage would be reached, `budget_exceeded` where the tick's time for other plugins was used up, so nothing moved, and `service_failed` where the block's instance was asked and failed: it may have moved the resource before that, and there is no transaction to undo it. After a call that took something out, the next two that put something in aren't refused for the tick's time, so it can go elsewhere or back. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2874,3 +2874,200 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Result: `bytes`. A compound with the keys `live_environment` gives.
+
+## live_entity_sounds
+
+Read the sounds even for a silent entity. This plays nothing, changes no state and draws no random numbers. `ambient` follows the current state and gives the usual call when the choice would be random.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A live entity. |
+| `damage` | `str` | A damage type for the player’s hurt sound and the wolf’s armor check. An unknown type gives `not_found`. |
+
+Result: `bytes`. An NBT compound. Required fields are `source` (Int, a `SoundSource` value), `step_from_block` (Byte, 0 or 1) and the sound IDs `swim`, `splash`, `fast_splash` (String). The optional String IDs are `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Unavailable or disabled sounds are omitted. Without `step`, 1 means the block underfoot supplies the sound and 0 means no usual footstep. Only mobs have `volume` (Float) and `ambient_interval` (Int, ticks). A mannequin has neither. Ignore unknown keys added later.
+
+## live_clip_hits
+
+Visit cells in `live_clip` order with the original endpoints, up to 4,096 blocks per axis. If the line hits both a block and a fluid in one cell, return both, nearer first. An exact tie puts the block first.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Where it starts. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Where it ends. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Which shape of each block counts. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Which fluids count. |
+
+Result: [`layouts:LiveRayHit`](types.md#liverayhit). One `LiveRayHit` per contact. With fluids disabled, only block hits remain. A miss or a zero-length line gives an empty list.
+
+## live_entity_weapon
+
+Reads the current attack stack at the time of the live call, including earlier live changes. Returns `conflict` if another worker owns the entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | An entity in any loaded world. |
+
+Result: `bytes`. The same compound and size limit as `entity_weapon`. Read it with `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Change a statistic immediately without awarding points or resetting an objective. Checks the count including pending changes. Returns `conflict` for a different count or an ambiguous key, `not_found` for an unknown statistic and `bad_argument` for an invalid change or a result outside 0 through 2147483647.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `kind` | `str` | The statistic's type, `minecraft:custom` or `minecraft:used` for example. |
+| `name` | `str` | What it counts. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | The change to apply. |
+| `amount` | `i32` | The new count or the amount to add or subtract. |
+| `expected` | `i32` | The count to match, or -1 to skip the comparison. |
+
+Returns the count. The resulting count.
+
+## live_team
+
+Read an existing scoreboard team. A missing team gives `not_found`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.156 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The exact, nonempty team name. More than 128 UTF-8 bytes gives `budget_exceeded`. |
+
+Result: `bytes`. One unnamed NBT compound up to 256 KiB. It holds the string `name` and the ints `serial` (positive) and `count` (members). `title`, `prefix` and `suffix` are text components. The int `color` is 0 to 15 or -1 for no color. `friendly_fire` and `see_friendly_invisibles` are bytes 0 or 1. The strings `name_tag_visibility` and `death_message_visibility` are `always`, `never`, `hideForOtherTeams` or `hideForOwnTeam`, and `collision_rule` is `always`, `never`, `pushOtherTeams` or `pushOwnTeam`. Later versions can add colors and rules.
+
+## live_team_of
+
+Look up the team of a scoreboard entry.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.156 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `holder` | `str` | The exact, nonempty entry. More than 1,024 UTF-8 bytes gives `budget_exceeded`. |
+
+Result: `bytes`. The snapshot from `live_team`, or zero bytes if the entry has no team.
+
+## live_team_entry
+
+Resolve an entity's scoreboard entry. A stale handle gives `stale_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.156 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, which can be a player. |
+
+Result: `str`. The player's name or the UUID of another entity as text. A part of an ender dragon gives the dragon's UUID.
+
+## live_team_members
+
+Read all members in game order. A missing team gives `not_found` and a different serial gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.156 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The exact, nonempty team name. More than 128 UTF-8 bytes gives `budget_exceeded`. |
+| `serial` | `i32` | The positive serial from the snapshot, valid only for this server run. |
+
+Result: `bytes`. One unnamed NBT list of strings, up to 4,096 entries and 1 MiB. Larger lists give `budget_exceeded`.
+
+## live_team_edit
+
+Edit an existing team immediately. Omitted settings keep their values. Returns true only if a value changes. A missing team gives `not_found` and a different serial gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.156 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The exact, nonempty team name. More than 128 UTF-8 bytes gives `budget_exceeded`. |
+| `serial` | `i32` | The positive serial from the snapshot, valid only for this server run. |
+| `changes` | `bytes` | One nonempty unnamed NBT compound up to 256 KiB. Use the settings from `live_team`. The fields `name`, `serial` and `count` are read-only. Unknown fields or malformed data give `bad_argument`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_team_move
+
+Check both teams and every entry before moving anyone, even if both teams are the same. A missing team gives `not_found`. A different serial or unexpected membership gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.156 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `source` | `str` | The exact source team name, or an empty string to require entries with no team. |
+| `source_serial` | `i32` | The team's positive serial, or 0 for an empty name. |
+| `destination` | `str` | The exact destination team name, or an empty string to leave the team. |
+| `destination_serial` | `i32` | The team's positive serial, or 0 for an empty name. |
+| `entries` | `bytes` | One unnamed NBT list of 1 to 256 distinct nonempty strings, up to 1,024 UTF-8 bytes each and 1 MiB in all. Invalid data gives `bad_argument`. Exceeding a limit gives `budget_exceeded`, as does a move that would grow the destination's name, settings and members past 1 MiB together. |
+
+Returns the count. The number of entries whose membership changed.

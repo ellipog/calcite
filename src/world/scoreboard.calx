@@ -334,6 +334,26 @@ pub struct Score {
     pub format: Tag? = none
 }
 
+/// One team on this board. A new team with the same name gets a new serial.
+/// The serial does not identify a team across a save and reload.
+pub struct TeamKey {
+    pub name: String
+    pub serial: i32
+}
+
+/// Limits for a single guarded move. Existing teams may have more members.
+pub const MAX_TEAM_MOVE_ENTRIES: usize = 256
+pub const MAX_TEAM_MOVE_HOLDER_BYTES: usize = 1024
+pub const MAX_TEAM_MOVE_NAME_BYTES: usize = 128
+
+pub enum TeamMoveError {
+    Invalid
+    TooLarge
+    Missing
+    Stale
+    Conflict
+}
+
 /// A team, `PlayerTeam`: its display name, its color's ID where it has one, whether its players
 /// may hurt each other and see each other invisible, their names' prefix and suffix, the IDs of
 /// its name tags' and death messages' visibilities and of its collision rule, and its players'
@@ -1214,6 +1234,59 @@ impl Scoreboard {
     pub fn change_team(mut self, t: own Team) {
         self.teams.insert(t.name.copy(), t)
         self.edited()
+    }
+
+    /// Replace only the settings of the same team. A detached view doesn't
+    /// carry the roster. Keep its set and the order in which it iterates.
+    pub fn change_team_settings(mut self, next: own Team) -> bool {
+        if let current = mut self.teams.find(next.name) {
+            if current.serial != next.serial { return false }
+            current.display_name = next.display_name
+            current.color = next.color
+            current.friendly_fire = next.friendly_fire
+            current.see_invisibles = next.see_invisibles
+            current.prefix = next.prefix
+            current.suffix = next.suffix
+            current.name_tags = next.name_tags
+            current.death_messages = next.death_messages
+            current.collision = next.collision
+        } else { return false }
+        self.edited()
+        return true
+    }
+
+    fn check_team_key(self, key: TeamKey?) ! TeamMoveError {
+        let given = key else return
+        if given.name.is_empty() or given.serial <= 0 { fail TeamMoveError.Invalid }
+        if given.name.len() > MAX_TEAM_MOVE_NAME_BYTES { fail TeamMoveError.TooLarge }
+        let team = self.teams.find(given.name) else fail TeamMoveError.Missing
+        if team.serial != given.serial { fail TeamMoveError.Stale }
+    }
+
+    /// Moves distinct score holders from one team to another, in the given order.
+    /// An absent source requires unassigned holders. An absent destination clears
+    /// membership. Check the entire request before changing the first holder,
+    /// even where both teams are the same and the count will be zero.
+    pub fn move_team_members(mut self, entries: List<String>, expected: TeamKey?, destination: TeamKey?) -> usize ! TeamMoveError {
+        if entries.is_empty() { fail TeamMoveError.Invalid }
+        if entries.len() > MAX_TEAM_MOVE_ENTRIES { fail TeamMoveError.TooLarge }
+        try self.check_team_key(expected)
+        try self.check_team_key(destination)
+        let from: String? = if let team = expected { some(team.name.copy()) } else { none }
+        var seen = Set<String>()
+        for holder in entries {
+            if holder.len() > MAX_TEAM_MOVE_HOLDER_BYTES { fail TeamMoveError.TooLarge }
+            if holder.is_empty() or seen.contains(holder) { fail TeamMoveError.Invalid }
+            seen.insert(holder.copy())
+            if self.team_name(holder) != from { fail TeamMoveError.Conflict }
+        }
+        if expected == destination { return 0 }
+        if let team = destination {
+            for holder in entries { _ = self.join_team(holder, team.name) }
+        } else {
+            for holder in entries { _ = self.leave_team(holder) }
+        }
+        return entries.len()
     }
 
     /// `addPlayerToTeam` of the holder `player` to the team `team` (CAL-165): out of the team
@@ -2388,4 +2461,145 @@ fn last_first(errors: List<String>) -> String? {
         out.push(errors[i].copy())
     }
     return some(out.join("; "))
+}
+
+@test
+fn team_moves_check_every_holder_before_changing_the_first() {
+    var board = Scoreboard.fresh()
+    board.add_team("red")
+    board.add_team("blue")
+    let red = some(TeamKey { name: "red", serial: board.teams[String("red")].serial })
+    let blue = some(TeamKey { name: "blue", serial: board.teams[String("blue")].serial })
+    let holders: List<String> = ["Alex", "#counter"]
+    assert(board.move_team_members(holders, none, red)! == 2)
+    let saved = board.take_save()!
+    _ = board.lend(none, 0)
+    let stamp = board.stamp()
+    let edits = board.edits
+
+    let err(last) = board.move_team_members(["Alex", "absent"], red, blue) else panic("stole a holder")
+    assert(last == TeamMoveError.Conflict)
+    let err(taken) = board.move_team_members(["absent", "Alex"], none, blue) else panic("ignored a team")
+    assert(taken == TeamMoveError.Conflict)
+    let err(wrong) = board.move_team_members(holders, blue, none) else panic("left the wrong team")
+    assert(wrong == TeamMoveError.Conflict)
+    let err(duplicate) = board.move_team_members(["Alex", "Alex"], red, none) else panic("moved twice")
+    assert(duplicate == TeamMoveError.Invalid)
+    let err(blank) = board.move_team_members(["Alex", ""], red, blue) else panic("accepted an empty holder")
+    assert(blank == TeamMoveError.Invalid)
+    let err(empty) = board.move_team_members([], red, none) else panic("accepted an empty request")
+    assert(empty == TeamMoveError.Invalid)
+    assert(board.move_team_members(holders, red, red)! == 0)
+    assert(board.move_team_members(["absent"], none, none)! == 0)
+    let err(same) = board.move_team_members(["absent"], red, red) else panic("ignored a no-op guard")
+    assert(same == TeamMoveError.Conflict)
+    assert(board.stamp() == stamp and board.edits == edits and board.changed.is_empty())
+    assert(board.take_save() == none and board.pack() == saved)
+    assert(board.team_name("Alex") == some(String("red")) and board.team_name("absent") == none)
+}
+
+@test
+fn team_moves_reject_recreated_teams_on_either_side() {
+    var board = Scoreboard.fresh()
+    board.add_team("camp")
+    let first = some(TeamKey { name: "camp", serial: board.teams[String("camp")].serial })
+    board.remove_team("camp")
+    let err(missing) = board.move_team_members(["Lee"], none, first) else panic("joined a removed team")
+    assert(missing == TeamMoveError.Missing)
+    board.add_team("camp")
+    let second = some(TeamKey { name: "camp", serial: board.teams[String("camp")].serial })
+    let err(stale) = board.move_team_members(["Lee"], none, first) else panic("joined a replacement")
+    assert(stale == TeamMoveError.Stale and board.team_name("Lee") == none)
+    assert(board.move_team_members(["Lee"], none, second)! == 1)
+    let err(old) = board.move_team_members(["Lee"], first, none) else panic("left a replacement")
+    assert(old == TeamMoveError.Stale and board.team_serial("Lee") == some(second!.serial))
+}
+
+@test
+fn team_moves_keep_options_and_publish_the_final_memberships_in_order() {
+    var board = Scoreboard.fresh()
+    board.add_team("red")
+    board.add_team("blue")
+    let red = some(TeamKey { name: "red", serial: board.teams[String("red")].serial })
+    var t = board.team_called("blue")!
+    t.display_name = Tag.Str("Blue camp")
+    t.prefix = Tag.Str("[")
+    t.suffix = Tag.Str("]")
+    t.friendly_fire = false
+    t.see_invisibles = false
+    t.name_tags = RULE_NEVER
+    t.death_messages = RULE_OTHER_TEAMS
+    t.collision = RULE_OWN_TEAM
+    t.color = some(0)
+    let blue = some(TeamKey { name: "blue", serial: t.serial })
+    board.change_team(t)
+    _ = board.join_team("stays", "blue")
+    board.create(Objective { name: "points", criteria: "dummy", display_name: Tag.Str("Points"), auto_update: true })
+    let fresh = board.touch("#counter", "points")
+    _ = board.set_value("#counter", "points", 42, some(Tag.Str("Count")), fresh)
+    let score = board.score("#counter", "points")!
+    assert(score.value == 42 and score.display == some(Tag.Str("Count")))
+    let holders: List<String> = ["Alex", "alex", "#counter", Uuid.new(7, 9).to_string()]
+    assert(board.move_team_members(holders, none, red)! == holders.len())
+    let before = board.lend(none, 0)
+    let stamp = board.stamp()
+    let uuids = board.uuid_stamp()
+    assert(board.move_team_members(holders, red, blue)! == holders.len())
+    // Leaving and joining both mark each holder. The journal coalesces adjacent marks.
+    assert(board.changed == holders and board.stamp() == stamp + 8)
+    assert(board.uuid_stamp() == uuids + 2 and board.holds_uuid((7, 9)))
+    let after = board.lend(some(before.copy()), stamp)
+    for holder in holders {
+        assert(before.value.team(holder) == some(String("red")))
+        assert(after.value.team(holder) == some(String("blue")))
+    }
+    assert(board.teams[String("red")].players.len() == 0 and board.teams[String("blue")].players.len() == 5)
+    assert(board.team_name("stays") == some(String("blue")))
+    assert(board.score("#counter", "points") == some(score.copy()))
+    let kept = board.team_called("blue")!
+    assert(kept.serial == blue!.serial and kept.color == some(0) and kept.options() == 0)
+    assert(kept.name_tags == RULE_NEVER and kept.death_messages == RULE_OTHER_TEAMS and kept.collision == RULE_OWN_TEAM)
+    assert(kept.display_name == Tag.Str("Blue camp") and kept.prefix == Tag.Str("[") and kept.suffix == Tag.Str("]"))
+    var root = JavaHashMap<String, Tag>()
+    root.insert(String("data"), board.take_save()!)
+    var lines = List<Entry>()
+    let restored = Scoreboard.load(root, mut lines)
+    assert(lines.is_empty() and restored.teams[String("blue")].players.len() == 5)
+    assert(restored.score("#counter", "points") == some(score.copy()))
+    assert(restored.team_name(holders[3]) == some(String("blue")) and restored.holds_uuid((7, 9)))
+    assert(board.take_save() == none)
+    assert(board.move_team_members(holders, blue, none)! == 4)
+    assert(not board.holds_uuid((7, 9)) and board.teams[String("blue")].players.len() == 1)
+    assert(board.score("#counter", "points") == some(score.copy()))
+}
+
+@test
+fn team_move_limits_apply_to_bytes_and_count() {
+    var board = Scoreboard.fresh()
+    let name = String("t").repeat(MAX_TEAM_MOVE_NAME_BYTES)
+    board.add_team(name)
+    let team = some(TeamKey { name: name.copy(), serial: board.teams[name].serial })
+    let blank = some(TeamKey { name: "", serial: team!.serial })
+    let err(bad_name) = board.move_team_members(["Lee"], none, blank) else panic("accepted an empty key")
+    assert(bad_name == TeamMoveError.Invalid)
+    let invalid = some(TeamKey { name: name.copy(), serial: 0 })
+    let err(zero) = board.move_team_members(["Lee"], invalid, none) else panic("accepted a zero serial")
+    assert(zero == TeamMoveError.Invalid)
+    let too_long = some(TeamKey { name: "{name}x", serial: team!.serial })
+    let err(label) = board.move_team_members(["Lee"], none, too_long) else panic("accepted a long team name")
+    assert(label == TeamMoveError.TooLarge)
+    var entries = List<String>()
+    for i in 0..MAX_TEAM_MOVE_ENTRIES { entries.push("entry-{i}") }
+    let edge = String("\u{e9}").repeat(MAX_TEAM_MOVE_HOLDER_BYTES / 2)
+    entries[0] = edge.copy()
+    entries.push("one more")
+    let err(many) = board.move_team_members(entries, none, team) else panic("accepted an extra holder")
+    assert(many == TeamMoveError.TooLarge)
+    _ = entries.pop()
+    entries[0] = "{edge}x"
+    let err(wide) = board.move_team_members(entries, none, team) else panic("accepted an extra byte")
+    assert(wide == TeamMoveError.TooLarge and board.teams[name].players.len() == 0)
+    entries[0] = edge.copy()
+    assert(board.move_team_members(entries, none, team)! == MAX_TEAM_MOVE_ENTRIES)
+    assert(board.team_name(edge) == some(name.copy()))
 }

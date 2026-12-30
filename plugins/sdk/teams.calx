@@ -1,0 +1,436 @@
+/// Persistent scoreboard teams in the live server. Keep the key while working
+/// with a team, and read it again after a server restart.
+module teams
+
+import calcite.{AbiError, LiveCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED}
+import item_nbt.{item_size}
+import kit.{one_tag, to_bytes}
+import pack_entries.{tag_component}
+import std.nbt.{Tag, parse_snbt}
+
+const MAX_METADATA: usize = 262144
+const MAX_LIST: usize = 1048576
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+fn too_large() -> AbiError { return AbiError { code: STATUS_BUDGET_EXCEEDED } }
+
+fn check_name(name: String, limit: usize) ! AbiError {
+    if name.is_empty() { fail invalid() }
+    if name.len() > limit { fail too_large() }
+}
+
+/// Who sees a member's name tag, or reads a member's death message.
+pub enum TeamVisibility {
+    Always
+    Never
+    HideForOtherTeams
+    HideForOwnTeam
+    /// A rule a later server added.
+    Other(String)
+}
+
+impl TeamVisibility {
+    /// The rule the server calls `name`.
+    pub fn named(name: String) -> TeamVisibility {
+        return match name {
+            "always" => TeamVisibility.Always,
+            "never" => TeamVisibility.Never,
+            "hideForOtherTeams" => TeamVisibility.HideForOtherTeams,
+            "hideForOwnTeam" => TeamVisibility.HideForOwnTeam,
+            _ => TeamVisibility.Other(name.copy()),
+        }
+    }
+
+    /// What the server calls it, as in `/team modify`.
+    pub fn name(self) -> String {
+        return match self {
+            TeamVisibility.Always => String("always"),
+            TeamVisibility.Never => String("never"),
+            TeamVisibility.HideForOtherTeams => String("hideForOtherTeams"),
+            TeamVisibility.HideForOwnTeam => String("hideForOwnTeam"),
+            TeamVisibility.Other(rule) => rule.copy(),
+        }
+    }
+}
+
+/// Whom a member pushes.
+pub enum TeamCollision {
+    Always
+    Never
+    PushOtherTeams
+    PushOwnTeam
+    /// A rule a later server added.
+    Other(String)
+}
+
+impl TeamCollision {
+    /// The rule the server calls `name`.
+    pub fn named(name: String) -> TeamCollision {
+        return match name {
+            "always" => TeamCollision.Always,
+            "never" => TeamCollision.Never,
+            "pushOtherTeams" => TeamCollision.PushOtherTeams,
+            "pushOwnTeam" => TeamCollision.PushOwnTeam,
+            _ => TeamCollision.Other(name.copy()),
+        }
+    }
+
+    /// What the server calls it, as in `/team modify`.
+    pub fn name(self) -> String {
+        return match self {
+            TeamCollision.Always => String("always"),
+            TeamCollision.Never => String("never"),
+            TeamCollision.PushOtherTeams => String("pushOtherTeams"),
+            TeamCollision.PushOwnTeam => String("pushOwnTeam"),
+            TeamCollision.Other(rule) => rule.copy(),
+        }
+    }
+}
+
+/// One team in the current server run. Removing a team and making another
+/// with the same name gives it a new serial.
+pub struct TeamKey {
+    pub name: String
+    pub serial: i32
+}
+
+impl TeamKey {
+    fn check(self) ! AbiError {
+        if self.serial <= 0 { fail invalid() }
+        try check_name(self.name, 128)
+    }
+
+    /// Read the score holders in game order. Over 4096 holders or 1 MiB
+    /// fails with `budget_exceeded`. The snapshot's count remains available.
+    pub fn members(self, ctx: LiveCtx) -> List<String> ! AbiError {
+        try self.check()
+        return try read_members(try ctx.live_team_members(self.name, self.serial))
+    }
+
+    /// Apply only the supplied fields. True if the team changed.
+    pub fn edit(self, ctx: LiveCtx, changes: TeamEdit) -> bool ! AbiError {
+        try self.check()
+        return try ctx.live_team_edit(self.name, self.serial, try changes.spec())
+    }
+}
+
+/// A snapshot of a team's settings and member count. Fetch members through the key.
+pub struct LiveTeam {
+    pub key: TeamKey
+    /// Number of members at the time of this read.
+    pub count: i32
+    pub title: Tag
+    pub prefix: Tag
+    pub suffix: Tag
+    /// A team color from 0 to 15, or -1 for none. Later servers can add more.
+    pub color: i32
+    pub friendly_fire: bool
+    pub see_friendly_invisibles: bool
+    pub name_tag_visibility: TeamVisibility
+    pub death_message_visibility: TeamVisibility
+    pub collision_rule: TeamCollision
+}
+
+fn word(fields: LinkedMap<String, Tag>, key: str) -> String ! AbiError {
+    let Tag.String(s) = fields.find(String(key)) else fail malformed()
+    if s.is_empty() { fail malformed() }
+    return s.copy()
+}
+
+fn number(fields: LinkedMap<String, Tag>, key: str) -> i32 ! AbiError {
+    let Tag.Int(n) = fields.find(String(key)) else fail malformed()
+    return n
+}
+
+fn flag(fields: LinkedMap<String, Tag>, key: str) -> bool ! AbiError {
+    let Tag.Byte(b) = fields.find(String(key)) else fail malformed()
+    if b != 0 and b != 1 { fail malformed() }
+    return b == 1
+}
+
+fn component(fields: LinkedMap<String, Tag>, key: str) -> Tag ! AbiError {
+    let tag = fields.find(String(key)) else fail malformed()
+    let ok(value) = tag_component(tag) else fail malformed()
+    return value
+}
+
+impl LiveTeam {
+    /// Read a team by name. A missing team gives `not_found`.
+    pub fn named(ctx: LiveCtx, name: String) -> LiveTeam ! AbiError {
+        try check_name(name, 128)
+        let team = try LiveTeam.decode(try ctx.live_team(name))
+        if team.key.name != name { fail malformed() }
+        return team
+    }
+
+    /// The team of a score holder, or `none` if unassigned. For an entity's
+    /// scoreboard name, use `ctx.live_team_entry(entity)`.
+    pub fn of(ctx: LiveCtx, holder: String) -> LiveTeam? ! AbiError {
+        try check_name(holder, 1024)
+        let bytes = try ctx.live_team_of(holder)
+        if bytes.is_empty() { return none }
+        return some(try LiveTeam.decode(bytes))
+    }
+
+    /// Read a single snapshot, ignoring fields added in later versions.
+    pub fn decode(bytes: List<u8>) -> LiveTeam ! AbiError {
+        if bytes.len() > MAX_LIST { fail too_large() }
+        let Tag.Compound(fields) = try one_tag(bytes) else fail malformed()
+        let key = TeamKey { name: try word(fields, "name"), serial: try number(fields, "serial") }
+        let count = try number(fields, "count")
+        let color = try number(fields, "color")
+        if key.serial <= 0 or count < 0 { fail malformed() }
+        return LiveTeam {
+            key: key,
+            count: count,
+            title: try component(fields, "title"),
+            prefix: try component(fields, "prefix"),
+            suffix: try component(fields, "suffix"),
+            color: color,
+            friendly_fire: try flag(fields, "friendly_fire"),
+            see_friendly_invisibles: try flag(fields, "see_friendly_invisibles"),
+            name_tag_visibility: TeamVisibility.named(try word(fields, "name_tag_visibility")),
+            death_message_visibility: TeamVisibility.named(try word(fields, "death_message_visibility")),
+            collision_rule: TeamCollision.named(try word(fields, "collision_rule")),
+        }
+    }
+}
+
+/// Leave a field out to keep its current value. To clear a prefix or suffix,
+/// supply an empty string component. A color of -1 removes the team color.
+pub struct TeamEdit {
+    pub title: Tag? = none
+    pub prefix: Tag? = none
+    pub suffix: Tag? = none
+    pub color: i32? = none
+    pub friendly_fire: bool? = none
+    pub see_friendly_invisibles: bool? = none
+    pub name_tag_visibility: TeamVisibility? = none
+    pub death_message_visibility: TeamVisibility? = none
+    pub collision_rule: TeamCollision? = none
+}
+
+// Limit depth and size before copying text. The host checks the full
+// component contents and the size of the resulting team.
+fn edit_text(value: Tag) -> Tag ! AbiError {
+    if (try item_size(value)) > MAX_METADATA { fail too_large() }
+    return try tag_component(value)
+}
+
+impl TeamEdit {
+    /// Encode one nonempty change for `live_team_edit`. The server refuses a
+    /// color or rule it doesn't know with `bad_argument`.
+    pub fn spec(self) -> List<u8> ! AbiError {
+        var fields = LinkedMap<String, Tag>()
+        if let t = self.title { fields.insert("title", try edit_text(t)) }
+        if let t = self.prefix { fields.insert("prefix", try edit_text(t)) }
+        if let t = self.suffix { fields.insert("suffix", try edit_text(t)) }
+        if let n = self.color { fields.insert("color", Tag.Int(n)) }
+        if let on = self.friendly_fire { fields.insert("friendly_fire", Tag.Byte(if on { 1i8 } else { 0i8 })) }
+        if let on = self.see_friendly_invisibles { fields.insert("see_friendly_invisibles", Tag.Byte(if on { 1i8 } else { 0i8 })) }
+        if let v = self.name_tag_visibility { fields.insert("name_tag_visibility", Tag.String(v.name())) }
+        if let v = self.death_message_visibility { fields.insert("death_message_visibility", Tag.String(v.name())) }
+        if let v = self.collision_rule { fields.insert("collision_rule", Tag.String(v.name())) }
+        if fields.is_empty() { fail invalid() }
+        let tag = Tag.Compound(fields)
+        if (try item_size(tag)) > MAX_METADATA { fail too_large() }
+        return to_bytes(tag)
+    }
+}
+
+fn read_members(bytes: List<u8>) -> List<String> ! AbiError {
+    if bytes.len() > MAX_LIST { fail too_large() }
+    let Tag.List(rows) = try one_tag(bytes) else fail malformed()
+    var seen = Set<String>()
+    var out = List<String>()
+    for row in rows {
+        let Tag.String(name) = row else fail malformed()
+        if name.is_empty() or seen.contains(name) { fail malformed() }
+        seen.insert(name.copy())
+        out.push(name.copy())
+    }
+    return out
+}
+
+fn move_entries(holders: List<String>) -> List<u8> ! AbiError {
+    if holders.is_empty() { fail invalid() }
+    if holders.len() > 256 { fail too_large() }
+    var seen = Set<String>()
+    var rows = List<Tag>()
+    for name in holders {
+        try check_name(name, 1024)
+        if seen.contains(name) { fail invalid() }
+        seen.insert(name.copy())
+        rows.push(Tag.String(name.copy()))
+    }
+    // Each 1024-byte string takes at most 2048 bytes in modified UTF-8.
+    return to_bytes(Tag.List(rows))
+}
+
+fn endpoint(key: TeamKey?) -> (String, i32) ! AbiError {
+    let team = key else return (String(), 0)
+    try team.check()
+    return (team.name.copy(), team.serial)
+}
+
+/// Move 1 to 256 distinct score holders and return the number changed. Both
+/// keys and every current membership must match, even on a no-op. A source
+/// of `none` requires unassigned holders. A destination of `none` removes them.
+pub fn move_members(ctx: LiveCtx, holders: List<String>, source: TeamKey?, destination: TeamKey?) -> i32 ! AbiError {
+    let (from_name, from_serial) = try endpoint(source)
+    let (to_name, to_serial) = try endpoint(destination)
+    let count = try ctx.live_team_move(from_name, from_serial, to_name, to_serial, try move_entries(holders))
+    let expected = if source == destination { 0 } else { i32.wrap(holders.len()) }
+    if count != expected { fail malformed() }
+    return count
+}
+
+fn sample_team() -> LinkedMap<String, Tag> {
+    let tag = parse_snbt(#"
+    {
+        name:blue,serial:7,count:4097,title:{text:Blue,color:blue},prefix:['[','B',']'],suffix:'',
+        color:-1,friendly_fire:0b,see_friendly_invisibles:1b,name_tag_visibility:hideForOtherTeams,
+        death_message_visibility:hideForOwnTeam,collision_rule:never,extra:42
+    }
+    "#)!
+    let Tag.Compound(fields) = tag else panic("expected a team")
+    return fields
+}
+
+@test
+fn snapshot_keeps_components_and_rules() {
+    let blue = LiveTeam.decode(to_bytes(Tag.Compound(sample_team())))!
+    assert(blue.key.name == "blue" and blue.key.serial == 7 and blue.count == 4097)
+    assert(blue.title == parse_snbt("\{text:Blue,color:blue\}")! and blue.suffix == Tag.String(""))
+    assert(blue.prefix == parse_snbt("['[','B',']']")!)
+    assert(blue.color == -1 and not blue.friendly_fire and blue.see_friendly_invisibles)
+    assert(blue.name_tag_visibility == TeamVisibility.HideForOtherTeams)
+    assert(blue.death_message_visibility == TeamVisibility.HideForOwnTeam and blue.collision_rule == TeamCollision.Never)
+    let update = TeamEdit { title: some(blue.title.copy()), color: some(0), friendly_fire: some(true) }
+    let Tag.Compound(changed) = one_tag(update.spec()!)! else panic("expected a team edit")
+    assert(changed.len() == 3 and changed["title"] == blue.title)
+    assert(changed["color"] == Tag.Int(0) and changed["friendly_fire"] == Tag.Byte(1))
+    for (sight, push) in [("always", "always"), ("never", "never"), ("hideForOtherTeams", "pushOtherTeams"), ("hideForOwnTeam", "pushOwnTeam")] {
+        let seen = TeamVisibility.named(String(sight))
+        let pushed = TeamCollision.named(String(push))
+        assert(seen != TeamVisibility.Other(String(sight)) and pushed != TeamCollision.Other(String(push)))
+        let change = TeamEdit { name_tag_visibility: some(seen), collision_rule: some(pushed) }
+        let Tag.Compound(fields) = one_tag(change.spec()!)! else panic("expected a team edit")
+        assert(fields.len() == 2 and fields["name_tag_visibility"] == Tag.String(String(sight)) and fields["collision_rule"] == Tag.String(String(push)))
+    }
+}
+
+// What a later server might answer still decodes: rules and colors this SDK
+// doesn't know, and a name longer than today's servers take.
+@test
+fn snapshot_keeps_values_of_later_servers() {
+    var fields = sample_team()
+    fields.insert("name", Tag.String("n".repeat(200)))
+    fields.insert("color", Tag.Int(16))
+    fields.insert("name_tag_visibility", Tag.String("hideForEnemies"))
+    fields.insert("collision_rule", Tag.String("pushEnemies"))
+    let later = LiveTeam.decode(to_bytes(Tag.Compound(fields)))!
+    assert(later.key.name.len() == 200 and later.color == 16)
+    assert(later.name_tag_visibility == TeamVisibility.Other("hideForEnemies") and later.name_tag_visibility.name() == "hideForEnemies")
+    assert(later.collision_rule == TeamCollision.Other("pushEnemies"))
+    let same = TeamEdit { color: some(later.color), collision_rule: some(later.collision_rule.copy()) }
+    let Tag.Compound(sent) = one_tag(same.spec()!)! else panic("expected a team edit")
+    assert(sent["color"] == Tag.Int(16) and sent["collision_rule"] == Tag.String("pushEnemies"))
+}
+
+@test
+fn malformed_team_data_is_refused() {
+    let bad = |bytes: List<u8>| match LiveTeam.decode(bytes) { ok(_) => false, err(e) => e.code == STATUS_BAD_LAYOUT }
+    var data = to_bytes(Tag.Compound(sample_team()))
+    assert(bad([]) and bad(data[..data.len() - 1].copy()))
+    data.push(0)
+    assert(bad(data))
+    for (key, value) in [
+        ("name", Tag.String("")), ("serial", Tag.Int(0)), ("serial", Tag.Int(-1)),
+        ("count", Tag.Int(-1)), ("count", Tag.Byte(1)), ("title", Tag.Int(1)),
+        ("prefix", Tag.List([])), ("suffix", Tag.Compound(LinkedMap<String, Tag>())),
+        ("color", Tag.String("red")), ("friendly_fire", Tag.Byte(2)), ("see_friendly_invisibles", Tag.Int(1)),
+        ("name_tag_visibility", Tag.Int(0)), ("death_message_visibility", Tag.String("")), ("collision_rule", Tag.Byte(1)),
+    ] {
+        var fields = sample_team()
+        fields.insert(String(key), value.copy())
+        assert(bad(to_bytes(Tag.Compound(fields))))
+    }
+    var missing = sample_team()
+    _ = missing.remove("title")
+    assert(bad(to_bytes(Tag.Compound(missing))))
+}
+
+@test
+fn sparse_edits_distinguish_clear_from_omission() {
+    let change = TeamEdit {
+        prefix: some(Tag.String("")), color: some(-1), see_friendly_invisibles: some(false),
+        death_message_visibility: some(TeamVisibility.Never),
+    }
+    let Tag.Compound(fields) = one_tag(change.spec()!)! else panic("expected a team edit")
+    assert(fields.len() == 4 and fields["color"] == Tag.Int(-1) and fields["prefix"] == Tag.String(""))
+    assert(fields["see_friendly_invisibles"] == Tag.Byte(0) and fields["death_message_visibility"] == Tag.String("never"))
+    for edit in [
+        TeamEdit {}, TeamEdit { title: some(Tag.Int(1)) }, TeamEdit { prefix: some(Tag.List([])) },
+        TeamEdit { suffix: some(Tag.String("x".repeat(65536))) },
+    ] {
+        let err(e) = edit.spec() else panic("accepted a bad edit")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let sized = |n: usize| TeamEdit { title: some(Tag.List([
+        Tag.String("x".repeat(65535)), Tag.String("y".repeat(65535)),
+        Tag.String("z".repeat(65535)), Tag.String("w".repeat(n)),
+    ])) }
+    let left = MAX_METADATA - sized(0).spec()!.len()
+    assert(sized(left).spec()!.len() == MAX_METADATA)
+    let err(large) = sized(left + 1).spec() else panic("oversize edit")
+    assert(large.code == STATUS_BUDGET_EXCEEDED)
+}
+
+@test
+fn moves_check_keys_and_preserve_holder_order() {
+    let (missing, zero) = endpoint(none)!
+    assert(missing.is_empty() and zero == 0)
+    let (name, serial) = endpoint(some(TeamKey { name: "é".repeat(64), serial: 42 }))!
+    assert(name.len() == 128 and serial == 42)
+    let err(long_name) = endpoint(some(TeamKey { name: "é".repeat(65), serial: 42 })) else panic("long team name")
+    assert(long_name.code == STATUS_BUDGET_EXCEEDED)
+    for key in [
+        TeamKey { name: "", serial: 1 }, TeamKey { name: "blue", serial: 0 }, TeamKey { name: "blue", serial: -1 },
+    ] {
+        let err(e) = endpoint(some(key.copy())) else panic("invalid team key")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let holders: List<String> = ["Zed", "zed", "é".repeat(512)]
+    assert(read_members(move_entries(holders)!)! == holders)
+    let refused = |names: List<String>| match move_entries(names) {
+        ok(_) => false,
+        err(e) => e.code == STATUS_BAD_ARGUMENT,
+    }
+    assert(refused([]) and refused([""]) and refused(["zed", "zed"]))
+    let err(long_holder) = move_entries(["é".repeat(513)]) else panic("long holder name")
+    assert(long_holder.code == STATUS_BUDGET_EXCEEDED)
+    var batch = List<String>()
+    for i in 0..256 { batch.push("holder{i}") }
+    assert(read_members(move_entries(batch)!)! == batch)
+    batch.push("another")
+    let err(large) = move_entries(batch) else panic("oversize move")
+    assert(large.code == STATUS_BUDGET_EXCEEDED)
+}
+
+@test
+fn member_list_limits_are_separate_from_moves() {
+    assert(read_members(to_bytes(Tag.List([])))!.is_empty())
+    for data in ["[1]", "['']", "[a,b,a]", "\{\}"] {
+        let err(e) = read_members(to_bytes(parse_snbt(String(data))!)) else panic("bad member list")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    // The server decides how many it lists.
+    var rows = List<Tag>()
+    for i in 0..5000 { rows.push(Tag.String("player{i}")) }
+    let members = read_members(to_bytes(Tag.List(rows)))!
+    assert(members.len() == 5000 and members[4999] == "player4999")
+    let err(big) = read_members("x".repeat(MAX_LIST + 1).to_bytes()) else panic("oversize list")
+    assert(big.code == STATUS_BUDGET_EXCEEDED)
+}

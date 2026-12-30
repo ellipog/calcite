@@ -1,0 +1,263 @@
+/// Temporary terrain tickets have no owner. A batch waiting on them belongs
+/// to one load of one plugin, even when every ticket was already held.
+module plugin.terrain_results
+
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.host.{TerrainRequest, frame_event}
+
+pub enum TerrainProgress {
+    Waiting
+    Ready
+    Expired
+    Closed
+}
+
+struct Row {
+    target: TerrainRequest
+    progress: TerrainProgress = TerrainProgress.Waiting
+    tick: i64 = 0
+}
+
+struct Pending {
+    owner: usize
+    epoch: u64
+    number: i64
+    rows: List<Row>
+    complete: bool = false
+}
+
+pub struct TerrainReply {
+    pub owner: usize
+    pub epoch: u64
+    pub input: List<u8>
+    /// The chunks it reports as ready. Their tickets stay until it's delivered.
+    pub ready: List<TerrainRequest> = []
+    pub retry: u32? = none
+}
+
+pub struct TerrainReceipts {
+    pub serial: i64 = 0
+    count: usize = 0
+    open: Map<(usize, u64), usize> = Map<(usize, u64), usize>()
+    waiting: List<Pending> = []
+    pub ready: Deque<TerrainReply> = Deque<TerrainReply>()
+}
+
+/// How long a ready chunk stays after a batch's answer, and how many ticks waiting for answers can
+/// add to one ticket. A batch waits up to 101 checks for its slowest chunk, so 200 covers its delivery too.
+const AFTER_ANSWER: u64 = 20
+const MOST_KEPT: u64 = 200
+
+/// The ticks left and the ticks added so far of a ticket whose chunk an undelivered answer calls ready.
+pub fn keep_for_answer(left: u64, kept: u64) -> (u64, u64) {
+    if left > AFTER_ANSWER or kept >= MOST_KEPT { return (left, kept) }
+    return (AFTER_ANSWER + 1, kept + 1)
+}
+
+fn result(batch: Pending) -> List<u8> {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("request", Tag.Long(batch.number))
+    fields.insert("world", Tag.Long(i64.wrap(batch.rows[0].target.world)))
+    var chunks = List<Tag>()
+    for row in batch.rows {
+        var entry = JavaHashMap<String, Tag>()
+        entry.insert("x", Tag.Int(row.target.cx))
+        entry.insert("z", Tag.Int(row.target.cz))
+        entry.insert("tick", Tag.Long(row.tick))
+        let status = match row.progress {
+            TerrainProgress.Ready => "ready",
+            TerrainProgress.Expired => "expired",
+            TerrainProgress.Closed => "closed",
+            TerrainProgress.Waiting => panic("incomplete terrain request"),
+        }
+        entry.insert("status", Tag.Str(String(status)))
+        chunks.push(Tag.Compound(entry))
+    }
+    fields.insert("chunks", Tag.List(chunks))
+    let ok(bytes) = frame_event(fields) else panic("sixteen terrain results must fit")
+    return bytes
+}
+
+impl TerrainReceipts {
+    // Reserve the call's numbers up front. A trap or a rejected command may
+    // already have shown a number to the plugin, so never issue it again.
+    pub fn window(mut self, owner: usize, epoch: u64) -> (usize, i64) {
+        let outstanding = self.open.get((owner, epoch)) ?? 0usize
+        let room = (8usize - outstanding).min(256usize - self.count)
+        if room == 0 or self.serial > 9223372036854775807 - i64.wrap(room) { return (0, 0) }
+        let first = self.serial + 1
+        self.serial += i64.wrap(room)
+        return (room, first)
+    }
+
+    pub fn add(mut self, owner: usize, epoch: u64, number: i64, targets: List<TerrainRequest>) {
+        var rows = List<Row>()
+        for target in targets { rows.push(Row { target }) }
+        self.waiting.push(Pending { owner, epoch, number, rows })
+        let count = self.open.get((owner, epoch)) ?? 0usize
+        self.open.insert((owner, epoch), count + 1)
+        self.count += 1
+    }
+
+    pub fn waiting_on_chunks(self) -> bool { return not self.waiting.is_empty() }
+
+    // A ticket from a world that has closed won't be visited at settlement.
+    // Collect by destination so every waiter sees the same answer that tick.
+    pub fn destinations(self) -> Map<TerrainRequest, TerrainProgress> {
+        var targets = Map<TerrainRequest, TerrainProgress>()
+        for batch in self.waiting {
+            for row in batch.rows {
+                if row.progress == TerrainProgress.Waiting { targets.insert(row.target, TerrainProgress.Closed) }
+            }
+        }
+        return targets
+    }
+
+    /// The chunks an answer that isn't delivered yet calls ready.
+    pub fn held(self) -> Set<TerrainRequest> {
+        var chunks = Set<TerrainRequest>()
+        for batch in self.waiting {
+            for row in batch.rows {
+                if row.progress == TerrainProgress.Ready { chunks.insert(row.target) }
+            }
+        }
+        for reply in self.ready {
+            for target in reply.ready { chunks.insert(target) }
+        }
+        return chunks
+    }
+
+    pub fn settle(mut self, tick: i64, targets: Map<TerrainRequest, TerrainProgress>) {
+        for batch in mut self.waiting {
+            var complete = true
+            for row in mut batch.rows {
+                if row.progress != TerrainProgress.Waiting { continue }
+                row.progress = targets.get(row.target)!
+                if row.progress == TerrainProgress.Waiting { complete = false } else { row.tick = tick }
+            }
+            if complete {
+                var ready = List<TerrainRequest>()
+                for row in batch.rows {
+                    if row.progress == TerrainProgress.Ready { ready.push(row.target) }
+                }
+                self.ready.push_last(TerrainReply { owner: batch.owner, epoch: batch.epoch, input: result(batch), ready })
+                batch.complete = true
+            }
+        }
+        self.waiting.retain(|batch| not batch.complete)
+    }
+
+    pub fn done(mut self, owner: usize, epoch: u64) {
+        let count = self.open.get((owner, epoch)) else return
+        self.count -= 1
+        if count == 1 { _ = self.open.remove((owner, epoch)) }
+        else { self.open.insert((owner, epoch), count - 1) }
+    }
+
+    pub fn discard(mut self, owner: usize, epoch: u64) {
+        let count = self.open.remove((owner, epoch)) else return
+        self.count -= count
+        self.waiting.retain(|batch| batch.owner != owner or batch.epoch != epoch)
+        let n = self.ready.len()
+        for _ in 0..n {
+            let r = self.ready.pop_first()!
+            if r.owner != owner or r.epoch != epoch { self.ready.push_last(r) }
+        }
+    }
+}
+
+@test
+fn a_ticket_is_kept_for_an_answer_up_to_a_limit() {
+    assert(keep_for_answer(100, 0) == (100, 0) and keep_for_answer(21, 0) == (21, 0))
+    assert(keep_for_answer(20, 0) == (21, 1) and keep_for_answer(1, 7) == (21, 8))
+    var left = 1u64
+    var kept = 0u64
+    var ticks = 0
+    loop {
+        let (now, sum) = keep_for_answer(left, kept)
+        kept = sum
+        ticks += 1
+        if now <= 1 { break }
+        left = now - 1
+    }
+    assert(kept == MOST_KEPT and ticks == 220, "{kept} {ticks}")
+}
+
+@test
+fn terrain_receipts_freeze_each_chunk_once() {
+    var q = TerrainReceipts {}
+    let here = TerrainRequest { world: 44, cx: 0, cz: 0 }
+    let far = TerrainRequest { world: 44, cx: -2, cz: 3 }
+    let gone = TerrainRequest { world: 44, cx: 5, cz: -8 }
+    q.add(0, 1, 1, [here, far, here, gone])
+    q.add(1, 1, 2, [here])
+    var first = q.destinations()
+    assert(first.len() == 3)
+    first.insert(here, TerrainProgress.Ready)
+    first.insert(far, TerrainProgress.Waiting)
+    first.insert(gone, TerrainProgress.Waiting)
+    q.settle(30, first)
+    // Both answers name `here`: the one on its way out and the one that waits for the rest.
+    assert(q.held().len() == 1 and q.held().contains(here))
+    let early = q.ready.pop_first()!
+    assert(early.ready == [here] and q.held().contains(here))
+    assert(early.owner == 1 and q.ready.is_empty())
+    q.done(1, 1)
+    var last = q.destinations()
+    assert(last.len() == 2 and last.get(here) == none)
+    last.insert(far, TerrainProgress.Expired)
+    // The world closed before the remaining row could be sampled.
+    q.settle(39, last)
+    assert(q.held().len() == 1)
+    let reply = q.ready.pop_first()!
+    assert(reply.ready == [here, here] and q.held().is_empty())
+    var at = 0usize
+    var quota = Accounter.new(65536, 32)
+    let Tag.Compound(event) = read_any(reply.input, mut at, mut quota)! else panic("missing event")
+    let Tag.List(rows) = event.find("chunks") else panic("missing rows")
+    assert(at == reply.input.len() and rows.len() == 4)
+    let ticks: List<i64> = [30, 39, 30, 39]
+    let outcomes: List<String> = ["ready", "expired", "ready", "closed"]
+    for i in 0..rows.len() {
+        let Tag.Compound(row) = rows[i] else panic("bad row")
+        let Tag.Long(tick) = row.find("tick") else panic("missing tick")
+        let Tag.Str(status) = row.find("status") else panic("missing status")
+        assert(tick == ticks[i] and status == outcomes[i])
+    }
+    q.done(0, 1)
+    assert(q.count == 0 and not q.waiting_on_chunks() and q.ready.is_empty())
+}
+
+@test
+fn terrain_receipts_charge_until_delivery_or_retirement() {
+    var q = TerrainReceipts {}
+    let target = TerrainRequest { world: 12, cx: -2, cz: 3 }
+    let (_, burned) = q.window(0, 1)
+    for owner in 0usize..32 {
+        let (room, first) = q.window(owner, 1)
+        assert(room == 8 and first > burned)
+        for i in 0..room { q.add(owner, 1, first + i64.wrap(i), [target]) }
+        assert(q.window(owner, 1) == (0, 0))
+    }
+    assert(q.window(32, 1) == (0, 0))
+    q.discard(0, 1)
+    let (available, next) = q.window(0, 2)
+    assert(available == 8)
+    q.add(0, 2, next, [target])
+    q.discard(0, 1)
+    var seen = q.destinations()
+    assert(seen.len() == 1)
+    seen.insert(target, TerrainProgress.Ready)
+    q.settle(1, seen)
+    assert(q.ready.len() == 249 and q.window(1, 1) == (0, 0))
+    q.discard(1, 1)
+    assert(q.ready.len() == 241 and q.open.get((0, 2)) == some(1usize))
+    let first = q.ready.pop_first()!
+    assert(first.owner == 2)
+    q.done(first.owner, first.epoch)
+    let (room, _) = q.window(2, 1)
+    assert(room == 1)
+    q.serial = 9223372036854775806
+    assert(q.window(2, 1) == (1, 9223372036854775807))
+    assert(q.window(2, 1) == (0, 0))
+}

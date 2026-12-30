@@ -1,0 +1,138 @@
+/// Crafters fired by one signal, one alone and forty together: each throws what it makes, or hands it
+/// to the crafter in front of it; and one among them extends a map only the disk has, and one a dropper
+/// feeds it in the same tick, though that's in the dropper only once its loot is made.
+module test.crafter_volley
+
+import nbt.tag.{Tag}
+import pack.repository.{Setup as PackSetup}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.players.{PlayerFiles}
+import storage.symlinks.{AllowList}
+import storage.world.{gzipped}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, stopped}
+import world.maps.{MapData}
+import world.modes.{Difficulty, GameType}
+
+fn has(rig: mut Rig, command: String, want: String, what: String) {
+    let got = answer(mut rig, command)
+    assert(got.contains(want), "{what}: {got}, not {want}")
+}
+
+// How many of `item` lie about, however they've merged, in `#n`.
+fn lying(rig: mut Rig, item: str) {
+    rig.console("scoreboard players set #n v 0")
+    rig.console("execute as @e[type=item] if items entity @s contents {item} store result score @s v run data get entity @s Item.count")
+    rig.console("execute as @e[type=item] if items entity @s contents {item} run scoreboard players operation #n v += @s v")
+}
+
+fn cleared(rig: mut Rig) {
+    rig.console("fill 0 -61 0 47 -57 6 air")
+    rig.tick_n(2)
+    rig.console("kill @e[type=!player]")
+    rig.console("fill 0 -61 0 47 -61 6 stone")
+}
+
+// `count` crafters facing up, each with a log, and their signal under them.
+fn row(rig: mut Rig, count: i32) {
+    rig.console("fill 0 -60 0 {count - 1} -60 0 crafter[orientation=up_north]\{Items:[\{Slot:0b,id:\"minecraft:oak_log\",count:9\}]\}")
+    rig.tick_n(3)
+}
+
+fn fire(rig: mut Rig, count: i32) {
+    rig.console("fill 0 -61 0 {count - 1} -61 0 redstone_block")
+    rig.tick_n(12)
+}
+
+pub fn main() {
+    let dir = temp_dir()!
+    let maps = join(dir.copy(), "data/minecraft/maps")
+    make_dir_all(maps.copy())!
+    for id in [5, 6, 7] {
+        let sample = MapData { dimension: String("minecraft:overworld"), center_x: 0, center_z: 0, scale: 0, colors: [4u8; 16384] }
+        var root = JavaHashMap<String, Tag>()
+        root.insert(String("data"), sample.pack())
+        write(join(maps.copy(), "{id}.dat"), gzipped(Tag.Compound(root)))!
+    }
+    let packs = join(dir.copy(), "packs")
+    make_dir_all(join(packs.copy(), "maps/data/t/loot_table"))!
+    write_text(join(packs.copy(), "maps/pack.mcmeta"), #"{"pack":{"description":"maps","min_format":129,"max_format":129}}"#)!
+    write_text(join(packs.copy(), "maps/data/t/loot_table/map.json"), #"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:filled_map","modifier":{"type":"minecraft:set_components","components":{"minecraft:map_id":7}}}]}]}"#)!
+    var v = load_vanilla_data()
+    v.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    let (made, _) = one_player(v, RsaKey.generate(1024), String("crafter-volley"), String("A"), true)
+    var rig = made
+    var data = LevelData.new_world(String("crafters"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("crafters"), String("calcite"))
+    rig.server.find_packs_at_start()
+    rig.server.open_saving(PlayerFiles { folder: join(dir.copy(), "players") }, dir.copy())
+    for c in ["reload", "datapack enable \"file/maps\"", "gamerule spawn_mobs false", "gamemode spectator A", "scoreboard objectives add v dummy", "forceload add -16 -16 63 47"] { rig.console(String(c)) }
+    rig.tick_n(40)
+    for count in [1, 40] {
+        cleared(mut rig)
+        row(mut rig, count)
+        fire(mut rig, count)
+        lying(mut rig, "oak_planks")
+        has(mut rig, "scoreboard players get #n v", "#n has {count * 4} ", "planks from {count}")
+        println("ok {count} together")
+
+        // One that hands its planks to another, which has no signal, beside them.
+        cleared(mut rig)
+        row(mut rig, count)
+        rig.console("setblock 20 -60 4 crafter[orientation=east_up]\{Items:[\{Slot:0b,id:\"minecraft:oak_log\",count:1\}]\}")
+        rig.console("setblock 21 -60 4 crafter[orientation=up_north]")
+        rig.console("setblock 20 -61 4 redstone_block")
+        fire(mut rig, count)
+        has(mut rig, "data get block 21 -60 4 Items", "oak_planks", "handed on, with {count}")
+        println("ok handed on, with {count}")
+    }
+    // Maps 5, in its crafter, and 6, fed to one by a dropper that ticks just before it.
+    cleared(mut rig)
+    row(mut rig, 40)
+    var paper = String()
+    for slot in [0, 1, 2, 3, 5, 6, 7, 8] {
+        if not paper.is_empty() { paper.push_str(",") }
+        paper.push_str("\{Slot:{slot}b,id:\"minecraft:paper\",count:1\}")
+    }
+    rig.console("setblock 20 -60 4 crafter[orientation=up_north]\{Items:[\{Slot:4b,id:\"minecraft:filled_map\",count:1,components:\{\"minecraft:map_id\":5\}\},{paper}]\}")
+    rig.console("setblock 30 -60 4 dropper[facing=east]\{Items:[\{Slot:0b,id:\"minecraft:filled_map\",count:1,components:\{\"minecraft:map_id\":6\}\}]\}")
+    rig.console("setblock 31 -60 4 crafter[orientation=up_north]\{Items:[{paper}]\}")
+    rig.tick_n(2)
+    rig.console("setblock 20 -61 4 redstone_block")
+    rig.console("setblock 30 -61 4 redstone_block")
+    rig.console("setblock 31 -61 4 redstone_block")
+    fire(mut rig, 40)
+    lying(mut rig, "filled_map")
+    has(mut rig, "scoreboard players get #n v", "#n has 2 ", "maps extended")
+    for id in [0, 1] {
+        assert(rig.server.map_colors_snapshot(id).len() == 16384, "the extended map {id} isn't there")
+    }
+    lying(mut rig, "oak_planks")
+    has(mut rig, "scoreboard players get #n v", "#n has 160 ", "planks beside the maps")
+    println("ok maps extended")
+
+    // Map 7, in no block entity till the dropper's loot is made as it ticks; then another crafter
+    // throws, and then the one it was fed to makes its map.
+    cleared(mut rig)
+    rig.console("setblock 30 -60 4 dropper[facing=east]\{LootTable:\"t:map\"\}")
+    rig.console("setblock 10 -60 4 crafter[orientation=up_north]\{Items:[\{Slot:0b,id:\"minecraft:oak_log\",count:1\}]\}")
+    rig.console("setblock 31 -60 4 crafter[orientation=up_north]\{Items:[{paper}]\}")
+    rig.tick_n(2)
+    rig.console("setblock 30 -61 4 redstone_block")
+    rig.console("setblock 10 -61 4 redstone_block")
+    rig.console("setblock 31 -61 4 redstone_block")
+    rig.tick_n(12)
+    lying(mut rig, "oak_planks")
+    has(mut rig, "scoreboard players get #n v", "#n has 4 ", "planks thrown between")
+    lying(mut rig, "filled_map")
+    has(mut rig, "scoreboard players get #n v", "#n has 1 ", "a map from loot extended")
+    assert(rig.server.map_colors_snapshot(2).len() == 16384, "the map from loot was thrown as it was")
+    println("ok a map from loot extended")
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+    println("ok")
+}

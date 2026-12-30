@@ -161,7 +161,7 @@ Tilbud fra landsbyboere og omreisende handelsmenn.
 
 | Operasjon | ID | Virkning | Inndata | Utdata |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Lager en gruppe tilbud når handelsmannen trenger nye. Ved feil bruker hosten vanilla. | Operasjons-ID-en, deretter en navnløs binær NBT-compound med strengene `trader` og `profession` og heltallet `level`. | En navnløs binær NBT-liste med lagrede tilbud. En tom liste utelater hele gruppen. |
+| `offers` | 0 | Lager en gruppe tilbud når handelsmannen trenger nye. Ved feil bruker hosten vanilla. | Operasjons-ID-en, deretter en navnløs binær NBT-compound med strengene `trader` og `profession` og heltallet `level`. | En navnløs binær NBT-liste med lagrede tilbud. En tom liste utelater hele gruppen. Valgfri byte `calcite:keep_special_price` med verdien 1 bevarer `specialPrice` når landsbyboeren beregner prisen for en kunde. Etterspørselen teller fortsatt. |
 
 ## auth
 

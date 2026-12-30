@@ -129,7 +129,7 @@ Fügt einer Beutetabelle beim Laden Pools hinzu. Sie werden nach denen der Tabel
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | global, nur in der Ladephase | `registries` | `custom_registries` | versionsunabhängig |
+| 548 | 1.157 | global, nur in der Ladephase | `registries` | `custom_registries` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
@@ -139,6 +139,6 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | --- | --- | --- |
 | `table` | `str` | Die ID der Tabelle, etwa `minecraft:chests/simple_dungeon` oder `minecraft:blocks/stone`, bis 256 Byte. |
 | `definition` | `str` | Datenpaket-JSON bis 8192 Byte: ein Objekt, das nur `pools` enthält, eine nicht leere Liste von Beutepools. |
-| `flags` | `u32` | 0, um eine Tabelle aus einem Datenpaket der Welt unverändert zu lassen, oder 1, um sie auch dort zu ergänzen. |
+| `flags` | `u32` | `LootAdd`-Flags. Bei 0 bleibt eine Tabelle aus einem Datenpaket der Welt unverändert, mit `data_packs` wird sie auch dort ergänzt. |
 
 Gibt bei Erfolg 0 zurück.

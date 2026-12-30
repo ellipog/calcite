@@ -129,7 +129,7 @@ Añade grupos a una tabla de botín durante la carga. Se tiran después de los d
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | global, solo durante la carga | `registries` | `custom_registries` | independiente de la versión del protocolo |
+| 548 | 1.157 | global, solo durante la carga | `registries` | `custom_registries` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
@@ -139,6 +139,6 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | --- | --- | --- |
 | `table` | `str` | El ID de la tabla, como `minecraft:chests/simple_dungeon` o `minecraft:blocks/stone`, de hasta 256 bytes. |
 | `definition` | `str` | JSON de paquete de datos de hasta 8192 bytes: un objeto que solo contiene `pools`, una lista no vacía de grupos de botín. |
-| `flags` | `u32` | 0 para no tocar una tabla que viene de uno de los paquetes de datos del mundo, o 1 para añadir los grupos también ahí. |
+| `flags` | `u32` | Indicadores de `LootAdd`. Con 0 no se toca una tabla que viene de uno de los paquetes de datos del mundo, y con `data_packs` se añaden los grupos también ahí. |
 
 Devuelve 0 si la operación se completa correctamente.

@@ -129,7 +129,7 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | global, ロード時のみ | `registries` | `custom_registries` | プロトコルバージョンに非依存 |
+| 548 | 1.157 | global, ロード時のみ | `registries` | `custom_registries` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
@@ -139,6 +139,6 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | --- | --- | --- |
 | `table` | `str` | テーブルの ID。`minecraft:chests/simple_dungeon` や `minecraft:blocks/stone` など、最大 256 バイト。 |
 | `definition` | `str` | 最大 8192 バイトのデータパックの JSON。`pools`（空でないルートプールのリスト）だけを含むオブジェクト。 |
-| `flags` | `u32` | ワールドのデータパックが提供するテーブルをそのままにする場合は 0、そこにも追加する場合は 1。 |
+| `flags` | `u32` | `LootAdd` のフラグ。0 ではワールドのデータパックが提供するテーブルをそのままにし、`data_packs` ではそこにも追加します。 |
 
 成功時は 0 を返します。

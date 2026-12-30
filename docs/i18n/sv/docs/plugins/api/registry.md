@@ -129,7 +129,7 @@ Lägger till pooler i en loot-tabell vid laddningen. De slås efter tabellens eg
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | global, bara laddningsfasen | `registries` | `custom_registries` | versionstålig |
+| 548 | 1.157 | global, bara laddningsfasen | `registries` | `custom_registries` | versionstålig |
 
 ```c
 int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
@@ -139,6 +139,6 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | --- | --- | --- |
 | `table` | `str` | Tabellens id, till exempel `minecraft:chests/simple_dungeon` eller `minecraft:blocks/stone`, högst 256 byte. |
 | `definition` | `str` | Datapaket-JSON på högst 8192 byte: ett objekt som bara innehåller `pools`, en lista med loot-pooler som inte är tom. |
-| `flags` | `u32` | 0 för att lämna en tabell från ett av världens datapaket orörd, eller 1 för att lägga till poolerna även där. |
+| `flags` | `u32` | `LootAdd`-flaggor. 0 lämnar en tabell från ett av världens datapaket orörd, och `data_packs` lägger till poolerna även där. |
 
 Returnerar 0 vid framgång.

@@ -53,7 +53,7 @@ Ergebnis: [`layouts:PlayerInfo`](types.md#playerinfo). Ein Datensatz pro angemel
 
 ## server_broadcast
 
-Sendet eine Systemnachricht an alle angemeldeten Spieler oder nur an Spieler mit einer bestimmten Berechtigung. Die Verteilung erfolgt noch im selben Tick an der Tick-Barriere.
+Sendet eine Systemnachricht an alle angemeldeten Spieler oder nur an Spieler mit einer bestimmten Berechtigung. Die Verteilung erfolgt noch im selben Tick an der Tick-Barriere. Während `plugin_broadcast` lautet das Ergebnis `denied`, auch in Diensten, die ein Handler aufruft.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -245,3 +245,49 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## network_servers
+
+Die Server des Netzwerks, zu dem dieser Server gehört, er selbst eingeschlossen, in der Reihenfolge aus `network.toml`. Leer für einen Server, der zu keinem Netzwerk gehört.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `bytes`. Eine unbenannte NBT-Liste von Compounds, eines je Server: die Strings `id` und `name` sowie die Bytes `entry` und `here`, die 1 sind für den Server, auf den neue Spieler kommen, und für diesen.
+
+## plugin_description
+
+Liest die Beschreibung eines aktiven Plugins und prüft seine Abhängigkeiten anhand der aktiven Versionen. Beim Neuladen bleibt die bisherige Beschreibung sichtbar, bis die neue Version übernimmt. Eine ungültige ID ergibt `bad_argument`. Bei einem fehlenden oder deaktivierten Plugin ergibt sich `not_found`. Die Beschreibung erlaubt bis zu 128 Abhängigkeiten und 512 Versionsvergleiche. Für den geprüften Text und das Ergebnis gelten je 64 KiB. Eine Überschreitung ergibt `budget_exceeded`. `server_plugins` bleibt verfügbar. Ein Plugin kann in `on_load` seine eigene neue Beschreibung noch nicht lesen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `plugin` | `str` | Die genaue ID des Plugins. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound. Zeichenketten `id`, `name`, `version`. Zwei Long-Werte `api_major`, `api_minor`. Optionale Zeichenkette `mc_version`. Flag als Byte `reloadable`. Liste von Compounds nach ID `dependencies` (`id`, `soft`, `state`). `state` (einer der Werte `absent`, `mismatch`, `matched`). Spätere Versionen können weitere Zustände ergänzen.
+
+## server_build
+
+Lies die Spiel-, Protokoll- und API-Version des laufenden Servers und die beim Kompilieren eingebetteten öffentlichen Versionsangaben. Bei lokalen Builds können diese Angaben fehlen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound. Zeichenketten `channel` und `game_version`, der Int `protocol`, Long-Werte `api_major` und `api_minor` und optionale Zeichenketten `tag`, `commit`, `commit_time` und `base_time`. `channel` ist `release`, `nightly`, `maintenance`, `custom` oder `dev`. Spätere Versionen können weitere ergänzen. `tag` ist ein Release-Tag wie `v1.1.0`, `commit` ein vollständiger Commit-Hash. Die Zeiten sind in UTC, etwa `2026-12-25T03:27:28Z`.

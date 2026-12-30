@@ -201,6 +201,8 @@ A player used an item on a block, or clicked it with an empty hand.
 | `face` | [`enum:Face`](types.md#face) | no | The face clicked. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
 | `item` | `item` | no | The item in that hand, left out if empty. Optional. |
+| `use_block` | `bool` | yes | Let the clicked block respond, including opening a menu. Defaults to `true`. If the click continues, a live instance can still handle it and open its own menu. |
+| `use_item` | `bool` | yes | Allow the block to use the held item and the item to act or be placed. Defaults to `true`. |
 
 ## player_interact_entity
 
@@ -1147,6 +1149,10 @@ A committed gameplay action. This observation cannot cancel the action. Optional
 | `slot` | `str` | no | Equipment slot of the repaired item. Optional. |
 | `amount` | `i32` | no | Durability restored by this repair, in points. Optional. |
 | `block` | `block_pos` | no | The target block, when the action has one. Optional. |
+| `mend_slot` | `i32` | no | Inventory index of the repaired item at the time of the repair, or -1 outside the inventory. Only for `mending`. Optional. |
+| `xp_spent` | `i32` | no | Experience spent on this `mending` step. A free repair reports zero. Optional. |
+| `xp_left` | `i32` | no | Experience left immediately after this `mending` step, before another repair or the gain event. Optional. |
+| `xp_source` | `str` | no | The source of the experience for `mending`, either `orb` or `mining`. Optional. |
 
 ## block_placed
 
@@ -1836,3 +1842,94 @@ A dragon's breath or a dragon fireball is about to create a cloud. Cancel to pre
 | `duration` | `i32` | no | Active ticks after the wait, unless removed earlier. |
 | `targets` | [`list:handle:entity`](README.md#handles) | no | For a fireball, up to 1024 candidates for the center in search order. Can be empty. These are not necessarily hit. Optional. |
 | `more` | `bool` | no | For a fireball, true if any candidates were omitted. Optional. |
+
+## player_change_server
+
+A player is about to be sent to another server of the network by `player_change_server`. Cancelling keeps them here. It doesn't fire for a player the network sends back to its entry, such as after a kick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `server` | `str` | yes | The other server's ID. One that isn't another server of the network keeps the one before. |
+
+## mob_block_contact
+
+A mob touched a block that can affect it. Cancel to skip this block's effect on this pass. Other blocks and fluids still act. A filter selects the mob.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block the mob touched. |
+| `state` | `u32` | no | The runtime ID of the block state at contact. |
+
+## structure_placed
+
+A `/place structure` command finished placing all chunks without errors. Fires once in the region of the requested position. Natural generation and other placement commands are excluded.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world of the command. |
+| `structure` | `str` | no | The structure's namespaced ID. |
+| `pos` | `block_pos` | no | The requested block position. |
+| `min` | `block_pos` | no | The lowest coordinates of the final piece bounds, inclusive. |
+| `max` | `block_pos` | no | The highest coordinates of the final piece bounds, inclusive. |
+| `piece_count` | `i32` | no | The number of pieces in the final start. |
+
+## plugin_broadcast
+
+A plugin's system message is ready at the barrier. Requires `broadcast_filter`. Cancelling stops delivery to players and the console.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | ID of the sending plugin. A plugin receives its own announcements too. |
+| `message` | `text` | yes | The text component to send. |
+| `permission` | `str` | no | The original permission node, or an empty string for everyone. |
+| `players` | [`list:handle:player`](README.md#handles) | no | Eligible online players, in join order. No handler can add a player. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | yes | Skip these players. Replacing the list replaces prior exclusions. Unknown and duplicate handles have no effect. Optional. |
+| `console` | `bool` | yes | Whether to send a copy to the console. Starts true. |
+
+## service_change
+
+Another plugin started or stopped exporting a service. Requires `events` and `messaging`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | no | `services` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | The exporting plugin's ID. |
+| `name` | `str` | no | The public service name, without the `live:` prefix. |
+| `version` | `str` | no | The exported version, without build metadata. |
+| `reason` | `str` | no | An `export` adds a registration. A `reload`, `unload`, `faults` or `budget` notice retires one. |
+
+## terrain_result
+
+Reports a batch to the plugin instance that requested it. Each row describes a past check, so check again before using the chunk.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The positive number returned by `terrain_request_batch`. |
+| `world` | [`handle:world`](README.md#handles) | no | The requested world. Its handle may have expired. |
+| `chunks` | `nbt` | no | In request order, including duplicates. Each compound has chunk `x` and `z`, the `tick` of the check as `server_tick` gives it and a `status` of `ready`, `expired` or `closed`. Later versions can add statuses. |

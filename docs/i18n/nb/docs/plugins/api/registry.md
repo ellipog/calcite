@@ -129,7 +129,7 @@ Legger puljer til en loot-tabell ved lasting. De trekkes etter tabellens egne, i
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | global, bare i innlastingsfasen | `registries` | `custom_registries` | versjonsuavhengig |
+| 548 | 1.157 | global, bare i innlastingsfasen | `registries` | `custom_registries` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
@@ -139,6 +139,6 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | --- | --- | --- |
 | `table` | `str` | ID-en til tabellen, for eksempel `minecraft:chests/simple_dungeon` eller `minecraft:blocks/stone`, opptil 256 byte. |
 | `definition` | `str` | Datapakke-JSON på opptil 8192 byte: et objekt som bare inneholder `pools`, en ikke-tom liste med loot-puljer. |
-| `flags` | `u32` | 0 for å la en tabell fra en av verdenens datapakker være i fred, eller 1 for å legge til puljene også der. |
+| `flags` | `u32` | `LootAdd`-flagg. 0 lar en tabell fra en av verdenens datapakker være i fred, og `data_packs` legger til puljene også der. |
 
 Returnerer 0 når kallet lykkes.

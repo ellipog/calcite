@@ -129,7 +129,7 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | global, 仅加载阶段 | `registries` | `custom_registries` | 不绑定协议版本 |
+| 548 | 1.157 | global, 仅加载阶段 | `registries` | `custom_registries` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
@@ -139,6 +139,6 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | --- | --- | --- |
 | `table` | `str` | 战利品表的 ID，例如 `minecraft:chests/simple_dungeon` 或 `minecraft:blocks/stone`，最多 256 字节。 |
 | `definition` | `str` | 最多 8192 字节的数据包 JSON：只包含 `pools` 的对象，其值为非空的随机池列表。 |
-| `flags` | `u32` | 0 表示不改动由世界的数据包提供的表，1 表示也向这些表添加。 |
+| `flags` | `u32` | `LootAdd` 标志。0 表示不改动由世界的数据包提供的表，`data_packs` 表示也向这些表添加。 |
 
 成功时返回 0。

@@ -129,7 +129,7 @@ Adiciona grupos a uma tabela de saque durante o carregamento. Eles são sorteado
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | global, somente durante o carregamento | `registries` | `custom_registries` | independente da versão do protocolo |
+| 548 | 1.157 | global, somente durante o carregamento | `registries` | `custom_registries` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
@@ -139,6 +139,6 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | --- | --- | --- |
 | `table` | `str` | O ID da tabela, como `minecraft:chests/simple_dungeon` ou `minecraft:blocks/stone`, com até 256 bytes. |
 | `definition` | `str` | JSON de pacote de dados com até 8192 bytes: um objeto que contém só `pools`, uma lista não vazia de grupos de saque. |
-| `flags` | `u32` | 0 para não mexer em uma tabela que vem de um dos pacotes de dados do mundo, ou 1 para adicionar os grupos ali também. |
+| `flags` | `u32` | Flags de `LootAdd`. Com 0, uma tabela que vem de um dos pacotes de dados do mundo não é alterada, e com `data_packs` os grupos são adicionados ali também. |
 
 Retorna 0 se a operação for bem-sucedida.

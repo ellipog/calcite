@@ -129,7 +129,7 @@ Adds pools to a loot table during load. They roll after the table's own, in the 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | global, load phase only | `registries` | `custom_registries` | version-resilient |
+| 548 | 1.157 | global, load phase only | `registries` | `custom_registries` | version-resilient |
 
 ```c
 int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
@@ -139,6 +139,6 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | --- | --- | --- |
 | `table` | `str` | The table's ID, such as `minecraft:chests/simple_dungeon` or `minecraft:blocks/stone`, up to 256 bytes. |
 | `definition` | `str` | Data pack JSON up to 8192 bytes: an object with only `pools`, a nonempty list of loot pools. |
-| `flags` | `u32` | 0 to leave a table alone when one of the world's data packs supplies it, or 1 to add to it there as well. |
+| `flags` | `u32` | `LootAdd` flags. 0 leaves a table alone when one of the world's data packs supplies it, and `data_packs` adds to it there as well. |
 
 Returns 0 on success.

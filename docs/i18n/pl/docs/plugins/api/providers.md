@@ -161,7 +161,7 @@ Oferty osadników i wędrownych handlarzy.
 
 | Operacja | ID | Działanie | Dane wejściowe | Dane wyjściowe |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Generuje zestaw ofert, gdy handlarz potrzebuje nowych. W razie niepowodzenia host korzysta ze standardowego mechanizmu gry. | ID operacji, a następnie bezimienny tag złożony w binarnym formacie NBT z polami `trader` i `profession` typu string oraz `level` typu int. | Bezimienna lista zapisanych ofert w binarnym formacie NBT. Pusta lista oznacza pominięcie zestawu. |
+| `offers` | 0 | Generuje zestaw ofert, gdy handlarz potrzebuje nowych. W razie niepowodzenia host korzysta ze standardowego mechanizmu gry. | ID operacji, a następnie bezimienny tag złożony w binarnym formacie NBT z polami `trader` i `profession` typu string oraz `level` typu int. | Bezimienna lista zapisanych ofert w binarnym formacie NBT. Pusta lista oznacza pominięcie zestawu. Opcjonalny bajt `calcite:keep_special_price` równy 1 zachowuje `specialPrice`, gdy osadnik oblicza cenę dla klienta. Popyt nadal ma znaczenie. |
 
 ## auth
 

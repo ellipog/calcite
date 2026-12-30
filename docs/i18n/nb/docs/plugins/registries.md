@@ -102,6 +102,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+I en live-instans av en native plugin utvider `set.snapshot(ctx)` en tagg i pakkenes rekkefølge eller kontrollerer en eksplisitt liste i den rekkefølgen navnene ble lagt til. Resultatet er et `RegistrySnapshot` med hvert navn én gang. En tom tagg er gyldig. En manglende tagg gir `not_found`, og byttetabeller og dimensjoner gir `unsupported`. Et øyeblikksbilde av en tagg hopper over deaktiverte items og beholder rekkefølgen på resten av oppføringene. For eksplisitte lister virker `set.explicit_snapshot(ctx)` i alle omfang, også i WebAssembly.
+
+Hent antallet med `len()`, gå gjennom `names()` eller sjekk et lagret navn med `contains_name`. Bruk `contains(ctx, entry)` for å sjekke et håndtak fra gjeldende kall og `entries(ctx)` for å slå opp alle navnene på nytt. Hvis ett oppslag feiler, får du ingen delvis liste. Et øyeblikksbilde lagret i live-instansen beholder navnene sine etter `/reload`. Ta et nytt øyeblikksbilde av den opprinnelige mengden for å se endringene. `/plugin reload` erstatter live-instansen og forkaster øyeblikksbildene i den.
+
+`intersection` og `difference` beholder rekkefølgen fra venstre side. `union` legger til nye navn i rekkefølgen de står i på høyre side. Blander du registre, får du `bad_argument` selv med tomme øyeblikksbilder.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## Velg dyrevarianter {#choosing-animal-variants}
 
 Når programtillegget er lastet, gir `ctx.synced_entry_name("cat_variant", "black")` svaret `minecraft:black` hvis oppføringen er aktiv. Oppslaget bruker det synkroniserte registeret som er bundet til kallet. En fil på disken er ikke nok til å aktivere en oppføring. Et ukjent navn eller et register utenfor denne gruppen gir `not_found`.
@@ -139,6 +157,10 @@ En `radius` på 16 er nok for alle lyttere i spillet. En sculk-sensor hører opp
 
 Tidligere API-versjoner og definisjoner uten `notification` reserverer bare navnet. Lesing av innstillingene gir `unsupported` og sending av hendelsen gir `not_found`.
 
+## Effekter og drikker {#effects-and-potions}
+
+Bruk `calcite.status_effects` i alle virkeområder. `EffectType.read(ctx, speed, 1)` (`effect_info`) gir fargen og kategorien for Hurtighet II. Listen `modifiers` viser hvor mye bevegelsesfarten endres. `potion_effects(ctx, potion, 0.5f32)` gir en `List<ItemEffect>` med halvert varighet, rundet ned til hele ticks med ett tick som minimum. Bruk `effect(ctx, dose)` for å lese definisjonen med den styrken dosen har. Kallene bruker registerhåndtak. De legger ikke på effekter og tar ikke med egendefinerte effekter fra flasken.
+
 ## Taggfiler {#tag-files}
 
 Bruk `calcite.tag_files` til å skrive en tagg i en datapakke. Lagre JSON-innholdet fra `tools_file` på filstien funksjonen returnerer, `data/garden/tags/item/tools.json`. Oppgi `TagEntry.id` uten `#` foran. Bruk `tag: true` for å ta med en annen tagg i samme register og `required: false` for å hoppe over en referanse som mangler.
@@ -163,6 +185,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` og `TagFile.json` bevarer rekkefølgen og gjentatte referanser i én fil. Uten navnerom brukes `minecraft`. Serveren kombinerer pakkene i rekkefølge, utvider nøstede tagger og beholder den første forekomsten av hver oppføring. Bruk `replace: true` for å fjerne bidragene fra tidligere pakker og `live_tag` for å lese de gjeldende medlemmene.
 
+## Dialoglister {#dialog-lists}
+
+Bruk `calcite.dialog_lists` til å lage en meny i en datapakke. Lagre JSON-verdien du får tilbake i `data/garden/dialog/guide.json`, og definer taggen i `data/garden/tags/dialog/trails.json`. Hvis pluginen din skal motta svaret, se [virtuelle dialoger](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` tar tagg-ID-en for hele listen uten `#`. `Dialogs.Entries` beholder rekkefølgen og gjentakelsene av dialoger som er angitt med navn eller skrevet direkte i listen. `DialogList.read` godtar også en tom liste eller ett enkelt mål. `json` skriver et enkelt mål uten listen rundt. Navn og tagger uten navnerom får `minecraft`.
+
+`columns` har standardverdien 2 og må være positiv. `button_width` har standardverdien 150 og kan være fra 1 til 1024. Hvis `after_action` skal være `none`, må du sette `pause` til false. `DialogList.live` leser den valgte pakkefilen etter ID. Når serveren laster pakkene, slår den opp ID-er og tagger og kontrollerer formatert tekst, handlinger, innholdselementer og inndatafelt.
+
+`/reload` leser taggene på nytt og beholder dialogdefinisjonene fra oppstarten. Når du endrer en dialogfil, kan `DialogList.live` lese den nye versjonen. Spillerne får fortsatt den gamle versjonen til serveren starter på nytt.
+
+For å vise en liste med [`dialog_show`](virtual-objects.md#pause-screen-dialogs) eller åpne den fra Esc-skjermen gjør du JSON om til NBT med `to_bytes(parse_snbt("{json}")!)`. `to_bytes` ligger i `calcite.kit` og `parse_snbt` i `std.nbt`. Begge kallene godtar opptil 64 nivåer med nesting. En fil i en datapakke kan ha flere.
+
 ## Dette kan du registrere {#what-can-be-registered}
 
 | Register | Nøkler i definisjonen |
@@ -179,7 +233,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_SOUND_EVENT` | `range` angir den faste avstanden lyden høres på. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` og `fallback`, en vanilla-argumenttype (standard `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category` kan være `beneficial`, `harmful` eller `neutral`. Andre nøkler er `color` i formatet `0xRRGGBB` og `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category` kan være `beneficial`, `harmful` eller `neutral`. Andre nøkler er `color` i formatet `0xRRGGBB` og `instant`. `modifiers` er en liste over det den endrer så lenge den varer, hver med `attribute`, et vanilla-attributt som bare kan stå én gang, `amount` som mengde per nivå og `operation`: `add_value` (standard), `add_multiplied_base` eller `add_multiplied_total`. Alt annet den gjør, står pluginen for. Spillere og mobber beholder den når de lagres, og `/effect` gir den med ID-en. En klient får bare vite om den når en omnummerering har den med. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` er spriten i klientens `map_decorations`-atlas (standard er typens egen ID), `show_on_item_frame` avgjør om den tegnes på et kart i en ramme (standard false), og `track_count` avgjør om den teller med mot de 256 dekorasjonene et kart kan ha før det ikke tar imot flere bannere (standard false). Merker av typen settes på kart med [`live_map_mark`](live-instance.md#marks-on-maps). En klient uten typen får dem ikke tilsendt. |
 
 Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og entitetstyper godtar også `callbacks` med metodene pluginen håndterer for dem, som beskrevet nedenfor. Biomer og skadetyper beholder definisjonen uendret. Hosten sjekker [enchantments](#enchantments) med samme kodek som for en datapack.
@@ -251,6 +305,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Prøv `/enchant @s runes:edge 2` med et sverd i hånden. `level_on` leser aktive nivåer, `stored_in` leser lagrede nivåer og `book` lager en fortryllet bok. `Levels.of` velger komponenten for en `ItemEdit`. Med `Levels.set` fjerner 0 fortryllelsen, mens 1 til 255 angir nivået uten å sjekke vanlige grenser og konflikter. Bruk `Levels.put` før du bygger stabelen.
+
+Etter innlasting kan du bruke `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) fra `calcite.enchantments` for å sjekke gjenstandstypen. Legg til `primary: true` for å sjekke om gjenstanden er blant de primære. Ved nivåbasert utvalg hoppes denne sjekken over for en vanlig bok (`minecraft:book`). `conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) sjekker begge veier og regner en fortryllelse som i konflikt med seg selv. Bruk `levels.conflicts(ctx, id)` for aktive eller lagrede nivåer. Et ukjent navn gir en feil selv om det allerede finnes en konflikt.
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) gir en frittstående `List` med par (full fortryllelses-ID, nivå) i den rekkefølgen de ble valgt, for kostnad 20 og frø 42. Utvalget bruker stabelens `enchantable`-verdi og `minecraft:in_enchanting_table`. Send inn `tag: ""` for alle fortryllelser. En manglende tagg gir en feil. Listen er tom hvis ingen oppfyller kravene. For en vanlig bok viser utvalget hvilke nivåer som kan lagres. Sjekk eksisterende nivåer separat før du kombinerer dem. Forhåndsvisningen lar gjenstanden, inventaret, erfaringen og spillerens frø være uendret. Forhåndsvisningen slutter før fortryllelsesbordets siste trinn. Hvis bordet velger flere fortryllelser for en vanlig bok, fjerner det én tilfeldig. Hvis noen gjenstår, trekker det et hint.
 
 Vanilla-klienter får oppføringen under konfigurasjonen. Legg ID-en i `#minecraft:in_enchanting_table` i en datapack for å tilby fortryllelsen ved bordet. Behold samme ID etter omstart. En duplikat-ID i en pakke stopper innlastingen, og en omlasting kan ikke fjerne en fortryllelse.
 
@@ -504,6 +562,26 @@ Live-kallene leser filen fra den valgte pakken med høyest prioritet og returner
 
 På en `ItemEdit` støtter `ArmorTrim.set` og `ArmorTrim.read` både navngitte og innebygde oppføringer. Det samme gjelder `set_banner_layers` og `banner_layers`. Innebygde beskrivelser av rustningsdekor bruker `Tag`. Bruk `TrimMaterialRef.set` for en smiingrediens. `set_painting` og `set_pottery_pattern` tar registernøkler. Kall `build` for å kontrollere referansene.
 
+### Plasserte bannere og dekorerte krukker {#placed-banners-and-decorated-pots}
+
+Les innlastede blokker i regionen din eller bruk `whole_world` på serveren. Les før du legger endringer for samme blokk i kø. `PlacedBanner.read` henter grunnfargen fra blokktilstanden og beholder formateringen av navnet og rekkefølgen på mønsterlagene. `DecoratedPot.read` tar et øyeblikksbilde uten å åpne krukken. Begge kan lese lagrede data med `decode(ctx, state, bytes)`.
+
+Sidene `back`, `left`, `right` og `front` følger retningen krukken vender i. Hver side kan ha en `ItemEdit`-mal. En side uten verdi skiller seg fra en side med en murstein. Bruk `pot_decorations(ctx, item)` til å lese de samme sidene på en gjenstand. Dekorasjonene beholder inaktive fortryllelser. Både malene for sidene og stabelen i krukken beholder det lagrede antallet hvis det er mellom 1 og 99, selv om den nåværende stabelgrensen er lavere. Kontroller hver stabel med `build(ctx)` før du skriver den.
+
+`PotContents.Empty` betyr at krukken er tom, `PotContents.Item` viser stabelen i krukken, og `PotContents.Loot` gir byttetabellen og frøet før trekningen. Leseren runder tallverdien i `LootTableSeed` ned og bruker 0 hvis den mangler. Den ser bort fra frøet når `LootTable` mangler.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Oppskrifter {#recipes}
 
 `recipe_register(name, definition)` legger til en oppskrift mens pluginen lastes inn. `definition` er JSON-tekst i samme format som en oppskrift i en datapack, med hele navnet i `type`. Krever `registries`.
@@ -575,7 +653,7 @@ Kallet gir `bad_argument` for en definisjon som ikke kan leses eller er over 8 
 
 ## Loot-tabeller {#loot-tables}
 
-`loot_table_add(table, definition, flags)` legger puljer til en loot-tabell mens pluginen lastes inn. Tabellen kan komme fra vanilla, en datapakke eller pluginen selv. Kallet krever `registries` og API 1.136.
+`loot_table_add(table, definition, flags)` legger puljer til en loot-tabell mens pluginen lastes inn. Tabellen kan komme fra vanilla, en datapakke eller pluginen selv. Kallet krever `registries` og API 1.157.
 
 `definition` er JSON-tekst som bare inneholder `pools`, skrevet som i tabellen til en datapakke. Puljene trekkes etter tabellens egne, i rekkefølgen pluginene lastes inn. Serveren legger dem til når den laster datapakkene, ved oppstart og ved hver `/reload`. Dermed kjøres ingen pluginkode når tabellen trekkes.
 
@@ -607,13 +685,13 @@ impl Part for Loot {
 }
 ```
 
-Med `flags` 0 forblir en tabell fra en av verdenens datapakker slik pakken har den. Bruk 1 for å legge til puljene også der.
+Med `flags` 0 forblir en tabell fra en av verdenens datapakker slik pakken har den. Bruk `LOOT_ADD_DATA_PACKS` for å legge til puljene også der.
 
 Serveren utelater et tillegg den ikke kan bruke, og logger årsaken med navnet på pluginen: Tabellen finnes ikke, puljene kan ikke leses, eller de viser til noe som mangler. Hvis puljene til en plugin ville hindret datapakkene i å lastes, for eksempel med en tabell som inneholder seg selv, utelates alle tilleggene fra den pluginen.
 
 Som standard må pluginen deklarere de samme tilleggene i samme rekkefølge når den lastes inn på nytt. Med `plugin-reload-registry-policy=reconfigure` erstatter den nye listen den gamle, og tabellene endres ved neste `/reload`.
 
-En server med tillegg bruker ikke oppstartscachen og bruker derfor lengre tid på å starte.
+En server med tillegg bruker ikke oppstartscachen og bruker derfor lengre tid på å starte. En lang kjede av tabeller der hver nevner den neste flere ganger, kan gjøre lastingen svært treg. Puljer som ville gjort tabellen dypere enn 512 nivåer, blir utelatt. Etter neste `/reload` er puljene til en deaktivert plugin borte.
 
 Kallet gir `bad_argument` hvis tabellen ikke er en ID eller er over 256 byte, hvis definisjonen er over 8192 byte eller inneholder noe annet enn en ikke-tom liste `pools`, og ved andre flagg. Det gir `budget_exceeded` ved mer enn 256 tillegg for pluginen eller 1024 for alle, og `wrong_phase` etter innlasting.
 

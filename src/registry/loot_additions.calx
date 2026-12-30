@@ -4,7 +4,7 @@
 module registry.loot_additions
 
 import json.strict.{Unread, parse_strict}
-import nbt.tag.{Accounter, Tag, read_any}
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
 import pack.resources.{Resources}
 import plugin.loot_additions.{LootAddition}
 import registry.codec.{Codecs, RELOADING, Refs}
@@ -12,7 +12,8 @@ import registry.registries.{Registries}
 import registry.registry.{Registry}
 import registry.validation.{check_loot}
 import resources.identifier.{Identifier}
-import server.log.{Entry}
+import server.i18n.{Locale, log_loot_additions_left_out, log_loot_pools_refused, log_loot_pools_too_deep, log_loot_table_missing, log_loot_table_unread}
+import server.log.{Entry, Look}
 
 // One addition's pools, as the table codec writes them, and its table's place.
 struct Ready {
@@ -23,13 +24,13 @@ struct Ready {
 }
 
 /// Adds `additions` to the tables in `read`, the reloadable registries with the loot tables
-/// first, their entries and tags all read. `codec` is the loot table's.
-pub fn add_loot(codecs: Codecs, codec: usize, registries: Registries, read: mut List<Registry>, additions: List<LootAddition>, resources: Resources, logs: mut List<Entry>) {
+/// first, their entries and tags all read. `codec` is the loot table's, and `loc` the console's language.
+pub fn add_loot(codecs: Codecs, codec: usize, registries: Registries, read: mut List<Registry>, additions: List<LootAddition>, resources: Resources, loc: Locale, logs: mut List<Entry>) {
     var ready = List<Ready>()
     for a in additions {
         let name = a.table.to_string()
         let found = read[0].network_id(a.table) else {
-            logs.push(Entry.warn("Plugin {a.owner} adds to the loot table {name}, which doesn't exist"))
+            logs.push(Entry.warn(log_loot_table_missing(Locale.En, a.owner, name)).calcite(Look.Words(log_loot_table_missing(loc, a.owner, name))))
             continue
         }
         let at = usize.wrap(found)
@@ -38,13 +39,23 @@ pub fn add_loot(codecs: Codecs, codec: usize, registries: Registries, read: mut 
             if not a.data_packs and resources.pack_id(pack).starts_with("file/") { continue }
         }
         match pools_of(codecs, codec, registries, read, a.definition) {
-            ok(pools) => ready.push(Ready { plugin: a.plugin, owner: a.owner.copy(), at: at, pools: pools }),
-            err(why) => logs.push(Entry.error("Couldn't add plugin {a.owner}'s pools to the loot table {name}: {why}")),
+            ok(pools) => {
+                // The table they go in holds them one level down, and could no longer be read past `MAX_DEPTH`.
+                if Tag.List(pools.copy()).fits_depth(MAX_DEPTH - 1) {
+                    ready.push(Ready { plugin: a.plugin, owner: a.owner.copy(), at: at, pools: pools })
+                } else {
+                    logs.push(Entry.error(log_loot_pools_too_deep(Locale.En, a.owner, name)).calcite(Look.Words(log_loot_pools_too_deep(loc, a.owner, name))))
+                }
+            },
+            err(why) => logs.push(Entry.error(log_loot_pools_refused(Locale.En, a.owner, name, why)).calcite(Look.Words(log_loot_pools_refused(loc, a.owner, name, why)))),
         }
     }
     if ready.is_empty() { return }
     let before = read[0].contents.copy()
-    append(mut read[0], ready)
+    for at in append(mut read[0], ready) {
+        let name = read[0].entries[at].to_string()
+        logs.push(Entry.error(log_loot_table_unread(Locale.En, name)).calcite(Look.Words(log_loot_table_unread(loc, name))))
+    }
     if fatal_in(read) == none { return }
     // One of them can't be rolled in its table, or reaches its own table again, which would stop
     // the load. Only then is each plugin's checked on its own.
@@ -60,10 +71,11 @@ pub fn add_loot(codecs: Codecs, codec: usize, registries: Registries, read: mut 
             to += 1
         }
         let kept = read[0].contents.copy()
-        append(mut read[0], mine)
+        _ = append(mut read[0], mine)
         if let why = fatal_in(read) {
             read[0].contents = kept
-            logs.push(Entry.error("Left out all of plugin {ready[from].owner}'s loot table additions: {why}"))
+            let owner = ready[from].owner.copy()
+            logs.push(Entry.error(log_loot_additions_left_out(Locale.En, owner, why)).calcite(Look.Words(log_loot_additions_left_out(loc, owner, why))))
         }
         from = to
     }
@@ -101,8 +113,9 @@ fn missing(r: Registry, id: Identifier, mark: str) -> String {
 }
 
 // Each table's pools and then those of `ready` for it. A table is read and written once, however
-// many add to it.
-fn append(tables: mut Registry, ready: List<Ready>) {
+// many add to it. The places of the tables that couldn't be, which stay as they were.
+fn append(tables: mut Registry, ready: List<Ready>) -> List<usize> {
+    var unread = List<usize>()
     var added = Map<usize, List<Tag>>()
     for r in ready {
         if not added.contains(r.at) { added.insert(r.at, List<Tag>()) }
@@ -111,15 +124,22 @@ fn append(tables: mut Registry, ready: List<Ready>) {
     for (at, more) in added {
         var pos: usize = 0
         var quota = Accounter.unlimited()
-        let ok(Tag.Compound(table)) = read_any(tables.contents[at], mut pos, mut quota) else continue
+        let ok(Tag.Compound(table)) = read_any(tables.contents[at], mut pos, mut quota) else {
+            unread.push(at)
+            continue
+        }
         var pools = listed_pools(table)
         pools.extend(more)
         var whole = table.copy()
         whole.insert(String("pools"), Tag.List(pools))
         var out = List<u8>()
-        if let err(_) = Tag.Compound(whole).write_any(mut out) { continue }
+        if let err(_) = Tag.Compound(whole).write_any(mut out) {
+            unread.push(at)
+            continue
+        }
         tables.contents[at] = out
     }
+    return unread
 }
 
 // The first problem in the loot data that stops the load.

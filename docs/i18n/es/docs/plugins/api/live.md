@@ -1301,7 +1301,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_container
 
-El contenedor del bloque de una posición, como un cofre, con las dos mitades si es doble. Da `not_found` si no hay ninguno. También sirve para un bloque de otro plugin cuya definición tiene `container` y `container_shared`: responde la instancia de ese plugin, igual que a una tolva. Da el número de ranuras. Da `not_found` para un contenedor del propio plugin y para el de otro mientras este plugin responde a una llamada así. Llegar a los contenedores de otro plugin está disponible desde la API de plugin 1.64; quien llame y admita servidores anteriores debe comprobar primero que `abi_version()` sea al menos `0x10040` (1.64).
+El contenedor del bloque de una posición, como un cofre, con las dos mitades si es doble. Da `not_found` si no hay ninguno. También sirve para un bloque de otro plugin cuya definición tiene `container` y `container_shared`: responde la instancia de ese plugin, igual que a una tolva. Da el número de ranuras. Da `not_found` para un contenedor del propio plugin y para el de otro mientras este plugin responde a una llamada así. Llegar a los contenedores de otro plugin está disponible desde la API de plugin 1.64; quien llame y admita servidores anteriores debe comprobar primero que `abi_version()` sea al menos `0x10040` (1.64). Esta y las demás llamadas para contenedores dan `budget_exceeded` si se agotó el tiempo del tick para otros plugins, así que no se preguntó al otro, y `service_failed` si se le preguntó y falló. Un plugin con una `api_version` inferior a 1.138 recibe `not_found` en ambos casos.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultado: `bytes`. Por cada ranura con una pila, su número y la longitud de la
 
 ## live_container_set
 
-Cambia una ranura de un contenedor y avisa a lo que lo observa. `conflict` si otro plugin lo protege, o protege cualquiera de las mitades de un cofre doble. También da `not_found` si el plugin dueño del contenedor no pudo recibir la pila, aunque puede haberla guardado antes de fallar.
+Cambia una ranura de un contenedor y avisa a lo que lo observa. `conflict` si otro plugin lo protege, o protege cualquiera de las mitades de un cofre doble. Da `service_failed` si el plugin dueño del contenedor no pudo recibir la pila, aunque puede haberla guardado antes de fallar.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_storage_read
 
-Lee a través de un lado el almacenamiento de recursos de otros plugins en una posición, como la Transfer API de Fabric lee un `Storage<T>`. Solo se accede a un bloque cuya definición tenga `storage: 1b`, y su instancia responde `storage_read`. Da `not_found` si no hay almacenamiento de ese tipo, si la instancia del bloque no responde, si se llegaría al almacenamiento de un tercer plugin, si no se conocen los ID de los recursos o si se agotó el tiempo del tick para almacenamientos de otros plugins. El almacenamiento del propio plugin y los bloques vanilla también dan `not_found`. Existe desde la API de plugins 1.69; quien admita servidores más antiguos debe comprobar antes que `abi_version()` sea al menos `0x10045`.
+Lee a través de un lado el almacenamiento de recursos de otros plugins en una posición, como la Transfer API de Fabric lee un `Storage<T>`. Solo se accede a un bloque cuya definición tenga `storage: 1b`, y su instancia responde `storage_read`. Da `not_found` si no hay almacenamiento de ese tipo o si se llegaría al almacenamiento de un tercer plugin, `budget_exceeded` si se agotó el tiempo del tick para otros plugins, así que no se preguntó a la instancia del bloque, y `service_failed` si se le preguntó y falló o respondió algo imposible. El almacenamiento del propio plugin y los bloques vanilla también dan `not_found`. Existe desde la API de plugins 1.69; quien admita servidores más antiguos debe comprobar antes que `abi_version()` sea al menos `0x10045`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Resultado: `bytes`. Cada vista a la que llega el lado, en orden: su longitud com
 
 ## live_storage_move
 
-Pone un recurso en el almacenamiento de otros plugins en una posición, o lo saca de él, como `Storage.insert` y `Storage.extract` de la Transfer API de Fabric. Solo se accede a un bloque cuya definición tenga `storage: 1b`, y su instancia responde `storage_move`. Solo se mueve el mismo recurso con los mismos componentes. Con `simulate` verdadero no cambia nada y solo se responde cuánto se movería. Da `bad_argument` si la cantidad es negativa, el lado es mayor que 6, el tipo o el recurso es desconocido, la variante está mal formada o está vacía para un objeto o un fluido; `conflict` si se pide un movimiento real y otro plugin protege el bloque; y `not_found` si no existe ese almacenamiento, si la instancia del bloque falla, si se llegaría al almacenamiento de un tercer plugin o si se agotó el tiempo del tick. Un propietario puede mover el recurso y fallar después; no hay transacción que lo deshaga. El almacenamiento del propio plugin y los bloques vanilla dan `not_found`. Existe desde la API de plugins 1.69; quien admita servidores más antiguos debe comprobar antes que `abi_version()` sea al menos `0x10045`.
+Pone un recurso en el almacenamiento de otros plugins en una posición, o lo saca de él, como `Storage.insert` y `Storage.extract` de la Transfer API de Fabric. Solo se accede a un bloque cuya definición tenga `storage: 1b`, y su instancia responde `storage_move`. Solo se mueve el mismo recurso con los mismos componentes. Con `simulate` verdadero no cambia nada y solo se responde cuánto se movería. Da `bad_argument` si la cantidad es negativa, el lado es mayor que 6, el tipo o el recurso es desconocido, la variante está mal formada o está vacía para un objeto o un fluido; `conflict` si se pide un movimiento real y otro plugin protege el bloque; `not_found` si no existe ese almacenamiento o si se llegaría al almacenamiento de un tercer plugin; `budget_exceeded` si se agotó el tiempo del tick para otros plugins, así que no se movió nada; y `service_failed` si se preguntó a la instancia del bloque y falló: puede haber movido el recurso antes, y no hay transacción que lo deshaga. Tras una llamada que sacó algo, las dos siguientes que ponen algo no se rechazan por el tiempo del tick, para que pueda ir a otro sitio o volver. El almacenamiento del propio plugin y los bloques vanilla dan `not_found`. Existe desde la API de plugins 1.69; quien admita servidores más antiguos debe comprobar antes que `abi_version()` sea al menos `0x10045`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2874,3 +2874,200 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `bytes`. Un compuesto con las mismas claves que da `live_environment`.
+
+## live_entity_sounds
+
+Consulta los sonidos incluso si la entidad está silenciada. La consulta no reproduce nada, no cambia el estado ni consume números aleatorios. `ambient` refleja el estado actual y devuelve el sonido habitual si la elección depende del azar.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una entidad activa. |
+| `damage` | `str` | Tipo de daño para elegir el sonido del jugador herido y comprobar la armadura del lobo. Un tipo desconocido devuelve `not_found`. |
+
+Resultado: `bytes`. Un compuesto NBT incluye siempre `source` (Int, un valor de `SoundSource`), `step_from_block` (Byte, 0 o 1) y los ID de sonido `swim`, `splash`, `fast_splash` (String). Los ID opcionales de tipo String son `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Se omiten los sonidos no disponibles o desactivados. Si falta `step`, el valor 1 indica que el bloque bajo los pies determina el sonido y el 0 que no hay sonido de pasos habitual. Solo los mobs tienen `volume` (Float) y `ambient_interval` (Int, en ticks). Un maniquí no tiene ninguno de los dos. Ignora las claves desconocidas que se añadan más adelante.
+
+## live_clip_hits
+
+Recorre las celdas en el orden de `live_clip` con los extremos originales, hasta 4096 bloques por eje. Si el segmento toca un bloque y un fluido en la misma celda, devuelve ambos impactos, primero el más cercano. En un empate exacto va primero el bloque.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Dónde empieza. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Dónde termina. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Qué forma de cada bloque cuenta. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Qué fluidos cuentan. |
+
+Resultado: [`layouts:LiveRayHit`](types.md#liverayhit). Un `LiveRayHit` por impacto. Al desactivar los fluidos solo quedan los impactos con bloques. Si no hay impacto o el segmento tiene longitud cero, la lista está vacía.
+
+## live_entity_weapon
+
+Lee la pila del ataque en el momento de la llamada en vivo. Incluye los cambios en vivo anteriores. Si otro hilo se encarga de la entidad, la llamada devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una entidad de cualquier mundo cargado. |
+
+Resultado: `bytes`. El mismo compuesto y límite de tamaño que `entity_weapon`. Se lee con `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Cambia una estadística de inmediato sin otorgar puntos ni reiniciar objetivos. Comprueba el contador con los cambios pendientes. Devuelve `conflict` si el total difiere o la clave es ambigua, `not_found` si se desconoce la estadística y `bad_argument` si el cambio no es válido o el resultado queda fuera de 0 a 2147483647.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `kind` | `str` | El tipo de la estadística, `minecraft:custom` o `minecraft:used` por ejemplo. |
+| `name` | `str` | Lo que cuenta. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | El cambio que se aplicará. |
+| `amount` | `i32` | El nuevo total o la cantidad que se sumará o restará. |
+| `expected` | `i32` | El total que debe coincidir, o -1 para omitir la comparación. |
+
+Devuelve la cantidad. El total resultante.
+
+## live_team
+
+Lee un equipo existente del marcador. Si falta, devuelve `not_found`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.156 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El nombre exacto del equipo, no vacío. Si supera los 128 bytes en UTF-8, devuelve `budget_exceeded`. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 256 KiB. Contiene la cadena `name` y los enteros `serial` (positivo) y `count` (número de miembros). `title`, `prefix` y `suffix` son componentes de texto. El entero `color` va de 0 a 15, o vale -1 si no hay color. `friendly_fire` y `see_friendly_invisibles` son bytes con valor 0 o 1. Las cadenas `name_tag_visibility` y `death_message_visibility` valen `always`, `never`, `hideForOtherTeams` o `hideForOwnTeam`, y `collision_rule` vale `always`, `never`, `pushOtherTeams` o `pushOwnTeam`. Las versiones posteriores pueden añadir colores y reglas.
+
+## live_team_of
+
+Consulta el equipo de una entrada del marcador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.156 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `holder` | `str` | La entrada exacta, no vacía. Si supera los 1.024 bytes en UTF-8, devuelve `budget_exceeded`. |
+
+Resultado: `bytes`. La instantánea de `live_team`, o cero bytes si la entrada no tiene equipo.
+
+## live_team_entry
+
+Obtiene la entrada de una entidad en el marcador. Un identificador caducado da `stale_handle`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.156 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, que puede ser un jugador. |
+
+Resultado: `str`. El nombre del jugador o el UUID de otra entidad en forma de texto. Una parte de un dragón del Ender da el UUID del dragón.
+
+## live_team_members
+
+Lee todos los miembros en el orden del juego. Si falta el equipo, devuelve `not_found`. Si el número de serie no coincide, devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.156 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El nombre exacto del equipo, no vacío. Si supera los 128 bytes en UTF-8, devuelve `budget_exceeded`. |
+| `serial` | `i32` | El número de serie positivo de la instantánea, válido solo durante esta ejecución del servidor. |
+
+Resultado: `bytes`. Una lista NBT sin nombre de hasta 4.096 cadenas y 1 MiB. Si supera algún límite, devuelve `budget_exceeded`.
+
+## live_team_edit
+
+Modifica un equipo existente de inmediato. Conserva los ajustes omitidos. Solo devuelve true si cambia algún valor. Si falta el equipo, devuelve `not_found`. Si el número de serie no coincide, devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.156 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | El nombre exacto del equipo, no vacío. Si supera los 128 bytes en UTF-8, devuelve `budget_exceeded`. |
+| `serial` | `i32` | El número de serie positivo de la instantánea, válido solo durante esta ejecución del servidor. |
+| `changes` | `bytes` | Un compuesto NBT sin nombre, no vacío, de hasta 256 KiB. Usa los ajustes de `live_team`. Los campos `name`, `serial` y `count` son de solo lectura. Los campos desconocidos o los datos mal formados dan `bad_argument`. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_team_move
+
+Comprueba los dos equipos y todas las entradas antes de mover ninguna, incluso si ambos equipos son el mismo. Si falta un equipo, devuelve `not_found`. Si no coincide el número de serie o el equipo de alguna entrada, devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.156 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `source` | `str` | El nombre exacto del equipo de origen, o una cadena vacía para exigir que las entradas no tengan equipo. |
+| `source_serial` | `i32` | El número de serie positivo del equipo, o 0 si el nombre está vacío. |
+| `destination` | `str` | El nombre exacto del equipo de destino, o una cadena vacía para salir del equipo. |
+| `destination_serial` | `i32` | El número de serie positivo del equipo, o 0 si el nombre está vacío. |
+| `entries` | `bytes` | Una lista NBT sin nombre de 1 a 256 cadenas distintas y no vacías, de hasta 1.024 bytes en UTF-8 cada una y 1 MiB en total. Los datos no válidos dan `bad_argument`. Superar un límite da `budget_exceeded`. También ocurre si, tras el movimiento, el nombre, los ajustes y los miembros del equipo de destino superaran 1 MiB en total. |
+
+Devuelve la cantidad. El número de entradas que cambiaron de equipo.

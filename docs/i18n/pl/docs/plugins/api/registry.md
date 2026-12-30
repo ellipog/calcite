@@ -129,7 +129,7 @@ Dodaje pule do tabeli łupów podczas ładowania. Są losowane po pulach tabeli,
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.136 | global, tylko w fazie wczytywania | `registries` | `custom_registries` | odporne na zmiany wersji |
+| 548 | 1.157 | global, tylko w fazie wczytywania | `registries` | `custom_registries` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
@@ -139,6 +139,6 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | --- | --- | --- |
 | `table` | `str` | Identyfikator tabeli, na przykład `minecraft:chests/simple_dungeon` lub `minecraft:blocks/stone`, do 256 bajtów. |
 | `definition` | `str` | JSON paczki danych do 8192 bajtów: obiekt zawierający tylko `pools`, niepustą listę pul łupów. |
-| `flags` | `u32` | 0, aby nie zmieniać tabeli z paczki danych świata, lub 1, aby dodać pule także tam. |
+| `flags` | `u32` | Flagi `LootAdd`. 0 nie zmienia tabeli z paczki danych świata, a `data_packs` dodaje pule także tam. |
 
 W razie powodzenia zwraca 0.
