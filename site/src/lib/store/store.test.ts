@@ -412,7 +412,7 @@ test('shelves and events keep the translations their titles have', () => {
 		assert.deepEqual(shelfOf({ ...SHELVES[0], title })?.title, title);
 		assert.deepEqual(eventOf({ ...JAM, title })?.title, title);
 	}
-	const invalid = { ...JAM.title, nb: 42 };
+	const invalid = { ...JAM.title, nb: 42, ru: 'Reader only' };
 	assert.deepEqual(shelfOf({ ...SHELVES[0], title: invalid })?.title, JAM.title, 'a translation that is no text is left out');
 	assert.deepEqual(eventOf({ ...JAM, title: invalid })?.title, JAM.title);
 });

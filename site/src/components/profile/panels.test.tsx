@@ -289,3 +289,19 @@ test('Polish profile counters agree with their rendered values', () => {
 	);
 	for (const text of ['22 skoki', '12 rdzeni', '1 chunk · 3 byty', 'Najwolniejszy tick']) assert.ok(html.includes(text), text);
 });
+
+test('Russian counts agree in the summary, totals and findings', () => {
+	const profile = withReadings({});
+	profile.ticks = profile.ticks.slice(0, 21);
+	profile.summary.spike_count = 21;
+	profile.server.cpus = 12;
+	profile.dimensions = [{ ...profile.dimensions[0], loaded_chunks: 1, entities: 23 }];
+	const html = renderToStaticMarkup(
+		<LocaleProvider locale="ru" dict={getClientDict('ru')}>
+			<Overview profile={profile} />
+			<Findings findings={analyzeProfile(profile, 'ru', profilePhases('ru'))} />
+		</LocaleProvider>,
+	);
+	for (const text of ['21 скачок', '12 ядер', '1 чанк · 23 сущности', 'из 21 тика', 'Дольше 50 мс: 21 тик']) assert.ok(html.includes(text), text);
+	assert.doesNotMatch(html, /Slowest tick|tick budget|[0-9] (?:ms|µs|MB|GB)\b|\{\w+\}/);
+});

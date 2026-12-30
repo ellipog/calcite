@@ -10,6 +10,7 @@ import { TOOLS_JA } from './tools-ja';
 import { TOOLS_NB } from './tools-nb';
 import { TOOLS_PL } from './tools-pl';
 import { TOOLS_PT } from './tools-pt';
+import { TOOLS_RU } from './tools-ru';
 import { TOOLS_SV } from './tools-sv';
 import { TOOLS_ZH } from './tools-zh';
 
@@ -103,6 +104,7 @@ const DICTS: Record<Locale, ToolsDict> = {
 	sv: TOOLS_SV,
 	de: TOOLS_DE,
 	pl: TOOLS_PL,
+	ru: TOOLS_RU,
 };
 
 export const getToolsDict = (locale: Locale): ToolsDict => DICTS[locale];

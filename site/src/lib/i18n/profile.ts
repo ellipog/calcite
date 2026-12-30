@@ -444,6 +444,153 @@ const PL: ProfileText = {
 	cardShare: 'czasu',
 };
 
+const RU: ProfileText = {
+	privateLink: 'Приватная ссылка.',
+	privateInfo: 'Профиль удалится при закрытии вкладки. Страницу можно обновлять.',
+	sharedLink: 'Общая ссылка.',
+	expires: 'Срок действия истечёт через {time}.',
+	lasts: 'Действует 24 часа.',
+	sample: 'Пример профиля.',
+	local: 'Локальный файл.',
+	localInfo: 'На сервер не отправлен.',
+	share: 'Поделиться на 24 часа',
+	copyLink: 'Копировать ссылку',
+	remove: 'Удалить сейчас',
+	summary: 'Сводка',
+	avgMspt: 'Среднее время тика (MSPT)',
+	slowTick: 'Самый долгий тик',
+	memory: 'Память',
+	players: 'Игроки',
+	spike: 'скачок',
+	spikes: 'скачков',
+	cores: 'ядер',
+	chunks: 'чанков',
+	entitiesLower: 'сущностей',
+	budget: 'Лимит времени на тик',
+	budgetLine: '{ms} мс при {rate} TPS · в среднем занято {percent} %',
+	budgetAlt: 'В среднем {mean} мс, p99 {p99} мс, самый долгий тик {slow} мс при лимите {budget} мс',
+	mean: 'среднее',
+	slowest: 'максимум',
+	over: 'сверх лимита',
+	of: 'из',
+	ticks: 'тиков',
+	tick: 'тик',
+	high: 'Высокая',
+	medium: 'Средняя',
+	info: 'Примечание',
+	findings: 'Результаты анализа',
+	copy: 'Копировать',
+	name: 'Название',
+	base: 'Исходный профиль',
+	compare: 'Сравнение',
+	change: 'Изменение',
+	against: 'в сравнении с',
+	better: 'лучше',
+	worse: 'хуже',
+	close: 'Закрыть',
+	phases: 'Фазы',
+	entities: 'Сущности',
+	blocks: 'Сущности блоков',
+	largest: 'мс / тик, наибольшие изменения',
+	kind: 'Категория',
+	functions: 'Функции',
+	dimension: 'Измерение',
+	allDims: 'Все измерения',
+	filter: 'Фильтр',
+	filterFn: 'фильтр: namespace:path',
+	filterEntity: 'фильтр: villager, hopper',
+	noFunctions: 'Во время записи функции датапаков не выполнялись.',
+	noMatchFn: 'Подходящих функций нет.',
+	fn: 'Функция',
+	shareTick: 'Доля времени тика',
+	type: 'Тип',
+	msTick: 'мс / тик',
+	perCall: '/ вызов',
+	each: 'на каждую',
+	slow: 'Максимум',
+	calls: 'Вызовы',
+	noBlocks: 'Во время записи сущности блоков не обновлялись.',
+	noEntities: 'Во время записи сущности не обновлялись.',
+	noMatch: 'Совпадений нет.',
+	count: 'Количество',
+	rest: 'остальное',
+	noSpikes: 'Тиков дольше {ms} мс нет.',
+	tickHead: 'Тик',
+	took: 'Длительность',
+	mostly: 'Основная нагрузка',
+	split: 'По фазам',
+	during: 'События',
+	before: 'до начала записи',
+	timesBudget: '{n}× от лимита',
+	autosave: 'автосохранение',
+	journal: 'журнал',
+	showTick: 'Показать на графике',
+	missingTick: 'нет на графике',
+	rings: 'Кольца крепостей',
+	starts: 'Начальные точки структур',
+	biomes: 'Биомы',
+	terrain: 'Шум рельефа',
+	features: 'Объекты и декорации',
+	encode: 'Завершение и кодирование',
+	server: 'Сервер',
+	auto: 'автоматически',
+	platform: 'Платформа',
+	used: 'занято',
+	distances: 'Дальность',
+	view: 'обзор',
+	simulation: 'симуляция',
+	workers: 'Потоки обработки чанков',
+	uptime: 'Время работы',
+	dimensions: 'Измерения',
+	loadedChunks: 'Загружено чанков',
+	ticking: 'Обновляется',
+	blockTicks: 'Тики блоков / жидкостей',
+	queue: 'Очередь чанков',
+	worldgen: 'Потоки генерации мира',
+	workerTime: 'мс работы потоков',
+	noneGenerated: 'За время записи новые чанки не генерировались.',
+	environment: 'Окружение',
+	loadError: 'Не удалось загрузить профиль (HTTP {status}).',
+	apiError: 'Не удалось подключиться к API профилей.',
+	comparing: 'Сравнение с {file} (тиков: {ticks})',
+	loaded: 'Загружен файл {file}',
+	readError: 'Не удалось прочитать файл профиля.',
+	promoteError: 'Не удалось открыть общий доступ к профилю.',
+	copied: 'Ссылка скопирована и будет действовать 24 часа',
+	uploadError: 'Не удалось отправить файл.',
+	linkCopied: 'Ссылка скопирована',
+	deleteError: 'Не удалось удалить профиль.',
+	deleted: 'Профиль удалён с сервера. Локальная копия осталась открытой в этой вкладке.',
+	flame: 'Диаграмма пламени и дерево вызовов',
+	map: 'Карта чанков',
+	spikeTab: 'Скачки',
+	system: 'Потоки и система',
+	compareFile: 'Сравнить с файлом',
+	download: 'Скачать JSON',
+	another: 'Открыть другой профиль',
+	timeline: 'График тиков',
+	zoom: 'мс за тик · выделите участок мышью, чтобы увеличить его',
+	views: 'Разделы профиля',
+	zipError: 'Не удалось прочитать server/profile.json из ZIP-архива.',
+	jsonError: 'Файл содержит некорректный JSON.',
+	schemaError: 'Файл JSON не соответствует формату отчёта calcite-profile v1.',
+	phaseShare: '{phase}: {pct} % времени тика',
+	phaseTime: 'В среднем {avg} мс за тик, максимум {max} мс.',
+	entityTime: '{type} занимает {avg} мс за тик',
+	entityShare: 'В измерении {dim} на эти сущности уходит {pct} % времени тика. Всего сущностей: {count}, по {us} мкс на каждую за тик.',
+	blockShare: 'В измерении {dim} на обновление уходит {pct} % времени тика. Активных сущностей блоков: {count}.',
+	hot: 'Высокая нагрузка в чанке ({x}, {z}) в измерении {dim}',
+	hotDetail: '{pct} % времени тика ({avg} мс за тик). Сущностей: {entities}, сущностей блоков: {blocks}.',
+	saved: ' (совпадений с автосохранением: {count})',
+	exceeded: 'Дольше {ms} мс: {count} {unit}',
+	worst: 'Самый долгий тик №{id} занял {ms} мс{extra}.',
+	healthy: 'Тики укладываются в лимит (в среднем {mean} мс)',
+	margin: 'В среднем занято {pct} % от лимита в {budget} мс на тик. Значение p99 составляет {p99} мс.',
+	cardTitle: 'Профиль',
+	cardMean: 'Среднее время тика',
+	cardShare: 'времени',
+};
+
 const DE: ProfileText = {
 	privateLink: 'Privater Link.',
 	privateInfo: 'Das Profil wird gelöscht, wenn du diesen Tab schließt. Beim Neuladen bleibt es erhalten.',
@@ -1326,10 +1473,9 @@ const ZH: ProfileText = {
 	cardShare: '（时间占比）',
 };
 
-const TEXT: Record<Locale, ProfileText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL };
+const TEXT: Record<Locale, ProfileText> = { en: EN, zh: ZH, ja: JA, es: ES, pt: PT, nb: NB, sv: SV, de: DE, pl: PL, ru: RU };
 
-// Polish distinguishes 2–4 from 12–14 and 22–24 from 21. Use the raw count, before formatting.
-const polishRules = new Intl.PluralRules('pl');
+// Use raw counts: 21 takes the singular form in Russian and the plural in Polish.
 const polishForms = {
 	tick: [PL.tick, 'ticki', PL.ticks],
 	player: ['gracz', 'graczy', 'graczy'],
@@ -1340,13 +1486,31 @@ const polishForms = {
 	frame: ['ramka', 'ramki', 'ramek'],
 } as const;
 
-export function profileNoun(locale: Locale, count: number, noun: keyof typeof polishForms, fallback: string): string {
-	return locale === 'pl' ? polishProfileNoun(count, noun) : fallback;
+const russianForms = {
+	tick: [RU.tick, 'тика', RU.ticks],
+	player: ['игрок', 'игрока', 'игроков'],
+	spike: [RU.spike, 'скачка', RU.spikes],
+	core: ['ядро', 'ядра', RU.cores],
+	chunk: ['чанк', 'чанка', RU.chunks],
+	entity: ['сущность', 'сущности', RU.entitiesLower],
+	frame: ['кадр', 'кадра', 'кадров'],
+} as const;
+
+const rules = { pl: new Intl.PluralRules('pl'), ru: new Intl.PluralRules('ru') };
+const forms = { pl: polishForms, ru: russianForms };
+
+export function countedProfileNoun(locale: keyof typeof forms, count: number, noun: keyof typeof polishForms): string {
+	const form = rules[locale].select(count);
+	return forms[locale][noun][form === 'one' ? 0 : form === 'few' ? 1 : 2];
 }
 
-export function polishProfileNoun(count: number, noun: keyof typeof polishForms): string {
-	const form = polishRules.select(count);
-	return polishForms[noun][form === 'one' ? 0 : form === 'few' ? 1 : 2];
+export function profileNoun(locale: Locale, count: number, noun: keyof typeof polishForms, fallback: string): string {
+	return locale === 'pl' || locale === 'ru' ? countedProfileNoun(locale, count, noun) : fallback;
+}
+
+// In “1 of 21 ticks” Russian puts the total in the genitive, unlike an ordinary count.
+export function profileTickTotal(locale: Locale, count: number): string {
+	return locale === 'ru' && rules.ru.select(count) === 'one' ? 'тика' : TEXT[locale].ticks;
 }
 
 export const profileText = (locale: Locale) => TEXT[locale];
@@ -1360,19 +1524,26 @@ export interface Units {
 	second: string;
 	/** Between two units, as in `3 h 5 min`. */
 	gap: string;
+	milli: string;
 	micro: string;
+	/** Column headings use µs even where the plain text duration uses us. */
+	microSymbol: string;
+	megabyte: string;
+	gigabyte: string;
 }
 
+const symbols = { milli: 'ms', micro: 'µs', microSymbol: 'µs', megabyte: 'MB', gigabyte: 'GB' };
 const UNITS: Record<Locale, Units> = {
-	en: { percent: '%', day: 'd', hour: 'h', minute: 'm', second: 's', gap: ' ', micro: 'us' },
-	zh: { percent: '%', day: ' 天', hour: ' 小时', minute: ' 分钟', second: ' 秒', gap: ' ', micro: 'µs' },
-	ja: { percent: '%', day: '日', hour: '時間', minute: '分', second: '秒', gap: '', micro: 'µs' },
-	es: { percent: ' %', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
-	pt: { percent: '%', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
-	nb: { percent: ' %', day: ' d', hour: ' t', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
-	pl: { percent: '%', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
-	de: { percent: ' %', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
-	sv: { percent: ' %', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', micro: 'µs' },
+	en: { ...symbols, percent: '%', day: 'd', hour: 'h', minute: 'm', second: 's', gap: ' ', micro: 'us' },
+	zh: { percent: '%', day: ' 天', hour: ' 小时', minute: ' 分钟', second: ' 秒', gap: ' ', ...symbols },
+	ja: { percent: '%', day: '日', hour: '時間', minute: '分', second: '秒', gap: '', ...symbols },
+	es: { percent: ' %', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', ...symbols },
+	pt: { percent: '%', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', ...symbols },
+	nb: { percent: ' %', day: ' d', hour: ' t', minute: ' min', second: ' s', gap: ' ', ...symbols },
+	pl: { percent: '%', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', ...symbols },
+	ru: { percent: ' %', day: ' д', hour: ' ч', minute: ' мин', second: ' с', gap: ' ', milli: 'мс', micro: 'мкс', microSymbol: 'мкс', megabyte: 'МБ', gigabyte: 'ГБ' },
+	de: { percent: ' %', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', ...symbols },
+	sv: { percent: ' %', day: ' d', hour: ' h', minute: ' min', second: ' s', gap: ' ', ...symbols },
 };
 
 export const unitsOf = (locale: Locale) => UNITS[locale];
@@ -1433,6 +1604,22 @@ const errorsPl: ErrorText = {
 	'Invalid or oversized gzip payload.': 'Dane gzip są nieprawidłowe lub zbyt duże.',
 	'Invalid JSON payload.': PL.jsonError,
 	'Payload is not a valid calcite-profile v1 document.': PL.schemaError,
+};
+
+const errorsRu: ErrorText = {
+	'Invalid profile ID.': 'Недопустимый идентификатор профиля.',
+	'Profile not found.': 'Профиль не найден.',
+	'This private profile was deleted when its tab closed.': 'Приватный профиль удалён после закрытия вкладки.',
+	'This profile has expired.': 'Срок действия профиля истёк.',
+	'Profile has expired.': 'Срок действия профиля истёк.',
+	'Profile expired.': 'Срок действия профиля истёк.',
+	'Only the viewer session that opened this private profile can promote it.': 'Поделиться приватным профилем можно только из вкладки, в которой вы его открыли.',
+	'Rate limit exceeded. Try again in a few minutes.': 'Слишком много запросов. Повторите попытку через несколько минут.',
+	'Profile payload exceeds 4 MiB limit.': 'Размер профиля превышает 4 МиБ.',
+	'Empty request body.': 'Тело запроса пусто.',
+	'Invalid or oversized gzip payload.': 'Данные gzip повреждены или превышают допустимый размер.',
+	'Invalid JSON payload.': RU.jsonError,
+	'Payload is not a valid calcite-profile v1 document.': RU.schemaError,
 };
 
 const errorsDe: ErrorText = {
@@ -1531,7 +1718,7 @@ const errorsZh: ErrorText = {
 	'Payload is not a valid calcite-profile v1 document.': ZH.schemaError,
 };
 
-const ERRORS: Record<Exclude<Locale, 'en'>, ErrorText> = { zh: errorsZh, ja: errorsJa, es: errorsEs, pt: errorsPt, nb: errorsNb, sv: errorsSv, de: errorsDe, pl: errorsPl };
+const ERRORS: Record<Exclude<Locale, 'en'>, ErrorText> = { zh: errorsZh, ja: errorsJa, es: errorsEs, pt: errorsPt, nb: errorsNb, sv: errorsSv, de: errorsDe, pl: errorsPl, ru: errorsRu };
 
 /** What the profile API answered, in `locale`. It answers in English. */
 export function profileError(locale: Locale, message: string | undefined, fallback: string): string {
