@@ -101,7 +101,7 @@ import plugin.act_service.{MAX_ACT_JOURNAL, decode as decode_act_journal, encode
 import plugin.registries.{PluginRegistries, entry_handle}
 import plugin.packs.{FOLDER as PACKS_FOLDER, Pack as PublishedPack, pack_address, read_base}
 import plugin.web.{Place as WebPlace, Route}
-import plugin.reload.{MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, prune_folders, run_name}
+import plugin.reload.{Held, MADE_FOLDER, MOST_NATIVE_RELOADS, copy_library, forget_copy, lock_run, prune_copies, prune_folders, run_name}
 import plugin.rpc_methods.{RpcMethod}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_FEATURE_TYPES, FEATURE_STORAGE_JOBS, FEATURE_WORLDGEN, HANDLE_WORLD, REGISTRY_DIMENSION_TYPE, valid_log_level}
 import plugin.abi_v1.{PROVIDER_WORLDGEN_OP_INIT, PROVIDER_WORLDGEN_OP_LOCATE_STRUCTURE, PROVIDER_WORLDGEN_OP_SHUTDOWN, PROVIDER_WORLDGEN_OP_SPAWN_POSITION}
@@ -153,7 +153,7 @@ import std.plugin.{Stop, memory}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
 import std.toml
-import storage.generators.{CONFIGS_MAX, GeneratorPin, PinPart, PinProblem, PinnedDimension, compare_pins, pin_problems}
+import storage.generators.{CONFIGS_MAX, GeneratorPin, PACK_PART, PinPart, PinProblem, PinnedDimension, compare_pins, pin_problems}
 import storage.pin.{Pin, pin_first, pin_read}
 import world.chunk.{BlockStates, Chunk}
 
@@ -594,6 +594,10 @@ pub struct Plugin {
     features: Map<String, Claim> = Map<String, Claim>()
     // The config it offered for each dimension, `*` for those it didn't name (CAL-3449).
     configs: Map<String, List<u8>> = Map<String, List<u8>>()
+    /// The files it added to its data pack as it loaded, by their path in the pack.
+    pub pack_files: Map<String, List<u8>> = Map<String, List<u8>>()
+    /// Whether those files aren't in the server's packs, as they couldn't be made or aren't trusted.
+    pub pack_left_out: bool = false
     // The one a worldgen call was last given, which the next with the same shares.
     shared_config: Shared<List<u8>>? = none
     // Whether it claimed a mob type's AI (CAL-1568).
@@ -4364,6 +4368,9 @@ pub struct PluginHost {
     // Load-order slots stay put. A replacement must ask for its own hold.
     // The value is how many server ticks are left, or `PAUSE_HOLD_UNTIL_RELEASED`.
     pause_holds: Map<usize, u32> = Map<usize, u32>()
+    /// The locks of the packs `find_packs` made, held until the server stops, so that no other process
+    /// clears a pack this one reads.
+    pub made_packs: List<Held> = []
     pub world_open_requests: List<OpenRequest> = []
     pub world_changes: List<(u64, WorldChange)> = []
     pub ban_changes: List<BanChange> = []
@@ -5215,9 +5222,11 @@ impl PluginHost {
         let token = self.begin_service_call(id, SCOPE_GLOBAL, true, [])
         self.bindings.local_identity_allowed = p.trusted and not self.settings.local_identity_provider.is_empty() and p.manifest.id == self.settings.local_identity_provider
         self.bindings.worldgen_kept = some(Shared(self.kept_configs(id)))
+        self.bindings.adds_pack_files = runtime == "native"
         var out = invoke(mut p, mut self.runtimes, self.bindings, String("on_load"), SLOT_LOAD, Entry.Load, SCOPE_GLOBAL, true, Budget.Load, 0, 0, [])
         self.bindings.local_identity_allowed = false
         self.bindings.worldgen_kept = none
+        self.bindings.adds_pack_files = false
         self.end_service_call(token, mut out)
         p.load_micros = out.micros
         self.drain_logs(mut p)
@@ -5245,6 +5254,7 @@ impl PluginHost {
                 if not p.filters.is_empty() { self.filters_new = true }
                 p.features = registration.features.copy()
                 p.configs = registration.worldgen_configs.copy()
+                p.pack_files = registration.pack_files.copy()
                 p.worldgen = not registration.worldgen.is_empty() or not registration.worldgen_stages.is_empty() or not p.features.is_empty()
                 if not registration.worldgen.is_empty() {
                     self.generation_policy.claims.push(Claimant { index: self.plugins.len(), id: id.copy(), targets: registration.worldgen.copy() })
@@ -5424,6 +5434,7 @@ impl PluginHost {
             if one.dimension != key { continue }
             for pin in one.pins {
                 let PinPart.Feature(kind) = pin.kind else continue
+                if kind == PACK_PART { continue }
                 kept.keep(WORLDGEN_STAGE_FEATURES, kind, pin.plugin)
             }
         }
@@ -5529,6 +5540,15 @@ impl PluginHost {
             if chain.is_empty() { continue }
             let i = chain[0].0
             out.push(GeneratorPin { plugin: self.plugins[i].manifest.id.copy(), version: self.version_of(i), target: kind.copy(), kind: PinPart.Feature(kind.copy()) })
+        }
+        // Files a plugin made from a config it offered for this dimension: the world keeps that config, so
+        // the files come out the same (D3018). One that adds none this time still has it, as a setting
+        // can turn its last file off. One whose files were left out can't go on from it.
+        let pinned = if let at = self.settings.generators.position(|one| one.dimension == key) { self.settings.generators[at].pins.copy() } else { [] }
+        for (i, p) in self.plugins.enumerate() {
+            if not p.enabled or p.pack_left_out or not p.configs.contains(key) { continue }
+            if p.pack_files.is_empty() and not pinned.any(|pin| pin.plugin == p.manifest.id and pin.kind == PinPart.Feature(String(PACK_PART))) { continue }
+            out.push(GeneratorPin { plugin: p.manifest.id.copy(), version: self.version_of(i), target: key.copy(), kind: PinPart.Feature(String(PACK_PART)), wrap: true })
         }
         for (i, p) in self.plugins.enumerate() {
             if let at = out.position(|pin| pin.plugin == p.manifest.id) { out[at].config = self.config_of(i, key.copy()) }
@@ -9105,6 +9125,7 @@ impl PluginHost {
             return
         }
         prune_copies(self.settings.cache.copy(), self.reloads.run.copy())
+        prune_folders(join(self.settings.cache.copy(), MADE_FOLDER), String(), keep_locks: true)
         prune_folders(join(self.settings.cache.copy(), PACKS_FOLDER), if let s = self.services { s.value.io.packs.run.copy() } else { String() })
         var keep = Set<String>()
         for p in self.plugins {
@@ -12166,7 +12187,7 @@ impl PluginHost {
         }
         // Only a start checks it against every other plugin's.
         if m.data_folder != self.plugins[i].manifest.data_folder { return some(Problem.ReloadRestart) }
-        if a.data_hash != self.plugins[i].artifact.data_hash {
+        if a.data_hash != self.plugins[i].artifact.data_hash or not self.plugins[i].pack_files.is_empty() {
             return some(Problem.ReloadPacks)
         }
         if r.input != none and not r.mapped and self.mappings(id.copy()) >= MOST_NATIVE_RELOADS {

@@ -108,6 +108,6 @@ WASM プラグインは `plugin.toml` で権限を要求し、ネイティブプ
 - システムに直接アクセスすること。`wasm32` ビルドは、`std.fs`、`std.net`、`std.process`、`std.thread`、`std.http`、`std.sqlite`、`std.c` などの Calx のシステムモジュールをコンパイル時に拒否します（Calx の [WebAssembly ターゲット](https://calxlang.com/reference/command/#webassembly-wasm32) を参照）。代わりに [データと設定](data-and-config.md) や [非同期 I/O](async-io.md) など、ホストの関数をその権限のもとで使ってください。
 - 並列に実行すること。`parallel for` は各回を順番に実行します。
 - ホストの関数以外をインポートすること。サーバーは、Calx のビルドが自ら加えるフックを除き、`calcite_v1` 以外のモジュールからインポートするモジュールを拒否します。
-- データパックを読み込むこと。バンドルの `data/` パックは、ネイティブで実行されるプラグインの場合にだけ読み込まれます。`require-trusted-plugins=true` では、さらに信頼済みのプラグインに限られます。
+- データパックを読み込むこと。バンドルの `data/` パックは、ネイティブで実行されるプラグインの場合にだけ読み込まれます。`require-trusted-plugins=true` では、さらに信頼済みのプラグインに限られます。`data_pack_file` は `unsupported` を返します。
 
 また、ネイティブビルドとは動作が異なります。`usize` は 32 ビットで、`plugin-heap-mb` はインスタンスごとのメモリの上限になり、時間の予算を超えた呼び出しはその場で止められ、呼び出しが止められたりパニックしたりすると、モジュールが呼び出しをまたいでメモリに保持していたものは失われます（[障害](capabilities-and-budgets.md#faults)を参照）。詳しくは [設定ガイド](../guide/configuration.md#plugins) を参照してください。

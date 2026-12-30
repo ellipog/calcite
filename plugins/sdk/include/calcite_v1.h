@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 133u
-#define CALCITE_V1_ABI_VERSION 0x10085u
-#define CALCITE_V1_FN_COUNT 506u
+#define CALCITE_V1_ABI_MINOR 134u
+#define CALCITE_V1_ABI_VERSION 0x10086u
+#define CALCITE_V1_FN_COUNT 507u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2590,6 +2590,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_score_set_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
     int32_t (*entity_damage_with)(void* host, uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
     int32_t (*live_player_stack_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+    int32_t (*data_pack_file)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5109,6 +5110,14 @@ CALCITE_V1_IMPORT("live_score_set_triggerable") int32_t calcite_v1_live_score_se
 CALCITE_V1_IMPORT("entity_damage_with") int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
 /* Reads or changes the player's cooldown for the group the stack uses. (ID 505) */
 CALCITE_V1_IMPORT("live_player_stack_cooldown") int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+/* Adds a file to this plugin's own data pack, `plugin/<id>`, as if the plugin had shipped it. Use
+ * it for files that depend on the plugin's config. It wins over a file the plugin ships at the
+ * same path, and a second call for a path replaces the first. The files are for this start only,
+ * so add them each time the plugin loads. Only for a plugin running native, as with a bundle's
+ * `data/`. A WASM plugin gets `unsupported`. With `require-trusted-plugins=true` they're left out
+ * unless the plugin is trusted. A plugin that adds files can't be reloaded live. (ID 506)
+ */
+CALCITE_V1_IMPORT("data_pack_file") int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
