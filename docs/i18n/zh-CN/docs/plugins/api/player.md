@@ -1673,3 +1673,22 @@ int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr,
 | `cache_only` | `bool` | 仅检查缓存，不发送网络请求。 |
 
 结果： `i64`. 查询返回的正数编号。
+
+## player_advancement
+
+读取玩家在一项进度上的当前完成情况。在实时调用中，也包含该调用刚刚授予或撤销的内容。ID 格式无效时返回 `bad_argument`，进度不存在时返回 `not_found`，超过 1 MiB 时返回 `budget_exceeded`，在无法访问玩家连接的调用中返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
+
+结果： `bytes`. 一个未命名的 NBT 复合标签，包含字符串 `id`、字节标志 `done` 和列表 `criteria`。每项条件是一个复合标签，包含字符串 `name`；如果玩家已满足该条件，还包含长整型 `obtained`，即自 1970 年 UTC 起的毫秒数。游戏只保存整秒，因此完成情况重新加载后毫秒部分会丢失。后续版本可能增加字段。

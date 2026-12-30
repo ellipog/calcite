@@ -1,0 +1,209 @@
+/// A live instance lists the main scoreboard, moves objectives between display slots, removes one
+/// and puts many entries on a team. The client's packets show what a player sees of it.
+module test.plugin_live_board
+
+import std.env.{variable}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, says}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+const IMPORTS: str = "AbiError, Entity, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_NOT_FOUND"
+
+const CODE: str = #"
+import calcite.live_scores.{DisplaySlot, LiveObjective, ScoreEdit, clear_slot, reset_scores, score_entries, scores_of}
+import calcite.statistics.{StatisticKind}
+import calcite.teams.{LiveTeam, TeamKey}
+
+struct Probe {}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn bad() -> AbiError { return AbiError { code: -1 } }
+
+fn slots(ctx: LiveCtx, name: str) -> String ! AbiError {
+    return (try LiveObjective.named(ctx, String(name))).slots.join(",")
+}
+
+fn lists(ctx: LiveCtx) ! AbiError {
+    let names = try LiveObjective.names(ctx)
+    let all = try LiveObjective.all(ctx)
+    assert(all.map(|o| o.key.name.copy()) == names and names.contains("hp"))
+    let dummies = try LiveObjective.all(ctx, some(String("dummy")))
+    let teams = try LiveTeam.all(ctx)
+    let full = try LiveTeam.names(ctx)
+    let large = String("x").repeat(129)
+    assert(full.len() == 3 and full.contains(large) and teams.len() == 2)
+    assert(teams.map(|t| t.key.name.copy()) == full.filter(|name| name.len() <= 128))
+    let err(big) = LiveTeam.named(ctx, large) else fail bad()
+    assert(big.code == STATUS_BUDGET_EXCEEDED)
+    let entries = try score_entries(ctx)
+    assert(entries.contains("Steve") and entries.contains("Alex") and not entries.contains("Nobody"))
+    var sum = 0
+    for (key, score) in try scores_of(ctx, "Steve") {
+        if key.name != "hp" { sum += score.value }
+    }
+    assert((try scores_of(ctx, "Nobody")).is_empty())
+    // A criterion from a statistic finds its objective too.
+    let jumps = try StatisticKind.Custom.named("jump").criterion()
+    assert(try ctx.live_objective_add("jumps", jumps, []))
+    assert((try LiveObjective.all(ctx, some(jumps.copy())))[0].key.name == "jumps" and names.len() + 1 == (try LiveObjective.names(ctx)).len())
+    say(ctx, "{names.len()} objectives, {dummies.len()} dummy, {teams.len()} teams, sum {sum}")
+}
+
+fn shows(ctx: LiveCtx) ! AbiError {
+    let points = try LiveObjective.named(ctx, "points")
+    assert((try LiveObjective.shown_in(ctx, DisplaySlot.Sidebar)) == none)
+    assert(try points.key.show(ctx, DisplaySlot.Sidebar))
+    assert(not (try points.key.show(ctx, DisplaySlot.Sidebar)))
+    let found = (try LiveObjective.shown_in(ctx, DisplaySlot.Sidebar)) else fail bad()
+    assert(found.key.name == "points" and found.key.serial == points.key.serial)
+    assert(try points.key.show(ctx, DisplaySlot.TeamSidebar(12)))
+    assert(points.slots.is_empty(), "an earlier snapshot changed")
+    say(ctx, "in {try slots(ctx, "points")}")
+}
+
+fn moves(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key.copy()
+    assert(try points.show_only(ctx, some(DisplaySlot.BelowName)))
+    assert(not (try points.show_only(ctx, some(DisplaySlot.BelowName))))
+    say(ctx, "only {try slots(ctx, "points")}")
+    let spare = (try LiveObjective.named(ctx, "spare")).key.copy()
+    assert(try spare.show(ctx, DisplaySlot.Sidebar))
+    assert(try clear_slot(ctx, DisplaySlot.Sidebar))
+    assert(not (try clear_slot(ctx, DisplaySlot.Sidebar)))
+    assert(try points.show_only(ctx, none))
+    say(ctx, "none [{try slots(ctx, "points")}{try slots(ctx, "spare")}]")
+}
+
+fn removes(ctx: LiveCtx) ! AbiError {
+    let old = (try LiveObjective.named(ctx, "spare")).key.copy()
+    assert(try old.show(ctx, DisplaySlot.PlayerList))
+    try old.remove(ctx)
+    assert((try LiveObjective.shown_in(ctx, DisplaySlot.PlayerList)) == none and not (try LiveObjective.names(ctx)).contains("spare"))
+    let err(gone) = old.remove(ctx) else fail bad()
+    assert(try ctx.live_objective_add("spare", "dummy", []))
+    let err(replaced) = old.remove(ctx) else fail bad()
+    let err(placed) = old.show(ctx, DisplaySlot.Sidebar) else fail bad()
+    let err(alone) = old.show_only(ctx, none) else fail bad()
+    let err(slot) = ctx.live_display_slot("hotbar", "", 0) else fail bad()
+    let err(kind) = ctx.live_scoreboard_names(9, 0) else fail bad()
+    let err(serial) = ctx.live_display_slot("sidebar", "", 5) else fail bad()
+    assert(gone.code == STATUS_NOT_FOUND and replaced.code == STATUS_CONFLICT and placed.code == STATUS_CONFLICT and alone.code == STATUS_CONFLICT)
+    assert(slot.code == STATUS_BAD_ARGUMENT and kind.code == STATUS_BAD_ARGUMENT and serial.code == STATUS_BAD_ARGUMENT)
+    assert((try ctx.live_scoreboard_names(1, 1000000)).is_empty())
+    // The spare held Ghost's only score, so Ghost is an entry without one until it's reset.
+    assert((try scores_of(ctx, "Ghost")).is_empty() and (try score_entries(ctx)).contains("Ghost"))
+    assert((try reset_scores(ctx, "Ghost")) and not (try score_entries(ctx)).contains("Ghost"))
+    assert(not (try reset_scores(ctx, "Ghost")))
+    // A player sees Steve's score go, and Alex's stays.
+    let points = (try LiveObjective.named(ctx, "points")).key.copy()
+    assert((try points.show(ctx, DisplaySlot.Sidebar)) and (try reset_scores(ctx, "Steve")))
+    let kept = (try points.score(ctx, "Alex")) else fail bad()
+    assert((try points.score(ctx, "Steve")) == none and (try points.create_score(ctx, "Steve", 1, ScoreEdit {})))
+    assert(try clear_slot(ctx, DisplaySlot.Sidebar))
+    say(ctx, "removed, Alex has {kept.value}")
+}
+
+fn crowd(ctx: LiveCtx, player: Player) ! AbiError {
+    let red = try LiveTeam.named(ctx, "red")
+    let blue = try LiveTeam.named(ctx, "blue")
+    var holders: List<String> = ["Alex", "Alex"]
+    for i in 0..4100 { holders.push("h{i}") }
+    // Alex leaves red, and the rest are more than one move takes.
+    let moved = try blue.key.add(ctx, holders)
+    assert((try blue.key.add(ctx, ["Alex", "h1"])) == 0 and (try LiveTeam.named(ctx, "red")).count == 0)
+    let some_left = try blue.key.take_off(ctx, ["Alex", "h0", "Nobody"])
+    assert((try LiveTeam.of(ctx, "Alex")) == none and (try red.key.take_off(ctx, ["Alex", "h1"])) == 0)
+    let err(stale) = TeamKey { name: String("red"), serial: red.key.serial + 100000 }.add(ctx, ["Alex"]) else fail bad()
+    assert(stale.code == STATUS_CONFLICT and red.count == 1)
+    let replaced = TeamKey { name: String("red"), serial: red.key.serial + 100000 }
+    let err(wrong) = replaced.take_off(ctx, ["Alex", "h1"]) else fail bad()
+    let err(empty) = replaced.add(ctx, []) else fail bad()
+    let err(gone) = TeamKey { name: String("gone"), serial: 1 }.take_off(ctx, ["Alex"]) else fail bad()
+    assert(wrong.code == STATUS_CONFLICT and empty.code == STATUS_CONFLICT and gone.code == STATUS_NOT_FOUND)
+    assert((try blue.key.take_off(ctx, [])) == 0)
+    // Too many for one read, not for pages.
+    let err(many) = blue.key.members(ctx) else fail bad()
+    let all = try blue.key.all_members(ctx)
+    var seen = Set<String>()
+    for name in all { seen.insert(name.copy()) }
+    assert(many.code == STATUS_BUDGET_EXCEEDED and all.len() == 4099 and seen.len() == 4099 and seen.contains("h1") and not seen.contains("h0"))
+    let err(old) = TeamKey { name: String("blue"), serial: blue.key.serial + 100000 }.all_members(ctx) else fail bad()
+    assert(old.code == STATUS_CONFLICT and (try LiveTeam.named(ctx, "red")).key.all_members(ctx)!.is_empty())
+    // An entity goes by its scoreboard entry.
+    let me = try ctx.live_team_entry(Entity { raw: (try ctx.live_player(player)).entity })
+    assert(me == "Steve" and (try scores_of(ctx, me)).len() > 0)
+    assert((try red.key.add(ctx, [me.copy()])) == 1 and (try red.key.take_off(ctx, [me.copy()])) == 1)
+    say(ctx, "moved {moved}, {some_left} left, {(try LiveTeam.named(ctx, "blue")).count} stay")
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(self, ctx: LiveCtx, n: i32, _world: World, player: Player) ! AbiError {
+        _ = self
+        if n == 0 {
+            try lists(ctx)
+        } else if n == 1 {
+            try shows(ctx)
+        } else if n == 2 {
+            try moves(ctx)
+        } else if n == 3 {
+            try removes(ctx)
+        } else {
+            try crowd(ctx, player)
+        }
+    }
+}
+"#
+
+// How many of each packet about objectives and scores the player has heard since the last time.
+fn told(rig: mut Rig, player: usize, objectives: usize, slots: usize, scores: usize, resets: usize) {
+    let heard = hears(mut rig, player)
+    let got = (heard.filter(|p| p == "set_objective").len(), heard.filter(|p| p == "set_display_objective").len(), heard.filter(|p| p == "set_score").len(), heard.filter(|p| p == "reset_score").len())
+    assert(got == (objectives, slots, scores, resets), "expected {(objectives, slots, scores, resets)}, heard {heard}")
+}
+
+pub fn main() {
+    let dir = variable("CALCITE_LIVE_BOARD") else {
+        let built = live_fixture("board", ID, probe(IMPORTS, CODE), "\"live\"", api: "1.171") else return
+        run_child("plugin_live_board", "CALCITE_LIVE_BOARD", built)
+        println("ok")
+        return
+    }
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    for command in [
+        "scoreboard objectives add points dummy", "scoreboard objectives add hp health", "scoreboard objectives add spare dummy",
+        "scoreboard players set Steve points 3", "scoreboard players set Alex points 6", "scoreboard players set Steve spare 1", "scoreboard players set Ghost spare 2",
+        "team add red", "team add blue", "team join red Alex",
+    ] { rig.console(String(command)) }
+    let long_team = String("x").repeat(129)
+    rig.console("team add {long_team}")
+    rig.tick_n(2)
+    _ = lines(mut rig)
+    rig.clients[steve].listening = true
+    _ = hears(mut rig, steve)
+    says(mut rig, steve, 0, ["3 objectives, 2 dummy, 2 teams, sum 4"])
+    told(mut rig, steve, 0, 0, 0, 0)
+
+    // The objective with both scores once, then one packet for the second slot.
+    says(mut rig, steve, 1, ["in sidebar,sidebar.team.red"])
+    told(mut rig, steve, 1, 2, 2, 0)
+    // Points move without being sent again. The spare comes and goes, then points go too.
+    says(mut rig, steve, 2, ["only below_name", "none []"])
+    told(mut rig, steve, 3, 4, 2, 0)
+    // The spare comes with its two scores and is taken away. The points come with theirs, lose
+    // Steve's, get a new one and go.
+    says(mut rig, steve, 3, ["removed, Alex has 6"])
+    told(mut rig, steve, 4, 2, 5, 1)
+    let listed = answer(mut rig, "scoreboard objectives setdisplay sidebar")
+    assert(listed.contains("already empty"), listed)
+    says(mut rig, steve, 4, ["moved 4101, 2 left, 4099 stay"])
+    assert(hears(mut rig, steve).contains("set_player_team"))
+    stopped(mut rig)
+}

@@ -123,6 +123,7 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_experience(player)` | 返回回调开始时已确认的 `ExperienceStatus`，包含等级 `level`、经验条比例 `progress` 和已保存的总值 `total`（`XpTotal`）。不包括 `player_give_experience` 尚未提交的更改。 | 无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_enchantment_seed(player)` | 返回附魔台为该玩家生成选项时使用的种子，为回调开始时的值。 | 无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
 | `player_advancement_done(player, id)` | 玩家是否已完成 `minecraft:story/root` 等进度。仅当进度存在但尚未完成时返回 `false`。 | ID 格式无效时返回 `bad_argument`，进度不存在时返回 `not_found`。无法获取快照时返回 `wrong_phase`。`out_of_region`、`stale_handle`。 |
+| `player_advancement(player, id)` | 玩家在一项进度上的完成情况，以及满足每项条件的时间。由 `AdvancementProgress.read` 解析，参见[进度](#advancements)。 | `bad_argument`、`not_found`、`budget_exceeded`、`unsupported`、`out_of_region`、`stale_handle`。 |
 | `player_entity(player)` | 玩家的 `Entity`，用于 `entity_snapshot`。重生、切换世界或离开会使其失效。 | 玩家的实体存在之前返回 `unsupported`。`out_of_region`、`stale_handle`。 |
 | `player_inventory(player)` | 玩家的物品栏，在本次调用内有效。见[物品栏](inventories.md)。 | `out_of_region`、`stale_handle`。 |
 | `player_selected_slot(player)` | 玩家当前选中的快捷栏槽位索引，范围为 `0` 到 `8`（与 `player_inventory` 的快捷栏槽位一致）。 | `out_of_region`、`stale_handle`。 |
@@ -163,6 +164,30 @@ pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiErr
 缺少 `recipeBook` 时返回 `none`。空配方书包含两个空集合。`known` 包含玩家已学会的配方，`highlighted` 包含仍标记为待显示的配方。两个集合分别保留带命名空间的 ID 的保存顺序。重新加载后，两个集合都可能保留已移除配方的 ID。学会配方并不表示玩家当前可以合成对应的物品。
 
 对于 `crafting`、`furnace`、`blast_furnace` 和 `smoker`，`open` 表示对应标签页是否打开，`filtering` 表示玩家是否选择了仅显示可合成配方的筛选选项。
+
+## 进度 {#advancements}
+
+`calcite.advancements` 读取服务器在应用所有数据包后加载的进度，以及玩家在其中一项上的完成情况。请在区域、服务器或实时调用中使用，需要 API 1.171。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.advancements.{Advancement, AdvancementProgress}
+
+pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
+    let goal = try Advancement.read(ctx, "minecraft:adventure/adventuring_time")
+    let progress = try AdvancementProgress.read(ctx, player, goal.id)
+    if progress.done { return String("Done") }
+    return "{progress.remaining().len()} of {goal.criteria.len()} criteria to go"
+}
+```
+
+`Advancement.ids(ctx)` 列出所有已加载进度的 ID，包括配方的进度。`Advancement.read` 返回进度在聊天栏中显示的 `name`、它的 `criteria`，以及它在进度树中的位置：`parent`、`root` 和直接的 `children`。`requirements` 包含若干组条件，玩家需要满足每组中的一项。进度从不显示时，`display` 为 `none`。有祖先未加载时，`root` 为 `none`。
+
+`AdvancementProgress.read` 的 `done` 表示玩家是否已完成。`awarded()` 和 `remaining()` 将条件分为两部分，`obtained(criterion)` 返回满足条件的时间，即自 1970 年 UTC 起的毫秒数。游戏只保存整秒，因此玩家重新加入或数据包重新加载后，毫秒部分会丢失。两个结果都是副本。更改之后请重新读取。
+
+进度不存在时返回 `not_found`，ID 格式无效时返回 `bad_argument`。结果超过 1 MiB 时返回 `budget_exceeded`，在无法访问服务器数据或玩家连接的调用中返回 `unsupported`。背后的调用是 `advancement_list`、`advancement_info` 和 `player_advancement`。
+
+原生插件还可以在自己的 [live 实例](live-instance.md#players)中更改完成情况。在其中，`progress.award(ctx, criterion)` 授予玩家一项条件，`progress.revoke(ctx, criterion)` 将其撤销。两者都返回是否有变化。撤销条件不会收回奖励。
 
 ## 更改玩家 {#changing-a-player}
 

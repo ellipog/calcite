@@ -1,0 +1,161 @@
+/// A live instance gives and takes back criteria and reads its own changes in the same call. The
+/// definitions and the progress come from the data packs as they are after a reload.
+module test.plugin_live_advancements
+
+import std.env.{variable}
+import std.fs.{make_dir_all, write_text}
+import std.path.{join}
+import test.support.hostile.{stopped}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, says}
+import test.support.plugin_fixture.{live_fixture, run_child}
+
+const ID: str = "probe"
+
+const MCMETA: str = #"{"pack":{"description":"trail","min_format":129,"max_format":129}}"#
+
+const ROOT: str = #"{"display":{"background":"minecraft:gui/advancements/backgrounds/stone","icon":{"id":"minecraft:stick"},"title":"Trail","description":"","show_toast":false,"announce_to_chat":false},"criteria":{"go":{"trigger":"minecraft:impossible"}}}"#
+
+const FIRST: str = #"{"parent":"trail:root","display":{"icon":{"id":"minecraft:map"},"title":{"text":"Both","bold":true},"description":"Two of three","frame":"challenge","show_toast":false,"announce_to_chat":false},"criteria":{"left":{"trigger":"minecraft:impossible"},"right":{"trigger":"minecraft:impossible"},"spare":{"trigger":"minecraft:impossible"}},"requirements":[["left"],["right","spare"]]}"#
+
+// The same advancement in a later version of the pack: one criterion less, and both needed.
+const SECOND: str = #"{"parent":"trail:root","display":{"icon":{"id":"minecraft:map"},"title":"Both again","description":"Two","show_toast":false,"announce_to_chat":false},"criteria":{"left":{"trigger":"minecraft:impossible"},"right":{"trigger":"minecraft:impossible"}},"requirements":[["left"],["right"]]}"#
+
+const IMPORTS: str = "AbiError, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE"
+
+const CODE: str = #"
+import calcite.advancements.{Advancement, AdvancementProgress}
+
+const BOTH: str = "trail:both"
+
+struct Probe {}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn now(ctx: LiveCtx, player: Player) -> String ! AbiError {
+    let p = try AdvancementProgress.read(ctx, player, BOTH)
+    var has = p.awarded()
+    has.sort()
+    return "{if p.done { "done" } else { "open" }} [{has.join(",")}]"
+}
+
+// Each read has what this call did just before it.
+fn changes(ctx: LiveCtx, player: Player) ! AbiError {
+    let before = try AdvancementProgress.read(ctx, player, BOTH)
+    let start = try ctx.server_now_millis()
+    assert(try before.award(ctx, "left"))
+    assert(not (try before.award(ctx, "left")))
+    say(ctx, "one {try now(ctx, player)}")
+    let half = try AdvancementProgress.read(ctx, player, BOTH)
+    let at = half.obtained("left") else fail AbiError { code: -1 }
+    assert(at >= start and at - start < 60000 and half.obtained("right") == none)
+    assert(before.obtained("left") == none, "an earlier read changed")
+    assert(try before.award(ctx, "spare"))
+    say(ctx, "two {try now(ctx, player)}")
+    assert(try before.revoke(ctx, "left"))
+    assert(not (try before.revoke(ctx, "left")))
+    let rest = try AdvancementProgress.read(ctx, player, BOTH)
+    assert(rest.obtained("spare") != none)
+    say(ctx, "less {try now(ctx, player)}")
+    // The raw call takes back all of them where none is named.
+    assert(try ctx.live_player_revoke(player, BOTH, ""))
+    assert(not (try ctx.live_player_revoke(player, BOTH, "")))
+    say(ctx, "none {try now(ctx, player)}")
+}
+
+fn refused(ctx: LiveCtx, player: Player) ! AbiError {
+    let bad = AbiError { code: -1 }
+    for (who, id, criterion, wanted) in [
+        (player, "trail:both", "absent", STATUS_NOT_FOUND),
+        (player, "trail:absent", "left", STATUS_NOT_FOUND),
+        (player, "Bad ID", "left", STATUS_BAD_ARGUMENT),
+        (Player { raw: player.raw + (1u64 << 32) }, "trail:both", "left", STATUS_STALE_HANDLE),
+    ] {
+        let err(e) = ctx.live_player_revoke(who, String(id), String(criterion)) else fail bad
+        assert(e.code == wanted, "{id} {criterion}: {e.name()}")
+    }
+    let mine = try AdvancementProgress.read(ctx, player, BOTH)
+    let err(unnamed) = mine.revoke(ctx, "") else fail bad
+    let err(unknown) = AdvancementProgress.read(ctx, player, "trail:absent") else fail bad
+    let err(missing) = Advancement.read(ctx, "trail:absent") else fail bad
+    assert(unnamed.code == STATUS_BAD_ARGUMENT and unknown.code == STATUS_NOT_FOUND and missing.code == STATUS_NOT_FOUND)
+    say(ctx, "refused {try now(ctx, player)}")
+}
+
+fn loaded(ctx: LiveCtx) ! AbiError {
+    let a = try Advancement.read(ctx, BOTH)
+    let root = try Advancement.read(ctx, a.root.copy() ?? "")
+    let ids = try Advancement.ids(ctx)
+    assert(ids.contains(BOTH) and root.children == [String(BOTH)] and a.parent == a.root and root.parent == none)
+    let d = a.display else fail AbiError { code: -1 }
+    say(ctx, "{d.frame} {a.requirements.map(|group| group.join("|")).join("&")}")
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(self, ctx: LiveCtx, n: i32, _world: World, player: Player) ! AbiError {
+        _ = self
+        if n == 0 {
+            try loaded(ctx)
+            try changes(ctx, player)
+        } else if n == 1 {
+            try refused(ctx, player)
+        } else if n == 2 {
+            let p = try AdvancementProgress.read(ctx, player, BOTH)
+            say(ctx, "took {try p.revoke(ctx, "left")}")
+        } else {
+            try loaded(ctx)
+            let p = try AdvancementProgress.read(ctx, player, BOTH)
+            let at = p.obtained("left") else fail AbiError { code: -1 }
+            say(ctx, "kept {try now(ctx, player)}, whole seconds {at % 1000 == 0}")
+        }
+    }
+}
+"#
+
+pub fn main() {
+    let dir = variable("CALCITE_LIVE_ADVANCEMENTS") else {
+        let built = live_fixture("advancements", ID, probe(IMPORTS, CODE), "\"live\"", api: "1.171") else return
+        run_child("plugin_live_advancements", "CALCITE_LIVE_ADVANCEMENTS", built)
+        println("ok")
+        return
+    }
+    let folder = join(dir.copy(), "datapacks/trail/data/trail/advancement")
+    make_dir_all(folder.copy())!
+    write_text(join(dir.copy(), "datapacks/trail/pack.mcmeta"), MCMETA)!
+    write_text(join(folder.copy(), "root.json"), ROOT)!
+    write_text(join(folder.copy(), "both.json"), FIRST)!
+    var rig = probe_server(dir, ID)
+    let steve = joined(mut rig, "Steve")
+    rig.console("reload")
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    says(mut rig, steve, 0, ["challenge left&right|spare", "one open [left]", "two done [left,spare]", "less open [spare]", "none open []"])
+    says(mut rig, steve, 1, ["refused open []"])
+
+    // The client hears of a criterion taken back, as it does of one the command takes. It's told only
+    // of advancements it shows, which this one is once its root is done.
+    rig.console("advancement grant Steve only trail:root")
+    rig.console("advancement grant Steve only trail:both left")
+    rig.tick_n(2)
+    rig.clients[steve].listening = true
+    _ = hears(mut rig, steve)
+    says(mut rig, steve, 2, ["took true"])
+    rig.tick_n(1)
+    let heard = hears(mut rig, steve)
+    assert(heard.contains("update_advancements"), "heard {heard}")
+    rig.clients[steve].listening = false
+
+    rig.console("advancement grant Steve only trail:both left")
+    rig.console("advancement grant Steve only trail:both spare")
+    rig.tick_n(2)
+    write_text(join(folder, "both.json"), SECOND)!
+    rig.console("reload")
+    rig.tick_n(3)
+    _ = lines(mut rig)
+    says(mut rig, steve, 3, ["task left&right", "kept open [left], whole seconds true"])
+    stopped(mut rig)
+}

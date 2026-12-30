@@ -465,6 +465,7 @@ Użyj `ArrowEdit` dla strzał zwykłych i widmowych. Ustaw co najmniej jedno pol
 | `live_player_cooldown`, `live_player_using` | Czas do ponownego użycia przedmiotu i stan przytrzymania przycisku użycia. |
 | `live_player_stack_cooldown` | Grupa stosu z `use_cooldown` lub identyfikator przedmiotu, jeśli nie ma grupy. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Zaliczanie kryterium postępu, zwiększanie wartości statystyki i jej odczyt. |
+| `live_player_revoke` | Cofanie zaliczenia kryterium postępu lub wszystkich kryteriów. [`calcite.advancements`](players.md#advancements) odczytuje je wraz z czasem. |
 | `live_player_stat_edit` | Poprawia statystykę bez zmiany punktów. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Sprawdzanie, czy ochrona miejsca odrodzenia, granica świata, zabezpieczenia innych wtyczek i tryb gry pozwalają graczowi zmienić blok. Można też sprawdzić gracza, który jest poza grą. |
 | `live_guarded` | Sprawdza, czy zabezpieczenia innych wtyczek pozwalają samej wtyczce wprowadzać zmiany w danym miejscu. |
@@ -641,6 +642,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` sprawdza wszystkie wpisy przed przeniesieniem. Podaj od 1 do 256 różnych wpisów. Użyj `none` jako źródła dla wpisów bez drużyny lub jako celu, aby opuścić drużynę. Zmiana przynależności lub numeru seryjnego powoduje błąd `conflict`.
 
+Od API 1.171 `LiveTeam.names(ctx)` podaje nazwy wszystkich drużyn. `LiveTeam.all(ctx)` odczytuje drużyny, których nazwy mieszczą się w limicie 128 bajtów UTF-8 dla `live_team`. `key.add(ctx, holders)` dodaje do drużyny dowolną liczbę wpisów i usuwa je z dotychczasowych drużyn. `key.take_off(ctx, holders)` usuwa te, które do niej należą, a pozostałe pomija. Obie funkcje zwracają liczbę przeniesionych wpisów. Przenoszą do 256 naraz, więc przy błędzie część może być już przeniesiona. `key.all_members(ctx)` odczytuje drużynę dowolnej wielkości, także ponad limity `members`.
+
 W UTF-8 nazwa drużyny może zajmować do 128 bajtów, a wpis do 1 024. Stan drużyny lub zmiana ustawień może zajmować do 256 KiB. Lista członków może zawierać do 4 096 wpisów. Każda lista może zajmować do 1 MiB. Przekroczenie limitu powoduje błąd `budget_exceeded`. Większą drużynę nadal można zmieniać i dodawać do niej członków, dopóki jej nazwa, ustawienia i członkowie zajmują łącznie do 1 MiB.
 
 ### Efekty bloków {#block-effects}
@@ -686,6 +689,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 Bezpośrednie wywołania używają bezimiennych znaczników złożonych NBT. Brak wyniku oznacza zero bajtów. Pola `serial`, `value` i `expected` mają typ `Int`. `criterion` jest napisem. `slots` zawiera nazwy miejsc wyświetlania w kolejności identyfikatorów. `hearts`, `auto_update`, `read_only` i `locked` to flagi typu `Byte` o wartości 0 lub 1. `title` i `label` są komponentami tekstowymi w formacie zapisu. Pole `type` w `format` przyjmuje `minecraft:blank`, `minecraft:fixed` z komponentem w `value` albo `minecraft:styled` z polami stylu. Późniejsze wersje mogą dodać pola, miejsca i formaty. Format, którego SDK nie zna, znajdziesz w `other_format`.
 
 Ustaw `clear_label` lub `clear_format` na 1 typu `Byte` i pomiń odpowiadające mu pole. Puste zmiany, nieznane lub powtórzone klucze, sprzeczne pola i błędne typy powodują błąd `bad_argument`. Nazwy celu i wpisu muszą być niepuste. Każda może zajmować najwyżej 32 767 jednostek kodowych UTF-16 i 65 535 bajtów w zmodyfikowanym UTF-8. Odpowiedź lub zmiana NBT większa niż 256 KiB albo zagnieżdżona głębiej niż na 64 poziomy powoduje błąd `budget_exceeded`.
+
+API 1.171 pozwala wyliczyć zawartość tablicy wyników, zmienić to, co pokazują miejsca wyświetlania, i usunąć cel. Ten przykład pokazuje punkty tylko na liście graczy, czyści pasek boczny i usuwa cele z ostatniej rundy:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` i `LiveObjective.all` obejmują wszystkie cele albo tylko te z jednym kryterium, na przykład podanym przez `Statistic.criterion()`. `shown_in` znajduje cel w danym miejscu. `show` umieszcza cel w miejscu zamiast poprzedniego, a `show_only` usuwa go też z pozostałych. `DisplaySlot.TeamSidebar(color)` to pasek boczny graczy z drużyny o tym kolorze. Te wywołania zwracają false, jeśli nic się nie zmieniło. `remove` usuwa też wyniki celu.
+
+`score_entries` podaje wszystkie wpisy, `scores_of` odczytuje wszystkie wyniki jednego z nich, a `reset_scores` usuwa wpis wraz z nimi. Wpis, którego ostatni cel usunięto, pozostaje na liście, dopóki nie zostanie wyzerowany. Bezpośrednie wywołania to `live_scoreboard_names` i `live_team_page`, do 4 096 nazw na stronę, `live_display_slot`, `live_objective_remove` i `live_entry_reset`.
 
 ### Znaczniki na mapach {#marks-on-maps}
 

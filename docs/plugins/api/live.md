@@ -3629,3 +3629,119 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | Whether to only report how much would move. |
 
 Result: `i64`. The amount moved, or that would move with `simulate`: item counts, fluid droplets, or energy units.
+
+## live_player_revoke
+
+Takes an advancement's criterion back from a player. Returns whether they had it. What the advancement gave them stays. Returns `bad_argument` for a malformed ID and `not_found` for an unknown advancement or criterion.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `advancement` | `str` | The advancement's ID. |
+| `criterion` | `str` | The criterion, or nothing for all of them. |
+
+Returns 1 for yes and 0 for no.
+
+## live_scoreboard_names
+
+Lists names on the main scoreboard in the game's order. Read every page in one call. An unknown kind gives `bad_argument`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `kind` | `u32` | 1 the objectives, 2 the teams, 3 the entries the scoreboard keeps scores for. |
+| `offset` | `u32` | How many names to skip. Start at 0 and add the length of each page. |
+
+Result: `bytes`. One unnamed NBT list of strings, up to 4,096 names and 1 MiB. Zero bytes at the end.
+
+## live_display_slot
+
+Shows an objective in a display slot or clears the slot. Returns true if the slot changed. An unknown slot gives `bad_argument`, a missing objective `not_found` and a replaced one `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `slot` | `str` | `list`, `sidebar`, `below_name` or `sidebar.team.` with a team color, such as `sidebar.team.red`. |
+| `objective` | `str` | The objective's name, or an empty string to clear the slot. |
+| `serial` | `i32` | The serial from `live_objective`, or 0 for an empty name. |
+
+Returns 1 for yes and 0 for no.
+
+## live_objective_remove
+
+Removes an objective with its scores and takes it out of every display slot. A missing objective gives `not_found` and a replaced one `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `serial` | `i32` | The serial from `live_objective`. |
+
+Returns 0 on success.
+
+## live_team_page
+
+Reads one page of a team's members, also when the team is over the limits of `live_team_members`. A missing team gives `not_found` and a different serial gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | The exact, nonempty team name. More than 128 UTF-8 bytes gives `budget_exceeded`. |
+| `serial` | `i32` | The positive serial from the snapshot, valid only for this server run. |
+| `offset` | `u32` | How many names to skip. Start at 0 and add the length of each page. |
+
+Result: `bytes`. One unnamed NBT list of strings, up to 4,096 names and 1 MiB. Zero bytes at the end.
+
+## live_entry_reset
+
+Drops an entry from the main scoreboard with all its scores, read-only ones too. Returns true if the scoreboard had the entry.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `holder` | `str` | The exact holder name. |
+
+Returns 1 for yes and 0 for no.

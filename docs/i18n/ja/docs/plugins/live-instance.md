@@ -465,6 +465,7 @@ pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) 
 | `live_player_cooldown`、`live_player_using` | アイテムのクールダウンと、使用ボタンを押し続けること。 |
 | `live_player_stack_cooldown` | スタックの `use_cooldown` のグループを使い、グループがなければアイテム ID を使います。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 進捗の条件を与える、統計に加える、統計を読み取る。 |
+| `live_player_revoke` | 進捗の達成基準を 1 つ、またはすべて取り消す。[`calcite.advancements`](players.md#advancements) で時刻とともに読み取れます。 |
 | `live_player_stat_edit` | スコアを変えずに統計値を修正します。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | スポーン地点の保護、ワールドボーダー、ほかのプラグインの保護が、そのプレイヤーやオンラインでない人にブロックの変更を許すかどうかと、ゲームモードが許すかどうか。 |
 | `live_guarded` | ある位置にあるものをプラグイン自身が変えることを、ほかのプラグインの保護が許すかどうか。 |
@@ -641,6 +642,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` は重複のない 1 から 256 件のエントリーをすべて確認してから移動します。所属先がない場合は移動元に、チームから外す場合は移動先に `none` を渡します。所属先やシリアル番号が異なると `conflict` を返します。
 
+API 1.171 では `LiveTeam.names(ctx)` ですべてのチーム名を取得できます。`LiveTeam.all(ctx)` は名前が `live_team` の上限（UTF-8 で 128 バイト）に収まるチームを読み取ります。`key.add(ctx, holders)` は任意の数のエントリーをチームに入れ、それまでのチームから外します。`key.take_off(ctx, holders)` はそのチームにいるエントリーだけを外し、ほかはそのままにします。どちらも移動したエントリーの数を返します。一度に移動するのは最大 256 件なので、エラー時には一部がすでに移動していることがあります。`key.all_members(ctx)` は、`members` の上限を超えるチームでもすべて読み取ります。
+
 チーム名は UTF-8 で 128 バイト、各エントリーは 1,024 バイトまでです。スナップショットと変更データはそれぞれ 256 KiB までです。メンバー一覧は最大 4,096 件で、各リストは 1 MiB が上限です。上限を超えると `budget_exceeded` を返します。それより大きいチームも設定の変更はでき、名前、設定、メンバーの合計が 1 MiB 以内ならメンバーを追加できます。
 
 ### ブロックの演出 {#block-effects}
@@ -686,6 +689,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 低レベルの呼び出しでは無名の NBT 複合タグを使います。スコアがなければ 0 バイトを返します。`serial`、`value`、`expected` は `Int` です。`criterion` は文字列です。`slots` は表示スロット名を ID 順に並べたリストです。`hearts`、`auto_update`、`read_only`、`locked` は 0 または 1 の `Byte` フラグです。`title` と `label` は保存形式のテキストコンポーネントです。`format` の `type` は `minecraft:blank`、`value` にコンポーネントを持つ `minecraft:fixed`、またはスタイルのフィールドを持つ `minecraft:styled` です。後のバージョンでフィールド、スロット、形式が増えることがあります。SDK が知らない形式は `other_format` で受け取れます。
 
 `clear_label` または `clear_format` に `Byte` の 1 を指定し、対応する設定フィールドは省略します。空の編集、未知または重複したキー、矛盾するフィールド、型の誤りは `bad_argument` になります。目的とエントリーの名前はそれぞれ空にできず、UTF-16 で 32,767 符号単位、修正 UTF-8 で 65,535 バイトまでです。NBT の応答や編集が 256 KiB を超えるか、64 階層より深くなると `budget_exceeded` になります。
+
+API 1.171 では、スコアボードの内容を一覧し、表示スロットの内容を変更し、目的を削除できます。次の例は、ポイントをプレイヤーリストだけに表示し、サイドバーを空にして、前のラウンドの目的を削除します。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` と `LiveObjective.all` は、すべての目的、または `Statistic.criterion()` が返すような 1 つの基準を持つ目的だけを対象にします。`shown_in` はスロットにある目的を探します。`show` はスロットにあったものの代わりに目的を表示し、`show_only` はさらにほかのスロットから外します。`DisplaySlot.TeamSidebar(color)` は、その色のチームにいるプレイヤーのサイドバーです。これらの呼び出しは、変更がなければ false を返します。`remove` は目的のスコアも削除します。
+
+`score_entries` はすべてのエントリーを一覧し、`scores_of` は 1 つのエントリーのスコアをすべて読み取り、`reset_scores` はエントリーをすべてのスコアごと削除します。最後の目的が削除されたエントリーは、リセットされるまで一覧に残ります。元になる呼び出しは、1 ページ最大 4,096 件の `live_scoreboard_names` と `live_team_page`、`live_display_slot`、`live_objective_remove`、`live_entry_reset` です。
 
 ### 地図の印 {#marks-on-maps}
 

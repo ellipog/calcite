@@ -3629,3 +3629,119 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | Se apenas informa quanto seria movido. |
 
 Resultado: `i64`. A quantidade movida, ou que seria movida com `simulate`: unidades de itens, droplets de fluido ou unidades de energia.
+
+## live_player_revoke
+
+Retira de um jogador um critério de um progresso. Retorna se ele o tinha. O que o progresso deu a ele é mantido. Retorna `bad_argument` se o ID for inválido e `not_found` se o progresso ou o critério não existir.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `advancement` | `str` | O ID do progresso. |
+| `criterion` | `str` | O critério, ou nada para todos. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_scoreboard_names
+
+Lista nomes do placar principal na ordem do jogo. Leia todas as páginas em uma única chamada. Um tipo desconhecido retorna `bad_argument`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `kind` | `u32` | 1 os objetivos, 2 as equipes, 3 as entradas cujas pontuações o placar guarda. |
+| `offset` | `u32` | Quantos nomes pular. Comece em 0 e some o tamanho de cada página. |
+
+Resultado: `bytes`. Uma lista NBT sem nome com até 4.096 strings e 1 MiB. Zero bytes no fim.
+
+## live_display_slot
+
+Mostra um objetivo em uma posição de exibição ou esvazia a posição. Retorna true se a posição mudou. Uma posição desconhecida retorna `bad_argument`, um objetivo inexistente `not_found` e um substituído `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `slot` | `str` | `list`, `sidebar`, `below_name` ou `sidebar.team.` com uma cor de equipe, como `sidebar.team.red`. |
+| `objective` | `str` | O nome do objetivo, ou uma string vazia para esvaziar a posição. |
+| `serial` | `i32` | O número de série de `live_objective`, ou 0 se o nome estiver vazio. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_objective_remove
+
+Remove um objetivo com suas pontuações e o tira de todas as posições de exibição. Um objetivo inexistente retorna `not_found` e um substituído `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `objective` | `str` | O nome do objetivo. |
+| `serial` | `i32` | O número de série de `live_objective`. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_team_page
+
+Lê uma página dos membros de uma equipe, mesmo que passe dos limites de `live_team_members`. Uma equipe inexistente retorna `not_found` e um número de série diferente `conflict`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `name` | `str` | O nome exato da equipe, que não pode ser vazio. Se passar de 128 bytes em UTF-8, retorna `budget_exceeded`. |
+| `serial` | `i32` | O número de série positivo do instantâneo, válido apenas durante esta execução do servidor. |
+| `offset` | `u32` | Quantos nomes pular. Comece em 0 e some o tamanho de cada página. |
+
+Resultado: `bytes`. Uma lista NBT sem nome com até 4.096 strings e 1 MiB. Zero bytes no fim.
+
+## live_entry_reset
+
+Remove uma entrada do placar principal com todas as suas pontuações, mesmo as somente para leitura. Retorna true se o placar tinha a entrada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `holder` | `str` | O nome exato da entrada do placar. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

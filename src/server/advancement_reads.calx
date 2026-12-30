@@ -1,0 +1,241 @@
+/// What plugins read of the loaded advancements and of a player's progress in one. It all comes from
+/// the tables the game itself uses, so it's what the packs came to together and no file is read again.
+module server.advancement_reads
+
+import chat.component.{Component}
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_OK}
+import plugin.net_hooks.{MAX_PAYLOAD}
+import protocol.wire.{MAX_STRING}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import world.advancements.{Advancement, Advancements, PlayerAdvancements}
+
+/// The most IDs `advancement_page` gives at once.
+pub const ADVANCEMENT_PAGE: usize = 1024
+
+/// The whole ID a plugin's `name` stands for, or `bad_argument` where it can't be one.
+pub fn advancement_id(name: String) -> String ! i32 {
+    if name.len() > usize.wrap(MAX_STRING) { fail STATUS_BAD_ARGUMENT }
+    let ok(id) = Identifier.parse(name) else fail STATUS_BAD_ARGUMENT
+    if id.path.is_empty() { fail STATUS_BAD_ARGUMENT }
+    return id.to_string()
+}
+
+fn flag(on: bool) -> Tag { return Tag.Byte(if on { 1i8 } else { 0i8 }) }
+
+fn ids(a: Advancements, places: List<usize>) -> Tag {
+    var out = List<Tag>()
+    for i in places { out.push(Tag.Str(a.all[i].id.copy())) }
+    return Tag.List(out)
+}
+
+fn encode(fields: own JavaHashMap<String, Tag>, out: mut List<u8>) -> i32 {
+    var bytes = List<u8>()
+    // A string past what NBT can hold is too large too.
+    if let err(_) = Tag.Compound(fields).write_any(mut bytes) { return STATUS_BUDGET_EXCEEDED }
+    if bytes.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+    out = bytes
+    return STATUS_OK
+}
+
+/// The IDs after `after`, or from the first where that's empty, one a line in the registry's order.
+/// It goes by ID and not by place, so a reload between two pages can't shift what the next one has.
+pub fn advancement_page(a: Advancements, after: String, out: mut String) -> i32 {
+    var start = 0usize
+    if not after.is_empty() {
+        let id = match advancement_id(after) { ok(v) => v, err(e) => return e }
+        let last = a.find(id) else return STATUS_NOT_FOUND
+        start = last + 1
+    }
+    out.clear()
+    for i in start..a.all.len().min(start + ADVANCEMENT_PAGE) {
+        if out.len() + a.all[i].id.len() + 1 > MAX_PAYLOAD { break }
+        if not out.is_empty() { out.push_str("\n") }
+        out.push_str(a.all[i].id)
+    }
+    return STATUS_OK
+}
+
+/// The advancement `i` as it's loaded, `name` being how chat shows it. A parent no pack has is left
+/// out, and so is the root of one that isn't in the tree for want of an ancestor.
+pub fn advancement_details(a: Advancements, i: usize, name: Component, out: mut List<u8>) -> i32 {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("id", Tag.Str(a.all[i].id.copy()))
+    fields.insert("name", name.to_nbt())
+    if let parent = a.all[i].parent {
+        if a.find(parent) != none { fields.insert("parent", Tag.Str(parent.copy())) }
+    }
+    if a.placed[i] { fields.insert("root", Tag.Str(a.all[a.root(i)].id.copy())) }
+    fields.insert("children", ids(a, a.children[i]))
+    var criteria = List<Tag>()
+    for c in a.all[i].criteria { criteria.push(Tag.Str(c.name.copy())) }
+    fields.insert("criteria", Tag.List(criteria))
+    var requirements = List<Tag>()
+    for set in a.all[i].requirements {
+        var names = List<Tag>()
+        for n in set { names.push(Tag.Str(n.copy())) }
+        requirements.push(Tag.List(names))
+    }
+    fields.insert("requirements", Tag.List(requirements))
+    if let d = a.all[i].display {
+        var shown = JavaHashMap<String, Tag>()
+        shown.insert("title", d.title.copy())
+        shown.insert("description", d.description.copy())
+        shown.insert("icon", d.icon.copy())
+        shown.insert("frame", Tag.Str(String(if d.frame == 1 { "challenge" } else if d.frame == 2 { "goal" } else { "task" })))
+        if let background = d.background { shown.insert("background", Tag.Str(background.copy())) }
+        shown.insert("show_toast", flag(d.show_toast))
+        shown.insert("announce_to_chat", flag(d.announce))
+        shown.insert("hidden", flag(d.hidden))
+        fields.insert("display", Tag.Compound(shown))
+    }
+    return encode(fields, mut out)
+}
+
+/// A player's progress in the advancement `i`: whether it's done, then each criterion, with when it
+/// was obtained where it has been.
+pub fn advancement_progress(a: Advancements, i: usize, held: PlayerAdvancements, out: mut List<u8>) -> i32 {
+    var criteria = List<Tag>()
+    for (name, at) in held.criteria_now(a, i) {
+        var row = JavaHashMap<String, Tag>()
+        row.insert("name", Tag.Str(name.copy()))
+        if let ms = at { row.insert("obtained", Tag.Long(ms)) }
+        criteria.push(Tag.Compound(row))
+    }
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("id", Tag.Str(a.all[i].id.copy()))
+    fields.insert("done", flag(held.done_now(a, i)))
+    fields.insert("criteria", Tag.List(criteria))
+    return encode(fields, mut out)
+}
+
+fn made(all: own List<Advancement>) -> Advancements {
+    var logs = List<Entry>()
+    return Advancements.made(all, mut logs)
+}
+
+fn tree() -> Advancements {
+    let criteria = #"criteria:{left:{trigger:"minecraft:impossible"},right:{trigger:"minecraft:impossible"},spare:{trigger:"minecraft:impossible"}}"#
+    var all = List<Advancement>()
+    for (id, value) in [
+        ("t:root", String(#"{display:{title:"Root",description:"",icon:{id:"minecraft:map"},background:"minecraft:block/stone"}}"#)),
+        ("t:both", "\{parent:\"t:root\",{criteria},requirements:[[left],[right,spare]],display:\{title:\{text:\"Both\",bold:1b\},description:\"Two\",icon:\{id:\"minecraft:stick\"\},frame:goal,show_toast:0b,hidden:1b\}\}"),
+        ("t:leaf", String(#"{parent:"t:both"}"#)),
+        ("t:lost", String(#"{parent:"t:absent"}"#)),
+        ("t:below", String(#"{parent:"t:lost"}"#)),
+    ] { all.push(Advancement.of(String(id), parse(value)!)) }
+    return made(all)
+}
+
+fn opened(status: i32, bytes: List<u8>) -> JavaHashMap<String, Tag> {
+    assert(status == STATUS_OK)
+    var at = 0usize
+    var limit = Accounter.unlimited()
+    let Tag.Compound(fields) = read_any(bytes, mut at, mut limit)! else panic("not a compound")
+    assert(at == bytes.len())
+    return fields
+}
+
+fn details(a: Advancements, id: str) -> JavaHashMap<String, Tag> {
+    var bytes = List<u8>()
+    return opened(advancement_details(a, a.find(String(id))!, Component.literal(String("shown")), mut bytes), bytes)
+}
+
+@test
+fn a_page_goes_on_after_the_last_id() {
+    var all = List<Advancement>()
+    for i in 0..ADVANCEMENT_PAGE + 2 { all.push(Advancement.of("t:a{i}", Tag.End)) }
+    let a = made(all)
+    var page = String()
+    assert(advancement_page(a, "", mut page) == STATUS_OK)
+    let first = page.split("\n")
+    assert(first.len() == ADVANCEMENT_PAGE and first[0] == "t:a0" and first[1023] == "t:a1023")
+    assert(advancement_page(a, first[1023], mut page) == STATUS_OK and page == "t:a1024\nt:a1025")
+    assert(advancement_page(a, "t:a1025", mut page) == STATUS_OK and page.is_empty())
+    assert(advancement_page(a, "t:absent", mut page) == STATUS_NOT_FOUND)
+    assert(advancement_page(a, "Bad ID", mut page) == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn a_name_is_a_whole_id_or_refused() {
+    assert(advancement_id("story/root")! == "minecraft:story/root" and advancement_id("t:both")! == "t:both")
+    for bad in [String(), String("t:"), String("Bad ID"), String("a:b:c"), String("a").repeat(40000)] {
+        let err(status) = advancement_id(bad) else panic("took {bad}")
+        assert(status == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn a_definition_has_its_place_criteria_and_display() {
+    let a = tree()
+    let root = details(a, "t:root")
+    assert(not root.contains("parent") and root["root"] == Tag.Str("t:root") and root["children"] == Tag.List([Tag.Str("t:both")]))
+    let Tag.Compound(plain) = root["display"] else panic("no display")
+    // What the packs leave out has the game's default.
+    assert(plain["frame"] == Tag.Str("task") and plain["show_toast"] == Tag.Byte(1) and plain["hidden"] == Tag.Byte(0))
+    assert(plain["background"] == Tag.Str("minecraft:block/stone"))
+    let both = details(a, "t:both")
+    assert(both["id"] == Tag.Str("t:both") and both["name"] == Tag.Str("shown"))
+    assert(both["parent"] == Tag.Str("t:root") and both["root"] == Tag.Str("t:root") and both["children"] == Tag.List([Tag.Str("t:leaf")]))
+    let Tag.List(criteria) = both["criteria"] else panic("no criteria")
+    assert(criteria.len() == 3 and criteria.contains(Tag.Str("spare")))
+    assert(both["requirements"] == parse("[[left],[right,spare]]")!)
+    let Tag.Compound(shown) = both["display"] else panic("no display")
+    assert(shown["title"] == parse(#"{text:"Both",bold:1b}"#)! and shown["frame"] == Tag.Str("goal") and not shown.contains("background"))
+    assert(shown["show_toast"] == Tag.Byte(0) and shown["announce_to_chat"] == Tag.Byte(1) and shown["hidden"] == Tag.Byte(1))
+}
+
+@test
+fn a_missing_ancestor_leaves_no_root() {
+    let a = tree()
+    let lost = details(a, "t:lost")
+    assert(not lost.contains("parent") and not lost.contains("root") and not lost.contains("display"))
+    // Its own parent is loaded. The tree is broken above that.
+    let below = details(a, "t:below")
+    assert(below["parent"] == Tag.Str("t:lost") and not below.contains("root"))
+}
+
+// The progress as a plugin gets it: whether it's done, then the criteria with their times.
+fn read_progress(a: Advancements, i: usize, held: PlayerAdvancements) -> (bool, List<(String, i64)>) {
+    var bytes = List<u8>()
+    let fields = opened(advancement_progress(a, i, held, mut bytes), bytes)
+    let Tag.List(criteria) = fields["criteria"] else panic("no criteria")
+    var rows = List<(String, i64)>()
+    for c in criteria {
+        let Tag.Compound(row) = c else panic("not a compound")
+        let Tag.Str(name) = row["name"] else panic("no name")
+        var time: i64 = -1
+        if let Tag.Long(ms) = row.find("obtained") { time = ms }
+        rows.push((name.copy(), time))
+    }
+    return (fields["done"] == Tag.Byte(1), rows)
+}
+
+@test
+fn progress_has_the_time_of_each_criterion() {
+    let a = tree()
+    let both = a.find("t:both")!
+    var held = PlayerAdvancements.fresh(a)
+    let (early, fresh) = read_progress(a, both, held)
+    assert(not early and fresh.len() == 3 and fresh.all(|c| c.1 == -1))
+    assert(held.award(a, both, "left", 1700000000123).granted and held.award(a, both, "spare", 1700000009000).finished)
+    let (done, both_had) = read_progress(a, both, held)
+    // The order is the same once it has started.
+    assert(done and both_had.map(|c| c.0.copy()) == fresh.map(|c| c.0.copy()))
+    assert(both_had.contains((String("left"), 1700000000123)) and both_had.contains((String("spare"), 1700000009000)) and both_had.contains((String("right"), -1)))
+    assert(held.revoke(a, both, "left") and not held.revoke(a, both, "left"))
+    let (still, one_had) = read_progress(a, both, held)
+    assert(not still and one_had.contains((String("left"), -1)) and one_had.contains((String("spare"), 1700000009000)))
+}
+
+@test
+fn what_goes_over_a_mebibyte_is_refused_whole() {
+    var names = List<String>()
+    for i in 0..20 { names.push("{i}{String("x").repeat(60000)}") }
+    let a = made([Advancement { id: String("t:big"), requirements: [names] }])
+    var bytes: List<u8> = [7]
+    assert(advancement_details(a, 0, Component.literal(String()), mut bytes) == STATUS_BUDGET_EXCEEDED)
+    assert(advancement_progress(a, 0, PlayerAdvancements.fresh(a), mut bytes) == STATUS_BUDGET_EXCEEDED and bytes == [7u8])
+}

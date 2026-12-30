@@ -3629,3 +3629,119 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | Ob nur gemeldet wird, wie viel bewegt würde. |
 
 Ergebnis: `i64`. Die bewegte Menge oder, mit `simulate`, die Menge, die bewegt würde: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten.
+
+## live_player_revoke
+
+Entzieht einem Spieler ein Kriterium eines Fortschritts. Gibt zurück, ob er es hatte. Was ihm der Fortschritt gegeben hat, bleibt erhalten. Gibt `bad_argument` bei einer ungültig formatierten ID und `not_found` bei einem unbekannten Fortschritt oder Kriterium zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `advancement` | `str` | Die ID des Fortschritts. |
+| `criterion` | `str` | Das Kriterium oder ein leerer Wert für alle Kriterien. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_scoreboard_names
+
+Listet Namen der Hauptanzeigetafel in der Reihenfolge des Spiels auf. Lies alle Seiten in einem Aufruf. Eine unbekannte Art ergibt `bad_argument`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `kind` | `u32` | 1 die Ziele, 2 die Teams, 3 die Einträge, für die die Anzeigetafel Punktestände führt. |
+| `offset` | `u32` | Wie viele Namen übersprungen werden. Beginne bei 0 und addiere die Länge jeder Seite. |
+
+Ergebnis: `bytes`. Eine unbenannte NBT-Liste mit höchstens 4.096 Zeichenketten und 1 MiB. Null Bytes am Ende.
+
+## live_display_slot
+
+Zeigt ein Ziel in einem Anzeigeslot oder leert den Slot. Gibt true zurück, wenn sich der Slot geändert hat. Ein unbekannter Slot ergibt `bad_argument`, ein fehlendes Ziel `not_found` und ein ersetztes `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `slot` | `str` | `list`, `sidebar`, `below_name` oder `sidebar.team.` mit einer Teamfarbe, etwa `sidebar.team.red`. |
+| `objective` | `str` | Der Name des Ziels oder eine leere Zeichenkette, um den Slot zu leeren. |
+| `serial` | `i32` | Die Seriennummer aus `live_objective` oder 0 bei leerem Namen. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_objective_remove
+
+Entfernt ein Ziel mit seinen Punkteständen und nimmt es aus allen Anzeigeslots. Ein fehlendes Ziel ergibt `not_found`, ein ersetztes `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `serial` | `i32` | Die Seriennummer aus `live_objective`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_team_page
+
+Liest eine Seite der Mitglieder eines Teams, auch wenn es die Grenzen von `live_team_members` überschreitet. Ein fehlendes Team ergibt `not_found`, eine abweichende Seriennummer `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Der genaue, nicht leere Teamname. Mehr als 128 UTF-8-Bytes ergeben `budget_exceeded`. |
+| `serial` | `i32` | Die positive Seriennummer aus der Momentaufnahme. Sie gilt nur bis zum nächsten Serverstart. |
+| `offset` | `u32` | Wie viele Namen übersprungen werden. Beginne bei 0 und addiere die Länge jeder Seite. |
+
+Ergebnis: `bytes`. Eine unbenannte NBT-Liste mit höchstens 4.096 Zeichenketten und 1 MiB. Null Bytes am Ende.
+
+## live_entry_reset
+
+Entfernt einen Eintrag mit allen Punkteständen aus der Hauptanzeigetafel, auch mit schreibgeschützten. Gibt true zurück, wenn die Anzeigetafel den Eintrag hatte.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `holder` | `str` | Der genaue Name des Eintrags. |
+
+Gibt 1 für ja und 0 für nein zurück.

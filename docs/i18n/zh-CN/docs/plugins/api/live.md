@@ -3629,3 +3629,119 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | 是否只报告将会移动的数量。 |
 
 结果： `i64`. 已移动的数量，使用 `simulate` 时为将会移动的数量：物品个数、流体 droplet 数或能量单位。
+
+## live_player_revoke
+
+撤销玩家某个进度的一项条件。返回玩家此前是否已满足该条件。进度给予的奖励保留不变。ID 格式无效时返回 `bad_argument`，进度或条件不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `advancement` | `str` | 进度的 ID。 |
+| `criterion` | `str` | 条件；没有内容则为全部。 |
+
+是则返回 1，否则返回 0。
+
+## live_scoreboard_names
+
+按游戏顺序列出主记分板上的名称。请在一次调用中读完所有页。类型未知时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `kind` | `u32` | 1 为目标，2 为队伍，3 为记分板保存其分数的条目。 |
+| `offset` | `u32` | 要跳过的名称数。从 0 开始，每次加上该页的长度。 |
+
+结果： `bytes`. 一个无名 NBT 字符串列表，最多 4,096 项，总大小不超过 1 MiB。到达末尾时为零字节。
+
+## live_display_slot
+
+在显示位置显示一个目标，或清空该位置。位置发生变化时返回 true。位置未知时返回 `bad_argument`，目标不存在时返回 `not_found`，目标已被替换时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `slot` | `str` | `list`、`sidebar`、`below_name`，或 `sidebar.team.` 加队伍颜色，例如 `sidebar.team.red`。 |
+| `objective` | `str` | 目标的名称；传入空字符串可清空该位置。 |
+| `serial` | `i32` | `live_objective` 返回的序列号；名称为空时为 0。 |
+
+是则返回 1，否则返回 0。
+
+## live_objective_remove
+
+移除一个目标及其分数，并将它从所有显示位置移除。目标不存在时返回 `not_found`，已被替换时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `serial` | `i32` | `live_objective` 返回的序列号。 |
+
+成功时返回 0。
+
+## live_team_page
+
+读取队伍成员的一页，超出 `live_team_members` 限制的队伍也可以读取。队伍不存在时返回 `not_found`，序列号不同时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 准确的队名，不能为空。UTF-8 编码超过 128 字节时返回 `budget_exceeded`。 |
+| `serial` | `i32` | 快照中的正整数序列号，仅在服务器本次运行期间有效。 |
+| `offset` | `u32` | 要跳过的名称数。从 0 开始，每次加上该页的长度。 |
+
+结果： `bytes`. 一个无名 NBT 字符串列表，最多 4,096 项，总大小不超过 1 MiB。到达末尾时为零字节。
+
+## live_entry_reset
+
+从主记分板移除一个条目及其所有分数，包括只读分数。记分板中原有该条目时返回 true。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `holder` | `str` | 分数所属条目的准确名称。 |
+
+是则返回 1，否则返回 0。
