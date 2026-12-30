@@ -9,7 +9,7 @@ module test.directory_api
 import directory.ci_gate.{FETCH_GAP, KEYS_TRUSTED_FOR, KeyRing, KeyStep, key_set, trigger_ok}
 import directory.ci_token.{CiTokenProblem, verify_ci_token}
 import directory.limits.{Over}
-import directory.routes.{BODY_MAX, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, body_json, decision_in, event_in, forced_in, hook_in, locale_of, long_body_json, origin_of, over_limit, owner_in, page_of, path_of, refused_upload, repositories_in, route, same_site, state_name, activity_days, activity_json, downloader, view_source}
+import directory.routes.{BODY_MAX, LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, bearer, body_json, decision_in, event_in, forced_in, hook_in, locale_of, long_body_json, origin_of, over_limit, owner_in, page_of, path_of, refused_upload, repositories_in, route, same_site, state_name, takes_gzip, activity_days, activity_json, downloader, view_source}
 import plugin.directory_store.{DayCounts, Source}
 import directory.sign_in.{store_return}
 import directory.webhooks.{EventKind}
@@ -24,6 +24,7 @@ import std.json
 import std.json.{Json}
 import std.process.{Command, current_exe}
 import std.sqlite.{Database, Value}
+import std.zlib.{Format, decompress}
 import test.support.directory_web.{ANSWER_MS, AUDIENCE, DISK_BLOBS, PUBLIC, REVIEWED, WORKFLOW, answer, h, header, json_of, refused, send, service_settings, session_of, set_cookie_of, sign_in_as, sign_in_callback, started, unix_now, write_headers}
 import test.support.fake_github.{FakeGitHub, key_set_of, mint_with, tag_push, with}
 
@@ -188,6 +189,17 @@ fn routes() {
 
 fn parsed(text: str) -> Json {
     return json.parse(String(text))!
+}
+
+// Which `Accept-Encoding` headers take gzip.
+fn encodings() {
+    for yes in ["gzip", "GZip", "x-gzip", "br, gzip", "gzip, deflate, br, zstd", "gzip;q=0.001", "gzip ; Q=1.0", "*", "br;q=1.0, *;q=0.5", "*;q=0, gzip"] {
+        check(takes_gzip(some(String(yes))), "takes gzip: {yes}")
+    }
+    for no in ["", "identity", "br", "gzip;q=0", "gzip;q=0.000", "gzip;q=0, *", "*, gzip;q=0", "*;q=0", "gzipped", ",;,"] {
+        check(not takes_gzip(some(String(no))), "doesn't take gzip: {no}")
+    }
+    check(not takes_gzip(none), "no header")
 }
 
 // The bodies writes take, and the pages lists give.
@@ -659,6 +671,21 @@ fn service() {
     check(index_doc.pointer(String("/signature/key_id")) == some(Json.Str(String("online-1"))), "signed by the online key")
     let Json.Int(issued) = index_doc.get(String("issued")) ?? Json.Null else panic("the index has no issue time")
     check(index_doc.get(String("expires")) == some(Json.Int(issued + 3600)), "for index_lifetime")
+    // Both with gzip for a client that takes it (CAL-3924), and as they are for one that doesn't.
+    for (path, plain) in [("/keys.json", keys.body.copy()), ("/index.json", index.body.copy())] {
+        let zipped = send("GET", port, String(path), [h("Accept-Encoding", String("br, gzip;q=0.5"))], [])
+        check(zipped.status == 200 and header(zipped.headers.copy(), "Content-Encoding") == some(String("gzip")) and zipped.body.len() < plain.len(), "{path} with gzip")
+        check(decompress(zipped.body, Format.Gzip, plain.len())! == plain, "{path} unpacks to what's sent without")
+        check(header(zipped.headers.copy(), "Content-Type") == some(String("application/json")) and header(zipped.headers.copy(), "Cache-Control") == some(String("public, max-age=60")), "{path} with gzip is still JSON, cached a minute")
+        let zipped_head = send("HEAD", port, String(path), [h("Accept-Encoding", String("gzip"))], [])
+        check(zipped_head.body.is_empty() and header(zipped_head.headers.copy(), "Content-Length") == some("{zipped.body.len()}"), "HEAD of {path} with gzip")
+        let as_is = send("GET", port, String(path), [h("Accept-Encoding", String("gzip;q=0, *"))], [])
+        check(as_is.body == plain and header(as_is.headers.copy(), "Content-Encoding") == none, "{path} without gzip")
+        for resp in [zipped, zipped_head, as_is] {
+            check(header(resp.headers.copy(), "Vary") == some(String("Accept-Encoding")), "{path} varies by Accept-Encoding")
+        }
+    }
+    check(header(index.headers.copy(), "Content-Encoding") == none, "nothing is compressed unasked")
     refused(send("GET", port, "/blobs/{"ab".repeat(32)}.calcite", [], []), 404, "not_found", "a blob nothing is published under")
     let no_head = send("HEAD", port, "/blobs/{"ab".repeat(32)}.calcite", [], [])
     check(no_head.status == 404 and no_head.body.is_empty(), "HEAD of a blob nothing is published under: {no_head.status}")
@@ -989,6 +1016,7 @@ pub fn main() {
         return
     }
     routes()
+    encodings()
     bodies()
     sign_in_returns()
     ci_keys()

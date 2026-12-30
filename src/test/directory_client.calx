@@ -31,6 +31,7 @@ import std.tar.{Writer as TarWriter}
 import std.thread.{Task, sleep}
 import std.time.{Timestamp}
 import std.zip.{Writer}
+import std.zlib.{Format, compress}
 
 const NOW: i64 = 1797206400
 pub const DAY: i64 = 86400
@@ -44,7 +45,8 @@ fn check(good: bool, what: String) {
 
 // A file server on this machine for a directory's files, as its CDN serves them. It logs each
 // path asked for. While its folder has a file `busy`, it answers 503 with what's in it as the
-// `Retry-After`, or none when it's empty.
+// `Retry-After`, or none when it's empty. A file with a `.gz` beside it is sent as those bytes, as
+// gzip, to a client that asks for gzip.
 struct Files {
     root: String
     ready: Sender<u16>
@@ -69,6 +71,8 @@ impl Task for Files {
                     let wait = String.from_utf8(read("{task.root}/busy")!) ?? String()
                     let busy = Response.error(503)
                     server.respond(req, if wait.is_empty() { busy } else { busy.with_header("Retry-After", wait) })
+                } else if req.method == "GET" and not req.path.contains("..") and is_file("{path}.gz") and req.header("Accept-Encoding") == some(String("gzip")) {
+                    server.respond(req, Response.new(200, String("application/json"), read("{path}.gz")!).with_header("Content-Encoding", "gzip"))
                 } else if req.method == "GET" and not req.path.contains("..") and is_file(path.copy()) {
                     server.respond(req, Response.new(200, String("application/octet-stream"), read(path)!))
                 } else {
@@ -401,6 +405,77 @@ fn fetching() {
     }
     check(said_gone == "unreachable keys.json", "nothing answering: {said_gone}")
     remove_dir_all(gone)!
+}
+
+fn gzip(bytes: List<u8>) -> List<u8> {
+    return compress(bytes, Format.Gzip, 6)
+}
+
+// The documents sent with gzip (CAL-3924): taken when what they unpack to is signed, and never
+// unpacked past the caps they're read within.
+fn compressed() {
+    let h = host()
+    let state = temp_dir()!
+    let (r, bytes) = release(1, "1.0.0", "first")
+    let keys = keys_text(NOW - DAY, NOW + 365 * DAY)
+    let index = index_text(5, [r.copy()], NOW - DAY, NOW + 6 * DAY)
+    // What's sent without gzip is no document, so only the compressed ones can be taken.
+    put(h, String("keys.json"), String("plain").to_bytes())
+    put(h, String("index.json"), String("plain").to_bytes())
+    put(h, String("keys.json.gz"), gzip(keys.to_bytes()))
+    put(h, String("index.json.gz"), gzip(index.to_bytes()))
+    let took = check_directory(state.copy(), directory(), source(h), NOW, 0)!
+    check(took.sequence == 5, "both documents with gzip")
+
+    // Bundles are ZIP files already, and aren't asked for with gzip.
+    put(h, "blobs/{r.sha256}.calcite", bytes.copy())
+    put(h, "blobs/{r.sha256}.calcite.gz", gzip(bytes))
+    check(fetched(h, took, r.copy()) == "verified {bytes.len()}", "a bundle: {fetched(h, took, r.copy())}")
+
+    // One document with gzip and one without.
+    remove_file("{h.root}/keys.json.gz")!
+    put(h, String("keys.json"), keys.to_bytes())
+    check(checked(state.copy(), h, NOW, 0) == "index 5", "only the index with gzip")
+
+    // Text of exactly the cap is unpacked and read; a byte more isn't, however short it was sent.
+    let pad = String(" ").repeat(KEYS_BYTES_MAX - keys.len())
+    put(h, String("keys.json.gz"), gzip("{keys}{pad}".to_bytes()))
+    check(checked(state.copy(), h, NOW, 0) == "index 5", "a key list of the cap: {checked(state.copy(), h, NOW, 0)}")
+    let bomb = gzip("{keys}{pad} ".to_bytes())
+    check(bomb.len() < 4096, "sent short: {bomb.len()}")
+    put(h, String("keys.json.gz"), bomb)
+    check(checked(state.copy(), h, NOW, 0) == "keys.json is longer than {KEYS_BYTES_MAX} bytes", "a key list that unpacks past the cap")
+    // The length gzip gives at its end isn't believed: here it says 1 byte.
+    var lying = bomb.copy()
+    let end = lying.len()
+    lying[end - 4] = 1
+    lying[end - 3] = 0
+    lying[end - 2] = 0
+    lying[end - 1] = 0
+    put(h, String("keys.json.gz"), lying)
+    check(checked(state.copy(), h, NOW, 0) == "keys.json is longer than {KEYS_BYTES_MAX} bytes", "a key list that lies about its length")
+    // Members one after another count together.
+    var members = gzip("{keys}{pad}".to_bytes())
+    members.extend(gzip(String(" ").to_bytes()))
+    put(h, String("keys.json.gz"), members)
+    check(checked(state.copy(), h, NOW, 0) == "keys.json is longer than {KEYS_BYTES_MAX} bytes", "members that unpack past the cap together")
+    remove_file("{h.root}/keys.json.gz")!
+    put(h, String("index.json.gz"), gzip("{index}{String(" ").repeat(INDEX_BYTES_MAX)}".to_bytes()))
+    check(checked(state.copy(), h, NOW, 0) == "index.json is longer than {INDEX_BYTES_MAX} bytes", "an index that unpacks past the cap")
+
+    // Broken gzip is refused, and so is text the signature isn't for.
+    let whole = gzip(index.to_bytes())
+    put(h, String("index.json.gz"), whole[..whole.len() - 9].copy())
+    check(checked(state.copy(), h, NOW, 0) == "can't fetch index.json: gzip: the data ends early", "cut short: {checked(state.copy(), h, NOW, 0)}")
+    put(h, String("index.json.gz"), index.to_bytes())
+    check(checked(state.copy(), h, NOW, 0) == "can't fetch index.json: gzip: corrupt data", "not gzip: {checked(state.copy(), h, NOW, 0)}")
+    put(h, String("index.json.gz"), gzip([0xFFu8, 0xFE, 0x7B]))
+    check(checked(state.copy(), h, NOW, 0) == "index.json isn't UTF-8 text", "gzip of what isn't text")
+    put(h, String("index.json.gz"), gzip(index.replace("\"sequence\":5", "\"sequence\":6").to_bytes()))
+    let changed = checked(state.copy(), h, NOW, 0)
+    check(changed.starts_with("not trusted: "), "gzip of a changed index: {changed}")
+    remove_dir_all(state)!
+    finish(h)
 }
 
 // The updater's lines, until `n` have come or `polls` waits of 10 ms have passed.
@@ -916,6 +991,7 @@ pub fn main() {
     clock()
     sources()
     fetching()
+    compressed()
     staged_download()
     plugin_update()
     installs_approved_updates()
