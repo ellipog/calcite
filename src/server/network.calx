@@ -44816,7 +44816,7 @@ impl Network {
             _ = self.spawn_chained(0)
         }
         // A plugin may have hurt, moved or changed a player, so mobs read them again.
-        self.clear_tick_followers()
+        if self.tick_followers_dim == some(d) { self.clear_tick_followers() }
         self.levels[d].queue.chain = along
         _ = self.spawn_chained(chain)
         // What `entity_spawn` handlers asked for past their limits (CAL-2896).
@@ -46652,6 +46652,8 @@ impl Network {
         self.expire_player_changes(slots)
         if windowed { self.close_rules() }
         self.item_drop_busy = was_busy
+        // Most of these don't count in `player_writes`, so the mobs after them read the players again.
+        if self.tick_followers_dim != none { self.clear_tick_followers() }
     }
 
     fn step_piston_events(mut self, d: usize, checking: bool, observing: bool) -> bool {
@@ -197390,6 +197392,76 @@ fn followers_across_player_turn() {
     server.end_items(0)
 }
 
+// A level with an orb either side of the player's turn, the first of which has just had a rider tick.
+fn after_ride(net: Net) -> (Network, usize) {
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.install_plugins(PluginHost.empty())
+    let chunk = ChunkPos { x: 0, z: 0 }
+    _ = server.levels[0].set_forced(chunk, true)
+    server.levels[0].pump()
+    assert(server.levels[0].take_newly_listed().contains(chunk.pack()))
+    var con = server.take_conn(slot)!
+    con.profile = some(GameProfile.offline("Alex"))
+    con.carried.adopting = true
+    server.put_conn(slot, con)
+    var es = server.take_entities(0)
+    es.list.add_orb(ExperienceOrb.new(1, 11, 5.0, 64.0, 8.0, 1))
+    es.list.add_orb(ExperienceOrb.new(3, 13, 11.0, 64.0, 8.0, 2))
+    es.list.set_entered(1, 1)
+    es.list.set_entered(3, 3)
+    server.put_entities(0, es)
+    server.begin_items(0)
+    if let cx_bx = mut server.entities[0] {
+        if let level = mut cx_bx.value { level.list.player_ride = some((9, 2)) }
+    }
+    server.tick_items(0, 2)
+    assert(server.entities[0]!.value!.list.player_ride == none, "the ride wasn't taken")
+    assert(server.entities[0]!.value!.list.orb(1).followed != none, "the first orb saw no player")
+    return (server, slot)
+}
+
+@test
+fn after_ride_no_change() {
+    let net = Net.new()!
+    let (network, _) = after_ride(net)
+    var server = network
+    server.tick_items(0, u64.MAX)
+    assert(server.entities[0]!.value!.list.orb(3).followed != none, "the second orb saw no player")
+    server.end_items(0)
+}
+
+// What a plugin changed of a player as it heard of a hurt or a heal, with nothing queued in the level.
+@test
+fn after_ride_plugin_change() {
+    let net = Net.new()!
+    let (network, slot) = after_ride(net)
+    var server = network
+    let raw = plugin_player(server.connections[slot]!.value!)
+    server.deferred_effect_writes.players.push((0, PlayerChange.Mode(raw, GameType.Spectator)))
+    server.entity_turn_callbacks(0)
+    assert(server.connections[slot]!.value!.player.mode == GameType.Spectator, "the mode didn't change")
+    server.tick_items(0, u64.MAX)
+    assert(server.entities[0]!.value!.list.orb(3).followed == none, "the second orb follows a spectator")
+    server.end_items(0)
+}
+
+// What a plugin's call in the level's queue changed of a player.
+@test
+fn after_ride_queued_callback() {
+    let net = Net.new()!
+    let (network, slot) = after_ride(net)
+    var server = network
+    var con = server.take_conn(slot)!
+    con.player.mode = GameType.Spectator
+    server.put_conn(slot, con)
+    server.levels[0].queue.push(LevelEntry.Callback(BlockAsk { bit: 0, x: 0, y: 64, z: 0, state: 1 }))
+    server.drain_queue(0)
+    server.tick_items(0, u64.MAX)
+    assert(server.entities[0]!.value!.list.orb(3).followed == none, "the second orb follows a spectator")
+    server.end_items(0)
+}
+
 // Who's behind damage `source` against an armor stand, `StandHurter`: a mob, where
 // `mob_griefing` is off, which the armor stand ignores.
 fn stand_hurter_of(source: Damage, mob_griefing: bool) -> StandHurter {
@@ -199493,6 +199565,7 @@ impl Network {
         if out.fault == none and out.status != none and out.code() >= 0 { self.live_posts.extend(told) }
         self.clear_waypoint_defaults()
         self.clear_player_sync()
+        if self.tick_followers_dim != none { self.clear_tick_followers() }
         for i in 0..self.levels.len() { self.levels[i].in_call = false }
         self.report_asked()
         self.live_acting = false
