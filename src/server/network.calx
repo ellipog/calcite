@@ -158,7 +158,7 @@ import world.entities.{Bearing, CustomLeft, CustomTold, DispenserFronts, LiveSee
 import world.synced_slots.{synced_slots}
 import plugin.abi_v1.{LIVE_CALL_MAP_MARK_CHECK, LiveMap, REGISTRY_MAP_DECORATION_TYPE}
 import plugin.abi_v1.{LIVE_CALL_CONTAINER_FITS, LIVE_CALL_CRAFT, LIVE_CALL_ENTITY_TICK, LIVE_CALL_ITEM_COME, LIVE_WATCH_COME, LIVE_WATCH_ITEMS, LIVE_WATCH_TICK}
-import plugin.abi_v1.{LIVE_CALL_STORAGE_MOVE, LIVE_CALL_STORAGE_READ, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM}
+import plugin.abi_v1.{LIVE_CALL_STORAGE_MOVE, LIVE_CALL_STORAGE_READ, LIVE_CALL_STORAGE_SLOT_MOVE, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM}
 import plugin.abi_v1.{REGISTRY_FLUID}
 import plugin.abi_v1.{LIVE_EXPLODE_FLAG_INCLUDE_SOURCE, LIVE_EXPLODE_FLAG_REQUIRE_OWNER, LIVE_EXPLOSION_TRIGGER, LIVE_MOVER_SHULKER}
 import plugin.abi_v1.{LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_BLOCK}
@@ -197044,7 +197044,8 @@ enum OthersAsk {
     May(u32, Tag, bool)
     Set(u32, Tag?)
     StorageRead(u32)
-    StorageMove(u32, List<u8>, i64, bool, bool)
+    // The last is the slot, for one alone.
+    StorageMove(u32, List<u8>, i64, bool, bool, u32?)
 }
 
 // The slots in a plugin's answer to `container_read`, or none where it doesn't read.
@@ -197499,7 +197500,15 @@ impl HostV1 for LentServer {
     fn live_storage_move(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, side: u32, kind: u32, variant: List<u8>, amount: i64, take: bool, simulate: bool, out: mut i64) -> i32 {
         if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
         var n = unsafe { network_at(self.at) }
-        let status = n.value.on_live_storage_move(world, x, y, z, side, kind, variant, amount, take, simulate, mut out)
+        let status = n.value.on_live_storage_move(world, x, y, z, side, kind, none, variant, amount, take, simulate, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_storage_slot_move(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, side: u32, kind: u32, slot: u32, variant: List<u8>, amount: i64, take: bool, simulate: bool, out: mut i64) -> i32 {
+        if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_storage_move(world, x, y, z, side, kind, some(slot), variant, amount, take, simulate, mut out)
         unsafe { _ = n.into_ptr() }
         return status
     }
@@ -199998,11 +200007,23 @@ impl Network {
 
     // The amount of the resource plugin `plugin`'s block moved, or would move, up to `amount`;
     // none where its answer isn't a valid amount.
-    fn holder_storage_move(mut self, plugin: u32, head: List<u8>, amount: i64, simulate: bool) -> i64? {
-        let answer = self.live_call(plugin, CALL_KIND_LIVE, u64(LIVE_CALL_STORAGE_MOVE), head) else return none
-        // No answer is that of a block that has no such storage now. A plugin that was to move
-        // something may as well have stored it and gone wrong then.
-        if answer.is_empty() and simulate { return none }
+    fn holder_storage_move(mut self, plugin: u32, head: List<u8>, amount: i64, simulate: bool, by_slot: bool) -> i64? {
+        let what = if by_slot { LIVE_CALL_STORAGE_SLOT_MOVE } else { LIVE_CALL_STORAGE_MOVE }
+        var answer = self.live_call(plugin, CALL_KIND_LIVE, u64(what), head) else return none
+        if answer.is_empty() and simulate {
+            // It has no such storage now, or no slots to reach one by one. A plugin that was to move
+            // something may as well have stored it and gone wrong then.
+            if by_slot { self.others_none = STATUS_UNSUPPORTED }
+            return none
+        }
+        if by_slot {
+            // It says itself that it has no slots to reach, so nothing moved.
+            if answer == [0] {
+                self.others_none = STATUS_UNSUPPORTED
+                return none
+            }
+            answer = if answer.len() == 9 and answer[0] == 1 { answer[1..].copy() } else { [] }
+        }
         let moved = if answer.len() == 8 { i64_le(answer, 0) } else { -1i64 }
         if moved < 0 or moved > amount {
             self.live_unanswered = true
@@ -202025,8 +202046,8 @@ impl Network {
         }
     }
 
-    fn others_storage_move(mut self, d: usize, x: i32, y: i32, z: i32, side: u32, kind: u32, variant: List<u8>, amount: i64, take: bool, simulate: bool) -> i64? {
-        return match self.others_ask(d, x, y, z, side, BLOCK_STORAGE, OthersAsk.StorageMove(kind, variant.copy(), amount, take, simulate)) {
+    fn others_storage_move(mut self, d: usize, x: i32, y: i32, z: i32, side: u32, kind: u32, variant: List<u8>, amount: i64, take: bool, simulate: bool, slot: u32?) -> i64? {
+        return match self.others_ask(d, x, y, z, side, BLOCK_STORAGE, OthersAsk.StorageMove(kind, variant.copy(), amount, take, simulate, slot)) {
             some(OthersSaid.Moved(moved)) => some(moved),
             _ => none,
         }
@@ -202045,7 +202066,7 @@ impl Network {
         let (plugin, _, callbacks) = custom.value.caller(REGISTRY_BLOCK, state) else return none
         if callbacks & required != required or plugin == self.live_plugin or not self.live_on.contains(plugin) { return none }
         let (takes, puts) = match ask {
-            OthersAsk.StorageMove(_, _, _, tk, simulate) => (tk and not simulate, not tk and not simulate),
+            OthersAsk.StorageMove(_, _, _, tk, simulate, _) => (tk and not simulate, not tk and not simulate),
             _ => (false, false),
         }
         var owes = self.live_owed
@@ -202069,6 +202090,7 @@ impl Network {
         var amount: i64 = 0
         var storage_kind: u32 = 0
         let tries = not takes and not puts
+        var by_slot = false
         match ask {
             OthersAsk.Read => op = 1,
             OthersAsk.May(s, st, tk) => {
@@ -202090,7 +202112,7 @@ impl Network {
                 storage_kind = k
                 put_u32_le(mut head, k)
             },
-            OthersAsk.StorageMove(k, variant, amt, tk, simulate) => {
+            OthersAsk.StorageMove(k, variant, amt, tk, simulate, one) => {
                 op = 5
                 storage_kind = k
                 amount = amt
@@ -202098,6 +202120,10 @@ impl Network {
                 put_i64_le(mut head, amt)
                 put_u32_le(mut head, if tk { 1 } else { 0 })
                 put_u32_le(mut head, if simulate { 1 } else { 0 })
+                if let n = one {
+                    by_slot = true
+                    put_u32_le(mut head, n)
+                }
                 head.extend(variant)
             },
         }
@@ -202136,7 +202162,7 @@ impl Network {
                         none => none,
                     }
                 } else if op == 5 {
-                    match net.value.holder_storage_move(plugin, head, amount, tries) {
+                    match net.value.holder_storage_move(plugin, head, amount, tries, by_slot) {
                         some(moved) => some(OthersSaid.Moved(moved)),
                         none => none,
                     }
@@ -202271,7 +202297,7 @@ impl Network {
         return STATUS_OK
     }
 
-    fn on_live_storage_move(mut self, world: AbiHandle, x: i32, y: i32, z: i32, side: u32, kind: u32, variant: List<u8>, amount: i64, take: bool, simulate: bool, out: mut i64) -> i32 {
+    fn on_live_storage_move(mut self, world: AbiHandle, x: i32, y: i32, z: i32, side: u32, kind: u32, slot: u32?, variant: List<u8>, amount: i64, take: bool, simulate: bool, out: mut i64) -> i32 {
         let d = self.live_world(world.raw) else return STATUS_STALE_HANDLE
         if side > 6 or amount < 0 or not storage_kind_valid(kind) { return STATUS_BAD_ARGUMENT }
         let id = match read_storage_variant(variant.copy(), kind) {
@@ -202282,7 +202308,7 @@ impl Network {
         if id == 0 and kind != STORAGE_KIND_ENERGY { return STATUS_BAD_ARGUMENT }
         if not self.storage_variant_known(kind, id) { return STATUS_BAD_ARGUMENT }
         if not simulate and self.live_kept_block(d, x, y, z) { return STATUS_CONFLICT }
-        let moved = self.others_storage_move(d, x, y, z, side, kind, variant, amount, take, simulate) else return self.others_none
+        let moved = self.others_storage_move(d, x, y, z, side, kind, variant, amount, take, simulate, slot) else return self.others_none
         out = moved
         return STATUS_OK
     }

@@ -548,6 +548,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `amount` は届いた量です。`unconfirmed` は、どちらの側も確認していない量です。移動先のプラグインが失敗した場合、すでにリソースを入れている可能性があり、戻すと二重になりかねないため、元には戻しません。取り出しだけでハングウォッチドッグの残り時間をほぼ使い切ると、どちらの側にももう問い合わせられず、リソースは失われます。`start` の中や、`crash-hang-seconds` が小さいときに起こりやすくなります。どちらかをほかのプラグインが保護していれば、何も移動しないうちに `conflict` を返します。シミュレーションだけでは保護を確認しないので、`extract` と `insert` を直接使う場合は `guarded` を呼んでください。エネルギーでは、`calcite.energy` が Team Reborn Energy の形で同じことをします。
 
+`slot(n)` は、ストレージを 1 つのスロットまたはタンクに絞ります。`views` が並べる順に 0 から数え、`tank.slot(1).move_to(...)` のように使います。`calcite.transfer` を使わない場合は `live_storage_slot_move` です。そのためにオーナーは `storage_slot_move` にも応答します。個別に届くスロットがないストレージならバイト 0 を返し、結果は `unsupported` になります。シミュレートでオーナーがまったく応答しない場合も同じです。移動先が結局受け取らなかった分は同じスロットに戻るので、何も入れられないスロットでは `unconfirmed` に残ります。
+
 ## メニュー {#menus}
 
 `live_menu_open(player, menu, title)` はメニューを開き、そのウィンドウ番号を返します。`menu` にはどのメニューの種類も使えます。`REGISTRY_MENU` の `generic_9x1` のようなバニラのものは、すべてのクライアントで使えます。プラグイン独自の種類には MOD を入れたクライアントが必要で、ほかのクライアントでは `unsupported` です。タイトルが空なら、サーバーは何も送りません。独自のペイロードで画面を開くプラグインのためです。
