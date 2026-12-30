@@ -2362,8 +2362,8 @@ pub fn materialize_deferred_entity_tags(items: List<DeferredEntityItem>) -> List
     return tags
 }
 
-// A mob's row is stable during selection and ordinary velocity pushes. After
-// damage or special contacts the general loop looks it up again by ID.
+// A mob's row is stable during selection and ordinary velocity pushes.
+// After waking a sleeper or a special contact, look it up again by ID.
 enum PushTarget {
     Mob(usize),
     Player(f64, f64),
@@ -2438,15 +2438,16 @@ impl PushBlocks {
 }
 
 // With fewer neighbors a linear scan is cheaper. Each group of 64 slots has
-// 16 X masks, 16 Z masks and one for entries we cannot rule out.
-const PUSH_GRID_MIN: usize = 256
-const PUSH_MASKS: usize = 33
+// 32 X masks, 32 Z masks and one for entries we cannot rule out.
+const PUSH_GRID_MIN: usize = 128
+const PUSH_BINS: usize = 32
+const PUSH_MASKS: usize = PUSH_BINS * 2 + 1
 
 // For a crowded section, one bit per slot in section order. A box sets a bit
-// for each block it spans in X and in Z. The intersection can only rule rows
+// for each half block it spans in X and Z. The intersection can only rule rows
 // out. The remaining rows still go through the exact box and player checks.
 struct PushGrid {
-    stack: PushStack = PushStack()
+    stacks: PushStacks = PushStacks()
     key: i64? = none
     count: usize = 0
     words: List<u64> = List<u64>()
@@ -2454,7 +2455,7 @@ struct PushGrid {
 }
 
 fn push_bin(x: f64, start: i32) -> usize {
-    return usize.wrap(i32.saturate(x.floor() - f64(start)).max(0).min(15))
+    return usize.wrap(i32.saturate((x * 2.0).floor() - f64(start) * 2.0).max(0).min(31))
 }
 
 impl PushGrid {
@@ -2471,21 +2472,25 @@ impl PushGrid {
         let bit = 1u64 << (pos & 63)
         if i < hot.len() and hot[i].valid and hot[i].entity_id == id and hot[i].kind_bit == 8 and hot[i].has_sec and self.key == some(hot[i].sec_key) {
             let h = hot[i]
-            if self.stack.possible { self.stack.change(pos, h) }
             if h.min_x <= h.max_x and h.min_z <= h.max_z {
-                for cell in push_bin(h.min_x, x)..=push_bin(h.max_x, x) {
+                let x0 = push_bin(h.min_x, x)
+                let x1 = push_bin(h.max_x, x)
+                let z0 = push_bin(h.min_z, z)
+                let z1 = push_bin(h.max_z, z)
+                if self.stacks.possible { self.stacks.change(pos, h, x0 >> 1, x1 >> 1, z0 >> 1, z1 >> 1) }
+                for cell in x0..=x1 {
                     self.words[word + cell] |= bit
                 }
-                for cell in push_bin(h.min_z, z)..=push_bin(h.max_z, z) {
-                    self.words[word + 16 + cell] |= bit
+                for cell in z0..=z1 {
+                    self.words[word + PUSH_BINS + cell] |= bit
                 }
                 return
             }
         }
         // Players, vehicles and any unknown slot are always candidates.
-        self.words[word + 32] |= bit
+        self.words[word + 2 * PUSH_BINS] |= bit
         if not players.contains(id) and not (i < hot.len() and hot[i].valid and hot[i].entity_id == id and (hot[i].kind_bit == 1 or hot[i].kind_bit == 2)) {
-            self.stack.possible = false
+            self.stacks.possible = false
         }
     }
 
@@ -2497,13 +2502,15 @@ impl PushGrid {
             self.count = 0
             self.changed.clear()
             self.words.clear()
-            self.stack.begin(count_stack)
+            self.stacks.begin(count_stack)
         }
         // Each drop or new arrival appends one slot. A section compaction
         // resets the grid instead, because it renumbers the remaining slots.
         if self.count < sec.len() {
             let groups = (sec.len() + 63) >> 6
-            while self.stack.bits.len() < groups { self.stack.bits.push(0u64) }
+            if self.stacks.possible {
+                while self.stacks.members.len() < sec.len() { self.stacks.members.push(NO_PUSH_COLUMN) }
+            }
             while self.words.len() < groups * PUSH_MASKS { self.words.push(0u64) }
             for pos in self.count..sec.len() { self.mark(pos, sec, hot, players, x, z) }
             self.count = sec.len()
@@ -2513,60 +2520,78 @@ impl PushGrid {
     }
 }
 
-// Avoid repeating the same no-op pushes in a stack. Keep the live slots too:
-// they still count for cramming, and a hit can move the mob before it pushes.
-struct PushStack {
-    possible: bool = true
+// Mobs at exactly the same point cannot push each other. They still
+// count for cramming. Keep a count per column so a second pen in the
+// same section does not force the first one to check every pair.
+struct PushColumn {
     center: (f64, f64, f64)? = none
     live: usize = 0
-    bits: List<u64> = List<u64>()
+    mixed: bool = false
 }
 
-impl PushStack {
+const NO_PUSH_COLUMN: u16 = 256
+
+fn push_column(x: f64, z: f64) -> usize {
+    return usize.wrap((i32.saturate(x.floor()) & 15) * 16 + (i32.saturate(z.floor()) & 15))
+}
+
+struct PushStacks {
+    possible: bool = false
+    columns: List<PushColumn> = List<PushColumn>()
+    // One column per section slot, so a move or removal can undo its count.
+    members: List<u16> = List<u16>()
+}
+
+impl PushStacks {
     fn begin(mut self, count_stack: bool) {
         self.possible = count_stack
-        self.center = none
-        self.live = 0
-        self.bits.clear()
+        self.members.clear()
+        self.columns.clear()
+        if count_stack {
+            self.columns.reserve(256)
+            for _ in 0..256 { self.columns.push(PushColumn()) }
+        }
     }
 
     fn forget(mut self, pos: usize) {
-        let word = pos >> 6
-        let bit = 1u64 << (pos & 63)
-        if word < self.bits.len() and (self.bits[word] & bit) != 0 {
-            self.bits[word] ^= bit
-            self.live -= 1
+        if pos >= self.members.len() { return }
+        let column = self.members[pos]
+        if column != NO_PUSH_COLUMN {
+            self.columns[usize(column)].live -= 1
+            self.members[pos] = NO_PUSH_COLUMN
         }
     }
 
-    fn change(mut self, pos: usize, h: EntityHot) {
+    fn change(mut self, pos: usize, h: EntityHot, x0: usize, x1: usize, z0: usize, z1: usize) {
         self.forget(pos)
-        let p = (h.x, h.y, h.z)
-        if self.center != none and self.center != some(p) {
-            self.possible = false
-            return
-        }
-        if h.has_vehicle or not (h.min_x < h.x and h.max_x > h.x and h.min_z < h.z and h.max_z > h.z and h.min_y <= h.y and h.max_y > h.y) {
-            self.possible = false
-            return
-        }
-        self.center = some(p)
         if h.dead_for_push { return }
-        if not h.push_in_air {
-            self.possible = false
-            return
+        let p = (h.x, h.y, h.z)
+        let plain = h.push_in_air and h.min_x < h.x and h.max_x > h.x and h.min_z < h.z and h.max_z > h.z and h.min_y <= h.y and h.max_y > h.y
+        // Mark every column the box touches, but count each mob only
+        // where its center is. A mixed column keeps the full search
+        // for the rest of the tick, even if the other mob moves away.
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                let cell = x * 16 + z
+                if not plain or (self.columns[cell].center != none and self.columns[cell].center != some(p)) {
+                    self.columns[cell].mixed = true
+                } else {
+                    self.columns[cell].center = some(p)
+                }
+            }
         }
-        self.bits[pos >> 6] |= 1u64 << (pos & 63)
-        self.live += 1
+        let column = push_column(h.x, h.z)
+        if plain and not self.columns[column].mixed and self.columns[column].center == some(p) {
+            self.members[pos] = u16.wrap(column)
+            self.columns[column].live += 1
+        }
     }
 
-    fn targets(self, sec: List<(i32, u32)>, except: i32, out: mut List<(i32, PushTarget)>) {
-        out.reserve(self.live)
-        for group in 0..self.bits.len() {
-            var mask = self.bits[group]
-            while mask != 0 {
-                let pos = (group << 6) | usize.wrap(mask.trailing_zeros())
-                mask &= mask - 1
+    // A hit can move the pusher. Keep the original targets in section order.
+    fn targets(self, sec: List<(i32, u32)>, except: i32, column: usize, out: mut List<(i32, PushTarget)>) {
+        out.reserve(self.columns[column].live)
+        for pos in 0..self.members.len() {
+            if usize(self.members[pos]) == column {
                 let (id, row) = sec[pos]
                 if id != except { out.push((id, PushTarget.Mob(usize(row)))) }
             }
@@ -19821,6 +19846,10 @@ impl Entities {
     // among the rest, whose box the caller tests (CAL-201).
     /// Zero-allocation check for any local mob, boat, or minecart intersecting `b` (excluding `except`).
     pub fn any_pushable_in(self, b: Aabb, except: i32) -> bool {
+        return self.any_pushable_outside(b, except, none)
+    }
+
+    fn any_pushable_outside(self, b: Aabb, except: i32, skip: i64?) -> bool {
         if self.non_player_sections.is_empty() {
             return false
         }
@@ -19837,6 +19866,7 @@ impl Entities {
             for sx in x0..=x1 {
                 for sz in z0..=z1 {
                     let key = pack(sx, y0, sz)
+                    if skip == some(key) { continue }
                     let sec = self.non_player_sections.find(key) else continue
                     var acc_checked = false
                     var acc_ok = false
@@ -19913,6 +19943,7 @@ impl Entities {
                     if sy < y0 or sy > y1 {
                         continue
                     }
+                    if skip == some(key) { continue }
                     let sec = self.non_player_sections.find(key) else continue
                     for (id, _, cached_idx) in sec {
                         if id == i32.MIN or id == except or (has_thrown and self.thrown_off.contains(id)) {
@@ -20390,10 +20421,13 @@ impl Entities {
         return some(grid)
     }
 
-    fn same_push_cell<B: CollisionBlocks + EntityTicking>(self, grid: usize, idx: usize, b: Aabb, blocks: B, players: List<Follower>, nearby: mut PushBlocks) -> bool {
-        if not self.push_grids[grid].stack.possible or self.push_grids[grid].stack.live < 2 or not self.team_rules.is_empty() { return false }
-        let (x, y, z) = self.push_grids[grid].stack.center else return false
+    fn same_push_cell<B: CollisionBlocks + EntityTicking>(self, grid: usize, idx: usize, b: Aabb, single: bool, blocks: B, players: List<Follower>, nearby: mut PushBlocks) -> bool {
+        if not self.push_grids[grid].stacks.possible or not self.team_rules.is_empty() { return false }
         let me = self.hot[idx]
+        let column = push_column(me.x, me.z)
+        let here_column = self.push_grids[grid].stacks.columns[column]
+        if here_column.mixed or here_column.live < 2 { return false }
+        let (x, y, z) = here_column.center else return false
         if not self.section_pos.contains(me.entity_id) or me.x != x or me.y != y or me.z != z { return false }
         if not (b.min_x < x and b.max_x > x and b.min_z < z and b.max_z > z and b.min_y <= y and b.max_y > y) { return false }
         for p in players {
@@ -20402,12 +20436,25 @@ impl Entities {
             }
         }
         let here = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
-        return nearby.ticking(blocks, here.0, here.2) and nearby.state(blocks, here) == 0
+        let key = self.push_grids[grid].key else return false
+        if key != pack(here.0 >> 4, here.1 >> 4, here.2 >> 4) { return false }
+        let chunk = section_chunk(key)
+        if not self.chunk_accessible(chunk.pack()) { return false }
+        for cx in (push_bin(b.min_x, chunk.x << 4) >> 1)..=(push_bin(b.max_x, chunk.x << 4) >> 1) {
+            for cz in (push_bin(b.min_z, chunk.z << 4) >> 1)..=(push_bin(b.max_z, chunk.z << 4) >> 1) {
+                let cell = self.push_grids[grid].stacks.columns[cx * 16 + cz]
+                if cell.mixed or (cell.center != none and cell.center != here_column.center) { return false }
+            }
+        }
+        if not nearby.ticking(blocks, here.0, here.2) or nearby.state(blocks, here) != 0 { return false }
+        // At an edge the search reaches other sections. The count covers
+        // only this one. A mob or vehicle next door can still push the stack.
+        return single or not self.any_pushable_outside(b, me.entity_id, some(key))
     }
 
-    fn stack_targets(self, grid: usize, id: i32, order: mut List<(i32, PushTarget)>) {
+    fn stack_targets(self, grid: usize, id: i32, column: usize, order: mut List<(i32, PushTarget)>) {
         let sec = self.sections.find(self.push_grids[grid].key!) else panic("missing push section")
-        self.push_grids[grid].stack.targets(sec, id, mut order)
+        self.push_grids[grid].stacks.targets(sec, id, column, mut order)
     }
 
     fn scan_push_grid(self, grid: usize, sec: List<(i32, u32)>, b: Aabb, except: i32, x: i32, z: i32, has_players: bool, plain_source: bool, all_local: bool, out: mut List<i32>) {
@@ -20422,9 +20469,9 @@ impl Entities {
             let word = group * PUSH_MASKS
             var xs = self.push_grids[grid].words[word + x0]
             for bin in (x0 + 1)..=x1 { xs |= self.push_grids[grid].words[word + bin] }
-            var zs = self.push_grids[grid].words[word + 16 + z0]
-            for bin in (z0 + 1)..=z1 { zs |= self.push_grids[grid].words[word + 16 + bin] }
-            var bits = (xs & zs) | self.push_grids[grid].words[word + 32]
+            var zs = self.push_grids[grid].words[word + PUSH_BINS + z0]
+            for bin in (z0 + 1)..=z1 { zs |= self.push_grids[grid].words[word + PUSH_BINS + bin] }
+            var bits = (xs & zs) | self.push_grids[grid].words[word + 2 * PUSH_BINS]
             while bits != 0 {
                 let pos = (group << 6) | usize.wrap(bits.trailing_zeros())
                 bits &= bits - 1
@@ -34207,6 +34254,7 @@ impl Entities {
         var did_fast_scan = false
         let prepared = self.prepare_push_grid(idx)
         var stacked = 0usize
+        var column = 0usize
         let simple = species != VEX and species != WARDEN and species != IRON_GOLEM and species != SULFUR_CUBE
         if not self.cut_active and self.area_players.is_empty() and self.running == none {
             let x0 = section(b.min_x - 2.0)
@@ -34215,7 +34263,21 @@ impl Entities {
             let x1 = section(b.max_x + 2.0)
             let y1 = section(b.max_y)
             let z1 = section(b.max_z + 2.0)
-            if x0 == x1 and y0 == y1 and z0 == z1 {
+            let single = x0 == x1 and y0 == y1 and z0 == z1
+            if let grid = prepared {
+                let small = x1 - x0 <= 1 and y1 - y0 <= 1 and z1 - z0 <= 1
+                if small and simple and not has_push_box and not riding and self.same_push_cell(grid, idx, b, single, blocks, players, mut nearby) {
+                    column = push_column(self.hot[idx].x, self.hot[idx].z)
+                    stacked = self.push_grids[grid].stacks.columns[column].live
+                    let pos = self.section_pos[id]
+                    if usize(self.push_grids[grid].stacks.members[pos]) == column { stacked -= 1 }
+                    if not self.check_entities and (self.cramming <= 0 or stacked < usize.wrap(self.cramming)) {
+                        return
+                    }
+                    did_fast_scan = not self.check_entities
+                }
+            }
+            if stacked == 0 and single {
                 if not self.places[0].player_idx_ready {
                     self.ensure_player_push_index(players)
                 }
@@ -34233,15 +34295,6 @@ impl Entities {
                     if let grid = prepared {
                         if self.push_grids[grid].key != some(sk) {
                             self.scan_found_section_cached(sec, b, id, 8 | PLAYERS | BOATS | CARTS, false, has_thrown, has_players, plain_source, true, true, mut candidates)
-                        } else if simple and not has_push_box and not riding and self.same_push_cell(grid, idx, b, blocks, players, mut nearby) {
-                            stacked = self.push_grids[grid].stack.live
-                            let pos = self.section_pos[id]
-                            if (self.push_grids[grid].stack.bits[pos >> 6] & (1u64 << (pos & 63))) != 0 { stacked -= 1 }
-                            if self.check_entities {
-                                self.scan_found_section_cached(sec, b, id, 8 | PLAYERS | BOATS | CARTS, false, has_thrown, has_players, plain_source, true, true, mut candidates)
-                            } else if self.cramming <= 0 or stacked < usize.wrap(self.cramming) {
-                                return
-                            }
                         } else {
                             self.scan_push_grid(grid, sec, b, id, x0 << 4, z0 << 4, has_players, plain_source, true, mut candidates)
                         }
@@ -34319,7 +34372,7 @@ impl Entities {
         }
         if self.check_entities and stacked > 0 {
             var expected = List<(i32, PushTarget)>()
-            self.stack_targets(prepared!, id, mut expected)
+            self.stack_targets(prepared!, id, column, mut expected)
             assert(order == expected and order.len() == stacked, "push stack changed targets for {id}")
             order.clear()
         }
@@ -34327,7 +34380,7 @@ impl Entities {
         if n == 0 {
             return
         }
-        var hurt_by_cramming = false
+        var could_wake = false
         if self.cramming > 0 and n > usize.wrap(self.cramming - 1) {
             let midx = self.at.get(id) else return
             let range = self.sensor_range
@@ -34354,6 +34407,7 @@ impl Entities {
                 free = stacked
             } else if crams {
                 for (_, target) in order {
+                    if free >= usize.wrap(self.cramming) { break }
                     if let PushTarget.Mob(row) = target {
                         if self.mob_on_foot(row) {
                             free += 1
@@ -34362,21 +34416,22 @@ impl Entities {
                 }
             }
             if crams and free > usize.wrap(self.cramming - 1) {
-                hurt_by_cramming = true
                 var hurt = self.lend_mob(id) else return
+                could_wake = hurt.living.sleeping != none
+                nearby.mixed = true
                 // Only waking can change other rows during hurt_self. Keep their
                 // order before that happens. Otherwise we only need them if the
                 // hit moved the pusher, before giving it back changes its section.
                 let before = (hurt.living.body.x, hurt.living.body.z)
-                if stacked > 0 and hurt.living.sleeping != none {
-                    self.stack_targets(prepared!, id, mut order)
+                if stacked > 0 and could_wake {
+                    self.stack_targets(prepared!, id, column, mut order)
                 }
                 // Its ward and its `actuallyHurt` draw from the level's random, lent it (CAL-805).
                 hurt.level_random = self.level_random.take()
                 var wake_ctx = self.take_wake_ctx(leave_bed)
                 hurt.hurt_self(lf, f, m, mut blocks, items, "cramming", 6.0f32, mut sounds, mut self, mut wake_ctx)
                 if stacked > 0 and order.is_empty() and (hurt.living.body.x, hurt.living.body.z) != before {
-                    self.stack_targets(prepared!, id, mut order)
+                    self.stack_targets(prepared!, id, column, mut order)
                 }
                 self.path_types = some(wake_ctx.cache)
                 self.level_random = hurt.level_random.take()
@@ -34388,16 +34443,20 @@ impl Entities {
         // In a crowd of mobs, ordinary pushes change only velocity and sync flags.
         // Each target just passed mob_pushable. Check the pusher on its first actual
         // push and reuse that answer only within one chunk.
-        // Damage may wake a sleeper or change blocks. Special contacts have their own
-        // side effects, so keep all their checks in order too.
+        // A hit can move the pusher and change the block cache. Read its
+        // new position below and recheck both sides. Waking and special
+        // contacts may also touch other rows, so use their usual path.
         // mob_pushable treats air as empty. A pack can put air in #climbable.
         if stacked > 0 and order.is_empty() { return }
-        if simple and mobs_only and not hurt_by_cramming and not f.in_set(0, lf.climbable) {
+        if simple and mobs_only and not could_wake and not f.in_set(0, lf.climbable) {
             var origin = self.push_origin(id) else return
             for (other, target) in order {
                 let PushTarget.Mob(row) = target else continue
                 // Row handles stay valid across a chunk boundary, but block
                 // reads there can change the chunk cache. Recheck both mobs.
+                if self.check_entities {
+                    assert(self.at.get(other) == some(row), "push target row changed for {other}")
+                }
                 if nearby.mixed {
                     origin.may_push = none
                 }
@@ -38119,7 +38178,7 @@ impl Entities {
                 if hi < self.hot.len() and self.hot[hi].kind_bit == 32 {
                     leaving_thrown = true
                 }
-                if let grid = self.push_sections.get(key) { self.push_grids[grid].stack.forget(index) }
+                if let grid = self.push_sections.get(key) { self.push_grids[grid].stacks.forget(index) }
                 self.sections[key][index] = (i32.MIN, u32.MAX)
             }
             let live = (self.section_live.get(key) ?? 1usize) - 1usize
