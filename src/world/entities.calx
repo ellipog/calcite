@@ -4764,23 +4764,19 @@ impl Entities {
         }
     }
 
-    // With CALCITE_CHECK_ENTITIES set, stops the server where a valid hot row isn't what its live
-    // row makes (CAL-2677). One may ask for a send its row doesn't need. Stops it too where a mob
-    // navigates or rides with its navigation bit clear, which no block's change would tell.
-    fn check_hot(self, phase: str) {
-        if not self.check_entities {
-            return
-        }
-        for i in 0..self.hot.len() {
+    // No row changes during this check. Each range reports its first mismatch.
+    fn hot_problem(self, phase: str, first: usize, after: usize) -> String? {
+        for i in first..after {
             var had = self.hot[i]
             if not had.valid {
                 continue
             }
-            let row = self.stores[self.home[i]].rows[self.offset[i]] else panic("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is valid with no live row")
-            var now = hot_of_entity(row.value!)
-            let tags = read_body(row.value!, |b| b.bits_of_tags())
+            let row = self.stores[self.home[i]].rows[self.offset[i]] else return some("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is valid with no live row")
+            let e = row.value else return some("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is valid with no live row")
+            var now = hot_of_entity(e)
+            let tags = read_body(e, |b| b.bits_of_tags())
             if now.tag_bits != tags {
-                panic("CALCITE_CHECK_ENTITIES ({phase}): the tags of row {i} are {tags}, not {now.tag_bits}")
+                return some("CALCITE_CHECK_ENTITIES ({phase}): the tags of row {i} are {tags}, not {now.tag_bits}")
             }
             if had.needs_sync {
                 had.needs_sync = now.needs_sync
@@ -4797,8 +4793,41 @@ impl Entities {
             now.sec_key = at ?? had.sec_key
             // One at a NaN place equals nothing, itself included.
             if had != now and now == now {
-                panic("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is {had}, its live row makes {now}")
+                return some("CALCITE_CHECK_ENTITIES ({phase}): hot row {i} is {had}, its live row makes {now}")
             }
+        }
+        return none
+    }
+
+    // Read contiguous ranges in parallel, then report in row order just as on one worker.
+    fn first_hot_problem(self, phase: str, pool: usize) -> String? {
+        let n = self.hot.len()
+        if n < 4096 or pool <= 1 {
+            return self.hot_problem(phase, 0, n)
+        }
+        // Keep small checks on the tick thread and give each range
+        // enough rows to cover the cost of asking the pool.
+        let lanes = (n / 1024).min(pool)
+        var problems = List<String?>()
+        for _ in 0usize..lanes { problems.push(none) }
+        parallel for k in 0usize..lanes {
+            problems[k] = self.hot_problem(phase, n * k / lanes, n * (k + 1) / lanes)
+        }
+        for problem in problems {
+            if let message = problem { return some(message.copy()) }
+        }
+        return none
+    }
+
+    // With CALCITE_CHECK_ENTITIES set, stops the server where a valid hot row isn't what its live
+    // row makes (CAL-2677). One may ask for a send its row doesn't need. Stops it too where a mob
+    // navigates or rides with its navigation bit clear, which no block's change would tell.
+    fn check_hot(self, phase: str) {
+        if not self.check_entities {
+            return
+        }
+        if let problem = self.first_hot_problem(phase, unsafe { workers() }) {
+            panic(problem)
         }
         for i in 0..self.nav_place.len() {
             let row = self.stores[self.home[i]].rows[self.offset[i]] else continue
@@ -44428,6 +44457,37 @@ fn enchants_read_pushes_wild_levels_and_wind_burst() {
     assert(en.enchanted and not en.pushes and not en.soul and not en.wild, "merging an unenchanted stack changed what power reads as")
     en.merge(enchants_of(bow_with([("knockback", Tag.Int(2))])))
     assert(en.pushes and not en.wild, "merging knockback didn't push")
+}
+
+// An invalidated row is ignored. With errors in two different ranges, the
+// lowest row still wins even when the last range finishes first.
+@test
+fn hot_checks_keep_the_first_error() {
+    var list = Entities.new()
+    for id in 1..=4097 {
+        list.add_orb(ExperienceOrb.new(id, i64(id), 8.0, 8.0, 8.0, 3))
+    }
+    assert(list.hot_rows(some(true)) == 4097)
+    for pool in [1usize, 2usize, 4usize] {
+        assert(list.first_hot_problem("valid", pool) == none)
+        list.hot[0].valid = false
+        list.hot[0].x = 9.0
+        list.hot[4096].x = 9.0
+        list.hot[2047].x = 10.0
+        let both = list.first_hot_problem("two failures", pool)!
+        assert(both.contains("(two failures): hot row 2047 "))
+        assert(list.hot_problem("two failures", 0, 4097)! == both)
+        list.hot[2047].x = 8.0
+        assert(list.first_hot_problem("one failure", pool)!.contains("hot row 4096 "))
+        list.hot[4096].x = 8.0
+        assert(list.first_hot_problem("restored", pool) == none)
+    }
+    let missing = list.lend_orb(513)!
+    list.hot[512].valid = true
+    assert(list.first_hot_problem("lent", 4)!.contains("hot row 512 is valid with no live row"))
+    list.hot[512].valid = false
+    list.give_back_orb(missing)
+    assert(list.first_hot_problem("back", 4) == none)
 }
 
 @test
