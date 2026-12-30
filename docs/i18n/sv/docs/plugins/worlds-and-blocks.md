@@ -163,6 +163,12 @@ De här körs i den globala instansen på vilken inläst värld som helst, och �
 
 Till skillnad från den [virtuella gränsen](virtual-objects.md#camera-and-border) stoppar och skadar den verkliga spelare.
 
+## Spelfunktioner {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Listar spelfunktionerna som är aktiverade i en inläst värld. Använd `calcite.worlds.game_features(ctx, world)` för att se om ett experiment som `minecraft:minecart_improvements` är aktivt. `has_feature` kontrollerar vad värden stöder. Anropet har samma räckvidd och fel som `world_state`.
+
 ## Regler, tid och väder {#rules-time-and-weather}
 
 De här läser vilken inläst värld som helst, från en region eller den globala instansen, och kräver ingen kapabilitet. De kom med API 1.23.
@@ -333,6 +339,12 @@ Formen är blockets egen, utan hänsyn till det som finns runt om. I världen st
 
 Det första av de här anropen får servern att räkna ut alla tillstånd, en enda gång. Den tiden räknas inte in i en plugins tickbudget.
 
+### Intressepunkter {#points-of-interest}
+
+Från API 1.120 ger `point_of_interest(ctx, state)` i `calcite.blocks` en `PointOfInterest` eller `none`. Huvudänden av en röd säng har `kind` lika med `minecraft:home`. Fotänden och en halmsäng saknar intressepunkt. Ett block från en plugin har ingen i dag, vad mallen än har. Senare versioner kan ge det en.
+
+För en klocka är `kind` lika med `minecraft:meeting`, `max_tickets` är 32 och `valid_range` är 6 block. Gränsen är densamma när varelser tar platser. En bikupa har en intressepunkt med gränsen noll. Funktionen omvandlar `not_found` från `block_poi(state)` till `none` och skickar övriga fel vidare. Precis som `block_info` kräver den varken värld eller behörighet.
+
 ### Vätskehöjd {#fluid-height}
 
 `FluidState.of(info)` läser ett `BlockInfo` utan att anropa servern. I ett torrt block är `entry` lika med `none` och `amount` lika med 0. Både en källa (`source`) och en fallande vätska har mängden 8. Använd `is_falling()` för att se om vätskan faller.
@@ -351,6 +363,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Ström i en vätska {#fluid-current}
+
+Sedan API 1.119 ger `block_fluid_current(world, pos, state)` riktningen som en vätska strömmar i på en plats, alltså åt vilket håll den knuffar entiteter. Det är en vektor med längden 1, eller noll för ett torrt block eller stillastående vätska, och den säger inget om hur hårt vätskan knuffar. Använd resultatet från `block_get` för strömmen som är där nu, eller ett annat tillstånd för att pröva det. En kant kan leda strömmen åt sidan och en vägg styra fallande vatten nedåt.
+
+Bara genomförda ändringar hos grannarna räknas. I serveromfånget visar `block_get` ett block som anropet just har satt, men strömmen är fortfarande den från innan.
+
+Funktionen ger `bad_argument` för ogiltigt tillstånd eller ogiltig höjd, `out_of_region` över en regiongräns, `not_found` om en grannchunk inte är inläst eller håller på att laddas ur, och `wrong_phase` i anropet till en leverantör eller i en behörighetskontroll.
 
 ## Läsa skyltar {#reading-signs}
 
@@ -389,6 +409,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` tar emot en sparad sammansatt NBT-tagg av typen `minecraft:campfire` på högst 1 MiB. `Items` kan saknas eller innehålla enbart upptagna platser. Varje stapel måste ha ett eget `Slot` av typen byte från 0 till 3. Värden som saknas i `CookingTimes` och `CookingTotalTimes` börjar på noll. Bara de fyra första heltalen i varje array räknas. En annan typ av blockentitet ger `bad_argument`. Felaktigt formaterade platser eller tider ger `bad_layout`. Fel från blocket och föremålen skickas vidare.
 
+## Bryggställ {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` läser av menyns fyra räknare på en gång i den aktuella regionen eller på servern med `whole_world`. Det första paret visar återstående tid och total tid i tick. Det andra visar återstående laddningar och hur många den senaste påfyllningen gav. Det kan fortfarande finnas oanvänt bränsle i bränslefacket.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+Vid `brew_start` har bryggstället redan använt en laddning. Ändringar av den föreslagna tiden får effekt när alla hanterare är klara. Vid `brew` återstår ett tick, före eventuell påfyllning under samma tick och innan ingrediensen förbrukas.
+
+`BrewingStand.decode(bytes)` tar emot en sparad sammansatt tagg för `minecraft:brewing_stand` på högst 1 MiB. Om värden för `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) och `total_fuel` saknas används 0, 400, 0 respektive 20. Ett nytt ställ sparar 0 för båda totalerna fram till den första brygden och påfyllningen, så kontrollera dem innan du dividerar. Ett värde som inte är ett tal ger `bad_layout`. En annan blockentitet ger `bad_argument`.
+
 ## När block sätts {#when-blocks-are-set}
 
 Ett anrops skrivningar sätts inte medan det körs. Värden kontrollerar var och en när anropet gör den och behåller den med anropet. Bara ett anrop som lyckas sätter sina block: ett som returnerar ett fel, kraschar eller får slut på tid sätter inga, medan ett anrop före det i samma steg ändå sätter sina egna.
@@ -419,6 +458,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 ```
 
 För spawnern är standardvärdet för `target_cooldown_length` 36 000 tick och för `required_player_range` 14 block (1–128). För valvet är `activation_range` och `deactivation_range` som standard 4 och 4,5 block. Använd `decode(state, bytes)` med motsvarande `BlockData` och hela den sparade taggen från samma tick, upp till 1 MiB. Om typerna inte stämmer överens får du `bad_argument`. Ogiltiga tider eller räckvidder ger `bad_layout`.
+
+### Inställningar för spawners {#spawner-settings}
+
+Använd `calcite.spawners` för att redigera en ögonblicksbild. `SpawnerSettings.read` läser en vanlig spawner. `decode(bytes)` förväntar sig hela den sparade taggen med ID `minecraft:mob_spawner`. En fördröjning på `-1` begär en ny dragning. Med spelarräckvidden `0` aktiveras inte spawnern. Ett negativt värde stänger av avståndskontrollen.
+
+`TrialSettings.read` håller isär `normal` och `ominous`. `TrialConfig.Named` behåller registernyckeln. `TrialConfig.Inline` innehåller regler för spawning och viktade belöningar. `targets(additional_players)` avrundar nedåt efter att spelarna utöver den första har räknats med. Exemplet förbereder en ändring endast när den illavarslande varianten är angiven direkt.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Vid läsning kontrolleras fälttyperna så att du kan rätta ovanliga sparade värden. `patch()` kontrollerar och returnerar bara de fält som skiljer sig från den ursprungliga avläsningen. Utan ändringar får du en tom sammansatt tagg. En ändrad lista ersätter hela listan och behåller extra fält i de poster du tar med dig.
+
+Använd `block_entity_nbt_merge` i samma återanrop på blocket du läste för att köa ändringen. Både `world_write` och `console` krävs. Servern kontrollerar blocket och tillämpar sina egna sparregler. Läs blocket på nytt efter varje sammanfogning innan du redigerar det igen.
+
+På båda typerna av spawners behålls den mobb som redan valts när du ändrar `potentials`. En sammanfogning kan inte radera nycklar. Om du skulle förlora regler, utrustning eller andra data genom att ersätta `next_spawn` på en vanlig spawner ger `patch()` felet `bad_argument`. Ersätt `potentials` och ange `delay = -1` för en ny dragning vid aktivering. `SpawnPotential.of` kontrollerar hur ID:t är skrivet utan att slå upp mobben. För en trial spawner kan du bara läsa nedkylningstiden och spelarräckvidden.
 
 ## Återställa ändringar {#restoring-changes}
 
@@ -513,7 +578,7 @@ Några av flaggorna som en regionplugin brukar ha, som boxar:
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-En box tillfrågas om blocket som en spelare bryter eller sätter ner, med dess andra halva, och inte om det som följer med det. En som bevarar skyltar, facklor eller räls låter någon gräva ut blocket de sitter på, så att de faller av, och en som bevarar kort gräs, snö eller vatten låter någon bygga in i dem. Nämn det som de står på också, eller avbryt `"block_break"` och `"block_place"`. Det frågas inte på nytt om det som en annan plugin gör ett block till i `"block_place"`. Att tända på en creeper är `ACT_USE_ENTITY`, om creepern, så `lighter` stoppar det inte.
+En box tillfrågas om blocket som en spelare bryter eller sätter ner, med dess andra halva, och inte om det som följer med det. En som bevarar skyltar, facklor eller räls låter någon gräva ut blocket de sitter på, så att de faller av, och en som bevarar kort gräs, snö eller vatten låter någon bygga in i dem. Nämn det som de står på också, eller avbryt `"block_break"` och `"block_place"`. Det frågas inte på nytt om det som en annan plugin gör ett block till i `"block_place"`. Att tända på en creeper är `ACT_USE_ENTITY`, om creepern, så `lighter` stoppar det inte. Golemar och withrar är undantaget: om en box nekar ändringen av ett block i mönstret, eller kistan som en koppargolem lämnar, byggs ingenting och alla block står kvar.
 
 Att sätta ett föremål i en ram och att vrida det där är samma handling, och det är också att rida en mobb och att mata den. En box som hindrar `#minecraft:logs` från att växa lämnar ett träd utan stam, så nämn trädplantan för att stoppa hela trädet. Sängar och återuppståndelseankare exploderar utan någon entitet bakom sig, så bara en box med `all_but` eller utan `types` stoppar dem.
 
@@ -1006,6 +1071,9 @@ Den begär `commands`, `permissions`, `persistence` och `world_write`.
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Ersätter en hel sektion, ljussätter den på nytt och skickar den till klienter. Kräver `world_write`. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727, en sektion ovanför eller under världen eller ett nummer på ett blocktillstånd eller en biom som inte finns. `bad_layout` om `states` eller `biomes` har fel längd eller `reserved` inte är 0. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | Chunken på chunkkoordinater, för dess NBT, dess [poster](data-and-config.md#owners-and-lifetimes) och dess uppgifter. | `bad_argument` för en chunkkoordinat utanför -134217728 till 134217727. `out_of_region`, `not_found`. `budget_exceeded` när servern har slut på chunkhandtag. |
 | `chunk_nbt_read(chunk)` | Chunkens NBT som Anvil sparar den, i en kladdbuffert för `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` för ett chunkhandtag som inte gäller längre. `budget_exceeded` med för många kladdbuffertar. |
+| `chunk_structure_starts(chunk)` | Indexerade strukturer som börjar i den här chunken. | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` över 65536 byte. |
+
+Importera `ChunkStarts` från `calcite.structure_starts`. Skicka handtaget från `chunk_at` eller den aktuella händelsen `"chunk_load"` till `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`. Ögonblicksbilden innehåller chunkens koordinater `chunk_x` och `chunk_z` samt `starts` i sparad ordning. Varje start har ett id i `structure`, antalet referenser i `references`, gränserna inräknade i `bounds` och fältet `pieces` av typen `List<StartPiece>`. Varje del har ett fält `kind` som är tomt om typen saknas och ett fält `bounds` av typen `BlockBox` där gränserna ingår. Anropet hoppar över starter utan lådor, läser inte in några chunkar och följer inga referenser. Delarna kan sträcka sig in i andra chunkar. Indexet i sig visar inte vilka block som placerades.
 
 Anrop för blockentitets- och chunkdata kräver ett vanligt regionanrop och en färdig chunk i den regionen. Skrivningar träder i kraft först efter ett lyckat anrop; läsningar ser bekräftad data. Ett handtag som returneras av `chunk_at` kan behållas mellan anrop; ett handtag som ges av en chunkhändelse är giltigt bara under dess återanrop. Varje läsning kontrollerar att chunken fortfarande är helt inläst i anroparens region. Läs den okomprimerade Anvil-NBT:n med `scratch_read` och släpp den med `scratch_free`.
 

@@ -66,8 +66,23 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | `bad_argument` om bytena inte är en textkomponent, meddelandet är över 1 MiB eller behörigheten inte är en giltig nod. `budget_exceeded` när anropet använder upp effektbytena. |
 | `server_protocol` | Protokollversionen som servern talar. | |
 | `server_game_version` | Minecraft-versionen, som `26.4.1`. | |
+| `server_plugins` | Aktiva pluginer i inläsningsordning, ett par `id version` per rad utan byggmetadata. Utanför världsgenereringen. Kräver `messaging`. | `budget_exceeded` över 1 MiB. |
 | `random_u64` | 64 bitar från pluginens egen ström i den här regionen, den globala instansen eller det här chunksteget. Inte i nätomfånget. | |
 | `random_bytes` | `len` byte från samma ström. Inte i nätomfånget. | `bad_argument` över 65 536 byte. |
+
+`PluginList` i `calcite.plugins` läser en ögonblicksbild. `entries` behåller ordningen, `enabled` söker efter ett exakt id och `version` ger `none` för en plugin som saknas. I `on_load` har pluginens eget id från `plugin_id` ännu ingen version, eller den gamla vid omladdning. Om bytet misslyckas fortsätter den gamla versionen att köras. Läs igen efter `plugin_enabled` eller `plugin_disabled`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` bestämmer ordningen för kompatibla pluginer som finns på plats. En plugin på listan behöver inte erbjuda en tjänst. Läs versionerna med `plugin_services`. Hämta ett handtag med `service_lookup` när du vill använda en tjänst.
 
 ## Id:n och text {#ids-and-text}
 
@@ -148,5 +163,6 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | `player_sound`, `world_sound` | Spelar ett ljud med samma namn som i `/playsound`, under ett `SOUND_CATEGORY_*`-reglage. Finns även i regionomfånget. | `bad_argument` för ett namn som inte är ett ID eller ett okänt reglage. |
 | `permission_check_default` | `permission_check`, med anroparens standard för en nod som inget plugin har registrerat. Finns även i region- och global-omfånget. | `bad_handle` för ett handtag som inte är en spelares. `stale_handle` för en spelare som servern inte känner till. `bad_argument` för ett standardvärde över 6. `denied` inne i en behörighetsleverantörs egen kontroll. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` och `level-name`. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
+| `network_servers` | Servrarna i [nätverket](../guide/network.md) som den här ingår i, den själv inräknad, som en NBT-lista. SDK:ns `servers(ctx)` läser den. Tom för en server utan nätverk. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
 
 Signaturer, omfång och layouter finns i referensen: [Kärna](api/core.md), [Server, tid och slump](api/server.md), [Id:n med namnrymd](api/id.md) och [Text](api/text.md).

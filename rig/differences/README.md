@@ -7,38 +7,27 @@ description: Every place Calcite means to differ from vanilla, the rig cases it 
 
 Calcite matches vanilla bit for bit, except where it means not to: a vanilla bug or exploit it fixes, or one of the other kinds below (`P1.8`). Each such difference gets one file here. The scoreboard reports cases a difference covers separately, as **Difference**, instead of counting them as failures. So a fix never looks like a regression, and a failure nobody explained never hides as a fix.
 
-## A difference file
+## What changes in the game
 
-One Markdown file per difference, named for it, such as `snbt-depth.md`:
+Most of the list is about security, crashes, saves, logs and the system the server runs on. These are the ones that can change something in the game itself:
 
-```markdown
----
-title: SNBT nesting has a fixed depth limit
-kind: bug
-cases:
-  - nbt:snbt-compound-depth-51?
-  - nbt:snbt-list-depth-51?
----
+| What | By default | To get vanilla's |
+| --- | --- | --- |
+| Natural mob spawning, random ticks such as crops growing, rain and snow run on several threads while players are far apart. The rules are vanilla's, but the random picks differ, and each area counts the mob cap by itself during a tick, so there can be more mobs than it allows. See [spawning](split-natural-spawning.md), [random ticks](split-random-ticks.md) and [crowded areas](split-hot-regions.md) | On with 3 processors or more | `parallel-regions=false` |
+| Chunks [load and are sent faster](chunk-sending.md), so one may start ticking earlier or later | On | `player-chunk-loads=4`, `chunk-send-cap=64`, `chunk-send-boost=1` and `chunk-send-batches=1` |
+| `/locate` finds the nearest [structure](locate-nearest.md), [biome](locate-biome-nearest.md) or [point of interest](locate-poi-anywhere.md) at any distance, and in other dimensions. Eyes of ender and dolphins search as in vanilla | On | No setting |
+| A chest's lid [isn't left the wrong way round](container-viewers.md) after a player with it open is teleported away | On | No setting |
+| Lots of TNT going off at once [can be spread over several ticks](tnt-max-tick-time.md) | Off | `tnt-max-tick-time=0`, the default |
 
-What vanilla does, what Calcite does instead, and why.
-```
+Where trees, ores or structures of neighbouring chunks overlap, the blocks [can also differ](chunk-generation-pipeline.md), much as they can between two vanilla servers with the same seed.
 
-| Field | Meaning |
-| --- | --- |
-| `title` | One line saying what Calcite does differently |
-| `kind` | `bug` (a vanilla bug Calcite fixes), `exploit` (one it closes), `feature` (where Calcite does more than vanilla, as a search that finds what vanilla's gives up on), `identity` (where Calcite says what it is), `performance` (an unobservable shortcut that the rig can still see), or `platform` (where vanilla depends on its JVM or OS) |
-| `cases` | The cases it covers, as `probe:case-id` globs, or `session:SCENARIO/STEP/KIND` for the protocol suites. At least one |
+The settings are in `calcite.properties`. Restart the server after changing them.
 
-The body says what vanilla does, what Calcite does, and why the difference is worth it. Link the decision if there is one.
+No entry changes redstone, combat or mob AI. The `exploit` entries are about attacks on the server, such as too many connections or files made to fill its memory, not about farms or glitches in the game.
 
-## Rules
+Anything else that differs from vanilla is a bug. Please [report it](https://github.com/ellipog/calcite/issues/new?template=parity.yml).
 
-- **Only listed cases are excused.** A case fails unless a difference here covers it, and a difference covers only the cases it names.
-- **A difference that passes is flagged.** If a covered case matches vanilla after all, the scoreboard notes it, since the entry may be out of date.
-- **Quarantine is different.** A quarantined case is one where vanilla itself isn't repeatable, found by the self-check and listed in `expected/<version>/quarantine.json`. It isn't scored at all. A difference is a choice Calcite makes. A case can be both.
-- **Players should rarely notice.** Fixing a bug that players or farms rely on breaks vanilla parity in a way that matters. Those stay unfixed, or become a config option that's off by default.
-
-## Differences
+## All differences
 
 | File | Kind | What changes |
 | --- | --- | --- |
@@ -91,3 +80,34 @@ The body says what vanilla does, what Calcite does, and why the difference is wo
 | [`tnt-max-tick-time.md`](tnt-max-tick-time.md) | feature | With `tnt-max-tick-time`, TNT waits for the next tick once a tick has taken that long. Off by default |
 | [`usercache-renamed-expiry.md`](usercache-renamed-expiry.md) | bug | Expiring a renamed player's old `usercache.json` entry keeps the same UUID's newer profile |
 | [`waiting-connection-unread-limit.md`](waiting-connection-unread-limit.md) | exploit | A client that sends more than 2 MiB while the server has its connection wait, or 8 MiB in play, is disconnected |
+
+## A difference file
+
+One Markdown file per difference, named for it, such as `snbt-depth.md`:
+
+```markdown
+---
+title: SNBT nesting has a fixed depth limit
+kind: bug
+cases:
+  - nbt:snbt-compound-depth-51?
+  - nbt:snbt-list-depth-51?
+---
+
+What vanilla does, what Calcite does instead, and why.
+```
+
+| Field | Meaning |
+| --- | --- |
+| `title` | One line saying what Calcite does differently |
+| `kind` | `bug` (a vanilla bug Calcite fixes), `exploit` (one it closes), `feature` (where Calcite does more than vanilla, as a search that finds what vanilla's gives up on), `identity` (where Calcite says what it is), `performance` (an unobservable shortcut that the rig can still see), or `platform` (where vanilla depends on its JVM or OS) |
+| `cases` | The cases it covers, as `probe:case-id` globs, or `session:SCENARIO/STEP/KIND` for the protocol suites. At least one |
+
+The body says what vanilla does, what Calcite does, and why the difference is worth it. Link the decision if there is one.
+
+## Rules
+
+- **Only listed cases are excused.** A case fails unless a difference here covers it, and a difference covers only the cases it names.
+- **A difference that passes is flagged.** If a covered case matches vanilla after all, the scoreboard notes it, since the entry may be out of date.
+- **Quarantine is different.** A quarantined case is one where vanilla itself isn't repeatable, found by the self-check and listed in `expected/<version>/quarantine.json`. It isn't scored at all. A difference is a choice Calcite makes. A case can be both.
+- **Players should rarely notice.** Fixing a bug that players or farms rely on breaks vanilla parity in a way that matters. Those stay unfixed, or become a config option that's off by default.

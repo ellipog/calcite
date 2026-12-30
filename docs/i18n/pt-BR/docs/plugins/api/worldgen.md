@@ -76,7 +76,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_heightmap_write
 
-Substitui um dos mapas de altura do chunk, para geradores que já conhecem suas alturas.
+Substitui um dos mapas de altura do chunk, para geradores que já conhecem suas alturas. Retorna `wrong_phase` durante `complete` e `initial_mobs`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## worldgen_claim
 
-Encapsula ou substitui etapas selecionadas da geração de chunks de uma dimensão. A posição inicial e a busca de estruturas só admitem substituição. Uma máscara de encapsulamento que inclua qualquer uma dessas operações retorna `bad_argument`. Para abranger um gerador inteiro em todas as dimensões, use a mesma máscara com o alvo vazio ou `*`. Uma reivindicação de geração antiga abrange apenas o terreno.
+Encapsula ou substitui etapas selecionadas da geração de chunks de uma dimensão. A posição inicial e a busca de estruturas só admitem substituição. Uma máscara de encapsulamento que inclua qualquer uma dessas operações retorna `bad_argument`. Para abranger um gerador inteiro em todas as dimensões, use a mesma máscara com o alvo vazio ou `*`. Uma reivindicação de geração antiga abrange apenas o terreno. `complete` exige `complete_worldgen`, o modo de substituição, uma dimensão específica e a máscara 512 sem outros bits. Reivindicações de outras etapas de chunk para a dimensão, inclusive com curingas, e de tipos de característica retornam `conflict`. A posição de spawn (128) e a busca de estruturas (256) podem ser reivindicadas ao lado, cada uma por conta própria.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

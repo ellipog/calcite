@@ -380,7 +380,7 @@ Det som servern anropar en liveinstans för, utöver anropen som alla pluginer f
 | `map_mark_check` | 46 | En karta som någon har i handen ritades om där ett av pluginens märken finns, `checkBanners`. Pluginen kan ändra märket med `live_map_mark` eller ta bort det med `live_map_unmark` när det som det stod för inte finns där längre. Det kommer med kolumnen av block som märket sattes på, strax efter att den har ritats, för en karta som inte är låst och i en dimension utan tak. Indata: världens handtag som en little-endian `u64`, kartans id som en little-endian `i32`, märkets nyckel med längden före som en little-endian `u32`, sedan dess data. Inget svar. |
 | `container_fits` | 60 | `container_may` för en stack som ska läggas in, frågat en gång för alla platser: vilka av dem som `container_read` ger får stacken läggas i, enligt `canPlaceItem` och `canPlaceItemThroughFace`. Indata är som för `container_read`, sedan stacken. Svara med byten 1 och sedan numren på de platserna som little-endian `u32` i valfri ordning, inga om den inte får läggas någonstans. Utelämna en plats som inte har rum för den nu, eftersom ingenting skulle hamna där ändå. En hopper frågar det här först och läser bara behållaren när det finns en plats. Där blocket inte är en behållare på den sidan svarar du bara med byten 1. En plugin som svarar med ingenting eller 0 får från och med då frågan `container_may` för varje plats i stället, tills instansen startar om. Svara därför för alla pluginens behållare eller för inga. |
 | `storage_read` | 61 | En annan plugins instans läser resurslagret i ett av pluginens block vars definition har `storage`, med `live_storage_read`. Indata: världens handtag som `u64`, X, Y och Z som `i32`, blocktillståndet som `u32`, sidan som `u32` (6 när ingen anges) och resurstypen som `u32` (`StorageKind`), alla little-endian. Svara ingenting när blocket inte har ett lager av den typen på den sidan, annars byten 1 och sedan varje vy med sin längd före som `u32`: variantens längd som `u32`, varianten, och mängden och kapaciteten som `i64`. En variant är tom när det inte finns någon resurs, och alltid för energi. Annars är den resursens körtids-ID som `u32`, följt av en namnlös binär NBT-compound om den har komponenter. |
-| `storage_move` | 62 | En annan plugins instans lägger in en resurs i, eller tar ut den ur, ett av pluginens block vars definition har `storage`, med `live_storage_move`. Indata som för `storage_read`, sedan det mesta som ska flyttas som `i64`, 1 för att ta ut eller 0 för att lägga in som `u32`, 1 för att bara simulera eller 0 för att flytta som `u32`, och varianten, alla tal little-endian. Bara samma resurs med samma komponenter flyttas. Svara med mängden som flyttades, eller skulle flyttas, som `i64`. Ändra ingenting vid simulering. Kontrollera först och skriv sist: anroparen får `not_found` när anropet misslyckas, även om resursen redan har flyttats. Jämför komponenter som NBT och inte byte för byte, eftersom nycklarna kan komma i vilken ordning som helst. Utan komponenter finns ingen compound, och en tom compound är ogiltig. |
+| `storage_move` | 62 | En annan plugins instans lägger in en resurs i, eller tar ut den ur, ett av pluginens block vars definition har `storage`, med `live_storage_move`. Indata som för `storage_read`, sedan det mesta som ska flyttas som `i64`, 1 för att ta ut eller 0 för att lägga in som `u32`, 1 för att bara simulera eller 0 för att flytta som `u32`, och varianten, alla tal little-endian. Bara samma resurs med samma komponenter flyttas. Svara med mängden som flyttades, eller skulle flyttas, som `i64`. Ändra ingenting vid simulering. Kontrollera först och skriv sist: anroparen får `service_failed` när anropet misslyckas, även om resursen redan har flyttats. Jämför komponenter som NBT och inte byte för byte, eftersom nycklarna kan komma i vilken ordning som helst. Utan komponenter finns ingen compound, och en tom compound är ogiltig. Svara 0 när inget flyttas: uteblivet svar på en verklig flytt räknas som ett misslyckande. |
 
 ### LiveWatch
 
@@ -666,6 +666,17 @@ Varför en entitet spawnade.
 | `conversion` | 8 | En annan entitet som omvandlas, som en zombiebybo som botas. |
 | `other` | 9 | Allt annat, som ett släppt föremål, en projektil, ett fallande block, en golem som byggs eller en räd. |
 
+### OrbSource
+
+Belöningen som skapade ett erfarenhetsklot. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `bottle` | 0 | En erfarenhetsflaska gick sönder. |
+| `trade` | 1 | En handlare gav en belöning för en affär. |
+| `breeding` | 2 | Djur parade sig. |
+| `fishing` | 3 | En spelare drog in en fångst. |
+
 ### WorldgenStage
 
 Stegen i chunkgenereringen som en leverantör av världsgenerering kan ersätta eller omsluta.
@@ -678,6 +689,7 @@ Stegen i chunkgenereringen som en leverantör av världsgenerering kan ersätta 
 | `surface_and_carvers` | 3 | Tillämpar de sammanslagna ytreglerna och huggar ut grottor och raviner. Värde 4 är inte ett separat steg. |
 | `features` | 5 | Placerar features och strukturdelar. |
 | `initial_mobs` | 6 | Spawnar chunkens första mobbar. En omslutning kan behålla eller undertrycka vanillas spawning och lägga till entiteter, men kan inte granska eller skriva om vanillas mobbar. |
+| `complete` | 9 | Skapar en oberoende chunk från luft med biomer och terrängdetaljer. Calcite beräknar höjdkartor. Verktygen hoppar över den första spawningen av mobbar i vanilla och jämför entiteterna som generatorn ger. Bara i generatorverktygen. |
 
 ### PathType
 
@@ -955,7 +967,7 @@ Det som flyttar en entitet, `MoverType`.
 
 ### LiveField
 
-Ett tal hos en entitet som `live_entity_set` sätter. Ett som säger om något stämmer är 0 eller 1. Avstånd är i block.
+Ett talfält för en entitet. Flaggor är 0 eller 1. Avstånd anges i block.
 
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
@@ -997,6 +1009,9 @@ Ett tal hos en entitet som `live_entity_set` sätter. Ett som säger om något s
 | `damage_cooldown` | 80 | Hur många tickar till en levande entitet bara tar den skada som överstiger det som senast skadade den, `damageCooldownTime`: det räknas så länge talet är över 10. |
 | `needs_sync` | 81 | Om dess plats och rörelse skickas vid nästa uppdatering, `needsSync`, även om det inte är dags för det än. |
 | `fishing_max_distance` | 82 | Hur långt från fiskaren den här fiskekroken får vara, i block, över 0 och upp till 512. Den börjar på 32. Den nya gränsen kontrolleras vid nästa tick eller när linan vevas in. |
+| `air_drag` | 83 | Skrivskyddat. Andelen av den lodräta hastigheten som behålls i luften, inklusive den aktuella justeringen av luftmotstånd för levande varelser. |
+| `default_gravity` | 84 | Skrivskyddat. Tyngdaccelerationen i block per tick i kvadrat, även när tyngdkraften är avstängd. Aktuella attributmodifierare och det lägre värdet för en gruvvagn i vatten räknas med. |
+| `gravity` | 85 | Skrivskyddat. Samma tal, eller 0 så länge tyngdkraften är avstängd. Effekter som långsamt fall räknas inte med. |
 
 ### LiveSlot
 
@@ -1116,6 +1131,48 @@ Varför en spelare lämnade servern.
 | `transferred` | 5 | Porten släppte vidare spelaren till en annan server. |
 | `replaced` | 6 | Samma konto loggade in igen, här eller på en annan server i nätverket. |
 | `idle` | 7 | Spelaren var inaktiv längre än servern tillåter. |
+
+### FishingHookProgress
+
+En förändring medan fiskekroken flyter i vattnet. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `lured` | 0 | En fisk börjar närma sig kroken. |
+| `bite` | 1 | En fisk nappar. Spelaren kan veva in den. |
+| `missed` | 2 | Fisken släppte taget innan spelaren vevade in den. |
+
+### HealSource
+
+Vad som återställer hälsan i `entity_heal`. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten ger entiteten hälsa tillbaka. |
+| `passive` | 1 | En mobb återfår hälsa på egen hand. |
+| `wither_spawn` | 2 | En wither återfår hälsa när den dyker upp. |
+| `instant_effect` | 3 | En omedelbar effekt återställer hälsan. |
+| `peaceful` | 4 | En spelare återfår hälsa för att svårighetsgraden är inställd på Fridfull. |
+| `food` | 5 | En spelare återfår hälsa genom mat eller mättnad. |
+| `interaction` | 6 | En spelare matar eller reparerar en mobb. |
+| `wither_skull` | 7 | En witherskalle dödar en entitet och ger skytten hälsa tillbaka. |
+
+### LiveExplodeFlag
+
+Det som `flags` i `live_explode_with_source` består av. Senare versioner kan lägga till fler.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `include_source` | 1 | Explosionen kan också skada och knuffa undan källan. Vanliga skyddsregler gäller. |
+
+### PauseHold
+
+De två särskilda värdena för `ticks` i `server_pause_hold`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `release` | 0 | Återkallar den här pluginens begäran. |
+| `until_released` | 4294967295 | Gäller tills pluginen återkallar den. |
 
 ## Layouter {#layouts}
 
@@ -1917,7 +1974,7 @@ Det `data_folder_stat` hittade. 24 byte, justerat till 8.
 
 ### GameEventInfo
 
-Hur servern meddelar lyssnare om en inbyggd spelhändelse. 8 byte, justerat till 4.
+Hur servern meddelar lyssnare om en spelhändelse. 8 byte, justerat till 4.
 
 | Fält | Typ | Förskjutning | Betydelse |
 | --- | --- | --- | --- |

@@ -78,6 +78,7 @@ A net call runs for every packet its client sends. It runs on the plugin's budge
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` needs no capability. The [reference](api/net.md) gives the capability of each connection and frame call a protocol translator uses.
 
@@ -188,19 +189,49 @@ From a net call, it goes to the call's own connection, in the connection's curre
 
 ### Drawing on a map
 
-Use `calcite.maps` to send one connection a rectangle of pixels. Sending needs `raw_packets` and protocol 779. Decorations and saved map data stay intact. Later server updates can cover the drawing. `filled_map(id)` makes an item for an existing ID. `map_id(ctx, item)` reads it. Take the scale and lock flag from `live_map` in a live instance.
+Use `calcite.maps` to send one connection a rectangle of pixels. Sending needs `raw_packets` and protocol 779. `Patch.send` always preserves markers. The saved map stays intact. Later server updates can cover the drawing. `filled_map(id)` makes an item for an existing ID. `map_id(ctx, item)` reads it. Take the scale and lock flag from `live_map` in a live instance.
+
+Use `send_markers` for markers alone. For a single update with pixels, pass `markers: list` to `Patch.send_with_markers`. Either list replaces every marker this viewer sees on that map, including server markers. An empty list clears them. Later map updates can replace them again. Use `live_map_mark` for a saved mark.
+
+`MarkerKind.named` accepts the 40 vanilla keys that `marker_names()` returns as a `List<String>`. The `x` and `y` of a `Marker` are half pixels from the center, from -128 to 127. Positive `x` points right and positive `y` points down. On each axis, canvas pixel `p` maps to marker coordinate `2 * p - 128`. `rotation` is 0–15 in sixteenths of a turn. An optional `label` is plain text. The SDK accepts up to 256 markers and 65,535 bytes of modified UTF-8 across their labels. Invalid input returns `bad_argument` before any part of the update is sent.
 
 Keep a `Canvas` for each distinct view. `Canvas.new()` starts transparent. `Canvas.new(base)` takes 16,384 bytes in row order. `put` and `fill` take `none` to reveal the base. Bytes 0–3 draw transparent and 248–255 are invalid. `draw` checks the whole source before clipping to coordinates 0–127. `packed` combines a block’s `map_color` with a shade from 0 to 3. For RGB matching, pass your 244 colors for bytes 4–247 in order to `Palette.from_rgb`. `nearest` checks up to 244 colors and returns 0 for alpha below 128.
 
+If you have the high shade of each base, give `Palette.from_bases` 61 values in `0xRRGGBB` format, in order from base 1 to 61. It derives all four shades. For `0xAARRGGBB` pixels, `nearest_argb`, `pack_argb` and `draw_argb` use the same fixed RGB weights as `nearest` by default (`ColorMatch.Fixed`). Choose `ColorMatch.RedMean` to adjust the red and blue weights by the average red value of each pair. Ties go to the lower byte.
+
+Even with caching, converting a detailed 128 by 128 image with many distinct colors can exceed your plugin's budget for one tick. Convert it in `on_load` if you can keep the result, or convert it in strips over several ticks.
+
+Both bulk operations accept up to 16,384 pixels. Drawing requires positive dimensions and exactly one pixel per position in row order, even outside the canvas. Alpha below 128 hides the base with byte 0. `Palette.argb` and `Patch.argb` export bytes 0–3 as zero and opaque colors with alpha 255. The preview below puts an 8 by 8 icon in the center of a full map.
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 
@@ -229,7 +260,11 @@ A net call can't touch the world. To act on a payload in the game, a handler get
 
 ## Configuration tasks
 
-`config_task_register(name)` registers a task at load. Every connection queues the plugin tasks as it enters configuration, runs them in the order they were registered once the server's registries are synced with the client, and doesn't finish configuration until each is finished.
+`config_task_register(name)` registers a task at load. On login, the connection runs all registered tasks in order after registry sync and waits for each to finish.
+
+To repeat one task for a player already in play, call `player_reconfigure(player, task)` from the player's region or server scope with both `player_admin` and `modded_clients`. Use a task your plugin registered. Success queues a request, and the task's own call tells you it went ahead. A busy player gives `conflict`: one asleep, in a menu, with items on the cursor or in the crafting grid, or still settling after joining or a teleport. Ask again a little later. A client that a plugin translates or that came through a gateway gives `unsupported`, and so does any request while the server records or replays. The tick barrier can still drop a request, when the player got busy in the same tick, another plugin asked first, or the server is stopping, restarting or switching registries.
+
+The player stays in the world and other connections can join. After the client acknowledges the switch and syncs registries, only the chosen task runs. You can remember an earlier visit with `connection_state_write` and `connection_state_read`. Answer with `config_task_finish` in the task callback. Accepting starts the final client handshake. Refusal, failure, disabling or replacing the owner, or taking over 30 seconds for the whole exchange disconnects the player. The usual client acknowledgement deadlines still apply. Until then the player can't act but can still be hurt, so pick a safe moment.
 
 A task starts as a `CALL_KIND_CONFIG_TASK` call in the net scope, whose target is the task's handle and whose input is the channels the client has announced so far, joined by NUL bytes. The task can finish in that call, or wait for the client: while it waits, each payload the client sends on one of the plugin's channels comes to the task as another call, whose input is the channel name as a protocol string (its length as a VarInt, then UTF-8), then the payload.
 
