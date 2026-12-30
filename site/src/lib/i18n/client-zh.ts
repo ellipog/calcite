@@ -119,6 +119,7 @@ export const CLIENT_ZH: ClientDict = {
 		language: '语言',
 		chooseLanguage: '选择语言',
 		suggestedLanguage: '推荐',
+		darkTheme: '深色主题',
 	},
 	code: {
 		copy: '复制',

@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | ワールド。 |
-| `particle` | `bytes` | パーティクルの名前なしバイナリ NBT コンパウンド。`type` とオプションで、`/particle` が読むものと同じです。 |
+| `particle` | `bytes` | パーティクルの名前なしバイナリ NBT コンパウンド。`type` とオプションで、`/particle` が読むものと同じです。API 1.97 以降、振動の `destination` にはエンティティも指定できます。古いサーバーは `bad_argument` で拒否します。 |
 | `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
 | `spread` | [`layout:Vec3`](types.md#vec3) | 各軸方向の広がり。 |
 | `speed` | `f32` | パーティクルの速さ。 |
@@ -440,7 +440,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 
 ## live_game_event
 
-スカルクセンサーなどのリスナーにゲームイベントを知らせます。
+スカルクセンサーなどのリスナーに、ゲームまたはプラグインのゲームイベントを知らせます。サーバーが知らないイベントや通知の設定がないイベントには `not_found`、ワールドのブロックデータの準備ができる前は `wrong_phase` を返します。チャンクが読み込まれていない場所では成功しますが、誰にも届きません。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2671,3 +2671,147 @@ int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t wid
 | `grid` | `bytes` | 行ごとに並べたスタック。それぞれ長さをリトルエンディアンの `u32` で前に付けます。 |
 
 結果: `bytes`. UTF-8 のレシピ ID、完成品のスタック、クラフト後の元の各マスのスタックが順に並びます。続いて、マスに収まらなかったものの数がリトルエンディアンの `u32` で、そのそれぞれのスロットがリトルエンディアンの `u32` で、続けてそのスタックがスロット順に並びます。ID と各スタックの先頭にはバイト長をリトルエンディアンの `u32` で付けます。今後のバージョンで末尾に追加される可能性があるため、それ以降は無視してください。
+
+## live_item_info
+
+アイテムの既定のコンポーネントが示さない情報を、バニラのアイテムでもプラグインのアイテムでも読みます。設置するブロックと、コンテナアイテムに入るかどうかです。シュルカーボックスは入りません。プラグインのアイテムも、定義の `can_fit_inside_container` でそう指定した場合や、ブロックの `template` がシュルカーボックスの場合は入りません。クラフトの後に残るアイテムは `item_crafting_remainder` で分かります。空気には `bad_argument`、不明または廃止されたアイテムには `not_found`、サーバーの準備ができていない間は `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | `u32` | アイテムの実行時 ID。 |
+
+結果: `bytes`. 名前のないバイナリ NBT のコンパウンド。`block`（Long）は設置するブロックの `registry_entry` ハンドルで、設置しないアイテムにはありません。`can_fit_inside_container`（Byte、0 か 1）は、シュルカーボックスやバンドルに入るかどうかです。後のバージョンでキーが増えることがあります。
+
+## live_fluid_info
+
+液体の性質を読みます。水、溶岩、プラグインの液体に使えます。`world` を渡すと、そのワールドでの流れ方を返します。ネザーのように溶岩が速く流れるディメンションでは、溶岩はより速く、より遠くまで流れます。2 つの水源や溶岩源が 3 つ目を作るかどうかはゲームルールで決まります。0 を渡すと、オーバーワールドでルールが既定値の場合の値を返します。プラグインの液体はどのワールドでも同じです。`minecraft:empty` には `bad_argument`、不明または廃止された液体には `not_found`、読み込まれていないワールドには `stale_handle`、サーバーの準備ができていない間は `unsupported` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 液体が流れるワールド。0 なら既定値です。 ヌルハンドルを指定できます。 |
+| `fluid` | `u32` | 液体の実行時 ID。 |
+
+結果: `bytes`. 名前のないバイナリ NBT のコンパウンド。`translation_key`（String）はクライアントが名前の翻訳に使うキー、`block` と `bucket`（Long）はブロックとバケツのアイテムの `registry_entry` ハンドルで、なければ省かれます。`tick_rate`（Int）は 1 段ごとのティック数、`spread`（Int）は平地で流れるブロック数、`slope_distance`（Int）は下り口を探す距離、`source_conversion`（Byte、0 か 1）は 2 つの水源が 3 つ目を作るかどうか、`physics`（String）は `none`、`water`、`lava` のいずれか、`fall_distance`（Float）は中で動くたびに残る落下距離の割合です。後のバージョンでキーや `physics` の種類が増えることがあります。
+
+## live_sign_editor
+
+読み込み済みの看板の編集権を持つプレイヤーです。送信されたテキストには引き続きサーバーのチェックが適用されます。編集者がいない場合と看板が読み込まれていない場合は `not_found` です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 看板のあるワールド。 |
+| `x` | `i32` | ブロックの X 座標。 |
+| `y` | `i32` | ブロックの Y 座標。 |
+| `z` | `i32` | ブロックの Z 座標。 |
+
+結果: [`layout:Uuid`](types.md#uuid). 編集者の UUID。
+
+## live_sign_editor_set
+
+建築できる近くのプレイヤーのために看板を予約するか、予約を解除します。予約には両面が編集可能で、ハニカムで固定されていないことが必要です。保護や他の編集者との競合は `conflict`、拒否は `denied` です。0 を渡すと、だれの予約でも解除されます。先に `live_sign_editor` で自分のプレイヤーの予約か確認してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 看板のあるワールド。 |
+| `x` | `i32` | ブロックの X 座標。 |
+| `y` | `i32` | ブロックの Y 座標。 |
+| `z` | `i32` | ブロックの Z 座標。 |
+| `player` | [`handle:player`](README.md#handles) | このワールドでオンラインのプレイヤー。解除するには 0。 ヌルハンドルを指定できます。 |
+
+成功時は 0 を返します。
+
+## live_explode_with_source
+
+発生元を指定して爆発を起こします。他のプラグインは爆発をキャンセルしたり、威力を変えたり、ブロックを破壊対象から外したりできます。中心のチャンクは読み込み済みである必要があります。爆発した場合は true、爆発しなかった場合（たいていはキャンセルされたとき）は false を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `power` | `f32` | 0 から 128 までの威力。TNT は 4 です。 |
+| `fire` | `bool` | 火を残すかどうか。 |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | ブロックに与える影響。 |
+| `source` | [`handle:entity`](README.md#handles) | 爆発を起こしたエンティティ。 |
+| `damage` | `str` | ダメージタイプの ID。空なら爆発自身のもの。 |
+| `flags` | `u32` | `LiveExplodeFlag` のビット。ほかのビットは `bad_argument` になります。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score_triggerable
+
+スコアの保持者が `/trigger` を使えるか確認します。スコアがない場合、ロック中の場合、基準が異なる場合は false を返します。目的がなければ `not_found`、保持者名が空か、送信または保存できない長さなら `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `holder` | `str` | プレイヤー名またはその他のスコア保持者の名前。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score_set_triggerable
+
+保持者が `/trigger` を使えるかどうかが変わった場合に true を返します。スコアがなければ、解除では 0 で作成し、ロックでは何もしません。基準が `trigger` 以外なら `conflict`、目的がなければ `not_found`、保持者名が空か、送信または保存できない長さなら `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `holder` | `str` | プレイヤー名またはその他のスコア保持者の名前。 |
+| `triggerable` | `bool` | true で `/trigger` を 1 回許可し、false でスコアをロックします。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

@@ -445,7 +445,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 为 `natural` 声明 `minecraft:monster` 等生物类别，或为 `special` 声明 `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege` 或 `minecraft:wandering_trader`。两种操作均可返回二进制 NBT 列表（空列表阻止生成），或返回字节 `0` 交给原版。用 `provider_claim_ops` 启用 `caps`，即可覆盖类别的全局、区域或本地上限。声明 `minecraft:spawner` 或 `minecraft:trial_spawner` 后，可在周期或尝试到期时委托、跳过或替换 SpawnData。区块生成时的刷怪不在此范围内。
 
-请为 `spawner_minecart`（操作 6，API 1.96）单独声明 `minecraft:spawner_minecart`。每当刷怪周期到来时，服务器会在 `SpawnCount` 次尝试开始前调用一次。即使两辆矿车位于同一方块内，也可在此次调用中通过 `cart` 区分它们。该句柄不授予实体访问权限，请勿缓存。`world` 表示维度，`pos` 是矿车所在的方块坐标。返回字节 `0` 使用 `spawn_data`，返回字节 `1` 跳过所有尝试且不重置延迟，也可返回只在本周期有效的替代 SpawnData 复合标签。回复格式错误、实体类型未知或类型为玩家时，服务器会沿用原始数据。
+请为 `spawner_minecart`（操作 6，API 1.126）单独声明 `minecraft:spawner_minecart`。每当刷怪周期到来时，服务器会在 `SpawnCount` 次尝试开始前调用一次。即使两辆矿车位于同一方块内，也可在此次调用中通过 `cart` 区分它们。该句柄不授予实体访问权限，请勿缓存。`world` 表示维度，`pos` 是矿车所在的方块坐标。返回字节 `0` 使用 `spawn_data`，返回字节 `1` 跳过所有尝试且不重置延迟，也可返回只在本周期有效的替代 SpawnData 复合标签。回复格式错误、实体类型未知或类型为玩家时，服务器会沿用原始数据。
 
 为 `raid_wave` 认领 `minecraft:raid`。服务器选定方块后、抽取组成前调用一次。委托返回原版标记，而不是抽取的生物。跳过计作一波，下一波仍按正常倒计时。服务器按类型、难度、波次和额外波次状态的上限验证整个列表，包含服务器添加并安排骑乘的骑手。位置位于选定方块内，高度与原版一致。袭击状态、首领栏、征兆、队长、袭击者追踪和波次计数仍由服务器管理。
 

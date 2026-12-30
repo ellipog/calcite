@@ -445,7 +445,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 `natural` は `minecraft:monster` などのモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。`provider_claim_ops` で `caps` を有効にすると、分類ごとの全体、リージョン、ローカルの上限を上書きできます。`minecraft:spawner` または `minecraft:trial_spawner` を対象に、周期や試行を委譲、スキップ、または SpawnData を置換できます。チャンク生成時のスポーンは対象外です。
 
-`spawner_minecart`（操作 6、API 1.96）を使うには `minecraft:spawner_minecart` を個別に登録します。サーバーは周期が来ると `SpawnCount` 回の試行を始める前に一度だけ問い合わせます。`cart` は同じブロック内のトロッコも区別できる、この呼び出し用のハンドルです。エンティティへのアクセス権は付与されません。保存しないでください。`world` はディメンション、`pos` はトロッコがあるブロックを示します。バイト `0` は `spawn_data` を使い、`1` は待ち時間をリセットせず全試行をスキップします。SpawnData 複合タグを返すとその周期だけ置き換えます。応答が不正な場合や種類が不明またはプレイヤーの場合は元のデータを使います。
+`spawner_minecart`（操作 6、API 1.126）を使うには `minecraft:spawner_minecart` を個別に登録します。サーバーは周期が来ると `SpawnCount` 回の試行を始める前に一度だけ問い合わせます。`cart` は同じブロック内のトロッコも区別できる、この呼び出し用のハンドルです。エンティティへのアクセス権は付与されません。保存しないでください。`world` はディメンション、`pos` はトロッコがあるブロックを示します。バイト `0` は `spawn_data` を使い、`1` は待ち時間をリセットせず全試行をスキップします。SpawnData 複合タグを返すとその周期だけ置き換えます。応答が不正な場合や種類が不明またはプレイヤーの場合は元のデータを使います。
 
 `raid_wave` は `minecraft:raid` を対象にします。選んだブロックで構成を抽選する前に一度呼ばれます。委譲はモブではなくバニラのマーカーを返します。スキップは一ウェーブとして数え、通常のカウントダウンを維持します。追加して騎乗させる騎手も含め、種類、難易度、ウェーブ、ボーナスごとの上限でリスト全体を検証します。選んだブロック内で高さはバニラのままです。襲撃状態、ボスバー、不吉な予感、隊長、襲撃者とウェーブの管理はサーバーに残ります。
 

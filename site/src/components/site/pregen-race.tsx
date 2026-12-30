@@ -13,6 +13,7 @@ import { useLocale } from '@/components/locale-provider';
 import { PregenPlan } from '@/components/site/pregen-plan';
 import { Segmented, Switch } from '@/components/ui/form';
 import { threshold } from '@/lib/dither/bayer';
+import { live } from '@/lib/dither/ink';
 import { still } from '@/lib/dither/motion';
 import { hash } from '@/lib/brand/blocks';
 import { at, getBlurred, getWorld, WATER } from '@/lib/brand/terrain';
@@ -34,7 +35,6 @@ export interface RaceCopy {
 const P = DATA.packs, W = DATA.worldgen;
 const SIDE = Math.round(Math.sqrt(P.chunks)), TOTAL = SIDE * SIDE, REGION = 32, ACROSS = SIDE / REGION;
 const THREADS = P.calcite.map((r) => r.threads);
-const INK = 0xffd03818;
 const rate = (runs: readonly { threads: number; cps: number }[], n: number) => runs.find((r) => r.threads === n)!.cps;
 
 // When each chunk is made: the regions in rings out from the middle, and a region's chunks in an
@@ -117,7 +117,7 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 		const img = new ImageData(SIDE, SIDE), u32 = new Uint32Array(img.data.buffer);
 		// Reset reused canvases and notes immediately so toggling packs never leaves stale output.
 		if (!calm) {
-			for (let k = 0; k < TOTAL; k++) u32[k] = AHEAD[k] ? INK : 0;
+			for (let k = 0; k < TOTAL; k++) u32[k] = AHEAD[k] ? live().ink32 : 0;
 			for (let i = 0; i < cps.length; i++) {
 				const c = cvs.current[i], note = notes.current[i];
 				if (c) c.getContext('2d')!.putImageData(img, 0, 0);
@@ -136,7 +136,7 @@ export function PregenRace({ copy, packsLabel, className }: { copy: RaceCopy; pa
 				if (n < TOTAL) whole = false;
 				if (n === was[i] || !c) return;
 				was[i] = n;
-				for (let k = 0; k < TOTAL; k++) u32[k] = (ORDER[k] < n ? world![k] : AHEAD[k]) ? INK : 0;
+				for (let k = 0; k < TOTAL; k++) u32[k] = (ORDER[k] < n ? world![k] : AHEAD[k]) ? live().ink32 : 0;
 				c.getContext('2d')!.putImageData(img, 0, 0);
 				if (note) note.textContent = n < TOTAL ? tpl(copy.progress, { n: n.toLocaleString(intl), total: TOTAL.toLocaleString(intl) }) : tpl(copy.done, { total: TOTAL.toLocaleString(intl), s: (TOTAL / v).toLocaleString(intl, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) });
 			});
