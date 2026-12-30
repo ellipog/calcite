@@ -1673,3 +1673,22 @@ int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr,
 | `cache_only` | `bool` | Kontrollera bara cachen. Skicka ingen nätverksbegäran. |
 
 Resultat: `i64`. Det positiva nummer som uppslaget gav tillbaka.
+
+## player_advancement
+
+Läser hur långt spelaren har kommit i ett framsteg just nu. I ett liveanrop ingår det som anropet självt nyss har gett eller tagit tillbaka. Returnerar `bad_argument` för ett felaktigt id, `not_found` för ett okänt framsteg, `budget_exceeded` över 1 MiB och `unsupported` i ett anrop som inte når spelarens anslutning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `id` | `str` | Framstegets id. Namnrymden är som standard `minecraft`. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg utan namn med strängen `id`, byteflaggan `done` och listan `criteria`. Varje kriterium är en sammansatt tagg med strängen `name` och, om spelaren har det, long-värdet `obtained` i millisekunder sedan 1970 UTC. Spelet sparar hela sekunder, så millisekunderna är borta när läget har laddats på nytt. Senare versioner kan lägga till fält.

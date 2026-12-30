@@ -1673,3 +1673,22 @@ int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr,
 | `cache_only` | `bool` | Sprawdź tylko pamięć podręczną. Nie wysyłaj żądania sieciowego. |
 
 Wynik: `i64`. Dodatni numer zwrócony przez zapytanie.
+
+## player_advancement
+
+Odczytuje obecny stan gracza w jednym postępie. W wywołaniu na żywo obejmuje to, co samo wywołanie właśnie zaliczyło lub cofnęło. Zwraca `bad_argument` dla błędnie sformatowanego identyfikatora, `not_found` dla nieznanego postępu, `budget_exceeded` powyżej 1 MiB oraz `unsupported` w wywołaniu bez dostępu do połączenia gracza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `id` | `str` | Identyfikator postępu. Domyślna przestrzeń nazw to `minecraft`. |
+
+Wynik: `bytes`. Nienazwany tag złożony NBT z ciągiem znaków `id`, flagą bajtową `done` i listą `criteria`. Każde kryterium to tag złożony z ciągiem znaków `name` i, jeśli gracz je ma, wartością long `obtained` w milisekundach od 1970 roku UTC. Gra zapisuje pełne sekundy, więc milisekundy znikają po ponownym wczytaniu stanu. Późniejsze wersje mogą dodać pola.

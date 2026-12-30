@@ -465,6 +465,7 @@ Bruk `ArrowEdit` på vanlige piler og spektralpiler. Angi minst ett felt. `picku
 | `live_player_cooldown`, `live_player_using` | Nedkjølingen for et item, og det å holde inne bruk. |
 | `live_player_stack_cooldown` | Gruppen fra `use_cooldown` i stabelen, eller gjenstandens ID hvis gruppen mangler. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Gir et kriterium i en advancement, legger til i en statistikk, leser en. |
+| `live_player_revoke` | Tar tilbake et kriterium i en advancement, eller alle. [`calcite.advancements`](players.md#advancements) leser dem med tidspunkter. |
 | `live_player_stat_edit` | Rett en statistikkverdi uten å endre poengene. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om beskyttelsen rundt spawn, verdensgrensen og andre plugins' vern lar spilleren, eller noen som ikke er pålogget, endre en blokk, og om spillmodusen gjør det. |
 | `live_guarded` | Om andre plugins' vern lar pluginen selv endre det som er på en posisjon. |
@@ -641,6 +642,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` sjekker alle oppføringene før noen flyttes. Oppgi 1 til 256 forskjellige oppføringer. Bruk `none` som kilde for oppføringer uten lag eller som mål for å forlate laget. Endret lagtilhørighet eller serienummer gir `conflict`.
 
+`LiveTeam.names(ctx)` lister alle lag med API 1.171. `LiveTeam.all(ctx)` leser lag med navn som ikke er tomme og er innenfor grensen på 128 byte i UTF-8 for `live_team`. `key.add(ctx, holders)` setter så mange oppføringer du vil på laget og tar dem av lagene de var på. Er en av dem på et lag med lengre navn, flyttes ingen, og du får `budget_exceeded`. `key.take_off(ctx, holders)` fjerner dem som er på laget og lar resten være. Begge returnerer hvor mange oppføringer som ble flyttet. De flytter opptil 256 om gangen, så ved en feil kan noen alt være flyttet. `key.all_members(ctx)` leser et lag av en hvilken som helst størrelse, også over grensene til `members`.
+
 Lagnavn kan ha opptil 128 byte i UTF-8 og hver oppføring opptil 1 024. Et øyeblikksbilde eller en endring kan bruke 256 KiB. Medlemslisten kan ha opptil 4 096 oppføringer. Hver liste kan bruke 1 MiB. Overskrides en grense, gir kallet `budget_exceeded`. Større lag kan fortsatt endres og få flere medlemmer så lenge navnet, innstillingene og medlemmene tar opptil 1 MiB til sammen.
 
 ### Blokkeffekter {#block-effects}
@@ -686,6 +689,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 De direkte kallene bruker navnløse NBT-sammensetninger. En manglende poengsum gir null byte. `serial`, `value` og `expected` har typen `Int`. `criterion` er en streng. `slots` lister navnene på visningsplassene i ID-rekkefølge. `hearts`, `auto_update`, `read_only` og `locked` er `Byte`-flagg med verdien 0 eller 1. `title` og `label` er tekstkomponenter i lagringsformatet. Feltet `type` i `format` kan være `minecraft:blank`, `minecraft:fixed` med en komponent i `value` eller `minecraft:styled` med stilfelter. Senere versjoner kan legge til felter, plasser og formater. SDK-en gir deg et format den ikke kjenner, i `other_format`.
 
 Sett `clear_label` eller `clear_format` til `Byte` 1 og utelat det tilsvarende feltet. Tomme endringer, ukjente eller gjentatte nøkler, motstridende felter og feil typer gir `bad_argument`. Navn på mål og oppføringer må ha innhold. Hvert navn kan ha opptil 32 767 UTF-16-enheter og 65 535 byte i modifisert UTF-8. Et NBT-svar eller en endring på over 256 KiB eller med mer enn 64 nivåer gir `budget_exceeded`.
+
+API 1.171 kan liste resultattavlen, endre hva visningsplassene viser og fjerne et mål. Dette viser poengene bare i spillerlisten, tømmer sidefeltet og fjerner målene fra forrige runde:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` og `LiveObjective.all` dekker alle mål, eller bare dem med ett kriterium, for eksempel det `Statistic.criterion()` gir. `shown_in` finner målet på en plass. `show` setter et mål på en plass i stedet for det som var der, og `show_only` tar det også bort fra de andre. `DisplaySlot.TeamSidebar(color)` er sidefeltet for spillere på et lag med den fargen. Disse kallene returnerer false hvis ingenting ble endret. `remove` fjerner også målets poengsummer. Spillet tillater et mål med tomt navn, men ingen andre kall kan lese det, så bare `names` tar det med.
+
+`score_entries` lister alle oppføringer, `scores_of` leser alle poengsummene til én og `reset_scores` fjerner oppføringen med alle sammen. En oppføring blir stående etter at det siste målet dens er fjernet, til den nullstilles. De direkte kallene er `live_scoreboard_names` og `live_team_page`, med opptil 4 096 navn per side, `live_display_slot`, `live_objective_remove` og `live_entry_reset`.
 
 ### Merker på kart {#marks-on-maps}
 

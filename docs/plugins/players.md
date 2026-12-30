@@ -123,6 +123,7 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_experience(player)` | An `ExperienceStatus` with the committed `level`, bar fraction `progress` and stored `total` (`XpTotal`) when the callback began. Pending changes from `player_give_experience` are excluded. | `wrong_phase` if the snapshot is unavailable. `out_of_region`, `stale_handle`. |
 | `player_enchantment_seed(player)` | Reads the player's enchanting table seed at the start of the callback. | `wrong_phase` without a snapshot. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Whether the player completed an advancement such as `minecraft:story/root`. Only a known, incomplete advancement returns `false`. | `bad_argument` for an invalid ID, `not_found` for an unknown advancement. `wrong_phase` if the snapshot is unavailable. `out_of_region`, `stale_handle`. |
+| `player_advancement(player, id)` | The player's progress in one advancement, with the time of each criterion. `AdvancementProgress.read` decodes it: see [Advancements](#advancements). | `bad_argument`, `not_found`, `budget_exceeded`, `unsupported`, `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | The player's `Entity`, for `entity_snapshot`. Respawning, changing worlds or leaving makes it stale. | `unsupported` before the player's entity exists. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | The player's inventory, for this call. See [Inventories](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | The player's selected hotbar slot index, `0` through `8` (matching the hotbar slots of `player_inventory`). | `out_of_region`, `stale_handle`. |
@@ -163,6 +164,30 @@ pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiErr
 A missing `recipeBook` gives `none`. An empty book has two empty sets. `known` holds the recipes the player has learned and `highlighted` those still marked for display. Each keeps the saved order of namespaced IDs. A reload can leave IDs for removed recipes in either set. Knowing a recipe doesn't mean the player can craft it.
 
 The `open` and `filtering` flags on `crafting`, `furnace`, `blast_furnace` and `smoker` tell you whether each tab is open and whether the player selected the filter for craftable recipes.
+
+## Advancements
+
+`calcite.advancements` reads the advancements the server has loaded, after every data pack, and a player's progress in one of them. Use it in a region, server or live call with API 1.171.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.advancements.{Advancement, AdvancementProgress}
+
+pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
+    let goal = try Advancement.read(ctx, "minecraft:adventure/adventuring_time")
+    let progress = try AdvancementProgress.read(ctx, player, goal.id)
+    if progress.done { return String("Done") }
+    return "{progress.remaining().len()} of {goal.criteria.len()} criteria to go"
+}
+```
+
+`Advancement.ids(ctx)` lists the ID of every loaded advancement, including those of recipes. `Advancement.read` gives an advancement's `name` as chat shows it, its `criteria` and its place in the tree with `parent`, `root` and direct `children`. `requirements` has groups of criteria, and a player needs one criterion of each. `display` is `none` if the advancement is never shown. `root` is `none` if an ancestor isn't loaded.
+
+`AdvancementProgress.read` says in `done` whether the player has finished. `awarded()` and `remaining()` split the criteria, and `obtained(criterion)` gives the time in milliseconds since 1970 UTC. The game saves whole seconds, so the milliseconds are lost when the player rejoins or the data packs reload. Both results are copies. Read them again after a change.
+
+An unknown advancement gives `not_found` and a malformed ID `bad_argument`. A result over 1 MiB gives `budget_exceeded`, and a call that can't reach the server's data or the player's connection gives `unsupported`. The calls behind this are `advancement_list`, `advancement_info` and `player_advancement`.
+
+A native plugin can also change progress in its [live instance](live-instance.md#players). There `progress.award(ctx, criterion)` gives the player a criterion and `progress.revoke(ctx, criterion)` takes it back. Both return whether anything changed. Taking one back leaves rewards in place.
 
 ## Changing a player
 

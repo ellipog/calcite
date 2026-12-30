@@ -1673,3 +1673,22 @@ int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr,
 | `cache_only` | `bool` | Only check the cache. Never start a network request. |
 
 Result: `i64`. The positive number returned by the lookup.
+
+## player_advancement
+
+Reads the player's progress in one advancement as it is now. In a live call that includes what the call has just granted or taken back. Returns `bad_argument` for a malformed ID, `not_found` for an unknown advancement, `budget_exceeded` over 1 MiB and `unsupported` in a call that can't reach their connection.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 588 | 1.171 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `id` | `str` | The advancement ID. The namespace defaults to `minecraft`. |
+
+Result: `bytes`. An unnamed NBT compound with the string `id`, the byte flag `done` and the list `criteria`. Each criterion is a compound with the string `name` and, if the player has it, the long `obtained` in milliseconds since 1970 UTC. The game saves whole seconds, so the milliseconds are gone once the progress has been loaded again. Later versions can add fields.

@@ -465,6 +465,7 @@ Use `ArrowEdit` on ordinary and spectral arrows. Set at least one field. `pickup
 | `live_player_cooldown`, `live_player_using` | An item's cooldown, and holding down use. |
 | `live_player_stack_cooldown` | The stack's `use_cooldown` group, or its item ID when it has no group. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
+| `live_player_revoke` | Take back an advancement's criterion, or all of them. [`calcite.advancements`](players.md#advancements) reads them with their times. |
 | `live_player_stat_edit` | Correct a statistic without changing scores. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection, the world border and other plugins' guards let them, or someone who isn't online, change a block, and whether their game mode does. |
 | `live_guarded` | Whether other plugins' guards let the plugin itself change what's at a position. |
@@ -641,6 +642,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` checks all 1 to 256 distinct entries before moving any. Pass `none` as the source for unassigned entries or as the destination to leave. A changed membership or serial gives `conflict`.
 
+`LiveTeam.names(ctx)` lists every team with API 1.171. `LiveTeam.all(ctx)` reads the teams whose names aren't empty and fit the 128-byte UTF-8 limit of `live_team`. `key.add(ctx, holders)` puts any number of entries on the team, off the teams they were on. If one of them is on a team with a longer name, it moves nobody and gives `budget_exceeded`. `key.take_off(ctx, holders)` removes those who are on it and ignores the rest. Both return how many entries moved. They move up to 256 at a time, so an error can leave some moved. `key.all_members(ctx)` reads a team of any size, past the limits of `members`.
+
 Names can use 128 UTF-8 bytes and entries 1,024 each. A snapshot or edit can use 256 KiB. A roster read returns up to 4,096 entries. Each list can use 1 MiB. Going over a limit gives `budget_exceeded`. A larger team can still be edited and take more members, up to 1 MiB for its name, settings and members together.
 
 ### Block effects
@@ -686,6 +689,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 The raw calls use unnamed NBT compounds. A missing score returns zero bytes. `serial`, `value` and `expected` are `Int` fields. `criterion` is a string. `slots` lists slot names in ID order. `hearts`, `auto_update`, `read_only` and `locked` are `Byte` flags, 0 or 1. `title` and `label` are saved text components. The `type` in `format` is `minecraft:blank`, `minecraft:fixed` with a component in `value`, or `minecraft:styled` with style fields. Later versions can add fields, slots and formats. The SDK gives you a format it doesn't know in `other_format`.
 
 Set `clear_label` or `clear_format` to `Byte` 1 and omit the corresponding field. Empty edits, unknown or repeated keys, contradictory fields and wrong types give `bad_argument`. Objective and holder names must be nonempty and fit both 32,767 UTF-16 units and 65,535 modified UTF-8 bytes each. An NBT reply or edit over 256 KiB or nested more than 64 levels deep gives `budget_exceeded`.
+
+API 1.171 can list the scoreboard, change what its display slots show and remove an objective. This shows the points in the player list alone, empties the sidebar and removes the last round's objectives:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` and `LiveObjective.all` cover every objective, or only those with one criterion, such as the one `Statistic.criterion()` gives. `shown_in` finds the objective in a slot. `show` puts an objective in a slot in place of what was there, and `show_only` also takes it out of the others. `DisplaySlot.TeamSidebar(color)` is the sidebar for players on a team of that color. These calls return false if nothing changed. `remove` takes the objective's scores with it. The game allows an objective with an empty name, but no other call can read it, so only `names` includes it.
+
+`score_entries` lists every entry, `scores_of` reads all scores of one and `reset_scores` drops the entry with all of them. An entry whose last objective was removed stays listed until it's reset. The raw calls are `live_scoreboard_names` and `live_team_page`, with up to 4,096 names a page, `live_display_slot`, `live_objective_remove` and `live_entry_reset`.
 
 ### Marks on maps
 

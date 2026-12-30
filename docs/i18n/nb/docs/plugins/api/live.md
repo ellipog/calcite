@@ -3629,3 +3629,119 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | Om det bare skal oppgis hvor mye som ville blitt flyttet. |
 
 Resultat: `i64`. Mengden som ble flyttet, eller ville blitt flyttet med `simulate`: antall gjenstander, droplets av en væske eller energienheter.
+
+## live_player_revoke
+
+Tar et kriterium i et advancement tilbake fra en spiller. Returnerer om spilleren hadde det. Det advancementet ga, blir værende. Returnerer `bad_argument` ved ugyldig ID og `not_found` ved ukjent advancement eller kriterium.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `advancement` | `str` | ID-en til advancementet. |
+| `criterion` | `str` | Kriteriet, eller ingenting for alle. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_scoreboard_names
+
+Lister navn på hovedresultattavlen i spillets rekkefølge. Les alle sidene i ett kall. En ukjent type gir `bad_argument`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `kind` | `u32` | 1 målene, 2 lagene, 3 oppføringene resultattavlen holder poengsummer for. |
+| `offset` | `u32` | Hvor mange navn som skal hoppes over. Begynn på 0 og legg til lengden på hver side. |
+
+Resultat: `bytes`. En navnløs NBT-liste med opptil 4 096 strenger og 1 MiB. Null byte ved slutten.
+
+## live_display_slot
+
+Viser et mål på en visningsplass eller tømmer plassen. Returnerer true hvis plassen ble endret. En ukjent plass gir `bad_argument`, et manglende mål `not_found` og et erstattet mål `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `slot` | `str` | `list`, `sidebar`, `below_name` eller `sidebar.team.` med en lagfarge, for eksempel `sidebar.team.red`. |
+| `objective` | `str` | Målets navn, eller en tom streng for å tømme plassen. |
+| `serial` | `i32` | Serienummeret fra `live_objective`, eller 0 for et tomt navn. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_objective_remove
+
+Fjerner et mål med poengsummene og tar det bort fra alle visningsplasser. Et manglende mål gir `not_found` og et erstattet mål `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `serial` | `i32` | Serienummeret fra `live_objective`. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_team_page
+
+Leser en side med medlemmene på et lag, også når laget er over grensene til `live_team_members`. Et manglende lag gir `not_found`, og et annet serienummer gir `conflict`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `name` | `str` | Det nøyaktige lagnavnet. Det kan ikke være tomt. Mer enn 128 byte i UTF-8 gir `budget_exceeded`. |
+| `serial` | `i32` | Det positive serienummeret fra øyeblikksbildet. Det gjelder bare til serveren starter på nytt. |
+| `offset` | `u32` | Hvor mange navn som skal hoppes over. Begynn på 0 og legg til lengden på hver side. |
+
+Resultat: `bytes`. En navnløs NBT-liste med opptil 4 096 strenger og 1 MiB. Null byte ved slutten.
+
+## live_entry_reset
+
+Fjerner en oppføring fra hovedresultattavlen med alle poengsummene, også skrivebeskyttede. Returnerer true hvis tavlen hadde oppføringen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `holder` | `str` | Det nøyaktige navnet på oppføringen. |
+
+Returnerer 1 for ja og 0 for nei.
