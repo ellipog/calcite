@@ -16,7 +16,7 @@ module rig.mob_ai_bench
 //     calx run --release src/rig/mob_ai_bench.calx -- --build remover --into DIR/remover
 //     calx run --release src/rig/mob_ai_bench.calx -- --build sensor --wasm --into DIR/sensor
 //     calx run --release src/rig/mob_ai_bench.calx -- [--plugins DIR/idle] [--runs 5] [--csv FILE]
-//         [--areas 4] [--workers 8] [--wasm] [--serial]
+//         [--areas 4] [--workers 8] [--schedule workers] [--wasm] [--serial]
 //
 // `--build` builds a plugin folder against this checkout's `plugins/sdk`, for Wasmtime with
 // `--wasm`; `herd` needs an SDK with `mob_ai`, `getter`, `reader` and `sensor` one with its block
@@ -28,10 +28,12 @@ module rig.mob_ai_bench
 // mobs' turns, and each turn takes what its call came to (CAL-1801); `--serial` runs each in its
 // turn instead. How many turns took a call run ahead is given beside the calls.
 //
-// `--areas` above 1 puts the mobs in that many areas, each around a spectator player and far
-// enough apart to be an entity region of its own, whose entities tick on worker threads side by
-// side, `--workers` of them, where their types allow it: a type with a plugin goal ticks on the
-// server's thread alone.
+// With several areas each has a spectator. Choose the order of entity turns
+// with `--schedule`. Whole and regions keep one pass, with regional updates
+// off and on. Split runs turns by owner on the tick thread. Direct and workers
+// both run regional updates and split turns. They differ only in where the
+// ready mob turns run, on the tick thread or on the pool. Wave width counts
+// turns ready together, even on one thread. See bench/README.md.
 //
 // `--rough` gives the field the bumps, plants, slabs and leaves of a normal world's ground, which the
 // mobs walk over, where a flat world's own chunks have ways of their own (CAL-2849).
@@ -39,8 +41,8 @@ module rig.mob_ai_bench
 // `--hunted` puts a player in survival, whom nothing harms, on a pillar in the middle of the field,
 // for the zombies and skeletons to hunt, and `--villagers` that many villagers at its edge, whom
 // the zombies look for. `--digest` runs 20 more ticks after the timed ones with the entity trace on
-// and prints a hash of it, every mob's place, motion, controls, path, memories and target: two
-// builds that print the same one ran the same mobs (CAL-2665).
+// and hashes every mob's place, motion, controls, path, memories and target during those
+// 20 ticks (CAL-2665). Compare the same schedule at different worker counts.
 
 import calcite.{plugin_settings}
 import java.properties.{Properties}
@@ -58,7 +60,7 @@ import std.fs.{append_text, copy_dir_all, current_dir, make_dir_all, remove_dir_
 import std.hash.{sha256}
 import std.net.{Net}
 import std.path.{join}
-import std.pool.{set_workers}
+import std.pool.{set_workers, workers}
 import std.process.{Command, exit}
 import std.time.{Instant}
 import test.support.hostile.{Rig, Vanilla, load_vanilla_data, new_server, stopped}
@@ -136,7 +138,7 @@ fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
 const GOALED_FLAGS: str = "GOAL_SELECTOR_GOALS, 5, 1, false"
 const TARGETER_FLAGS: str = "GOAL_SELECTOR_GOALS, 5, 9, false"
 
-// Takes the zombies' `RandomLookAroundGoal` out, which leaves them on worker threads (CAL-1853).
+// Removes the zombies' `RandomLookAroundGoal` without adding a plugin goal (CAL-1853).
 const REMOVER: str = #"
 import calcite.abi
 import calcite.{GOAL_SELECTOR_GOALS}
@@ -228,6 +230,8 @@ struct Args {
     label: String = ""
     /// Forceloaded areas the mobs are shared out over, each a region of its own.
     areas: i64 = 1
+    /// Whole, regions, split, direct or workers. Auto uses whole in one area and split in several.
+    schedule: String = "auto"
     /// Worker threads, or 0 for the default.
     workers: i64 = 0
     /// Build, or load, the plugins for Wasmtime.
@@ -336,8 +340,7 @@ fn build(kind: String, into: String, wasm: bool) {
 }
 
 // What one run's plugins did: their calls, the time those took in milliseconds, and the `sense`
-// calls their turns took from running ahead; and the most mob turns the overworld ran side by
-// side on workers in the last warmup tick.
+// calls their turns took from running ahead, and the widest wave of ready mob turns.
 struct Calls {
     made: i64 = 0
     busy_ms: f64 = 0.0
@@ -349,7 +352,6 @@ struct Calls {
 // Blocks between one area's centre and the next's.
 const AREA_SPACING: i64 = 768
 
-// One run: each timed tick's time in milliseconds, and the plugins' calls.
 // Ground as a normal world has it, `half` blocks each way of the middle: a fifth of it a block higher,
 // some of that a slab or leaves, and a third of the rest under plants. The chunks around are no longer
 // the flat world's own, which moves are swept over in a way of their own (CAL-2849).
@@ -370,13 +372,45 @@ fn roughen(rig: mut Rig, half: i64) {
     rig.tick()
 }
 
-fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Calls) {
+// Keep existing invocations comparable. Only the benchmark opts in to split turns.
+fn schedule(name: String, areas: i64) -> String? {
+    if name == "auto" { return some(if areas > 1 { String("split") } else { String("whole") }) }
+    if name == "whole" or name == "regions" or (areas > 1 and (name == "workers" or name == "direct" or name == "split")) {
+        return some(name.copy())
+    }
+    return none
+}
+
+@test
+fn schedules_select_the_order_of_turns() {
+    assert(schedule("auto", 1)! == "whole")
+    assert(schedule("auto", 4)! == "split")
+    assert(schedule("whole", 4)! == "whole")
+    assert(schedule("regions", 1)! == "regions")
+    assert(schedule("regions", 4)! == "regions")
+    assert(schedule("split", 4)! == "split")
+    assert(schedule("direct", 4)! == "direct")
+    assert(schedule("direct", 1) == none)
+    assert(schedule("workers", 4)! == "workers")
+    assert(schedule("workers", 1) == none)
+    assert(schedule("split", 1) == none)
+    assert(schedule("other", 4) == none)
+}
+
+// One run gives each timed tick's duration in milliseconds and the plugin calls.
+fn one_run(args: Args, mode: String, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Calls) {
     let net = Net.new()!
     let server = new_server(v, net, rsa, join(dir.copy(), "world"))
     // Players join only where there are several areas.
     let port = if args.areas > 1 or args.hunted { server.listen("127.0.0.1", 0)! } else { 0u16 }
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
-    if args.areas > 1 { rig.server.split_entities_for_test() }
+    if mode == "regions" {
+        assert(rig.server.use_parallel_regions(true))
+    } else if mode == "split" {
+        rig.server.split_entities_for_test()
+    } else if mode == "workers" or mode == "direct" {
+        rig.server.enable_live_actors(mode == "direct")
+    }
     let expected = expected_plugins()
     if not args.plugins.is_empty() {
         // A library binds to one host in a process, so each run loads a copy of its own.
@@ -473,10 +507,7 @@ fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Call
     for _ in 0..args.warmup {
         rig.tick()
     }
-    let width = rig.server.mob_turn_width(0)
-    if areas and width < 2 and args.plugins.is_empty() {
-        die("mob-ai: {args.areas} areas ran {width} mob turns side by side")
-    }
+    var width = 0usize
     var times = List<f64>()
     for _ in 0..args.ticks {
         rig.now += 50000000
@@ -484,7 +515,11 @@ fn one_run(args: Args, v: Vanilla, rsa: RsaKey, dir: String) -> (List<f64>, Call
         rig.server.tick(rig.now)
         let end = unsafe { Instant.now() }
         times.push(ms(end, start))
+        width = width.max(rig.server.mob_turn_width(0))
         rig.drain()
+    }
+    if mode != "whole" and mode != "regions" and width < 2 and args.plugins.is_empty() {
+        die("mob-ai: {args.areas} areas gave a maximum mob wave width of {width}")
     }
     var digest = String()
     if args.digest {
@@ -524,6 +559,7 @@ pub fn main() {
     if args.areas > 1 and (args.hunted or args.villagers > 0) {
         die("mob-ai: --hunted and --villagers take one area")
     }
+    let mode = schedule(args.schedule, args.areas) ?? die("mob-ai: --schedule takes auto, whole, regions, split, direct or workers. Split, direct and workers need several areas.")
     if args.workers > 0 {
         set_workers(usize.wrap(args.workers))
     }
@@ -533,10 +569,12 @@ pub fn main() {
     var p99s = List<f64>()
     var per_call = List<f64>()
     var calls = 0i64
-    println("run  MSPT mean  MSPT p99  plugin calls  us a call  side by side  sensed ahead")
+    let pool = unsafe { workers() }
+    println("entity schedule {mode}, {args.areas} areas, {pool} workers")
+    println("run  MSPT mean  MSPT p99  plugin calls  us a call    wave width  sensed ahead")
     for r in 0..args.runs {
         let dir = temp_dir()!
-        let (times, run_calls) = one_run(args, v, rsa, dir.copy())
+        let (times, run_calls) = one_run(args, mode, v, rsa, dir.copy())
         let made = run_calls.made
         let us = if made > 0 { run_calls.busy_ms * 1000.0 / f64.nearest(made) } else { 0.0 }
         match remove_dir_all(dir.copy()) {
