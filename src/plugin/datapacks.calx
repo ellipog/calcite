@@ -17,7 +17,7 @@ import plugin.notices.{why}
 import plugin.reload.{Held, MADE_FOLDER, lock_folder}
 import server.log.{Entry}
 import std.bytes.{hex}
-import std.fs.{FsError, Kind, is_dir, is_file, kind, make_dir, make_dir_all, read, write}
+import std.fs.{FsError, Kind, kind, make_dir, make_dir_all, read, write}
 import std.hash.{sha256}
 import std.path.{join, parent_dir}
 import storage.symlinks.{listed, resolve}
@@ -30,6 +30,8 @@ pub struct Found {
     /// Of the folders in the plugin cache that hold made packs, for `PluginHost.made_packs` to keep while
     /// the packs are used.
     pub locks: List<Held> = []
+    /// The plugins whose added files aren't in `packs`.
+    pub left_out: List<String> = []
 }
 
 /// Whether `name` can be a data pack's namespace, as vanilla's `Identifier` allows: lowercase
@@ -92,6 +94,15 @@ fn add_pack(out: mut Found, id: String, root: String, data: String) {
     out.packs.push(PluginPack { plugin: id.copy(), root: root.copy() })
 }
 
+/// `find_packs` for the packs the server uses from now on: they stay as they are while `host` lives, and
+/// a world made with files that are left out isn't gone on with (D3018).
+pub fn use_packs(host: mut PluginHost) -> (List<PluginPack>, List<String>) {
+    let found = find_packs(host)
+    host.made_packs = found.locks
+    for i in 0..host.plugins.len() { host.plugins[i].pack_left_out = found.left_out.contains(host.plugins[i].manifest.id) }
+    return (found.packs, found.problems)
+}
+
 /// Only successful loads enter load_order. A plugin can since have been disabled.
 pub fn find_packs(host: PluginHost) -> Found {
     var out = Found { packs: [], problems: [] }
@@ -103,6 +114,7 @@ pub fn find_packs(host: PluginHost) -> Found {
         } else if host.plugins[i].trusted or not host.settings.require_trusted {
             made_pack(mut out, host, i, id)
         } else {
+            out.left_out.push(id.copy())
             out.problems.push("plugin {id} isn't trusted, so the data pack files it made are left out")
             shipped_pack(mut out, host, i, id)
         }
@@ -128,14 +140,20 @@ fn made_pack(out: mut Found, host: PluginHost, i: usize, id: String) {
     shipped_pack(mut shipped, host, i, id)
     let refused = shipped.packs.is_empty() and not shipped.problems.is_empty()
     out.problems.extend(shipped.problems)
-    if refused { return }
+    if refused {
+        out.left_out.push(id.copy())
+        return
+    }
     let from: String? = if shipped.packs.is_empty() { none } else { some(shipped.packs[0].root.copy()) }
     match make_pack(host.settings.cache, id, from, host.plugins[i].pack_files) {
         ok((root, lock)) => {
             out.packs.push(PluginPack { plugin: id.copy(), root: root.copy() })
             out.locks.push(lock)
         },
-        err(e) => out.problems.push("plugin {id}'s data pack is left out: {e}"),
+        err(e) => {
+            out.left_out.push(id.copy())
+            out.problems.push("plugin {id}'s data pack is left out: {e}")
+        },
     }
 }
 
@@ -151,7 +169,7 @@ fn pack_with(id: String, from: String?, added: Map<String, List<u8>>) -> Map<Str
     if let root = from {
         try read_folder(mut files, resolve(root, String("data")), String("data"))
         let meta = resolve(root, String(PACK_META))
-        if is_file(meta.copy()) {
+        if try has(meta, Kind.File) {
             let bytes = match read(meta.copy()) { ok(b) => b, err(e) => fail "{meta}: {e}" }
             // What's wrong with it is said as the packs are found.
             var logs = List<Entry>()
@@ -160,7 +178,7 @@ fn pack_with(id: String, from: String?, added: Map<String, List<u8>>) -> Map<Str
         }
         for overlay in overlays {
             let folder = resolve(root, overlay)
-            if is_dir(folder.copy()) { try read_folder(mut files, folder, overlay) }
+            if try has(folder, Kind.Dir) { try read_folder(mut files, folder, overlay) }
         }
     }
     var folders = Set<String>()
@@ -174,6 +192,15 @@ fn pack_with(id: String, from: String?, added: Map<String, List<u8>>) -> Map<Str
         files.insert(path.copy(), bytes.copy())
     }
     return files
+}
+
+// Whether there's a `what` at `path`, which may be missing but not a link or anything else.
+fn has(path: String, what: Kind) -> bool ! String {
+    return match kind(path.copy()) {
+        ok(none) => false,
+        ok(some(k)) => if k == what { true } else { fail "{path} is a link or of another kind, and a plugin that adds files can't have one in its pack" },
+        err(e) => fail "{path}: {e}",
+    }
 }
 
 // The files under `folder`, by `name` and their path in it. A link could lead anywhere, so none is
