@@ -7,7 +7,7 @@ description: Zasady działania API wtyczek Calcite, w tym konwencja wywołań, w
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Wersja 1.137 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Wersja 1.138 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne korzystają z niego przez tablicę funkcji hosta przekazaną do `calcite_v1_bind`. Wtyczki WASM importują te same funkcje z modułu `calcite_v1`. Argumentami są wyłącznie proste wartości języka C i WASM: liczby całkowite i zmiennoprzecinkowe, 64-bitowe uchwyty, token kontekstu oraz pary złożone ze wskaźnika do pamięci własnej wtyczki i długości danych.
 
@@ -83,12 +83,12 @@ Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne kor
 | `conflict` | -12 | Nazwa, ID lub cel dostawcy działającego na wyłączność są już zajęte przez inną wtyczkę. |
 | `bad_utf8` | -13 | Argument tekstowy nie jest poprawnym ciągiem UTF-8. |
 | `bad_layout` | -14 | Długość bufora danych zbiorczych nie odpowiada układowi danych lub nie można zdekodować bajtów NBT. |
-| `budget_exceeded` | -15 | Wtyczka przekroczyła przydzielony jej budżet na tick lub generowanie świata, więc host przerwał wywołanie. |
+| `budget_exceeded` | -15 | Wtyczka przekroczyła przydzielony jej budżet na tick lub generowanie świata, więc host przerwał wywołanie. Zwraca to również wywołanie dotyczące pojemnika lub magazynu innej wtyczki, gdy wyczerpał się na to czas w ticku: tamta wtyczka nie została zapytana, a wywołujący działa dalej. |
 | `protocol_mismatch` | -16 | Wywołanie powiązane z konkretną wersją protokołu nie jest zgodne z wersją używaną przez serwer lub z zakresem `protocol` zadeklarowanym przez wtyczkę. |
 | `io_error` | -17 | Operacja asynchroniczna nie powiodła się z przyczyn niezależnych od wtyczki. Błąd wystąpił w sieci, na dysku lub w bazie danych. |
 | `pending` | -18 | Operacja asynchroniczna jeszcze się nie zakończyła. |
 | `internal` | -19 | Po stronie hosta wystąpił błąd, którego wtyczka nie może naprawić. Host zapisuje szczegóły w dzienniku. |
-| `service_failed` | -20 | Podczas obsługi żądania przez usługę wywołaną za pomocą `service_call` lub dostawcę wywołanego za pomocą `provider_call_next` wystąpił błąd typu panic lub trap, przekroczono własny budżet usługi lub dostawcy albo zwrócono odpowiedź większą niż 1 MiB. Żadna z wprowadzonych zmian nie została zachowana. |
+| `service_failed` | -20 | Podczas obsługi żądania przez usługę wywołaną za pomocą `service_call` lub dostawcę wywołanego za pomocą `provider_call_next` wystąpił błąd typu panic lub trap, przekroczono własny budżet usługi lub dostawcy albo zwrócono odpowiedź większą niż 1 MiB. Żadna z wprowadzonych zmian nie została zachowana. Także wtedy, gdy zawiodła wtyczka, której pojemnika lub magazynu dotyczyło wywołanie. Mogła wcześniej coś zmienić. |
 
 ## Zakresy {#scopes}
 

@@ -7,7 +7,7 @@ description: Cómo funciona la API de plugins de Calcite, con la convención de 
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.137, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.138, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -83,12 +83,12 @@ La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la 
 | `conflict` | -12 | Otro plugin ya ocupa el nombre, el ID o el objetivo del proveedor exclusivo. |
 | `bad_utf8` | -13 | Un argumento de cadena no es UTF-8 válido. |
 | `bad_layout` | -14 | La longitud del búfer masivo no coincide con su disposición o no se pueden decodificar los bytes NBT. |
-| `budget_exceeded` | -15 | El plugin agotó su presupuesto de tick o de generación de mundos y el host detuvo la invocación. |
+| `budget_exceeded` | -15 | El plugin agotó su presupuesto de tick o de generación de mundos y el host detuvo la invocación. También la da una llamada para el contenedor o el almacenamiento de otro plugin si se agotó el tiempo del tick para eso: no se preguntó al otro plugin y quien llama continúa. |
 | `protocol_mismatch` | -16 | Una llamada ligada al protocolo no coincide con la versión del servidor o con el intervalo de `protocol` declarado por el plugin. |
 | `io_error` | -17 | Una operación asíncrona falló fuera del plugin: en la red, el disco o la base de datos. |
 | `pending` | -18 | Una operación asíncrona aún no ha concluido. |
 | `internal` | -19 | El host falló de una forma que el plugin no puede corregir. El host registra los detalles. |
-| `service_failed` | -20 | El servicio al que llegó `service_call` o el proveedor al que llegó `provider_call_next` sufrió un pánico o una trampa, agotó su propio presupuesto o respondió con más de 1 MiB. Nada de lo que hizo surte efecto. |
+| `service_failed` | -20 | El servicio al que llegó `service_call` o el proveedor al que llegó `provider_call_next` sufrió un pánico o una trampa, agotó su propio presupuesto o respondió con más de 1 MiB. Nada de lo que hizo surte efecto. También si falló el plugin por cuyo contenedor o almacenamiento se preguntó, que puede haber cambiado algo antes. |
 
 ## Ámbitos {#scopes}
 

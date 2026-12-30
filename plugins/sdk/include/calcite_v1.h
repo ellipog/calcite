@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 137u
-#define CALCITE_V1_ABI_VERSION 0x10089u
+#define CALCITE_V1_ABI_MINOR 138u
+#define CALCITE_V1_ABI_VERSION 0x1008au
 #define CALCITE_V1_FN_COUNT 515u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -84,7 +84,10 @@ extern "C" {
 #define CALCITE_V1_STATUS_BAD_UTF8 (-13)
 /* A bulk buffer's length doesn't match its layout, or NBT bytes don't decode. */
 #define CALCITE_V1_STATUS_BAD_LAYOUT (-14)
-/* The plugin ran past its tick or worldgen budget, and the host stopped the invocation. */
+/* The plugin ran past its tick or worldgen budget, and the host stopped the invocation. A call for
+ * another plugin's container or storage gives it too where the tick's time for that is used up:
+ * the other plugin wasn't asked, and the caller goes on.
+ */
 #define CALCITE_V1_STATUS_BUDGET_EXCEEDED (-15)
 /* A protocol-pinned call doesn't match the protocol version this server speaks, or the plugin's
  * declared `protocol` range.
@@ -97,7 +100,8 @@ extern "C" {
 /* The host failed in a way the plugin can't fix. The host logs the details. */
 #define CALCITE_V1_STATUS_INTERNAL (-19)
 /* The service a `service_call` reached, or the provider `provider_call_next` reached, panicked,
- * trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands.
+ * trapped, ran past its own budget or answered over 1 MiB. Nothing it did stands. Also where the
+ * plugin whose container or storage was asked for failed, which may have changed something first.
  */
 #define CALCITE_V1_STATUS_SERVICE_FAILED (-20)
 
@@ -4296,15 +4300,18 @@ CALCITE_V1_IMPORT("live_menu_close") int32_t calcite_v1_live_menu_close(uint64_t
  * another plugin's block whose definition has `container` and `container_shared`, which that
  * plugin's live instance answers for as it does a hopper. Gives the number of slots, or
  * `not_found` where there's none, for a container of the plugin's own, and for another plugin's
- * while this one answers such a call itself. Reaching another plugin's containers is from plugin
- * API 1.64; a caller that supports older servers should check first that `abi_version()` is at
- * least `0x10040` (1.64). (ID 364)
+ * while this one answers such a call itself. This and the other calls for containers give
+ * `budget_exceeded` where the tick's time for other plugins was used up, so the other one wasn't
+ * asked, and `service_failed` where it was asked and failed. A plugin whose `api_version` is below
+ * 1.138 gets `not_found` for both. Reaching another plugin's containers is from plugin API 1.64; a
+ * caller that supports older servers should check first that `abi_version()` is at least `0x10040`
+ * (1.64). (ID 364)
  */
 CALCITE_V1_IMPORT("live_container") int32_t calcite_v1_live_container(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
 /* What's in a container's slots. (ID 365) */
 CALCITE_V1_IMPORT("live_container_read") int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 /* Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards
- * it, or either half of a double chest. `not_found` too where the plugin whose container it is
+ * it, or either half of a double chest. `service_failed` where the plugin whose container it is
  * failed to take the stack, though it may already have stored it first. (ID 366)
  */
 CALCITE_V1_IMPORT("live_container_set") int32_t calcite_v1_live_container_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t slot, const uint8_t* stack_ptr, size_t stack_len);
@@ -4830,16 +4837,17 @@ CALCITE_V1_IMPORT("ore_setting") int32_t calcite_v1_ore_setting(uint64_t ctx, co
  * reads a `Storage<T>`. A plugin's block is reachable only when its definition has `storage: 1b`,
  * and its live instance answers `storage_read`. The side is 0 to 5, or 6 for none. The kind is an
  * item, fluid or energy storage (`StorageKind`). Gives `not_found` where there is no storage of
- * that kind there, the block's instance doesn't answer, a third plugin's storage would be reached,
- * the resource IDs aren't known, or the time allowed in the tick for other plugins' storage was
- * used up. Gives each view the side reaches, in order, with its length before it as a
- * little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount
- * and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy;
- * otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has
- * components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to
- * a bucket), or energy units. A plugin's own storage and vanilla blocks give `not_found`. Reaching
- * another plugin's storage is from plugin API 1.69; a caller that supports older servers should
- * check first that `abi_version()` is at least `0x10045` (1.69). (ID 451)
+ * that kind there or a third plugin's storage would be reached, `budget_exceeded` where the tick's
+ * time for other plugins was used up, so the block's instance wasn't asked, and `service_failed`
+ * where it was asked and failed or answered what can't be. Gives each view the side reaches, in
+ * order, with its length before it as a little-endian `u32`: its variant's length as a
+ * little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant
+ * is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a
+ * little-endian `u32` followed, where it has components, by a nameless binary NBT compound.
+ * Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. A plugin's own
+ * storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin
+ * API 1.69; a caller that supports older servers should check first that `abi_version()` is at
+ * least `0x10045` (1.69). (ID 451)
  */
 CALCITE_V1_IMPORT("live_storage_read") int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
 /* Puts a resource into, or takes it out of, other plugins' storage at a position, as Fabric's
@@ -4853,12 +4861,14 @@ CALCITE_V1_IMPORT("live_storage_read") int32_t calcite_v1_live_storage_read(uint
  * `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or that would
  * move. Gives `bad_argument` for a negative amount, a side above 6, an unknown kind or resource, a
  * malformed variant or an empty one for an item or a fluid, `conflict` where another plugin guards
- * the block and a real move is asked, and `not_found` where there is no such storage, the block's
- * instance fails, a third plugin's storage would be reached, or the time allowed in the tick was
- * used up. An owner may move the resource and then fail; there is no transaction to undo it. A
- * plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is
- * from plugin API 1.69; a caller that supports older servers should check first that
- * `abi_version()` is at least `0x10045` (1.69). (ID 452)
+ * the block and a real move is asked, `not_found` where there is no such storage or a third
+ * plugin's storage would be reached, `budget_exceeded` where the tick's time for other plugins was
+ * used up, so nothing moved, and `service_failed` where the block's instance was asked and failed:
+ * it may have moved the resource before that, and there is no transaction to undo it. After a call
+ * that took something out, the next two that put something in aren't refused for the tick's time,
+ * so it can go elsewhere or back. A plugin's own storage and vanilla blocks give `not_found`.
+ * Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers
+ * should check first that `abi_version()` is at least `0x10045` (1.69). (ID 452)
  */
 CALCITE_V1_IMPORT("live_storage_move") int32_t calcite_v1_live_storage_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
 /* Returns the task running this callback. Other calls give `not_found`. (ID 453) */

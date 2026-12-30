@@ -7,7 +7,7 @@ description: Calcite 插件 API 的工作方式：调用约定、版本、能力
 
 由 tools/gen_plugin_abi.calx 根据 plugins/api/v1/calcite_v1.toml 生成。请勿手动编辑。
 
-版本 1.137，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
+版本 1.138，来源为 [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)。设计见 [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md)（D2274）。
 
 Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v1_bind` 的宿主表调用，WASM 插件从 `calcite_v1` 模块导入相同的函数。参数仅为普通 C 和 WASM 值：整数、浮点数、64 位句柄、上下文令牌，以及指向插件自身内存的指针与长度对。
 
@@ -83,12 +83,12 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `conflict` | -12 | 名称、ID 或独占提供器目标已被另一个插件占用。 |
 | `bad_utf8` | -13 | 字符串参数不是有效的 UTF-8。 |
 | `bad_layout` | -14 | 批量缓冲区的长度与布局不符，或 NBT 字节无法解码。 |
-| `budget_exceeded` | -15 | 插件超出游戏刻或世界生成预算，宿主已停止调用。 |
+| `budget_exceeded` | -15 | 插件超出游戏刻或世界生成预算，宿主已停止调用。访问其他插件的容器或存储时，如果本刻中用于此的时间已用完，也会返回它：没有询问对方插件，调用方继续运行。 |
 | `protocol_mismatch` | -16 | 依赖协议版本的调用与服务端协议版本或插件声明的 `protocol` 范围不符。 |
 | `io_error` | -17 | 异步操作在插件之外失败，原因来自网络、磁盘或数据库。 |
 | `pending` | -18 | 异步操作尚未完成。 |
 | `internal` | -19 | 宿主发生了插件无法修复的故障。宿主会记录详细信息。 |
-| `service_failed` | -20 | `service_call` 调用的服务或 `provider_call_next` 调用的提供器发生恐慌、陷阱、超出其预算，或返回超过 1 MiB。其操作均不生效。 |
+| `service_failed` | -20 | `service_call` 调用的服务或 `provider_call_next` 调用的提供器发生恐慌、陷阱、超出其预算，或返回超过 1 MiB。其操作均不生效。被询问其容器或存储的插件失败时也会返回它，该插件可能在失败前已经更改了内容。 |
 
 ## 作用域 {#scopes}
 
