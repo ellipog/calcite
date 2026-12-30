@@ -505,7 +505,7 @@ O evento dispara depois que os itens com Maldição do Desaparecimento somem e a
 
 Ejetores e a cópia da arma que o projétil carrega não disparam esses eventos. Durante uma chamada ao vivo de um plugin, nenhum dos dois eventos de desgaste nem `item_mend` dispara. Mesmo com `whole_world`, o plugin não pode carregar um chunk ausente durante esses três eventos.
 
-`slot` segue a numeração de `inventory_get` (0–40) e vale -1 para o item no cursor e qualquer outro fora do inventário. `equipment` identifica o espaço de equipamento. O que `inventory_set` coloca no inventário do jogador durante `item_damage` e `item_mend` já está lá antes de o item se desgastar ou ser reparado. Uma pilha colocada no slot desse item fica como você a deu. Enquanto o jogador termina de comer ou beber, a chamada retorna `STATUS_CONFLICT`. Nesse caso, use os campos do evento. Este exemplo protege o último ponto de uma pilha quando `heirloom:keep` tem o valor inteiro 1 em `minecraft:custom_data`.
+`slot` segue a numeração de `inventory_get` (0–40) e vale -1 para o item no cursor e qualquer outro fora do inventário. `equipment` identifica o espaço de equipamento. Durante `item_damage` e `item_mend`, `inventory_set` por enquanto retorna `STATUS_CONFLICT` para o inventário do jogador. Use os campos do evento. A chamada só funciona enquanto um plugin com `follows = "paper"` está em execução. Nesse caso, a pilha já está lá antes de o item se desgastar ou ser reparado, e uma colocada no slot desse item fica como você a deu. Mesmo assim, a chamada retorna `STATUS_CONFLICT` enquanto o jogador termina de comer ou beber. Este exemplo protege o último ponto de uma pilha quando `heirloom:keep` tem o valor inteiro 1 em `minecraft:custom_data`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

@@ -48,7 +48,7 @@ Resultat: `bytes`. Föremålsstacken som NBT, tom för en tom plats.
 
 ## inventory_set
 
-Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_grant_items` eller `player_item_transaction` i samma anrop. Ger också `conflict` för spelarens inventarium i `projectile_prepare`, `projectile_launch`, `projectile_fired` och `player_advancement_awarded`, och i `item_damage` och `item_mend` medan spelaren äter eller dricker klart, även i tjänster och anpassade händelser som de anropar. I `item_damage` och `item_mend` ligger stacken på plats innan föremålet slits eller repareras, och en som läggs på föremålets egen plats förblir som den är.
+Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_grant_items` eller `player_item_transaction` i samma anrop. Ger också `conflict` för spelarens inventarium i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` och `player_advancement_awarded`, även i tjänster och anpassade händelser som de anropar. Medan en plugin med `follows = "paper"` körs släpper `item_damage` och `item_mend` igenom anropet, men inte medan spelaren äter eller dricker klart. Då ligger stacken på plats innan föremålet slits eller repareras, och en som läggs på föremålets egen plats förblir som den är.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

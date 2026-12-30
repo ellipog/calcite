@@ -315,6 +315,7 @@ Un plugin hecho a partir de un plugin de Java para Paper tiene `follows = "paper
 | Dónde oyen los demás que se coloca un bloque | En el bloque nuevo | En el bloque en el que se hizo clic |
 | El UUID de un mundo nuevo que crea un plugin así | Siempre el mismo para un mundo con ese nombre | Uno aleatorio, guardado en la carpeta del mundo |
 | Una copia de la carpeta de un mundo abierto que aún tiene el UUID de ese mundo | Un plugin puede abrirla | No se abre, y la consola dice por qué |
+| Lo que un plugin pone en el inventario de un jugador cuando uno de sus objetos se desgasta o se repara | En ese momento no puede poner nada | Ya está ahí antes de que el objeto se desgaste o se repare |
 
 Todo lo demás sigue como en el juego, y en un servidor sin un plugin así también sigue así todo esto. Para mantener también estas cosas como en el juego, pon `follow-paper=false` en `calcite.properties`. El valor predeterminado es `true`. Un plugin convertido que cuente con alguna de ellas puede funcionar entonces de otra forma que en Paper.
 

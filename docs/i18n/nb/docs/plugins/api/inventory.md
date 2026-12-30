@@ -48,7 +48,7 @@ Resultat: `bytes`. Itemstabelen som NBT, eller tomt for en ledig plass.
 
 ## inventory_set
 
-Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_grant_items` eller `player_item_transaction` i samme kall. Gir også `conflict` for spillerens inventar i `projectile_prepare`, `projectile_launch`, `projectile_fired` og `player_advancement_awarded`, og i `item_damage` og `item_mend` mens spilleren gjør seg ferdig med å spise eller drikke, også i tjenester og egendefinerte hendelser de kaller. I `item_damage` og `item_mend` ligger stabelen på plass før gjenstanden slites eller repareres, og en som legges på gjenstandens egen plass, blir som den er.
+Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_grant_items` eller `player_item_transaction` i samme kall. Gir også `conflict` for spillerens inventar i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` og `player_advancement_awarded`, også i tjenester og egendefinerte hendelser de kaller. Mens en plugin med `follows = "paper"` kjører, slipper `item_damage` og `item_mend` kallet gjennom, men ikke mens spilleren gjør seg ferdig med å spise eller drikke. Da ligger stabelen på plass før gjenstanden slites eller repareres, og en som legges på gjenstandens egen plass, blir som den er.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

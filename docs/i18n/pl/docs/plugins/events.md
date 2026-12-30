@@ -505,7 +505,7 @@ Zdarzenie `"item_damage"` występuje tuż przed utratą wytrzymałości przedmio
 
 Dozowniki i kopia broni przechowywana przez pocisk nie wywołują tych zdarzeń. W trakcie wywołania wtyczki w trybie live nie występuje żadne z dwóch zdarzeń zużycia ani `item_mend`. Podczas tych trzech zdarzeń nawet wtyczka z `whole_world` nie może wczytać brakującego chunka.
 
-`slot` stosuje numerację `inventory_get` (0–40) lub ma wartość -1 dla przedmiotu na kursorze i każdego innego poza ekwipunkiem. `equipment` wskazuje miejsce wyposażenia. To, co `inventory_set` umieści w ekwipunku gracza podczas `item_damage` i `item_mend`, trafia tam, zanim przedmiot się zużyje lub zostanie naprawiony. Stos umieszczony w slocie tego przedmiotu pozostaje taki, jaki podasz. Gdy gracz kończy jeść lub pić, wywołanie zwraca `STATUS_CONFLICT`. Użyj wtedy pól zdarzenia. Ten przykład chroni ostatni punkt stosu, gdy `heirloom:keep` w `minecraft:custom_data` ma wartość całkowitą 1.
+`slot` stosuje numerację `inventory_get` (0–40) lub ma wartość -1 dla przedmiotu na kursorze i każdego innego poza ekwipunkiem. `equipment` wskazuje miejsce wyposażenia. Podczas `item_damage` i `item_mend` wywołanie `inventory_set` dla ekwipunku gracza zwraca obecnie `STATUS_CONFLICT`. Użyj pól zdarzenia. Wywołanie działa tylko wtedy, gdy uruchomiona jest wtyczka z `follows = "paper"`. Stos trafia wówczas do ekwipunku, zanim przedmiot się zużyje lub zostanie naprawiony, a umieszczony w slocie tego przedmiotu pozostaje taki, jaki podasz. Nawet wtedy wywołanie zwraca `STATUS_CONFLICT`, gdy gracz kończy jeść lub pić. Ten przykład chroni ostatni punkt stosu, gdy `heirloom:keep` w `minecraft:custom_data` ma wartość całkowitą 1.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

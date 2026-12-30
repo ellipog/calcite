@@ -48,7 +48,7 @@ Wynik: `bytes`. Stos przedmiotów w formacie NBT. Dla pustego slotu wynik jest p
 
 ## inventory_set
 
-Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. Zwraca też `conflict` dla ekwipunku gracza w `projectile_prepare`, `projectile_launch`, `projectile_fired` i `player_advancement_awarded`, a także w `item_damage` i `item_mend`, gdy gracz kończy jeść lub pić, również w wywoływanych przez nie usługach i własnych zdarzeniach. W `item_damage` i `item_mend` stos trafia do slotu, zanim przedmiot się zużyje lub zostanie naprawiony, a stos umieszczony w slocie tego przedmiotu pozostaje bez zmian.
+Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. Zwraca też `conflict` dla ekwipunku gracza w `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` i `player_advancement_awarded`, również w wywoływanych przez nie usługach i własnych zdarzeniach. Gdy uruchomiona jest wtyczka z `follows = "paper"`, `item_damage` i `item_mend` dopuszczają to wywołanie, chyba że gracz kończy jeść lub pić. Stos trafia wtedy do slotu, zanim przedmiot się zużyje lub zostanie naprawiony, a stos umieszczony w slocie tego przedmiotu pozostaje bez zmian.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

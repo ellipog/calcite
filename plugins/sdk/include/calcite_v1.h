@@ -3587,11 +3587,11 @@ CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx
 /* Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
  * `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or
  * `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory
- * in `projectile_prepare`, `projectile_launch`, `projectile_fired` and
- * `player_advancement_awarded`, and in `item_damage` and `item_mend` while the player finishes
- * eating or drinking, including services and custom events they call. In `item_damage` and
- * `item_mend`, the stack is there before the item wears or is repaired, and one put in that item's
- * own slot is left as it is. (ID 70)
+ * in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` and
+ * `player_advancement_awarded`, including services and custom events they call. While a plugin
+ * with `follows = "paper"` runs, `item_damage` and `item_mend` let it through, but not while the
+ * player finishes eating or drinking. The stack is then there before the item wears or is
+ * repaired, and one put in that item's own slot is left as it is. (ID 70)
  */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
 /* Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click`

@@ -505,7 +505,7 @@ It fires after Curse of Vanishing items are gone and before anything drops. `dro
 
 Dispensers and a projectile’s own copy of its weapon don’t trigger these events. Neither wear event nor `item_mend` fires during a plugin’s live call. Even a `whole_world` handler can’t load a missing chunk during these three events.
 
-`slot` uses `inventory_get` numbering (0–40) or -1 for the cursor and anything else outside the inventory. `equipment` names the equipment slot. What `inventory_set` puts in the player’s inventory during `item_damage` and `item_mend` is there before the item wears or is repaired. A stack you put in that item’s own slot stays as you gave it. While the player finishes eating or drinking, the call returns `STATUS_CONFLICT`, so use the event fields there. This example saves the last point on a stack marked with `heirloom:keep` set to the integer 1 in `minecraft:custom_data`.
+`slot` uses `inventory_get` numbering (0–40) or -1 for the cursor and anything else outside the inventory. `equipment` names the equipment slot. During `item_damage` and `item_mend`, `inventory_set` on the player’s inventory currently returns `STATUS_CONFLICT`. Use the event fields instead. It only goes through while a plugin with `follows = "paper"` runs. The stack is then there before the item wears or is repaired, and one in that item’s own slot stays as you gave it. While the player finishes eating or drinking, the call returns `STATUS_CONFLICT` even then. This example saves the last point on a stack marked with `heirloom:keep` set to the integer 1 in `minecraft:custom_data`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

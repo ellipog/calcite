@@ -505,7 +505,7 @@ Den utlöses efter att föremål med Curse of Vanishing är borta och innan någ
 
 Utmatare och den kopia av vapnet som projektilen bär med sig utlöser inte dessa händelser. Under ett liveanrop från en plugin utlöses varken de båda slitagehändelserna eller `item_mend`. Inte ens med `whole_world` kan en plugin läsa in en saknad chunk under dessa tre händelser.
 
-`slot` följer numreringen i `inventory_get` (0–40) eller är -1 för föremålet på markören och allt annat utanför inventariet. `equipment` anger utrustningsplatsen. Det `inventory_set` lägger i spelarens inventarium under `item_damage` och `item_mend` ligger där innan föremålet slits eller repareras. En stack du lägger på föremålets egen plats förblir som du gav den. Medan spelaren äter eller dricker klart ger anropet `STATUS_CONFLICT`. Använd då fälten i händelsen. I det här exemplet sparas den sista poängen i en stapel där `heirloom:keep` har heltalsvärdet 1 i `minecraft:custom_data`.
+`slot` följer numreringen i `inventory_get` (0–40) eller är -1 för föremålet på markören och allt annat utanför inventariet. `equipment` anger utrustningsplatsen. Under `item_damage` och `item_mend` ger `inventory_set` på spelarens inventarium för närvarande `STATUS_CONFLICT`. Använd fälten i händelsen. Anropet går bara igenom medan en plugin med `follows = "paper"` körs. Då ligger stacken där innan föremålet slits eller repareras, och en du lägger på föremålets egen plats förblir som du gav den. Även då ger anropet `STATUS_CONFLICT` medan spelaren äter eller dricker klart. I det här exemplet sparas den sista poängen i en stapel där `heirloom:keep` har heltalsvärdet 1 i `minecraft:custom_data`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

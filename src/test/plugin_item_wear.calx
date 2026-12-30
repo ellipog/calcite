@@ -1,5 +1,5 @@
-/// Change, spare or break player and mob gear. Verify enchantments, stacks
-/// swapped meanwhile and the later player_item_wear report. Run the guide's heirloom
+/// Change, spare or break player and mob gear. Verify enchantments, inventory
+/// conflicts and the later player_item_wear report. Run the guide's heirloom
 /// plugin alongside the fixture, replay both runtimes and reload in a split world.
 module test.plugin_item_wear
 
@@ -26,13 +26,11 @@ import world.digging.{RELEASE_USE_ITEM, START_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 
 const GEAR: str = #"
-import calcite.{AbiError, Entity, LOG_LEVEL_INFO, RegionCtx, RegistryEntry}
-import calcite.{STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND}
+import calcite.{AbiError, Entity, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND}
 import calcite.attrs.{on, plugin}
 import calcite.durability.{ItemWear}
-import calcite.items.{edit_item, new_item}
 import calcite.equipment.{ItemEquipment, ModifierDisplay, Slot}
-import calcite.items.{ItemEdit, Modifier}
+import calcite.items.{ItemEdit, Modifier, edit_item}
 import calcite.kit.{Event, compound, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
@@ -134,17 +132,11 @@ fn inspect(ctx: RegionCtx, e: Event) ! AbiError {
     if mode == "spare" and wear.breaks() { try wear.set_amount(ctx, left - 1) }
     if mode == "more" { try wear.set_amount(ctx, now + 10) }
     if item.item_id() == "minecraft:trident" { assert(not wear.can_break) }
-    if mode == "swap" or mode == "take" or mode == "beside" {
-        let p = wear.player else fail AbiError { code: -1 }
-        let i = wear.inventory_slot else fail AbiError { code: -1 }
-        let stick = try (try new_item(String("minecraft:golden_hoe"))).build(ctx)
-        try ctx.inventory_set(try ctx.player_inventory(p), if mode == "beside" { 5 } else { u32.wrap(i) }, if mode == "take" { [] } else { stick })
-    }
     if mode == "odd" {
         let p = wear.player else fail AbiError { code: -1 }
         let bag = try ctx.player_inventory(p)
-        // The same stack in the same slot still wears.
-        try ctx.inventory_set(bag, 0, wear.stack)
+        let err(conflict) = ctx.inventory_set(bag, 0, wear.stack) else fail AbiError { code: -1 }
+        assert(conflict.code == STATUS_CONFLICT)
         let codes = [
             tried(ctx, "amount", Tag.Int(-1)), tried(ctx, "amount", Tag.String("9")), tried(ctx, "left", Tag.Int(1)), tried(ctx, "slot", Tag.String("head")),
             tried(ctx, "more", Tag.Int(1)), tried(ctx, "amount", Tag.Int(2147483647)),
@@ -334,16 +326,6 @@ fn tools(rig: mut Rig, trace: mut List<String>) {
     digs(mut rig, 8)
     expect(mut rig, mut trace, ["player mainhand 0 diamond_shovel 1 of 1, 1556 of 1561, a player's", "bad_argument bad_argument denied denied not_found ok", "slot 36 has 0 left"])
     assert(not holds(mut rig, String("items entity Steve weapon.mainhand *")), "it outlived its last point")
-    // What a handler puts in its slot stays as it is, and isn't worn. In another slot it's there too, and the tool wears.
-    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "swap", 5, String(QUICK)))
-    digs(mut rig, 12)
-    expect(mut rig, mut trace, ["player mainhand 0 diamond_shovel 1 of 1, 1556 of 1561, a player's"])
-    assert(holds(mut rig, String("items entity Steve weapon.mainhand minecraft:golden_hoe[!minecraft:damage]")) or holds(mut rig, String("items entity Steve weapon.mainhand minecraft:golden_hoe[minecraft:damage=0]")), "the hoe was worn or replaced")
-    given(mut rig, "weapon.mainhand", moded("diamond_shovel", "beside", 5, String(QUICK)))
-    digs(mut rig, 13)
-    expect(mut rig, mut trace, ["player mainhand 0 diamond_shovel 1 of 1, 1556 of 1561, a player's", "slot 36 has 1555 left"])
-    assert(holds(mut rig, String("items entity Steve hotbar.5 minecraft:golden_hoe")), "the hoe isn't there")
-    rig.console("clear Steve minecraft:golden_hoe")
     // Nothing's asked in creative mode, for what can't break or for what Unbreaking saves.
     rig.console("gamemode creative Steve")
     given(mut rig, "weapon.mainhand", moded("diamond_shovel", "", 5, String(QUICK)))
@@ -388,34 +370,6 @@ fn projectiles(rig: mut Rig, trace: mut List<String>) {
     assert(not holds(mut rig, String("items entity Steve weapon.mainhand *")), "a second trident stayed in the hand")
     assert(holds(mut rig, String("entity @e[type=trident]")), "the trident wasn't thrown")
     cleared(mut rig, mut trace)
-    // What a plugin swaps it for isn't thrown as one.
-    given(mut rig, "weapon.mainhand", moded("trident", "swap", 7))
-    uses(mut rig, 0, 15)
-    rig.tick_n(14)
-    lets_go(mut rig)
-    rig.tick_n(2)
-    expect(mut rig, mut trace, ["player mainhand 0 trident 1 of 1, 243 of 250, a player's"])
-    assert(holds(mut rig, String("items entity Steve weapon.mainhand minecraft:golden_hoe")), "the hoe isn't in the hand")
-    assert(not holds(mut rig, String("entity @e[type=trident]")), "the hoe was thrown")
-    cleared(mut rig, mut trace)
-    // A carrot on a stick that's taken away didn't break, so there's no fishing rod. One that breaks leaves one.
-    for (mode, damage, left) in [("take", 0, "nothing"), ("", 24, "minecraft:fishing_rod")] {
-        rig.console("summon minecraft:pig 0.5 -60 0.5 \{Silent:1b,NoAI:1b,equipment:\{saddle:\{id:\"minecraft:saddle\",count:1\}\}\}")
-        rig.console("ride Steve mount @e[type=pig,limit=1]")
-        given(mut rig, "weapon.mainhand", moded("carrot_on_a_stick", mode, damage))
-        uses(mut rig, 0, 16)
-        rig.tick_n(2)
-        let told = heard(mut rig)
-        assert(not told.is_empty() and told[0].starts_with("player mainhand 0 carrot_on_a_stick 7 of 7, {25 - damage} of 25"), "the stick wasn't used: {told}")
-        trace.extend(told)
-        let is_right = if left == "nothing" { not holds(mut rig, String("items entity Steve weapon.mainhand *")) } else { holds(mut rig, "items entity Steve weapon.mainhand {left}") }
-        assert(is_right, "after {mode} it isn't {left}")
-        rig.console("ride Steve dismount")
-        rig.console("tp Steve 0.5 -60 0.5 0 0")
-        rig.tick()
-        settle(mut rig)
-        cleared(mut rig, mut trace)
-    }
     // One cost for each projectile. Cancelling every cost still fires all three.
     let arrow = "\{id:\"minecraft:arrow\",count:1\}"
     let load = ",minecraft:enchantments=\{\"minecraft:multishot\":1\},minecraft:charged_projectiles=[{arrow},{arrow},{arrow}]"
@@ -428,15 +382,6 @@ fn projectiles(rig: mut Rig, trace: mut List<String>) {
     rig.console("scoreboard objectives add shots dummy")
     rig.console("execute store result score Steve shots if entity @e[type=arrow]")
     assert(holds(mut rig, String("score Steve shots matches 3")), "a projectile was lost")
-    cleared(mut rig, mut trace)
-    // One that's swapped away as the first is shot shoots the others too, and what's in its place isn't worn for them.
-    given(mut rig, "weapon.mainhand", moded("crossbow", "swap", 2, load))
-    uses(mut rig, 0, 17)
-    rig.tick_n(2)
-    expect(mut rig, mut trace, [String(row)])
-    assert(holds(mut rig, String("items entity Steve weapon.mainhand minecraft:golden_hoe")), "the hoe isn't in the hand")
-    rig.console("execute store result score Steve shots if entity @e[type=arrow]")
-    assert(holds(mut rig, String("score Steve shots matches 3")), "a projectile was lost with the crossbow")
     cleared(mut rig, mut trace)
 }
 

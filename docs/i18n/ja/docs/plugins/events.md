@@ -505,7 +505,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 
 ディスペンサーや飛び道具が保持する武器のコピーでは発火しません。プラグインのライブ呼び出し中は、どちらの耐久値減少イベントも `item_mend` も発火しません。この 3 つのイベントの処理中は、`whole_world` があっても未読み込みのチャンクを読み込めません。
 
-`slot` は `inventory_get` と同じ番号（0～40）で、カーソル上のアイテムなどインベントリ外では -1 です。`equipment` は装備スロット名です。`item_damage` と `item_mend` の処理中に `inventory_set` で対象プレイヤーのインベントリに入れたものは、アイテムが消耗または修理される前に入ります。そのアイテム自身のスロットに入れたスタックは、入れたときのまま残ります。プレイヤーが飲食を終えるところでは `STATUS_CONFLICT` が返るので、イベントのフィールドを使ってください。次の例では `minecraft:custom_data` の `heirloom:keep` が整数の 1 であるスタックの耐久値を最後の 1 だけ残します。
+`slot` は `inventory_get` と同じ番号（0～40）で、カーソル上のアイテムなどインベントリ外では -1 です。`equipment` は装備スロット名です。`item_damage` と `item_mend` の処理中に対象プレイヤーのインベントリに `inventory_set` を使うと、現在は `STATUS_CONFLICT` が返ります。イベントのフィールドを使ってください。書き込めるのは、`follows = "paper"` のあるプラグインが動いている間だけです。その場合、スタックはアイテムが消耗または修理される前に入り、そのアイテム自身のスロットに入れたスタックは入れたときのまま残ります。それでも、プレイヤーが飲食を終えるところでは `STATUS_CONFLICT` が返ります。次の例では `minecraft:custom_data` の `heirloom:keep` が整数の 1 であるスタックの耐久値を最後の 1 だけ残します。
 
 ```calx
 import calcite.{AbiError, RegionCtx}

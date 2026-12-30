@@ -505,7 +505,7 @@ Hendelsen utløses etter at items med Curse of Vanishing er borte og før noe sl
 
 Dispensere og kopien av våpenet som prosjektilet har med seg, utløser ikke disse hendelsene. Under et live-kall fra en plugin utløses verken de to slitasjehendelsene eller `item_mend`. Selv med `whole_world` kan ingen laste inn en manglende chunk under disse tre hendelsene.
 
-`slot` bruker nummereringen til `inventory_get` (0–40) eller -1 for itemet på markøren og alt annet utenfor inventaret. `equipment` angir utstyrsplassen. Det `inventory_set` legger i spillerens inventar under `item_damage` og `item_mend`, ligger der før gjenstanden slites eller repareres. En stabel du legger på gjenstandens egen plass, blir slik du ga den. Mens spilleren gjør seg ferdig med å spise eller drikke, gir kallet `STATUS_CONFLICT`. Bruk feltene i hendelsen da. Dette eksemplet sparer det siste poenget i en stabel der `heirloom:keep` har heltallsverdien 1 i `minecraft:custom_data`.
+`slot` bruker nummereringen til `inventory_get` (0–40) eller -1 for itemet på markøren og alt annet utenfor inventaret. `equipment` angir utstyrsplassen. Under `item_damage` og `item_mend` gir `inventory_set` på spillerens inventar foreløpig `STATUS_CONFLICT`. Bruk feltene i hendelsen. Kallet går bare gjennom mens en plugin med `follows = "paper"` kjører. Da ligger stabelen der før gjenstanden slites eller repareres, og en du legger på gjenstandens egen plass, blir slik du ga den. Selv da gir kallet `STATUS_CONFLICT` mens spilleren gjør seg ferdig med å spise eller drikke. Dette eksemplet sparer det siste poenget i en stabel der `heirloom:keep` har heltallsverdien 1 i `minecraft:custom_data`.
 
 ```calx
 import calcite.{AbiError, RegionCtx}

@@ -48,7 +48,7 @@ Resultado: `bytes`. La pila de objetos como NBT, vacía si la ranura está vací
 
 ## inventory_set
 
-Coloca una pila de objetos en una ranura. Devuelve `denied` para una instantánea de solo lectura, como la de `inventory_click`, y `conflict` para el inventario de un jugador después de `player_grant_items` o `player_item_transaction` en la misma llamada. También devuelve `conflict` para el inventario del jugador en `projectile_prepare`, `projectile_launch`, `projectile_fired` y `player_advancement_awarded`, y en `item_damage` e `item_mend` mientras el jugador termina de comer o beber, incluidos los servicios y eventos personalizados que estos invoquen. En `item_damage` e `item_mend`, la pila ya está en la ranura antes de que el objeto se desgaste o se repare, y la que se ponga en la ranura de ese objeto se queda como está.
+Coloca una pila de objetos en una ranura. Devuelve `denied` para una instantánea de solo lectura, como la de `inventory_click`, y `conflict` para el inventario de un jugador después de `player_grant_items` o `player_item_transaction` en la misma llamada. También devuelve `conflict` para el inventario del jugador en `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` y `player_advancement_awarded`, incluidos los servicios y eventos personalizados que estos invoquen. Mientras está activo un plugin con `follows = "paper"`, `item_damage` e `item_mend` lo permiten, salvo mientras el jugador termina de comer o beber. Entonces la pila ya está en la ranura antes de que el objeto se desgaste o se repare, y la que se ponga en la ranura de ese objeto se queda como está.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

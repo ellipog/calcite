@@ -505,7 +505,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 
 发射器和弹射物自带的武器副本不会触发这些事件。在插件的实时调用期间，两个耐久度损耗事件和 `item_mend` 都不会触发。处理这三个事件时，即使拥有 `whole_world` 权限也不能加载尚未加载的区块。
 
-`slot` 使用 `inventory_get` 的编号（0–40），光标上的物品和其他物品栏外的物品均为 -1。`equipment` 是装备槽位名。在 `item_damage` 和 `item_mend` 期间用 `inventory_set` 放入该玩家物品栏的内容，会在物品磨损或修复之前到位。放进该物品自身槽位的物品堆会保持你放入时的样子。玩家即将吃完或喝完东西时，此调用会返回 `STATUS_CONFLICT`，这时请使用事件字段。下例会为 `minecraft:custom_data` 中 `heirloom:keep` 值为整数 1 的物品堆叠保留最后一点耐久度。
+`slot` 使用 `inventory_get` 的编号（0–40），光标上的物品和其他物品栏外的物品均为 -1。`equipment` 是装备槽位名。在 `item_damage` 和 `item_mend` 期间对该玩家的物品栏调用 `inventory_set` 目前会返回 `STATUS_CONFLICT`。请使用事件字段。只有在带有 `follows = "paper"` 的插件运行时，调用才会成功：物品堆会在物品磨损或修复之前到位，放进该物品自身槽位的物品堆会保持你放入时的样子。即使如此，玩家即将吃完或喝完东西时仍会返回 `STATUS_CONFLICT`。下例会为 `minecraft:custom_data` 中 `heirloom:keep` 值为整数 1 的物品堆叠保留最后一点耐久度。
 
 ```calx
 import calcite.{AbiError, RegionCtx}

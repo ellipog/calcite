@@ -48,7 +48,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 或 `player_item_transaction` 时，对玩家的物品栏返回 `conflict`。在 `projectile_prepare`、`projectile_launch`、`projectile_fired` 和 `player_advancement_awarded` 中，以及玩家即将吃完或喝完东西时触发的 `item_damage` 和 `item_mend` 中，对该玩家的物品栏操作也会返回 `conflict`，包括这些事件调用的服务和自定义事件。在 `item_damage` 和 `item_mend` 中，物品堆会在物品磨损或修复之前放入槽位；放进该物品自身槽位的物品堆会保持原样。
+将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 或 `player_item_transaction` 时，对玩家的物品栏返回 `conflict`。在 `item_damage`、`item_mend`、`projectile_prepare`、`projectile_launch`、`projectile_fired` 和 `player_advancement_awarded` 中对该玩家的物品栏操作也会返回 `conflict`，包括这些事件调用的服务和自定义事件。在带有 `follows = "paper"` 的插件运行时，`item_damage` 和 `item_mend` 允许此调用，但玩家即将吃完或喝完东西时除外。此时物品堆会在物品磨损或修复之前放入槽位；放进该物品自身槽位的物品堆会保持原样。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
