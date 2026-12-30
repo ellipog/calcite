@@ -774,7 +774,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_entity_set
 
-Setter ett tall på en entitet.
+Setter en skrivbar tallverdi for en entitet. Skriving til et skrivebeskyttet felt gir `unsupported`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1301,7 +1301,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_container
 
-Beholderen til blokken på en posisjon, for eksempel en kiste, med begge halvdelene av en dobbel. Gir `not_found` når det ikke er noen der. Gjelder også en blokk fra en annen plugin som har `container` og `container_shared` i definisjonen: instansen til den pluginen svarer, slik den svarer en hopper. Gir antall plasser. Gir `not_found` for en av pluginens egne beholdere, og for en annen plugins mens denne selv svarer på et slikt kall. Å nå en annen plugins beholdere er fra plugin-API 1.64; en kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10040` (1.64).
+Beholderen til blokken på en posisjon, for eksempel en kiste, med begge halvdelene av en dobbel. Gir `not_found` når det ikke er noen der. Gjelder også en blokk fra en annen plugin som har `container` og `container_shared` i definisjonen: instansen til den pluginen svarer, slik den svarer en hopper. Gir antall plasser. Gir `not_found` for en av pluginens egne beholdere, og for en annen plugins mens denne selv svarer på et slikt kall. Å nå en annen plugins beholdere er fra plugin-API 1.64; en kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10040` (1.64). Dette og de andre kallene for beholdere gir `budget_exceeded` når tiden i tikket for andre plugins er brukt opp, slik at den andre ikke ble spurt, og `service_failed` når den ble spurt og feilet. En plugin med en `api_version` under 1.138 får `not_found` for begge.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultat: `bytes`. For hver plass med en stabel: nummeret og lengden på stabele
 
 ## live_container_set
 
-Setter en plass i en beholder, og varsler det som følger med på den. `conflict` når en annen plugin verner den, eller en av halvdelene til en dobbel kiste. Gir også `not_found` når pluginen som eier beholderen, ikke klarte å ta imot stabelen, men den kan ha lagret den før den feilet.
+Setter en plass i en beholder, og varsler det som følger med på den. `conflict` når en annen plugin verner den, eller en av halvdelene til en dobbel kiste. Gir `service_failed` når pluginen som eier beholderen, ikke klarte å ta imot stabelen, men den kan ha lagret den før den feilet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_storage_read
 
-Leser ressurslageret til andre plugins på en posisjon gjennom en side, slik Fabrics Transfer API leser en `Storage<T>`. Bare en blokk der definisjonen har `storage: 1b`, kan nås, og instansen dens svarer på `storage_read`. Gir `not_found` når det ikke er et lager av den typen der, når blokkens instans ikke svarer, når lageret til en tredje plugin ville blitt nådd, når ressurs-ID-ene ikke er kjent, eller når tiden i tikket for andre pluginers lagre er brukt opp. Pluginens eget lager og vanilla-blokker gir også `not_found`. Finnes fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045`.
+Leser ressurslageret til andre plugins på en posisjon gjennom en side, slik Fabrics Transfer API leser en `Storage<T>`. Bare en blokk der definisjonen har `storage: 1b`, kan nås, og instansen dens svarer på `storage_read`. Gir `not_found` når det ikke er et lager av den typen der, eller når lageret til en tredje plugin ville blitt nådd, `budget_exceeded` når tiden i tikket for andre plugins er brukt opp, slik at blokkens instans ikke ble spurt, og `service_failed` når den ble spurt og feilet eller svarte noe umulig. Pluginens eget lager og vanilla-blokker gir også `not_found`. Finnes fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Resultat: `bytes`. Hver visning siden når, i rekkefølge: lengden som `u32`, le
 
 ## live_storage_move
 
-Legger en ressurs i lageret til andre plugins på en posisjon, eller tar den ut, slik `Storage.insert` og `Storage.extract` i Fabrics Transfer API gjør. Bare en blokk der definisjonen har `storage: 1b`, kan nås, og instansen dens svarer på `storage_move`. Bare samme ressurs med samme komponenter flyttes. Når `simulate` er sann, endres ingenting, og svaret er bare hvor mye som ville blitt flyttet. Gir `bad_argument` for en negativ mengde, en side over 6, en ukjent type eller ressurs, en variant med feil format eller en tom variant for en gjenstand eller væske, `conflict` når det bes om en ekte flytting og en annen plugin beskytter blokken, og `not_found` når det ikke finnes et slikt lager, når blokkens instans feiler, når lageret til en tredje plugin ville blitt nådd, eller når tiden i tikket er brukt opp. En eier kan flytte ressursen og så feile, og ingen transaksjon angrer det. Pluginens eget lager og vanilla-blokker gir `not_found`. Finnes fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045`.
+Legger en ressurs i lageret til andre plugins på en posisjon, eller tar den ut, slik `Storage.insert` og `Storage.extract` i Fabrics Transfer API gjør. Bare en blokk der definisjonen har `storage: 1b`, kan nås, og instansen dens svarer på `storage_move`. Bare samme ressurs med samme komponenter flyttes. Når `simulate` er sann, endres ingenting, og svaret er bare hvor mye som ville blitt flyttet. Gir `bad_argument` for en negativ mengde, en side over 6, en ukjent type eller ressurs, en variant med feil format eller en tom variant for en gjenstand eller væske, `conflict` når det bes om en ekte flytting og en annen plugin beskytter blokken, `not_found` når det ikke finnes et slikt lager, eller når lageret til en tredje plugin ville blitt nådd, `budget_exceeded` når tiden i tikket for andre plugins er brukt opp, slik at ingenting ble flyttet, og `service_failed` når blokkens instans ble spurt og feilet: Den kan ha flyttet ressursen først, og ingen transaksjon angrer det. Etter et kall som tok ut noe, blir ikke de to neste som legger inn noe, avvist på grunn av tiden i tikket, så det kan legges et annet sted eller tilbake. Pluginens eget lager og vanilla-blokker gir `not_found`. Finnes fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_entity_get
 
-Leser ett av tallene på en entitet som `live_entity_set` setter. Foreløpig er det bare `fishing_max_distance`, og alle andre gir `unsupported`. Gir `bad_argument` for en entitet som ikke har tallet og for et tall som ikke finnes, og `stale_handle` for en entitet som er borte.
+Leser `fishing_max_distance`, `air_drag`, `default_gravity` eller `gravity`. Andre kjente felt og utilgjengelige bevegelsesverdier gir `unsupported`, ukjente felt og snørelengde for annet enn fiskekroker gir `bad_argument`, og en manglende entitet gir `stale_handle`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2836,13 +2836,134 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 
 Returnerer antallet. Tickene som gjensto før kallet.
 
+## live_environment
+
+Leser reglene i dimensjonen ved gjeldende tid og vær før biomet endrer dem.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: `bytes`. En NBT-sammensetning med flagg som byte og sannsynligheter som flyttall. `infiniburn` er navnet på en eventuell blokktagg. De to sengereglene angir vilkårene for å sove, sette startsted og ødelegge sengen. Flagg: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Sannsynligheter: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Sengeregler: `bed_rule`, `straw_bed_rule`, hver en sammensetning med tekststrengene `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) og bytene `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Senere versjoner kan legge til nøkler og vilkår, så hopp over dem du ikke kjenner.
+
+## live_environment_at
+
+Tar med biomet ved blokken. Gir `not_found` uten en fullstendig chunk. Laster ingen chunk.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `bytes`. En sammensetning med de samme nøklene som `live_environment` gir.
+
+## live_entity_sounds
+
+Leser lydene selv om enheten er lydløs. Oppslaget spiller ikke av lyd, endrer ingen tilstand og bruker ingen tilfeldige tall. `ambient` følger gjeldende tilstand og gir den vanlige lyden når valget ellers ville vært tilfeldig.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En aktiv enhet. |
+| `damage` | `str` | Skadetypen som velger spillerens skadelyd og avgjør om ulvens rustning tar imot skaden. En ukjent type gir `not_found`. |
+
+Resultat: `bytes`. En NBT-sammensetning inneholder alltid `source` (Int, en verdi fra `SoundSource`), `step_from_block` (Byte, 0 eller 1) og lyd-ID-ene `swim`, `splash`, `fast_splash` (String). Valgfrie ID-er av typen String er `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Utilgjengelige eller deaktiverte lyder utelates. Når `step` mangler, betyr 1 at blokken under føttene bestemmer lyden og 0 at det ikke er noen vanlig skrittlyd. Bare mobs har `volume` (Float) og `ambient_interval` (Int, i ticks). En utstillingsdukke har ingen av delene. Ignorer ukjente nøkler som legges til senere.
+
+## live_clip_hits
+
+Går gjennom cellene i samme rekkefølge som `live_clip` med de opprinnelige endepunktene, opptil 4096 blokker per akse. Treffer linjen både en blokk og en væske i samme celle, returneres begge treffene med det nærmeste først. Ved nøyaktig lik avstand kommer blokken først.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Hvor den begynner. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Hvor den slutter. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Hvilken form av hver blokk som teller. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Hvilke væsker som teller. |
+
+Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). Ett `LiveRayHit` per treff. Når væsker er slått av, gjenstår bare blokktreff. Ingen treff eller en linje med lengde null gir en tom liste.
+
+## live_entity_weapon
+
+Leser angrepsstabelen idet live-kallet skjer, med endringer fra tidligere live-kall. Kallet gir `conflict` hvis en annen tråd har ansvaret for enheten.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En enhet i en hvilken som helst innlastet verden. |
+
+Resultat: `bytes`. Samme sammensetning og størrelsesgrense som for `entity_weapon`. Les med `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Endrer en statistikk med en gang uten å gi poeng eller nullstille et mål. Tar med ventende endringer i tellingen. Gir `conflict` ved avvik eller en tvetydig nøkkel, `not_found` ved ukjent statistikk og `bad_argument` ved en ugyldig endring eller et resultat utenfor området 0 til 2147483647.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `kind` | `str` | Statistikktypen, for eksempel `minecraft:custom` eller `minecraft:used`. |
+| `name` | `str` | Det den teller. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | Endringen som skal utføres. |
+| `amount` | `i32` | Ny tellerverdi eller hvor mye som skal legges til eller trekkes fra. |
+| `expected` | `i32` | Forventet tellerverdi eller -1 for å hoppe over sammenligningen. |
+
+Returnerer antallet. Tellerverdien etter endringen.
+
 ## live_team
 
 Leser et eksisterende lag på resultattavlen. Et manglende lag gir `not_found`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+| 542 | 1.156 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -2852,7 +2973,7 @@ int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_
 | --- | --- | --- |
 | `name` | `str` | Det nøyaktige lagnavnet. Det kan ikke være tomt. Mer enn 128 byte i UTF-8 gir `budget_exceeded`. |
 
-Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 256 KiB. Den inneholder strengen `name` og heltallene `serial` (positivt) og `count` (antall medlemmer). `title`, `prefix` og `suffix` er tekstkomponenter. Heltallet `color` er fra 0 til 15, eller -1 for ingen farge. `friendly_fire` og `see_invisibles` er byte med verdien 0 eller 1. Heltallene `name_tags` og `death_messages` følger rekkefølgen i `NameTagVisibility` og `collision` den i `CollisionRule`, fra 0 til 3.
+Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 256 KiB. Den inneholder strengen `name` og heltallene `serial` (positivt) og `count` (antall medlemmer). `title`, `prefix` og `suffix` er tekstkomponenter. Heltallet `color` er fra 0 til 15, eller -1 for ingen farge. `friendly_fire` og `see_friendly_invisibles` er byte med verdien 0 eller 1. Strengene `name_tag_visibility` og `death_message_visibility` er `always`, `never`, `hideForOtherTeams` eller `hideForOwnTeam`, og `collision_rule` er `always`, `never`, `pushOtherTeams` eller `pushOwnTeam`. Senere versjoner kan legge til farger og regler.
 
 ## live_team_of
 
@@ -2860,7 +2981,7 @@ Finner laget til en oppføring på resultattavlen.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+| 543 | 1.156 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
@@ -2874,11 +2995,11 @@ Resultat: `bytes`. Samme øyeblikksbilde som fra `live_team`, eller null byte hv
 
 ## live_team_entry
 
-Finner entitetens oppføring på resultattavlen. Et utdatert håndtak gir `stale_handle`.
+Finner entitetens oppføring på resultattavlen. En utdatert handle gir `stale_handle`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 508 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+| 544 | 1.156 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -2888,7 +3009,7 @@ int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_p
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | Entiteten, som også kan være en spiller. |
 
-Resultat: `str`. Navnet på spilleren eller UUID-en til en annen entitet som tekst.
+Resultat: `str`. Navnet på spilleren eller UUID-en til en annen entitet som tekst. En del av en enderdrage gir UUID-en til dragen.
 
 ## live_team_members
 
@@ -2896,7 +3017,7 @@ Leser alle medlemmene i spillets rekkefølge. Et manglende lag gir `not_found` o
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 509 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+| 545 | 1.156 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
@@ -2915,7 +3036,7 @@ Endrer et eksisterende lag med en gang. Utelatte innstillinger beholder verdiene
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+| 546 | 1.156 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
@@ -2935,7 +3056,7 @@ Sjekker begge lagene og alle oppføringene før noen flyttes, også når lagene 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 511 | 1.130 | live | `live` | `live` | versjonsuavhengig |
+| 547 | 1.156 | live | `live` | `live` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
@@ -2947,6 +3068,6 @@ int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_
 | `source_serial` | `i32` | Lagets positive serienummer, eller 0 hvis navnet er tomt. |
 | `destination` | `str` | Det nøyaktige navnet på laget oppføringene flyttes til, eller en tom streng for å forlate laget. |
 | `destination_serial` | `i32` | Lagets positive serienummer, eller 0 hvis navnet er tomt. |
-| `entries` | `bytes` | En navnløs NBT-liste med 1 til 256 forskjellige strenger som ikke er tomme. Hver kan være på opptil 1 024 byte i UTF-8 og listen på opptil 1 MiB. Ugyldige data gir `bad_argument`. Overskrides en grense, gir kallet `budget_exceeded`. |
+| `entries` | `bytes` | En navnløs NBT-liste med 1 til 256 forskjellige strenger som ikke er tomme. Hver kan være på opptil 1 024 byte i UTF-8 og listen på opptil 1 MiB. Ugyldige data gir `bad_argument`. Overskrides en grense, gir kallet `budget_exceeded`. Det samme gjelder hvis navnet, innstillingene og medlemmene til laget de flyttes til, ville tatt mer enn 1 MiB til sammen. |
 
 Returnerer antallet. Antall oppføringer som endret lagtilhørighet.

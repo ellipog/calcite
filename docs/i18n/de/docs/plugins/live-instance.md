@@ -335,10 +335,11 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Erzeugen eine Entität, lassen einen Stapel fallen oder entfernen eine Entität. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Platzieren eine Entität, bewegen sie so weit, wie Blöcke es zulassen, setzen ihre Geschwindigkeit oder bringen sie in eine andere Welt. |
 | `live_entity_set` | Setzt über `LIVE_FIELD_*` einen Zahlenwert der Entität, etwa Lebenspunkte in halben Herzen, Brenndauer in Ticks oder Fallstrecke in Blöcken. |
-| `live_entity_get` | Liest über `LIVE_FIELD_*` einen Zahlenwert der Entität. Bisher ist das nur `LIVE_FIELD_FISHING_MAX_DISTANCE`, der größte Abstand eines Angelhakens vom Angler. Die meisten anderen liefern `live_entity` und `live_entity_read`. |
+| `live_entity_get` | Liest `LIVE_FIELD_FISHING_MAX_DISTANCE` eines Angelhakens oder eines der folgenden Bewegungsfelder. Weitere Werte liefern `live_entity` und `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Lesen die gespeicherten Daten aus oder führen sie wie `/data` mit neuen Daten zusammen. Langsamer als die übrigen Funktionen. |
 | `live_entity_kept`, `live_entity_keep` | Lesen und schreiben eigene Daten des Plugins, die zusammen mit einer beliebigen Entität gespeichert werden. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Fügen Schaden zu, lösen die Folgen eines Angriffs aus, verleihen oder entfernen einen Effekt, senden ein Entitätsereignis an Clients oder lassen die Entität den Arm schwingen. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` in `calcite.sounds` liest auch bei stummgeschalteten Entitäten die eingestellten Geräusche. Gib die Schadensart als letztes Argument an, um das Verletzungsgeräusch zu ermitteln. `fall(5)` wählt das Geräusch eines schweren Sturzes. |
 | `live_entity_hurt_animation` | Zeigt den Treffer sofort ohne Schaden. Die Argumente sind dieselben wie bei `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Steuern das Reiten und liefern Informationen zu Reitern und Sitzpositionen. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Vor der Verwendung der Überfall-ID `raid_status` prüfen. Vor einem Wechsel erst den bisherigen Überfall verlassen. Mit false bei `live_raider_leave` holt ein naher Überfall den Angreifer nicht zurück. Eine Schutzregel beim Angreifer oder im Zentrum des Überfalls kann die Änderung verhindern. |
@@ -347,7 +348,45 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Betreffen den Begrenzungsquader, einen Block, den die Entität durchquert, und die Wirkung der Blöcke, in denen sie sich befindet. |
 | `live_entity_watch` | Fordert `entity_load`, `entity_unload` und `entity_tick` für Vanilla-Entitäten eines bestimmten Typs oder `item_come` an. |
 | `live_watchers` | Listet die Spieler auf, die die Entität sehen. |
-| `live_collide`, `live_clip` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
+
+`live_clip` liefert weiterhin einen einzelnen `LiveHit`. `live_clip_hits` liefert für jeden Treffer einen `LiveRayHit` mit `fluid` gleich 0 für einen Block oder 1 für eine Flüssigkeit. Eine Zelle kann beide Treffer liefern, den näheren zuerst. Bei genau gleichem Abstand kommt der Block zuerst. Ohne Flüssigkeiten bleiben die Blocktreffer unverändert. Die Endpunkte bleiben fest, nicht verfügbare Zellen werden übersprungen.
+
+`Ray.directed` nimmt Startpunkt, Richtung ungleich null und eine endliche Reichweite in Blöcken entgegen. `Ray.first_block` übergibt jeden Block- oder Flüssigkeitstreffer als `LiveRayHit` an deinen Filter und liefert den ersten passenden Treffer als `LiveRayHit?`. Das Beispiel `first_water` ignoriert Blöcke, auch Wände.
+
+`Ray.first` prüft auch die Boxen, die `live_entities` für die Maske liefert. Beide Listen werden vor den Filtern gelesen. Liegt der Start in einer Entitätsbox, ist der Treffer der Startpunkt ohne Seite. Eine Linie der Länge null hat kein Ziel. Mit `padding` von 0 bis 4096 erweiterst du nur die Entitätsboxen.
+
+Das Ergebnis kann `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` oder `RayTarget.Entity` sein. Eine Entität hat nur Vorrang, wenn sie um mehr als `1e-7` Blöcke näher liegt als der akzeptierte Block- oder Flüssigkeitstreffer. Schließe bei einem Strahl aus den Augen eines Spielers diesen Spieler aus, wie in `aim`.
+
+`inside` ist 1, wenn die Form den Punkt bei einem Tausendstel der ursprünglichen Strecke enthält. Dieser Punkt bleibt im Ergebnis. Nur für den Vergleich der Entfernungen setzt `Ray.first` diesen Treffer auf Abstand null, wenn der Start in der getroffenen Zelle liegt. Die unteren Grenzen gehören zur Zelle, die oberen nicht.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
+
+`source` gibt den Lautstärkeregler aus `SoundSource` an. Ein Zombie hat einen eigenen Laut für `step`. Fehlt `step`, prüfe `step_from_block`. Bei einem Spieler ist der Wert `true`, also bestimmt der Block unter den Füßen das Geräusch. Bei einer Biene ist er `false`, denn sie hat kein gewöhnliches Schrittgeräusch. Nur Mobs haben `volume` und `ambient_interval`. Das Intervall wird in Ticks angegeben. Eine Schaufensterpuppe hat keines der beiden Felder.
+
+`ambient` hängt vom aktuellen Zustand der Entität ab. Ein Ertrunkener im Wasser liefert `minecraft:entity.drowned.ambient_water`. Würde das Spiel einen Laut zufällig auswählen, liefert die Abfrage den üblichen Laut. Sie ändert keinen Zustand und zieht keine Zufallszahlen. Ein Skelettpferd liefert `minecraft:entity.skeleton_horse.swim` für `swim`. Ein gültiges Körperteil des Drachen hat die allgemeinen Schwimm- und Platschgeräusche, aber keine Rufe des Drachen.
+
+Ab API 1.130 gibt `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` den Anteil der vertikalen Geschwindigkeit an, der in der Luft erhalten bleibt. `LIVE_FIELD_DEFAULT_GRAVITY` ist in Blöcken pro Tick zum Quadrat angegeben und enthält aktuelle Attributmodifikatoren. Eine Lore hat 0,04, im Wasser 0,005, und Tintenfische haben immer 0,08. `LIVE_FIELD_GRAVITY` ist dieselbe Zahl oder 0, solange die Schwerkraft abgeschaltet ist. Diese schreibgeschützten Werte gelten vor Effekten wie sanftem Fall. Die nächste Geschwindigkeit lässt sich daraus allein nicht ableiten.
+
+Die drei Felder gelten für Mobs, Rüstungsständer, fallengelassene Gegenstände, Erfahrungskugeln, gezündetes TNT, fallende Blöcke, Boote, Loren, Pfeile, Dreizacke und gewöhnliche Wurfgeschosse einschließlich Lamaspucke. Andere Entitäten wie Spieler, Feuerkugeln, Raketen, Angelhaken und eigene Typen ergeben `unsupported`. Prüfe nach dem Entfernen auf `stale_handle`.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` hat dieselben Argumente wie `entity_swing` und wirkt sofort. In der ersten Hälfte eines Schwungs ist kein weiterer möglich. Auch der Gegenstand in der Hand des Spielers kann ihn verhindern. `live_entity_swing` führt weiterhin einen Schlag von sechs Ticks aus.
 
@@ -362,7 +401,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Handles bleiben gültig, solange die Entität in ihrer Welt bleibt. Wechselt sie die Welt, entsteht dort eine neue Entität mit einem neuen Handle, das `live_entity_level` zurückgibt. Spieler behalten ihr Handle. Sobald eine Entität verschwunden ist, liefern die Funktionen für sie `not_found`. Das ist normal. Prüfe bei jedem Zugriff, ob sie noch existiert.
+Handles bleiben gültig, solange die Entität in ihrer Welt bleibt. Wechselt sie die Welt, entsteht dort eine neue Entität mit einem neuen Handle, das `live_entity_level` zurückgibt. Spieler behalten ihr Handle. Sobald eine Entität verschwunden ist, liefert `live_entity` den Status `not_found` und `live_entity_get` den Status `stale_handle`. Das ist normal. Prüfe bei jedem Zugriff, ob sie noch existiert.
 
 Mit `entity_dismount` kann das Plugin festlegen, wo ein Reiter beim Absteigen landet. Antworte mit einem `Vec3` oder lass die Antwort leer, um dem Server die Wahl zu überlassen. `entity_seen` erhältst du nur für Entitäten, für die du bei `live_entity_spawn_data` die Option `when_seen` angegeben hast. Antworte mit den Nutzdaten für den jeweiligen Spieler. Der Server sendet Entitäten eines Plugin-Typs erst nach `entity_load` an die Clients. So kommen alle dort gesetzten Werte rechtzeitig an, auch bei einer mit `/summon` erzeugten Entität.
 
@@ -375,6 +414,7 @@ Mit `entity_dismount` kann das Plugin festlegen, wo ein Reiter beim Absteigen la
 | `live_player_cooldown`, `live_player_using` | Betreffen die Abklingzeit eines Gegenstands und das Gedrückthalten der Benutzen-Taste. |
 | `live_player_stack_cooldown` | Die Gruppe des Stapels aus `use_cooldown` oder die ID des Gegenstands, falls die Gruppe fehlt. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Erfüllen ein Fortschrittskriterium, erhöhen eine Statistik oder lesen sie aus. |
+| `live_player_stat_edit` | Eine Statistik korrigieren, ohne Punkte zu ändern. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Prüfen, ob Spawnschutz, Weltgrenze und Schutzregeln anderer Plugins einem Spieler auch offline erlauben, einen Block zu ändern, und ob sein Spielmodus das zulässt. |
 | `live_guarded` | Prüft, ob die Schutzregeln anderer Plugins dem Plugin selbst Änderungen an einer Position erlauben. |
 
@@ -405,6 +445,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 
 `award` addiert standardmäßig eins. Bei null oder einem negativen Betrag meldet es `bad_argument`. Der Server begrenzt den Zähler auf `2147483647` und aktualisiert die passenden Scoreboard-Ziele wie gewohnt.
 
+`set_count`, `increase` und `decrease` korrigieren den Zähler und liefern den neuen Wert. Der optionale Vergleichswert berücksichtigt bereits in diesem Tick verdiente Zuwächse. Bei einer Abweichung ergibt sich `conflict`. Zum Addieren oder Subtrahieren ist eine positive Zahl nötig. Ein Ergebnis außerhalb von 0 bis 2147483647 ergibt `bad_argument`. Bei beiden Fehlern bleibt der Wert unverändert.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` erstellt ein Scoreboard-Ziel für eine eingebaute Statistik. `none` verwendet den Standardtitel. Ein vorhandenes Ziel bleibt unverändert und der Aufruf liefert `false`. Vergabe und Zurücksetzen wirken sich auf die Punkte aus. Korrekturen lassen sie unverändert. Es kann zu einer anderen Statistik gehören. Ein neues Ziel bleibt bestehen, wenn das Plugin entfernt wird. Nimm deshalb die ID des Plugins in den Namen auf.
+
 ## Behälter und Stapel {#containers-and-stacks}
 
 Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl als `i32`, jeweils in Little-Endian-Reihenfolge. Falls vorhanden, folgen die Komponenten als namenlose NBT-Daten. Eine leere Bytefolge steht für einen leeren Stapel. Die Laufzeit-ID entspricht den unteren 32 Bit des Handles, das `id_resolve(REGISTRY_ITEM, ...)` zurückgibt.
@@ -423,29 +477,25 @@ Ein Stapel beginnt mit der Laufzeit-ID des Gegenstands als `u32` und der Anzahl 
 
 Damit Trichter, Spender und Werker auf deinen Block zugreifen können, muss seine Definition `container: 1b` enthalten und die Instanz drei Aufrufe verarbeiten. Antworte auf `container_read` mit dem Byte 1 und den von dieser Seite erreichbaren Slots. Gib bei `container_may` an, ob der Stapel eingelegt oder entnommen werden darf. Bei `container_set` übernimmst du den neuen Stapel des Slots. Antworte auch auf `container_fits` mit dem Byte 1 und allen Slots, in die der Stapel gelegt werden darf und in denen dafür Platz ist. So genügt ein Aufruf für alle Slots anstelle eines eigenen `container_may` pro Slot. Ein Trichter über einem vollen Behälter benötigt nur diesen einen Aufruf. Die Live-Instanz eines anderen Plugins erreicht ihn nur, wenn die Definition zusätzlich `container_shared: 1b` hat; ohne diesen Schlüssel geben ihre Aufrufe `not_found` und ihre Instanz wird nicht gefragt, während Trichter weiter funktionieren.
 
-Auch die Instanzen anderer Plugins erreichen den Block über die `live_container`-Funktionen. Ihre Aufrufe kommen wie die eines Trichters an, mit 6 als Seite, wenn sie über keine Seite zugreifen. Während die Instanz antwortet, kann sie nicht in die Behälter eines dritten Plugins sehen: Das ergibt `not_found`, ebenso wie ein Behälter des eigenen Plugins. Besitzer sollten zuerst prüfen und zuletzt schreiben: Ein Aufrufer darf `not_found` von `live_container_set` nicht als Beweis nehmen, dass der Stapel nicht abgelegt wurde, denn ein Besitzer kann ihn ablegen und dann scheitern. Der Zugriff auf die Behälter eines anderen Plugins ist ab Plugin-API 1.64 möglich; ein älterer Server liefert dort `not_found`, ein Aufrufer, der ältere Server unterstützt, sollte zuerst prüfen, dass `ctx.abi_version()` mindestens `0x10040` (1.64) ist. Ein `not_found` kann auch bedeuten, dass die in diesem Tick für die Behälter anderer Plugins verfügbare Zeit aufgebraucht war; versuche es in einem späteren Tick erneut.
+Auch die Instanzen anderer Plugins erreichen den Block über die `live_container`-Funktionen. Ihre Aufrufe kommen wie die eines Trichters an, mit 6 als Seite, wenn sie über keine Seite zugreifen. Während die Instanz antwortet, kann sie nicht in die Behälter eines dritten Plugins sehen: Das ergibt `not_found`, ebenso wie ein Behälter des eigenen Plugins. `budget_exceeded` bedeutet, dass die Zeit im Tick für andere Plugins aufgebraucht ist und der Besitzer nicht gefragt wurde. Versuche es dann in einem späteren Tick erneut. `service_failed` bedeutet, dass er gefragt wurde und scheiterte. Ein Plugin mit einer `api_version` unter 1.138 erhält für beides `not_found`. Besitzer sollten zuerst prüfen und zuletzt schreiben: Nach `service_failed` von `live_container_set` kann der Stapel trotzdem abgelegt worden sein. Nach Ablauf der Zeit im Tick darf nur in Speicher noch etwas zurückgelegt werden, nicht in Container. Der Zugriff auf die Behälter eines anderen Plugins ist ab Plugin-API 1.64 möglich; ein älterer Server liefert dort `not_found`, ein Aufrufer, der ältere Server unterstützt, sollte zuerst prüfen, dass `ctx.abi_version()` mindestens `0x10040` (1.64) ist.
 
 Damit die Instanz eines anderen Plugins den Ressourcenspeicher des Plugins erreicht, hat die Definition des Blocks `storage: 1b` und die Instanz beantwortet zwei Aufrufe, `storage_read` und `storage_move`, so wie die Transfer API von Fabric einen `Storage<T>` liest und einlegt oder entnimmt. Die Art ist ein `StorageKind`: Gegenstand, Flüssigkeit oder Energie. Eine Variante ist ohne Ressource leer, bei Energie immer. Sonst besteht sie aus der Laufzeit-ID der Ressource als `u32`, gefolgt von einem namenlosen binären NBT-Compound, falls sie Komponenten hat. Eine Ansicht besteht aus der Länge der Variante als `u32`, der Variante sowie Menge und Kapazität als `i64`. Alle Zahlen stehen in Little-Endian-Reihenfolge. Mengen sind Stückzahlen von Gegenständen, Droplets einer Flüssigkeit (81000 je Eimer) oder Energieeinheiten. `storage_read` antwortet nichts, wenn der Block auf dieser Seite keinen Speicher dieser Art hat, sonst mit dem Byte 1 und jeder über die Seite erreichbaren Ansicht mit vorangestellter Länge als `u32`. `storage_move` erhält die Art, die Höchstmenge, `take`, `simulate` und die Variante und antwortet mit der bewegten Menge oder der Menge, die bewegt würde, als `i64`. Mit `simulate` ändert sich nichts. Ein Block ohne `storage` ergibt `not_found` und wird nicht gefragt. Vergleiche Komponenten als NBT und nicht byteweise, denn ihre Schlüssel können in beliebiger Reihenfolge kommen. Ohne Komponenten folgt kein Compound, und ein leeres ist ungültig.
 
-Die Instanzen anderer Plugins erreichen den Speicher über `live_storage_read` und `live_storage_move`, mit 6 als Seite, wenn sie keine angeben, und einem `StorageKind`. Eine echte Bewegung (`simulate` ist falsch) an einem geschützten Block ergibt `conflict`, bevor der Besitzer gefragt wird. Beim Lesen und Simulieren ist das nicht so. Während die Instanz antwortet, kann sie nicht in den Speicher eines dritten Plugins sehen: Das ergibt `not_found`, ebenso wie ein Speicher des eigenen Plugins. `not_found` kann auch bedeuten, dass die Zeit im Tick für Speicher anderer Plugins aufgebraucht ist. Versuche es dann in einem späteren Tick erneut. Besitzer sollten zuerst prüfen und zuletzt schreiben: Ein Aufrufer darf `not_found` von `live_storage_move` nicht als Beweis nehmen, dass nichts bewegt wurde, denn ein Besitzer kann die Ressource bewegen und danach fehlschlagen, und keine Transaktion macht das rückgängig. Der Zugriff auf den Speicher eines anderen Plugins ist ab Plugin-API 1.69 möglich. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` (1.69) ist.
+Die Instanzen anderer Plugins erreichen den Speicher über `live_storage_read` und `live_storage_move`, mit 6 als Seite, wenn sie keine angeben, und einem `StorageKind`. Eine echte Bewegung (`simulate` ist falsch) an einem geschützten Block ergibt `conflict`, bevor der Besitzer gefragt wird. Beim Lesen und Simulieren ist das nicht so. Während die Instanz antwortet, kann sie nicht in den Speicher eines dritten Plugins sehen: Das ergibt `not_found`, ebenso wie ein Speicher des eigenen Plugins. `budget_exceeded` bedeutet, dass die Zeit im Tick für andere Plugins aufgebraucht ist und der Besitzer nicht gefragt wurde. Versuche es dann in einem späteren Tick erneut. `service_failed` bedeutet, dass er gefragt wurde und scheiterte. Besitzer sollten zuerst prüfen und zuletzt schreiben: Nach `service_failed` von einer echten Bewegung mit `live_storage_move` kann die Ressource trotzdem bewegt worden sein, und keine Transaktion macht das rückgängig. Der Zugriff auf den Speicher eines anderen Plugins ist ab Plugin-API 1.69 möglich. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` (1.69) ist.
 
-Ein Plugin, das auf den Speicher eines anderen Plugins zugreift, kann statt der Bytes `calcite.transfer` verwenden. `ItemStorage`, `FluidStorage` und `EnergyStorage` nennen einen Block und eine Seite, und `views`, `insert` und `extract` arbeiten mit typisierten Werten. Vergleiche Varianten mit `same`, denn ihre Komponenten kommen in beliebiger Reihenfolge. Um eine Flüssigkeit von einem Tank in einen anderen zu bewegen, simuliere zuerst beide Enden:
+Ein Plugin, das auf den Speicher eines anderen Plugins zugreift, kann statt der Bytes `calcite.transfer` verwenden. `ItemStorage`, `FluidStorage` und `EnergyStorage` nennen einen Block und eine Seite, und `views`, `insert` und `extract` arbeiten mit typisierten Werten. Vergleiche Varianten mit `same`, denn ihre Komponenten kommen in beliebiger Reihenfolge. Um etwas von einem Speicher in einen anderen zu bewegen, versucht `move_to` es zuerst an beiden Enden und legt zurück, was das andere nicht annimmt:
 
 ```calx
 import calcite.{AbiError, LiveCtx}
 import calcite.transfer.{FluidStorage, FluidVariant}
 
 fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
-    let ready = try tank.extract(ctx, fluid, most, true)
-    let fits = try into.insert(ctx, fluid, ready, true)
-    if fits == 0 { return 0 }
-    if try into.guarded(ctx) { return 0 }
-    let taken = try tank.extract(ctx, fluid, fits, false)
-    return try into.insert(ctx, fluid, taken, false)
+    let moved = try tank.move_to(ctx, into, fluid, most)
+    return moved.amount
 }
 ```
 
-Das Simulieren prüft den Schutz anderer Plugins nicht. Frage deshalb `guarded`, bevor du etwas entnimmst. Nimmt das letzte `insert` weniger auf, als entnommen wurde, oder schlägt es fehl, muss das Plugin den Rest zurücklegen oder behalten. Für Energie übernimmt das `calcite.energy`: `move(ctx, from, to, most)` gibt den angekommenen `amount` zurück und wie viel `unconfirmed` ist, also was keines der beiden Enden bestätigt. Es legt Energie nur zurück, wenn das Ziel sie sicher nicht gespeichert hat.
+`amount` ist angekommen. `unconfirmed` ist, was keines der beiden Enden bestätigt: Scheitert das Plugin des Ziels, kann es die Ressource gespeichert haben, deshalb wird sie nicht zurückgelegt, sonst gäbe es sie womöglich zweimal. Verloren ist die Ressource, wenn das Entnehmen fast die ganze Zeit verbraucht hat, die der Hänger-Watchdog lässt, denn dann kann keines der beiden Enden mehr gefragt werden. Am ehesten passiert das in `start` oder mit einem niedrigen `crash-hang-seconds`. Schützt ein anderes Plugin eines der Enden, ergibt es `conflict`, bevor sich etwas bewegt. Das Simulieren allein prüft den Schutz nicht. Frage deshalb `guarded`, wenn du `extract` und `insert` selbst verwendest. `calcite.energy` bietet dasselbe für Energie in der Form von Team Reborn Energy.
 
 ## Menüs {#menus}
 
@@ -484,6 +534,7 @@ Für beides brauchst du `modded_clients`. Der Server sendet die Nutzdaten nach E
 | --- | --- |
 | `live_worlds`, `live_world` | Listen die geöffneten Welten auf oder liefern Zeit, Wetter, Höhe, Schwierigkeitsgrad und Flags einer Welt. |
 | `live_light`, `live_biome` | Ermitteln Licht und Biom an einer Position. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Lies die Regeln der Dimension allein oder mit dem Biom am Block. Bei einem Bett zählt das Kopfende. Für Schlaf und Wiedereinstiegspunkt können verschiedene Bedingungen gelten. Die Abfrage zieht keine Zufallszahlen und lädt keine Chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Übermitteln Spielern in der Nähe Geräusche, Partikel, Weltereignisse und Abbaurisse. |
 | `live_game_event`, `live_explode` | Benachrichtigen Sculk-Sensoren oder lösen eine Explosion aus. |
 | `live_minecart_explode` | Lässt eine TNT-Lore explodieren. Der Schaden wird `igniter` zugerechnet, bei `none` dem, der die Lore gezündet hat. `speed` gibt Blöcke pro Tick an, `-1.0` steht für die eigene horizontale Geschwindigkeit der Lore. Ist `tnt_explodes` aus, gibt der Aufruf false zurück und entfernt nur gezündete Loren. Schadenshandler können laufen. Ein verschachteltes `explosion`-Ereignis wird nicht ausgelöst. |
@@ -528,7 +579,7 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` prüft alle 1 bis 256 verschiedenen Einträge vor dem Verschieben. Übergib `none` als Ausgangsteam für Einträge ohne Team oder als Zielteam zum Verlassen. Eine abweichende Teamzugehörigkeit oder Seriennummer ergibt `conflict`.
 
-Teamnamen dürfen bis zu 128 UTF-8-Bytes lang sein, Einträge bis zu 1.024. Eine Momentaufnahme oder Änderung darf bis zu 256 KiB umfassen. Die Mitgliederliste darf höchstens 4.096 Einträge enthalten. Für jede Liste gilt eine Grenze von 1 MiB. Eine Überschreitung ergibt `budget_exceeded`.
+Teamnamen dürfen bis zu 128 UTF-8-Bytes lang sein, Einträge bis zu 1.024. Eine Momentaufnahme oder Änderung darf bis zu 256 KiB umfassen. Die Mitgliederliste darf höchstens 4.096 Einträge enthalten. Für jede Liste gilt eine Grenze von 1 MiB. Eine Überschreitung ergibt `budget_exceeded`. Größere Teams lassen sich weiterhin ändern und können Mitglieder aufnehmen, solange Name, Einstellungen und Mitglieder zusammen höchstens 1 MiB belegen.
 
 ### Blockeffekte {#block-effects}
 
@@ -611,11 +662,12 @@ Für das natürliche Spawnen fügst du `SpawnRule`-Einträge zu `spawn_condition
 
 In einem Live-Aufruf kannst du auch Funktionen aus dem regionalen und globalen Gültigkeitsbereich verwenden, die an keine bestimmte Region gebunden sind. Dazu gehören `log`, `id_resolve`, `player_send`, `data_read` und `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` und weitere. Sie funktionieren unabhängig vom Aufenthaltsort des Spielers und erfordern dieselben Berechtigungen wie sonst. Ihre Änderungen werden erst nach Ende des Aufrufs wirksam. Schlägt er fehl, entfallen sie ganz.
 
-Für die folgenden Funktionen musst du in Live-Aufrufen die jeweilige Live-Variante verwenden.
+Diese regulären Funktionen sind in einem Live-Callback nicht verfügbar.
 
-| Reguläre Funktion | Fehler | Live-Variante |
+| Reguläre Funktion | Fehler | Alternative |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Rufe die Funktion im Regions- oder Serverkontext auf. |
 | `entity_spawn` und weitere Aufrufe für Entitäten einer Region | `wrong_phase` oder `unsupported` | `live_entity_spawn` und weitere |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -661,7 +713,7 @@ Dafür muss `part_call` den Aufruftyp `CALL_KIND_ASYNC` weiterleiten. Verwendet 
 | Arbeitsspeicher | `plugin-heap-mb` (standardmäßig 256 MiB) oder der pluginspezifische Wert `heap-mb` in `plugins/capabilities.toml`, maximal 1024 MiB. Darin liegt alles, was die Instanz während ihrer Laufzeit im Speicher hält. |
 | Protokoll | 128 Zeilen oder 64 KiB pro Aufruf. |
 | `live_blocks_read` | 4096 Blöcke. |
-| `live_clip` | 4096 Blöcke pro Achse. |
+| `live_clip`, `live_clip_hits` | 4096 Blöcke pro Achse. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | Der Quader und sein Bewegungsweg dürfen zusammen höchstens 33.554.432 Blöcke abdecken. Pro Achse darf der Weg höchstens 1000 Blöcke lang sein. |
 | `live_tick_schedule` | 72000 Ticks. |
 | Positionen | Vom Mittelpunkt aus 30.000.000 Blöcke entlang der x- und z-Achse und 20.000.000 entlang der y-Achse. |

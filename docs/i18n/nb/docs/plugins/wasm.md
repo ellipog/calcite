@@ -97,7 +97,7 @@ Samme pakke kan også inneholde native bygg under `native/` som vist i [Pakk en 
 
 ## Rettigheter {#capabilities}
 
-En WASM-plugin ber om rettigheter i `plugin.toml` og får dem etter samme regler som en native plugin (se [Funksjoner og rettigheter](../../plugins/api/HOST_API.md#features-and-capabilities)). Som standard får en plugin rettighetene den ber om, bortsett fra `ore_settings`, `pause_hold` og dem som står under `deny` i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` får den rettighetene som gis på forespørsel, pluss dem `plugins/capabilities.toml` gir. Da får en ID i `trusted-plugins` alle rettigheter den ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player` og `protect_mining`, både i WASM og native.
+En WASM-plugin ber om rettigheter i `plugin.toml` og får dem etter samme regler som en native plugin (se [Funksjoner og rettigheter](../../plugins/api/HOST_API.md#features-and-capabilities)). Som standard får en plugin rettighetene den ber om, bortsett fra `ore_settings`, `pause_hold` og dem som står under `deny` i `plugins/capabilities.toml`. Med `require-trusted-plugins=true` får den rettighetene som gis på forespørsel, pluss dem `plugins/capabilities.toml` gir. Da får en ID i `trusted-plugins` alle rettigheter den ber om unntatt `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `broadcast_filter`, `ore_settings`, `pause_hold`, `mine_as_player` og `protect_mining`, både i WASM og native.
 
 ## Wasmtime
 
@@ -108,6 +108,6 @@ Serveren åpner det delte biblioteket Wasmtime når den første WASM-pluginen la
 - Få direkte tilgang til systemet. Et `wasm32`-bygg avviser `std.fs`, `std.net`, `std.process`, `std.thread`, `std.http`, `std.sqlite`, `std.c` og de andre systemmodulene i Calx ved kompilering (se [WebAssembly som målplattform](https://calxlang.com/reference/command/#webassembly-wasm32) i Calx). Bruk i stedet funksjonene til hosten med tilhørende rettigheter, som [data og konfigurasjon](data-and-config.md) og [asynkron I/O](async-io.md).
 - Kjøre parallelt. `parallel for` kjører iterasjonene etter hverandre.
 - Importere annet enn funksjoner fra hosten. Serveren avviser moduler som importerer fra andre moduler enn `calcite_v1`, med unntak av krokene Calx legger til under bygging.
-- Laste inn en datapack. En datapack i `data/` i pakken lastes bare inn for en plugin som kjører native. Med `require-trusted-plugins=true` må pluginen også være klarert.
+- Laste inn en datapack. En datapack i `data/` i pakken lastes bare inn for en plugin som kjører native. Med `require-trusted-plugins=true` må pluginen også være klarert. `data_pack_file` returnerer `unsupported`.
 
 Det er også forskjeller under kjøring. `usize` er på 32 bit, `plugin-heap-mb` begrenser minnet til hver instans og et kall som overskrider tidsbudsjettet, stoppes der det er. Når et kall stoppes eller får panikk, går det modulen hadde i minnet mellom kall, tapt ([Feil](capabilities-and-budgets.md#faults)). Se [konfigurasjonsguiden](../guide/configuration.md#plugins) for detaljer.

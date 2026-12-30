@@ -774,7 +774,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_set
 
-Ustawia jedną z właściwości liczbowych bytu.
+Ustawia zapisywalną wartość liczbową bytu. Zapis w polu tylko do odczytu zwraca `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1301,7 +1301,7 @@ W razie powodzenia zwraca 0.
 
 ## live_container
 
-Pojemnik powiązany z blokiem na podanej pozycji, np. skrzynia. W przypadku podwójnej skrzyni obejmuje obie połowy. Jeśli nie ma tam pojemnika, funkcja zwraca `not_found`. Działa też dla bloku innej wtyczki z polami `container` i `container_shared` w definicji: odpowiada instancja tamtej wtyczki, tak jak lejowi. Zwraca liczbę slotów. Dla pojemnika należącego do tej samej wtyczki, a także dla pojemnika innej wtyczki w czasie, gdy ta wtyczka sama odpowiada na takie wywołanie, zwraca `not_found`. Dotarcie do pojemników innej wtyczki jest dostępne od API wtyczek 1.64; wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, że `abi_version()` wynosi co najmniej `0x10040` (1.64).
+Pojemnik powiązany z blokiem na podanej pozycji, np. skrzynia. W przypadku podwójnej skrzyni obejmuje obie połowy. Jeśli nie ma tam pojemnika, funkcja zwraca `not_found`. Działa też dla bloku innej wtyczki z polami `container` i `container_shared` w definicji: odpowiada instancja tamtej wtyczki, tak jak lejowi. Zwraca liczbę slotów. Dla pojemnika należącego do tej samej wtyczki, a także dla pojemnika innej wtyczki w czasie, gdy ta wtyczka sama odpowiada na takie wywołanie, zwraca `not_found`. Dotarcie do pojemników innej wtyczki jest dostępne od API wtyczek 1.64; wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, że `abi_version()` wynosi co najmniej `0x10040` (1.64). To i pozostałe wywołania dotyczące pojemników zwracają `budget_exceeded`, gdy wyczerpał się czas w ticku na inne wtyczki i dlatego tamta nie została zapytana, oraz `service_failed`, gdy została zapytana i zawiodła. Wtyczka z `api_version` poniżej 1.138 w obu przypadkach otrzymuje `not_found`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Wynik: `bytes`. Dla każdego zajętego slotu kolejno jego numer i długość sto
 
 ## live_container_set
 
-Ustawia zawartość slotu pojemnika i powiadamia obserwatorów. Funkcja zwraca `conflict`, jeśli inna wtyczka chroni pojemnik lub dowolną połowę podwójnej skrzyni. Zwraca `not_found` także wtedy, gdy wtyczka, do której należy pojemnik, nie zdołała przyjąć stosu, choć mogła go najpierw zapisać.
+Ustawia zawartość slotu pojemnika i powiadamia obserwatorów. Funkcja zwraca `conflict`, jeśli inna wtyczka chroni pojemnik lub dowolną połowę podwójnej skrzyni. Zwraca `service_failed`, gdy wtyczka, do której należy pojemnik, nie zdołała przyjąć stosu, choć mogła go najpierw zapisać.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ W razie powodzenia zwraca 0.
 
 ## live_storage_read
 
-Odczytuje przez podaną stronę magazyn zasobów innych wtyczek we wskazanym miejscu, tak jak Transfer API Fabrica odczytuje `Storage<T>`. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_read`. Zwraca `not_found`, gdy nie ma tam magazynu tego rodzaju, instancja bloku nie odpowiada, wywołanie sięgnęłoby do magazynu trzeciej wtyczki, identyfikatory zasobów są nieznane lub wyczerpał się czas w ticku na magazyny innych wtyczek. Własny magazyn wtyczki i bloki vanilla również dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
+Odczytuje przez podaną stronę magazyn zasobów innych wtyczek we wskazanym miejscu, tak jak Transfer API Fabrica odczytuje `Storage<T>`. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_read`. Zwraca `not_found`, gdy nie ma tam magazynu tego rodzaju lub wywołanie sięgnęłoby do magazynu trzeciej wtyczki, `budget_exceeded`, gdy wyczerpał się czas w ticku na inne wtyczki i dlatego instancja bloku nie została zapytana, oraz `service_failed`, gdy została zapytana i zawiodła lub odpowiedziała czymś niemożliwym. Własny magazyn wtyczki i bloki vanilla również dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Wynik: `bytes`. Kolejne widoki dostępne przez tę stronę: długość widoku ja
 
 ## live_storage_move
 
-Wkłada zasób do magazynu innych wtyczek we wskazanym miejscu lub go z niego wyjmuje, tak jak `Storage.insert` i `Storage.extract` w Transfer API Fabrica. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_move`. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Gdy `simulate` ma wartość true, nic się nie zmienia, a odpowiedź podaje tylko, ile zostałoby przeniesione. Zwraca `bad_argument` przy ujemnej ilości, stronie powyżej 6, nieznanym rodzaju lub zasobie, błędnym wariancie albo pustym wariancie przedmiotu lub płynu, `conflict`, gdy zażądano rzeczywistego przeniesienia, a blok chroni inna wtyczka, oraz `not_found`, gdy nie ma takiego magazynu, instancja bloku zawiedzie, wywołanie sięgnęłoby do magazynu trzeciej wtyczki lub wyczerpał się czas w ticku. Właściciel może przenieść zasób, a potem zawieść, i żadna transakcja tego nie cofnie. Własny magazyn wtyczki i bloki vanilla dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
+Wkłada zasób do magazynu innych wtyczek we wskazanym miejscu lub go z niego wyjmuje, tak jak `Storage.insert` i `Storage.extract` w Transfer API Fabrica. Dostępny jest tylko blok, którego definicja ma `storage: 1b`, a jego instancja odpowiada na `storage_move`. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Gdy `simulate` ma wartość true, nic się nie zmienia, a odpowiedź podaje tylko, ile zostałoby przeniesione. Zwraca `bad_argument` przy ujemnej ilości, stronie powyżej 6, nieznanym rodzaju lub zasobie, błędnym wariancie albo pustym wariancie przedmiotu lub płynu, `conflict`, gdy zażądano rzeczywistego przeniesienia, a blok chroni inna wtyczka, `not_found`, gdy nie ma takiego magazynu lub wywołanie sięgnęłoby do magazynu trzeciej wtyczki, `budget_exceeded`, gdy wyczerpał się czas w ticku na inne wtyczki i dlatego nic nie zostało przeniesione, oraz `service_failed`, gdy instancja bloku została zapytana i zawiodła: mogła wcześniej przenieść zasób i żadna transakcja tego nie cofnie. Po wywołaniu, które coś wyjęło, dwa następne, które coś wkładają, nie są odrzucane z powodu czasu w ticku, aby można to było włożyć gdzie indziej lub z powrotem. Własny magazyn wtyczki i bloki vanilla dają `not_found`. Dostępne od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_get
 
-Odczytuje jedną z właściwości liczbowych bytu, które ustawia `live_entity_set`. Na razie jest to tylko `fishing_max_distance`, a każda inna zwraca `unsupported`. Zwraca `bad_argument` dla bytu bez tej właściwości i dla właściwości, która nie istnieje, oraz `stale_handle` dla bytu, którego już nie ma.
+Odczytuje `fishing_max_distance`, `air_drag`, `default_gravity` lub `gravity`. Inne znane pola i niedostępne wartości ruchu zwracają `unsupported`, nieznane pola i pytanie o długość żyłki dla bytu innego niż haczyk zwracają `bad_argument`, a brak bytu daje `stale_handle`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2836,13 +2836,134 @@ int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, con
 
 Zwraca liczbę elementów. Liczba ticków, które pozostały przed wywołaniem funkcji.
 
+## live_environment
+
+Odczytuje zasady wymiaru dla bieżącego czasu i pogody, przed uwzględnieniem biomu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+
+Wynik: `bytes`. Złożony znacznik NBT z flagami typu byte i prawdopodobieństwami typu float. `infiniburn` to opcjonalna nazwa tagu bloków. Dwie zasady łóżek opisują warunki snu, ustawiania punktu odrodzenia i zniszczenia łóżka. Flagi: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Prawdopodobieństwa: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Zasady łóżek: `bed_rule`, `straw_bed_rule`, każda to złożony znacznik z ciągami znaków `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) i bajtami `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Późniejsze wersje mogą dodać klucze i warunki, więc pomijaj te, których nie znasz.
+
+## live_environment_at
+
+Uwzględnia biom w miejscu bloku. Bez pełnego chunka zwraca `not_found`. Nie wczytuje chunków.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `bytes`. Złożony znacznik z tymi samymi kluczami, które daje `live_environment`.
+
+## live_entity_sounds
+
+Odczytuje dźwięki nawet dla wyciszonego bytu. Odczyt niczego nie odtwarza, nie zmienia stanu ani nie zużywa liczb losowych. `ambient` zależy od bieżącego stanu i zwraca zwykły odgłos, gdy wybór byłby losowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Aktywny byt. |
+| `damage` | `str` | Typ obrażeń służący do wyboru dźwięku zranienia gracza i sprawdzenia zbroi wilka. Nieznany typ zwraca `not_found`. |
+
+Wynik: `bytes`. Złożony znacznik NBT zawsze zawiera `source` (Int, wartość z `SoundSource`), `step_from_block` (Byte, 0 lub 1) i identyfikatory dźwięków `swim`, `splash`, `fast_splash` (String). Opcjonalne identyfikatory typu String to `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Niedostępne lub wyłączone dźwięki są pomijane. Gdy brakuje `step`, wartość 1 oznacza, że dźwięk zależy od bloku pod stopami, a 0 oznacza brak zwykłego odgłosu kroków. Tylko moby mają `volume` (Float) i `ambient_interval` (Int, w tickach). Manekin nie ma żadnego z tych pól. Ignoruj nieznane klucze dodane w przyszłości.
+
+## live_clip_hits
+
+Odwiedza komórki w kolejności `live_clip`, zachowując końce odcinka, do 4096 bloków na każdej osi. Jeśli odcinek przecina blok i płyn w tej samej komórce, zwraca oba trafienia od najbliższego. Przy dokładnie równych odległościach pierwsze jest trafienie bloku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Początek odcinka. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Koniec odcinka. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Który kształt każdego bloku uwzględnić. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Które płyny uwzględnić. |
+
+Wynik: [`layouts:LiveRayHit`](types.md#liverayhit). Jeden `LiveRayHit` na trafienie. Po wyłączeniu płynów pozostają tylko trafienia bloków. Brak trafień lub odcinek o zerowej długości daje pustą listę.
+
+## live_entity_weapon
+
+Odczytuje stos używany do ataku w chwili wywołania na żywo, z uwzględnieniem wcześniejszych zmian na żywo. Jeśli za ten byt odpowiada inny wątek, wywołanie zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w dowolnym wczytanym świecie. |
+
+Wynik: `bytes`. Taki sam znacznik złożony i limit rozmiaru jak w `entity_weapon`. Do odczytu służy `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Od razu zmienia statystykę bez przyznawania punktów ani zerowania celu. Uwzględnia oczekujące zmiany. Zwraca `conflict` przy innym stanie lub niejednoznacznym kluczu, `not_found` dla nieznanej statystyki, a `bad_argument` dla nieprawidłowej zmiany lub wyniku poza zakresem od 0 do 2147483647.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `kind` | `str` | Typ statystyki, np. `minecraft:custom` lub `minecraft:used`. |
+| `name` | `str` | Co zlicza statystyka. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | Rodzaj zmiany. |
+| `amount` | `i32` | Nowy stan licznika lub wartość do dodania albo odjęcia. |
+| `expected` | `i32` | Oczekiwany stan licznika lub -1, aby pominąć porównanie. |
+
+Zwraca liczbę elementów. Stan licznika po zmianie.
+
 ## live_team
 
 Odczytuje istniejącą drużynę z tablicy wyników. Jeśli drużyna nie istnieje, zwraca `not_found`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.130 | live | `live` | `live` | odporne na zmiany wersji |
+| 542 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -2852,7 +2973,7 @@ int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_
 | --- | --- | --- |
 | `name` | `str` | Dokładna, niepusta nazwa drużyny. Przekroczenie 128 bajtów w UTF-8 powoduje błąd `budget_exceeded`. |
 
-Wynik: `bytes`. Jeden nienazwany złożony znacznik NBT o rozmiarze do 256 KiB. Zawiera tekst `name` i liczby całkowite `serial` (dodatnia) oraz `count` (liczba członków). Pola `title`, `prefix` i `suffix` to komponenty tekstowe. Liczba całkowita `color` ma wartość od 0 do 15 lub -1 dla braku koloru. Pola `friendly_fire` i `see_invisibles` to bajty o wartości 0 lub 1. Pola całkowite `name_tags` i `death_messages` przyjmują wartości od 0 do 3 w kolejności deklaracji `NameTagVisibility`, a `collision` w kolejności `CollisionRule`.
+Wynik: `bytes`. Jeden nienazwany złożony znacznik NBT o rozmiarze do 256 KiB. Zawiera tekst `name` i liczby całkowite `serial` (dodatnia) oraz `count` (liczba członków). Pola `title`, `prefix` i `suffix` to komponenty tekstowe. Liczba całkowita `color` ma wartość od 0 do 15 lub -1 dla braku koloru. Pola `friendly_fire` i `see_friendly_invisibles` to bajty o wartości 0 lub 1. Pola tekstowe `name_tag_visibility` i `death_message_visibility` mają wartość `always`, `never`, `hideForOtherTeams` lub `hideForOwnTeam`, a `collision_rule` wartość `always`, `never`, `pushOtherTeams` lub `pushOwnTeam`. Późniejsze wersje mogą dodać kolory i reguły.
 
 ## live_team_of
 
@@ -2860,7 +2981,7 @@ Wyszukuje drużynę wpisu na tablicy wyników.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.130 | live | `live` | `live` | odporne na zmiany wersji |
+| 543 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
@@ -2878,7 +2999,7 @@ Pobiera wpis bytu na tablicy wyników. Nieaktualny uchwyt powoduje błąd `stale
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 508 | 1.130 | live | `live` | `live` | odporne na zmiany wersji |
+| 544 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -2888,7 +3009,7 @@ int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_p
 | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | Byt, którym może być także gracz. |
 
-Wynik: `str`. Nazwa gracza lub UUID innego bytu w postaci tekstu.
+Wynik: `str`. Nazwa gracza lub UUID innego bytu w postaci tekstu. Część smoka Kresu daje UUID smoka.
 
 ## live_team_members
 
@@ -2896,7 +3017,7 @@ Odczytuje wszystkich członków w kolejności z gry. Brak drużyny powoduje bł�
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 509 | 1.130 | live | `live` | `live` | odporne na zmiany wersji |
+| 545 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
@@ -2915,7 +3036,7 @@ Natychmiast zmienia ustawienia istniejącej drużyny. Pominięte ustawienia zach
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 510 | 1.130 | live | `live` | `live` | odporne na zmiany wersji |
+| 546 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
@@ -2935,7 +3056,7 @@ Przed przeniesieniem sprawdza obie drużyny i wszystkie wpisy, nawet gdy drużyn
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 511 | 1.130 | live | `live` | `live` | odporne na zmiany wersji |
+| 547 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
@@ -2947,6 +3068,6 @@ int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_
 | `source_serial` | `i32` | Dodatni numer seryjny drużyny lub 0, jeśli nazwa jest pusta. |
 | `destination` | `str` | Dokładna nazwa drużyny docelowej lub pusty ciąg, aby opuścić drużynę. |
 | `destination_serial` | `i32` | Dodatni numer seryjny drużyny lub 0, jeśli nazwa jest pusta. |
-| `entries` | `bytes` | Jedna nienazwana lista NBT zawierająca od 1 do 256 różnych niepustych ciągów znaków, po maksymalnie 1 024 bajty w UTF-8 i do 1 MiB łącznie. Błędne dane powodują błąd `bad_argument`, a przekroczenie limitu `budget_exceeded`. |
+| `entries` | `bytes` | Jedna nienazwana lista NBT zawierająca od 1 do 256 różnych niepustych ciągów znaków, po maksymalnie 1 024 bajty w UTF-8 i do 1 MiB łącznie. Błędne dane powodują błąd `bad_argument`, a przekroczenie limitu `budget_exceeded`. Tak samo jest, gdy nazwa, ustawienia i członkowie drużyny docelowej zajęliby po przeniesieniu łącznie ponad 1 MiB. |
 
 Zwraca liczbę elementów. Liczba wpisów, których przynależność do drużyny się zmieniła.

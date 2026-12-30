@@ -103,3 +103,22 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | Primeiro byte a ler. Cada chamada retorna até 1 MiB. Avance pelo número de bytes recebidos até o resultado ficar vazio, mantendo os demais argumentos. Leia tudo em um único callback, pois as receitas podem mudar entre um e outro. |
 
 Resultado: `bytes`. Quantidade de tipos e seus IDs de registro em VarInt, seguidos da quantidade de receitas em VarInt. Cada receita contém seu identificador, o ID do serializador em VarInt e o corpo do codec de rede vanilla.
+
+## data_pack_file
+
+Adiciona um arquivo ao data pack deste plugin, `plugin/<id>`, como se o plugin o trouxesse. Use para arquivos que dependem da configuração do plugin. Ele vence um arquivo que o plugin traga no mesmo caminho, e uma segunda chamada para um caminho substitui a primeira. Os arquivos valem só para esta inicialização, então adicione-os toda vez que o plugin carregar. Só para um plugin que roda de forma nativa, como o `data/` de um pacote. Um plugin WASM recebe `unsupported`. Com `require-trusted-plugins=true` eles são deixados de fora, a menos que o plugin seja confiável. Um plugin que adiciona arquivos não pode ser recarregado com o servidor no ar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, somente durante o carregamento | `registries` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `path` | `str` | O caminho do arquivo no pacote, `data/<namespace>/` e mais, como `data/kettle/recipe/infusion.json`, com até 200 bytes. Cada parte tem só letras minúsculas, dígitos, `_`, `-` e `.`, no máximo 100, não começa nem termina com `.` e não é um nome que o Windows abre como dispositivo, como `con`. Qualquer outra coisa retorna `bad_argument`, assim como um arquivo onde outro adicionado precisa de uma pasta. |
+| `contents` | `bytes` | Os bytes do arquivo. |
+
+Retorna 0 se a operação for bem-sucedida.

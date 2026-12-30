@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に宣言された既知の権限のうち、[`ore_settings`](data-and-config.md#server-ore-settings)、`pause_hold` と `plugins/capabilities.toml` の `deny` に指定した権限を除くすべてが付与されます。信頼されたプラグインでも `ore_settings` と `pause_hold` はサーバー所有者が明示的に付与する必要があります。これらの権限では `grant` より `deny` が優先されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
 
-厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 36 個の権限のうち 9 個が要求で付与され、残り 27 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
+厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 37 個の権限のうち 9 個が要求で付与され、残り 28 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
 
 ```toml
 [plugins.notes]
@@ -28,7 +28,7 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`pause_hold`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 11 個は引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。
+厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`broadcast_filter`、`ore_settings`、`pause_hold`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 11 個は引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。
 
 付与されない権限を要求したプラグインも読み込まれます。付与されなかった権限はコンソールに表示され、`has_capability` はそれに対して false を返し、それを必要とする関数はどれも `missing_capability` を返します。新しいバージョンに別の権限が付与されることになる[リロード](reloading.md)は拒否されるので、その変更には再起動が必要です。
 
@@ -70,11 +70,12 @@ grant = ["pause_hold"]
 
 サーバーのティック期限はプラグインの予算とは別です。コンソールや RCON から与えられたコマンドには適用されず、遅れたティックでも実行されます。プラグインが予算を使い切る前に期限で呼び出しが中断された場合、ホストはその呼び出しの保留中の変更を破棄します。この中断は障害に数えられず、プラグインも無効になりません。リプレイでは記録された位置で呼び出しを中断します。処理が追いつかないサーバーでも、プラグインは各ティックの最初の 10 分の 1（毎秒 20 ティックなら 5 ms）を使えます。イベントをキャンセルできるハンドラーにはこの期限は適用されず、遅れたティックでも呼び出されます。`Observe` ハンドラーには適用されます。プラグイン自身の予算は変わらず有効です。使い切るとハンドラーは飛ばされ、プレイヤーのパケットが原因の場合を除き、キャンセルできたはずのことがそのまま起こります。
 
-サーバー管理者は既定値を `calcite.properties` の `plugin-tick-budget-ms` (1〜1000) と `plugin-worldgen-budget-ms` (1〜60000) で設定し、プラグインごとの値を `plugins/capabilities.toml` で設定します。こちらでは `tick-budget-ms` は 60000 まで、`worldgen-budget-ms` は 600000 まで設定できます。
+サーバー管理者は既定値を `calcite.properties` の `plugin-tick-budget-ms` (1〜1000)、`plugin-call-wait-ms` (50〜10000)、`plugin-worldgen-budget-ms` (1〜60000) で設定し、プラグインごとの値を `plugins/capabilities.toml` で設定します。こちらでは `tick-budget-ms` は 60000 まで、`wait-ms` は 50〜10000、`worldgen-budget-ms` は 600000 まで設定できます。
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
+wait-ms = 250
 worldgen-budget-ms = 1000
 heap-mb = 512
 ```
@@ -91,7 +92,7 @@ Paper 用に書かれたコードは、動いている間サーバーを待た�
 
 ### 予算が数えるもの {#what-a-budget-measures}
 
-予算が数えるのは、プラグインのスレッドが呼び出しに使った CPU 時間で、呼び出したホスト関数の分も含みます。マシンが過負荷やスワップのときのように、スレッドが実行を待っていた時間は数えません。実時間で予算の 4 倍 (最低でも 50 ms) を超えた呼び出しは、CPU 時間にかかわらず予算超過になるので、スリープしたりロックや I/O を待ったりする呼び出しもティックを止め続けることはできません。Linux と Windows では、すべてのプロセッサがふさがっているときやコンテナーの CPU 制限を使い切ったときのように、マシンがスレッドを待たせた時間は、この実時間に含まれません。その長さがわからないため、Windows では同じころにスレッドがスリープしたり何かを待ったりしていた場合に含まれ、macOS では常に含まれます。プロトコル変換のフレームには、実時間で少なくとも 1 秒が与えられます。予算を超えるたびにプレイヤーが 1 人切断されるためです。[データフォルダー](data-and-config.md#the-data-folder)の呼び出しにかかった時間は、どちらの制限にも含まれません。
+予算が数えるのは、プラグインのスレッドが呼び出しに使った CPU 時間で、呼び出したホスト関数の分も含みます。マシンが過負荷やスワップのときのように、スレッドが実行を待っていた時間は数えません。実時間で予算の 4 倍、または待ち時間の下限を超えた呼び出しは、CPU 時間にかかわらず予算超過になります。そのため、スリープしたりロックや I/O を待ったりする呼び出しは、待ち時間の下限までティックを止められますが、それ以上は止められません。待ち時間の下限は既定で 1 秒で、`calcite.properties` の `plugin-call-wait-ms` (50〜10000 ms) と `plugins/capabilities.toml` の `[plugins.<id>]` 下の `wait-ms` で設定します。待ち時間の下限は `crash-hang-seconds` や `max-tick-time` より長く設定できますが、その場合もハング再起動が先にサーバーを停止します。ティックを止めてよいプラグインとライブインスタンスは、予算の 1.5 倍という従来の長い下限を保ちます。Linux と Windows では、すべてのプロセッサがふさがっているときやコンテナーの CPU 制限を使い切ったときのように、マシンがスレッドを待たせた時間は、この実時間に含まれません。その長さがわからないため、Windows では同じころにスレッドがスリープしたり何かを待ったりしていた場合に含まれ、macOS では常に含まれます。プロトコル変換のフレームには、実時間で少なくとも 1 秒が与えられます。予算を超えるたびにプレイヤーが 1 人切断されるためです。[データフォルダー](data-and-config.md#the-data-folder)の呼び出しにかかった時間は、どちらの制限にも含まれません。
 
 ストレージプラグインが保存しているワールドについての呼び出しは、ディスクを待つため、実時間で少なくとも 10 秒使えます。プラグインの障害から `plugin-fault-window-seconds` 秒の間は、予算の 4 倍に戻ります。毎回ハングするプラグインが `save-all flush` を長く止めないようにするためです。
 
