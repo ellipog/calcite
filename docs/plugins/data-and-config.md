@@ -120,6 +120,25 @@ Use paths like `craft/rank` with lowercase ASCII letters, digits, `_`, `-`, `.` 
 
 `copy_to(mut target, false)` keeps existing values. Pass `true` to overwrite matches. `bytes()` encodes one unnamed NBT compound with relative paths. `read_bytes(bytes)` replaces the contents and `read_bytes(bytes, false)` merges, keeping incoming values on conflicts. The limit is 64 nested containers and 2 MiB both encoded and accounted. A failed import leaves the contents unchanged.
 
+### Data on a custom block entity
+
+Use `BlockIdentity` with a type your plugin registered. Call `initialize` with a fresh positive serial on placement. In a later region callback, `load_data(ctx, serial)` checks the type, world, position and serial. It returns an empty `PersistentData` if the placement has no record yet.
+
+`save_data` needs `world_write` and replaces the whole record once the call has succeeded. Until then `load_data` gives the old one, so load once, change the record and save it. The last save in a call wins. Use `remove` or `clear` to take keys out. The entire block entity must fit in 1 MiB, or the save fails with `budget_exceeded`. A block that takes this one's place starts with an empty record. One that can't be read fails with `bad_layout`, and saving an empty `PersistentData` resets it.
+
+Sync is on by default. Register the type with `sync:0b` to keep the record out of ordinary client updates. Commands and backups can copy the data. Keep secrets and ownership checks separate.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Data calls
 
 These work in a region and the global instance, and need `persistence`.
@@ -168,6 +187,47 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 `keys()` lists the names in a section, and `paths()` the path of every key at every depth. `set_defaults` and `add_default` supply fallback values. `is_set` ignores them and `has` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. During load, `write_defaults` adds the section's values, fallback values included, to `config.toml` where the file lacks them.
 
 `get_bools` reads an array of booleans and `get_numbers` an array of integers or floats. A single value of the wrong type fails the read. Use `fill_defaults` to fill gaps in the current defaults, including inside tables. It keeps existing arrays whole. To layer defaults, call `set_defaults` with the ones that should win, then `fill_defaults` with the next. `get_defaults()` returns a separate copy of the defaults, even where a setting hides one.
+
+Use `get_rgb` for a 24-bit integer color. For a table with `x`, `y` and `z`, `get_block_pos` requires signed 32-bit integers and `get_vector` accepts finite numbers. `get_location` also requires a `world` name. Angles `yaw` and `pitch` are in degrees and default to zero. Defaults can supply individual fields. A missing setting gives `none`. An incomplete or mistyped setting is an error.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Save the full dimension ID in `world`. Lookup matches the name exactly. For the Overworld use `minecraft:overworld`. The short name `overworld` will not resolve. Use `NamedLocation.capture(ctx, at)` to record it and `resolve(ctx)` to find the loaded world when you need the location. The lookup never loads a world. The same snapshot supports `set_rgb`, `set_block_pos`, `set_vector` and `set_location`. Each replaces the whole setting in memory.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+Once the item registries are available, `settings.get_item(ctx, "reward")` reads a complete stack from one SNBT string. `settings.set_item(ctx, "reward", item)` checks that the stack survives a round trip before changing the snapshot. Both use the host's item checks and limit SNBT text to 2 MiB. Neither changes an inventory.
+
+A missing item gives `none`. Errors are `String` values naming the path and the parsing or validation problem. The limit of 64 nested containers counts the whole stack, including its root and components.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Server ore settings
 

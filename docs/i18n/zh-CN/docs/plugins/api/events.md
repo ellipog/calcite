@@ -83,6 +83,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `message` | `text` | 是 | 离开消息；省略则不发送。 可选。 |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | 否 | 本次会话结束的原因。自 1.99 起可用。 |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `to` | `vec3` | 是 | 玩家要前往的位置。 |
 | `to_world` | [`handle:world`](README.md#handles) | 是 | 玩家即将前往的世界。 |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | 否 | 被传送的原因。 |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | 否 | 初始的相对标志。`to` 中始终使用绝对坐标。 |
 
 ## player_change_world
 
@@ -213,6 +215,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `drop_leads` | `bool` | 是 | 本次点击解开的拴绳是否会作为物品掉落。默认为 `true`。设为 `false` 可阻止掉落，同时保留点击操作。自 1.110 起可用。 |
 
 ## block_break
 
@@ -272,6 +275,8 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 物品实体。 |
 | `item` | `item` | 否 | 其物品堆叠。 |
+| `remaining` | `i32` | 否 | 按首个处理器运行前的物品栏状态，预计会留在地上的物品数量。自 1.108 起可用。 |
+| `show_pickup` | `bool` | 是 | 拾取整堆物品时，是否向追踪该物品的玩家发送拾取动画。初始值为 true。客户端会同时播放拾取音效。自 1.108 起可用。 |
 
 ## item_consumed
 
@@ -369,6 +374,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | 否 | 实体生成的原因。 |
 | `parent` | [`handle:entity`](README.md#handles) | 否 | 潜影贝复制自身时设置，指向已经传送的原潜影贝。取消后不会生成新的潜影贝，原来的潜影贝仍在传送目的地。以后的版本可能会为其他生成设置它，因此请检查实体的类型。 可选。 |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | 否 | 若已知，表示这个新经验球来自何种奖励。自 1.114 起可用。以后的版本可能会为其他经验球设置它，因此缺失时请视为来源未知。 可选。 |
 
 ## entity_remove
 
@@ -433,6 +439,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `amount` | `f32` | 是 | 生命值点数，须为不小于 0 的有限值。 |
 | `reason` | `str` | 否 | 恢复原因：`eating`、`peaceful`、`regen`、`magic` 或 `wither`。 |
+| `source` | [`enum:HealSource`](types.md#healsource) | 否 | 使生命值恢复的具体原因。自 1.111 起提供。旧版宿主仅通过 `reason` 表明原因。 可选。 |
 
 ## effect_apply
 
@@ -518,6 +525,10 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
 | `to` | [`handle:world`](README.md#handles) | 否 | 实体前往的世界。 |
+| `entry` | `block_pos` | 否 | 在 `from` 中触发传送的传送门方块。对旁观者来说，这是他们点击的方块。自 1.115 起可用。 |
+| `gateway_exact` | `bool` | 否 | 仅末地折跃门提供。表示是否直接使用链接指定的方块。 可选。 |
+| `gateway_link` | `block_pos` | 否 | 已保存的出口方块（如有）。实际搜索到的落点可能不同。 可选。 |
+| `gateway_destination` | `vec3` | 是 | 仅本次行程使用的同一世界内的精确落点。需要 `world_write`。 可选。 |
 
 ## chunk_load
 
@@ -806,11 +817,11 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## player_swing
 
-客户端请求挥手，服务器尚未处理。数据包不指定手，服务器使用主手。
+客户端请求挥动主手。取消后，其他玩家看不到挥手动画。攻击强度仍会重置。自 1.113 起可取消。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | 否 | `core` |
+| 54 | 1.1 | region | 是 | `core` |
 
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
@@ -1695,3 +1706,65 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `amplifier` | `i32` | 否 | 效果等级减一。 |
 | `flags` | `u32` | 否 | 环境效果为 1，粒子为 2，图标为 4。把适用的值相加。 |
 | `player` | [`handle:player`](README.md#handles) | 否 | 仅在受影响的实体是玩家时提供。 可选。 |
+
+## fishing_hook_progress
+
+鱼开始靠近、咬钩或脱钩。此通知无法取消。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 否 | 鱼钩。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鱼钩所在的世界。 |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | 否 | 鱼钩处刚刚发生的变化。 |
+| `ticks` | `i32` | 否 | 鱼靠近或咬钩时的计时器初值。鱼脱钩时为零。降雨和上方的遮挡会影响鱼靠近的速度。 |
+| `player` | [`handle:player`](README.md#handles) | 否 | 如果钓鱼的玩家仍在这个世界中，则为该玩家。 可选。 |
+
+## player_block_contact
+
+玩家接触到事件指南中列出的某种内置方块，例如火或蜘蛛网。后续版本可能会增加更多方块。取消只会跳过该方块对本次接触的反应。同一方块可能在下一刻再次触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 玩家接触的方块。 |
+| `state` | `u32` | 否 | 方块状态的运行时 ID。 |
+
+## player_spin_contact
+
+在旋转中的玩家即将击中其他玩家、生物或盔甲架时触发。取消会跳过这个目标，旋转仍可在同一刻击中下一个目标。允许击中则照常结束旋转并使玩家反向移动。客户端仍可能预测回弹。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
+
+## thrown_egg_hatch
+
+投出的鸡蛋已命中。取消后此蛋不会孵出任何生物。海龟蛋等以方块形式孵化的蛋不在此列。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 命中时的鸡蛋。可在本次调用中读取其快照。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鸡蛋命中时所在的世界。 |
+| `item` | `item` | 否 | 鸡蛋携带的物品堆。 |
+| `shooter` | [`handle:entity`](README.md#handles) | 否 | 若投掷者是此世界中仍可访问的生物，则提供该实体。 可选。 |
+| `rolled` | `i32` | 否 | 鸡蛋随机得到的鸡的数量，范围为 0 到 4。更改 `count` 不会影响它。 |
+| `count` | `i32` | 是 | 尝试孵出的生物数量，范围为 0 到 4。修改需要 `world_write`。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 是 | 可召唤的生物类型，初始为 `minecraft:chicken`。修改需要 `world_write`。 |

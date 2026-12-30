@@ -159,7 +159,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks`（0 到 72000）在物品上显示原版的冷却，仅适用于 `"player_use_item"`。挥手无法取消，因此占用一次挥手不会阻止攻击。
+- `cooldown_ticks`（0 到 72000）在物品上显示原版的冷却，仅适用于 `"player_use_item"`。接管挥手动作会保留动画。使用 `Event.cancel` 可以向其他玩家隐藏此动画。攻击单独处理。
 - 要在冷却开始时消耗一次充能，请在 `player_use_item` 中在传给 `claim` 的 `Ability` 规则中设置 `after_use: some(try item.build(ctx))`。这只是提交修改，事件结束前不要再改动该槽位。传入 `after_use: some([])` 可清空手中的物品。省略该参数即可保留物品。
 - 点击方块时也可能发送一次使用。为每个玩家保留一个 `AbilityGate`，可让一个技能每刻最多运行一次。
 - 按物品的 ID 或私有组件匹配，不要按名称或说明匹配，因为玩家可以仿制这些内容。
@@ -172,6 +172,26 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` 返回第一条与事件匹配的规则的索引，可按物品、手、方块、世界、权限等匹配。它不会执行任何操作。 |
 | `calcite.item_instances` | 独一无二的物品。每个物品都有一个序列号和一个修订号，存放在私有组件和一条保存的记录中，旧修订号的副本会被拒绝。只能从全局实例调用。模块开头的注释说明了如何安全地发放物品。 |
 | `calcite.item_models` | 供构建工具使用：生成资源包（`ModelPack`）的物品定义、模型、纹理和装备文件，在打包之前放入插件的文件夹。 |
+
+### 打包前检查图片文件 {#check-image-files-before-packing}
+
+`TextureAsset.new` 把 ID 与 PNG 文件关联起来。`identifier()` 返回 ID，`texture_path()` 返回资源键，`file()` 返回相对于插件根目录的路径。`TextureAsset.from_file` 可以按常规路径推断 ID。显式传入第二个键只描述客户端原本查找图片的位置，无法让客户端改用其他路径。
+
+显式路径必须指向 `textures/` 下的 PNG 文件，例如 `smith:textures/entity/ash.png`。动物皮肤和穿戴的装备应将动画参数设为 `none`。动画元数据适用于图集中的精灵，例如方块和物品纹理。
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` 先列出成年动物的图片，每张图片只列一次。`EquipmentLayers.textures()` 按绘制顺序列出图片。不同身体部位可能用同一个 ID 引用不同文件。`missing_textures` 默认只列出当前命名空间中缺少的文件，并去除重复项。将 `include_external` 设为 `true` 可一并列出其他命名空间的文件。检查仅涵盖本次构建已添加的文件。
 
 ### 装备套装和属性 {#equipment-sets-and-stats}
 
@@ -233,6 +253,7 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 | --- | --- | --- |
 | `item_make(item, count, components)` | 用 `item`（物品的注册表条目）构建一个数量为 `count` 的堆叠，并带上 `components`：一个数据组件补丁复合标签，格式与堆叠的 `components` 相同，ID 前加 `!` 表示移除该组件；不带组件时传入空字节。以 NBT 形式返回该堆叠，格式与 `inventory_set` 接受的相同。堆叠按原版检查由命令物品参数构建的堆叠的方式检查：每个组件按其编解码器检查，数量须在 1 到物品的最大堆叠数量之间。 | 条目不是物品时返回 `bad_handle`。空气、数量不在 1 到最大堆叠数量之间、组件类型不存在、值不被其编解码器接受、插件组件只发送而不保存、`custom_data` 设置了 `"calcite:item"`、堆叠的 NBT 超过 2 MiB，或 `components` 不是复合标签时返回 `bad_argument`。`components` 不是 NBT 时返回 `bad_layout`。世界尚未加载注册表时（如在 `on_load` 中）返回 `wrong_phase`。 |
 | `item_component(stack, component)` | 根据组件类型的注册表条目，以 NBT 形式返回堆叠的某个数据组件：堆叠自身的值，否则为物品的默认值。两者都没有时，或堆叠为空时，返回空字节。 | 条目不是组件类型时返回 `bad_handle`。堆叠无法读取为堆叠时返回 `bad_argument`。`stack` 不是 NBT 时返回 `bad_layout`。世界尚未加载注册表时返回 `wrong_phase`。 |
+| `item_potion(stack)` | 读取物品堆叠的药水内容、生效前的基础效果和显示颜色。不会施加效果。 NBT 复合标签，包含已保存的 `contents`、列表 `base_effects` 和 32 位整数 `color`。组件缺失或物品堆叠为空时返回空字节串。 | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | 返回一份原料通常会在合成栏中留下的物品。留下的数量是一个，带有默认组件。 | 没有剩余物品或该物品不可用时返回 `not_found`。条目无效、物品已停用或条目属于其他注册表时返回 `bad_handle`。加载期间或物品注册表尚未就绪时返回 `wrong_phase`。 |
 
 水桶会留下空桶。注册自定义物品前，可将 `ItemType.crafting_remainder` 设为 `some(String("minecraft:bowl"))` 等值。复制书等配方可自行决定留下什么。`minecraft:use_remainder` 组件用于确定使用物品后留下的物品。
@@ -244,6 +265,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+编辑药水或药箭时应把基础效果分开。把它们加入自定义效果列表会导致重复施加。`effects()` 按顺序列出两组效果，持续时间均未缩放。
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## 虚拟容器 {#virtual-containers}
@@ -401,6 +434,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` 先补满匹配的物品堆，再使用空槽。上限取物品的 `max_stack_size` 和可选的槽位上限（1 到 99，默认 99）中的较小值。`remove` 按槽位顺序取出匹配的物品。两者都使用请求的数量，忽略样本的数量，返回已转移的数量。私有数据、嵌套物品的数量和未激活的附魔都必须匹配。用 `stack(slot)` 查看规划结果。
 
 规划不会改变物品栏。如果没有变化，`transaction()` 返回 `none`。否则，构建请求并通过 `player_item_transaction` 为同一名玩家提交。只有发生变化的槽位会与快照核对。每份快照最多 262144 字节，完整请求仍须符合上面的限制。
+
+### 检查交易 {#checking-a-trade}
+
+用 `stock` 查看当前计划。假设匹配的三堆绿宝石分别有 5、2、5 个，`slots` 会按选择顺序列出三个槽位编号和对应数量。样本数量为 5 时，`exact` 列出第一堆和第三堆的槽位编号。`units` 是 12。
+
+这笔交易需要 7 个绿宝石和 1 个苹果。`quote` 先按顺序试扣最多 36 项费用，再尝试放入最多 36 项奖励。数量由每对参数的第二项指定，零表示跳过该项。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` 按费用顺序列出不足的数量，并跳过奖励。`StorageQuote.Overflow` 按奖励顺序列出放不下的数量。两者都保留零值。`StorageQuote.Fits` 包含之前计划的修改，如果没有净变化则返回 `none`。
+
+试算不会修改计划，也不会预留物品或空间。调用 `build` 检查请求大小。为同一名玩家提交后，稍后用 `player_item_sequence` 确认结果。如果槽位内容已变或奖励绑定了其他玩家，交易仍可能失败。
 
 ## 发放完整礼包 {#giving-a-whole-kit}
 

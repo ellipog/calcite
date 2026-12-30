@@ -69,6 +69,50 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` の範囲は -32768 ～ 32767 です。6000 ティックでアイテムが消えます。`FROZEN_AGE` で経過時間の加算が止まります。`pickup_delay` の範囲は 0 ～ 32767 ティックです。一部のモブもこの待ち時間を確認します。`NEVER_PICKUP` では待ち時間が減りません。どちらの特殊値でもスタックはまとめられません。該当フィールドを 0 にすると、寿命を最初から数え直すか、待ち時間を終了できます。ライブインスタンスでは `live_set_age` と `live_set_pickup_delay` で即座に変更できます。
 
+## 範囲効果の雲 {#area-effect-clouds}
+
+リージョン内の既存の `minecraft:area_effect_cloud` を `CloudState.read` で読み取ります。`whole_world` でも利用できます。エンティティの NBT 全体を読む処理です。ここでは所有者の UUID は読み取り専用です。保存された効果の持続時間は倍率を適用する前の値です。`custom_color` には明示的に指定した色だけが入ります。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` は待機終了後のティック数です。`-1` にすると時間経過では消えません。変更しても雲の経過時間はそのままです。半径は 0 以上 32 以下の有限値にします。待機時間と再適用までの時間に負の値は指定できません。組み込みのポーションと効果のみ使用してください。縮小中の雲の半径が `0.5` 未満なら、次のアクティブなティックで消えます。
+
+`put_custom` は既存の種類を既定でスキップします。`replace: true` では最初の一致を置き換え、`remove_custom` は一致するものをすべて削除します。`CloudEdit.apply` は `world_write` によるマージを 1 件キューに入れます。省略したフィールドは変わりません。`custom_effects` はリスト全体を置き換えるため、変更をまとめて適用してください。空のリストで消去できます。後のコールバックで読み直して結果を確認します。
+
+`CloudEdit` で `base` や `custom_color` に `none` を指定すると現在の値が残ります。どちらもこの方法では削除できません。2 つのプラグインが同じ効果リストを読み取って別々に編集すると、両方の呼び出しが成功しても、後のリストが先のリストを置き換えます。
+
+## 村人の噂 {#villager-gossip}
+
+リージョン内または `whole_world` で村人や村人ゾンビのデータを読み取ります。ライブインスタンスでは `VillagerGossip.live(ctx, entity)` を使えます。どちらもエンティティの NBT 複合タグ全体を一度読み取ります。複数の UUID を調べる際は結果を再利用してください。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Uuid}
+import calcite.gossip.{VillagerGossip}
+
+pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiError {
+    let saved = (try VillagerGossip.read(ctx, villager)) else return 0
+    let points = saved.by_target.get(subject) else return 0
+    return points.weighted()
+}
+```
+
+`VillagerGossip.from_nbt(tag)` には読み取り済みの保存データの複合タグを渡せます。`Gossips` フィールドがない場合は `none`、空のリストの場合は `by_target` が空のマップになります。不正なレコードは `bad_layout`、1 MiB を超えるデータの読み取りは `budget_exceeded` を返します。SDK が知らない種類の噂は無視されます。
+
+`Reputation` は元の点数を保持します。`weighted()` は `major_negative` を −5 倍、`minor_negative` を −1 倍、`minor_positive` を 1 倍、`major_positive` を 5 倍、`trading` を 1 倍して合計し、`i64` で返します。取引価格は取引の内容やほかの効果にも左右されます。
+
 ## 呼び出し {#calls}
 
 エンティティを受け取る呼び出しはどれも、なくなったエンティティに対しては `stale_handle` で、エンティティのものでないハンドルに対しては `bad_handle` で失敗することがあります。何かを変更する呼び出しには `world_write` が必要です。呼び出し内でスポーンさせたエンティティは、同じ呼び出しの中でその後に変更できます。
@@ -86,13 +130,14 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 | `entity_swing(entity, hand, kind, duration, to_self)` | 攻撃力をリセットせずに腕振りを予約する。メインハンドは 0、オフハンドは 1。動作なしは 0、振り下ろしは 1、突きは 2。時間はティック単位。`to_self` で本人にも送る。前の腕振りの前半や、プレイヤーの手にあるアイテムが腕振りを禁止している場合は、腕を振らずに呼び出しが成功する。腕振りは途中で終了できないため、長い腕振りはその時間の半分の間、ほかの腕振りを隠す。 | 生物以外、未知の手や動作、負の時間は `bad_argument`。`out_of_region`。 |
 | `projectile_hit_entity(projectile, target, use_point, at)` | 飛び道具を別のエンティティに当てるよう要求します。`projectile_hit` の前に、両方のエンティティとチャンク、リージョン、保護を再確認します。取り消すとその相手を通り抜けます。飛行中でも当たらない組み合わせでは何も起こりません。アイテムやマーカー、持ち主が傷つけられないプレイヤー、ブロックに刺さった矢、すでにダメージを与えたトライデントなどです。指定した点は着弾のゲームイベントの位置だけを決めます。飛び道具の移動や飛行の進行はありません。 | 飛び道具以外、自分自身への命中、無効な座標には `bad_argument`。ワールドが違う場合や指定点がリージョン外なら `out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | `/damage` と同じように、サーバーのルールに従ってダメージを与えます。`source` はダメージタイプで、`attacker` はこのリージョンのモブ、いなければヌルハンドルです。どのプレイヤーの功績にもなりませんが、プレイヤーが直近 100 ティック以内に傷つけたモブは、そのプレイヤーのキルとして数えられます。 | 負または有限でない量、ダメージタイプでない `source`、または攻撃者がプレイヤーか、飼い主のいる手なずけられた動物の場合は `bad_argument`。`out_of_region`。 |
-| `entity_damage_with(entity, amount, source, context)` | `DamageSource` で攻撃をキューに入れます。`damage_type` にダメージの種類のハンドル、`direct` に直接の発生源、`attacker` に攻撃者を設定します。位置を指定する場合はフラグ 512 を使います。他のフラグと `reserved` はゼロです。最大 4096 バイトのネットワーク NBT 複合タグを渡します。 | 発生源、量、長さが無効なら `bad_argument`。NBT が無効なら `bad_layout`。`out_of_region`。Mob 自身のターンでは使えません。 |
+| `entity_damage_with(entity, amount, source, context)` | `DamageSource` で攻撃をキューに入れます。`damage_type` にダメージの種類のハンドル、`direct` に直接の発生源、`attacker` に攻撃者を設定します。位置を指定する場合はフラグ 512 を使います。他のフラグと `reserved` はゼロです。最大 4096 バイトのネットワーク NBT 複合タグを渡します。その時点で `direct` や `attacker` が存在しなくても攻撃は有効です。たとえば、自身の命中後に消えた雪玉です。 API 1.128. | 発生源、量、長さが無効なら `bad_argument`。NBT が無効なら `bad_layout`。`out_of_region`。モブ自身のターンでは使えません。 |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | ダメージやノックバックを与えずに被弾の演出をキューに入れます。表示先は呼び出しごとに 1 人、または `none` で追跡中の全プレイヤーです。プレイヤーは自分自身を追跡しないため、本人にも見せるには `to_self` を有効にします。`yaw` は攻撃が来た方向で、正面を 0 度とする時計回りの角度です。本人の視点の傾きだけに使われ、ほかのプレイヤーにはどの角度でも同じ演出が見えます。 | 対象が生物でないか、角度が有限でなければ `bad_argument`。表示先が退出済みか死亡中なら `stale_handle`。対象または表示先がリージョン外なら `out_of_region`。 |
 | `entity_heal(entity, amount)` | 最大体力まで回復します。 | 負または有限でない量は `bad_argument`。`out_of_region`。 |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | ステータス効果を付与します。`duration` の単位はティックで、-1 なら終わりがありません。`flags`：1 環境効果、2 パーティクルを表示、4 アイコンを表示。 | 0 または -1 より小さい持続時間、0 から 255 の範囲外の増幅値、ほかのフラグは `bad_argument`。`out_of_region`。 |
 | `entity_remove_effect(entity, effect)` | ステータス効果を取り除きます。 | ステータス効果でないものは `bad_argument`。`out_of_region`。 |
 | `entity_nbt_read(entity)` | `/data get entity` で表示されるエンティティの NBT。 | `out_of_region`。1 MiB を超えると `budget_exceeded`。 |
 | `entity_nbt_merge(entity, nbt)` | `/data merge entity` と同じように、NBT をエンティティにマージします。 | プレイヤーは `denied`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。`out_of_region`。1 MiB を超えると `budget_exceeded`。 |
+| `entity_nbt_remove(entity, name)` | 変更を適用するときにフィールドを 1 つ削除します。たとえば `CustomName` で名前を外せます。ドットも名前の一部です。フィールドがない場合は何もしません。次回の保存時に既定値が書き込まれることがあります。落ちているアイテムの `Item` を削除すると、そのアイテムは消えます。 | プレイヤーまたは `id`、`UUID`、`Pos` には `denied`。名前が空または 65535 バイトを超える場合は `bad_argument`。`out_of_region`。 |
 
 変更の呼び出しは、パーミッションチェックなど、エンティティを変更できない呼び出しの中では `wrong_phase` も返します。`"mob_ai"` の呼び出しの中では、すでに存在するエンティティを変更する呼び出しは、行動しているモブに対してだけ使えます（[モブの AI](providers.md#mob-ai)）。
 
@@ -193,6 +238,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 モブは、次に思考するときに命令へ一度だけ従います。モブ自身のゴールや Brain は動き続け、そのあとで経路やターゲットを変えることがあるため、続けさせるには命令を出し直します。種類ごとに最後の命令だけが有効です。[`"mob_ai"` プロバイダー](providers.md#mob-ai)がその種類を置き換えるかラップしている場合は、`act` の命令が、ここで出した同じ種類の命令より優先されます。
 
 `NoAI` の場合など、モブが次の番で思考しないとき、またはチャンクがエンティティをティックしないとき、命令は破棄されます。`/tick freeze` の間は待機します。モブでないもの、エンダードラゴン、マネキンは `unsupported` を返し、別のリージョンのモブは `out_of_region` を返します。モブが取れるターゲットと `mob_attack` で攻撃できる相手は、[モブの AI](providers.md#mob-ai) と同じです。
+
+## モブの装備 {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` でモブに保存された装備と基本ドロップ率のスナップショットを取得します。`RegionCtx` または `ServerCtx` を使います。後者には `whole_world` が必要です。エンティティのデータは 1 MiB 以内に収めます。プレイヤー、防具立て、マネキンにはこの抽選がありません。`occupied()` は空でないスロットを両手、足から頭までの防具、胴体用の防具、鞍の順に返します。`item(ctx, slot)` はアイテムの独立したコピーか `none` を返します。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+基本ドロップ率が `0` なら通常の装備ドロップ抽選を行いません。`1` 以下ではプレイヤーによる討伐として扱われる必要があり、アイテムがさらに損傷することがあります。`1` を超えると討伐者を問わず、元の損傷値が保たれます。エンチャントや消滅の呪い、モブ固有の戦利品ルールもドロップに影響します。この確率は、モブがより良いアイテムを拾ったときに元のアイテムをドロップするかどうかにも使われます。`0` では元のアイテムが消滅します。
+
+ドロップ率には有限の非負値を指定します。`set_drop_chance(slot)` は既定値の `0.085` に戻します。同じスロットでは最後の編集が有効です。`apply(ctx)` は編集した確率だけを一度の `world_write` マージとしてキューに入れます。結果は後のコールバックで読み直します。ライブインスタンスでは `MobEquipment.live(ctx, mob)` と `apply_live(ctx)` で即時に変更できます。
+
+どちらの呼び出しもモブの状態を読み直します。編集対象のスロットでアイテムの種類、個数、コンポーネントのいずれかが変わっていれば、編集全体が `STATUS_CONFLICT` で失敗します。リージョンでは、この確認からキュー内のマージが実行されるまでに装備が変わることがあります。
 
 ## 防具立て {#armor-stands}
 

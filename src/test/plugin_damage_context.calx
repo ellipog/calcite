@@ -20,10 +20,27 @@ import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Source, Text, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "cause", api: "1.96")
+@plugin(id: "cause", api: "1.128")
 pub struct Cause {
     deal: Deal
     read_hit: ReadHit
+    shot: Shot
+}
+
+fn detail_of(mode: String) -> List<u8> {
+    var detail = LinkedMap<String, Tag>()
+    detail.insert(String("ability"), Tag.String(mode.copy()))
+    detail.insert(String("context_owner"), Tag.String("other"))
+    return to_bytes(Tag.Compound(detail))
+}
+
+// The snowball is gone by the time this second hit is dealt.
+@on("projectile_hit")
+pub fn shot(ctx: RegionCtx, e: Event) ! AbiError {
+    let target = e.get<u64>("entity") else return
+    let ball = e.get<u64>("projectile")!
+    let damage = (try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "generic")).raw
+    try ctx.entity_damage_with(Entity { raw: target }, 3.0f32, DamageSource { damage_type: damage, direct: ball, attacker: ball }, detail_of("shot"))
 }
 
 @on("entity_damage")
@@ -37,6 +54,10 @@ pub fn read_hit(ctx: RegionCtx, e: Event) ! AbiError {
     }
     assert(e.fields["context_owner"] == Tag.String("cause"))
     let Tag.Compound(detail) = e.fields["context"] else fail AbiError { code: -1 }
+    if detail.is_empty() {
+        try ctx.log(LOG_LEVEL_INFO, "empty {kind}")
+        return
+    }
     let Tag.String(mode) = detail["ability"] else fail AbiError { code: -2 }
     assert(detail["context_owner"] == Tag.String("other"))
     for key in ["context", "context_owner"] {
@@ -49,7 +70,10 @@ pub fn read_hit(ctx: RegionCtx, e: Event) ! AbiError {
         let attacker = e.get<u64>("attacker")!
         assert((try ctx.id_name(RegistryEntry { raw: (try ctx.entity_snapshot(Entity { raw: attacker })).kind })) == "minecraft:cow")
         try ctx.event_set_field("amount", to_bytes(Tag.Float(2.0f32)))
-        try ctx.entity_damage(Entity { raw: attacker }, 1.0f32, try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic"), none)
+        let generic = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic")
+        try ctx.entity_damage(Entity { raw: attacker }, 1.0f32, generic, none)
+        // Its own data, not what the hit it's queued from carries.
+        try ctx.entity_damage_with(Entity { raw: attacker }, 2.0f32, DamageSource { damage_type: generic.raw }, detail_of("second"))
     }
 }
 
@@ -68,10 +92,7 @@ pub fn deal(ctx: RegionCtx, src: Source, mode: String) -> Text ! Text {
     if pig.raw == 0 or cow.raw == 0 { fail Text.plain("missing animal") }
     let damage = (try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "generic")).raw
     let origin = DamageSource { damage_type: damage, x: 2.0, y: -58.5, z: 4.0, flags: 512 }
-    var detail = LinkedMap<String, Tag>()
-    detail.insert(String("ability"), Tag.String(mode.copy()))
-    detail.insert(String("context_owner"), Tag.String("other"))
-    let data = to_bytes(Tag.Compound(detail))
+    let data = detail_of(mode)
     if mode == "check" {
         for rejected in [
             DamageSource { damage_type: damage, direct: player.raw },
@@ -99,6 +120,7 @@ pub fn deal(ctx: RegionCtx, src: Source, mode: String) -> Text ! Text {
             let err(e) = ctx.entity_damage_with(pig, 1.0f32, origin, input) else fail Text.plain("accepted NBT")
             assert(e.code == STATUS_BAD_LAYOUT)
         }
+        try ctx.entity_damage_with(pig, 0.0f32, origin, [])
     } else if mode == "deal" {
         let hit = DamageSource { damage_type: damage, direct: cow.raw, attacker: cow.raw }
         try ctx.entity_damage_with(pig, 3.0f32, hit, data)
@@ -140,12 +162,18 @@ fn scene(rig: mut Rig) {
     rig.console("summon pig 3.5 -58 3.5 \{NoAI:1b,NoGravity:1b\}")
     rig.console("summon cow 5.5 -58 3.5 \{NoAI:1b,NoGravity:1b\}")
     _ = logs(mut rig)
-    ask(mut rig, steve, "check", [])
+    ask(mut rig, steve, "check", ["empty minecraft:pig"])
     ask(mut rig, steve, "veto", ["veto minecraft:pig"])
     expect(mut rig, "if entity @e[type=pig,nbt=\{Health:10.0f\}]")
-    ask(mut rig, steve, "deal", ["deal minecraft:pig", "ordinary minecraft:cow"])
+    ask(mut rig, steve, "deal", ["deal minecraft:pig", "ordinary minecraft:cow", "second minecraft:cow"])
     expect(mut rig, "if entity @e[type=pig,nbt=\{Health:8.0f\}]")
-    expect(mut rig, "if entity @e[type=cow,nbt=\{Health:9.0f\}]")
+    expect(mut rig, "if entity @e[type=cow,nbt=\{Health:8.0f\}]")
+    rig.console("summon sheep 9.5 -58 8.5 \{NoAI:1b,NoGravity:1b\}")
+    rig.console("summon snowball 9.5 -57.6 5.5 \{NoGravity:1b,Motion:[0.0d,0.0d,0.8d]\}")
+    rig.tick_n(12)
+    let shots = logs(mut rig)
+    assert(shots == ["ordinary minecraft:sheep", "shot minecraft:sheep"], "the snowball's hits {shots}")
+    expect(mut rig, "if entity @e[type=sheep,nbt=\{Health:5.0f\}]")
     rig.tick_n(65)
     _ = logs(mut rig)
     ask(mut rig, steve, "player", ["player minecraft:player"])
@@ -192,7 +220,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "cause", String(CODE), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.96"))
+            assert(build_plugin(dir.copy(), "cause", String(CODE), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.128"))
         }
         if published(dir.copy(), publish, runtime) { continue }
         run_child_on("plugin_damage_context", "CALCITE_HIT_DATA_RECORD", dir.copy(), 1, true)

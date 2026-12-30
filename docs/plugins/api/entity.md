@@ -473,13 +473,32 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 
 Returns 0 on success.
 
-## entity_damage_with
+## entity_nbt_remove
 
-Queues one hit with a source and a plugin's data. The server determines the damage rules.
+Removes one top-level NBT field when the change runs. A missing field does nothing. Returns `denied` for a player and for `id`, `UUID` and `Pos`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 483 | 1.96 | region, server, live | `world_write` | `core` | version-resilient |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity in this region. |
+| `name` | `str` | A literal field name, 1 to 65535 bytes. |
+
+Returns 0 on success.
+
+## entity_damage_with
+
+Queues one hit with a source and a plugin's data. The server determines the damage rules. The hit still lands if `direct` or `attacker` is gone by then, such as a snowball after its own hit.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
@@ -490,6 +509,6 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `entity` | [`handle:entity`](README.md#handles) | The entity to hurt. |
 | `amount` | `f32` | Finite damage of at least zero, before armor. |
 | `source` | [`layout:DamageSource`](types.md#damagesource) | Only flag 512 for an origin is accepted. An attacker needs a direct entity. Neither can be a player or an owned animal. |
-| `context` | `bytes` | A network NBT compound up to 4096 bytes. The decoder has a 16384 byte quota. |
+| `context` | `bytes` | A network NBT compound up to 4096 bytes. The decoder has a 16384 byte quota. Empty bytes count as an empty compound. |
 
 Returns 0 on success.
