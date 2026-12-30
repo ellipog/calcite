@@ -3060,7 +3060,7 @@ En spelare ska just ta en erfarenhetskula. Att avbryta låter den vara där den 
 
 ## block_ignite
 
-Eld är på väg att tändas där det inte fanns någon. Det ett plugin eller ett kommando sätter dit utlöser den inte.
+Eld är på väg att tändas där det inte fanns någon, eller en spelare är på väg att tända ett ljus eller en lägereld. Det ett plugin eller ett kommando sätter dit utlöser den inte.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

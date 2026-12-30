@@ -3060,7 +3060,7 @@ En spiller skal til å ta en erfaringskule. Avbryter du, blir den der den er.
 
 ## block_ignite
 
-Ild er i ferd med å tennes der det ikke var noen. Det en plugin eller en kommando setter der, utløser den ikke.
+Ild er i ferd med å tennes der det ikke var noen, eller en spiller skal til å tenne et lys eller et bål. Det en plugin eller en kommando setter der, utløser den ikke.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

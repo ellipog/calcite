@@ -3060,7 +3060,7 @@ Gracz ma zebrać kulę doświadczenia. Po anulowaniu kula zostaje na miejscu.
 
 ## block_ignite
 
-Ma zapłonąć ogień w miejscu, gdzie go nie było. Ogień umieszczony przez wtyczkę lub polecenie nie wywołuje tego zdarzenia.
+Ma zapłonąć ogień w miejscu, gdzie go nie było, albo gracz ma zapalić świecę lub ognisko. Ogień umieszczony przez wtyczkę lub polecenie nie wywołuje tego zdarzenia.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

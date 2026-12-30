@@ -3060,7 +3060,7 @@ A player is about to take an experience orb. Cancelling leaves it where it is.
 
 ## block_ignite
 
-Fire is about to be lit where there was none. What a plugin or a command puts there doesn't fire it.
+Fire is about to be lit where there was none, or a player is about to light a candle or a campfire. What a plugin or a command puts there doesn't fire it.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

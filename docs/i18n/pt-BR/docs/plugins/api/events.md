@@ -3060,7 +3060,7 @@ Um jogador está prestes a pegar um orbe de experiência. Cancelar o deixa onde 
 
 ## block_ignite
 
-Fogo está prestes a ser aceso onde não havia. O que um plugin ou um comando coloca não o dispara.
+Fogo está prestes a ser aceso onde não havia, ou um jogador está prestes a acender uma vela ou uma fogueira. O que um plugin ou um comando coloca não o dispara.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

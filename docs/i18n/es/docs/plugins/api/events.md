@@ -3060,7 +3060,7 @@ Un jugador está a punto de tomar un orbe de experiencia. Cancelar lo deja donde
 
 ## block_ignite
 
-El fuego está a punto de encenderse donde no lo había. Lo que ponen un plugin o un comando no lo dispara.
+El fuego está a punto de encenderse donde no lo había, o un jugador está a punto de encender una vela o una hoguera. Lo que ponen un plugin o un comando no lo dispara.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

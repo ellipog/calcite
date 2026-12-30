@@ -3060,7 +3060,7 @@ Ein Spieler nimmt gleich eine Erfahrungskugel auf. Bei einem Abbruch bleibt sie,
 
 ## block_ignite
 
-Gleich wird Feuer entzündet, wo keines war. Was ein Plugin oder ein Befehl dort hinsetzt, löst es nicht aus.
+Gleich wird Feuer entzündet, wo keines war, oder ein Spieler zündet eine Kerze oder ein Lagerfeuer an. Was ein Plugin oder ein Befehl dort hinsetzt, löst es nicht aus.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
