@@ -339,6 +339,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_read`, `live_entity_write` | De lagrede dataene, lest og flettet slik `/data` gjør. Tregere enn de andre. |
 | `live_entity_kept`, `live_entity_keep` | Pluginens egne data på en hvilken som helst entitet, lagret sammen med den. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skader den, gjør det som følger etter et angrep, gir eller fjerner en effekt, sender hendelsen dens til klienter, svinger armen. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` i `calcite.sounds` leser lydinnstillingene selv når enheten er lydløs. Oppgi skadetypen som siste argument for å slå opp skadelyden. `fall(5)` velger lyden for et hardt fall. |
 | `live_entity_hurt_animation` | Viser treffet med en gang uten å gi skade. Tar de samme argumentene som `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Å ri, hvem som rir, hvor en rytter sitter. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Sjekk `raid_status` før du bruker raidets ID. Forlat gjeldende raid før du blir med i et annet. Oppgi false til `live_raider_leave` for at et raid i nærheten ikke skal ta angriperen tilbake. En beskyttelsesregel ved angriperen eller i sentrum av raidet kan hindre endringen. |
@@ -348,6 +349,10 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_watch` | Ber om `entity_load`, `entity_unload` og `entity_tick` for vanilla-entiteter av en type, eller om `item_come`. |
 | `live_watchers` | Spillerne som ser den. |
 | `live_collide`, `live_clip` | Hvor langt en boks kan flytte seg, og hva en linje treffer. |
+
+`source` angir hvilken volumkontroll i `SoundSource` som gjelder. En zombie har sin egen skrittlyd i `step`. Hvis `step` mangler, sjekk `step_from_block`. For en spiller er verdien `true`, og blokken under føttene bestemmer lyden. For en bie er den `false`, og det er ingen vanlig skrittlyd. Bare mobs har `volume` og `ambient_interval`. Intervallet måles i ticks. En utstillingsdukke har ingen av feltene.
+
+`ambient` følger enhetens nåværende tilstand. En druknet zombie i vann gir `minecraft:entity.drowned.ambient_water`. Når spillet ellers ville valgt tilfeldig, gir oppslaget den vanlige lyden. Det endrer ingen tilstand og bruker ingen tilfeldige tall. En skjeletthest gir `minecraft:entity.skeleton_horse.swim` for `swim`. En gyldig del av dragen har de vanlige svømme- og plaskelydene, uten dragens egne rop.
 
 Fra API 1.130 gir `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` andelen av den loddrette farten som beholdes i lufta. `LIVE_FIELD_DEFAULT_GRAVITY` er i blokker per tick i andre og tar med gjeldende attributtjusteringer. En gruvevogn har 0,04, eller 0,005 i vann, og blekkspruter har alltid 0,08. `LIVE_FIELD_GRAVITY` er det samme tallet, eller 0 så lenge tyngdekraften er slått av. Disse skrivebeskyttede verdiene gjelder før effekter som sakte fall og er ikke nok til å forutsi neste hastighet.
 

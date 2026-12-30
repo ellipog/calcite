@@ -2874,3 +2874,22 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z 坐标。 |
 
 结果： `bytes`. 键与 `live_environment` 返回的相同的复合标签。
+
+## live_entity_sounds
+
+即使实体已静音，也能读取其音效。查询不会播放声音、改变状态或消耗随机数。`ambient` 根据当前状态返回环境音效。若播放时需要随机选择，则返回通常使用的音效。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实时实体。 |
+| `damage` | `str` | 用于选择玩家受伤音效和检查狼铠的伤害类型。未知类型返回 `not_found`。 |
+
+结果： `bytes`. NBT 复合标签始终包含 `source`（Int，取值来自 `SoundSource`）、`step_from_block`（Byte，0 或 1）和音效 ID `swim`、`splash`、`fast_splash`（String）。可选的 String 类型音效 ID 包括 `small_fall`、`big_fall`、`hurt`、`death`、`step`、`ambient`、`celebrate`、`bucket`。不可用或已禁用的音效会省略。若没有 `step`，1 表示脚步声由脚下的方块决定，0 表示没有常规脚步声。仅生物有 `volume`（Float）和 `ambient_interval`（Int，单位为游戏刻）。假人没有这两个字段。请忽略以后新增的未知键。

@@ -2874,3 +2874,22 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Wynik: `bytes`. Złożony znacznik z tymi samymi kluczami, które daje `live_environment`.
+
+## live_entity_sounds
+
+Odczytuje dźwięki nawet dla wyciszonego bytu. Odczyt niczego nie odtwarza, nie zmienia stanu ani nie zużywa liczb losowych. `ambient` zależy od bieżącego stanu i zwraca zwykły odgłos, gdy wybór byłby losowy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Aktywny byt. |
+| `damage` | `str` | Typ obrażeń służący do wyboru dźwięku zranienia gracza i sprawdzenia zbroi wilka. Nieznany typ zwraca `not_found`. |
+
+Wynik: `bytes`. Złożony znacznik NBT zawsze zawiera `source` (Int, wartość z `SoundSource`), `step_from_block` (Byte, 0 lub 1) i identyfikatory dźwięków `swim`, `splash`, `fast_splash` (String). Opcjonalne identyfikatory typu String to `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Niedostępne lub wyłączone dźwięki są pomijane. Gdy brakuje `step`, wartość 1 oznacza, że dźwięk zależy od bloku pod stopami, a 0 oznacza brak zwykłego odgłosu kroków. Tylko moby mają `volume` (Float) i `ambient_interval` (Int, w tickach). Manekin nie ma żadnego z tych pól. Ignoruj nieznane klucze dodane w przyszłości.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 142u
-#define CALCITE_V1_ABI_VERSION 0x1008eu
-#define CALCITE_V1_FN_COUNT 521u
+#define CALCITE_V1_ABI_MINOR 143u
+#define CALCITE_V1_ABI_VERSION 0x1008fu
+#define CALCITE_V1_FN_COUNT 522u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2612,6 +2612,7 @@ typedef struct CalciteHostV1 {
     int32_t (*enchantment_supports)(void* host, uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
     int32_t (*item_enchantment_preview)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_defaults)(void* host, uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_sounds)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5213,6 +5214,11 @@ CALCITE_V1_IMPORT("item_enchantment_preview") int32_t calcite_v1_item_enchantmen
  * `wrong_phase` in `on_load`, including on plugin reload. (ID 520)
  */
 CALCITE_V1_IMPORT("item_defaults") int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+/* Read the sounds even for a silent entity. This plays nothing, changes no state and draws no
+ * random numbers. `ambient` follows the current state and gives the usual call when the choice
+ * would be random. (ID 521)
+ */
+CALCITE_V1_IMPORT("live_entity_sounds") int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

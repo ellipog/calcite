@@ -339,6 +339,7 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_read`, `live_entity_write` | Odczyt i scalanie zapisanych danych bytu tak jak w poleceniu `/data`. Te funkcje działają wolniej od pozostałych. |
 | `live_entity_kept`, `live_entity_keep` | Dostęp do własnych danych wtyczki przechowywanych w dowolnym bycie i zapisywanych razem z nim. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Zadawanie obrażeń, stosowanie skutków ataku, dodawanie lub usuwanie efektu, wysyłanie zdarzenia bytu do klientów i wykonywanie zamachu ręką. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` z `calcite.sounds` odczytuje ustawienia dźwięku nawet dla wyciszonego bytu. Podaj typ obrażeń jako ostatni argument, aby sprawdzić dźwięk zranienia. `fall(5)` wybiera dźwięk ciężkiego upadku. |
 | `live_entity_hurt_animation` | Natychmiast pokazuje trafienie bez obrażeń. Przyjmuje te same argumenty co `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Obsługa jazdy, sprawdzanie listy pasażerów i ustalanie miejsca, w którym siedzi pasażer. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Przed użyciem identyfikatora najazdu sprawdź `raid_status`. Przed dołączeniem do innego najazdu opuść obecny. Przekaż false do `live_raider_leave`, aby pobliski najazd nie odzyskał najeźdźcy. Ochrona na pozycji najeźdźcy lub w centrum najazdu może zablokować zmianę. |
@@ -348,6 +349,10 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_watch` | Zgłasza zapotrzebowanie na wywołania `entity_load`, `entity_unload` i `entity_tick` dla bytów określonego typu z podstawowej wersji gry lub na wywołanie `item_come`. |
 | `live_watchers` | Zwraca graczy, którzy widzą ten byt. |
 | `live_collide`, `live_clip` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
+
+`source` wskazuje regulator głośności z `SoundSource`. Zombie ma własny odgłos kroków w `step`. Jeśli brakuje `step`, sprawdź `step_from_block`. U gracza ma ono wartość `true`, więc dźwięk zależy od bloku pod stopami. U pszczoły ma wartość `false`, więc nie ma zwykłego odgłosu kroków. Tylko moby mają `volume` i `ambient_interval`. Odstęp mierzy się w tickach. Manekin nie ma żadnego z tych pól.
+
+`ambient` zależy od bieżącego stanu bytu. Utopiec w wodzie zwraca `minecraft:entity.drowned.ambient_water`. Gdy gra wybrałaby dźwięk losowo, odczyt zwraca zwykły odgłos. Nie zmienia stanu ani nie zużywa liczb losowych. Koń szkielet zwraca `minecraft:entity.skeleton_horse.swim` w polu `swim`. Prawidłowa część ciała smoka ma podstawowe dźwięki pływania i plusku bez odgłosów samego smoka.
 
 Od wersji API 1.130 wywołanie `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` podaje część prędkości pionowej zachowywaną w powietrzu. `LIVE_FIELD_DEFAULT_GRAVITY` podaje się w blokach na tick do kwadratu i obejmuje bieżące modyfikatory atrybutów. Wagonik ma 0,04, a w wodzie 0,005, natomiast kałamarnice zawsze mają 0,08. `LIVE_FIELD_GRAVITY` to ta sama liczba albo 0, gdy grawitacja jest wyłączona. Te pola tylko do odczytu opisują wartości przed efektami takimi jak powolne opadanie. Same nie wystarczą do przewidzenia następnej prędkości.
 

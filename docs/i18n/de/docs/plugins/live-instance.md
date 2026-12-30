@@ -339,6 +339,7 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_read`, `live_entity_write` | Lesen die gespeicherten Daten aus oder führen sie wie `/data` mit neuen Daten zusammen. Langsamer als die übrigen Funktionen. |
 | `live_entity_kept`, `live_entity_keep` | Lesen und schreiben eigene Daten des Plugins, die zusammen mit einer beliebigen Entität gespeichert werden. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Fügen Schaden zu, lösen die Folgen eines Angriffs aus, verleihen oder entfernen einen Effekt, senden ein Entitätsereignis an Clients oder lassen die Entität den Arm schwingen. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` in `calcite.sounds` liest auch bei stummgeschalteten Entitäten die eingestellten Geräusche. Gib die Schadensart als letztes Argument an, um das Verletzungsgeräusch zu ermitteln. `fall(5)` wählt das Geräusch eines schweren Sturzes. |
 | `live_entity_hurt_animation` | Zeigt den Treffer sofort ohne Schaden. Die Argumente sind dieselben wie bei `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Steuern das Reiten und liefern Informationen zu Reitern und Sitzpositionen. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Vor der Verwendung der Überfall-ID `raid_status` prüfen. Vor einem Wechsel erst den bisherigen Überfall verlassen. Mit false bei `live_raider_leave` holt ein naher Überfall den Angreifer nicht zurück. Eine Schutzregel beim Angreifer oder im Zentrum des Überfalls kann die Änderung verhindern. |
@@ -348,6 +349,10 @@ Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine B
 | `live_entity_watch` | Fordert `entity_load`, `entity_unload` und `entity_tick` für Vanilla-Entitäten eines bestimmten Typs oder `item_come` an. |
 | `live_watchers` | Listet die Spieler auf, die die Entität sehen. |
 | `live_collide`, `live_clip` | Ermitteln, wie weit sich ein Quader bewegen kann und worauf eine Linie trifft. |
+
+`source` gibt den Lautstärkeregler aus `SoundSource` an. Ein Zombie hat einen eigenen Laut für `step`. Fehlt `step`, prüfe `step_from_block`. Bei einem Spieler ist der Wert `true`, also bestimmt der Block unter den Füßen das Geräusch. Bei einer Biene ist er `false`, denn sie hat kein gewöhnliches Schrittgeräusch. Nur Mobs haben `volume` und `ambient_interval`. Das Intervall wird in Ticks angegeben. Eine Schaufensterpuppe hat keines der beiden Felder.
+
+`ambient` hängt vom aktuellen Zustand der Entität ab. Ein Ertrunkener im Wasser liefert `minecraft:entity.drowned.ambient_water`. Würde das Spiel einen Laut zufällig auswählen, liefert die Abfrage den üblichen Laut. Sie ändert keinen Zustand und zieht keine Zufallszahlen. Ein Skelettpferd liefert `minecraft:entity.skeleton_horse.swim` für `swim`. Ein gültiges Körperteil des Drachen hat die allgemeinen Schwimm- und Platschgeräusche, aber keine Rufe des Drachen.
 
 Ab API 1.130 gibt `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` den Anteil der vertikalen Geschwindigkeit an, der in der Luft erhalten bleibt. `LIVE_FIELD_DEFAULT_GRAVITY` ist in Blöcken pro Tick zum Quadrat angegeben und enthält aktuelle Attributmodifikatoren. Eine Lore hat 0,04, im Wasser 0,005, und Tintenfische haben immer 0,08. `LIVE_FIELD_GRAVITY` ist dieselbe Zahl oder 0, solange die Schwerkraft abgeschaltet ist. Diese schreibgeschützten Werte gelten vor Effekten wie sanftem Fall. Die nächste Geschwindigkeit lässt sich daraus allein nicht ableiten.
 

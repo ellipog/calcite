@@ -4208,4 +4208,12 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
     return t->item_defaults(t->host, ctx, item, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 521u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_entity_sounds) + sizeof(t->live_entity_sounds) || t->live_entity_sounds == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_entity_sounds(t->host, ctx, entity, damage_ptr, damage_len, out_ptr, out_cap);
+}
+
 #endif
