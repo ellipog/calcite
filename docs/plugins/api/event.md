@@ -152,7 +152,7 @@ Result: [`enum:EventFlag`](types.md#eventflag). The `EventFlag` bits.
 
 ## event_subscribe_filtered
 
-Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `entity_land`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
+Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | Whether breaks are denied without the handler. |
 
 Returns 0 on success.
+
+## event_mend_plan
+
+During `item_mend`, preview this step after all edits so far, including changes to the target, amount and remainder. A cancellation or unusable target spends nothing. Returns `wrong_phase` outside this event.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An unnamed NBT compound with Int `target`, `amount`, `spent` and `left`, and Byte `cancelled`. The amount is capped at the target’s damage. Later handlers can change this proposal.

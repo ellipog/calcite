@@ -335,7 +335,7 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Adicionam uma, soltam uma pilha, removem uma. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Colocam-na em um lugar, movem-na até onde os blocos deixam, definem a velocidade dela, levam-na para outro mundo. |
 | `live_entity_set` | Define um número dela, por um `LIVE_FIELD_*`: vida em meios corações, fogo em ticks, distância de queda em blocos e assim por diante. |
-| `live_entity_get` | Lê um número dela, por um `LIVE_FIELD_*`. Por enquanto só `LIVE_FIELD_FISHING_MAX_DISTANCE`, o quanto um anzol pode ficar longe de seu dono. `live_entity` e `live_entity_read` dão a maioria dos outros. |
+| `live_entity_get` | Lê `LIVE_FIELD_FISHING_MAX_DISTANCE` de um anzol ou um dos campos de movimento abaixo. Para outros valores, consulte `live_entity` e `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Os dados salvos dela, lidos e mesclados como `/data` faz. Mais lentas que as outras. |
 | `live_entity_kept`, `live_entity_keep` | Os dados do próprio plugin em uma entidade, qualquer uma, salvos com ela. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Machucam-na, fazem o que segue um ataque, dão ou tiram um efeito, enviam o evento dela aos clientes, balançam o braço dela. |
@@ -348,6 +348,10 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_watch` | Pede `entity_load`, `entity_unload` e `entity_tick` das entidades do vanilla de um tipo, ou `item_come`. |
 | `live_watchers` | Os jogadores que a veem. |
 | `live_collide`, `live_clip` | Até onde uma caixa pode se mover, e o que uma linha encontra. |
+
+Desde a API 1.130, `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` informa a fração da velocidade vertical mantida no ar. `LIVE_FIELD_DEFAULT_GRAVITY` é medido em blocos por tick ao quadrado e inclui os modificadores atuais dos atributos. Um carrinho tem 0,04, ou 0,005 na água, e as lulas têm sempre 0,08. `LIVE_FIELD_GRAVITY` é o mesmo número, ou 0 enquanto a gravidade está desativada. Esses valores somente leitura vêm antes de efeitos como queda lenta e não bastam para prever a próxima velocidade.
+
+Os três campos valem para mobs, suportes de armadura, itens soltos, orbes de experiência, TNT ativada, blocos em queda, barcos, carrinhos, flechas, tridentes e projéteis arremessados comuns, incluindo cuspe de lhama. Outras entidades, como jogadores, bolas de fogo, foguetes, anzóis e tipos personalizados, retornam `unsupported`. Após a remoção, verifique se recebeu `stale_handle`.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` recebe os mesmos argumentos de `entity_swing` e age na hora. A primeira metade do movimento impede outro. O item na mão do jogador também pode impedi-lo. `live_entity_swing` continua a usar um golpe de seis ticks.
 
@@ -362,7 +366,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que vai para outro mundo é outra entidade com outro handle lá, que `live_entity_level` dá. Os jogadores mantêm o deles. Quando uma entidade some, as funções dão `not_found` para ela. Isso não é um erro, só algo a verificar toda vez.
+Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que vai para outro mundo é outra entidade com outro handle lá, que `live_entity_level` dá. Os jogadores mantêm o deles. Quando uma entidade some, `live_entity` retorna `not_found` e `live_entity_get` retorna `stale_handle`. Isso não é um erro, só algo a verificar toda vez.
 
 `entity_dismount` deixa o plugin escolher onde colocar quem desmonta: responda um `Vec3`, ou nada para o lugar do servidor. `entity_seen` só vem para entidades cujo `live_entity_spawn_data` pediu isso com `when_seen`, e é respondido com o payload para aquele jogador. Os clientes só recebem uma entidade dos tipos do plugin depois do `entity_load` dela, então o que é definido ali chega a eles a tempo, também para uma que `/summon` adicionou.
 
@@ -373,6 +377,7 @@ Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que v
 | `live_player` | Posição, alcance, modo de jogo, slot selecionado, comida, níveis e flags, como um `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | O inventário dele, slots de 0 a 40. |
 | `live_player_cooldown`, `live_player_using` | A espera de um item, e manter o uso pressionado. |
+| `live_player_stack_cooldown` | O grupo de `use_cooldown` da pilha ou, na falta de grupo, o ID do item. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dão um critério de um progresso, somam a uma estatística, leem uma. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Se a proteção do ponto de nascimento, a borda do mundo e as proteções de outros plugins deixam que ele, ou alguém que não está online, mude um bloco, e se o modo de jogo dele deixa. |
 | `live_guarded` | Se as proteções de outros plugins deixam que o próprio plugin mude o que há em uma posição. |
@@ -422,29 +427,25 @@ Uma pilha é o ID de execução do item como `u32` little-endian, a quantidade c
 
 Para que funis, liberadores e fabricadores acessem um bloco do próprio plugin, a definição dele tem `container: 1b` e a instância responde a três chamadas: `container_read` com o byte 1 e os slots que o lado alcança, `container_may` com se uma pilha pode entrar ou sair, e `container_set` recebe a nova pilha do slot. Responda também a `container_fits`, com o byte 1 e cada slot em que uma pilha pode entrar e que tem espaço para ela: é uma chamada para todos os slots no lugar de um `container_may` para cada um, e a única que um funil sobre um contêiner cheio faz. A instância live de outro plugin também só o alcança se a definição tiver `container_shared: 1b`; sem essa chave, as chamadas dela dão `not_found` e a instância não é consultada, enquanto os funis continuam funcionando.
 
-As instâncias de outros plugins também acessam o bloco com as funções `live_container`. As chamadas delas chegam como as de um funil, com 6 como lado quando não perguntam por nenhum. Enquanto responde, a instância não pode olhar os contêineres de um terceiro plugin: isso dá `not_found`, assim como um contêiner do próprio plugin. Donos devem verificar primeiro e escrever por último: quem chama não pode tomar `not_found` de `live_container_set` como prova de que a pilha não foi guardada, porque um proprietário pode guardá-la e falhar depois. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.64; um servidor mais antigo dá `not_found` ali, então quem chama e oferece suporte a servidores mais antigos deve verificar antes se `ctx.abi_version()` é pelo menos `0x10040` (1.64). Um `not_found` também pode significar que o tempo permitido neste tick para contêineres de outros plugins acabou, então tente de novo em um tick posterior.
+As instâncias de outros plugins também acessam o bloco com as funções `live_container`. As chamadas delas chegam como as de um funil, com 6 como lado quando não perguntam por nenhum. Enquanto responde, a instância não pode olhar os contêineres de um terceiro plugin: isso dá `not_found`, assim como um contêiner do próprio plugin. `budget_exceeded` significa que o tempo do tick para outros plugins acabou e o dono não foi consultado, então tente de novo em um tick posterior. `service_failed` significa que ele foi consultado e falhou. Um plugin com `api_version` abaixo de 1.138 recebe `not_found` nos dois casos. Donos devem verificar primeiro e escrever por último: depois de um `service_failed` de `live_container_set`, a pilha pode ter sido guardada mesmo assim. A permissão para colocar algo depois que o tempo do tick acabou vale só para armazenamentos, não para contêineres. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.64; um servidor mais antigo dá `not_found` ali, então quem chama e oferece suporte a servidores mais antigos deve verificar antes se `ctx.abi_version()` é pelo menos `0x10040` (1.64).
 
 Para que a instância de outro plugin acesse o armazenamento de recursos do plugin, a definição do bloco tem `storage: 1b` e a instância responde duas chamadas, `storage_read` e `storage_move`, como a Transfer API do Fabric lê um `Storage<T>` e insere ou extrai. O tipo é um `StorageKind`: item, fluido ou energia. Uma variante fica vazia quando não há recurso, e sempre para energia; nos outros casos é o ID em tempo de execução do recurso como `u32` little-endian seguido, se houver componentes, de um composto NBT binário sem nome. Uma visão é o tamanho da variante como `u32` little-endian, a variante, e a quantidade e a capacidade como `i64` little-endian. As quantidades são unidades de itens, droplets de fluido (81000 por balde) ou unidades de energia. `storage_read` não responde nada se o bloco não tiver armazenamento desse tipo nesse lado; se tiver, responde o byte 1 e cada visão que o lado alcança, precedida do seu tamanho como `u32` little-endian. `storage_move` recebe o tipo, a quantidade máxima, `take`, `simulate` e a variante, e responde a quantidade movida, ou que seria movida, como `i64` little-endian; com `simulate` nada muda. Um bloco sem `storage` dá `not_found` e não é consultado. Compare os componentes como NBT, não byte a byte, porque as chaves podem vir em qualquer ordem. Sem componentes não há composto, e um composto vazio é inválido.
 
-As instâncias de outros plugins acessam o armazenamento com `live_storage_read` e `live_storage_move`, com 6 como lado quando não indicam nenhum e com um `StorageKind`. Um movimento real (`simulate` falso) em um bloco protegido dá `conflict` antes de o dono ser consultado; leituras e simulações não. Enquanto responde, a instância não pode olhar o armazenamento de um terceiro plugin: isso dá `not_found`, assim como um armazenamento do próprio plugin. `not_found` também pode significar que o tempo do tick para armazenamentos de outros plugins acabou, então tente de novo em um tick posterior. Donos devem verificar primeiro e escrever por último: quem chama não pode tomar um `not_found` de `live_storage_move` como prova de que nada foi movido, porque um dono pode mover e falhar depois, e não há transação para desfazer isso. O acesso ao armazenamento de outro plugin existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045` (1.69).
+As instâncias de outros plugins acessam o armazenamento com `live_storage_read` e `live_storage_move`, com 6 como lado quando não indicam nenhum e com um `StorageKind`. Um movimento real (`simulate` falso) em um bloco protegido dá `conflict` antes de o dono ser consultado; leituras e simulações não. Enquanto responde, a instância não pode olhar o armazenamento de um terceiro plugin: isso dá `not_found`, assim como um armazenamento do próprio plugin. `budget_exceeded` significa que o tempo do tick para outros plugins acabou e o dono não foi consultado, então tente de novo em um tick posterior. `service_failed` significa que ele foi consultado e falhou. Donos devem verificar primeiro e escrever por último: depois de um `service_failed` de um movimento real com `live_storage_move`, o recurso pode ter sido movido mesmo assim, e não há transação para desfazer isso. O acesso ao armazenamento de outro plugin existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045` (1.69).
 
-Um plugin que acessa o armazenamento de outro pode usar `calcite.transfer` em vez dos bytes. `ItemStorage`, `FluidStorage` e `EnergyStorage` indicam um bloco e um lado, e `views`, `insert` e `extract` trabalham com valores tipados. Compare as variantes com `same`, pois os componentes vêm em qualquer ordem. Para mover um fluido de um tanque para outro, simule primeiro as duas pontas:
+Um plugin que acessa o armazenamento de outro pode usar `calcite.transfer` em vez dos bytes. `ItemStorage`, `FluidStorage` e `EnergyStorage` indicam um bloco e um lado, e `views`, `insert` e `extract` trabalham com valores tipados. Compare as variantes com `same`, pois os componentes vêm em qualquer ordem. Para mover algo de um armazenamento para outro, `move_to` testa primeiro as duas pontas e devolve o que a outra não aceita:
 
 ```calx
 import calcite.{AbiError, LiveCtx}
 import calcite.transfer.{FluidStorage, FluidVariant}
 
 fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
-    let ready = try tank.extract(ctx, fluid, most, true)
-    let fits = try into.insert(ctx, fluid, ready, true)
-    if fits == 0 { return 0 }
-    if try into.guarded(ctx) { return 0 }
-    let taken = try tank.extract(ctx, fluid, fits, false)
-    return try into.insert(ctx, fluid, taken, false)
+    let moved = try tank.move_to(ctx, into, fluid, most)
+    return moved.amount
 }
 ```
 
-A simulação não verifica as proteções de outros plugins, então consulte `guarded` antes de retirar algo. Se o último `insert` colocar menos do que foi retirado, ou falhar, cabe ao plugin devolver o resto ou guardá-lo. Para energia, `calcite.energy` já faz isso: `move(ctx, from, to, most)` retorna o `amount` que chegou e quanto ficou `unconfirmed`, o que nenhuma das pontas confirma. Ele só devolve energia à origem quando é certo que o destino não a guardou.
+`amount` é o que chegou. `unconfirmed` é o que nenhuma das pontas confirma: se o plugin do destino falha, ele pode ter guardado o recurso, então ele não é devolvido, pois poderia ser duplicado. O recurso se perde quando retirá-lo gastou quase todo o tempo que o watchdog de travamento deixa, pois então nenhuma das pontas pode ser consultada de novo. É mais provável em `start` ou com um `crash-hang-seconds` baixo. Dá `conflict` quando outro plugin protege uma das pontas, antes de mover qualquer coisa. A simulação sozinha não verifica as proteções, então consulte `guarded` se você usa `extract` e `insert` diretamente. `calcite.energy` faz o mesmo para energia, na forma do Team Reborn Energy.
 
 ## Menus {#menus}
 
@@ -483,6 +484,7 @@ Os dois precisam de `modded_clients`. Ele sai quando a chamada termina. Se a cha
 | --- | --- |
 | `live_worlds`, `live_world` | Os mundos abertos, e a hora, o clima, a altura, a dificuldade e as flags de um. |
 | `live_light`, `live_biome` | Luz e bioma em uma posição. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Leia as regras da dimensão ou inclua o bioma de um bloco. Para camas, use a cabeceira. Dormir e definir o renascimento podem ter condições diferentes. A consulta não consome números aleatórios nem carrega chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sons, partículas, eventos de nível e rachaduras, para os jogadores próximos. |
 | `live_game_event`, `live_explode` | Avisam os sensores de sculk, causam uma explosão. |
 | `live_minecart_explode` | Detona um carrinho com TNT. O dano é atribuído a `igniter` ou, com `none`, a quem acendeu o pavio. `speed` é em blocos por tick, e `-1.0` usa a velocidade horizontal do próprio carrinho. Com `tnt_explodes` desativado, a chamada retorna false e só remove carrinhos com o pavio aceso. Os manipuladores de dano podem ser executados, mas não há evento `explosion` aninhado. |

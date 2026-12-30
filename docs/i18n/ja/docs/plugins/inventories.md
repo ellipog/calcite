@@ -157,6 +157,14 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 `calcite.item_abilities` は、アイテムを使ったクリックを 1 つのアクションに変えます。アビリティのきっかけになるイベントを `@on` で購読します：`"player_use_item"`（右クリック）、`"player_interact_block"`、`"player_interact_entity"`、`"player_swing"` です。`ability_input(ctx, e)` はイベントを読み取り、手が空の場合や、ほかのハンドラーがすでに処理したクリックの場合は `none` を返します。`claim(ctx, rule)` はアイテム、手、スニークを確かめ、スロットをもう一度調べてから、クリックを処理済みにします。そのため、何かをする前に呼び出してください。
 
+`player_interact_block` では `calcite.item_abilities` の `BlockClick.read(e)` でクリックを読み取ります。`set_block(ctx, false)` を呼ぶとブロックの操作を飛ばし、樽に接する位置にブロックを置くなど、アイテムの使用を試みます。`set_item(ctx, false)` を呼ぶと、樽を開くなどのメインハンドの通常操作は残しつつ、ブロックへのアイテムの受け渡しと設置を防ぎます。
+
+アイテムを無効にした場合、元のスタックで通常 `TRY_WITH_EMPTY_HAND` が返るときだけ、ブロックのメインハンドの既定動作に進みます。花が入った植木鉢を別の花でクリックしてもそのままです。オフハンドにグロウストーンを持っていれば、棒でチャージ済みのリスポーンアンカーをクリックしても爆発しません。ケーキにろうそくを置ける場合は、設置も食べる動作も行いません。
+
+ブロックを無効にしてもライブインスタンスはクリックを受け取り、独自のメニューを開けます。古いサーバーで `BlockClick.read` は省略された各設定を `true` として扱います。
+
+両方の初期値は手ごとに `true` で、後続のハンドラーが個別に変更できます。スニーク、権限、クールダウンは通常どおり判定します。キャンセルすると両方の操作が止まります。別の `player_use_item` リクエストは個別に判定します。
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -428,6 +436,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 呼び出しが成功しても、取引はまだ予約段階です。その後のコマンドの失敗、使用のキャンセル、プレイヤーのインベントリへの別の書き込みによって、通知なく破棄されることがあります。テレポートだけで破棄されることはありません。使用が成功すると元のアイテムにクールダウンがかかります。
 
 `player_item_sequence(player)` に 1 を足した番号から始めます。プラグインとプレイヤーの組み合わせごとに未確定のリクエストは 1 件だけにしてください。後の呼び出しで番号を確認し、同じリクエストを再試行するときは同じ番号を使います。サーバーは取引記録をインベントリと一緒に保存します。保存前のクラッシュやバックアップの復元で両方が元に戻ることがあります。バニラは保存時に取引記録を破棄します。プラグインのデータ、コマンド、外部決済は別扱いです。
+
+### プレイヤーの装備 {#player-equipment}
+
+`PlayerEquipment.read` は選択中のホットバーのスロット、オフハンド、防具の4スロットを読み取ります。1か所を変更するか、`ArmorContents` を `replace_armor` に渡します。省略した部位は空になります。`clear_armor` は両手のアイテムを残します。`clear_hands_and_armor` は6個のスタックをすべて削除します。他の所持品は変わりません。交換前にその部位に装備できるかを確認してください。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+同じコールバック内で `world_write` を使い、正の通し番号を指定して `stage` を呼びます。この例は本人が実行するコマンドで使います。アイテムの使用を引き受ける場合は、`handled` を true にし、`stage` を呼ぶ前に同じトランザクション内で使用した手のアイテムも変更します。例では空きスロット2か所を同時に埋めます。変更がなければ `false` を返します。受理されたら後の呼び出しで `player_item_sequence` を確認し、取引が確定したかを調べます。
 
 ### 一部だけ移す計画を立てる {#planning-a-partial-transfer}
 

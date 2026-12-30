@@ -362,7 +362,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`grant_bench.calx`](../src/rig/grant_bench.calx) | Time to grant and revoke all advancements and unlock every recipe for one player |
 | [`tnt.calx`](tnt.calx) | TNT chain reactions, on Calcite or a Java server |
 | [`wide_states.calx`](wide_states.calx) | Vanilla's own worldgen on one build or two, in passes that alternate |
-| [`dispenser_bench.calx`](../src/rig/dispenser_bench.calx) | The tick with dispensers on clocks or 500 full droppers on one signal, with up to 5,000 mobs elsewhere in the level; `volley` runs only the droppers |
+| [`dispenser_bench.calx`](../src/rig/dispenser_bench.calx) | The tick with dispensers on clocks or 50 to 500 full droppers on one signal, with up to 5,000 mobs elsewhere in the level; `volley` runs only the droppers |
 | [`chest_unload_bench.calx`](../src/rig/chest_unload_bench.calx) | The slowest tick as 16 chunks with up to 16,384 full chests unload, unchanged or with a block changed in each, and as they load again |
 | [`entity_save_bench.calx`](../src/rig/entity_save_bench.calx) | Time for `save-all flush` with a crowded chunk and a digest of the entities read back from disk |
 | [`channel_crowd_bench.calx`](../src/rig/channel_crowd_bench.calx) | The tick as a crowd watches cows wander, without a plugin and with one that only opens a network channel |

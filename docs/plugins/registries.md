@@ -626,6 +626,10 @@ The files in a plugin's `data/`, and in any other data pack, can name the plugin
 
 A plugin's data pack loads after the world's packs, so its files win over theirs. To let a world's packs change or remove what the plugin ships, as with a Fabric mod, put a `pack.mcmeta` beside its `data/`, in `plugins/<id>/` or at the top of the `.calcite` bundle, with `"calcite": {"below_world": true}` next to `pack`. The pack then loads right after vanilla's.
 
+A file that depends on the plugin's config can be made as the plugin loads: `data_pack_file(path, contents)` adds it to the plugin's data pack for this start, over a file the plugin ships at the same path. For files that change how the world generates, build them from what `worldgen_config_offer` returns. That's the config the world keeps, so its new chunks fit the old ones after someone edits the settings.
+
+The world keeps a config offered for a dimension by its name, such as `minecraft:overworld`, but not one offered for `*`. The plugin then counts as one that generates that dimension: the server doesn't start with the world if the plugin is missing or an update doesn't name the older version in [`continues`](worldgen.md). Only a plugin running native can add files. If its own pack has a link in it, or a folder where the plugin adds a file, the log says so and the whole pack is left out. A world that keeps such a config then doesn't start either.
+
 A recipe's `type` can be a `recipe_serializer` a plugin registered. The server checks only that the file is an object with a type it knows. No recipe book shows the recipe, but advancements and recipe tags can name it. The plugin reads the file itself with `live_resource`, from its [live instance](live-instance.md#data-packs).
 
 The server never makes such a recipe in a furnace or stonecutter. It makes it in a crafting table, a player's own grid and a crafter where the serializer's definition has `crafting: 1b`, as with Java's `CustomRecipe`. The plugin's live instance then says what a grid makes, in the live call `craft`:

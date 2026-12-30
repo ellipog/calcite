@@ -201,6 +201,8 @@ A player used an item on a block, or clicked it with an empty hand.
 | `face` | [`enum:Face`](types.md#face) | no | The face clicked. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
 | `item` | `item` | no | The item in that hand, left out if empty. Optional. |
+| `use_block` | `bool` | yes | Let the clicked block respond, including opening a menu. Defaults to `true`. If the click continues, a live instance can still handle it and open its own menu. |
+| `use_item` | `bool` | yes | Allow the block to use the held item and the item to act or be placed. Defaults to `true`. |
 
 ## player_interact_entity
 
@@ -404,6 +406,8 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `attacker` | [`handle:entity`](README.md#handles) | no | The attacking entity, if any. Optional. |
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
+| `context_owner` | `str` | no | ID of the plugin that supplied the context. Optional. |
+| `context` | `nbt` | no | The compound that plugin supplied for this hit. Optional. |
 
 ## entity_death
 
@@ -524,6 +528,9 @@ A player or another entity is about to go through a portal, before the way out i
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
 | `to` | [`handle:world`](README.md#handles) | no | The world it goes to. |
 | `entry` | `block_pos` | no | The portal block in `from` that started the trip. For a spectator, the block they clicked. Since 1.115. |
+| `gateway_exact` | `bool` | no | Only for an End gateway. Whether its link uses the exact block. Optional. |
+| `gateway_link` | `block_pos` | no | The block stored as the gateway's exit, if it has one. A search can land elsewhere. Optional. |
+| `gateway_destination` | `vec3` | yes | An exact landing for this trip in the same world. Requires `world_write`. Optional. |
 
 ## chunk_load
 
@@ -1142,6 +1149,10 @@ A committed gameplay action. This observation cannot cancel the action. Optional
 | `slot` | `str` | no | Equipment slot of the repaired item. Optional. |
 | `amount` | `i32` | no | Durability restored by this repair, in points. Optional. |
 | `block` | `block_pos` | no | The target block, when the action has one. Optional. |
+| `mend_slot` | `i32` | no | Inventory index of the repaired item at the time of the repair, or -1 outside the inventory. Only for `mending`. Optional. |
+| `xp_spent` | `i32` | no | Experience spent on this `mending` step. A free repair reports zero. Optional. |
+| `xp_left` | `i32` | no | Experience left immediately after this `mending` step, before another repair or the gain event. Optional. |
+| `xp_source` | `str` | no | The source of the experience for `mending`, either `orb` or `mining`. Optional. |
 
 ## block_placed
 
@@ -1745,3 +1756,117 @@ Before a spinning player strikes a player, mob or armor stand. Cancel to skip th
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
+
+## thrown_egg_hatch
+
+A thrown egg has landed. Cancelling stops all hatching from this egg. Eggs that hatch as blocks, such as turtle eggs, aren't part of it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The egg at impact. Read its snapshot during this call. |
+| `world` | [`handle:world`](README.md#handles) | no | The world where it landed. |
+| `item` | `item` | no | The stack the egg carried. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | The living shooter, if still available in this world. Optional. |
+| `rolled` | `i32` | no | How many chickens the egg rolled, from 0 to 4. Changing `count` leaves it alone. |
+| `count` | `i32` | yes | How many mobs to try to hatch, from 0 to 4. Changes require `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | yes | The summonable mob type, initially `minecraft:chicken`. Changes require `world_write`. |
+
+## entity_construct
+
+An intact pattern is about to become a golem or a wither. Cancelling leaves the pattern in place.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The proposed entity. Read its snapshot during this call. |
+| `world` | [`handle:world`](README.md#handles) | no | The world containing the pattern. |
+| `blocks` | `list:block_pos` | no | Matched positions in clearing order, including required air. |
+| `states` | `nbt` | no | Int array of runtime block state IDs in the same order as `blocks`. |
+
+## sulfur_cube_swallow
+
+A sulfur cube has accepted a block from a player's hand. Cancel to leave both stacks in place. Changing the proposed item needs `world_write` and leaves the player's stack untouched.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The sulfur cube. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `old` | `item` | no | The block the cube would eject, if any. Optional. |
+| `item` | `item` | yes | One block to swallow. The final block must be eligible and differ in type from the previous one. |
+
+## sulfur_launch
+
+A potent sulfur geyser added upward motion to an entity. Reports each applied impulse, including those on players. A filter selects the launched entity. The call is skipped if plugins have no time left in that tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The potent sulfur block. |
+| `source` | `block_pos` | no | Where the geyser emerges above the water. |
+| `velocity` | `vec3` | no | Velocity added by the pulse, in blocks per tick. |
+| `motion` | `vec3` | no | Velocity immediately after the impulse, in blocks per tick. |
+
+## dragon_cloud
+
+A dragon's breath or a dragon fireball is about to create a cloud. Cancel to prevent the cloud and, for a fireball, its splash. A later `entity_spawn` can still refuse the cloud.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The pending cloud. Read its center with `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | no | The dragon or the fireball. Match the latter to `projectile` in `projectile_hit` even if it has already gone. |
+| `cause` | `str` | no | `breath` for a sitting dragon, `fireball` for an impact. |
+| `radius` | `f32` | no | Initial radius in blocks. |
+| `wait_ticks` | `i32` | no | Ticks before the cloud starts applying effects. |
+| `duration` | `i32` | no | Active ticks after the wait, unless removed earlier. |
+| `targets` | [`list:handle:entity`](README.md#handles) | no | For a fireball, up to 1024 candidates for the center in search order. Can be empty. These are not necessarily hit. Optional. |
+| `more` | `bool` | no | For a fireball, true if any candidates were omitted. Optional. |
+
+## player_change_server
+
+A player is about to be sent to another server of the network by `player_change_server`. Cancelling keeps them here. It doesn't fire for a player the network sends back to its entry, such as after a kick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `server` | `str` | yes | The other server's ID. One that isn't another server of the network keeps the one before. |
+
+## mob_block_contact
+
+A mob touched a block that can affect it. Cancel to skip this block's effect on this pass. Other blocks and fluids still act. A filter selects the mob.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block the mob touched. |
+| `state` | `u32` | no | The runtime ID of the block state at contact. |

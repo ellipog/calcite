@@ -163,6 +163,12 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 与[虚拟边界](virtual-objects.md#camera-and-border)不同，真实边界会阻挡玩家并对其造成伤害。
 
+## 游戏特性 {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+列出已加载世界中启用的游戏特性。 用 `calcite.worlds.game_features(ctx, world)` 检查 `minecraft:minecart_improvements` 等实验性特性。`has_feature` 检查宿主的功能。 其调用范围和错误与 `world_state` 相同。
+
 ## 规则、时间和天气 {#rules-time-and-weather}
 
 以下调用可从区域或全局实例读取任何已加载的世界，不需要任何能力。它们随 API 1.23 加入。
@@ -384,6 +390,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` 接受单个已保存的 `minecraft:campfire` 复合标签，大小上限为 1 MiB。`Items` 可以省略，也可以只列出有物品的位置。每个物品堆的 `Slot` 必须是 0 到 3 之间互不重复的字节值。`CookingTimes` 和 `CookingTotalTimes` 中缺失的值按零计算，每个数组只取前四个整数。其他类型的方块实体会返回 `bad_argument`，位置或时间格式错误会返回 `bad_layout`。方块和物品的错误会原样返回。
 
+## 酿造台 {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` 在当前区域内或具有 `whole_world` 权限的服务器上下文中一次读取菜单的四个计数器。下例中的第一组数值表示剩余时间和总时长，单位为游戏刻。第二组表示剩余燃料次数和上次补充燃料时获得的总次数。燃料槽中可能还有尚未使用的物品。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+触发 `brew_start` 时，酿造台已消耗一次燃料。对预计时长的修改会在各处理函数返回后生效。触发 `brew` 时还剩一个游戏刻，此刻可能发生的燃料补充和原料消耗都尚未执行。
+
+`BrewingStand.decode(bytes)` 接受一个已保存的 `minecraft:brewing_stand` 复合标签，大小上限为 1 MiB。`ticks_left` (`BrewTime`)、`total_ticks` (`total_brew_time`)、`fuel` (`Fuel`) 和 `total_fuel` 对应的值缺失时，默认值依次为 0、400、0 和 20。新放置的酿造台在首次酿造和首次添加燃料之前，两个总量都保存为 0，因此做除法前请先检查。非数值计数器返回 `bad_layout`，其他方块实体返回 `bad_argument`。
+
 ## 方块何时被设置 {#when-blocks-are-set}
 
 调用的写入不会在调用运行时设置。宿主在调用发出每个写入时检查它，并把它与调用一起保留。只有成功的调用才会设置它的方块：返回错误、发生故障或超时的调用一个也不设置，而同一步骤中在它之前的调用仍会设置自己的方块。
@@ -534,7 +559,7 @@ API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调�
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-区域框判断的是玩家破坏或放下的方块及其另一半，而不是随之变化的东西。保护告示牌、火把或铁轨的区域框，仍允许挖掉它们所附着的方块，从而使它们掉落；保护矮草丛、雪或水的区域框，仍允许在其中建造。请把它们所依附的方块也列出来，或取消 `"block_break"` 和 `"block_place"`。其他插件在 `"block_place"` 中把方块改成的东西不会再次判断。点燃苦力怕是针对苦力怕的 `ACT_USE_ENTITY`，因此 `lighter` 无法阻止。
+区域框判断的是玩家破坏或放下的方块及其另一半，而不是随之变化的东西。保护告示牌、火把或铁轨的区域框，仍允许挖掉它们所附着的方块，从而使它们掉落；保护矮草丛、雪或水的区域框，仍允许在其中建造。请把它们所依附的方块也列出来，或取消 `"block_break"` 和 `"block_place"`。其他插件在 `"block_place"` 中把方块改成的东西不会再次判断。点燃苦力怕是针对苦力怕的 `ACT_USE_ENTITY`，因此 `lighter` 无法阻止。傀儡和凋灵是例外：如果区域框拒绝更改结构中的任一方块，或拒绝铜傀儡留下的箱子，则不会生成任何东西，所有方块保持原样。
 
 把物品放入展示框和在其中转动它是同一种行为，骑乘生物和喂食它也是如此。阻止 `#minecraft:logs` 生长的区域框会留下没有树干的树，因此请列出树苗以阻止整棵树。床和重生锚爆炸时背后没有实体，因此只有使用 `all_but` 或没有 `types` 的区域框才能阻止它们。
 

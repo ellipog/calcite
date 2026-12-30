@@ -380,7 +380,7 @@ Anlässe für Serveraufrufe an eine Live-Instanz zusätzlich zu den Aufrufen, di
 | `map_mark_check` | 46 | Eine in der Hand gehaltene Karte wurde an einer Markierung des Plugins neu gezeichnet (`checkBanners`). Das Plugin kann die Markierung mit `live_map_mark` ändern oder mit `live_map_unmark` entfernen, wenn das markierte Objekt nicht mehr existiert. Der Aufruf erfolgt kurz nach dem Zeichnen der Blocksäule, an der die Markierung gesetzt wurde, nur bei nicht gesperrten Karten in Dimensionen ohne Decke. Die Eingabe enthält das Welt-Handle als `u64`, die Karten-ID als `i32`, den Schlüssel der Markierung mit vorangestellter Länge als `u32` und dann ihre Daten. Alle Zahlen sind im Little-Endian-Format kodiert. Keine Antwort. |
 | `container_fits` | 60 | Sammelabfrage von `container_may` für alle Slots beim Einlegen eines Stapels. Welche von `container_read` gelieferten Slots nehmen den Stapel gemäß `canPlaceItem` und `canPlaceItemThroughFace` an? Eingabe wie bei `container_read`, gefolgt vom Stapel. Antworte mit dem Byte 1 und den Slotnummern als Little-Endian-`u32` in beliebiger Reihenfolge. Passt der Stapel nirgends hinein, entfallen die Nummern. Lass Slots ohne freien Platz aus. Ein Trichter fragt zuerst hier nach und liest den Container nur, wenn ein Slot infrage kommt. Ist der Block von dieser Seite kein Container, antworte nur mit dem Byte 1. Bei leerer Antwort oder 0 fragt der Server bis zum Neustart der Instanz stattdessen für jeden Slot einzeln `container_may` ab. Beantworte die Sammelabfrage daher für alle Container des Plugins oder für keinen. |
 | `storage_read` | 61 | Die Instanz eines anderen Plugins liest mit `live_storage_read` den Ressourcenspeicher eines Blocks dieses Plugins, dessen Definition `storage` hat. Die Eingabe enthält das Welt-Handle als `u64`, X, Y und Z als `i32`, den Blockzustand als `u32`, die Seite als `u32` (6 ohne Seitenangabe) und die Ressourcenart als `u32` (`StorageKind`), alle in Little-Endian-Reihenfolge. Antworte nichts, wenn der Block auf dieser Seite keinen Speicher dieser Art hat, sonst mit dem Byte 1 und danach jeder Ansicht mit vorangestellter Länge als `u32`: der Länge der Variante als `u32`, der Variante sowie Menge und Kapazität als `i64`. Eine Variante ist ohne Ressource leer, bei Energie immer. Sonst besteht sie aus der Laufzeit-ID der Ressource als `u32`, gefolgt von einem namenlosen binären NBT-Compound, falls sie Komponenten hat. |
-| `storage_move` | 62 | Die Instanz eines anderen Plugins legt mit `live_storage_move` eine Ressource in einen Block dieses Plugins, dessen Definition `storage` hat, oder entnimmt sie. Die Eingabe entspricht der von `storage_read`, danach folgen die Höchstmenge als `i64`, 1 zum Entnehmen oder 0 zum Einlegen als `u32`, 1 zum bloßen Simulieren oder 0 zum Bewegen als `u32` und die Variante, alle Zahlen in Little-Endian-Reihenfolge. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Antworte mit der bewegten Menge oder der Menge, die bewegt würde, als `i64`. Ändere beim Simulieren nichts. Prüfe zuerst und schreibe zuletzt: Schlägt dieser Aufruf fehl, erhält der Aufrufer `not_found`, auch wenn die Ressource bereits bewegt wurde. Vergleiche Komponenten als NBT und nicht byteweise, denn ihre Schlüssel können in beliebiger Reihenfolge kommen. Ohne Komponenten folgt kein Compound, und ein leeres ist ungültig. |
+| `storage_move` | 62 | Die Instanz eines anderen Plugins legt mit `live_storage_move` eine Ressource in einen Block dieses Plugins, dessen Definition `storage` hat, oder entnimmt sie. Die Eingabe entspricht der von `storage_read`, danach folgen die Höchstmenge als `i64`, 1 zum Entnehmen oder 0 zum Einlegen als `u32`, 1 zum bloßen Simulieren oder 0 zum Bewegen als `u32` und die Variante, alle Zahlen in Little-Endian-Reihenfolge. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Antworte mit der bewegten Menge oder der Menge, die bewegt würde, als `i64`. Ändere beim Simulieren nichts. Prüfe zuerst und schreibe zuletzt: Schlägt dieser Aufruf fehl, erhält der Aufrufer `service_failed`, auch wenn die Ressource bereits bewegt wurde. Vergleiche Komponenten als NBT und nicht byteweise, denn ihre Schlüssel können in beliebiger Reihenfolge kommen. Ohne Komponenten folgt kein Compound, und ein leeres ist ungültig. Antworte mit 0, wenn nichts bewegt wird: Keine Antwort auf eine echte Bewegung gilt als Fehlschlag. |
 
 ### LiveWatch
 
@@ -689,6 +689,7 @@ Phasen der Chunk-Generierung, die ein Provider für die Weltgenerierung ersetzen
 | `surface_and_carvers` | 3 | Wendet die zusammengefassten Oberflächenregeln an und formt Höhlen und Schluchten. Der Wert 4 bezeichnet keine eigene Phase. |
 | `features` | 5 | Platziert Features und Teile von Bauwerken. |
 | `initial_mobs` | 6 | Erzeugt die ersten Mobs des Chunks. Ein Wrapper kann das Spawnen durch Vanilla zulassen oder unterdrücken und Entitäten hinzufügen. Die von Vanilla erzeugten Mobs kann er weder untersuchen noch ändern. |
+| `complete` | 9 | Erzeugt einen unabhängigen Chunk mit Biomen und Oberflächenmerkmalen aus Luft. Calcite berechnet die Höhenkarten. Die Werkzeuge überspringen das anfängliche Spawnen von Vanilla und vergleichen die vom Generator gelieferten Entitäten. Nur in den Generatorwerkzeugen. |
 
 ### PathType
 
@@ -966,7 +967,7 @@ Was eine Entität bewegt, `MoverType`.
 
 ### LiveField
 
-Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 oder 1. Entfernungen werden in Blöcken angegeben.
+Zahlenwert einer Entität. Schalter haben den Wert 0 oder 1. Entfernungen werden in Blöcken angegeben.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
@@ -1008,6 +1009,9 @@ Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 od
 | `damage_cooldown` | 80 | Verbleibende Ticks, in denen eine lebende Entität nur den Schaden erleidet, der den letzten Schaden übersteigt. Dies gilt, solange `damageCooldownTime` über 10 liegt. |
 | `needs_sync` | 81 | Ob Position und Bewegung beim nächsten Update übertragen werden (`needsSync`), auch wenn noch kein Update fällig ist. |
 | `fishing_max_distance` | 82 | Wie weit sich dieser Angelhaken vom Angler entfernen darf, in Blöcken, über 0 und bis 512. Anfangs 32. Die neue Grenze gilt beim nächsten Tick oder Einholen. |
+| `air_drag` | 83 | Nur lesbar. Anteil der vertikalen Geschwindigkeit, der in der Luft erhalten bleibt, bei Lebewesen einschließlich des aktuellen Widerstandsmodifikators. |
+| `default_gravity` | 84 | Nur lesbar. Schwerkraft in Blöcken pro Tick zum Quadrat, auch wenn sie abgeschaltet ist. Aktuelle Attributmodifikatoren und die geringere Schwerkraft einer Lore im Wasser zählen mit. |
+| `gravity` | 85 | Nur lesbar. Dieselbe Zahl oder 0, solange die Schwerkraft abgeschaltet ist. Effekte wie sanfter Fall zählen nicht mit. |
 
 ### LiveSlot
 

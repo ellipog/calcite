@@ -157,6 +157,14 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 `calcite.item_abilities` 把一次使用物品的点击转换为一次操作。用 `@on` 订阅触发技能的事件：`"player_use_item"`（右键点击）、`"player_interact_block"`、`"player_interact_entity"` 或 `"player_swing"`。`ability_input(ctx, e)` 读取事件，手中没有物品或点击已被其他处理函数占用时返回 `none`。`claim(ctx, rule)` 检查物品、所用的手和潜行状态，再次查看槽位，并将点击标记为已处理，因此要在执行任何操作之前调用它。
 
+在 `player_interact_block` 中，用 `calcite.item_abilities` 的 `BlockClick.read(e)` 读取点击信息。调用 `set_block(ctx, false)` 可跳过方块操作，让物品尝试生效，例如靠着木桶放置方块。调用 `set_item(ctx, false)` 可保留主手的常规操作，例如打开木桶，同时阻止方块取走物品或将物品放置下来。
+
+禁用物品时，只有在原物品堆通常会返回 `TRY_WITH_EMPTY_HAND` 的情况下，方块才会执行主手的默认动作。手持另一朵花点击已有花的花盆时，花盆保持原样。副手拿着荧石时，用木棍点击已充能的重生锚不会引爆它。如果本来可以在蛋糕上放蜡烛，则既不会放蜡烛，也不会吃蛋糕。
+
+禁用方块并不阻止实时实例收到点击并打开自己的菜单。在旧版服务器上，`BlockClick.read` 会把每个缺失的选项视为 `true`。
+
+每只手的两个选项初始值均为 `true`，后续处理器可以分别修改。潜行、权限和冷却检查仍然有效。取消事件会阻止两项操作。单独的 `player_use_item` 请求会独立判定。
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -428,6 +436,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 调用成功只表示计划已暂存。此后如果命令失败、使用被取消或有任何其他操作写入该玩家的物品栏，计划仍可能被丢弃，且不会另行通知。仅仅传送不会丢弃计划。成功使用后，冷却作用于原物品。
 
 从 `player_item_sequence(player)` 加一开始。每个插件对每名玩家只保留一个待确认的请求。在后续调用中检查编号，重试同一请求时使用相同编号。服务器会将回执和物品栏一起保存。保存前崩溃或恢复备份都可能使两者一起回退。原版会在保存时丢弃回执。插件数据、命令和外部支付彼此独立。
+
+### 玩家装备 {#player-equipment}
+
+`PlayerEquipment.read` 读取当前选中的快捷栏槽位、副手和四个盔甲槽。可以修改单个槽位，也可以把 `ArmorContents` 传给 `replace_armor`。未指定的部位会被清空。`clear_armor` 保留双手的物品。`clear_hands_and_armor` 会丢弃全部六个物品堆。背包的其他槽位保持不变。替换前请检查物品是否适合该槽位。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+在同一次回调内用 `world_write` 权限和正序号调用 `stage`。请在玩家本人的命令中使用此示例。若改为处理物品使用操作，请先将 `handled` 设为 true，并在调用 `stage` 前，在同一事务中修改正在使用的手中的物品。示例一次填入两个空槽。没有改动时返回 `false`。受理后，在后续调用中检查 `player_item_sequence` 以确认事务是否已提交。
 
 ### 规划部分转移 {#planning-a-partial-transfer}
 

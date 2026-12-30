@@ -163,6 +163,12 @@ These run in the global instance on any loaded world, and change that world only
 
 Unlike the [virtual border](virtual-objects.md#camera-and-border), the real one stops and hurts players.
 
+## Game features
+
+`world_game_features(world)` (API 1.135)
+
+Lists the game features enabled in a loaded world. Use `calcite.worlds.game_features(ctx, world)` to check for an experiment such as `minecraft:minecart_improvements`. `has_feature` checks host capabilities. This call has the same scopes and errors as `world_state`.
+
 ## Rules, time and weather
 
 These read any loaded world, from a region or the global instance, and need no capability. They came with API 1.23.
@@ -384,6 +390,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` accepts one saved `minecraft:campfire` compound up to 1 MiB. `Items` can be absent or sparse. Each stack needs a distinct byte `Slot` from 0 to 3. Missing `CookingTimes` or `CookingTotalTimes` entries start at zero and only the first four integers in each array count. A different block entity gives `bad_argument`. Malformed slots or timers give `bad_layout`. Block and item errors pass through.
 
+## Brewing stands
+
+`BrewingStand.read(ctx, world, pos)` reads the four menu counters once in the current region, or on the server with `whole_world`. The first pair below shows time left and total time in ticks. The second shows remaining charges and the total supplied by the last refuel. An item in the fuel slot can still be waiting to refill the stand.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+During `brew_start` the stand has spent one charge. A change to the proposed duration takes effect after the handlers return. During `brew` one tick remains, before any refill on that tick and before the ingredient is consumed.
+
+`BrewingStand.decode(bytes)` accepts one saved `minecraft:brewing_stand` compound up to 1 MiB. Missing `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) and `total_fuel` values default to 0, 400, 0 and 20 respectively. A new stand saves 0 for both totals until its first brew and refuel, so check them before you divide. A nonnumeric counter gives `bad_layout`. A different block entity gives `bad_argument`.
+
 ## When blocks are set
 
 A call's writes aren't set while it runs. The host checks each one as the call makes it and keeps it with the call. Only a call that succeeds sets its blocks: one that returns an error, faults or runs out of time sets none, while a call before it in the same step still sets its own.
@@ -534,7 +559,7 @@ Some of the flags a region plugin usually has, as boxes:
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-A box is asked about the block a player breaks or puts down, with its other half, and not about what goes with it. One that keeps signs, torches or rails lets someone dig the block they're on, which drops them, and one that keeps short grass, snow or water lets them build into it. Name what they stand on as well, or cancel `"block_break"` and `"block_place"`. What another plugin makes of a block in `"block_place"` isn't asked about again. Lighting a creeper is `ACT_USE_ENTITY`, about the creeper, so `lighter` doesn't stop it.
+A box is asked about the block a player breaks or puts down, with its other half, and not about what goes with it. One that keeps signs, torches or rails lets someone dig the block they're on, which drops them, and one that keeps short grass, snow or water lets them build into it. Name what they stand on as well, or cancel `"block_break"` and `"block_place"`. What another plugin makes of a block in `"block_place"` isn't asked about again. Lighting a creeper is `ACT_USE_ENTITY`, about the creeper, so `lighter` doesn't stop it. A golem or a wither is the exception: if a box refuses a change to one block of the pattern, or the chest a copper golem leaves, nothing is built and every block stays.
 
 An item put in a frame and one turned there are the same act, and so are riding a mob and feeding it. A box that keeps `#minecraft:logs` from growing leaves a tree without a trunk, so name the sapling to stop it whole. Beds and respawn anchors blow up with no entity behind them, so only a box with `all_but` or without `types` stops them.
 

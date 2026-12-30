@@ -372,3 +372,24 @@ int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t st
 | `stack` | `bytes` | La pila en NBT. |
 
 Resultado: `bytes`. Un compuesto NBT con el valor guardado `contents`, la lista `base_effects` y el entero de 32 bits `color`. Cada efecto tiene un `id`. Si falta `duration`, en ticks y con -1 para que no termine, o `amplifier`, vale 0. Si falta `ambient`, es false, `show_particles` es true y `show_icon` es igual que `show_particles`. `amplifier` es un byte que se lee sin signo, de 0 a 255. Devuelve cero bytes si falta el componente o la pila está vacía.
+
+## trade_price
+
+Calcula el primer coste con las mismas reglas que el menú de comercio. No cambia la oferta, las existencias ni el jugador. Devuelve `wrong_phase` durante la carga o antes de que estén listos los registros de objetos y `bad_argument` si la oferta o el cliente no son válidos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `offer` | `bytes` | Lista NBT sin nombre de un proveedor de intercambios con una sola oferta, hasta 1 MiB. |
+| `villager` | `bool` | Recalcula el precio especial para el cliente de un aldeano. Con false usa el valor guardado. |
+| `reputation` | `i32` | Reputación con este aldeano. Usa 0 para el precio guardado. |
+| `hero` | `i32` | Amplificador de Héroe de la aldea de 0 a 255 o -1 sin efecto. Usa -1 para el precio guardado. |
+
+Resultado: `i32`. Cantidad de objetos del primer coste, entre 1 y el límite de la pila.

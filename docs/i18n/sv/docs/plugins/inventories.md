@@ -157,6 +157,14 @@ Anropet misslyckas med `denied` för en nyckel i en annan namnrymd, och med `bad
 
 `calcite.item_abilities` gör ett klick med ett föremål till en enda åtgärd. Prenumerera med `@on` på händelserna som förmågan startar från: `"player_use_item"` (ett högerklick), `"player_interact_block"`, `"player_interact_entity"` eller `"player_swing"`. `ability_input(ctx, e)` läser händelsen, och ger `none` för en tom hand eller ett klick som en annan hanterare redan har tagit. `claim(ctx, rule)` kontrollerar föremålet, handen och om spelaren smyger, tittar på platsen igen och markerar klicket som hanterat, så anropa den innan du gör något annat.
 
+Läs klicket vid `player_interact_block` med `BlockClick.read(e)` från `calcite.item_abilities`. Anropa `set_block(ctx, false)` för att hoppa över blockets åtgärd och låta föremålet försöka, till exempel för att placera ett block mot en tunna. Med `set_item(ctx, false)` kan huvudhanden fortfarande utföra sin vanliga åtgärd, som att öppna tunnan, utan att blocket tar föremålet eller föremålet placeras.
+
+När föremålet är inaktiverat utför blocket standardåtgärden för huvudhanden bara om den ursprungliga stapeln normalt skulle ge `TRY_WITH_EMPTY_HAND`. En andra blomma lämnar en full kruka orörd. En pinne utlöser inte ett laddat återuppståndelseankare om den andra handen håller glödsten. Om ett ljus skulle kunna placeras på en tårta placeras inget ljus och spelaren äter inte heller av tårtan.
+
+Även när blocket är inaktiverat får den aktiva instansen klicket och kan öppna sin egen meny. På äldre servrar använder `BlockClick.read` värdet `true` för varje val som saknas.
+
+Båda valen börjar som `true` för varje hand. En senare hanterare kan ändra dem. De vanliga kontrollerna av smygande, behörighet och nedkylning gäller fortfarande. Ett avbrott stoppar båda åtgärderna. En separat begäran om `player_use_item` får ett eget beslut.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -428,6 +436,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Ett lyckat anrop förbereder bara planen. Om kommandot misslyckas, användningen avbryts eller något annat skrivs till spelarens inventarium kan planen fortfarande förkastas utan besked. En teleportering i sig gör inte det. När användningen lyckas gäller nedkylningen det ursprungliga föremålet.
 
 Börja med `player_item_sequence(player)` plus ett. Ha bara en väntande begäran per insticksprogram och spelare. Kontrollera numret i ett senare anrop och använd samma nummer om du upprepar samma begäran. Servern sparar kvittot med inventariet. En krasch före nästa sparning eller återställning av en säkerhetskopia kan återställa båda till ett tidigare läge. Vanilla tar bort kvittona när spelet sparas. Insticksprogrammets data, kommandon och externa betalningar är separata.
+
+### Spelarutrustning {#player-equipment}
+
+`PlayerEquipment.read` läser den valda platsen i snabbfältet, den andra handen och fyra rustningsplatser. Ändra en plats eller anropa `replace_armor` med `ArmorContents`. Utelämnade delar tas bort. `clear_armor` lämnar båda händerna orörda. `clear_hands_and_armor` kastar alla sex staplarna. Övriga platser påverkas inte. Kontrollera vad som passar före bytet.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Anropa `stage` i samma återanrop med `world_write` och ett positivt sekvensnummer. Använd exemplet i spelarens eget kommando. Om du anpassar det för en användning som pluginen tar över måste du sätta `handled` till true och även ändra föremålet i den använda handen i samma transaktion innan du anropar `stage`. Exemplet fyller två tomma platser samtidigt. Utan ändringar får du `false`. Efter godkännande kontrollerar du `player_item_sequence` i ett senare anrop för att bekräfta transaktionen.
 
 ### Planera en del av en överföring {#planning-a-partial-transfer}
 

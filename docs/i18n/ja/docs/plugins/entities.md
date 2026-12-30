@@ -130,6 +130,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 | `entity_swing(entity, hand, kind, duration, to_self)` | 攻撃力をリセットせずに腕振りを予約する。メインハンドは 0、オフハンドは 1。動作なしは 0、振り下ろしは 1、突きは 2。時間はティック単位。`to_self` で本人にも送る。前の腕振りの前半や、プレイヤーの手にあるアイテムが腕振りを禁止している場合は、腕を振らずに呼び出しが成功する。腕振りは途中で終了できないため、長い腕振りはその時間の半分の間、ほかの腕振りを隠す。 | 生物以外、未知の手や動作、負の時間は `bad_argument`。`out_of_region`。 |
 | `projectile_hit_entity(projectile, target, use_point, at)` | 飛び道具を別のエンティティに当てるよう要求します。`projectile_hit` の前に、両方のエンティティとチャンク、リージョン、保護を再確認します。取り消すとその相手を通り抜けます。飛行中でも当たらない組み合わせでは何も起こりません。アイテムやマーカー、持ち主が傷つけられないプレイヤー、ブロックに刺さった矢、すでにダメージを与えたトライデントなどです。指定した点は着弾のゲームイベントの位置だけを決めます。飛び道具の移動や飛行の進行はありません。 | 飛び道具以外、自分自身への命中、無効な座標には `bad_argument`。ワールドが違う場合や指定点がリージョン外なら `out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | `/damage` と同じように、サーバーのルールに従ってダメージを与えます。`source` はダメージタイプで、`attacker` はこのリージョンのモブ、いなければヌルハンドルです。どのプレイヤーの功績にもなりませんが、プレイヤーが直近 100 ティック以内に傷つけたモブは、そのプレイヤーのキルとして数えられます。 | 負または有限でない量、ダメージタイプでない `source`、または攻撃者がプレイヤーか、飼い主のいる手なずけられた動物の場合は `bad_argument`。`out_of_region`。 |
+| `entity_damage_with(entity, amount, source, context)` | `DamageSource` で攻撃をキューに入れます。`damage_type` にダメージの種類のハンドル、`direct` に直接の発生源、`attacker` に攻撃者を設定します。位置を指定する場合はフラグ 512 を使います。他のフラグと `reserved` はゼロです。最大 4096 バイトのネットワーク NBT 複合タグを渡します。その時点で `direct` や `attacker` が存在しなくても攻撃は有効です。たとえば、自身の命中後に消えた雪玉です。 API 1.128. | 発生源、量、長さが無効なら `bad_argument`。NBT が無効なら `bad_layout`。`out_of_region`。モブ自身のターンでは使えません。 |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | ダメージやノックバックを与えずに被弾の演出をキューに入れます。表示先は呼び出しごとに 1 人、または `none` で追跡中の全プレイヤーです。プレイヤーは自分自身を追跡しないため、本人にも見せるには `to_self` を有効にします。`yaw` は攻撃が来た方向で、正面を 0 度とする時計回りの角度です。本人の視点の傾きだけに使われ、ほかのプレイヤーにはどの角度でも同じ演出が見えます。 | 対象が生物でないか、角度が有限でなければ `bad_argument`。表示先が退出済みか死亡中なら `stale_handle`。対象または表示先がリージョン外なら `out_of_region`。 |
 | `entity_heal(entity, amount)` | 最大体力まで回復します。 | 負または有限でない量は `bad_argument`。`out_of_region`。 |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | ステータス効果を付与します。`duration` の単位はティックで、-1 なら終わりがありません。`flags`：1 環境効果、2 パーティクルを表示、4 アイコンを表示。 | 0 または -1 より小さい持続時間、0 から 255 の範囲外の増幅値、ほかのフラグは `bad_argument`。`out_of_region`。 |
@@ -175,6 +176,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 `events` と `world_write` が必要です。リージョンの端の近くでは範囲がリージョンの外に出ることがあり、その場合 `entities_in_box` は `out_of_region` で失敗します。
+
+## エンティティのテンプレート {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` は最大 64 KiB、ネストの深さが 64 以下の SNBT を読み取ります。すでに複合タグがある場合は `EntityTemplate.from_nbt(ctx, tag)` を使います。どちらも文字列 `id` をエンティティの種類として解決します。`id()` は完全な名前を、`nbt()` は新しいコピーを返します。テンプレートは次の呼び出しでも使えます。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+位置はスポーン時に指定します。テンプレートのルートには `Pos`、`leash`、`RaidId` を指定できません。`UUID`、`UUIDMost`、`UUIDLeast`、`Passengers`、`Riding`、`RootVehicle` はカスタムデータ内も含め、すべての階層で予約されています。所有者、チーム、脳の記憶などのほかの参照は、そのままコピーされます。
+
+`spawn` は名前を再解決し、リージョン内、または `whole_world` を持つサーバーの呼び出しで `entity_spawn` を実行します。`world_write` が必要です。ID だけなら通常のスポーン時の既定値を使います。解析時にはその種類を召喚できるかどうかは確認しません。受理された要求ごとに新しいハンドルが予約されます。呼び出し後にワールド側でスポーンが拒否されることもあります。
 
 ## 表示エンティティとインタラクション {#displays-and-interactions}
 
@@ -239,6 +258,20 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 `NoAI` の場合など、モブが次の番で思考しないとき、またはチャンクがエンティティをティックしないとき、命令は破棄されます。`/tick freeze` の間は待機します。モブでないもの、エンダードラゴン、マネキンは `unsupported` を返し、別のリージョンのモブは `out_of_region` を返します。モブが取れるターゲットと `mob_attack` で攻撃できる相手は、[モブの AI](providers.md#mob-ai) と同じです。
 
 ## モブの装備 {#mob-equipment}
+
+`WornEquipment.read` は防具立てやマネキンを含む、プレイヤー以外の生物の装備を読み取ります。ライブインスタンスでは `live` を使います。各アイテムは独立したコピーです。`ItemEquipment.read` はスタックの編集内容を含めます。新品の既定値には `ItemEquipment.defaults(ctx, id)` を使います。指定がなければ `preferred_slot()` は利き手を返します。例では非表示のものも含めて一致する修飾子の数を数えます。防御力の値とは異なります。一覧には効果のない修飾子も含まれます。属性と ID が同じものは後のものが前のものを置き換え、壊れたアイテムの修飾子はどれも適用されません。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
 
 `MobEquipment.read(ctx, mob)` でモブに保存された装備と基本ドロップ率のスナップショットを取得します。`RegionCtx` または `ServerCtx` を使います。後者には `whole_world` が必要です。エンティティのデータは 1 MiB 以内に収めます。プレイヤー、防具立て、マネキンにはこの抽選がありません。`occupied()` は空でないスロットを両手、足から頭までの防具、胴体用の防具、鞍の順に返します。`item(ctx, slot)` はアイテムの独立したコピーか `none` を返します。
 

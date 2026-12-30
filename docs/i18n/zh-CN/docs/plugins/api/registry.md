@@ -103,3 +103,22 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | 起始字节位置。每次调用最多返回 1 MiB。保持其他参数不变，按返回的字节数前进，直到结果为空。请在同一次回调中读完，因为配方可能在两次回调之间改变。 |
 
 结果： `bytes`. 先写入 VarInt 类型数量和各类型的 VarInt 注册表 ID，再写入 VarInt 配方数量。每条配方包含标识符、VarInt 序列化器注册表 ID 和原版网络编解码器数据。
+
+## data_pack_file
+
+把一个文件加入此插件自己的数据包 `plugin/<id>`，效果与插件自带该文件相同。用于取决于插件配置的文件。它优先于插件在同一路径自带的文件，对同一路径再次调用会替换前一次的内容。这些文件只在本次启动期间有效，因此每次加载插件时都要添加。与包中的 `data/` 一样，仅限以原生方式运行的插件。WASM 插件会得到 `unsupported`。当 `require-trusted-plugins=true` 时，除非插件受信任，否则这些文件会被忽略。添加了文件的插件不能在服务器运行时重新加载。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, 仅加载阶段 | `registries` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `path` | `str` | 文件在数据包中的路径，以 `data/<namespace>/` 开头，例如 `data/kettle/recipe/infusion.json`，最多 200 字节。每一部分只能包含小写字母、数字、`_`、`-` 和 `.`，最多 100 个字符，不能以 `.` 开头或结尾，也不能是 Windows 会当作设备打开的名称，例如 `con`。其他任何路径都返回 `bad_argument`；如果另一个已添加的文件需要在该位置有一个文件夹，也是如此。 |
+| `contents` | `bytes` | 文件的字节内容。 |
+
+成功时返回 0。

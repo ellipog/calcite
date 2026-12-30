@@ -157,6 +157,14 @@ Dla klucza z innej przestrzeni nazw funkcja zwraca `denied`. Błąd `bad_argumen
 
 Moduł `calcite.item_abilities` przypisuje jedną akcję do kliknięcia z przedmiotem w ręce. Za pomocą `@on` wybierz zdarzenia, które uruchamiają zdolność. Może to być `"player_use_item"` (kliknięcie prawym przyciskiem myszy), `"player_interact_block"`, `"player_interact_entity"` lub `"player_swing"`. Funkcja `ability_input(ctx, e)` odczytuje zdarzenie i zwraca `none`, jeśli ręka jest pusta lub inna funkcja już obsłużyła kliknięcie. Funkcja `claim(ctx, rule)` sprawdza przedmiot, rękę i to, czy gracz się skrada. Następnie ponownie sprawdza slot i oznacza kliknięcie jako obsłużone, dlatego wywołaj ją przed wykonaniem jakiejkolwiek akcji.
 
+W zdarzeniu `player_interact_block` odczytaj kliknięcie przez `BlockClick.read(e)` z `calcite.item_abilities`. Wywołaj `set_block(ctx, false)`, aby pominąć działanie bloku i pozwolić zadziałać przedmiotowi, na przykład postawić blok przy beczce. Dzięki `set_item(ctx, false)` główna ręka może nadal wykonać zwykłą czynność, jak otwarcie beczki, ale blok nie pobierze przedmiotu i przedmiot nie zostanie postawiony.
+
+Po wyłączeniu użycia przedmiotu blok wykona domyślną czynność głównej ręki tylko wtedy, gdy pierwotny stos normalnie dałby `TRY_WITH_EMPTY_HAND`. Drugi kwiat nie zmienia zawartości pełnej doniczki. Patyk nie wysadzi naładowanej kotwicy odrodzenia, gdy w drugiej ręce jest jasnogłaz. Jeśli można by postawić świecę na torcie, gracz ani jej nie postawi, ani nie zje tortu.
+
+Po wyłączeniu bloku aktywna instancja nadal otrzymuje kliknięcie i może otworzyć swoje menu. Na starszych serwerach `BlockClick.read` przyjmuje `true` dla każdej brakującej opcji.
+
+Oba ustawienia zaczynają od `true` dla każdej ręki. Kolejna procedura obsługi może je zmienić. Nadal obowiązują zwykłe kontrole skradania, uprawnień i czasu odnowienia. Anulowanie zatrzymuje obie czynności. Osobne żądanie `player_use_item` ma własną decyzję.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -428,6 +436,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Pomyślne wywołanie tylko przygotowuje plan. Niepowodzenie polecenia, anulowanie użycia lub dowolny inny zapis w ekwipunku tego gracza nadal może spowodować odrzucenie planu bez powiadomienia. Sama teleportacja go nie odrzuca. Po udanym użyciu czas odnowienia dotyczy pierwotnego przedmiotu.
 
 Zacznij od `player_item_sequence(player)` plus jeden. Dla każdej pary wtyczki i gracza pozostawiaj tylko jedno oczekujące żądanie. Sprawdź numer w późniejszym wywołaniu i użyj tego samego numeru, jeśli ponawiasz to samo żądanie. Serwer zapisuje potwierdzenie razem z ekwipunkiem. Awaria przed zapisem lub przywrócenie kopii zapasowej może cofnąć oba. Vanilla usuwa potwierdzenia podczas zapisywania. Dane wtyczki, polecenia i płatności zewnętrzne są niezależne.
+
+### Wyposażenie gracza {#player-equipment}
+
+`PlayerEquipment.read` odczytuje wybrane pole paska szybkiego dostępu, drugą rękę i cztery pola zbroi. Zmień jedno pole albo wywołaj `replace_armor` z `ArmorContents`. Pominięte części znikną. `clear_armor` zachowuje przedmioty w obu rękach. `clear_hands_and_armor` usuwa wszystkie sześć stosów. Pozostałe pola pozostają bez zmian. Przed wymianą sprawdź, co pasuje do pola.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Wywołaj `stage` w tej samej funkcji zwrotnej z `world_write` i dodatnim numerem sekwencji. Użyj tego przykładu w poleceniu gracza. Jeśli dostosujesz go do akcji użycia obsługiwanej przez wtyczkę, ustaw `handled` na true, a przed wywołaniem `stage` zmień też zawartość użytej ręki w tej samej transakcji. Przykład wypełnia dwa puste pola naraz. Bez zmian funkcja zwraca `false`. Po przyjęciu żądania sprawdź `player_item_sequence` w kolejnym wywołaniu, by potwierdzić transakcję.
 
 ### Planowanie częściowego przeniesienia {#planning-a-partial-transfer}
 

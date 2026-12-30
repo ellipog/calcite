@@ -157,6 +157,14 @@ A chamada falha com `denied` para uma chave em outro namespace, e com `bad_argum
 
 `calcite.item_abilities` transforma um clique com um item em uma única ação. Inscreva-se com `@on` nos eventos que iniciam a habilidade: `"player_use_item"` (um clique com o botão direito), `"player_interact_block"`, `"player_interact_entity"` ou `"player_swing"`. `ability_input(ctx, e)` lê o evento, e retorna `none` para uma mão vazia ou um clique que outro handler já tratou. `claim(ctx, rule)` verifica o item, a mão e se o jogador está agachado, confere o slot de novo e marca o clique como tratado, então chame-o antes de fazer qualquer coisa.
 
+Em `player_interact_block`, use `BlockClick.read(e)` de `calcite.item_abilities`. Chame `set_block(ctx, false)` para pular a ação do bloco e deixar o item agir, por exemplo para colocar um bloco encostado num barril. Com `set_item(ctx, false)`, a ação normal da mão principal, como abrir o barril, continua disponível sem que o bloco receba o item ou que ele seja colocado.
+
+Com o item desativado, o bloco só executa a ação padrão da mão principal se a pilha original normalmente resultaria em `TRY_WITH_EMPTY_HAND`. Uma segunda flor deixa o vaso cheio como está. Um graveto não detona uma âncora de renascimento carregada se houver pedra luminosa na outra mão. Quando seria possível colocar uma vela em um bolo, o jogador não coloca a vela nem come o bolo.
+
+Mesmo com o bloco desativado, a instância ativa recebe o clique e pode abrir o próprio menu. Em servidores anteriores, `BlockClick.read` usa `true` para cada opção ausente.
+
+As duas opções começam em `true` para cada mão. Um manipulador posterior pode mudar qualquer uma delas. As verificações de agachamento, permissão e tempo de recarga continuam valendo. Cancelar interrompe ambas as ações. Um pedido separado de `player_use_item` tem sua própria decisão.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -428,6 +436,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 O sucesso da chamada apenas prepara o plano. Se o comando falhar, o uso for cancelado ou houver qualquer outra escrita no inventário desse jogador, o plano ainda poderá ser descartado sem aviso. Um teleporte por si só não o descarta. Quando o uso é concluído, a recarga vale para o item original.
 
 Comece com `player_item_sequence(player)` mais um. Mantenha apenas um pedido pendente por plugin e jogador. Confira o número em outra chamada e use o mesmo número se repetir o pedido. O servidor salva o recibo com o inventário. Uma falha antes de salvar ou a restauração de um backup pode reverter os dois. O Vanilla descarta os recibos ao salvar. Os dados do plugin, os comandos e os pagamentos externos são independentes.
+
+### Equipamento do jogador {#player-equipment}
+
+`PlayerEquipment.read` lê o espaço selecionado na barra rápida, a mão secundária e os quatro espaços de armadura. Altere um espaço ou chame `replace_armor` com `ArmorContents`. As peças omitidas são removidas. `clear_armor` preserva as mãos. `clear_hands_and_armor` descarta as seis pilhas. O restante do inventário fica intacto. Confira o que pode ocupar cada espaço antes da troca.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Chame `stage` na mesma função com `world_write` e uma sequência positiva. Use este exemplo em um comando do jogador. Ao adaptá-lo para uma ação de uso tratada pelo plugin, defina `handled` como true e altere também a mão usada na mesma transação antes de chamar `stage`. O exemplo preenche dois espaços vazios de uma vez. Sem alterações, o retorno é `false`. Se o pedido for aceito, confira `player_item_sequence` em uma chamada posterior para confirmar a transação.
 
 ### Planejar uma transferência parcial {#planning-a-partial-transfer}
 

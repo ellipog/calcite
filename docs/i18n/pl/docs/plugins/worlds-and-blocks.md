@@ -163,6 +163,12 @@ Poniższe funkcje działają w instancji globalnej i dotyczą tylko wskazanego, 
 
 W odróżnieniu od [granicy wirtualnej](virtual-objects.md#camera-and-border) rzeczywista granica świata zatrzymuje graczy i zadaje im obrażenia.
 
+## Funkcje gry {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Wylicza funkcje gry włączone we wczytanym świecie. Użyj `calcite.worlds.game_features(ctx, world)`, aby sprawdzić, czy eksperyment taki jak `minecraft:minecart_improvements` jest włączony. `has_feature` sprawdza możliwości hosta. Zakresy wywołania i błędy są takie same jak w `world_state`.
+
 ## Reguły, czas i pogoda {#rules-time-and-weather}
 
 Poniższe funkcje odczytują dane dowolnego wczytanego świata. Możesz je wywołać z regionu lub z instancji globalnej bez dodatkowych uprawnień. Są dostępne od wersji 1.23 API.
@@ -384,6 +390,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` przyjmuje jeden zapisany tag złożony `minecraft:campfire` o rozmiarze do 1 MiB. Pole `Items` można pominąć lub zapisać tylko zajęte miejsca. Każdy stos wymaga innej wartości `Slot` typu bajt od 0 do 3. Brakujące wartości `CookingTimes` i `CookingTotalTimes` zaczynają od zera. Liczą się tylko cztery pierwsze liczby całkowite w każdej tablicy. Inny typ encji bloku zwraca `bad_argument`. Nieprawidłowy format miejsca lub czasu zwraca `bad_layout`. Błędy bloku i przedmiotów są przekazywane dalej.
 
+## Statywy alchemiczne {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` odczytuje naraz cztery liczniki menu w bieżącym regionie lub na serwerze z `whole_world`. Pierwsza para pokazuje pozostały i całkowity czas w tickach. Druga pokazuje liczbę pozostałych jednostek paliwa i ich łączną liczbę przy ostatnim uzupełnieniu. W slocie paliwa nadal może znajdować się niewykorzystany przedmiot.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+W chwili `brew_start` statyw zużył już jedną jednostkę paliwa. Zmiany proponowanego czasu obowiązują po zakończeniu obsługi zdarzenia. W chwili `brew` pozostał jeden tick, przed ewentualnym uzupełnieniem paliwa w tym ticku i zużyciem składnika.
+
+`BrewingStand.decode(bytes)` przyjmuje jeden zapisany tag złożony `minecraft:brewing_stand` o rozmiarze do 1 MiB. Brakujące wartości `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) i `total_fuel` mają domyślnie odpowiednio 0, 400, 0 i 20. Nowy statyw zapisuje 0 w obu sumach do pierwszego warzenia i pierwszego uzupełnienia paliwa, więc sprawdź je przed dzieleniem. Licznik o wartości innej niż liczba daje `bad_layout`, a inna encja bloku daje `bad_argument`.
+
 ## Kiedy serwer ustawia bloki {#when-blocks-are-set}
 
 Serwer nie ustawia bloków w trakcie wywołania. Host na bieżąco sprawdza każdą zgłoszoną zmianę i zachowuje ją do końca wywołania. Ustawia bloki tylko wtedy, gdy wywołanie się powiedzie. Jeśli funkcja zwróci błąd, wystąpi błąd wykonania lub zabraknie czasu, serwer odrzuca wszystkie zmiany z tego wywołania. Nadal zastosuje zmiany zgłoszone przez wcześniejsze udane wywołanie w tym samym kroku.
@@ -534,7 +559,7 @@ Poniższa tabela pokazuje, jak odtworzyć niektóre flagi typowe dla wtyczek chr
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-Serwer sprawdza w obszarze blok, który gracz niszczy lub stawia, wraz z jego drugą połową, ale nie to, co znika razem z nim. Obszar chroniący tabliczki, pochodnie lub tory pozwala wykopać blok, na którym się znajdują, przez co odpadną. Obszar chroniący niską trawę, śnieg lub wodę pozwala postawić blok w ich miejscu. Podaj więc również to, na czym stoją, lub anuluj `"block_break"` i `"block_place"`. Serwer nie sprawdza ponownie bloku, który inna wtyczka zmieniła podczas obsługi `"block_place"`. Podpalenie creepera to `ACT_USE_ENTITY` dotyczące creepera, więc `lighter` go nie zablokuje.
+Serwer sprawdza w obszarze blok, który gracz niszczy lub stawia, wraz z jego drugą połową, ale nie to, co znika razem z nim. Obszar chroniący tabliczki, pochodnie lub tory pozwala wykopać blok, na którym się znajdują, przez co odpadną. Obszar chroniący niską trawę, śnieg lub wodę pozwala postawić blok w ich miejscu. Podaj więc również to, na czym stoją, lub anuluj `"block_break"` i `"block_place"`. Serwer nie sprawdza ponownie bloku, który inna wtyczka zmieniła podczas obsługi `"block_place"`. Podpalenie creepera to `ACT_USE_ENTITY` dotyczące creepera, więc `lighter` go nie zablokuje. Wyjątkiem są golemy i withery: jeśli obszar odmówi zmiany jednego bloku wzoru albo skrzyni, którą zostawia miedziany golem, nic nie powstanie i wszystkie bloki zostaną.
 
 Włożenie przedmiotu do ramki i jego obrócenie to ta sama czynność, podobnie jak dosiadanie moba i karmienie go. Obszar, który nie pozwala rosnąć `#minecraft:logs`, pozostawi drzewo bez pnia, więc aby całkowicie zatrzymać wzrost, podaj sadzonkę. Za wybuchem łóżka lub kotwicy odrodzenia nie stoi żaden byt, więc zatrzyma go tylko obszar z `all_but` lub bez `types`.
 

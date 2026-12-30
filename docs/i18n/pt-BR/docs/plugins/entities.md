@@ -130,6 +130,7 @@ Toda chamada que recebe uma entidade também pode falhar com `stale_handle` para
 | `entity_swing(entity, hand, kind, duration, to_self)` | Agenda o movimento sem zerar a força do ataque. Mão principal 0, secundária 1. Tipo 0 sem animação, 1 para um golpe, 2 para uma estocada. Duração em ticks. Com `to_self` o próprio jogador vê o movimento. A chamada tem sucesso sem movimento durante a primeira metade de um anterior, ou se o item na mão do jogador não permitir. Um movimento não pode ser encerrado antes, então um longo esconde os outros da entidade por metade da sua duração. | `bad_argument` para uma entidade que não é um ser vivo, mão ou tipo desconhecido ou duração negativa. `out_of_region`. |
 | `projectile_hit_entity(projectile, target, use_point, at)` | Pede que um projétil atinja outra entidade. Antes de `projectile_hit`, o servidor verifica novamente ambas as entidades, seus chunks, a região e a proteção. O cancelamento deixa o projétil passar pelo alvo. Nada acontece se o projétil não pudesse atingir o alvo em voo: um item ou um marcador, um jogador que o dono não pode ferir, uma flecha presa em um bloco ou um tridente que já causou seu dano. O ponto indicado define o local do evento de jogo de pouso sem mover o projétil nem adiantar seu voo. | `bad_argument` se não for um projétil, se atingir a si mesmo ou se o ponto for inválido. `out_of_region` para mundos diferentes ou um ponto fora da região. |
 | `entity_damage(entity, amount, source, attacker)` | Causa dano conforme as regras do servidor, como `/damage` faz. `source` é um tipo de dano e `attacker`, um mob desta região, ou o handle nulo para nenhum. A morte não é creditada a nenhum jogador, embora um mob que um jogador feriu nos últimos 100 ticks ainda conte como morto por ele. | `bad_argument` para uma quantidade negativa ou não finita, um `source` que não é um tipo de dano, ou um atacante que é um jogador ou um animal domesticado com dono. `out_of_region`. |
+| `entity_damage_with(entity, amount, source, context)` | Enfileira um golpe com `DamageSource`. Use em `damage_type` o identificador do tipo de dano, em `direct` a entidade direta, em `attacker` o atacante e o sinalizador 512 para uma posição. Os outros sinalizadores e `reserved` devem ser zero. Envie um composto NBT de rede de até 4096 bytes. O golpe vale mesmo que `direct` ou `attacker` já não exista, como uma bola de neve depois do próprio impacto. API 1.128. | `bad_argument` para origem, valor ou tamanho inválido. `bad_layout` para NBT inválido. `out_of_region`. Indisponível no turno do próprio mob. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Coloca na fila um impacto visível sem causar dano nem empurrar a entidade. Escolha um destinatário por chamada ou use `none` para todos os jogadores que acompanham a entidade. Um jogador não acompanha a si mesmo, então ative `to_self` para mostrar o impacto também ao jogador atingido. `yaw` indica de onde vem o golpe, em graus no sentido horário a partir da frente. Ele inclina a câmera do jogador atingido, e os demais veem a mesma animação com qualquer ângulo. | `bad_argument` se a entidade não for um ser vivo ou o ângulo não for finito. `stale_handle` para um destinatário que saiu ou está morto. `out_of_region` se a entidade ou o destinatário estiver fora da região. |
 | `entity_heal(entity, amount)` | Cura até a vida máxima. | `bad_argument` para uma quantidade negativa ou não finita. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Aplica um efeito. `duration` é em ticks, ou -1 para não ter fim. `flags`: 1 ambiente, 2 mostra partículas, 4 mostra o ícone. | `bad_argument` para uma duração igual a 0 ou abaixo de -1, um amplificador fora de 0 a 255 ou outra flag. `out_of_region`. |
@@ -175,6 +176,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Ele precisa de `events` e `world_write`. Perto da borda de uma região, a caixa pode passar dela, e então `entities_in_box` falha com `out_of_region`.
+
+## Modelos de entidades {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` lê até 64 KiB de SNBT com no máximo 64 níveis de aninhamento. Se já tiver uma tag composta, use `EntityTemplate.from_nbt(ctx, tag)`. Ambos consultam a string `id` no registro de tipos de entidade. `id()` fornece o nome completo e `nbt()` retorna uma nova cópia. É possível guardar o modelo entre chamadas.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Informe a posição ao gerar a entidade. Os modelos rejeitam `Pos`, `leash` e `RaidId` na raiz e reservam `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` e `RootVehicle` em qualquer nível, inclusive nos dados personalizados. Outras referências, como o dono, a equipe ou as memórias do cérebro, são copiadas como estão.
+
+`spawn` consulta o nome novamente e usa `entity_spawn` em uma região, ou no servidor com `whole_world`. Ele precisa de `world_write`. Se informar apenas o ID, os valores padrão serão mantidos. A leitura não verifica se o tipo pode ser invocado. Cada solicitação aceita reserva um novo identificador. O mundo ainda pode recusar a geração depois da chamada.
 
 ## Entidades de exibição e interação {#displays-and-interactions}
 
@@ -239,6 +258,20 @@ O mob cumpre uma ordem uma vez, na próxima vez que pensa. As metas ou o Brain d
 Uma ordem é descartada se o mob não pensa no próximo turno dele, como com `NoAI`, ou se o chunk dele não processa entidades. Ela espera enquanto `/tick freeze` está ativo. O que não é um mob retorna `unsupported`, assim como um dragão do End e um manequim. Um mob de outra região retorna `out_of_region`. Os alvos que um mob assume e o que `mob_attack` pode golpear são os mesmos da [IA de mobs](providers.md#mob-ai).
 
 ## Equipamento de criaturas {#mob-equipment}
+
+`WornEquipment.read` lê o equipamento de uma entidade viva que não seja jogador, inclusive suporte de armaduras ou manequim. Use `live` na instância live. Os itens são cópias independentes. `ItemEquipment.read` inclui as alterações na pilha. Use `ItemEquipment.defaults(ctx, id)` para um item novo. Sem preferência, `preferred_slot()` escolhe a mão principal. O exemplo conta os modificadores correspondentes, inclusive os ocultos. A contagem não indica os pontos de armadura. A lista também mostra modificadores que não terão efeito: um posterior com o mesmo atributo e ID substitui o anterior, e um item quebrado não aplica nenhum.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
 
 `MobEquipment.read(ctx, mob)` obtém uma captura do equipamento salvo da criatura e das chances básicas de ela soltá-lo. Use `RegionCtx` ou `ServerCtx` com `whole_world`. Os dados da entidade devem caber em 1 MiB. Jogadores, suportes de armadura e manequins não usam esse sorteio. `occupied()` lista os espaços ocupados na ordem do jogo, primeiro as mãos, depois a armadura dos pés à cabeça, a proteção do corpo e a sela. `item(ctx, slot)` retorna uma cópia independente do item ou `none`.
 

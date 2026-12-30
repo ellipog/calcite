@@ -130,6 +130,7 @@ Varje anrop som tar en entitet kan också misslyckas med `stale_handle` för en 
 | `entity_swing(entity, hand, kind, duration, to_self)` | Köar en sving utan att nollställa anfallsstyrkan. Huvudhanden är 0 och den andra är 1. Typ 0 utan rörelse, 1 för slag, 2 för stick. Tid i tick. Använd `to_self` så att även spelaren ser rörelsen. Anropet lyckas utan sving under första halvan av en tidigare sving, eller om föremålet i spelarens hand inte kan svingas. En sving kan inte avslutas i förtid, så en lång döljer entitetens andra svingar under halva sin tid. | `bad_argument` om entiteten inte är levande, handen eller typen är okänd eller tiden är negativ. `out_of_region`. |
 | `projectile_hit_entity(projectile, target, use_point, at)` | Ber en projektil träffa en annan entitet. Före `projectile_hit` kontrollerar servern båda entiteterna, deras chunkar, regionen och skyddet på nytt. Om träffen avbryts passerar projektilen målet. Inget händer när projektilen inte kunde ha träffat målet i luften: ett föremål eller en markör, en spelare som ägaren inte får skada, en pil som sitter fast i ett block eller en treudd som redan har gjort sin skada. Punkten anger var spelhändelsen för nedslaget sker utan att flytta projektilen eller ge den ett extra tidssteg. | `bad_argument` om det inte är en projektil, om den träffar sig själv eller om punkten är ogiltig. `out_of_region` för olika världar eller en punkt utanför regionen. |
 | `entity_damage(entity, amount, source, attacker)` | Tilldelar skada enligt serverns skaderegler, som `/damage` gör. `source` är en skadetyp och `attacker` en mobb i den här regionen, eller nollhandtaget för ingen. Ingen spelare krediteras, fast en mobb som en spelare skadade under de senaste 100 tickarna räknas ändå som spelarens dödande. | `bad_argument` för en mängd som är negativ eller inte ändlig, en `source` som inte är en skadetyp, eller en anfallare som är en spelare eller ett tämjt djur med en ägare. `out_of_region`. |
+| `entity_damage_with(entity, amount, source, context)` | Köar en träff med `DamageSource`. Sätt `damage_type` till skadetypens handtag. Ange direkt entitet i `direct`, angriparen i `attacker` och position med flagga 512. Övriga flaggor och `reserved` måste vara noll. Skicka en sammansatt NBT-tagg i nätverksformat på högst 4096 byte. Träffen räknas även om `direct` eller `attacker` är borta då, som en snöboll efter sin egen träff. API 1.128. | `bad_argument` för ogiltig källa, mängd eller längd. `bad_layout` för ogiltig NBT. `out_of_region`. Inte tillgängligt under mobbens egen tur. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Köar en synlig träff utan skada eller knuff. Välj en mottagare per anrop eller använd `none` för alla spelare som följer entiteten. Spelare följer inte sig själva, så slå på `to_self` för att visa träffen även för den träffade spelaren. `yaw` är riktningen som träffen kommer från, i grader medurs från rakt fram. Den lutar den träffade spelarens kamera, och alla andra ser samma animation oavsett vinkel. | `bad_argument` om entiteten inte är levande eller vinkeln inte är ändlig. `stale_handle` för en mottagare som har lämnat eller är död. `out_of_region` om entiteten eller mottagaren är utanför regionen. |
 | `entity_heal(entity, amount)` | Läker upp till maximal hälsa. | `bad_argument` för en mängd som är negativ eller inte ändlig. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Lägger till en mobbeffekt. `duration` är tickar, eller -1 för utan slut. `flags`: 1 omgivningseffekt, 2 visa partiklar, 4 visa ikonen. | `bad_argument` för en varaktighet på 0 eller under -1, en förstärkare utanför 0 till 255 eller en annan flagga. `out_of_region`. |
@@ -175,6 +176,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Den kräver `events` och `world_write`. Nära kanten av en region kan lådan nå utanför den, och då misslyckas `entities_in_box` med `out_of_region`.
+
+## Entitetsmallar {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` läser upp till 64 KiB SNBT med högst 64 nivåers nästling. Använd `EntityTemplate.from_nbt(ctx, tag)` om du redan har en sammansatt tagg. Båda slår upp strängen `id` som en entitetstyp. `id()` ger det fullständiga namnet och `nbt()` ger en ny kopia. Du kan spara mallen mellan anrop.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Ange positionen när entiteten skapas. Mallar avvisar `Pos`, `leash` och `RaidId` på rotnivå och reserverar `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` och `RootVehicle` på alla nivåer, även i egna data. Andra referenser, som en ägare, ett lag eller hjärnans minnen, kopieras som de är.
+
+`spawn` slår upp namnet på nytt och anropar `entity_spawn` i en region, eller på servern med `whole_world`. Det kräver `world_write`. Om du bara anger ett ID används de vanliga standardvärdena. Vid inläsningen kontrolleras inte om typen kan framkallas. Varje godkänd begäran reserverar ett nytt handtag. Världen kan fortfarande neka att entiteten skapas efter anropet.
 
 ## Visnings- och interaktionsentiteter {#displays-and-interactions}
 
@@ -239,6 +258,20 @@ Mobben följer en order en gång, nästa gång den tänker. Dess egna mål eller
 En order släpps om mobben inte tänker under sin nästa tur, som med `NoAI`, eller om dess chunk inte tickar entiteter. Den väntar medan `/tick freeze` är på. Det som inte är en mobb returnerar `unsupported`, liksom en enderdrake och en skyltdocka. En mobb i en annan region returnerar `out_of_region`. Vilka mål en mobb tar och vad `mob_attack` kan träffa är samma som i [Mobb-AI](providers.md#mob-ai).
 
 ## Utrustning på varelser {#mob-equipment}
+
+`WornEquipment.read` läser utrustningen för en levande entitet som inte är en spelare, även rustningsställ och skyltdockor. Använd `live` i en liveinstans. Föremålen är separata kopior. `ItemEquipment.read` tar med ändringar i stapeln. Använd `ItemEquipment.defaults(ctx, id)` för ett nytt föremål. Om ingen plats anges väljer `preferred_slot()` huvudhanden. Exemplet räknar matchande modifierare, även dolda. Antalet anger inget rustningsvärde. Listan visar även modifierare som inte får effekt: en senare med samma attribut och ID ersätter en tidigare, och ett trasigt föremål ger inga.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
 
 `MobEquipment.read(ctx, mob)` ger en ögonblicksbild av varelsens sparade utrustning och grundchanserna att släppa den. Använd `RegionCtx` eller `ServerCtx` med `whole_world`. Entitetens data måste rymmas inom 1 MiB. Den här lottningen gäller inte spelare, rustningsställ eller skyltdockor. `occupied()` listar upptagna platser i spelets ordning, först händerna, sedan rustning från fötter till huvud, kroppsrustning och sadel. `item(ctx, slot)` ger en fristående kopia av föremålet eller `none`.
 

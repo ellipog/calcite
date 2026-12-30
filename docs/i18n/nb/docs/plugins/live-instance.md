@@ -335,7 +335,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Legger til en, slipper en stabel, fjerner en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Setter den et sted, flytter den så langt blokkene lar den, setter farten, tar den med til en annen verden. |
 | `live_entity_set` | Setter ett tall for den, etter en `LIVE_FIELD_*`: helse i halve hjerter, brann i tick, falldistanse i blokker og så videre. |
-| `live_entity_get` | Leser ett tall for den, etter en `LIVE_FIELD_*`. Foreløpig er det bare `LIVE_FIELD_FISHING_MAX_DISTANCE`, hvor langt en fiskekrok kan være fra eieren. De fleste andre får du fra `live_entity` og `live_entity_read`. |
+| `live_entity_get` | Leser `LIVE_FIELD_FISHING_MAX_DISTANCE` for en fiskekrok eller et av bevegelsesfeltene nedenfor. Se `live_entity` og `live_entity_read` for andre verdier. |
 | `live_entity_read`, `live_entity_write` | De lagrede dataene, lest og flettet slik `/data` gjør. Tregere enn de andre. |
 | `live_entity_kept`, `live_entity_keep` | Pluginens egne data på en hvilken som helst entitet, lagret sammen med den. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skader den, gjør det som følger etter et angrep, gir eller fjerner en effekt, sender hendelsen dens til klienter, svinger armen. |
@@ -348,6 +348,10 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_watch` | Ber om `entity_load`, `entity_unload` og `entity_tick` for vanilla-entiteter av en type, eller om `item_come`. |
 | `live_watchers` | Spillerne som ser den. |
 | `live_collide`, `live_clip` | Hvor langt en boks kan flytte seg, og hva en linje treffer. |
+
+Fra API 1.130 gir `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` andelen av den loddrette farten som beholdes i lufta. `LIVE_FIELD_DEFAULT_GRAVITY` er i blokker per tick i andre og tar med gjeldende attributtjusteringer. En gruvevogn har 0,04, eller 0,005 i vann, og blekkspruter har alltid 0,08. `LIVE_FIELD_GRAVITY` er det samme tallet, eller 0 så lenge tyngdekraften er slått av. Disse skrivebeskyttede verdiene gjelder før effekter som sakte fall og er ikke nok til å forutsi neste hastighet.
+
+De tre feltene gjelder for mober, rustningsstativer, slupne gjenstander, erfaringskuler, antent TNT, fallende blokker, båter, gruvevogner, piler, treforker og vanlige kastede prosjektiler, også lamaspytt. Andre entiteter, som spillere, ildkuler, raketter, fiskekroker og egne typer, gir `unsupported`. Se etter `stale_handle` etter fjerning.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` tar de samme argumentene som `entity_swing` og virker straks. Den første halvdelen av en bevegelse hindrer en ny. Gjenstanden i spillerens hånd kan også hindre den. `live_entity_swing` bruker fortsatt et slag på seks tikk.
 
@@ -362,7 +366,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en annen verden, er en annen entitet med et annet handle der, som `live_entity_level` gir. Spillere beholder sitt. Når en entitet er borte, gir funksjonene `not_found` for den. Det er ingen feil, bare noe du må sjekke hver gang.
+Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en annen verden, er en annen entitet med et annet handle der, som `live_entity_level` gir. Spillere beholder sitt. Når en entitet er borte, gir `live_entity` resultatet `not_found` og `live_entity_get` gir `stale_handle`. Det er ingen feil, bare noe du må sjekke hver gang.
 
 `entity_dismount` lar pluginen sette ned en rytter: svar med en `Vec3`, eller ingenting for serverens sted. `entity_seen` kommer bare for entiteter der `live_entity_spawn_data` ba om det med `when_seen`, og besvares med payloaden til den spilleren. Klienter får først tilsendt en entitet av pluginens typer etter `entity_load`, så det som settes der, når dem i tide, også for en som `/summon` la til.
 
@@ -373,6 +377,7 @@ Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en an
 | `live_player` | Posisjon, rekkevidde, spillmodus, valgt plass, mat, nivåer og flagg, som en `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Inventaret, plass 0–40. |
 | `live_player_cooldown`, `live_player_using` | Nedkjølingen for et item, og det å holde inne bruk. |
+| `live_player_stack_cooldown` | Gruppen fra `use_cooldown` i stabelen, eller gjenstandens ID hvis gruppen mangler. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Gir et kriterium i en advancement, legger til i en statistikk, leser en. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om beskyttelsen rundt spawn, verdensgrensen og andre plugins' vern lar spilleren, eller noen som ikke er pålogget, endre en blokk, og om spillmodusen gjør det. |
 | `live_guarded` | Om andre plugins' vern lar pluginen selv endre det som er på en posisjon. |
@@ -422,29 +427,25 @@ En stabel er itemets runtime-ID som en `u32` i little-endian, antallet som en `i
 
 For at hoppere, droppere og craftere skal nå pluginens egen blokk, har definisjonen `container: 1b`, og instansen svarer på tre kall: `container_read` med byten 1 og plassene siden når, `container_may` med om en stabel kan inn eller ut, og `container_set` tar imot den nye stabelen for plassen. Svar også på `container_fits`, med byten 1 og alle plassene en stabel kan legges i og som har rom for den: det er ett kall for alle plassene i stedet for en `container_may` for hver, og det eneste kallet en hopper over en full beholder gjør. En annen plugins live-instans når den også bare hvis definisjonen har `container_shared: 1b`; uten den nøkkelen gir kallene `not_found` og instansen blir ikke spurt, mens hoppere virker som før.
 
-Instansene til andre plugins når også blokken med `live_container`-funksjonene. Kallene deres kommer som en hoppers, med 6 som side når de ikke spør gjennom noen. Mens instansen svarer, kan den ikke se i beholderne til en tredje plugin: det gir `not_found`, og det gjør også en av pluginens egne beholdere. Eiere bør sjekke først og skrive sist: en kaller kan ikke ta `not_found` fra `live_container_set` som bevis for at stabelen ikke ble lagt inn, fordi en eier kan lagre den og så feile. Å nå en annen plugins beholdere er fra plugin-API 1.64; en eldre server gir `not_found` der, så en kaller som støtter eldre servere, bør først sjekke at `ctx.abi_version()` er minst `0x10040` (1.64). En `not_found` kan også bety at tiden som er tillatt i denne ticken for andre plugins beholdere, er brukt opp, så prøv igjen i en senere tick.
+Instansene til andre plugins når også blokken med `live_container`-funksjonene. Kallene deres kommer som en hoppers, med 6 som side når de ikke spør gjennom noen. Mens instansen svarer, kan den ikke se i beholderne til en tredje plugin: det gir `not_found`, og det gjør også en av pluginens egne beholdere. `budget_exceeded` betyr at tiden i tikket for andre plugins er brukt opp og at eieren ikke ble spurt, så prøv igjen i et senere tikk. `service_failed` betyr at eieren ble spurt og feilet. En plugin med en `api_version` under 1.138 får `not_found` for begge. Eiere bør sjekke først og skrive sist: Etter `service_failed` fra `live_container_set` kan stabelen likevel være lagret. Bare lagre, ikke beholdere, kan få noe lagt inn etter at tiden i tikket er brukt opp. Å nå en annen plugins beholdere er fra plugin-API 1.64; en eldre server gir `not_found` der, så en kaller som støtter eldre servere, bør først sjekke at `ctx.abi_version()` er minst `0x10040` (1.64).
 
 For at instansen til en annen plugin skal nå pluginens ressurslager, har blokkens definisjon `storage: 1b`, og instansen svarer på to kall, `storage_read` og `storage_move`, slik Fabrics Transfer API leser en `Storage<T>` og legger inn eller tar ut. Typen er en `StorageKind`: gjenstand, væske eller energi. En variant er tom når det ikke er noen ressurs, og alltid for energi. Ellers er den ressursens kjøretids-ID som `u32`, etterfulgt av et navnløst binært NBT-compound hvis den har komponenter. En visning er lengden på varianten som `u32`, varianten, og mengden og kapasiteten som `i64`. Alle tallene er i little-endian-format. Mengder er antall gjenstander, droplets av en væske (81000 i en bøtte) eller energienheter. `storage_read` svarer ingenting når blokken ikke har et lager av den typen på den siden, ellers byten 1 og hver visning siden når, med lengden foran som `u32`. `storage_move` får typen, det meste som skal flyttes, `take`, `simulate` og varianten, og svarer mengden som ble flyttet, eller ville blitt flyttet, som `i64`. Med `simulate` endres ingenting. En blokk uten `storage` gir `not_found` og blir ikke spurt. Sammenlign komponenter som NBT, ikke byte for byte, fordi nøklene kan komme i hvilken som helst rekkefølge. Uten komponenter er det ikke noe compound, og et tomt compound er ugyldig.
 
-Instansene til andre plugins når lageret med `live_storage_read` og `live_storage_move`, med 6 som side når de ikke oppgir noen, og en `StorageKind`. En ekte flytting (`simulate` usann) på en beskyttet blokk gir `conflict` før eieren blir spurt. Lesing og simulering gjør ikke det. Mens instansen svarer, kan den ikke se i lageret til en tredje plugin: Det gir `not_found`, og det gjør også et av pluginens egne lagre. `not_found` kan også bety at tiden i tikket for andre pluginers lagre er brukt opp, så prøv igjen i et senere tikk. Eiere bør sjekke først og skrive sist: En kaller kan ikke ta `not_found` fra `live_storage_move` som bevis på at ingenting ble flyttet, fordi en eier kan flytte og så feile, og ingen transaksjon angrer det. Å nå lageret til en annen plugin er mulig fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045` (1.69).
+Instansene til andre plugins når lageret med `live_storage_read` og `live_storage_move`, med 6 som side når de ikke oppgir noen, og en `StorageKind`. En ekte flytting (`simulate` usann) på en beskyttet blokk gir `conflict` før eieren blir spurt. Lesing og simulering gjør ikke det. Mens instansen svarer, kan den ikke se i lageret til en tredje plugin: Det gir `not_found`, og det gjør også et av pluginens egne lagre. `budget_exceeded` betyr at tiden i tikket for andre plugins er brukt opp og at eieren ikke ble spurt, så prøv igjen i et senere tikk. `service_failed` betyr at eieren ble spurt og feilet. Eiere bør sjekke først og skrive sist: Etter `service_failed` fra en ekte flytting med `live_storage_move` kan ressursen likevel være flyttet, og ingen transaksjon angrer det. Å nå lageret til en annen plugin er mulig fra plugin-API 1.69. En kaller som støtter eldre servere, bør først sjekke at `abi_version()` er minst `0x10045` (1.69).
 
-En plugin som bruker lageret til en annen plugin, kan bruke `calcite.transfer` i stedet for bytene. `ItemStorage`, `FluidStorage` og `EnergyStorage` angir en blokk og en side, og `views`, `insert` og `extract` bruker typede verdier. Sammenlign varianter med `same`, siden komponentene kommer i vilkårlig rekkefølge. For å flytte en væske fra én tank til en annen simulerer du begge endene først:
+En plugin som bruker lageret til en annen plugin, kan bruke `calcite.transfer` i stedet for bytene. `ItemStorage`, `FluidStorage` og `EnergyStorage` angir en blokk og en side, og `views`, `insert` og `extract` bruker typede verdier. Sammenlign varianter med `same`, siden komponentene kommer i vilkårlig rekkefølge. For å flytte noe fra ett lager til et annet prøver `move_to` begge endene først og legger tilbake det den andre ikke tar imot:
 
 ```calx
 import calcite.{AbiError, LiveCtx}
 import calcite.transfer.{FluidStorage, FluidVariant}
 
 fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
-    let ready = try tank.extract(ctx, fluid, most, true)
-    let fits = try into.insert(ctx, fluid, ready, true)
-    if fits == 0 { return 0 }
-    if try into.guarded(ctx) { return 0 }
-    let taken = try tank.extract(ctx, fluid, fits, false)
-    return try into.insert(ctx, fluid, taken, false)
+    let moved = try tank.move_to(ctx, into, fluid, most)
+    return moved.amount
 }
 ```
 
-Simulering sjekker ikke andre plugins sin beskyttelse, så spør `guarded` før du tar ut noe. Hvis den siste `insert` tar imot mindre enn det som ble tatt ut, eller feiler, må pluginen legge resten tilbake eller beholde den. For energi gjør `calcite.energy` dette: `move(ctx, from, to, most)` gir `amount` som kom fram, og hvor mye som er `unconfirmed`, altså det ingen av endene svarer for. Den legger energi tilbake bare når det er sikkert at målet ikke lagret den.
+`amount` er det som kom fram. `unconfirmed` er det ingen av endene svarer for: Feiler pluginen til målet, kan den ha lagret ressursen, så den legges ikke tilbake, for da kunne den blitt doblet. Ressursen går tapt når uttaket brukte opp nesten all tiden hengvakten gir, for da kan ingen av endene spørres igjen. Det er mest sannsynlig i `start` eller med en lav `crash-hang-seconds`. Den gir `conflict` når en annen plugin beskytter en av endene, før noe flyttes. Simulering alene sjekker ikke beskyttelsen, så spør `guarded` når du bruker `extract` og `insert` selv. `calcite.energy` gjør det samme for energi i samme form som Team Reborn Energy.
 
 ## Menyer {#menus}
 
@@ -483,6 +484,7 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | --- | --- |
 | `live_worlds`, `live_world` | De åpne verdenene, og tiden, været, høyden, vanskelighetsgraden og flaggene til en. |
 | `live_light`, `live_biome` | Lys og biom på en posisjon. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Les reglene i dimensjonen alene eller med biomet ved en blokk. Bruk hodeenden av sengen. Søvn og valg av startsted kan ha ulike vilkår. Oppslaget trekker ingen tilfeldige tall og laster ingen chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Lyder, partikler, nivåhendelser og sprekker, for spillerne i nærheten. |
 | `live_game_event`, `live_explode` | Sier fra til sculk-sensorer, setter av en eksplosjon. |
 | `live_minecart_explode` | Sprenger en TNT-gruvevogn. Skaden tilskrives `igniter`, eller med `none` den som tente lunten. `speed` er i blokker per tikk, og `-1.0` bruker vognens egen vannrette fart. Når `tnt_explodes` er slått av, gir kallet false og fjerner bare vogner med tent lunte. Skadebehandlere kan kjøre, men kallet utløser ingen nestet `explosion`-hendelse. |

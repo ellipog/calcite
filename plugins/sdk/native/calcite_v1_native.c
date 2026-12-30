@@ -4072,4 +4072,100 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
     return t->live_score_set_triggerable(t->host, ctx, objective_ptr, objective_len, holder_ptr, holder_len, triggerable);
 }
 
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 504u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_damage_with) + sizeof(t->entity_damage_with) || t->entity_damage_with == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_damage_with(t->host, ctx, entity, amount, source_ptr, source_len, context_ptr, context_len);
+}
+
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 505u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_player_stack_cooldown) + sizeof(t->live_player_stack_cooldown) || t->live_player_stack_cooldown == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_player_stack_cooldown(t->host, ctx, player, stack_ptr, stack_len, ticks);
+}
+
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 506u || (size_t)t->struct_size < offsetof(CalciteHostV1, data_pack_file) + sizeof(t->data_pack_file) || t->data_pack_file == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->data_pack_file(t->host, ctx, path_ptr, path_len, contents_ptr, contents_len);
+}
+
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 507u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_game_features) + sizeof(t->world_game_features) || t->world_game_features == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_game_features(t->host, ctx, world, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 508u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_environment) + sizeof(t->live_environment) || t->live_environment == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_environment(t->host, ctx, world, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 509u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_environment_at) + sizeof(t->live_environment_at) || t->live_environment_at == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_environment_at(t->host, ctx, world, x, y, z, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 510u || (size_t)t->struct_size < offsetof(CalciteHostV1, network_servers) + sizeof(t->network_servers) || t->network_servers == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->network_servers(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 511u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_change_server) + sizeof(t->player_change_server) || t->player_change_server == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_change_server(t->host, ctx, player, server_ptr, server_len);
+}
+
+int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 512u || (size_t)t->struct_size < offsetof(CalciteHostV1, pause_dialog_set) + sizeof(t->pause_dialog_set) || t->pause_dialog_set == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->pause_dialog_set(t->host, ctx, dialog_ptr, dialog_len);
+}
+
+int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 513u || (size_t)t->struct_size < offsetof(CalciteHostV1, dialog_show) + sizeof(t->dialog_show) || t->dialog_show == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->dialog_show(t->host, ctx, player, dialog_ptr, dialog_len);
+}
+
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 514u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_mend_plan) + sizeof(t->event_mend_plan) || t->event_mend_plan == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->event_mend_plan(t->host, ctx, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 515u || (size_t)t->struct_size < offsetof(CalciteHostV1, trade_price) + sizeof(t->trade_price) || t->trade_price == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->trade_price(t->host, ctx, offer_ptr, offer_len, villager, reputation, hero, out);
+}
+
 #endif

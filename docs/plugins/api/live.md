@@ -774,7 +774,7 @@ Returns 0 on success.
 
 ## live_entity_set
 
-Sets one number of an entity.
+Sets a writable number of an entity. Writing a read-only field returns `unsupported`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | The player. |
 | `item` | `u32` | The item's runtime ID. |
-| `ticks` | `i32` | For how many ticks from now, or -1 to leave it as it is. |
+| `ticks` | `i32` | For how many ticks from now, or -1 to leave it as it is. `bad_argument` if the end is past the clock's range. |
 
 Returns the count. The ticks left before the call.
 
@@ -1301,7 +1301,7 @@ Returns 0 on success.
 
 ## live_container
 
-The container of the block at a position, such as a chest, with both halves of a double one, or another plugin's block whose definition has `container` and `container_shared`, which that plugin's live instance answers for as it does a hopper. Gives the number of slots, or `not_found` where there's none, for a container of the plugin's own, and for another plugin's while this one answers such a call itself. Reaching another plugin's containers is from plugin API 1.64; a caller that supports older servers should check first that `abi_version()` is at least `0x10040` (1.64).
+The container of the block at a position, such as a chest, with both halves of a double one, or another plugin's block whose definition has `container` and `container_shared`, which that plugin's live instance answers for as it does a hopper. Gives the number of slots, or `not_found` where there's none, for a container of the plugin's own, and for another plugin's while this one answers such a call itself. This and the other calls for containers give `budget_exceeded` where the tick's time for other plugins was used up, so the other one wasn't asked, and `service_failed` where it was asked and failed. A plugin whose `api_version` is below 1.138 gets `not_found` for both. Reaching another plugin's containers is from plugin API 1.64; a caller that supports older servers should check first that `abi_version()` is at least `0x10040` (1.64).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Result: `bytes`. For each slot with a stack its number and the stack's length as
 
 ## live_container_set
 
-Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards it, or either half of a double chest. `not_found` too where the plugin whose container it is failed to take the stack, though it may already have stored it first.
+Sets a slot of a container, and tells what watches it. `conflict` where another plugin guards it, or either half of a double chest. `service_failed` where the plugin whose container it is failed to take the stack, though it may already have stored it first.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Returns 0 on success.
 
 ## live_storage_read
 
-Other plugins' resource storage at a position, reached through a side, as Fabric's Transfer API reads a `Storage<T>`. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_read`. The side is 0 to 5, or 6 for none. The kind is an item, fluid or energy storage (`StorageKind`). Gives `not_found` where there is no storage of that kind there, the block's instance doesn't answer, a third plugin's storage would be reached, the resource IDs aren't known, or the time allowed in the tick for other plugins' storage was used up. Gives each view the side reaches, in order, with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
+Other plugins' resource storage at a position, reached through a side, as Fabric's Transfer API reads a `Storage<T>`. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_read`. The side is 0 to 5, or 6 for none. The kind is an item, fluid or energy storage (`StorageKind`). Gives `not_found` where there is no storage of that kind there or a third plugin's storage would be reached, `budget_exceeded` where the tick's time for other plugins was used up, so the block's instance wasn't asked, and `service_failed` where it was asked and failed or answered what can't be. Gives each view the side reaches, in order, with its length before it as a little-endian `u32`: its variant's length as a little-endian `u32`, the variant, and its amount and capacity as little-endian `i64`s. A variant is empty for no resource, and always for energy; otherwise it is the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Amounts are item counts, fluid droplets (81000 to a bucket), or energy units. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Result: `bytes`. Each view the side reaches, in order: its length as a little-en
 
 ## live_storage_move
 
-Puts a resource into, or takes it out of, other plugins' storage at a position, as Fabric's Transfer API's `Storage.insert` and `Storage.extract` do. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_move`. `kind` is what the storage holds. `variant` is empty for energy; for an item or a fluid it's the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Only the same resource and components move. `amount` is the most to move: item counts, fluid droplets (81000 to a bucket), or energy units. `take` true takes out, false puts in. With `simulate` true nothing changes and the answer is only how much would move, as `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or that would move. Gives `bad_argument` for a negative amount, a side above 6, an unknown kind or resource, a malformed variant or an empty one for an item or a fluid, `conflict` where another plugin guards the block and a real move is asked, and `not_found` where there is no such storage, the block's instance fails, a third plugin's storage would be reached, or the time allowed in the tick was used up. An owner may move the resource and then fail; there is no transaction to undo it. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
+Puts a resource into, or takes it out of, other plugins' storage at a position, as Fabric's Transfer API's `Storage.insert` and `Storage.extract` do. A plugin's block is reachable only when its definition has `storage: 1b`, and its live instance answers `storage_move`. `kind` is what the storage holds. `variant` is empty for energy; for an item or a fluid it's the resource's runtime ID as a little-endian `u32` followed, where it has components, by a nameless binary NBT compound. Only the same resource and components move. `amount` is the most to move: item counts, fluid droplets (81000 to a bucket), or energy units. `take` true takes out, false puts in. With `simulate` true nothing changes and the answer is only how much would move, as `StorageUtil.simulateInsert` and `simulateExtract` do. Gives the amount moved, or that would move. Gives `bad_argument` for a negative amount, a side above 6, an unknown kind or resource, a malformed variant or an empty one for an item or a fluid, `conflict` where another plugin guards the block and a real move is asked, `not_found` where there is no such storage or a third plugin's storage would be reached, `budget_exceeded` where the tick's time for other plugins was used up, so nothing moved, and `service_failed` where the block's instance was asked and failed: it may have moved the resource before that, and there is no transaction to undo it. After a call that took something out, the next two that put something in aren't refused for the tick's time, so it can go elsewhere or back. A plugin's own storage and vanilla blocks give `not_found`. Reaching another plugin's storage is from plugin API 1.69; a caller that supports older servers should check first that `abi_version()` is at least `0x10045` (1.69).
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Returns 0 on success.
 
 ## live_entity_get
 
-Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an entity that's gone.
+Reads `fishing_max_distance`, `air_drag`, `default_gravity` or `gravity`. Returns `unsupported` for other fields or an unavailable motion value, `bad_argument` for an unknown field or a line limit on a non-hook, and `stale_handle` for a missing entity.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2815,3 +2815,62 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
 | `triggerable` | `bool` | True to allow one use of `/trigger`, false to lock the score. |
 
 Returns 1 for yes and 0 for no.
+
+## live_player_stack_cooldown
+
+Reads or changes the player's cooldown for the group the stack uses.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `stack` | `bytes` | A nonempty live stack. `bad_argument` if it's empty or invalid. |
+| `ticks` | `i32` | Ticks from now, 0 to clear or -1 to read. `bad_argument` if the end is past the clock's range. |
+
+Returns the count. The ticks left before the call.
+
+## live_environment
+
+Reads a dimension's gameplay rules at its current time and weather, before biome overrides.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: `bytes`. An NBT compound. Flags are bytes, chances are floats, `infiniburn` is an optional block tag name. The two bed rules give sleep, spawn and destruction conditions. Flags: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Chances: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Bed rules: `bed_rule`, `straw_bed_rule`, each a compound with the strings `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) and the bytes `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Later versions may add keys and conditions, so skip those you don't know.
+
+## live_environment_at
+
+Reads the same rules with the biome at this block. A missing full chunk gives `not_found`. The call never loads one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Result: `bytes`. A compound with the keys `live_environment` gives.

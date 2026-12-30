@@ -186,6 +186,19 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` lista os nomes de uma seção, e `paths()`, o caminho de cada chave em todos os níveis. `set_defaults` e `add_default` fornecem valores alternativos. `is_set` os ignora e `has` os inclui. `section` retorna uma cópia independente. `set` e `remove` editam a cópia na memória. `encode()` gera TOML validado sem comentários nem valores alternativos. Durante o carregamento, `write_defaults` acrescenta ao `config.toml` os valores da seção que faltam no arquivo, inclusive os alternativos.
 
+Guarde um `SectionPath` entre recargas e passe as configurações atuais a `read` ou `defaults`. Comece com `SectionPath.root()` ou analise um caminho TOML. `child` acrescenta uma chave literal. Assim, `north.east` identifica um único grupo no exemplo. Use `parent` para subir um nível ou `relative_to` para obter o caminho a partir de uma seção superior. `install` coloca no caminho uma tabela com uma cópia dos valores explícitos e substitui qualquer valor local que esteja ali, mesmo que não seja uma tabela. Os padrões do destino e o arquivo permanecem intactos.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` lê um vetor de booleanos e `get_numbers` um de inteiros ou números de ponto flutuante. Um único valor do tipo errado faz a leitura falhar. `fill_defaults` completa os valores padrão que faltam, inclusive dentro das tabelas. Os vetores existentes ficam intactos. Para combinar camadas, chame `set_defaults` com os valores que devem prevalecer e depois `fill_defaults` com os seguintes. `get_defaults()` devolve uma cópia independente dos valores padrão, inclusive os ocultos pelas configurações em uso.
 
 Use `get_rgb` para ler uma cor de 24 bits como inteiro. Em uma tabela com `x`, `y` e `z`, `get_block_pos` exige inteiros de 32 bits com sinal e `get_vector` aceita números finitos. `get_location` também exige o nome do mundo em `world`. Os ângulos `yaw` e `pitch` são dados em graus e valem zero por padrão. Os valores padrão podem preencher campos individuais. Um ajuste ausente retorna `none`. Um ajuste incompleto ou de tipo incorreto gera um erro.

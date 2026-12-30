@@ -163,6 +163,12 @@ Diese Aufrufe laufen in der globalen Instanz. Du kannst jede geladene Welt ausw�
 
 Anders als die [virtuelle Grenze](virtual-objects.md#camera-and-border) hält die tatsächliche Weltgrenze Spieler auf und fügt ihnen Schaden zu.
 
+## Spielfunktionen {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Listet die in einer geladenen Welt aktivierten Spielfunktionen auf. Mit `calcite.worlds.game_features(ctx, world)` prüfst du, ob ein Experiment wie `minecraft:minecart_improvements` aktiv ist. `has_feature` prüft die Fähigkeiten des Hosts. Für diesen Aufruf gelten dieselben Gültigkeitsbereiche und Fehler wie für `world_state`.
+
 ## Regeln, Zeit und Wetter {#rules-time-and-weather}
 
 Seit API 1.23 kannst du mit diesen Funktionen aus einer Region oder der globalen Instanz jede geladene Welt abfragen. Dafür brauchst du keine besondere Berechtigung.
@@ -384,6 +390,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` akzeptiert einen gespeicherten NBT-Verbund vom Typ `minecraft:campfire` bis 1 MiB. `Items` darf fehlen oder Lücken haben. Jeder Stapel braucht einen eigenen `Slot` als Byte von 0 bis 3. Fehlende Werte in `CookingTimes` oder `CookingTotalTimes` beginnen bei null. Nur die ersten vier Ganzzahlen jedes Arrays zählen. Ein anderer Blockentitätstyp ergibt `bad_argument`, fehlerhafte Plätze oder Zeitangaben ergeben `bad_layout`. Fehler beim Lesen des Blocks oder Prüfen der Gegenstände werden weitergegeben.
 
+## Braustände {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` liest die vier Menüwerte einmal in der aktuellen Region oder auf dem Server mit `whole_world`. Das erste Wertepaar zeigt die verbleibende Zeit und die Gesamtdauer in Ticks. Das zweite zeigt die übrigen Ladungen und die Gesamtzahl der Ladungen beim letzten Nachfüllen. Im Brennstoffplatz kann noch ungenutzter Brennstoff liegen.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+Bei `brew_start` hat der Braustand bereits eine Ladung verbraucht. Eine Änderung der vorgeschlagenen Dauer wird erst nach der Rückkehr der Handler wirksam. Bei `brew` bleibt noch ein Tick, bevor der Braustand in diesem Tick gegebenenfalls Brennstoff nachfüllt und die Zutat verbraucht.
+
+`BrewingStand.decode(bytes)` akzeptiert einen gespeicherten `minecraft:brewing_stand`-Verbund bis 1 MiB. Fehlen Werte für `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) oder `total_fuel`, gelten in dieser Reihenfolge 0, 400, 0 und 20. Ein neuer Stand speichert für beide Gesamtwerte 0, bis er zum ersten Mal braut und nachfüllt. Prüfe sie also, bevor du teilst. Ein nicht numerischer Wert ergibt `bad_layout`, eine andere Blockentität `bad_argument`.
+
 ## Wann der Server Blöcke setzt {#when-blocks-are-set}
 
 Während eines Aufrufs prüft der Host jeden Schreibzugriff sofort und merkt ihn für diesen Aufruf vor. Er setzt die Blöcke erst, wenn der Aufruf erfolgreich war. Gibt der Aufruf einen Fehler zurück, tritt ein Laufzeitfehler auf oder läuft die Zeit ab, entfällt der gesamte Schreibvorgang dieses Aufrufs. Änderungen aus einem früheren erfolgreichen Aufruf im selben Schritt bleiben erhalten.
@@ -534,7 +559,7 @@ Einige übliche Flags von Regions-Plugins lassen sich so als Schutzbereiche ausd
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-Der Server prüft einen Bereich für den Block, den ein Spieler abbaut oder platziert, samt dessen anderer Hälfte, aber nicht für das, was dabei mit verschwindet. Schützt ein Bereich Schilder, Fackeln oder Schienen, kann jemand trotzdem den Block darunter oder dahinter abbauen, sodass sie herunterfallen. Schützt er niedriges Gras, Schnee oder Wasser, kann jemand trotzdem hineinbauen. Nenne auch die tragenden Blöcke oder brich `"block_break"` und `"block_place"` ab. Macht ein anderes Plugin in `"block_place"` aus einem Block etwas anderes, folgt keine erneute Prüfung. Einen Creeper anzuzünden ist `ACT_USE_ENTITY` und betrifft den Creeper. `lighter` verhindert das also nicht.
+Der Server prüft einen Bereich für den Block, den ein Spieler abbaut oder platziert, samt dessen anderer Hälfte, aber nicht für das, was dabei mit verschwindet. Schützt ein Bereich Schilder, Fackeln oder Schienen, kann jemand trotzdem den Block darunter oder dahinter abbauen, sodass sie herunterfallen. Schützt er niedriges Gras, Schnee oder Wasser, kann jemand trotzdem hineinbauen. Nenne auch die tragenden Blöcke oder brich `"block_break"` und `"block_place"` ab. Macht ein anderes Plugin in `"block_place"` aus einem Block etwas anderes, folgt keine erneute Prüfung. Einen Creeper anzuzünden ist `ACT_USE_ENTITY` und betrifft den Creeper. `lighter` verhindert das also nicht. Golems und Wither sind die Ausnahme: Lehnt ein Bereich die Änderung eines Blocks im Muster oder die Truhe ab, die ein Kupfergolem hinterlässt, entsteht nichts und alle Blöcke bleiben stehen.
 
 Einen Gegenstand in einen Rahmen zu legen und ihn dort zu drehen, ist dieselbe Aktion. Dasselbe gilt für das Reiten und Füttern eines Mobs. Verhindert ein Bereich das Wachsen von `#minecraft:logs`, entsteht ein Baum ohne Stamm. Nenne den Setzling, um das Wachstum ganz zu verhindern. Hinter der Explosion eines Betts oder Seelenankers steht keine Entität. Nur ein Bereich mit `all_but` oder ohne `types` verhindert sie.
 

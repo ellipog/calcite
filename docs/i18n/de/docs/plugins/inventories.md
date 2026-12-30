@@ -157,6 +157,14 @@ Bei einem Schlüssel aus einem anderen Namensraum erhältst du `denied`. Der Auf
 
 Mit `calcite.item_abilities` löst ein Klick mit einem Gegenstand genau eine Aktion aus. Abonniere mit `@on` die Ereignisse, die die Fähigkeit auslösen sollen: `"player_use_item"` (Rechtsklick), `"player_interact_block"`, `"player_interact_entity"` oder `"player_swing"`. `ability_input(ctx, e)` liest das Ereignis aus und liefert `none`, wenn die Hand leer ist oder ein anderer Handler den Klick bereits verarbeitet hat. `claim(ctx, rule)` prüft Gegenstand, Hand und Schleichstatus, kontrolliert den Slot erneut und markiert den Klick als verarbeitet. Rufe die Funktion daher vor jeder weiteren Aktion auf.
 
+Lies bei `player_interact_block` den Klick mit `BlockClick.read(e)` aus `calcite.item_abilities`. Mit `set_block(ctx, false)` überspringst du die Blockaktion und lässt den Gegenstand zum Zug kommen, etwa um einen Block an einem Fass zu platzieren. Mit `set_item(ctx, false)` bleibt die normale Aktion der Haupthand möglich, etwa das Öffnen des Fasses. Der Block nimmt dabei keinen Gegenstand an und der Gegenstand wird nicht platziert.
+
+Bei deaktiviertem Gegenstand führt der Block die Standardaktion der Haupthand nur aus, wenn der ursprüngliche Stapel normalerweise zu `TRY_WITH_EMPTY_HAND` führt. Eine zweite Blume lässt einen bepflanzten Topf unverändert. Ein Stock löst keinen geladenen Seelenanker aus, wenn die Zweithand Glowstone hält. Könnte man eine Kerze auf eine Torte stellen, passiert weder das noch wird von der Torte gegessen.
+
+Auch bei deaktiviertem Block erhält die Live-Instanz den Klick und kann ihr eigenes Menü öffnen. Auf älteren Servern nimmt `BlockClick.read` für jede fehlende Option `true` an.
+
+Beide Optionen beginnen für jede Hand mit `true`. Spätere Handler können sie ändern. Die üblichen Prüfungen für Schleichen, Berechtigungen und Abklingzeit bleiben bestehen. Ein Abbruch stoppt beide Aktionen. Über eine eigene Anfrage `player_use_item` wird gesondert entschieden.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -428,6 +436,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 Eine erfolgreiche Anfrage bereitet den Plan nur vor. Ein fehlgeschlagener Befehl, ein Abbruch oder jeder andere Schreibzugriff auf das Inventar dieses Spielers kann ihn noch ohne Meldung verwerfen. Eine Teleportation allein tut das nicht. Bei erfolgreicher Verwendung gilt die Abklingzeit für den ursprünglichen Gegenstand.
 
 Beginne mit `player_item_sequence(player)` plus eins. Halte pro Plugin und Spieler nur eine Anfrage offen. Prüfe die Nummer in einem späteren Aufruf und verwende bei einer Wiederholung derselben Anfrage dieselbe Nummer. Der Server speichert den Beleg zusammen mit dem Inventar. Ein Absturz vor dem Speichern oder das Einspielen einer Sicherung kann beides zurücksetzen. Vanilla verwirft die Belege beim Speichern. Plugindaten, Befehle und externe Zahlungen sind davon unabhängig.
+
+### Spielerausrüstung {#player-equipment}
+
+`PlayerEquipment.read` erfasst den gewählten Platz der Schnellleiste, die Nebenhand und vier Rüstungsplätze. Ändere einen Platz oder rufe `replace_armor` mit `ArmorContents` auf. Fehlende Teile werden entfernt. `clear_armor` lässt beide Hände unverändert. `clear_hands_and_armor` verwirft alle sechs Stapel. Das übrige Inventar bleibt erhalten. Prüfe vor dem Ersetzen, was auf den Platz passt.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Rufe `stage` im selben Callback mit `world_write` und einer positiven Sequenznummer auf. Verwende das Beispiel im eigenen Befehl des Spielers. Übernimmt das Plugin die Benutzung eines Gegenstands, setze `handled` auf true und ändere vor dem Aufruf von `stage` auch den Inhalt der benutzten Hand in derselben Transaktion. Das Beispiel füllt zwei leere Plätze zusammen. Ohne Änderung erhältst du `false`. Prüfe nach der Annahme in einem späteren Aufruf mit `player_item_sequence`, ob die Transaktion ausgeführt wurde.
 
 ### Eine Teilmenge übertragen {#planning-a-partial-transfer}
 

@@ -163,6 +163,12 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 [仮想境界](virtual-objects.md#camera-and-border)とは異なり、実際の境界はプレイヤーを止め、ダメージを与えます。
 
+## ゲームの機能 {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+読み込んだワールドで有効なゲームの機能を列挙します。 `minecraft:minecart_improvements` などの実験的な機能は `calcite.worlds.game_features(ctx, world)` で確認します。`has_feature` はホストの機能を確認します。 呼び出せるスコープとエラーは `world_state` と同じです。
+
 ## ルール、時刻、天候 {#rules-time-and-weather}
 
 次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを読み取れます。ケイパビリティは不要で、API 1.23 で加わりました。
@@ -384,6 +390,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` は保存済みの `minecraft:campfire` の複合タグ 1 個を最大 1 MiB まで受け取ります。`Items` は省略でき、空きがあっても構いません。各スタックには 0 から 3 の重複しないバイト値 `Slot` が必要です。`CookingTimes` と `CookingTotalTimes` の欠けた値は 0 とし、各配列の先頭 4 個の整数だけを使います。別の種類のブロックエンティティは `bad_argument`、位置や時間の形式が不正な場合は `bad_layout` になります。ブロックやアイテムのエラーはそのまま返します。
 
+## 醸造台 {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` は現在のリージョン、または `whole_world` を持つサーバーコンテキストでメニューの 4 つの値を一度に読み取ります。下の例の最初の組は残り時間と合計時間をティック単位で示します。次の組は燃料の残り使用回数と前回の補給で得た合計回数です。燃料スロットに未使用のアイテムが残っている場合もあります。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+`brew_start` ではすでに燃料を 1 回分消費しています。提案された時間の変更はハンドラーの終了後に反映されます。`brew` では残り 1 ティックで、そのティックの燃料補給や材料の消費はまだ行われていません。
+
+`BrewingStand.decode(bytes)` は保存済みの `minecraft:brewing_stand` の複合タグを 1 つ、最大 1 MiB まで受け取ります。`ticks_left` (`BrewTime`)、`total_ticks` (`total_brew_time`)、`fuel` (`Fuel`)、`total_fuel` に対応する値がない場合、既定値は順に 0、400、0、20 です。新しい醸造台は、最初の醸造と最初の燃料補給まで両方の合計を 0 として保存するため、割り算の前に確認してください。数値以外のカウンターには `bad_layout`、別のブロックエンティティには `bad_argument` を返します。
+
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
 呼び出しの書き込みは、呼び出しの実行中には設定されません。ホストは呼び出しが書き込みを行うたびにそれを検査し、呼び出しと一緒に保持します。ブロックを設定するのは成功した呼び出しだけです。エラーを返した呼び出し、障害を起こした呼び出し、時間切れになった呼び出しは何も設定しませんが、同じステップでそれより前の呼び出しは自分のブロックを設定します。
@@ -534,7 +559,7 @@ API 1.40 以降、範囲の対象を特定のものに絞れます。`types` に
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。
+範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。ゴーレムとウィザーは例外です。パターンのブロックのどれか 1 つの変更、または銅ゴーレムが残すチェストを範囲が拒否すると、何も作られず、すべてのブロックが残ります。
 
 額縁にアイテムを入れることと、そこで回転させることは同じ行動で、モブに乗ることと餌をやることも同じ行動です。`#minecraft:logs` の成長を拒否する範囲では幹のない木ができるので、木全体を止めるには苗木を指定してください。ベッドとリスポーンアンカーは、元になるエンティティなしで爆発するので、`all_but` を付けた範囲か `types` のない範囲でしか止められません。
 

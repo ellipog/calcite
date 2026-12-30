@@ -372,3 +372,24 @@ int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t st
 | `stack` | `bytes` | The stack as NBT. |
 
 Result: `bytes`. An NBT compound with the saved `contents`, the list `base_effects` and the 32-bit integer `color`. Each effect has an `id`. A missing `duration`, in ticks with -1 for no end, or `amplifier` is 0, a missing `ambient` is false, `show_particles` true and `show_icon` the same as `show_particles`. `amplifier` is a byte to read as unsigned, from 0 to 255. Empty bytes for a missing component or empty stack.
+
+## trade_price
+
+Quotes the first cost using the same item and price rules as a trading menu. Changes no offer, stock or player. Returns `wrong_phase` during load or before the item registries are ready, and `bad_argument` for an invalid offer or customer.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `offer` | `bytes` | A trades provider's nameless NBT list with exactly one offer, up to 1 MiB. |
+| `villager` | `bool` | Recalculate the special price for a villager's customer. False uses the saved value. |
+| `reputation` | `i32` | Reputation with this villager. Use 0 for a saved price. |
+| `hero` | `i32` | Hero of the Village amplifier from 0 to 255, or -1 for no effect. Use -1 for a saved price. |
+
+Result: `i32`. Number of items in the first cost, from 1 to the stack limit.

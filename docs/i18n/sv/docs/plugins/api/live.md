@@ -774,7 +774,7 @@ Returnerar 0 vid framgång.
 
 ## live_entity_set
 
-Sätter ett tal hos en entitet.
+Ställer in ett skrivbart talvärde för en entitet. Skrivning till ett skrivskyddat fält ger `unsupported`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spelaren. |
 | `item` | `u32` | Föremålets id vid körning. |
-| `ticks` | `i32` | Hur många tickar från nu, eller -1 för att lämna det som det är. |
+| `ticks` | `i32` | Hur många tickar från nu, eller -1 för att lämna det som det är. `bad_argument` om slutet ligger utanför klockans intervall. |
 
 Returnerar antalet. Tickarna som återstod före anropet.
 
@@ -1301,7 +1301,7 @@ Returnerar 0 vid framgång.
 
 ## live_container
 
-Behållaren i blocket på en position, till exempel en kista, med båda halvorna av en dubbel. Ger `not_found` när det inte finns någon. Gäller även ett block från en annan plugin vars definition har `container` och `container_shared`: den pluginens instans svarar, precis som den svarar en hopper. Ger antalet platser. Ger `not_found` för en av pluginens egna behållare, och för en annan plugins medan den här själv svarar på ett sådant anrop. Att nå en annan plugins behållare finns från plugin-API 1.64; en anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10040` (1.64).
+Behållaren i blocket på en position, till exempel en kista, med båda halvorna av en dubbel. Ger `not_found` när det inte finns någon. Gäller även ett block från en annan plugin vars definition har `container` och `container_shared`: den pluginens instans svarar, precis som den svarar en hopper. Ger antalet platser. Ger `not_found` för en av pluginens egna behållare, och för en annan plugins medan den här själv svarar på ett sådant anrop. Att nå en annan plugins behållare finns från plugin-API 1.64; en anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10040` (1.64). Det här och de andra anropen för behållare ger `budget_exceeded` när tiden i ticken för andra plugins är slut, så att den andra inte tillfrågades, och `service_failed` när den tillfrågades och misslyckades. En plugin med en `api_version` under 1.138 får `not_found` för båda.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultat: `bytes`. För varje plats med en stack: dess nummer och stackens läng
 
 ## live_container_set
 
-Sätter en plats i en behållare och meddelar det som bevakar den. `conflict` när en annan plugin skyddar den, eller någon av halvorna av en dubbelkista. Ger även `not_found` när pluginen som äger behållaren inte kunde ta emot stacken, men den kan redan ha lagrat den innan den misslyckades.
+Sätter en plats i en behållare och meddelar det som bevakar den. `conflict` när en annan plugin skyddar den, eller någon av halvorna av en dubbelkista. Ger `service_failed` när pluginen som äger behållaren inte kunde ta emot stacken, men den kan redan ha lagrat den innan den misslyckades.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Returnerar 0 vid framgång.
 
 ## live_storage_read
 
-Läser andra plugins resurslager på en position genom en sida, så som Fabrics Transfer API läser en `Storage<T>`. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_read`. Ger `not_found` när det inte finns ett lager av den typen där, när blockets instans inte svarar, när en tredje plugins lager skulle nås, när resurs-ID:na inte är kända eller när tiden i ticken för andra plugins lager är slut. Pluginens eget lager och vanilla-block ger också `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
+Läser andra plugins resurslager på en position genom en sida, så som Fabrics Transfer API läser en `Storage<T>`. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_read`. Ger `not_found` när det inte finns ett lager av den typen där eller när en tredje plugins lager skulle nås, `budget_exceeded` när tiden i ticken för andra plugins är slut, så att blockets instans inte tillfrågades, och `service_failed` när den tillfrågades och misslyckades eller svarade något omöjligt. Pluginens eget lager och vanilla-block ger också `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Resultat: `bytes`. Varje vy som sidan når, i ordning: dess längd som `u32`, va
 
 ## live_storage_move
 
-Lägger in en resurs i andra plugins lager på en position, eller tar ut den, så som `Storage.insert` och `Storage.extract` i Fabrics Transfer API gör. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_move`. Bara samma resurs med samma komponenter flyttas. När `simulate` är sant ändras ingenting, och svaret är bara hur mycket som skulle flyttas. Ger `bad_argument` för en negativ mängd, en sida över 6, en okänd typ eller resurs, en felaktigt formaterad variant eller en tom variant för ett föremål eller en vätska, `conflict` när en verklig flytt begärs och en annan plugin skyddar blocket, och `not_found` när det inte finns ett sådant lager, när blockets instans misslyckas, när en tredje plugins lager skulle nås eller när tiden i ticken är slut. En ägare kan flytta resursen och sedan misslyckas, och ingen transaktion ångrar det. Pluginens eget lager och vanilla-block ger `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
+Lägger in en resurs i andra plugins lager på en position, eller tar ut den, så som `Storage.insert` och `Storage.extract` i Fabrics Transfer API gör. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_move`. Bara samma resurs med samma komponenter flyttas. När `simulate` är sant ändras ingenting, och svaret är bara hur mycket som skulle flyttas. Ger `bad_argument` för en negativ mängd, en sida över 6, en okänd typ eller resurs, en felaktigt formaterad variant eller en tom variant för ett föremål eller en vätska, `conflict` när en verklig flytt begärs och en annan plugin skyddar blocket, `not_found` när det inte finns ett sådant lager eller när en tredje plugins lager skulle nås, `budget_exceeded` när tiden i ticken för andra plugins är slut, så att inget flyttades, och `service_failed` när blockets instans tillfrågades och misslyckades: den kan ha flyttat resursen först, och ingen transaktion ångrar det. Efter ett anrop som tog ut något avvisas inte de två nästa som lägger in något på grund av tiden i ticken, så att det kan läggas någon annanstans eller tillbaka. Pluginens eget lager och vanilla-block ger `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Returnerar 0 vid framgång.
 
 ## live_entity_get
 
-Läser ett av de tal hos en entitet som `live_entity_set` sätter. Hittills är det bara `fishing_max_distance`, och alla andra ger `unsupported`. Ger `bad_argument` för en entitet som inte har talet och för ett tal som inte finns, och `stale_handle` för en entitet som är borta.
+Läser `fishing_max_distance`, `air_drag`, `default_gravity` eller `gravity`. Andra kända fält och rörelsevärden som saknas ger `unsupported`, okända fält och linlängd för annat än fiskekrokar ger `bad_argument` och en försvunnen entitet ger `stale_handle`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2815,3 +2815,62 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
 | `triggerable` | `bool` | Välj true för att tillåta en användning av `/trigger` eller false för att låsa poängposten. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## live_player_stack_cooldown
+
+Läser eller ändrar spelarens nedkylning för gruppen som stapeln använder.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `stack` | `bytes` | En stapel som inte är tom, från liveinstansen. `bad_argument` om den är tom eller ogiltig. |
+| `ticks` | `i32` | Antal tick från nu, 0 för att ta bort nedkylningen eller -1 för att läsa den. `bad_argument` om slutet ligger utanför klockans intervall. |
+
+Returnerar antalet. Tickarna som återstod före anropet.
+
+## live_environment
+
+Läser dimensionens regler vid aktuell tid och väderlek innan biomen påverkar dem.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: `bytes`. En NBT-struktur med flaggor som byte och sannolikheter som flyttal. `infiniburn` är namnet på en eventuell blocktagg. De två sängreglerna anger villkor för att sova, välja återfödelseplats och förstöra sängen. Flaggor: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Sannolikheter: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Sängregler: `bed_rule`, `straw_bed_rule`, var och en en struktur med strängarna `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) och byten `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Senare versioner kan lägga till nycklar och villkor, så hoppa över dem du inte känner till.
+
+## live_environment_at
+
+Tar med biomen vid blocket. Ger `not_found` utan en fullständig chunk. Laddar inga chunks.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Resultat: `bytes`. En struktur med samma nycklar som `live_environment` ger.

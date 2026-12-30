@@ -130,6 +130,7 @@ Każda funkcja, która przyjmuje uchwyt bytu, może też zwrócić `stale_handle
 | `entity_swing(entity, hand, kind, duration, to_self)` | Zleca wymach bez zerowania siły ataku. Główna ręka ma numer 0, druga 1. Rodzaj 0 bez animacji, 1 dla uderzenia, 2 dla pchnięcia. Czas w tickach. `to_self` pokazuje ruch również graczowi. W pierwszej połowie wcześniejszego wymachu, albo gdy przedmiot w ręce gracza na to nie pozwala, wywołanie kończy się powodzeniem bez wymachu. Wymachu nie można zakończyć wcześniej, więc długi przez połowę swojego czasu zasłania pozostałe wymachy bytu. | `bad_argument`, gdy byt nie jest żywą istotą, ręka lub rodzaj są nieznane albo czas jest ujemny. `out_of_region`. |
 | `projectile_hit_entity(projectile, target, use_point, at)` | Żąda trafienia pociskiem w inny byt. Przed `projectile_hit` serwer ponownie sprawdza oba byty, ich chunki, region i ochronę. Po anulowaniu pocisk mija cel. Nic się nie dzieje, gdy pocisk nie mógłby trafić celu w locie: przedmiotu lub znacznika, gracza, którego właściciel nie może zranić, albo gdy strzała tkwi w bloku lub trójząb zadał już obrażenia. Wskazany punkt ustala miejsce zdarzenia gry przy lądowaniu, bez przesuwania pocisku i bez dodatkowego taktu jego lotu. | `bad_argument`, gdy źródło nie jest pociskiem, trafia samo w siebie lub punkt jest nieprawidłowy. `out_of_region` dla różnych światów lub punktu poza regionem. |
 | `entity_damage(entity, amount, source, attacker)` | Zadaje obrażenia zgodnie z zasadami serwera, tak jak `/damage`. Parametr `source` określa typ obrażeń, a `attacker` wskazuje moba w tym regionie. Jeśli nie ma napastnika, przekaż uchwyt zerowy. Funkcja nie przypisuje obrażeń żadnemu graczowi. Jeśli jednak gracz zranił moba w ciągu ostatnich 100 ticków, zabicie moba nadal zalicza się temu graczowi. | `bad_argument`, jeśli wartość obrażeń jest ujemna lub nie jest liczbą skończoną, `source` nie wskazuje typu obrażeń albo napastnikiem jest gracz lub oswojone zwierzę mające właściciela. `out_of_region`. |
+| `entity_damage_with(entity, amount, source, context)` | Dodaje do kolejki trafienie z `DamageSource`. Ustaw `damage_type` na uchwyt typu obrażeń, `direct` na bezpośrednie źródło, a `attacker` na atakującego. Flaga 512 oznacza położenie. Pozostałe flagi i `reserved` muszą być zerowe. Przekaż złożony znacznik NBT w formacie sieciowym do 4096 bajtów. Trafienie zadziała, nawet jeśli `direct` lub `attacker` już nie istnieje, jak śnieżka po własnym trafieniu. API 1.128. | `bad_argument` dla błędnego źródła, wartości lub długości. `bad_layout` dla błędnego NBT. `out_of_region`. Niedostępne w turze samego moba. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Dodaje do kolejki widoczne trafienie bez obrażeń ani odrzutu. Wskaż jednego odbiorcę na wywołanie albo użyj `none` dla wszystkich graczy śledzących byt. Gracz nie śledzi samego siebie, więc włącz `to_self`, aby pokazać trafienie także trafionemu graczowi. `yaw` to kierunek, z którego pada cios, w stopniach od przodu zgodnie z ruchem wskazówek zegara. Przechyla kamerę trafionego gracza, a pozostali widzą tę samą animację przy każdym kącie. | `bad_argument`, gdy byt nie jest żywą istotą lub kąt nie jest skończony. `stale_handle` dla odbiorcy, który wyszedł lub nie żyje. `out_of_region`, gdy byt lub odbiorca jest poza regionem. |
 | `entity_heal(entity, amount)` | Przywraca podaną liczbę punktów zdrowia, nie przekraczając maksimum. | `bad_argument`, jeśli podana wartość jest ujemna lub nie jest liczbą skończoną. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Nakłada na byt efekt statusu. Parametr `duration` określa czas trwania w tickach, a -1 oznacza efekt bezterminowy. W polu `flags` wartość 1 oznacza efekt otoczenia, 2 włącza cząsteczki, a 4 włącza ikonę. | `bad_argument`, jeśli czas trwania wynosi 0 lub mniej niż -1, poziom wzmocnienia wykracza poza zakres od 0 do 255 lub ustawiono inną flagę. `out_of_region`. |
@@ -175,6 +176,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Wtyczka wymaga uprawnień `events` i `world_write`. Jeśli dzwon stoi blisko granicy regionu, sprawdzany obszar może poza nią wykraczać. Funkcja `entities_in_box` zwraca wtedy błąd `out_of_region`.
+
+## Szablony bytów {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` odczytuje do 64 KiB danych SNBT o maksymalnie 64 poziomach zagnieżdżenia. Jeśli masz już tag złożony, użyj `EntityTemplate.from_nbt(ctx, tag)`. Obie metody wyszukują typ bytu na podstawie tekstu w polu `id`. `id()` zwraca pełną nazwę, a `nbt()` nową kopię. Szablon można zachować między wywołaniami.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Podaj pozycję przy tworzeniu bytu. Szablony odrzucają `Pos`, `leash` i `RaidId` na najwyższym poziomie. Klucze `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` i `RootVehicle` są zarezerwowane na każdym poziomie, również w danych własnych. Inne odwołania, takie jak właściciel, drużyna czy wspomnienia mózgu, są kopiowane bez zmian.
+
+`spawn` ponownie wyszukuje nazwę i uruchamia `entity_spawn` w regionie albo na serwerze z `whole_world`. Wymaga uprawnienia `world_write`. Sam identyfikator zachowuje zwykłe wartości domyślne. Odczyt nie sprawdza, czy dany typ można przywołać. Każde przyjęte żądanie rezerwuje nowy uchwyt. Świat może jeszcze odrzucić utworzenie bytu po wywołaniu.
 
 ## Byty wyświetlające i interaktywne {#displays-and-interactions}
 
@@ -239,6 +258,20 @@ Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. Jego własne
 Polecenie przepada, jeśli mob w swojej następnej turze nie podejmuje decyzji, np. z `NoAI`, lub jeśli jego chunk nie aktualizuje bytów. Czeka, dopóki działa `/tick freeze`. Byt, który nie jest mobem, zwraca `unsupported`, podobnie jak smok Endu i manekin. Mob w innym regionie zwraca `out_of_region`. To, jakie cele mob przyjmuje i co może trafić `mob_attack`, opisuje sekcja [Sztuczna inteligencja mobów](providers.md#mob-ai).
 
 ## Wyposażenie mobów {#mob-equipment}
+
+`WornEquipment.read` odczytuje wyposażenie żywej istoty innej niż gracz, także stojaka na zbroję lub manekina. W instancji live użyj `live`. Przedmioty są niezależnymi kopiami. `ItemEquipment.read` uwzględnia zmiany stosu. Dla nowego przedmiotu użyj `ItemEquipment.defaults(ctx, id)`. Przy braku preferencji `preferred_slot()` wybiera główną rękę. Przykład zlicza pasujące modyfikatory, także ukryte. Liczba ta nie określa wartości pancerza. Lista pokazuje też modyfikatory, które nie zadziałają: późniejszy z tym samym atrybutem i ID zastępuje wcześniejszy, a zepsuty przedmiot nie stosuje żadnego.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
 
 `MobEquipment.read(ctx, mob)` tworzy migawkę zapisanego wyposażenia moba i podstawowych szans na jego upuszczenie. Użyj `RegionCtx` lub `ServerCtx` z uprawnieniem `whole_world`. Dane bytu muszą zmieścić się w 1 MiB. To losowanie nie dotyczy graczy, stojaków na zbroję ani manekinów. `occupied()` wylicza zajęte miejsca w kolejności używanej przez grę, najpierw obie ręce, potem zbroję od stóp do głowy, pancerz tułowia i siodło. `item(ctx, slot)` zwraca niezależną kopię przedmiotu lub `none`.
 

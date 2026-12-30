@@ -201,6 +201,8 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
 | `item` | `item` | 否 | 该手持有的物品；空手时省略。 可选。 |
+| `use_block` | `bool` | 是 | 允许被点击的方块响应，例如打开菜单。默认为 `true`。如果点击继续，实时实例仍可处理它并打开自己的菜单。 |
+| `use_item` | `bool` | 是 | 允许方块使用手中的物品，也允许物品生效或被放置。默认为 `true`。 |
 
 ## player_interact_entity
 
@@ -404,6 +406,8 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
 | `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
 | `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
+| `context_owner` | `str` | 否 | 提供上下文的插件 ID。 可选。 |
+| `context` | `nbt` | 否 | 该插件为此次命中提供的复合标签。 可选。 |
 
 ## entity_death
 
@@ -524,6 +528,9 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
 | `to` | [`handle:world`](README.md#handles) | 否 | 实体前往的世界。 |
 | `entry` | `block_pos` | 否 | 在 `from` 中触发传送的传送门方块。对旁观者来说，这是他们点击的方块。自 1.115 起可用。 |
+| `gateway_exact` | `bool` | 否 | 仅末地折跃门提供。表示是否直接使用链接指定的方块。 可选。 |
+| `gateway_link` | `block_pos` | 否 | 已保存的出口方块（如有）。实际搜索到的落点可能不同。 可选。 |
+| `gateway_destination` | `vec3` | 是 | 仅本次行程使用的同一世界内的精确落点。需要 `world_write`。 可选。 |
 
 ## chunk_load
 
@@ -1142,6 +1149,10 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `slot` | `str` | 否 | 修复物品所在的装备栏位。 可选。 |
 | `amount` | `i32` | 否 | 本次修复恢复的耐久点数。 可选。 |
 | `block` | `block_pos` | 否 | 目标方块（如有）。 可选。 |
+| `mend_slot` | `i32` | 否 | 修补时物品所在的物品栏索引，若在物品栏之外则为 -1。仅用于 `mending`。 可选。 |
+| `xp_spent` | `i32` | 否 | 本次 `mending` 消耗的经验。免费修补时为零。 可选。 |
+| `xp_left` | `i32` | 否 | 本次 `mending` 完成后、下次修补或获得经验事件之前剩余的经验。 可选。 |
+| `xp_source` | `str` | 否 | 用于 `mending` 的经验来源，为 `orb` 或 `mining`。 可选。 |
 
 ## block_placed
 
@@ -1745,3 +1756,117 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体，也可能是玩家。 |
+
+## thrown_egg_hatch
+
+投出的鸡蛋已命中。取消后此蛋不会孵出任何生物。海龟蛋等以方块形式孵化的蛋不在此列。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 否 | 命中时的鸡蛋。可在本次调用中读取其快照。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 鸡蛋命中时所在的世界。 |
+| `item` | `item` | 否 | 鸡蛋携带的物品堆。 |
+| `shooter` | [`handle:entity`](README.md#handles) | 否 | 若投掷者是此世界中仍可访问的生物，则提供该实体。 可选。 |
+| `rolled` | `i32` | 否 | 鸡蛋随机得到的鸡的数量，范围为 0 到 4。更改 `count` 不会影响它。 |
+| `count` | `i32` | 是 | 尝试孵出的生物数量，范围为 0 到 4。修改需要 `world_write`。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 是 | 可召唤的生物类型，初始为 `minecraft:chicken`。修改需要 `world_write`。 |
+
+## entity_construct
+
+完整的方块图案即将变为傀儡或凋灵。取消后图案会保留。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 即将生成的实体。可在本次调用中读取其快照。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 图案所在的世界。 |
+| `blocks` | `list:block_pos` | 否 | 按清除顺序排列的匹配位置，包括必须为空气的位置。 |
+| `states` | `nbt` | 否 | 方块状态运行时 ID 的整型数组，顺序与 `blocks` 相同。 |
+
+## sulfur_cube_swallow
+
+硫磺怪即将吞下玩家手中的方块。取消后，两组物品均留在原处。更改拟吞下的物品需要 `world_write`，更改后玩家的物品堆保持不变。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 硫磺怪。 |
+| `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
+| `old` | `item` | 否 | 硫磺怪将吐出的方块，若没有则省略。 可选。 |
+| `item` | `item` | 是 | 要吞下的一个方块。最终的方块必须可吞下，且类型与之前的方块不同。 |
+
+## sulfur_launch
+
+强效硫磺的喷泉给实体增加了向上的速度。每次实际施加推力时都会通知，包括对玩家施加的推力。过滤器选择被喷起的实体。如果插件在该刻已没有剩余时间，则跳过此次调用。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 强效硫磺方块。 |
+| `source` | `block_pos` | 否 | 喷泉在水面上方的出口。 |
+| `velocity` | `vec3` | 否 | 此次喷发增加的速度，单位为格/刻。 |
+| `motion` | `vec3` | 否 | 施加推力后瞬间的速度，单位为格/刻。 |
+
+## dragon_cloud
+
+末影龙的龙息或末影龙火球即将生成效果云。取消可阻止效果云生成，若为火球，还会阻止溅射特效。之后的 `entity_spawn` 仍可拒绝生成效果云。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 尚未生成的效果云。用 `entity_snapshot` 读取中心位置。 |
+| `source` | [`handle:entity`](README.md#handles) | 否 | 末影龙或火球。即使火球已经消失，也可以用此值匹配 `projectile_hit` 中的 `projectile`。 |
+| `cause` | `str` | 否 | `breath` 表示停栖的末影龙喷吐龙息，`fireball` 表示火球命中。 |
+| `radius` | `f32` | 否 | 初始半径，单位为格。 |
+| `wait_ticks` | `i32` | 否 | 效果云开始施加效果前等待的游戏刻数。 |
+| `duration` | `i32` | 否 | 等待结束后的有效游戏刻数。效果云可能提前消失。 |
+| `targets` | [`list:handle:entity`](README.md#handles) | 否 | 仅火球提供。按搜索顺序列出最多 1024 个用于确定中心的候选实体。列表可以为空，列出的实体也不一定会受到影响。 可选。 |
+| `more` | `bool` | 否 | 仅火球提供。若有候选实体未列出，则为真。 可选。 |
+
+## player_change_server
+
+玩家即将被 `player_change_server` 送往群组服中的另一台服务器。取消会让玩家留在此处。群组服将玩家送回入口服务器时（例如被踢出后）不会触发此事件。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `server` | `str` | 是 | 另一台服务器的 ID。若不是群组服中的另一台服务器，则保留原值。 |
+
+## mob_block_contact
+
+生物接触了可能对其产生影响的方块。取消可在这次检查中跳过该方块的效果。其他方块和流体仍然生效。过滤器按生物筛选。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 接触方块的生物。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
+| `pos` | `block_pos` | 否 | 生物接触的方块。 |
+| `state` | `u32` | 否 | 接触时方块状态的运行时 ID。 |

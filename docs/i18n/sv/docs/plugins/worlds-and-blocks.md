@@ -163,6 +163,12 @@ De här körs i den globala instansen på vilken inläst värld som helst, och �
 
 Till skillnad från den [virtuella gränsen](virtual-objects.md#camera-and-border) stoppar och skadar den verkliga spelare.
 
+## Spelfunktioner {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Listar spelfunktionerna som är aktiverade i en inläst värld. Använd `calcite.worlds.game_features(ctx, world)` för att se om ett experiment som `minecraft:minecart_improvements` är aktivt. `has_feature` kontrollerar vad värden stöder. Anropet har samma räckvidd och fel som `world_state`.
+
 ## Regler, tid och väder {#rules-time-and-weather}
 
 De här läser vilken inläst värld som helst, från en region eller den globala instansen, och kräver ingen kapabilitet. De kom med API 1.23.
@@ -384,6 +390,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` tar emot en sparad sammansatt NBT-tagg av typen `minecraft:campfire` på högst 1 MiB. `Items` kan saknas eller innehålla enbart upptagna platser. Varje stapel måste ha ett eget `Slot` av typen byte från 0 till 3. Värden som saknas i `CookingTimes` och `CookingTotalTimes` börjar på noll. Bara de fyra första heltalen i varje array räknas. En annan typ av blockentitet ger `bad_argument`. Felaktigt formaterade platser eller tider ger `bad_layout`. Fel från blocket och föremålen skickas vidare.
 
+## Bryggställ {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` läser av menyns fyra räknare på en gång i den aktuella regionen eller på servern med `whole_world`. Det första paret visar återstående tid och total tid i tick. Det andra visar återstående laddningar och hur många den senaste påfyllningen gav. Det kan fortfarande finnas oanvänt bränsle i bränslefacket.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+Vid `brew_start` har bryggstället redan använt en laddning. Ändringar av den föreslagna tiden får effekt när alla hanterare är klara. Vid `brew` återstår ett tick, före eventuell påfyllning under samma tick och innan ingrediensen förbrukas.
+
+`BrewingStand.decode(bytes)` tar emot en sparad sammansatt tagg för `minecraft:brewing_stand` på högst 1 MiB. Om värden för `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) och `total_fuel` saknas används 0, 400, 0 respektive 20. Ett nytt ställ sparar 0 för båda totalerna fram till den första brygden och påfyllningen, så kontrollera dem innan du dividerar. Ett värde som inte är ett tal ger `bad_layout`. En annan blockentitet ger `bad_argument`.
+
 ## När block sätts {#when-blocks-are-set}
 
 Ett anrops skrivningar sätts inte medan det körs. Värden kontrollerar var och en när anropet gör den och behåller den med anropet. Bara ett anrop som lyckas sätter sina block: ett som returnerar ett fel, kraschar eller får slut på tid sätter inga, medan ett anrop före det i samma steg ändå sätter sina egna.
@@ -534,7 +559,7 @@ Några av flaggorna som en regionplugin brukar ha, som boxar:
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-En box tillfrågas om blocket som en spelare bryter eller sätter ner, med dess andra halva, och inte om det som följer med det. En som bevarar skyltar, facklor eller räls låter någon gräva ut blocket de sitter på, så att de faller av, och en som bevarar kort gräs, snö eller vatten låter någon bygga in i dem. Nämn det som de står på också, eller avbryt `"block_break"` och `"block_place"`. Det frågas inte på nytt om det som en annan plugin gör ett block till i `"block_place"`. Att tända på en creeper är `ACT_USE_ENTITY`, om creepern, så `lighter` stoppar det inte.
+En box tillfrågas om blocket som en spelare bryter eller sätter ner, med dess andra halva, och inte om det som följer med det. En som bevarar skyltar, facklor eller räls låter någon gräva ut blocket de sitter på, så att de faller av, och en som bevarar kort gräs, snö eller vatten låter någon bygga in i dem. Nämn det som de står på också, eller avbryt `"block_break"` och `"block_place"`. Det frågas inte på nytt om det som en annan plugin gör ett block till i `"block_place"`. Att tända på en creeper är `ACT_USE_ENTITY`, om creepern, så `lighter` stoppar det inte. Golemar och withrar är undantaget: om en box nekar ändringen av ett block i mönstret, eller kistan som en koppargolem lämnar, byggs ingenting och alla block står kvar.
 
 Att sätta ett föremål i en ram och att vrida det där är samma handling, och det är också att rida en mobb och att mata den. En box som hindrar `#minecraft:logs` från att växa lämnar ett träd utan stam, så nämn trädplantan för att stoppa hela trädet. Sängar och återuppståndelseankare exploderar utan någon entitet bakom sig, så bara en box med `all_but` eller utan `types` stoppar dem.
 

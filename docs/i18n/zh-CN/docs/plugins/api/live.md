@@ -774,7 +774,7 @@ int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8
 
 ## live_entity_set
 
-设置实体的一个数值。
+设置实体的可写数值。写入只读字段会返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 玩家。 |
 | `item` | `u32` | 物品的运行时 ID。 |
-| `ticks` | `i32` | 从现在起多少刻，-1 为保持不变。 |
+| `ticks` | `i32` | 从现在起多少刻，-1 为保持不变。如果结束时间超出时钟范围，返回 `bad_argument`。 |
 
 返回数量。 调用前剩余的刻数。
 
@@ -1301,7 +1301,7 @@ int32_t calcite_v1_live_menu_close(uint64_t ctx, uint64_t player);
 
 ## live_container
 
-某位置方块的容器，例如箱子，大箱子则包含两半。没有容器时返回 `not_found`。也适用于其他插件的、定义中带有 `container` 和 `container_shared` 的方块：由该插件的实例应答，与应答漏斗时相同。给出槽位数量。对本插件自己的容器，以及在本插件自己正应答此类调用时对其他插件的容器，给出 `not_found`。访问其他插件的容器从插件 API 1.64 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10040`（即 1.64）。
+某位置方块的容器，例如箱子，大箱子则包含两半。没有容器时返回 `not_found`。也适用于其他插件的、定义中带有 `container` 和 `container_shared` 的方块：由该插件的实例应答，与应答漏斗时相同。给出槽位数量。对本插件自己的容器，以及在本插件自己正应答此类调用时对其他插件的容器，给出 `not_found`。访问其他插件的容器从插件 API 1.64 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10040`（即 1.64）。本刻中用于其他插件的时间已用完、因而没有询问对方插件时，此调用和其他容器调用返回 `budget_exceeded`；询问了但对方失败时返回 `service_failed`。`api_version` 低于 1.138 的插件在这两种情况下都得到 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ int32_t calcite_v1_live_container_read(uint64_t ctx, uint64_t world, int32_t x, 
 
 ## live_container_set
 
-设置容器的一个槽位，并通知观察它的对象。容器或大型箱子的任一半受其他插件保护时返回 `conflict`。容器所属的插件没能接收物品堆时，也给出 `not_found`，不过它可能在失败前已经存入了物品堆。
+设置容器的一个槽位，并通知观察它的对象。容器或大型箱子的任一半受其他插件保护时返回 `conflict`。容器所属的插件没能接收物品堆时，给出 `service_failed`，不过它可能在失败前已经存入了物品堆。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ int32_t calcite_v1_live_chunk_pause(uint64_t ctx, uint64_t world, int32_t chunk_
 
 ## live_storage_read
 
-从某个面读取某位置上其他插件的资源存储，方式与 Fabric 的 Transfer API 读取 `Storage<T>` 相同。只有定义中带有 `storage: 1b` 的方块可以访问，由其实例应答 `storage_read`。以下情况返回 `not_found`：那里没有这种存储，方块的实例没有应答，会访问到第三个插件的存储，资源 ID 未知，或本刻中用于其他插件存储的时间已用完。插件自己的存储和原版方块也返回 `not_found`。从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`。
+从某个面读取某位置上其他插件的资源存储，方式与 Fabric 的 Transfer API 读取 `Storage<T>` 相同。只有定义中带有 `storage: 1b` 的方块可以访问，由其实例应答 `storage_read`。那里没有这种存储或会访问到第三个插件的存储时返回 `not_found`；本刻中用于其他插件的时间已用完、因而没有询问方块的实例时返回 `budget_exceeded`；询问了但实例失败或给出不可能的应答时返回 `service_failed`。插件自己的存储和原版方块也返回 `not_found`。从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ int32_t calcite_v1_live_storage_read(uint64_t ctx, uint64_t world, int32_t x, in
 
 ## live_storage_move
 
-向某位置上其他插件的存储放入资源或从中取出资源，与 Fabric 的 Transfer API 的 `Storage.insert` 和 `Storage.extract` 相同。只有定义中带有 `storage: 1b` 的方块可以访问，由其实例应答 `storage_move`。只移动资源和组件都相同的内容。`simulate` 为真时不改变任何内容，只返回将会移动的数量。数量为负、面大于 6、类型或资源未知、变体格式错误，或物品和流体的变体为空时返回 `bad_argument`；要求实际移动而方块受其他插件保护时返回 `conflict`；没有这种存储、方块的实例失败、会访问到第三个插件的存储，或本刻的可用时间已用完时返回 `not_found`。所有者可能在移动资源之后失败，没有事务可以撤销。插件自己的存储和原版方块返回 `not_found`。从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`。
+向某位置上其他插件的存储放入资源或从中取出资源，与 Fabric 的 Transfer API 的 `Storage.insert` 和 `Storage.extract` 相同。只有定义中带有 `storage: 1b` 的方块可以访问，由其实例应答 `storage_move`。只移动资源和组件都相同的内容。`simulate` 为真时不改变任何内容，只返回将会移动的数量。数量为负、面大于 6、类型或资源未知、变体格式错误，或物品和流体的变体为空时返回 `bad_argument`；要求实际移动而方块受其他插件保护时返回 `conflict`；没有这种存储或会访问到第三个插件的存储时返回 `not_found`；本刻中用于其他插件的时间已用完、因而没有移动任何内容时返回 `budget_exceeded`；询问了方块的实例但它失败时返回 `service_failed`：它可能在失败前已经移动了资源，没有事务可以撤销。在取出了内容的调用之后，接下来两次放入的调用不会因本刻的时间而被拒绝，以便放到别处或放回。插件自己的存储和原版方块返回 `not_found`。从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 ## live_entity_get
 
-读取 `live_entity_set` 所设置的一个实体数值。目前只有 `fishing_max_distance`，其他数值返回 `unsupported`。实体没有该数值或数值不存在时返回 `bad_argument`，实体已不在时返回 `stale_handle`。
+读取 `fishing_max_distance`、`air_drag`、`default_gravity` 或 `gravity`。其他已知字段或无法获取的运动值返回 `unsupported`，未知字段或对鱼钩以外的实体查询鱼线长度限制返回 `bad_argument`，实体已不存在时返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2815,3 +2815,62 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
 | `triggerable` | `bool` | 设为 true 允许使用一次 `/trigger`，设为 false 锁定该分数。 |
 
 是则返回 1，否则返回 0。
+
+## live_player_stack_cooldown
+
+读取或更改玩家对该物品堆所用组的冷却时间。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `stack` | `bytes` | 非空的实时物品堆。为空或无效时返回 `bad_argument`。 |
+| `ticks` | `i32` | 从现在起的刻数，0 表示清除，-1 表示只读。如果结束时间超出时钟范围，返回 `bad_argument`。 |
+
+返回数量。 调用前剩余的刻数。
+
+## live_environment
+
+按维度当前的时间和天气读取游戏规则，不含生物群系的覆盖值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： `bytes`. NBT 复合标签。标志为字节，概率为浮点数，`infiniburn` 是可选的方块标签名。两种床的规则分别给出睡眠、设置重生点和损坏条件。标志：`dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`。概率：`surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`。床规则：`bed_rule`, `straw_bed_rule`，各为一个复合标签，含字符串 `can_sleep`, `can_set_spawn`（`always`, `when_dark`, `never`）和字节 `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`。以后的版本可能会增加键和条件，请跳过不认识的内容。
+
+## live_environment_at
+
+读取应用此方块所在生物群系后的规则。若没有完整区块则返回 `not_found`。调用不会加载区块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `bytes`. 键与 `live_environment` 返回的相同的复合标签。

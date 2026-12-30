@@ -137,7 +137,7 @@ import world.hopper.{touch as hopper_changed, reached_may, reached_side, reached
 import world.hopper.{ContainerRead, Hoppers, cart_pulls, container_read_slot, container_size, container_slot, crafter_puts, distribute_to_container, hopper_inside, hopper_slots_full, hopper_tick_eject, hopper_tick_suck, open_container_read, output_of, replace_container_slot, set_container_slot}
 import world.infested.{Infested}
 import world.item_binding.{bound as is_bound}
-import world.inside.{GatewayExit, Gateways, Rain}
+import world.inside.{GatewayExit, GatewayTarget, Gateways, Rain}
 import world.post_process.{post_process}
 import world.upgrade_data.{upgrade_chunk}
 import world.precipitation.{Precipitation}
@@ -156,7 +156,7 @@ import world.digging.{decrease_eggs, interact_ore, java_int, shrunk, wants_mark,
 import world.water_blocks.{brittle_step}
 import world.attributes.{broken, stack_modifiers}
 import resources.identifier.{Identifier}
-import world.dispenser.{dispense_answered, dispense_from, drop_out, worn_by}
+import world.dispenser.{dispense_answered, dispense_from, drop_out, droppers_look, worn_by}
 import world.transformers.{Transformers, transform_at}
 import world.trees.{tree_for}
 import world.uuids.{uuid_of}
@@ -5463,6 +5463,8 @@ pub struct Level {
     /// `isAllowedToEnterPortal`, as the network sets them each tick (D594).
     pub the_end: bool = false
     pub portals_closed: bool = false
+    /// The one trip approved for the entity currently stepping. Never saved.
+    pub gateway_redirect: GatewayRedirect? = none
     /// The world's spawn, its block and its yaw and pitch, where its end portals lead within it,
     /// as an End's do where the world's spawn is in it, `EndPortalBlock.getPortalDestination`'s
     /// `fromEnd`, as the network sets it each tick; none where they lead out (CAL-687).
@@ -5999,8 +6001,10 @@ pub struct Level {
     pub effect_tick_types: KindSet = KindSet()
     /// The entity types whose landings have a listener.
     pub landing_types: KindSet = KindSet()
+    /// The mob types with a listener for direct block reactions.
+    pub mob_contact_types: KindSet = KindSet()
     /// What plugins are asked about in the middle of a turn here this tick, as the bits
-    /// `HEARS_DAMAGE`, `HEARS_HEAL`, `HEARS_LAND`, `HEARS_EFFECT_TICK` and `HEARS_BODY_WEAR` (CAL-2822).
+    /// `HEARS_DAMAGE`, `HEARS_HEAL`, `HEARS_LAND`, `HEARS_MOB_BLOCK_CONTACT`, `HEARS_EFFECT_TICK` and `HEARS_BODY_WEAR` (CAL-2822).
     /// Mobs that can ask are kept on the server thread.
     pub hears: u32 = 0
     /// What calls plugins' `combat` ops for hurts in it, which the network lends it around what
@@ -6022,6 +6026,7 @@ pub struct Level {
     /// Whether plugins are asked before a block of it falls or its TNT's primed, `entity_spawn`; never
     /// on a worker's or a dry run's view of it (CAL-2896).
     pub spawn_events: bool = false
+    pub construct_events: bool = false
     // The TNT `may_prime` asked about that isn't primed yet, and its block: more than one where taking
     // the first one's block primes another.
     prime_told: List<((i32, i32, i32), Primed)> = []
@@ -15919,6 +15924,26 @@ impl Level {
         return out
     }
 
+    /// Those of `dropper_positions` that look for what's in front of them: dispensers, and droppers
+    /// where a data pack has them do more than vanilla's, `droppers_look`.
+    pub fn dispenser_positions(self) -> List<BlockPos> {
+        var out = List<BlockPos>()
+        if self.running_dispensers == 0 {
+            return out
+        }
+        let shared = self.env.copy() else return out
+        let Env { facts: f, .. } = shared.value
+        // By its name, as its tick tells a dropper from a dispenser.
+        let dropper: u32? = if droppers_look(self) { none } else { f.block_named(String("minecraft:dropper")) }
+        for i in self.running_at..self.running.len() {
+            let st = self.running[i]
+            if f.tick_class(st.kind) == "DispenserBlock" and some(st.kind) != dropper {
+                out.push(BlockPos { x: st.x, y: st.y, z: st.z })
+            }
+        }
+        return out
+    }
+
     /// Which of the block ticks still to run look for the level's entities, so that what was made
     /// before them is what they find, as vanilla adds each at once: a dispenser's or a dropper's,
     /// whose behaviors look in front of it (CAL-1397); a pressure plate's or a tripwire's, a
@@ -16651,6 +16676,21 @@ impl Level {
             return none
         }
         return some(m)
+    }
+
+    /// The link as stored, before finding a landing or building an exit. A gateway
+    /// without a link can take a traveler only in the End.
+    pub fn gateway_link(self, x: i32, y: i32, z: i32) -> (bool, BlockPos?)? {
+        let data = self.gateway_tag(x, y, z) else return none
+        let at = gateway_exit_of(data)
+        if at == none and not self.the_end { return none }
+        return some((gateway_exact(data), at))
+    }
+
+    /// A redirect may only use a chunk that's still present with its entities.
+    pub fn gateway_ready(self, at: (f64, f64, f64)) -> bool {
+        let pos = ChunkPos { x: i32.saturate(at.0.floor()) >> 4, z: i32.saturate(at.2.floor()) >> 4 }
+        return self.full(pos) and self.entities_are_in(pos.pack())
     }
 
     /// The columns the end gateway at x, y, z reads where it takes what goes into it, as least x
@@ -43404,10 +43444,14 @@ impl BlockLevel for Level {
         return true
     }
 
-    fn may_build(mut self, which: usize, x: f64, y: f64, z: f64, yaw: f32) -> bool {
+    fn build_checks(self) -> (bool, bool) {
+        return (self.construct_events, self.guards != none)
+    }
+
+    fn may_build(mut self, which: usize, x: f64, y: f64, z: f64, yaw: f32, blocks: own List<(BlockPos, u32)>) -> bool {
         self.built_told = none
-        if not self.spawn_events { return true }
-        match self.ask_make(i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()), BlockMakes.Built(which, (x, y, z), yaw)) {
+        if not self.spawn_events and not self.construct_events { return true }
+        match self.ask_make(i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()), BlockMakes.Built(which, (x, y, z), yaw, blocks)) {
             MakeAnswer.Refused => return false,
             MakeAnswer.Made(id, seed) => self.built_told = some((id, seed)),
             MakeAnswer.Unasked => {},
@@ -46440,6 +46484,15 @@ impl FeatureAccess for Level {
     }
 }
 
+/// A single use of a gateway, identified by both the traveler and the source.
+pub struct GatewayRedirect {
+    pub id: i32
+    pub uuid: (i64, i64)
+    pub entry: (i32, i32, i32)
+    pub link: (bool, BlockPos?)
+    pub at: (f64, f64, f64)
+}
+
 impl Gateways for Level {
     // `getBestOwnOrNeighbourSignal`: the best signal of the six about it, and a source's own,
     // `getOwnSignal`, which every block that has one gives as the most it gives a side.
@@ -46489,6 +46542,13 @@ impl Gateways for Level {
         }
         let t = self.tallest_block(BlockPos { x: e.x, y: e.y + 2, z: e.z }, 5)
         return GatewayExit.At((t.x, t.y + 1, t.z))
+    }
+
+    fn gateway_target(self, id: i32, uuid: (i64, i64), x: i32, y: i32, z: i32) -> GatewayTarget {
+        let trip = self.gateway_redirect else return GatewayTarget.Normal
+        if trip.id != id or trip.uuid != uuid or trip.entry != (x, y, z) { return GatewayTarget.Normal }
+        if self.gateway_link(x, y, z) != some(trip.link) or not self.gateway_ready(trip.at) { return GatewayTarget.Stop }
+        return GatewayTarget.At(trip.at)
     }
 
     fn gateways_allowed(self) -> bool {
@@ -46554,6 +46614,15 @@ impl CollisionBlocks for Level {
     fn ask_land(self, subject: LivingView, state: u32, at: (i32, i32, i32), distance: f64) -> f64? {
         let calls = self.plugin_combat else return some(distance)
         return calls.land(unsafe { u64(addr_of(self).addr()) }, subject, state, at, distance)
+    }
+
+    fn asks_mob_contact(self, kind: u32) -> bool {
+        return self.plugin_combat != none and self.mob_contact_types.has(kind)
+    }
+
+    fn allow_mob_contact(self, subject: LivingView, state: u32, at: (i32, i32, i32)) -> bool {
+        let calls = self.plugin_combat else return true
+        return calls.mob_contact(unsafe { u64(addr_of(self).addr()) }, subject, state, at)
     }
 
     fn claims_travel(self, kind: u32) -> bool {
@@ -52468,6 +52537,13 @@ impl Gateways for RoLevel {
         let cell: [u64; 1] = [self.addr]
         let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
         let out = lv.value.gateway_open(x, y, z)
+        unsafe { _ = lv.into_ptr() }
+        return out
+    }
+    fn gateway_target(self, id: i32, uuid: (i64, i64), x: i32, y: i32, z: i32) -> GatewayTarget {
+        let cell: [u64; 1] = [self.addr]
+        let lv = unsafe { cell.as_ptr().cast<*Level>().read().to_box() }
+        let out = lv.value.gateway_target(id, uuid, x, y, z)
         unsafe { _ = lv.into_ptr() }
         return out
     }

@@ -130,6 +130,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 | `entity_swing(entity, hand, kind, duration, to_self)` | 安排挥臂，不重置攻击强度。主手为 0，副手为 1。动作类型 0 表示无动作，1 表示挥击，2 表示刺击。时长以游戏刻为单位。设置 `to_self` 可让玩家本人也看到动作。在上一次挥臂的前半段，或玩家手中的物品禁止挥臂时，调用仍会成功，但不会挥臂。挥臂无法提前结束，因此时长较长的挥臂会在其前半段遮住该实体的其他挥臂。 | 目标不是生物、手或动作类型未知，或时长为负数时返回 `bad_argument`。`out_of_region`。 |
 | `projectile_hit_entity(projectile, target, use_point, at)` | 请求让弹射物命中另一个实体。触发 `projectile_hit` 前，服务器会再次检查两个实体、所在区块、区域及保护规则。取消命中会让弹射物穿过目标。如果弹射物在飞行中本来就无法命中该目标，则不会发生任何事，例如目标是物品或标记实体、其主人不能伤害的玩家，或弹射物是卡在方块中的箭、已造成过伤害的三叉戟。指定的点仅决定落地游戏事件的位置，不会移动弹射物或推进飞行。 | 非弹射物、命中自身或坐标无效时返回 `bad_argument`。世界不同或指定点在区域外时返回 `out_of_region`。 |
 | `entity_damage(entity, amount, source, attacker)` | 按服务器规则造成伤害，与 `/damage` 相同。`source` 是伤害类型，`attacker` 是本区域内的生物，没有攻击者时为空句柄。伤害不归功于任何玩家，但最近 100 个游戏刻内被玩家伤害过的生物仍计为该玩家的击杀。 | 伤害量为负或不是有限值、`source` 不是伤害类型，或攻击者是玩家或有主人的驯服动物时返回 `bad_argument`。`out_of_region`。 |
+| `entity_damage_with(entity, amount, source, context)` | 用 `DamageSource` 将命中加入队列。`damage_type` 是伤害类型句柄，`direct` 是直接造成伤害的实体，`attacker` 是攻击者，标志 512 表示有坐标。其他标志和 `reserved` 必须为零。传入最多 4096 字节的网络 NBT 复合标签。即使届时 `direct` 或 `attacker` 已不存在，命中仍然有效，例如雪球在自身命中之后。 API 1.128. | 来源、数值或长度无效时返回 `bad_argument`。NBT 无效时返回 `bad_layout`。可能返回 `out_of_region`。生物自己的回合内不可用。 |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | 将受击动画加入队列，不造成伤害或击退。每次调用指定一名观看者，或用 `none` 向所有追踪该实体的玩家显示。玩家不会追踪自己，因此要让受击玩家本人也看到，请启用 `to_self`。`yaw` 是攻击的来向，从正前方起顺时针计量，单位为度。它只会让受击玩家自己的视角倾斜，其他人在任何角度下看到的动画都相同。 | 实体不是生物或角度不是有限数值时返回 `bad_argument`。观看者已离开或已死亡时返回 `stale_handle`。实体或观看者在区域外时返回 `out_of_region`。 |
 | `entity_heal(entity, amount)` | 恢复生命值，不超过上限。 | 数值为负或不是有限值时返回 `bad_argument`。`out_of_region`。 |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | 施加状态效果。`duration` 以游戏刻为单位，-1 表示无限。`flags`：1 环境效果，2 显示粒子，4 显示图标。 | 持续时间为 0 或小于 -1、放大等级不在 0 到 255 之间，或使用其他标志时返回 `bad_argument`。`out_of_region`。 |
@@ -175,6 +176,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
+
+## 实体模板 {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` 最多可读取 64 KiB 的 SNBT，嵌套深度上限为 64 层。已有复合标签时可用 `EntityTemplate.from_nbt(ctx, tag)`。两个方法都会用字符串 `id` 查找实体类型。`id()` 返回完整名称，`nbt()` 返回一份新副本。模板可以留到下次调用时使用。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+位置在生成实体时指定。模板的根标签中不能有 `Pos`、`leash` 和 `RaidId`。`UUID`、`UUIDMost`、`UUIDLeast`、`Passengers`、`Riding` 和 `RootVehicle` 在所有层级都是保留字段，包括自定义数据内的字段。其他引用（例如主人、队伍或大脑记忆）会原样复制。
+
+`spawn` 会重新查找名称，并在区域中，或在拥有 `whole_world` 的服务器调用中执行 `entity_spawn`。它需要 `world_write`。只提供 ID 时会使用通常的生成默认值。解析时不会检查该类型能否被召唤。每个获准的请求都会预留一个新句柄。调用结束后，世界仍可能拒绝生成该实体。
 
 ## 展示实体与交互实体 {#displays-and-interactions}
 
@@ -239,6 +258,20 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 如果生物在下一回合不思考（例如带有 `NoAI`），或它所在的区块不运算实体，命令会被丢弃。`/tick freeze` 期间命令会等待。不是生物的实体返回 `unsupported`，末影龙和人体模型也是如此。其他区域中的生物返回 `out_of_region`。生物会选定哪些目标、`mob_attack` 能击中什么，都与[生物 AI](providers.md#mob-ai)相同。
 
 ## 生物装备 {#mob-equipment}
+
+`WornEquipment.read` 读取玩家以外的生物装备，也适用于盔甲架和人偶。在 live 实例中使用 `live`。每件物品都是独立的副本。`ItemEquipment.read` 会计入对物品堆的编辑。用 `ItemEquipment.defaults(ctx, id)` 查询新物品的默认值。没有指定槽位时，`preferred_slot()` 返回主手。示例统计匹配的修饰符数量，包括隐藏的修饰符。这个数量不代表护甲值。列表也包含不会生效的修饰符：属性和 ID 都相同时，后面的会取代前面的；已损坏的物品不会应用任何修饰符。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
 
 `MobEquipment.read(ctx, mob)` 获取生物已保存的装备和基础掉落概率快照。使用 `RegionCtx` 或 `ServerCtx`，后者需要 `whole_world` 权限。实体数据不得超过 1 MiB。玩家、盔甲架和假人不使用这种掉落判定。`occupied()` 按游戏顺序列出非空槽位，依次为双手、从脚到头的护甲、身体护甲和鞍。`item(ctx, slot)` 返回独立的物品副本或 `none`。
 

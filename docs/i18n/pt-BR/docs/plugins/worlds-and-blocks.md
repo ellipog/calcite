@@ -163,6 +163,12 @@ Estas chamadas rodam na instância global em qualquer mundo carregado, e mudam s
 
 Ao contrário da [borda virtual](virtual-objects.md#camera-and-border), a real barra e fere os jogadores.
 
+## Recursos do jogo {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Lista os recursos do jogo ativados em um mundo carregado. Use `calcite.worlds.game_features(ctx, world)` para ver se um experimento como `minecraft:minecart_improvements` está ativo. `has_feature` consulta os recursos do host. Os escopos e erros são os mesmos de `world_state`.
+
 ## Regras, tempo e clima {#rules-time-and-weather}
 
 Estas leem qualquer mundo carregado, de uma região ou da instância global, e não exigem nenhuma capacidade. Elas chegaram com a API 1.23.
@@ -384,6 +390,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 
 `Campfire.decode(ctx, bytes)` aceita um único composto salvo do tipo `minecraft:campfire` de até 1 MiB. `Items` pode estar ausente ou conter só as posições ocupadas. Cada pilha precisa de um `Slot` distinto do tipo byte de 0 a 3. Os valores ausentes em `CookingTimes` e `CookingTotalTimes` começam em zero. Só contam os quatro primeiros inteiros de cada vetor. Outro tipo de entidade de bloco resulta em `bad_argument`. Posições ou tempos malformados resultam em `bad_layout`. Os erros do bloco e dos itens são propagados.
 
+## Suportes de poções {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` lê de uma só vez os quatro contadores do menu na região atual ou no servidor com `whole_world`. O primeiro par mostra o tempo restante e a duração total em ticks. O segundo mostra as cargas restantes e o total fornecido no último abastecimento. Ainda pode haver combustível sem uso no espaço reservado a ele.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+Em `brew_start` o suporte já gastou uma carga. As alterações na duração proposta entram em vigor ao fim dos manipuladores. Em `brew` falta um tick, antes de qualquer reabastecimento nesse tick e do consumo do ingrediente.
+
+`BrewingStand.decode(bytes)` recebe uma única tag composta salva de `minecraft:brewing_stand` com até 1 MiB. Os valores ausentes de `ticks_left` (`BrewTime`), `total_ticks` (`total_brew_time`), `fuel` (`Fuel`) e `total_fuel` usam os padrões 0, 400, 0 e 20, respectivamente. Um suporte novo salva 0 nos dois totais até a primeira poção e a primeira recarga, então verifique-os antes de dividir. Um contador sem valor numérico gera `bad_layout`. Outra entidade de bloco gera `bad_argument`.
+
 ## Quando os blocos são definidos {#when-blocks-are-set}
 
 As escritas de uma chamada não são definidas enquanto ela roda. O host confere cada uma quando a chamada a faz e a guarda com a chamada. Só uma chamada que dá certo define os blocos dela: uma que retorna um erro, falha ou fica sem tempo não define nenhum, enquanto uma chamada anterior no mesmo passo ainda define os dela.
@@ -534,7 +559,7 @@ Algumas das flags que um plugin de regiões costuma ter, como caixas:
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-Uma caixa é consultada sobre o bloco que um jogador quebra ou coloca, com a outra metade dele, e não sobre o que vai junto. Uma que conserva placas, tochas ou trilhos deixa alguém cavar o bloco em que estão, o que os solta, e uma que conserva a grama baixa, a neve ou a água deixa construir dentro delas. Nomeie também aquilo sobre o que estão, ou cancele `"block_break"` e `"block_place"`. O que outro plugin faz de um bloco em `"block_place"` não é consultado de novo. Acender um creeper é `ACT_USE_ENTITY`, sobre o creeper, então `lighter` não impede isso.
+Uma caixa é consultada sobre o bloco que um jogador quebra ou coloca, com a outra metade dele, e não sobre o que vai junto. Uma que conserva placas, tochas ou trilhos deixa alguém cavar o bloco em que estão, o que os solta, e uma que conserva a grama baixa, a neve ou a água deixa construir dentro delas. Nomeie também aquilo sobre o que estão, ou cancele `"block_break"` e `"block_place"`. O que outro plugin faz de um bloco em `"block_place"` não é consultado de novo. Acender um creeper é `ACT_USE_ENTITY`, sobre o creeper, então `lighter` não impede isso. Golens e withers são a exceção: se uma caixa recusar a mudança de um bloco do padrão, ou o baú que um golem de cobre deixa, nada é construído e todos os blocos ficam.
 
 Pôr um item em uma moldura e girá-lo ali são a mesma ação, e montar um mob e alimentá-lo também. Uma caixa que impede `#minecraft:logs` de crescer deixa uma árvore sem tronco, então nomeie a muda para impedi-la inteira. Camas e âncoras de renascimento explodem sem uma entidade por trás, então só uma caixa com `all_but` ou sem `types` as impede.
 
