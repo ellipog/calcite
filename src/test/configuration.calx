@@ -315,7 +315,16 @@ fn joined(configuration: own Configuration) -> Rig {
 // `joined`, on a server with room for `max_players`.
 fn joined_with(configuration: own Configuration, max_players: i32) -> Rig {
     let net = Net.new()!
-    let server = new_server(Link.record(net), configuration, max_players)
+    var rig = at_hello(net, Link.record(net), configuration, max_players)
+    rig.tick(50)
+    check(rig.client.next()[..2], "2:")
+    rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
+    rig.client.state = State.Configuration
+    return rig
+}
+
+fn at_hello(net: Net, link: own Link, configuration: own Configuration, max_players: i32) -> Rig {
+    let server = new_server(link, configuration, max_players)
     let port = server.listen("127.0.0.1", 0)!
     let conn = net.connect("127.0.0.1", port)!
     var rig = Rig { net: net, server: server, client: Client { conn: conn, codec: Codec.new(), closed: false, state: State.Login }, others: [], now: 0, port: port, max_players: max_players }
@@ -323,11 +332,60 @@ fn joined_with(configuration: own Configuration, max_players: i32) -> Rig {
     let intention = ClientIntention { protocol_version: 779, host_name: "localhost", port: 25565, intention: ClientIntent.Login }
     rig.client.send(net, packet(intention, State.Handshake))
     rig.send(packet(ServerboundHello { name: "Steve", profile_id: Uuid.new(0, 0) }, State.Login))
-    rig.tick(50)
+    return rig
+}
+
+// A waking server can negotiate before the next tick, but only that tick
+// places the player in the world. Recording keeps ordinary packet timing.
+fn login_wake() {
+    let net = Net.new()!
+    var rig = at_hello(net, Link.live(net), plain(), 20)
+    assert(rig.server.begin_login_wake())
+    rig.server.prepare_waking_player(rig.now)
+    rig.settle()
     check(rig.client.next()[..2], "2:")
     rig.send(packet(ServerboundLoginAcknowledged {}, State.Login))
     rig.client.state = State.Configuration
-    return rig
+    opening(mut rig)
+    rig.send(config(ServerboundSelectKnownPacks { packs: [core()] }))
+    rig.server.prepare_waking_player(rig.now)
+    rig.settle()
+    for want in registry_data() {
+        check(rig.client.next(), want)
+    }
+    // A new player still needs the ordinary spawn search.
+    rig.tick(50)
+    check(rig.client.next(), "3:")
+    rig.client.state = State.Play
+    rig.send(config(ServerboundFinishConfiguration {}))
+    rig.server.prepare_waking_player(rig.now)
+    rig.settle()
+    check(rig.client.next(), "nothing")
+    rig.tick(50)
+    let login = "{clientbound_id(State.Play, "login")}:"
+    check(rig.client.next()[..login.len()], login)
+
+    let other = Net.new()!
+    var recording = at_hello(other, Link.record(other), plain(), 20)
+    assert(not recording.server.begin_login_wake())
+    recording.server.prepare_waking_player(recording.now)
+    recording.settle()
+    check(recording.client.next(), "nothing")
+    recording.tick(50)
+    check(recording.client.next()[..2], "2:")
+
+    // Two clients waiting together must both go through the ordinary tick.
+    let pair = Net.new()!
+    var busy = at_hello(pair, Link.live(pair), plain(), 20)
+    assert(busy.server.begin_login_wake())
+    let alex = busy.hello("Alex")
+    busy.server.prepare_waking_player(busy.now)
+    busy.settle()
+    check(busy.client.next(), "nothing")
+    check(busy.others[alex].next(), "nothing")
+    busy.tick(50)
+    check(busy.client.next()[..2], "2:")
+    check(busy.others[alex].next()[..2], "2:")
 }
 
 // The player as the configuration listener logs them: their name and UUID.
@@ -943,5 +1001,6 @@ pub fn main() {
     reloaded_registries()
     dropped_full_compression()
     duplicate_login()
+    login_wake()
     println("ok")
 }
