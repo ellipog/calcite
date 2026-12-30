@@ -258,6 +258,40 @@ fn ends_of(by: Marks) -> String {
 }
 
 /// `s` as a Calx string literal.
+fn java_name(name: String) -> String {
+    return name.replace("/", ".")
+}
+
+// A type as Java's errors have it, `java.lang.String[]` for `[Ljava/lang/String;`.
+fn java_type(desc: String) -> String {
+    if desc.starts_with("[") {
+        return "{java_type(desc[1..].copy())}[]"
+    }
+    return match desc {
+        "V" => "void",
+        "Z" => "boolean",
+        "B" => "byte",
+        "C" => "char",
+        "S" => "short",
+        "I" => "int",
+        "J" => "long",
+        "F" => "float",
+        "D" => "double",
+        _ => java_name(desc.trim_prefix("L").trim_suffix(";").copy()),
+    }
+}
+
+// A method that is not there, `a/B.name(I)V`, as Java's `NoSuchMethodError` has it. Any other text is as it was.
+fn as_java(what: String) -> String {
+    let open = what.find("(") else return what.copy()
+    let dot = what[..open].find_last(".") else return what.copy()
+    if what.contains(" ") or not what[..dot].contains("/") {
+        return what.copy()
+    }
+    let ok(sig) = signature(what[open..].copy()) else return what.copy()
+    return "'{java_type(sig.result)} {java_name(what[..dot].copy())}.{what[dot + 1..open]}({sig.params.map(|p| java_type(p)).join(", ")})'"
+}
+
 fn quoted(s: String) -> String {
     return "\"{escaped(s)}\""
 }
@@ -1235,7 +1269,7 @@ impl Writer {
                     let c = self.library_call(f, m.desc, [of])
                     self.give(s, c)
                 } else {
-                    let c = self.absent("{m.owner}.{m.name}", m.desc)
+                    let c = self.no_field(m, m.desc)
                     self.give(s, c)
                 }
             },
@@ -1249,7 +1283,7 @@ impl Writer {
                     let c = self.library_call(f, "V", args)
                     self.run(c, s.landing)
                 } else {
-                    let c = self.absent("{m.owner}.{m.name}", "V")
+                    let c = self.no_field(m, "V")
                     self.run(c, s.landing)
                 }
             },
@@ -1263,6 +1297,9 @@ impl Writer {
                 self.class_ready(has_it, s.landing)
                 if let place = self.p.field(m, true) {
                     self.give(s, plain_call("_vm.static_{letter(place.kind)}({place.at})"))
+                } else if self.p.is_gone_field(m) {
+                    let c = self.no_field(m, m.desc)
+                    self.give(s, c)
                 } else if let (f, by_name) = self.p.library_static(m) {
                     var args: List<String> = []
                     if by_name {
@@ -1271,7 +1308,7 @@ impl Writer {
                     let c = self.library_call(f, m.desc, args)
                     self.give(s, c)
                 } else {
-                    let c = self.absent("{m.owner}.{m.name}", m.desc)
+                    let c = self.no_field(m, m.desc)
                     self.give(s, c)
                 }
             },
@@ -1282,7 +1319,7 @@ impl Writer {
                 if let place = self.p.field(m, true) {
                     self.line("_vm.set_static_{letter(place.kind)}({place.at}, {value})")
                 } else {
-                    let c = self.absent("{m.owner}.{m.name}", "V")
+                    let c = self.no_field(m, "V")
                     self.run(c, s.landing)
                 }
             },
@@ -1605,8 +1642,18 @@ impl Writer {
         if self.p.nowhere.contains(owner) {
             return self.no_class(owner, desc)
         }
-        let what = if self.p.world.shared.is_empty() { name.copy() } else { shown_text(name) }
+        let what = as_java(if self.p.world.shared.is_empty() { name.copy() } else { shown_text(name) })
         return may_fail("{self.from_vm_as("absent", desc)}(mut _vm, {quoted(what)})")
+    }
+
+    // The use of a field the runtime does not have, with Java's words for one that is gone.
+    fn no_field(mut self, m: Member, desc: String) -> Call {
+        if self.p.nowhere.contains(m.owner) {
+            return self.no_class(m.owner, desc)
+        }
+        let owner = java_name(if self.p.world.shared.is_empty() { m.owner.copy() } else { shown_text(m.owner) })
+        let what = "Class {owner} does not have member field '{java_type(m.desc)} {m.name}'"
+        return may_fail("{self.from_vm_as("no_field", desc)}(mut _vm, {quoted(what)})")
     }
 
     // The use of a class that's nowhere, as Java has it.
@@ -3140,5 +3187,15 @@ fn widened(v: String, from: String, to: String) -> String {
         F => "f32.nearest({v})",
         D => if a == Kind.L { "f64.nearest({v})" } else { "f64({v})" },
         _ => v.copy(),
+    }
+}
+
+@test
+fn what_is_gone_is_said_as_java_says_it() {
+    assert(as_java("org/bukkit/World.hasSkylight()Z") == "'boolean org.bukkit.World.hasSkylight()'", "a method")
+    assert(as_java("org/bukkit/material/PoweredRail.<init>(IB)V") == "'void org.bukkit.material.PoweredRail.<init>(int, byte)'", "a constructor")
+    assert(as_java("a/B$C.of([Ljava/lang/String;[[J)La/B$C;") == "'a.B$C a.B$C.of(java.lang.String[], long[][])'", "lists and classes within others")
+    for other in ["a/B.run()V, which nothing here calls", "a call the converter doesn't know", "Locale.X"] {
+        assert(as_java(String(other)) == other, other)
     }
 }
