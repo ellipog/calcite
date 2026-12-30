@@ -13729,6 +13729,19 @@ fn attribute_act(attributes: mut Attributes, a: u32, m: JavaHashMap<String, Tag>
     return STATUS_OK
 }
 
+fn sets_health(m: JavaHashMap<String, Tag>) -> bool {
+    let Tag.Compound(patch) = m.find("patch")?.copy() ?? Tag.End else return false
+    return patch.contains("Health")
+}
+
+// With `resend_health` in a plugin's `attribute`, the player's client gets their health, food and experience once more in this tick,
+// though nothing of them changed.
+fn resends_health(con: mut Connection, m: JavaHashMap<String, Tag>) {
+    if int_or(m, "resend_health", 0) == 0 { return }
+    con.player.status.sent_health = -1.0f32
+    con.player.status.sent_xp = -1
+}
+
 // Who shoots what comes into a level next, with what, and how hard: `entity_shoot` (CAL-2835).
 struct ShotAsk {
     by: i32
@@ -58970,7 +58983,9 @@ impl Network {
                 return true
             },
             "attribute" => {
-                if let a = attribute_id(text_field(m, "attribute") ?? String()) { _ = attribute_act(mut con.player.attributes, a, m) }
+                if let a = attribute_id(text_field(m, "attribute") ?? String()) {
+                    if attribute_act(mut con.player.attributes, a, m) == STATUS_OK { resends_health(mut con, m) }
+                }
                 return true
             },
             _ => return false,
@@ -60119,7 +60134,10 @@ impl Network {
                 if let why = self.set_refused(picked, m) { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, why) }
                 match picked {
                     Picked.Entity(_, id) => self.plugin_entity_set(d, id, m),
-                    Picked.Player(slot) => self.plugin_player_set(slot, m),
+                    Picked.Player(slot) => {
+                        self.plugin_player_set(slot, m)
+                        if sets_health(m) and self.is_for_paper(plugin) { self.told_most_health(slot) }
+                    },
                 }
                 return done
             },
@@ -61545,6 +61563,21 @@ impl Network {
         self.put_conn(slot, con)
     }
 
+    // Whether the plugin `id` was made for Paper, on a server that follows it.
+    fn is_for_paper(self, id: String) -> bool {
+        let at = self.plugin_at(id) else return false
+        let d = self.driver.value else return false
+        return d.host.follows_paper and d.host.plugins[at].manifest.follows_paper
+    }
+
+    // On Paper a client hears of the most health within the call that sets the health, though that didn't change: recorded on 26.4.1
+    // (round 148, CAL-2835).
+    fn told_most_health(mut self, slot: usize) {
+        var con = self.take_conn(slot) else return
+        if player_alive(con) { self.send_most_health(mut con) }
+        self.put_conn(slot, con)
+    }
+
     // `plugin_player_set` of the player `con`, wherever they're held.
     fn set_on_player(mut self, con: mut Connection, m: JavaHashMap<String, Tag>) {
         var kept = kept_file(con)
@@ -61635,6 +61668,7 @@ impl Network {
             Picked.Player(slot) => {
                 var con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
                 came = attribute_act(mut con.player.attributes, a, m)
+                if came == STATUS_OK { resends_health(mut con, m) }
                 self.put_conn(slot, con)
             },
             Picked.Entity(_, id) => {
@@ -131229,6 +131263,11 @@ impl Network {
     // The client of the player `con` gets the most health they have, as a plugin scales it, and the
     // health they have of it (CAL-2835).
     fn send_own_health(mut self, con: mut Connection) {
+        self.send_most_health(mut con)
+        self.sync_health(mut con, true)
+    }
+
+    fn send_most_health(mut self, con: mut Connection) {
         let id = con.player.entity_id
         let health = attribute_id_str("max_health") ?? 0
         var most = con.player.attributes.syncable().filter(|s| s.attribute == health)
@@ -131236,7 +131275,18 @@ impl Network {
         if most.is_empty() { most.push(Snapshot { attribute: health, base: con.player.attributes.base(health), modifiers: List<Modifier>() }) }
         let packet = attributes_packet(id, own_attributes(con, most))
         self.send(mut con, packet, State.Play)
-        self.sync_health(mut con, true)
+        con.player.status.sent_most = some(player_maxes(con.player.attributes).0)
+    }
+
+    // Paper sends a client the most health its player has, and their health with it, in the tick it changed, whoever
+    // changed it. That's besides what any changed attribute sends: recorded on 26.4.1 (round 148, CAL-2835).
+    fn sync_most_health(mut self, con: mut Connection) {
+        let most = some(player_maxes(con.player.attributes).0)
+        if con.player.status.sent_most == most { return }
+        // Before their first tick nothing changed.
+        let is_new = con.player.status.sent_most == none
+        con.player.status.sent_most = most
+        if not is_new { self.send_own_health(mut con) }
     }
 
     // `doTick`: the player's own tick, `player_own_tick`, but for a spectator touching a chunk
@@ -131254,6 +131304,7 @@ impl Network {
         // `ClientboundSetHealthPacket` where their health or food changed, or their saturation
         // ran out or came back; `ClientboundSetExperiencePacket` where their experience did.
         self.sync_health(mut con)
+        if self.follows_paper() { self.sync_most_health(mut con) }
         self.record_criteria(mut con)
         if con.player.status.xp_total != con.player.status.sent_xp {
             let t = con.player.status.copy()
