@@ -49,7 +49,7 @@ Kallet gir `stale_handle` hvis entiteten ikke finnes, og `out_of_region` hvis de
 
 ## Tilgang til chunker og søk etter entiteter {#chunk-access-and-entity-queries}
 
-Fra API 1.154 sjekker `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` alle chunkene mellom de to hjørnene, med begge hjørnene inkludert. Omvendte grenser, mer enn 1024 chunker eller en chunk utenfor `i32`-området for blokkkoordinater gir `bad_argument`. Et utdatert verdenshåndtak gir `stale_handle`.
+Fra API 1.154 sjekker `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` alle chunkene mellom de to hjørnene, med begge hjørnene inkludert. Omvendte grenser, mer enn 1024 chunker eller en chunk utenfor `i32`-området for blokkkoordinater gir `bad_argument`. Et utdatert verdenshandle gir `stale_handle`.
 
 En region gir bare sann hvis den eier alle chunkene. Chunker lånt ut til dette kallet teller med. For et gyldig område gir serverkonteksten med `whole_world` sann. Global kontekst og live-kontekst gir usann. Resultatet sier ikke hvem som eier chunkene og garanterer verken at de er lastet inn, at du kan skrive eller at du har tilgang ved neste kall.
 
@@ -324,7 +324,7 @@ pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
 
 Oppgi posisjonen når du oppretter entiteten. Maler avviser `Pos`, `leash` og `RaidId` på rotnivå og reserverer `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` og `RootVehicle` på alle nivåer, også i egne data. Andre referanser, som en eier, et lag eller minnene i hjernen, kopieres som de er.
 
-`spawn` slår opp navnet på nytt og kaller `entity_spawn` i en region, eller på serveren med `whole_world`. Det krever `world_write`. Oppgir du bare en ID, brukes de vanlige standardverdiene. Innlesingen sjekker ikke om typen kan tilkalles. Hver forespørsel som godtas, reserverer et nytt håndtak. Verdenen kan fortsatt avvise opprettelsen etter kallet.
+`spawn` slår opp navnet på nytt og kaller `entity_spawn` i en region, eller på serveren med `whole_world`. Det krever `world_write`. Oppgir du bare en ID, brukes de vanlige standardverdiene. Innlesingen sjekker ikke om typen kan tilkalles. Hver forespørsel som godtas, reserverer et nytt handle. Verdenen kan fortsatt avvise opprettelsen etter kallet.
 
 ## Visnings- og interaksjonsentiteter {#displays-and-interactions}
 

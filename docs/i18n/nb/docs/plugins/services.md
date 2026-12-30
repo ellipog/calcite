@@ -178,7 +178,7 @@ Et kall til en eksportert tjeneste kommer som et `service`-kall med tjenestens h
 
 ## Kall til tjenester {#calling}
 
-Slå opp tjenesten når pluginen lastes. Følg senere endringer med `@on("service_change")` sammen med `GlobalCtx`, `events` og `messaging`. Sjekk både `plugin` og `name`. Varselet beskriver en registrering og gir ikke noe håndtak. Kall `service_lookup` med versjonskravet ditt for å finne gjeldende tjeneste.
+Slå opp tjenesten når pluginen lastes. Følg senere endringer med `@on("service_change")` sammen med `GlobalCtx`, `events` og `messaging`. Sjekk både `plugin` og `name`. Varselet beskriver en registrering og gir ikke noe handle. Kall `service_lookup` med versjonskravet ditt for å finne gjeldende tjeneste.
 
 Bruk `ServiceChange.read(e)` fra `calcite.services` for å hente leverandør, navn, versjon og årsak. Sjekk med `matches` før du kaller `lookup`. Ved omlasting søker `lookup` i de nye registreringene selv når du får beskjed om at den gamle er fjernet. Hvis tilbyderen ikke lenger tilbyr samme navn eller versjonen ikke passer, får du `not_found`. Håndter dette slik at tjeneren ikke teller det som en feil.
 

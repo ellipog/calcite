@@ -535,7 +535,7 @@ Planen ändrar inget i inventariet. Utan ändringar returnerar `transaction()` v
 
 ### Kontrollera ett byte {#checking-a-trade}
 
-Använd `stock` på den aktuella planen. Om tre matchande staplar har 5, 2 och 5 smaragder listar `slots` platsnummer och antal i vald ordning. Med fem i exempelstapeln innehåller `exact` numren på den första och tredje platsen. `units` är 12.
+Använd `stock` på den aktuella planen. Om tre matchande staplar har 5, 2 och 5 smaragder listar `slots` platsnummer och antal i vald ordning. Med ett prov på fem innehåller `exact` numren på den första och tredje platsen. `units` är 12.
 
 Bytet kostar sju smaragder och ett äpple. `quote` provar upp till 36 kostnader i ordning innan den försöker placera upp till 36 belöningar. Varje par anger antalet. Noll hoppar över raden.
 

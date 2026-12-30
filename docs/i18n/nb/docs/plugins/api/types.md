@@ -1953,7 +1953,7 @@ Tiden, været og innstillingene i en innlastet verden. 48 byte, justert til 8 by
 | --- | --- | --- | --- |
 | `time` | `i64` | 0 | Hvor mange tick klokken har gått, 0 uten klokke. |
 | `day` | `i64` | 8 | Antall dager i `time`, 0 der `day_length` er 0. |
-| `dimension_type` | `u64` | 16 | `registry_entry`-håndtaket til dimensjonstypen. |
+| `dimension_type` | `u64` | 16 | `registry_entry`-handlet til dimensjonstypen. |
 | `day_length` | `u32` | 24 | Antall tick i en dag på klokken, 24000 for vanillas klokke i Oververdenen, 0 for en klokke uten dager. |
 | `moon_phase` | `u32` | 28 | 0 fullmåne, 1 minkende måne, 2 siste kvarter, 3 minkende månesigd, 4 nymåne, 5 voksende månesigd, 6 første kvarter, 7 voksende måne. |
 | `difficulty` | `u32` | 32 | 0 fredelig, 1 lett, 2 normal, 3 vanskelig. |
@@ -1992,7 +1992,7 @@ En ventende oppgave fra programtillegget som kaller. 56 byte, justert til 8 byte
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |
-| `task` | `u64` | 0 | Oppgavens håndtak. |
+| `task` | `u64` | 0 | Oppgavens handle. |
 | `delay` | `u32` | 8 | Tikk til kjøring, 0 når tiden er inne. |
 | `period` | `u32` | 12 | Tikk mellom kjøringer, 0 for én kjøring. |
 | `callback` | `u32` | 16 | Nummeret til tilbakekallet. |
@@ -2029,7 +2029,7 @@ En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |
-| `world` | `u64` | 0 | Håndtaket til verdenen der raidets ID gjelder. |
+| `world` | `u64` | 0 | Handlet til verdenen der raidets ID gjelder. |
 | `raid` | `i32` | 8 | Raidets ID. Sjekk `raid_status` først, siden null også kan være en ID. |
 | `wave` | `i32` | 12 | Bølgen angriperen ble med i, eller null utenfor et raid. |
 | `raid_status` | `u32` | 16 | En `LiveRaidStatus`. Er `none` hvis ingen raid regner med denne angriperen. |
@@ -2043,7 +2043,7 @@ Tilstand, biom og klima for én innlastet blokk. 24 byte, justert til 8 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |
-| `biome` | `u64` | 0 | Håndtaket til registeroppføringen for biomet som er fastsatt akkurat ved denne blokken. |
+| `biome` | `u64` | 0 | Handlet til registeroppføringen for biomet som er fastsatt akkurat ved denne blokken. |
 | `temperature` | `f32` | 8 | Temperaturen etter biomets justering og høydejusteringen ut fra havnivået i denne verdenen. |
 | `downfall` | `f32` | 12 | Nedbørsverdien for samme biom, uavhengig av været nå. |
 | `state` | `u32` | 16 | Blokktilstandens ID ved kjøring. |
