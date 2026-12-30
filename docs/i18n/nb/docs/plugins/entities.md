@@ -296,7 +296,7 @@ Disse er for alle entiteter:
 | `hit` | Får en pil, noe kastet, en ildkule eller en fiskekrok til å treffe en entitet, som om den hadde fløyet inn i den. | `entity`, og `at`, hvor den treffes, tre tall, der prosjektilet er om den utelates. |
 | `pull` | Drar det en fiskekrok har fanget, mot den som kastet den ut. Avvises om den ikke har fanget noe. | |
 | `retrieve` | Får den som kastet ut en fiskekrok, til å dra den inn. Svarer med `wear`, hvor mye det ville slitt på stangen, som ikke slites av det. | `hand`, hånden med stangen, 0 hovedhånden og 1 den andre, 0 om den utelates. |
-| `explode` | Får en gruvevogn med TNT til å eksplodere med en gang. | `power`, hvor kraftig eksplosjonen er, 4 om den utelates. |
+| `explode` | Får en gruvevogn med TNT til å eksplodere med en gang. | `power`, hvor kraftig eksplosjonen er, 4 om den utelates. Eller `speed` i blokker per tick, for eksplosjonen vognen selv lager når den treffer noe så fort. |
 | `sleep`, `wake` | Får en landsbyboer til å legge seg i en seng, eller stå opp. Svarer `slept` eller `woken`. | `pos`, sengens blokk. |
 | `drink` | Får en heks til å drikke en trylledrikk. | `item`. |
 | `swallow`, `ignite_cube` | Får en svovelkube til å svelge en gjenstand, eller tenner blokken den bærer. Svarer `did`. | `item`, eller `soon`, 1 for kort lunte. |

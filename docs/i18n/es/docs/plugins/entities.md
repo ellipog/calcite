@@ -296,7 +296,7 @@ Estas son para cualquier entidad:
 | `hit` | Hace que una flecha, algo lanzado, una bola de fuego o un anzuelo golpee a una entidad, como si hubiera volado contra ella. | `entity`, y `at`, dónde la golpea, tres números, donde está el proyectil si se omite. |
 | `pull` | Tira de lo que ha enganchado un anzuelo hacia quien lo lanzó. Se rechaza si no ha enganchado nada. | |
 | `retrieve` | Hace que quien lanzó un anzuelo lo recoja. Responde `wear`, cuánto gastaría eso la caña, que no se gasta por ello. | `hand`, la mano con la caña, 0 principal y 1 secundaria, 0 si se omite. |
-| `explode` | Hace que una vagoneta con dinamita explote al instante. | `power`, la fuerza de la explosión, 4 si se omite. |
+| `explode` | Hace que una vagoneta con dinamita explote al instante. | `power`, la fuerza de la explosión, 4 si se omite. O `speed`, en bloques por tick, para la explosión que hace la propia vagoneta al chocar a esa velocidad. |
 | `sleep`, `wake` | Hace que un aldeano se acueste en una cama o se levante. Devuelve `slept` o `woken`. | `pos`, el bloque de la cama. |
 | `drink` | Hace que una bruja beba una poción. | `item`. |
 | `swallow`, `ignite_cube` | Hace que un cubo de azufre trague un objeto, o enciende el bloque que lleva. Devuelve `did`. | `item`, o `soon`, 1 para una mecha corta. |

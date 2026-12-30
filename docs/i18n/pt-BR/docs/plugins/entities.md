@@ -296,7 +296,7 @@ Estas são para qualquer entidade:
 | `hit` | Faz uma flecha, algo arremessado, uma bola de fogo ou um anzol acertar uma entidade, como se tivesse voado até ela. | `entity`, e `at`, onde ela é acertada, três números, onde o projétil está se omitido. |
 | `pull` | Puxa o que um anzol fisgou para perto de quem o lançou. É recusado se não fisgou nada. | |
 | `retrieve` | Faz quem lançou um anzol recolhê-lo. Responde `wear`, quanto isso gastaria a vara, que não é gasta por isso. | `hand`, a mão com a vara, 0 principal e 1 secundária, 0 se omitido. |
-| `explode` | Faz um carrinho com dinamite explodir na hora. | `power`, a força da explosão, 4 se omitido. |
+| `explode` | Faz um carrinho com dinamite explodir na hora. | `power`, a força da explosão, 4 se omitido. Ou `speed`, em blocos por tick, para a explosão que o próprio carrinho faz ao bater em algo nessa velocidade. |
 | `sleep`, `wake` | Faz um aldeão se deitar em uma cama ou se levantar. Responde `slept` ou `woken`. | `pos`, o bloco da cama. |
 | `drink` | Faz uma bruxa beber uma poção. | `item`. |
 | `swallow`, `ignite_cube` | Faz um cubo de enxofre engolir um item, ou acende o bloco que ele carrega. Responde `did`. | `item`, ou `soon`, 1 para um pavio curto. |

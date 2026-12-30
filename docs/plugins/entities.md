@@ -296,7 +296,7 @@ These are for any entity:
 | `hit` | Has an arrow, something thrown, a fireball or a fishing hook hit an entity, as if it had flown into it. | `entity`, and `at`, where it's hit, three numbers, where the projectile is if left out. |
 | `pull` | Pulls what a fishing hook has caught toward whoever cast it. Refused if it has caught nothing. | |
 | `retrieve` | Has whoever cast a fishing hook reel it in. Answers `wear`, how much that would wear the rod, which isn't worn by it. | `hand`, the hand with the rod, 0 main and 1 off, 0 if left out. |
-| `explode` | Has a minecart with TNT blow up at once. | `power`, how strong the blast is, 4 if left out. |
+| `explode` | Has a minecart with TNT blow up at once. | `power`, how strong the blast is, 4 if left out. Or `speed` in blocks per tick, for the blast the cart itself makes when it hits something that fast. |
 | `sleep`, `wake` | Has a villager lie down in a bed, or get up. Answers `slept` or `woken`. | `pos`, the bed's block. |
 | `drink` | Has a witch drink a potion. | `item`. |
 | `swallow`, `ignite_cube` | Has a sulfur cube swallow an item, or lights the block it holds. Answers `did`. | `item`, or `soon`, 1 for a short fuse. |

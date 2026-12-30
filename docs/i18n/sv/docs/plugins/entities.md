@@ -296,7 +296,7 @@ De här är för alla entiteter:
 | `hit` | Får en pil, något kastat, ett eldklot eller en fiskekrok att träffa en entitet, som om den hade flugit in i den. | `entity`, och `at`, var den träffas, tre tal, där projektilen är om den utelämnas. |
 | `pull` | Drar det en fiskekrok har fångat mot den som kastade ut den. Avvisas om den inte har fångat något. | |
 | `retrieve` | Får den som kastade ut en fiskekrok att dra in den. Svarar med `wear`, hur mycket det skulle slita på spöet, som inte slits av det. | `hand`, handen med spöet, 0 huvudhanden och 1 den andra, 0 om den utelämnas. |
-| `explode` | Får en gruvvagn med TNT att explodera direkt. | `power`, hur kraftig explosionen är, 4 om den utelämnas. |
+| `explode` | Får en gruvvagn med TNT att explodera direkt. | `power`, hur kraftig explosionen är, 4 om den utelämnas. Eller `speed` i block per tick, för den explosion vagnen själv gör när den kör in i något så fort. |
 | `sleep`, `wake` | Får en bybo att lägga sig i en säng, eller stiga upp. Svarar `slept` eller `woken`. | `pos`, sängens block. |
 | `drink` | Får en häxa att dricka en brygd. | `item`. |
 | `swallow`, `ignite_cube` | Får en svavelkub att svälja ett föremål, eller tänder blocket den bär. Svarar `did`. | `item`, eller `soon`, 1 för en kort stubin. |

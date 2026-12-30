@@ -296,7 +296,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `hit` | 让箭、投掷物、火球或浮漂击中一个实体，如同它飞撞上去一样。 | `entity`，以及击中的位置 `at`（三个数字），省略时为弹射物所在的位置。 |
 | `pull` | 把浮漂钩住的东西拉向抛竿的人。没有钩住东西时会被拒绝。 | |
 | `retrieve` | 让抛竿的人收回浮漂。以 `wear` 回答这会让钓鱼竿磨损多少，但鱼竿不会因此磨损。 | `hand`，拿着鱼竿的手，0 为主手，1 为副手，省略时为 0。 |
-| `explode` | 让 TNT 矿车立即爆炸。 | `power`，爆炸的强度，省略时为 4。 |
+| `explode` | 让 TNT 矿车立即爆炸。 | `power`，爆炸的强度，省略时为 4。或者 `speed`，单位为每刻方块数，爆炸与矿车自身以该速度撞上东西时相同。 |
 | `sleep`, `wake` | 让村民躺到床上，或起床。返回 `slept` 或 `woken`。 | `pos`，床的方块。 |
 | `drink` | 让女巫喝下药水。 | `item`。 |
 | `swallow`, `ignite_cube` | 让硫磺怪吞下物品，或点燃它带着的方块。返回 `did`。 | `item`，或 `soon`，1 表示短引信。 |

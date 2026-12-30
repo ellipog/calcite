@@ -296,7 +296,7 @@ Diese gelten für jede Entität:
 | `hit` | Lässt einen Pfeil, etwas Geworfenes, einen Feuerball oder einen Angelhaken eine Entity treffen, als wäre er in sie hineingeflogen. | `entity` und `at`, wo sie getroffen wird, drei Zahlen, ohne Angabe dort, wo das Geschoss ist. |
 | `pull` | Zieht, was ein Angelhaken gefangen hat, zu dem hin, der ihn ausgeworfen hat. Wird abgelehnt, wenn er nichts gefangen hat. | |
 | `retrieve` | Lässt den, der einen Angelhaken ausgeworfen hat, ihn einholen. Antwortet mit `wear`, wie sehr das die Angel abnutzen würde, die davon nicht abgenutzt wird. | `hand`, die Hand mit der Angel, 0 Haupthand und 1 Zweithand, ohne Angabe 0. |
-| `explode` | Lässt eine TNT-Lore sofort explodieren. | `power`, wie stark die Explosion ist, ohne Angabe 4. |
+| `explode` | Lässt eine TNT-Lore sofort explodieren. | `power`, wie stark die Explosion ist, ohne Angabe 4. Oder `speed` in Blöcken pro Tick für die Explosion, die die Lore selbst macht, wenn sie so schnell auf etwas prallt. |
 | `sleep`, `wake` | Lässt einen Dorfbewohner sich in ein Bett legen oder aufstehen. Antwortet mit `slept` oder `woken`. | `pos`, der Block des Betts. |
 | `drink` | Lässt eine Hexe einen Trank trinken. | `item`. |
 | `swallow`, `ignite_cube` | Lässt einen Schwefelwürfel einen Gegenstand verschlucken oder zündet den Block an, den er hält. Antwortet mit `did`. | `item` oder `soon`, 1 für eine kurze Zündschnur. |

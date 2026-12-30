@@ -296,7 +296,7 @@ Te dotyczą każdego bytu:
 | `hit` | Sprawia, że strzała, coś rzuconego, kula ognia lub haczyk wędki trafia w byt, jakby w niego wleciał. | `entity` i `at`, czyli miejsce trafienia, trzy liczby, domyślnie tam, gdzie jest pocisk. |
 | `pull` | Przyciąga to, co złapał haczyk wędki, do tego, kto go zarzucił. Odrzucane, jeśli nic nie złapał. | |
 | `retrieve` | Sprawia, że ten, kto zarzucił haczyk wędki, go zwija. Odpowiada `wear`, czyli jak bardzo zużyłoby to wędkę, która się przez to nie zużywa. | `hand`, czyli ręka z wędką, 0 główna i 1 druga, domyślnie 0. |
-| `explode` | Wysadza od razu wagonik z TNT. | `power`, czyli siła wybuchu, domyślnie 4. |
+| `explode` | Wysadza od razu wagonik z TNT. | `power`, czyli siła wybuchu, domyślnie 4. Albo `speed` w blokach na tick: wtedy wybuch jest taki, jaki sam wagonik powoduje, gdy uderzy w coś z tą prędkością. |
 | `sleep`, `wake` | Kładzie osadnika do łóżka lub go budzi. Odpowiada `slept` lub `woken`. | `pos`, czyli blok łóżka. |
 | `drink` | Sprawia, że czarownica pije miksturę. | `item`. |
 | `swallow`, `ignite_cube` | Sprawia, że kostka siarki połyka przedmiot, lub zapala trzymany przez nią blok. Odpowiada `did`. | `item` lub `soon`, 1 dla krótkiego lontu. |
