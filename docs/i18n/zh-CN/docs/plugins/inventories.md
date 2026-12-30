@@ -693,7 +693,7 @@ pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
 
 调用成功只表示请求已排队。命令执行失败、返回失败响应或未识别出命令时，请求会被丢弃。`item_drop` 和 `entity_spawn` 都必须允许丢出。任一事件否决或来源槽位发生变化时，本次操作不会扣除物品。调用之后，如果执行者移动了位置，更换了世界、游戏模式或选中的槽位，或者打开或关闭了菜单，即使是同一命令造成的，也不会扣除。丢出被拒绝时，执行者只会看到命令失败，看不到命令的任何回复，但命令的其他更改仍然有效。修改准备丢出的数量只会改变实际出现在世界中的数量。
 
-在区域内订阅 `player_drop_result`，需要 `events` 和 `world_write`。用 `DropResult.read(e)` 查看 `.reason`、`.slot`、`.removed`、`.emitted` 和 `.entity`。为 `request` 选择正数以匹配结果。插件重新加载或玩家会话结束后，可能收不到结果。事件预算耗尽时，服务器也可能跳过结果通知。使用同一编号重试可能导致重复丢出物品。
+在区域内订阅 `player_drop_result`，需要 `events` 和 `world_write`。用 `DropResult.read(e)` 查看 `.reason`、`.slot`、`.removed`、`.emitted` 和 `.entity`。原因为 `Dropped`、`Denied` 或 `Changed`；如果 `item_drop` 的处理程序将 `spawns` 设为 false，则为 `Other("vanished")`：物品堆已从物品栏中消失，且没有物品出现。为 `request` 选择正数以匹配结果。插件重新加载或玩家会话结束后，可能收不到结果。事件预算耗尽时，服务器也可能跳过结果通知。使用同一编号重试可能导致重复丢出物品。
 
 ## 在任何容器上打开菜单 {#menus-over-anything}
 

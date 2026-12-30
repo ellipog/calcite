@@ -2,7 +2,9 @@
 /// its `item_drop` told of, with what a handler gave it, also where the stack vanishes, and leaves none behind for the
 /// next drop. Minecarts and boats that stand in one another are met, `vehicle_meet`, though nothing's pushed, and a
 /// refusal keeps two carts together. In a pile of cows, one that doesn't collide isn't counted, and two that a plugin
-/// excepts don't count each other. On native and wasm guests.
+/// excepts don't count each other. As a pig is hurt by cramming, a plugin can take another away, and the hurt one still
+/// goes through all it pushes. A hopper, and a minecart with one, takes in no item a plugin keeps from it, and of the
+/// others what fits, `hopper_pickup`. On native and wasm guests.
 module test.plugin_asked_crowds
 
 import plugin.loader.{Notice}
@@ -32,6 +34,8 @@ pub struct Crowds {
     arriving: Arriving
     came: Came
     met: Met
+    crammed: Crammed
+    sucked: Sucked
 }
 
 fn near(ctx: ServerCtx, p: Player, kind: str) -> List<EntitySnapshot> ! AbiError {
@@ -115,6 +119,29 @@ pub fn met(ctx: RegionCtx, e: Event) ! AbiError {
     let (one, two) = (try kind_of(ctx, e.entity("entity")!), try kind_of(ctx, other))
     try ctx.log(LOG_LEVEL_INFO, "met {one} {two}")
     if one == "chest_minecart" or two == "chest_minecart" { try Event.cancel(ctx, true) }
+}
+
+// Takes another pig out of the heap in the middle of the hurt one's turn.
+@on("entity_damage")
+pub fn crammed(ctx: RegionCtx, e: Event) ! AbiError {
+    if (try ctx.id_name(RegistryEntry { raw: e.get<u64>("source")! })) != "minecraft:cramming" { return }
+    let hurt = e.entity("entity")!
+    if (try kind_of(ctx, hurt)) != "pig" { return }
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let pigs = (try ctx.entity_snapshot(hurt)).kind
+    let all = try ctx.entities_in_box(world, BlockBox { min_x: 7, min_y: -61, min_z: 7, max_x: 10, max_y: -56, max_z: 10 })
+    let other = all.find(|s| s.kind == pigs and s.entity != hurt.raw) else return
+    try ctx.entity_remove(Entity { raw: other.entity })
+    try ctx.log(LOG_LEVEL_INFO, "crammed")
+}
+
+// Emeralds are kept from hoppers.
+@on("hopper_pickup")
+pub fn sucked(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -5 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -6 }
+    try ctx.log(LOG_LEVEL_INFO, "sucked {id.trim_prefix("minecraft:")} {if e.entity("minecart") == none { "hopper" } else { "cart" }}")
+    if id == "minecraft:emerald" { try Event.cancel(ctx, true) }
 }
 "#
 
@@ -240,6 +267,47 @@ fn cows(rig: mut Rig, steve: usize) {
     rig.tick_n(2)
 }
 
+// Pigs in a heap, each a little beside the next, so whoever is hurt by it has some to push after. With the server's own
+// check that none of those is gone meanwhile.
+fn pigs(rig: mut Rig) {
+    rig.server.check_entities(true)
+    rig.console("gamerule max_entity_cramming 8")
+    for i in 0..40 { rig.console_fast("summon pig 8.{3 + i % 5} -60 8.{3 + i / 5 % 5} \{NoAI:1b,Silent:1b\}") }
+    _ = heard(mut rig)
+    rig.tick_n(6)
+    let hits = heard(mut rig).filter(|l| l == "crammed").len()
+    let left = rig.server.mob_rows_for_test(0).len()
+    assert(hits > 0 and left < 40 and left + hits >= 40, "{hits} pigs were hurt, and {left} of 40 are left")
+    assert(passes(mut rig, String("if entity @e[type=pig,nbt=\{Health:4.0f\}]")), "no pig was hurt")
+    rig.server.check_entities(false)
+    rig.console("gamerule max_entity_cramming 0")
+    rig.console("kill @e[type=pig]")
+    rig.tick_n(2)
+}
+
+fn hoppers(rig: mut Rig) {
+    // The first has room for four more gold ingots alone, the second a free slot, but for no emerald.
+    let stone = [0, 1, 2, 3].map(|k| "\{Slot:{k}b,id:\"minecraft:stone\",count:64\}").join(",")
+    for (x, more) in [(10, ",\{Slot:4b,id:\"minecraft:gold_ingot\",count:60\}"), (14, "")] {
+        rig.console("setblock {x} -60 0 minecraft:hopper[facing=down]\{Items:[{stone}{more}]\}")
+        rig.console("summon hopper_minecart {x}.5 -60 8.5 \{Items:[{stone}{more}]\}")
+        let item = if x == 10 { "gold_ingot\",count:7" } else { "emerald\",count:5" }
+        for z in [0, 8] { rig.console("summon item {x}.5 -59 {z}.5 \{Item:\{id:\"minecraft:{item}\},Tags:[at{x}_{z}]\}") }
+    }
+    _ = heard(mut rig)
+    rig.tick_n(30)
+    let all = heard(mut rig)
+    for what in ["gold_ingot hopper", "gold_ingot cart", "emerald hopper", "emerald cart"] { assert(all.contains("sucked {what}"), "{what} wasn't asked about: {all}") }
+    for (z, who) in [(0, "block 10 -60 0"), (8, "entity @e[type=hopper_minecart,x=10.5,y=-60,z=8.5,distance=..1,limit=1]")] {
+        assert(passes(mut rig, "if data {who} \{Items:[\{Slot:4b,count:64\}]\}"), "{who}: what fits isn't in it")
+        assert(passes(mut rig, "if entity @e[tag=at10_{z},nbt=\{Item:\{count:3\}\}]"), "{who}: the rest isn't there")
+        assert(passes(mut rig, "if entity @e[tag=at14_{z},nbt=\{Item:\{count:5\}\}]"), "{who}: the emeralds beside it")
+    }
+    rig.console("kill @e[type=!player]")
+    rig.console("fill 10 -60 0 14 -60 0 air")
+    rig.tick_n(2)
+}
+
 fn exercise(dir: String, wasm: bool) {
     let (vanilla, host) = load_vanilla_data_for(plugin_host(dir.copy(), [String("crowds")], wasm: wasm))
     let net = Net.new()!
@@ -259,6 +327,8 @@ fn exercise(dir: String, wasm: bool) {
     drops(mut rig, steve)
     vehicles(mut rig)
     cows(mut rig, steve)
+    pigs(mut rig)
+    hoppers(mut rig)
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }

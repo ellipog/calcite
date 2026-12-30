@@ -693,7 +693,7 @@ Use `drop_slot` or `drop_equipment` for other slots. Slots 9 to 35 hold the rest
 
 A successful call only queues the drop. A failed command, a failure reply or an unknown command discards it. Both `item_drop` and `entity_spawn` must allow the drop. A veto or a change to the source prevents removal. So does a sender who has moved, changed world, game mode or selected slot, or opened or closed a menu since the call, also where the same command did it. The sender of a command whose drop is refused sees that it failed and none of its replies, but its other changes stand. Editing the offered count changes only how many items appear in the world.
 
-Subscribe to `player_drop_result` in the region with `events` and `world_write`. Use `DropResult.read(e)` to check `.reason`, `.slot`, `.removed`, `.emitted` and `.entity`. Choose a positive `request` number to match the result. A plugin reload or a lost player session can prevent delivery. The server can also skip the result when the event budget runs out. Retrying with the same number can drop items twice.
+Subscribe to `player_drop_result` in the region with `events` and `world_write`. Use `DropResult.read(e)` to check `.reason`, `.slot`, `.removed`, `.emitted` and `.entity`. The reason is `Dropped`, `Denied`, `Changed`, or `Other("vanished")` where a handler of `item_drop` set `spawns` to false: the stack has left the inventory and no item appeared. Choose a positive `request` number to match the result. A plugin reload or a lost player session can prevent delivery. The server can also skip the result when the event budget runs out. Retrying with the same number can drop items twice.
 
 ## Menus over anything
 
