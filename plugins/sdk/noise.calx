@@ -1,0 +1,473 @@
+/// Perlin and simplex noise: values that change smoothly from one point to the next, for hills, caves and
+/// ore veins. A seed always draws the same field, by rules that don't change, so new chunks fit the ones a
+/// world already has. All of it runs inside the plugin and uses none of the server's random numbers.
+///
+/// Worlds depend on every bit of these values. Keep the order of the draws and of each sum here, since
+/// another order rounds differently.
+module noise
+
+import calcite.{AbiError, STATUS_BAD_ARGUMENT}
+
+// An f64 can't hold a frequency doubled more often than this.
+const MOST_LAYERS: i32 = 1024
+
+// Perlin's standard permutation for fields without a seed. See also
+// https://github.com/stegu/perlin-noise/blob/master/src/noise1234.c
+const UNSEEDED: [u8; 256] = [
+    151, 160, 137, 91, 90, 15, 131, 13, 201, 95, 96, 53, 194, 233, 7, 225, 140, 36, 103, 30, 69, 142, 8, 99, 37, 240, 21, 10, 23, 190, 6, 148,
+    247, 120, 234, 75, 0, 26, 197, 62, 94, 252, 219, 203, 117, 35, 11, 32, 57, 177, 33, 88, 237, 149, 56, 87, 174, 20, 125, 136, 171, 168, 68, 175,
+    74, 165, 71, 134, 139, 48, 27, 166, 77, 146, 158, 231, 83, 111, 229, 122, 60, 211, 133, 230, 220, 105, 92, 41, 55, 46, 245, 40, 244, 102, 143, 54,
+    65, 25, 63, 161, 1, 216, 80, 73, 209, 76, 132, 187, 208, 89, 18, 169, 200, 196, 135, 130, 116, 188, 159, 86, 164, 100, 109, 198, 173, 186, 3, 64,
+    52, 217, 226, 250, 124, 123, 5, 202, 38, 147, 118, 126, 255, 82, 85, 212, 207, 206, 59, 227, 47, 16, 58, 17, 182, 189, 28, 42, 223, 183, 170, 213,
+    119, 248, 152, 2, 44, 154, 163, 70, 221, 153, 101, 155, 167, 43, 172, 9, 129, 22, 39, 253, 19, 98, 108, 110, 79, 113, 224, 232, 178, 185, 112, 104,
+    218, 246, 97, 228, 251, 34, 242, 193, 238, 210, 144, 12, 191, 179, 162, 241, 81, 51, 145, 235, 249, 14, 239, 107, 49, 192, 214, 31, 181, 199, 106, 157,
+    184, 84, 204, 176, 115, 121, 50, 45, 127, 4, 150, 254, 138, 236, 205, 93, 222, 114, 67, 29, 24, 72, 243, 141, 128, 195, 78, 66, 215, 61, 156, 180,
+]
+
+// Which of a cube's twelve edges each of sixteen numbers stands for. Four edges come up twice.
+const EDGES: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 9, 1, 11]
+
+/// What a seed stands for: the 48-bit steps of vanilla's legacy random source. Build several fields from
+/// one of these, and each goes on where the last one stopped.
+pub struct LegacyRandom {
+    state: u64
+}
+
+impl LegacyRandom {
+    pub fn seeded(seed: i64) -> LegacyRandom {
+        return LegacyRandom { state: (u64.wrap(seed) ^ 0x5DEECE66D) & 0xFFFFFFFFFFFF }
+    }
+
+    fn next(mut self, bits: u32) -> u64 {
+        self.state = self.state.wrapping_mul(0x5DEECE66D).wrapping_add(11) & 0xFFFFFFFFFFFF
+        return self.state >> (48 - bits)
+    }
+
+    // From 0 to `bound` - 1. A number from the last, incomplete run of `bound` is drawn again.
+    fn below(mut self, bound: u64) -> usize {
+        var drawn = self.next(31)
+        if bound & (bound - 1) == 0 { return usize.wrap((bound * drawn) >> 31) }
+        while drawn - drawn % bound + bound > 0x80000000 { drawn = self.next(31) }
+        return usize.wrap(drawn % bound)
+    }
+
+    // From 0 to 256.
+    fn offset(mut self) -> f64 {
+        let high = self.next(26) << 27
+        return f64.nearest(high + self.next(27)) / 9007199254740992.0 * 256.0
+    }
+}
+
+// The cell a coordinate falls in. A negative whole number is the far end of the cell below it.
+fn cell_of(n: f64) -> i32 {
+    let cut = i32.saturate(n)
+    return if n >= 0.0 { cut } else { cut.wrapping_sub(1) }
+}
+
+// `x`, `y` and `z` along one of a cube's twelve edges. Every four numbers leave out z, then y, then x,
+// and the low bits turn the other two around.
+fn along(edge: usize, x: f64, y: f64, z: f64) -> f64 {
+    let (a, b) = if edge < 4 { (x, y) } else if edge < 8 { (x, z) } else { (y, z) }
+    return (if edge & 1 == 0 { a } else { -a }) + (if edge & 2 == 0 { b } else { -b })
+}
+
+/// A field with a value at every point in space. A type of your own only needs `at3`, and `Octaves` can
+/// add it up like the two here.
+pub interface Noise {
+    /// Past 2,147,483,647 in any direction the two kinds here have no cells left. Values there can be huge.
+    fn at3(self, x: f64, y: f64, z: f64) -> f64
+    fn at2(self, x: f64, y: f64) -> f64 { return self.at3(x, y, 0.0) }
+    fn at1(self, x: f64) -> f64 { return self.at3(x, 0.0, 0.0) }
+}
+
+/// Improved Perlin noise (2002), with broad, gentle shapes. It can pass -1 and 1 by 0.04.
+pub struct Perlin {
+    offset: [f64; 3]
+    table: [u8; 256]
+}
+
+impl Perlin {
+    pub fn seeded(seed: i64) -> Perlin {
+        var random = LegacyRandom.seeded(seed)
+        return Perlin.from_random(mut random)
+    }
+
+    /// Three offsets, 256 numbers from 0 to 255, which can repeat, and a swap of each with one after it.
+    pub fn from_random(random: mut LegacyRandom) -> Perlin {
+        var offset: [f64; 3] = [0.0; 3]
+        for k in 0..offset.len() { offset[k] = random.offset() }
+        var table: [u8; 256] = [0; 256]
+        for i in 0..table.len() { table[i] = u8.wrap(random.below(256)) }
+        for i in 0..table.len() {
+            let other = i + random.below(u64(256 - i))
+            let here = table[i]
+            table[i] = table[other]
+            table[other] = here
+        }
+        return Perlin { offset: offset, table: table }
+    }
+
+    /// The same field for everyone. It's 0 at every whole number.
+    pub fn unseeded() -> Perlin { return Perlin { offset: [0.0; 3], table: UNSEEDED } }
+
+    /// Separate layers, up to 1024 and drawn in turn. Fails with `bad_argument` for another count.
+    pub fn octaves(seed: i64, count: i32) -> Octaves<Perlin> ! AbiError {
+        var random = LegacyRandom.seeded(seed)
+        return try Perlin.octaves_from_random(mut random, count)
+    }
+
+    pub fn octaves_from_random(random: mut LegacyRandom, count: i32) -> Octaves<Perlin> ! AbiError {
+        if count < 0 or count > MOST_LAYERS { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        var layers = List<Perlin>()
+        for _ in 0..count { layers.push(Perlin.from_random(mut random)) }
+        return Octaves { layers: layers }
+    }
+}
+
+impl Noise for Perlin {
+    fn at3(self, x: f64, y: f64, z: f64) -> f64 {
+        var inside: [f64; 3] = [x + self.offset[0], y + self.offset[1], z + self.offset[2]]
+        var cell: [usize; 3] = [0; 3]
+        var blend: [f64; 3] = [0.0; 3]
+        for k in 0..cell.len() {
+            let low = cell_of(inside[k])
+            let t = inside[k] - f64(low)
+            inside[k] = t
+            cell[k] = usize.wrap(low & 255)
+            blend[k] = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+        }
+        // The slope of each corner of the cube around the point, x changing first.
+        var value: [f64; 8] = [0.0; 8]
+        for c in 0..value.len() {
+            let far = [c & 1, (c >> 1) & 1, c >> 2]
+            var hash = 0usize
+            for k in 0..cell.len() { hash = usize(self.table[(hash + cell[k] + far[k]) & 255]) }
+            value[c] = along(EDGES[hash & 15], inside[0] - f64.nearest(far[0]), inside[1] - f64.nearest(far[1]), inside[2] - f64.nearest(far[2]))
+        }
+        // Blend them in pairs along x, then y, then z.
+        var pairs = 4usize
+        for k in 0..blend.len() {
+            for i in 0..pairs { value[i] = value[2 * i] + blend[k] * (value[2 * i + 1] - value[2 * i]) }
+            pairs /= 2
+        }
+        return value[0]
+    }
+}
+
+/// Simplex noise (2001), with tighter, steeper shapes. A plane and four dimensions have fields of their
+/// own, so `at2(x, y)` isn't `at3(x, y, 0.0)`.
+pub struct Simplex {
+    offset: [f64; 4]
+    table: [u8; 256]
+}
+
+impl Simplex {
+    pub fn seeded(seed: i64) -> Simplex {
+        var random = LegacyRandom.seeded(seed)
+        return Simplex.from_random(mut random)
+    }
+
+    /// The same draws as `Perlin.from_random`, then the offset of the fourth coordinate.
+    pub fn from_random(random: mut LegacyRandom) -> Simplex {
+        let first = Perlin.from_random(mut random)
+        return Simplex { offset: [first.offset[0], first.offset[1], first.offset[2], random.offset()], table: first.table }
+    }
+
+    /// The same field for everyone. It's 0 at 0.
+    pub fn unseeded() -> Simplex { return Simplex { offset: [0.0; 4], table: UNSEEDED } }
+
+    /// Separate layers, up to 1024 and drawn in turn. Fails with `bad_argument` for another count.
+    pub fn octaves(seed: i64, count: i32) -> Octaves<Simplex> ! AbiError {
+        var random = LegacyRandom.seeded(seed)
+        return try Simplex.octaves_from_random(mut random, count)
+    }
+
+    pub fn octaves_from_random(random: mut LegacyRandom, count: i32) -> Octaves<Simplex> ! AbiError {
+        if count < 0 or count > MOST_LAYERS { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        var layers = List<Simplex>()
+        for _ in 0..count { layers.push(Simplex.from_random(mut random)) }
+        return Octaves { layers: layers }
+    }
+
+    pub fn at4(self, x: f64, y: f64, z: f64, w: f64) -> f64 {
+        return 27.0 * corners(self.table, [x + self.offset[0], y + self.offset[1], z + self.offset[2], w + self.offset[3]], 0.6)
+    }
+}
+
+impl Noise for Simplex {
+    fn at3(self, x: f64, y: f64, z: f64) -> f64 {
+        return 32.0 * corners(self.table, [x + self.offset[0], y + self.offset[1], z + self.offset[2]], 0.6)
+    }
+
+    fn at2(self, x: f64, y: f64) -> f64 {
+        return 70.0 * corners(self.table, [x + self.offset[0], y + self.offset[1]], 0.5)
+    }
+}
+
+// Slanted, a grid of cubes splits into simplices, triangles in a plane and tetrahedra in space. Add up the
+// N + 1 corners of the one around the point, each fading out at a squared distance of `reach`. The
+// opposite side is at 0.5, so the 0.6 of space and four dimensions leaves steps there of up to 0.007.
+fn corners<const N: usize>(table: [u8; 256], point: [f64; N], reach: f64) -> f64 {
+    let sides = f64.nearest(N + 1)
+    let root = sides.sqrt()
+    let back = (sides - root) / f64.nearest(N * (N + 1))
+    var total = point[0]
+    for k in 1..N { total += point[k] }
+    let slant = total * ((root - 1.0) / f64.nearest(N))
+    var cell: [i32; N] = [0; N]
+    var steps = 0
+    for k in 0..N {
+        cell[k] = cell_of(point[k] + slant)
+        steps = steps.wrapping_add(cell[k])
+    }
+    let shift = f64(steps) * back
+    var away: [f64; N] = [0.0; N]
+    for k in 0..N { away[k] = point[k] - (f64(cell[k]) - shift) }
+    // The walk from the first corner to the last takes the longest way left at each step. `place` is how many
+    // axes go before each one. Of two as long the earlier goes first in space, and the later one otherwise.
+    var place: [usize; N] = [0; N]
+    for j in 0..N {
+        for k in j + 1..N {
+            if away[j] > away[k] or (N == 3 and away[j] == away[k]) { place[k] += 1 } else { place[j] += 1 }
+        }
+    }
+    var sum = 0.0
+    for c in 0..N + 1 {
+        let moved = f64.nearest(c) * back
+        var from: [f64; N] = away
+        var hash = 0usize
+        for i in 0..N {
+            let k = N - 1 - i
+            let step = if place[k] < c { 1usize } else { 0 }
+            hash = usize(table[(hash + usize.wrap(cell[k] & 255) + step) & 255])
+            // The last corner has its two steps rounded as one, except in space.
+            if c == N and N != 3 { from[k] += moved - 1.0 } else if c > 0 { from[k] = from[k] - f64.nearest(step) + moved }
+        }
+        var left = reach
+        for k in 0..N { left -= from[k] * from[k] }
+        var part = 0.0
+        if not (left < 0.0) {
+            left *= left
+            part = left * left * slope(hash, from)
+        }
+        sum = if c == 0 { part } else { sum + part }
+    }
+    return sum
+}
+
+fn slope<const N: usize>(hash: usize, from: [f64; N]) -> f64 {
+    if N == 2 { return along(hash % 12, from[0], from[1], 0.0) }
+    if N == 3 { return along(hash % 12, from[0], from[1], from[2]) }
+    // The 32 edges of a cube in four dimensions. Every eight leave out the next axis, and the low bits turn
+    // the other three around, the lowest for the last.
+    let edge = hash % 32
+    var sum = 0.0
+    var bit = 4usize
+    for k in 0..N {
+        if k == edge >> 3 { continue }
+        sum += if edge & bit == 0 { from[k] } else { -from[k] }
+        bit >>= 1
+    }
+    return sum
+}
+
+/// What each coordinate is multiplied by, in the order they're given.
+pub struct Scale {
+    pub x: f64 = 1.0
+    pub y: f64 = 1.0
+    pub z: f64 = 1.0
+    pub w: f64 = 1.0
+}
+
+impl Scale {
+    pub fn all(by: f64) -> Scale { return Scale { x: by, y: by, z: by, w: by } }
+}
+
+/// Fields added up. The first counts in full, and each one after it has `frequency` times the frequency
+/// and `amplitude` times the weight of the one before. `normalized` divides by the sum of the weights.
+/// With one field in it several times, that field is repeated.
+pub struct Octaves<N: Noise> {
+    pub layers: List<N>
+    pub scale: Scale = Scale {}
+}
+
+impl<N: Noise> Octaves<N> {
+    /// One and two coordinates read the layers in space as well, with 0 for the rest.
+    pub fn at1(self, x: f64, frequency: f64, amplitude: f64, normalized: bool = false) -> f64 {
+        return self.at3(x, 0.0, 0.0, frequency, amplitude, normalized)
+    }
+
+    pub fn at2(self, x: f64, y: f64, frequency: f64, amplitude: f64, normalized: bool = false) -> f64 {
+        return self.at3(x, y, 0.0, frequency, amplitude, normalized)
+    }
+
+    pub fn at3(self, x: f64, y: f64, z: f64, frequency: f64, amplitude: f64, normalized: bool = false) -> f64 {
+        let (a, b, c) = (x * self.scale.x, y * self.scale.y, z * self.scale.z)
+        return added(self.layers, frequency, amplitude, normalized, |one, f| one.at3(a * f, b * f, c * f))
+    }
+}
+
+impl Octaves<Simplex> {
+    pub fn at4(self, x: f64, y: f64, z: f64, w: f64, frequency: f64, amplitude: f64, normalized: bool = false) -> f64 {
+        let (a, b, c, d) = (x * self.scale.x, y * self.scale.y, z * self.scale.z, w * self.scale.w)
+        return added(self.layers, frequency, amplitude, normalized, |one, f| one.at4(a * f, b * f, c * f, d * f))
+    }
+}
+
+fn added<N: Noise, F: Fn(N, f64) -> f64>(layers: List<N>, frequency: f64, amplitude: f64, normalized: bool, sample: F) -> f64 {
+    var sum = 0.0
+    var most = 0.0
+    var step = 1.0
+    var weight = 1.0
+    for one in layers {
+        sum += sample(one, step) * weight
+        most += weight
+        step *= frequency
+        weight *= amplitude
+    }
+    return if normalized { sum / most } else { sum }
+}
+
+// The expected values below were worked out apart from this code. They compare exactly, since a changed
+// bit is a changed field.
+
+@test
+fn fields_keep_their_values() {
+    for (got, want) in [
+        (Perlin.seeded(0).at3(0.0, 0.0, 0.0), 0.062245181141803815),
+        (Perlin.seeded(0).at1(-3.5), -0.1366613723229458),
+        (Perlin.seeded(1).at2(12.25, -7.75), -0.07800718451986205),
+        (Perlin.seeded(42).at3(-1.0, -2.0, -3.0), -0.2497897519983896),
+        (Perlin.seeded(-42).at3(-100.1, 64.5, 2000.3), 0.31505711631767025),
+        (Perlin.seeded(i64.MIN).at3(149999.9225, 0.6, -149999.9225), -0.03697328031255177),
+        (Simplex.seeded(0).at2(0.0, 0.0), 0.03920918528357539),
+        (Simplex.seeded(0).at1(0.0), 0.5259643058390573),
+        (Simplex.seeded(0).at4(0.0, 0.0, 0.0, 0.0), -0.5251149984795858),
+        (Simplex.seeded(1).at2(12.25, -7.75), 0.08807275179170516),
+        (Simplex.seeded(42).at3(-1.0, -2.0, -3.0), -0.2908645072080227),
+        (Simplex.seeded(-42).at4(1.5, -2.5, 3.5, -4.5), 0.17668156683906555),
+        (Simplex.seeded(-42).at4(1.5, -2.5, 3.5, -4.0), -0.34972541107290955),
+        (Simplex.seeded(i64.MAX).at2(149999.9225, -149999.9225), -0.17344166094668712),
+        (Perlin.unseeded().at3(3.14, 42.0, 7.0), 0.13691995878400012),
+        (Perlin.unseeded().at1(0.5), 0.0),
+        (Perlin.unseeded().at2(-1.5, 2.25), -0.387939453125),
+        (Perlin.unseeded().at3(-2.75, 0.1, 255.9), -0.19481757470624372),
+        (Simplex.unseeded().at1(0.3), 0.7033681173333333),
+        (Simplex.unseeded().at2(0.3, -0.7), -0.34139920319367606),
+        (Simplex.unseeded().at3(-0.25, -0.25, 0.4), -0.09868709910288063),
+        (Simplex.unseeded().at4(0.3, -0.7, 1.1, 2.5), -0.3704844504845809),
+        (Simplex.unseeded().at4(0.35, 0.35, 0.35, -0.2), -0.3981380425666203),
+    ] {
+        assert(got == want, "{got} and not {want}")
+    }
+    // A seed counts by its low 48 bits.
+    assert(Simplex.seeded(42).at4(0.1, 0.2, 0.3, 0.4) == Simplex.seeded(281474976710698).at4(0.1, 0.2, 0.3, 0.4))
+    // 0 at every whole number, on both sides of 0.
+    for i in -300..300 { assert(Perlin.unseeded().at3(f64(i), f64(2 * i), f64(-i)) == 0.0) }
+}
+
+@test
+fn stacks_keep_their_values() {
+    var gentle = Perlin.octaves(42, 4)!
+    assert(gentle.at1(-3.3, 2.0, 0.5) == -0.27184033806262675 and gentle.at2(-3.3, 8.8, 2.0, 0.5, true) == 0.07881262610530407)
+    gentle.scale = Scale { x: 0.01, y: 0.02, z: 0.03 }
+    assert(gentle.at3(100.0, -200.0, 300.0, 0.5, 0.5, true) == 0.017099307713379253)
+
+    var hills = Simplex.octaves(7, 8)!
+    hills.scale = Scale.all(0.005)
+    assert(hills.at2(-1200.0, 340.0, 0.5, 0.5) == -0.25602288051440475 and hills.at2(-1200.0, 340.0, 0.5, 0.5, true) == -0.12851344590526984)
+
+    // A negative amplitude turns every other layer around and counts against the sum of the weights.
+    var odd = Simplex.octaves(7, 3)!
+    odd.scale = Scale { x: 0.01, y: 0.02, z: 0.03, w: 0.04 }
+    assert(odd.at4(100.0, -200.0, 300.0, -400.0, 2.0, -0.5) == 0.41186433367725245)
+    assert(odd.at4(100.0, -200.0, 300.0, -400.0, 2.0, -0.5, true) == 0.5491524449030033)
+    assert(Simplex.octaves(7, 4)!.at3(0.3, 0.4, 0.5, 2.0, -1.0, true) == f64.NEG_INFINITY)
+    let none_yet = Simplex.octaves(7, 0)!
+    assert(none_yet.at1(0.3, 2.0, 0.5) == 0.0 and none_yet.at1(0.3, 2.0, 0.5, true).is_nan())
+
+    // One field three times over, then fields built in turn from one stream.
+    let same = Octaves<Perlin> { layers: [Perlin.unseeded(); 3] }
+    assert(same.at3(1.3, -2.7, 0.4, 2.0, 0.5) == -0.0396462738878466 and same.at3(1.3, -2.7, 0.4, 2.0, 0.5, true) == -0.022655013650198057)
+    var random = LegacyRandom.seeded(42)
+    _ = Simplex.octaves_from_random(mut random, 2)!
+    assert(Perlin.from_random(mut random).at3(0.1, 0.2, 0.3) == 0.5428666404513416)
+    assert(Simplex.from_random(mut random).at4(0.1, 0.2, 0.3, 0.4) == -0.4850975940266962)
+    // A table that takes a number twice, as one in 65,000 does.
+    assert(Perlin.seeded(20394).at3(0.1, 0.2, 0.3) == -0.2864431482824041)
+
+    for count in [-1, 1025] {
+        let err(a) = Perlin.octaves(1, count) else panic("accepted {count} layers")
+        let err(b) = Simplex.octaves(1, count) else panic("accepted {count} layers")
+        assert(a.code == STATUS_BAD_ARGUMENT and b.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn noise_keeps_every_bit() {
+    // 9,360 values folded into one number.
+    var all = 0u64
+    for seed in [0i64, 1, 42, -42, 281474976710698, i64.MIN] {
+        let p = Perlin.seeded(seed)
+        let s = Simplex.seeded(seed)
+        var gentle = Perlin.octaves(seed, 4)!
+        var steep = Simplex.octaves(seed, 4)!
+        gentle.scale = Scale { x: 0.3, y: 0.2, z: 0.1, w: 0.7 }
+        steep.scale = Scale { x: 0.3, y: 0.2, z: 0.1, w: 0.7 }
+        for i in -60..60 {
+            let t = f64(i) * 0.75
+            let (a, b) = (9.0 - t, 0.5 * t)
+            for v in [p.at1(t), p.at2(t, a), p.at3(t, a, b), s.at1(t), s.at2(t, a), s.at3(t, a, b), s.at4(t, a, b, 3.0), gentle.at3(t, a, b, 2.0, 0.5), steep.at2(t, a, 2.0, 0.5, true), steep.at4(t, a, b, 3.0, 0.5, 0.8, true)] {
+                all = all.rotate_left(5) ^ v.to_bits()
+            }
+        }
+    }
+    let p = Perlin.unseeded()
+    let s = Simplex.unseeded()
+    let (gentle, steep, odd) = (Octaves<Perlin> { layers: [p; 3] }, Octaves<Simplex> { layers: [s; 3] }, Octaves<Perlin> { layers: [p; 5] })
+    for i in -120..120 {
+        let t = f64(i) * 0.25
+        for v in [p.at3(t, t, 0.5), p.at3(t, -t, t), s.at1(t), s.at2(t, t), s.at3(t, t, t), s.at4(t, t, 0.5, t), gentle.at3(t, 0.3, t, 2.0, 0.5), steep.at3(t, 0.3, t, 2.0, 0.5, true), odd.at1(t, 1.7, -0.6, true)] {
+            all = all.rotate_left(5) ^ v.to_bits()
+        }
+    }
+    assert(all == 0x40D49B47E187B695, "{all}")
+}
+
+@test
+fn noise_takes_any_number() {
+    for (n, cell) in [(2.9, 2), (0.0, 0), (-0.0, 0), (-0.5, -1), (-1.0, -2), (-1.5, -2), (3.0e9, i32.MAX), (-3.0e9, i32.MAX), (f64.INFINITY, i32.MAX), (f64.NEG_INFINITY, i32.MAX), (f64.NAN, -1)] {
+        assert(cell_of(n) == cell, "{n}")
+    }
+    // Past the last cell nothing smooths the values any more.
+    assert(Perlin.seeded(42).at3(2147483648.0, 0.0, 0.0) == -255171774966616.56 and Perlin.seeded(42).at3(-4000000000.0, 1.0, 2.0) == -3.2384219737250415e59)
+    assert(Simplex.seeded(42).at2(2147483648.0, 1.0) == 0.0 and Simplex.seeded(42).at3(-10000000000.0, 5.0, 1.0) == 0.0)
+    assert(Perlin.unseeded().at3(1.0e60, 0.0, 0.0).is_nan() and Perlin.unseeded().at3(f64.INFINITY, 0.0, 0.0).is_nan())
+    assert(Perlin.unseeded().at2(0.0, f64.NAN).is_nan() and Simplex.unseeded().at3(f64.NAN, 0.0, 0.0).is_nan())
+    assert(Simplex.unseeded().at2(f64.INFINITY, 0.0) == 0.0)
+    // Here the cells still fit 32 bits and their sum doesn't, which leaves no corner near. A little closer it does.
+    assert(Simplex.unseeded().at2(1.2e9, 1.1e9) == 0.0 and Simplex.unseeded().at2(730000000.3, 100000000.6) == -0.28886333652236407)
+}
+
+// A field of a plugin's own.
+struct Slope {
+    rise: f64
+}
+
+impl Noise for Slope {
+    fn at3(self, x: f64, y: f64, z: f64) -> f64 { return self.rise * x + 3.0 * y + 5.0 * z + 7.0 }
+}
+
+@test
+fn a_field_of_your_own_adds_up() {
+    let one = Slope { rise: 2.0 }
+    assert(one.at1(1.0) == 9.0 and one.at2(1.0, 2.0) == 15.0)
+    var three = Octaves<Slope> { layers: [one; 3] }
+    assert(three.at3(1.0, 2.0, 4.0, 2.0, 0.5) == 96.25 and three.at3(1.0, 2.0, 4.0, 2.0, 0.5, true) == 55.0)
+    // The coordinates it isn't given are 0 at any scale, and a copy of the layers is separate.
+    three.scale = Scale { x: 4.0, y: 0.5, z: -1.0 }
+    assert(three.at1(1.0, 1.0, 1.0, true) == 15.0 and three.at2(1.0, 2.0, 1.0, 1.0, true) == 18.0)
+    var kept = three.layers.copy()
+    kept[0] = Slope { rise: 100.0 }
+    assert(kept[0].rise == 100.0 and three.layers[0].rise == 2.0 and three.at1(1.0, 1.0, 1.0, true) == 15.0)
+}

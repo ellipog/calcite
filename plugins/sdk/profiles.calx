@@ -1,9 +1,23 @@
-/// Results of account profile lookups requested by this plugin.
+/// Results of account profile lookups requested by this plugin, and the textures of a profile, for
+/// players and heads. Nothing here fetches a texture or checks a signature.
 module profiles
 
-import calcite.{AbiError, EVENT_PLAYER_PROFILE_RESULT, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_OK, Uuid}
-import kit.{Event, required, str_field, str_required}
+import abi
+import calcite.{AbiError, EVENT_PLAYER_PROFILE_RESULT, Player, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_OK, Uuid}
+import items.{Change, ItemEdit}
+import kit.{Ctx, Event, TickCtx, checked, field, one_tag, required, str_field, str_required, to_bytes}
+import std.bytes.{base64, from_base64}
+import std.json.{Json, parse as parse_json}
 import std.nbt.{Tag}
+
+// The name of the property that has a profile's textures.
+const TEXTURES: str = "textures"
+
+// The longest value a profile can have on an item.
+const MAX_VALUE: usize = 32767
+
+// Where the game keeps textures. The server and its clients take them from nowhere else.
+const SERVER: str = "textures.minecraft.net/texture/"
 
 /// A property as supplied by the profile service. Keep its value and signature together.
 pub struct ProfileProperty {
@@ -36,6 +50,10 @@ fn read_profile(tag: Tag) -> PlayerProfile ! String {
     let Tag.Compound(data) = tag else fail String("expected a profile compound")
     let id: Uuid = try required(data, ["id"])
     let name = try str_required(data, ["name"])
+    return PlayerProfile { id: id, name: name, properties: try read_properties(data) }
+}
+
+fn read_properties(data: LinkedMap<String, Tag>) -> List<ProfileProperty> ! String {
     var properties = List<ProfileProperty>()
     if let given = data.find("properties") {
         let Tag.List(rows) = given else fail String("expected a property list")
@@ -48,7 +66,7 @@ fn read_profile(tag: Tag) -> PlayerProfile ! String {
             })
         }
     }
-    return PlayerProfile { id: id, name: name, properties: properties }
+    return properties
 }
 
 impl ProfileResult {
@@ -68,4 +86,359 @@ impl ProfileResult {
         }
         return ProfileResult { request: request, cached: cached == 1, status: status, profile: profile }
     }
+}
+
+/// A texture on the game's own server, by the hash that names it there.
+pub struct Texture {
+    digits: String
+}
+
+impl Texture {
+    /// Take a hash of 40 to 64 digits in lowercase hexadecimal. Whether there is such a texture
+    /// isn't checked.
+    pub fn of(hash: String) -> Texture ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+        if hash.len() < 40 or hash.len() > 64 { fail bad }
+        for i in 0..hash.len() {
+            let b = hash.byte_at(i)
+            if not ((b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f')) { fail bad }
+        }
+        return Texture { digits: hash.copy() }
+    }
+
+    /// Take the address of a texture, with `http` or `https`. One anywhere else is refused.
+    pub fn at(address: String) -> Texture ! AbiError {
+        for scheme in ["https://", "http://"] {
+            let start = "{scheme}{SERVER}"
+            if address.starts_with(start) { return try Texture.of(address[start.len()..]) }
+        }
+        fail AbiError { code: STATUS_BAD_ARGUMENT }
+    }
+
+    pub fn hash(self) -> String { return self.digits.copy() }
+
+    /// The address clients load it from.
+    pub fn address(self) -> String { return "https://{SERVER}{self.digits}" }
+}
+
+/// The arms of a skin: four pixels wide, or three.
+pub enum SkinModel {
+    Classic
+    Slim
+}
+
+pub struct Skin {
+    pub texture: Texture
+    pub model: SkinModel = SkinModel.Classic
+}
+
+/// What a profile's `textures` property says it wears. To change a profile, read this from its
+/// properties, edit it and write it back. `ProfileTextures {}` is bare.
+pub struct ProfileTextures {
+    pub skin: Skin? = none
+    pub cape: Texture? = none
+    pub elytra: Texture? = none
+}
+
+impl ProfileTextures {
+    /// Read the first `textures` property, as the game does. Without one, nothing is worn. Fails
+    /// with `bad_layout` if it isn't base64 of the right JSON or has a texture from elsewhere.
+    pub fn read(properties: List<ProfileProperty>) -> ProfileTextures ! AbiError {
+        let root = try payload(properties) else return ProfileTextures {}
+        let given = root.find(TEXTURES) else return ProfileTextures {}
+        let Json.Object(parts) = given else fail bad_layout()
+        var worn = ProfileTextures { cape: try part(parts, "CAPE"), elytra: try part(parts, "ELYTRA") }
+        if let texture = try part(parts, "SKIN") { worn.skin = some(Skin { texture: texture, model: try skin_model(parts["SKIN"]) }) }
+        return worn
+    }
+
+    /// Put these in place of the `textures` property, or take it out if nothing is worn. Other
+    /// properties stay as they are. A change makes a new property without a signature or a time,
+    /// as the old ones were for the old textures. The same textures leave the property alone.
+    pub fn write(self, properties: mut List<ProfileProperty>) {
+        if let ok(now) = ProfileTextures.read(properties) { if now == self { return } }
+        let first = properties.position(|p| p.name == TEXTURES) ?? properties.len()
+        properties.retain(|p| p.name != TEXTURES)
+        if self == ProfileTextures() { return }
+        properties.insert(first, ProfileProperty { name: String(TEXTURES), value: base64("{self.json()}".to_bytes()), signature: none })
+    }
+
+    /// When the account service made the property, in milliseconds since 1970, or none if it
+    /// doesn't say. Like the rest of the property, it's only what the profile claims.
+    pub fn time(properties: List<ProfileProperty>) -> i64? ! AbiError {
+        let root = try payload(properties) else return none
+        let given = root.find("timestamp") else return none
+        let Json.Int(millis) = given else fail bad_layout()
+        return some(millis)
+    }
+
+    fn json(self) -> Json {
+        var parts = LinkedMap<String, Json>()
+        if let skin = self.skin {
+            var worn = address_of(skin.texture)
+            if skin.model == SkinModel.Slim {
+                var metadata = LinkedMap<String, Json>()
+                metadata.insert("model", Json.Str("slim"))
+                worn.insert("metadata", Json.Object(metadata))
+            }
+            parts.insert("SKIN", Json.Object(worn))
+        }
+        if let cape = self.cape { parts.insert("CAPE", Json.Object(address_of(cape))) }
+        if let elytra = self.elytra { parts.insert("ELYTRA", Json.Object(address_of(elytra))) }
+        var root = LinkedMap<String, Json>()
+        root.insert(TEXTURES, Json.Object(parts))
+        return Json.Object(root)
+    }
+}
+
+/// The profile of a player head, on an item or in text. It can lack any part. The game looks a
+/// player up by a name or an ID alone, and takes a profile with both as it is.
+pub struct HeadProfile {
+    pub id: Uuid? = none
+    pub name: String? = none
+    pub properties: List<ProfileProperty> = []
+    // Textures and a model from a resource pack, kept as they were read.
+    pack: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+impl HeadProfile {
+    /// Read the `minecraft:profile` component, or a bare name.
+    pub fn read(tag: Tag) -> HeadProfile ! AbiError {
+        if let Tag.String(name) = tag { return HeadProfile { name: some(name.copy()) } }
+        let Tag.Compound(data) = tag else fail bad_layout()
+        let ok(id) = field<Uuid>(data, ["id"]) else fail bad_layout()
+        let ok(name) = str_field(data, ["name"]) else fail bad_layout()
+        let ok(properties) = read_properties(data) else fail bad_layout()
+        var pack = data.copy()
+        for key in ["id", "name", "properties"] { _ = pack.remove(key) }
+        return HeadProfile { id: id, name: name, properties: properties, pack: pack }
+    }
+
+    /// The profile a stack has of its own, or none.
+    pub fn of_item(item: ItemEdit) -> HeadProfile? ! AbiError {
+        let Change.Value(tag) = try item.change("minecraft:profile") else return none
+        return some(try HeadProfile.read(tag))
+    }
+
+    /// Set it on a stack. The server checks it when the stack is built. `ItemEdit.reset` takes it
+    /// off again.
+    pub fn put_on(self, item: mut ItemEdit) ! AbiError {
+        try item.set("minecraft:profile", self.to_tag())
+    }
+
+    pub fn to_tag(self) -> Tag {
+        var data = self.pack.copy()
+        if let id = self.id { data.insert("id", id.to_nbt()) }
+        if let name = self.name { data.insert("name", Tag.String(name.copy())) }
+        if not self.properties.is_empty() { data.insert("properties", Tag.List(self.properties.map(|p| p.tag(true)))) }
+        return Tag.Compound(data)
+    }
+
+    /// A text component that draws the head in a line of text, with its hat layer unless `hat` is
+    /// false.
+    pub fn text(self, hat: bool = true) -> Tag {
+        var head = LinkedMap<String, Tag>()
+        head.insert("object", Tag.String("player"))
+        head.insert("player", self.to_tag())
+        head.insert("hat", Tag.Byte(if hat { 1 } else { 0 }))
+        return Tag.Compound(head)
+    }
+}
+
+impl PlayerProfile {
+    /// This profile for a head.
+    pub fn head(self) -> HeadProfile {
+        return HeadProfile { id: some(self.id), name: some(self.name.copy()), properties: self.properties.copy() }
+    }
+}
+
+impl ProfileProperty {
+    /// A `textures` property as `player_set_skin` takes it, with the signature it has.
+    pub fn skin(self) -> List<u8> { return to_bytes(self.tag(false)) }
+
+    fn tag(self, named: bool) -> Tag {
+        var data = LinkedMap<String, Tag>()
+        if named { data.insert("name", Tag.String(self.name.copy())) }
+        data.insert("value", Tag.String(self.value.copy()))
+        if let signature = self.signature { data.insert("signature", Tag.String(signature.copy())) }
+        return Tag.Compound(data)
+    }
+}
+
+/// The skin others see on a player, as `player_skin` gives it: a list of its one property, or an
+/// empty one for the default skin.
+pub fn visible_skin<C: TickCtx>(ctx: C, player: Player) -> List<ProfileProperty> ! AbiError {
+    var bytes = List<u8>()
+    _ = try checked(abi.player_skin(ctx.tick_token(), player.raw, mut bytes))
+    let Tag.Compound(data) = try one_tag(bytes) else fail bad_layout()
+    if data.is_empty() { return [] }
+    let ok(value) = str_required(data, ["value"]) else fail bad_layout()
+    let ok(signature) = str_field(data, ["signature"]) else fail bad_layout()
+    return [ProfileProperty { name: String(TEXTURES), value: value, signature: signature }]
+}
+
+/// A `hover_event` that shows a stack as the server builds it, for any text component.
+pub fn item_hover<C: Ctx>(ctx: C, item: ItemEdit) -> Tag ! AbiError {
+    let Tag.Compound(stack) = try one_tag(try item.build(ctx)) else fail bad_layout()
+    var event = LinkedMap<String, Tag>()
+    event.insert("action", Tag.String("show_item"))
+    for key in ["id", "count", "components"] { if let value = stack.find(key) { event.insert(String(key), value.copy()) } }
+    return Tag.Compound(event)
+}
+
+fn bad_layout() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+// What the first `textures` property holds.
+fn payload(properties: List<ProfileProperty>) -> LinkedMap<String, Json>? ! AbiError {
+    for p in properties {
+        if p.name != TEXTURES { continue }
+        if p.value.len() > MAX_VALUE { fail bad_layout() }
+        let bytes = from_base64(p.value) else fail bad_layout()
+        let text = String.from_utf8(bytes) else fail bad_layout()
+        let ok(Json.Object(root)) = parse_json(text) else fail bad_layout()
+        return some(root)
+    }
+    return none
+}
+
+fn part(parts: LinkedMap<String, Json>, kind: str) -> Texture? ! AbiError {
+    let given = parts.find(kind) else return none
+    let Json.Str(address) = given.get("url") else fail bad_layout()
+    let ok(texture) = Texture.at(address) else fail bad_layout()
+    return some(texture)
+}
+
+// The game takes every model but `slim` for the classic one.
+fn skin_model(skin: Json) -> SkinModel ! AbiError {
+    let metadata = skin.get("metadata") else return SkinModel.Classic
+    let Json.Object(entries) = metadata else fail bad_layout()
+    let model = entries.find("model") else return SkinModel.Classic
+    let Json.Str(name) = model else fail bad_layout()
+    return if name == "slim" { SkinModel.Slim } else { SkinModel.Classic }
+}
+
+fn address_of(texture: Texture) -> LinkedMap<String, Json> {
+    var entry = LinkedMap<String, Json>()
+    entry.insert("url", Json.Str(texture.address()))
+    return entry
+}
+
+// A property with this JSON in it, signed, as the account service would send it.
+fn sample(json: String) -> ProfileProperty {
+    return ProfileProperty { name: String(TEXTURES), value: base64(json.to_bytes()), signature: some(String("AQID")) }
+}
+
+// Made up: one digit, 64 times over.
+fn made_up(digit: str) -> Texture { return Texture.of(digit.repeat(64))! }
+
+fn other(name: str) -> ProfileProperty { return ProfileProperty { name: String(name), value: String("kept"), signature: some(String("BAUG")) } }
+
+@test
+fn textures_read_what_the_property_says() {
+    let bare: List<ProfileProperty> = [other("badge")]
+    assert(ProfileTextures.read(bare)! == ProfileTextures {} and ProfileTextures.time(bare)! == none)
+    let full = sample("\{\"timestamp\":1700000000123,\"profileId\":\"0\",\"signatureRequired\":true,\"textures\":\{\"SKIN\":\{\"url\":\"http://{SERVER}{"a".repeat(64)}\",\"metadata\":\{\"model\":\"slim\"\}\},\"CAPE\":\{\"url\":\"https://{SERVER}{"b".repeat(40)}\"\}\}\}")
+    let worn = ProfileTextures.read([other("badge"), full.copy(), sample("no")])!
+    let skin = worn.skin.copy()!
+    assert(skin.texture == made_up("a") and skin.model == SkinModel.Slim and worn.elytra == none)
+    assert(worn.cape!.hash() == "b".repeat(40) and skin.texture.address() == "https://{SERVER}{"a".repeat(64)}")
+    assert(ProfileTextures.time([full])! == some(1700000000123i64))
+    for (json, model) in [("", SkinModel.Classic), (",\"metadata\":\{\}", SkinModel.Classic), (",\"metadata\":\{\"model\":\"wide\"\}", SkinModel.Classic), (",\"metadata\":\{\"model\":\"slim\"\}", SkinModel.Slim)] {
+        let some_skin = ProfileTextures.read([sample("\{\"textures\":\{\"SKIN\":\{\"url\":\"{made_up("c").address()}\"{json}\}\}\}")])!.skin
+        assert(some_skin!.model == model, String(json))
+    }
+    for json in ["\{\}", "\{\"textures\":\{\}\}"] { assert(ProfileTextures.read([sample(String(json))])! == ProfileTextures {} and ProfileTextures.time([sample(String(json))])! == none) }
+}
+
+@test
+fn a_malformed_property_is_an_error() {
+    let at = made_up("a").address()
+    for json in [
+        String(), String("no"), String("[]"), String("\{\"textures\":[]\}"), String("\{\"textures\":\{\"SKIN\":5\}\}"), String("\{\"textures\":\{\"SKIN\":\{\}\}\}"),
+        "\{\"textures\":\{\"CAPE\":\{\"url\":\"https://example.com/texture/{"a".repeat(64)}\"\}\}\}", "\{\"textures\":\{\"SKIN\":\{\"url\":\"{at}0\"\}\}\}",
+        "\{\"textures\":\{\"SKIN\":\{\"url\":\"{at}\",\"metadata\":5\}\}\}", "\{\"textures\":\{\"SKIN\":\{\"url\":\"{at}\",\"metadata\":\{\"model\":5\}\}\}\}", "\{\"textures\":\{\}\} x",
+    ] {
+        let err(e) = ProfileTextures.read([sample(json)]) else panic("read {json}")
+        assert(e.code == STATUS_BAD_LAYOUT, json)
+    }
+    for value in [String("%%%%"), base64([255u8, 254]), "A".repeat(MAX_VALUE + 1)] {
+        if let ok(_) = ProfileTextures.read([ProfileProperty { name: String(TEXTURES), value: value.copy(), signature: none }]) { panic("read {value.len()} bytes") }
+    }
+    if let ok(_) = ProfileTextures.time([sample("\{\"timestamp\":\"soon\"\}")]) { panic("read a time from text") }
+
+    // Writing over it is the way out.
+    var broken: List<ProfileProperty> = [sample("no")]
+    ProfileTextures { cape: some(made_up("d")) }.write(mut broken)
+    assert(broken.len() == 1 and ProfileTextures.read(broken)!.cape == some(made_up("d")) and broken[0].signature == none)
+}
+
+@test
+fn only_textures_on_the_games_server_have_a_name() {
+    let hash = "0123456789abcdef".repeat(4)
+    for address in ["https://{SERVER}{hash}", "http://{SERVER}{hash}"] { assert(Texture.at(address)!.hash() == hash) }
+    assert(Texture.of("f".repeat(40))!.address() == "https://{SERVER}{"f".repeat(40)}")
+    for bad in [String(), "a".repeat(39), "a".repeat(65), "A".repeat(64), "g".repeat(64), "{"a".repeat(63)}/"] {
+        if let ok(_) = Texture.of(bad) { panic("took {bad}") }
+        if let ok(_) = Texture.at("https://{SERVER}{bad}") { panic("took {bad} on the server") }
+    }
+    for bad in [hash.copy(), "{SERVER}{hash}", "ftp://{SERVER}{hash}", "https://example.com/texture/{hash}", "https://{SERVER}{hash}?x", "https://x.{SERVER}{hash}", "HTTPS://{SERVER}{hash}"] {
+        let err(e) = Texture.at(bad) else panic("took {bad}")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn a_change_drops_the_signature_and_keeps_the_rest() {
+    let signed = sample("\{\"timestamp\":5,\"textures\":\{\"SKIN\":\{\"url\":\"{made_up("a").address()}\"\},\"ELYTRA\":\{\"url\":\"{made_up("e").address()}\"\}\}\}")
+    let before: List<ProfileProperty> = [other("first"), signed.copy(), other("last"), sample("no")]
+    var worn = ProfileTextures.read(before)!
+    var after = before.copy()
+    worn.write(mut after)
+    assert(after == before and ProfileTextures.time(after)! == some(5i64))
+
+    worn.cape = some(made_up("c"))
+    worn.write(mut after)
+    assert(after.len() == 3 and after[0] == other("first") and after[2] == other("last"))
+    assert(after[1].name == TEXTURES and after[1].signature == none and ProfileTextures.time(after)! == none)
+    let read = ProfileTextures.read(after)!
+    assert(read == worn and read.skin!.texture == made_up("a") and read.elytra == some(made_up("e")))
+    // Going back to the old look doesn't bring its signature back.
+    worn.cape = none
+    worn.write(mut after)
+    assert(ProfileTextures.read(after)! == ProfileTextures.read(before)! and after[1].signature == none)
+
+    ProfileTextures {}.write(mut after)
+    assert(after == [other("first"), other("last")])
+    ProfileTextures {}.write(mut after)
+    assert(after.len() == 2)
+    ProfileTextures { skin: some(Skin { texture: made_up("b"), model: SkinModel.Slim }) }.write(mut after)
+    assert(after.len() == 3 and after[2].value == base64("\{\"textures\":\{\"SKIN\":\{\"url\":\"{made_up("b").address()}\",\"metadata\":\{\"model\":\"slim\"\}\}\}\}".to_bytes()))
+}
+
+@test
+fn head_profiles_keep_every_part() {
+    let id = Uuid { most: 1, least: u64.MAX }
+    var data = LinkedMap<String, Tag>()
+    data.insert("name", Tag.String("Somebody"))
+    data.insert("id", Tag.IntArray([0, 1, -1, -1]))
+    data.insert("texture", Tag.String("smith:entity/ash"))
+    data.insert("properties", Tag.List([other("badge").tag(true)]))
+    let head = HeadProfile.read(Tag.Compound(data.copy()))!
+    assert(head.id == some(id) and head.name == some(String("Somebody")) and head.properties == [other("badge")])
+    let Tag.Compound(again) = head.to_tag() else panic("a head without parts")
+    assert(again.len() == 4)
+    for (key, value) in data { assert(again[key] == value, key) }
+    assert(HeadProfile.read(Tag.String("Somebody"))! == HeadProfile { name: some(String("Somebody")) } and HeadProfile {}.to_tag() == Tag.Compound(LinkedMap<String, Tag>()))
+    let whole = PlayerProfile { id: id, name: String("Somebody"), properties: [other("badge")] }.head()
+    assert(whole.id == some(id) and whole.name == head.name and whole.properties == head.properties and whole != head)
+
+    let Tag.Compound(text) = head.text(hat: false) else panic("text that isn't a component")
+    assert(text["object"] == Tag.String("player") and text["player"] == head.to_tag() and text["hat"] == Tag.Byte(0))
+    for (key, value) in [("id", Tag.String("x")), ("id", Tag.IntArray([1])), ("name", Tag.Int(1)), ("properties", Tag.Int(1)), ("properties", Tag.List([Tag.Int(1)]))] {
+        var bad = data.copy()
+        bad.insert(String(key), value.copy())
+        let err(e) = HeadProfile.read(Tag.Compound(bad)) else panic("read a wrong {key}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    if let ok(_) = HeadProfile.read(Tag.Int(1)) { panic("read a number as a profile") }
 }

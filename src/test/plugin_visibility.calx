@@ -1,0 +1,439 @@
+/// Two plugins keep players and an armor stand from one player, by command, native and Wasm: what
+/// each of three clients is sent, in what order, as they come and go, talk, move away and back and
+/// leave, and what the plugins read of it. A replay on 1 and 4 workers sees the same. A reload and a
+/// plugin that's disabled give back what they kept.
+module test.plugin_visibility
+
+import auth.profile.{GameProfile}
+import java.uuid.{Uuid}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_OUT_OF_REGION}
+import plugin.loader.{Notice}
+import protocol.chat.{ClientboundDisguisedChat, ClientboundPlayerChat, LastSeenUpdate, ServerboundChat}
+import protocol.play.{
+    ADD_PLAYER, ClientboundAddEntity, ClientboundEntityPositionSync, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, ClientboundRotateHead,
+    ClientboundSetEntityData, ClientboundWaypoint, UPDATE_LISTED, UPDATE_LIST_ORDER,
+}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, closed, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child_on, typed}
+
+// Built as `veil` and as `cloak`.
+const SOURCE: str = #"
+import calcite.{AbiError, BlockBox, Entity, GlobalCtx, Player, RegionCtx, VIRTUAL_KIND_TAB_LIST, World}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+import calcite.tab_list.{HiddenPlayers}
+import calcite.visibility.{
+    View, ViewStatus, hide_entity, hide_player, list_order, list_player, set_list_order, show_entity, show_player, unlist_player, view_of_entity, view_of_player,
+}
+
+@plugin(id: "NAME", api: "1.177")
+pub struct Main {
+    turn: Turn
+    turn_for: TurnFor
+    stand: Stand
+    place: Place
+    crash: Crash
+}
+
+fn word(v: View) -> str {
+    return match v { View.Shown => "shown", View.Unlisted => "unlisted", View.Hidden => "hidden", View.HiddenUnlisted => "both", View.Other(_) => "other" }
+}
+
+fn words(s: ViewStatus) -> String {
+    return "{word(s.view)} {word(s.ours)} sees {s.can_see()}"
+}
+
+fn turned(ctx: RegionCtx, viewer: Player, op: String, other: Player) -> ViewStatus ! AbiError {
+    match op {
+        "hide" => try hide_player(ctx, viewer, other),
+        "unlist" => try unlist_player(ctx, viewer, other),
+        "list" => try list_player(ctx, viewer, other),
+        "show" => try show_player(ctx, viewer, other),
+        // Both choices in one call, without one undoing the other.
+        "twice" => {
+            try hide_player(ctx, viewer, other)
+            try unlist_player(ctx, viewer, other)
+        },
+        "object" => {
+            let list = HiddenPlayers { players: [try ctx.player_uuid(other)] }
+            let made = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try list.spec())
+            try ctx.virtual_show(made, viewer)
+        },
+        _ => {},
+    }
+    return try view_of_player(ctx, viewer, other)
+}
+
+@command("NAMEturn")
+pub fn turn(ctx: RegionCtx, src: Source, op: String, other: Player) -> Text {
+    let me = src.player() else return Text.plain("nobody")
+    return match turned(ctx, me, op, other) { ok(s) => Text.plain("{words(s)}."), err(e) => Text.plain("status {e.code}.") }
+}
+
+@command("NAMEfor")
+pub fn turn_for(ctx: RegionCtx, src: Source, viewer: Player, other: Player) -> Text {
+    _ = src
+    return match turned(ctx, viewer, "hide", other) { ok(s) => Text.plain("{words(s)}."), err(e) => Text.plain("status {e.code}.") }
+}
+
+fn stood(ctx: RegionCtx, viewer: Player, op: String) -> ViewStatus ! AbiError {
+    let at = try ctx.player_location(viewer)
+    let box = BlockBox { min_x: -16, max_x: 16, min_y: -64, max_y: -50, min_z: -16, max_z: 16 }
+    for found in try ctx.entities_in_box(World { raw: at.world }, box) {
+        if found.flags & 128 != 0 { continue }
+        let thing = Entity { raw: found.entity }
+        if op == "hide" { try hide_entity(ctx, viewer, thing) }
+        if op == "show" { try show_entity(ctx, viewer, thing) }
+        // Entities have no place in a tab list.
+        if op == "unlist" { try ctx.player_set_view(viewer, thing.raw, 1) }
+        if op == "both" { try ctx.player_set_view(viewer, thing.raw, 3) }
+        return try view_of_entity(ctx, viewer, thing)
+    }
+    fail AbiError { code: -999 }
+}
+
+@command("NAMEstand")
+pub fn stand(ctx: RegionCtx, src: Source, op: String) -> Text {
+    let me = src.player() else return Text.plain("nobody")
+    return match stood(ctx, me, op) { ok(s) => Text.plain("{words(s)}."), err(e) => Text.plain("status {e.code}.") }
+}
+
+@command("NAMEplace")
+pub fn place(ctx: RegionCtx, src: Source, order: i32) -> Text ! Text {
+    let me = src.player() else return Text.plain("nobody")
+    if let err(e) = set_list_order(ctx, me, order) { return Text.plain("status {e.code}.") }
+    return Text.plain("place {try list_order(ctx, me)}.")
+}
+
+@command("NAMEcrash")
+pub fn crash(_ctx: GlobalCtx) -> Text { panic("crash") }
+"#
+
+// What `client` was sent of the one with the UUID `who` and the entity ID `id` since it was last asked,
+// in order. How their latency and their waypoint change is left out, but for one who's hidden there
+// may be nothing at all, which `hears_nothing` checks.
+fn told(rig: mut Rig, client: usize, who: Uuid, id: i32, all: bool = false) -> List<String> {
+    let play = State.Play
+    var out = List<String>()
+    for (pid, body) in rig.clients[client].play_bytes.take()! {
+        var r = Reader.new(body.copy())
+        if pid == ClientboundPlayerInfoUpdate.id(play) {
+            let info = ClientboundPlayerInfoUpdate.read(mut r)!.info
+            for e in info.entries {
+                if e.id != who { continue }
+                if info.actions & ADD_PLAYER != 0 { out.push(if e.listed { "entry" } else { "unlisted entry" }) }
+                else if info.actions & UPDATE_LISTED != 0 { out.push(if e.listed { "listed" } else { "unlisted" }) }
+                else if info.actions & UPDATE_LIST_ORDER != 0 { out.push("place {e.list_order}") }
+                else if all { out.push(String("update")) }
+            }
+        } else if pid == ClientboundPlayerInfoRemove.id(play) {
+            let p = ClientboundPlayerInfoRemove.read(mut r)!
+            if p.profile_ids.contains(who) { out.push(String("off")) }
+        } else if pid == ClientboundAddEntity.id(play) {
+            if ClientboundAddEntity.read(mut r)!.entity_id == id { out.push(String("spawn")) }
+        } else if pid == ClientboundRemoveEntities.id(play) {
+            let p = ClientboundRemoveEntities.read(mut r)!
+            if p.entity_ids.contains(id) { out.push(String("gone")) }
+        } else if pid == ClientboundWaypoint.id(play) {
+            let p = ClientboundWaypoint.read(mut r)!
+            var of = Reader.new(p.body.copy())
+            if of.bool()! and of.uuid()! == who and (all or p.operation == 1) { out.push(if p.operation == 1 { "no waypoint" } else { "waypoint" }) }
+        } else if pid == ClientboundPlayerChat.id(play) {
+            if ClientboundPlayerChat.read(mut r)!.sender == who { out.push(String("said")) }
+        } else if pid == ClientboundDisguisedChat.id(play) {
+            out.push(String("server said"))
+        } else if all and (pid == ClientboundSetEntityData.id(play) or pid == ClientboundRotateHead.id(play) or pid == ClientboundEntityPositionSync.id(play)) {
+            if r.varint()! == id { out.push(String("moved")) }
+        }
+    }
+    rig.clients[client].play_bytes = some([])
+    return out
+}
+
+fn same(got: String, want: String) {
+    assert(got == want, "{got}, not {want}")
+}
+
+fn sent(got: List<String>, want: List<str>, why: str) {
+    assert(got.join(", ") == want.join(", "), "{why}: {got.join(", ")}, not {want.join(", ")}")
+}
+
+fn chats(rig: mut Rig, client: usize) {
+    rig.send(client, packet(ServerboundChat { message: "hello", time_stamp: 42, salt: 7, signature: none, last_seen: LastSeenUpdate.empty() }, State.Play))
+    rig.tick_n(2)
+}
+
+fn goes(rig: mut Rig, client: usize, line: String) {
+    rig.console(line)
+    rig.accept_pending(client)
+    rig.tick_n(8)
+}
+
+// Long enough for five more commands. Each counts 20 toward what a player may type, a tick takes 1
+// off, and one who gets to 200 is disconnected for spam.
+fn rests(rig: mut Rig) {
+    rig.tick_n(100)
+}
+
+fn scene(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    let alex = rig.join("Alex")
+    let bob = rig.join("Bob")
+    let steve = rig.join("Steve")
+    rig.tick_n(5)
+    let who = GameProfile.offline("Steve").id
+    var id = rig.clients[steve].id
+    for c in [alex, bob, steve] { rig.clients[c].play_bytes = some([]) }
+
+    // Hidden from Alex alone: from the world, then the list, then the locator bar.
+    same(typed(mut rig, alex, "veilturn hide Steve"), "hidden hidden sees false.")
+    rig.tick_n(2)
+    sent(told(mut rig, alex, who, id), ["gone", "off", "no waypoint"], "hidden")
+    sent(told(mut rig, bob, who, id), [], "Bob, as Steve is hidden from Alex")
+    same(typed(mut rig, alex, "cloakturn read Steve"), "hidden shown sees false.")
+    same(typed(mut rig, bob, "veilturn read Steve"), "shown shown sees true.")
+    same(typed(mut rig, steve, "veilturn read Alex"), "shown shown sees true.")
+    _ = told(mut rig, alex, who, id)
+
+    // Nothing he does names him to Alex, but his words come from the server. Bob has it all.
+    chats(mut rig, steve)
+    sent(told(mut rig, alex, who, id, true), ["server said"], "his chat")
+    assert(told(mut rig, bob, who, id).contains(String("said")))
+    goes(mut rig, steve, "tp Steve 3000 -60 3000")
+    goes(mut rig, steve, "tp Steve 3 -60 3")
+    sent(told(mut rig, alex, who, id, true), [], "away and back")
+    sent(told(mut rig, bob, who, id), ["gone", "spawn"], "Bob, away and back")
+
+    // Both plugins hide him from Bob. He stays away as one lets go, and is all back once the other
+    // does.
+    same(typed(mut rig, bob, "veilturn hide Steve"), "hidden hidden sees false.")
+    same(typed(mut rig, bob, "cloakturn hide Steve"), "hidden hidden sees false.")
+    rig.tick_n(2)
+    sent(told(mut rig, bob, who, id), ["gone", "off", "no waypoint"], "hidden by both")
+    same(typed(mut rig, bob, "veilturn show Steve"), "hidden shown sees false.")
+    rig.tick_n(2)
+    sent(told(mut rig, bob, who, id, true), [], "still hidden by one")
+    same(typed(mut rig, bob, "cloakturn show Steve"), "shown shown sees true.")
+    rig.tick_n(2)
+    let back = told(mut rig, bob, who, id, true)
+    assert(back.len() > 2 and back[0] == "entry" and back[1] == "spawn" and back.contains(String("waypoint")), "hidden by none: {back.join(", ")}")
+    // The tab list goes the same way.
+    same(typed(mut rig, bob, "veilturn unlist Steve"), "unlisted unlisted sees true.")
+    same(typed(mut rig, bob, "cloakturn unlist Steve"), "unlisted unlisted sees true.")
+    rig.tick_n(2)
+    sent(told(mut rig, bob, who, id), ["unlisted"], "off the list by both")
+    same(typed(mut rig, bob, "veilturn list Steve"), "unlisted shown sees true.")
+    rig.tick_n(2)
+    sent(told(mut rig, bob, who, id), [], "still off the list by one")
+    same(typed(mut rig, bob, "cloakturn list Steve"), "shown shown sees true.")
+    rig.tick_n(2)
+    sent(told(mut rig, bob, who, id), ["listed"], "off the list by none")
+
+    // Another plugin's view stands when the first lets go. The entry comes before he does.
+    same(typed(mut rig, alex, "cloakturn unlist Steve"), "hidden unlisted sees false.")
+    same(typed(mut rig, alex, "veilturn show Steve"), "unlisted shown sees true.")
+    rig.tick_n(2)
+    sent(told(mut rig, alex, who, id), ["unlisted entry", "spawn"], "shown, and still off the list")
+    same(typed(mut rig, alex, "cloakturn list Steve"), "shown shown sees true.")
+    rig.tick_n(2)
+    sent(told(mut rig, alex, who, id), ["listed"], "listed again")
+    rests(mut rig)
+    same(typed(mut rig, alex, "veilturn twice Steve"), "hidden both sees false.")
+    rig.tick_n(2)
+    sent(told(mut rig, alex, who, id), ["gone", "off", "no waypoint"], "hidden and unlisted")
+    same(typed(mut rig, alex, "veilturn list Steve"), "hidden hidden sees false.")
+    same(typed(mut rig, alex, "veilturn unlist Steve"), "hidden both sees false.")
+    rig.tick_n(2)
+    sent(told(mut rig, alex, who, id, true), [], "listing a hidden player")
+    same(typed(mut rig, alex, "veilturn show Steve"), "unlisted unlisted sees true.")
+    rig.tick_n(2)
+    sent(told(mut rig, alex, who, id), ["unlisted entry", "spawn"], "still off the list")
+    same(typed(mut rig, alex, "veilturn hide Steve"), "hidden both sees false.")
+    same(typed(mut rig, alex, "veilturn show Steve"), "unlisted unlisted sees true.")
+    rig.tick_n(2)
+    sent(told(mut rig, alex, who, id), ["gone", "off", "no waypoint", "unlisted entry", "spawn"], "unlist then hide")
+    rests(mut rig)
+
+    // A tab list object keeps him off as well, before and after.
+    same(typed(mut rig, alex, "cloakturn object Steve"), "unlisted shown sees true.")
+    same(typed(mut rig, alex, "veilturn list Steve"), "unlisted shown sees true.")
+    rig.tick_n(2)
+    assert(not told(mut rig, alex, who, id).contains(String("listed")), "the object was passed over")
+    // It keeps him off as well when the other plugin hides him and lets go.
+    same(typed(mut rig, alex, "veilturn hide Steve"), "hidden hidden sees false.")
+    same(typed(mut rig, alex, "veilturn show Steve"), "unlisted shown sees true.")
+    rig.tick_n(2)
+    sent(told(mut rig, alex, who, id), ["gone", "off", "no waypoint", "unlisted entry", "spawn"], "hidden and shown under the object")
+    rests(mut rig)
+
+    // An armor stand, and what can't be asked.
+    rig.console("summon minecraft:armor_stand 4 -60 4 \{NoGravity:1b\}")
+    rig.tick_n(3)
+    var stand: i32? = none
+    for (pid, body) in rig.clients[alex].play_bytes.copy()! {
+        if pid != ClientboundAddEntity.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        stand = some(ClientboundAddEntity.read(mut r)!.entity_id)
+    }
+    let thing = stand else panic("the stand wasn't seen")
+    for c in [alex, bob] { _ = told(mut rig, c, who, thing) }
+    same(typed(mut rig, alex, "veilstand hide"), "hidden hidden sees false.")
+    rig.tick_n(2)
+    sent(told(mut rig, alex, who, thing), ["gone"], "the stand hidden")
+    sent(told(mut rig, bob, who, thing), [], "Bob and the stand")
+    same(typed(mut rig, alex, "veilstand unlist"), "status {STATUS_BAD_ARGUMENT}.")
+    same(typed(mut rig, alex, "veilstand both"), "status {STATUS_BAD_ARGUMENT}.")
+    same(typed(mut rig, alex, "veilstand show"), "shown shown sees true.")
+    rig.tick_n(2)
+    sent(told(mut rig, alex, who, thing), ["spawn"], "the stand shown")
+    same(typed(mut rig, alex, "veilturn hide Alex"), "status {STATUS_BAD_ARGUMENT}.")
+    goes(mut rig, bob, "tp Bob 6000 -60 6000")
+    same(typed(mut rig, alex, "veilfor Bob Steve"), "status {STATUS_OUT_OF_REGION}.")
+    // Who's hidden can be anywhere.
+    same(typed(mut rig, bob, "veilturn hide Steve"), "hidden hidden sees false.")
+    rig.tick_n(2)
+    _ = told(mut rig, bob, who, id)
+
+    // Everyone has his place, but not one he's hidden from.
+    same(typed(mut rig, steve, "veilplace 7"), "place 7.")
+    rig.tick_n(2)
+    assert(told(mut rig, alex, who, id).contains(String("place 7")))
+    sent(told(mut rig, bob, who, id, true), [], "the place of one who's hidden")
+    same(typed(mut rig, steve, "cloakplace 0"), "place 7.")
+    same(typed(mut rig, steve, "veilplace -1"), "status {STATUS_BAD_ARGUMENT}.")
+    _ = told(mut rig, alex, who, id)
+
+    // He leaves without a word to Bob, and comes back as anybody.
+    closed(mut rig, steve)
+    rig.tick_n(3)
+    sent(told(mut rig, bob, who, id, true), [], "leaving")
+    assert(told(mut rig, alex, who, id).contains(String("off")))
+    let again = rig.join("Steve")
+    id = rig.clients[again].id
+    rig.tick_n(5)
+    assert(told(mut rig, bob, who, id).contains(String("entry")))
+    same(typed(mut rig, bob, "veilturn read Steve"), "shown shown sees true.")
+
+    // A view ends with its viewer too. Bob comes back and has him as anybody does.
+    same(typed(mut rig, bob, "veilturn hide Steve"), "hidden hidden sees false.")
+    closed(mut rig, bob)
+    rig.tick_n(3)
+    let returned = rig.join("Bob")
+    rig.tick_n(5)
+    same(typed(mut rig, returned, "veilturn read Steve"), "shown shown sees true.")
+}
+
+fn trusted() -> List<String> { return [String("veil"), String("cloak")] }
+
+fn is_wasm(dir: String) -> bool { return exists("{dir}/plugins/veil.wasm") }
+
+fn record(dir: String) {
+    set_workers(case_workers())
+    let (started, _) = recorded_with_data(dir.copy(), trusted(), join(dir.copy(), "world"), is_wasm(dir))
+    var rig = started
+    scene(mut rig)
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+fn replay(dir: String) {
+    let workers = case_workers()
+    set_workers(workers)
+    var server = replayed_with_data(dir.copy(), trusted(), join(dir.copy(), "world-{workers}"), is_wasm(dir))
+    let report = server.replay_all()
+    assert(report.same() and report.compared > 0, report.to_string())
+    if let d = mut server.driver.value { d.host.shutdown() }
+}
+
+// What a recording can't hold: a live reload and a plugin that's disabled.
+fn unrecorded(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    var server = open_server(load_vanilla_data(), net, RsaKey.generate(1024), join(dir.copy(), "world"), true)
+    server.install_plugins(plugin_host(dir.copy(), trusted(), 1, wasm: is_wasm(dir)))
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let alex = rig.join("Alex")
+    let steve = rig.join("Steve")
+    rig.tick_n(5)
+    let (who, id) = (GameProfile.offline("Steve").id, rig.clients[steve].id)
+    rig.clients[alex].play_bytes = some([])
+    same(typed(mut rig, alex, "veilturn hide Steve"), "hidden hidden sees false.")
+    same(typed(mut rig, alex, "cloakturn unlist Steve"), "hidden unlisted sees false.")
+    // The reload takes veil's object along with its view. What cloak set stays.
+    same(typed(mut rig, alex, "veilturn object Steve"), "hidden hidden sees false.")
+    same(typed(mut rig, steve, "veilplace 3"), "place 3.")
+    rig.tick_n(2)
+    _ = told(mut rig, alex, who, id)
+    let reply = answer(mut rig, "plugin reload veil")
+    assert(reply.contains("ready to reload"), reply)
+    var swapped = false
+    for _ in 0..600 {
+        rig.wait_step()
+        rig.tick()
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() { if let Notice.Reloaded(_, _, _, _, _) = n { swapped = true } }
+        }
+        if swapped { break }
+    }
+    assert(swapped, "veil didn't reload")
+    rig.tick_n(2)
+    let back = told(mut rig, alex, who, id)
+    assert(back.contains(String("spawn")) and not back.contains(String("entry")) and not back.contains(String("listed")), "after the reload: {back}")
+    same(typed(mut rig, alex, "veilturn read Steve"), "unlisted shown sees true.")
+    same(typed(mut rig, steve, "veilplace 0"), "place 0.")
+    _ = told(mut rig, alex, who, id)
+    _ = answer(mut rig, "cloakcrash")
+    rig.tick_n(2)
+    assert(told(mut rig, alex, who, id).contains(String("listed")), "a disabled plugin's view stayed")
+    same(typed(mut rig, alex, "veilturn read Steve"), "shown shown sees true.")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_VISIBILITY_RECORD") {
+        record(dir)
+        return
+    }
+    if let dir = variable("CALCITE_VISIBILITY_REPLAY") {
+        replay(dir)
+        return
+    }
+    if let dir = variable("CALCITE_VISIBILITY_LIVE") {
+        unrecorded(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_VISIBILITY_FIXTURES")
+    let publish = "CALCITE_BUILD_VISIBILITY_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["veil", "cloak"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            for id in ["veil", "cloak"] {
+                assert(build_plugin(dir.copy(), id, String(SOURCE).replace("NAME", id), "\"commands\", \"virtual\"", runtime == "wasm", "1.177"), "building {id} needs calx")
+            }
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        let apart = temp_dir()!
+        copy_dir_all(join(dir.copy(), "plugins"), join(apart.copy(), "plugins"))!
+        run_child_on("plugin_visibility", "CALCITE_VISIBILITY_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_visibility", "CALCITE_VISIBILITY_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        run_child_on("plugin_visibility", "CALCITE_VISIBILITY_LIVE", apart, 4)
+        println("{runtime} views of players and an entity, 1 and 4 worker replay, a reload and a crash")
+    }
+    println("ok")
+}

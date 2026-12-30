@@ -1237,6 +1237,40 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 如需各列的高度，可将 `some(HEIGHTMAP_WORLD_SURFACE)` 作为 `capture` 的最后一个参数。这会多读取 256 次。`top_y(x, z)` 返回符合条件的最高方块上方一格的 Y 坐标。没有高度图或坐标超出区块时返回 `none`。
 
+### 已加载的区块和方块实体 {#loaded-chunks-and-block-entities}
+
+在 `RegionCtx` 或 `ServerCtx` 中，用 `ctx.loaded_chunks_in(world, min_x, min_z, max_x, max_z)` 列出已完全加载的区块。区块坐标范围为 -134217728 到 134217727，先传入最小值。矩形最多包含 1024 个区块，两个角都计算在内。区域调用须对整个矩形有管辖权，包括未加载的区块。
+
+只有在 `ServerCtx` 中且已获得 `whole_world` 权限时，才能调用 `ctx.world_loaded_chunks(world)` 和 `ctx.world_loaded_counts(world)`。两者都最多支持 65536 个区块。统计时还限制为最多 262144 个方块实体。统计字段为 `chunks`、`block_entities`、`pending`、`tickers` 和 `eligible`。符合更新条件的函数仍可能处于休眠状态。
+
+用 `LoadedChunks.read(bytes)` 解码任一列表。该方法位于 `calcite.loaded_chunks` 中。`.chunks` 的每一行都有 `.x`、`.z` 和 `.inhabited_ticks`。要进一步查看某个区块，可先检查 `.block_ticking()`、`.entity_ticking()`、`.paused()`、`.entities_ready()`、`.forced()` 或 `.may_have_block_entities()`。
+
+在这两种作用域中，`ctx.chunk_block_entities(chunk)` 都只返回位置和类型等信息，不包含物品栏内容，最多返回 1048576 字节。这些调用不会加载区块，也不会激活待加载的条目。
+
+查找已加载区块中的漏斗，并预览工具挖掘第一个漏斗时的效果。物品堆和方块都不会改变。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.loaded_chunks.{ChunkBlockEntities}
+import calcite.mining.{Mining}
+
+fn hopper_positions(ctx: RegionCtx, world: World, x: i32, z: i32) -> List<BlockPos> ! AbiError {
+    let chunk = try ctx.chunk_at(world, x, z)
+    let bytes = try ctx.chunk_block_entities(chunk)
+    let snapshot = try ChunkBlockEntities.read(bytes)
+    return snapshot.positions(String("minecraft:hopper"))
+}
+
+pub fn preview_hopper(ctx: RegionCtx, world: World, x: i32, z: i32, stack: List<u8>) -> Mining? ! AbiError {
+    let hoppers = try hopper_positions(ctx, world, x, z)
+    if hoppers.is_empty() { return none }
+    let state = try ctx.block_get(world, hoppers[0])
+    return some(try Mining.preview(ctx, stack, state))
+}
+```
+
+`.entries` 中的每个条目都提供 `.pos`、`.kind`、`.pending()`、`.has_ticker()` 和 `.eligible()`。仅在需要 NBT 时调用 `ctx.block_entity_nbt_read(world, pos)`。若条目尚待加载，请等它生效后再读取 NBT。
+
 ## 镜像和旋转选区 {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` 接受 `blocks_read` 为某个框返回的字节，先镜像，再旋转，然后返回可供 `blocks_write` 使用的字节。楼梯、门等方块会随框一起转动，与原版的结构相同。它不更改任何方块。这些字节不包含方块实体和实体，因此箱子会变成空的。

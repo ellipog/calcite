@@ -1,0 +1,231 @@
+/// Try detached live stacks at a station, without a menu or a player.
+/// Recipe inputs retain their declared NBT, including named tags and lists.
+/// A match can have no result. For example, the same trim won't apply twice.
+module stations
+
+import calcite.{AbiError, LiveCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, World}
+import calcite.{RECIPE_STATION_BLAST_FURNACE, RECIPE_STATION_BREWING, RECIPE_STATION_CAMPFIRE, RECIPE_STATION_FURNACE, RECIPE_STATION_SMITHING, RECIPE_STATION_SMOKER, RECIPE_STATION_STONECUTTER}
+import kit.{one_tag}
+import recipes.{Cooker}
+import std.bytes.{put_u32_le, u32_le}
+import std.nbt.{Tag, encode_any, parse_snbt}
+
+pub struct CookingMatch {
+    pub recipe: String
+    pub ingredient: Tag
+    /// The recipe duration before any change to a furnace's cooking speed.
+    pub ticks: i32
+    pub experience: f32
+    pub result: List<u8>?
+}
+
+pub struct BrewingMatch {
+    pub recipe: String
+    /// The bottle and reagent tests, including their potion predicates.
+    pub input: Tag
+    pub reagent: Tag
+    pub result: List<u8>?
+}
+
+pub struct CutMatch {
+    pub recipe: String
+    pub ingredient: Tag
+    pub result: List<u8>?
+}
+
+pub struct SmithingMatch {
+    pub recipe: String
+    pub template: Tag?
+    pub base: Tag
+    pub addition: Tag?
+    /// The trim pattern, by name or inline, or none for a transform.
+    pub pattern: Tag?
+    /// The transform's declared result before applying the base stack's components.
+    pub transform: Tag?
+    pub result: List<u8>?
+}
+
+fn bad() -> AbiError {
+    return AbiError { code: STATUS_BAD_LAYOUT }
+}
+
+fn append_stack(bytes: mut List<u8>, stack: List<u8>) ! AbiError {
+    if bytes.len() + 4 > 1048576 or stack.len() > 1048576 - bytes.len() - 4 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+    put_u32_le(mut bytes, u32.wrap(stack.len()))
+    bytes.extend(stack)
+}
+
+fn number(data: List<u8>, at: mut usize) -> u32 ! AbiError {
+    if data.len() - at < 4 { fail bad() }
+    at += 4
+    return u32_le(data, at - 4)
+}
+
+fn part(data: List<u8>, at: mut usize) -> List<u8> ! AbiError {
+    let size = usize(try number(data, mut at))
+    if data.len() - at < size { fail bad() }
+    let start = at
+    at += size
+    return data[start..at].copy()
+}
+
+struct Match {
+    recipe: String
+    kind: String
+    info: Tag
+    result: List<u8>?
+}
+
+fn unpack(bytes: List<u8>, limit: u32) -> List<Match> ! AbiError {
+    var out = List<Match>()
+    var at: usize = 0
+    let count = try number(bytes, mut at)
+    if count > limit { fail bad() }
+    for _ in 0..count {
+        let recipe = String.from_utf8(try part(bytes, mut at)) else fail bad()
+        if recipe.is_empty() { fail bad() }
+        let info = try one_tag(try part(bytes, mut at))
+        let kind = info.get("type") else fail bad()
+        let Tag.String(name) = kind else fail bad()
+        let made = try part(bytes, mut at)
+        if not made.is_empty() and made.len() < 8 { fail bad() }
+        let result: List<u8>? = if made.is_empty() { none } else { some(made) }
+        out.push(Match { recipe, kind: name, info, result })
+    }
+    return out
+}
+
+/// The first recipe for this cooker, if any. No fuel, existing output or prior
+/// selection is part of the preview.
+pub fn cooking(ctx: LiveCtx, world: World, cooker: Cooker, input: List<u8>) -> CookingMatch? ! AbiError {
+    if input.is_empty() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    let (station, kind) = match cooker {
+        Cooker.Furnace => (RECIPE_STATION_FURNACE, "minecraft:smelting"),
+        Cooker.BlastFurnace => (RECIPE_STATION_BLAST_FURNACE, "minecraft:blasting"),
+        Cooker.Smoker => (RECIPE_STATION_SMOKER, "minecraft:smoking"),
+        Cooker.Campfire => (RECIPE_STATION_CAMPFIRE, "minecraft:campfire_cooking"),
+    }
+    var inputs = List<u8>()
+    try append_stack(mut inputs, input)
+    let bytes = try ctx.live_station_preview(world, station, inputs)
+    return try read_cooking(bytes, kind)
+}
+
+fn read_cooking(bytes: List<u8>, kind: str) -> CookingMatch? ! AbiError {
+    let matches = try unpack(bytes, 1)
+    if matches.is_empty() { return none }
+    let first = matches[0].copy()
+    if first.kind != kind { fail bad() }
+    let ingredient = first.info.get("ingredient") else fail bad()
+    let time = first.info.get("cookingtime") else fail bad()
+    let xp = first.info.get("experience") else fail bad()
+    let Tag.Int(ticks) = time else fail bad()
+    let Tag.Float(experience) = xp else fail bad()
+    return some(CookingMatch { recipe: first.recipe, ingredient, ticks, experience, result: first.result })
+}
+
+/// Try one bottle with a reagent. This does not spend a charge or consume either stack.
+pub fn brewing(ctx: LiveCtx, world: World, bottle: List<u8>, reagent: List<u8>) -> BrewingMatch? ! AbiError {
+    if bottle.is_empty() or reagent.is_empty() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var inputs = List<u8>()
+    try append_stack(mut inputs, bottle)
+    try append_stack(mut inputs, reagent)
+    let bytes = try ctx.live_station_preview(world, RECIPE_STATION_BREWING, inputs)
+    let matches = try unpack(bytes, 1)
+    if matches.is_empty() { return none }
+    let first = matches[0].copy()
+    if first.kind != "minecraft:brewing" { fail bad() }
+    let input = first.info.get("input") else fail bad()
+    let ingredient = first.info.get("reagent") else fail bad()
+    return some(BrewingMatch { recipe: first.recipe, input, reagent: ingredient, result: first.result })
+}
+
+/// Every choice in the order a stonecutter offers it.
+pub fn stonecutting(ctx: LiveCtx, world: World, input: List<u8>) -> List<CutMatch> ! AbiError {
+    if input.is_empty() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var inputs = List<u8>()
+    try append_stack(mut inputs, input)
+    let bytes = try ctx.live_station_preview(world, RECIPE_STATION_STONECUTTER, inputs)
+    var out = List<CutMatch>()
+    let matches = try unpack(bytes, 256)
+    for row in matches {
+        if row.kind != "minecraft:stonecutting" { fail bad() }
+        let ingredient = row.info.get("ingredient") else fail bad()
+        out.push(CutMatch { recipe: row.recipe.copy(), ingredient, result: row.result.copy() })
+    }
+    return out
+}
+
+/// The first match. Pass an empty list for a missing template or addition.
+pub fn smithing(ctx: LiveCtx, world: World, template: List<u8>, base: List<u8>, addition: List<u8>) -> SmithingMatch? ! AbiError {
+    if base.is_empty() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var inputs = List<u8>()
+    try append_stack(mut inputs, template)
+    try append_stack(mut inputs, base)
+    try append_stack(mut inputs, addition)
+    let bytes = try ctx.live_station_preview(world, RECIPE_STATION_SMITHING, inputs)
+    return try read_smithing(bytes)
+}
+
+fn read_smithing(bytes: List<u8>) -> SmithingMatch? ! AbiError {
+    let matches = try unpack(bytes, 1)
+    if matches.is_empty() { return none }
+    let first = matches[0].copy()
+    let base = first.info.get("base") else fail bad()
+    let pattern = first.info.get("pattern")
+    let transform = first.info.get("result")
+    if first.kind == "minecraft:smithing_trim" {
+        if pattern == none or transform != none { fail bad() }
+    } else if first.kind == "minecraft:smithing_transform" {
+        if transform == none or pattern != none { fail bad() }
+    } else {
+        fail bad()
+    }
+    return some(SmithingMatch {
+        recipe: first.recipe, template: first.info.get("template"), base,
+        addition: first.info.get("addition"), pattern, transform, result: first.result,
+    })
+}
+
+@test
+fn station_preview_cooking() {
+    let recipe = String("kitchen:bread")
+    let data = parse_snbt(#"{type:'minecraft:smelting',ingredient:'#kitchen:flour',cookingtime:140,experience:0.25f}"#)!
+    var info = List<u8>()
+    encode_any(data, mut info)
+    let result: List<u8> = [12, 0, 0, 0, 1, 0, 0, 0]
+    var bytes = List<u8>()
+    put_u32_le(mut bytes, 1)
+    append_stack(mut bytes, recipe.to_bytes())!
+    append_stack(mut bytes, info)!
+    append_stack(mut bytes, result)!
+    for end in 0..bytes.len() {
+        if let ok(_) = read_cooking(bytes[0..end], "minecraft:smelting") { panic("truncated field") }
+    }
+    let cook = read_cooking(bytes, "minecraft:smelting")!!
+    assert(cook.recipe == recipe and cook.result == some(result))
+    assert(cook.ingredient == Tag.String("#kitchen:flour") and cook.ticks == 140 and cook.experience == 0.25f32)
+    if let ok(_) = read_cooking(bytes, "minecraft:smoking") { panic("wrong cooker") }
+    if let ok(_) = unpack([1, 1, 0, 0], 256) { panic("too many choices") }
+    if let ok(_) = unpack([1, 0, 0, 0, 255, 255, 255, 255], 1) { panic("oversized ID") }
+    bytes.push(7)
+    assert(read_cooking(bytes, "minecraft:smelting")! == some(cook))
+}
+
+@test
+fn station_match_without_a_product() {
+    assert(read_smithing([0, 0, 0, 0])! == none)
+    let data = parse_snbt(#"{type:'minecraft:smithing_trim',template:'kit:model',base:['kit:a','kit:b'],addition:'kit:shard',pattern:{asset_id:'kit:sun'}}"#)!
+    var info = List<u8>()
+    encode_any(data, mut info)
+    var bytes = List<u8>()
+    put_u32_le(mut bytes, 1)
+    append_stack(mut bytes, String("kit:gild").to_bytes())!
+    append_stack(mut bytes, info)!
+    append_stack(mut bytes, [])!
+    let found = read_smithing(bytes)!!
+    assert(found.recipe == "kit:gild" and found.result == none)
+    assert(found.base == data.get("base")! and found.pattern == data.get("pattern") and found.transform == none)
+    bytes[0] = 2
+    if let ok(_) = read_smithing(bytes) { panic("two smithing matches") }
+}

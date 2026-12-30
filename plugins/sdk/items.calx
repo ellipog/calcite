@@ -4,8 +4,9 @@ module items
 
 import abi
 import calcite.{AbiError, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, Uuid}
-import item_nbt.{item_bytes, same_component, same_stack}
+import item_nbt.{item_bytes, item_size, same_component, same_stack}
 import kit.{Ctx, Nbt, checked, one_tag, plugin_id}
+import pack_entries.{resource_key}
 import std.nbt.{Tag}
 
 fn invalid() -> AbiError {
@@ -174,7 +175,51 @@ pub struct ToolRule {
     pub correct_for_drops: bool? = none
 }
 
+fn tool_flag(value: Tag) -> bool ! AbiError {
+    let Tag.Byte(flag) = value else fail invalid()
+    if flag != 0 and flag != 1 { fail invalid() }
+    return flag != 0
+}
+
 impl ToolRule {
+    // Keep tags by name, including on an item read before a data pack reload.
+    fn read(value: Tag) -> ToolRule ! AbiError {
+        let Tag.Compound(fields) = value else fail invalid()
+        let blocks = fields.find("blocks") else fail invalid()
+        var rule = ToolRule {}
+        match blocks {
+            Tag.String(id) => {
+                if id.starts_with("#") { rule.block_tag = some(try resource_key(id[1..])) }
+                else { rule.blocks.push(try resource_key(id.copy())) }
+            },
+            Tag.List(ids) => {
+                if ids.is_empty() { fail invalid() }
+                for entry in ids {
+                    let Tag.String(id) = entry else fail invalid()
+                    rule.blocks.push(try resource_key(id.copy()))
+                }
+            },
+            _ => fail invalid(),
+        }
+        for (key, part) in fields {
+            if key == "blocks" { continue }
+            if key == "speed" {
+                let Tag.Float(speed) = part else fail invalid()
+                if not speed.is_finite() or speed <= 0.0f32 { fail invalid() }
+                rule.speed = some(speed)
+            } else if key == "correct_for_drops" {
+                rule.correct_for_drops = some(try tool_flag(part))
+            } else { fail invalid() }
+        }
+        return rule
+    }
+
+    fn checked_rule(self) -> ToolRule ! AbiError {
+        let tag = try self.as_tag()
+        _ = try item_size(tag)
+        return try Self.read(tag)
+    }
+
     fn as_tag(self) -> Tag ! AbiError {
         var m = LinkedMap<String, Tag>()
         if let id = self.block_tag {
@@ -209,6 +254,61 @@ pub struct Tool {
 }
 
 impl Tool {
+    fn read(value: Tag) -> Tool ! AbiError {
+        let Tag.Compound(fields) = value else fail invalid()
+        let Tag.List(rows) = fields.find("rules") else fail invalid()
+        var tool = Tool { rules: [] }
+        for (key, part) in fields {
+            if key == "rules" { continue }
+            if key == "default_mining_speed" {
+                let Tag.Float(speed) = part else fail invalid()
+                if not speed.is_finite() or speed < 0.0f32 { fail invalid() }
+                tool.default_speed = speed
+            } else if key == "damage_per_block" {
+                let Tag.Int(wear) = part else fail invalid()
+                if wear < 0 { fail invalid() }
+                tool.damage_per_block = wear
+            } else if key == "can_destroy_blocks_in_creative" {
+                tool.creative = try tool_flag(part)
+            } else { fail invalid() }
+        }
+        for row in rows { tool.rules.push(try ToolRule.read(row)) }
+        return tool
+    }
+
+    /// A detached rule with fully qualified IDs. Indices start at zero.
+    pub fn rule(self, index: usize) -> ToolRule ! AbiError {
+        if index >= self.rules.len() { fail invalid() }
+        return try self.rules[index].checked_rule()
+    }
+
+    /// Insert before index, or append at rules.len(). Keep duplicate rules in order.
+    pub fn insert_rule(mut self, index: usize, rule: ToolRule) ! AbiError {
+        if index > self.rules.len() { fail invalid() }
+        self.rules.insert(index, try rule.checked_rule())
+    }
+
+    /// Return false when the rule is already the same, including its optional fields.
+    pub fn replace_rule(mut self, index: usize, rule: ToolRule) -> bool ! AbiError {
+        let old = try self.rule(index)
+        let next = try rule.checked_rule()
+        if old == next { return false }
+        self.rules[index] = next
+        return true
+    }
+
+    /// Remove only the first equal rule. Short and fully qualified IDs match.
+    pub fn remove_rule(mut self, rule: ToolRule) -> bool ! AbiError {
+        let wanted = try rule.checked_rule()
+        for i in 0..self.rules.len() {
+            if (try self.rule(i)) == wanted {
+                _ = self.rules.remove(i)
+                return true
+            }
+        }
+        return false
+    }
+
     /// Use on either a registered definition or one stack.
     pub fn as_tag(self) -> Tag ! AbiError {
         if self.damage_per_block < 0 or not self.default_speed.is_finite() or self.default_speed < 0.0f32 { fail invalid() }
@@ -897,6 +997,32 @@ impl ItemEdit {
         try self.set("attribute_modifiers", Tag.List(result))
     }
 
+    /// Read the effective tool, or none when the stack has no mining rules component.
+    /// Reject fields the editor cannot keep when the rules go back on the stack.
+    pub fn current_tool<C: Ctx>(self, ctx: C) -> Tool? ! AbiError {
+        // Check pending fields before the host codec can discard unknown keys.
+        if let pending = self.patch.find("minecraft:tool") {
+            let spec = try Tool.read(pending)
+            _ = try self.build(ctx)
+            return some(spec)
+        }
+        let value = try self.component(ctx, "tool") else return none
+        return some(try Tool.read(value))
+    }
+
+    /// Validate the entire stack before changing the editor. An equal tool
+    /// leaves the patch alone, including a tool inherited from the item.
+    pub fn edit_tool<C: Ctx>(mut self, ctx: C, spec: Tool) -> bool ! AbiError {
+        let value = try spec.as_tag()
+        let wanted = try Tool.read(value)
+        if (try self.current_tool(ctx)) == some(wanted) { return false }
+        var next = self.copy()
+        try next.set("tool", value)
+        _ = try next.build(ctx)
+        self.patch = next.patch
+        return true
+    }
+
     /// Replace mining rules in their supplied order. Use reset("tool") to
     /// restore the registered rules, or unset("tool") to remove them.
     pub fn tool(mut self, spec: Tool) ! AbiError {
@@ -1135,4 +1261,75 @@ fn model_edits_validate_all_the_supplied_lists() {
     fields.insert("flags", Tag.List([Tag.Byte(2)]))
     let err(flag) = ModelData.read(fields) else panic("accepted invalid flag")
     assert(flag.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn tool_rules_read_each_block_form_and_keep_optional_decisions() {
+    var stone = LinkedMap<String, Tag>()
+    stone.insert("blocks", Tag.String("stone"))
+    stone.insert("speed", Tag.Float(9.0f32))
+    var listed = LinkedMap<String, Tag>()
+    listed.insert("blocks", Tag.List([Tag.String("stone"), Tag.String("smith:slate")]))
+    listed.insert("correct_for_drops", Tag.Byte(0))
+    var named = LinkedMap<String, Tag>()
+    named.insert("blocks", Tag.String("#mineable/pickaxe"))
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("rules", Tag.List([Tag.Compound(stone), Tag.Compound(listed), Tag.Compound(named)]))
+    let tool = Tool.read(Tag.Compound(fields))!
+    assert(tool.default_speed == 1.0f32 and tool.damage_per_block == 1 and tool.creative)
+    assert(tool.rules[0] == ToolRule { blocks: ["minecraft:stone"], speed: some(9.0f32) })
+    assert(tool.rules[1] == ToolRule { blocks: ["minecraft:stone", "smith:slate"], correct_for_drops: some(false) })
+    assert(tool.rules[2] == ToolRule { block_tag: some(String("minecraft:mineable/pickaxe")) })
+    assert(Tool.read(tool.as_tag()!)! == tool)
+}
+
+@test
+fn tool_edits_keep_order_and_remove_only_the_first_equal_rule() {
+    let fast = ToolRule { blocks: ["stone"], speed: some(4.0f32) }
+    let other = ToolRule { block_tag: some(String("smith:ore")), correct_for_drops: some(true) }
+    var tool = Tool { rules: [fast.copy(), fast.copy()], damage_per_block: 0, creative: false }
+    tool.insert_rule(1, other)!
+    let full = tool.rule(0)!
+    assert(full.blocks == ["minecraft:stone"])
+    assert(not tool.replace_rule(0, full)!)
+    assert(tool.remove_rule(full)! and tool.rules == [other.copy(), fast.copy()])
+    assert(tool.replace_rule(0, fast)!)
+    assert(not tool.remove_rule(other)!)
+    let end = tool.rules.len()
+    tool.insert_rule(end, other)!
+    var detached = tool.rule(0)!
+    detached.blocks.push("dirt")
+    assert(tool.rules[0].blocks == ["minecraft:stone"])
+    let before = tool.copy()
+    if let ok = tool.insert_rule(4, other) { panic("inserted past the end") }
+    if let ok(_) = tool.rule(3) { panic("read past the end") }
+    if let ok(_) = tool.replace_rule(3, fast) { panic("replaced past the end") }
+    if let ok(_) = tool.replace_rule(2, ToolRule {}) { panic("accepted an empty rule") }
+    if let ok = tool.insert_rule(0, ToolRule { blocks: ["stone", "#logs"] }) { panic("accepted a tag in a list") }
+    if let ok(_) = tool.remove_rule(ToolRule { blocks: ["stone"], speed: some(0.0f32) }) { panic("accepted zero speed") }
+    assert(tool == before)
+}
+
+@test
+fn tool_reads_reject_unknown_fields_and_malformed_rules() {
+    var fields = LinkedMap<String, Tag>()
+    if let ok(_) = Tool.read(Tag.Compound(fields.copy())) { panic("accepted a missing rule list") }
+    fields.insert("rules", Tag.List([]))
+    assert(Tool.read(Tag.Compound(fields.copy()))!.rules.is_empty())
+    for (name, part) in [("future", Tag.Int(1)), ("can_destroy_blocks_in_creative", Tag.Byte(2)),
+        ("damage_per_block", Tag.Int(-1)), ("damage_per_block", Tag.Byte(1)),
+        ("default_mining_speed", Tag.Float(f32.from_bits(0x7fc0_0000)))] {
+        var bad = fields.copy()
+        bad.insert(String(name), part.copy())
+        if let ok(_) = Tool.read(Tag.Compound(bad)) { panic("accepted an invalid tool field") }
+    }
+    var row = LinkedMap<String, Tag>()
+    row.insert("blocks", Tag.String("stone"))
+    for (name, part) in [("future", Tag.Byte(1)), ("correct_for_drops", Tag.Int(1)), ("speed", Tag.Double(2.0)),
+        ("speed", Tag.Float(0.0f32)), ("blocks", Tag.String("#")), ("blocks", Tag.List([Tag.Int(1)]))] {
+        var bad = row.copy()
+        bad.insert(String(name), part.copy())
+        fields.insert("rules", Tag.List([Tag.Compound(row.copy()), Tag.Compound(bad)]))
+        if let ok(_) = Tool.read(Tag.Compound(fields.copy())) { panic("accepted an invalid final rule") }
+    }
 }

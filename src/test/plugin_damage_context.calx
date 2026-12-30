@@ -15,46 +15,81 @@ import test.support.plugin_fixture.{
 
 const CODE: str = #"
 import calcite.{AbiError, BlockBox, DamageSource, Entity, LOG_LEVEL_INFO, RegionCtx, REGISTRY_DAMAGE_TYPE,
-    RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_DENIED}
+    RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_DENIED, STATUS_WRONG_PHASE, Vec3}
 import calcite.attrs.{command, on, plugin}
+import calcite.hits.{HitDetails, HitRequest, Recovery}
 import calcite.kit.{Event, Source, Text, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "cause", api: "1.128")
+@plugin(id: "cause", api: "1.177")
 pub struct Cause {
     deal: Deal
     read_hit: ReadHit
+    read_death: ReadDeath
     shot: Shot
 }
 
-fn detail_of(mode: String) -> List<u8> {
+fn detail_of(mode: String) -> Tag {
     var detail = LinkedMap<String, Tag>()
     detail.insert(String("ability"), Tag.String(mode.copy()))
     detail.insert(String("context_owner"), Tag.String("other"))
-    return to_bytes(Tag.Compound(detail))
+    return Tag.Compound(detail)
 }
 
 // The snowball is gone by the time this second hit is dealt.
 @on("projectile_hit")
 pub fn shot(ctx: RegionCtx, e: Event) ! AbiError {
     let target = e.get<u64>("entity") else return
+    let err(outside) = HitDetails.read(ctx) else fail AbiError { code: -1 }
+    assert(outside.code == STATUS_WRONG_PHASE)
     let ball = e.get<u64>("projectile")!
     let damage = (try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "generic")).raw
-    try ctx.entity_damage_with(Entity { raw: target }, 3.0f32, DamageSource { damage_type: damage, direct: ball, attacker: ball }, detail_of("shot"))
+    try ctx.entity_damage_with(Entity { raw: target }, 3.0f32, DamageSource { damage_type: damage, direct: ball, attacker: ball }, to_bytes(detail_of("shot")))
+}
+
+fn check_point(hit: HitDetails) {
+    let p = hit.explicit_origin()!
+    assert(p.x == 2.0 and p.y == -58.5 and p.z == 4.0)
+}
+
+@on("entity_death")
+pub fn read_death(ctx: RegionCtx, e: Event) ! AbiError {
+    let source = RegistryEntry { raw: e.get<u64>("source")! }
+    assert((try ctx.id_name(source)) == "minecraft:generic")
+    assert(not e.fields.contains("attacker") and not e.fields.contains("context"))
+    check_point(try HitDetails.read(ctx))
+    try ctx.log(LOG_LEVEL_INFO, "lethal point")
 }
 
 @on("entity_damage")
 pub fn read_hit(ctx: RegionCtx, e: Event) ! AbiError {
-    let victim = try ctx.entity_snapshot(Entity { raw: e.get<u64>("entity")! })
+    let entity = Entity { raw: e.get<u64>("entity")! }
+    let victim = try ctx.entity_snapshot(entity)
+    let source = RegistryEntry { raw: e.get<u64>("source")! }
+    let hit = try HitDetails.read(ctx)
+    assert(hit.bypasses_armor() == (try ctx.id_in_tag(source, "minecraft:bypasses_armor")))
+    assert(hit.no_knockback() == (try ctx.id_in_tag(source, "minecraft:no_knockback")))
+    assert(hit.projectile() == (try ctx.id_in_tag(source, "minecraft:is_projectile")))
     let kind = try ctx.id_name(RegistryEntry { raw: victim.kind })
     if not e.fields.contains("context") {
-        assert(not e.fields.contains("context_owner"))
+        assert(not e.fields.contains("context_owner") and not e.fields.contains("attacker"))
+        assert(hit.explicit_origin() == none)
+        if kind == "minecraft:sheep" {
+            // The snowball has a direct entity but no owner.
+            assert((try ctx.id_name(source)) == "minecraft:thrown")
+            assert(hit.projectile() and hit.indirect() and hit.origin != none and hit.exhaustion == 0.1f32)
+        } else {
+            assert(hit.origin == none and not hit.indirect())
+        }
         try ctx.log(LOG_LEVEL_INFO, "ordinary {kind}")
         return
     }
+    assert((try ctx.id_name(source)) == "minecraft:generic")
+    assert(not hit.projectile() and not hit.indirect() and hit.exhaustion == 0.0f32)
     assert(e.fields["context_owner"] == Tag.String("cause"))
     let Tag.Compound(detail) = e.fields["context"] else fail AbiError { code: -1 }
     if detail.is_empty() {
+        check_point(hit)
         try ctx.log(LOG_LEVEL_INFO, "empty {kind}")
         return
     }
@@ -65,15 +100,30 @@ pub fn read_hit(ctx: RegionCtx, e: Event) ! AbiError {
         assert(denied.code == STATUS_DENIED)
     }
     try ctx.log(LOG_LEVEL_INFO, "{mode} {kind}")
+    if mode == "shot" or mode == "second" {
+        assert(hit.origin == none and not e.fields.contains("attacker"))
+    } else if mode != "deal" {
+        check_point(hit)
+    }
+    if mode == "second" {
+        // The cow is lent to this handler before the new hit replaces the old threshold.
+        let before = try Recovery.read(ctx, entity)
+        assert(before.last_hurt == 1.0f32 and before.damage_cooldown > 10)
+        assert(before.arrows == 0 and before.stingers == 0 and e.get<f32>("amount") == some(1.0f32))
+    }
     if mode == "veto" { try Event.cancel(ctx, true) }
     if mode == "deal" {
         let attacker = e.get<u64>("attacker")!
-        assert((try ctx.id_name(RegistryEntry { raw: (try ctx.entity_snapshot(Entity { raw: attacker })).kind })) == "minecraft:cow")
+        let cow = try ctx.entity_snapshot(Entity { raw: attacker })
+        assert((try ctx.id_name(RegistryEntry { raw: cow.kind })) == "minecraft:cow")
+        let at = hit.origin!
+        assert(hit.explicit_origin() == none and at.x == cow.x and at.y == cow.y and at.z == cow.z)
+        assert(hit.scales_with_difficulty())
         try ctx.event_set_field("amount", to_bytes(Tag.Float(2.0f32)))
         let generic = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "minecraft:generic")
         try ctx.entity_damage(Entity { raw: attacker }, 1.0f32, generic, none)
         // Its own data, not what the hit it's queued from carries.
-        try ctx.entity_damage_with(Entity { raw: attacker }, 2.0f32, DamageSource { damage_type: generic.raw }, detail_of("second"))
+        try ctx.entity_damage_with(Entity { raw: attacker }, 2.0f32, DamageSource { damage_type: generic.raw }, to_bytes(detail_of("second")))
     }
 }
 
@@ -90,10 +140,13 @@ pub fn deal(ctx: RegionCtx, src: Source, mode: String) -> Text ! Text {
         if name == "minecraft:cow" { cow = Entity { raw: s.entity } }
     }
     if pig.raw == 0 or cow.raw == 0 { fail Text.plain("missing animal") }
-    let damage = (try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "generic")).raw
-    let origin = DamageSource { damage_type: damage, x: 2.0, y: -58.5, z: 4.0, flags: 512 }
-    let data = detail_of(mode)
+    let generic = try ctx.id_resolve(REGISTRY_DAMAGE_TYPE, "generic")
     if mode == "check" {
+        let err(outside) = HitDetails.read(ctx) else fail Text.plain("hit in a command")
+        assert(outside.code == STATUS_WRONG_PHASE)
+        let damage = generic.raw
+        let origin = DamageSource { damage_type: damage, x: 2.0, y: -58.5, z: 4.0, flags: 512 }
+        let data = to_bytes(detail_of(mode))
         for rejected in [
             DamageSource { damage_type: damage, direct: player.raw },
             DamageSource { damage_type: damage, direct: cow.raw, attacker: player.raw },
@@ -122,10 +175,11 @@ pub fn deal(ctx: RegionCtx, src: Source, mode: String) -> Text ! Text {
         }
         try ctx.entity_damage_with(pig, 0.0f32, origin, [])
     } else if mode == "deal" {
-        let hit = DamageSource { damage_type: damage, direct: cow.raw, attacker: cow.raw }
-        try ctx.entity_damage_with(pig, 3.0f32, hit, data)
+        let hit = HitRequest { damage_type: generic, direct: some(cow), attacker: some(cow), context: some(detail_of(mode)) }
+        try hit.queue(ctx, pig, 3.0f32)
     } else {
-        try ctx.entity_damage_with(if mode == "player" { player } else { pig }, 3.0f32, origin, data)
+        let hit = HitRequest { damage_type: generic, origin: some(Vec3 { x: 2.0, y: -58.5, z: 4.0 }), context: some(detail_of(mode)) }
+        try hit.queue(ctx, if mode == "player" { player } else { pig }, if mode == "finish" { 20.0f32 } else { 3.0f32 })
     }
     return Text.plain("asked {mode}")
 }
@@ -181,6 +235,7 @@ fn scene(rig: mut Rig) {
     rig.console("damage Steve 1 minecraft:generic")
     let next = logs(mut rig)
     assert(next == ["ordinary minecraft:player"], "context escaped the hit {next}")
+    ask(mut rig, steve, "finish", ["finish minecraft:pig", "lethal point"])
 }
 
 fn scopes() {
@@ -220,7 +275,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "cause", String(CODE), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.128"))
+            assert(build_plugin(dir.copy(), "cause", String(CODE), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.177"))
         }
         if published(dir.copy(), publish, runtime) { continue }
         run_child_on("plugin_damage_context", "CALCITE_HIT_DATA_RECORD", dir.copy(), 1, true)

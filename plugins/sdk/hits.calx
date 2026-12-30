@@ -1,0 +1,306 @@
+/// Embedded projectiles, repeat-hit protection and the source of a hit.
+module hits
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, DamageSource, Entity, HitSource, LiveCtx, LivingRecovery, RecoveryPatch, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, Vec3}
+import item_nbt.{item_size_with_limit}
+import kit.{to_bytes}
+import std.nbt.{Tag}
+
+/// Counts and timers on a player, mob or armor stand. Times are in ticks of that entity.
+pub struct Recovery {
+    pub arrows: i32
+    pub arrow_ticks: i32
+    pub stingers: i32
+    pub stinger_ticks: i32
+    pub damage_cooldown: i32
+    /// The threshold used to compare a repeated hit. It can differ from health lost.
+    pub last_hurt: f32
+}
+
+impl Recovery {
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> Recovery ! AbiError {
+        return try Recovery.decode(try ctx.blocks_ctx().entity_recovery(entity))
+    }
+
+    pub fn live(ctx: LiveCtx, entity: Entity) -> Recovery ! AbiError {
+        return try Recovery.decode(try ctx.live_entity_recovery(entity))
+    }
+
+    fn decode(row: LivingRecovery) -> Recovery ! AbiError {
+        if row.arrows < 0 or row.arrow_ticks < 0 or row.stingers < 0 or row.stinger_ticks < 0 or row.damage_cooldown < 0 {
+            fail AbiError { code: STATUS_BAD_LAYOUT }
+        }
+        return Recovery {
+            arrows: row.arrows, arrow_ticks: row.arrow_ticks,
+            stingers: row.stingers, stinger_ticks: row.stinger_ticks,
+            damage_cooldown: row.damage_cooldown, last_hurt: row.last_hurt,
+        }
+    }
+}
+
+/// Set only the fields given. A count alone leaves its timer running.
+/// Give a timer of zero to start a fresh countdown if any remain.
+pub struct RecoveryEdit {
+    pub arrows: i32? = none
+    pub arrow_ticks: i32? = none
+    pub stingers: i32? = none
+    pub stinger_ticks: i32? = none
+    pub damage_cooldown: i32? = none
+    pub last_hurt: f32? = none
+}
+
+impl RecoveryEdit {
+    /// Apply the changes together immediately. Returns whether anything changed.
+    pub fn apply(self, ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+        return try ctx.live_entity_recovery_edit(entity, try self.patch())
+    }
+
+    fn patch(self) -> RecoveryPatch ! AbiError {
+        var fields = 0u32
+        if self.arrows != none { fields |= 1 }
+        if self.arrow_ticks != none { fields |= 2 }
+        if self.stingers != none { fields |= 4 }
+        if self.stinger_ticks != none { fields |= 8 }
+        if self.damage_cooldown != none { fields |= 16 }
+        if self.last_hurt != none { fields |= 32 }
+        let p = RecoveryPatch {
+            fields, arrows: self.arrows ?? 0, arrow_ticks: self.arrow_ticks ?? 0,
+            stingers: self.stingers ?? 0, stinger_ticks: self.stinger_ticks ?? 0,
+            damage_cooldown: self.damage_cooldown ?? 0, last_hurt: self.last_hurt ?? 0.0f32,
+        }
+        if fields == 0 or p.arrows < 0 or p.arrows > 30 or p.stingers < 0 or p.stingers > 30 or
+            p.arrow_ticks < 0 or p.stinger_ticks < 0 or p.damage_cooldown < 0 or
+            not p.last_hurt.is_finite() or p.last_hurt < 0.0f32 {
+            fail AbiError { code: STATUS_BAD_ARGUMENT }
+        }
+        return p
+    }
+}
+
+const HAS_ORIGIN: u32 = 512
+const EXPLICIT_ORIGIN: u32 = 1024
+
+fn finite(point: Vec3) -> bool {
+    return point.x.is_finite() and point.y.is_finite() and point.z.is_finite()
+}
+
+/// Source rules for the current entity damage, entity death or player death event.
+pub struct HitDetails {
+    /// The visible source point, which can come from the direct entity.
+    /// Absent if unavailable or outside the caller's region.
+    pub origin: Vec3?
+    /// The damage type's exhaustion before player rules.
+    pub exhaustion: f32
+    flags: u32
+}
+
+impl HitDetails {
+    pub fn read<C: BlockCtx>(ctx: C) -> HitDetails ! AbiError {
+        return try HitDetails.decode(try ctx.blocks_ctx().event_damage_details())
+    }
+
+    fn decode(row: HitSource) -> HitDetails ! AbiError {
+        let at = Vec3 { x: row.x, y: row.y, z: row.z }
+        let visible = row.flags & HAS_ORIGIN != 0
+        if row.exhaustion.is_nan() or not finite(at) or
+            (not visible and (row.flags & EXPLICIT_ORIGIN != 0 or row.x != 0.0 or row.y != 0.0 or row.z != 0.0)) {
+            fail AbiError { code: STATUS_BAD_LAYOUT }
+        }
+        return HitDetails { origin: if visible { some(at) } else { none }, exhaustion: row.exhaustion, flags: row.flags }
+    }
+
+    /// Only the point explicitly supplied with the hit, when visible.
+    pub fn explicit_origin(self) -> Vec3? {
+        return if self.flags & EXPLICIT_ORIGIN != 0 { self.origin } else { none }
+    }
+
+    pub fn bypasses_armor(self) -> bool { return self.flags & 1 != 0 }
+    pub fn bypasses_effects(self) -> bool { return self.flags & 2 != 0 }
+    pub fn bypasses_resistance(self) -> bool { return self.flags & 4 != 0 }
+    pub fn bypasses_enchantments(self) -> bool { return self.flags & 8 != 0 }
+    pub fn bypasses_cooldown(self) -> bool { return self.flags & 16 != 0 }
+    pub fn projectile(self) -> bool { return self.flags & 32 != 0 }
+    pub fn explosion(self) -> bool { return self.flags & 64 != 0 }
+    pub fn no_knockback(self) -> bool { return self.flags & 128 != 0 }
+    pub fn scales_with_difficulty(self) -> bool { return self.flags & 256 != 0 }
+    /// The entity that dealt the hit differs from its cause.
+    pub fn indirect(self) -> bool { return self.flags & 2048 != 0 }
+}
+
+/// Queue damage with a registered damage type. The server determines the rules.
+/// An attacker requires a direct entity. Neither may be a player or an owned animal.
+pub struct HitRequest {
+    pub damage_type: RegistryEntry
+    pub direct: Entity? = none
+    pub attacker: Entity? = none
+    pub origin: Vec3? = none
+    /// A compound for this hit, up to 4096 encoded bytes, 16384 accounted bytes
+    /// and 64 nested containers. Omitting it sends an empty compound.
+    pub context: Tag? = none
+}
+
+impl HitRequest {
+    /// Requires world_write. The hit can still be refused or cancelled after queuing.
+    pub fn queue<C: BlockCtx>(self, ctx: C, target: Entity, amount: f32) ! AbiError {
+        let source = try self.source(amount)
+        try ctx.blocks_ctx().entity_damage_with(target, amount, source, try self.context_bytes())
+    }
+
+    fn source(self, amount: f32) -> DamageSource ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+        if self.damage_type.raw == 0 or not amount.is_finite() or amount < 0.0f32 { fail bad }
+        var out = DamageSource { damage_type: self.damage_type.raw }
+        if let direct = self.direct {
+            if direct.raw == 0 { fail bad }
+            out.direct = direct.raw
+        }
+        if let attacker = self.attacker {
+            if attacker.raw == 0 or out.direct == 0 { fail bad }
+            out.attacker = attacker.raw
+        }
+        if let at = self.origin {
+            if not finite(at) { fail bad }
+            out.flags = HAS_ORIGIN
+            out.x = at.x
+            out.y = at.y
+            out.z = at.z
+        }
+        return out
+    }
+
+    fn context_bytes(self) -> List<u8> ! AbiError {
+        let tag = self.context else return []
+        let Tag.Compound(_) = tag else fail AbiError { code: STATUS_BAD_LAYOUT }
+        if (try item_size_with_limit(tag, 16384)) > 4096 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return to_bytes(tag)
+    }
+}
+
+@test
+fn recovery_preserves_observed_values() {
+    let row = LivingRecovery { arrows: 31, arrow_ticks: 3, stingers: 32, stinger_ticks: 4, damage_cooldown: 5, last_hurt: -1.0f32 }
+    let r = Recovery.decode(row)!
+    assert(r.arrows == 31 and r.arrow_ticks == 3 and r.stingers == 32 and r.stinger_ticks == 4)
+    assert(r.damage_cooldown == 5 and r.last_hurt == -1.0f32)
+    for bad in [
+        LivingRecovery { arrows: -1 }, LivingRecovery { arrow_ticks: -1 },
+        LivingRecovery { stingers: -1 }, LivingRecovery { stinger_ticks: -1 }, LivingRecovery { damage_cooldown: -1 },
+    ] {
+        let err(e) = Recovery.decode(bad) else panic("negative count or timer")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+}
+
+@test
+fn recovery_edits_select_zero_independently() {
+    for (edit, bit) in [
+        (RecoveryEdit { arrows: some(0) }, 1u32), (RecoveryEdit { arrow_ticks: some(0) }, 2u32),
+        (RecoveryEdit { stingers: some(0) }, 4u32), (RecoveryEdit { stinger_ticks: some(0) }, 8u32),
+        (RecoveryEdit { damage_cooldown: some(0) }, 16u32), (RecoveryEdit { last_hurt: some(0.0f32) }, 32u32),
+    ] {
+        let p = edit.patch()!
+        assert(p.fields == bit and p.arrows == 0 and p.stingers == 0)
+        assert(p.arrow_ticks == 0 and p.stinger_ticks == 0 and p.damage_cooldown == 0 and p.last_hurt == 0.0f32)
+    }
+    let edit = RecoveryEdit { arrows: some(30), stinger_ticks: some(i32.MAX), last_hurt: some(2.5f32) }
+    let p = edit.patch()!
+    assert(p.fields == 41 and p.arrows == 30 and p.stinger_ticks == i32.MAX and p.last_hurt == 2.5f32)
+    let other = RecoveryEdit { arrow_ticks: some(4), stingers: some(30), damage_cooldown: some(15) }
+    let q = other.patch()!
+    assert(q.fields == 22 and q.arrow_ticks == 4 and q.stingers == 30 and q.damage_cooldown == 15)
+    for bad in [
+        RecoveryEdit {}, RecoveryEdit { arrows: some(-1) }, RecoveryEdit { stingers: some(31) },
+        RecoveryEdit { arrows: some(31), stingers: some(1) }, RecoveryEdit { arrow_ticks: some(-1) },
+        RecoveryEdit { stinger_ticks: some(-1) }, RecoveryEdit { damage_cooldown: some(-1) },
+        RecoveryEdit { last_hurt: some(-0.5f32) }, RecoveryEdit { last_hurt: some(f32.NAN) },
+        RecoveryEdit { last_hurt: some(f32.INFINITY) },
+    ] {
+        let err(e) = bad.patch() else panic("accepted invalid recovery edit")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn hit_rules_are_independent() {
+    for bit in [1u32, 2, 4, 8, 16, 32, 64, 128, 256, 2048] {
+        let hit = HitDetails.decode(HitSource { flags: bit, exhaustion: 0.25f32 })!
+        assert(hit.origin == none and hit.explicit_origin() == none and hit.exhaustion == 0.25f32)
+        assert(hit.bypasses_armor() == (bit == 1) and hit.bypasses_effects() == (bit == 2))
+        assert(hit.bypasses_resistance() == (bit == 4) and hit.bypasses_enchantments() == (bit == 8))
+        assert(hit.bypasses_cooldown() == (bit == 16) and hit.projectile() == (bit == 32))
+        assert(hit.explosion() == (bit == 64) and hit.no_knockback() == (bit == 128))
+        assert(hit.scales_with_difficulty() == (bit == 256) and hit.indirect() == (bit == 2048))
+    }
+}
+
+@test
+fn hit_origins_distinguish_inferred_and_explicit_points() {
+    assert(HitDetails.decode(HitSource { exhaustion: f32.INFINITY })!.exhaustion == f32.INFINITY)
+    let inferred = HitDetails.decode(HitSource { flags: 512, y: -2.5 })!
+    assert(inferred.origin!.y == -2.5 and inferred.explicit_origin() == none)
+    let supplied = HitDetails.decode(HitSource { flags: 512 | 1024 })!
+    assert(supplied.origin!.x == 0.0 and supplied.explicit_origin()!.z == 0.0)
+    for bad in [
+        HitSource { flags: 1024 }, HitSource { x: 1.0 },
+        HitSource { flags: 512, z: f64.NAN }, HitSource { exhaustion: f32.NAN },
+    ] {
+        let err(e) = HitDetails.decode(bad) else panic("invalid source")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+}
+
+@test
+fn hit_requests_supply_only_attribution_and_a_point() {
+    let kind = RegistryEntry { raw: 7 }
+    let plain = HitRequest { damage_type: kind }
+    let empty = plain.source(0.0f32)!
+    assert(empty.damage_type == 7 and empty.direct == 0 and empty.attacker == 0 and empty.flags == 0)
+    assert(plain.context_bytes()!.is_empty())
+    let direct = Entity { raw: 8 }
+    let alone = HitRequest { damage_type: kind, direct: some(direct), origin: some(Vec3 {}) }
+    let zero = alone.source(2.0f32)!
+    assert(zero.attacker == 0 and zero.direct == 8 and zero.flags == 512 and zero.x == 0.0)
+    let hit = HitRequest {
+        damage_type: kind, direct: some(direct), attacker: some(Entity { raw: 9 }),
+        origin: some(Vec3 { x: -3.5, y: 4.0, z: 5.0 }),
+    }
+    let source = hit.source(1.0f32)!
+    assert(source.flags == 512 and source.reserved == 0 and source.direct == 8 and source.attacker == 9)
+    assert(source.x == -3.5 and source.y == 4.0 and source.z == 5.0)
+    for bad in [
+        HitRequest { damage_type: RegistryEntry { raw: 0 } },
+        HitRequest { damage_type: kind, attacker: some(direct) },
+        HitRequest { damage_type: kind, direct: some(Entity { raw: 0 }) },
+        HitRequest { damage_type: kind, direct: some(direct), attacker: some(Entity { raw: 0 }) },
+        HitRequest { damage_type: kind, origin: some(Vec3 { y: f64.NAN }) },
+    ] {
+        let err(e) = bad.source(1.0f32) else panic("accepted invalid attribution")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    for amount in [-1.0f32, f32.NAN, f32.INFINITY] {
+        let err(e) = plain.source(amount) else panic("accepted invalid damage")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn hit_context_checks_both_size_limits() {
+    var hit = HitRequest { damage_type: RegistryEntry { raw: 7 }, context: some(Tag.Int(1)) }
+    let err(wrong) = hit.context_bytes() else panic("non-compound context")
+    assert(wrong.code == STATUS_BAD_LAYOUT)
+    var data = LinkedMap<String, Tag>()
+    data.insert("k", Tag.String("a".repeat(4088)))
+    hit.context = some(Tag.Compound(data.copy()))
+    assert(hit.context_bytes()!.len() == 4096)
+    data.insert("k", Tag.String("a".repeat(4089)))
+    hit.context = some(Tag.Compound(data.copy()))
+    let err(large) = hit.context_bytes() else panic("context larger than 4096 bytes")
+    assert(large.code == STATUS_BAD_ARGUMENT)
+    var many = List<Tag>()
+    for _ in 0..330 { many.push(Tag.Compound(LinkedMap<String, Tag>())) }
+    data.insert("k", Tag.List(many))
+    hit.context = some(Tag.Compound(data))
+    let err(cost) = hit.context_bytes() else panic("decoded context exceeds its quota")
+    assert(cost.code == STATUS_BAD_ARGUMENT)
+}

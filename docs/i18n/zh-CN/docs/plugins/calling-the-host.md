@@ -185,6 +185,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `player_sound_with`、`world_sound_with` | 在对应的声音调用末尾加上 `SoundOptions`。可在 `RegionCtx`、`ServerCtx` 和 `LiveCtx` 中使用。 | 标志、范围或未使用字段的值无效时返回 `bad_argument`。 |
 | `permission_check_default` | 与 `permission_check` 相同，但对没有插件注册的节点使用调用者的默认值。在区域和全局作用域中也可用。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。默认值大于 6 时返回 `bad_argument`。在权限提供者自己的检查中调用时返回 `denied`。 |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players` 和 `level-name`。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
+| `server_play_settings` | 读取当前的距离、限制和开关。SDK 通过 `ServerSettings.read(ctx)` 以布尔值提供各项开关。 | 加载期间返回 `wrong_phase`。 |
 | `network_servers` | 此服务器所在[群组服](../guide/network.md)的各台服务器（包括其自身），以 NBT 列表给出。SDK 的 `servers(ctx)` 可读取它。不属于群组服的服务器返回空列表。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 
 ## 指定位置的声音 {#positional-sounds}

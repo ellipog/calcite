@@ -1692,3 +1692,297 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | 进度 ID。默认命名空间为 `minecraft`。 |
 
 结果： `bytes`. 一个未命名的 NBT 复合标签，包含字符串 `id`、字节标志 `done` 和列表 `criteria`。每项条件是一个复合标签，包含字符串 `name`；如果玩家已满足该条件，还包含长整型 `obtained`，即自 1970 年 UTC 起的毫秒数。游戏只保存整秒，因此完成情况重新加载后毫秒部分会丢失。后续版本可能增加字段。
+
+## player_counters
+
+读取服务器为玩家记录的计数：攻击强度、闲置时间、经验拾取、饥饿消耗度和幽匿尖啸体的警告。更改会在其所在的事件或步骤结束后显示。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_counters(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： [`layout:PlayerCounters`](types.md#playercounters). 当前的计数。
+
+## player_counters_edit
+
+调用成功后，在事件或步骤结束时更改玩家的所选计数，要么全部生效，要么全不生效。不会向客户端发送任何内容，客户端的攻击指示器使用自己的计数。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 632 | 1.177 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_counters_edit(uint64_t ctx, uint64_t player, const uint8_t* edit_ptr, size_t edit_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `edit` | [`layout:PlayerCountersEdit`](types.md#playercountersedit) | 要做的更改。 |
+
+成功时返回 0。
+
+## player_set_last_death
+
+调用成功后设置或清除玩家上次死亡的地点。客户端会在玩家下次加入、重生或切换世界时得知，此后追溯指针会指向那里。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 633 | 1.177 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_last_death(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `world` | [`handle:world`](README.md#handles) | 当前已加载的世界，或用 0 清除该地点。 可以是空句柄。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 方块位置，Y 为 -2048 到 2047。全部为零则清除该地点。 |
+
+成功时返回 0。
+
+## player_food_rates
+
+读取食物为玩家恢复生命以及饥饿伤害玩家的间隔，包括本次调用和之前的处理函数已设置的值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 634 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_food_rates(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： [`layout:FoodRates`](types.md#foodrates). 当前的间隔。
+
+## player_set_food_rates
+
+调用成功后设置食物为玩家恢复生命以及饥饿伤害玩家的间隔，三项同时设置，且只影响该玩家。读取会立即得到新值，间隔在事件或步骤结束时生效，持续到玩家死亡、离开或热重启，不会保存。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 635 | 1.177 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_food_rates(uint64_t ctx, uint64_t player, const uint8_t* rates_ptr, size_t rates_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `rates` | [`layout:FoodRates`](types.md#foodrates) | 要设置的间隔。 |
+
+成功时返回 0。
+
+## player_set_view
+
+调用成功后，设置一名玩家的客户端得知的关于另一名玩家或实体的内容。只有该客户端会改变。其他人仍能看到目标，目标照常移动、碰撞、攻击和受到攻击。每个插件对目标都有自己的视图，玩家得到的是显示内容最少的那个，因此没有插件再隐瞒目标时，目标会重新显示。目标被隐藏期间，插件为其显示的任何内容都不会送达，客户端也无法用 ID 对其进行操作。视图持续到插件设置另一个视图、停止或重新加载，任一玩家离开，或者实体消失或被卸载。设置玩家对自己的视图会返回 `bad_argument`。对实体使用 `unlisted` 也是如此。实体必须在此区域中，另一名玩家则可以在任何地方。一个插件最多可以对一名玩家隐瞒 1024 个目标，再多一个会返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.177 | region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t view);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 拥有该客户端的玩家，须在此区域中。 |
+| `target` | `u64` | 玩家或实体的句柄。 |
+| `view` | [`enum:PlayerView`](types.md#playerview) | `shown` 结束此插件的视图。此服务器没有的值会返回 `bad_argument`。 |
+
+成功时返回 0。
+
+## player_view
+
+读取各插件为一名玩家设定的目标视图，包括本次调用所做的设置。它不说明目标是否近到可以看见。因 `tab_list` 对象而不在 Tab 列表中的玩家算作 `unlisted`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.177 | region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 拥有该客户端的玩家，须在此区域中。 |
+| `target` | `u64` | 玩家或实体的句柄，与 `player_set_view` 相同。 |
+
+结果： `u32`. 第 0 到 7 位是玩家得到的 `PlayerView`，第 8 到 15 位是此插件自己的。请忽略其他位。
+
+## player_set_list_order
+
+调用成功后，设置玩家在所有人 Tab 列表中的位置。数字越大越靠前，所有人都从 0 开始。持续到再次设置、玩家离开，或插件停止或重新加载。如果两个插件都设置了，以最后一次为准。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 647 | 1.177 | region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_set_list_order(uint64_t ctx, uint64_t player, int32_t order);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+| `order` | `i32` | 顺序，最小为 0。0 也会结束此插件设置的顺序。 |
+
+成功时返回 0。
+
+## player_list_order
+
+读取玩家在 Tab 列表中的顺序，包括本次调用所做的设置。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 648 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_list_order(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
+
+结果： `i32`. 顺序。没有插件设置时为 0。
+
+## player_show_blocks
+
+向玩家一次性显示其他方块来代替真实方块。对服务器和其他人来说没有任何变化。每个方块会一直显示，直到该玩家的客户端下次收到这个方块，例如方块改变、玩家使用了它、所在区块被重新发送，或玩家站在它上面而那里实际上什么都没有。破坏实际上不存在的方块只会让它消失片刻。同一位置的假方块对象仍显示在上面。世界上方或下方的方块，以及客户端没有的区块中的方块会被略过。超过 4096 个方块、字节不是完整的行、状态不存在或位置超出世界坐标范围时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 649 | 1.177 | region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_show_blocks(uint64_t ctx, uint64_t player, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `blocks` | `bytes` | 每个方块一行，每行 16 字节，小端序：先是 `i32` 的 X、Y 和 Z，然后是 `u32` 的方块状态；0xFFFFFFFF 表示没有此调用时玩家在该处会看到的内容。同一位置有两行时，以后一行为准。 |
+
+成功时返回 0。
+
+## player_show_block_entity
+
+向玩家一次性显示方块实体的其他数据，例如告示牌上的文字。如果数据与客户端在该处的方块不匹配，客户端会忽略它，因此请先显示方块。只会发送客户端通常会收到的字段。数据会一直保留，直到客户端在该处收到其他数据或其他方块，或玩家将其破坏。在 `player_show_blocks` 的方块会被略过的位置，以及有假方块对象的位置，不会发送。对于客户端不会收到任何数据的类型（例如箱子）或超出世界坐标范围的位置，返回 `bad_argument`；字节不是单个 NBT 标签时返回 `bad_layout`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.177 | region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_show_block_entity(uint64_t ctx, uint64_t player, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 方块在玩家所在世界中的位置。 |
+| `nbt` | `bytes` | NBT 复合标签形式的数据，与 `block_entity_nbt_read` 返回的相同。其中的 `id` 是类型。 |
+
+成功时返回 0。
+
+## player_show_destroy_progress
+
+向玩家一次性显示方块上的裂纹，就像有东西正在破坏它。如果没有再次收到，客户端会在 20 秒后去掉裂纹；对每个破坏者或数字，同一时间只在一个方块上显示。在世界上方或下方，或在客户端没有的区块中，不起作用。进度不在 -1 至 9 之间或位置超出世界坐标范围时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.177 | region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_show_destroy_progress(uint64_t ctx, uint64_t player, uint64_t breaker, int32_t number, const uint8_t* pos_ptr, size_t pos_len, int32_t progress);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的玩家。 |
+| `breaker` | [`handle:entity`](README.md#handles) | 看起来在破坏方块的实体，位于本区域；为空时使用 `number`。 可以是空句柄。 |
+| `number` | `i32` | 未指定破坏者时裂纹属于谁：插件自定的小于 0 的数，或实体的网络 ID。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 方块在玩家所在世界中的位置。 |
+| `progress` | `i32` | 0 至 9，-1 为清除。 |
+
+成功时返回 0。
+
+## player_show_equipment
+
+向玩家一次性显示活体实体身上的其他装备。实体原有的装备不变。槽位会保持显示的样子，直到其中的实际内容改变，或玩家的客户端看不到该实体。如果客户端没有该实体，则不起作用。实体不是活体、槽位未知或物品堆无法读取时返回 `bad_argument`；字节不是单个 NBT 标签时返回 `bad_layout`；观看者已离开或死亡时返回 `stale_handle`；实体或观看者在区域之外时返回 `out_of_region`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.177 | region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_show_equipment(uint64_t ctx, uint64_t player, uint64_t entity, const uint8_t* equipment_ptr, size_t equipment_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的观看者。 |
+| `entity` | [`handle:entity`](README.md#handles) | 装备所属的实体，位于本区域。可以是观看者自己。 |
+| `equipment` | `bytes` | 按槽位列出物品堆的复合标签，物品堆与 `item_make` 返回的相同。槽位有 `mainhand`、`offhand`、`head`、`chest`、`legs`、`feet`、`body` 和 `saddle`。空的复合标签将槽位显示为空，未列出的槽位保持原样。完全不列出槽位时，重新显示实体实际拥有的装备。 |
+
+成功时返回 0。
+
+## player_show_effect
+
+向玩家一次性显示活体实体身上的状态效果，而不真正施加。时间结束后客户端不会自行移除效果，因此用完后请将其显示为已消失。如果客户端没有该实体，则不起作用。实体不是活体或数字超出范围时返回 `bad_argument`；不是状态效果时返回 `bad_handle`；观看者已离开或死亡时返回 `stale_handle`；实体或观看者在区域之外时返回 `out_of_region`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.177 | region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_show_effect(uint64_t ctx, uint64_t player, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的观看者。 |
+| `entity` | [`handle:entity`](README.md#handles) | 看起来拥有该效果的实体，位于本区域。可以是观看者自己。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | 状态效果。 |
+| `duration` | `i32` | 持续刻数，至少为 1，-1 表示无限，0 表示显示为已消失。 |
+| `amplifier` | `i32` | 等级减一，范围 0 至 255。 |
+| `flags` | `u32` | 仅允许以下位：1 环境效果，2 显示粒子，4 显示图标。 |
+
+成功时返回 0。
+
+## player_show_entity_event
+
+向玩家一次性播放实体的事件，例如 35 表示使用图腾。服务器上不会发生任何事。如果客户端没有该实体，则不起作用。数字大于 127，或对守卫者以外的实体使用 21、对嗅探兽以外的实体使用 63 时返回 `bad_argument`，因为后两种会使客户端断开连接；观看者已离开或死亡时返回 `stale_handle`；实体或观看者在区域之外时返回 `out_of_region`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.177 | region, server, live | `virtual` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_show_entity_event(uint64_t ctx, uint64_t player, uint64_t entity, uint32_t event);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 位于本区域的观看者。 |
+| `entity` | [`handle:entity`](README.md#handles) | 事件所属的实体，位于本区域。可以是观看者自己。 |
+| `event` | `u32` | 事件编号，0 至 127。 |
+
+成功时返回 0。

@@ -921,3 +921,61 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | En valgfri NBT-sammensetning på høyst 1024 byte. `Health`, `Age` og `PickupDelay` er korte heltall, mens `Owner` og `Thrower` er UUID-er. Standard ventetid før gjenstanden kan plukkes opp, er ti tikk. |
 
 Resultat: [`handle:entity`](README.md#handles). Den reserverte entiteten. Ved en senere avvisning kan du sitte igjen med et ugyldig handle.
+
+## world_loaded_chunks
+
+Lister opp helt innlastede chunker i verden i stigende rekkefølge etter Z og deretter X. Laster aldri inn chunker. Ved mer enn 65536 chunker returneres `budget_exceeded` uten en delvis liste.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_loaded_chunks(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: `bytes`. Rader på 20 byte med minst signifikante byte først. Hver rad har chunkkoordinatene X og Z som `i32`, flagg som `u32` og bebodd tid i tick som `i64`. Flagg 1 betyr helt innlastet, 2 at blokker får tick, 4 at entiteter får tick, 8 at chunken er satt på pause, 16 at entitetene er klare, 32 at chunken holdes lastet inn med tvang, og 64 at den kan ha blokkentiteter.
+
+## loaded_chunks_in
+
+Lister opp helt innlastede chunker i et rektangel, med kantene medregnet, i stigende rekkefølge etter Z og deretter X. Sjekker eierskapet til hele rektangelet og laster ikke inn noe. Returnerer `bad_argument` hvis hjørnene er byttet om eller området dekker mer enn 1024 chunker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.177 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_loaded_chunks_in(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+| `min_x` | `i32` | Laveste X-koordinat for chunkene. |
+| `min_z` | `i32` | Laveste Z-koordinat for chunkene. |
+| `max_x` | `i32` | Høyeste X-koordinat for chunkene. |
+| `max_z` | `i32` | Høyeste Z-koordinat for chunkene. |
+
+Resultat: `bytes`. Rader som i `world_loaded_chunks`.
+
+## world_loaded_counts
+
+Teller helt innlastede chunker og blokkentitetene deres uten å laste inn chunker eller aktivere ventende oppføringer. Returnerer `budget_exceeded` ved mer enn 65536 chunker eller 262144 blokkentiteter. Les bare chunkene du trenger ved hyppige kontroller.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.177 | server | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_loaded_counts(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: [`layout:LoadedChunkCounts`](types.md#loadedchunkcounts). Tallene på tidspunktet for dette kallet.

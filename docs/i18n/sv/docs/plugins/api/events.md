@@ -1985,3 +1985,31 @@ Resultatet av det köade kastet. Kräver `world_write`. Bara den plugininstans s
 | `emitted` | `i32` | nej | Antalet som dök upp i världen efter eventuella ändringar. Noll om kastet nekades. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Den nya föremålsentiteten, bara om kastet lyckades. Valfritt. |
 | `reason` | `str` | nej | `dropped` om kastet lyckades, `denied` om det nekades eller `changed` om villkoren inte längre var uppfyllda. |
+
+## player_client_options_change
+
+Utlöses efter att spelarens klient har ändrat sina inställningar i spelet, till exempel språk eller renderingsavstånd. Servern använder redan de nya. Om samma inställningar skickas igen utlöses den inte. Inställningar som skickas i konfigurationstillståndet ersätter de gamla utan den här händelsen, som vid anslutning, efter en överföring eller när servern konfigurerar klienten på nytt.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 124 | 1.177 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
+| `before` | `nbt` | nej | Inställningarna fram till nu, med samma nycklar som `after`. |
+| `after` | `nbt` | nej | Inställningarna nu: `language` (sträng), `view_distance` (int, antalet chunkar som klienten bad om), `chat_visibility` (`full`, `system` eller `hidden`), `chat_colors` (byte), `skin_parts` (int, en bit per del: 1 mantel, 2 jacka, 4 vänster ärm, 8 höger ärm, 16 vänster byxben, 32 höger byxben, 64 hatt), `main_hand` (`left` eller `right`), `text_filtering` (byte), `server_listing` (byte, om serverlistan får visa spelarens namn) och `particles` (`all`, `decreased` eller `minimal`). Språket och talen är som klienten skickade dem. |
+
+## mob_path_start
+
+En mobb ska börja söka efter en väg till ett block. Händelsen körs en gång för varje block den kan gå till, före sökningen. Avbryt för att ta bort det blocket. Om inget är kvar hittar mobben ingen väg. Den körs inte för en rutt som en plugin skickar mobben längs, eller medan mobben håller sig till vägen den är på. Ett filter väljer mobben.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 125 | 1.177 | region | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Mobben. |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen. |
+| `pos` | `block_pos` | nej | Blocket den skulle gå till. |

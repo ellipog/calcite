@@ -152,7 +152,7 @@ Wynik: [`enum:EventFlag`](types.md#eventflag). Bity `EventFlag`.
 
 ## event_subscribe_filtered
 
-Subskrybuje zdarzenie dla bytów spełniających warunki filtra, więc dla pozostałych funkcja obsługi nie jest wywoływana. Działa dla `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` i `portal_exit`, a dla innych zdarzeń zwraca `bad_argument`. W obu zdarzeniach dotyczących pocisków filtr sprawdza sam pocisk. Wtyczka może subskrybować zdarzenie raz dla każdego priorytetu, z filtrem lub bez niego. Kolejna próba zwraca `conflict`.
+Subskrybuje zdarzenie dla bytów spełniających warunki filtra, więc dla pozostałych funkcja obsługi nie jest wywoływana. Działa dla `entity_death`, `entity_land`, `mob_block_contact`, `mob_path_start`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` i `portal_exit`, a dla innych zdarzeń zwraca `bad_argument`. W obu zdarzeniach dotyczących pocisków filtr sprawdza sam pocisk. Wtyczka może subskrybować zdarzenie raz dla każdego priorytetu, z filtrem lub bez niego. Kolejna próba zwraca `conflict`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -203,3 +203,17 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Wynik: `bytes`. Nienazwany złożony tag NBT z polami Int `target`, `amount`, `spent` i `left` oraz polem Byte `cancelled`. Wielkość naprawy ogranicza uszkodzenie celu. Kolejne procedury obsługi mogą zmienić tę propozycję.
+
+## event_damage_details
+
+Odczytuje reguły źródła z bieżącego zdarzenia obrażeń, śmierci bytu lub śmierci gracza. Pomija pozycje poza regionem wywołującego. Zwraca `wrong_phase` poza procedurą obsługi zdarzenia i `not_found`, gdy źródło jest niedostępne.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.177 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_event_damage_details(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: [`layout:HitSource`](types.md#hitsource). Szczegóły źródła obrażeń dla tego zdarzenia.

@@ -341,6 +341,55 @@ fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiErr
 
 クライアントは Mojang が署名したスキンしか表示しないので、`signature` も渡してください。ないと既定のスキンが表示されます。
 
+## 一度だけ表示する {#showing-something-once}
+
+次の呼び出しは、特定のプレイヤーに見えるものだけを変えます。後で隠したり破棄したりするものは残りません。ワールドもエンティティも、ほかのプレイヤーの見え方もそのままです。これらにも `virtual` 権限が必要です。
+
+| 呼び出し | 表示するもの | 残る期間 |
+| --- | --- | --- |
+| `player_show_blocks` | 最大 4096 個の別のブロック。 | クライアントにそのブロックが再び送られるまで。 |
+| `player_show_block_entity` | 看板の文字など、ブロックエンティティの別のデータ。 | その位置に別のデータや別のブロックが送られるか、プレイヤーがそれを壊すまで。 |
+| `player_show_destroy_progress` | ブロックのひび。 | 消すか、20 秒が過ぎるまで。 |
+| `player_show_equipment` | プレイヤー、Mob、防具立ての別の装備。 | スロットの実際の中身が変わるか、クライアントがエンティティを見失うまで。 |
+| `player_show_effect` | 生物エンティティのステータス効果。 | 消えた状態を表示するまで。 |
+| `player_show_entity_event` | トーテムの使用など、エンティティのイベント。 | 再生が終わるまで。 |
+
+サーバーは表示したものを記録しません。ブロックが送り直されるのは、それが変わったとき、チャンクが送り直されたとき、プレイヤーが使ったときです。実際には何もないのにプレイヤーがその上に立ったときも送り直されるので、こうして表示した床は足元から消えます。実際には何もない場所に表示したブロックは、壊してもクライアントが元に戻すので消えません。残しておきたいものには、[偽のブロック](#fake-blocks)か[偽のエンティティ](#fake-entities-and-holograms)を使います。
+
+`calcite.illusions` は呼び出しに渡すデータを組み立て、表示を元に戻します。次の例では、`viewer` だけに見えるブロックでボスの武器が壊れ、`mend` を呼ぶと実際の状態に戻ります。
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, Player, RegionCtx}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, break_event, crack_stage, restore_gear}
+
+fn shatter(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos, state: u32) ! AbiError {
+    var block = ShownBlocks {}
+    block.put(at, state)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, try crack_stage(0.5f32))
+    var gear = ShownGear {}
+    try gear.wear(Slot.MainHand, [])
+    try gear.send(ctx, viewer, boss)
+    try ctx.player_show_entity_event(viewer, boss, break_event(Slot.MainHand))
+}
+
+fn mend(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos) ! AbiError {
+    var block = ShownBlocks {}
+    block.restore(at)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, -1)
+    try restore_gear(ctx, viewer, boss)
+}
+```
+
+クライアントが持っていないものは、エラーにならずに省かれます。送られていないチャンクのブロックや、遠すぎるエンティティ、[隠されている](players.md#hiding-players-and-entities)エンティティがそうです。ほかにも次の点に注意してください。
+
+- プレイヤー自身に付いているように表示した効果は、本人のクライアントで働きます。浮遊なら体が浮き、サーバーは飛行としてキックします。
+- クライアントが自分から効果を終わらせることはありません。`hide_effect` は消えた状態を、`restore_effect` はプレイヤーに実際に付いている効果を表示します。
+- ひびは、それを付けたエンティティのものとして、一度にひとつのブロックにだけ表示されます。誰も付けていないひびには、エンティティの代わりに 0 未満の数を渡します。その数はすべてのプラグインで共有されます。
+- live インスタンスが使えるのは最初の三つの呼び出しで、ひびには数を渡します。残りはリージョン内のエンティティを探すため、そこでは `unsupported` で失敗します。
+
 ## リロードと再起動 {#reloads-and-restarts}
 
 リロードでは、新しいバージョンの読み込みが終わると古いバージョンのオブジェクトがすべてのプレイヤーから取り除かれ、古いハンドルはそれ以降無効になります。リロードが失敗した場合、古いバージョンは自分のオブジェクトを持ち続けます。プラグインをアンロードするか、フォールトの後に無効にすると、そのオブジェクトは取り除かれます。

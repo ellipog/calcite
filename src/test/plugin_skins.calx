@@ -2,7 +2,7 @@
 /// alone. Reapply a saved texture on join and append heads to the normal drops.
 module test.plugin_skins
 
-import auth.profile.{GameProfile}
+import auth.profile.{GameProfile, ProfileProperty}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
@@ -12,6 +12,7 @@ import protocol.state.{State}
 import protocol.wire.{Reader}
 import resources.identifier.{Identifier}
 import server.i18n.{Locale}
+import std.bytes.{from_base64}
 import std.crypto.{RsaKey}
 import std.env.{variable}
 import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
@@ -29,6 +30,7 @@ const WARDROBE: str = #"
 import calcite.{AbiError, DATA_OWNER_GLOBAL, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, RegionCtx, REGISTRY_DAMAGE_TYPE, STATUS_BAD_ARGUMENT, STATUS_STALE_HANDLE}
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Text, from_bytes, player_head, to_bytes}
+import calcite.profiles.{ProfileTextures, SkinModel, Texture, visible_skin}
 import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "wardrobe", api: "1.6")
@@ -38,6 +40,8 @@ pub struct Wardrobe {
     shown: Shown
     reset: Reset
     refused: Refused
+    retouch: Retouch
+    kept: Kept
     remember: Remember
     arrival: Arrival
     mob_died: MobDied
@@ -92,6 +96,36 @@ pub fn refused(ctx: GlobalCtx) -> Text {
         if e.code != STATUS_BAD_ARGUMENT { return Text.plain("unexpected status {e.code}") }
     }
     return Text.plain("all refused")
+}
+
+// Made up, like the two above: one digit, 64 times over.
+fn made_up(digit: str) -> Texture { return Texture.of(digit.repeat(64))! }
+
+// Read the signed skin, add a cape and give it back. The server checks what the SDK wrote.
+@command("wardrobe-retouch")
+pub fn retouch(ctx: GlobalCtx) -> Text {
+    let p = ctx.player_by_name("Steve")!
+    var worn = visible_skin(ctx, p)!
+    let before = worn.copy()
+    var look = ProfileTextures.read(worn)!
+    let old = look.skin.copy()!
+    assert(old.texture == made_up("a") and old.model == SkinModel.Slim and look.cape == none and worn[0].signature == some(String("AQIDBA==")))
+    look.write(mut worn)
+    assert(worn == before)
+    look.cape = some(made_up("c"))
+    look.write(mut worn)
+    assert(worn.len() == 1 and worn[0].signature == none)
+    ctx.player_set_skin(p, worn[0].skin())!
+    return Text.plain("retouched")
+}
+
+@command("wardrobe-kept")
+pub fn kept(ctx: GlobalCtx) -> Text {
+    let visible = visible_skin(ctx, ctx.player_by_name("Steve")!)!
+    let look = ProfileTextures.read(visible)!
+    assert(look.skin!.texture == made_up("a") and look.cape == some(made_up("c")) and visible[0].signature == none)
+    assert(visible_skin(ctx, ctx.player_by_name("Alex")!)!.is_empty())
+    return Text.plain("kept")
 }
 
 // The handle is retained only to check that the next connection rejects it.
@@ -523,6 +557,27 @@ fn reconnect(rig: mut Rig, steve: usize, alex: usize, loaded: bool) {
     check_drop(mut rig, -10, #"{Item:{id:"minecraft:diamond_sword",count:1}}"#, true)
 }
 
+// Another client gets the skin with its new cape, and not the signature of the old one.
+fn retouched(rig: mut Rig, alex: usize) {
+    run_command(mut rig, "wear", "applied")
+    rig.tick_n(60)
+    let before = mark(rig, alex)
+    run_command(mut rig, "retouch", "retouched")
+    rig.tick_n(25)
+    var got = List<ProfileProperty>()
+    for (id, body) in rig.clients[alex].play_bytes.copy()![before..] {
+        if id != ClientboundPlayerInfoUpdate.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        for entry in ClientboundPlayerInfoUpdate.read(mut r)!.info.entries { got.extend(entry.properties) }
+    }
+    assert(got.len() == 1 and got[0].name == "textures" and got[0].signature == none, "Alex got {got}")
+    let text = String.from_utf8(from_base64(got[0].value)!)!
+    assert(text.contains("a".repeat(64)) and text.contains("c".repeat(64)) and text.contains("slim"), text)
+    run_command(mut rig, "kept", "kept")
+    run_command(mut rig, "reset", "restored")
+    rig.tick_n(60)
+}
+
 fn exercise(dir: String, runtime: String, loaded: bool) {
     var rig = started(dir.copy(), runtime.copy(), loaded)
     let steve = joined(mut rig, "Steve")
@@ -559,6 +614,7 @@ fn exercise(dir: String, runtime: String, loaded: bool) {
         expect(rig, later, late, entity, restored)
         same_tick_join(mut rig, steve, entity)
         rapid_churn(mut rig, alex, entity)
+        retouched(mut rig, alex)
     } else {
         rig.tick_n(5)
         expect(rig, alex, start, entity, [])

@@ -261,6 +261,73 @@ pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 ネット呼び出しはワールドに触れられません。ペイロードに応じてゲーム内で何かをするには、ハンドラーが `connection_player` で送信者を取得し、`message_send` でそのプレイヤーのリージョンにメッセージを送ります（[タスクとメッセージ](tasks-and-messages.md)を参照）。メッセージは呼び出しが成功したときにだけ送られ、リージョンは次のバリアでそれを受け取ります。`@message` 構造体の NBT とチャンネルをそのままペイロードに使えます：`ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`。
 
+### メッセージをリスナーに振り分ける {#routing-messages-to-listeners}
+
+`calcite.channels` の `Channels` は、プレイ中に届いた各メッセージを、そのチャンネルのリスナーに渡します。リスナーは `ChannelListener` を実装した独自の型で、列挙型などを使えます。`listen` はリスナーをチャンネルに追加して登録を返し、`allow` はチャンネルでの送信を許可します。名前には名前空間が必要で、128 バイトまで使えます。サーバー自身が使うチャンネルは `conflict` になります。次の例では、`waypoints:share` の各メッセージについてクライアントに受信を知らせ、プレイヤーのリージョンに転送します。
+
+```calx
+import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, MESSAGE_TARGET_PLAYER, NetCtx}
+import calcite.attrs.{plugin}
+import calcite.channels.{ChannelListener, ChannelMessage, Channels}
+import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload}
+
+@plugin(id: "waypoints", api: "1.150", name: "Waypoints", version: "0.1.0")
+pub struct Waypoints {
+    routes: Routes
+}
+
+pub struct Routes {}
+
+// The number the region gets its messages under.
+const SHARED: u32 = 1
+
+enum Listener {
+    Confirm
+    Forward
+}
+
+impl ChannelListener for Listener {
+    fn receive(self, ctx: NetCtx, channels: Channels<Listener>, message: ChannelMessage) ! AbiError {
+        match self {
+            Listener.Confirm => try channels.send(ctx, message.sender, "waypoints:received", []),
+            Listener.Forward => {
+                let player = try ctx.connection_player(message.sender)
+                try ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, SHARED, message.payload, 0)
+            },
+        }
+    }
+}
+
+fn routes() -> Channels<Listener> ! AbiError {
+    var channels = Channels<Listener>()
+    _ = try channels.listen("waypoints:share", Listener.Confirm)
+    _ = try channels.listen("waypoints:share", Listener.Forward)
+    try channels.allow("waypoints:received")
+    return channels
+}
+
+impl Part for Routes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try (try routes()).register(ctx)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE { return none }
+        let ctx = NetCtx { token: token }
+        let ok(input) = NetPayload.from_input(ctx, data) else return none
+        let ok(channels) = routes() else return none
+        return if channels.dispatch(ctx, input).is_empty() { none } else { some(0) }
+    }
+}
+```
+
+サーバーでチャンネルを開くのは `register` だけで、読み込み中にしか使えません。その時点にあるチャンネルを、`states` を指定しなければプレイ用に開きます。リスナーと許可したチャンネルはプラグイン自身のメモリにあり、ほかのプラグインのことはわかりません。後から別のチャンネルに追加したリスナーにはメッセージが届きません。[ライブリロード](reloading.md)では新しいチャンネルや状態を追加できないため、再起動が必要です。
+
+`dispatch` は追加した順にリスナーを呼び出し、それぞれについて `none` かエラーを返します。そのチャンネルにリスナーがいなければ、リストは空です。1 つのリスナーが失敗しても、次のリスナーは呼び出されます。`send` は、許可していないチャンネルでは `denied`、1 MiB を超えると `bad_argument` で失敗します。その後、サーバーがほかの `custom_payload_send` と同じように確認します。
+
+ネット呼び出しは空のメモリから始まるため、例では毎回チャンネルを作り直しています。1 つのクライアントについての変更を覚えておくには、`connection_state_write` で保存します。[live インスタンス](live-instance.md)ならチャンネルを保持し、届いたペイロードに対して `registrations()` を順に処理できます。`remove(|r| r.channel == name)` はリスナーを外し、`revoke` は送信用のチャンネルに同じことをします。`is_valid` は登録がまだ有効かどうかを返します。同じリスナーを追加し直しても、古い登録は無効のままです。
+
 ## コンフィグレーションタスク {#configuration-tasks}
 
 `config_task_register(name)` は読み込み時にタスクを登録します。ログイン時にはレジストリ同期後にすべてのタスクを登録順に実行し、それぞれの完了を待ちます。

@@ -126,6 +126,53 @@ continues = ">=1.4, <2"
 
 サーバーを起動せずにジェネレーターの地形を描画する方法と、毎回同じチャンクを作るか確認する方法は、[ワールドとジェネレーターの地図](../guide/maps.md)にあります。
 
+## ノイズ {#noise}
+
+`calcite.noise` は、丘や洞窟、鉱脈に使えるなめらかでランダムな形を作ります。次のジェネレーターは、4 層のシンプレックスノイズで石の丘を作ります。
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.noise.{Scale, Simplex}
+
+@plugin(id: "hills")
+pub struct Hills {
+    terrain: Terrain
+}
+
+// Vanilla's runtime block-state ID for stone.
+const STONE: u32 = 1
+
+// Hills up to 30 blocks above or below Y 64.
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    var hills = try Simplex.octaves(try ctx.worldgen_raw_seed(), 4)
+    hills.scale = Scale.all(1.0 / 200.0)
+    var heights = List<i32>()
+    for i in 0..256 {
+        let x = f64(stage.chunk_x * 16 + i % 16)
+        let z = f64(stage.chunk_z * 16 + i / 16)
+        let hill = hills.at2(x, z, frequency: 2.0, amplitude: 0.5, normalized: true)
+        heights.push(i32.saturate(64.0 + 30.0 * hill))
+    }
+    for y in stage.min_y / 16..6 {
+        var section = try ctx.worldgen_section_read(y)
+        for i in 0usize..4096 {
+            if y * 16 + i32.wrap(i / 256) < heights[i % 256] { section.states[i] = STONE }
+        }
+        try ctx.worldgen_section_write(y, section)
+    }
+    return []
+}
+```
+
+ノイズは 2 種類あります。シンプレックスノイズは細かく急な形に、パーリンノイズは広くなだらかな形になります。値は -1 から 1 ですが、パーリンノイズはどちらの端も 0.04 まで超えることがあります。`Simplex.seeded(seed)` と `Perlin.seeded(seed)` は、それぞれ 1 つのノイズです。`at1` から `at3` は、1 から 3 個の座標で表す点の値を読み取ります。シンプレックスノイズには `at4` もあります。
+
+`octaves` は最大 1024 個の別々のノイズを重ねます。それより多いと `bad_argument` で失敗します。最初の層はそのままの重みで数えます。その後の各層は、前の層に比べて周波数が `frequency` 倍、重みが `amplitude` 倍になります。`normalized` は合計を重みの合計で割り、1 つのノイズと同じ範囲に収めます。使わない場合、`amplitude: 0.5` の 4 層ではその範囲の 1.875 倍に達することがあります。`scale` は座標に掛けられ、座標ごとに別の値を指定できます。1/200 なら、いちばん大きな丘どうしの間隔は約 200 ブロックです。スケールを掛けた後の座標は、最後の層でも 0 から 20 億以内に収めてください。それを超えると、値が極端に大きくなることがあります。
+
+シードと座標が同じなら、どのチャンクでも同じ値になります。サーバーの乱数は使いません。シードには `worldgen_raw_seed()` を使ってください。`worldgen_seed()` はチャンクごとに異なるため、チャンクの境目ごとに地形が途切れてしまいます。洞窟には `seed.wrapping_add(1)` を使うなど、形ごとに別のシードを使います。`unseeded()` は、シードのいらない固定のノイズです。`Octaves<Perlin> { layers: [one; 4] }` のように同じノイズを何度も重ねたり、`Noise` を実装した独自の型を重ねたりすることもできます。バニラ自身の地形ノイズには [`worldgen_density`](#calls) を使います。
+
 ## ワーカーキャッシュ {#worker-cache}
 
 ロード時に `provider_claim_ops(claim, 9)` で `init` (3) を、マスク `25` で `init` と `shutdown` (4) を有効にします。チャンクの取得にだけ適用され、スポーン位置と構造物の検索は変わりません。`init` は生のシード、最小 Y、高さ、ワールド ID を受け取ります。`invocation_output` で最大 64 KiB を返します。ステージは `invocation_input` の操作 ID の後ろからバイト列を読みます。ホストは取得とワーカーコピーごとに不変のキャッシュを保持します。

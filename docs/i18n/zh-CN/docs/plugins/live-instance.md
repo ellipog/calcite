@@ -355,6 +355,7 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 | `live_entity_by_uuid`、`live_entity_numbered` | 用 UUID 或客户端数据包中的网络 ID 查找实体。 |
 | `live_player_hook`, `live_hook_pull` | 查找玩家的浮漂并拉动钓线，但不收竿。未钩住实体时返回 false。 |
 | `live_hook_retrieve` | 用手 0 或 1 中的钓鱼竿收回本次抛出的浮漂。调用会处理渔获并返回耐久度消耗值。如需磨损，请自行扣除耐久度。此调用不会再次抛竿。此调用不会播放声音。 |
+| `live_hook_state`, `live_hook_timer_set`, `live_hook_restart`, `live_hook_edit` | 读取一次抛竿，修改距离鱼出现、咬钩或脱钩的时间，让它重新等待鱼，或选择之后的等待时间从什么范围抽取。参见[抛竿](entities.md#fishing-casts)。 |
 | `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | 读取弹射物，直接修改箭，或检查候选目标。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
@@ -528,6 +529,7 @@ pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError
 | `live_fluid_info` | 流体在某个世界中的特性，类型为 `calcite.fluids.FluidInfo`：翻译键、方块、桶、流动方式和物理行为。 |
 | `live_craft` | 合成格会产出什么。 |
 | `live_craft_preview` | 向 `calcite.crafting.preview(ctx, world, width, height, grid)` 传入按行排列的 live 物品堆，可获取 `recipe`、`result`、合成一次后的 `matrix` 和放不回原格的 `overflow`（每项带有其 `slot`）。不会移动物品或触发玩家事件。它模拟的是在玩家合成栏或工作台中的合成：合成器会弹出配方返还的所有物品，也从不制作标记为 `player_only` 的配方。 |
+| `live_station_preview` | 在 `calcite.stations` 中，调用 `cooking` 时传入 `Cooker`（在 `calcite.recipes` 中定义），调用 `brewing` 时传入瓶子和酿造原料，调用 `stonecutting` 可按菜单顺序获取所有选项，调用 `smithing` 时传入模板、基础物品和附加材料。请传入 Live 格式的物品堆字节。缺少模板或附加材料时用 `[]`。烹饪、酿造和锻造没有匹配的配方时返回 `none`。匹配成功后也要检查 `result`。重复应用同一种盔甲纹饰时，配方匹配却不会产出物品。 |
 | `live_act`、`live_dispense` | 在没有玩家的情况下像玩家一样使用物品堆，或像发射器一样使用。 |
 
 要让漏斗、投掷器和合成器访问插件自己的方块，其定义要有 `container: 1b`，并且实例要应答三个调用：`container_read` 用字节 1 和该侧面能访问的槽位应答，`container_may` 说明物品堆能否放入或取出，`container_set` 接收该槽位的新物品堆。也请应答 `container_fits`，用字节 1 和所有能放入该物品堆且有空间的槽位：这样所有槽位只需一次调用，而不是每个槽位一次 `container_may`，满容器上方的漏斗也只会发出这一次调用。另一个插件的 live 实例要访问它，定义还必须有 `container_shared: 1b`；没有这个键时，它的调用得到 `not_found` 且不会询问该实例，漏斗则照常工作。

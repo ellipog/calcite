@@ -1,0 +1,373 @@
+/// A fishing hook as a plugin reads it, and what a live plugin can change of it. Its countdowns are
+/// the hook's own counters (CAL-214), so its next turn goes on from whatever is set here. What it
+/// draws later ones from stays with it while its line is out.
+module world.fishing
+
+import plugin.abi_v1.{FISHING_HOOK_TIMER_APPROACH, FISHING_HOOK_TIMER_BITE, FISHING_HOOK_TIMER_NONE, FISHING_HOOK_TIMER_WAIT, FishingHook, LiveHookEdit, STATUS_BAD_ARGUMENT, STATUS_CONFLICT}
+import random.legacy.{LegacyRandom}
+import world.entity_data.{BITING, Value}
+import world.thrown.{HOOK_BOBBING, HOOK_FLYING, HOOK_HOOKED, HookDraws, ThrownItem}
+
+// The longest approach the game draws. A fish is a tenth of a block away for each tick of it, and
+// its wake reads the water there, so a longer one would read farther out than the game does.
+const LONGEST_APPROACH: i32 = 80
+
+/// What a live plugin does to a hook between its turns.
+pub enum HookEdit {
+    /// Puts the last number of ticks on this countdown, if it has the ticks before that left.
+    Timer((u32, i32, i32))
+    /// Has it wait for a fish anew, if this countdown has these ticks left.
+    Restart((u32, i32))
+    /// Chooses what it draws later waits from.
+    Draws(LiveHookEdit)
+}
+
+impl HookEdit {
+    /// 1 where it changed `hook` and 0 where that's how it is already, else the status that says why
+    /// not, with the hook as it was.
+    pub fn apply(self, hook: mut ThrownItem) -> i32 {
+        return match self {
+            HookEdit.Timer((timer, left, ticks)) => change_countdown(mut hook, timer, left, some(ticks)),
+            HookEdit.Restart((timer, left)) => change_countdown(mut hook, timer, left, none),
+            HookEdit.Draws(patch) => change_draws(mut hook, patch),
+        }
+    }
+}
+
+// The countdown the hook's next turn in water runs and its ticks left, in the order `catchingFish`
+// looks at them.
+fn countdown(hook: ThrownItem) -> (u32, i32) {
+    if hook.hook_state != HOOK_BOBBING { return (FISHING_HOOK_TIMER_NONE, 0) }
+    if hook.nibble > 0 { return (FISHING_HOOK_TIMER_BITE, hook.nibble) }
+    if hook.until_hooked > 0 { return (FISHING_HOOK_TIMER_APPROACH, hook.until_hooked) }
+    if hook.until_lured > 0 { return (FISHING_HOOK_TIMER_WAIT, hook.until_lured) }
+    return (FISHING_HOOK_TIMER_NONE, 0)
+}
+
+/// What a plugin reads of `hook`, all but the handle of what it holds, which its level finds.
+pub fn hook_seen(hook: ThrownItem) -> FishingHook {
+    let (timer, _) = countdown(hook)
+    let from = hook.draws_from()
+    var seen = FishingHook {
+        state: u32.wrap(hook.hook_state), timer: timer,
+        wait: hook.until_lured, approach: hook.until_hooked, bite: hook.nibble,
+        out_of_water: hook.out_of_water, luck: hook.luck, lure: hook.lure, fish_angle: hook.fish_angle,
+        wait_min: from.wait.0, wait_max: from.wait.1, approach_min: from.approach.0, approach_max: from.approach.1,
+        angle_min: from.angle.0, angle_max: from.angle.1,
+    }
+    if let (most, least) = hook.owner {
+        seen.flags |= 1
+        seen.owner_most = u64.wrap(most)
+        seen.owner_least = u64.wrap(least)
+    }
+    if hook.hooked != none { seen.flags |= 2 }
+    if hook.biting { seen.flags |= 4 }
+    if hook.open_water { seen.flags |= 8 }
+    if from.lure { seen.flags |= 16 }
+    if from.rain { seen.flags |= 32 }
+    if from.sky { seen.flags |= 64 }
+    return seen
+}
+
+// Whether the countdown `timer` can go from `left` ticks to `ticks`. A bite only gets shorter: the
+// game alone makes one, and its window is what decides whether there's a catch.
+fn fits(timer: u32, left: i32, ticks: i32) -> bool {
+    let most = match timer {
+        FISHING_HOOK_TIMER_WAIT => i32.MAX,
+        FISHING_HOOK_TIMER_APPROACH => LONGEST_APPROACH,
+        FISHING_HOOK_TIMER_BITE => left,
+        _ => 0,
+    }
+    return ticks >= 1 and ticks <= most
+}
+
+// Puts `ticks` on the countdown of `hook`, or, where that's none, has it wait for a fish anew, if it's
+// still on `timer` with `left` ticks.
+fn change_countdown(hook: mut ThrownItem, timer: u32, left: i32, ticks: i32?) -> i32 {
+    if let n = ticks {
+        if not fits(timer, left, n) { return STATUS_BAD_ARGUMENT }
+    }
+    if hook.hook_state != HOOK_BOBBING or hook.hooked != none or countdown(hook) != (timer, left) { return STATUS_CONFLICT }
+    let to = ticks else {
+        // As `catchingFish` leaves a bite that's gone, with the next wait drawn now.
+        hook.nibble = 0
+        hook.until_hooked = 0
+        hook.biting = false
+        hook.data.set(BITING, Value.Bool(false))
+        hook.draw_wait()
+        return 1
+    }
+    if to == left { return 0 }
+    if timer == FISHING_HOOK_TIMER_WAIT {
+        hook.until_lured = to
+    } else if timer == FISHING_HOOK_TIMER_APPROACH {
+        hook.until_hooked = to
+    } else {
+        hook.nibble = to
+    }
+    return 1
+}
+
+// Has `hook` draw its later waits from what `patch` selects, all of it or nothing. The countdown it's
+// on goes on.
+fn change_draws(hook: mut ThrownItem, patch: LiveHookEdit) -> i32 {
+    let fields = patch.fields
+    if fields == 0 or fields > 511 { return STATUS_BAD_ARGUMENT }
+    // Nothing may be given that isn't selected.
+    for bit in [8u32, 32u32, 128u32] {
+        if fields & bit == 0 and fields & (bit * 2) != 0 { return STATUS_BAD_ARGUMENT }
+    }
+    if fields & 1 == 0 and (patch.wait_min != 0 or patch.wait_max != 0) { return STATUS_BAD_ARGUMENT }
+    if fields & 2 == 0 and (patch.approach_min != 0 or patch.approach_max != 0) { return STATUS_BAD_ARGUMENT }
+    if fields & 4 == 0 and (patch.angle_min != 0.0f32 or patch.angle_max != 0.0f32) { return STATUS_BAD_ARGUMENT }
+    let old = hook.draws_from()
+    var next = old
+    if fields & 1 != 0 { next.wait = (patch.wait_min, patch.wait_max) }
+    if fields & 2 != 0 { next.approach = (patch.approach_min, patch.approach_max) }
+    if fields & 4 != 0 { next.angle = (patch.angle_min, patch.angle_max) }
+    if fields & 8 != 0 { next.lure = fields & 16 != 0 }
+    if fields & 32 != 0 { next.rain = fields & 64 != 0 }
+    if fields & 128 != 0 { next.sky = fields & 256 != 0 }
+    // A wait or an approach of no ticks would be drawn again and again with no fish.
+    if next.wait.0 < 1 or next.wait.0 > next.wait.1 { return STATUS_BAD_ARGUMENT }
+    if next.approach.0 < 1 or next.approach.0 > next.approach.1 or next.approach.1 > LONGEST_APPROACH { return STATUS_BAD_ARGUMENT }
+    // What isn't a number fails here too.
+    if not (next.angle.0 >= -360.0f32 and next.angle.0 <= next.angle.1 and next.angle.1 <= 360.0f32) { return STATUS_BAD_ARGUMENT }
+    // Nor does one ever come where the lure takes off the longest wait. The game's own waits can end up
+    // so with a strong enough rod, which only a change to the waits or the lure has to put right.
+    if fields & 9 != 0 and next.lure and next.wait.1 <= hook.lure { return STATUS_BAD_ARGUMENT }
+    if next == old { return 0 }
+    hook.draws = if next == HookDraws() { none } else { some(Box(next)) }
+    return 1
+}
+
+fn afloat(lure: i32) -> ThrownItem {
+    var hook = ThrownItem.hook_cast(3, 71, 0.5, 64.0, 0.5, 0.0f32, 0.0f32, (-1i64, 0i64), 2, lure)
+    hook.hook_state = HOOK_BOBBING
+    hook.data.clear_dirty()
+    return hook
+}
+
+fn bitten(left: i32) -> ThrownItem {
+    var hook = afloat(100)
+    // In the rain an approach can end below zero.
+    hook.until_hooked = -1
+    hook.nibble = left
+    hook.biting = true
+    hook.data.set(BITING, Value.Bool(true))
+    hook.data.clear_dirty()
+    return hook
+}
+
+@test
+fn a_hook_reads_as_it_is_stored() {
+    var hook = afloat(300)
+    let fresh = hook_seen(hook)
+    assert(fresh.state == 2 and fresh.timer == FISHING_HOOK_TIMER_NONE and fresh.flags == 121)
+    assert(fresh.owner_most == u64.MAX and fresh.owner_least == 0 and fresh.caught == 0)
+    assert(fresh.luck == 2 and fresh.lure == 300 and fresh.wait == 0 and fresh.approach == 0 and fresh.bite == 0)
+    assert(fresh.wait_min == 100 and fresh.wait_max == 600 and fresh.approach_min == 20 and fresh.approach_max == 80)
+    assert(fresh.angle_min == 0.0f32 and fresh.angle_max == 360.0f32)
+    // Lure can take a wait below zero. Nothing runs then, and the counter still reads as it is.
+    hook.until_lured = -140
+    assert(hook_seen(hook).timer == FISHING_HOOK_TIMER_NONE and hook_seen(hook).wait == -140)
+    hook.until_lured = 12
+    assert(hook_seen(hook).timer == FISHING_HOOK_TIMER_WAIT)
+    hook.until_hooked = 7
+    hook.fish_angle = -372.5f32
+    hook.out_of_water = 3
+    hook.open_water = false
+    let near = hook_seen(hook)
+    assert(near.timer == FISHING_HOOK_TIMER_APPROACH and near.wait == 12 and near.approach == 7)
+    assert(near.fish_angle == -372.5f32 and near.out_of_water == 3 and near.flags == 113)
+    let bite = hook_seen(bitten(25))
+    assert(bite.timer == FISHING_HOOK_TIMER_BITE and bite.bite == 25 and bite.approach == -1 and bite.flags == 125)
+    // In the air or on an entity, what's left of the counters doesn't run.
+    for state in [HOOK_FLYING, HOOK_HOOKED] {
+        hook.hook_state = state
+        assert(hook_seen(hook).timer == FISHING_HOOK_TIMER_NONE and hook_seen(hook).approach == 7)
+    }
+    hook.owner = none
+    hook.hooked = some(9)
+    let lost = hook_seen(hook)
+    assert(lost.flags == 114 and lost.owner_most == 0 and lost.owner_least == 0)
+    for (draws, flags) in [(HookDraws { lure: false }, 98u32), (HookDraws { rain: false }, 82), (HookDraws { sky: false }, 50)] {
+        hook.draws = some(Box(draws))
+        assert(hook_seen(hook).flags == flags)
+    }
+}
+
+@test
+fn a_refused_change_leaves_the_hook_alone() {
+    let (wait, near, bite) = (FISHING_HOOK_TIMER_WAIT, FISHING_HOOK_TIMER_APPROACH, FISHING_HOOK_TIMER_BITE)
+    var waiting = afloat(0)
+    waiting.until_lured = 240
+    var coming = afloat(0)
+    coming.until_hooked = 40
+    var flying = afloat(0)
+    flying.until_lured = 240
+    flying.hook_state = HOOK_FLYING
+    var held = afloat(0)
+    held.until_lured = 240
+    held.hooked = some(9)
+    let cases: List<(ThrownItem, HookEdit, i32)> = [
+        (waiting.copy(), HookEdit.Timer((wait, 240, 0)), STATUS_BAD_ARGUMENT),
+        (waiting.copy(), HookEdit.Timer((wait, 240, -1)), STATUS_BAD_ARGUMENT),
+        (coming.copy(), HookEdit.Timer((near, 40, 81)), STATUS_BAD_ARGUMENT),
+        (bitten(25), HookEdit.Timer((bite, 25, 26)), STATUS_BAD_ARGUMENT),
+        (bitten(25), HookEdit.Timer((bite, 25, 0)), STATUS_BAD_ARGUMENT),
+        (afloat(0), HookEdit.Timer((FISHING_HOOK_TIMER_NONE, 0, 5)), STATUS_BAD_ARGUMENT),
+        (waiting.copy(), HookEdit.Timer((wait, 239, 5)), STATUS_CONFLICT),
+        (waiting.copy(), HookEdit.Restart((wait, 239)), STATUS_CONFLICT),
+        (waiting.copy(), HookEdit.Timer((near, 240, 5)), STATUS_CONFLICT),
+        (waiting.copy(), HookEdit.Restart((FISHING_HOOK_TIMER_NONE, 0)), STATUS_CONFLICT),
+        (bitten(25), HookEdit.Timer((wait, 25, 5)), STATUS_CONFLICT),
+        (flying.copy(), HookEdit.Timer((wait, 240, 5)), STATUS_CONFLICT),
+        (flying, HookEdit.Restart((FISHING_HOOK_TIMER_NONE, 0)), STATUS_CONFLICT),
+        (held, HookEdit.Restart((wait, 240)), STATUS_CONFLICT),
+        (waiting, HookEdit.Timer((wait, 240, 240)), 0),
+    ]
+    for (start, edit, want) in cases {
+        var hook = start.copy()
+        let before = hook_seen(hook)
+        let seed = hook.body.random.raw_seed()
+        let got = edit.apply(mut hook)
+        assert(got == want, "{before.timer}: {got}, not {want}")
+        assert(hook_seen(hook) == before and hook.body.random.raw_seed() == seed and not hook.data.is_dirty())
+    }
+}
+
+@test
+fn a_change_sets_one_counter_and_draws_nothing() {
+    for (timer, left, to) in [(FISHING_HOOK_TIMER_WAIT, 240, i32.MAX), (FISHING_HOOK_TIMER_WAIT, 240, 1), (FISHING_HOOK_TIMER_APPROACH, 40, 80), (FISHING_HOOK_TIMER_BITE, 25, 24)] {
+        var hook = if timer == FISHING_HOOK_TIMER_BITE { bitten(left) } else { afloat(100) }
+        if timer == FISHING_HOOK_TIMER_WAIT { hook.until_lured = left }
+        if timer == FISHING_HOOK_TIMER_APPROACH { hook.until_hooked = left }
+        var want = hook_seen(hook)
+        if timer == FISHING_HOOK_TIMER_WAIT { want.wait = to } else if timer == FISHING_HOOK_TIMER_APPROACH { want.approach = to } else { want.bite = to }
+        let seed = hook.body.random.raw_seed()
+        let edit = HookEdit.Timer((timer, left, to))
+        assert(edit.apply(mut hook) == 1)
+        assert(hook_seen(hook) == want and hook.body.random.raw_seed() == seed and not hook.data.is_dirty())
+        // It no longer has what the plugin read.
+        assert(edit.apply(mut hook) == STATUS_CONFLICT)
+    }
+}
+
+@test
+fn starting_over_draws_the_wait_the_game_would() {
+    var near = afloat(300)
+    near.until_hooked = 33
+    near.open_water = false
+    for (start, timer, left) in [(bitten(25), FISHING_HOOK_TIMER_BITE, 25), (near, FISHING_HOOK_TIMER_APPROACH, 33), (afloat(300), FISHING_HOOK_TIMER_NONE, 0)] {
+        var hook = start.copy()
+        var draws = LegacyRandom.from_raw(hook.body.random.raw_seed())
+        let wait = draws.next_int_between(100, 600) - hook.lure
+        var want = hook_seen(hook)
+        want.wait = wait
+        want.approach = 0
+        want.bite = 0
+        want.flags &= ~4u32
+        want.timer = if wait > 0 { FISHING_HOOK_TIMER_WAIT } else { FISHING_HOOK_TIMER_NONE }
+        let speed = hook.body.vy
+        assert(HookEdit.Restart((timer, left)).apply(mut hook) == 1)
+        // The water is tested again on its next turn, and nothing pulls it down here.
+        assert(hook_seen(hook) == want and hook.body.vy == speed)
+        assert(hook.body.random.raw_seed() == draws.raw_seed(), "one draw for the new wait")
+        // Clients hear that the bite is over, and of nothing where there was none.
+        assert(not hook.data.flag(BITING) and hook.data.is_dirty() == (timer == FISHING_HOOK_TIMER_BITE))
+    }
+}
+
+@test
+fn what_a_hook_draws_from_changes_whole_or_not_at_all() {
+    let bad = STATUS_BAD_ARGUMENT
+    let cases: List<(LiveHookEdit, i32)> = [
+        (LiveHookEdit {}, bad), (LiveHookEdit { fields: 512 }, bad),
+        // Each value needs the bit that selects it.
+        (LiveHookEdit { fields: 16 }, bad), (LiveHookEdit { fields: 64 }, bad), (LiveHookEdit { fields: 256 }, bad),
+        (LiveHookEdit { fields: 32, wait_min: 1 }, bad), (LiveHookEdit { fields: 32, wait_max: 1 }, bad),
+        (LiveHookEdit { fields: 32, approach_min: 1 }, bad), (LiveHookEdit { fields: 32, approach_max: 1 }, bad),
+        (LiveHookEdit { fields: 32, angle_min: 1.0f32 }, bad), (LiveHookEdit { fields: 32, angle_max: f32.NAN }, bad),
+        (LiveHookEdit { fields: 1, wait_min: 0, wait_max: 400 }, bad), (LiveHookEdit { fields: 1, wait_min: 401, wait_max: 400 }, bad),
+        (LiveHookEdit { fields: 1, wait_min: i32.MIN, wait_max: i32.MAX }, bad),
+        // The rod's 300 ticks leave nothing of these.
+        (LiveHookEdit { fields: 1, wait_min: 20, wait_max: 300 }, bad), (LiveHookEdit { fields: 25, wait_min: 20, wait_max: 300 }, bad),
+        (LiveHookEdit { fields: 2, approach_min: 0, approach_max: 9 }, bad), (LiveHookEdit { fields: 2, approach_min: 9, approach_max: 8 }, bad),
+        (LiveHookEdit { fields: 2, approach_min: 20, approach_max: 81 }, bad),
+        (LiveHookEdit { fields: 4, angle_min: 10.0f32, angle_max: 9.0f32 }, bad), (LiveHookEdit { fields: 4, angle_min: -361.0f32 }, bad),
+        (LiveHookEdit { fields: 4, angle_max: 360.5f32 }, bad), (LiveHookEdit { fields: 4, angle_max: f32.INFINITY }, bad),
+        (LiveHookEdit { fields: 4, angle_min: f32.NAN }, bad), (LiveHookEdit { fields: 4, angle_max: f32.NAN }, bad),
+        // One value that's wrong keeps the rest from being set.
+        (LiveHookEdit { fields: 163, wait_min: 400, wait_max: 500, approach_min: 5, approach_max: 81 }, bad),
+        // The game's own, chosen anew.
+        (LiveHookEdit { fields: 511, wait_min: 100, wait_max: 600, approach_min: 20, approach_max: 80, angle_max: 360.0f32 }, 0),
+    ]
+    for (patch, want) in cases {
+        var hook = afloat(300)
+        hook.until_lured = 240
+        let before = hook_seen(hook)
+        let seed = hook.body.random.raw_seed()
+        let got = HookEdit.Draws(patch).apply(mut hook)
+        assert(got == want, "{patch.fields}: {got}, not {want}")
+        assert(hook_seen(hook) == before and hook.draws == none)
+        assert(hook.body.random.raw_seed() == seed and not hook.data.is_dirty())
+    }
+}
+
+@test
+fn a_hook_keeps_what_it_draws_from_and_its_countdown() {
+    for state in [HOOK_FLYING, HOOK_HOOKED, HOOK_BOBBING] {
+        var hook = afloat(300)
+        hook.hook_state = state
+        hook.until_lured = 240
+        let saved = hook.saved()
+        let seed = hook.body.random.raw_seed()
+        var want = hook_seen(hook)
+        let all = LiveHookEdit { fields: 175, wait_min: 1, wait_max: i32.MAX, approach_min: 1, approach_max: 80, angle_min: -360.0f32, angle_max: 360.0f32 }
+        assert(HookEdit.Draws(all).apply(mut hook) == 1 and HookEdit.Draws(all).apply(mut hook) == 0)
+        want.wait_min = 1
+        want.wait_max = i32.MAX
+        want.approach_min = 1
+        want.angle_min = -360.0f32
+        want.flags &= ~112u32
+        assert(hook_seen(hook) == want and hook.body.random.raw_seed() == seed and not hook.data.is_dirty())
+        // What isn't selected stays, and one number is a range too.
+        assert(HookEdit.Draws(LiveHookEdit { fields: 100, angle_min: 45.0f32, angle_max: 45.0f32 }).apply(mut hook) == 1)
+        want.angle_min = 45.0f32
+        want.angle_max = 45.0f32
+        want.flags |= 32
+        assert(hook_seen(hook) == want and hook.saved() == saved, "nothing of a hook's is saved")
+        // Back at the game's own there's nothing left to keep.
+        assert(HookEdit.Draws(LiveHookEdit { fields: 511, wait_min: 100, wait_max: 600, approach_min: 20, approach_max: 80, angle_max: 360.0f32 }).apply(mut hook) == 1)
+        assert(hook.draws == none and hook.until_lured == 240)
+    }
+    // A rod so strong that the game's own waits never run can still leave out the rain.
+    var strong = afloat(600)
+    assert(HookEdit.Draws(LiveHookEdit { fields: 32 }).apply(mut strong) == 1)
+    assert(HookEdit.Draws(LiveHookEdit { fields: 24 }).apply(mut strong) == STATUS_BAD_ARGUMENT)
+    assert(HookEdit.Draws(LiveHookEdit { fields: 1, wait_min: 1, wait_max: 601 }).apply(mut strong) == 1)
+}
+
+@test
+fn a_wait_is_one_draw_from_its_range() {
+    for (patch, least, most, lure) in [
+        (LiveHookEdit { fields: 1, wait_min: 400, wait_max: 700 }, 400, 700, 300),
+        (LiveHookEdit { fields: 9, wait_min: 7, wait_max: 7 }, 7, 7, 0),
+        (LiveHookEdit { fields: 9, wait_min: 1, wait_max: i32.MAX }, 1, i32.MAX, 0),
+        (LiveHookEdit { fields: 8 }, 100, 600, 0),
+    ] {
+        var hook = afloat(300)
+        assert(HookEdit.Draws(patch).apply(mut hook) == 1)
+        var draws = LegacyRandom.from_raw(hook.body.random.raw_seed())
+        for _ in 0..50 {
+            let wait = draws.next_int_between(least, most) - lure
+            let timer = if hook.until_lured > 0 { FISHING_HOOK_TIMER_WAIT } else { FISHING_HOOK_TIMER_NONE }
+            let left = if hook.until_lured > 0 { hook.until_lured } else { 0 }
+            // Starting over goes on drawing from what the plugin chose.
+            assert(HookEdit.Restart((timer, left)).apply(mut hook) == 1)
+            assert(hook.until_lured == wait and hook.body.random.raw_seed() == draws.raw_seed())
+            assert(wait >= least - lure and wait <= most - lure)
+        }
+    }
+}

@@ -1310,6 +1310,42 @@ How a block state would do at a position, as the bits of `block_check`. Test the
 | `survives` | 1 | It can stay there, as a torch can on top of stone. Something else in the way doesn't count. |
 | `suffocates` | 2 | Someone with their head in it suffocates. A shulker box has to be shut. |
 
+### RecipeStation
+
+Which recipes to try with `live_station_preview`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `furnace` | 0 | Smelting in a furnace. |
+| `blast_furnace` | 1 | Blasting in a blast furnace. |
+| `smoker` | 2 | Smoking in a smoker. |
+| `campfire` | 3 | Cooking on a campfire. |
+| `stonecutter` | 4 | Every matching stonecutting recipe, in menu order. |
+| `smithing` | 5 | The first smithing transform or trim that matches. |
+| `brewing` | 6 | The first brewing recipe for the bottle and reagent. |
+
+### FishingHookTimer
+
+The countdown of a bobbing hook. Only one runs at a time, and only while the hook is in water.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `none` | 0 | No countdown runs. A bobbing hook gets its next wait on its next turn in water. |
+| `wait` | 1 | Until a fish starts approaching. |
+| `approach` | 2 | Until the approaching fish bites. |
+| `bite` | 3 | Until the fish gets away. The angler can reel it in meanwhile. |
+
+### PlayerView
+
+What a player's client is told of another player or an entity, for `player_set_view`. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `shown` | 0 | As without the plugin. |
+| `unlisted` | 1 | A player who's off the tab list but still seen in the world. |
+| `hidden` | 2 | Not shown at all. A player is off the tab list and the locator bar too. |
+| `hidden_unlisted` | 3 | Hidden and separately kept off the tab list. Only players can have this view. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -2324,3 +2360,200 @@ The redstone signals at a block. Each field has 4 bits a side, 0 to 15: down in 
 | `direct` | `u32` | 4 | What the block on each side powers this one with directly, as a repeater does the block in front of it. |
 | `given` | `u32` | 8 | What this block gives the block on each side. |
 | `dust` | `u32` | 12 | The power of the redstone dust on each side, 0 for any other block. |
+
+### ServerPlaySettings
+
+Server play settings. Each switch is 1 for on and 0 for off. 88 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `view_distance` | `i32` | 0 | Configured view distance in chunks. |
+| `active_view_distance` | `i32` | 4 | View distance the server uses, including a forced radius. |
+| `simulation_distance` | `i32` | 8 | Simulation distance in chunks. |
+| `idle_minutes` | `i32` | 12 | Idle timeout in minutes. |
+| `pause_seconds` | `i32` | 16 | Seconds until an empty server pauses. |
+| `spawn_radius` | `i32` | 20 | Spawn protection radius in blocks. |
+| `max_world_size` | `i32` | 24 | Absolute world border limit in blocks. |
+| `max_chained_updates` | `i32` | 28 | Limit on chained neighbor updates. |
+| `entity_range_percent` | `i32` | 32 | Entity broadcast range in percent. |
+| `game_mode` | `i32` | 36 | Current default `GameMode`. |
+| `difficulty` | `i32` | 40 | Difficulty from 0 (peaceful) to 3 (hard). |
+| `allow_flight` | `u32` | 44 | Allow flight. |
+| `force_game_mode` | `u32` | 48 | Force the default game mode on join. |
+| `hardcore` | `u32` | 52 | Hardcore mode. |
+| `generate_structures` | `u32` | 56 | Generate structures. |
+| `hide_online_players` | `u32` | 60 | Hide online players in status replies. |
+| `accept_transfers` | `u32` | 64 | Accept transfers. |
+| `use_allowlist` | `u32` | 68 | Use the allowlist. |
+| `enforce_allowlist` | `u32` | 72 | Recheck players when the allowlist changes. |
+| `secure_profiles` | `u32` | 76 | Configured value of `enforce-secure-profile`. |
+| `status_replies` | `u32` | 80 | Answer status requests. |
+| `log_ips` | `u32` | 84 | Log network addresses. |
+
+### LoadedChunkCounts
+
+Counts from the full chunks of one world. 20 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `chunks` | `u32` | 0 | Number of full chunks. |
+| `block_entities` | `u32` | 4 | Distinct block entity positions, including those waiting to be loaded. |
+| `pending` | `u32` | 8 | How many of those positions are still waiting. |
+| `tickers` | `u32` | 12 | How many have a ticker bound. |
+| `eligible` | `u32` | 16 | How many bound tickers pass the chunk, border and quarantine checks. A ticker can still be asleep. |
+
+### MiningPreview
+
+How the held item mines a block. This does not check permission, reach or loot. 32 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `state` | `u32` | 0 | The block state used for the calculation. |
+| `base_speed` | `f32` | 4 | The speed from the tool rules, before player modifiers. |
+| `speed` | `f32` | 8 | The speed after attributes, effects, water and footing. |
+| `progress` | `f32` | 12 | Survival break progress for one tick, from zero to one. Zero for unbreakable blocks. |
+| `damage_per_block` | `i32` | 16 | Durability cost from the tool component, or -1 without one. |
+| `needs_tool` | `u32` | 20 | One if the block requires a correct tool for drops. |
+| `correct_for_drops` | `u32` | 24 | One if the first matching rule that specifies correctness allows drops. |
+| `creative` | `u32` | 28 | One if the tool component permits breaking blocks in creative mode. |
+
+### LivingRecovery
+
+Arrows, stingers and repeat-hit protection on a living entity. Times count down in ticks of that entity. 24 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `arrows` | `i32` | 0 | The number of arrows in the body. |
+| `arrow_ticks` | `i32` | 4 | Ticks until an arrow comes out. Zero starts a new countdown when there are arrows. |
+| `stingers` | `i32` | 8 | The number of bee stingers in the body. |
+| `stinger_ticks` | `i32` | 12 | Ticks until a stinger comes out. Zero starts a new countdown when there are stingers. |
+| `damage_cooldown` | `i32` | 16 | The remaining damage cooldown in ticks. |
+| `last_hurt` | `f32` | 20 | The damage threshold for a repeated hit. This can differ from health lost. |
+
+### RecoveryPatch
+
+Changes to a living entity's recovery, applied together. Leave unselected values zero. 28 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `fields` | `u32` | 0 | Set bits 1 for arrows, 2 for arrow ticks, 4 for stingers, 8 for stinger ticks, 16 for damage cooldown and 32 for the repeated hit threshold. Select at least one field. |
+| `arrows` | `i32` | 4 | The new arrow count, 0 to 30. Changing a count alone preserves its timer. |
+| `arrow_ticks` | `i32` | 8 | The new arrow timer in ticks, zero or more. |
+| `stingers` | `i32` | 12 | The new stinger count, 0 to 30. Changing a count alone preserves its timer. |
+| `stinger_ticks` | `i32` | 16 | The new stinger timer in ticks, zero or more. |
+| `damage_cooldown` | `i32` | 20 | The new damage cooldown in ticks, zero or more. |
+| `last_hurt` | `f32` | 24 | The new threshold, finite and nonnegative. |
+
+### HitSource
+
+Source rules and position for the hit that raised this event. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | The X coordinate, zero without a visible source position. |
+| `y` | `f64` | 8 | The Y coordinate, zero without a visible source position. |
+| `z` | `f64` | 16 | The Z coordinate, zero without a visible source position. |
+| `flags` | `u32` | 24 | The low ten bits follow `DamageSource`. Bit 1024 marks an explicit position. Bit 2048 means the direct entity differs from the cause. |
+| `exhaustion` | `f32` | 28 | The damage type's food exhaustion before player rules. |
+
+### FishingHook
+
+A fishing hook as it is now. Counters are in ticks and given as stored, so one that isn't running can be zero or negative. 88 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | High 64 bits of the angler's UUID, which stays while they are away. `flags & 1` marks it as present, even if it is all zeros. |
+| `owner_least` | `u64` | 8 | Low 64 bits of the angler's UUID. |
+| `caught` | `u64` | 16 | The handle of the entity on the hook, or 0. With `flags & 2` set, 0 means that it is in another region or gone. The hook lets go of something that is gone on its next turn. |
+| `state` | `u32` | 24 | What the hook is doing, a `FishingHookState`. |
+| `timer` | `u32` | 28 | The countdown that is running, a `FishingHookTimer`. |
+| `wait` | `i32` | 32 | Ticks until a fish starts approaching. |
+| `approach` | `i32` | 36 | Ticks until the approaching fish bites. |
+| `bite` | `i32` | 40 | Ticks until the fish gets away. |
+| `out_of_water` | `i32` | 44 | Ticks the bobbing hook has lately been out of water, up to 10. Each tick back in water takes one off. |
+| `luck` | `i32` | 48 | The rod's luck bonus when it was cast. |
+| `lure` | `i32` | 52 | Ticks the rod takes off each wait, from when it was cast. |
+| `fish_angle` | `f32` | 56 | Where an approaching fish is, in degrees that can pass 360 either way. It is `approach / 10` blocks from the hook, times the sine along X and the cosine along Z. |
+| `flags` | `u32` | 60 | Bits: 1 angler's UUID present, 2 an entity on the hook, 4 a bite, as clients see it, 8 open water, 16 Lure shortens waits, 32 rain speeds a fish up, 64 a roof slows it down. The game tests the water only while a fish approaches or bites. Once that fails, bit 8 stays off until that fish is gone. |
+| `wait_min` | `i32` | 64 | The shortest wait the next one is drawn from, in ticks before `lure` is taken off. The game's own is 100. |
+| `wait_max` | `i32` | 68 | The longest wait the next one is drawn from. The game's own is 600. |
+| `approach_min` | `i32` | 72 | The shortest approach the next one is drawn from, in ticks. The game's own is 20. |
+| `approach_max` | `i32` | 76 | The longest approach the next one is drawn from. The game's own is 80. |
+| `angle_min` | `f32` | 80 | The first angle the next fish can start from, in degrees as in `fish_angle`. The game's own is 0. |
+| `angle_max` | `f32` | 84 | The last angle the next fish can start from. The game's own is 360. |
+
+### LiveHookEdit
+
+Choose what a cast draws its later waits and approaches from. Unselected fields must be zero. 28 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `wait_min` | `i32` | 0 | The shortest wait in ticks before Lure, at least 1. |
+| `wait_max` | `i32` | 4 | The longest wait, at least `wait_min`. If Lure shortens waits, it must be more than the rod's `lure`. |
+| `approach_min` | `i32` | 8 | The shortest approach in ticks, at least 1. |
+| `approach_max` | `i32` | 12 | The longest approach, from `approach_min` to 80. |
+| `angle_min` | `f32` | 16 | The first angle a fish can start from, in degrees, at least -360. 0 is south and 90 is east. |
+| `angle_max` | `f32` | 20 | The last angle a fish can start from, from `angle_min` to 360. |
+| `fields` | `u32` | 24 | Bits 1 set the waits, 2 set the approaches, 4 set the angles, 8 set Lure, 16 Lure shortens waits, 32 set rain, 64 rain speeds a fish up, 128 set the sky, 256 a roof slows a fish down. |
+
+### PlayerCounters
+
+What the server counts for a player. 40 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `idle_ms` | `i64` | 0 | Milliseconds since the player last did something, as `player-idle-timeout` counts them. |
+| `attack_ticks` | `i32` | 8 | Ticks since their attack strength last started over. |
+| `attack_period` | `f32` | 12 | Ticks to a full attack at their attack speed. Infinite at a speed of 0. |
+| `experience_cooldown` | `i32` | 16 | Ticks until they can take another experience orb. A negative value blocks pickups until it's changed. A respawn, a join and a hot restart set it back to 0. |
+| `exhaustion` | `f32` | 20 | Food exhaustion. Above 4, the next tick takes 4 off and spends a point of saturation, or of food once that's gone. |
+| `food_timer` | `i32` | 24 | Ticks counted toward the next time food heals or hunger hurts them. Read only. |
+| `warning_level` | `i32` | 28 | Sculk shrieker warnings, from 0 to 4. |
+| `since_warning` | `i32` | 32 | Ticks since the last warning. At 12000 the level goes down by 1 and this starts over. |
+| `warning_cooldown` | `i32` | 36 | Ticks until a shrieker can warn them again. |
+
+### PlayerCountersEdit
+
+Change a player's counters together. Unselected fields must be zero. 24 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `experience_cooldown` | `i32` | 0 | Ticks until they can take another experience orb. A negative value blocks pickups until it's changed. A respawn, a join and a hot restart set it back to 0. |
+| `exhaustion` | `f32` | 4 | Food exhaustion, from 0 to 40. |
+| `warning_level` | `i32` | 8 | Shrieker warnings, from 0 to 4. |
+| `since_warning` | `i32` | 12 | Ticks since the last warning, 0 or more. |
+| `warning_cooldown` | `i32` | 16 | Ticks until a shrieker can warn them again, 0 or more. |
+| `fields` | `u32` | 20 | Bits 1 start the attack over, 2 count as active now, 4 set experience cooldown, 8 set exhaustion, 16 set warning level, 32 set ticks since the warning, 64 set warning cooldown, 128 then warn as a shrieker does, unless on cooldown. |
+
+### FoodRates
+
+How often food heals a player and hunger hurts them, in ticks. 12 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `saturated_heal_period` | `i32` | 0 | Ticks between heals at 20 food while saturation is left. At least 1, normally 10. |
+| `heal_period` | `i32` | 4 | Ticks between other heals, which take 18 food or more. At least 1, normally 80. |
+| `starve_period` | `i32` | 8 | Ticks between hurts at 0 food. At least 1, normally 80. A hurt less than 10 ticks after the last one does nothing. |
+
+### MobNavigation
+
+How a mob finds and follows its routes. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `flags` | `u32` | 0 | Bits: 1 may float, 2 may open doors, 4 may pass through open doors, 8 is on a route. |
+| `way` | `u32` | 4 | How it gets about: 0 walks, 1 walks and climbs, 2 walks and swims, 3 flies, 4 swims. |
+| `most_nodes` | `i32` | 8 | The most nodes one search visits. |
+| `length` | `f32` | 12 | How far a route can go, in blocks. |
+| `speed` | `f64` | 16 | The speed modifier it last followed a route at, 1 for its normal walking speed. |
+
+### MobBehavior
+
+How a mob behaves on its own. 16 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `flags` | `u32` | 0 | Bits: 1 acts on its own, unless it has `NoAI`, 2 is in daylight that would set it alight if it burned, 4 goes in peaceful. |
+| `peaceful` | `u32` | 4 | What a plugin chose for it in peaceful: 0 nothing, so its type decides, 1 it goes, 2 it stays. |
+| `head_turn` | `f32` | 8 | How many degrees its head turns a tick when it looks at something. |
+| `head_tilt` | `f32` | 12 | How many degrees up or down it looks at most. |

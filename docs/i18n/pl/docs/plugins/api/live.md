@@ -3923,3 +3923,159 @@ int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uin
 | `value` | `i32` | Nowa wartość. |
 
 W razie powodzenia zwraca 0.
+
+## live_player_mining
+
+Sprawdza wybrany przedmiot na bloku w świecie gracza. Zwraca `not_found`, jeśli chunk nie jest w pełni wczytany. Nie rozpoczyna wydobycia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.177 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_mining(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `x` | `i32` | Współrzędna X bloku. |
+| `y` | `i32` | Współrzędna Y bloku. |
+| `z` | `i32` | Współrzędna Z bloku. |
+
+Wynik: [`layout:MiningPreview`](types.md#miningpreview). Reguły narzędzia i szybkości wydobycia z uwzględnieniem bieżących atrybutów i efektów gracza.
+
+## live_station_preview
+
+Sprawdza podane stosy według bieżących receptur bez otwierania menu, zmieniania przedmiotów, przyznawania doświadczenia ani wywoływania wtyczki. Jeśli żadna receptura nie pasuje, zwraca pustą listę. Pasująca receptura może nie dać żadnego przedmiotu, na przykład przy ponownym nałożeniu tego samego zdobienia zbroi. Zarówno żądanie, jak i odpowiedź mogą mieć najwyżej 1 MiB. Limit wynosi 256 dopasowań. Po przekroczeniu któregokolwiek limitu podgląd zwraca `budget_exceeded` bez częściowej listy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.177 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_station_preview(uint64_t ctx, uint64_t world, uint32_t station, const uint8_t* inputs_ptr, size_t inputs_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `station` | [`enum:RecipeStation`](types.md#recipestation) | Stanowisko do sprawdzenia. |
+| `inputs` | `bytes` | Do obróbki cieplnej lub cięcia kamienia przekaż jeden stos w formacie Live. Przy warzeniu przekaż najpierw butelkę, a potem składnik do warzenia. Przy kuciu przekaż kolejno szablon, przedmiot bazowy i dodatek. Puste mogą być tylko stosy szablonów i dodatków. Każdy stos poprzedź jego długością w bajtach jako `u32`, zaczynając od najmniej znaczącego bajtu. |
+
+Wynik: `bytes`. Najpierw podana jest liczba dopasowań, a dla każdego z nich kolejno identyfikator receptury w UTF-8, bezimienny złożony znacznik NBT i stos wynikowy w formacie Live (pusty, jeśli nie powstał żaden przedmiot). Każde pole poprzedza jego długość w bajtach. Wszystkie długości i liczbę dopasowań zapisano jako `u32`, od najmniej znaczącego bajtu. Znacznik zawiera `type`, zadeklarowany składnik `ingredient` lub obecne w recepturze kowalskiej pola `template`, `base`, `addition` oraz `result` lub `pattern`. Receptury warzenia zawierają `input`, `reagent` i `output` w miejsce pól właściwych dla kucia lub obróbki cieplnej. Receptury obróbki cieplnej podają także `cookingtime` w tickach i `experience` jako liczbę zmiennoprzecinkową. Zignoruj wszystkie pola po liście.
+
+## live_entity_recovery
+
+Natychmiast odczytuje pociski tkwiące w ciele i ochronę przed kolejnymi trafieniami.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.177 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Wczytany gracz, mob lub stojak na zbroję. |
+
+Wynik: [`layout:LivingRecovery`](types.md#livingrecovery). Bieżące liczby, czasy odliczania i próg obrażeń.
+
+## live_entity_recovery_edit
+
+Natychmiast zmienia stan regeneracji bez trafienia, zatrucia ani tworzenia pocisku. Zwraca true, jeśli coś się zmieniło.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.177 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_recovery_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Wczytany gracz, mob lub stojak na zbroję. |
+| `patch` | [`layout:RecoveryPatch`](types.md#recoverypatch) | Pola do zmiany. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_hook_state
+
+Odczytuje haczyk wędki w instancji live, z wcześniejszymi zmianami live. Nie losuje liczb i nie sprawdza żadnego bloku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 627 | 1.177 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_state(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Lokalny haczyk wędki. Haczyk, którego już nie ma, zwraca `stale_handle`, ten, który przetwarza inny region, zwraca `out_of_region`, a inny byt `bad_argument`. |
+
+Wynik: [`layout:FishingHook`](types.md#fishinghook). Haczyk w obecnym stanie.
+
+## live_hook_timer_set
+
+Zmienia odliczanie haczyka unoszącego się na wodzie, jeśli to wciąż to, które odczytała wtyczka. Zwraca false, jeśli ma już tyle ticków. Własne ticki haczyka biegną dalej od tego miejsca. Wywołanie nie losuje liczb i nie zgłasza postępu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 628 | 1.177 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_timer_set(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected, int32_t ticks);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Obecny rzut wędkarza, który wciąż może nim łowić, we wczytanym chunku. Rzut, którego już nie ma lub który nie należy już do niego, zwraca `stale_handle`, ten, który przetwarza inny region, zwraca `out_of_region`, niewczytany chunk `not_found`, a inny byt `bad_argument`. Ochrona, brak wędki, żyłka dłuższa niż jej największa długość lub haczyk w trakcie swojego ticka zwraca `conflict`. |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | Trwające odliczanie. `none` zwraca `bad_argument`. |
+| `expected` | `i32` | Liczba ticków, które mu zostały. Jeśli biegnie inne odliczanie lub została inna liczba, zwraca `conflict`. |
+| `ticks` | `i32` | Liczba ticków do ustawienia: co najmniej 1 dla `wait`, od 1 do 80 dla `approach` i od 1 do `expected` dla `bite`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_hook_restart
+
+Kończy odliczanie haczyka unoszącego się na wodzie, razem ze zbliżaniem się lub braniem, i losuje nowe oczekiwanie z zakresu rzutu własnymi liczbami losowymi haczyka, pomniejszone o `lure` wędki, jeśli się liczy. Gdy wynik to zero lub mniej, żadne odliczanie nie biegnie, a następny tick haczyka w wodzie losuje ponownie. Utracone branie nie jest zgłaszane.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 629 | 1.177 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_restart(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Obecny rzut, na tych samych zasadach co w `live_hook_timer_set`. |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | Trwające odliczanie lub `none`. |
+| `expected` | `i32` | Liczba ticków, które mu zostały, 0 dla `none`. Jeśli to się zmieniło, zwraca `conflict`. |
+
+W razie powodzenia zwraca 0.
+
+## live_hook_edit
+
+Wybiera, z czego rzut losuje późniejsze oczekiwania i zbliżania się, dopóki żyłka jest zarzucona. Sprawdza całą zmianę, zanim cokolwiek zmieni. Zwraca false, jeśli nic się nie zmienia. Trwające odliczanie biegnie dalej, a wywołanie nie losuje liczb.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.177 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_hook_edit(uint64_t ctx, uint64_t hook, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Obecny rzut, na tych samych zasadach co w `live_hook_timer_set`. Haczyk może też być w locie lub zaczepiony o byt. |
+| `patch` | [`layout:LiveHookEdit`](types.md#livehookedit) | Ustawienia do zmiany. Wartości poza ich granicami zwracają `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

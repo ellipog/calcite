@@ -23,8 +23,8 @@ import plugin.reload.{FOLDER, MOST_NATIVE_RELOADS, copy_library, lock_run, prune
 import plugin.stats.{SLOT_RELOAD, SLOT_RPC}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.common.{ServerboundCustomPayload, ServerboundKeepAlive}
-import protocol.play.{ClientboundCooldown, ClientboundSystemChat, ServerboundClientTickEnd, ServerboundUseItem}
+import protocol.common.{HumanoidArm, ServerboundClientInformation, ServerboundCustomPayload, ServerboundKeepAlive}
+import protocol.play.{ClientboundCooldown, ClientboundPlayerInfoUpdate, ClientboundSystemChat, ServerboundClientTickEnd, ServerboundUseItem, UPDATE_HAT}
 import protocol.state.{State}
 import protocol.wire.{Reader, Writer}
 import registry.registries.{Registries}
@@ -52,7 +52,7 @@ import storage.region.{External, Stored}
 import storage.regions.{unpack_root}
 import storage.rescue.{JournalSetup, journal_files, read_journal, spatial_key}
 import test.plugin_vanilla_items.{component, field, seen, vanilla_client}
-import test.support.hostile.{Rig, VanillaBoot, answer, load_vanilla_data, open_server, open_server_on, packet, stopped}
+import test.support.hostile.{Rig, VanillaBoot, answer, information, load_vanilla_data, open_server, open_server_on, packet, stopped}
 import test.support.plugin_compiler.{has_wasm_ld}
 import test.support.plugin_fixture.{build_plugin, closed, plugin_host, recorded_server}
 import world.guards.{GuardBox, GuardSet}
@@ -79,18 +79,28 @@ impl Part for Idle {}
 "#
 
 // First login completes immediately. The same task on a player already here waits for
-// the mod's response on its channel. The plugin keeps that distinction per connection.
+// the mod's response on its channel. The plugin keeps that distinction per connection. It also
+// logs each change of a player's own settings.
 const RECHECK: str = #"
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION, RegionCtx}
-import calcite.attrs.{command, plugin}
-import calcite.kit.{Part, Text}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, LOG_LEVEL_INFO, NetCtx, PROTOCOL_STATE_CONFIGURATION, RegionCtx}
+import calcite.attrs.{command, on, plugin}
+import calcite.client_options.{ClientOptionsChange, MainHand}
+import calcite.kit.{Event, Part, Text}
 import calcite.negotiation.{NetPayload}
 import std.registration
 
-@plugin(id: "keeper", version: "1.0.0", api: "1.150")
+@plugin(id: "keeper", version: "1.0.0", api: "1.177")
 pub struct Keeper {
     check: Check
     again: Again
+    options: Options
+}
+
+@on("player_client_options_change")
+pub fn options(ctx: RegionCtx, e: Event) ! AbiError {
+    let change = try ClientOptionsChange.read(e)
+    let left = change.before.main_hand == MainHand.Left
+    try ctx.log(LOG_LEVEL_INFO, "options left {left} skin {change.before.skin_parts.bits} to {change.after.skin_parts.bits}")
 }
 
 pub struct Check {}
@@ -570,12 +580,12 @@ fn build_stages(work: String, fixtures: String, runtime: str) {
     ]
     for (stage, code, version) in builds {
         let at = join(join(work.copy(), String(runtime)), String(stage))
-        let grants = if stage == "recheck" { "\"commands\", \"modded_clients\", \"player_admin\"" } else { CAPABILITIES }
+        let grants = if stage == "recheck" { "\"commands\", \"events\", \"modded_clients\", \"player_admin\"" } else { CAPABILITIES }
         assert(build_plugin(at.copy(), ID, code, grants, wasm), "building the reload fixtures needs calx")
         let out = join(from.copy(), String(stage))
         make_dir_all(out.copy())!
         copy(join(join(at, "plugins"), "{ID}.{ext}"), join(out.copy(), "{ID}.{ext}"))!
-        let toml = if stage == "recheck" { service_manifest(ID, version, grants, "", "1.150") } else { manifest(version, "1.0", synced: stage.starts_with("synced-")) }
+        let toml = if stage == "recheck" { service_manifest(ID, version, grants, "", "1.177") } else { manifest(version, "1.0", synced: stage.starts_with("synced-")) }
         write_text(join(out, "{ID}.toml"), toml)!
     }
     if not wasm {
@@ -957,6 +967,18 @@ fn request_again(rig: mut Rig, at: usize) {
     assert(not rig.clients[at].finished and not rig.clients[at].closed)
 }
 
+fn options_told(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let d = mut rig.server.driver.value {
+        for notice in d.host.take_notices() {
+            if let Notice.Log(_, _, line) = notice {
+                if line.starts_with("options ") { out.push(line.copy()) }
+            }
+        }
+    }
+    return out
+}
+
 fn requested_configuration(boot: VanillaBoot, dir: String, fixtures: String, runtime: str) {
     let home = join(dir, "recheck-{runtime}")
     var moved = 0u32
@@ -973,12 +995,27 @@ fn requested_configuration(boot: VanillaBoot, dir: String, fixtures: String, run
     let third = rig.join(String("Charlie"))
     assert(rig.server.players_online() == 3 and not rig.clients[third].closed, "one player's task blocked another login")
     assert(not rig.clients[other].heard.contains(String("start_configuration")) and not rig.clients[at].finished)
+    // Settings sent while configuring again are in use as play goes on. The plugin hears of the
+    // next change from them, not of these (D2903).
+    var changed = information()
+    changed.main_hand = HumanoidArm.Left
+    changed.model_customisation = 63
+    rig.send(at, packet(ServerboundClientInformation { information: changed }, State.Configuration))
+    rig.clients[other].play_bytes = some([])
     rig.send(at, packet(ServerboundCustomPayload { channel: Identifier { namespace: "keeper", path: "ok" }, payload: [2] }, State.Configuration))
     rig.until_finished(at)
     assert(not rig.clients[at].closed and rig.clients[at].configuration_packets!.filter(|p| p == "finish_configuration").len() == 1)
     rig.clients[at].heard.clear()
     rig.finish_join(at)
     assert(rig.clients[at].heard.contains(String("update_advancements")), "{rig.clients[at].heard}")
+    let hats = rig.clients[other].play_bytes.copy()!.filter(|p| p.0 == ClientboundPlayerInfoUpdate.id(State.Play) and p.1[0] == UPDATE_HAT)
+    rig.clients[other].play_bytes = none
+    assert(hats.len() == 1, "the hat hidden while configuring was told {hats.len()} times")
+    assert(options_told(mut rig).is_empty(), "settings sent while configuring fired the event")
+    rig.send(at, packet(ServerboundClientInformation { information: information() }, State.Play))
+    rig.tick()
+    let told = options_told(mut rig)
+    assert(told == ["options left true skin 63 to 127"], "{told}")
     assert(rig.clients[at].conn.id() == socket and rig.clients[at].id == id and rig.clients[at].login_finishes == 1)
     assert(rig.server.players_online() == 3)
     // Replacing the owner keeps the registered handle, but cannot inherit the hold.

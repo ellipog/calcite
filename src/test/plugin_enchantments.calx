@@ -61,7 +61,8 @@ const ID: str = "runes"
 const RUNES: str = ##"
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_ERROR, REGISTRY_ENCHANTMENT, REGISTRY_ITEM, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, STATUS_WRONG_PHASE}
 import calcite.attrs.{on, plugin}
-import calcite.enchantments.{Cost, Enchantment, Levels, book, conflicts, level_on, preview, stored_in, supports}
+import calcite.enchanting.{Clue}
+import calcite.enchantments.{Cost, Enchantment, Levels, book, conflicts, details, level_on, preview, preview_from, stored_in, supports, table}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Event, Part, one_tag, to_bytes}
 import std.nbt.{Tag, parse_snbt}
@@ -103,10 +104,89 @@ impl Part for Start {
         let own_entry = try ctx.registry_register(REGISTRY_ENCHANTMENT, "own", try bytes("\{description:'Own',supported_items:['runes:blade'],exclusive_set:['runes:edge','minecraft:sharpness'],weight:1,max_level:1,min_cost:\{base:1,per_level_above_first:1\},max_cost:\{base:9,per_level_above_first:1\},anvil_cost:1,slots:['any']\}"))
         let err(phase) = ctx.enchantment_supports(own_entry, blade, false) else panic("read rules during load")
         assert(phase.code == STATUS_WRONG_PHASE)
+        let err(info) = ctx.enchantment_details(own_entry, 1) else panic("details during load")
+        let err(offers) = ctx.item_enchanting_offers([], 0, 0) else panic("offers during load")
+        let err(pool) = ctx.item_enchantment_pool([], 1, 0, []) else panic("pool during load")
+        assert(info.code == STATUS_WRONG_PHASE and offers.code == STATUS_WRONG_PHASE and pool.code == STATUS_WRONG_PHASE)
         let err(defaults) = ctx.item_defaults(blade) else panic("item defaults during load")
         assert(defaults.code == STATUS_WRONG_PHASE)
         @LATE@
     }
+}
+
+fn check_details(ctx: RegionCtx, has_late: bool) ! AbiError {
+    let edge = try details(ctx, "runes:edge", 2)
+    assert(edge.id == "runes:edge" and edge.weight == 5 and edge.max_level == 3)
+    assert(edge.min_cost.at(3) == 21 and edge.max_cost.at(3) == 40)
+    assert(edge.slots == [String("mainhand")] and edge.description != none)
+    assert(edge.supported.contains(String("minecraft:netherite_sword")))
+    let primary = edge.primary else panic("lost primary items")
+    assert(primary.contains(String("minecraft:iron_sword")) and primary.contains(String("runes:relic")))
+    assert(not primary.contains(String("minecraft:netherite_sword")))
+    let custom = try details(ctx, "runes:own")
+    assert(custom.primary == none and custom.exclusive.contains(String("runes:edge")))
+    assert(custom.supported == [String("runes:blade")] and custom.slots == [String("any")])
+    assert((try details(ctx, "binding_curse")).tags.contains(String("minecraft:curse")))
+    assert((try details(ctx, "sharpness", 255)).max_level == 5)
+    for level in [0, -1, 256] {
+        let err(bad) = details(ctx, "sharpness", level) else panic("invalid display level")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    }
+    if has_late {
+        assert((try details(ctx, "runes:late")).slots == [String("mainhand")])
+    } else {
+        let err(late) = details(ctx, "runes:late") else panic("premature reload")
+        assert(late.code == STATUS_NOT_FOUND)
+    }
+
+    // Check every edit, including aliases and removals, before changing the first level.
+    for stored in [false, true] {
+        var levels = Levels { stored: stored }
+        assert(try levels.change(ctx, [("sharpness", 4), ("runes:edge", 1)]))
+        assert(not (try levels.change(ctx, [("minecraft:sharpness", 4)])))
+        let err(over) = levels.change(ctx, [("sharpness", 0), ("runes:edge", 4)]) else panic("over maximum")
+        let err(twice) = levels.change(ctx, [("sharpness", 1), ("minecraft:sharpness", 2)]) else panic("alias")
+        let err(missing) = levels.change(ctx, [("sharpness", 1), ("runes:missing", 0)]) else panic("unknown removal")
+        assert(over.code == STATUS_BAD_ARGUMENT and twice.code == STATUS_BAD_ARGUMENT and missing.code == STATUS_NOT_FOUND)
+        assert(levels.level("sharpness") == 4 and levels.level("runes:edge") == 1)
+        assert(try levels.change(ctx, [("sharpness", 0), ("runes:edge", 3)]))
+        assert(levels.all() == [(String("runes:edge"), 3)] and levels.stored == stored)
+    }
+}
+
+fn check_table(ctx: RegionCtx) ! AbiError {
+    let plain = try new_item("book")
+    let before = try plain.build(ctx)
+    let buttons = try table(ctx, plain, -7, 15)
+    let extra = try table(ctx, plain, -7, 32)
+    assert(buttons.len() == 3 and buttons[2].offer.required_level == 30)
+    for i in 0usize..3 {
+        let offer = buttons[i].offer.copy()
+        assert(offer.required_level == extra[i].offer.required_level and offer.enchantments == extra[i].offer.enchantments)
+        let Clue.Shown(id, level) = offer.clue else panic("missing book clue")
+        let result = buttons[i].result else panic("missing book")
+        assert(result.item_id() == "minecraft:enchanted_book")
+        let stored = try Levels.of(ctx, result)
+        assert(stored.stored and stored.level(id) == level and stored.all().len() == offer.enchantments.len())
+        for (name, value) in offer.enchantments { assert(stored.level(name) == value) }
+        assert((try result.build(ctx)) == (try extra[i].result!.build(ctx)))
+    }
+    assert((try plain.build(ctx)) == before)
+    let stone = try table(ctx, try new_item("stone"), 0, 0)
+    assert(stone.len() == 3)
+    for button in stone {
+        let Clue.Hidden = button.offer.clue else panic("ineligible clue")
+        assert(button.offer.required_level == 0 and button.offer.enchantments.is_empty() and button.result == none)
+    }
+    let max_seed = try table(ctx, try new_item("iron_sword"), 2147483647, 15)
+    assert(max_seed[2].result!.item_id() == "minecraft:iron_sword")
+    for count in [-1, 33] {
+        let err(bad) = table(ctx, plain, 0, count) else panic("invalid shelf count")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    }
+    let err(many) = table(ctx, try new_item("book", 2), 0, 15) else panic("two books")
+    let err(air) = ctx.item_enchanting_offers([], 0, 15) else panic("empty slot")
+    assert(many.code == STATUS_BAD_ARGUMENT and air.code == STATUS_BAD_ARGUMENT)
 }
 
 // Use the rules in this invocation, including the entries of a successful reload.
@@ -141,7 +221,10 @@ fn check_enchantments(ctx: RegionCtx, held: List<u8>, pages: List<u8>, has_late:
     let edge = try ctx.id_resolve(REGISTRY_ENCHANTMENT, "runes:edge")
     let err(wrong) = ctx.enchantment_conflicts(edge, sword) else panic("compared an item")
     let err(kind) = ctx.enchantment_supports(edge, edge, false) else panic("expected an item")
-    assert(wrong.code == STATUS_BAD_HANDLE and kind.code == STATUS_BAD_HANDLE)
+    let err(info) = ctx.enchantment_details(sword, 1) else panic("item rules")
+    assert(wrong.code == STATUS_BAD_HANDLE and kind.code == STATUS_BAD_HANDLE and info.code == STATUS_BAD_HANDLE)
+    try check_details(ctx, has_late)
+    try check_table(ctx)
     if has_late {
         assert(try supports(ctx, "runes:late", "runes:relic", primary: true))
     } else {
@@ -153,14 +236,23 @@ fn check_enchantments(ctx: RegionCtx, held: List<u8>, pages: List<u8>, has_late:
     // adding it to the sword tag. Own costs 1 through 9, and these seeds give 9 and 10.
     var blade = try new_item("runes:blade")
     let bare = try preview(ctx, blade, 5, 0, "")
-    assert(bare.is_empty())
+    assert(bare.is_empty() and (try preview_from(ctx, blade, 5, 0, ["runes:own"])).is_empty())
     try blade.set("enchantable", parse_snbt("\{value:16\}")!)
     let before = try blade.build(ctx)
     let picks = try preview(ctx, blade, 5, 0, "")
     assert(picks == [(String("runes:own"), 1)])
+    assert((try preview_from(ctx, blade, 5, 0, ["runes:own"])) == picks)
+    assert((try preview_from(ctx, blade, 5, 0, [])).is_empty())
+    assert((try preview_from(ctx, blade, 5, 0, ["sharpness"])).is_empty())
+    let err(twice) = preview_from(ctx, blade, 5, 0, ["sharpness", "minecraft:sharpness"]) else panic("duplicate")
+    let err(unknown) = preview_from(ctx, blade, 5, 0, ["runes:own", "runes:missing"]) else panic("unknown")
+    let err(broken) = ctx.item_enchantment_pool(before, 5, 0, [1u8]) else panic("truncated pool")
+    let err(type_error) = ctx.item_enchantment_pool(before, 5, 0, try bytes("[1]")) else panic("bad pool type")
+    assert(twice.code == STATUS_BAD_ARGUMENT and unknown.code == STATUS_NOT_FOUND)
+    assert(broken.code == STATUS_BAD_LAYOUT and type_error.code == STATUS_BAD_ARGUMENT)
     let high = try preview(ctx, blade, 5, 4294967296i64, "")
-    let table = try preview(ctx, blade, 5, 0)
-    assert(high.is_empty() and table.is_empty())
+    let from_tag = try preview(ctx, blade, 5, 0)
+    assert(high.is_empty() and from_tag.is_empty())
     assert((try preview(ctx, blade, 5, 0, "")) == picks)
     assert((try blade.build(ctx)) == before)
     let plain = try new_item("book")
@@ -1043,7 +1135,7 @@ pub fn main() {
     let publish = "CALCITE_BUILD_ENCHANTMENT_FIXTURES"
     let prebuilt = variable("CALCITE_ENCHANTMENT_FIXTURES")
     if variable(publish) == none { registry_cases() }
-    let current: str = "1.142"
+    let current: str = "1.177"
     let api: str = "1.56"
     assert(String(api) == "1.{ENCHANTMENT_STACKS_MINOR}")
     for runtime in fixture_runtimes(prebuilt.copy(), publish, [ID, "wrong", "kept"]) {

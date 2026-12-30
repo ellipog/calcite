@@ -80,7 +80,7 @@ Cancelar `"player_move"` ou `"player_move_block"` rejeita o movimento do mesmo j
 
 ## Enxurradas {#floods}
 
-Um cliente pode disparar alguns eventos com a frequência que quiser: `"status_ping"`, `"pre_auth"`, `"player_login"` e `"configuration_start"` ao conectar, e `"player_move"`, `"player_move_block"`, `"player_client_tick_end"`, `"tab_complete"` e `"block_break"` em jogo. Os handlers deles, os comandos de plugin de um jogador e suas sugestões, e os hooks de rede brutos aos quais os pacotes de um cliente chegam rodam no orçamento para clientes do plugin, separado do orçamento do tick, então um cliente que envia o mais rápido que pode nunca desabilita um plugin cujos handlers são rápidos.
+Um cliente pode disparar alguns eventos com a frequência que quiser: `"status_ping"`, `"pre_auth"`, `"player_login"` e `"configuration_start"` ao conectar, e `"player_move"`, `"player_move_block"`, `"player_client_tick_end"`, `"player_client_options_change"`, `"tab_complete"` e `"block_break"` em jogo. Os handlers deles, os comandos de plugin de um jogador e suas sugestões, e os hooks de rede brutos aos quais os pacotes de um cliente chegam rodam no orçamento para clientes do plugin, separado do orçamento do tick, então um cliente que envia o mais rápido que pode nunca desabilita um plugin cujos handlers são rápidos.
 
 - Cada chamada recebe o orçamento do tick inteiro só para ela, e só é uma falha se ela sozinha passar dele. Um handler lento em toda chamada ainda é desabilitado depois de `plugin-fault-limit` falhas.
 - Em um tick, as chamadas que não são de hooks de rede brutos dividem mais um orçamento do tick, e as de um cliente usam no máximo um quarto dele. Um cliente é um jogador assim que a conexão dele está na configuração e, antes disso, o endereço de onde vêm as conexões dele, como para os logins que esperam.
@@ -177,7 +177,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 
 Uma entidade precisa atender a cada argumento dado. `types` é um ou mais IDs de tipos de entidade, dos quais basta um. `type_tag` é uma tag de tipos de entidade, sem o `#`. `category` é uma categoria de mobs, como `monster` ou `creature`; `misc` é para o que não surge sozinho, como itens, barcos, aldeões e jogadores. IDs sem namespace são os do vanilla, e os tipos de entidade de um plugin também funcionam. Um tipo ou uma tag que o servidor não tem não corresponde a nada e vai para o log. As tags são lidas de novo depois de `/reload`. `Livestock.has(ctx, entity)` consulta uma entidade em qualquer chamada de região.
 
-`filter` funciona com `"entity_death"`, `"entity_land"`, `"mob_block_contact"`, `"player_attack_entity"`, `"player_spin_contact"`, `"player_interact_entity"`, `"effect_apply"`, `"entity_effect_tick"`, `"sulfur_launch"`, `"projectile_enter_liquid"`, `"projectile_hit"`, `"portal_use"` e `"portal_exit"`. Em `"projectile_hit"` e `"projectile_enter_liquid"`, ele olha o projétil, não o que ele atinge. Em um plugin, um handler com filtro tem o evento e a prioridade só para ele, então dê outra prioridade ao segundo. Um plugin pode criar até 64 filtros.
+`filter` funciona com `"entity_death"`, `"entity_land"`, `"mob_block_contact"`, `"mob_path_start"`, `"player_attack_entity"`, `"player_spin_contact"`, `"player_interact_entity"`, `"effect_apply"`, `"entity_effect_tick"`, `"sulfur_launch"`, `"projectile_enter_liquid"`, `"projectile_hit"`, `"portal_use"` e `"portal_exit"`. Em `"projectile_hit"` e `"projectile_enter_liquid"`, ele olha o projétil, não o que ele atinge. Em um plugin, um handler com filtro tem o evento e a prioridade só para ele, então dê outra prioridade ao segundo. Um plugin pode criar até 64 filtros.
 
 ## Chamadas {#calls}
 
@@ -277,6 +277,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"player_advancement_awarded"` | não | `player`, `advancement`, `criterion` |
 | `"player_use_item"` | sim | `player`, `hand`, `item`, `sneaking`, `handled`*, `cooldown_ticks`*, `after_use`*? |
 | `"player_client_tick_end"` | não | `player` |
+| `"player_client_options_change"` | não | `player`, `before`, `after` |
 | `"player_swing"` | sim | `player`, `hand`, `item`?, `sneaking` |
 | `"player_slot_change"` | sim | `player`, `old_slot`, `new_slot` |
 | `"virtual_interact"` | não | `player`, `object`, `action`, `hand`?, `hit`?, `secondary`? |
@@ -353,6 +354,31 @@ A partir da versão 1.57, um manipulador com `world_write` pode usar `after_use`
 Só com `handled`, o item continua na mão do jogador. Para gastá-lo e dar uma recompensa na mesma operação, veja [Transações de itens](inventories.md#spending-items-and-giving-rewards).
 
 `"player_client_tick_end"` é disparado na região do jogador quando o servidor processa um pacote `client_tick_end`, antes de zerar os indicadores de movimento do jogador. O cliente pode enviar vários desses pacotes em um tick do servidor ou nenhum. Se o orçamento do cliente acabar, o handler pode deixar de receber uma notificação. Para saber quando termina a fase do mundo no servidor, use `"tick_end"`.
+
+Desde a API 1.177, `"player_client_options_change"` é disparado depois que um jogador muda as configurações do seu cliente durante o jogo. `before` e `after` trazem, cada um, as nove: idioma, distância de renderização, visibilidade do chat, cores do chat, partes da skin, mão principal, filtro de texto, exibição na lista de servidores e partículas. Configurações mudadas juntas geram um só evento, e enviar as mesmas de novo não gera nenhum. Ele não pode ser cancelado e seus campos não podem ser alterados.
+
+As configurações que o cliente envia no estado de configuração passam a ser o novo ponto de partida sem nenhum evento, como ao entrar, após uma transferência ou quando o servidor configura o cliente de novo. Um handler também pode perder uma mudança se o orçamento do cliente acabar, então substitua qualquer cópia que você guarde pelo `after` inteiro. O idioma e a distância de renderização são o que o cliente enviou, então verifique-os antes de confiar neles. Use `ClientOptionsChange.read(e)` de `calcite.client_options` para ler os dois lados como valores tipados:
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.client_options.{ClientOptionsChange, MainHand}
+import calcite.kit.{Event, Text}
+
+@plugin(id: "hands", api: "1.177")
+pub struct Hands {
+    switched: Switched
+}
+
+// Tells a player which hand their abilities use once they switch it in the options.
+@on("player_client_options_change")
+pub fn switched(ctx: RegionCtx, e: Event) ! AbiError {
+    let change = try ClientOptionsChange.read(e)
+    if change.before.main_hand == change.after.main_hand { return }
+    let hand = if change.after.main_hand == MainHand.Left { "left" } else { "right" }
+    try ctx.player_send(change.player, try Text.plain("Abilities now use your {hand} hand").component(ctx), true)
+}
+```
 
 `"player_swing"` observa a solicitação de um cliente para balançar o braço antes de o servidor processá-la. Informa a mão principal, seu item quando houver e se o jogador está agachado segundo o servidor. Desde a API 1.113 você pode cancelá-lo, e os outros jogadores não veem o movimento. A força do ataque é reiniciada mesmo assim. Se um orçamento pular o seu manipulador, o movimento aparece. A estocada de uma lança e o movimento ao usar um item ou bloco não disparam este evento. `"player_slot_change"` pode rejeitar outro espaço da barra rápida: o servidor reenvia o anterior sem interromper o uso do item. Os espaços vão de 0 a 8.
 
@@ -729,6 +755,7 @@ Ative `inventory_events_actor_only = true` no `plugin.toml` somente se `containe
 | `"entity_heal"` | sim | `entity`, `amount`*, `reason`, `source`? |
 | `"entity_land"` | sim | `entity`, `world`, `pos`, `state`, `distance`* |
 | `"mob_block_contact"` | sim | `entity`, `world`, `pos`, `state` |
+| `"mob_path_start"` | sim | `entity`, `world`, `pos` |
 | `"entity_effect_tick"` | sim | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | sim | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | não | `player`, `effect`, `active_again` |
@@ -808,6 +835,24 @@ Se o servidor pular um handler porque o plugin esgotou seu orçamento, o bloco a
 
 `filter` seleciona o mob. Só os tipos correspondentes precisam da thread principal do servidor para este evento. Basta uma inscrição sem filtro para que o servidor processe todos os mobs na thread principal. Leia o estado com `entity_snapshot`. Durante o turno, `entity_nbt_read` retorna `unsupported` e as outras mudanças aguardam o fim do turno.
 
+`"mob_path_start"` ocorre quando um mob está prestes a buscar um caminho, uma vez para cada bloco aonde ele poderia ir. Cancele para tirar esse bloco. Se não sobra nenhum, o mob não encontra caminho. Trata-se de aonde um mob decide ir, não dos passos dele, então o evento não ocorre enquanto o mob segue o caminho em que está. Ele ocorre com `mob_navigate`, mas não com uma rota pela qual um plugin manda o mob com `mob_follow_route` ou `mob_start_route`. Isto impede que zumbis sigam para leste além de x 100:
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{entity_filter, on}
+import calcite.kit.{Event}
+
+@entity_filter(types: "zombie")
+pub struct Zombies {}
+
+@on("mob_path_start", filter: "Zombies")
+pub fn stay_west(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<BlockPos>("pos")!.x > 100 { try Event.cancel(ctx, true) }
+}
+```
+
+O evento não diz qual entidade um mob persegue, só o bloco para onde ele vai. Slimes, ghasts e outros que não seguem caminhos nunca o causam. Use um filtro: todos os mobs dos tipos que você escuta ficam na thread principal do servidor.
+
 `"projectile_hit"` é disparado quando uma flecha, um tridente, um item arremessado, uma bola de fogo, um projétil de vento, um projétil de shulker, um cuspe de lhama, uma boia de pesca ou um foguete de fogos de artifício atinge uma entidade ou um bloco, antes que o impacto tenha qualquer efeito. `entity` é o que foi atingido, que pode ser um jogador; no caso do dragão de Ender é o próprio dragão, seja qual for a parte atingida. Caso contrário, `pos` é o bloco. Cancelar um impacto em uma entidade deixa o projétil seguir voando, e ele não atinge mais essa entidade. Cancelar um impacto em um bloco deixa o bloco como está. Um item arremessado, uma bola de fogo, um projétil de shulker ou um cuspe some sem seu efeito; uma flecha, um tridente ou uma boia para ali mesmo assim, e um foguete segue voando. Uma flecha que atinge várias entidades dispara o evento para cada uma. Uma boia apoiada em um bloco, ou um foguete pressionado contra um, o dispara a cada tick. A borda do mundo não o dispara. O que um handler muda no mundo só muda depois do impacto.
 
 `"dragon_cloud"` (1.133) O bafo do dragão ou uma bola de fogo do dragão está prestes a formar uma nuvem. Cancelar impede a nuvem e, no caso da bola de fogo, o efeito visual do impacto. O evento `entity_spawn` ainda pode impedir a criação da nuvem depois. Na região da nuvem, leia o centro de `entity` com `entity_snapshot`. Quando `cause` é `breath`, `source` é o dragão pousado. Para `fireball`, compare `source` com `projectile` em `"projectile_hit"`. O impacto já ocorreu e a bola de fogo pode já ter sumido. Cancelar a nuvem mantém o impacto e a remoção da bola de fogo.
@@ -818,7 +863,7 @@ Só uma bola de fogo informa `targets`. A lista traz até 1024 candidatos ao cen
 
 `"fishing_hook_state"` é executado na região do anzol logo antes da mudança de estado. Associe `hook` a `projectile` de `"projectile_fired"`. Leia `before` e `after` como `FishingHookState`. Um anzol no ar (`flying`) passa para `hooked` ao fisgar uma entidade ou para `bobbing` ao chegar à água. Quando a entidade se solta, o anzol volta ao estado de voo. `player` só aparece se o jogador que está pescando ainda estiver nesse mundo. Lançar o anzol, recolher a linha e continuar boiando não geram avisos. Todos os campos são somente leitura e não é possível cancelar a mudança. A chamada é pulada se os plugins não tiverem mais tempo nesse tick, e a mudança não é avisada de novo.
 
-`"fishing_hook_progress"` informa uma mudança enquanto `hook` boia na água. Leia `phase` como `FishingHookProgress`. Em `lured`, um peixe começa a se aproximar. Em `bite`, o jogador pode puxá-lo. Em `missed`, o peixe escapou. `ticks` é o novo contador, de 20 a 80 em `lured`, de 20 a 40 em `bite` e zero em `missed`. A chuva e a cobertura podem alterar a velocidade de aproximação. Os contadores param fora da água. A região do anzol recebe um aviso somente de leitura por mudança, com `player` apenas se o pescador continuar nesse mundo. Recolher a linha ou remover o anzol não dispara `missed`. Versões futuras podem acrescentar fases, então ignore os valores que você não conhece.
+`"fishing_hook_progress"` informa uma mudança enquanto `hook` boia na água. Leia `phase` como `FishingHookProgress`. Em `lured`, um peixe começa a se aproximar. Em `bite`, o jogador pode puxá-lo. Em `missed`, o peixe escapou. `ticks` é o novo contador, de 20 a 80 em `lured`, a menos que uma instância live [tenha escolhido outro intervalo](entities.md#fishing-casts), de 20 a 40 em `bite` e zero em `missed`. A chuva e a cobertura podem alterar a velocidade de aproximação. Os contadores param fora da água. A região do anzol recebe um aviso somente de leitura por mudança, com `player` apenas se o pescador continuar nesse mundo. Recolher a linha ou remover o anzol não dispara `missed`. Versões futuras podem acrescentar fases, então ignore os valores que você não conhece. Em um handler de qualquer um dos dois avisos, [`Cast.read`](entities.md#fishing-casts) lê o resto do lançamento, como o que está no anzol e, em uma fisgada, se a água conta como aberta.
 
 `"thrown_egg_hatch"` (API 1.127) é disparado uma vez depois que um ovo arremessado atinge algo, também quando vem de um ejetor ou quando o sorteio deu zero. Não é disparado se o impacto for cancelado ou se um bloco absorver o ovo. Ovos que chocam como blocos, como os de tartaruga e de farejador, não fazem parte. Chame `entity_snapshot` com `projectile` para ler o ovo no momento do impacto. `shooter` pode estar ausente. `rolled` é quantas galinhas o ovo sorteou, de 0 a 4. Com `world_write`, você pode definir `count` de 0 a 4, mesmo se o sorteio deu zero, e `kind` como um tipo de mob que possa ser invocado ali. Os mobs são filhotes se o tipo tiver idade. Cancelar impede todos os nascimentos. Cada mob ainda precisa de espaço e passa por `"entity_spawn"` com `SPAWN_REASON_OTHER` em `reason`.
 
@@ -974,4 +1019,4 @@ Uma recarga confirmada envia `"plugin_disabled"` com `reload` em `reason` e depo
 
 Com `events` e `messaging`, o plugin recebe `"service_change"` uma vez por serviço, na ordem de exportação, após o aviso do plugin correspondente. Só recebe alterações de outros plugins após a inscrição. `export` adiciona um registro. Os outros motivos removem um registro. Uma recarga bem-sucedida informa primeiro as exportações antigas com `reload` e depois as novas com `export`, mesmo que o identificador seja mantido. Uma substituição malsucedida não gera aviso. Se o tempo de um ouvinte acabar, no próximo tick o servidor tenta de novo apenas as prioridades ignoradas antes de enviar as alterações mais recentes. No desligamento, o serviço já está indisponível quando chega o aviso `unload`.
 
-Disparados hoje: `"anvil_prepare"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"dragon_cloud"`, `"effect_apply"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_construct"`, `"entity_damage"`, `"entity_death"`, `"entity_effect_tick"`, `"entity_heal"`, `"entity_land"`, `"mob_block_contact"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"experience_orb_rules"`, `"explosion"`, `"falling_block_land"`, `"fishing_hook_progress"`, `"fishing_hook_state"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"jukebox_playlist_advance"`, `"mob_block_contact"`, `"mob_item_damage"`, `"phantom_spawn"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_block_contact"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_server"`, `"player_change_world"`, `"player_chat"`, `"player_client_tick_end"`, `"player_crafted"`, `"player_death"`, `"player_drop_result"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_natural_spawning"`, `"player_profile_result"`, `"player_quit"`, `"player_respawn"`, `"player_sign_command"`, `"player_slot_change"`, `"player_spin_contact"`, `"player_swing"`, `"player_teleport"`, `"player_teleport_result"`, `"player_transfer"`, `"player_use_item"`, `"plugin_broadcast"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_exit"`, `"portal_use"`, `"pre_auth"`, `"projectile_enter_liquid"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"service_change"`, `"sulfur_cube_swallow"`, `"sulfur_launch"`, `"smithing_prepare"`, `"status_ping"`, `"structure_placed"`, `"tab_complete"`, `"terrain_result"`, `"thrown_egg_hatch"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.
+Disparados hoje: `"anvil_prepare"`, `"autosave"`, `"block_break"`, `"block_break_check"`, `"block_break_committed"`, `"block_physics"`, `"block_place"`, `"block_placed"`, `"brew"`, `"brew_start"`, `"chunk_load"`, `"chunk_unload"`, `"command_preprocess"`, `"configuration_start"`, `"container_close"`, `"container_open"`, `"craft_item"`, `"datapack_reload"`, `"dragon_cloud"`, `"effect_apply"`, `"enchanting_apply"`, `"enchanting_prepare"`, `"entity_construct"`, `"entity_damage"`, `"entity_death"`, `"entity_effect_tick"`, `"entity_heal"`, `"entity_land"`, `"mob_block_contact"`, `"entity_remove"`, `"entity_spawn"`, `"entity_target"`, `"experience_orb_rules"`, `"explosion"`, `"falling_block_land"`, `"fishing_hook_progress"`, `"fishing_hook_state"`, `"game_rule_change"`, `"grindstone_prepare"`, `"hot_restart_adopt"`, `"inventory_click"`, `"item_consumed"`, `"item_damage"`, `"item_drop"`, `"item_mend"`, `"item_pickup"`, `"item_pickup_committed"`, `"jukebox_playlist_advance"`, `"mob_block_contact"`, `"mob_item_damage"`, `"mob_path_start"`, `"phantom_spawn"`, `"piston_committed"`, `"piston_move"`, `"player_action"`, `"player_advancement_awarded"`, `"player_attack_block"`, `"player_attack_entity"`, `"player_block_contact"`, `"player_boxes_changed"`, `"player_break_check"`, `"player_break_result"`, `"player_change_server"`, `"player_change_world"`, `"player_chat"`, `"player_client_options_change"`, `"player_client_tick_end"`, `"player_crafted"`, `"player_death"`, `"player_drop_result"`, `"player_effect_removed"`, `"player_equipment_changed"`, `"player_experience_gain"`, `"player_interact_block"`, `"player_interact_entity"`, `"player_item_wear"`, `"player_join"`, `"player_kick"`, `"player_level_change"`, `"player_login"`, `"player_mined"`, `"player_move"`, `"player_move_block"`, `"player_natural_spawning"`, `"player_profile_result"`, `"player_quit"`, `"player_respawn"`, `"player_sign_command"`, `"player_slot_change"`, `"player_spin_contact"`, `"player_swing"`, `"player_teleport"`, `"player_teleport_result"`, `"player_transfer"`, `"player_use_item"`, `"plugin_broadcast"`, `"plugin_disabled"`, `"plugin_enabled"`, `"portal_exit"`, `"portal_use"`, `"pre_auth"`, `"projectile_enter_liquid"`, `"projectile_fired"`, `"projectile_hit"`, `"projectile_launch"`, `"projectile_prepare"`, `"recipe_book_place"`, `"redstone_change"`, `"resource_pack_status"`, `"server_started"`, `"server_stopping"`, `"service_change"`, `"sulfur_cube_swallow"`, `"sulfur_launch"`, `"smithing_prepare"`, `"status_ping"`, `"structure_placed"`, `"tab_complete"`, `"terrain_result"`, `"thrown_egg_hatch"`, `"tick_end"`, `"tick_start"`, `"virtual_interact"`, `"virtual_menu"`, `"weather_change"`, `"world_restore_result"`, `"world_state_change"`.

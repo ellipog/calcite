@@ -67,9 +67,13 @@ import world.tnt.{PrimedTnt, TntSnap}
 import world.damage.{Aim, Damage, DamageTypes, NO_WOLF_RETALIATION, ShotAim}
 import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
 import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, TNT_STATE, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value}
+import plugin.abi_v1.{LivingRecovery, RecoveryPatch}
+import plugin.recovery.{apply_recovery, living_recovery}
 import plugin.filters.{KindSet}
 import world.mob_fields.{MobStateEdit, StateEffects}
 import world.mob_timers.{MobTimerEdit, TimerEffects}
+import world.fishing.{HookEdit, hook_seen}
+import plugin.abi_v1.{FISHING_HOOK_TIMER_APPROACH, FISHING_HOOK_TIMER_NONE, FishingHook, LiveHookEdit}
 import plugin.equipment.{EquipmentChange}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_STALE_HANDLE}
 import plugin.abi_v1.{LiveArrowEdit, LiveProjectile}
@@ -120,6 +124,7 @@ import world.loot.{Asks, Attacked, LootEntity, LootParams}
 import world.slots.{range_slots}
 import java.uuid.{Uuid}
 import world.thrown.{Doser, HOOK_BOBBING, HOOK_FLYING, Hooked, PearlHit, RocketBurst, Splash, Stuck, ThrownHit, ThrownItem, face_normal, fishing_limit, mark_hurt, pass_by}
+import world.thrown.{HookDraws}
 import world.block_level.{PistonPush}
 import world.pistons.{base_push, honey_carries, push_area, push_by, push_step, stuck_area}
 import worldgen.facts.{DOWN, EAST, Facts, UP, WEST, opposite, step_x, step_y, step_z}
@@ -10989,6 +10994,17 @@ impl Entities {
         return some((who, p.hooked, p.body.x, p.body.y, p.body.z))
     }
 
+    /// The fishing hook `id` as a plugin reads it, and the ID of what it holds. None for another
+    /// entity, or a hook that's gone or lent out.
+    pub fn fishing_hook(self, id: i32) -> (FishingHook, i32?)? {
+        let i = self.at.get(id) else return none
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let row = slot.value else return none
+        let Entity.Thrown(p) = row else return none
+        if not p.bobber or p.body.removed { return none }
+        return some((hook_seen(p), p.hooked))
+    }
+
     /// Whether the entity `id` is a fishing hook, which isn't saved, `noSave` (CAL-214).
     pub fn is_hook(self, id: i32) -> bool {
         if not self.at.contains(id) {
@@ -11009,6 +11025,16 @@ impl Entities {
         let Entity.Thrown(p) = entity else return none
         if not p.bobber or p.body.removed { return none }
         return some(p.fishing_max_distance)
+    }
+
+    /// What a plugin has the fishing hook `id` draw its waits from. None for the game's own, or where
+    /// it isn't a hook.
+    pub fn hook_draws(self, id: i32) -> Box<HookDraws>? {
+        let i = self.at.get(id) else return none
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let entity = slot.value else return none
+        let Entity.Thrown(p) = entity else return none
+        return p.draws.copy()
     }
 
     /// Adds the hanging entity `h`, as `add` adds an item (CAL-354).
@@ -30953,7 +30979,7 @@ impl Entities {
 
     fn nearest_for_despawn_cached_at_idx(self, row_idx: usize, a: Mob, players: List<Follower>) -> (f64?, u16) {
         let sp = a.species
-        if sp == ENDER_DRAGON or sp == MANNEQUIN or sp == WITHER_BOSS or (self.peaceful and not a.peaceful_ok) {
+        if sp == ENDER_DRAGON or sp == MANNEQUIN or sp == WITHER_BOSS or (self.peaceful and not a.stays_in_peaceful()) {
             return (none, u16.MAX)
         }
         if a.no_action_time == 0 and (a.persistence_required or a.custom_persistence()) {
@@ -31008,7 +31034,7 @@ impl Entities {
             }
         }
         let sp = a.species
-        if sp == ENDER_DRAGON or sp == MANNEQUIN or sp == WITHER_BOSS or (self.peaceful and not a.peaceful_ok) {
+        if sp == ENDER_DRAGON or sp == MANNEQUIN or sp == WITHER_BOSS or (self.peaceful and not a.stays_in_peaceful()) {
             return none
         }
         if for_despawn_only and a.no_action_time == 0 and (a.persistence_required or a.custom_persistence()) {
@@ -41487,6 +41513,8 @@ pub enum LiveTouch {
     Place(f64, f64, f64, f32, f32)
     /// `setDeltaMovement`, and whether it's `hurtMarked` with it.
     Motion(f64, f64, f64, bool)
+    /// A checked change to the embedded marks, removal timers or repeat-hit protection.
+    Recovery(RecoveryPatch)
     /// A `LiveField`, and what it's to be.
     Field(u32, f64)
     /// What its `data`, its custom data, holds under a key, or nothing there.
@@ -41741,6 +41769,22 @@ impl Entities {
         return some(took)
     }
 
+    /// Changes the fishing hook `id` where it is, and answers as `HookEdit.apply` does. `conflict` too
+    /// while a turn is under way, as one that stopped for its level goes on from what it had then.
+    pub fn change_hook(mut self, id: i32, edit: HookEdit) -> i32 {
+        if self.hit_waits() or not self.timer_here(id) { return STATUS_CONFLICT }
+        let i = self.at.get(id) else return STATUS_STALE_HANDLE
+        let status = {
+            let row = mut self.stores[self.home[i]].rows[self.offset[i]] else return STATUS_CONFLICT
+            let entity = mut row.value else return STATUS_CONFLICT
+            let Entity.Thrown(p) = mut entity else return STATUS_BAD_ARGUMENT
+            if not p.bobber or p.body.removed { return STATUS_BAD_ARGUMENT }
+            edit.apply(mut p)
+        }
+        if status > 0 { self.invalidate_hot(i) }
+        return status
+    }
+
     /// A projectile still in its store, including an owner that has since left.
     pub fn live_projectile(self, id: i32) -> LiveProjectile? {
         let i = self.at.get(id) else return none
@@ -41840,6 +41884,26 @@ impl Entities {
             _ => {},
         }
         return some(result)
+    }
+
+    /// A snapshot of a living body. None for a missing row, false for a different kind.
+    pub fn recovery(self, id: i32, out: mut LivingRecovery) -> bool? {
+        let i = self.at.get(id) else return none
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let e = slot.value else return none
+        if removed_of(e) { return none }
+        match e {
+            Entity.Mob(held) => {
+                let m = held.value else return none
+                out = living_recovery(m.living)
+            },
+            Entity.Stand(held) => {
+                let stand = held.value else return none
+                out = living_recovery(stand.living)
+            },
+            _ => return some(false),
+        }
+        return some(true)
     }
 
     /// One of the read-only motion fields. None if gone, false where there is no such number.
@@ -42314,6 +42378,10 @@ fn live_change_item(t: mut ItemEntity, to: LiveTouch) -> bool {
 }
 
 fn live_change_living(l: mut Living, lf: LivingFacts?, to: LiveTouch) -> bool {
+    if let LiveTouch.Recovery(p) = to {
+        apply_recovery(p, mut l.data, mut l.remove_arrow_time, mut l.remove_stinger_time, mut l.damage_cooldown, mut l.last_hurt)
+        return true
+    }
     if let LiveTouch.Field(what, value) = to {
         if what == LIVE_FIELD_HEAD_YAW {
             l.y_head_rot = f32.nearest(value)
@@ -44727,6 +44795,62 @@ fn projectile_edits_wait_for_the_hit_and_the_owner() {
     list.end_owner()
     list.end_tick()
     assert(list.arrow(3).pickup == 2)
+}
+
+// Whether the hook 3, 40 ticks from a bite, takes no change now.
+fn hook_is_busy(list: mut Entities) -> bool {
+    let near = FISHING_HOOK_TIMER_APPROACH
+    for edit in [HookEdit.Timer((near, 40, 10)), HookEdit.Restart((near, 40)), HookEdit.Draws(LiveHookEdit { fields: 128 })] {
+        if list.change_hook(3, edit) != STATUS_CONFLICT { return false }
+    }
+    return true
+}
+
+@test
+fn a_hook_changes_only_between_its_turns() {
+    var list = Entities.new()
+    var cast = ThrownItem.hook_cast(3, 7, 1.5, 64.0, 1.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, 0)
+    cast.hook_state = HOOK_BOBBING
+    cast.until_hooked = 40
+    let seed = cast.body.random.raw_seed()
+    list.add_thrown(cast)
+    list.add_arrow(Arrow.dispensed(4, 8, 1.5, 64.0, 1.5, Tag.End, false))
+    let dry = HookEdit.Draws(LiveHookEdit { fields: 32 })
+    assert(list.hook_draws(3) == none and list.change_hook(3, dry) == 1 and list.change_hook(3, dry) == 0)
+    // Stopped for its level to deal with, then with a notice of its last turn still to be told.
+    list.paused_hook = some(0)
+    assert(hook_is_busy(mut list))
+    list.paused_hook = none
+    list.shown.push(Shown.HookProgress(40, 0))
+    list.shown_by.push(3)
+    list.shown_after.push(0)
+    assert(hook_is_busy(mut list))
+    _ = list.take_shown()
+    // No owner's turn takes a change, not even the hook's own, but there it can be read.
+    var homes = Map<i32, usize>()
+    homes.insert(3, 0)
+    homes.insert(4, 0)
+    list.migrate(homes, 2)
+    list.begin_tick()
+    for owner in [1usize, 0usize] {
+        list.begin_owner(owner)
+        assert(hook_is_busy(mut list) and list.remote_entity(3) == (owner == 1))
+        if owner == 0 { assert(list.fishing_hook(3)!.0.approach == 40) }
+        list.end_owner()
+    }
+    list.end_tick()
+    let held = list.lend_thrown(3)!
+    assert(held.until_hooked == 40 and held.body.random.raw_seed() == seed)
+    assert(list.fishing_hook(3) == none and hook_is_busy(mut list))
+    list.give_back_thrown(held)
+    for edit in [HookEdit.Restart((FISHING_HOOK_TIMER_NONE, 0)), dry] { assert(list.change_hook(4, edit) == STATUS_BAD_ARGUMENT) }
+    assert(list.fishing_hook(4) == none and list.hook_draws(4) == none)
+    let near = FISHING_HOOK_TIMER_APPROACH
+    assert(list.change_hook(3, HookEdit.Timer((near, 40, 10))) == 1 and list.change_hook(3, HookEdit.Timer((near, 10, 10))) == 0)
+    let (seen, holds) = list.fishing_hook(3)!
+    assert(seen.approach == 10 and seen.timer == near and holds == none)
+    // What it draws from went along to its owner's store and back.
+    assert(seen.flags & 112 == 80 and list.hook_draws(3)!.value == HookDraws { rain: false })
 }
 
 @test

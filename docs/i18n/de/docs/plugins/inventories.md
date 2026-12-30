@@ -129,6 +129,35 @@ Binde einen einzelnen Stapel mit `edit.bind_to(ctx, owner)` an die UUID des Spie
 
 Der Besitzer kann den Gegenstand verschieben und anlegen, aber weder wegwerfen noch in eine Truhe legen. Ein gebundener Block lässt sich nicht platzieren. Ein gebundenes Boot, eine Lore, ein Rüstungsständer oder ein Gemälde schon, und beim Abbauen wird daraus ein gewöhnlicher Gegenstand. Er bleibt beim Tod erhalten, auch mit dem Fluch des Verschwindens. Die Einschränkung gilt auch für Bündel und Kisten, die ihn enthalten. Trichter können ihn nicht bewegen. Verbrauch und Verschleiß bleiben möglich. Operatoren und Plugins mit Schreibzugriff können ihn weiterhin ersetzen oder entfernen.
 
+### Ein Werkzeug für den Abbau testen {#previewing-a-mining-tool}
+
+Probiere an einer Kopie des Stapels eine andere Abbaugeschwindigkeit für Stein aus. Die neue Regel legt nur `speed` fest. Ob sich das Werkzeug eignet, entscheidet weiterhin die erste passende Regel, die `correct_for_drops` angibt. Fehlt dem Stapel die Werkzeugkomponente, gibt `preview_stone` den Wert `none` zurück. Das Inventar bleibt unverändert.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_data.{BlockData}
+import calcite.items.{ToolRule, edit_item}
+import calcite.mining.{Mining}
+
+pub fn preview_stone(ctx: RegionCtx, stack: List<u8>) -> Mining? ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var tool = try item.current_tool(ctx) else return none
+    try tool.insert_rule(0, ToolRule { blocks: [String("stone")], speed: some(9.0f32) })
+    _ = try item.edit_tool(ctx, tool)
+    let stone = try BlockData.parse(ctx, "minecraft:stone")
+    return some(try Mining.tool(ctx, item, stone))
+}
+```
+
+`edit_tool` prüft den ganzen Stapel, bevor es die Kopie ändert. `Mining.preview(ctx, stack, state)` geht von einem neuen Spieler auf trockenem Boden aus. Übergib für eine leere Hand eine leere Bytefolge. `Mining.live(ctx, player, pos)` verwendet den ausgewählten Gegenstand in der Welt des Spielers und gibt `not_found` zurück, wenn der Chunk nicht vollständig geladen ist.
+
+| SDK | ABI |
+|---|---|
+| `Mining.preview` | `item_tool_preview` |
+| `Mining.live` | `live_player_mining` |
+
+Vergleiche `base_speed` mit `speed` nach Anwendung der Spielermodifikatoren. `progress` gibt an, welcher Anteil des Blocks in einem Tick im Überlebensmodus abgebaut wird. `harvestable()` prüft nur die Werkzeuganforderung. Ob der Block Gegenstände fallen lässt, ist damit nicht garantiert.
+
 ### Tooltips und Modelldaten {#tooltips-and-model-data}
 
 Dieses Beispiel blendet die Verzauberungen im Tooltip aus und ersetzt `strings` durch eine Liste, die nur `reward` enthält. Damit sich das Aussehen des Gegenstands ändert, muss das Ressourcenpaket diesen Wert verwenden. `mark_reward` gibt einen separaten Stapel zurück und lässt das Inventar unverändert.

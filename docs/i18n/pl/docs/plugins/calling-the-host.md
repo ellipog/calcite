@@ -185,6 +185,7 @@ Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych poz
 | `player_sound_with`, `world_sound_with` | Przyjmują `SoundOptions` jako ostatni argument odpowiedniego wywołania. Dostępne w `RegionCtx`, `ServerCtx` i `LiveCtx`. | `bad_argument` przy błędnych flagach, zasięgu lub wartościach nieużywanych pól. |
 | `permission_check_default` | Działa jak `permission_check`, ale jeśli żadna wtyczka nie zarejestrowała węzła, stosuje wartość domyślną podaną przez wywołującego. Funkcja dostępna także w zakresie regionalnym i globalnym. | `bad_handle`, jeśli uchwyt nie należy do gracza. `stale_handle`, jeśli serwer nie zna gracza. `bad_argument`, jeśli wartość domyślna przekracza 6. `denied` przy wywołaniu w trakcie sprawdzania uprawnień przez samego dostawcę. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | Wartości ustawień `online-mode`, `max-players` i `level-name`. Funkcje dostępne także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
+| `server_play_settings` | Odczytuje bieżące odległości, limity i przełączniki. SDK udostępnia przełączniki jako wartości logiczne przez `ServerSettings.read(ctx)`. | `wrong_phase` podczas wczytywania wtyczki. |
 | `network_servers` | Serwery [sieci](../guide/network.md), do której należy ten serwer, łącznie z nim samym, jako lista NBT. Odczytuje ją `servers(ctx)` z SDK. Pusta dla serwera spoza sieci. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
 
 ## Dźwięki pozycyjne {#positional-sounds}

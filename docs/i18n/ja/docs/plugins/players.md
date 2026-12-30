@@ -220,6 +220,65 @@ pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
 
 テレポートは `"player_teleport"` を発火し、`cause` にはその原因（コマンド、エンダーパール、コーラスフルーツ、ポータル、プラグイン）が入ります。
 
+## カウンターと最後の死亡場所 {#counters-and-last-death}
+
+`player_counters(player)` は、サーバーがプレイヤーについて数えている値をまとめて読み取ります。`calcite.player_counters` の `CounterEdit` で変更できます。どちらも API 1.177 が必要です。
+
+| フィールド | 数えているもの | 変更できる値 |
+| --- | --- | --- |
+| `idle_ms` | プレイヤーが最後に何かをしてからのミリ秒数。`player-idle-timeout` と同じ数え方です。 | `mark_active` で 0。 |
+| `attack_ticks`、`attack_period` | 攻撃の強さが最後に数え直されてからのティック数と、現在の攻撃速度で完全な攻撃になるまでのティック数。`attack_strength(counters)` は次の攻撃の割合を 0 から 1 で返します。 | `restart_attack` で 0 ティック。 |
+| `experience_cooldown` | 次の経験値オーブを取れるようになるまでのティック数。 | 負の値にすると、変更するまで経験値オーブを拾えません。リスポーン（エンドのクレジット後も含む）、参加、ホットリスタートで 0 に戻ります。 |
+| `exhaustion` | 空腹の消耗度。4 を超えると次のティックで 4 減り、隠し満腹度を 1、それがなければ満腹度を 1 消費します。 | 0 から 40。 |
+| `food_timer` | 次に食料で回復するか空腹でダメージを受けるまでに数えたティック数。 | 読み取り専用。 |
+| `warning_level`、`since_warning`、`warning_cooldown` | スカルクシュリーカーの警告レベル、最後の警告からのティック数、次の警告が有効になるまでのティック数。警告のないまま 12,000 ティックたつとレベルが 1 下がります。 | レベルは 0 から 4、ティック数は 0 以上。`warn` はシュリーカーと同じように警告を加えます。 |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{CounterEdit, attack_strength}
+
+// In `player_attack_entity`, a parry costs the attacker their attack strength and leaves them hungrier.
+pub fn parried(ctx: RegionCtx, attacker: Player) -> bool ! AbiError {
+    let now = try ctx.player_counters(attacker)
+    if attack_strength(now) < 0.9f32 { return false }
+    let tired = (now.exhaustion + 2.0f32).min(40.0f32)
+    try CounterEdit { restart_attack: true, exhaustion: some(tired) }.apply(ctx, attacker)
+    return true
+}
+```
+
+`parried` は、攻撃の前に発火する `"player_attack_entity"` から呼び出してください。`"entity_damage"` の時点では、その攻撃によって攻撃の強さがすでに数え直されているため、`parried` は `false` を返します。変更も攻撃の前に反映されるため、`restart_attack` はその攻撃も弱めます。
+
+変更には `world_write` が必要です。呼び出しが成功すると、サーバーはイベントまたは[ステップ](worlds-and-blocks.md#when-blocks-are-set)が終わったときにすべてまとめて変更します。それまでは、同じ呼び出しも後続のハンドラーも古い値を読み取ります。そのため、そのうち二つが同じカウンターに加算しても、残るのは最後の変更だけです。変更が何もない場合や値が範囲外の場合は `bad_argument` で失敗します。別のリージョンのプレイヤーには `out_of_region`、退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle` を返します。クライアントには伝わらず、攻撃力の表示はクライアントが自分で数えます。SDK を使わない場合、`player_counters_edit` が同じ変更を、それぞれにビットを割り当てたレコードで受け取ります。
+
+`player_food_rates(player)` は、プレイヤーが食料で回復する間隔と空腹でダメージを受ける間隔を読み取ります。`player_set_food_rates(player, rates)` は、そのプレイヤーの間隔だけを変更します。
+
+| フィールド | 間隔のティック数 | 通常の値 |
+| --- | --- | --- |
+| `saturated_heal_period` | 満腹度が 20 で隠し満腹度が残っているときの回復。 | 10 |
+| `heal_period` | それ以外の回復。満腹度が 18 以上必要です。 | 80 |
+| `starve_period` | 満腹度が 0 のときのダメージ。 | 80 |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{normal_food_rates}
+
+// Food heals someone resting at an inn twice as often, until they leave it.
+pub fn rest(ctx: RegionCtx, player: Player, resting: bool) ! AbiError {
+    var rates = normal_food_rates()
+    if resting { rates.heal_period = 40 }
+    try ctx.player_set_food_rates(player, rates)
+}
+```
+
+変更には `world_write` が必要です。呼び出しが成功すると、イベントまたはステップが終わったときに三つともまとめて変更されます。同じ呼び出しと後続のハンドラーは、すぐに新しい値を読み取ります。一つだけを変えて残りを保つには、先に今の値を読み取ってください。1 未満の値は `bad_argument` で失敗し、何も変更しません。`food_timer` が数えた分は残るため、短くした間隔が次のティックで終わることもあります。`starve_period` をどれだけ短くしても、空腹でダメージを受けるのは多くて 10 ティックごとです。ピースフル独自の回復とゲームルール `natural_health_regeneration` はこれまでどおり働きます。
+
+プレイヤーがワールドを移動したとき、エンドを離れたとき、設定フェーズに戻ったとき、プラグインが無効になったときも、間隔はそのままです。死亡した後、参加したとき、ホットリスタートの後は、`normal_food_rates()` が返す通常の値に戻ります。保存されることはありません。
+
+間隔や負の `experience_cooldown` を設定し直すには、`"player_join"` と `"hot_restart_adopt"` を使います。`"player_respawn"` は新しいプレイヤーができる前に発火するため、そこで設定しても `stale_handle` で失敗するか、値が失われます。代わりに、そこで `delay` を 1 にして[プレイヤーのタスク](tasks-and-messages.md#tasks)を予約してください。
+
+`player_set_last_death(player, world, pos)` は、`PlayerHistory` にあるプレイヤーが最後に死亡した場所を変更します。`none` と `BlockPos {}` を渡すと消去します。クライアントには次に参加、リスポーン、またはワールドを移動したときに伝わり、それ以降リカバリーコンパスがそこを指します。ワールドは読み込み済みで、Y は -2048 から 2047 でなければなりません。`world_write` が必要です。
+
 ## プレイヤーの BAN {#player-bans}
 
 これらには `moderation` が必要で、グローバルインスタンスのコマンドとスケジュール済みコールバックでだけ実行できます（それ以外では `wrong_phase`）。`/ban` や `/pardon` と同じ BAN を UUID で読み取り、変更するので、プレイヤーがオフラインでも使えます。
@@ -329,6 +388,45 @@ API 1.112 以降、`world_write` を持つプラグインは、同じリージ�
 
 キーは自分のプラグインの名前空間で 128 バイト以内にします。同じキーはルールを置き換えます。ルールは全プラグイン合わせてプレイヤーごとに 4 個までで、5 個目は `budget_exceeded` になります。今後のバージョンで増えることがあります。`player_ally_rules(player)` は、この呼び出しで保留中の変更を含む自分のルールを、`{"camp:visit": {team: "keepers"}}` のようなネットワーク形式の NBT コンパウンドで返します。今後のバージョンでフィールドが増えることがあります。`player_remove_ally_rule(player, key)` で 1 件削除できます。呼び出しに失敗すると変更は破棄されます。切断、プラグインの停止や再読み込み、サーバーの再起動でルールは失効します。
 
+## プレイヤーとエンティティを隠す {#hiding-players-and-entities}
+
+API 1.177 以降、プラグインは、1 人のプレイヤーのクライアントにほかのプレイヤーやエンティティをどう見せるかを設定できます。ほかには何も変わりません。隠されたプレイヤーも動き、ぶつかり、攻撃し、攻撃を受けます。コマンドとセレクターでも見つかります。
+
+| 呼び出し | 効果 | 失敗時の戻り値 |
+| --- | --- | --- |
+| `player_set_view(player, target, view)` | プレイヤーまたはエンティティのハンドルに `PlayerView` を設定します。`hidden` では何も表示せず、プレイヤーは Tab リストとロケーターバーからも消えます。`unlisted` はプレイヤーを Tab リストから外すだけです。`shown` でこのプラグインのビューが終わります。`virtual` が必要です。 | プレイヤー自身、またはエンティティへの `unlisted` では `bad_argument`。プレイヤーかエンティティがこのリージョンにいなければ `out_of_region`。対象が 1024 個を超えると `budget_exceeded`。 |
+| `player_view(player, target)` | プレイヤーに適用されるビューをビット 0 から 7、このプラグイン自身のものをビット 8 から 15 で返します。`virtual` が必要です。 | `out_of_region`。`stale_handle`。 |
+| `player_set_list_order(player, order)` | 全員の Tab リストでのプレイヤーの位置を設定します。数が大きいほど先に並び、最初は全員 0 です。`virtual` が必要です。 | 0 未満では `bad_argument`。`out_of_region`。 |
+| `player_list_order(player)` | その位置を読みます。 | `out_of_region`。`stale_handle`。 |
+
+`calcite.visibility` はこれらの呼び出しをまとめています。次の関数は誰かを隠すか再び表示し、閲覧者に今見えるかどうかを返します。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.visibility.{hide_player, show_player, view_of_player}
+
+pub fn toggle(ctx: RegionCtx, viewer: Player, other: Player) -> bool ! AbiError {
+    if (try view_of_player(ctx, viewer, other)).can_see() {
+        try hide_player(ctx, viewer, other)
+    } else {
+        try show_player(ctx, viewer, other)
+    }
+    return (try view_of_player(ctx, viewer, other)).can_see()
+}
+```
+
+`calcite.visibility` の `hide_player` と `show_player` はワールド内の表示を切り替えます。`unlist_player` と `list_player` はタブリストへの表示を別に切り替えます。両方を非表示にすると `ours` は `HiddenUnlisted`、クライアント側は `Hidden` です。ワールドで再び表示しても、タブリストには戻りません。
+
+プラグインごとにビューがあり、プレイヤーには最も見せないものが適用されます。自分のビューを終わらせても、ほかのプラグインが隠している間は見えません。`HiddenPlayers` オブジェクトも対象で、ビューに関係なくプレイヤーを Tab リストから外します。読み取りには同じ呼び出しで設定したものも含まれます。
+
+隠すことは[一度だけの表示](virtual-objects.md#showing-something-once)より優先されます。プレイヤーやエンティティが隠れている間は、どのプラグインがその装備、エフェクト、イベント、ひびを表示しても閲覧者には届かず、閲覧者のクライアントが ID を使って操作することもできません。再び表示されると、閲覧者にはその時点の状態で届きます。
+
+閲覧者は呼び出し元のリージョンにいる必要があり、エンティティも同じです。ほかのプレイヤーはどこにいてもかまいません。誰かを全員から隠すには、それぞれの閲覧者がいるリージョンから設定します。
+
+ビューは、プラグインが停止または再読み込みされるか、どちらかのプレイヤーが退出するか、エンティティがいなくなるかアンロードされると終わります。ホットリスタートの後も全員が再び表示されます。参加したプレイヤーはプラグインが隠すまで見えるため、`"player_join"` でもう一度隠してください。閲覧者が乗っているものは、降りるまで見えたままです。
+
+隠されたプレイヤーのチャットは届きますが、署名付きのプロフィールは付きません。音、パーティクル、飛び道具、ブロックの変化、共有している地図の印には気付かれることがあります。秘密を守るのに、隠すことだけに頼らないでください。
+
 ## タイトル、満腹度、本 {#titles-food-and-books}
 
 これらには API 1.1 のマニフェストが必要で、呼び出し元のリージョンにいるプレイヤーに対して使えます。
@@ -414,5 +512,31 @@ SDK の[装備ヘルパー](inventories.md#equipment-sets-and-stats)は、セッ
 `kit.player_head(ctx, player)` は、ほかのプレイヤーに見えているスキンのプレイヤーの頭を、アイテムスタックの NBT で返します。
 
 [live インスタンス](live-instance.md#players)では、これらの呼び出しがすべてのプレイヤーに使え、`live_player` などは即座に作用します。
+
+## テクスチャと頭 {#textures-and-heads}
+
+`calcite.profiles` の `ProfileTextures` は、`PlayerProfile` などのプロフィールのプロパティ一覧から、スキン、マント、エリトラを読み取ります。フィールドを変更し、`write` で書き戻してください。ほかのプロパティは変わりません。テクスチャの形式が正しくなければ、`read` は `bad_layout` で失敗します。
+
+`Texture` は、ゲームのテクスチャサーバーでの名前となるハッシュで、小文字の 16 進数 40～64 桁です。`Texture.at` はアドレス全体を受け取り、ほかのサーバーは拒否します。何も取得しないため、テクスチャのないハッシュでも気付きません。
+
+署名は、一緒に届いたテクスチャだけに有効です。変更すると、`write` は署名も時刻もないプロパティを作ります。その場合、クライアントはプレイヤーにデフォルトのスキンを表示しますが、頭に署名は必要ありません。同じテクスチャなら、プロパティは元のままです。サーバーは署名を確認せずに渡すため、署名があっても何の証明にもなりません。
+
+`HeadProfile` はプレイヤーの頭のプロフィールです。`of_item` はスタックから読み取り、`put_on` は設定します。リソースパックが加える内容も保たれます。名前か ID だけなら、ゲームがプレイヤーを検索します。ハッシュから頭を作る例です。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{new_item}
+import calcite.profiles.{HeadProfile, ProfileTextures, Skin, Texture}
+
+fn trophy(ctx: RegionCtx, hash: String) -> List<u8> ! AbiError {
+    var head = HeadProfile {}
+    ProfileTextures { skin: some(Skin { texture: try Texture.of(hash) }) }.write(mut head.properties)
+    var item = try new_item("player_head")
+    try head.put_on(mut item)
+    return try item.build(ctx)
+}
+```
+
+`text()` はテキストの行に入れる頭を、`item_hover(ctx, item)` はスタックを表示する `hover_event` を返します。`visible_skin(ctx, player)` はほかのプレイヤーに見えるスキンをプロパティとして読み取り、`skin()` はプロパティを `player_set_skin` 用のバイト列に変換します。
 
 リファレンス（英語）：[プレイヤー](../../../../../docs/plugins/api/player.md)。

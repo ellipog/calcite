@@ -1,0 +1,114 @@
+/// The recovery fields shared by a player, mob and armor stand.
+module plugin.recovery
+
+import plugin.abi_v1.{LivingRecovery, RecoveryPatch}
+import world.entity_data.{ARROW_COUNT, EntityData, STINGER_COUNT, Value, player_data}
+import world.living.{Living}
+
+/// A negative removal timer means the next positive-count tick will start it again.
+pub fn recovery_of(data: EntityData, arrow_ticks: i32, stinger_ticks: i32, cooldown: i32, last: f32) -> LivingRecovery {
+    return LivingRecovery {
+        arrows: data.number(ARROW_COUNT), arrow_ticks: arrow_ticks.max(0),
+        stingers: data.number(STINGER_COUNT), stinger_ticks: stinger_ticks.max(0),
+        damage_cooldown: cooldown.max(0), last_hurt: last,
+    }
+}
+
+/// Capture only the fields used by the next removal tick or repeat hit.
+pub fn living_recovery(l: Living) -> LivingRecovery {
+    return recovery_of(l.data, l.remove_arrow_time, l.remove_stinger_time, l.damage_cooldown, l.last_hurt)
+}
+
+fn valid_part(fields: u32, bit: u32, value: i32, limit: i32 = i32.MAX) -> bool {
+    return if fields & bit == 0 { value == 0 } else { value >= 0 and value <= limit }
+}
+
+/// Thirty is where recalculating the removal timer drops a mark on the same tick.
+/// This bounds only plugin writes. A larger natural count is still visible.
+pub fn valid_recovery(p: RecoveryPatch) -> bool {
+    let fields = p.fields
+    if fields == 0 or fields > 63 { return false }
+    if not valid_part(fields, 1, p.arrows, 30) or not valid_part(fields, 2, p.arrow_ticks) { return false }
+    if not valid_part(fields, 4, p.stingers, 30) or not valid_part(fields, 8, p.stinger_ticks) { return false }
+    if not valid_part(fields, 16, p.damage_cooldown) { return false }
+    return if fields & 32 == 0 { p.last_hurt == 0.0f32 } else { p.last_hurt.is_finite() and p.last_hurt >= 0.0f32 }
+}
+
+/// Compare selected fields before thawing an entity or dirtying its metadata.
+pub fn recovery_changes(old: LivingRecovery, p: RecoveryPatch) -> bool {
+    if p.fields & 1 != 0 and p.arrows != old.arrows { return true }
+    if p.fields & 2 != 0 and p.arrow_ticks != old.arrow_ticks { return true }
+    if p.fields & 4 != 0 and p.stingers != old.stingers { return true }
+    if p.fields & 8 != 0 and p.stinger_ticks != old.stinger_ticks { return true }
+    if p.fields & 16 != 0 and p.damage_cooldown != old.damage_cooldown { return true }
+    return p.fields & 32 != 0 and p.last_hurt != old.last_hurt
+}
+
+/// Write a checked edit. The ordinary tracker sends changed counts to viewers.
+pub fn apply_recovery(p: RecoveryPatch, data: mut EntityData, arrow_ticks: mut i32, stinger_ticks: mut i32, cooldown: mut i32, last: mut f32) {
+    if p.fields & 1 != 0 { data.set(ARROW_COUNT, Value.Number(p.arrows)) }
+    if p.fields & 2 != 0 { arrow_ticks = p.arrow_ticks }
+    if p.fields & 4 != 0 { data.set(STINGER_COUNT, Value.Number(p.stingers)) }
+    if p.fields & 8 != 0 { stinger_ticks = p.stinger_ticks }
+    if p.fields & 16 != 0 { cooldown = p.damage_cooldown }
+    if p.fields & 32 != 0 { last = p.last_hurt }
+}
+
+@test
+fn sparse_recovery_requires_exactly_the_selected_fields() {
+    assert(not valid_recovery(RecoveryPatch {}))
+    assert(not valid_recovery(RecoveryPatch { fields: 64 }))
+    for fields in 1u32..64u32 {
+        let clear = RecoveryPatch { fields: fields }
+        assert(valid_recovery(clear))
+        assert(not recovery_changes(LivingRecovery {}, clear))
+        let current = LivingRecovery { arrows: 31, arrow_ticks: 7, stingers: 27, stinger_ticks: 10, damage_cooldown: 12, last_hurt: 4.0f32 }
+        assert(recovery_changes(current, clear))
+        assert(valid_recovery(RecoveryPatch { fields: fields, arrows: 30 }) == (fields & 1 != 0))
+        assert(valid_recovery(RecoveryPatch { fields: fields, arrow_ticks: i32.MAX }) == (fields & 2 != 0))
+        assert(valid_recovery(RecoveryPatch { fields: fields, stingers: 30 }) == (fields & 4 != 0))
+        assert(valid_recovery(RecoveryPatch { fields: fields, stinger_ticks: i32.MAX }) == (fields & 8 != 0))
+        assert(valid_recovery(RecoveryPatch { fields: fields, damage_cooldown: 20 }) == (fields & 16 != 0))
+        assert(valid_recovery(RecoveryPatch { fields: fields, last_hurt: 2.0f32 }) == (fields & 32 != 0))
+    }
+}
+
+@test
+fn invalid_recovery_rejects_the_whole_edit() {
+    assert(not valid_recovery(RecoveryPatch { fields: 5, arrows: 30, stingers: 31 }))
+    assert(not valid_recovery(RecoveryPatch { fields: 1, arrows: -1 }))
+    assert(not valid_recovery(RecoveryPatch { fields: 1, arrows: 31 }))
+    assert(not valid_recovery(RecoveryPatch { fields: 2, arrow_ticks: -1 }))
+    assert(not valid_recovery(RecoveryPatch { fields: 4, stingers: -1 }))
+    assert(not valid_recovery(RecoveryPatch { fields: 8, stinger_ticks: -1 }))
+    assert(not valid_recovery(RecoveryPatch { fields: 16, damage_cooldown: -1 }))
+    assert(not valid_recovery(RecoveryPatch { fields: 32, last_hurt: -0.25f32 }))
+    assert(not valid_recovery(RecoveryPatch { fields: 32, last_hurt: 0.0f32 / 0.0f32 }))
+    assert(not valid_recovery(RecoveryPatch { fields: 32, last_hurt: 1.0f32 / 0.0f32 }))
+}
+
+@test
+fn recovery_marks_only_changed_counts_for_the_tracker() {
+    var data = player_data()
+    data.set(ARROW_COUNT, Value.Number(32))
+    data.clear_dirty()
+    var arrows = -20i32
+    var stingers = 100i32
+    var cooldown = 5i32
+    var last = 7.5f32
+    let before = recovery_of(data, arrows, stingers, cooldown, last)
+    assert(before.arrows == 32 and before.arrow_ticks == 0)
+    let timer = RecoveryPatch { fields: 8, stinger_ticks: 60 }
+    assert(valid_recovery(timer) and recovery_changes(before, timer))
+    apply_recovery(timer, mut data, mut arrows, mut stingers, mut cooldown, mut last)
+    assert(stingers == 60 and arrows == -20 and not data.is_dirty())
+    let after = recovery_of(data, arrows, stingers, cooldown, last)
+    assert(not recovery_changes(after, timer) and after.arrows == 32)
+    let counts = RecoveryPatch { fields: 5, arrows: 3 }
+    apply_recovery(counts, mut data, mut arrows, mut stingers, mut cooldown, mut last)
+    assert(data.only_dirty_at(ARROW_COUNT) and data.number(ARROW_COUNT) == 3)
+    assert(stingers == 60 and arrows == -20 and cooldown == 5 and last == 7.5f32)
+    data.clear_dirty()
+    apply_recovery(counts, mut data, mut arrows, mut stingers, mut cooldown, mut last)
+    assert(not data.is_dirty())
+}

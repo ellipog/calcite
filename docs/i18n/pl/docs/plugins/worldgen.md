@@ -126,6 +126,53 @@ Zmiany nie przechodzą między oknami, więc to, co wystaje poza krawędź okna,
 
 Z poradnika [Mapy światów i generatorów](../guide/maps.md) dowiesz się, jak bez uruchamiania serwera narysować mapę wygenerowanego terenu i sprawdzić, czy generator za każdym razem tworzy takie same chunki.
 
+## Szum {#noise}
+
+`calcite.noise` tworzy gładkie losowe kształty na wzgórza, jaskinie i żyły rud. Ten generator wznosi kamienne wzgórza z czterech warstw szumu simpleksowego:
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.noise.{Scale, Simplex}
+
+@plugin(id: "hills")
+pub struct Hills {
+    terrain: Terrain
+}
+
+// Vanilla's runtime block-state ID for stone.
+const STONE: u32 = 1
+
+// Hills up to 30 blocks above or below Y 64.
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    var hills = try Simplex.octaves(try ctx.worldgen_raw_seed(), 4)
+    hills.scale = Scale.all(1.0 / 200.0)
+    var heights = List<i32>()
+    for i in 0..256 {
+        let x = f64(stage.chunk_x * 16 + i % 16)
+        let z = f64(stage.chunk_z * 16 + i / 16)
+        let hill = hills.at2(x, z, frequency: 2.0, amplitude: 0.5, normalized: true)
+        heights.push(i32.saturate(64.0 + 30.0 * hill))
+    }
+    for y in stage.min_y / 16..6 {
+        var section = try ctx.worldgen_section_read(y)
+        for i in 0usize..4096 {
+            if y * 16 + i32.wrap(i / 256) < heights[i % 256] { section.states[i] = STONE }
+        }
+        try ctx.worldgen_section_write(y, section)
+    }
+    return []
+}
+```
+
+Są dwa rodzaje. Szum simpleksowy daje ciaśniejsze i bardziej strome kształty, a szum Perlina szersze i łagodniejsze. Wartości mieszczą się w zakresie od -1 do 1, choć szum Perlina może przekroczyć każdy koniec o 0,04. `Simplex.seeded(seed)` i `Perlin.seeded(seed)` to pojedyncze pola. Metody od `at1` do `at3` odczytują wartość w punkcie, który ma od jednej do trzech współrzędnych, a szum simpleksowy ma też `at4`.
+
+`octaves` nakłada na siebie do 1024 różnych pól, a przy większej liczbie zwraca `bad_argument`. Pierwsze liczy się w całości. Każde następne ma częstotliwość poprzedniego pomnożoną przez `frequency` i jego wagę pomnożoną przez `amplitude`. `normalized` dzieli sumę przez wagi, więc pozostaje ona w zakresie pojedynczego pola. Bez tej opcji cztery warstwy z `amplitude: 0.5` mogą sięgnąć 1,875-krotności tego zakresu. `scale` mnoży współrzędne, każdą przez jej własną liczbę. Przy 1/200 największe wzgórza dzieli około 200 bloków. Przeskalowane współrzędne, także w ostatniej warstwie, trzymaj nie dalej niż dwa miliardy od 0, bo dalej wartości mogą być ogromne.
+
+To samo ziarno i te same współrzędne dają tę samą wartość w każdym chunku, a liczby losowe serwera nie są używane. Użyj `worldgen_raw_seed()`, bo `worldgen_seed()` zależy od chunka i przerywałoby teren na każdej granicy chunków. Dla każdego kształtu wybierz inne ziarno, na przykład `seed.wrapping_add(1)` dla jaskiń. `unseeded()` to jedno stałe pole, które nie potrzebuje ziarna. Stos może też zawierać to samo pole kilka razy, jak w `Octaves<Perlin> { layers: [one; 4] }`, albo twój własny typ implementujący `Noise`. Szum własnego terenu gry odczytasz przez [`worldgen_density`](#calls).
+
 ## Pamięć podręczna wątku roboczego {#worker-cache}
 
 Aby włączyć `init` (3), podczas wczytywania wtyczki wywołaj `provider_claim_ops(claim, 9)`. Aby włączyć zarówno `init`, jak i `shutdown` (4), użyj maski `25`. Ta opcja dotyczy wyłącznie etapów generowania chunka. Wyznaczanie punktu odrodzenia i wyszukiwanie struktur działają bez zmian. Funkcja `init` otrzymuje oryginalne ziarno, minimalną współrzędną Y, wysokość i identyfikator świata. Zwróć do 64 KiB danych przez `invocation_output`. Na każdym etapie generowania chunka możesz odczytać te bajty z `invocation_input` tuż za identyfikatorem operacji. W każdym wątku roboczym host zachowuje osobną kopię tych bajtów dla danej rejestracji. Bajty są dostępne tylko do odczytu.

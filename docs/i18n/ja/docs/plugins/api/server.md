@@ -291,3 +291,17 @@ int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 結果: `bytes`. 名前のない NBT コンパウンド。文字列 `channel` と `game_version`、int の `protocol`、long の `api_major` と `api_minor`、省略可能な文字列 `tag`、`commit`、`commit_time`、`base_time`。`channel` は `release`、`nightly`、`maintenance`、`custom`、`dev` のいずれかで、今後のバージョンで増えることがあります。`tag` は `v1.1.0` のようなリリースタグ、`commit` は完全なコミットハッシュです。日時は `2026-12-25T03:27:28Z` のような UTC です。
+
+## server_play_settings
+
+この呼び出しの開始時点で有効なゲーム設定を読み取ります。サーバーの情報がまだ利用できない場合は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_server_play_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: [`layout:ServerPlaySettings`](types.md#serverplaysettings). 距離、上限、スイッチ。アドレスやファイルパスは返しません。

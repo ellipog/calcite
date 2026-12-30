@@ -2,12 +2,13 @@
 /// `mob_look_at`, `mob_set_target` and `mob_attack` outside `mob_ai`, on mobs with goals and with a
 /// Brain, ones just spawned, and ones whose type a plugin replaces or wraps. An order is followed
 /// once, waits while ticks are frozen, and is dropped for a mob with no AI. What takes no orders is
-/// refused. On native and wasm guests, replayed on 1 and 4 workers, in a crowd that ends up the same
+/// refused. A route a plugin finds is the one the mob then goes along, through a door only where it may.
+/// On native and wasm guests, replayed on 1 and 4 workers, in a crowd that ends up the same
 /// on 1 worker and 4, and in a world split into regions.
 module test.plugin_mob_orders
 
 import chat.language.{Language}
-import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED}
 import plugin.loader.{Notice}
 import plugin.notices.{why}
 import protocol.chat.{ServerboundChatCommand}
@@ -26,8 +27,9 @@ import test.support.hostile.{Rig, Vanilla, answer, load_vanilla_data_for, open_s
 import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child, run_child_on}
 import world.chunk.{BlockStates}
 import world.entities.{Entities, EntityTicking, IsoMobLane, parse_check_entities}
+import world.goal_names.{debug_goals}
 import world.living.{LivingFacts}
-import world.mob.{COW, Mob, MobOrder}
+import world.mob.{COW, Mob, MobOrder, species_named}
 import world.variants.{MobFacts}
 import worldgen.facts.{Facts}
 
@@ -35,11 +37,13 @@ import worldgen.facts.{Facts}
 const SEEDS: i64 = 7919
 
 const HERDER: str = #"
-import calcite.{AbiError, BlockBox, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_NOT_FOUND, Vec3}
-import calcite.attrs.{command, on, override, plugin, task}
+import calcite.{AbiError, BlockBox, BlockPos, ENTITY_SNAPSHOT_SIZE, Entity, EntitySnapshot, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_NOT_FOUND, STATUS_WRONG_PHASE, Vec3}
+import calcite.attrs.{command, entity_filter, on, override, plugin, task}
 import calcite.kit.{Event, TaskOn, Text}
+import calcite.mob_behavior.{Behavior, BehaviorEdit, Peaceful}
+import calcite.routes.{Route, RouteEdit, RouteRules}
 
-@plugin(id: "herder", api: "1.112")
+@plugin(id: "herder", api: "1.177")
 pub struct Herder {
     walk: Walk
     halt: Halt
@@ -53,9 +57,20 @@ pub struct Herder {
     keep: Keep
     again: Again
     refusals: Refusals
+    route_now: RouteNow
+    seek: Seek
+    go: Go
+    allow: Allow
+    barred: Barred
+    grazers: Grazers
+    fence: Fence
+    start: Start
+    behave: Behave
+    gaze: Gaze
     guard: Guard
     truce: Truce
     on_damage: OnDamage
+    burrow: Burrow
     chickens: Chickens
     sheep: Sheep
 }
@@ -215,6 +230,146 @@ fn strike_code(ctx: RegionCtx, mob: Entity, victim: Entity) -> String {
     return match ctx.mob_attack(mob, victim) { ok => String("ok"), err(e) => "{e.code}" }
 }
 
+fn spot(at: Vec3) -> BlockPos { return BlockPos { x: i32.saturate(at.x.floor()), y: i32.saturate(at.y.floor()), z: i32.saturate(at.z.floor()) } }
+
+// Where a route ends.
+fn told(route: Route?) -> String {
+    let r = route else return "no route."
+    let e = r.end() else return "an empty route."
+    return "{if r.arrives { "gets to" } else { "ends at" }} {e.x} {e.y} {e.z} over {r.nodes.len()}."
+}
+
+fn going(ctx: RegionCtx, kind: String, at: Vec3) -> String ! AbiError { return told(try Route.current(ctx, try first(ctx, kind, at))) }
+
+@command("routenow")
+pub fn route_now(ctx: RegionCtx, kind: String, at: Vec3) -> Text { return match going(ctx, kind, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+// Asking twice finds the same, as a search leaves the mob as it was.
+fn sought(ctx: RegionCtx, kind: String, at: Vec3) -> String ! AbiError {
+    let mob = try first(ctx, kind, at)
+    let route = told(try Route.find(ctx, mob, spot(at)))
+    assert(route == told(try Route.find(ctx, mob, spot(at))) and (try ctx.entity_snapshot(mob)).entity == mob.raw)
+    return route
+}
+
+@command("seek")
+pub fn seek(ctx: RegionCtx, kind: String, at: Vec3) -> Text { return match sought(ctx, kind, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+// Along the route it finds, or told that one ends a block farther.
+fn sent(ctx: RegionCtx, kind: String, how: String, at: Vec3) -> String ! AbiError {
+    let mob = try first(ctx, kind, at)
+    let route = try Route.find(ctx, mob, spot(at)) else return "no route."
+    if how == "right" {
+        try route.follow(ctx, mob)
+        return "goes."
+    }
+    var end = route.end()!
+    end.x += 1
+    try ctx.mob_follow_route(mob, route.goal, route.reach, end, 1.0)
+    return "is misled."
+}
+
+@command("go")
+pub fn go(ctx: RegionCtx, kind: String, how: String, at: Vec3) -> Text { return match sent(ctx, kind, how, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+// The change comes as the call returns, so it reads what the mob's routes might do before.
+fn allowed(ctx: RegionCtx, kind: String, what: String, at: Vec3) -> String ! AbiError {
+    let mob = try first(ctx, kind, at)
+    let edit = if what == "doors" { RouteEdit { opens_doors: some(true) } } else if what == "shut" { RouteEdit { passes_doors: some(false) } } else { RouteEdit { floats: some(false), passes_doors: some(true) } }
+    try edit.apply(ctx, mob)
+    let r = try RouteRules.read(ctx, mob)
+    return "floats {r.floats}, opens {r.opens_doors}, passes {r.passes_doors}, {r.most_nodes} nodes."
+}
+
+@command("allow")
+pub fn allow(ctx: RegionCtx, kind: String, what: String, at: Vec3) -> Text { return match allowed(ctx, kind, what, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+@entity_filter(types: "mooshroom")
+pub struct Grazers {}
+
+// A mooshroom never looks for a path past the fence at 10.
+@on("mob_path_start", filter: "Grazers")
+pub fn fence(ctx: RegionCtx, e: Event) ! AbiError {
+    let mob = e.entity("entity")!
+    let at = e.get<BlockPos>("pos")!
+    assert((try ctx.entity_world(mob)).raw == e.get<u64>("world")! and (try named(ctx, try ctx.entity_snapshot(mob))) == "mooshroom")
+    if at.x >= 10 {
+        try Event.cancel(ctx, true)
+        try ctx.log(LOG_LEVEL_INFO, "fenced in")
+    }
+}
+
+// Whether it goes, and that it says the same twice and once it's on its way.
+fn begun(ctx: RegionCtx, kind: String, at: Vec3) -> String ! AbiError {
+    let mob = try first(ctx, kind, at)
+    // Stopping, then starting in one command must leave it walking when it next thinks.
+    try ctx.mob_stop(mob)
+    let goes = try Route.start(ctx, mob, spot(at))
+    assert(goes == try Route.start(ctx, mob, spot(at)))
+    return "goes {goes}."
+}
+
+@command("start")
+pub fn start(ctx: RegionCtx, kind: String, at: Vec3) -> Text { return match begun(ctx, kind, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+// As it was before, since a change comes as the call returns.
+fn behaved(ctx: RegionCtx, kind: String, how: String, at: Vec3) -> String ! AbiError {
+    let mob = try first(ctx, kind, at)
+    let b = try Behavior.read(ctx, mob)
+    let edit = if how == "still" { BehaviorEdit { acts: some(false) } } else if how == "awake" { BehaviorEdit { acts: some(true) } } else if how == "goes" { BehaviorEdit { peaceful: some(Peaceful.Goes) } } else if how == "stays" { BehaviorEdit { peaceful: some(Peaceful.Stays) } } else { BehaviorEdit { peaceful: some(Peaceful.ByType) } }
+    if how != "read" { try edit.apply(ctx, mob) }
+    return "acts {b.acts}, goes {b.goes_in_peaceful}, daylight {b.in_daylight}, turns {i32.saturate(b.head_turn)}, tilts {i32.saturate(b.head_tilt)}."
+}
+
+@command("behave")
+pub fn behave(ctx: RegionCtx, kind: String, how: String, at: Vec3) -> Text { return match behaved(ctx, kind, how, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+fn gazed(ctx: RegionCtx, kind: String, at: Vec3) -> String ! AbiError {
+    try ctx.mob_look(try first(ctx, kind, at), at, 90.0f32, 40.0f32)
+    return "gazes."
+}
+
+@command("gaze")
+pub fn gaze(ctx: RegionCtx, kind: String, at: Vec3) -> Text { return match gazed(ctx, kind, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
+fn path_codes(ctx: RegionCtx, mob: Entity, goal: BlockPos, reach: i32, speed: f64, chosen: u32) -> String {
+    let now = match ctx.mob_route(mob) { ok(_) => 0, err(e) => e.code }
+    let how = match ctx.mob_navigation(mob) { ok(_) => 0, err(e) => e.code }
+    let find = match ctx.mob_find_route(mob, goal, reach) { ok(_) => 0, err(e) => e.code }
+    let follow = match ctx.mob_follow_route(mob, goal, reach, goal, speed) { ok => 0, err(e) => e.code }
+    let set = match ctx.mob_set_navigation(mob, chosen) { ok => 0, err(e) => e.code }
+    return "{now} {how} {find} {follow} {set}"
+}
+
+// What each of the path calls gives for what has no paths or isn't there, and for what they can't take.
+fn turned_away(ctx: RegionCtx, at: Vec3) -> String ! AbiError {
+    let to = spot(at)
+    var out = List<String>()
+    for kind in ["player", "item", "oak_boat", "ender_dragon", "mannequin", "slime", "rabbit"] { out.push("{kind} {path_codes(ctx, try first(ctx, String(kind), at), to, 0, 1.0, 4)}") }
+    let cow = try first(ctx, "cow", at)
+    out.push("gone {path_codes(ctx, Entity { raw: cow.raw + 100000 }, to, 0, 1.0, 4)}")
+    out.push("nothing {path_codes(ctx, Entity { raw: 0 }, to, 0, 1.0, 4)}")
+    out.push("high {path_codes(ctx, cow, BlockPos { x: to.x, y: 5000, z: to.z }, 0, 1.0, 0)}")
+    out.push("short {path_codes(ctx, cow, to, -1, 1.0, 2)}")
+    out.push("long {path_codes(ctx, cow, to, 257, 1.0, 64)}")
+    let too_long = match ctx.mob_start_route(cow, to, 257, 1.0) { ok(_) => 0, err(e) => e.code }
+    let far = match ctx.mob_start_route(cow, BlockPos { x: 30000, y: -60, z: 0 }, 0, 1.0) { ok(goes) => if goes { 1 } else { 0 }, err(e) => e.code }
+    let slime = try first(ctx, "slime", at)
+    let hopper = match ctx.mob_start_route(slime, to, 0, 1.0) { ok(_) => 0, err(e) => e.code }
+    let too_fast = match ctx.mob_look(cow, at, 181.0f32, 0.0f32) { ok => 0, err(e) => e.code }
+    let both = match ctx.mob_set_behavior(cow, 28) { ok => 0, err(e) => e.code }
+    let none_chosen = match ctx.mob_set_behavior(cow, 2) { ok => 0, err(e) => e.code }
+    let dragon = match ctx.mob_behavior(try first(ctx, "ender_dragon", at)) { ok(_) => 0, err(e) => e.code }
+    let read = match ctx.mob_behavior(slime) { ok(_) => 0, err(e) => e.code }
+    out.push("more {too_long} {far} {hopper} {too_fast} {both} {none_chosen} {dragon} {read}")
+    out.push("fast {match ctx.mob_follow_route(cow, to, 0, to, 11.0) { ok => 0, err(e) => e.code }}")
+    out.push("unloaded {match ctx.mob_find_route(cow, BlockPos { x: 30000, y: -60, z: 0 }, 0) { ok(_) => 0, err(e) => e.code }}")
+    return "[{out.join(", ")}]"
+}
+
+@command("barred")
+pub fn barred(ctx: RegionCtx, at: Vec3) -> Text { return match turned_away(ctx, at) { ok(text) => Text.plain(text), err(e) => away(e) } }
+
 // What each order gives for what can't follow it.
 fn refused(ctx: RegionCtx, at: Vec3) -> String ! AbiError {
     var out = List<String>()
@@ -286,11 +441,20 @@ pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
     }
 }
 
+// A rabbit has only the paths a plugin finds.
+@override("pathfinding", target: "minecraft:rabbit", replace: true, ops: 1)
+pub fn burrow(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError { return [] }
+
 // A chicken always walks to its corner.
 @override("mob_ai", target: "minecraft:chicken", replace: true)
 pub fn chickens(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
     if op == 1 and input.len() >= ENTITY_SNAPSHOT_SIZE {
-        try ctx.mob_navigate(Entity { raw: EntitySnapshot.read(input, 0).entity }, Vec3 { x: 2.5, y: -60.0, z: 12.5 }, 1.0)
+        let me = Entity { raw: EntitySnapshot.read(input, 0).entity }
+        // Its turn can set what its routes may do, but not read them.
+        assert(match ctx.mob_route(me) { ok(_) => false, err(e) => e.code == STATUS_WRONG_PHASE })
+        assert(match Route.start(ctx, me, BlockPos { x: 2, y: -60, z: 12 }) { ok(_) => false, err(e) => e.code == STATUS_WRONG_PHASE })
+        try RouteEdit { opens_doors: some(true) }.apply(ctx, me)
+        try ctx.mob_navigate(me, Vec3 { x: 2.5, y: -60.0, z: 12.5 }, 1.0)
     }
     return []
 }
@@ -373,16 +537,36 @@ fn off(rig: Rig, kind: str, x: f64, z: f64) -> f64 {
     return (dx * dx + dz * dz).sqrt()
 }
 
-// Ticks till the `kind` here is by `x`, `z`, told `order` again every 20 ticks where there's one.
-fn arrives(rig: mut Rig, kind: str, x: f64, z: f64, ticks: i32, order: String? = none) {
+// Whether the `kind` here is on a path, and which of its goals run.
+fn doing(rig: mut Rig, kind: str) -> String {
+    let (id, _, _) = found(rig, kind) else panic("no {kind}")
+    let (goals, _, going) = rig.server.mob_goals_for_test(0, id)
+    var now = String(if going { "on a path" } else { "on no path" })
+    for (_, running, name) in debug_goals(species_named("minecraft:{kind}")!, goals) {
+        if running { now.push_str(", {name}") }
+    }
+    return now
+}
+
+// Ticks till the `kind` here is by `x`, `z`, told `order` again every 20 ticks where there's one, or, where it
+// `strolls`, only once a stroll of its own took the place of the route it was on. One that never gets there
+// fails with what it did on the way.
+fn arrives(rig: mut Rig, kind: str, x: f64, z: f64, ticks: i32, order: String? = none, strolls: bool = false) {
+    var did = List<String>()
+    var last = String()
+    var lost = false
     for t in 0..ticks {
         if off(rig, kind, x, z) < 1.5 { return }
+        let now = doing(mut rig, kind)
+        lost = lost or (now.contains("Stroll") and not last.contains("Stroll") and not last.starts_with("on no path"))
+        if now != last { did.push("at {t} {now}") }
+        last = now
         if let again = order {
-            if t % 20 == 19 { _ = answer_either(mut rig, again.copy()) }
+            if t % 20 == 19 and (lost or not strolls) { _ = answer_either(mut rig, again.copy()) }
         }
         rig.tick()
     }
-    panic("the {kind} is {off(rig, kind, x, z)} from {x} {z}")
+    panic("the {kind} is {off(rig, kind, x, z)} from {x} {z}: {did.join("; ")}")
 }
 
 fn health(rig: mut Rig, kind: str) -> String {
@@ -397,12 +581,24 @@ fn cleared(rig: mut Rig, trace: mut List<String>) {
     }
     rig.console("tp @e[type=!minecraft:player] 0 -300 0")
     rig.console("kill @e[type=!minecraft:player]")
+    rig.console("gamemode creative Steve")
     rig.tick_n(25)
     assert(found(rig, "cow") == none and found(rig, "zombie") == none, "some are left")
 }
 
 fn summon(rig: mut Rig, kind: str, x: f64, z: f64, nbt: str = "") {
     rig.console("summon minecraft:{kind} {x} -60 {z} \{{nbt}\}")
+}
+
+// A `kind` standing at `x`, `z` that only orders move, till `cleared`, so one order has to get it there. A mob
+// idle for 100 ticks no longer strolls, and it's idle while no player but a spectator is within 32 blocks.
+fn unwatched(rig: mut Rig, kind: str, x: f64, z: f64) {
+    rig.console("gamemode spectator Steve")
+    summon(mut rig, kind, x, z)
+    rig.tick_n(105)
+    // Back from any stroll before that. It looks for a route only once it stands.
+    rig.console("tp @e[type=minecraft:{kind},limit=1] {x} -60 {z}")
+    rig.tick_n(3)
 }
 
 fn prepared(rig: mut Rig) {
@@ -421,8 +617,7 @@ fn prepared(rig: mut Rig) {
 }
 
 fn walks(rig: mut Rig, trace: mut List<String>) {
-    summon(mut rig, "cow", 2.5, 4.5)
-    rig.tick()
+    unwatched(mut rig, "cow", 2.5, 4.5)
     says(mut rig, "walk cow 12.5 -60 4.5", "walks.")
     arrives(mut rig, "cow", 12.5, 4.5, 140)
     says(mut rig, "walk cow 2.5 -60 4.5", "walks.")
@@ -449,7 +644,162 @@ fn walks(rig: mut Rig, trace: mut List<String>) {
     says(mut rig, "hatch pig 12.5 -60 4.5", "hatched.")
     rig.tick()
     assert(off(rig, "pig", 4.5, 4.5) < 1.0, "the pig hatched elsewhere")
-    arrives(mut rig, "pig", 12.5, 4.5, 140)
+    // One just hatched isn't idle yet. It's told again only if it strolls off its way.
+    arrives(mut rig, "pig", 12.5, 4.5, 200, some(String("walk pig 12.5 -60 4.5")), strolls: true)
+    cleared(mut rig, mut trace)
+}
+
+// A cow finds its way through a wooden door only while it may open it, and it goes along the route a plugin
+// found, but not one that ends elsewhere.
+fn routes(rig: mut Rig, trace: mut List<String>) {
+    rig.console("fill 8 -60 -8 8 -57 24 minecraft:stone")
+    rig.console("setblock 8 -60 4 minecraft:oak_door[facing=east,half=lower]")
+    rig.console("setblock 8 -59 4 minecraft:oak_door[facing=east,half=upper]")
+    summon(mut rig, "cow", 2.5, 4.5, "NoAI:1b,OnGround:1b")
+    rig.tick()
+    says(mut rig, "routenow cow 2.5 -60 4.5", "no route.")
+    says(mut rig, "seek cow 12.5 -60 4.5", "ends at ")
+    says(mut rig, "allow cow doors 2.5 -60 4.5", "floats true, opens false, passes true, 256 nodes.")
+    says(mut rig, "seek cow 12.5 -60 4.5", "gets to 12 -60 4 over ")
+    says(mut rig, "allow cow shut 2.5 -60 4.5", "floats true, opens true, passes true, 256 nodes.")
+    says(mut rig, "seek cow 12.5 -60 4.5", "ends at ")
+    says(mut rig, "allow cow back 2.5 -60 4.5", "floats true, opens true, passes false, 256 nodes.")
+    says(mut rig, "allow cow doors 2.5 -60 4.5", "floats false, opens true, passes true, 256 nodes.")
+    cleared(mut rig, mut trace)
+    rig.console("fill 8 -60 -8 8 -57 24 minecraft:air")
+
+    unwatched(mut rig, "cow", 2.5, 4.5)
+    says(mut rig, "go cow right 12.5 -60 4.5", "goes.")
+    rig.tick_n(2)
+    says(mut rig, "routenow cow 12.5 -60 4.5", "gets to 12 -60 4 over ")
+    let before = off(rig, "cow", 12.5, 4.5)
+    rig.tick_n(8)
+    assert(off(rig, "cow", 12.5, 4.5) < before - 0.5, "the cow didn't start along its route")
+    arrives(mut rig, "cow", 12.5, 4.5, 132)
+    says(mut rig, "go cow wrong 2.5 -60 4.5", "is misled.")
+    rig.tick_n(2)
+    let now = answer_either(mut rig, "routenow cow 2.5 -60 4.5")
+    assert(not now.contains("gets to 2 -60 4"), now)
+    cleared(mut rig, mut trace)
+
+    // One with a brain.
+    summon(mut rig, "villager", 2.5, 4.5)
+    rig.tick_n(3)
+    says(mut rig, "go villager right 12.5 -60 4.5", "goes.")
+    arrives(mut rig, "villager", 12.5, 4.5, 300, some(String("go villager right 12.5 -60 4.5")))
+    cleared(mut rig, mut trace)
+}
+
+// A call that starts a route says whether the mob goes, and it's on its way when the call is over. It goes to the
+// route's end, though it was told to stop just before. A path it looks for by itself needs every plugin's leave,
+// a route one sends it along doesn't. Returns all that was heard so far, as a replay hears it with the rest.
+fn starts(rig: mut Rig, trace: mut List<String>) -> List<String> {
+    unwatched(mut rig, "cow", 2.5, 4.5)
+    says(mut rig, "start cow 30000 -60 0", "refused {STATUS_NOT_FOUND}.")
+    says(mut rig, "start cow 12.5 -60 4.5", "goes true.")
+    says(mut rig, "routenow cow 12.5 -60 4.5", "gets to 12 -60 4 over ")
+    arrives(mut rig, "cow", 12.5, 4.5, 140)
+    rig.tick_n(25)
+    assert(off(rig, "cow", 12.5, 4.5) < 0.6, "the cow stopped {off(rig, "cow", 12.5, 4.5)} from its route's end")
+    says(mut rig, "routenow cow 12.5 -60 4.5", "no route.")
+    cleared(mut rig, mut trace)
+    summon(mut rig, "cow", 2.5, 4.5, "NoAI:1b,OnGround:1b")
+    rig.tick()
+    says(mut rig, "seek cow 12.5 -60 4.5", "gets to 12 -60 4 over ")
+    says(mut rig, "start cow 12.5 -60 4.5", "goes false.")
+    // A goal in the air means the ground below it, even above the world. None is past the border.
+    says(mut rig, "seek cow 12.5 400 4.5", "gets to 12 -60 4 over ")
+    rig.console("worldborder center 0 0")
+    rig.console("worldborder set 20")
+    rig.tick()
+    says(mut rig, "seek cow 12.5 -60 4.5", "no route.")
+    says(mut rig, "seek cow 8.5 -60 4.5", "gets to 8 -60 4 over ")
+    rig.console("worldborder set 59999968")
+    rig.tick()
+    cleared(mut rig, mut trace)
+
+    unwatched(mut rig, "mooshroom", 2.5, 4.5)
+    says(mut rig, "walk mooshroom 7.5 -60 4.5", "walks.")
+    arrives(mut rig, "mooshroom", 7.5, 4.5, 140)
+    var all = heard(mut rig)
+    for _ in 0..4 {
+        says(mut rig, "walk mooshroom 15.5 -60 4.5", "walks.")
+        rig.tick_n(15)
+    }
+    let (_, x, _) = found(rig, "mooshroom")!
+    assert(x < 11.0, "the mooshroom got past the fence, to {x}")
+    let told = heard(mut rig)
+    assert(told.filter(|line| line == "fenced in").len() >= 4, "the fence heard {told}")
+    for line in told { all.push(line.copy()) }
+    says(mut rig, "start mooshroom 15.5 -60 4.5", "goes true.")
+    arrives(mut rig, "mooshroom", 15.5, 4.5, 200)
+    cleared(mut rig, mut trace)
+    return all
+}
+
+// One that doesn't act stays where it is, follows no order and is saved so. What a plugin chose for
+// peaceful comes before the type's rule, until it's taken back.
+fn behaves(rig: mut Rig, trace: mut List<String>) {
+    unwatched(mut rig, "cow", 2.5, 4.5)
+    says(mut rig, "behave cow still 2.5 -60 4.5", "acts true, goes false, daylight false, turns 10, tilts 40.")
+    rig.tick_n(20)
+    let (_, x, z) = found(rig, "cow")!
+    says(mut rig, "walk cow 12.5 -60 4.5", "walks.")
+    says(mut rig, "start cow 12.5 -60 4.5", "goes false.")
+    rig.tick_n(40)
+    assert(off(rig, "cow", x, z) < 0.1, "a cow that doesn't act walked")
+    says(mut rig, "data get entity @e[type=cow,limit=1] \"calcite:unaware\"", "1b")
+    says(mut rig, "behave cow awake 2.5 -60 4.5", "acts false, goes false")
+    says(mut rig, "walk cow 12.5 -60 4.5", "walks.")
+    arrives(mut rig, "cow", 12.5, 4.5, 140)
+    rig.console("gamemode creative Steve")
+    summon(mut rig, "zombie", 6.5, 12.5)
+    rig.tick_n(2)
+    says(mut rig, "behave zombie stays 6.5 -60 12.5", "acts true, goes true")
+    says(mut rig, "behave cow goes 12.5 -60 4.5", "acts true, goes false")
+    rig.console("difficulty peaceful")
+    rig.tick_n(3)
+    assert(found(rig, "zombie") != none and found(rig, "cow") == none, "peaceful took the wrong one")
+    says(mut rig, "behave zombie type 6.5 -60 12.5", "acts true, goes false")
+    rig.tick_n(3)
+    assert(found(rig, "zombie") == none, "the zombie stayed by its type")
+    rig.console("difficulty normal")
+    rig.tick()
+
+    // Its head turns as fast as it's told, far past the usual ten degrees a tick.
+    // The tracker runs every third tick. Let the landing send its position sync, then
+    // ask just before the next update so we see what one tick of looking does.
+    summon(mut rig, "pig", 4.5, 4.5, "Rotation:[0f,0f]")
+    rig.tick_n(6)
+    let (id, _, _) = found(rig, "pig")!
+    rig.clients[0].play_bytes = some([])
+    says(mut rig, "gaze pig -5.5 -59 14.5", "gazes.")
+    rig.tick()
+    rig.settle()
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var turned = List<i32>()
+    for (kind, body) in rig.clients[0].play_bytes.copy() ?? List<(i32, List<u8>)>() {
+        if names[usize.wrap(kind)] != "rotate_head" { continue }
+        var r = Reader.new(body.copy())
+        if r.varint()! == id { turned.push(i32(r.u8()!)) }
+    }
+    rig.clients[0].play_bytes = none
+    assert(turned.any(|yaw| yaw >= 28 and yaw <= 36), "the pig's head turned to {turned} at once")
+    cleared(mut rig, mut trace)
+}
+
+fn barriers(rig: mut Rig, trace: mut List<String>) {
+    for (kind, x) in [("cow", 4.5), ("ender_dragon", 8.5), ("rabbit", 10.5), ("mannequin", 12.5)] { summon(mut rig, kind, x, 8.5, "NoAI:1b,OnGround:1b") }
+    summon(mut rig, "slime", 6.5, 8.5, "Size:0,NoAI:1b")
+    summon(mut rig, "oak_boat", 6.5, 12.5)
+    summon(mut rig, "item", 6.5, 4.5, "Item:\{id:\"minecraft:stone\",count:1\},PickupDelay:32767s")
+    rig.tick()
+    let all = |code: i32| "{code} {code} {code} {code} {code}"
+    let (no, bad) = (all(STATUS_UNSUPPORTED), STATUS_BAD_ARGUMENT)
+    let want = ["player {no}", "item {no}", "oak_boat {no}", "ender_dragon {no}", "mannequin {no}", "slime {no}", "rabbit {STATUS_NOT_FOUND} 0 {STATUS_UNSUPPORTED} 0 0", "gone {all(STATUS_STALE_HANDLE)}", "nothing {all(STATUS_BAD_HANDLE)}",
+        "high {STATUS_NOT_FOUND} 0 {bad} {bad} {bad}", "short {STATUS_NOT_FOUND} 0 {bad} {bad} {bad}", "long {STATUS_NOT_FOUND} 0 {bad} {bad} {bad}", "more {bad} 0 {STATUS_UNSUPPORTED} {bad} {bad} {bad} {STATUS_UNSUPPORTED} 0", "fast {bad}", "unloaded {STATUS_NOT_FOUND}"]
+    says(mut rig, "barred 6.5 -60 4.5", "[{want.join(", ")}]")
+    rig.tick()
     cleared(mut rig, mut trace)
 }
 
@@ -547,8 +897,7 @@ fn refusals(rig: mut Rig, trace: mut List<String>) {
 }
 
 fn waits(rig: mut Rig, trace: mut List<String>) {
-    summon(mut rig, "cow", 2.5, 4.5)
-    rig.tick()
+    unwatched(mut rig, "cow", 2.5, 4.5)
     rig.console("tick freeze")
     says(mut rig, "walk cow 12.5 -60 4.5", "walks.")
     rig.tick_n(10)
@@ -590,7 +939,8 @@ fn claims(rig: mut Rig, trace: mut List<String>) {
     says(mut rig, "walk sheep 12.5 -60 4.5", "walks.")
     says(mut rig, "walk chicken 14.5 -60 4.5", "walks.")
     arrives(mut rig, "chicken", 2.5, 12.5, 200, some(String("walk chicken 14.5 -60 4.5")))
-    arrives(mut rig, "sheep", 12.5, 4.5, 140, some(String("walk sheep 12.5 -60 4.5")))
+    // It may have strolled off while only the chicken was told again.
+    arrives(mut rig, "sheep", 12.5, 4.5, 300, some(String("walk sheep 12.5 -60 4.5")))
     // Told in every tick, it still does what its own plugin says.
     rig.console("tp @e[type=chicken] 8.5 -60 8.5")
     for _ in 0..140 {
@@ -598,6 +948,7 @@ fn claims(rig: mut Rig, trace: mut List<String>) {
         rig.tick()
     }
     assert(off(rig, "chicken", 2.5, 12.5) < 2.0, "the chicken is {off(rig, "chicken", 2.5, 12.5)} from its corner")
+    says(mut rig, "allow chicken back 2.5 -60 12.5", "opens true, passes true")
     cleared(mut rig, mut trace)
 }
 
@@ -668,15 +1019,19 @@ fn scene(rig: mut Rig) -> List<String> {
     var trace = List<String>()
     prepared(mut rig)
     walks(mut rig, mut trace)
+    routes(mut rig, mut trace)
+    var events = starts(mut rig, mut trace)
+    behaves(mut rig, mut trace)
     looks(mut rig, mut trace)
     fights(mut rig, mut trace)
     brains(mut rig, mut trace)
     refusals(mut rig, mut trace)
+    barriers(mut rig, mut trace)
     waits(mut rig, mut trace)
     claims(mut rig, mut trace)
     allies(mut rig, mut trace)
     guards(mut rig, mut trace)
-    let events = heard(mut rig)
+    for line in heard(mut rig) { events.push(line.copy()) }
     assert(events.contains("cow looked"), "no order for the cow during damage")
     assert(events.filter(|line| line == "golem sent").len() == 1, "guard orders: {events}")
     assert(events.contains("golem looked"), "no order for the attacking golem")
@@ -852,7 +1207,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "herder", String(HERDER), "\"commands\", \"events\", \"providers\", \"world_write\"", runtime == "wasm", "1.112"), "building herder needs calx")
+            assert(build_plugin(dir.copy(), "herder", String(HERDER), "\"commands\", \"events\", \"providers\", \"world_write\"", runtime == "wasm", "1.177"), "building herder needs calx")
         }
         if published(dir.copy(), publish, runtime) { continue }
         run_child("plugin_mob_orders", "CALCITE_ORDERS_RECORD", dir.copy(), true)

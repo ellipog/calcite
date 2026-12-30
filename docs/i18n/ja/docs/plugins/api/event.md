@@ -152,7 +152,7 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 ## event_subscribe_filtered
 
-フィルターを通るエンティティについてだけイベントを購読します。それ以外ではハンドラーは呼ばれません。`entity_death`、`entity_land`、`mob_block_contact`、`player_attack_entity`、`player_spin_contact`、`player_interact_entity`、`effect_apply`、`entity_effect_tick`、`sulfur_launch`、`projectile_hit`、`projectile_enter_liquid`、`portal_use`、`portal_exit` で使え、ほかのイベントでは `bad_argument` を返します。どちらの飛翔体イベントでも、フィルターの対象は飛翔体そのものです。フィルターの有無にかかわらず、プラグインは同じイベントを優先度ごとに 1 回だけ購読でき、2 回目は `conflict` を返します。
+フィルターを通るエンティティについてだけイベントを購読します。それ以外ではハンドラーは呼ばれません。`entity_death`、`entity_land`、`mob_block_contact`、`mob_path_start`、`player_attack_entity`、`player_spin_contact`、`player_interact_entity`、`effect_apply`、`entity_effect_tick`、`sulfur_launch`、`projectile_hit`、`projectile_enter_liquid`、`portal_use`、`portal_exit` で使え、ほかのイベントでは `bad_argument` を返します。どちらの飛翔体イベントでも、フィルターの対象は飛翔体そのものです。フィルターの有無にかかわらず、プラグインは同じイベントを優先度ごとに 1 回だけ購読でき、2 回目は `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -203,3 +203,17 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 結果: `bytes`. Int 型の `target`、`amount`、`spent`、`left` と Byte 型の `cancelled` を含む無名の NBT コンパウンド。修繕量の上限は対象の損傷量です。後続のハンドラーがこの案を変更できます。
+
+## event_damage_details
+
+現在のダメージ、エンティティの死亡、またはプレイヤーの死亡イベントからダメージ源の規則を読み取ります。呼び出し元のリージョン外の位置は省略します。ハンドラーの外では `wrong_phase`、ダメージ源を取得できない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_damage_details(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: [`layout:HitSource`](types.md#hitsource). このイベントのダメージ源の詳細です。

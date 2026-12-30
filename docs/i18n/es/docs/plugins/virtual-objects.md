@@ -341,6 +341,55 @@ El texto sobre su cabeza es su `name`, no `CustomName`. Para darle color, oculta
 
 Los clientes solo muestran un aspecto firmado por Mojang, así que da también su `signature`. Sin ella muestran el aspecto predeterminado.
 
+## Mostrar algo una sola vez {#showing-something-once}
+
+Seis llamadas cambian lo que ve un solo jugador y no dejan nada que ocultar o destruir después. El mundo, la entidad y lo que ven los demás siguen como están. También requieren la capacidad `virtual`.
+
+| Llamada | Muestra | Dura hasta que |
+| --- | --- | --- |
+| `player_show_blocks` | Hasta 4096 bloques distintos. | El cliente vuelve a recibir el bloque. |
+| `player_show_block_entity` | Otros datos en una entidad de bloque, como el texto de un cartel. | El cliente recibe otros datos u otro bloque en ese lugar, o el jugador lo rompe. |
+| `player_show_destroy_progress` | Grietas en un bloque. | Las quitas o pasan 20 segundos. |
+| `player_show_equipment` | Otro equipo en un jugador, un mob o un soporte para armadura. | Cambia lo que hay de verdad en la ranura o el cliente pierde de vista a la entidad. |
+| `player_show_effect` | Un efecto de estado en una entidad viva. | Muestras que ha desaparecido. |
+| `player_show_entity_event` | Un evento de una entidad, como el uso de un tótem. | Termina de reproducirse. |
+
+El servidor no guarda nada de lo que mostró. Vuelve a enviar un bloque cuando este cambia, se reenvía su chunk o el jugador lo usa, y también en cuanto el jugador está de pie sobre él sin que haya nada en realidad, así que un suelo mostrado de esta forma desaparece bajo sus pies. Romper un bloque mostrado donde en realidad no hay nada no lo elimina, porque el cliente lo vuelve a poner. Para todo lo que deba permanecer, usa un [bloque falso](#fake-blocks) o una [entidad falsa](#fake-entities-and-holograms).
+
+`calcite.illusions` prepara lo que reciben las llamadas y deja todo como estaba. En este ejemplo, el arma de un jefe se rompe contra un bloque que solo ve `viewer`, hasta que `mend` le muestra lo que hay de verdad:
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, Player, RegionCtx}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, break_event, crack_stage, restore_gear}
+
+fn shatter(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos, state: u32) ! AbiError {
+    var block = ShownBlocks {}
+    block.put(at, state)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, try crack_stage(0.5f32))
+    var gear = ShownGear {}
+    try gear.wear(Slot.MainHand, [])
+    try gear.send(ctx, viewer, boss)
+    try ctx.player_show_entity_event(viewer, boss, break_event(Slot.MainHand))
+}
+
+fn mend(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos) ! AbiError {
+    var block = ShownBlocks {}
+    block.restore(at)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, -1)
+    try restore_gear(ctx, viewer, boss)
+}
+```
+
+Lo que el cliente no tiene se omite sin error: los bloques de chunks que no ha recibido y las entidades que están demasiado lejos para él o que [se le ocultan](players.md#hiding-players-and-entities). Conviene saber algunas cosas:
+
+- Un efecto que un jugador ve en sí mismo actúa en su propio cliente. La levitación lo eleva, y el servidor lo expulsa por volar.
+- Un cliente nunca termina un efecto por su cuenta. `hide_effect` muestra que ha desaparecido, y `restore_effect` muestra a los jugadores lo que tienen en realidad.
+- Las grietas pertenecen a quien las causa y solo se ven en un bloque a la vez. Para grietas que no causa nadie, pasa un número por debajo de 0 en lugar de la entidad. Todos los plugins comparten esos números.
+- Una instancia live puede hacer las tres primeras llamadas, con un número para las grietas. Las demás buscan una entidad en una región y ahí fallan con `unsupported`.
+
 ## Recargas y reinicios {#reloads-and-restarts}
 
 Una recarga quita los objetos de la versión antigua a todos los jugadores en cuanto la nueva versión ha cargado, y desde entonces los handles antiguos están caducados. Si la recarga falla, la versión antigua conserva sus objetos. Descargar un plugin, o desactivarlo tras un fallo, quita sus objetos.

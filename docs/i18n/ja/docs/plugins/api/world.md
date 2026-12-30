@@ -921,3 +921,61 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | 省略可能な NBT コンパウンド。最大 1024 バイトです。`Health`、`Age`、`PickupDelay` は short 型、`Owner` と `Thrower` は UUID で指定します。拾えるまでの待ち時間は既定で十ティックです。 |
 
 結果: [`handle:entity`](README.md#handles). 予約したエンティティです。後で出現が拒否されると、このハンドルは無効になることがあります。
+
+## world_loaded_chunks
+
+ワールドで完全に読み込まれたチャンクを Z、次に X の昇順で一覧にします。チャンクを読み込むことはありません。65536 チャンクを超えると `budget_exceeded` を返し、一覧の一部だけを返すことはありません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_loaded_chunks(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールドです。 |
+
+結果: `bytes`. 各行はリトルエンディアンで 20 バイトです。チャンク座標 X と Z が `i32`、フラグが `u32`、滞在時間がティック単位の `i64` です。フラグは 1 が完全に読み込み済み、2 がブロックのティック処理あり、4 がエンティティのティック処理あり、8 が一時停止中、16 がエンティティの準備完了、32 が強制読み込み、64 がブロックエンティティの存在する可能性を示します。
+
+## loaded_chunks_in
+
+両端を含む長方形の範囲で完全に読み込まれたチャンクを Z、次に X の昇順で一覧にします。範囲全体が呼び出し元の管理下にあるかを確認し、何も読み込みません。両端の座標が逆の場合や 1024 チャンクを超える場合は `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_loaded_chunks_in(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールドです。 |
+| `min_x` | `i32` | チャンクの X 座標の最小値です。 |
+| `min_z` | `i32` | チャンクの Z 座標の最小値です。 |
+| `max_x` | `i32` | チャンクの X 座標の最大値です。 |
+| `max_z` | `i32` | チャンクの Z 座標の最大値です。 |
+
+結果: `bytes`. 各行の形式は `world_loaded_chunks` と同じです。
+
+## world_loaded_counts
+
+完全に読み込まれたチャンクとそのブロックエンティティを数えます。チャンクの読み込みも、読み込み待ちのエントリの有効化もしません。65536 チャンクまたは 262144 ブロックエンティティを超えると `budget_exceeded` を返します。頻繁に確認する場合は必要なチャンクだけを調べてください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.177 | server | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_loaded_counts(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールドです。 |
+
+結果: [`layout:LoadedChunkCounts`](types.md#loadedchunkcounts). この呼び出し時点の集計結果です。

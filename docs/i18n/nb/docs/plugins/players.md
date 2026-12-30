@@ -220,6 +220,65 @@ En native plugin kan også endre framgangen i sin [live-instans](live-instance.m
 
 En teleportering utløser `"player_teleport"` med en `cause`: en kommando, en enderperle, en chorusfrukt, en portal eller en plugin.
 
+## Tellere og siste dødssted {#counters-and-last-death}
+
+`player_counters(player)` leser alt serveren teller for en spiller på én gang. En `CounterEdit` fra `calcite.player_counters` endrer det. Begge krever API 1.177.
+
+| Felt | Hva det teller | Kan endres til |
+| --- | --- | --- |
+| `idle_ms` | Millisekunder siden spilleren sist gjorde noe, slik `player-idle-timeout` teller dem. | 0, med `mark_active`. |
+| `attack_ticks`, `attack_period` | Ticks siden angrepsstyrken sist begynte på nytt, og ticks til et fullt angrep med spillerens angrepsfart. `attack_strength(counters)` gir andelen neste angrep får, fra 0 til 1. | 0 ticks, med `restart_attack`. |
+| `experience_cooldown` | Ticks til spilleren kan ta en ny erfaringskule. | En negativ verdi hindrer spilleren i å plukke opp kuler til den endres. Den blir 0 igjen ved respawn (også etter rulleteksten), ved pålogging og etter en hot restart. |
+| `exhaustion` | Utmattelse fra sult. Over 4 trekker neste tick fra 4 og bruker ett metningspoeng, eller ett matpoeng når metningen er brukt opp. | 0 til 40. |
+| `food_timer` | Ticks mot neste gang mat helbreder eller sult skader spilleren. | Bare lesing. |
+| `warning_level`, `since_warning`, `warning_cooldown` | Advarsler fra sculkskrikere, ticks siden den siste og ticks til den neste kan telle. Etter 12 000 ticks uten noen går nivået ned med 1. | 0 til 4 for nivået, 0 eller mer for ticks. `warn` legger til en advarsel slik en sculkskriker gjør. |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{CounterEdit, attack_strength}
+
+// In `player_attack_entity`, a parry costs the attacker their attack strength and leaves them hungrier.
+pub fn parried(ctx: RegionCtx, attacker: Player) -> bool ! AbiError {
+    let now = try ctx.player_counters(attacker)
+    if attack_strength(now) < 0.9f32 { return false }
+    let tired = (now.exhaustion + 2.0f32).min(40.0f32)
+    try CounterEdit { restart_attack: true, exhaustion: some(tired) }.apply(ctx, attacker)
+    return true
+}
+```
+
+Kall `parried` fra `"player_attack_entity"`, som utløses før slaget. Ved `"entity_damage"` har slaget allerede nullstilt angrepsstyrken, og `parried` gir `false`. Endringen gjøres også før slaget, så `restart_attack` svekker det samme slaget.
+
+En endring krever `world_write`. Når kallet har lyktes, gjør serveren hele endringen så snart hendelsen eller [trinnet](worlds-and-blocks.md#when-blocks-are-set) er over. Fram til da leser samme kall og senere håndterere fortsatt de gamle verdiene. Hvis to av dem øker samme teller, gjelder derfor bare den siste endringen. En tom endring eller en verdi utenfor området gir `bad_argument`. En spiller i en annen region gir `out_of_region`, og en som har dratt, eller som døde og ikke er i noen verden, gir `stale_handle`. Klienten får ikke vite det, og angrepsindikatoren der teller selv. Uten SDK-en tar `player_counters_edit` de samme endringene som en post med én bit for hver.
+
+`player_food_rates(player)` leser hvor ofte mat helbreder en spiller og sult skader spilleren. `player_set_food_rates(player, rates)` endrer det bare for denne spilleren.
+
+| Felt | Ticks mellom | Normalt |
+| --- | --- | --- |
+| `saturated_heal_period` | Helbredelser ved 20 mat så lenge det er metning igjen. | 10 |
+| `heal_period` | Andre helbredelser, som krever 18 mat eller mer. | 80 |
+| `starve_period` | Skader ved 0 mat. | 80 |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{normal_food_rates}
+
+// Food heals someone resting at an inn twice as often, until they leave it.
+pub fn rest(ctx: RegionCtx, player: Player, resting: bool) ! AbiError {
+    var rates = normal_food_rates()
+    if resting { rates.heal_period = 40 }
+    try ctx.player_set_food_rates(player, rates)
+}
+```
+
+Endringer krever `world_write`. Når kallet har lyktes, endres alle tre verdiene samtidig så snart hendelsen eller trinnet er over. Samme kall og senere håndterere leser de nye verdiene med en gang. Les dem derfor først hvis du vil endre én og beholde de andre. En verdi under 1 feiler med `bad_argument` og endrer ingenting. Det `food_timer` har talt, blir stående, så en kortere periode kan være over ved neste tick. Uansett hvor kort `starve_period` er, går det minst 10 ticks mellom hver gang sult skader en spiller. Den egne helbredelsen i fredelig vanskelighetsgrad og spillregelen `natural_health_regeneration` virker som før.
+
+Verdiene beholdes når spilleren bytter verden, forlater End eller går tilbake til konfigurasjonen, og når pluginen slås av. Etter en død, ved pålogging og etter en hot restart har spilleren de normale igjen, som `normal_food_rates()` gir. De lagres aldri.
+
+Bruk `"player_join"` og `"hot_restart_adopt"` for å sette verdiene eller en negativ `experience_cooldown` på nytt. `"player_respawn"` utløses før den nye spilleren finnes, så det du setter der, feiler med `stale_handle` eller går tapt. Planlegg i stedet en [oppgave for spilleren](tasks-and-messages.md#tasks) der, med en `delay` på 1.
+
+`player_set_last_death(player, world, pos)` endrer stedet i `PlayerHistory` der en spiller sist døde. Send `none` og `BlockPos {}` for å glemme det. Klienten får vite det neste gang spilleren kobler til, gjenoppstår eller bytter verden, og fra da av peker et gjenfinnerkompass dit. Verdenen må være lastet, og Y må være fra -2048 til 2047. Krever `world_write`.
+
 ## Banne spillere {#player-bans}
 
 Disse kallene krever `moderation` og virker bare i kommandoer og planlagte callbacks i den globale instansen (`wrong_phase` ellers). De leser og endrer de samme utestengelsene som `/ban` og `/pardon`, etter UUID, så spilleren trenger ikke å være pålogget.
@@ -329,6 +388,45 @@ Fra API 1.112 kan en plugin med `world_write` gi en spiller i sin region våpenh
 
 Bruk en nøkkel på opptil 128 byte i navnerommet til pluginen. Samme nøkkel erstatter regelen. En spiller kan ha fire regler samtidig, medregnet dem fra andre plugins. En femte gir `budget_exceeded`. Senere versjoner kan tillate flere. `player_ally_rules(player)` gir deg reglene dine som en sammensatt NBT-tagg i nettverksformat, for eksempel `{"camp:visit": {team: "keepers"}}`, inkludert ventende endringer i kallet. Senere versjoner kan legge til felt. `player_remove_ally_rule(player, key)` fjerner én regel. Hvis kallet mislykkes, forkastes endringene. Reglene utløper når spilleren kobler fra, pluginen stoppes eller lastes på nytt, eller serveren starter på nytt.
 
+## Skjule spillere og entiteter {#hiding-players-and-entities}
+
+Fra API 1.177 kan en plugin sette hva klienten til en spiller viser av en annen spiller eller en entitet. Ingenting annet endres. En skjult spiller beveger seg, kolliderer, slår og blir slått som før, og kommandoer og selektorer finner spilleren fortsatt.
+
+| Kall | Virkning | Feiler med |
+| --- | --- | --- |
+| `player_set_view(player, target, view)` | Setter en `PlayerView` for handlet til en spiller eller en entitet. `hidden` viser ingenting, og en spiller er også borte fra tab-listen og lokaliseringslinjen. `unlisted` holder bare en spiller utenfor tab-listen. `shown` avslutter visningen fra denne pluginen. Krever `virtual`. | `bad_argument` for spilleren selv, eller for `unlisted` med en entitet. `out_of_region` hvis spilleren eller entiteten ikke er i denne regionen. `budget_exceeded` over 1024 mål. |
+| `player_view(player, target)` | Leser visningen spilleren får i bit 0 til 7 og den fra denne pluginen i bit 8 til 15. Krever `virtual`. | `out_of_region`. `stale_handle`. |
+| `player_set_list_order(player, order)` | Setter en spiller på en plass i tab-listen til alle. Høyere tall kommer først, og alle starter på 0. Krever `virtual`. | `bad_argument` under 0. `out_of_region`. |
+| `player_list_order(player)` | Leser plassen. | `out_of_region`. `stale_handle`. |
+
+`calcite.visibility` pakker inn disse kallene. Denne funksjonen skjuler noen eller viser dem igjen, og returnerer om mottakeren kan se dem nå:
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.visibility.{hide_player, show_player, view_of_player}
+
+pub fn toggle(ctx: RegionCtx, viewer: Player, other: Player) -> bool ! AbiError {
+    if (try view_of_player(ctx, viewer, other)).can_see() {
+        try hide_player(ctx, viewer, other)
+    } else {
+        try show_player(ctx, viewer, other)
+    }
+    return (try view_of_player(ctx, viewer, other)).can_see()
+}
+```
+
+I `calcite.visibility` endrer `hide_player` og `show_player` synligheten i verden. `unlist_player` og `list_player` styrer spillerlisten uavhengig av dette. Når begge begrensningene gjelder, er `ours` lik `HiddenUnlisted` og klienten ser `Hidden`. Spilleren forblir utenfor listen når vedkommende vises igjen.
+
+Hver plugin har sin egen visning, og spilleren får den som viser minst. Avslutter du din, er noen fortsatt skjult så lenge en annen plugin skjuler dem. Et `HiddenPlayers`-objekt teller også og holder en spiller utenfor tab-listen uansett visning. En lesing har med det samme kallet har satt.
+
+Skjuling går foran [å vise noe én gang](virtual-objects.md#showing-something-once). Mens en spiller eller entitet er skjult, når ikke utstyr, effekter, hendelser og sprekker som en plugin viser for den, fram til mottakeren, og klienten til mottakeren kan ikke gjøre noe med den via ID-en. Når den vises igjen, får mottakeren den slik den er da.
+
+Mottakeren må være i regionen som kaller, og det må en entitet også. En annen spiller kan være hvor som helst. Vil du skjule noen for alle, setter du det for hver mottaker fra regionen mottakeren er i.
+
+En visning slutter når pluginen stopper eller lastes på nytt, når en av spillerne går, eller når entiteten er borte eller lastet ut. En hot restart viser også alle igjen. Den som kommer inn, er synlig til en plugin skjuler dem, så skjul dem på nytt i `"player_join"`. Det mottakeren rir på, er synlig til de går av.
+
+Det en skjult spiller sier i chatten, kommer fortsatt fram, men uten den signerte profilen. Lyder, partikler, prosjektiler, endringer i blokker og markører på delte kart kan fortsatt merkes. Ikke stol på skjuling alene for å bevare en hemmelighet.
+
 ## Titler, mat og bøker {#titles-food-and-books}
 
 Disse krever et manifest for API 1.1 og virker på spillere i regionen kallet kommer fra.
@@ -414,5 +512,31 @@ Kontoen endres ikke, og et lag forsvinner når spilleren kobler fra, eller når 
 `kit.player_head(ctx, player)` returnerer et spillerhode med skinnet andre ser, som NBT for en stabel.
 
 I en [live-instans](live-instance.md#players) virker disse kallene for alle spillere, og `live_player` og andre virker med en gang.
+
+## Teksturer og hoder {#textures-and-heads}
+
+`ProfileTextures` fra `calcite.profiles` leser skin, kappe og elytra i en liste med profilegenskaper, for eksempel dem i en `PlayerProfile`. Endre feltene og skriv dem tilbake med `write`. Andre egenskaper blir som de er. `read` mislykkes med `bad_layout` hvis teksturene er feil utformet.
+
+En `Texture` er hashen den heter på spillets teksturserver, 40 til 64 heksadesimale sifre med små bokstaver. `Texture.at` tar hele adressen og avviser alle andre servere. Ingenting hentes, så en hash uten tekstur blir ikke oppdaget.
+
+En signatur gjelder bare teksturene den kom med. Etter en endring lager `write` en egenskap uten signatur og tidspunkt. Klienter viser da standardskinnet på en spiller, mens hoder ikke trenger noen signatur. De samme teksturene lar egenskapen være som den var. Serveren sender signaturer videre uten å kontrollere dem, så at det finnes en, beviser ingenting.
+
+`HeadProfile` er profilen til et spillerhode. `of_item` leser den fra en stabel, og `put_on` setter den, også med det en ressurspakke legger til. Med bare et navn eller en ID slår spillet opp spilleren. Slik lager du et hode av en hash:
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{new_item}
+import calcite.profiles.{HeadProfile, ProfileTextures, Skin, Texture}
+
+fn trophy(ctx: RegionCtx, hash: String) -> List<u8> ! AbiError {
+    var head = HeadProfile {}
+    ProfileTextures { skin: some(Skin { texture: try Texture.of(hash) }) }.write(mut head.properties)
+    var item = try new_item("player_head")
+    try head.put_on(mut item)
+    return try item.build(ctx)
+}
+```
+
+`text()` gir hodet til en tekstlinje, og `item_hover(ctx, item)` gir `hover_event` som viser en stabel. `visible_skin(ctx, player)` leser skinnet andre ser, som en egenskap, og `skin()` gjør en egenskap om til bytene for `player_set_skin`.
 
 Se referansen for [spillere](api/player.md).

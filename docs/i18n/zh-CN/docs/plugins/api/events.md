@@ -1985,3 +1985,31 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `emitted` | `i32` | 否 | 经过修改后实际出现在世界中的数量。请求被拒绝时为零。 |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 新生成的物品实体，仅在成功时提供。 可选。 |
 | `reason` | `str` | 否 | 成功时为 `dropped`，丢出请求被拒绝时为 `denied`，前提条件不再满足时为 `changed`。 |
+
+## player_client_options_change
+
+玩家在游戏中更改客户端设置（例如语言或渲染距离）后触发。此时服务器已采用新设置。重复发送相同的设置不会触发。客户端在配置状态下发送的设置会直接取代旧设置，不触发此事件，例如加入时、转移后或服务器让客户端重新配置时。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 124 | 1.177 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
+| `before` | `nbt` | 否 | 更改前的设置，键与 `after` 相同。 |
+| `after` | `nbt` | 否 | 当前设置：`language`（字符串）、`view_distance`（int，客户端请求的区块数）、`chat_visibility`（`full`、`system` 或 `hidden`）、`chat_colors`（byte）、`skin_parts`（int，每个部位占一位：1 披风、2 外套、4 左袖、8 右袖、16 左裤腿、32 右裤腿、64 帽子）、`main_hand`（`left` 或 `right`）、`text_filtering`（byte）、`server_listing`（byte，服务器列表是否可以显示玩家名称）和 `particles`（`all`、`decreased` 或 `minimal`）。语言和数值均为客户端发送的原值。 |
+
+## mob_path_start
+
+生物即将搜索通往某个方块的路径。在搜索之前，对它可能前往的每个方块各运行一次。取消会排除该方块。如果一个都不剩，生物就找不到路径。插件让生物沿路线走时，或生物沿当前路径走时，都不会运行。过滤器用于选择生物。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 125 | 1.177 | region | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 该生物。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 世界。 |
+| `pos` | `block_pos` | 否 | 它要前往的方块。 |

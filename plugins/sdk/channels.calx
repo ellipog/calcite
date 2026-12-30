@@ -1,0 +1,255 @@
+/// A plugin's own listeners for custom payloads in play, and the channels it sends on. Both are the
+/// plugin's memory: they last as long as the value does, and show nothing of other plugins. Only
+/// `register` opens channels with the server.
+module channels
+
+import abi
+import calcite.{AbiError, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_PLAY, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED}
+import kit.{Ctx, checked}
+import negotiation.{NetPayload, current_connection}
+
+// The server sends no more in one payload.
+const MAX_PAYLOAD: usize = 1048576
+
+// The server passes over longer names a client announces, so what a tick sends on them is lost.
+const MAX_NAME: usize = 128
+
+const IN_PLAY: u32 = 1u32 << PROTOCOL_STATE_PLAY
+
+// The server keeps these for itself.
+const RESERVED: [str; 4] = ["minecraft:register", "minecraft:unregister", "minecraft:brand", "velocity:player_info"]
+
+/// A payload from the client this net call is for.
+pub struct ChannelMessage {
+    pub channel: String
+    pub payload: List<u8>
+    /// Good for this call. `connection_player` gives the player.
+    pub sender: Connection
+}
+
+/// What a plugin listens with, such as an enum with a variant for each listener.
+pub interface ChannelListener {
+    /// Handle a message. The client can send any bytes. `channels` is what dispatched it.
+    fn receive(self, ctx: NetCtx, channels: Channels<Self>, message: ChannelMessage) ! AbiError
+}
+
+/// One listener on one channel, as `listen` added it.
+pub struct Registration<L> {
+    pub channel: String
+    pub listener: L
+    serial: u64
+}
+
+/// Listeners by channel, and the channels to send on. A net call starts with empty memory, so
+/// make them in each one. A live instance can keep them.
+pub struct Channels<L> {
+    listening: List<Registration<L>> = []
+    sending: List<String> = []
+    serial: u64 = 0
+}
+
+impl<L: Equal> Channels<L> {
+    /// Add a listener to a channel. The name needs its namespace. Fails with `conflict` if the
+    /// listener is there already or the server keeps the channel for itself.
+    pub fn listen(mut self, channel: String, listener: own L) -> Registration<L> ! AbiError {
+        try check_name(channel)
+        if self.listening.any(|r| r.channel == channel and r.listener == listener) { fail AbiError { code: STATUS_CONFLICT } }
+        self.serial += 1
+        let added = Registration<L> { channel: channel.copy(), listener: listener, serial: self.serial }
+        self.listening.push(added.copy())
+        return added
+    }
+
+    /// Whether a registration from here still stands. Once removed it stays invalid, also when the
+    /// same listener is added to the channel again.
+    pub fn is_valid(self, registration: Registration<L>) -> bool {
+        return self.listening.contains(registration)
+    }
+}
+
+impl<L> Channels<L> {
+    /// Let `send` use a channel. A second time does nothing.
+    pub fn allow(mut self, channel: String) ! AbiError {
+        try check_name(channel)
+        if not self.sending.contains(channel) { self.sending.push(channel.copy()) }
+    }
+
+    /// Only during load. Open every channel here with the server, in play or in all of `states`.
+    /// Channels added later stay closed. A live reload has to register the same ones again, with
+    /// the same states.
+    pub fn register(self, ctx: GlobalCtx, states: u32 = IN_PLAY) ! AbiError {
+        for name in self.incoming() { try ctx.channel_register(name, states) }
+        for name in self.sending { try ctx.channel_register(name, states) }
+    }
+
+    /// A copy of the registrations, in the order `dispatch` goes through them.
+    pub fn registrations(self) -> List<Registration<L>> {
+        return self.listening.copy()
+    }
+
+    /// The channels with a listener, each once.
+    pub fn incoming(self) -> List<String> {
+        var names = List<String>()
+        for r in self.listening {
+            if not names.contains(r.channel) { names.push(r.channel.copy()) }
+        }
+        return names
+    }
+
+    /// The channels `send` may use.
+    pub fn outgoing(self) -> List<String> {
+        return self.sending.copy()
+    }
+
+    /// Remove the registrations `which` picks, such as `|r| r.channel == name`, or all of them
+    /// with `|_| true`. Gives how many there were.
+    pub fn remove(mut self, which: Fn(Registration<L>) -> bool) -> usize {
+        let before = self.listening.len()
+        self.listening.retain(|r| not which(r))
+        return before - self.listening.len()
+    }
+
+    /// Stop `send` from using the channels `which` picks. Gives how many there were.
+    pub fn revoke(mut self, which: Fn(String) -> bool) -> usize {
+        let before = self.sending.len()
+        self.sending.retain(|name| not which(name))
+        return before - self.sending.len()
+    }
+
+    /// Send on a channel from `allow`. Fails with `denied` for any other and `bad_argument` over
+    /// 1 MiB. Then the server decides, as for `custom_payload_send`: being allowed here gives no
+    /// right to a channel, and none to send without the capability.
+    pub fn send<C: Ctx>(self, ctx: C, to: Connection, channel: String, payload: List<u8>) ! AbiError {
+        try check_name(channel)
+        if not self.sending.contains(channel) { fail AbiError { code: STATUS_DENIED } }
+        if payload.len() > MAX_PAYLOAD { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        _ = try checked(abi.custom_payload_send(ctx.token_of(), to.raw, channel, payload))
+    }
+}
+
+impl<L: ChannelListener> Channels<L> {
+    /// Give a play payload to each listener on its channel, in the order they were added. One that
+    /// fails doesn't stop the next, and what it had sent still goes out. Gives how each one ended,
+    /// so the list is empty if nobody listens there or the input is of another kind.
+    pub fn dispatch(self, ctx: NetCtx, input: NetPayload) -> List<AbiError?> {
+        var ended = List<AbiError?>()
+        let NetPayload.PlayPayload(channel, payload) = input else return ended
+        let message = ChannelMessage { channel: channel.copy(), payload: payload.copy(), sender: current_connection() }
+        for r in self.listening {
+            if r.channel != channel { continue }
+            ended.push(match r.listener.receive(ctx, self, message) { ok => none, err(e) => some(e) })
+        }
+        return ended
+    }
+}
+
+// The server would read a name without a namespace as one of `minecraft`. That's never meant here.
+fn check_name(name: String) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    let colon = name.find(":") else fail bad
+    if colon == 0 or name[..colon] == ".." or name.len() > MAX_NAME { fail bad }
+    for i in 0..name.len() {
+        let b = name.byte_at(i)
+        if i == colon or (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'.' or b == b'-' { continue }
+        if b != b'/' or i < colon { fail bad }
+    }
+    if RESERVED.any(|r| r == name) { fail AbiError { code: STATUS_CONFLICT } }
+}
+
+enum Heard {
+    Good
+    Bad
+    Picky
+}
+
+impl ChannelListener for Heard {
+    fn receive(self, ctx: NetCtx, channels: Channels<Heard>, message: ChannelMessage) ! AbiError {
+        assert(ctx.token == 0 and message.sender.raw == current_connection().raw and channels.incoming().contains(message.channel))
+        if self == Heard.Bad or (self == Heard.Picky and message.payload.is_empty()) { fail AbiError { code: STATUS_DENIED } }
+    }
+}
+
+fn denied() -> AbiError? { return some(AbiError { code: STATUS_DENIED }) }
+
+@test
+fn a_payload_reaches_each_listener_on_its_channel_in_order() {
+    let ctx = NetCtx { token: 0 }
+    var channels = Channels<Heard>()
+    for listener in [Heard.Bad, Heard.Good, Heard.Picky] { _ = channels.listen("demo:a", listener)! }
+    _ = channels.listen("demo:b/c", Heard.Good)!
+    assert(channels.dispatch(ctx, NetPayload.PlayPayload("demo:a", [1])) == [denied(), none, none])
+    assert(channels.dispatch(ctx, NetPayload.PlayPayload("demo:a", [])) == [denied(), none, denied()])
+    assert(channels.dispatch(ctx, NetPayload.PlayPayload("demo:b/c", [])) == [none])
+    for other in [NetPayload.PlayPayload("demo:b", [1]), NetPayload.ConfigPayload("demo:a", [1]), NetPayload.TaskReply("demo:a", [1]), NetPayload.LoginReply("demo:a", []), NetPayload.Other(9, [])] {
+        assert(channels.dispatch(ctx, other).is_empty())
+    }
+    assert(channels.remove(|r| r.listener == Heard.Bad) == 1)
+    assert(channels.dispatch(ctx, NetPayload.PlayPayload("demo:a", [1])) == [none, none])
+}
+
+@test
+fn a_removed_registration_stays_invalid() {
+    var channels = Channels<Heard>()
+    let first = channels.listen("demo:a", Heard.Good)!
+    let second = channels.listen("demo:a", Heard.Bad)!
+    let elsewhere = channels.listen("demo:b", Heard.Good)!
+    let err(twice) = channels.listen("demo:a", Heard.Good) else panic("added a listener twice")
+    assert(twice.code == STATUS_CONFLICT and channels.registrations() == [first.copy(), second.copy(), elsewhere.copy()])
+    assert(channels.incoming() == [String("demo:a"), String("demo:b")])
+
+    let snapshot = channels.registrations()
+    assert(channels.remove(|r| r == first) == 1 and channels.remove(|r| r == first) == 0)
+    let again = channels.listen("demo:a", Heard.Good)!
+    assert(channels.is_valid(again) and not channels.is_valid(first) and first != again)
+    assert(first.channel == again.channel and first.listener == again.listener)
+    // The snapshot keeps what was there, and a listener added again goes last.
+    assert(snapshot == [first, second.copy(), elsewhere.copy()] and channels.registrations() == [second.copy(), elsewhere.copy(), again.copy()])
+
+    assert(channels.remove(|r| r.channel == "demo:a" and r.listener == Heard.Good) == 1)
+    assert(channels.remove(|r| r.channel == "demo:a") == 1 and channels.incoming() == [String("demo:b")])
+    assert(channels.is_valid(elsewhere) and channels.remove(|_| true) == 1)
+    assert(not channels.is_valid(elsewhere) and channels.registrations().is_empty() and channels.incoming().is_empty())
+}
+
+@test
+fn sending_needs_an_allowed_channel_and_a_payload_that_fits() {
+    // The server isn't asked for any of these.
+    let ctx = NetCtx { token: 0 }
+    let to = current_connection()
+    var channels = Channels<Heard>()
+    _ = channels.listen("demo:in", Heard.Good)!
+    channels.allow("demo:out")!
+    channels.allow("demo:more")!
+    channels.allow("demo:out")!
+    assert(channels.outgoing() == [String("demo:out"), String("demo:more")] and channels.incoming() == [String("demo:in")])
+    let big = "x".repeat(MAX_PAYLOAD + 1).to_bytes()
+    assert(channels.revoke(|name| name == "demo:more") == 1 and channels.revoke(|name| name == "demo:in") == 0)
+    for (channel, payload, code) in [("demo:in", List<u8>(), STATUS_DENIED), ("demo:more", List<u8>(), STATUS_DENIED), ("demo:out", big, STATUS_BAD_ARGUMENT), ("out", List<u8>(), STATUS_BAD_ARGUMENT)] {
+        let err(e) = channels.send(ctx, to, String(channel), payload) else panic("sent on {channel}")
+        assert(e.code == code, "{channel}: {e.name()}")
+    }
+    assert(channels.revoke(|_| true) == 1 and channels.outgoing().is_empty() and channels.incoming().len() == 1)
+}
+
+@test
+fn only_full_channel_ids_are_taken() {
+    var channels = Channels<Heard>()
+    let longest = "demo:{"x".repeat(MAX_NAME - 5)}"
+    for name in [String("demo:a"), String("a.b-c_1:d/e.f-g_2"), longest.copy()] {
+        _ = channels.listen(name, Heard.Good)!
+        channels.allow(name)!
+    }
+    let err(long) = channels.allow("{longest}x") else panic("allowed a name no client can announce")
+    assert(long.code == STATUS_BAD_ARGUMENT)
+    assert(channels.incoming().len() == 3 and channels.outgoing().len() == 3)
+    for (name, code) in [
+        ("", STATUS_BAD_ARGUMENT), ("demo", STATUS_BAD_ARGUMENT), (":a", STATUS_BAD_ARGUMENT), ("..:a", STATUS_BAD_ARGUMENT), ("Demo:a", STATUS_BAD_ARGUMENT),
+        ("demo:A", STATUS_BAD_ARGUMENT), ("de/mo:a", STATUS_BAD_ARGUMENT), ("demo:a:b", STATUS_BAD_ARGUMENT), ("demo:a b", STATUS_BAD_ARGUMENT), ("demo:é", STATUS_BAD_ARGUMENT),
+        ("minecraft:register", STATUS_CONFLICT), ("minecraft:unregister", STATUS_CONFLICT), ("minecraft:brand", STATUS_CONFLICT), ("velocity:player_info", STATUS_CONFLICT),
+    ] {
+        let err(heard) = channels.listen(String(name), Heard.Bad) else panic("listened on {name}")
+        let err(sent) = channels.allow(String(name)) else panic("allowed {name}")
+        assert(heard.code == code and sent.code == code, "{name}: {heard.name()}, {sent.name()}")
+    }
+    assert(channels.incoming().len() == 3 and channels.outgoing().len() == 3)
+}

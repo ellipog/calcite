@@ -10,18 +10,19 @@ import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import std.env.{variable}
 import test.support.hostile.{Rig, packet, stopped}
-import test.support.live_probe.{joined, lines, probe, probe_server, step, went}
+import test.support.live_probe.{joined, lines, probe, probe_server, says, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "AbiError, Entity, LIVE_CALL_TICK_END, LIVE_FIELD_AIR, LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_CLOSED, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_UNSEEN, LIVE_FIELD_XXA, LIVE_FIELD_ZZA, LIVE_PLACE_SET, LiveEntity, Location, REGISTRY_ENTITY_TYPE, RegistryEntry"
+const IMPORTS: str = "AbiError, Entity, LIVE_CALL_TICK_END, LIVE_FIELD_AIR, LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_BOX_WIDTH, LIVE_FIELD_BREATHES, LIVE_FIELD_CLOSED, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_UNSEEN, LIVE_FIELD_XXA, LIVE_FIELD_ZZA, LIVE_PLACE_SET, LIVE_REMOVE_DISCARD, LiveEntity, Location, REGISTRY_ENTITY_TYPE, RecoveryPatch, RegistryEntry, STATUS_STALE_HANDLE"
 
 const CODE: str = #"
 import calcite.{LiveConversionEdit, STATUS_BAD_ARGUMENT, Uuid}
 import calcite.{LiveBeeEdit, LiveCreeperEdit}
 import calcite.conversions.{Conversion, ConversionTrack}
 import calcite.mob_timers.{BeeEdit, BeeTimers, CreeperFuse, FuseEdit, MobTimer}
+import calcite.hits.{Recovery, RecoveryEdit}
 
 struct Probe {
     pig: u64 = 0
@@ -29,6 +30,7 @@ struct Probe {
     boat: u64 = 0
     furnace: u64 = 0
     cow: u64 = 0
+    stand: u64 = 0
     zombie: u64 = 0
     husk: u64 = 0
     patient: u64 = 0
@@ -168,6 +170,55 @@ impl Timers {
     }
 }
 
+fn start_recovery(ctx: LiveCtx, who: Entity) ! AbiError {
+    let health = (try ctx.live_entity(who)).health
+    let edit = RecoveryEdit {
+        arrows: some(3), arrow_ticks: some(1), stingers: some(2), stinger_ticks: some(3),
+        damage_cooldown: some(17), last_hurt: some(2.5f32),
+    }
+    assert(try edit.apply(ctx, who))
+    assert(not (try edit.apply(ctx, who)))
+    assert(try (RecoveryEdit { arrows: some(2) }).apply(ctx, who))
+    let want = Recovery { arrows: 2, arrow_ticks: 1, stingers: 2, stinger_ticks: 3, damage_cooldown: 17, last_hurt: 2.5f32 }
+    assert((try Recovery.live(ctx, who)) == want)
+    assert((try ctx.live_entity(who)).health == health)
+}
+
+// Call the host directly so a bad field reaches it beside a valid change.
+fn bad_patches(ctx: LiveCtx, who: Entity) ! AbiError {
+    let before = try Recovery.live(ctx, who)
+    for patch in [
+        RecoveryPatch {}, RecoveryPatch { fields: 65, arrows: 7 },
+        RecoveryPatch { fields: 1, arrows: 7, stingers: 1 },
+        RecoveryPatch { fields: 5, arrows: 7, stingers: 31 },
+        RecoveryPatch { fields: 17, arrows: 7, damage_cooldown: -1 },
+        RecoveryPatch { fields: 33, arrows: 7, last_hurt: f32.NAN },
+        RecoveryPatch { fields: 33, arrows: 7, last_hurt: f32.INFINITY },
+    ] {
+        let err(e) = ctx.live_entity_recovery_edit(who, patch) else panic("accepted bad recovery patch")
+        assert(e.code == STATUS_BAD_ARGUMENT and (try Recovery.live(ctx, who)) == before)
+    }
+}
+
+fn no_recovery(ctx: LiveCtx, who: Entity, code: i32) {
+    let err(read) = Recovery.live(ctx, who) else panic("read recovery")
+    let err(write) = (RecoveryEdit { arrows: some(1) }).apply(ctx, who) else panic("edited recovery")
+    assert(read.code == code and write.code == code)
+}
+
+fn repeat_hit(ctx: LiveCtx, cow: Entity) ! AbiError {
+    let health = (try ctx.live_entity(cow)).health
+    assert(not (try ctx.live_entity_hurt(cow, "generic", 2.5f32, none, none)))
+    assert((try ctx.live_entity(cow)).health == health)
+    assert(try ctx.live_entity_hurt(cow, "generic", 4.5f32, none, none))
+    assert((try ctx.live_entity(cow)).health == health - 2.0f32)
+    let hit = try Recovery.live(ctx, cow)
+    assert(hit.damage_cooldown == 14 and hit.last_hurt == 4.5f32)
+    try ctx.live_entity_set(cow, LIVE_FIELD_DAMAGE_COOLDOWN, 0.0)
+    let ready = try Recovery.live(ctx, cow)
+    assert(ready.damage_cooldown == 0 and ready.last_hurt == hit.last_hurt)
+}
+
 impl Probe {
     fn conversions(self, ctx: LiveCtx, start: bool) ! AbiError {
         let husk = Entity { raw: self.husk }
@@ -254,6 +305,8 @@ impl Probe {
             self.boat = (try put(ctx, world, "oak_boat", 9.5, 3.5, "\{\}")).raw
             self.furnace = (try put(ctx, world, "furnace_minecart", 12.5, 3.5, "\{\}")).raw
             self.cow = (try put(ctx, world, "cow", 8.5, 6.5, "\{NoAI:1b,Silent:1b,leash:[I;8,-60,8]\}")).raw
+            let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "armor_stand")
+            self.stand = (try ctx.live_entity_spawn(world, kind, Location { x: 12.5, y: -60.0, z: 8.5 }, [])).raw
             say(ctx, "wolf {(try ctx.live_entity(Entity { raw: self.wolf })).id}, boat {(try ctx.live_entity(Entity { raw: self.boat })).id}")
         } else if n == 1 {
             field(ctx, pig, "gliding", LIVE_FIELD_GLIDING, 1.0)
@@ -346,6 +399,32 @@ impl Probe {
             self.hold = 100
         } else if n == 15 {
             field(ctx, me, "unseen", LIVE_FIELD_UNSEEN, 1.0)
+        } else if n == 16 {
+            for who in [me, Entity { raw: self.cow }, Entity { raw: self.stand }] {
+                try start_recovery(ctx, who)
+            }
+            try bad_patches(ctx, me)
+            no_recovery(ctx, furnace, STATUS_BAD_ARGUMENT)
+            say(ctx, "recovery set")
+        } else if n == 17 or n == 18 {
+            let cow = Entity { raw: self.cow }
+            let stand = Entity { raw: self.stand }
+            // The first tick frees an arrow. Two ticks later the next arrow has
+            // counted down twice from 20 * (30 - 1) and the first stinger comes out.
+            let want = if n == 17 {
+                Recovery { arrows: 1, arrow_ticks: 0, stingers: 2, stinger_ticks: 2, damage_cooldown: 16, last_hurt: 2.5f32 }
+            } else {
+                Recovery { arrows: 1, arrow_ticks: 578, stingers: 1, stinger_ticks: 0, damage_cooldown: 14, last_hurt: 2.5f32 }
+            }
+            for who in [me, cow, stand] {
+                assert((try Recovery.live(ctx, who)) == want, "recovery at step {n} for {who.raw}")
+            }
+            if n == 18 {
+                try repeat_hit(ctx, cow)
+                try ctx.live_entity_remove(stand, LIVE_REMOVE_DISCARD)
+                no_recovery(ctx, stand, STATUS_STALE_HANDLE)
+            }
+            say(ctx, "recovery {n}")
         } else if n == 27 {
             let still: str = "\{NoAI:1b,Silent:1b,Invulnerable:1b,PersistenceRequired:1b\}"
             self.husk = (try put(ctx, world, "husk", 3.5, 13.5, still)).raw
@@ -399,7 +478,7 @@ fn target(rig: Rig, id: i32) -> String {
 
 pub fn main() {
     if variable("CALCITE_LIVE_FIELDS") == none {
-        let built = live_fixture("fields", ID, probe(IMPORTS, CODE), "\"live\", \"registries\"", api: "1.167") else return
+        let built = live_fixture("fields", ID, probe(IMPORTS, CODE), "\"live\", \"registries\"", api: "1.177") else return
         run_child("plugin_live_fields", "CALCITE_LIVE_FIELDS", built)
         println("ok")
         return
@@ -429,6 +508,11 @@ pub fn main() {
     rig.tick_n(1)
     got.push("wolf {looks(mut rig, steve, wolf)}")
     got.push("boat {step(mut rig, steve, 3)}")
+
+    says(mut rig, steve, 16, ["recovery set"])
+    says(mut rig, steve, 17, ["recovery 17"])
+    rig.tick_n(1)
+    says(mut rig, steve, 18, ["recovery 18"])
 
     got.push("me {step(mut rig, steve, 4)}")
     rig.tick_n(20)

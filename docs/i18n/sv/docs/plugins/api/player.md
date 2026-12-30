@@ -1692,3 +1692,297 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | Framstegets id. Namnrymden är som standard `minecraft`. |
 
 Resultat: `bytes`. En sammansatt NBT-tagg utan namn med strängen `id`, byteflaggan `done` och listan `criteria`. Varje kriterium är en sammansatt tagg med strängen `name` och, om spelaren har det, long-värdet `obtained` i millisekunder sedan 1970 UTC. Spelet sparar hela sekunder, så millisekunderna är borta när läget har laddats på nytt. Senare versioner kan lägga till fält.
+
+## player_counters
+
+Läser det som servern räknar för en spelare: attackstyrka, inaktiv tid, upplockning av erfarenhet, utmattning från hunger och varningar från sculkskrikare. Ändringar syns när händelsen eller steget de gjordes i är över.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.177 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_counters(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+
+Resultat: [`layout:PlayerCounters`](types.md#playercounters). Räknarna nu.
+
+## player_counters_edit
+
+Ändrar valda räknare för en spelare efter ett lyckat anrop, alla eller inga, så snart händelsen eller steget är över. Inget skickas till klienten, vars attackmätare räknar själv.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 632 | 1.177 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_counters_edit(uint64_t ctx, uint64_t player, const uint8_t* edit_ptr, size_t edit_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `edit` | [`layout:PlayerCountersEdit`](types.md#playercountersedit) | Ändringarna. |
+
+Returnerar 0 vid framgång.
+
+## player_set_last_death
+
+Sätter platsen där en spelare senast dog, eller glömmer den, efter ett lyckat anrop. Klienten får veta det nästa gång spelaren ansluter, återuppstår eller byter värld, och därefter pekar en tillbakahittande kompass dit.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 633 | 1.177 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_last_death(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `world` | [`handle:world`](README.md#handles) | Världen, som måste vara laddad nu, eller 0 för att glömma platsen. Kan vara nollhandtaget. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blocket, med Y från -2048 till 2047. Bara nollor för att glömma platsen. |
+
+Returnerar 0 vid framgång.
+
+## player_food_rates
+
+Läser hur ofta mat läker en spelare och hunger skadar spelaren, inklusive det som det här anropet och tidigare hanterare har satt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 634 | 1.177 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_food_rates(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+
+Resultat: [`layout:FoodRates`](types.md#foodrates). Värdena nu.
+
+## player_set_food_rates
+
+Sätter hur ofta mat läker en spelare och hunger skadar spelaren efter ett lyckat anrop, alla tre värdena samtidigt och inte för någon annan. Läsningar ger dem direkt, och de börjar gälla så snart händelsen eller steget är över. De finns kvar tills spelaren dör eller lämnar, eller till en hot restart, och sparas inte.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 635 | 1.177 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_food_rates(uint64_t ctx, uint64_t player, const uint8_t* rates_ptr, size_t rates_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `rates` | [`layout:FoodRates`](types.md#foodrates) | Värdena. |
+
+Returnerar 0 vid framgång.
+
+## player_set_view
+
+Anger vad en spelares klient får veta om en annan spelare eller en entitet, efter ett lyckat anrop. Bara klienten ändras. Alla andra ser fortfarande målet, och det rör sig, kolliderar, slår och blir slaget som förut. Varje plugin har sin egen vy av ett mål och spelaren får den som visar minst. Målet visas därför igen när ingen plugin håller tillbaka det. Medan det är dolt kommer inget som en plugin visar för det fram, och klienten kan inte göra något med det via dess ID. En vy varar tills pluginen anger en annan, stoppas eller laddas om, tills någon av spelarna lämnar, eller tills entiteten är borta eller har laddats ur. Att ange en vy av spelaren själv ger `bad_argument`. Det gör även `unlisted` för en entitet. En entitet måste vara i den här regionen, medan en annan spelare kan vara var som helst. En plugin kan hålla tillbaka upp till 1024 mål från en spelare, och ett till ger `budget_exceeded`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.177 | region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t view);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren vars klient det är, i den här regionen. |
+| `target` | `u64` | Handtaget för en spelare eller en entitet. |
+| `view` | [`enum:PlayerView`](types.md#playerview) | `shown` avslutar den här pluginens vy. Ett värde som den här servern inte har ger `bad_argument`. |
+
+Returnerar 0 vid framgång.
+
+## player_view
+
+Läser vad pluginerna gör ett mål till för en spelare, med det som det här anropet har angett. Anropet säger inte om målet är tillräckligt nära för att synas. En spelare som inte står i tab-listan på grund av ett `tab_list`-objekt räknas som `unlisted`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.177 | region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren vars klient det är, i den här regionen. |
+| `target` | `u64` | Handtaget för en spelare eller en entitet, som för `player_set_view`. |
+
+Resultat: `u32`. Det `PlayerView` som spelaren får i bit 0 till 7 och den här pluginens eget i bit 8 till 15. Bortse från övriga bitar.
+
+## player_set_list_order
+
+Anger var en spelare står i allas tab-lista, efter ett lyckat anrop. Högre tal kommer först och alla börjar på 0. Det varar tills det anges igen, spelaren lämnar, eller pluginen stoppas eller laddas om. Anger två plugins det gäller det sista.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 647 | 1.177 | region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_set_list_order(uint64_t ctx, uint64_t player, int32_t order);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `order` | `i32` | Ordningen, minst 0. 0 avslutar också den här pluginens ordning. |
+
+Returnerar 0 vid framgång.
+
+## player_list_order
+
+Läser en spelares ordning i tab-listan, med det som det här anropet har angett.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 648 | 1.177 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_list_order(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+
+Resultat: `i32`. Ordningen, 0 om ingen plugin har angett en annan.
+
+## player_show_blocks
+
+Visar en spelare andra block i stället för de verkliga, en gång. Inget ändras för servern eller någon annan. Varje block ligger kvar tills spelarens klient får det skickat nästa gång, som när det ändras, spelaren använder det, dess chunk skickas igen eller spelaren står på det utan att något egentligen finns där. Att ta sönder ett där inget egentligen finns tar bara bort det en kort stund. Ett falskt blockobjekt på samma plats ligger kvar överst. Utelämnar block över eller under världen och i chunkar som klienten inte har. Ger `bad_argument` för fler än 4096 block, byte som inte är hela rader, ett tillstånd som inte finns eller en position utanför det tillåtna koordinatområdet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 649 | 1.177 | region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_show_blocks(uint64_t ctx, uint64_t player, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `blocks` | `bytes` | En rad på 16 byte för varje block, i little-endian: X, Y och Z som `i32`, sedan blocktillståndet som en `u32`, eller 0xFFFFFFFF för det spelaren skulle se där utan det här anropet. Av två rader för samma plats gäller den senare. |
+
+Returnerar 0 vid framgång.
+
+## player_show_block_entity
+
+Visar en spelare andra data i en blockentitet, en gång, som texten på en skylt. En klient ignorerar dem om de inte passar blocket den har där, så visa blocket först. Bara de fält som klienter normalt får skickas. Datan ligger kvar tills klienten får andra data eller ett annat block där, eller spelaren tar sönder det. Den utelämnas där ett block från `player_show_blocks` skulle utelämnas, och där ett falskt blockobjekt finns. Ger `bad_argument` för en typ som klienter inte får något av, som en kista, eller en position utanför det tillåtna koordinatområdet, och `bad_layout` för byte som inte är en enda NBT-tagg.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.177 | region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_show_block_entity(uint64_t ctx, uint64_t player, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Var blocket är, i spelarens värld. |
+| `nbt` | `bytes` | Datan som en NBT-compound, som `block_entity_nbt_read` ger den. Dess `id` är typen. |
+
+Returnerar 0 vid framgång.
+
+## player_show_destroy_progress
+
+Visar en spelare sprickor i ett block, en gång, som om något höll på att ta sönder det. En klient tar bort dem efter 20 sekunder om den inte får dem igen, och visar dem i ett block åt gången för varje entitet som tar sönder och varje tal. Gör inget över eller under världen eller i en chunk som klienten inte har. Ger `bad_argument` för ett framskridande utanför -1 till 9 eller en position utanför det tillåtna koordinatområdet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.177 | region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_show_destroy_progress(uint64_t ctx, uint64_t player, uint64_t breaker, int32_t number, const uint8_t* pos_ptr, size_t pos_len, int32_t progress);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren, i den här regionen. |
+| `breaker` | [`handle:entity`](README.md#handles) | Vem som ser ut att ta sönder det, i den här regionen, eller null för att gå efter `number`. Kan vara nollhandtaget. |
+| `number` | `i32` | Vems sprickorna är när det inte anges vem som tar sönder blocket: ett eget tal från pluginen under 0, eller en entitets nätverks-id. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Var blocket är, i spelarens värld. |
+| `progress` | `i32` | 0 till 9, eller -1 för att ta bort dem. |
+
+Returnerar 0 vid framgång.
+
+## player_show_equipment
+
+Visar en spelare annan utrustning på en levande entitet, en gång. Entiteten behåller det den har. En plats visas så tills det som verkligen finns där ändras eller spelarens klient tappar entiteten ur sikte. Gör inget om klienten inte har entiteten. Ger `bad_argument` för en entitet som inte är levande, en okänd plats eller en stack som inte går att läsa, `bad_layout` för byte som inte är en enda NBT-tagg, `stale_handle` för en mottagare som har lämnat eller är död, och `out_of_region` om entiteten eller mottagaren är utanför regionen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.177 | region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_show_equipment(uint64_t ctx, uint64_t player, uint64_t entity, const uint8_t* equipment_ptr, size_t equipment_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Mottagaren, i den här regionen. |
+| `entity` | [`handle:entity`](README.md#handles) | Vems utrustning det är, i den här regionen. Det kan vara mottagaren själv. |
+| `equipment` | `bytes` | En compound med stackar som `item_make` ger dem, efter plats: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` och `saddle`. En tom compound visar platsen som tom, och en utelämnad plats förblir som den är. Helt utan platser visas det entiteten verkligen har igen. |
+
+Returnerar 0 vid framgång.
+
+## player_show_effect
+
+Visar en spelare en effekt på en levande entitet, en gång, utan att ge entiteten den. En klient tar inte bort en effekt när dess tid är slut, så visa den som borta när du är klar. Gör inget om klienten inte har entiteten. Ger `bad_argument` för en entitet som inte är levande eller ett tal utanför sitt intervall, `bad_handle` för något som inte är en effekt, `stale_handle` för en mottagare som har lämnat eller är död, och `out_of_region` om entiteten eller mottagaren är utanför regionen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.177 | region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_show_effect(uint64_t ctx, uint64_t player, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Mottagaren, i den här regionen. |
+| `entity` | [`handle:entity`](README.md#handles) | Vem som ser ut att ha den, i den här regionen. Det kan vara mottagaren själv. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | Effekten. |
+| `duration` | `i32` | Tickar, minst 1, -1 för oändligt eller 0 för att visa den som borta. |
+| `amplifier` | `i32` | Nivån minus ett, från 0 till 255. |
+| `flags` | `u32` | Bitar: 1 omgivande, 2 visa partiklar, 4 visa ikon. Inga andra bitar. |
+
+Returnerar 0 vid framgång.
+
+## player_show_entity_event
+
+Spelar upp en entitets händelse för en spelare, en gång, som 35 för en totem som används. Inget händer på servern. Gör inget om klienten inte har entiteten. Ger `bad_argument` för ett tal över 127, för 21 på något annat än en väktare och för 63 på något annat än en sniffare, eftersom klienten då tappar anslutningen, `stale_handle` för en mottagare som har lämnat eller är död, och `out_of_region` om entiteten eller mottagaren är utanför regionen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.177 | region, server, live | `virtual` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_show_entity_event(uint64_t ctx, uint64_t player, uint64_t entity, uint32_t event);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Mottagaren, i den här regionen. |
+| `entity` | [`handle:entity`](README.md#handles) | Vems händelse det är, i den här regionen. Det kan vara mottagaren själv. |
+| `event` | `u32` | Händelsens nummer, 0 till 127. |
+
+Returnerar 0 vid framgång.

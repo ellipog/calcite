@@ -1237,6 +1237,40 @@ Block entity and chunk data calls require an ordinary region call and a full chu
 
 For column heights, pass `some(HEIGHTMAP_WORLD_SURFACE)` as the last argument to `capture`. This adds 256 reads. `top_y(x, z)` gives the Y one above the highest matching block, or `none` without a map or outside the chunk.
 
+### Loaded chunks and block entities
+
+In `RegionCtx` or `ServerCtx`, use `ctx.loaded_chunks_in(world, min_x, min_z, max_x, max_z)` to list fully loaded chunks. Pass chunk coordinates from -134217728 to 134217727, minimum first. Both corners count toward the limit of 1024 chunks. The calling region must own the whole rectangle, including unloaded chunks.
+
+Only `ServerCtx` with `whole_world` can call `ctx.world_loaded_chunks(world)` and `ctx.world_loaded_counts(world)`. Both allow up to 65536 chunks. The count covers up to 262144 block entities and returns `chunks`, `block_entities`, `pending`, `tickers` and `eligible`. An eligible ticker can still be asleep.
+
+Decode either list with `LoadedChunks.read(bytes)` from `calcite.loaded_chunks`. Each row in `.chunks` has `.x`, `.z` and `.inhabited_ticks`. Check `.block_ticking()`, `.entity_ticking()`, `.paused()`, `.entities_ready()`, `.forced()` or `.may_have_block_entities()` before looking closer.
+
+In either scope, `ctx.chunk_block_entities(chunk)` returns positions and types without inventories, up to 1048576 bytes. These calls never load chunks or activate pending entries.
+
+Look up the hoppers in a loaded chunk and preview the tool on the first one. The stack and the block stay unchanged.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.loaded_chunks.{ChunkBlockEntities}
+import calcite.mining.{Mining}
+
+fn hopper_positions(ctx: RegionCtx, world: World, x: i32, z: i32) -> List<BlockPos> ! AbiError {
+    let chunk = try ctx.chunk_at(world, x, z)
+    let bytes = try ctx.chunk_block_entities(chunk)
+    let snapshot = try ChunkBlockEntities.read(bytes)
+    return snapshot.positions(String("minecraft:hopper"))
+}
+
+pub fn preview_hopper(ctx: RegionCtx, world: World, x: i32, z: i32, stack: List<u8>) -> Mining? ! AbiError {
+    let hoppers = try hopper_positions(ctx, world, x, z)
+    if hoppers.is_empty() { return none }
+    let state = try ctx.block_get(world, hoppers[0])
+    return some(try Mining.preview(ctx, stack, state))
+}
+```
+
+Each row in `.entries` has `.pos`, `.kind`, `.pending()`, `.has_ticker()` and `.eligible()`. For NBT, call `ctx.block_entity_nbt_read(world, pos)` only when needed. Wait until a pending entry is active before reading its NBT.
+
 ## Mirror and rotate a selection
 
 `blocks_transform(box, states, mirror, rotation)` takes the bytes `blocks_read` gave for a box, mirrors them, then turns them, and gives back bytes for `blocks_write`. Stairs, doors and the like turn with the box, as vanilla's structures do. It changes no blocks. Block entities and entities aren't in the bytes, so a chest comes out empty.

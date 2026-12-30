@@ -31,6 +31,7 @@ import world.body.{clamp_pitch}
 import world.brain.{BrainEdit}
 import world.clip.{clip_collider_fluids, clip_collider_misses}
 import world.collision.{Aabb, CollisionBlocks, PathCalls, PathSubject}
+import world.living_view.{LivingView}
 import world.entity_facts.{PATH_DAMAGING_IN_NEIGHBOR, PATH_FIRE_IN_NEIGHBOR, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER}
 import world.living.{Living, LivingFacts}
 import world.movement.{MovementStates, Mover}
@@ -183,6 +184,8 @@ impl SentLog {
 /// farther than.
 pub struct Walker {
     pub path_mob: (i32, u32)? = none
+    /// The mob as a plugin that hears its searches sees it, none where none does (D3047).
+    pub asked: LivingView? = none
     pub x: f64
     pub y: f64
     pub z: f64
@@ -367,6 +370,12 @@ fn path_claim<B: CollisionBlocks>(blocks: B, w: Walker, count: usize) -> (dyn Pa
     let ops = calls.ops(kind) & (if count == 1 { 3u32 } else { 1u32 })
     if ops == 0 { return none }
     return some((calls, PathSubject { here: here, id: id, kind: kind, x: w.x, z: w.z }, ops))
+}
+
+/// Whether a plugin finds or prices the paths of a mob as `w` has it, so a search of its own isn't the one
+/// it would follow (D3047). `blocks` has the plugins' calls only in the mob's turn.
+pub fn paths_claimed<B: CollisionBlocks>(blocks: B, w: Walker) -> bool {
+    return blocks.has_path_calls() and path_claim(blocks, w, 1) != none
 }
 
 impl Navigation {
@@ -581,7 +590,7 @@ impl Navigation {
     /// diagonals mind the steps deep water adds. Nor does a mob many blocks big, scaled up, keep each of
     /// the reads its box takes.
     pub fn may_keep_searches<B: CollisionBlocks>(self, nf: NavFacts, blocks: B, w: Walker) -> bool {
-        if not self.ahead.is_empty() or blocks.has_path_calls() or nf.capture or self.home != none {
+        if not self.ahead.is_empty() or blocks.has_path_calls() or w.asked != none or nf.capture or self.home != none {
             return false
         }
         if self.flying or self.swimming or not (self.can_float or self.amphibious) {
@@ -598,6 +607,43 @@ impl Navigation {
         _ = blocks.asks_aside(was)
         return found
     }
+
+    /// The path `create_path` finds a mob as `w` has it to x, y, z from where it is, for what it finds
+    /// alone, as `search_within` does: the path it's on isn't taken for it, and no plugin's asked (D3047).
+    pub fn search_to<B: CollisionBlocks, R: RandomSource>(self, lf: LivingFacts, f: Facts, nf: NavFacts, m: MovementStates, blocks: B, cache: mut PathTypeCache, random: mut R, w: Walker, x: i32, y: i32, z: i32, reach: i32) -> Path? {
+        if w.y < f64(nf.min_y) or not self.can_update(w) {
+            return none
+        }
+        var ty = y
+        if not (self.amphibious or self.flying or self.swimming or self.below_surface) {
+            let was = blocks.asks_aside(true)
+            ty = surface_of(f, nf, blocks, x, y, z)
+            _ = blocks.asks_aside(was)
+        }
+        return self.search_within(lf, f, nf, m, blocks, mut cache, mut random, w, x, ty, z, reach, self.max_length(w))
+    }
+
+    /// Follows the path `search_to` finds at `speed`, where that still ends at `end`; whether it does.
+    /// Else it goes on as it was (D3047).
+    pub fn follow_to<B: CollisionBlocks + NavLevel, R: RandomSource>(mut self, lf: LivingFacts, f: Facts, nf: NavFacts, m: MovementStates, blocks: B, cache: mut PathTypeCache, random: mut R, w: Walker, goal: (i32, i32, i32), reach: i32, end: (i32, i32, i32), speed: f64) -> bool {
+        var found = self.search_to(lf, f, nf, m, blocks, mut cache, mut random, w, goal.0, goal.1, goal.2, reach) else return false
+        if found.nodes.is_empty() { return false }
+        let last = found.nodes[found.nodes.len() - 1]
+        if (last.x, last.y, last.z) != end { return false }
+        self.made += 1
+        found.id = self.made
+        self.target = some(found.target)
+        self.reach = reach
+        self.reset_stuck_timeout()
+        return self.move_along(lf, f, nf, blocks, w, some(found), speed)
+    }
+
+    /// How near its target its path is to come, how many nodes a search may visit with its
+    /// multiplier, how far its paths go and the speed it follows them at.
+    pub fn reach_of_path(self) -> i32 { return self.reach }
+    pub fn most_nodes(self) -> i32 { return floor(f64(f32.nearest(f64(self.max_visited)) * self.multiplier)) }
+    pub fn length_of_paths(self, w: Walker) -> f32 { return self.max_length(w) }
+    pub fn speed_of_paths(self) -> f64 { return self.speed_modifier }
 
     /// How many paths it has numbered, one for each search that found any.
     pub fn paths_made(self) -> i64 {
@@ -720,6 +766,16 @@ impl Navigation {
                         return self.path.copy()
                     }
                 }
+            }
+        }
+        // Plugins that hear of it can take goals away. With none left it looks for no path (D3047).
+        if let subject = w.asked {
+            let left = blocks.allowed_goals(subject, targets)
+            if left.is_empty() { return none }
+            if left.len() != targets.len() {
+                var told = w
+                told.asked = none
+                return self.create_paths(lf, f, nf, m, blocks, mut cache, mut random, told, left, reach, length)
             }
         }
         // `createPath`'s `PathNavigationRegion`, `maxPathLength + radiusOffset` around the mob's

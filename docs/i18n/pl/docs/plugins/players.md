@@ -220,6 +220,65 @@ Do obliczania poziomów i punktów doświadczenia służy moduł `calcite.experi
 
 Teleportacja wywołuje zdarzenie `"player_teleport"`. Pole `cause` wskazuje jej przyczynę. Może to być polecenie, enderperła, owoc refrenusu, portal lub wtyczka.
 
+## Liczniki i miejsce ostatniej śmierci {#counters-and-last-death}
+
+`player_counters(player)` odczytuje naraz wszystko, co serwer liczy dla gracza. `CounterEdit` z `calcite.player_counters` to zmienia. Oba wymagają API 1.177.
+
+| Pole | Co liczy | Na co można zmienić |
+| --- | --- | --- |
+| `idle_ms` | Milisekundy od ostatniej czynności gracza, liczone tak jak dla `player-idle-timeout`. | 0, przez `mark_active`. |
+| `attack_ticks`, `attack_period` | Ticki od chwili, gdy siła ataku zaczęła się liczyć od nowa, oraz ticki do pełnego ataku przy bieżącej szybkości ataku. `attack_strength(counters)` podaje, jaką część siły ma następny atak, od 0 do 1. | 0 ticków, przez `restart_attack`. |
+| `experience_cooldown` | Ticki do chwili, gdy gracz może zebrać następną kulę doświadczenia. | Wartość ujemna uniemożliwia zbieranie kul, dopóki jej nie zmienisz. Wraca do 0 po odrodzeniu (także po napisach końcowych), przy dołączeniu i po hot restarcie. |
+| `exhaustion` | Wyczerpanie z głodu. Powyżej 4 następny tick odejmuje 4 i zużywa punkt nasycenia, a gdy go brak, punkt głodu. | Od 0 do 40. |
+| `food_timer` | Ticki do następnego leczenia jedzeniem lub obrażeń z głodu. | Tylko do odczytu. |
+| `warning_level`, `since_warning`, `warning_cooldown` | Ostrzeżenia sculkowych wrzeszczydeł, ticki od ostatniego i ticki do chwili, gdy następne może się liczyć. Po 12 000 ticków bez ostrzeżenia poziom spada o 1. | Od 0 do 4 dla poziomu, co najmniej 0 dla ticków. `warn` dodaje ostrzeżenie tak jak wrzeszczydło. |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{CounterEdit, attack_strength}
+
+// In `player_attack_entity`, a parry costs the attacker their attack strength and leaves them hungrier.
+pub fn parried(ctx: RegionCtx, attacker: Player) -> bool ! AbiError {
+    let now = try ctx.player_counters(attacker)
+    if attack_strength(now) < 0.9f32 { return false }
+    let tired = (now.exhaustion + 2.0f32).min(40.0f32)
+    try CounterEdit { restart_attack: true, exhaustion: some(tired) }.apply(ctx, attacker)
+    return true
+}
+```
+
+Wywołuj `parried` w zdarzeniu `"player_attack_entity"`, które występuje przed uderzeniem. Przy `"entity_damage"` uderzenie już wyzerowało siłę ataku, więc `parried` zwraca `false`. Zmiana też następuje przed uderzeniem, więc `restart_attack` osłabia również to uderzenie.
+
+Zmiana wymaga `world_write`. Jeśli wywołanie się powiedzie, serwer wprowadza ją w całości po zakończeniu zdarzenia lub [kroku](worlds-and-blocks.md#when-blocks-are-set). Do tego czasu to samo wywołanie i kolejne funkcje obsługi nadal odczytują stare wartości, więc gdy dwie z nich zwiększają ten sam licznik, liczy się tylko ostatnia zmiana. Pusta zmiana lub wartość spoza zakresu kończy się błędem `bad_argument`. Gracz z innego regionu daje `out_of_region`, a gracz, który wyszedł albo zginął i nie ma go w żadnym świecie, daje `stale_handle`. Klient się o tym nie dowiaduje, a jego wskaźnik ataku liczy sam. Bez SDK te same zmiany przyjmuje `player_counters_edit` jako rekord z jednym bitem na każdą.
+
+`player_food_rates(player)` odczytuje, jak często jedzenie leczy gracza, a głód zadaje mu obrażenia. `player_set_food_rates(player, rates)` zmienia to tylko dla tego gracza.
+
+| Pole | Ticki między | Zwykle |
+| --- | --- | --- |
+| `saturated_heal_period` | Leczeniami przy poziomie głodu 20, dopóki zostało nasycenie. | 10 |
+| `heal_period` | Pozostałymi leczeniami, które wymagają poziomu głodu 18 lub więcej. | 80 |
+| `starve_period` | Obrażeniami przy poziomie głodu 0. | 80 |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{normal_food_rates}
+
+// Food heals someone resting at an inn twice as often, until they leave it.
+pub fn rest(ctx: RegionCtx, player: Player, resting: bool) ! AbiError {
+    var rates = normal_food_rates()
+    if resting { rates.heal_period = 40 }
+    try ctx.player_set_food_rates(player, rates)
+}
+```
+
+Zmiana wymaga `world_write`. Jeśli wywołanie się powiedzie, wszystkie trzy wartości zmieniają się razem po zakończeniu zdarzenia lub kroku. To samo wywołanie i kolejne funkcje obsługi od razu odczytują nowe wartości, więc odczytaj je najpierw, jeśli chcesz zmienić jedną i zachować pozostałe. Wartość poniżej 1 kończy się błędem `bad_argument` i niczego nie zmienia. To, co naliczył `food_timer`, zostaje, więc krótszy odstęp może minąć już w następnym ticku. Bez względu na to, jak krótki jest `starve_period`, głód rani gracza najwyżej co 10 ticków. Osobne leczenie na pokojowym poziomie trudności i zasada gry `natural_health_regeneration` działają jak dotąd.
+
+Wartości zostają, gdy gracz zmienia świat, opuszcza End lub wraca do konfiguracji oraz gdy wtyczka zostaje wyłączona. Po śmierci, przy dołączeniu i po hot restarcie gracz znów ma zwykłe wartości, które podaje `normal_food_rates()`. Nigdy nie są zapisywane.
+
+Aby ponownie ustawić te wartości lub ujemne `experience_cooldown`, użyj `"player_join"` i `"hot_restart_adopt"`. Zdarzenie `"player_respawn"` występuje, zanim powstanie nowy gracz, więc to, co tam ustawisz, kończy się błędem `stale_handle` albo przepada. Zamiast tego zaplanuj tam [zadanie dla gracza](tasks-and-messages.md#tasks) z `delay` równym 1.
+
+`player_set_last_death(player, world, pos)` zmienia zapisane w `PlayerHistory` miejsce ostatniej śmierci gracza. Przekaż `none` i `BlockPos {}`, aby je zapomnieć. Klient dowie się o tym, gdy gracz następnym razem dołączy, odrodzi się lub zmieni świat, i od tej pory kompas powrotny wskazuje to miejsce. Świat musi być wczytany, a Y mieścić się w zakresie od -2048 do 2047. Wymaga `world_write`.
+
 ## Blokowanie graczy {#player-bans}
 
 Te funkcje wymagają uprawnienia `moderation` i działają tylko w poleceniach oraz zaplanowanych funkcjach zwrotnych instancji globalnej. W innych przypadkach zwracają `wrong_phase`. Odczytują i zmieniają te same blokady co polecenia `/ban` i `/pardon`. Korzystają z UUID, więc gracz nie musi być na serwerze.
@@ -329,6 +388,45 @@ Od API 1.112 wtyczka z uprawnieniem `world_write` może zapewnić graczowi w swo
 
 Użyj klucza z przestrzeni nazw swojej wtyczki o długości do 128 bajtów. Ten sam klucz zastępuje regułę. Gracz może mieć naraz cztery reguły, licząc ze wszystkich wtyczek. Piąta zwraca `budget_exceeded`. Kolejne wersje mogą pozwolić na więcej. `player_ally_rules(player)` zwraca reguły wtyczki jako tag złożony NBT w formacie sieciowym, na przykład `{"camp:visit": {team: "keepers"}}`, z uwzględnieniem oczekujących zmian z tego wywołania. Kolejne wersje mogą dodać pola. `player_remove_ally_rule(player, key)` usuwa jedną regułę. Nieudane wywołanie odrzuca własne zmiany. Reguły wygasają po rozłączeniu gracza, zatrzymaniu lub przeładowaniu wtyczki albo ponownym uruchomieniu serwera.
 
+## Ukrywanie graczy i bytów {#hiding-players-and-entities}
+
+Od wersji API 1.177 wtyczka może ustalić, co klient jednego gracza pokazuje z innego gracza lub bytu. Nic innego się nie zmienia. Ukryty gracz nadal się porusza, zderza, uderza i jest uderzany, a polecenia i selektory nadal go znajdują.
+
+| Wywołanie | Działanie | Błędy |
+| --- | --- | --- |
+| `player_set_view(player, target, view)` | Ustawia `PlayerView` dla uchwytu gracza lub bytu. `hidden` nie pokazuje niczego, a gracza nie ma też na liście pod klawiszem Tab ani na pasku lokalizatora. `unlisted` tylko usuwa gracza z listy pod klawiszem Tab. `shown` kończy widok tej wtyczki. Wymaga `virtual`. | `bad_argument` dla samego gracza lub dla `unlisted` z bytem. `out_of_region`, gdy gracza lub bytu nie ma w tym regionie. `budget_exceeded` powyżej 1024 celów. |
+| `player_view(player, target)` | Odczytuje widok, który dostaje gracz, w bitach od 0 do 7, a widok tej wtyczki w bitach od 8 do 15. Wymaga `virtual`. | `out_of_region`. `stale_handle`. |
+| `player_set_list_order(player, order)` | Umieszcza gracza na danym miejscu listy pod klawiszem Tab u wszystkich. Wyższe liczby są pierwsze, a każdy zaczyna od 0. Wymaga `virtual`. | `bad_argument` poniżej 0. `out_of_region`. |
+| `player_list_order(player)` | Odczytuje to miejsce. | `out_of_region`. `stale_handle`. |
+
+`calcite.visibility` opakowuje te wywołania. Ta funkcja ukrywa kogoś lub znów go pokazuje i zwraca, czy obserwator może go teraz widzieć:
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.visibility.{hide_player, show_player, view_of_player}
+
+pub fn toggle(ctx: RegionCtx, viewer: Player, other: Player) -> bool ! AbiError {
+    if (try view_of_player(ctx, viewer, other)).can_see() {
+        try hide_player(ctx, viewer, other)
+    } else {
+        try show_player(ctx, viewer, other)
+    }
+    return (try view_of_player(ctx, viewer, other)).can_see()
+}
+```
+
+W `calcite.visibility` funkcje `hide_player` i `show_player` zmieniają widoczność w świecie. `unlist_player` i `list_player` niezależnie sterują listą graczy. Przy obu ograniczeniach `ours` ma wartość `HiddenUnlisted`, a klient widzi `Hidden`. Ponowne pokazanie gracza nie przywraca go na listę.
+
+Każda wtyczka ma własny widok, a gracz dostaje ten, który pokazuje najmniej. Jeśli zakończysz swój, ktoś pozostaje ukryty, dopóki ukrywa go inna wtyczka. Obiekt `HiddenPlayers` też się liczy i usuwa gracza z listy pod klawiszem Tab niezależnie od widoku. Odczyt uwzględnia to, co ustawiło to samo wywołanie.
+
+Ukrywanie ma pierwszeństwo przed [jednorazowym pokazywaniem](virtual-objects.md#showing-something-once). Dopóki gracz lub byt jest ukryty, wyposażenie, efekty, zdarzenia i pęknięcia, które pokazuje dla niego dowolna wtyczka, nie docierają do obserwatora, a klient obserwatora nie może nic z nim zrobić za pomocą jego ID. Po ponownym pokazaniu obserwator dostaje go takiego, jaki jest w tym momencie.
+
+Obserwator musi być w regionie, który wywołuje funkcję, tak samo jak byt. Inny gracz może być gdziekolwiek. Aby ukryć kogoś przed wszystkimi, ustaw to dla każdego obserwatora z regionu, w którym się znajduje.
+
+Widok kończy się, gdy wtyczka zostanie zatrzymana lub przeładowana, gdy któryś z graczy wyjdzie albo gdy byt zniknie lub zostanie wyładowany. Hot restart także znów pokazuje wszystkich. Kto dołącza, jest widoczny, dopóki wtyczka go nie ukryje, więc ukryj go ponownie w `"player_join"`. To, na czym jedzie obserwator, pozostaje widoczne, dopóki nie zsiądzie.
+
+To, co ukryty gracz pisze na czacie, nadal dociera, ale bez jego podpisanego profilu. Jego dźwięki, cząsteczki, pociski, zmiany bloków i znaczniki na wspólnych mapach nadal można zauważyć. Nie polegaj na samym ukrywaniu, aby dochować tajemnicy.
+
 ## Tytuły, jedzenie i książki {#titles-food-and-books}
 
 Te funkcje wymagają manifestu z wersją API 1.1 i działają na graczach w regionie, z którego pochodzi wywołanie.
@@ -414,5 +512,31 @@ Skórka przypisana do konta pozostaje bez zmian. Warstwa znika po rozłączeniu 
 Funkcja `kit.player_head(ctx, player)` zwraca głowę gracza jako stos przedmiotów w formacie NBT. Głowa ma tę samą skórkę, którą widzą inni gracze.
 
 W [instancji live](live-instance.md#players) te funkcje działają dla każdego gracza, a zmiany wprowadzane przez `live_player` i inne funkcje są widoczne od razu.
+
+## Tekstury i głowy {#textures-and-heads}
+
+`ProfileTextures` z `calcite.profiles` odczytuje skórkę, pelerynę i elytry z listy właściwości profilu, np. z `PlayerProfile`. Zmień pola i zapisz je z powrotem przez `write`. Inne właściwości pozostają bez zmian. `read` zgłasza `bad_layout`, jeśli tekstury są nieprawidłowe.
+
+`Texture` to skrót, pod którym tekstura znajduje się na serwerze tekstur gry, czyli od 40 do 64 cyfr szesnastkowych z małymi literami. `Texture.at` przyjmuje cały adres i odrzuca każdy inny serwer. Nic nie jest pobierane, więc skrót bez tekstury pozostaje niezauważony.
+
+Podpis dotyczy tylko tekstur, z którymi przyszedł. Po zmianie `write` tworzy właściwość bez podpisu i czasu. Klienci pokazują wtedy na graczu domyślną skórkę, a głowy nie potrzebują podpisu. Te same tekstury pozostawiają właściwość bez zmian. Serwer przekazuje podpisy bez sprawdzania, więc sama obecność podpisu niczego nie dowodzi.
+
+`HeadProfile` to profil głowy gracza. `of_item` odczytuje go ze stosu, a `put_on` ustawia, także z tym, co dodaje paczka zasobów. Jeśli zawiera tylko nazwę lub identyfikator, gra sama wyszukuje gracza. Tak powstaje głowa ze skrótu:
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{new_item}
+import calcite.profiles.{HeadProfile, ProfileTextures, Skin, Texture}
+
+fn trophy(ctx: RegionCtx, hash: String) -> List<u8> ! AbiError {
+    var head = HeadProfile {}
+    ProfileTextures { skin: some(Skin { texture: try Texture.of(hash) }) }.write(mut head.properties)
+    var item = try new_item("player_head")
+    try head.put_on(mut item)
+    return try item.build(ctx)
+}
+```
+
+`text()` zwraca głowę do wiersza tekstu, a `item_hover(ctx, item)` zdarzenie `hover_event`, które pokazuje stos. `visible_skin(ctx, player)` odczytuje widoczną dla innych skórkę jako właściwość, a `skin()` zamienia właściwość na bajty dla `player_set_skin`.
 
 Zobacz też [opis funkcji API dla graczy](api/player.md).

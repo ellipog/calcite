@@ -341,6 +341,55 @@ Der Text über dem Kopf ist `name`, nicht `CustomName`. Möchtest du ihn einfär
 
 Clients zeigen nur Skins an, die Mojang signiert hat. Gib deshalb auch die `signature` an. Ohne sie erscheint der Standardskin.
 
+## Etwas einmalig zeigen {#showing-something-once}
+
+Sechs Aufrufe ändern, was ein einzelner Spieler sieht. Danach musst du nichts ausblenden oder löschen. Die Welt, die Entität und die Ansicht aller anderen bleiben, wie sie sind. Auch dafür braucht dein Plugin die Berechtigung `virtual`.
+
+| Aufruf | Zeigt | Dauer |
+| --- | --- | --- |
+| `player_show_blocks` | Bis zu 4096 andere Blöcke. | Bis der Client den Block erneut erhält. |
+| `player_show_block_entity` | Andere Daten in einer Blockentität, etwa den Text eines Schilds. | Bis der Client dort andere Daten oder einen anderen Block erhält oder der Spieler den Block abbaut. |
+| `player_show_destroy_progress` | Risse in einem Block. | Bis du sie entfernst oder 20 Sekunden vergangen sind. |
+| `player_show_equipment` | Andere Ausrüstung an einem Spieler, Mob oder Rüstungsständer. | Bis sich der tatsächliche Inhalt des Slots ändert oder der Client die Entität aus den Augen verliert. |
+| `player_show_effect` | Einen Statuseffekt an einer lebenden Entität. | Bis du ihn als verschwunden zeigst. |
+| `player_show_entity_event` | Ein Ereignis einer Entität, etwa ein benutztes Totem. | Bis es abgespielt ist. |
+
+Der Server merkt sich nicht, was er gezeigt hat. Er sendet einen Block erneut, wenn sich der Block ändert, sein Chunk erneut gesendet wird oder der Spieler ihn benutzt. Dasselbe geschieht, sobald der Spieler darauf steht, obwohl dort in Wirklichkeit nichts ist. Ein so gezeigter Boden verschwindet also unter ihm. Einen gezeigten Block, an dessen Stelle in Wirklichkeit nichts ist, wird man durch Abbauen nicht los, weil der Client ihn wiederherstellt. Was bleiben soll, zeigst du als [virtuellen Block](#fake-blocks) oder [virtuelle Entität](#fake-entities-and-holograms).
+
+`calcite.illusions` stellt die Angaben für die Aufrufe zusammen und macht das Gezeigte rückgängig. Im Beispiel zerbricht die Waffe eines Bosses an einem Block, den nur `viewer` sieht, bis `mend` wieder zeigt, was wirklich da ist:
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, Player, RegionCtx}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, break_event, crack_stage, restore_gear}
+
+fn shatter(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos, state: u32) ! AbiError {
+    var block = ShownBlocks {}
+    block.put(at, state)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, try crack_stage(0.5f32))
+    var gear = ShownGear {}
+    try gear.wear(Slot.MainHand, [])
+    try gear.send(ctx, viewer, boss)
+    try ctx.player_show_entity_event(viewer, boss, break_event(Slot.MainHand))
+}
+
+fn mend(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos) ! AbiError {
+    var block = ShownBlocks {}
+    block.restore(at)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, -1)
+    try restore_gear(ctx, viewer, boss)
+}
+```
+
+Was der Client nicht hat, wird ohne Fehler ausgelassen: Blöcke in Chunks, die er nicht erhalten hat, und Entitäten, die für ihn zu weit entfernt oder [ausgeblendet](players.md#hiding-players-and-entities) sind. Außerdem gilt:
+
+- Ein Effekt, den ein Spieler an sich selbst sieht, wirkt auf seinen eigenen Client. Schwebekraft hebt ihn an, und der Server wirft ihn wegen Fliegens aus dem Spiel.
+- Ein Client beendet einen Effekt nie von selbst. `hide_effect` zeigt ihn als verschwunden, und `restore_effect` zeigt Spielern, was sie tatsächlich haben.
+- Risse gehören zu der Entität, die sie verursacht, und erscheinen immer nur in einem Block. Für Risse ohne Verursacher übergibst du statt der Entität eine Zahl unter 0. Diese Zahlen teilen sich alle Plugins.
+- Eine Live-Instanz kann die ersten drei Aufrufe nutzen und gibt für Risse eine Zahl an. Die übrigen suchen eine Entität in einer Region und schlagen dort mit `unsupported` fehl.
+
 ## Neuladen und Neustarts {#reloads-and-restarts}
 
 Sobald die neue Version des Plugins geladen ist, entfernt der Server die Objekte der alten Version bei allen Spielern. Die alten Handles sind dann ungültig. Schlägt das Neuladen fehl, behält die alte Version ihre Objekte. Wird ein Plugin entladen oder nach einem Fehler deaktiviert, werden seine Objekte entfernt.

@@ -355,6 +355,7 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 | `live_entity_by_uuid`、`live_entity_numbered` | UUID で、またはクライアントのパケットが示すネットワーク ID で 1 体を見つけます。 |
 | `live_player_hook`, `live_hook_pull` | プレイヤーの釣り針を探し、糸を巻き取らずに引きます。何も掛かっていない場合は false を返します。 |
 | `live_hook_retrieve` | 手 0 または 1 の釣竿で今回の針を回収します。釣果を処理し、耐久値の消費量を返します。必要なら自分で耐久値を減らしてください。新たに針を投げることはありません。音は鳴りません。 |
+| `live_hook_state`, `live_hook_timer_set`, `live_hook_restart`, `live_hook_edit` | キャストを読み取る、魚が来るまで、食いつくまで、または逃げるまでの時間を変える、魚を待つところからやり直す、またはその後の待ち時間を引く範囲を選びます。[釣竿のキャスト](entities.md#fishing-casts)を参照してください。 |
 | `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | 飛び道具を読み取る、矢を直接変更する、または対象候補を調べます。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
@@ -528,6 +529,7 @@ pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError
 | `live_fluid_info` | あるワールドでの液体の性質。`calcite.fluids.FluidInfo` として、翻訳キー、ブロック、バケツ、流れ方、物理を返します。 |
 | `live_craft` | クラフトのグリッドから何ができるか。 |
 | `live_craft_preview` | live スタックを行順に並べて `calcite.crafting.preview(ctx, world, width, height, grid)` に渡すと、`recipe`、`result`、1 回のクラフト後の `matrix`、元のマスに収まらない `overflow` (それぞれ `slot` 付き) が得られます。アイテムを移動したりプレイヤーイベントを発生させたりしません。プレイヤーのクラフト欄や作業台でのクラフトを調べます。クラフターはレシピが返すアイテムをすべて排出し、`player_only` の付いたレシピは作りません。 |
+| `live_station_preview` | `calcite.stations` で調理を試すには、 `cooking` に `Cooker`（`calcite.recipes` で定義）を渡します。瓶と醸造材料を試すには `brewing`、メニュー順にすべての候補を得るには `stonecutting`、鍛冶型、ベース、追加素材を試すには `smithing` を使います。スタックは Live 形式のバイト列で渡します。鍛冶型や追加素材がない場合は `[]` を使います。調理、醸造、鍛冶ではレシピが一致しない場合に `none` が返ります。一致しても `result` を確認してください。同じ防具装飾を 2 回施すと、レシピは一致しても完成品はありません。 |
 | `live_act`、`live_dispense` | プレイヤーなしで、プレイヤーと同じようにスタックを使う、またはディスペンサーと同じように使う。 |
 
 ホッパー、ドロッパー、クラフターがプラグイン自身のブロックを使えるようにするには、定義に `container: 1b` を入れ、インスタンスで 3 つの呼び出しに対応します。`container_read` には 1 のバイトとその面から届くスロットで、`container_may` にはスタックを出し入れできるかどうかで応答し、`container_set` ではスロットの新しいスタックを受け取ります。`container_fits` にも、1 のバイトと、スタックを入れられて空きもあるすべてのスロットで応答してください。スロットごとの `container_may` の代わりに全スロットで 1 回の呼び出しになり、満杯のコンテナの上のホッパーはこれしか呼び出しません。別のプラグインのライブインスタンスも到達するには、定義に `container_shared: 1b` も必要です。このキーがなければその呼び出しは `not_found` になり、インスタンスにも問い合わせず、ホッパーはそのまま使えます。

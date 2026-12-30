@@ -3923,3 +3923,159 @@ int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uin
 | `value` | `i32` | Det nya värdet. |
 
 Returnerar 0 vid framgång.
+
+## live_player_mining
+
+Prövar det valda föremålet mot ett block i spelarens värld. Returnerar `not_found` om chunken inte är helt inläst. Börjar inte bryta blocket.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.177 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_mining(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `x` | `i32` | Blockets X-koordinat. |
+| `y` | `i32` | Blockets Y-koordinat. |
+| `z` | `i32` | Blockets Z-koordinat. |
+
+Resultat: [`layout:MiningPreview`](types.md#miningpreview). Verktygets regler och brythastigheterna med spelarens aktuella attribut och effekter.
+
+## live_station_preview
+
+Prövar de angivna staplarna mot aktuella recept utan att öppna en meny, ändra föremål, ge erfarenhet eller anropa ett insticksprogram. Om inget recept matchar får du en tom lista. Ett recept kan matcha utan att ge något föremål, till exempel när du applicerar samma rustningsdekoration två gånger. Begäran och svaret får vara högst 1 MiB vardera. Gränsen är 256 träffar. Om förhandsvisningen överskrider någon av gränserna får du `budget_exceeded` och ingen del av listan.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.177 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_station_preview(uint64_t ctx, uint64_t world, uint32_t station, const uint8_t* inputs_ptr, size_t inputs_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | En inläst värld. |
+| `station` | [`enum:RecipeStation`](types.md#recipestation) | Arbetsstationen som ska prövas. |
+| `inputs` | `bytes` | Skicka en stapel i Live-format för tillagning eller stenskärning. Vid bryggning skickar du först flaskan och sedan ingrediensen. För smide skickar du smidesmall, grundföremål och tillsats i den ordningen. Bara staplarna med smidesmallar och tillsatser får vara tomma. Skriv längden i byte före varje stapel som ett `u32`-värde med den minst signifikanta byten först. |
+
+Resultat: `bytes`. Först kommer antalet träffar. För varje träff följer receptets ID i UTF-8, en namnlös sammansatt NBT-tagg och resultatstapeln i Live-format (tom om receptet inte ger något föremål). Varje fält föregås av sin längd i byte. Alla längder och antalet träffar anges som `u32` med den minst signifikanta byten först. Taggen innehåller `type`, den angivna ingrediensen `ingredient` eller de smidesfält som finns av `template`, `base` och `addition`, samt `result` eller `pattern`. Bryggrecept använder `input`, `reagent` och `output` i stället för fälten för smide eller tillagning. Vid tillagning får du även `cookingtime` i spelticks och `experience` som flyttal. Ignorera eventuella fält efter listan.
+
+## live_entity_recovery
+
+Läser genast av projektilerna som sitter i kroppen och skyddet mot upprepade träffar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.177 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En inläst spelare, en inläst mobb eller ett inläst rustningsställ. |
+
+Resultat: [`layout:LivingRecovery`](types.md#livingrecovery). Aktuella antal, nedräkningar och skadetröskel.
+
+## live_entity_recovery_edit
+
+Uppdaterar återhämtningen direkt utan att träffa, förgifta eller skapa en projektil. Returnerar true om något ändrades.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.177 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_recovery_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En inläst spelare, en inläst mobb eller ett inläst rustningsställ. |
+| `patch` | [`layout:RecoveryPatch`](types.md#recoverypatch) | Fälten som ska ändras. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_hook_state
+
+Läser en fiskekrok i liveinstansen, med de liveändringar som gjorts innan. Drar inga slumptal och tittar inte på något block.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 627 | 1.177 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_state(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En lokal fiskekrok. En som är borta ger `stale_handle`, en som en annan region behandlar ger `out_of_region` och en annan entitet ger `bad_argument`. |
+
+Resultat: [`layout:FishingHook`](types.md#fishinghook). Kroken som den är nu.
+
+## live_hook_timer_set
+
+Ändrar nedräkningen för en krok som flyter, om det fortfarande är den som pluginen läste. Returnerar false om den redan har så många tick. Krokens egna tick fortsätter därifrån. Anropet drar inga slumptal och skickar inget meddelande om förloppet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 628 | 1.177 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_timer_set(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected, int32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Det nuvarande kastet för en fiskare som fortfarande kan fiska med det, i en inläst chunk. Ett kast som är borta eller inte längre är fiskarens ger `stale_handle`, ett som en annan region behandlar ger `out_of_region`, en chunk som inte är inläst ger `not_found` och en annan entitet ger `bad_argument`. Ett skydd, ett saknat spö, en lina som är längre än sin största längd eller en krok mitt i sin tick ger `conflict`. |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | Nedräkningen som pågår. `none` ger `bad_argument`. |
+| `expected` | `i32` | Antal tick den har kvar. Om en annan nedräkning pågår eller den har ett annat antal kvar blir svaret `conflict`. |
+| `ticks` | `i32` | Antal tick den ska ha kvar: minst 1 för `wait`, 1 till 80 för `approach` och 1 till `expected` för `bite`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_hook_restart
+
+Avslutar nedräkningen för en krok som flyter, med ett eventuellt närmande eller napp, och drar en ny väntetid ur kastets intervall med krokens egna slumptal, minus spöets `lure` om det räknas. Blir det noll eller mindre pågår ingen nedräkning, och krokens nästa tick i vattnet drar igen. Inget missat napp meddelas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 629 | 1.177 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_restart(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Det nuvarande kastet, med samma regler som för `live_hook_timer_set`. |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | Nedräkningen som pågår, eller `none`. |
+| `expected` | `i32` | Antal tick den har kvar, 0 för `none`. Om det har ändrats blir svaret `conflict`. |
+
+Returnerar 0 vid framgång.
+
+## live_hook_edit
+
+Väljer vad ett kast drar senare väntetider och närmanden ur, så länge linan är ute. Kontrollerar hela ändringen innan något ändras. Returnerar false om inget ändras. Nedräkningen som pågår fortsätter, och anropet drar inga slumptal.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.177 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_edit(uint64_t ctx, uint64_t hook, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Det nuvarande kastet, med samma regler som för `live_hook_timer_set`. Kroken kan också vara i luften eller sitta fast i en entitet. |
+| `patch` | [`layout:LiveHookEdit`](types.md#livehookedit) | Inställningarna som ska ändras. Värden utanför sina gränser ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.

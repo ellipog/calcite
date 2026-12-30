@@ -3923,3 +3923,159 @@ int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uin
 | `value` | `i32` | What it's to be. |
 
 Returns 0 on success.
+
+## live_player_mining
+
+Checks the selected item against a block in the player's world. Returns `not_found` outside a full loaded chunk. Does not start digging.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.177 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_mining(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `x` | `i32` | The block X coordinate. |
+| `y` | `i32` | The block Y coordinate. |
+| `z` | `i32` | The block Z coordinate. |
+
+Result: [`layout:MiningPreview`](types.md#miningpreview). The tool rules and mining speeds with the player's current attributes and effects.
+
+## live_station_preview
+
+Tries supplied stacks against the current recipes without opening a menu, changing items, awarding experience or calling a plugin. No match gives an empty list. A match can have no product, for example when applying the same trim twice. The request and reply are each limited to 1 MiB, with at most 256 matches. An oversized preview returns `budget_exceeded` without a partial list.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.177 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_station_preview(uint64_t ctx, uint64_t world, uint32_t station, const uint8_t* inputs_ptr, size_t inputs_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | A loaded world. |
+| `station` | [`enum:RecipeStation`](types.md#recipestation) | The station to try. |
+| `inputs` | `bytes` | One live stack for cooking or stonecutting. For brewing, pass the bottle and reagent in order. For smithing, pass the template, base and addition in order. Only the template and addition may be empty. Prefix each stack with its byte length as a little-endian `u32`. |
+
+Result: `bytes`. The number of matches, then for each its recipe ID in UTF-8, a nameless NBT compound and the assembled live stack (empty for no product). Prefix each field with its byte length. All lengths and the count are little-endian `u32`. The compound has `type`, the declared `ingredient` or smithing inputs `template`, `base`, `addition` where present, and `result` or `pattern`. Brewing has `input`, `reagent` and `output` instead of the smithing or cooking fields. Cooking also gives `cookingtime` in ticks and `experience` as a float. Ignore any trailing fields after the list.
+
+## live_entity_recovery
+
+Reads embedded projectiles and repeat-hit protection immediately.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.177 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A loaded player, mob or armor stand. |
+
+Result: [`layout:LivingRecovery`](types.md#livingrecovery). The current counts, timers and damage threshold.
+
+## live_entity_recovery_edit
+
+Updates recovery immediately without a hit, poison or projectile spawn. Returns true if anything changed.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.177 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_recovery_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A loaded player, mob or armor stand. |
+| `patch` | [`layout:RecoveryPatch`](types.md#recoverypatch) | The fields to change. |
+
+Returns 1 for yes and 0 for no.
+
+## live_hook_state
+
+Reads a fishing hook in the live instance, with the live changes made before. Draws no random number and looks at no block.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 627 | 1.177 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_hook_state(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | A local fishing hook. One that is gone gives `stale_handle`, one that another region ticks `out_of_region`, and another entity `bad_argument`. |
+
+Result: [`layout:FishingHook`](types.md#fishinghook). The hook as it is now.
+
+## live_hook_timer_set
+
+Changes the countdown a bobbing hook is on, if it is still the one the plugin read. Returns false if it already has that many ticks. The hook's own turns go on from there. This draws no random number and reports no progress.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 628 | 1.177 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_hook_timer_set(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected, int32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | The current cast of an angler who can still fish with it, in a loaded chunk. A cast that is gone or no longer theirs gives `stale_handle`, one that another region ticks `out_of_region`, an unloaded chunk `not_found` and another entity `bad_argument`. A guard, a missing rod, a line past its length or a hook in the middle of its turn gives `conflict`. |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | The countdown that is running. `none` gives `bad_argument`. |
+| `expected` | `i32` | The ticks left on it. If another countdown is running or it has a different number left, gives `conflict`. |
+| `ticks` | `i32` | The ticks to leave on it: at least 1 for `wait`, 1 to 80 for `approach`, and 1 to `expected` for `bite`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_hook_restart
+
+Ends the countdown a bobbing hook is on, with any approach or bite, and draws a new wait from the cast's range with the hook's own random numbers, less the rod's `lure` if that counts. A draw of zero or less leaves no countdown running, and the hook's next turn in water draws again. No missed bite is reported.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 629 | 1.177 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_hook_restart(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | The current cast, with the same rules as `live_hook_timer_set`. |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | The countdown that is running, or `none`. |
+| `expected` | `i32` | The ticks left on it, 0 for `none`. If that has changed, gives `conflict`. |
+
+Returns 0 on success.
+
+## live_hook_edit
+
+Chooses what a cast draws its later waits and approaches from, for as long as its line is out. Checks the whole edit before changing anything. Returns false if nothing changes. The countdown that is running goes on, and this draws no random number.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.177 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_hook_edit(uint64_t ctx, uint64_t hook, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | The current cast, with the same rules as `live_hook_timer_set`. It may also be flying or attached to an entity. |
+| `patch` | [`layout:LiveHookEdit`](types.md#livehookedit) | The settings to change. Values outside their limits give `bad_argument`. |
+
+Returns 1 for yes and 0 for no.

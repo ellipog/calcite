@@ -139,17 +139,21 @@ pub fn zombies(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError 
 | 命令 | 作用 | 生效时机 |
 | --- | --- | --- |
 | `mob_navigate` 或 `mob_stop` | 走到某个点，或放弃路径。 | 它的 goal 原本运行的时机。 |
+| `mob_follow_route` | 如果[之前找到的路线](entities.md#mob-routes)仍在同一个方块结束，就沿它走。与 `mob_navigate` 属于同一类命令。 | 它的 goal 原本运行的时机。 |
 | `mob_look_at` | 把头转向某个点。 | 它的 goal 原本运行的时机。 |
+| `mob_look` | 以你选择的速度把头转向某个点。 | 它的 goal 原本运行的时机。 |
 | `entity_set_velocity` | 设置它的运动。 | 它的 goal 原本运行的时机。 |
 | `mob_set_target` | 选定一个目标，或放弃目标。它无法攻击的目标会让它没有目标：已死亡的实体、创造或旁观模式的玩家、恶魂、铁傀儡不会攻击的对象，或被驯服生物的主人。有主人的生物只会选定被驯服的狼会替主人选定的目标：不会是它的主人、苦力怕、恶魂、同一主人的被驯服的狼、其他任何被驯服的动物或马，或它的主人无法伤害的玩家；主人不在线时也不会是任何玩家。它不能选定的目标仍返回 `ok`，并让它没有目标。被命令选定山羊的苦力怕会像原版一样保留原来的目标。 | 它的 goal 原本运行的时机。 |
 | `mob_attack` | 像近战 goal 那样攻击一个它可以选为目标、在攻击范围内且看得见的实体。它不能选定的实体，或不在攻击范围内、看不见的实体，仍返回 `ok`，但不会被攻击。主机不会在两次攻击之间加冷却。所属类型没有攻击伤害的生物（例如牛或马）会得到 `unsupported`，不造成任何伤害的最小史莱姆也是如此。有攻击伤害、但在原版中没有近战攻击的生物，例如守卫者、唤魔者、幻术师、女巫、凋灵、鹦鹉或兔子，按该伤害攻击，史莱姆或岩浆怪按自身大小攻击；苦力怕会挥动，但不造成伤害。按命令攻击的岩浆怪造成的伤害等于自身大小，不含接触时额外加的 2。 | 它的 goal 原本运行的时机。 |
 | `entity_damage` | 像 `/damage` 那样伤害它，给出攻击的生物时算作该生物造成。 | 调用返回时。 |
 | `entity_heal` | 治疗它。 | 调用返回时。 |
 | `entity_add_effect` 或 `entity_remove_effect` | 像 `/effect give` 那样给它一个效果，或移除一个效果。每种效果各算一种命令。 | 调用返回时。 |
+| `mob_set_navigation` | 设置它的路线是否沿水面经过以及是否穿过门。每项设置各自计算。 | 调用返回时。 |
+| `mob_set_behavior` | 设置它是否自主行动以及在和平难度下怎么做。 | 调用返回时。 |
 
 在调用返回时生效的命令，按它们各自最后一次调用的顺序生效；一旦某条命令杀死了该生物，它的其他命令都不再生效。目标或攻击者是本区域中的生物或玩家：在其他区域的返回 `out_of_region`，已经不在的返回 `stale_handle`，把生物自身作为目标返回 `bad_argument`。插件造成的伤害和它命令的攻击都不会记在任何玩家名下：攻击者是玩家，或是有主人的被驯服动物或马时，返回 `bad_argument`；类型被插件替换的被驯服的狼造成的伤害，也不会记在它主人名下。仅有包装时，只有给它的命令所造成的攻击不会记在它主人名下。被某个玩家在最近 100 刻内伤害过的生物，死亡时仍算作该玩家的击杀，与原版中的 `/damage` 相同。
 
-事件、任务和命令也可以对生物使用 `mob_navigate`、`mob_stop`、`mob_look_at`、`mob_set_target` 和 `mob_attack`，即使插件替换了该生物的 AI 也可以。若双方发出同类命令，则以提供者的命令为准。参见[给生物的命令](entities.md#mob-orders)。
+事件、任务和命令也可以对生物使用 `mob_navigate`、`mob_stop`、`mob_follow_route`、`mob_look_at`、`mob_look`、`mob_set_target` 和 `mob_attack`，即使插件替换了该生物的 AI 也可以。若双方发出同类命令，则以提供者的命令为准。参见[给生物的命令](entities.md#mob-orders)。
 
 当不再有插件替换某种类型，或由另一个插件接管时，这些生物会在下一个游戏刻开始时放弃插件给它们的目标；在此之前，在游戏刻中途被禁用的插件仍保有声明，但没有命令。只是某种类型的包装发生变化时，什么也不会放弃，因为它的 goal 仍在运行。插件给予的效果会保留，与 `/effect give` 相同。
 
@@ -266,7 +270,7 @@ goal 的选择器通过 `"mob_ai"` 的 op 2 `goal` 调用该函数，以 goal �
 这些调用在服务器线程上、生物回合的中途运行，能做什么取决于阶段：
 
 - `can_use` 和 `can_continue` 与 `sense` 一样只读取。`block_get`、`blocks_read`、`world_top_y`、`entities_in_box`、`entity_snapshot` 和 `random_u64` 可用。任何会改变内容的函数都返回 `wrong_phase`。
-- `start`、`stop` 和 `tick` 还可以用 `mob_navigate`、`mob_stop`、`mob_look_at`、`entity_set_velocity`、`mob_set_target` 和 `mob_attack` 操控生物。它们与 `act` 的命令一样，在调用返回时生效，每种只有最后一次生效。`entity_damage`、`entity_heal`、`entity_add_effect` 和 `entity_remove_effect` 返回 `wrong_phase`。
+- `start`、`stop` 和 `tick` 还可以用 `mob_navigate`、`mob_stop`、`mob_follow_route`、`mob_look_at`、`mob_look`、`entity_set_velocity`、`mob_set_target` 和 `mob_attack` 操控生物。它们与 `act` 的命令一样，在调用返回时生效，每种只有最后一次生效。`entity_damage`、`entity_heal`、`mob_set_navigation`、`mob_set_behavior`、`entity_add_effect` 和 `entity_remove_effect` 返回 `wrong_phase`。
 - `mob_set_target` 和 `mob_attack` 可以指定生物跟随范围内的任意生物。除该生物的目标、伤害它的生物以及它的类型所猎杀的生物之外，其他生物与 `entities_in_box` 一样，按本游戏刻任何实体移动之前的状态读取。指定范围外的生物时，`mob_set_target` 会让它没有目标，`mob_attack` 什么也不做。
 - 在所有阶段，方块按调用时的状态读取，包含本游戏刻之前回合所做的修改；而 `entities_in_box` 和其他生物的句柄看到的是本游戏刻任何实体移动之前的生物。`goal_remove`、`goal_move` 和 `goal_add` 返回 `wrong_scope`，修改玩家或发送载荷的函数返回 `wrong_phase`，`service_call` 返回 `denied`。
 

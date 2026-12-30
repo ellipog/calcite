@@ -341,6 +341,55 @@ Texten ovanför huvudet är dess `name`, inte `CustomName`. Vill du färga eller
 
 Klienten visar bara skin som Mojang har signerat, så ange även `signature`. Utan den visas standardskinnet.
 
+## Visa något en enda gång {#showing-something-once}
+
+Sex anrop ändrar vad en enskild spelare ser och lämnar inget att dölja eller förstöra efteråt. Världen, entiteten och det alla andra ser förblir som de är. Även de kräver behörigheten `virtual`.
+
+| Anrop | Visar | Varar tills |
+| --- | --- | --- |
+| `player_show_blocks` | Upp till 4096 andra block. | Klienten får blocket skickat igen. |
+| `player_show_block_entity` | Andra data i en blockentitet, som texten på en skylt. | Klienten får andra data eller ett annat block där, eller spelaren tar sönder det. |
+| `player_show_destroy_progress` | Sprickor i ett block. | Du tar bort dem, eller 20 sekunder har gått. |
+| `player_show_equipment` | Annan utrustning på en spelare, mobb eller ett rustningsställ. | Det som verkligen finns på platsen ändras, eller klienten tappar entiteten ur sikte. |
+| `player_show_effect` | En effekt på en levande entitet. | Du visar den som borta. |
+| `player_show_entity_event` | En entitets händelse, som en totem som används. | Den har spelats upp. |
+
+Servern sparar inget om vad den har visat. Den skickar ett block igen när blocket ändras, dess chunk skickas igen eller spelaren använder det, och även så snart spelaren står på det utan att något egentligen finns där. Ett golv som visas så här försvinner alltså under spelaren. Att ta sönder ett visat block där inget egentligen finns tar inte bort det, eftersom klienten sätter tillbaka det. Använd ett [falskt block](#fake-blocks) eller en [falsk entitet](#fake-entities-and-holograms) för allt som ska ligga kvar.
+
+`calcite.illusions` bygger det anropen behöver och återställer saker. Här går en boss vapen sönder mot ett block som bara `viewer` ser, tills `mend` visar vad som verkligen finns där:
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, Player, RegionCtx}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, break_event, crack_stage, restore_gear}
+
+fn shatter(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos, state: u32) ! AbiError {
+    var block = ShownBlocks {}
+    block.put(at, state)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, try crack_stage(0.5f32))
+    var gear = ShownGear {}
+    try gear.wear(Slot.MainHand, [])
+    try gear.send(ctx, viewer, boss)
+    try ctx.player_show_entity_event(viewer, boss, break_event(Slot.MainHand))
+}
+
+fn mend(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos) ! AbiError {
+    var block = ShownBlocks {}
+    block.restore(at)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, -1)
+    try restore_gear(ctx, viewer, boss)
+}
+```
+
+Det klienten inte har utelämnas utan fel: block i chunkar som den inte har fått och entiteter som är för långt bort för den eller [dolda för den](players.md#hiding-players-and-entities). Några saker att känna till:
+
+- En effekt som spelaren ser på sig själv verkar på spelarens egen klient. Levitation lyfter spelaren, och servern sparkar ut spelaren för flygning.
+- En klient avslutar aldrig en effekt själv. `hide_effect` visar den som borta, och `restore_effect` visar spelare det de verkligen har.
+- Sprickor hör till den som gör dem och visas i ett block åt gången. För sprickor som ingen gör anger du ett tal under 0 i stället för entiteten. Alla plugins delar på de talen.
+- En liveinstans kan göra de tre första anropen, med ett tal för sprickorna. De andra letar efter en entitet i en region och misslyckas där med `unsupported`.
+
 ## Omladdningar och omstarter {#reloads-and-restarts}
 
 En omladdning tar bort den gamla versionens objekt från varje spelare när den nya versionen har laddats, och de gamla handtagen är inaktuella från och med då. Om omladdningen misslyckas behåller den gamla versionen sina objekt. Att ladda ur en plugin, eller inaktivera den efter en krasch, tar bort dess objekt.

@@ -1,0 +1,115 @@
+/// Enchantment rules and detached rolls for plugin item editors. No player or menu is borrowed.
+module plugin.enchantment_views
+
+import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_INTERNAL, STATUS_NOT_FOUND, STATUS_OK}
+import plugin.net_hooks.{MAX_PAYLOAD}
+import registry.components.{ItemCodecs}
+import resources.identifier.{Identifier}
+import world.enchanting.{Definition, Enchanting}
+import world.enchanting_table.{enchanted_with, table_offers}
+
+fn encode(value: Tag, out: mut List<u8>) -> i32 {
+    if not value.fits_network(MAX_PAYLOAD, MAX_DEPTH) { return STATUS_BUDGET_EXCEEDED }
+    out.clear()
+    if let err(_) = value.write_any(mut out) { return STATUS_INTERNAL }
+    return STATUS_OK
+}
+
+fn cost(base: i32, change: i32) -> Tag {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert("base", Tag.Int(base))
+    fields.insert("per_level_above_first", Tag.Int(change))
+    return Tag.Compound(fields)
+}
+
+fn names(values: List<String>) -> Tag {
+    return Tag.List(values.map(|id| Tag.Str(id.copy())))
+}
+
+/// Use the expanded sets the world actually consults, including custom items
+/// shown as an enchantable vanilla item. Absent primary items mean all supported ones.
+pub fn enchantment_info(rules: Enchanting, id: i32, level: i32, out: mut List<u8>) -> i32 {
+    if level < 1 or level > 255 { return STATUS_BAD_ARGUMENT }
+    return encode(enchantment_fields(rules, id, rules.defs[usize.wrap(id)], level), mut out)
+}
+
+fn enchantment_fields(rules: Enchanting, id: i32, def: Definition, level: i32) -> Tag {
+    var m = JavaHashMap<String, Tag>()
+    m.insert("id", Tag.Str(def.name.copy()))
+    m.insert("max_level", Tag.Int(def.max_level))
+    m.insert("weight", Tag.Int(def.weight))
+    m.insert("anvil_cost", Tag.Int(def.anvil_cost))
+    m.insert("min_cost", cost(def.min_base, def.min_per))
+    m.insert("max_cost", cost(def.max_base, def.max_per))
+    m.insert("slots", names(def.slots))
+    m.insert("supported_items", names(def.supported))
+    if let first = def.primary { m.insert("primary_items", names(first)) }
+    var excluded = List<Tag>()
+    for other in def.exclusive { excluded.push(Tag.Str(rules.name(other))) }
+    m.insert("exclusive_set", Tag.List(excluded))
+    m.insert("tags", names(rules.tags_of(id)))
+    if let description = def.description { m.insert("description", description.copy()) }
+    m.insert("display_name", rules.full_name(id, level).to_nbt())
+    return Tag.Compound(m)
+}
+
+/// Resolve every entry before the first draw. Aliases cannot give an entry extra weight.
+pub fn enchantment_source(rules: Enchanting, input: List<u8>) -> List<i32> ! i32 {
+    if input.len() > MAX_PAYLOAD { fail STATUS_BUDGET_EXCEEDED }
+    var at = 0usize
+    var quota = Accounter.new(2097152, MAX_DEPTH)
+    let ok(tag) = read_any(input, mut at, mut quota) else fail STATUS_BAD_LAYOUT
+    if at != input.len() { fail STATUS_BAD_LAYOUT }
+    let Tag.List(keys) = tag else fail STATUS_BAD_ARGUMENT
+    if keys.len() > 1024 { fail STATUS_BAD_ARGUMENT }
+    var seen = Set<i32>()
+    var source = List<i32>()
+    for key in keys {
+        let Tag.Str(name) = key else fail STATUS_BAD_ARGUMENT
+        let ok(parsed) = Identifier.parse(name.copy()) else fail STATUS_BAD_ARGUMENT
+        if parsed.path.is_empty() { fail STATUS_BAD_ARGUMENT }
+        let id = rules.id_of(parsed.to_string()) else fail STATUS_NOT_FOUND
+        if seen.contains(id) { fail STATUS_BAD_ARGUMENT }
+        seen.insert(id)
+        source.push(id)
+    }
+    return source
+}
+
+pub fn enchantment_picks(rules: Enchanting, picks: List<(i32, i32)>) -> Tag {
+    var levels = List<Tag>()
+    for (id, level) in picks {
+        var pick = JavaHashMap<String, Tag>()
+        pick.insert("id", Tag.Str(rules.name(id)))
+        pick.insert("level", Tag.Int(level))
+        levels.push(Tag.Compound(pick))
+    }
+    return Tag.List(levels)
+}
+
+/// Preserve all three positions even when the stack is ineligible. Only a
+/// successful roll can convert a book, and it stores the picks in their final form.
+pub fn enchanting_buttons(rules: Enchanting, items: ItemCodecs, item: Tag, seed: i32, shelves: i32, out: mut List<u8>) -> i32 {
+    if shelves < 0 or shelves > 32 { return STATUS_BAD_ARGUMENT }
+    let Tag.Compound(stack) = item else return STATUS_BAD_ARGUMENT
+    if let count = stack.find("count") {
+        if count.number_int() != some(1) { return STATUS_BAD_ARGUMENT }
+    }
+    let offers = table_offers(rules, some(item.copy()), items, seed, shelves)
+    var rows = List<Tag>()
+    for n in 0usize..3 {
+        var row = JavaHashMap<String, Tag>()
+        row.insert("required_level", Tag.Int(offers.costs[n]))
+        if n < offers.given.len() and not offers.given[n].is_empty() {
+            row.insert("picks", enchantment_picks(rules, offers.given[n]))
+            row.insert("clue", Tag.Str(rules.name(offers.clues[n])))
+            row.insert("clue_level", Tag.Int(offers.levels[n]))
+            row.insert("result", enchanted_with(rules, item, items, offers.given[n]))
+        } else {
+            row.insert("picks", Tag.List([]))
+        }
+        rows.push(Tag.Compound(row))
+    }
+    return encode(Tag.List(rows), mut out)
+}

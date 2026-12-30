@@ -1,0 +1,188 @@
+/// The ways mobs go: the route one is on, the one it would find to a block, and what its routes may do.
+/// Any plugin can read them for the mobs of its region. Changing them needs `providers`.
+module routes
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, BlockPos, Entity, MobNavigation, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND}
+import std.bytes.{f32_le, i32_le, put_f32_le, put_i32_le, put_u32_le, u32_le}
+
+// The bytes before a route's nodes, and those of each node.
+const HEAD: usize = 32
+const NODE: usize = 12
+
+/// A route the mob's own navigation found. A snapshot: the mob goes on, and blocks can change.
+pub struct Route {
+    /// The blocks it goes through, from where the mob was when it was found.
+    pub nodes: List<BlockPos>
+    /// The index in `nodes` of the one the mob heads for.
+    pub next: usize
+    /// The block it was found for. For a mob that walks, that's on the ground there.
+    pub goal: BlockPos
+    /// How many blocks from the goal, along the axes, count as there.
+    pub reach: i32
+    /// Whether it gets there. If not, it ends as near as the search got.
+    pub arrives: bool
+    /// The blocks left from its end to the goal, along the axes.
+    pub left: f32
+}
+
+impl Route {
+    /// The route the mob is on, or none.
+    pub fn current<C: BlockCtx>(ctx: C, mob: Entity) -> Route? ! AbiError {
+        return match ctx.blocks_ctx().mob_route(mob) { ok(raw) => some(try route_of(raw)), err(e) => try none_there(e) }
+    }
+
+    /// The route the mob would take to `goal` from where it is now, or none. This moves nothing.
+    pub fn find<C: BlockCtx>(ctx: C, mob: Entity, goal: BlockPos, reach: i32 = 0) -> Route? ! AbiError {
+        return match ctx.blocks_ctx().mob_find_route(mob, goal, reach) { ok(raw) => some(try route_of(raw)), err(e) => try none_there(e) }
+    }
+
+    /// Sends the mob along the route to `goal` and tells you whether it goes. The mob takes it as the call
+    /// returns, before its goals next run. False if there's no route it could take now.
+    pub fn start(ctx: RegionCtx, mob: Entity, goal: BlockPos, reach: i32 = 0, speed: f64 = 1.0) -> bool ! AbiError {
+        return try ctx.mob_start_route(mob, goal, reach, speed)
+    }
+
+    /// Its last block, or none for a route without any.
+    pub fn end(self) -> BlockPos? {
+        return if self.nodes.is_empty() { none } else { some(self.nodes[self.nodes.len() - 1]) }
+    }
+
+    /// Sends the mob along it at `speed`, where 1 is its normal walking speed. As it sets off, it looks
+    /// for the route again and goes only if that still ends at the same block.
+    pub fn follow(self, ctx: RegionCtx, mob: Entity, speed: f64 = 1.0) ! AbiError {
+        let end = self.end() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+        try ctx.mob_follow_route(mob, self.goal, self.reach, end, speed)
+    }
+}
+
+fn none_there(e: AbiError) -> Route? ! AbiError {
+    if e.code == STATUS_NOT_FOUND { return none }
+    fail e
+}
+
+fn route_of(raw: List<u8>) -> Route ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    if raw.len() < HEAD { fail bad }
+    let count = usize(u32_le(raw, 28))
+    if raw.len() - HEAD != count * NODE { fail bad }
+    var nodes = List<BlockPos>()
+    for n in 0..count { nodes.push(block_at(raw, HEAD + n * NODE)) }
+    return Route { nodes, next: usize(u32_le(raw, 0)), arrives: u32_le(raw, 4) & 1 != 0, goal: block_at(raw, 8), reach: i32_le(raw, 20), left: f32_le(raw, 24) }
+}
+
+fn block_at(raw: List<u8>, at: usize) -> BlockPos {
+    return BlockPos { x: i32_le(raw, at), y: i32_le(raw, at + 4), z: i32_le(raw, at + 8) }
+}
+
+/// How a mob gets about.
+pub enum MobWay {
+    Walks
+    /// It walks, and climbs walls, as a spider does.
+    Climbs
+    /// It walks and swims, as a drowned does.
+    WalksAndSwims
+    Flies
+    Swims
+    /// A way a later server added, by its number.
+    Other(u32)
+}
+
+/// What a mob's routes may do now, and their limits.
+pub struct RouteRules {
+    /// Whether they cross the top of water. Without this they go along the bottom.
+    pub floats: bool
+    /// Whether they lead through closed wooden doors. A mob without AI that opens doors stops there.
+    pub opens_doors: bool
+    /// Whether they lead through open doors. Without this they lead through no door at all.
+    pub passes_doors: bool
+    pub on_route: bool
+    pub way: MobWay
+    /// The most blocks one search visits.
+    pub most_nodes: i32
+    /// How far a route can go, in blocks.
+    pub length: f32
+    /// The speed it last followed a route at, 1 for its normal walking speed.
+    pub speed: f64
+}
+
+impl RouteRules {
+    pub fn read<C: BlockCtx>(ctx: C, mob: Entity) -> RouteRules ! AbiError {
+        return rules_of(try ctx.blocks_ctx().mob_navigation(mob))
+    }
+}
+
+fn rules_of(raw: MobNavigation) -> RouteRules {
+    let way = match raw.way {
+        0u32 => MobWay.Walks,
+        1u32 => MobWay.Climbs,
+        2u32 => MobWay.WalksAndSwims,
+        3u32 => MobWay.Flies,
+        4u32 => MobWay.Swims,
+        n => MobWay.Other(n),
+    }
+    return RouteRules {
+        floats: raw.flags & 1 != 0, opens_doors: raw.flags & 2 != 0, passes_doors: raw.flags & 4 != 0,
+        on_route: raw.flags & 8 != 0, way, most_nodes: raw.most_nodes, length: raw.length, speed: raw.speed,
+    }
+}
+
+/// What to change of a mob's `RouteRules`. Choose at least one. The others stay as they are.
+pub struct RouteEdit {
+    pub floats: bool? = none
+    pub opens_doors: bool? = none
+    pub passes_doors: bool? = none
+}
+
+impl RouteEdit {
+    /// Applies as the call returns, to the next route the mob looks for, for as long as it stays loaded.
+    pub fn apply(self, ctx: RegionCtx, mob: Entity) ! AbiError {
+        try ctx.mob_set_navigation(mob, try self.chosen())
+    }
+
+    fn chosen(self) -> u32 ! AbiError {
+        var out = 0u32
+        for (may, bit) in [(self.floats, 1u32), (self.opens_doors, 4u32), (self.passes_doors, 16u32)] {
+            if let yes = may { out |= if yes { bit * 3 } else { bit } }
+        }
+        if out == 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return out
+    }
+}
+
+@test
+fn routes_decode() {
+    var raw = List<u8>()
+    for v in [1u32, 1u32] { put_u32_le(mut raw, v) }
+    for v in [-7, -59, 2, 3] { put_i32_le(mut raw, v) }
+    put_f32_le(mut raw, 2.0f32)
+    put_u32_le(mut raw, 2)
+    for v in [1, -60, 2, -5, -59, 2] { put_i32_le(mut raw, v) }
+    let route = route_of(raw)!
+    assert(route.next == 1 and route.arrives and route.reach == 3 and route.left == 2.0f32)
+    assert(route.goal == BlockPos { x: -7, y: -59, z: 2 } and route.nodes.len() == 2)
+    assert(route.nodes[0] == BlockPos { x: 1, y: -60, z: 2 } and route.end() == some(BlockPos { x: -5, y: -59, z: 2 }))
+    for cut in [0usize, 31, 32, 44, raw.len() - 1] {
+        let err(e) = route_of(raw[..cut].copy()) else panic("read a route of {cut} bytes")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    raw[28] = 0
+    let empty = route_of(raw[..32].copy())!
+    assert(empty.nodes.is_empty() and empty.end() == none)
+}
+
+@test
+fn route_rules_and_edits() {
+    for bits in 0..16 {
+        let rules = rules_of(MobNavigation { flags: u32.wrap(bits), way: 3, most_nodes: 256, length: 16.0f32, speed: 1.25 })
+        assert(rules.floats == (bits % 2 == 1) and rules.opens_doors == (bits / 2 % 2 == 1))
+        assert(rules.passes_doors == (bits / 4 % 2 == 1) and rules.on_route == (bits / 8 == 1))
+        assert(rules.way == MobWay.Flies and rules.most_nodes == 256 and rules.length == 16.0f32 and rules.speed == 1.25)
+    }
+    let MobWay.Other(n) = rules_of(MobNavigation { way: 9 }).way else panic("lost a later way")
+    assert(n == 9)
+    assert(RouteEdit { floats: some(true) }.chosen()! == 3 and RouteEdit { opens_doors: some(false) }.chosen()! == 4)
+    assert(RouteEdit { floats: some(false), opens_doors: some(true), passes_doors: some(true) }.chosen()! == 61)
+    let err(e) = RouteEdit {}.chosen() else panic("accepted an empty edit")
+    assert(e.code == STATUS_BAD_ARGUMENT)
+}

@@ -1,0 +1,329 @@
+/// What one plugin hides from a player stays hidden (D3049) when another plugin shows them something of
+/// it (D3048), when someone they see hits it, as it changes and when their own client asks for it.
+/// Shown again, it comes as it is by then. A mob and a player each, with real clients that read each
+/// packet back, native and Wasm, and a replay on 1 and 4 workers.
+module test.plugin_hidden_shows
+
+import protocol.play.{
+    ClientboundAddEntity, ClientboundAnimate, ClientboundBlockDestruction, ClientboundDamageEvent, ClientboundEntityEvent, ClientboundEntityPositionSync, ClientboundHurtAnimation,
+    ClientboundMoveEntityPos, ClientboundMoveEntityPosRot, ClientboundMoveEntityRot, ClientboundMoveEntitySteps, ClientboundMoveEntityStepsRot, ClientboundRemoveEntities, ClientboundRemoveMobEffect,
+    ClientboundRotateHead, ClientboundSetEntityData, ClientboundSetEntityMotion, ClientboundSetEquipment, ClientboundTagQuery, ClientboundTeleportEntity, ClientboundUpdateAttributes,
+    ClientboundUpdateMobEffect, ServerboundAttack, ServerboundEntityTagQuery, ServerboundInteract, ServerboundPickItemFromEntity,
+}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import registry.builtin.{builtin_entries, builtin_names}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed}
+import world.attributes.{attribute_name, slot_names}
+
+// Both plugins find who a command names, the husk or a player, in the same way.
+const FINDS: str = #"
+fn body_of(ctx: RegionCtx, name: String) -> Entity ! AbiError {
+    if name != "husk" { return try ctx.player_entity(try ctx.player_by_name(name)) }
+    let near = try ctx.entities_in_box(try ctx.world_by_name("minecraft:overworld"), BlockBox { min_x: 4, min_y: -61, min_z: 4, max_x: 9, max_y: -57, max_z: 9 })
+    for e in near { if e.flags & 128 == 0 { return Entity { raw: e.entity } } }
+    fail AbiError { code: -999 }
+}
+"#
+
+// Hides and shows again.
+const CURTAIN: str = #"
+import calcite.{AbiError, BlockBox, Entity, Player, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+import calcite.visibility.{hide_entity, hide_player, show_entity, show_player}
+
+@plugin(id: "curtain", api: "1.177")
+pub struct Curtain {
+    draw: Draw
+}
+
+@command("draw")
+pub fn draw(ctx: RegionCtx, src: Source, op: String, name: String) -> Text {
+    let me = src.player() else return Text.plain("players only")
+    return Text.plain(match drawn(ctx, me, op == "over", name) { ok => "drawn", err(e) => String(e.name()) })
+}
+
+fn drawn(ctx: RegionCtx, me: Player, over: bool, name: String) ! AbiError {
+    if name == "husk" {
+        let mob = try body_of(ctx, name)
+        if over { try hide_entity(ctx, me, mob) } else { try show_entity(ctx, me, mob) }
+        return
+    }
+    let other = try ctx.player_by_name(name)
+    if over { try hide_player(ctx, me, other) } else { try show_player(ctx, me, other) }
+}
+"#
+
+// Shows its viewer all there is to show of someone, and sets a view of its own that hides nothing.
+const TRACER: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, Entity, Player, REGISTRY_ITEM, RegionCtx}
+import calcite.attrs.{command, plugin}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownGear, hide_effect, restore_gear, show_effect}
+import calcite.items.{ItemEffect}
+import calcite.kit.{Source, Text}
+import calcite.visibility.{show_entity, show_player, view_of_entity, view_of_player}
+
+@plugin(id: "tracer", api: "1.177")
+pub struct Tracer {
+    trace: Trace
+}
+
+@command("trace")
+pub fn trace(ctx: RegionCtx, src: Source, name: String) -> Text {
+    let me = src.player() else return Text.plain("players only")
+    return Text.plain(match traced(ctx, me, name) {
+        ok(there) => if there { "shown" } else { "hidden" },
+        err(e) => String(e.name()),
+    })
+}
+
+fn traced(ctx: RegionCtx, me: Player, name: String) -> bool ! AbiError {
+    let body = try body_of(ctx, name)
+    if name == "husk" { try show_entity(ctx, me, body) } else { try show_player(ctx, me, try ctx.player_by_name(name)) }
+    var gear = ShownGear {}
+    try gear.wear(Slot.Head, try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:carved_pumpkin"), 1, []))
+    try gear.send(ctx, me, body)
+    try restore_gear(ctx, me, body)
+    try show_effect(ctx, me, body, ItemEffect { id: "minecraft:speed", ticks: 200 })
+    try hide_effect(ctx, me, body, "minecraft:speed")
+    try ctx.player_show_entity_event(me, body, 35)
+    try ctx.player_show_destroy_progress(me, some(body), 0, BlockPos { x: 3, y: -61, z: 3 }, 4)
+    try ctx.entity_hurt_animation(body, 0.0f32, some(me), false)
+    if name == "husk" { return (try view_of_entity(ctx, me, body)).can_see() }
+    return (try view_of_player(ctx, me, try ctx.player_by_name(name))).can_see()
+}
+"#
+
+const TRACE: [str; 7] = ["cracks", "effect", "event", "gear", "gear", "hurt", "no effect"]
+
+fn worn(p: ClientboundSetEquipment) -> String {
+    let (names, items) = (slot_names(), builtin_entries(builtin_names().position(|n| n == "item")!))
+    var out = List<String>()
+    for w in p.slots.slots {
+        var bytes = Writer.new()
+        w.stack.write(mut bytes)
+        var r = Reader.new(bytes.into_bytes())
+        out.push("{names[usize.wrap(w.slot)]}={if r.varint()! == 0 { String("nothing") } else { items[usize.wrap(r.varint()!)].copy() }}")
+    }
+    return out.join(" ")
+}
+
+// Every packet of the entity `id` the client `at` was sent since it was last asked, a word for each, in
+// order, and what it wears or where it is where a packet says so.
+fn told(rig: mut Rig, at: usize, id: i32, check_sword: bool = false) -> List<String> {
+    let play = State.Play
+    let of_one: List<(i32, str)> = [
+        (ClientboundAnimate.id(play), "crit"), (ClientboundBlockDestruction.id(play), "cracks"), (ClientboundDamageEvent.id(play), "damage"), (ClientboundEntityPositionSync.id(play), "moved"),
+        (ClientboundHurtAnimation.id(play), "hurt"), (ClientboundMoveEntityPos.id(play), "moved"), (ClientboundMoveEntityPosRot.id(play), "moved"), (ClientboundMoveEntityRot.id(play), "moved"),
+        (ClientboundMoveEntitySteps.id(play), "moved"), (ClientboundMoveEntityStepsRot.id(play), "moved"), (ClientboundRemoveMobEffect.id(play), "no effect"), (ClientboundRotateHead.id(play), "moved"),
+        (ClientboundSetEntityData.id(play), "data"), (ClientboundSetEntityMotion.id(play), "moved"), (ClientboundTeleportEntity.id(play), "moved"),
+        (ClientboundUpdateMobEffect.id(play), "effect"),
+    ]
+    var out = List<String>()
+    for (pid, body) in rig.clients[at].play_bytes.take()! {
+        var r = Reader.new(body.copy())
+        for (kind, word) in of_one {
+            if pid != kind { continue }
+            // Each of these begins with whose it is.
+            var first = Reader.new(body.copy())
+            if first.varint()! == id { out.push(String(word)) }
+        }
+        if pid == ClientboundEntityEvent.id(play) {
+            if ClientboundEntityEvent.read(mut r)!.entity_id == id { out.push(String("event")) }
+        } else if pid == ClientboundSetEquipment.id(play) {
+            if r.varint()! != id { continue }
+            // Count every update, including the enchanted sword after a hit. Only the plain
+            // replacement sword can be decoded without component registries.
+            if check_sword {
+                var equipment = Reader.new(body.copy())
+                out.push("gear {worn(ClientboundSetEquipment.read(mut equipment)!)}")
+            } else { out.push(String("gear")) }
+        } else if pid == ClientboundUpdateAttributes.id(play) {
+            let p = ClientboundUpdateAttributes.read(mut r)!
+            if p.entity_id != id { continue }
+            out.push(String("attributes"))
+            for a in p.attributes { if attribute_name(u32.wrap(a.attribute)) == "minecraft:max_health" { out.push("health {a.base}") } }
+        } else if pid == ClientboundAddEntity.id(play) {
+            let p = ClientboundAddEntity.read(mut r)!
+            if p.entity_id != id { continue }
+            // Its UUID and type, then where it is.
+            var where = Reader.new(p.body.copy())
+            _ = where.uuid()!
+            _ = where.varint()!
+            let (x, y, z) = (where.f64()!, where.f64()!, where.f64()!)
+            out.push("there {x} {y} {z}")
+        } else if pid == ClientboundRemoveEntities.id(play) {
+            let p = ClientboundRemoveEntities.read(mut r)!
+            if p.entity_ids.contains(id) { out.push(String("gone")) }
+        } else if pid == ClientboundTagQuery.id(play) { out.push(String("tag")) }
+    }
+    rig.clients[at].play_bytes = some([])
+    return out
+}
+
+// The words of `got` that `TRACE` has, in order of the alphabet, as calls on players and on entities
+// aren't made in one line.
+fn traces(got: List<String>) -> List<String> {
+    var out = List<String>()
+    for line in got { for word in ["cracks", "effect", "event", "gear", "hurt", "no effect"] { if line == word or line.starts_with("{word} ") { out.push(String(word)) } } }
+    out.sort()
+    return out
+}
+
+@track_caller
+fn nothing(got: List<String>, why: str) { assert(got.is_empty(), "{why}: {got.join("; ")}") }
+
+fn goes(rig: mut Rig, client: usize, line: str) {
+    rig.console(String(line))
+    rig.accept_pending(client)
+    rig.tick_n(2)
+}
+
+// What the client `at` asks the server of the entity `id`: to hit it, to name it with what's in the off
+// hand, for an item of it, and for its data, as an operator.
+fn asks(rig: mut Rig, at: usize, id: i32) {
+    rig.send(at, packet(ServerboundEntityTagQuery { transaction_id: 1, entity_id: id }, State.Play))
+    rig.send(at, packet(ServerboundInteract { entity_id: id, hand: 1, rest: [0u8, 0u8] }, State.Play))
+    rig.send(at, packet(ServerboundPickItemFromEntity { entity_id: id, include_data: false }, State.Play))
+    rig.send(at, packet(ServerboundAttack { entity_id: id }, State.Play))
+    rig.tick_n(2)
+}
+
+fn scene(rig: mut Rig) {
+    for rule in ["spawn_mobs false", "natural_health_regeneration false"] { rig.console("gamerule {rule}") }
+    let alex = rig.join("Alex")
+    let bob = rig.join("Bob")
+    let steve = rig.join("Steve")
+    rig.tick_n(5)
+    for line in [
+        "op Alex", "gamemode creative Alex", "item replace entity Alex weapon.offhand with minecraft:name_tag[minecraft:custom_name=\"Tagged\"]",
+        "item replace entity Steve weapon.mainhand with minecraft:iron_sword[minecraft:enchantments=\{\"minecraft:sharpness\":1\}]",
+        "summon minecraft:husk 6.5 -60 6.5 \{NoAI:1b,Silent:1b,PersistenceRequired:1b,equipment:\{mainhand:\{id:\"minecraft:stick\",count:1\}\}\}",
+    ] { rig.console(String(line)) }
+    goes(mut rig, alex, "tp Alex 8.5 -60 6.5")
+    goes(mut rig, bob, "tp Bob 4.5 -60 6.5")
+    goes(mut rig, steve, "tp Steve 6.5 -60 4.5")
+    rig.tick_n(20)
+    let mob = rig.server.mob_snapshot_for_test(0)[0].copy()
+    let husk = i32.parse(mob[..mob.find(":")!].copy())!
+    assert(answer(mut rig, "data get entity @e[type=minecraft:husk,limit=1] equipment.mainhand.id").contains("minecraft:stick"))
+
+    for (name, id, target) in [("husk", husk, "@e[type=minecraft:husk,limit=1]"), ("Steve", rig.clients[steve].id, "Steve")] {
+        for c in [alex, bob, steve] { rig.clients[c].play_bytes = some([]) }
+        // All of it arrives while nothing's hidden, for the one it's for.
+        assert(typed(mut rig, alex, "tracer:trace {name}") == "shown")
+        rig.tick_n(2)
+        let open = traces(told(mut rig, alex, id))
+        assert(open == TRACE.map(|w| String(w)).to_list(), "{name} in the open: {open.join("; ")}")
+        nothing(traces(told(mut rig, bob, id)), "Bob, of what Alex is shown")
+
+        assert(typed(mut rig, alex, "curtain:draw over {name}") == "drawn")
+        rig.tick_n(2)
+        let gone = told(mut rig, alex, id)
+        assert(gone.contains(String("gone")), "{name} hidden: {gone.join("; ")}")
+        // The other plugin's calls go well, and bring nothing, nor does a view of its own.
+        assert(typed(mut rig, alex, "tracer:trace {name}") == "hidden")
+        rig.tick_n(2)
+        nothing(told(mut rig, alex, id), "what the other plugin shows")
+        // Steve hits the husk with an enchanted sword, as all who see him are told, and Bob hits Steve.
+        if name == "husk" { rig.send(steve, packet(ServerboundAttack { entity_id: id }, State.Play)) } else { rig.send(bob, packet(ServerboundAttack { entity_id: id }, State.Play)) }
+        rig.tick_n(2)
+        let seen = told(mut rig, bob, id)
+        assert(seen.contains(String("damage")) and (name != "husk" or seen.contains(String("crit"))), "Bob, of {name} hit: {seen.join("; ")}")
+        nothing(told(mut rig, alex, id), "the hit")
+        // What the client asks for by itself.
+        let health = answer(mut rig, "data get entity {target} Health")
+        let held = answer(mut rig, "data get entity Alex SelectedItem")
+        asks(mut rig, alex, id)
+        nothing(told(mut rig, alex, id), "what Alex asks for")
+        assert(answer(mut rig, "data get entity {target} Health") == health and answer(mut rig, "data get entity Alex SelectedItem") == held, "Alex could hit or pick {name}")
+        assert(not answer(mut rig, "data get entity {target}").contains("Tagged"), "Alex could name {name}")
+
+        // It changes: what it holds, how much health it can have and where it is.
+        rig.console("item replace entity {target} weapon.mainhand with minecraft:diamond_sword")
+        rig.console("attribute {target} minecraft:max_health base set 30")
+        rig.console("tp {target} 6.5 -60 5.5")
+        if name == "Steve" { rig.accept_pending(steve) }
+        rig.tick_n(4)
+        let changes = told(mut rig, bob, id, true)
+        assert(changes.contains(String("gear mainhand=diamond_sword")) and changes.contains(String("health 30.0")), "Bob, as {name} changes: {changes.join("; ")}")
+        nothing(told(mut rig, alex, id), "its changes")
+
+        // Shown again it's as Bob has it, with nothing left of what it was or was made to look like.
+        assert(typed(mut rig, alex, "curtain:draw back {name}") == "drawn")
+        rig.tick_n(2)
+        let back = told(mut rig, alex, id, true)
+        assert(not back.is_empty() and back[0] == "there 6.5 -60.0 5.5", "{name} back: {back.join("; ")}")
+        assert(back.contains(String("health 30.0")), "{name} back without its health: {back.join("; ")}")
+        var gear = List<String>()
+        for line in back { if line.starts_with("gear ") { gear.push(line.copy()) } }
+        assert(gear == ["gear mainhand=diamond_sword"], "{name} back with {gear.join("; ")}")
+        assert(typed(mut rig, alex, "tracer:trace {name}") == "shown")
+        rig.tick_n(2)
+        let again = traces(told(mut rig, alex, id))
+        assert(again == open, "{name} in the open again: {again.join("; ")}")
+        asks(mut rig, alex, id)
+        let asked = told(mut rig, alex, id)
+        assert(asked.contains(String("tag")) and answer(mut rig, "data get entity {target} Health") != health, "Alex asks for {name}: {asked.join("; ")}")
+        // Out of the way of the next.
+        if name == "husk" {
+            assert(answer(mut rig, "data get entity {target}").contains("Tagged"))
+            rig.console("kill {target}")
+            rig.tick_n(25)
+        }
+    }
+}
+
+const NAME: str = "plugin_hidden_shows"
+const RECORD: str = "CALCITE_HIDDEN_SHOWS_RECORD"
+const REPLAY: str = "CALCITE_HIDDEN_SHOWS_REPLAY"
+
+fn plugins() -> List<String> { return ["curtain", "tracer"] }
+
+pub fn main() {
+    if let dir = variable(RECORD) {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), plugins(), join(dir.copy(), "world"), exists("{dir}/plugins/curtain.wasm"))
+        var rig = start
+        rig.server.server_started()
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable(REPLAY) {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), plugins(), join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/curtain.wasm"))
+        server.server_started()
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_HIDDEN_SHOWS_FIXTURES")
+    let publish = "CALCITE_BUILD_HIDDEN_SHOWS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["curtain", "tracer"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            let wasm = runtime == "wasm"
+            assert(build_plugin(dir.copy(), "curtain", "{CURTAIN}\n{FINDS}", "\"commands\", \"virtual\"", wasm, "1.177"), "building curtain needs calx")
+            assert(build_plugin(dir.copy(), "tracer", "{TRACER}\n{FINDS}", "\"commands\", \"virtual\", \"world_write\"", wasm, "1.177"), "building tracer needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on(NAME, RECORD, dir.copy(), 1, true)
+        for workers in [1usize, 4usize] { run_child_on(NAME, REPLAY, dir.copy(), workers, true) }
+        remove_dir_all(dir)!
+        println("{runtime}: a mob and a player stay hidden from one client, and come back as they are, on 1 and 4 workers")
+    }
+    println("ok")
+}

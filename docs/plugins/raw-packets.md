@@ -261,6 +261,73 @@ From a region or the global instance, success means the payload is queued. The n
 
 A net call can't touch the world. To act on a payload in the game, a handler gets its sender with `connection_player` and sends a message to that player's region with `message_send` (see [Tasks and messages](tasks-and-messages.md)). The message goes out only if the call succeeds, and the region gets it at the next barrier. A `@message` struct's NBT and channel work as the payload: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Routing messages to listeners
+
+`Channels` from `calcite.channels` passes each play message on to the listeners on its channel. A listener is a type of your own, such as an enum, that implements `ChannelListener`. `listen` puts one on a channel and gives its registration, and `allow` lets you send on a channel. Names need their namespace and can be up to 128 bytes long. The channels the server keeps for itself give `conflict`. Here each `waypoints:share` message is confirmed to its client and sent on to the player's region.
+
+```calx
+import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, MESSAGE_TARGET_PLAYER, NetCtx}
+import calcite.attrs.{plugin}
+import calcite.channels.{ChannelListener, ChannelMessage, Channels}
+import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload}
+
+@plugin(id: "waypoints", api: "1.150", name: "Waypoints", version: "0.1.0")
+pub struct Waypoints {
+    routes: Routes
+}
+
+pub struct Routes {}
+
+// The number the region gets its messages under.
+const SHARED: u32 = 1
+
+enum Listener {
+    Confirm
+    Forward
+}
+
+impl ChannelListener for Listener {
+    fn receive(self, ctx: NetCtx, channels: Channels<Listener>, message: ChannelMessage) ! AbiError {
+        match self {
+            Listener.Confirm => try channels.send(ctx, message.sender, "waypoints:received", []),
+            Listener.Forward => {
+                let player = try ctx.connection_player(message.sender)
+                try ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, SHARED, message.payload, 0)
+            },
+        }
+    }
+}
+
+fn routes() -> Channels<Listener> ! AbiError {
+    var channels = Channels<Listener>()
+    _ = try channels.listen("waypoints:share", Listener.Confirm)
+    _ = try channels.listen("waypoints:share", Listener.Forward)
+    try channels.allow("waypoints:received")
+    return channels
+}
+
+impl Part for Routes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try (try routes()).register(ctx)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE { return none }
+        let ctx = NetCtx { token: token }
+        let ok(input) = NetPayload.from_input(ctx, data) else return none
+        let ok(channels) = routes() else return none
+        return if channels.dispatch(ctx, input).is_empty() { none } else { some(0) }
+    }
+}
+```
+
+Only `register` opens channels with the server, and only during load. It takes the ones there are by then, for play unless you give other `states`. Listeners and allowed channels are your plugin's own memory and show nothing of other plugins. A listener put on another channel later gets no messages. New channels or states need a restart, as a [live reload](reloading.md) can't add them.
+
+`dispatch` goes through the listeners in the order they were added and returns `none` or the error for each. The list is empty if nobody listens on the channel. A listener that fails doesn't stop the next one. `send` fails with `denied` on a channel you haven't allowed and with `bad_argument` over 1 MiB. Then the server checks it like any `custom_payload_send`.
+
+A net call starts with empty memory, so the example makes the channels again each time. To remember a change for one client, keep it with `connection_state_write`. A [live instance](live-instance.md) can keep the channels and go through `registrations()` for the payloads it gets. `remove(|r| r.channel == name)` takes listeners off, and `revoke` does the same for channels to send on. `is_valid` says whether a registration still stands. If you add the same listener again, the old registration stays invalid.
+
 ## Configuration tasks
 
 `config_task_register(name)` registers a task at load. On login, the connection runs all registered tasks in order after registry sync and waits for each to finish.

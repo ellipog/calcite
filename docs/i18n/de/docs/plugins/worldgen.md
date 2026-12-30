@@ -126,6 +126,53 @@ Hole bei jedem Aufruf das Fenster mit `for_stage(ctx)` und rufe `window.run(terr
 
 Unter [Karten von Welten und Generatoren](../guide/maps.md) erfährst du, wie du das erzeugte Gelände ohne Server darstellst und prüfst, ob der Generator jedes Mal dieselben Chunks erzeugt.
 
+## Rauschen {#noise}
+
+`calcite.noise` erzeugt weiche Zufallsformen für Hügel, Höhlen und Erzadern. Dieser Generator formt Steinhügel aus vier Schichten Simplex-Rauschen:
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.noise.{Scale, Simplex}
+
+@plugin(id: "hills")
+pub struct Hills {
+    terrain: Terrain
+}
+
+// Vanilla's runtime block-state ID for stone.
+const STONE: u32 = 1
+
+// Hills up to 30 blocks above or below Y 64.
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    var hills = try Simplex.octaves(try ctx.worldgen_raw_seed(), 4)
+    hills.scale = Scale.all(1.0 / 200.0)
+    var heights = List<i32>()
+    for i in 0..256 {
+        let x = f64(stage.chunk_x * 16 + i % 16)
+        let z = f64(stage.chunk_z * 16 + i / 16)
+        let hill = hills.at2(x, z, frequency: 2.0, amplitude: 0.5, normalized: true)
+        heights.push(i32.saturate(64.0 + 30.0 * hill))
+    }
+    for y in stage.min_y / 16..6 {
+        var section = try ctx.worldgen_section_read(y)
+        for i in 0usize..4096 {
+            if y * 16 + i32.wrap(i / 256) < heights[i % 256] { section.states[i] = STONE }
+        }
+        try ctx.worldgen_section_write(y, section)
+    }
+    return []
+}
+```
+
+Es gibt zwei Arten. Simplex-Rauschen hat engere, steilere Formen, Perlin-Rauschen breitere und sanftere. Die Werte reichen von -1 bis 1, Perlin-Rauschen kann beide Enden aber um 0,04 überschreiten. `Simplex.seeded(seed)` und `Perlin.seeded(seed)` sind jeweils ein einzelnes Feld. `at1` bis `at3` lesen den Wert an einem Punkt mit einer bis drei Koordinaten. Simplex-Rauschen hat zusätzlich `at4`.
+
+`octaves` legt bis zu 1024 verschiedene Felder übereinander und meldet bei mehr `bad_argument`. Das erste zählt voll. Jedes weitere hat die Frequenz des vorherigen mal `frequency` und dessen Gewicht mal `amplitude`. `normalized` teilt die Summe durch die Gewichte, damit sie im Bereich eines einzelnen Felds bleibt. Ohne diese Option können vier Schichten mit `amplitude: 0.5` das 1,875-Fache dieses Bereichs erreichen. `scale` wird mit den Koordinaten multipliziert, mit einer eigenen Zahl für jede. Bei 1/200 liegen die größten Hügel etwa 200 Blöcke auseinander. Halte die skalierten Koordinaten auch in der letzten Schicht höchstens zwei Milliarden von 0 entfernt, denn weiter draußen können die Werte riesig werden.
+
+Derselbe Startwert und dieselben Koordinaten ergeben in jedem Chunk denselben Wert. Die Zufallszahlen des Servers werden nicht verwendet. Gehe von `worldgen_raw_seed()` aus, denn `worldgen_seed()` hängt vom Chunk ab und würde das Gelände an jeder Chunkgrenze abreißen lassen. Nimm für jede Form einen eigenen Startwert, etwa `seed.wrapping_add(1)` für Höhlen. `unseeded()` ist ein festes Feld, das keinen Startwert braucht. Ein Stapel kann auch dasselbe Feld mehrmals enthalten, wie in `Octaves<Perlin> { layers: [one; 4] }`, oder einen eigenen Typ, der `Noise` implementiert. Das Rauschen des Vanilla-Geländes selbst liest du mit [`worldgen_density`](#calls).
+
 ## Cache pro Worker {#worker-cache}
 
 Registriere beim Laden `init` (3) mit `provider_claim_ops(claim, 9)` oder zusätzlich zu `init` auch `shutdown` (4) mit der Maske `25`. Das geht nur für Chunk-Phasen. Spawnposition und Struktursuche bleiben unverändert. `init` erhält den ursprünglichen Seed, den kleinsten Y-Wert, die Höhe und die Welt-ID. Gib über `invocation_output` bis zu 64 KiB zurück. In den Chunk-Phasen liest du diese Bytes in `invocation_input` direkt hinter der Operations-ID. Der Host hält sie für diese Registrierung in jeder Worker-Kopie unveränderlich vor.

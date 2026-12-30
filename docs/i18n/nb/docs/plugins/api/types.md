@@ -1310,6 +1310,42 @@ Hvordan en blokktilstand ville klart seg på en posisjon, som bitene fra `block_
 | `survives` | 1 | Den kan bli stående der, som en fakkel oppå stein. Det teller ikke om noe annet er i veien. |
 | `suffocates` | 2 | Den som har hodet inni den, kveles. En shulkerboks må være lukket. |
 
+### RecipeStation
+
+Hvilke oppskrifter `live_station_preview` skal prøve.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `furnace` | 0 | Smelting i en ovn. |
+| `blast_furnace` | 1 | Smelting i en masovn. |
+| `smoker` | 2 | Røyking i en røykovn. |
+| `campfire` | 3 | Matlaging på et bål. |
+| `stonecutter` | 4 | Alle oppskrifter som passer i steinkutteren, i samme rekkefølge som i menyen. |
+| `smithing` | 5 | Den første oppskriften som passer på smibordet, enten for omforming eller for utsmykking av rustning. |
+| `brewing` | 6 | Den første bryggeoppskriften som passer til flasken og ingrediensen. |
+
+### FishingHookTimer
+
+Nedtellingen til en krok som flyter. Bare én går om gangen, og bare mens kroken er i vannet.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `none` | 0 | Ingen nedtelling går. En krok som flyter, får neste ventetid i neste tick i vannet. |
+| `wait` | 1 | Til en fisk begynner å nærme seg. |
+| `approach` | 2 | Til fisken som nærmer seg, biter. |
+| `bite` | 3 | Til fisken slipper taket. I mellomtiden kan fiskeren sveive den inn. |
+
+### PlayerView
+
+Hva klienten til en spiller får vite om en annen spiller eller en entitet, for `player_set_view`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `shown` | 0 | Som uten pluginen. |
+| `unlisted` | 1 | En spiller som ikke står i tab-listen, men fortsatt er synlig i verdenen. |
+| `hidden` | 2 | Vises ikke i det hele tatt. En spiller er også borte fra tab-listen og lokaliseringslinjen. |
+| `hidden_unlisted` | 3 | Skjult og i tillegg fjernet fra tabulatorlisten. Gjelder bare spillere. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
@@ -2324,3 +2360,200 @@ Redstone-signalene ved en blokk. Hvert felt har 4 biter per side, 0 til 15: ned 
 | `direct` | `u32` | 4 | Hva blokken på hver side driver denne direkte med, slik en forsterker gjør med blokken foran seg. |
 | `given` | `u32` | 8 | Hva denne blokken gir blokken på hver side. |
 | `dust` | `u32` | 12 | Styrken til redstonepulveret på hver side, 0 for alle andre blokker. |
+
+### ServerPlaySettings
+
+Spillinnstillinger på serveren. Bryterne har verdien 1 for på og 0 for av. 88 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `view_distance` | `i32` | 0 | Angitt synsavstand i chunks. |
+| `active_view_distance` | `i32` | 4 | Synsavstanden serveren bruker, inkludert en eventuell påtvunget radius. |
+| `simulation_distance` | `i32` | 8 | Simuleringsavstand i chunks. |
+| `idle_minutes` | `i32` | 12 | Tidsavbrudd ved inaktivitet i minutter. |
+| `pause_seconds` | `i32` | 16 | Sekunder før en tom server settes på pause. |
+| `spawn_radius` | `i32` | 20 | Radius for beskyttelse av startpunktet i blokker. |
+| `max_world_size` | `i32` | 24 | Verdensgrensens absolutte grense i blokker. |
+| `max_chained_updates` | `i32` | 28 | Grense for sammenhengende oppdateringer av naboblokker. |
+| `entity_range_percent` | `i32` | 32 | Rekkevidde for sending av entiteter i prosent. |
+| `game_mode` | `i32` | 36 | Gjeldende standard spillmodus (`GameMode`). |
+| `difficulty` | `i32` | 40 | Vanskelighetsgrad fra 0 (fredelig) til 3 (vanskelig). |
+| `allow_flight` | `u32` | 44 | Tillat flyging. |
+| `force_game_mode` | `u32` | 48 | Tving spillere til å bruke standard spillmodus når de blir med. |
+| `hardcore` | `u32` | 52 | Hardcore-modus. |
+| `generate_structures` | `u32` | 56 | Generer strukturer. |
+| `hide_online_players` | `u32` | 60 | Skjul påloggede spillere i statussvar. |
+| `accept_transfers` | `u32` | 64 | Godta overføringer. |
+| `use_allowlist` | `u32` | 68 | Bruk listen over tillatte spillere. |
+| `enforce_allowlist` | `u32` | 72 | Kontroller spillerne på nytt når listen over tillatte spillere endres. |
+| `secure_profiles` | `u32` | 76 | Angitt verdi for `enforce-secure-profile`. |
+| `status_replies` | `u32` | 80 | Svar på statusforespørsler. |
+| `log_ips` | `u32` | 84 | Loggfør nettverksadresser. |
+
+### LoadedChunkCounts
+
+Samlet oversikt over helt innlastede chunker i én verden. 20 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `chunks` | `u32` | 0 | Antall helt innlastede chunker. |
+| `block_entities` | `u32` | 4 | Antall ulike posisjoner med blokkentiteter, også de som venter på innlasting. |
+| `pending` | `u32` | 8 | Hvor mange av disse posisjonene som fortsatt venter på innlasting. |
+| `tickers` | `u32` | 12 | Hvor mange som har en tilknyttet tickfunksjon. |
+| `eligible` | `u32` | 16 | Hvor mange tilknyttede tickfunksjoner som består kontrollene for chunk, verdensgrense og karantene. En tickfunksjon kan fortsatt være i hvilemodus. |
+
+### MiningPreview
+
+Hvordan gjenstanden i hånden bryter en blokk. Sjekker ikke tillatelse, rekkevidde eller bytte. 32 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `state` | `u32` | 0 | Blokktilstanden som ble brukt i beregningen. |
+| `base_speed` | `f32` | 4 | Hastigheten fra verktøyreglene før spillerens modifikatorer brukes. |
+| `speed` | `f32` | 8 | Hastigheten når det er tatt hensyn til attributter, effekter, om spilleren er i vann og om spilleren står på bakken. |
+| `progress` | `f32` | 12 | Hvor mye av blokken som brytes på ett tikk i overlevelsesmodus, fra null til én. Null for blokker som ikke kan knuses. |
+| `damage_per_block` | `i32` | 16 | Slitasjen angitt i verktøykomponenten, eller -1 uten komponenten. |
+| `needs_tool` | `u32` | 20 | Én hvis blokken krever riktig verktøy for å slippe gjenstander. |
+| `correct_for_drops` | `u32` | 24 | Én hvis den første treffende regelen som avgjør om verktøyet er riktig, tillater at blokken slipper gjenstander. |
+| `creative` | `u32` | 28 | Én hvis verktøykomponenten tillater at blokker brytes i kreativ modus. |
+
+### LivingRecovery
+
+Piler, brodder og beskyttelse mot gjentatte treff på en levende entitet. Tidene telles ned i entitetens egne tikk. 24 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `arrows` | `i32` | 0 | Antall piler som sitter i kroppen. |
+| `arrow_ticks` | `i32` | 4 | Antall tikk til en pil faller ut. Null starter en ny nedtelling hvis det sitter piler i kroppen. |
+| `stingers` | `i32` | 8 | Antall biebrodder som sitter i kroppen. |
+| `stinger_ticks` | `i32` | 12 | Antall tikk til en brodd faller ut. Null starter en ny nedtelling hvis det sitter brodder i kroppen. |
+| `damage_cooldown` | `i32` | 16 | Gjenværende nedkjølingstid for skade i tikk. |
+| `last_hurt` | `f32` | 20 | Skadeterskelen ved gjentatte treff. Den kan avvike fra helsen som gikk tapt. |
+
+### RecoveryPatch
+
+Endringer i restitusjonen til en levende entitet. Alle endringene brukes samtidig. La verdier som ikke er valgt, stå på null. 28 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `fields` | `u32` | 0 | Sett bitene 1 for piler, 2 for nedtelling for piler, 4 for brodder, 8 for nedtelling for brodder, 16 for nedkjølingstid for skade og 32 for terskelen ved gjentatte treff. Velg minst ett felt. |
+| `arrows` | `i32` | 4 | Nytt antall piler, fra 0 til 30. Endrer du bare antallet, beholdes nedtellingen. |
+| `arrow_ticks` | `i32` | 8 | Ny nedtelling for piler i tikk, null eller mer. |
+| `stingers` | `i32` | 12 | Nytt antall brodder, fra 0 til 30. Endrer du bare antallet, beholdes nedtellingen. |
+| `stinger_ticks` | `i32` | 16 | Ny nedtelling for brodder i tikk, null eller mer. |
+| `damage_cooldown` | `i32` | 20 | Ny nedkjølingstid for skade i tikk, null eller mer. |
+| `last_hurt` | `f32` | 24 | Den nye terskelen, et endelig tall som ikke er negativt. |
+
+### HitSource
+
+Reglene og posisjonen til skadekilden for treffet som utløste hendelsen. 32 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | X-koordinaten, eller null hvis kildens posisjon ikke er synlig. |
+| `y` | `f64` | 8 | Y-koordinaten, eller null hvis kildens posisjon ikke er synlig. |
+| `z` | `f64` | 16 | Z-koordinaten, eller null hvis kildens posisjon ikke er synlig. |
+| `flags` | `u32` | 24 | De ti laveste bitene følger `DamageSource`. Bit 1024 angir en eksplisitt posisjon. Bit 2048 betyr at entiteten som traff direkte, er en annen enn den som forårsaket skaden. |
+| `exhaustion` | `f32` | 28 | Sultutmattelsen for skadetypen før spillerreglene brukes. |
+
+### FishingHook
+
+En fiskekrok slik den er nå. Tellerne er i tick og oppgis slik kroken har dem, så en som ikke går, kan være null eller negativ. 88 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | De høye 64 bitene av fiskerens UUID, som blir værende mens fiskeren er borte. `flags & 1` viser at den finnes, også når den bare er nuller. |
+| `owner_least` | `u64` | 8 | De lave 64 bitene av fiskerens UUID. |
+| `caught` | `u64` | 16 | Handlet til entiteten på kroken, eller 0. Når `flags & 2` er satt, betyr 0 at den er i en annen region eller borte. Det som er borte, slipper kroken i neste tick. |
+| `state` | `u32` | 24 | Hva kroken gjør, en `FishingHookState`. |
+| `timer` | `u32` | 28 | Nedtellingen som går, en `FishingHookTimer`. |
+| `wait` | `i32` | 32 | Antall tick til en fisk begynner å nærme seg. |
+| `approach` | `i32` | 36 | Antall tick til fisken som nærmer seg, biter. |
+| `bite` | `i32` | 40 | Antall tick til fisken slipper taket. |
+| `out_of_water` | `i32` | 44 | Antall tick den flytende kroken nylig har vært ute av vannet, opptil 10. Hver tick tilbake i vannet trekker fra én. |
+| `luck` | `i32` | 48 | Stangas hellbonus da den ble kastet ut. |
+| `lure` | `i32` | 52 | Antall tick stanga trekker fra hver ventetid, slik den var da den ble kastet ut. |
+| `fish_angle` | `f32` | 56 | Hvor en fisk som nærmer seg, er, i grader som kan passere 360 begge veier. Den er `approach / 10` blokker fra kroken, ganger sinus langs X og cosinus langs Z. |
+| `flags` | `u32` | 60 | Bitene 1 fiskerens UUID finnes, 2 en entitet på kroken, 4 et bitt, slik klientene ser det, 8 åpent vann, 16 Agn korter ned ventetider, 32 regn gjør en fisk raskere, 64 et tak gjør den tregere. Spillet sjekker vannet bare mens en fisk nærmer seg eller biter. Når det mislykkes, er bit 8 av til den fisken er borte. |
+| `wait_min` | `i32` | 64 | Den korteste mulige neste ventetiden, i tick før `lure` trekkes fra. Spillets egen verdi er 100. |
+| `wait_max` | `i32` | 68 | Den lengste mulige neste ventetiden. Spillets egen verdi er 600. |
+| `approach_min` | `i32` | 72 | Den korteste mulige neste tilnærmingen, i tick. Spillets egen verdi er 20. |
+| `approach_max` | `i32` | 76 | Den lengste mulige neste tilnærmingen. Spillets egen verdi er 80. |
+| `angle_min` | `f32` | 80 | Den første vinkelen neste fisk kan starte fra, i grader som i `fish_angle`. Spillets egen verdi er 0. |
+| `angle_max` | `f32` | 84 | Den siste vinkelen neste fisk kan starte fra. Spillets egen verdi er 360. |
+
+### LiveHookEdit
+
+Velger hva et kast trekker senere ventetider og tilnærminger fra. Felt som ikke er valgt, må være null. 28 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `wait_min` | `i32` | 0 | Den korteste ventetiden i tick før Agn, minst 1. |
+| `wait_max` | `i32` | 4 | Den lengste ventetiden, minst `wait_min`. Hvis Agn korter ned ventetider, må den være mer enn stangas `lure`. |
+| `approach_min` | `i32` | 8 | Den korteste tilnærmingen i tick, minst 1. |
+| `approach_max` | `i32` | 12 | Den lengste tilnærmingen, fra `approach_min` til 80. |
+| `angle_min` | `f32` | 16 | Den første vinkelen en fisk kan starte fra, i grader, minst -360. 0 er sør, og 90 er øst. |
+| `angle_max` | `f32` | 20 | Den siste vinkelen en fisk kan starte fra, fra `angle_min` til 360. |
+| `fields` | `u32` | 24 | Bitene 1 angi ventetidene, 2 angi tilnærmingene, 4 angi vinklene, 8 angi Agn, 16 Agn korter ned ventetider, 32 angi regn, 64 regn gjør en fisk raskere, 128 angi himmelen, 256 et tak gjør en fisk tregere. |
+
+### PlayerCounters
+
+Det serveren teller for en spiller. 40 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `idle_ms` | `i64` | 0 | Millisekunder siden spilleren sist gjorde noe, slik `player-idle-timeout` teller dem. |
+| `attack_ticks` | `i32` | 8 | Ticks siden angrepsstyrken sist begynte på nytt. |
+| `attack_period` | `f32` | 12 | Ticks til et fullt angrep med spillerens angrepsfart. Uendelig ved fart 0. |
+| `experience_cooldown` | `i32` | 16 | Ticks til spilleren kan ta en ny erfaringskule. En negativ verdi hindrer spilleren i å plukke opp kuler til den endres. Den blir 0 igjen ved respawn, ved pålogging og etter en hot restart. |
+| `exhaustion` | `f32` | 20 | Utmattelse fra sult. Over 4 trekker neste tick fra 4 og bruker ett metningspoeng, eller ett matpoeng når metningen er brukt opp. |
+| `food_timer` | `i32` | 24 | Ticks talt mot neste gang mat helbreder eller sult skader spilleren. Bare lesing. |
+| `warning_level` | `i32` | 28 | Advarsler fra sculkskrikere, fra 0 til 4. |
+| `since_warning` | `i32` | 32 | Ticks siden siste advarsel. Ved 12000 går nivået ned med 1, og tellingen begynner på nytt. |
+| `warning_cooldown` | `i32` | 36 | Ticks til en sculkskriker kan advare spilleren igjen. |
+
+### PlayerCountersEdit
+
+Endrer flere av spillerens tellere samtidig. Felt som ikke er valgt, må være null. 24 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `experience_cooldown` | `i32` | 0 | Ticks til spilleren kan ta en ny erfaringskule. En negativ verdi hindrer spilleren i å plukke opp kuler til den endres. Den blir 0 igjen ved respawn, ved pålogging og etter en hot restart. |
+| `exhaustion` | `f32` | 4 | Utmattelse fra sult, fra 0 til 40. |
+| `warning_level` | `i32` | 8 | Advarsler fra sculkskrikere, fra 0 til 4. |
+| `since_warning` | `i32` | 12 | Ticks siden siste advarsel, 0 eller mer. |
+| `warning_cooldown` | `i32` | 16 | Ticks til en sculkskriker kan advare spilleren igjen, 0 eller mer. |
+| `fields` | `u32` | 20 | Bit 1 begynner angrepet på nytt, 2 regner spilleren som aktiv nå, 4 setter ventetiden for erfaring, 8 setter utmattelsen, 16 setter advarselsnivået, 32 setter ticks siden advarselen, 64 setter ventetiden for advarsler, 128 advarer til slutt slik en sculkskriker gjør, unntatt i ventetiden. |
+
+### FoodRates
+
+Hvor ofte mat helbreder en spiller og sult skader spilleren, i ticks. 12 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `saturated_heal_period` | `i32` | 0 | Ticks mellom helbredelser ved 20 mat så lenge det er metning igjen. Minst 1, normalt 10. |
+| `heal_period` | `i32` | 4 | Ticks mellom andre helbredelser, som krever 18 mat eller mer. Minst 1, normalt 80. |
+| `starve_period` | `i32` | 8 | Ticks mellom skader ved 0 mat. Minst 1, normalt 80. En skade mindre enn 10 ticks etter den forrige gjør ingenting. |
+
+### MobNavigation
+
+Hvordan en mob finner og følger rutene sine. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `flags` | `u32` | 0 | Bitflaggene er 1 kan flyte, 2 kan åpne dører, 4 kan gå gjennom åpne dører og 8 er på en rute. |
+| `way` | `u32` | 4 | Hvordan den tar seg fram: 0 går, 1 går og klatrer, 2 går og svømmer, 3 flyr, 4 svømmer. |
+| `most_nodes` | `i32` | 8 | Det høyeste antallet noder ett søk besøker. |
+| `length` | `f32` | 12 | Hvor langt en rute kan gå, i blokker. |
+| `speed` | `f64` | 16 | Fartsfaktoren den sist fulgte en rute med. 1 er vanlig gangfart. |
+
+### MobBehavior
+
+Hvordan en mob oppfører seg på egen hånd. 16 byte, justert til 4 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `flags` | `u32` | 0 | Bitflaggene er 1 handler på egen hånd, med mindre den har `NoAI`, 2 er i dagslys som ville tent på den hvis den kunne brenne, og 4 forsvinner på fredelig. |
+| `peaceful` | `u32` | 4 | Hva en plugin har valgt for den på fredelig: 0 ingenting, så typen bestemmer, 1 den forsvinner, 2 den blir. |
+| `head_turn` | `f32` | 8 | Hvor mange grader hodet vender seg per tick når den ser på noe. |
+| `head_tilt` | `f32` | 12 | Hvor mange grader den ser opp eller ned på det meste. |

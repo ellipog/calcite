@@ -139,17 +139,21 @@ The orders, all on the mob itself:
 | Order | Does | Applies |
 | --- | --- | --- |
 | `mob_navigate` or `mob_stop` | Walks to a point, or drops its path. | Where its goals would run. |
+| `mob_follow_route` | Goes along a [route found before](entities.md#mob-routes) if that still ends at the same block. The same kind of order as `mob_navigate`. | Where its goals would run. |
 | `mob_look_at` | Turns its head toward a point. | Where its goals would run. |
+| `mob_look` | Turns its head toward a point at a speed you choose. | Where its goals would run. |
 | `entity_set_velocity` | Sets its motion. | Where its goals would run. |
 | `mob_set_target` | Takes up a target, or drops it. A target it can't attack leaves it with none: a dead entity, a player in creative or spectator mode, a ghast, one an iron golem won't attack, or a tame mob's owner. A mob with an owner takes up only what a tame wolf would for its owner: not its owner, a creeper, a ghast, a tame wolf with the same owner, any other tame animal or tamed horse, or a player its owner can't harm, and no player while its owner is offline. A target it may not take still returns `ok`, and leaves it with no target. A creeper ordered to take a goat keeps the target it had, as in vanilla. | Where its goals would run. |
 | `mob_attack` | Hits an entity it could take as a target, within its reach and in sight, as a melee goal does. An entity it may not take, or one out of reach or sight, still returns `ok`, and nothing is hit. The host adds no cooldown between hits. A mob whose type has no attack damage, such as a cow or a horse, gets `unsupported`, as does a tiny slime, which hurts nothing. A mob with an attack damage but no melee attack in vanilla, such as a guardian, an evoker, an illusioner, a witch, a wither, a parrot or a rabbit, strikes for that damage, and a slime or magma cube for its size; a creeper swings and deals nothing. A magma cube's ordered strike deals its size, without the 2 its touch adds. | Where its goals would run. |
 | `entity_damage` | Hurts it as `/damage` does, by the attacking mob if one is given. | As the call returns. |
 | `entity_heal` | Heals it. | As the call returns. |
 | `entity_add_effect` or `entity_remove_effect` | Gives it an effect as `/effect give` does, or takes one off. Each effect is its own kind. | As the call returns. |
+| `mob_set_navigation` | Sets whether its routes cross the top of water and lead through doors. Each setting counts by itself. | As the call returns. |
+| `mob_set_behavior` | Sets whether it acts on its own and what it does in peaceful. | As the call returns. |
 
 Orders that apply as the call returns go in the order of their last calls, and once one kills the mob, none of its other orders apply. A target or attacker is a mob or player in the region: one in another region is `out_of_region`, one that's gone is `stale_handle`, and the mob itself as a target is `bad_argument`. No player is credited with a plugin's damage or with a hit it orders: an attacker that is a player, or a tame animal or horse with an owner, is `bad_argument`, and a tame wolf whose type a plugin replaces gives its owner nothing for what it deals. Under wraps alone, only the hits its orders deal give its owner nothing. A mob a player hurt in the last 100 ticks still counts as that player's kill, as with `/damage` in vanilla.
 
-Events, tasks and commands can also give `mob_navigate`, `mob_stop`, `mob_look_at`, `mob_set_target` and `mob_attack` to a mob even when a plugin replaces its AI. The provider's order wins if both give one of the same kind. See [Mob orders](entities.md#mob-orders).
+Events, tasks and commands can also give `mob_navigate`, `mob_stop`, `mob_follow_route`, `mob_look_at`, `mob_look`, `mob_set_target` and `mob_attack` to a mob even when a plugin replaces its AI. The provider's order wins if both give one of the same kind. See [Mob orders](entities.md#mob-orders).
 
 When no plugin replaces a type any more, or another plugin takes it over, its mobs drop the target the plugin gave them as the next tick begins; until then, a plugin disabled during the tick keeps its claim, with no orders. A change in a type's wraps alone drops nothing, as its goals still run. Effects a plugin gave persist, as `/effect give` leaves them.
 
@@ -266,7 +270,7 @@ The goal's selector calls the function through `"mob_ai"`'s op 2, `goal`, with t
 The calls run on the server's thread in the middle of the mob's turn, and what they may do depends on the phase:
 
 - `can_use` and `can_continue` only read, as `sense` does. `block_get`, `blocks_read`, `world_top_y`, `entities_in_box`, `entity_snapshot` and `random_u64` work. Functions that change something return `wrong_phase`.
-- `start`, `stop` and `tick` may also steer the mob with `mob_navigate`, `mob_stop`, `mob_look_at`, `entity_set_velocity`, `mob_set_target` and `mob_attack`. These apply as the call returns, only the last of each kind, as an `act`'s orders do. `entity_damage`, `entity_heal`, `entity_add_effect` and `entity_remove_effect` return `wrong_phase`.
+- `start`, `stop` and `tick` may also steer the mob with `mob_navigate`, `mob_stop`, `mob_follow_route`, `mob_look_at`, `mob_look`, `entity_set_velocity`, `mob_set_target` and `mob_attack`. These apply as the call returns, only the last of each kind, as an `act`'s orders do. `entity_damage`, `entity_heal`, `mob_set_navigation`, `mob_set_behavior`, `entity_add_effect` and `entity_remove_effect` return `wrong_phase`.
 - `mob_set_target` and `mob_attack` can name any mob within the mob's follow range. A mob other than its target, the mob that hurt it and the mobs its type hunts is read as it was before any entity moved this tick, as `entities_in_box` shows it. `mob_set_target` with a mob out of range clears the target, and `mob_attack` with one does nothing.
 - In every phase, blocks read as they are at the call, with what earlier turns this tick changed, while `entities_in_box` and other mobs' handles see the mobs as they were before any entity moved this tick. `goal_remove`, `goal_move` and `goal_add` return `wrong_scope`, functions that change players or send payloads return `wrong_phase`, and `service_call` returns `denied`.
 

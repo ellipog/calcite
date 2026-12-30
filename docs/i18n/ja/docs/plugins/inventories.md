@@ -129,6 +129,35 @@ API 1.142 以降では `components(ctx)` ([`item_defaults`](api/inventory.md#ite
 
 所有者はアイテムを移動したり装備したりできますが、捨てたりチェストに預けたりはできません。バインドしたブロックは設置できません。ボート、トロッコ、防具立て、絵画はバインドしていても設置でき、壊すと普通のアイテムになります。消滅の呪いがあっても死亡時に保持されます。中に入れたバンドルや箱にも制限がかかり、ホッパーでも移動できません。消費や耐久値の減少は防ぎません。管理者や書き込み権限のあるプラグインは交換や削除が可能です。
 
+### 採掘道具の性能を試す {#previewing-a-mining-tool}
+
+スタックのコピーで石を採掘する速度を変えてみます。新しいルールが指定するのは `speed` だけなので、道具がこのブロックに適しているかどうかは、条件に一致して `correct_for_drops` を指定する最初のルールで引き続き決まります。スタックに道具コンポーネントがなければ `preview_stone` は `none` を返します。インベントリは変わりません。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_data.{BlockData}
+import calcite.items.{ToolRule, edit_item}
+import calcite.mining.{Mining}
+
+pub fn preview_stone(ctx: RegionCtx, stack: List<u8>) -> Mining? ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var tool = try item.current_tool(ctx) else return none
+    try tool.insert_rule(0, ToolRule { blocks: [String("stone")], speed: some(9.0f32) })
+    _ = try item.edit_tool(ctx, tool)
+    let stone = try BlockData.parse(ctx, "minecraft:stone")
+    return some(try Mining.tool(ctx, item, stone))
+}
+```
+
+`edit_tool` はコピーを変更する前にスタック全体を検証します。`Mining.preview(ctx, stack, state)` は新しいプレイヤーが乾いた地面に立ってそのスタックを使う場合を想定します。素手で試すには空のバイト列を渡します。`Mining.live(ctx, player, pos)` はプレイヤーのワールドで選択中のアイテムを使い、チャンクの読み込みが完了していなければ `not_found` を返します。
+
+| SDK | ABI |
+|---|---|
+| `Mining.preview` | `item_tool_preview` |
+| `Mining.live` | `live_player_mining` |
+
+`base_speed` と、プレイヤーの補正を反映した `speed` を比べてください。`progress` はサバイバルモードの一ティックでブロックを破壊できる割合です。`harvestable()` は道具の条件を満たすかどうかだけを確認します。アイテムが必ずドロップするわけではありません。
+
 ### ツールチップとモデルデータ {#tooltips-and-model-data}
 
 この例ではツールチップのエンチャント表示を隠し、`strings` を `reward` だけのリストに置き換えます。アイテムの見た目を変えるには、リソースパック側でこの値を使う必要があります。`mark_reward` は別のスタックを返し、インベントリは変更しません。

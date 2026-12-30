@@ -605,3 +605,215 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | Entiteten i denne regionen. |
 
 Resultat: `i32`. Forsinkelsen i tikk, med fortegn.
+
+## entity_recovery
+
+Leser prosjektilene som sitter i kroppen, og beskyttelsen mot gjentatte treff. En utilgjengelig entitet i en begrenset visning kan gi `unsupported`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.177 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spiller, en mobb eller et rustningsstativ som kallet har tilgang til. |
+
+Resultat: [`layout:LivingRecovery`](types.md#livingrecovery). Gjeldende antall, nedtellinger og skadeterskel.
+
+## entity_fishing_hook
+
+Leser en fiskekrok. Trekker ingen tilfeldige tall og ser ikke på noen blokk.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.177 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_fishing_hook(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En fiskekrok i denne regionen. En annen entitet gir `bad_argument`. |
+
+Resultat: [`layout:FishingHook`](types.md#fishinghook). Kroken slik den er nå. En behandler for `fishing_hook_state` finner fortsatt tilstanden kroken er på vei ut av.
+
+## mob_route
+
+Leser ruten en mob er på. Gir `not_found` for en mob uten rute, `unsupported` for noe som ikke følger stier, som med `mob_navigate`, og `conflict` for en mob midt i turen sin.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 636 | 1.177 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mob_route(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Moben, i denne regionen. |
+
+Resultat: `bytes`. Ruten i little-endian: indeksen til neste node (`u32`), 1 hvis den når målet (`u32`), målets x, y og z og rekkevidden (`i32` hver), blokkene som er igjen fra den siste noden til målet langs aksene (`f32`), antall noder (`u32`), og så x, y og z (`i32` hver) for hver node.
+
+## mob_find_route
+
+Finner ruten en mob ville tatt fra der den er, med sin egen størrelse, sine stikostnader og sine grenser. Leser bare innlastede chunker og lar moben og de tilfeldige tallene dens være i fred. Hvis målet ikke kan nås, slutter ruten så nær som søket kom. Gir `not_found` hvis moben ikke kan lete etter en rute nå, som i lufta, hvis det ikke finnes noen, eller hvis målet ligger utenfor verdensgrensen eller i en chunk som ikke er lastet inn. Gir `unsupported` for noe som ikke følger stier, eller for en type der en plugin har reservert `pathfinding`, og kan gi `conflict` midt i turen til en mob.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 637 | 1.177 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mob_find_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Moben, i denne regionen. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Målblokken, innenfor 30 000 000 blokker vannrett og 4 096 opp eller ned. En mob som går, sikter mot bakken der. |
+| `reach` | `i32` | Hvor mange blokker fra målet, langs aksene, som regnes som framme, fra 0 til 256. |
+
+Resultat: `bytes`. Ruten slik `mob_route` gir den, med den første noden som neste.
+
+## mob_follow_route
+
+Ber en mob om å følge en rute som ble funnet for den, med de samme reglene som `mob_navigate`. Den leter etter ruten på nytt når den setter av gårde, og følger den bare hvis den fortsatt slutter ved `end`. Ellers fortsetter den som før. Ordren erstatter en tidligere `mob_navigate` eller `mob_stop`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 638 | 1.177 | region, live | `providers` | `providers` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mob_follow_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, const uint8_t* end_ptr, size_t end_len, double speed);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Moben, i denne regionen. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Målet for ruten. |
+| `reach` | `i32` | Rekkevidden til ruten, fra 0 til 256. |
+| `end` | [`layout:BlockPos`](types.md#blockpos) | Den siste noden i ruten. |
+| `speed` | `f64` | Fartsfaktoren må være et endelig tall fra og med 0 til og med 10. |
+
+Returnerer 0 når kallet lykkes.
+
+## mob_navigation
+
+Leser hvordan en mob finner og følger rutene sine. Gir `not_found` for en mob i en chunk som ikke oppdateres, `unsupported` for noe som ikke følger stier, og kan gi `conflict` midt i turen til en mob.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.177 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mob_navigation(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Moben, i denne regionen. |
+
+Resultat: [`layout:MobNavigation`](types.md#mobnavigation). Innstillingene og grensene dens.
+
+## mob_set_navigation
+
+Angir hva rutene til en mob kan gjøre så lenge den er lastet inn. Det gjelder når kallet returnerer, fra den neste ruten moben leter etter. En beskyttelse lar moben være som den er. I kallene til et mål gir det `wrong_phase`. Spillet setter noen av disse selv, som dørene til en vindicator under et raid, og det erstatter dine.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.177 | region, live | `providers` | `providers` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mob_set_navigation(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Moben, i denne regionen, en som følger stier. |
+| `chosen` | `u32` | Bitene 1 angi flyting, 2 kan flyte, 4 angi åpning av dører, 8 kan åpne dører, 16 angi gange gjennom åpne dører, 32 kan gå gjennom. |
+
+Returnerer 0 når kallet lykkes.
+
+## mob_start_route
+
+Sender en mob langs ruten til en blokk og forteller om den går. Den søker som `mob_find_route`, og moben tar ruten når kallet returnerer, før målene dens kjøres neste gang. False hvis det ikke finnes noen rute, hvis målet ligger utenfor verdensgrensen eller i en chunk som ikke er lastet inn, eller hvis moben ikke kan lete etter en nå eller ikke handler på egen hånd. Endringer det samme kallet gjør i verdenen, kan fortsatt stoppe den. I kallene til en leverandør gir den `wrong_phase`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.177 | region, live | `providers` | `providers` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mob_start_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, double speed, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Moben, i denne regionen. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Målblokken, som i `mob_find_route`. |
+| `reach` | `i32` | Hvor mange blokker fra målet, langs aksene, som regnes som framme, fra 0 til 256. |
+| `speed` | `f64` | Fartsfaktoren må være et endelig tall fra og med 0 til og med 10. |
+
+Resultat: `bool`. Om moben går.
+
+## mob_look
+
+Ber en mob om å vende hodet mot et punkt med en fart du velger, med de samme reglene som `mob_look_at`. Den regnes som samme type ordre.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.177 | region, live | `providers` | `providers` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mob_look(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, float turn, float tilt);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Moben, i denne regionen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Punktet. |
+| `turn` | `f32` | Hvor mange grader hodet vender seg per tick, fra 0 til 180. |
+| `tilt` | `f32` | Hvor mange grader den ser opp eller ned på det meste, fra 0 til 180. |
+
+Returnerer 0 når kallet lykkes.
+
+## mob_behavior
+
+Leser hvordan en mob oppfører seg på egen hånd. Gir `unsupported` for noe som ikke er en mob, en enderdrage eller en mannequin, og kan gi `conflict` midt i turen til en mob.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.177 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mob_behavior(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Moben, i denne regionen. |
+
+Resultat: [`layout:MobBehavior`](types.md#mobbehavior). Hvordan den oppfører seg nå.
+
+## mob_set_behavior
+
+Angir hvordan en mob oppfører seg på egen hånd. En som ikke handler, beveger seg fortsatt når den blir dyttet, truffet eller faller, og flyter hvis målene dens ville gjort det, men følger ingen ordrer. Det gjelder når kallet returnerer, og lagres med moben. En beskyttelse lar moben være som den er. I kallene til et mål gir det `wrong_phase`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.177 | region, live | `providers` | `providers` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_mob_set_behavior(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Moben, i denne regionen. |
+| `chosen` | `u32` | Bitene 1 angi om den handler på egen hånd, 2 den gjør det, 4 angi hva den gjør på fredelig, 8 den forsvinner, 16 den blir, ingen av dem for det typen gjør. |
+
+Returnerer 0 når kallet lykkes.

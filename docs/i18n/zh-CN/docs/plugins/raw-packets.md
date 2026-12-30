@@ -261,6 +261,73 @@ pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 网络调用不能操作世界。要根据负载在游戏中做事，处理器先用 `connection_player` 取得发送者，再用 `message_send` 向该玩家所在的区域发送消息（参见[任务与消息](tasks-and-messages.md)）。只有调用成功时消息才会发出，区域会在下一个屏障处收到它。`@message` 结构体的 NBT 和通道可以直接作为负载：`ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`。
 
+### 将消息分发给监听器 {#routing-messages-to-listeners}
+
+`calcite.channels` 中的 `Channels` 将游戏状态下的每条消息交给其通道上的监听器。监听器是你自己的类型，例如实现了 `ChannelListener` 的枚举。`listen` 将监听器加到通道上并返回其注册，`allow` 允许在某个通道上发送。名称必须带命名空间，最长 128 字节。服务器自用的通道会返回 `conflict`。在下面的示例中，`waypoints:share` 上的每条消息都会向客户端确认，并转发到玩家所在的区域。
+
+```calx
+import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, MESSAGE_TARGET_PLAYER, NetCtx}
+import calcite.attrs.{plugin}
+import calcite.channels.{ChannelListener, ChannelMessage, Channels}
+import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload}
+
+@plugin(id: "waypoints", api: "1.150", name: "Waypoints", version: "0.1.0")
+pub struct Waypoints {
+    routes: Routes
+}
+
+pub struct Routes {}
+
+// The number the region gets its messages under.
+const SHARED: u32 = 1
+
+enum Listener {
+    Confirm
+    Forward
+}
+
+impl ChannelListener for Listener {
+    fn receive(self, ctx: NetCtx, channels: Channels<Listener>, message: ChannelMessage) ! AbiError {
+        match self {
+            Listener.Confirm => try channels.send(ctx, message.sender, "waypoints:received", []),
+            Listener.Forward => {
+                let player = try ctx.connection_player(message.sender)
+                try ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, SHARED, message.payload, 0)
+            },
+        }
+    }
+}
+
+fn routes() -> Channels<Listener> ! AbiError {
+    var channels = Channels<Listener>()
+    _ = try channels.listen("waypoints:share", Listener.Confirm)
+    _ = try channels.listen("waypoints:share", Listener.Forward)
+    try channels.allow("waypoints:received")
+    return channels
+}
+
+impl Part for Routes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try (try routes()).register(ctx)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE { return none }
+        let ctx = NetCtx { token: token }
+        let ok(input) = NetPayload.from_input(ctx, data) else return none
+        let ok(channels) = routes() else return none
+        return if channels.dispatch(ctx, input).is_empty() { none } else { some(0) }
+    }
+}
+```
+
+只有 `register` 会在服务器上开放通道，而且只能在加载期间调用。它开放当时已有的通道，未指定其他 `states` 时用于游戏状态。监听器和允许的通道都在插件自己的内存中，看不到其他插件的任何信息。之后在其他通道上添加的监听器收不到消息。新的通道或状态需要重启，因为[热重载](reloading.md)无法添加它们。
+
+`dispatch` 按添加顺序依次调用监听器，并为每个监听器返回 `none` 或其错误。通道上没有监听器时列表为空。某个监听器失败不会影响下一个。在未允许的通道上调用 `send` 会以 `denied` 失败，超过 1 MiB 时以 `bad_argument` 失败。之后服务器会像检查其他 `custom_payload_send` 一样检查它。
+
+网络调用开始时内存是空的，所以示例每次都重新创建通道。要记住针对某个客户端的更改，请用 `connection_state_write` 保存。[live 实例](live-instance.md)可以保留这些通道，并针对收到的负载遍历 `registrations()`。`remove(|r| r.channel == name)` 移除监听器，`revoke` 对用于发送的通道执行同样的操作。`is_valid` 表示注册是否仍然有效。再次添加同一个监听器后，旧的注册仍然无效。
+
 ## 配置任务 {#configuration-tasks}
 
 `config_task_register(name)` 在加载时注册任务。登录时，连接会在注册表同步后按注册顺序执行所有任务，并等待每个任务完成。

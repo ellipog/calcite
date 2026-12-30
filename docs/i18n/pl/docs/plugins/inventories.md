@@ -129,6 +129,35 @@ Przypisz stos do gracza za pomocą `edit.bind_to(ctx, owner)`, gdzie `owner` to 
 
 Właściciel może przenosić i zakładać przedmiot, ale nie może go wyrzucić ani włożyć do skrzyni. Przypisanego bloku nie można postawić. Przypisaną łódkę, wagonik, stojak na zbroję lub obraz można, a po zniszczeniu zostaje z nich zwykły przedmiot. Zachowuje go po śmierci nawet z klątwą znikania. Ograniczenia obejmują też zawierające go sakwy i skrzynie. Leje nie mogą go przenosić. Przedmiot nadal się zużywa i można go spożyć. Operatorzy i wtyczki z prawem zapisu mogą go zastąpić lub usunąć.
 
+### Sprawdzanie narzędzia do wydobycia {#previewing-a-mining-tool}
+
+Na kopii stosu wypróbuj inną szybkość wydobywania kamienia. Nowa reguła ustawia tylko `speed`, więc o przydatności narzędzia nadal decyduje pierwsza pasująca reguła określająca `correct_for_drops`. Jeśli stos nie ma komponentu narzędzia, `preview_stone` zwraca `none`. Ekwipunek pozostaje bez zmian.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_data.{BlockData}
+import calcite.items.{ToolRule, edit_item}
+import calcite.mining.{Mining}
+
+pub fn preview_stone(ctx: RegionCtx, stack: List<u8>) -> Mining? ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var tool = try item.current_tool(ctx) else return none
+    try tool.insert_rule(0, ToolRule { blocks: [String("stone")], speed: some(9.0f32) })
+    _ = try item.edit_tool(ctx, tool)
+    let stone = try BlockData.parse(ctx, "minecraft:stone")
+    return some(try Mining.tool(ctx, item, stone))
+}
+```
+
+`edit_tool` sprawdza cały stos przed zmianą kopii. `Mining.preview(ctx, stack, state)` symuluje nowego gracza stojącego na suchym podłożu. Aby sprawdzić wydobycie gołą ręką, przekaż pustą sekwencję bajtów. `Mining.live(ctx, player, pos)` używa wybranego przedmiotu w świecie gracza i zwraca `not_found`, jeśli chunk nie jest w pełni wczytany.
+
+| SDK | ABI |
+|---|---|
+| `Mining.preview` | `item_tool_preview` |
+| `Mining.live` | `live_player_mining` |
+
+Porównaj `base_speed` z `speed` po zastosowaniu modyfikatorów gracza. `progress` określa, jaką część bloku da się zniszczyć w ciągu jednego ticka w trybie przetrwania. `harvestable()` sprawdza tylko wymagania dotyczące narzędzia. Nie gwarantuje, że z bloku wypadną przedmioty.
+
 ### Podpowiedzi i dane modelu {#tooltips-and-model-data}
 
 Ten przykład ukrywa zaklęcia w podpowiedzi i zastępuje `strings` listą, która zawiera tylko `reward`. Aby wygląd przedmiotu się zmienił, pakiet zasobów musi korzystać z tej wartości. Funkcja `mark_reward` zwraca osobny stos bez zmiany ekwipunku.

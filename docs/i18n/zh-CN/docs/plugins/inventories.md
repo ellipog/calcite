@@ -129,6 +129,35 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 所有者可以移动和装备物品，但不能丢弃物品或将它放入箱子。绑定的方块无法放置。绑定的船、矿车、盔甲架和画可以放置，被破坏后会变成普通物品。即使有消失诅咒，死亡后也能保留该物品。装有它的收纳袋和盒子同样受限，漏斗也无法移动它。绑定不会阻止消耗或耐久损失。管理员和有写入权限的插件仍可替换或移除物品。
 
+### 预览挖掘工具 {#previewing-a-mining-tool}
+
+在物品堆的副本上试试调整挖掘石头的速度。新规则只设置 `speed`，因此工具是否适合该方块，仍由第一条匹配且指定了 `correct_for_drops` 的规则决定。如果物品堆没有工具组件，`preview_stone` 会返回 `none`。物品栏不会改变。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_data.{BlockData}
+import calcite.items.{ToolRule, edit_item}
+import calcite.mining.{Mining}
+
+pub fn preview_stone(ctx: RegionCtx, stack: List<u8>) -> Mining? ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var tool = try item.current_tool(ctx) else return none
+    try tool.insert_rule(0, ToolRule { blocks: [String("stone")], speed: some(9.0f32) })
+    _ = try item.edit_tool(ctx, tool)
+    let stone = try BlockData.parse(ctx, "minecraft:stone")
+    return some(try Mining.tool(ctx, item, stone))
+}
+```
+
+`edit_tool` 在修改副本前会检查整个物品堆。`Mining.preview(ctx, stack, state)` 模拟一名站在干燥地面上的新玩家使用这堆物品。传入空字节序列即可测试空手挖掘。`Mining.live(ctx, player, pos)` 使用玩家在当前世界中选中的物品。区块尚未完全加载时会返回 `not_found`。
+
+| SDK | ABI |
+|---|---|
+| `Mining.preview` | `item_tool_preview` |
+| `Mining.live` | `live_player_mining` |
+
+比较 `base_speed` 与计入玩家修饰符后的 `speed`。`progress` 表示生存模式下一刻能破坏方块的比例。`harvestable()` 只检查是否符合工具要求，不保证一定会掉落物品。
+
 ### 物品提示和模型数据 {#tooltips-and-model-data}
 
 这个示例会隐藏物品提示中的附魔信息，并将 `strings` 替换为只含 `reward` 的列表。资源包需要使用这个值，物品的外观才会改变。`mark_reward` 返回一组独立的物品，不修改背包。

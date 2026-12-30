@@ -126,6 +126,53 @@ Windows share no writes, so a feature that crosses a window's edge can be cut of
 
 [Maps of worlds and generators](../guide/maps.md) shows how to draw what a generator makes without a server, and how to check that it makes the same chunks every time.
 
+## Noise
+
+`calcite.noise` makes smooth random shapes for hills, caves and ore veins. This generator raises stone hills from four layers of simplex noise:
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.noise.{Scale, Simplex}
+
+@plugin(id: "hills")
+pub struct Hills {
+    terrain: Terrain
+}
+
+// Vanilla's runtime block-state ID for stone.
+const STONE: u32 = 1
+
+// Hills up to 30 blocks above or below Y 64.
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    var hills = try Simplex.octaves(try ctx.worldgen_raw_seed(), 4)
+    hills.scale = Scale.all(1.0 / 200.0)
+    var heights = List<i32>()
+    for i in 0..256 {
+        let x = f64(stage.chunk_x * 16 + i % 16)
+        let z = f64(stage.chunk_z * 16 + i / 16)
+        let hill = hills.at2(x, z, frequency: 2.0, amplitude: 0.5, normalized: true)
+        heights.push(i32.saturate(64.0 + 30.0 * hill))
+    }
+    for y in stage.min_y / 16..6 {
+        var section = try ctx.worldgen_section_read(y)
+        for i in 0usize..4096 {
+            if y * 16 + i32.wrap(i / 256) < heights[i % 256] { section.states[i] = STONE }
+        }
+        try ctx.worldgen_section_write(y, section)
+    }
+    return []
+}
+```
+
+There are two kinds. Simplex noise has tighter, steeper shapes, Perlin noise broader, gentler ones. Values go from -1 to 1, though Perlin noise can pass either end by 0.04. `Simplex.seeded(seed)` and `Perlin.seeded(seed)` are a single field each. `at1` to `at3` read the value at a point with one to three coordinates, and simplex noise has `at4` too.
+
+`octaves` stacks up to 1024 separate fields and fails with `bad_argument` for more. The first counts in full. Each one after it has `frequency` times the frequency and `amplitude` times the weight of the one before. `normalized` divides the sum by the weights, which keeps it in the range of a single field. Without it, four layers at `amplitude: 0.5` can reach 1.875 times that range. `scale` multiplies the coordinates, each by a number of its own. At 1/200 the largest hills are about 200 blocks apart. Keep scaled coordinates within two billion of 0, in the last layer too, since values past that can be huge.
+
+The same seed and coordinates give the same value in every chunk, and the server's random numbers aren't used. Start from `worldgen_raw_seed()`, since `worldgen_seed()` varies by chunk and would break the terrain at every chunk border. Use another seed for each shape, such as `seed.wrapping_add(1)` for caves. `unseeded()` is one fixed field that needs no seed. A stack can also hold one field several times, as in `Octaves<Perlin> { layers: [one; 4] }`, or a type of your own that implements `Noise`. For vanilla's own terrain noise, use [`worldgen_density`](#calls).
+
 ## Worker cache
 
 Opt into `init` (3) with `provider_claim_ops(claim, 9)` at load, or `init` and `shutdown` (4) with mask `25`. Only chunk claims support this; spawn and locate are unchanged. `init` receives the raw seed, minimum Y, height and world ID. Return up to 64 KiB with `invocation_output`. Chunk stages read those bytes after the op ID in `invocation_input`. The host keeps the bytes immutable for that claim in each worker copy.

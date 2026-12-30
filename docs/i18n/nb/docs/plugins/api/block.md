@@ -566,3 +566,21 @@ int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `state` | `u32` | Kjøretids-ID-en til blokktilstanden som prøves. |
 
 Resultat: `u32`. Bitene i `BlockCheck`.
+
+## chunk_block_entities
+
+Leser posisjonene og de lagrede typene til blokkentitetene i en helt innlastet chunk i stigende rekkefølge etter Y, Z og X. Hopper over oppføringer uten type og posisjoner utenfor chunken. På samme posisjon går den gjeldende oppføringen foran den som venter på innlasting. Laster verken inn chunker eller ventende oppføringer. Returnerer `not_found` hvis chunken ikke lenger er helt innlastet, og `budget_exceeded` ved mer enn 1048576 byte, uten en delvis liste.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.177 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_chunk_block_entities(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | En chunk i denne regionen. |
+
+Resultat: `bytes`. En rad fra `world_loaded_chunks` fulgt av poster med minst signifikante byte først. Hver post har verdenskoordinatene X, Y og Z som `i32`, flagg og lengde i byte som `u32` og til slutt typen i UTF-8. Flagg 1 betyr at oppføringen venter på innlasting, 2 at en tickfunksjon er tilknyttet, og 4 at den består kontrollene for chunk, verdensgrense og karantene.

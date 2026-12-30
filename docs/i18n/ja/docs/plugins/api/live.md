@@ -3923,3 +3923,159 @@ int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uin
 | `value` | `i32` | 新しい値。 |
 
 成功時は 0 を返します。
+
+## live_player_mining
+
+プレイヤーのワールドにあるブロックに対して、選択中のアイテムを試します。チャンクの読み込みが完了していない場合は `not_found` を返します。採掘は開始しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.177 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_mining(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤーです。 |
+| `x` | `i32` | ブロックの X 座標です。 |
+| `y` | `i32` | ブロックの Y 座標です。 |
+| `z` | `i32` | ブロックの Z 座標です。 |
+
+結果: [`layout:MiningPreview`](types.md#miningpreview). 道具のルールと、プレイヤーの現在の属性と効果を反映した採掘速度です。
+
+## live_station_preview
+
+渡されたスタックを現在のレシピと照合します。メニューを開いたり、アイテムを変更したり、経験値を与えたり、プラグインを呼び出したりしません。一致するレシピがない場合は空のリストを返します。同じ防具装飾を 2 回施す場合など、レシピが一致しても完成品がないことがあります。リクエストと応答はそれぞれ 1 MiB まで、一致するレシピは 256 件までです。上限を超えると `budget_exceeded` を返し、リストの一部だけを返すことはありません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.177 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_station_preview(uint64_t ctx, uint64_t world, uint32_t station, const uint8_t* inputs_ptr, size_t inputs_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールド。 |
+| `station` | [`enum:RecipeStation`](types.md#recipestation) | レシピを試す作業ブロック。 |
+| `inputs` | `bytes` | 調理または石切りでは Live 形式のスタックを 1 つ渡します。醸造では瓶、醸造材料の順に渡します。鍛冶では鍛冶型、ベース、追加素材の順に渡します。空にできるのは鍛冶型と追加素材だけです。各スタックの先頭にバイト長をリトルエンディアンの `u32` で付けます。 |
+
+結果: `bytes`. 最初に一致件数があり、続いて一致したレシピごとに UTF-8 のレシピ ID、名前のない NBT 複合タグ、完成品の Live 形式のスタック（完成品がなければ空）が並びます。各フィールドの前にはそのバイト長が付きます。長さと件数はすべてリトルエンディアンの `u32` です。複合タグには `type`、宣言された `ingredient` または鍛冶の入力のうち存在する `template`、`base`、`addition`、そして `result` または `pattern` が入ります。醸造では鍛冶や調理の専用フィールドに代わり、`input`、`reagent`、`output` が入ります。調理の場合はさらにティック単位の `cookingtime` と浮動小数点数の `experience` が入ります。リストの後に続くフィールドは無視してください。
+
+## live_entity_recovery
+
+刺さっている飛び道具と連続ダメージに対する保護を直ちに読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.177 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 読み込み済みのプレイヤー、モブ、防具立てのいずれかです。 |
+
+結果: [`layout:LivingRecovery`](types.md#livingrecovery). 現在の本数、タイマー、ダメージのしきい値です。
+
+## live_entity_recovery_edit
+
+攻撃を当てたり、毒を与えたり、飛び道具を出現させたりせず、回復状態を直ちに更新します。変更があれば true を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.177 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_recovery_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 読み込み済みのプレイヤー、モブ、防具立てのいずれかです。 |
+| `patch` | [`layout:RecoveryPatch`](types.md#recoverypatch) | 変更するフィールドです。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_hook_state
+
+live インスタンスで釣り針を読み取ります。それまでの live での変更も反映されます。乱数は引かず、ブロックも調べません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 627 | 1.177 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_hook_state(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | ローカルの釣り針。もう存在しないものは `stale_handle`、別のリージョンが処理しているものは `out_of_region`、別のエンティティは `bad_argument` になります。 |
+
+結果: [`layout:FishingHook`](types.md#fishinghook). 現在の釣り針。
+
+## live_hook_timer_set
+
+浮いている釣り針の進行中のカウントダウンを、プラグインが読み取ったときのままであれば変更します。すでにそのティック数なら false を返します。釣り針自身のティックはそこから続きます。乱数は引かず、進行の通知も出しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 628 | 1.177 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_hook_timer_set(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected, int32_t ticks);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | まだそれで釣りができる釣り人の現在のキャスト。ロード済みのチャンクにある必要があります。なくなったキャストや、もうその釣り人のものではないキャストは `stale_handle`、別のリージョンが処理しているものは `out_of_region`、ロードされていないチャンクは `not_found`、別のエンティティは `bad_argument` になります。保護されている場合、釣竿がない場合、糸が最大の長さを超えている場合、釣り針がティックの途中の場合は `conflict` になります。 |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | 進行中のカウントダウン。`none` は `bad_argument` になります。 |
+| `expected` | `i32` | 残りのティック数。別のカウントダウンが進んでいるか、残りが違う場合は `conflict` になります。 |
+| `ticks` | `i32` | 残すティック数。`wait` は 1 以上、`approach` は 1 ～ 80、`bite` は 1 ～ `expected` です。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_hook_restart
+
+浮いている釣り針の進行中のカウントダウンを、接近や食いつきも含めて終わらせ、釣り針自身の乱数でキャストの範囲から新しい待ち時間を引きます。釣竿の `lure` が有効なら、その分を差し引きます。ゼロ以下になるとカウントダウンは進まず、釣り針が次に水中でティックを迎えたときに引き直します。食いつきを逃したという通知は出ません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 629 | 1.177 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_hook_restart(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 現在のキャスト。条件は `live_hook_timer_set` と同じです。 |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | 進行中のカウントダウン、または `none`。 |
+| `expected` | `i32` | 残りのティック数。`none` では 0 です。変わっていた場合は `conflict` になります。 |
+
+成功時は 0 を返します。
+
+## live_hook_edit
+
+糸が出ている間、キャストがその後の待ち時間と接近を引く範囲を選びます。何かを変える前に変更全体を確認します。何も変わらなければ false を返します。進行中のカウントダウンはそのまま続き、乱数は引きません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.177 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_hook_edit(uint64_t ctx, uint64_t hook, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 現在のキャスト。条件は `live_hook_timer_set` と同じです。釣り針は飛んでいても、エンティティに引っかかっていてもかまいません。 |
+| `patch` | [`layout:LiveHookEdit`](types.md#livehookedit) | 変更する設定。範囲外の値は `bad_argument` になります。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

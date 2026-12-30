@@ -605,3 +605,215 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
 
 結果: `i32`. 符号付きの遅延値（ティック単位）。
+
+## entity_recovery
+
+刺さっている飛び道具と連続ダメージに対する保護を読み取ります。制限されたビューで参照できないエンティティには `unsupported` が返る場合があります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 範囲内のプレイヤー、モブ、防具立てのいずれかです。 |
+
+結果: [`layout:LivingRecovery`](types.md#livingrecovery). 現在の本数、タイマー、ダメージのしきい値です。
+
+## entity_fishing_hook
+
+釣り針を読み取ります。乱数は引かず、ブロックも調べません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_fishing_hook(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | このリージョンの釣り針。別のエンティティは `bad_argument` になります。 |
+
+結果: [`layout:FishingHook`](types.md#fishinghook). 現在の釣り針。`fishing_hook_state` のハンドラーでは、まだ変わる前の状態が読み取れます。
+
+## mob_route
+
+Mob がたどっている経路を読み取ります。経路がない Mob には `not_found`、`mob_navigate` と同じく経路に沿って移動しないものには `unsupported`、自分の番の途中の Mob には `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 636 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_route(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
+
+結果: `bytes`. 経路（リトルエンディアン）。次のノードのインデックス（`u32`）、目的地に届くなら 1（`u32`）、目的地の x、y、z と到達範囲（各 `i32`）、最後のノードから目的地まで軸に沿って残るブロック数（`f32`）、ノード数（`u32`）、続いて各ノードの x、y、z（各 `i32`）。
+
+## mob_find_route
+
+Mob が今いる場所からたどる経路を、その Mob の大きさ、経路コスト、上限で探します。読み込み済みのチャンクだけを読み、Mob とその乱数には影響しません。目的地に届かない場合、経路は探索が最も近づいた所で終わります。空中など Mob が今は経路を探せないとき、経路がないとき、目的地がワールドボーダーの外か読み込まれていないチャンクにあるときは `not_found` を返します。経路に沿って移動しないものや、プラグインが `pathfinding` を引き受けた種類には `unsupported` を返し、Mob の番の途中では `conflict` を返すことがあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 637 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_find_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | 目的地のブロック。水平は 30,000,000 ブロック以内、上下は 4,096 以内。歩く Mob はその場所の地面を目指します。 |
+| `reach` | `i32` | 軸に沿って目的地から何ブロック以内なら着いたとみなすか。0～256。 |
+
+結果: `bytes`. `mob_route` と同じ形式の経路。最初のノードが次のノードになります。
+
+## mob_follow_route
+
+見つけた経路を Mob にたどらせます。規則は `mob_navigate` と同じです。Mob は出発するときに経路を探し直し、今も `end` で終わる場合だけたどります。そうでなければ、それまでの行動を続けます。この命令は、先に出した `mob_navigate` や `mob_stop` に取って代わります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 638 | 1.177 | region, live | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_follow_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, const uint8_t* end_ptr, size_t end_len, double speed);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | 経路の目的地。 |
+| `reach` | `i32` | 経路の到達範囲。0～256。 |
+| `end` | [`layout:BlockPos`](types.md#blockpos) | 経路の最後のノード。 |
+| `speed` | `f64` | 速度倍率。有限で 0 以上 10 以下。 |
+
+成功時は 0 を返します。
+
+## mob_navigation
+
+Mob が経路を見つけてたどる方法を読み取ります。ティックしないチャンクの Mob には `not_found`、経路に沿って移動しないものには `unsupported` を返し、Mob の番の途中では `conflict` を返すことがあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_navigation(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
+
+結果: [`layout:MobNavigation`](types.md#mobnavigation). 設定と上限。
+
+## mob_set_navigation
+
+Mob の経路で許されることを、読み込まれている間だけ設定します。呼び出しが戻るときに適用され、Mob が次に探す経路から有効です。保護された Mob は変わりません。ゴールの呼び出しでは `wrong_phase` を返します。襲撃中のヴィンディケーターのドアのように、ゲーム自身が設定するものもあり、その場合はプラグインの設定が置き換えられます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.177 | region, live | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_set_navigation(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいて、経路に沿って移動するもの。 |
+| `chosen` | `u32` | ビット 1 は浮くかどうかを設定、2 は浮ける、4 はドアを開けるかどうかを設定、8 はドアを開けられる、16 は開いたドアを通るかどうかを設定、32 は通れる。 |
+
+成功時は 0 を返します。
+
+## mob_start_route
+
+Mob をブロックまでの経路に送り出し、進むかどうかを返します。`mob_find_route` と同じように探し、Mob は呼び出しが戻るとき、次にゴールが動く前に経路をたどり始めます。経路がないとき、目的地がワールドボーダーの外か読み込まれていないチャンクにあるとき、Mob が今は経路を探せないとき、自分で行動しないときは false です。同じ呼び出しがワールドに加えた変更によって、進めなくなることもあります。プロバイダーの呼び出しでは `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.177 | region, live | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_start_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, double speed, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | 目的地のブロック。`mob_find_route` と同じです。 |
+| `reach` | `i32` | 軸に沿って目的地から何ブロック以内なら着いたとみなすか。0～256。 |
+| `speed` | `f64` | 速度倍率。有限で 0 以上 10 以下。 |
+
+結果: `bool`. Mob が進むかどうか。
+
+## mob_look
+
+指定した速さで頭をある点に向けるよう Mob に指示します。規則は `mob_look_at` と同じで、同じ種類の命令として数えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.177 | region, live | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_look(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, float turn, float tilt);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 向ける点。 |
+| `turn` | `f32` | 頭がティックごとに回る角度。0～180。 |
+| `tilt` | `f32` | 上下に向ける最大の角度。0～180。 |
+
+成功時は 0 を返します。
+
+## mob_behavior
+
+Mob が自分でどうふるまうかを読み取ります。Mob でないもの、エンダードラゴン、マネキンには `unsupported` を返し、Mob の番の途中では `conflict` を返すことがあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_behavior(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
+
+結果: [`layout:MobBehavior`](types.md#mobbehavior). 今のふるまい。
+
+## mob_set_behavior
+
+Mob が自分でどうふるまうかを設定します。行動しない Mob も、押されたとき、攻撃されたとき、落ちるときには動き、ゴールが浮かせるはずなら水に浮きますが、命令には従いません。呼び出しが戻るときに適用され、Mob とともに保存されます。保護された Mob は変わりません。ゴールの呼び出しでは `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.177 | region, live | `providers` | `providers` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_mob_set_behavior(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob。このリージョンにいるもの。 |
+| `chosen` | `u32` | ビット 1 は自分で行動するかどうかを設定、2 は行動する、4 はピースフルでどうなるかを設定、8 は消える、16 は残る。どちらもなければ種類どおり。 |
+
+成功時は 0 を返します。

@@ -341,6 +341,55 @@ Teksten over hodet er `name`, ikke `CustomName`. Vil du farge eller skjule tekst
 
 Klienten viser bare skin som Mojang har signert, så ta også med `signature`. Uten den vises standardskinnet.
 
+## Vise noe én gang {#showing-something-once}
+
+Seks kall endrer det én spiller ser, uten at du må skjule eller fjerne noe etterpå. Verdenen, entiteten og det alle andre ser, forblir som før. Kallene krever også rettigheten `virtual`.
+
+| Kall | Viser | Varer til |
+| --- | --- | --- |
+| `player_show_blocks` | Opptil 4096 andre blokker. | Klienten får blokken tilsendt på nytt. |
+| `player_show_block_entity` | Andre data i en blokkentitet, for eksempel teksten på et skilt. | Klienten får andre data eller en annen blokk der, eller spilleren ødelegger den. |
+| `player_show_destroy_progress` | Sprekker i en blokk. | Du fjerner dem, eller 20 sekunder har gått. |
+| `player_show_equipment` | Annet utstyr på en spiller, mob eller rustningsstativ. | Det som virkelig er på plassen endres, eller klienten mister entiteten av syne. |
+| `player_show_effect` | En mob-effekt på en levende entitet. | Du viser den som borte. |
+| `player_show_entity_event` | En hendelse fra en entitet, for eksempel en totem som brukes. | Den er spilt av. |
+
+Serveren lagrer ikke hva den har vist. Den sender en blokk på nytt når blokken endres, chunken sendes på nytt eller spilleren bruker blokken, og også så snart spilleren står på den uten at det egentlig er noe der. Et gulv som vises på denne måten, forsvinner altså under spilleren. En vist blokk der det egentlig ikke er noe, blir ikke borte av å ødelegges, for klienten setter den tilbake. Bruk en [falsk blokk](#fake-blocks) eller en [falsk entitet](#fake-entities-and-holograms) til alt som skal bli stående.
+
+`calcite.illusions` bygger det kallene trenger, og setter ting tilbake. Her knekker våpenet til en boss mot en blokk som bare `viewer` ser, til `mend` viser det som virkelig er der:
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, Player, RegionCtx}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, break_event, crack_stage, restore_gear}
+
+fn shatter(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos, state: u32) ! AbiError {
+    var block = ShownBlocks {}
+    block.put(at, state)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, try crack_stage(0.5f32))
+    var gear = ShownGear {}
+    try gear.wear(Slot.MainHand, [])
+    try gear.send(ctx, viewer, boss)
+    try ctx.player_show_entity_event(viewer, boss, break_event(Slot.MainHand))
+}
+
+fn mend(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos) ! AbiError {
+    var block = ShownBlocks {}
+    block.restore(at)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, -1)
+    try restore_gear(ctx, viewer, boss)
+}
+```
+
+Det klienten ikke har, utelates uten feil: blokker i chunker den ikke har fått, og entiteter som er for langt unna for den eller [skjult for den](players.md#hiding-players-and-entities). Noen ting er verdt å vite:
+
+- En effekt spilleren ser på seg selv, virker på spillerens egen klient. Levitasjon løfter spilleren, og serveren kicker for flyging.
+- En klient avslutter aldri en effekt av seg selv. `hide_effect` viser den som borte, og `restore_effect` viser spillere det de virkelig har.
+- Sprekker tilhører den som lager dem, og vises i bare én blokk om gangen. Til sprekker ingen lager, oppgir du et tall under 0 i stedet for entiteten. Alle plugins deler disse tallene.
+- En live-instans kan bruke de tre første kallene, med et tall for sprekkene. De andre leter etter en entitet i en region og feiler med `unsupported` der.
+
 ## Ny innlasting og omstart {#reloads-and-restarts}
 
 Når den nye versjonen er lastet inn, fjernes objektene til den gamle versjonen for alle spillere, og de gamle handlene blir ugyldige. Hvis innlastingen feiler, beholder den gamle versjonen objektene. Når en plugin lastes ut eller deaktiveres etter en feil, fjernes objektene.

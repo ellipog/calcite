@@ -129,6 +129,35 @@ Bind an individual stack with `edit.bind_to(ctx, owner)`, where `owner` is the p
 
 The owner can move and equip the item, but cannot drop it or store it in a chest. A bound block cannot be placed. A bound boat, minecart, armor stand or painting can, and becomes an ordinary item when broken. It stays on death, even with Curse of Vanishing. A bundle or box containing it is also restricted. Hoppers cannot move it. Binding does not prevent wear or consumption. Operators and plugins with write access can still replace or remove it.
 
+### Previewing a mining tool
+
+Try a different mining speed for stone on a copy of a stack. The new rule only sets `speed`, so the first matching rule that specifies `correct_for_drops` still decides whether the tool is right for the block. `preview_stone` returns `none` if the stack has no tool component. It leaves the inventory untouched.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_data.{BlockData}
+import calcite.items.{ToolRule, edit_item}
+import calcite.mining.{Mining}
+
+pub fn preview_stone(ctx: RegionCtx, stack: List<u8>) -> Mining? ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var tool = try item.current_tool(ctx) else return none
+    try tool.insert_rule(0, ToolRule { blocks: [String("stone")], speed: some(9.0f32) })
+    _ = try item.edit_tool(ctx, tool)
+    let stone = try BlockData.parse(ctx, "minecraft:stone")
+    return some(try Mining.tool(ctx, item, stone))
+}
+```
+
+`edit_tool` checks the whole stack before changing the copy. `Mining.preview(ctx, stack, state)` tests the stack on dry ground with a fresh player. Pass empty bytes for a bare hand. `Mining.live(ctx, player, pos)` uses the selected item in the player's world and returns `not_found` unless the chunk is fully loaded.
+
+| SDK | ABI |
+|---|---|
+| `Mining.preview` | `item_tool_preview` |
+| `Mining.live` | `live_player_mining` |
+
+Compare `base_speed` with `speed` after player modifiers. `progress` is the fraction broken in one survival tick. `harvestable()` checks the tool requirement only. It does not guarantee a drop.
+
 ### Tooltips and model data
 
 This example hides enchantments in the tooltip and replaces `strings` with a list containing only `reward`. The resource pack must use that value to change how the item looks. `mark_reward` returns a separate stack and leaves the inventory untouched.

@@ -533,3 +533,82 @@ int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, s
 | `state` | `u32` | O estado de bloco da composteira. No vanilla, uma vazia sempre ganha a primeira camada. |
 
 Resultado: `f64`. A chance. 0 também indica um item que as composteiras aceitam sem nunca ganhar uma camada.
+
+## item_tool_preview
+
+Testa uma pilha com um estado de bloco registrado. Simula um jogador novo em chão seco com apenas essa pilha na mão principal. Retorna `wrong_phase` durante o carregamento.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.177 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_item_tool_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | A pilha em NBT, com até 262144 bytes. Uma sequência vazia de bytes representa a mão vazia. |
+| `state` | `u32` | O ID de um estado de bloco. |
+
+Resultado: [`layout:MiningPreview`](types.md#miningpreview). As regras da ferramenta e as velocidades de mineração.
+
+## enchantment_details
+
+Lê as regras atuais do encantamento e o nome exibido em um determinado nível. Durante o carregamento, retorna `wrong_phase`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.177 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_enchantment_details(uint64_t ctx, uint64_t enchantment, int32_t level, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | O encantamento. |
+| `level` | `i32` | O nível exibido, de 1 a 255. Isso não altera o nível máximo. |
+
+Resultado: `bytes`. Um composto NBT com `id`, `weight`, `max_level`, `min_cost`, `max_cost`, `anvil_cost`, `slots`, `supported_items`, `primary_items` (opcional), `exclusive_set`, `tags`, `description` (opcional) e `display_name`. Os conjuntos contêm os nomes obtidos após resolver as tags e os itens de plugins.
+
+## item_enchanting_offers
+
+Mostra uma prévia dos três botões da mesa de encantamentos sem alterar o item nem a semente do jogador. Durante o carregamento, retorna `wrong_phase`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.177 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_item_enchanting_offers(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t seed, int32_t shelves, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | Um único item no formato NBT de uma pilha. |
+| `seed` | `i32` | A semente de encantamento, com sinal. |
+| `shelves` | `i32` | O número de estantes que alcançam a mesa, de 0 a 32. Só as 15 primeiras aumentam os custos. |
+
+Resultado: `bytes`. Três compostos NBT na ordem dos botões. Cada um contém `required_level` e a lista `picks` na ordem de seleção. Uma oferta com encantamentos selecionados também contém `clue`, `clue_level` e a pilha resultante em `result`.
+
+## item_enchantment_pool
+
+Aplica as regras atuais para selecionar encantamentos de uma lista ordenada. Retorna `wrong_phase` durante o carregamento e `not_found` se um encantamento não existir.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.177 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_item_enchantment_pool(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* pool_ptr, size_t pool_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `stack` | `bytes` | Uma pilha de itens não vazia em NBT, com as alterações em `enchantable`. |
+| `cost` | `i32` | O custo antes do ajuste aleatório, de 1 a 238609311. |
+| `seed` | `i64` | A semente de um novo gerador de números aleatórios do tipo legado. |
+| `pool` | `bytes` | Uma lista NBT de até 1024 nomes distintos de encantamentos. Com uma lista vazia, nenhum é selecionado. |
+
+Resultado: `bytes`. Uma lista NBT na ordem de seleção. Cada composto contém uma string `id` e um campo `level` do tipo Int.

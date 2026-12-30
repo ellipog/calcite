@@ -1237,6 +1237,40 @@ I et regionkall eller et `whole_world`-kall lagrer `calcite.chunk_view.ChunkView
 
 For å få kolonnehøyder angir du `some(HEIGHTMAP_WORLD_SURFACE)` som siste argument til `capture`. Det gir 256 ekstra lesinger. `top_y(x, z)` gir Y-koordinaten rett over den høyeste blokken som oppfyller vilkåret, eller `none` hvis høydekartet mangler eller kolonnen er utenfor chunken.
 
+### Innlastede chunker og blokkentiteter {#loaded-chunks-and-block-entities}
+
+I `RegionCtx` eller `ServerCtx` kan du bruke `ctx.loaded_chunks_in(world, min_x, min_z, max_x, max_z)` til å liste opp helt innlastede chunker. Oppgi chunkkoordinater fra -134217728 til 134217727 med de laveste først. Grensen på 1024 chunker omfatter begge hjørnene. Regionen som gjør kallet, må eie hele rektangelet, også chunker som ikke er lastet inn.
+
+Bare `ServerCtx` med `whole_world` kan kalle `ctx.world_loaded_chunks(world)` og `ctx.world_loaded_counts(world)`. Begge har en grense på 65536 chunker. Opptellingen omfatter høyst 262144 blokkentiteter og gir feltene `chunks`, `block_entities`, `pending`, `tickers` og `eligible`. En tickfunksjon som oppfyller kravene, kan fortsatt være i hvilemodus.
+
+Bruk `LoadedChunks.read(bytes)` fra `calcite.loaded_chunks` til å dekode begge listene. Hver rad i `.chunks` har `.x`, `.z` og `.inhabited_ticks`. Sjekk `.block_ticking()`, `.entity_ticking()`, `.paused()`, `.entities_ready()`, `.forced()` eller `.may_have_block_entities()` før du henter flere detaljer.
+
+I begge virkeområdene gir `ctx.chunk_block_entities(chunk)` posisjoner og typer uten innholdet i inventarene, opptil 1048576 byte. Disse kallene laster ikke inn chunker og aktiverer ikke ventende oppføringer.
+
+Finn traktene i en innlastet chunk og se hvordan verktøyet ville virke på den første. Verken gjenstandsstabelen eller blokken endres.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.loaded_chunks.{ChunkBlockEntities}
+import calcite.mining.{Mining}
+
+fn hopper_positions(ctx: RegionCtx, world: World, x: i32, z: i32) -> List<BlockPos> ! AbiError {
+    let chunk = try ctx.chunk_at(world, x, z)
+    let bytes = try ctx.chunk_block_entities(chunk)
+    let snapshot = try ChunkBlockEntities.read(bytes)
+    return snapshot.positions(String("minecraft:hopper"))
+}
+
+pub fn preview_hopper(ctx: RegionCtx, world: World, x: i32, z: i32, stack: List<u8>) -> Mining? ! AbiError {
+    let hoppers = try hopper_positions(ctx, world, x, z)
+    if hoppers.is_empty() { return none }
+    let state = try ctx.block_get(world, hoppers[0])
+    return some(try Mining.preview(ctx, stack, state))
+}
+```
+
+Hver rad i `.entries` har `.pos`, `.kind`, `.pending()`, `.has_ticker()` og `.eligible()`. Kall `ctx.block_entity_nbt_read(world, pos)` bare når du trenger NBT-dataene. Hvis en oppføring venter på innlasting, må du vente til den er aktiv før du leser NBT-dataene.
+
 ## Speilvend og roter et utvalg {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` tar bytene `blocks_read` ga for en boks, speilvender dem og roterer dem deretter. Du får tilbake byte du kan sende til `blocks_write`. Trapper, dører og lignende roteres med boksen, som i strukturer i vanilla. Kallet endrer ingen blokker. Blokkentiteter og entiteter er ikke med i bytene, så en kiste blir tom.

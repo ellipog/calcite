@@ -42,6 +42,7 @@ import calcite.artwork.{
     TrimMaterial, TrimMaterialRef, TrimPattern, TrimPatternRef, banner_layers, painting_of, pottery_pattern_of,
     set_banner_layers, set_painting, set_pottery_pattern,
 }
+import calcite.block_data.{BlockData}
 import calcite.combat_items.{AttackRange, BlockingWear, BlocksAttacks, DamageReduction}
 import calcite.configuration.{PlayerRef, SavedItem, Section, SectionSnapshot}
 import calcite.consumables.{Food, UseCooldown}
@@ -51,6 +52,7 @@ import calcite.item_stats.{Stat, StatOp}
 import calcite.progression.{Track}
 import calcite.item_instances.{acknowledge_instance, advance_instance, instance_of, issue_instance, pending_instance, register_item_instances, retire_instance}
 import calcite.item_models.{Animation, Condition, EquipmentLayer, EquipmentLayers, ModelCase, ModelPack, RangeSource, Selector, TextureAsset, Threshold, Tint, composite, condition, model_ref, range_model, select_model}
+import calcite.mining.{Mining}
 import calcite.pack_entries.{pack_path}
 import calcite.registry_sets.{RegistrySet}
 import calcite.sounds.{Instrument, InstrumentRef, JukeboxSong, SoundEvent, set_song, song_of}
@@ -68,7 +70,7 @@ import calcite.persistent_data.{DataKind, PersistentData}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
 import std.toml.{Moment, Toml}
 
-@plugin(id: "smith", api: "1.142")
+@plugin(id: "smith", api: "1.177")
 pub struct Smith {
     content: Content
     join: Join
@@ -99,6 +101,8 @@ impl Part for Content {
         let registered = try charm.register(ctx, "charm")
         let err(phase) = ctx.item_crafting_remainder(registered) else fail bad
         if phase.code != STATUS_WRONG_PHASE { fail bad }
+        let err(loading) = Mining.preview(ctx, [], u32.MAX) else fail bad
+        if loading.code != STATUS_WRONG_PHASE { fail bad }
         charm.crafting_remainder = some(String("smith:charm"))
         _ = try charm.register(ctx, "twin")
         if not rejected(ctx, "smith:charm", charm, STATUS_CONFLICT) { fail bad }
@@ -531,6 +535,75 @@ fn exercise_modifier_edits(ctx: RegionCtx) ! AbiError {
     assert((try boots.change("custom_name")) == Change.Value(Tag.String("Trail")))
 }
 
+fn exercise_mining(ctx: RegionCtx, custom: ItemEdit) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    let stone = try BlockData.parse(ctx, "minecraft:stone")
+    let bare = try Mining.preview(ctx, [], stone.id())
+    assert(bare.state == stone.id() and bare.needs_tool and not bare.correct_for_drops and not bare.harvestable())
+    assert(bare.base_speed == 1.0f32 and bare.damage_per_block == none and bare.creative)
+    let dirt = try Mining.preview(ctx, [], try ctx.block_state_resolve("minecraft:dirt"))
+    assert(not dirt.needs_tool and not dirt.correct_for_drops and dirt.harvestable())
+    let bedrock = try Mining.preview(ctx, [], try ctx.block_state_resolve("minecraft:bedrock"))
+    assert(bedrock.progress == 0.0f32)
+
+    var pick = try new_item("diamond_pickaxe")
+    let inherited = try pick.current_tool(ctx) else fail bad
+    assert(not inherited.rules.is_empty() and inherited.damage_per_block == 1)
+    assert(not (try pick.edit_tool(ctx, inherited)))
+    let Change.Inherit = try pick.change("tool") else fail bad
+    let plain = try Mining.tool(ctx, pick, stone)
+    assert(plain == (try Mining.preview(ctx, try pick.build(ctx), stone.id())))
+    assert(plain.harvestable() and plain.correct_for_drops and plain.base_speed > bare.base_speed)
+    assert(plain.progress > bare.progress and plain.progress < 1.0f32 and plain.damage_per_block == some(1))
+    try pick.unset("tool")
+    assert((try pick.current_tool(ctx)) == none)
+    let Change.Removed = try pick.change("tool") else fail bad
+    let masked = try Mining.tool(ctx, pick, stone)
+    assert(masked.damage_per_block == none and masked.base_speed == bare.base_speed and not masked.harvestable())
+    try pick.reset("tool")
+    assert((try pick.current_tool(ctx)) == some(inherited))
+    try pick.enchant(ctx, "efficiency", 2)
+    let faster = try Mining.tool(ctx, pick, stone)
+    assert(faster.base_speed == plain.base_speed and faster.speed > plain.speed and faster.progress > plain.progress)
+
+    // Both blocks match the speed rule. Only andesite has a drop decision before the tag.
+    let other = try BlockData.parse(ctx, "minecraft:andesite")
+    let allowed = try Mining.tool(ctx, custom, stone)
+    let denied = try Mining.tool(ctx, custom, other)
+    assert(allowed.base_speed == 9.0f32 and allowed.correct_for_drops and not allowed.creative)
+    assert(denied.base_speed == allowed.base_speed and not denied.correct_for_drops and denied.damage_per_block == some(2))
+    var copy = try edit_item(ctx, try custom.build(ctx))
+    let weapon = try copy.change("weapon")
+    var spec = try copy.current_tool(ctx) else fail bad
+    assert((try spec.rule(2)).block_tag == some(String("minecraft:mineable/pickaxe")))
+    var decision = try spec.rule(1)
+    decision.correct_for_drops = some(true)
+    assert(try spec.replace_rule(1, decision))
+    spec.damage_per_block = 0
+    assert(try copy.edit_tool(ctx, spec))
+    let changed = try Mining.tool(ctx, copy, other)
+    assert(changed.correct_for_drops and changed.base_speed == denied.base_speed and changed.damage_per_block == some(0))
+    assert((try copy.change("weapon")) == weapon)
+    let pending = try copy.change("tool")
+    let before = try copy.build(ctx)
+    assert(not (try copy.edit_tool(ctx, spec)))
+
+    var invalid_tool = spec.copy()
+    invalid_tool.rules.push(ToolRule { blocks: ["stone"], speed: some(0.0f32) })
+    let err(speed) = copy.edit_tool(ctx, invalid_tool) else fail bad
+    assert(speed.code == STATUS_BAD_ARGUMENT and (try copy.change("tool")) == pending)
+    // The last name is well formed but cannot resolve in the block registry.
+    spec.damage_per_block = 7
+    let end = spec.rules.len()
+    try spec.insert_rule(end, ToolRule { blocks: ["minecraft:no_such_block"], speed: some(2.0f32) })
+    let err(unknown) = copy.edit_tool(ctx, spec) else fail bad
+    assert(unknown.code == STATUS_BAD_ARGUMENT and (try copy.change("tool")) == pending)
+    assert((try copy.build(ctx)) == before and (try Mining.tool(ctx, custom, other)) == denied)
+    let err(layout) = Mining.preview(ctx, [10, 1], stone.id()) else fail bad
+    let err(state) = Mining.preview(ctx, [], u32.MAX) else fail bad
+    assert(layout.code == STATUS_BAD_LAYOUT and state.code == STATUS_BAD_ARGUMENT)
+}
+
 fn custom_equipment(ctx: RegionCtx) ! AbiError {
     try exercise_modifier_edits(ctx)
     try exercise_stats(ctx)
@@ -544,6 +617,7 @@ fn custom_equipment(ctx: RegionCtx) ! AbiError {
     try pick.weapon(3, 1.5f32)
     if let ok = pick.weapon(-1) { fail bad }
     if let ok = pick.tool(Tool { rules: [ToolRule {}] }) { fail bad }
+    try exercise_mining(ctx, pick)
     try ctx.log(LOG_LEVEL_INFO, "pick {shown(try pick.build(ctx))}")
     var boots = try new_item("diamond_boots")
     let Tag.List(before) = try boots.component(ctx, "attribute_modifiers") else fail bad
@@ -2284,7 +2358,7 @@ fn exercise(dir: String, runtime: String) {
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir, "smith", String(SMITH), "\"events\", \"world_write\", \"registries\", \"persistence\"", wasm, "1.142"), "smith: building the fixture needs calx")
+    assert(build_plugin(dir, "smith", String(SMITH), "\"events\", \"world_write\", \"registries\", \"persistence\"", wasm, "1.177"), "smith: building the fixture needs calx")
 }
 
 // A plugin component that's only sent is never saved with a stack, so `item_make` refuses one

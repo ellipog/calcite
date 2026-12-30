@@ -341,6 +341,55 @@ O texto acima da cabeça é o `name`, não `CustomName`. Para colorir, esconder 
 
 Os clientes só mostram uma skin assinada pela Mojang, então informe também a `signature`. Sem ela, mostram a skin padrão.
 
+## Mostrar algo uma única vez {#showing-something-once}
+
+Seis chamadas mudam o que um só jogador vê e não deixam nada para ocultar ou destruir depois. O mundo, a entidade e o que os demais veem continuam como estão. Elas também exigem a capacidade `virtual`.
+
+| Chamada | Mostra | Dura até |
+| --- | --- | --- |
+| `player_show_blocks` | Até 4096 blocos diferentes. | O cliente receber o bloco de novo. |
+| `player_show_block_entity` | Outros dados em uma entidade de bloco, como o texto de uma placa. | O cliente receber outros dados ou outro bloco ali, ou o jogador quebrá-lo. |
+| `player_show_destroy_progress` | Rachaduras em um bloco. | Você removê-las ou passarem 20 segundos. |
+| `player_show_equipment` | Outro equipamento em um jogador, mob ou suporte de armaduras. | Mudar o que há de verdade no slot ou o cliente perder a entidade de vista. |
+| `player_show_effect` | Um efeito de status em uma entidade viva. | Você mostrar que ele sumiu. |
+| `player_show_entity_event` | Um evento de uma entidade, como o uso de um totem. | Terminar de ser reproduzido. |
+
+O servidor não guarda nada do que mostrou. Ele reenvia um bloco quando este muda, o chunk é reenviado ou o jogador o usa, e também assim que o jogador fica em pé sobre ele sem que haja algo ali de verdade, então um piso mostrado assim some sob os pés dele. Quebrar um bloco mostrado onde não há nada de verdade não o elimina, porque o cliente o coloca de volta. Para tudo o que precisa permanecer, use um [bloco falso](#fake-blocks) ou uma [entidade falsa](#fake-entities-and-holograms).
+
+`calcite.illusions` monta o que as chamadas recebem e desfaz o que foi mostrado. Neste exemplo, a arma de um chefe se quebra em um bloco que só `viewer` vê, até `mend` mostrar o que há ali de verdade:
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, Player, RegionCtx}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, break_event, crack_stage, restore_gear}
+
+fn shatter(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos, state: u32) ! AbiError {
+    var block = ShownBlocks {}
+    block.put(at, state)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, try crack_stage(0.5f32))
+    var gear = ShownGear {}
+    try gear.wear(Slot.MainHand, [])
+    try gear.send(ctx, viewer, boss)
+    try ctx.player_show_entity_event(viewer, boss, break_event(Slot.MainHand))
+}
+
+fn mend(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos) ! AbiError {
+    var block = ShownBlocks {}
+    block.restore(at)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, -1)
+    try restore_gear(ctx, viewer, boss)
+}
+```
+
+O que o cliente não tem é omitido sem erro: blocos em chunks que ele não recebeu e entidades longe demais para ele ou [ocultas dele](players.md#hiding-players-and-entities). Vale saber:
+
+- Um efeito que o jogador vê em si mesmo age no próprio cliente dele. A levitação o ergue, e o servidor o expulsa por voar.
+- Um cliente nunca encerra um efeito sozinho. `hide_effect` mostra que ele sumiu, e `restore_effect` mostra aos jogadores o que eles têm de verdade.
+- As rachaduras pertencem a quem as causa e só aparecem em um bloco por vez. Para rachaduras que ninguém causa, passe um número abaixo de 0 no lugar da entidade. Todos os plugins compartilham esses números.
+- Uma instância live pode fazer as três primeiras chamadas, com um número para as rachaduras. As outras procuram uma entidade em uma região e falham ali com `unsupported`.
+
 ## Recargas e reinícios {#reloads-and-restarts}
 
 Uma recarga remove os objetos da versão antiga de todo jogador assim que a nova versão carrega, e daí em diante os handles antigos estão vencidos. Se a recarga falhar, a versão antiga mantém os objetos dela. Descarregar um plugin, ou desativá-lo após uma falha, remove os objetos dele.

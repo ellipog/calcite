@@ -129,6 +129,35 @@ Vincule uma pilha com `edit.bind_to(ctx, owner)`, em que `owner` é o UUID do jo
 
 O dono pode mover e equipar o item, mas não pode jogá-lo no chão nem guardá-lo em um baú. Um bloco vinculado não pode ser colocado. Um barco, carrinho, suporte de armadura ou quadro vinculado pode, e vira um item comum ao ser quebrado. Ele mantém o item ao morrer, mesmo com a maldição do desaparecimento. A restrição também vale para trouxas e caixas que contenham o item. Funis não podem movê-lo. O item ainda pode se desgastar ou ser consumido. Operadores e plugins com permissão de escrita podem substituí-lo ou removê-lo.
 
+### Testar uma ferramenta de mineração {#previewing-a-mining-tool}
+
+Teste outra velocidade de mineração de pedra em uma cópia da pilha. A nova regra define apenas `speed`, então a primeira regra aplicável que especifica `correct_for_drops` continua decidindo se a ferramenta é adequada. Se a pilha não tiver o componente de ferramenta, `preview_stone` retorna `none`. O inventário fica intacto.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_data.{BlockData}
+import calcite.items.{ToolRule, edit_item}
+import calcite.mining.{Mining}
+
+pub fn preview_stone(ctx: RegionCtx, stack: List<u8>) -> Mining? ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var tool = try item.current_tool(ctx) else return none
+    try tool.insert_rule(0, ToolRule { blocks: [String("stone")], speed: some(9.0f32) })
+    _ = try item.edit_tool(ctx, tool)
+    let stone = try BlockData.parse(ctx, "minecraft:stone")
+    return some(try Mining.tool(ctx, item, stone))
+}
+```
+
+`edit_tool` verifica a pilha inteira antes de alterar a cópia. `Mining.preview(ctx, stack, state)` simula um jogador novo em chão seco. Passe uma sequência vazia de bytes para testar com a mão vazia. `Mining.live(ctx, player, pos)` usa o item selecionado no mundo do jogador e retorna `not_found` se o chunk não estiver totalmente carregado.
+
+| SDK | ABI |
+|---|---|
+| `Mining.preview` | `item_tool_preview` |
+| `Mining.live` | `live_player_mining` |
+
+Compare `base_speed` com `speed` após aplicar os modificadores do jogador. `progress` é a fração do bloco quebrada em um tick no modo sobrevivência. `harvestable()` só verifica se o requisito de ferramenta foi atendido. Não garante que o bloco solte itens.
+
 ### Dicas de ferramenta e dados do modelo {#tooltips-and-model-data}
 
 Este exemplo oculta os encantamentos na dica de ferramenta e deixa apenas `reward` na lista `strings`. Para mudar a aparência do item, o pacote de recursos precisa usar esse valor. `mark_reward` retorna uma pilha separada sem alterar o inventário.

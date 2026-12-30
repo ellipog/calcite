@@ -126,6 +126,53 @@ continues = ">=1.4, <2"
 
 [世界与生成器的地图](../guide/maps.md)介绍如何在不启动服务端的情况下绘制生成器的地形，以及如何检查它每次是否生成相同的区块。
 
+## 噪声 {#noise}
+
+`calcite.noise` 生成平滑的随机形状，可用于山丘、洞穴和矿脉。下面的生成器用四层 Simplex 噪声堆出石头山丘：
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.noise.{Scale, Simplex}
+
+@plugin(id: "hills")
+pub struct Hills {
+    terrain: Terrain
+}
+
+// Vanilla's runtime block-state ID for stone.
+const STONE: u32 = 1
+
+// Hills up to 30 blocks above or below Y 64.
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    var hills = try Simplex.octaves(try ctx.worldgen_raw_seed(), 4)
+    hills.scale = Scale.all(1.0 / 200.0)
+    var heights = List<i32>()
+    for i in 0..256 {
+        let x = f64(stage.chunk_x * 16 + i % 16)
+        let z = f64(stage.chunk_z * 16 + i / 16)
+        let hill = hills.at2(x, z, frequency: 2.0, amplitude: 0.5, normalized: true)
+        heights.push(i32.saturate(64.0 + 30.0 * hill))
+    }
+    for y in stage.min_y / 16..6 {
+        var section = try ctx.worldgen_section_read(y)
+        for i in 0usize..4096 {
+            if y * 16 + i32.wrap(i / 256) < heights[i % 256] { section.states[i] = STONE }
+        }
+        try ctx.worldgen_section_write(y, section)
+    }
+    return []
+}
+```
+
+噪声分两种。Simplex 噪声的形状更紧凑、更陡，Perlin 噪声的形状更宽阔、更平缓。取值范围为 -1 到 1，但 Perlin 噪声在两端都可能超出 0.04。`Simplex.seeded(seed)` 和 `Perlin.seeded(seed)` 各为单独一个噪声场。`at1` 到 `at3` 读取由一到三个坐标确定的点的值，Simplex 噪声还有 `at4`。
+
+`octaves` 最多叠加 1024 个各不相同的噪声场，超出时返回 `bad_argument` 错误。第一层按完整权重计入。之后每一层的频率是前一层的 `frequency` 倍，权重是前一层的 `amplitude` 倍。`normalized` 将总和除以权重之和，使其保持在单个噪声场的范围内。不使用它时，`amplitude: 0.5` 的四层最高可达该范围的 1.875 倍。`scale` 会与坐标相乘，每个坐标各有自己的系数。设为 1/200 时，最大的山丘之间相距约 200 格。缩放后的坐标在最后一层中也应与 0 相距不超过 20 亿，超出后数值可能极大。
+
+相同的种子和坐标在每个区块中都得到相同的值，也不使用服务器的随机数。请使用 `worldgen_raw_seed()`，因为 `worldgen_seed()` 随区块而变，会让地形在每个区块边界断开。每种形状请使用不同的种子，例如洞穴用 `seed.wrapping_add(1)`。`unseeded()` 是一个不需要种子的固定噪声场。也可以多次叠加同一个噪声场，例如 `Octaves<Perlin> { layers: [one; 4] }`，或叠加自己实现了 `Noise` 的类型。要读取原版自己的地形噪声，请使用 [`worldgen_density`](#calls)。
+
 ## 工作线程缓存 {#worker-cache}
 
 加载时用 `provider_claim_ops(claim, 9)` 启用 `init` (3)，或用掩码 `25` 同时启用 `init` 和 `shutdown` (4)。这仅适用于区块声明，出生点和结构查找不变。`init` 接收原始种子、最低 Y、高度和世界 ID。通过 `invocation_output` 返回最多 64 KiB。区块阶段从 `invocation_input` 的操作 ID 后读取这些字节。宿主为每个声明和工作线程副本保留不可变缓存。

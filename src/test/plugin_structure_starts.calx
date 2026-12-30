@@ -12,14 +12,17 @@ import test.support.plugin_fixture.{
 }
 
 const CODE: str = #"
-import calcite.{AbiError, BlockBox, Chunk, DATA_OWNER_GLOBAL, LIFETIME_SESSION, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_DENIED, STATUS_STALE_HANDLE, World}
+import calcite.{AbiError, BlockBox, BlockPos, Chunk, DATA_OWNER_GLOBAL, LIFETIME_SESSION, LOG_LEVEL_INFO, RegionCtx, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_DENIED, STATUS_STALE_HANDLE, World}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event, from_bytes, to_bytes}
+import calcite.items.{new_item}
+import calcite.loaded_chunks.{ChunkBlockEntities, LoadedChunks}
+import calcite.mining.{Mining}
 import calcite.structure_starts.{ChunkStarts, StructurePlacement}
 import std.bytes.{put_i32_le, put_u32_le, set_u32_le}
 import std.nbt.{Tag}
 
-@plugin(id: "landmarks", api: "1.141")
+@plugin(id: "landmarks", api: "1.177")
 pub struct Landmarks {
     loaded: Loaded
     placed: Placed
@@ -99,6 +102,10 @@ pub fn loaded(ctx: RegionCtx, e: Event) ! AbiError {
     let world = World { raw: e.get<u64>("world")! }
     if (try ctx.world_name(world)) != "minecraft:overworld" { return }
     assert(view.starts.is_empty())
+    let area = try LoadedChunks.read(try ctx.loaded_chunks_in(world, 64, 0, 64, 0))
+    let home = area.at(64, 0) else panic("load event omitted its chunk")
+    let blocks = try ChunkBlockEntities.read(try ctx.chunk_block_entities(chunk))
+    assert(area.chunks.len() == 1 and home == blocks.chunk and home.forced())
     let persistent = try ctx.chunk_at(world, view.chunk_x, view.chunk_z)
     assert(persistent.raw != chunk.raw and (try ctx.chunk_structure_starts(persistent)) == bytes)
     var data = LinkedMap<String, Tag>()
@@ -122,7 +129,22 @@ pub fn placed(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Long(raw) = data["handle"] else panic("missing chunk")
     let err(stale) = ctx.chunk_structure_starts(Chunk { raw: u64.wrap(raw) }) else panic("reused event handle")
     assert(stale.code == STATUS_STALE_HANDLE)
+    let err(gone) = ctx.chunk_block_entities(Chunk { raw: u64.wrap(raw) }) else panic("read an old event's block entities")
+    assert(gone.code == STATUS_STALE_HANDLE)
     let here = try ctx.chunk_at(result.world, 0, 0)
+    let blocks = try ChunkBlockEntities.read(try ctx.chunk_block_entities(here))
+    let at = BlockPos { x: 4, y: 120, z: 5 }
+    let hopper = blocks.at(at) else panic("no hopper")
+    assert(hopper.kind == "minecraft:hopper" and not hopper.pending() and hopper.has_ticker())
+    assert(blocks.chunk.may_have_block_entities() and blocks.positions(String("minecraft:hopper")).contains(at))
+    let state = try ctx.block_get(result.world, hopper.pos)
+    let bare = try Mining.preview(ctx, [], state)
+    let pick = try new_item("diamond_pickaxe")
+    let equipped = try Mining.preview(ctx, try pick.build(ctx), state)
+    assert(not bare.harvestable() and equipped.harvestable() and equipped.progress > bare.progress)
+    assert((try ctx.block_get(result.world, hopper.pos)) == state)
+    let Tag.Compound(saved) = (try from_bytes(try ctx.block_entity_nbt_read(result.world, at))) else panic("no tag")
+    assert(saved["id"] == Tag.String("minecraft:hopper"))
     let local = try ChunkStarts.read(try ctx.chunk_structure_starts(here))
     assert(local.chunk_x == 0 and local.chunk_z == 0 and local.starts.is_empty())
     let err(denied) = Event.cancel(ctx, true) else panic("cancelled a completed command")
@@ -168,6 +190,7 @@ fn scene(rig: mut Rig) {
     let template = answer(mut rig, "place template minecraft:igloo/top 34 -60 34")
     assert(template.contains("Loaded template"), template)
     assert(heard(mut rig).is_empty())
+    rig.console("setblock 4 120 5 minecraft:hopper")
     let answer_text = answer(mut rig, "place structure minecraft:desert_pyramid 8 -60 8")
     assert(answer_text.contains("Generated structure \"minecraft:desert_pyramid\" at 8, -60, 8"), answer_text)
     rig.tick()
@@ -201,7 +224,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "landmarks", String(CODE), "\"events\", \"persistence\"", runtime == "wasm", "1.141"))
+            assert(build_plugin(dir.copy(), "landmarks", String(CODE), "\"events\", \"persistence\"", runtime == "wasm", "1.177"))
         }
         if published(dir.copy(), publish, runtime) { continue }
         run_child_on("plugin_structure_starts", "CALCITE_STRUCTURE_STARTS_RECORD", dir.copy(), 1, true)

@@ -1692,3 +1692,297 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | 進捗の ID。名前空間の既定値は `minecraft` です。 |
 
 結果: `bytes`. 文字列 `id`、バイトのフラグ `done`、リスト `criteria` を持つ、名前のない NBT 複合タグ。各達成基準は文字列 `name` を持つ複合タグで、プレイヤーが満たしていれば long の `obtained` も持ちます。値は 1970 年 UTC からのミリ秒です。ゲームは秒単位で保存するため、達成状況が読み込み直されるとミリ秒は失われます。今後のバージョンでフィールドが追加されることがあります。
+
+## player_counters
+
+サーバーがプレイヤーについて数えている値を読み取ります。攻撃の強さ、放置時間、経験値の取得、空腹の疲労度、スカルクシュリーカーの警告です。変更は、それを行ったイベントまたはステップが終わると見えるようになります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_counters(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: [`layout:PlayerCounters`](types.md#playercounters). 現在のカウンター。
+
+## player_counters_edit
+
+呼び出しが成功すると、選んだカウンターをすべて変更するか、まったく変更しません。変更はイベントまたはステップが終わったときに反映されます。クライアントには何も送らず、攻撃力の表示はクライアントが自分で数えます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 632 | 1.177 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_counters_edit(uint64_t ctx, uint64_t player, const uint8_t* edit_ptr, size_t edit_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `edit` | [`layout:PlayerCountersEdit`](types.md#playercountersedit) | 変更内容。 |
+
+成功時は 0 を返します。
+
+## player_set_last_death
+
+呼び出しが成功すると、プレイヤーが最後に死亡した場所を設定または消去します。クライアントには次に参加、リスポーン、またはワールドを移動したときに伝わり、それ以降リカバリーコンパスがそこを指します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 633 | 1.177 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_last_death(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `world` | [`handle:world`](README.md#handles) | 現在読み込まれているワールド。場所を消去するには 0。 ヌルハンドルを指定できます。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | ブロックの位置。Y は -2048 から 2047 です。場所を消去するにはすべてゼロ。 |
+
+成功時は 0 を返します。
+
+## player_food_rates
+
+プレイヤーが食料で回復する間隔と空腹でダメージを受ける間隔を読み取ります。この呼び出しと先に動いたハンドラーが設定した値も反映します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 634 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_food_rates(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: [`layout:FoodRates`](types.md#foodrates). 現在の間隔。
+
+## player_set_food_rates
+
+呼び出しが成功すると、プレイヤーが食料で回復する間隔と空腹でダメージを受ける間隔を設定します。三つともまとめて設定し、ほかのプレイヤーには影響しません。読み取りにはすぐに反映され、実際の効果はイベントまたはステップが終わったときから始まります。プレイヤーの死亡、退出、ホットリスタートまで続き、保存されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 635 | 1.177 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_food_rates(uint64_t ctx, uint64_t player, const uint8_t* rates_ptr, size_t rates_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `rates` | [`layout:FoodRates`](types.md#foodrates) | 設定する間隔。 |
+
+成功時は 0 を返します。
+
+## player_set_view
+
+呼び出しが成功すると、1 人のプレイヤーのクライアントに、ほかのプレイヤーやエンティティについて何を伝えるかを設定します。変わるのはそのクライアントだけです。ほかの全員には対象が見え、対象は動き、ぶつかり、攻撃し、攻撃を受けます。プラグインごとに対象のビューがあり、プレイヤーにはその中で最も見せないものが適用されます。どのプラグインも隠さなくなると、対象は再び表示されます。隠れている間は、プラグインが対象について表示したものは届かず、クライアントが ID を使って対象を操作することもできません。ビューは、プラグインが別のものを設定するか、停止または再読み込みされるか、どちらかのプレイヤーが退出するか、エンティティがいなくなるかアンロードされるまで続きます。プレイヤー自身のビューを設定すると `bad_argument` を返します。エンティティへの `unlisted` も同じです。エンティティはこのリージョンにいる必要がありますが、ほかのプレイヤーはどこにいてもかまいません。1 つのプラグインが 1 人のプレイヤーから隠せる対象は 1024 個までで、さらに 1 個増やすと `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.177 | region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t view);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | クライアントの持ち主で、このリージョンにいるプレイヤー。 |
+| `target` | `u64` | プレイヤーまたはエンティティのハンドル。 |
+| `view` | [`enum:PlayerView`](types.md#playerview) | `shown` でこのプラグインのビューが終わります。このサーバーにない値では `bad_argument` を返します。 |
+
+成功時は 0 を返します。
+
+## player_view
+
+プラグインが 1 人のプレイヤーに対して対象をどう見せているかを、この呼び出しで設定したものも含めて読みます。対象が見えるほど近くにいるかどうかは示しません。`tab_list` オブジェクトによって Tab リストから外れているプレイヤーは `unlisted` として扱います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.177 | region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | クライアントの持ち主で、このリージョンにいるプレイヤー。 |
+| `target` | `u64` | プレイヤーまたはエンティティのハンドル。`player_set_view` と同じです。 |
+
+結果: `u32`. ビット 0 から 7 はプレイヤーに適用される `PlayerView`、ビット 8 から 15 はこのプラグイン自身のものです。ほかのビットは無視してください。
+
+## player_set_list_order
+
+呼び出しが成功すると、全員の Tab リストでのプレイヤーの位置を設定します。数が大きいほど先に並び、最初は全員 0 です。もう一度設定するか、プレイヤーが退出するか、プラグインが停止または再読み込みされるまで続きます。2 つのプラグインが設定した場合は、後のものが有効です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 647 | 1.177 | region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_list_order(uint64_t ctx, uint64_t player, int32_t order);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `order` | `i32` | 順序。0 以上です。0 を指定すると、このプラグインが設定した順序も終わります。 |
+
+成功時は 0 を返します。
+
+## player_list_order
+
+Tab リストでのプレイヤーの順序を、この呼び出しで設定したものも含めて読みます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 648 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_list_order(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `i32`. 順序。プラグインが設定していなければ 0 です。
+
+## player_show_blocks
+
+本物とは別のブロックを、プレイヤーに一度だけ表示します。サーバーやほかのプレイヤーには何も変わりません。表示は、そのブロックが次にクライアントへ送られるまで残ります。ブロックが変わったとき、プレイヤーがそれを使ったとき、チャンクが送り直されたとき、実際には何もないのにその上に立ったときなどです。実際には何もない場所のブロックを壊しても、一瞬消えるだけです。同じ位置にある偽のブロックのオブジェクトは、その上に表示されたままです。ワールドより上や下のブロックと、クライアントが持っていないチャンクのブロックは省かれます。4096 個を超えるブロック、行の途中で終わるバイト列、存在しない状態、ワールドの限界を超える位置には `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 649 | 1.177 | region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_show_blocks(uint64_t ctx, uint64_t player, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `blocks` | `bytes` | ブロックごとに 16 バイトの行をリトルエンディアンで並べます。X、Y、Z を `i32`、続いてブロック状態を `u32` で入れます。0xFFFFFFFF は、この呼び出しがなければそこに見えるものを表します。同じ位置の行がふたつあれば、後のものが有効です。 |
+
+成功時は 0 を返します。
+
+## player_show_block_entity
+
+看板の文字など、ブロックエンティティの別のデータをプレイヤーに一度だけ表示します。クライアントがその位置に持つブロックと合わなければ無視されるので、先にブロックを表示してください。送られるのは、ふだんクライアントに送られるフィールドだけです。その位置に別のデータや別のブロックが送られるか、プレイヤーがそれを壊すまで残ります。`player_show_blocks` のブロックが省かれる位置と、偽のブロックのオブジェクトがある位置では送られません。チェストのようにクライアントへ何も送られない種類や、ワールドの限界を超える位置には `bad_argument`、単一の NBT タグでないバイト列には `bad_layout` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.177 | region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_show_block_entity(uint64_t ctx, uint64_t player, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | プレイヤーがいるワールドでのブロックの位置。 |
+| `nbt` | `bytes` | `block_entity_nbt_read` が返すのと同じ NBT コンパウンドのデータ。`id` が種類です。 |
+
+成功時は 0 を返します。
+
+## player_show_destroy_progress
+
+何かが壊しているかのように、ブロックのひびをプレイヤーに一度だけ表示します。送り直さなければ、クライアントは 20 秒後にひびを消します。壊すエンティティや番号ごとに、ひびが出るのは一度にひとつのブロックだけです。ワールドより上や下、クライアントが持っていないチャンクでは何もしません。-1 から 9 の範囲にない進み具合や、ワールドの限界を超える位置には `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.177 | region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_show_destroy_progress(uint64_t ctx, uint64_t player, uint64_t breaker, int32_t number, const uint8_t* pos_ptr, size_t pos_len, int32_t progress);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `breaker` | [`handle:entity`](README.md#handles) | ブロックを壊しているように見せる、このリージョン内のエンティティ。`number` を使う場合は null。 ヌルハンドルを指定できます。 |
+| `number` | `i32` | 壊すエンティティを指定しない場合のひびの持ち主。0 未満のプラグイン独自の数、またはエンティティのネットワーク ID。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | プレイヤーがいるワールドでのブロックの位置。 |
+| `progress` | `i32` | 0 から 9。消すには -1。 |
+
+成功時は 0 を返します。
+
+## player_show_equipment
+
+生物エンティティの装備を、別のものとしてプレイヤーに一度だけ表示します。実際の装備は変わりません。スロットの表示は、実際の中身が変わるか、プレイヤーのクライアントがエンティティを見失うまで残ります。クライアントがそのエンティティを持っていなければ何もしません。生物でないエンティティ、不明なスロット、読めないスタックには `bad_argument`、単一の NBT タグでないバイト列には `bad_layout`、表示先のプレイヤーが退出したか死亡していれば `stale_handle`、エンティティか表示先のプレイヤーがリージョンの外にいれば `out_of_region` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.177 | region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_show_equipment(uint64_t ctx, uint64_t player, uint64_t entity, const uint8_t* equipment_ptr, size_t equipment_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいる、表示先のプレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | 装備を表示する、このリージョン内のエンティティ。表示先のプレイヤー本人も指定できます。 |
+| `equipment` | `bytes` | `item_make` が返すスタックをスロットごとに入れたコンパウンド。スロットは `mainhand`、`offhand`、`head`、`chest`、`legs`、`feet`、`body`、`saddle` です。空のコンパウンドはスロットを空に見せ、省いたスロットはそのまま残ります。スロットがひとつもなければ、エンティティの実際の装備を再び表示します。 |
+
+成功時は 0 を返します。
+
+## player_show_effect
+
+生物エンティティに実際には与えずに、ステータス効果をプレイヤーに一度だけ表示します。クライアントは時間が過ぎても効果を消さないので、終わったら消えた状態を表示してください。クライアントがそのエンティティを持っていなければ何もしません。生物でないエンティティや範囲外の数には `bad_argument`、ステータス効果でないものには `bad_handle`、表示先のプレイヤーが退出したか死亡していれば `stale_handle`、エンティティか表示先のプレイヤーがリージョンの外にいれば `out_of_region` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.177 | region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_show_effect(uint64_t ctx, uint64_t player, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいる、表示先のプレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | 効果があるように見せる、このリージョン内のエンティティ。表示先のプレイヤー本人も指定できます。 |
+| `effect` | [`handle:registry_entry`](README.md#handles) | ステータス効果。 |
+| `duration` | `i32` | 持続ティック数。1 以上、無期限は -1、消えた状態を見せるには 0。 |
+| `amplifier` | `i32` | レベルから 1 を引いた値。0～255。 |
+| `flags` | `u32` | 使用できるビット: 1 環境効果、2 パーティクル表示、4 アイコン表示。他のビットは不可。 |
+
+成功時は 0 を返します。
+
+## player_show_entity_event
+
+トーテムの使用を表す 35 など、エンティティのイベントをプレイヤーに一度だけ再生します。サーバーでは何も起こりません。クライアントがそのエンティティを持っていなければ何もしません。127 を超える数と、クライアントの接続が切れてしまうガーディアン以外への 21、スニッファー以外への 63 には `bad_argument`、表示先のプレイヤーが退出したか死亡していれば `stale_handle`、エンティティか表示先のプレイヤーがリージョンの外にいれば `out_of_region` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.177 | region, server, live | `virtual` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_show_entity_event(uint64_t ctx, uint64_t player, uint64_t entity, uint32_t event);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいる、表示先のプレイヤー。 |
+| `entity` | [`handle:entity`](README.md#handles) | イベントを再生する、このリージョン内のエンティティ。表示先のプレイヤー本人も指定できます。 |
+| `event` | `u32` | イベントの番号。0 から 127。 |
+
+成功時は 0 を返します。

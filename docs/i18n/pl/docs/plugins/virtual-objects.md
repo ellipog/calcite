@@ -341,6 +341,55 @@ Tekst nad głową pochodzi z pola `name`, a nie z `CustomName`. Aby zmienić jeg
 
 Klient wyświetla tylko skórki podpisane przez Mojang, dlatego podaj też `signature`. Bez podpisu widać domyślną skórkę.
 
+## Jednorazowe pokazywanie {#showing-something-once}
+
+Sześć wywołań zmienia to, co widzi jeden gracz, i nie zostawia niczego, co trzeba później ukryć lub usunąć. Świat, byt i widok pozostałych graczy się nie zmieniają. Te wywołania również wymagają uprawnienia `virtual`.
+
+| Wywołanie | Pokazuje | Czas |
+| --- | --- | --- |
+| `player_show_blocks` | Do 4096 innych bloków. | Dopóki klient nie otrzyma bloku ponownie. |
+| `player_show_block_entity` | Inne dane bytu blokowego, np. tekst na tabliczce. | Dopóki klient nie otrzyma w tym miejscu innych danych lub innego bloku albo gracz nie zniszczy bloku. |
+| `player_show_destroy_progress` | Pęknięcia bloku. | Dopóki ich nie usuniesz lub nie minie 20 sekund. |
+| `player_show_equipment` | Inne wyposażenie gracza, moba lub stojaka na zbroję. | Dopóki nie zmieni się rzeczywista zawartość slotu lub klient nie straci bytu z oczu. |
+| `player_show_effect` | Efekt statusu na żywym bycie. | Dopóki nie pokażesz, że efekt zniknął. |
+| `player_show_entity_event` | Zdarzenie bytu, np. użycie totemu. | Do końca odtwarzania. |
+
+Serwer nie zapamiętuje tego, co pokazał. Wysyła blok ponownie, gdy blok się zmieni, jego chunk zostanie wysłany jeszcze raz lub gracz go użyje, a także gdy gracz stanie na nim, choć w rzeczywistości nic tam nie ma. Pokazana w ten sposób podłoga znika więc pod graczem. Zniszczenie pokazanego bloku w miejscu, w którym w rzeczywistości nic nie ma, go nie usuwa, bo klient przywraca go z powrotem. Do wszystkiego, co ma pozostać widoczne, użyj [wirtualnego bloku](#fake-blocks) lub [wirtualnego bytu](#fake-entities-and-holograms).
+
+`calcite.illusions` przygotowuje dane dla tych wywołań i przywraca poprzedni wygląd. W tym przykładzie broń bossa pęka na bloku, który widzi tylko `viewer`, a `mend` pokazuje mu z powrotem to, co naprawdę tam jest:
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, Player, RegionCtx}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, break_event, crack_stage, restore_gear}
+
+fn shatter(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos, state: u32) ! AbiError {
+    var block = ShownBlocks {}
+    block.put(at, state)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, try crack_stage(0.5f32))
+    var gear = ShownGear {}
+    try gear.wear(Slot.MainHand, [])
+    try gear.send(ctx, viewer, boss)
+    try ctx.player_show_entity_event(viewer, boss, break_event(Slot.MainHand))
+}
+
+fn mend(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos) ! AbiError {
+    var block = ShownBlocks {}
+    block.restore(at)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, -1)
+    try restore_gear(ctx, viewer, boss)
+}
+```
+
+To, czego klient nie ma, jest pomijane bez błędu: bloki w chunkach, których nie otrzymał, oraz byty zbyt odległe dla niego lub [ukryte przed nim](players.md#hiding-players-and-entities). Warto też pamiętać:
+
+- Efekt, który gracz widzi u siebie, działa w jego własnym kliencie. Lewitacja unosi go, a serwer wyrzuca go za latanie.
+- Klient nigdy sam nie kończy efektu. `hide_effect` pokazuje, że efekt zniknął, a `restore_effect` pokazuje graczom to, co mają naprawdę.
+- Pęknięcia należą do tego, kto je powoduje, i są widoczne naraz tylko na jednym bloku. W przypadku pęknięć, których nikt nie powoduje, zamiast bytu podaj liczbę mniejszą od 0. Wszystkie wtyczki korzystają ze wspólnej puli tych liczb.
+- Instancja live może używać trzech pierwszych wywołań, podając liczbę dla pęknięć. Pozostałe szukają bytu w regionie i kończą się tam błędem `unsupported`.
+
 ## Przeładowanie wtyczki i restart serwera {#reloads-and-restarts}
 
 Gdy podczas przeładowania wtyczki serwer wczyta nową wersję, usuwa obiekty poprzedniej wersji u wszystkich graczy. Od tej chwili stare uchwyty są nieważne. Jeśli przeładowanie się nie powiedzie, poprzednia wersja zachowuje swoje obiekty. Wyładowanie wtyczki lub wyłączenie jej po awarii usuwa jej obiekty.

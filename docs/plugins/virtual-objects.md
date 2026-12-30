@@ -341,6 +341,55 @@ The text above its head is its `name`, not `CustomName`. To color or hide that t
 
 Clients only show a skin that Mojang has signed, so give its `signature` too. Without it they show the default skin.
 
+## Showing something once
+
+Six calls change what one player sees and leave nothing to hide or destroy later. The world, the entity and what everyone else sees stay as they are. They need the `virtual` capability too.
+
+| Call | Shows | Lasts until |
+| --- | --- | --- |
+| `player_show_blocks` | Up to 4096 other blocks. | The client is sent the block again. |
+| `player_show_block_entity` | Other data in a block entity, such as a sign's text. | The client is sent other data or another block there, or the player breaks it. |
+| `player_show_destroy_progress` | Cracks in a block. | You clear them, or 20 seconds have passed. |
+| `player_show_equipment` | Other gear on a player, mob or armor stand. | What's really in the slot changes, or the client loses sight of the entity. |
+| `player_show_effect` | A mob effect on a living entity. | You show it gone. |
+| `player_show_entity_event` | An entity's event, such as a totem being used. | It has played. |
+
+The server keeps no record of what it showed. It sends a block again when the block changes, its chunk is sent again or the player uses it, and also once they stand on it with nothing really there, so a floor shown like this drops away under them. Breaking a shown block with nothing really there doesn't get rid of it, as the client puts it back. For anything that has to stay, use a [fake block](#fake-blocks) or a [fake entity](#fake-entities-and-holograms).
+
+`calcite.illusions` builds what the calls take and puts things back. Here, a boss's weapon breaks on a block only `viewer` sees, until `mend` shows them what's really there:
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, Player, RegionCtx}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, break_event, crack_stage, restore_gear}
+
+fn shatter(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos, state: u32) ! AbiError {
+    var block = ShownBlocks {}
+    block.put(at, state)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, try crack_stage(0.5f32))
+    var gear = ShownGear {}
+    try gear.wear(Slot.MainHand, [])
+    try gear.send(ctx, viewer, boss)
+    try ctx.player_show_entity_event(viewer, boss, break_event(Slot.MainHand))
+}
+
+fn mend(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos) ! AbiError {
+    var block = ShownBlocks {}
+    block.restore(at)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, -1)
+    try restore_gear(ctx, viewer, boss)
+}
+```
+
+What the client doesn't have is left out without an error: blocks in chunks it wasn't sent, and entities too far away for it or [hidden from it](players.md#hiding-players-and-entities). A few things to know:
+
+- An effect shown to the player who seems to have it acts on their own client. Levitation lifts them, and the server kicks them for flying.
+- A client never ends an effect by itself. `hide_effect` shows it gone, and `restore_effect` shows players what they really have.
+- Cracks belong to whoever makes them, and show in one block at a time. For cracks nobody makes, pass a number below 0 in place of the entity. All plugins share those numbers.
+- A live instance can make the first three calls, with a number for the cracks. The others look for an entity in a region and fail with `unsupported` there.
+
 ## Reloads and restarts
 
 A reload removes the old version's objects from every player once the new version has loaded, and the old handles are stale from then. If the reload fails, the old version keeps its objects. Unloading a plugin, or disabling it after a fault, removes its objects.

@@ -1310,6 +1310,42 @@ Jak stan bloku sprawdziłby się na danej pozycji, jako bity z `block_check`. Sp
 | `survives` | 1 | Może tam pozostać, jak pochodnia na kamieniu. To, że miejsce zajmuje coś innego, nie ma znaczenia. |
 | `suffocates` | 2 | Dusi tego, kto ma w nim głowę. Shulkerowa skrzynia musi być zamknięta. |
 
+### RecipeStation
+
+Które receptury ma sprawdzić `live_station_preview`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `furnace` | 0 | Przetapianie w piecu. |
+| `blast_furnace` | 1 | Przetapianie w wielkim piecu. |
+| `smoker` | 2 | Wędzenie w wędzarce. |
+| `campfire` | 3 | Pieczenie na ognisku. |
+| `stonecutter` | 4 | Wszystkie pasujące receptury przecinarki do kamienia w kolejności z menu. |
+| `smithing` | 5 | Pierwsza pasująca receptura przekształcenia lub zdobienia zbroi na stole kowalskim. |
+| `brewing` | 6 | Pierwsza receptura warzenia pasująca do butelki i składnika. |
+
+### FishingHookTimer
+
+Odliczanie haczyka unoszącego się na wodzie. Naraz biegnie tylko jedno i tylko wtedy, gdy haczyk jest w wodzie.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `none` | 0 | Żadne odliczanie nie biegnie. Haczyk unoszący się na wodzie dostaje następne oczekiwanie w swoim najbliższym ticku w wodzie. |
+| `wait` | 1 | Do chwili, gdy ryba zacznie się zbliżać. |
+| `approach` | 2 | Do chwili, gdy zbliżająca się ryba zacznie brać. |
+| `bite` | 3 | Do chwili, gdy ryba ucieknie. Do tego czasu wędkarz może ją wyciągnąć. |
+
+### PlayerView
+
+Co klient gracza wie o innym graczu lub bycie, dla `player_set_view`. Późniejsze wersje mogą dodać kolejne wartości.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `shown` | 0 | Tak jak bez wtyczki. |
+| `unlisted` | 1 | Gracz, którego nie ma na liście graczy pod klawiszem Tab, ale nadal widać go w świecie. |
+| `hidden` | 2 | W ogóle niewidoczny. Gracza nie ma też na liście pod klawiszem Tab ani na pasku lokalizatora. |
+| `hidden_unlisted` | 3 | Ukryty i dodatkowo usunięty z listy graczy. Dotyczy tylko graczy. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.
@@ -2324,3 +2360,200 @@ Sygnały redstone przy bloku. Każde pole ma 4 bity na stronę, o wartości od 0
 | `direct` | `u32` | 4 | Moc, którą blok po danej stronie bezpośrednio zasila ten blok, tak jak przekaźnik blok przed sobą. |
 | `given` | `u32` | 8 | Sygnał, który ten blok daje blokowi po danej stronie. |
 | `dust` | `u32` | 12 | Moc przewodu redstone po danej stronie, 0 dla każdego innego bloku. |
+
+### ServerPlaySettings
+
+Ustawienia gry na serwerze. Dla każdego przełącznika 1 oznacza włączenie, a 0 wyłączenie. Rozmiar 88 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `view_distance` | `i32` | 0 | Skonfigurowana odległość renderowania w chunkach. |
+| `active_view_distance` | `i32` | 4 | Odległość renderowania używana przez serwer z uwzględnieniem wymuszonego promienia. |
+| `simulation_distance` | `i32` | 8 | Odległość symulacji w chunkach. |
+| `idle_minutes` | `i32` | 12 | Limit bezczynności w minutach. |
+| `pause_seconds` | `i32` | 16 | Liczba sekund do wstrzymania pustego serwera. |
+| `spawn_radius` | `i32` | 20 | Promień ochrony punktu odrodzenia w blokach. |
+| `max_world_size` | `i32` | 24 | Bezwzględny limit granicy świata w blokach. |
+| `max_chained_updates` | `i32` | 28 | Limit łańcuchowych aktualizacji sąsiednich bloków. |
+| `entity_range_percent` | `i32` | 32 | Zasięg rozsyłania danych o bytach w procentach. |
+| `game_mode` | `i32` | 36 | Aktualny domyślny tryb gry (`GameMode`). |
+| `difficulty` | `i32` | 40 | Poziom trudności od 0 (pokojowy) do 3 (trudny). |
+| `allow_flight` | `u32` | 44 | Zezwalaj na latanie. |
+| `force_game_mode` | `u32` | 48 | Wymuszaj domyślny tryb gry przy dołączaniu. |
+| `hardcore` | `u32` | 52 | Tryb hardcore. |
+| `generate_structures` | `u32` | 56 | Generuj struktury. |
+| `hide_online_players` | `u32` | 60 | Ukrywaj graczy online w odpowiedziach na pytania o stan serwera. |
+| `accept_transfers` | `u32` | 64 | Przyjmuj transfery. |
+| `use_allowlist` | `u32` | 68 | Korzystaj z listy dozwolonych graczy. |
+| `enforce_allowlist` | `u32` | 72 | Sprawdzaj graczy ponownie po zmianie listy dozwolonych graczy. |
+| `secure_profiles` | `u32` | 76 | Skonfigurowana wartość `enforce-secure-profile`. |
+| `status_replies` | `u32` | 80 | Odpowiadaj na pytania o stan serwera. |
+| `log_ips` | `u32` | 84 | Zapisuj adresy sieciowe w dzienniku. |
+
+### LoadedChunkCounts
+
+Statystyki w pełni wczytanych chunków jednego świata. Rozmiar 20 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `chunks` | `u32` | 0 | Liczba w pełni wczytanych chunków. |
+| `block_entities` | `u32` | 4 | Liczba różnych pozycji bytów blokowych, w tym tych, które czekają na wczytanie. |
+| `pending` | `u32` | 8 | Ile z tych pozycji nadal czeka na wczytanie. |
+| `tickers` | `u32` | 12 | Ile pozycji ma przypisaną funkcję aktualizacji co tick. |
+| `eligible` | `u32` | 16 | Ile przypisanych funkcji aktualizacji spełnia warunki dotyczące chunka, granicy świata i kwarantanny. Funkcja może nadal być uśpiona. |
+
+### MiningPreview
+
+Jak przedmiot trzymany w ręce wydobywa blok. Nie sprawdza uprawnień, zasięgu ani łupów. Rozmiar 32 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `state` | `u32` | 0 | Stan bloku użyty w obliczeniach. |
+| `base_speed` | `f32` | 4 | Szybkość wynikająca z reguł narzędzia przed zastosowaniem modyfikatorów gracza. |
+| `speed` | `f32` | 8 | Szybkość po uwzględnieniu atrybutów, efektów oraz tego, czy gracz jest w wodzie i czy stoi na ziemi. |
+| `progress` | `f32` | 12 | Postęp niszczenia bloku w ciągu jednego ticka w trybie przetrwania, od zera do jednego. Dla niezniszczalnych bloków wynosi zero. |
+| `damage_per_block` | `i32` | 16 | Zużycie trwałości określone przez komponent narzędzia lub -1, jeśli go brakuje. |
+| `needs_tool` | `u32` | 20 | Jeden, jeśli do uzyskania przedmiotów z bloku potrzebne jest odpowiednie narzędzie. |
+| `correct_for_drops` | `u32` | 24 | Jeden, jeśli pierwsza pasująca reguła określająca przydatność narzędzia pozwala uzyskać przedmioty z bloku. |
+| `creative` | `u32` | 28 | Jeden, jeśli komponent narzędzia pozwala niszczyć bloki w trybie kreatywnym. |
+
+### LivingRecovery
+
+Strzały, żądła i ochrona żywego bytu przed kolejnymi trafieniami. Czas jest odliczany w tickach tego bytu. Rozmiar 24 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `arrows` | `i32` | 0 | Liczba strzał tkwiących w ciele. |
+| `arrow_ticks` | `i32` | 4 | Liczba ticków do wypadnięcia strzały. Jeśli w ciele tkwią strzały, zero rozpoczyna nowe odliczanie. |
+| `stingers` | `i32` | 8 | Liczba pszczelich żądeł tkwiących w ciele. |
+| `stinger_ticks` | `i32` | 12 | Liczba ticków do wypadnięcia żądła. Jeśli w ciele tkwią żądła, zero rozpoczyna nowe odliczanie. |
+| `damage_cooldown` | `i32` | 16 | Pozostały czas odnowienia po obrażeniach w tickach. |
+| `last_hurt` | `f32` | 20 | Próg obrażeń przy kolejnym trafieniu. Może się różnić od liczby utraconych punktów zdrowia. |
+
+### RecoveryPatch
+
+Zmiany stanu regeneracji żywego bytu stosowane jednocześnie. Niewybrane wartości pozostaw wyzerowane. Rozmiar 28 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `fields` | `u32` | 0 | Ustaw bity 1 dla liczby strzał, 2 dla czasu strzał, 4 dla liczby żądeł, 8 dla czasu żądeł, 16 dla czasu odnowienia po obrażeniach i 32 dla progu kolejnego trafienia. Wybierz co najmniej jedno pole. |
+| `arrows` | `i32` | 4 | Nowa liczba strzał, od 0 do 30. Zmiana samej liczby zachowuje czas odliczania. |
+| `arrow_ticks` | `i32` | 8 | Nowy czas odliczania dla strzał w tickach, równy zeru lub większy. |
+| `stingers` | `i32` | 12 | Nowa liczba żądeł, od 0 do 30. Zmiana samej liczby zachowuje czas odliczania. |
+| `stinger_ticks` | `i32` | 16 | Nowy czas odliczania dla żądeł w tickach, równy zeru lub większy. |
+| `damage_cooldown` | `i32` | 20 | Nowy czas odnowienia po obrażeniach w tickach, równy zeru lub większy. |
+| `last_hurt` | `f32` | 24 | Nowy próg, skończony i nieujemny. |
+
+### HitSource
+
+Reguły i pozycja źródła obrażeń dla trafienia, które wywołało to zdarzenie. Rozmiar 32 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Współrzędna X lub zero, gdy pozycja źródła nie jest widoczna. |
+| `y` | `f64` | 8 | Współrzędna Y lub zero, gdy pozycja źródła nie jest widoczna. |
+| `z` | `f64` | 16 | Współrzędna Z lub zero, gdy pozycja źródła nie jest widoczna. |
+| `flags` | `u32` | 24 | Dziesięć najmniej znaczących bitów odpowiada polom `DamageSource`. Bit 1024 oznacza jawnie podaną pozycję. Bit 2048 oznacza, że byt trafiający bezpośrednio różni się od sprawcy obrażeń. |
+| `exhaustion` | `f32` | 28 | Wyczerpanie związane z głodem dla tego typu obrażeń przed zastosowaniem reguł gracza. |
+
+### FishingHook
+
+Haczyk wędki w obecnym stanie. Liczniki są w tickach i podane tak, jak ma je haczyk, więc ten, który nie biegnie, może być zerem lub liczbą ujemną. Rozmiar 88 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | Górne 64 bity UUID wędkarza, które pozostaje także pod jego nieobecność. `flags & 1` oznacza, że UUID jest podany, nawet jeśli składa się z samych zer. |
+| `owner_least` | `u64` | 8 | Dolne 64 bity UUID wędkarza. |
+| `caught` | `u64` | 16 | Uchwyt bytu na haczyku lub 0. Gdy ustawiono `flags & 2`, 0 oznacza, że byt jest w innym regionie lub już nie istnieje. To, co już nie istnieje, haczyk puszcza w następnym ticku. |
+| `state` | `u32` | 24 | Co robi haczyk, wartość `FishingHookState`. |
+| `timer` | `u32` | 28 | Trwające odliczanie, wartość `FishingHookTimer`. |
+| `wait` | `i32` | 32 | Liczba ticków, zanim ryba zacznie się zbliżać. |
+| `approach` | `i32` | 36 | Liczba ticków, zanim zbliżająca się ryba zacznie brać. |
+| `bite` | `i32` | 40 | Liczba ticków do ucieczki ryby. |
+| `out_of_water` | `i32` | 44 | Liczba ticków, które unoszący się haczyk spędził ostatnio poza wodą, najwyżej 10. Każdy tick z powrotem w wodzie odejmuje jeden. |
+| `luck` | `i32` | 48 | Premia do szczęścia, jaką wędka miała przy zarzuceniu. |
+| `lure` | `i32` | 52 | Liczba ticków, o które wędka skraca każde oczekiwanie, według stanu przy zarzuceniu. |
+| `fish_angle` | `f32` | 56 | Gdzie jest zbliżająca się ryba, w stopniach, które mogą przekroczyć 360 w obie strony. Jest `approach / 10` bloków od haczyka, razy sinus wzdłuż X i cosinus wzdłuż Z. |
+| `flags` | `u32` | 60 | Bity: 1 podano UUID wędkarza, 2 byt na haczyku, 4 branie, tak jak widzą je klienci, 8 otwarta woda, 16 Przynęta skraca oczekiwania, 32 deszcz przyspiesza rybę, 64 zadaszenie ją spowalnia. Gra sprawdza wodę tylko wtedy, gdy ryba się zbliża lub bierze. Po nieudanym teście bit 8 pozostaje wyłączony, dopóki ta ryba nie zniknie. |
+| `wait_min` | `i32` | 64 | Najkrótsze możliwe następne oczekiwanie, w tickach przed odjęciem `lure`. Wartość gry to 100. |
+| `wait_max` | `i32` | 68 | Najdłuższe możliwe następne oczekiwanie. Wartość gry to 600. |
+| `approach_min` | `i32` | 72 | Najkrótsze możliwe następne zbliżanie się, w tickach. Wartość gry to 20. |
+| `approach_max` | `i32` | 76 | Najdłuższe możliwe następne zbliżanie się. Wartość gry to 80. |
+| `angle_min` | `f32` | 80 | Pierwszy kąt, od którego może ruszyć następna ryba, w stopniach jak w `fish_angle`. Wartość gry to 0. |
+| `angle_max` | `f32` | 84 | Ostatni kąt, od którego może ruszyć następna ryba. Wartość gry to 360. |
+
+### LiveHookEdit
+
+Wybiera, z czego rzut losuje późniejsze oczekiwania i zbliżania się. Niewybrane pola muszą być zerami. Rozmiar 28 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `wait_min` | `i32` | 0 | Najkrótsze oczekiwanie w tickach przed odjęciem Przynęty, co najmniej 1. |
+| `wait_max` | `i32` | 4 | Najdłuższe oczekiwanie, co najmniej `wait_min`. Jeśli Przynęta skraca oczekiwania, musi być większe niż `lure` wędki. |
+| `approach_min` | `i32` | 8 | Najkrótsze zbliżanie się w tickach, co najmniej 1. |
+| `approach_max` | `i32` | 12 | Najdłuższe zbliżanie się, od `approach_min` do 80. |
+| `angle_min` | `f32` | 16 | Pierwszy kąt, od którego może ruszyć ryba, w stopniach, co najmniej -360. 0 to południe, a 90 to wschód. |
+| `angle_max` | `f32` | 20 | Ostatni kąt, od którego może ruszyć ryba, od `angle_min` do 360. |
+| `fields` | `u32` | 24 | Bity 1 ustaw oczekiwania, 2 ustaw zbliżania się, 4 ustaw kąty, 8 ustaw Przynętę, 16 Przynęta skraca oczekiwania, 32 ustaw deszcz, 64 deszcz przyspiesza rybę, 128 ustaw niebo, 256 zadaszenie spowalnia rybę. |
+
+### PlayerCounters
+
+Wartości, które serwer liczy dla gracza. Rozmiar 40 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `idle_ms` | `i64` | 0 | Milisekundy od ostatniej czynności gracza, liczone tak jak dla `player-idle-timeout`. |
+| `attack_ticks` | `i32` | 8 | Ticki od chwili, gdy siła ataku zaczęła się liczyć od nowa. |
+| `attack_period` | `f32` | 12 | Ticki do pełnego ataku przy bieżącej szybkości ataku. Nieskończoność przy szybkości 0. |
+| `experience_cooldown` | `i32` | 16 | Ticki do chwili, gdy gracz może zebrać następną kulę doświadczenia. Wartość ujemna uniemożliwia zbieranie kul, dopóki się jej nie zmieni. Wraca do 0 po odrodzeniu, przy dołączeniu i po hot restarcie. |
+| `exhaustion` | `f32` | 20 | Wyczerpanie z głodu. Powyżej 4 następny tick odejmuje 4 i zużywa punkt nasycenia, a gdy go brak, punkt głodu. |
+| `food_timer` | `i32` | 24 | Ticki naliczone do następnego leczenia jedzeniem lub obrażeń z głodu. Tylko do odczytu. |
+| `warning_level` | `i32` | 28 | Ostrzeżenia sculkowych wrzeszczydeł, od 0 do 4. |
+| `since_warning` | `i32` | 32 | Ticki od ostatniego ostrzeżenia. Przy 12000 poziom spada o 1, a liczenie zaczyna się od nowa. |
+| `warning_cooldown` | `i32` | 36 | Ticki do chwili, gdy wrzeszczydło może znów ostrzec gracza. |
+
+### PlayerCountersEdit
+
+Zmienia razem kilka liczników gracza. Niewybrane pola muszą być zerowe. Rozmiar 24 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `experience_cooldown` | `i32` | 0 | Ticki do chwili, gdy gracz może zebrać następną kulę doświadczenia. Wartość ujemna uniemożliwia zbieranie kul, dopóki się jej nie zmieni. Wraca do 0 po odrodzeniu, przy dołączeniu i po hot restarcie. |
+| `exhaustion` | `f32` | 4 | Wyczerpanie z głodu, od 0 do 40. |
+| `warning_level` | `i32` | 8 | Ostrzeżenia wrzeszczydeł, od 0 do 4. |
+| `since_warning` | `i32` | 12 | Ticki od ostatniego ostrzeżenia, co najmniej 0. |
+| `warning_cooldown` | `i32` | 16 | Ticki do chwili, gdy wrzeszczydło może znów ostrzec gracza, co najmniej 0. |
+| `fields` | `u32` | 20 | Bity 1 zaczyna atak od nowa, 2 uznaje gracza za aktywnego teraz, 4 ustawia oczekiwanie na doświadczenie, 8 ustawia wyczerpanie, 16 ustawia poziom ostrzeżeń, 32 ustawia ticki od ostrzeżenia, 64 ustawia oczekiwanie na ostrzeżenie, 128 na koniec ostrzega jak wrzeszczydło, z wyjątkiem czasu oczekiwania. |
+
+### FoodRates
+
+Jak często jedzenie leczy gracza, a głód zadaje mu obrażenia, w tickach. Rozmiar 12 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `saturated_heal_period` | `i32` | 0 | Ticki między leczeniami przy poziomie głodu 20, dopóki zostało nasycenie. Co najmniej 1, zwykle 10. |
+| `heal_period` | `i32` | 4 | Ticki między pozostałymi leczeniami, które wymagają poziomu głodu 18 lub więcej. Co najmniej 1, zwykle 80. |
+| `starve_period` | `i32` | 8 | Ticki między obrażeniami przy poziomie głodu 0. Co najmniej 1, zwykle 80. Obrażenia wcześniej niż 10 ticków po poprzednich nic nie robią. |
+
+### MobNavigation
+
+Sposób, w jaki mob znajduje swoje trasy i nimi podąża. Rozmiar 24 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `flags` | `u32` | 0 | Flaga 1 oznacza, że mob może unosić się na wodzie, 2 że może otwierać drzwi, 4 że może przechodzić przez otwarte drzwi, a 8 że jest na trasie. |
+| `way` | `u32` | 4 | Sposób poruszania się: 0 chodzi, 1 chodzi i się wspina, 2 chodzi i pływa, 3 lata, 4 pływa. |
+| `most_nodes` | `i32` | 8 | Największa liczba węzłów, które odwiedza jedno wyszukiwanie. |
+| `length` | `f32` | 12 | Jak daleko może prowadzić trasa, w blokach. |
+| `speed` | `f64` | 16 | Modyfikator prędkości, z którym mob ostatnio szedł trasą. Wartość 1 oznacza zwykłą prędkość chodzenia moba. |
+
+### MobBehavior
+
+Jak mob zachowuje się samodzielnie. Rozmiar 16 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `flags` | `u32` | 0 | Flaga 1 oznacza, że mob działa samodzielnie, o ile nie ma `NoAI`, 2 że stoi w świetle dnia, które by go podpaliło, gdyby mógł płonąć, a 4 że znika na poziomie pokojowym. |
+| `peaceful` | `u32` | 4 | Co wtyczka wybrała dla niego na poziomie pokojowym: 0 nic, więc decyduje jego typ, 1 znika, 2 zostaje. |
+| `head_turn` | `f32` | 8 | O ile stopni jego głowa obraca się w każdym ticku, gdy na coś patrzy. |
+| `head_tilt` | `f32` | 12 | O ile stopni najwyżej patrzy w górę lub w dół. |

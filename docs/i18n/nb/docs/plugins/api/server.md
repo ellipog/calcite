@@ -291,3 +291,17 @@ int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Resultat: `bytes`. En navnløs NBT-sammensetning. Strengene `channel` og `game_version`, int-verdien `protocol`, long-verdiene `api_major` og `api_minor` og de valgfrie strengene `tag`, `commit`, `commit_time` og `base_time`. `channel` er `release`, `nightly`, `maintenance`, `custom` eller `dev`, og senere versjoner kan legge til flere. `tag` er en utgivelsestag som `v1.1.0`, `commit` en full commit-hash, og tidspunktene er i UTC, for eksempel `2026-12-25T03:27:28Z`.
+
+## server_play_settings
+
+Leser spillinnstillingene som gjelder ved starten av dette kallet. Returnerer `wrong_phase` før serverinformasjonen er tilgjengelig.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_play_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: [`layout:ServerPlaySettings`](types.md#serverplaysettings). Avstander, grenser og brytere. Inneholder ingen adresser eller filstier.

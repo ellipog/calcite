@@ -9,7 +9,7 @@ import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import plugin.abi_v1.{REGISTRY_ENTITY_TYPE}
 import protocol.ids.{DATA_PACK_MAJOR}
-import protocol.play.{ClientboundLevelParticles, ServerboundClientTickEnd, ServerboundSignUpdate}
+import protocol.play.{ClientboundLevelParticles, ServerboundClientTickEnd, ServerboundSetCarriedItem, ServerboundSignUpdate}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import world.guards.{GuardBox}
@@ -31,6 +31,11 @@ const ID: str = "probe"
 const IMPORTS: str = "AbiError, BlockBox, BlockPos, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_ANY, LIVE_CLIP_FLUID_NONE, LIVE_CLIP_FLUID_WATER, LIVE_CLIP_OUTLINE, LIVE_ENTITIES_PLAYERS, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LIVE_REMOVE_DISCARD, LIVE_SLOT_ITEM, Location, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, Vec3"
 
 const CODE: str = #"
+import calcite.{RECIPE_STATION_FURNACE, RECIPE_STATION_SMITHING}
+import calcite.kit.{one_tag}
+import calcite.recipes.{Cooker}
+import calcite.stations.{brewing, cooking, smithing, stonecutting}
+import std.nbt.{Tag}
 import calcite.rays.{Ray, RayTarget}
 import calcite.environment.{Permission, at as rules_at, dimension}
 import calcite.pack_entries.{bad_entry, json_field, pack_files, pack_keys, pack_value}
@@ -43,7 +48,8 @@ import calcite.artwork.{BannerPattern, DecoratedPotPattern, PaintingVariant, Tri
 import calcite.sulfur.{Archetype, DamageAmount, Items}
 import calcite.damage_types.{DamageEffect, DamageScaling, DamageType, DeathMessageType}
 import calcite.maps.{Canvas, filled_map, map_id}
-import calcite.{REGISTRY_BIOME, REGISTRY_DIMENSION, REGISTRY_LOOT_TABLE, REGISTRY_STRUCTURE, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
+import calcite.mining.{Mining}
+import calcite.{REGISTRY_BIOME, REGISTRY_DIMENSION, REGISTRY_LOOT_TABLE, REGISTRY_STRUCTURE, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED}
 import calcite.registry_sets.{RegistrySet, RegistrySnapshot}
 
 struct Probe {
@@ -276,6 +282,129 @@ fn sound_sets(ctx: LiveCtx) ! AbiError {
     if let err(e) = BlockSoundSet.live(ctx, "../bad") { say(ctx, "bad set: {e.name()}") }
 }
 
+fn check_mining(ctx: LiveCtx, world: World, player: Player, equipped: bool) ! AbiError {
+    let pos = BlockPos { x: 2, y: -60, z: 2 }
+    let live = try ctx.live_player(player)
+    assert(live.world == world.raw and live.flags & 2048 == 0)
+    assert(live.selected == (if equipped { 2u32 } else { 0u32 }))
+    let before = try ctx.live_player_stacks(player)
+    let stone = try ctx.live_block_get(world, pos.x, pos.y, pos.z)
+    let result = try Mining.live(ctx, player, pos)
+    assert(result.state == stone and result.needs_tool)
+    assert(result.correct_for_drops == equipped and result.harvestable() == equipped)
+    assert(result.creative != equipped)
+    if equipped {
+        assert(result.damage_per_block == some(3) and result.base_speed == 9.0f32)
+    } else {
+        assert(result.damage_per_block == none and result.base_speed == 1.0f32)
+    }
+    let speed = if live.flags & 4 != 0 { result.base_speed } else { result.base_speed / 5.0f32 }
+    let divisor = if equipped { 30.0f32 } else { 100.0f32 }
+    assert(result.speed == speed and result.progress == speed / 1.5f32 / divisor)
+    assert((try ctx.live_block_get(world, pos.x, pos.y, pos.z)) == stone)
+    assert((try ctx.live_player_stacks(player)) == before)
+    say(ctx, "stone")
+}
+
+fn station_stack(ctx: LiveCtx, name: str, count: i32 = 1, patch: String = "") -> List<u8> ! AbiError {
+    let id = try ctx.id_resolve(REGISTRY_ITEM, String(name))
+    return stack(u32.wrap(id.raw), count, patch)
+}
+
+fn cookers(ctx: LiveCtx, world: World) ! AbiError {
+    let lapis = try station_stack(ctx, "lapis_lazuli", 3)
+    for (cooker, key, ticks, xp, product) in [
+        (Cooker.Furnace, "smelt", 32, 0.25f32, "brick"),
+        (Cooker.BlastFurnace, "blast", 16, 0.5f32, "iron_ingot"),
+        (Cooker.Smoker, "smoke", 20, 0.75f32, "baked_potato"),
+        (Cooker.Campfire, "roast", 48, 0.0f32, "cooked_cod"),
+    ] {
+        let hit = (try cooking(ctx, world, cooker, lapis)) else fail bad_entry()
+        assert(hit.recipe == "probe:stations/{key}" and hit.ingredient == Tag.String("minecraft:lapis_lazuli"))
+        assert(hit.ticks == ticks and hit.experience == xp)
+        assert(hit.result == some(try station_stack(ctx, product)))
+    }
+    let stick = try station_stack(ctx, "stick")
+    assert((try cooking(ctx, world, Cooker.Furnace, stick)) == none)
+    assert((try stonecutting(ctx, world, stick)).is_empty())
+
+    var frame = List<u8>()
+    put_u32_le(mut frame, u32.wrap(stick.len()))
+    frame.extend(stick)
+    let err(station) = ctx.live_station_preview(world, 99, frame) else fail bad_entry()
+    let err(short) = ctx.live_station_preview(world, RECIPE_STATION_SMITHING, frame) else fail bad_entry()
+    frame.push(0)
+    let err(extra) = ctx.live_station_preview(world, RECIPE_STATION_FURNACE, frame) else fail bad_entry()
+    let err(missing) = smithing(ctx, world, [], [], []) else fail bad_entry()
+    let err(broken) = stonecutting(ctx, world, [1]) else fail bad_entry()
+    assert(station.code == STATUS_BAD_ARGUMENT and short.code == STATUS_BAD_ARGUMENT and extra.code == STATUS_BAD_ARGUMENT)
+    assert(missing.code == STATUS_BAD_ARGUMENT and broken.code == STATUS_BAD_ARGUMENT)
+    let water = try station_stack(ctx, "potion", 1, "\{'minecraft:potion_contents':'minecraft:water'\}")
+    let awkward = try station_stack(ctx, "potion", 1, "\{'minecraft:potion_contents':'minecraft:awkward'\}")
+    let mix = (try brewing(ctx, world, water, lapis)) else fail bad_entry()
+    assert(mix.recipe == "probe:stations/infusion" and mix.input.get("potion_contents") != none)
+    assert(mix.reagent.get("item") == some(Tag.String("minecraft:lapis_lazuli")))
+    assert(mix.result == some(try station_stack(ctx, "glass_bottle")))
+    assert((try brewing(ctx, world, awkward, lapis)) == none)
+    assert((try brewing(ctx, world, water, stick)) == none)
+    let err(no_reagent) = brewing(ctx, world, water, []) else fail bad_entry()
+    assert(no_reagent.code == STATUS_BAD_ARGUMENT)
+    say(ctx, "cookers checked")
+}
+
+fn cuts(ctx: LiveCtx, world: World, reloaded: bool) ! AbiError {
+    let choices = try stonecutting(ctx, world, try station_stack(ctx, "flint"))
+    if reloaded {
+        let lapis = try station_stack(ctx, "lapis_lazuli")
+        let changed = (try cooking(ctx, world, Cooker.Furnace, lapis)) else fail bad_entry()
+        assert(changed.recipe == "probe:stations/smelt" and changed.ticks == 60 and changed.experience == 0.0f32)
+        assert(changed.result == some(try station_stack(ctx, "clay_ball")))
+        let water = try station_stack(ctx, "potion", 1, "\{'minecraft:potion_contents':'minecraft:water'\}")
+        assert((try brewing(ctx, world, water, lapis)) == none)
+        assert(choices.len() == 1)
+    } else {
+        assert(choices.len() == 2)
+        assert(choices[0].recipe == "probe:stations/chip" and choices[0].ingredient == Tag.String("minecraft:flint"))
+        assert(choices[0].result == some(try station_stack(ctx, "quartz", 3)))
+    }
+    let last = choices[choices.len() - 1].copy()
+    assert(last.recipe == "probe:stations/flake")
+    assert(last.ingredient == Tag.List([Tag.String("minecraft:flint"), Tag.String("minecraft:amethyst_shard")]))
+    assert(last.result == some(try station_stack(ctx, "prismarine_shard", 2)))
+    say(ctx, "cuts {choices.len()}")
+}
+
+fn smiths(ctx: LiveCtx, world: World) ! AbiError {
+    let sword = try station_stack(ctx, "iron_sword", 1, "\{'minecraft:custom_name':'Old Steel'\}")
+    let bad_slot: List<u8> = [255, 255, 255, 255, 255, 255, 255, 255, 1]
+    let err(bad_template) = smithing(ctx, world, bad_slot, sword, []) else fail bad_entry()
+    let err(bad_addition) = smithing(ctx, world, [], sword, bad_slot) else fail bad_entry()
+    assert(bad_template.code == STATUS_BAD_ARGUMENT and bad_addition.code == STATUS_BAD_ARGUMENT)
+    let change = (try smithing(ctx, world, [], sword, [])) else fail bad_entry()
+    assert(change.recipe == "probe:stations/reforge" and change.base == Tag.String("minecraft:iron_sword"))
+    assert(change.template == none and change.addition == none and change.pattern == none)
+    let declared = change.transform else fail bad_entry()
+    assert(declared.get("id") == some(Tag.String("minecraft:golden_sword")))
+    let made = change.result else fail bad_entry()
+    assert(u32_le(made, 0) == u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "golden_sword")).raw) and u32_le(made, 4) == 1)
+    let patch = try one_tag(made[8..].copy())
+    assert(patch.get("minecraft:custom_name") == some(Tag.String("Old Steel")))
+
+    let shell = try station_stack(ctx, "nautilus_shell")
+    let armor = try station_stack(ctx, "iron_chestplate")
+    let gem = try station_stack(ctx, "diamond")
+    assert((try smithing(ctx, world, shell, sword, [])) == none)
+    assert((try smithing(ctx, world, shell, armor, [])) == none)
+    let trim = (try smithing(ctx, world, shell, armor, gem)) else fail bad_entry()
+    assert(trim.recipe == "probe:stations/rim" and trim.transform == none)
+    assert(trim.template == some(Tag.String("minecraft:nautilus_shell")) and trim.base == Tag.String("minecraft:iron_chestplate"))
+    assert(trim.addition == some(Tag.String("minecraft:diamond")) and trim.pattern == some(Tag.String("minecraft:sentry")))
+    let trimmed = trim.result else fail bad_entry()
+    let again = (try smithing(ctx, world, shell, trimmed, gem)) else fail bad_entry()
+    assert(again.recipe == trim.recipe and again.pattern == trim.pattern and again.result == none)
+    say(ctx, "smithing checked")
+}
+
 impl Probe {
     fn other(mut self, _ctx: LiveCtx, _target: u32, _input: List<u8>) -> bool ! AbiError {
         self.calls += 1
@@ -412,6 +541,12 @@ impl Probe {
             say(ctx, "{text(try ctx.live_item(wrench)).contains("\"minecraft:max_stack_size\":1")} {text(try ctx.live_item(coal)).contains("\"minecraft:max_stack_size\":64")}")
             say(ctx, "burns {try ctx.live_burn_time(stack(coal, 1, ""))} {try ctx.live_burn_time(stack(wrench, 1, ""))} {try ctx.live_burn_time([])}")
             if let err(e) = ctx.live_burn_time(stack(999999, 1, "")) { say(ctx, "no item: {e.name()}") }
+        } else if n == 12 {
+            try cookers(ctx, world)
+        } else if n == 13 {
+            try smiths(ctx, world)
+        } else if n == 22 or n == 23 {
+            try cuts(ctx, world, n == 23)
         } else if n == 6 {
             let clank = try ctx.id_resolve(REGISTRY_SOUND_EVENT, "probe:clank")
             let pling = try ctx.id_resolve(REGISTRY_SOUND_EVENT, "block.note_block.pling")
@@ -490,6 +625,26 @@ impl Probe {
             let still = try dimension(ctx, world)
             assert(still.can_start_raid and still.bed_rule.can_sleep == Permission.WhenDark)
             say(ctx, "biome rules")
+        } else if n == 32 or n == 33 {
+            try check_mining(ctx, world, player, n == 33)
+        } else if n == 34 {
+            // Use Alex's level even though Steve made this call.
+            let alex = try ctx.player_by_name("Alex")
+            let other = World { raw: (try ctx.live_player(alex)).world }
+            let pos = BlockPos { x: 8, y: 100, z: 8 }
+            let bedrock = try ctx.live_block_get(other, pos.x, pos.y, pos.z)
+            assert(world.raw != other.raw and (try ctx.live_block_get(world, pos.x, pos.y, pos.z)) != bedrock)
+            let rock = try Mining.live(ctx, alex, pos)
+            assert(rock.state == bedrock and rock.progress == 0.0f32)
+            let err(high) = Mining.live(ctx, player, BlockPos { x: 8, y: 320, z: 8 }) else fail bad_entry()
+            let err(outside) = Mining.live(ctx, player, BlockPos { x: i32.MAX, y: 0, z: 0 }) else fail bad_entry()
+            let stale = Player { raw: player.raw ^ (1u64 << 32) }
+            let err(gone) = Mining.live(ctx, stale, pos) else fail bad_entry()
+            assert(high.code == STATUS_NOT_FOUND and outside.code == STATUS_BAD_ARGUMENT and gone.code == STATUS_STALE_HANDLE)
+            assert((try ctx.live_chunk_state(world, 2500, 0)) & 1 == 0)
+            let err(far) = Mining.live(ctx, player, BlockPos { x: 40000, y: 0, z: 0 }) else fail bad_entry()
+            assert(far.code == STATUS_NOT_FOUND and (try ctx.live_chunk_state(world, 2500, 0)) & 1 == 0)
+            say(ctx, "mining bounds")
         } else if n == 10 {
             // Loading an item entity reads a saved stack inside this live call. A stack
             // sent straight to live_burn_time instead is a strict plugin copy.
@@ -634,7 +789,7 @@ fn destinations(rig: Rig, at: usize) -> List<(i32, f32, i32)> {
     return out
 }
 
-fn moving_particles(rig: mut Rig, steve: usize) {
+fn moving_particles(rig: mut Rig, steve: usize) -> usize {
     let alex = joined(mut rig, "Alex")
     rig.console("summon cow 6.5 -60 3.5 \{NoAI:1b,Silent:1b,UUID:[I;1,2,3,4]\}")
     // One in another world isn't found.
@@ -666,11 +821,47 @@ fn moving_particles(rig: mut Rig, steve: usize) {
         rig.clients[steve].play_bytes = none
         rig.clients[alex].play_bytes = none
     }
+    return alex
+}
+
+fn mining(rig: mut Rig, steve: usize, alex: usize) {
+    // Stand above the water spreading from the earlier ray checks.
+    rig.console("setblock 1 -60 2 minecraft:stone")
+    rig.console("tp Steve 1.5 -59 2.5")
+    rig.console("tp Alex 1 -60 3")
+    rig.accept_pending(steve)
+    rig.accept_pending(alex)
+    rig.console("clear Steve")
+    rig.console("effect clear Steve")
+    rig.console("setblock 2 -60 2 minecraft:stone")
+    // Separate rules give this pick its speed and its drops.
+    rig.console("item replace entity Steve hotbar.2 with minecraft:iron_pickaxe[minecraft:damage=7,minecraft:tool=\{rules:[\{blocks:\"minecraft:stone\",speed:9.0f\},\{blocks:\"minecraft:stone\",correct_for_drops:1b\}],damage_per_block:3,can_destroy_blocks_in_creative:0b\}]")
+    rig.tick_n(3)
+    rig.clients[alex].listening = true
+    _ = hears(mut rig, alex)
+    _ = lines(mut rig)
+    says(mut rig, steve, 32, ["stone"])
+    rig.send(steve, packet(ServerboundSetCarriedItem { slot: 2i16 }, State.Play))
+    rig.tick()
+    let tool = answer(mut rig, "data get entity Steve SelectedItem")
+    assert(tool.contains("iron_pickaxe"))
+    says(mut rig, steve, 33, ["stone"])
+    assert(answer(mut rig, "data get entity Steve SelectedItem") == tool)
+    assert(answer(mut rig, "execute if block 2 -60 2 minecraft:stone").contains("Test passed"))
+    assert(not hears(mut rig, alex).contains("block_destruction"))
+    rig.clients[alex].listening = false
+
+    rig.console("execute in minecraft:the_nether run setblock 8 100 8 minecraft:bedrock")
+    rig.console("execute in minecraft:the_nether run tp Alex 8.5 101 8.5")
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+    says(mut rig, steve, 34, ["mining bounds"])
+    assert(not rig.server.chunk_full_for_test(0, 2500, 0))
 }
 
 pub fn main() {
     if variable("CALCITE_LIVE_WORLD") == none {
-        let built = live_fixture("world", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\", \"raw_packets\"") else return
+        let built = live_fixture("world", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\", \"raw_packets\"", api: "1.177") else return
         append_text(join(built.copy(), "plugins/{ID}.toml"), "protocol = [{PROTOCOL_VERSION}]\n")!
         run_child("plugin_live_world", "CALCITE_LIVE_WORLD", built)
         println("ok")
@@ -714,6 +905,15 @@ pub fn main() {
         ("probe/block_sound_set/pads/quiet.json", #"{}"#),
         ("probe/instrument/signals/start.json", #"{"sound_event":"minecraft:block.note_block.pling","description":"Start","use_duration":0.25,"range":32,"durability_damage":2}"#),
         ("probe/jukebox_song/signals/start.json", #"{"sound_event":{"sound_id":"probe:clank","range":12},"description":{"text":"Start"},"length_in_seconds":2.5,"comparator_output":15}"#),
+        ("probe/recipe/stations/infusion.json", #"{"type":"minecraft:brewing","input":{"item":"minecraft:potion","potion_contents":{"potions":"minecraft:water"}},"reagent":{"item":"minecraft:lapis_lazuli"},"output":{"id":"minecraft:glass_bottle"}}"#),
+        ("probe/recipe/stations/smelt.json", #"{"type":"minecraft:smelting","ingredient":"minecraft:lapis_lazuli","result":{"id":"minecraft:brick"},"cookingtime":32,"experience":0.25}"#),
+        ("probe/recipe/stations/blast.json", #"{"type":"minecraft:blasting","ingredient":"minecraft:lapis_lazuli","result":{"id":"minecraft:iron_ingot"},"cookingtime":16,"experience":0.5}"#),
+        ("probe/recipe/stations/smoke.json", #"{"type":"minecraft:smoking","ingredient":"minecraft:lapis_lazuli","result":{"id":"minecraft:baked_potato"},"cookingtime":20,"experience":0.75}"#),
+        ("probe/recipe/stations/roast.json", #"{"type":"minecraft:campfire_cooking","ingredient":"minecraft:lapis_lazuli","result":{"id":"minecraft:cooked_cod"},"cookingtime":48}"#),
+        ("probe/recipe/stations/flake.json", #"{"type":"minecraft:stonecutting","ingredient":["minecraft:flint","minecraft:amethyst_shard"],"result":{"id":"minecraft:prismarine_shard","count":2}}"#),
+        ("probe/recipe/stations/chip.json", #"{"type":"minecraft:stonecutting","ingredient":"minecraft:flint","result":{"id":"minecraft:quartz","count":3}}"#),
+        ("probe/recipe/stations/reforge.json", #"{"type":"minecraft:smithing_transform","base":"minecraft:iron_sword","result":{"id":"minecraft:golden_sword"}}"#),
+        ("probe/recipe/stations/rim.json", #"{"type":"minecraft:smithing_trim","template":"minecraft:nautilus_shell","base":"minecraft:iron_chestplate","addition":"minecraft:diamond","pattern":"minecraft:sentry"}"#),
         ("probe/recipe/turning/cog.json", #"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:stone"],"result":{"id":"probe:wrench"}}"#),
     ] {
         let file = join(data.copy(), String(path))
@@ -750,6 +950,12 @@ pub fn main() {
         "nested true empty true", "folder: bad_argument",
     ])
     says(mut rig, steve, 19, ["missing damage: not_found", "damage path: bad_argument", "frost true health 5.0"])
+    says(mut rig, steve, 12, ["cookers checked"])
+    says(mut rig, steve, 13, ["smithing checked"])
+    says(mut rig, steve, 22, ["cuts 2"])
+    remove_file(join(data.copy(), "probe/recipe/stations/chip.json"))!
+    remove_file(join(data.copy(), "probe/recipe/stations/infusion.json"))!
+    write_text(join(data.copy(), "probe/recipe/stations/smelt.json"), String(#"{"type":"minecraft:smelting","ingredient":"minecraft:lapis_lazuli","result":{"id":"minecraft:clay_ball"},"cookingtime":60}"#))!
     remove_file(join(data.copy(), "probe/pigment/tones/night.json"))!
     remove_file(join(data.copy(), "probe/pigment/tones/dusk.json.json"))!
     let tag = join(data, "probe/tags/entity_type/things.json")
@@ -759,6 +965,7 @@ pub fn main() {
     write_text(tag.copy(), String(#"{"values":["minecraft:pig"]}"#))!
     rig.console("reload")
     assert(not crate_matches(rig), "the old membership survived reload")
+    says(mut rig, steve, 23, ["cuts 1"])
     says(mut rig, steve, 21, ["saved [probe:crate] current [minecraft:pig]"])
     write_text(tag.copy(), String(#"{"values":["probe:crate"]}"#))!
     rig.console("reload")
@@ -797,7 +1004,8 @@ pub fn main() {
     says(mut rig, steve, 31, ["biome rules"])
     rig.server.lend_mobs_for_test(0, original)
 
-    moving_particles(mut rig, steve)
+    let alex = moving_particles(mut rig, steve)
+    mining(mut rig, steve, alex)
 
     // A disabled plugin must not warn when a tag it used disappears.
     if let d = mut rig.server.driver.value {

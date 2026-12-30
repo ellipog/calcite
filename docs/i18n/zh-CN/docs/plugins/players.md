@@ -220,6 +220,65 @@ pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
 
 传送会触发 `"player_teleport"`，并带有其 `cause`：命令、末影珍珠、紫颂果、传送门或插件。
 
+## 计数与上次死亡地点 {#counters-and-last-death}
+
+`player_counters(player)` 一次读取服务器为玩家记录的全部计数。`calcite.player_counters` 中的 `CounterEdit` 可更改这些计数。两者都需要 API 1.177。
+
+| 字段 | 计数内容 | 可更改为 |
+| --- | --- | --- |
+| `idle_ms` | 玩家上次操作后经过的毫秒数，与 `player-idle-timeout` 的计时相同。 | 0，使用 `mark_active`。 |
+| `attack_ticks`、`attack_period` | 攻击强度上次重新开始后经过的刻数，以及按当前攻击速度达到完整攻击所需的刻数。`attack_strength(counters)` 给出下一次攻击所占的比例，0 到 1。 | 0 刻，使用 `restart_attack`。 |
+| `experience_cooldown` | 距离能够拾取下一个经验球的刻数。 | 设为负数后，玩家无法拾取经验球，直到该值被更改。重生（包括末地通关字幕之后）、加入和热重启会使其变回 0。 |
+| `exhaustion` | 饥饿消耗度。超过 4 时，下一刻会减去 4，并扣除 1 点饱和度，饱和度耗尽后则扣除 1 点饥饿值。 | 0 到 40。 |
+| `food_timer` | 距离下一次因食物恢复生命或因饥饿受伤已累计的刻数。 | 只读。 |
+| `warning_level`、`since_warning`、`warning_cooldown` | 幽匿尖啸体的警告等级、上次警告后经过的刻数，以及距离下一次警告能够生效的刻数。12,000 刻内没有新警告时，等级降低 1。 | 等级为 0 到 4，刻数不小于 0。`warn` 像尖啸体一样增加一次警告。 |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{CounterEdit, attack_strength}
+
+// In `player_attack_entity`, a parry costs the attacker their attack strength and leaves them hungrier.
+pub fn parried(ctx: RegionCtx, attacker: Player) -> bool ! AbiError {
+    let now = try ctx.player_counters(attacker)
+    if attack_strength(now) < 0.9f32 { return false }
+    let tired = (now.exhaustion + 2.0f32).min(40.0f32)
+    try CounterEdit { restart_attack: true, exhaustion: some(tired) }.apply(ctx, attacker)
+    return true
+}
+```
+
+请在攻击之前触发的 `"player_attack_entity"` 中调用 `parried`。到 `"entity_damage"` 时，这次攻击已使攻击强度重新开始，`parried` 会返回 `false`。更改同样在攻击之前生效，因此 `restart_attack` 也会削弱这次攻击。
+
+更改需要 `world_write`。调用成功后，服务器会在事件或[步骤](worlds-and-blocks.md#when-blocks-are-set)结束时一次完成全部更改。在此之前，同一次调用和之后的处理函数读取到的仍是旧值，因此其中两者累加同一项计数时，只有最后一次更改有效。没有任何更改或数值超出范围时，会以 `bad_argument` 失败。玩家在其他区域时返回 `out_of_region`，玩家已离开，或已死亡且不在任何世界中时返回 `stale_handle`。客户端不会得知更改，其攻击指示器使用自己的计数。不使用 SDK 时，`player_counters_edit` 以记录形式接受相同的更改，每项对应一个位。
+
+`player_food_rates(player)` 读取食物为玩家恢复生命以及饥饿伤害玩家的间隔。`player_set_food_rates(player, rates)` 只为该玩家更改这些间隔。
+
+| 字段 | 间隔的刻数 | 通常为 |
+| --- | --- | --- |
+| `saturated_heal_period` | 饥饿值为 20 且仍有饱和度时的恢复。 | 10 |
+| `heal_period` | 其他恢复，需要饥饿值达到 18 或更高。 | 80 |
+| `starve_period` | 饥饿值为 0 时的伤害。 | 80 |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{normal_food_rates}
+
+// Food heals someone resting at an inn twice as often, until they leave it.
+pub fn rest(ctx: RegionCtx, player: Player, resting: bool) ! AbiError {
+    var rates = normal_food_rates()
+    if resting { rates.heal_period = 40 }
+    try ctx.player_set_food_rates(player, rates)
+}
+```
+
+更改间隔需要 `world_write`。调用成功后，三项会在事件或步骤结束时同时更改。同一次调用和之后的处理函数会立即读取到新值。若只想更改其中一项并保留其余两项，请先读取它们。小于 1 的值会以 `bad_argument` 失败，且不做任何更改。`food_timer` 已累计的刻数会保留，因此较短的间隔可能在下一刻就到期。无论 `starve_period` 多短，饥饿最多每 10 刻伤害玩家一次。和平难度自身的恢复和游戏规则 `natural_health_regeneration` 照常生效。
+
+玩家切换世界、离开末地或返回配置阶段时，以及插件被禁用时，间隔保持不变。死亡后、加入时以及热重启后，玩家会恢复通常的间隔，即 `normal_food_rates()` 给出的值。间隔从不保存。
+
+要重新设置间隔或负的 `experience_cooldown`，请使用 `"player_join"` 和 `"hot_restart_adopt"`。`"player_respawn"` 在新玩家出现之前触发，因此在其中设置会以 `stale_handle` 失败，或者设置的值会丢失。请改为在其中为该玩家安排一个[任务](tasks-and-messages.md#tasks)，并将 `delay` 设为 1。
+
+`player_set_last_death(player, world, pos)` 更改 `PlayerHistory` 中玩家上次死亡的地点。传入 `none` 和 `BlockPos {}` 可清除该地点。客户端会在玩家下次加入、重生或切换世界时得知，此后追溯指针会指向那里。世界必须已加载，Y 必须为 -2048 到 2047。需要 `world_write`。
+
 ## 玩家封禁 {#player-bans}
 
 这些调用需要 `moderation`，并且只能在全局实例的命令和定时回调中运行（在其他地方返回 `wrong_phase`）。它们读取和更改的封禁与 `/ban` 和 `/pardon` 的相同，按 UUID 识别，因此玩家可以离线。
@@ -329,6 +388,45 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 
 键必须位于插件的命名空间内，最长 128 字节。复用键会替换规则。每名玩家同时最多有四条规则，由所有插件共享，添加第五条会返回 `budget_exceeded`。以后的版本可能会放宽。`player_ally_rules(player)` 以网络格式的 NBT 复合标签返回本插件的规则，例如 `{"camp:visit": {team: "keepers"}}`，也包括本次调用中待提交的更改。以后的版本可能会增加字段。`player_remove_ally_rule(player, key)` 移除一条规则。调用失败时会丢弃本次更改。玩家断开连接、插件停止或重载、服务器重启时规则失效。
 
+## 隐藏玩家和实体 {#hiding-players-and-entities}
+
+从 API 1.177 起，插件可以设置一名玩家的客户端如何显示另一名玩家或实体。其他一切不变。被隐藏的玩家照常移动、碰撞、攻击和受到攻击，命令和选择器也仍能找到他们。
+
+| 调用 | 作用 | 失败时返回 |
+| --- | --- | --- |
+| `player_set_view(player, target, view)` | 为玩家或实体的句柄设置 `PlayerView`。`hidden` 完全不显示，玩家也不会出现在 Tab 列表和定位栏中。`unlisted` 只让玩家不出现在 Tab 列表中。`shown` 结束此插件的视图。需要 `virtual`。 | 目标是玩家自己，或对实体使用 `unlisted` 时返回 `bad_argument`。玩家或实体不在此区域时返回 `out_of_region`。超过 1024 个目标时返回 `budget_exceeded`。 |
+| `player_view(player, target)` | 读取玩家得到的视图（第 0 到 7 位）和此插件自己的视图（第 8 到 15 位）。需要 `virtual`。 | `out_of_region`。`stale_handle`。 |
+| `player_set_list_order(player, order)` | 设置玩家在所有人 Tab 列表中的位置。数字越大越靠前，所有人都从 0 开始。需要 `virtual`。 | 小于 0 时返回 `bad_argument`。`out_of_region`。 |
+| `player_list_order(player)` | 读取该位置。 | `out_of_region`。`stale_handle`。 |
+
+`calcite.visibility` 封装了这些调用。下面的函数隐藏某人或重新显示，并返回观看者现在能否看到：
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.visibility.{hide_player, show_player, view_of_player}
+
+pub fn toggle(ctx: RegionCtx, viewer: Player, other: Player) -> bool ! AbiError {
+    if (try view_of_player(ctx, viewer, other)).can_see() {
+        try hide_player(ctx, viewer, other)
+    } else {
+        try show_player(ctx, viewer, other)
+    }
+    return (try view_of_player(ctx, viewer, other)).can_see()
+}
+```
+
+在 `calcite.visibility` 中，`hide_player` 和 `show_player` 控制玩家在世界中的可见性，`unlist_player` 和 `list_player` 则单独控制 Tab 列表。两项限制同时生效时，`ours` 为 `HiddenUnlisted`，客户端看到的是 `Hidden`。重新显示该玩家后，列表中仍没有该玩家。
+
+每个插件都有自己的视图，玩家得到的是显示内容最少的那个。结束自己的视图后，只要还有其他插件隐藏某人，此人就仍然不可见。`HiddenPlayers` 对象同样算数，无论视图如何，都会让玩家不出现在 Tab 列表中。读取结果包括同一次调用所做的设置。
+
+隐藏优先于[一次性显示](virtual-objects.md#showing-something-once)。玩家或实体被隐藏期间，任何插件为其显示的装备、效果、事件和裂纹都不会送达观看者，观看者的客户端也无法用 ID 对其进行操作。重新显示后，观看者得到的是其当时的实际状态。
+
+观看者必须在发起调用的区域中，实体也是如此。另一名玩家可以在任何地方。要对所有人隐藏某人，请在每名观看者所在的区域中分别设置。
+
+插件停止或重新加载、任一玩家离开，或者实体消失或被卸载时，视图结束。热重启后所有人也会重新显示。加入的玩家在有插件隐藏之前都是可见的，所以请在 `"player_join"` 中再次隐藏。观看者骑乘的实体在其下来之前一直可见。
+
+被隐藏的玩家在聊天中说的话仍会送达，但不带已签名的资料。其声音、粒子、弹射物、对方块的改动以及在共用地图上的标记仍可能被察觉。不要仅靠隐藏来保守秘密。
+
 ## 标题、饥饿值与成书 {#titles-food-and-books}
 
 这些调用需要 API 1.1 清单，作用于调用方区域中的玩家。
@@ -414,5 +512,31 @@ SDK 的[装备辅助函数](inventories.md#equipment-sets-and-stats)根据套装
 `kit.player_head(ctx, player)` 以物品堆的 NBT 形式返回一个玩家头颅，带有其他人看到的皮肤。
 
 在 [live 实例](live-instance.md#players)中，这些调用对所有玩家都有效，`live_player` 等函数则立即生效。
+
+## 纹理与头颅 {#textures-and-heads}
+
+`calcite.profiles` 中的 `ProfileTextures` 从一组档案属性（例如 `PlayerProfile` 的属性）中读取皮肤、披风和鞘翅。修改其字段后用 `write` 写回。其他属性保持不变。如果纹理数据格式有误，`read` 会以 `bad_layout` 失败。
+
+`Texture` 是纹理在游戏纹理服务器上的哈希名称，由 40 到 64 位小写十六进制数字组成。`Texture.at` 接受完整地址，并拒绝其他任何服务器。不会下载任何内容，因此没有对应纹理的哈希不会被发现。
+
+签名只对随它一起提供的纹理有效。更改后，`write` 会生成一个没有签名和时间的属性。此时客户端会在玩家身上显示默认皮肤，而头颅不需要签名。纹理相同时，属性保持原样。服务器转发签名时不做验证，因此有签名并不能证明什么。
+
+`HeadProfile` 是玩家头颅的档案。`of_item` 从物品堆中读取它，`put_on` 设置它，资源包添加的内容也会保留。如果只有名称或 ID，游戏会自行查找该玩家。下面用哈希制作一个头颅：
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{new_item}
+import calcite.profiles.{HeadProfile, ProfileTextures, Skin, Texture}
+
+fn trophy(ctx: RegionCtx, hash: String) -> List<u8> ! AbiError {
+    var head = HeadProfile {}
+    ProfileTextures { skin: some(Skin { texture: try Texture.of(hash) }) }.write(mut head.properties)
+    var item = try new_item("player_head")
+    try head.put_on(mut item)
+    return try item.build(ctx)
+}
+```
+
+`text()` 返回用于文本行的头颅，`item_hover(ctx, item)` 返回显示物品堆的 `hover_event`。`visible_skin(ctx, player)` 将其他人看到的皮肤读取为属性，`skin()` 则将属性转换为 `player_set_skin` 所需的字节。
 
 参考文档（英文）：[player](../../../../../docs/plugins/api/player.md)。

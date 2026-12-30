@@ -341,6 +341,55 @@ fn strike(ctx: RegionCtx, guard: VirtualObject, x: f64, y: f64, z: f64) ! AbiErr
 
 客户端只显示经 Mojang 签名的皮肤，因此也要给出 `signature`。没有签名时会显示默认皮肤。
 
+## 一次性显示 {#showing-something-once}
+
+以下六个调用只改变一名玩家看到的内容，之后没有任何东西需要隐藏或销毁。世界、实体以及其他人看到的内容都保持不变。它们同样需要 `virtual` 能力。
+
+| 调用 | 显示 | 持续到 |
+| --- | --- | --- |
+| `player_show_blocks` | 最多 4096 个其他方块。 | 客户端再次收到该方块。 |
+| `player_show_block_entity` | 方块实体的其他数据，例如告示牌上的文字。 | 客户端在该处收到其他数据或其他方块，或玩家将其破坏。 |
+| `player_show_destroy_progress` | 方块上的裂纹。 | 你将其清除，或过了 20 秒。 |
+| `player_show_equipment` | 玩家、生物或盔甲架身上的其他装备。 | 槽位中的实际内容改变，或客户端看不到该实体。 |
+| `player_show_effect` | 活体实体身上的状态效果。 | 你将其显示为已消失。 |
+| `player_show_entity_event` | 实体的事件，例如使用图腾。 | 播放结束。 |
+
+服务器不会记录它显示过什么。方块改变、所在区块被重新发送或玩家使用该方块时，服务器会再次发送它；玩家站在上面而那里实际上什么都没有时也会如此，因此这样显示的地板会在玩家脚下消失。破坏一个实际上不存在的方块并不能去掉它，因为客户端会把它放回去。需要一直保留的内容，请使用[假方块](#fake-blocks)或[假实体](#fake-entities-and-holograms)。
+
+`calcite.illusions` 用来构建这些调用所需的数据，并恢复原样。在下面的示例中，Boss 的武器在只有 `viewer` 能看到的方块上碎裂，之后 `mend` 会让玩家看到那里真实的样子：
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, Player, RegionCtx}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, break_event, crack_stage, restore_gear}
+
+fn shatter(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos, state: u32) ! AbiError {
+    var block = ShownBlocks {}
+    block.put(at, state)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, try crack_stage(0.5f32))
+    var gear = ShownGear {}
+    try gear.wear(Slot.MainHand, [])
+    try gear.send(ctx, viewer, boss)
+    try ctx.player_show_entity_event(viewer, boss, break_event(Slot.MainHand))
+}
+
+fn mend(ctx: RegionCtx, viewer: Player, boss: Entity, at: BlockPos) ! AbiError {
+    var block = ShownBlocks {}
+    block.restore(at)
+    try block.send(ctx, viewer)
+    try ctx.player_show_destroy_progress(viewer, some(boss), 0, at, -1)
+    try restore_gear(ctx, viewer, boss)
+}
+```
+
+客户端没有的内容会被略过，且不报错：未收到的区块中的方块，以及离它太远或[对它隐藏](players.md#hiding-players-and-entities)的实体。还有几点需要注意：
+
+- 玩家在自己身上看到的效果会作用于自己的客户端。飘浮会让玩家升起，服务器则会以飞行为由将其踢出。
+- 客户端从不自行结束效果。`hide_effect` 将其显示为已消失，`restore_effect` 则向玩家显示其真正拥有的效果。
+- 裂纹属于造成它的实体，同一时间只显示在一个方块上。没有破坏者的裂纹，请用小于 0 的数代替实体。所有插件共用这些数。
+- live 实例可以使用前三个调用，裂纹用数字指定。其余调用要在区域中查找实体，在那里会以 `unsupported` 失败。
+
 ## 重载和重启 {#reloads-and-restarts}
 
 重载时，新版本加载完成后，旧版本的对象会从每个玩家那里移除，旧句柄从此失效。如果重载失败，旧版本保留它的对象。卸载插件，或在出错后禁用插件，都会移除它的对象。

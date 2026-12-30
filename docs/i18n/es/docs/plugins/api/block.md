@@ -566,3 +566,21 @@ int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `state` | `u32` | El ID en ejecución del estado de bloque que se prueba. |
 
 Resultado: `u32`. Bits de `BlockCheck`.
+
+## chunk_block_entities
+
+Lee las posiciones y los tipos guardados de las entidades de bloque de un chunk completamente cargado, en orden ascendente de Y, Z y X. Omite las entradas sin tipo y las posiciones fuera del chunk. En una misma posición, la entrada actual tiene prioridad sobre la que sigue pendiente de carga. No carga chunks ni entradas pendientes. Devuelve `not_found` si el chunk ya no está completamente cargado y `budget_exceeded` si se superan los 1048576 bytes, sin una lista parcial.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.177 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_chunk_block_entities(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | Un chunk de esta región. |
+
+Resultado: `bytes`. Una fila de `world_loaded_chunks` seguida de registros en orden little-endian. Cada registro contiene las coordenadas del mundo X, Y y Z como `i32`, las marcas y la longitud en bytes como `u32` y, a continuación, el tipo en UTF-8. La marca 1 indica carga pendiente, 2 una función de actualización por tick asignada y 4 que esa función pasa las comprobaciones del chunk, del borde del mundo y de cuarentena.

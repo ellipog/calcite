@@ -328,6 +328,70 @@ pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
 
 如果生物已不能攻击其目标，例如玩家切换到了创造模式，`mob_target` 会返回 none。只有开启 `LIVE_FIELD_PORTALS` 后，凋灵才会穿过传送门。此设置不会保存，因此凋灵从另一侧出来后会恢复为关闭。
 
+## 抛竿 {#fishing-casts}
+
+`calcite.fishing` 中的 `Cast` 是一次抛竿的快照，包括钓鱼玩家的 UUID、鱼钩的状态、钩住的实体、距离鱼出现、咬钩或脱钩的刻数、水域是否算作开阔水域、抛竿时钓鱼竿的幸运和饵钓，以及之后的等待时间从什么范围抽取。读取时不检测水域，不抽取随机数，也不加载区块。
+
+`Cast.read(ctx, hook)` 可在区域内使用，也可在拥有 `whole_world` 时使用。将它用于 [`"fishing_hook_state"` 和 `"fishing_hook_progress"`](events.md#entities) 的 `hook`。在前一个通知中，鱼钩仍处于即将离开的状态，但已经带有刚钩住的实体。live 实例使用 `Cast.live(ctx, hook)`，读取玩家自己的抛竿则使用 `Cast.of(ctx, player)`。玩家在所处世界中没有抛出鱼线时，`of` 返回 `none`。
+
+浮在水中的鱼钩同一时间只有一个倒计时。鱼开始靠近前，`timer` 为 `Wait`，咬钩前为 `Approach`，之后直到脱钩为 `Bite`，各自带有剩余刻数。为 `none` 时，游戏会在鱼钩下一次处于水中的刻抽取下一次等待时间。离开水后倒计时暂停。降雨可能加快等待和靠近，上方的遮挡可能使其变慢，因此请以通知为准，不要按时间推算。
+
+只有 live 实例可以修改抛竿。下例将较长的等待时间缩短到 100 刻。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.fishing.{Cast, CastTimer}
+
+pub fn hurry(ctx: LiveCtx, player: Player) -> bool ! AbiError {
+    let cast = try Cast.of(ctx, player) else return false
+    let CastTimer.Wait(left) = cast.timer else return false
+    if left <= 100 { return false }
+    return try cast.retime(ctx, 100)
+}
+```
+
+`retime` 将倒计时设为指定的刻数，只有倒计时因此改变时才返回 `true`。等待时间可以是 1 以上的任意数，靠近时间为 1 到 80，咬钩时间不能超过剩余的刻数。`restart` 结束靠近或咬钩，并抽取新的等待时间。两者都立即生效。其余部分由鱼钩接下来的各刻完成，照常播放声音、显示粒子并发出通知。`restart` 不会报告错过咬钩。有饵钓时，抽取结果可能为零或更小，此时 `timer` 保持为 `none`，直到鱼钩下一次处于水中的刻。
+
+两者都会先将快照与鱼钩比较。如果现在进行的是另一个倒计时，或者剩余刻数不同，则不作任何修改并返回 `conflict`。请在每一刻以及每次修改后重新读取抛竿。钓鱼的玩家必须能用这次抛竿钓鱼：存活、不是旁观者、任意一只手拿着钓鱼竿，并且在鱼线长度之内。抛竿已不存在、已被替换或留在另一个世界时返回 `stale_handle`，区块未完全加载时返回 `not_found`，鱼钩或玩家处受保护时返回 `conflict`。鱼钩正忙时也返回 `conflict`。服务器用多个线程处理实体时，在 `LIVE_CALL_ENTITY_TICK` 期间所有鱼钩都处于忙碌状态，此时请改用 `LIVE_CALL_TICK_END`。
+
+`CastEdit` 选择一次抛竿之后的等待时间和靠近时间从什么范围抽取。在抛竿的同一刻应用，第一次等待也会使用它。在下例中，无论使用什么钓鱼竿、天气如何，这次抛竿的每条鱼都会在水中等待 40 到 80 刻后开始靠近。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.fishing.{Cast, CastEdit}
+
+pub fn steady(ctx: LiveCtx, player: Player) -> bool ! AbiError {
+    let cast = try Cast.of(ctx, player) else return false
+    let edit = CastEdit { wait: some((40, 80)), lure: some(false), rain: some(false), sky: some(false) }
+    return try edit.apply(ctx, cast.hook)
+}
+```
+
+| `CastEdit` | 在 `Cast` 中 | 游戏自身的值 | 选择的内容 |
+| --- | --- | --- | --- |
+| `wait` | `wait_range` | 100 到 600 | 鱼开始靠近前的刻数，未扣除饵钓。至少为 1。 |
+| `approach` | `approach_range` | 20 到 80 | 鱼咬钩前的刻数，1 到 80。 |
+| `angle` | `angle_range` | 0 到 360 | 鱼出现的方向，-360 到 360 度。0 在鱼钩的南侧，90 在东侧。之后会逐渐偏离。 |
+| `lure` | `lure_counts` | `true` | 钓鱼竿的饵钓是否缩短等待时间。 |
+| `rain` | `rain_counts` | `true` | 降雨是否使鱼加快。 |
+| `sky` | `sky_counts` | `true` | 上方的遮挡是否使鱼变慢。 |
+
+省略的项目保持不变。`apply` 先检查整个修改，只有发生变化时才返回 `true`。与上文一样，钓鱼的玩家必须能用这次抛竿钓鱼，但鱼钩处于什么状态都可以。正在进行的倒计时会继续，要立即从新的范围抽取，请调用 `restart`。如果饵钓有效，最长等待时间必须大于 `cast.lure`。否则永远不会有鱼出现，`apply` 会返回 `bad_argument`。
+
+这些设置对这次抛竿的每条鱼都有效，鱼钩进入另一个世界时也会保留。下一次抛竿从游戏自身的值开始。没有人修改的抛竿，抽取的随机数与没有插件时相同。任何插件都无法让鱼开始靠近或咬钩，无法选择新一次咬钩的时长，也无法把实体挂到鱼钩上，`"projectile_launch"` 也不能选择这些设置。
+
+战利品表以 `open_water` 为准。游戏只在鱼靠近或咬钩时检测水域，一次检测不合格后，结果会保持到这条鱼离开为止。其他时候无论水域如何都为 `true`。有 `attached` 而没有 `caught`，表示该实体在另一个区域，或已不存在，后一种情况鱼钩会在下一刻发现。倒计时和设置都不会保存。
+
+| SDK | 函数 |
+| --- | --- |
+| `Cast.read` | `entity_fishing_hook` |
+| `Cast.live` | `live_hook_state` |
+| `retime` | `live_hook_timer_set` |
+| `restart` | `live_hook_restart` |
+| `CastEdit.apply` | `live_hook_edit` |
+
+live 实例还可以[拉动鱼线或收竿](live-instance.md#entities)。
+
 ## 调用 {#calls}
 
 每个接受实体的调用在实体已不存在时还可能以 `stale_handle` 失败，在句柄不是实体句柄时还可能以 `bad_handle` 失败。进行更改的调用需要 `world_write`。一次调用中生成的实体，可以在同一次调用的后面部分更改。
@@ -336,6 +400,7 @@ pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 读取实体，如上所述。 | `stale_handle`、`out_of_region`。 |
 | `entity_weapon(entity)` | 读取当前来源和可选堆栈。 | `out_of_region`，其他类型返回 `bad_argument`，调用无法访问该视图时返回 `unsupported` 或 `wrong_phase`，超过 1 MiB 时返回 `budget_exceeded`。若该实体由其他线程处理，则返回 `conflict`。 |
+| `entity_fishing_hook(hook)` | 像 [`Cast.read`](#fishing-casts) 一样读取鱼钩。 | 其他实体返回 `bad_argument`。`out_of_region`。 |
 | `entities_in_box(world, box)` | 玩家按加入顺序排列，其余实体按 ID 排列。 | 方框中有任何区块在区域之外时返回 `out_of_region`。方框的最小角和最大角颠倒，或超过 1024 个区块时返回 `bad_argument`。世界未加载时返回 `stale_handle`。 |
 | `entity_filter(spec)` | 返回 `spec` 所要求内容的过滤器。`spec` 是包含 `types`、`type_tag` 和 `category` 的 NBT 复合标签，均可省略。相同的 `spec` 总是得到同一个过滤器。[`@entity_filter`](events.md#entity-filters) 会调用它。 | 未知的键或类别、类型错误的值返回 `bad_argument`。字节不是 NBT 复合标签时返回 `bad_layout`。一个插件超过 64 个过滤器返回 `budget_exceeded`。加载之后，插件从未创建过的过滤器返回 `not_found`。 |
 | `entity_matches(entity, filter)` | 实体（无论是否为玩家）是否通过过滤器。 | 过滤器不属于本插件时返回 `bad_handle` 或 `stale_handle`。`out_of_region`。 |
@@ -392,6 +457,50 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 它需要 `events` 和 `world_write`。靠近区域边缘时，方框可能超出该区域，此时 `entities_in_box` 以 `out_of_region` 失败。
+
+## 伤害与恢复 {#damage-and-recovery}
+
+在 `entity_damage` 事件处理函数中调用 `explain_hit`，查看一次命中的详情。事件的 `amount` 是盾牌和护甲减伤前的伤害量。在冷却期间，这个值可能只包含超出上次命中阈值的部分。
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_DEBUG, RegionCtx}
+import calcite.hits.{HitDetails}
+import calcite.kit.{Event}
+
+pub fn explain_hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let amount = e.get<f32>("amount") else return
+    let hit = try HitDetails.read(ctx)
+    try ctx.log(LOG_LEVEL_DEBUG, "amount={amount} projectile={hit.projectile()} bypasses_armor={hit.bypasses_armor()}")
+}
+```
+
+`HitDetails.read(ctx)` 也可用于 `entity_death` 和 `player_death`。可见的 `origin` 可能来自直接命中的实体。`explicit_origin()` 只返回命中时明确指定的坐标。两者都会省略所在区域之外的位置。
+
+要用 `world_write` 将一次命中加入队列，请指定已注册的 `damage_type` 并调用 `HitRequest.queue(ctx, target, amount)`。指定 `attacker` 时必须同时指定 `direct` 实体。两者都不能是玩家或有主人的动物。服务器会应用伤害规则，这次命中仍可能被取消。
+
+在区域或服务器调用中使用 `Recovery.read(ctx, entity)`，在实时调用中使用 `Recovery.live(ctx, entity)`。对于玩家、生物和盔甲架，`last_hurt` 是再次受击时的伤害阈值，可能与实际损失的生命值不同。
+
+只改数量会保留原有计时。在实时调用中将数量和计时一并清零，可以立即移除身上的箭和蜂刺。`damage_cooldown` 和 `last_hurt` 保持不变。仅在实际发生变化时返回 true。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.hits.{RecoveryEdit}
+
+pub fn clear_marks(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let edit = RecoveryEdit {
+        arrows: some(0), arrow_ticks: some(0),
+        stingers: some(0), stinger_ticks: some(0),
+    }
+    return try edit.apply(ctx, entity)
+}
+```
+
+| SDK | ABI |
+|---|---|
+| `HitDetails.read` | `event_damage_details` |
+| `Recovery.read` | `entity_recovery` |
+| `Recovery.live` | `live_entity_recovery` |
+| `RecoveryEdit.apply` | `live_entity_recovery_edit` |
 
 ## 实体模板 {#entity-templates}
 
@@ -498,6 +607,84 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 生物会在下一次思考时执行命令一次。它自己的 goal 或 Brain 仍会运行，之后可能改变它的路径或目标，所以要让它一直照做，就再次给出命令。每种命令只有最后一次有效。如果有 [`"mob_ai"` 提供者](providers.md#mob-ai)替换或包装了该类型，其 `act` 给出的命令优先于在这里给出的同种命令。
 
 如果生物在下一回合不思考（例如带有 `NoAI`），或它所在的区块不运算实体，命令会被丢弃。`/tick freeze` 期间命令会等待。不是生物的实体返回 `unsupported`，末影龙和人体模型也是如此。其他区域中的生物返回 `out_of_region`。生物会选定哪些目标、`mob_attack` 能击中什么，都与[生物 AI](providers.md#mob-ai)相同。
+
+### 生物路线 {#mob-routes}
+
+`Route.find` 给出生物前往某个方块会走的路线，按它自己的体型、路径代价和上限计算，不会移动任何东西。`Route.current` 给出生物当前所走的路线，`follow` 让它沿一条路线走。下面的函数只在生物能以最多 24 个方块的路线到达大门 2 个方块以内时，才让它前往大门：
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx}
+import calcite.routes.{Route}
+
+pub fn send_to_gate(ctx: RegionCtx, mob: Entity, gate: BlockPos) -> bool ! AbiError {
+    let route = try Route.find(ctx, mob, gate, reach: 2) else return false
+    if not route.arrives or route.nodes.len() > 24 { return false }
+    try route.follow(ctx, mob, speed: 1.25)
+    return true
+}
+```
+
+搜索从生物所在的位置开始。行走的生物必须站在地面上、处在液体中或骑乘着什么。搜索只读取已加载的区块，和生物自己的搜索一样，最多访问 `most_nodes` 个方块。如果目标无法到达，`arrives` 为 false，路线在搜索到达的最近处结束。没有路线、生物现在无法搜索或目标位于世界边界之外或在未加载的区块中时，得到 `none`。要找通往某个实体的路线，请传入它所在的方块。每次搜索的开销与生物自己的一次搜索相同，所以不要每刻都为每个生物搜索。
+
+路线是一份快照。方块会改变，生物也会移动，因此它在出发时会重新搜索路线，只有路线仍在同一个方块结束时才会走，否则保持原来的行为。命令不返回结果，请在之后的刻中读取 `Route.current`，看生物是否出发。`follow` 与 `mob_navigate` 和 `mob_stop` 属于同一类命令。
+
+`Route.start` 在一次调用中完成搜索并让生物出发，并返回它是否会走。生物在调用返回时开始沿路线走，所以只要同一次调用没有同时改变途中的世界，答案就成立。没有路线、目标位于世界边界之外或在未加载的区块中，或生物现在无法出发（例如带有 `NoAI`）时，结果为 false。之后，它自己的 goal 仍可能再次改变路线，与其他命令之后一样。
+
+`RouteRules.read` 给出生物的移动方式、上限以及它的路线可以做什么。`RouteEdit` 更改路线可以做什么。启用 `floats` 时，路线沿水面而不是水底经过。启用 `opens_doors` 时，路线可以穿过关闭的木门；启用 `passes_doors` 时，可以穿过打开的门。下面的函数让生物的路线避开所有的门：
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.routes.{RouteEdit, RouteRules}
+
+pub fn avoid_doors(ctx: RegionCtx, mob: Entity) -> bool ! AbiError {
+    let rules = try RouteRules.read(ctx, mob)
+    if not rules.passes_doors { return false }
+    try RouteEdit { passes_doors: some(false) }.apply(ctx, mob)
+    return true
+}
+```
+
+更改在调用返回时生效，用于生物下一次搜索的路线。穿过关闭的门的路线并不会把门打开。这需要会开门的 AI，例如村民的 AI，而牛会停在门前。这些设置在生物保持加载期间有效，不会保存。有些设置由游戏自己更改，例如袭击中卫道士的门，这会取代你的设置。
+
+| 函数 | SDK | 可用于 |
+| --- | --- | --- |
+| `mob_route` | `Route.current` | `region` 和 `server` 调用 |
+| `mob_find_route` | `Route.find` | `region` 和 `server` 调用 |
+| `mob_navigation` | `RouteRules.read` | `region` 和 `server` 调用 |
+| `mob_start_route` | `Route.start` | `region` 调用，需要 `providers` |
+| `mob_follow_route` | `Route.follow` | `region` 调用，需要 `providers` |
+| `mob_set_navigation` | `RouteEdit.apply` | `region` 调用，需要 `providers` |
+
+这些函数自 API 1.177 起提供。无法执行 `mob_navigate` 的实体返回 `unsupported`。如果有插件为该生物的类型[搜索路径](providers.md#pathfinding)，`mob_find_route` 也是如此，这样的生物也不会沿路线走。在提供者的调用中，例如 `mob_ai`，读取和 `mob_start_route` 返回 `wrong_phase`。在生物回合中途的事件中，例如它造成伤害时，读取可能返回 `conflict`。这时请改在下一刻的任务中读取。
+
+### 生物行为 {#mob-behavior}
+
+`Behavior.read` 告诉你生物是否自主行动、在和平难度下是否消失、是否处在日光下，以及它如何转头。`BehaviorEdit` 更改前两项。下面的函数让生物停在原地，并在和平难度下保留它：
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.mob_behavior.{Behavior, BehaviorEdit, Peaceful}
+
+pub fn park(ctx: RegionCtx, mob: Entity) -> bool ! AbiError {
+    if not (try Behavior.read(ctx, mob)).acts { return false }
+    try BehaviorEdit { acts: some(false), peaceful: some(Peaceful.Stays) }.apply(ctx, mob)
+    return true
+}
+```
+
+不行动的生物不运行 goal，不执行命令，也不搜索路径。它在被推动、被击中或下落时仍会移动，这一点与带有 `NoAI` 的生物不同；如果它的 goal 会让它浮水，它也会浮起。这两项选择会随生物保存，直到有插件取消为止。`Peaceful.ByType` 恢复为其类型的规则。
+
+`in_daylight` 是游戏点燃亡灵生物时所用的判断：生物眼睛处足够明亮、位于露天、干燥且不在细雪中。它不包含每刻的随机概率，对处在那里的任何生物都成立，即使是从不燃烧的生物。
+
+`mob_look` 是可以自定速度的 `mob_look_at`。`turn` 是头部每刻转动的度数，`tilt` 是上下转动的最大度数，两者都在 0 到 180 之间。`head_turn` 和 `head_tilt` 是生物自己使用的值。
+
+| 函数 | SDK | 可用于 |
+| --- | --- | --- |
+| `mob_behavior` | `Behavior.read` | `region` 和 `server` 调用 |
+| `mob_set_behavior` | `BehaviorEdit.apply` | `region` 调用，需要 `providers` |
+| `mob_look` | `ctx.mob_look` | `region` 调用，需要 `providers` |
+
+这些函数同样自 API 1.177 起提供。不是生物的实体返回 `unsupported`，末影龙和人体模型也是如此。在提供者的调用中，`mob_behavior` 返回 `wrong_phase`。
 
 ## 生物装备 {#mob-equipment}
 

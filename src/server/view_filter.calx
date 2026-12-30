@@ -1,0 +1,212 @@
+/// What a client is sent of others while plugins keep something from it (D3049). The tracker
+/// decides whether an entity is shown at all. This goes through the packets that are of something
+/// else, or go to everyone, and name one that's hidden: a tab list entry, a waypoint, who rides a
+/// vehicle, who picked an item up, whose crack is in a block, both ends of a lead, what a sound goes
+/// with, who dealt a damage and who took a critical hit, which goes to those who see who dealt it.
+/// It also keeps the listed flag of a player who's off the tab list.
+module server.view_filter
+
+import java.uuid.{Uuid}
+import plugin.abi_v1.{PLAYER_VIEW_HIDDEN, PLAYER_VIEW_SHOWN, PLAYER_VIEW_UNLISTED}
+import plugin.views.{Views}
+import protocol.play.{
+    ClientboundAddEntity, ClientboundAnimate, ClientboundBlockDestruction, ClientboundDamageEvent, ClientboundPlayerInfoRemove, ClientboundPlayerInfoUpdate, ClientboundRemoveEntities, ClientboundSetEntityLink,
+    ClientboundSetPassengers, ClientboundSoundEntity, ClientboundTakeItemEntity, ClientboundWaypoint, PlayerEntry, PlayerInfo, UPDATE_LATENCY, UPDATE_LISTED,
+}
+import protocol.state.{State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import world.pos.{BlockPos}
+
+/// What a packet comes to for the client.
+pub enum Filtered {
+    Same
+    Nothing
+    Other(List<u8>)
+}
+
+/// Whether a play packet of the ID `pid` can name a player or an entity it isn't about.
+pub fn names_others(pid: i32) -> bool {
+    let play = State.Play
+    return pid == ClientboundPlayerInfoUpdate.id(play) or pid == ClientboundPlayerInfoRemove.id(play) or pid == ClientboundWaypoint.id(play) or
+        pid == ClientboundSetPassengers.id(play) or pid == ClientboundTakeItemEntity.id(play) or pid == ClientboundBlockDestruction.id(play) or
+        pid == ClientboundSetEntityLink.id(play) or pid == ClientboundSoundEntity.id(play) or pid == ClientboundDamageEvent.id(play) or
+        pid == ClientboundAnimate.id(play)
+}
+
+fn read_as<T: Wire + Packet>(packet: List<u8>) -> T? {
+    var r = Reader.new(packet.copy())
+    if let err(_) = r.varint() { return none }
+    if let ok(p) = T.read(mut r) { return some(p) }
+    return none
+}
+
+fn other<T: Wire + Packet>(p: T) -> Filtered {
+    var w = Writer.new()
+    write_packet(p, State.Play, mut w)
+    return Filtered.Other(w.into_bytes())
+}
+
+/// Whose waypoint a waypoint packet is of, and its operation, 0 to track it, 1 to stop and 2 to
+/// update it. None for one that isn't a player's or an entity's.
+pub fn waypoint_of(packet: List<u8>) -> ((i64, i64), i32)? {
+    let p = read_as<ClientboundWaypoint>(packet) else return none
+    // It starts with whose it is: a UUID, or else a name.
+    var r = Reader.new(p.body.copy())
+    let ok(is_uuid) = r.bool() else return none
+    if not is_uuid { return none }
+    let ok(who) = r.uuid() else return none
+    return some(((who.most, who.least), p.operation))
+}
+
+/// What `packet`, of an ID `names_others` is true for, comes to for a client with `views`.
+/// `hidden` has the entity IDs of what's hidden from it. A packet that doesn't read goes as it is.
+pub fn filter_others(packet: List<u8>, pid: i32, views: Views, hidden: Set<i32>) -> Filtered {
+    let play = State.Play
+    if pid == ClientboundPlayerInfoUpdate.id(play) {
+        let p = read_as<ClientboundPlayerInfoUpdate>(packet) else return Filtered.Same
+        var left = p.copy()
+        left.info.entries.retain(|e| not views.hides((e.id.most, e.id.least)))
+        var changed = left.info.entries.len() != p.info.entries.len()
+        if left.info.actions & UPDATE_LISTED != 0 {
+            for e in mut left.info.entries {
+                if e.listed and views.view((e.id.most, e.id.least)) != PLAYER_VIEW_SHOWN {
+                    e.listed = false
+                    changed = true
+                }
+            }
+        }
+        if left.info.entries.is_empty() and changed { return Filtered.Nothing }
+        return if changed { other(left) } else { Filtered.Same }
+    }
+    if pid == ClientboundPlayerInfoRemove.id(play) {
+        // The client has no entry of a hidden player to take out.
+        let p = read_as<ClientboundPlayerInfoRemove>(packet) else return Filtered.Same
+        var left = p.copy()
+        left.profile_ids.retain(|id| not views.hides((id.most, id.least)))
+        if left.profile_ids.len() == p.profile_ids.len() { return Filtered.Same }
+        return if left.profile_ids.is_empty() { Filtered.Nothing } else { other(left) }
+    }
+    if pid == ClientboundWaypoint.id(play) {
+        let (who, _) = waypoint_of(packet) else return Filtered.Same
+        return if views.hides(who) { Filtered.Nothing } else { Filtered.Same }
+    }
+    if hidden.is_empty() { return Filtered.Same }
+    if pid == ClientboundSetPassengers.id(play) {
+        let p = read_as<ClientboundSetPassengers>(packet) else return Filtered.Same
+        if hidden.contains(p.vehicle) { return Filtered.Nothing }
+        var left = p.copy()
+        left.passengers.retain(|id| not hidden.contains(id))
+        return if left.passengers.len() == p.passengers.len() { Filtered.Same } else { other(left) }
+    }
+    if pid == ClientboundDamageEvent.id(play) {
+        // Each is an entity's ID and one more, with 0 for none.
+        let p = read_as<ClientboundDamageEvent>(packet) else return Filtered.Same
+        var left = p
+        if hidden.contains(p.source_cause - 1) { left.source_cause = 0 }
+        if hidden.contains(p.source_direct - 1) { left.source_direct = 0 }
+        return if left.source_cause == p.source_cause and left.source_direct == p.source_direct { Filtered.Same } else { other(left) }
+    }
+    var named: i32? = none
+    if pid == ClientboundTakeItemEntity.id(play) {
+        // Without its collector the item would fly to the player it's sent to.
+        if let p = read_as<ClientboundTakeItemEntity>(packet) { named = some(p.collector_id) }
+    } else if pid == ClientboundBlockDestruction.id(play) {
+        // The end of a crack too, which says where they are. Those there were go with the hiding.
+        if let p = read_as<ClientboundBlockDestruction>(packet) { named = some(p.entity_id) }
+    } else if pid == ClientboundSetEntityLink.id(play) {
+        if let p = read_as<ClientboundSetEntityLink>(packet) { named = some(if hidden.contains(p.source) { p.source } else { p.dest }) }
+    } else if pid == ClientboundAnimate.id(play) {
+        if let p = read_as<ClientboundAnimate>(packet) { named = some(p.entity_id) }
+    } else if pid == ClientboundSoundEntity.id(play) {
+        if let p = read_as<ClientboundSoundEntity>(packet) { named = some(p.entity) }
+    }
+    let id = named else return Filtered.Same
+    return if hidden.contains(id) { Filtered.Nothing } else { Filtered.Same }
+}
+
+fn bytes_of<T: Wire + Packet>(p: T) -> List<u8> {
+    let Filtered.Other(bytes) = other(p) else panic("unreachable")
+    return bytes
+}
+
+fn sent<T: Wire + Packet>(p: T, views: Views, hidden: Set<i32>) -> Filtered {
+    let pid = T.id(State.Play)
+    assert(names_others(pid))
+    return filter_others(bytes_of(p), pid, views, hidden)
+}
+
+fn is_same(f: Filtered) -> bool {
+    return if let Filtered.Same = f { true } else { false }
+}
+
+fn is_nothing(f: Filtered) -> bool {
+    return if let Filtered.Nothing = f { true } else { false }
+}
+
+fn read_back<T: Wire + Packet>(f: Filtered) -> T {
+    let Filtered.Other(bytes) = f else panic("the packet wasn't changed")
+    return read_as<T>(bytes) ?? panic("the packet doesn't read")
+}
+
+@test
+fn a_hidden_player_is_named_to_nobody_they_are_hidden_from() {
+    let (steve, alex, bob) = (Uuid.new(1, 1), Uuid.new(2, 2), Uuid.new(3, 3))
+    var views = Views()
+    views.set((1, 1), 0, 1, PLAYER_VIEW_HIDDEN)
+    views.set((2, 2), 0, 1, PLAYER_VIEW_UNLISTED)
+    let none_near = Set<i32>()
+    let entry = |id: Uuid| PlayerEntry { id: id, name: "x", listed: true, list_order: 5 }
+    // Of all three, the hidden one goes and the unlisted one isn't listed.
+    let all = read_back<ClientboundPlayerInfoUpdate>(sent(ClientboundPlayerInfoUpdate { info: PlayerInfo.initializing([entry(steve), entry(alex), entry(bob)]) }, views, none_near))
+    assert(all.info.actions == 255 and all.info.entries.len() == 2)
+    assert(all.info.entries[0].id == alex and not all.info.entries[0].listed and all.info.entries[0].list_order == 5)
+    assert(all.info.entries[1].id == bob and all.info.entries[1].listed)
+    assert(is_nothing(sent(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_LATENCY, entries: [entry(steve)] } }, views, none_near)))
+    // An update that doesn't say who's listed goes as it is, for the unlisted one too.
+    assert(is_same(sent(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_LATENCY, entries: [entry(alex), entry(bob)] } }, views, none_near)))
+    assert(is_same(sent(ClientboundPlayerInfoUpdate { info: PlayerInfo { actions: UPDATE_LATENCY, entries: [] } }, views, none_near)))
+    // Leaving is told of whoever the client has.
+    assert(is_nothing(sent(ClientboundPlayerInfoRemove { profile_ids: [steve] }, views, none_near)))
+    assert(is_same(sent(ClientboundPlayerInfoRemove { profile_ids: [alex, bob] }, views, none_near)))
+    assert(read_back<ClientboundPlayerInfoRemove>(sent(ClientboundPlayerInfoRemove { profile_ids: [alex, steve] }, views, none_near)).profile_ids == [alex])
+    for (who, gone) in [(steve, true), (alex, false)] {
+        var body = Writer.new()
+        body.bool(true)
+        body.uuid(who)
+        let packet = ClientboundWaypoint { operation: 2, body: body.into_bytes() }
+        assert(is_nothing(sent(packet, views, none_near)) == gone and waypoint_of(bytes_of(packet)) == some(((who.most, who.least), 2)))
+    }
+    // A waypoint that isn't a player's.
+    var named = Writer.new()
+    named.bool(false)
+    named.string("camp", 32767)
+    let camp = ClientboundWaypoint { operation: 0, body: named.into_bytes() }
+    assert(is_same(sent(camp, views, none_near)) and waypoint_of(bytes_of(camp)) == none)
+}
+
+@test
+fn a_hidden_entity_is_taken_out_of_what_others_do() {
+    let views = Views()
+    var hidden = Set<i32>()
+    let ride = ClientboundSetPassengers { vehicle: 5, passengers: [6, 7] }
+    assert(is_same(sent(ride, views, hidden)))
+    hidden.insert(7)
+    assert(read_back<ClientboundSetPassengers>(sent(ride, views, hidden)).passengers == [6])
+    assert(is_same(sent(ClientboundSetPassengers { vehicle: 5, passengers: [6] }, views, hidden)))
+    assert(is_nothing(sent(ClientboundSetPassengers { vehicle: 7, passengers: [6] }, views, hidden)))
+    assert(is_nothing(sent(ClientboundTakeItemEntity { item_id: 1, collector_id: 7, amount: 1 }, views, hidden)))
+    assert(is_same(sent(ClientboundTakeItemEntity { item_id: 7, collector_id: 1, amount: 1 }, views, hidden)))
+    let at = BlockPos { x: 1, y: 2, z: 3 }
+    for (id, stage, gone) in [(7, 0u8, true), (7, 9u8, true), (7, 255u8, true), (6, 3u8, false), (6, 255u8, false)] {
+        assert(is_nothing(sent(ClientboundBlockDestruction { entity_id: id, pos: at, progress: stage }, views, hidden)) == gone, "{id} {stage}")
+    }
+    assert(is_nothing(sent(ClientboundSetEntityLink { source: 1, dest: 7 }, views, hidden)) and is_nothing(sent(ClientboundSetEntityLink { source: 7, dest: 1 }, views, hidden)))
+    // The end of a lead names nobody.
+    assert(is_same(sent(ClientboundSetEntityLink { source: 1, dest: 0 }, views, hidden)))
+    // A critical hit is told to those who see who dealt it.
+    assert(is_nothing(sent(ClientboundAnimate { entity_id: 7, action: 1u8 }, views, hidden)) and is_same(sent(ClientboundAnimate { entity_id: 6, action: 1u8 }, views, hidden)))
+    let hurt = read_back<ClientboundDamageEvent>(sent(ClientboundDamageEvent { entity_id: 1, source_type: 2, source_cause: 8, source_direct: 9, source_position: none }, views, hidden))
+    assert(hurt.entity_id == 1 and hurt.source_type == 2 and hurt.source_cause == 0 and hurt.source_direct == 9)
+    assert(is_same(sent(ClientboundDamageEvent { entity_id: 7, source_type: 2, source_cause: 0, source_direct: 0, source_position: none }, views, hidden)))
+    assert(not names_others(ClientboundRemoveEntities.id(State.Play)) and not names_others(ClientboundAddEntity.id(State.Play)))
+}

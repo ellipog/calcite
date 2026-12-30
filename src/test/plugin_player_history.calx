@@ -8,6 +8,7 @@ import java.uuid.{Uuid}
 import plugin.loader.{Notice}
 import server.access.{Named}
 import server.link.{Link}
+import std.bytes.{base64}
 import std.env.{variable}
 import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write, write_text}
 import std.net.{Conn, Event as NetEvent, Net}
@@ -25,16 +26,18 @@ import calcite.{
     RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_WRONG_PHASE, Uuid,
 }
 import calcite.attrs.{command, on, plugin}
-import calcite.kit.{CommandInput, Event, Part, Source, Text, command_spec, one_tag}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{CommandInput, Event, Part, Source, Text, command_spec, one_tag, to_bytes}
 import calcite.{CALL_KIND_COMMAND, COMMAND_ANSWER_UNKNOWN}
 import calcite.player_history.{PlayerHistory}
-import calcite.profiles.{ProfileResult}
+import calcite.profiles.{HeadProfile, PlayerProfile, ProfileProperty, ProfileResult, ProfileTextures, Skin, SkinModel, Texture, item_hover}
 import std.nbt.{Tag}
 
 @plugin(id: "history", api: "1.160")
 pub struct History {
     unrecognized: Unrecognized
     inspect: Inspect
+    heads: Heads
     lookups: Lookups
     seek: Seek
     seek_id: SeekId
@@ -118,6 +121,77 @@ pub fn inspect(ctx: RegionCtx, src: Source, step: String) -> Text ! Text {
         assert(now.last_death == none and now.score == 0)
     }
     return Text.plain("checked {step}")
+}
+
+// Made up: one digit, 64 times over.
+fn made_up(digit: str) -> Texture { return Texture.of(digit.repeat(64))! }
+
+fn badge() -> ProfileProperty { return ProfileProperty { name: String("badge"), value: String("kept"), signature: some(String("AQID")) } }
+
+// As in the guide.
+fn trophy(ctx: RegionCtx, hash: String) -> List<u8> ! AbiError {
+    var head = HeadProfile {}
+    ProfileTextures { skin: some(Skin { texture: try Texture.of(hash) }) }.write(mut head.properties)
+    var item = try new_item("player_head")
+    try head.put_on(mut item)
+    return try item.build(ctx)
+}
+
+// Profiles go through the server's own item and text codecs and come back whole.
+@command("heads")
+pub fn heads(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let me = src.player() else fail Text.plain("player required")
+    var worn = ProfileTextures { skin: some(Skin { texture: made_up("a"), model: SkinModel.Slim }), cape: some(made_up("b")) }
+    var profile = PlayerProfile { id: Uuid { most: 1, least: 9 }, name: String("Somebody"), properties: [badge()] }
+    worn.write(mut profile.properties)
+    var item = try new_item("player_head", 2)
+    assert(HeadProfile.of_item(item)! == none)
+    try profile.head().put_on(mut item)
+    var built = try edit_item(ctx, try item.build(ctx))
+    var head = HeadProfile.of_item(built)!!
+    assert(head == profile.head() and ProfileTextures.read(head.properties)! == worn)
+
+    // A new skin leaves the badge and what a resource pack gives.
+    var packed = LinkedMap<String, Tag>()
+    packed.insert("name", Tag.String("Somebody"))
+    packed.insert("texture", Tag.String("history:entity/ash"))
+    packed.insert("properties", Tag.List([]))
+    var other = HeadProfile.read(Tag.Compound(packed))!
+    other.properties = head.properties.copy()
+    worn.skin = some(Skin { texture: made_up("d") })
+    worn.write(mut other.properties)
+    try other.put_on(mut built)
+    built = try edit_item(ctx, try built.build(ctx))
+    head = HeadProfile.of_item(built)!!
+    assert(head == other and head.id == none and head.properties[0] == badge() and ProfileTextures.read(head.properties)! == worn)
+    let Tag.Compound(kept) = head.to_tag() else panic("a head without parts")
+    assert(kept["texture"] == Tag.String("history:entity/ash"))
+
+    let made = HeadProfile.of_item(try edit_item(ctx, try trophy(ctx, "f".repeat(64))))!!
+    assert(made.name == none and ProfileTextures.read(made.properties)! == ProfileTextures { skin: some(Skin { texture: made_up("f") }) })
+    if let ok(_) = trophy(ctx, "F".repeat(64)) { fail Text.plain("took a hash in capitals") }
+
+    // The server has the last word on a profile, as on any component.
+    var crowded = HeadProfile {}
+    for _ in 0..17 { crowded.properties.push(badge()) }
+    for wrong in [HeadProfile { name: some(String("two words")) }, HeadProfile { name: some("x".repeat(17)) }, crowded] {
+        var refused = try new_item("player_head")
+        try wrong.put_on(mut refused)
+        if let ok(_) = refused.build(ctx) { fail Text.plain("built a head with a bad profile") }
+    }
+
+    // The client gets the head in the line, and the stack when it points at it.
+    var line = LinkedMap<String, Tag>()
+    line.insert("text", Tag.String("checked heads "))
+    line.insert("extra", Tag.List([profile.head().text(), HeadProfile { name: some(String("Somebody")) }.text(hat: false)]))
+    let hover = try item_hover(ctx, built)
+    let Tag.Compound(event) = hover else panic("a hover that isn't a compound")
+    assert(event["action"] == Tag.String("show_item") and event["id"] == Tag.String("minecraft:player_head") and event["count"] == Tag.Int(2))
+    line.insert("hover_event", hover.copy())
+    let text = to_bytes(Tag.Compound(line))
+    assert((try ctx.text_plain(text)).starts_with("checked heads "))
+    try ctx.player_send(me, text, false)
+    return Text.plain("checked heads")
 }
 
 fn malformed(e: Event) {
@@ -233,10 +307,17 @@ pub fn seek_id(ctx: GlobalCtx, n: i32) -> Text ! Text {
     return Text.plain("queued {try ctx.player_profile_by_uuid(Uuid { most: 16384, least: u64.wrap(n) }, cache_only: false)}")
 }
 
+// What a profile from the account service wears.
+fn dressed(p: PlayerProfile) -> String ! AbiError {
+    let worn = try ProfileTextures.read(p.properties)
+    let skin = worn.skin else return String()
+    return " {skin.texture == made_up("e")} {skin.model == SkinModel.Slim} {worn.cape == some(made_up("f"))} {(try ProfileTextures.time(p.properties)) ?? 0}"
+}
+
 @on("player_profile_result")
 pub fn profile_arrived(ctx: GlobalCtx, e: Event) ! AbiError {
     let result = try ProfileResult.read(e)
-    let name = if let p = result.profile { "{p.name} {p.id.least}" } else { String("none") }
+    let name = if let p = result.profile { "{p.name} {p.id.least}{try dressed(p)}" } else { String("none") }
     try ctx.log(LOG_LEVEL_INFO, "profile {result.request}")
     try ctx.log(LOG_LEVEL_INFO, "answer {result.status} {result.cached} {name}")
 }
@@ -260,6 +341,13 @@ fn account(n: i32, name: str) -> (i32, String) {
     return (200, "\{\"id\":\"00000000000040000000000000000{n}\",\"name\":\"{name}\",\"properties\":[]\}")
 }
 
+// An account with a skin and a cape, both made up.
+fn wearing(n: i32, name: str) -> (i32, String) {
+    let at = "textures.minecraft.net/texture/"
+    let textures = "\{\"timestamp\":77,\"textures\":\{\"SKIN\":\{\"url\":\"http://{at}{"e".repeat(64)}\",\"metadata\":\{\"model\":\"slim\"\}\},\"CAPE\":\{\"url\":\"http://{at}{"f".repeat(64)}\"\}\}\}"
+    return (200, "\{\"id\":\"00000000000040000000000000000{n}\",\"name\":\"{name}\",\"properties\":[\{\"name\":\"textures\",\"value\":\"{base64(textures.to_bytes())}\",\"signature\":\"AQID\"\}]\}")
+}
+
 fn reply_to(path: String, port: u16) -> (i32, String) {
     let id = "/id/00000000000040000000000000000"
     if path == "/discovery" {
@@ -273,7 +361,7 @@ fn reply_to(path: String, port: u16) -> (i32, String) {
     // The saved UUID of Moved is 102, which another name has now.
     if path.starts_with("{id}102") { return account(102, "Elsewhere") }
     if path == "/name/moved" { return account(103, "Moved") }
-    if path.starts_with("{id}103") { return account(103, "Moved") }
+    if path.starts_with("{id}103") { return wearing(103, "Moved") }
     if path == "/name/cloudy" { return account(104, "Cloudy") }
     if path.starts_with("{id}104") { return account(104, "Cloudy") }
     if path == "/name/slow" { return account(105, "Slow") }
@@ -367,7 +455,7 @@ fn with_services(rig: mut Rig, dir: String) {
     sought(mut rig, "seek Nobody", "-9 true none")
     sought(mut rig, "seek_id 262", "-9 false none")
     // A saved UUID that has another name by now, and one made for a player who joined offline.
-    sought(mut rig, "seek Moved", "0 false Moved 259")
+    sought(mut rig, "seek Moved", "0 false Moved 259 true true true 77")
     sought(mut rig, "seek Cloudy", "0 false Cloudy 260")
 
     // A reload gets nothing of what was asked before it, and the slot is free once it's answered.
@@ -457,6 +545,8 @@ fn scene(rig: mut Rig) {
     rig.tick()
     let later = typed(mut rig, alex, "history:inspect later")
     assert(later.contains("checked later"), later)
+    let heads = typed(mut rig, alex, "history:heads")
+    assert(heads.contains("checked heads"), heads)
     let declined = answer(mut rig, "history:decline_lookup")
     assert(declined.contains("discard the lookup"), declined)
     assert(rig.server.driver.value!.host.profile_queries.is_empty())

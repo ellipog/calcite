@@ -312,6 +312,8 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 
 `preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) はコスト 20、シード 42 で選んだ組（エンチャントの完全な ID、レベル）を抽選順に並べた独立した `List` を返します。スタックの `enchantable` の値と `minecraft:in_enchanting_table` を使います。`tag: ""` を指定するとすべてのエンチャントが対象です。存在しないタグはエラーになります。該当するものがなければリストは空です。通常の本では、選ばれたレベルが保存の候補になります。組み合わせる前に既存のレベルを別途確認してください。プレビューはアイテム、インベントリ、経験値、プレイヤーのシードを変更しません。プレビューはエンチャントテーブルの最後の処理の前までを示します。通常の本に複数のエンチャントが選ばれた場合、テーブルはその中から無作為に 1 つを取り除きます。候補が残っていればヒントを抽選します。
 
+`details(ctx, id, level)` から [`enchantment_details`](api/inventory.md#enchantment_details) を使うと、現在のコスト、装備スロットのグループ、解決済みのアイテム、表示名を読み取れます。`Levels.change` は各レベルを確認してから、編集全体を適用します。`preview_from` は [`item_enchantment_pool`](api/inventory.md#item_enchantment_pool) を使い、抽選の対象を、指定した順に並べた名前のリストに限定します。1 個のアイテムについて、`table(ctx, item, seed, shelves)` は [`item_enchanting_offers`](api/inventory.md#item_enchanting_offers) を使って 3 つのボタンを返します。ヒントと結果があれば、それらも含まれます。アイテム、経験値、シードは変わりません。
+
 バニラクライアントには設定時に項目が届きます。エンチャントテーブルに出すにはデータパックで ID を `#minecraft:in_enchanting_table` に追加します。再起動後も同じ ID を使ってください。パック内の ID と重複すると読み込みが止まります。再読み込み時にエンチャントを削除することもできません。
 
 エンチャントは、プラグインが後から登録するアイテム、ブロック、エンティティの種類、サウンド、ステータス効果を参照できます。サーバーはバニラクライアントに送るコピーから、そのクライアントが読み取れない効果を除きます。パックを読み込んでも参照先が見つからない場合、Calcite は警告を出し、該当部分をスキップします。API 1.56 以降で定義に誤りがあり `bad_argument` が返ったら、`last_error` を確認してください。1.0 を含む以前のバージョン向けのプラグインでは、引き続き 0 バイトのデータや任意のコンパウンドを渡せます。Calcite は読み取れるフィールドを残し、残りには既定値を使い、該当する定義ごとに 1 回警告します。

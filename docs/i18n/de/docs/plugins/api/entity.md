@@ -605,3 +605,215 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region. |
 
 Ergebnis: `i32`. Die Verzögerung in Ticks mit Vorzeichen.
+
+## entity_recovery
+
+Liest die im Körper steckenden Geschosse und den Schutz vor erneuten Treffern aus. Ist eine Entität in einer eingeschränkten Ansicht nicht verfügbar, kann der Aufruf `unsupported` zurückgeben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, ein Mob oder ein Rüstungsständer im Zugriffsbereich. |
+
+Ergebnis: [`layout:LivingRecovery`](types.md#livingrecovery). Die aktuellen Zählerstände, Timer und die Schadensschwelle.
+
+## entity_fishing_hook
+
+Liest einen Angelhaken. Zieht keine Zufallszahl und sieht keinen Block nach.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_fishing_hook(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Ein Angelhaken in dieser Region. Eine andere Entität ergibt `bad_argument`. |
+
+Ergebnis: [`layout:FishingHook`](types.md#fishinghook). Der Haken, wie er gerade ist. Ein Handler für `fishing_hook_state` findet noch den Zustand vor, den der Haken gerade verlässt.
+
+## mob_route
+
+Liest die Route, auf der ein Mob ist. Liefert `not_found` für einen Mob ohne Route, `unsupported` für alles, was wie bei `mob_navigate` keinen Pfaden folgt, und `conflict` für einen Mob mitten in seinem Zug.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 636 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_mob_route(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
+
+Ergebnis: `bytes`. Die Route in Little-Endian: der Index des nächsten Knotens (`u32`), 1, wenn sie ihr Ziel erreicht (`u32`), x, y und z des Ziels und die Reichweite (je `i32`), die Blöcke vom letzten Knoten bis zum Ziel entlang der Achsen (`f32`), die Anzahl der Knoten (`u32`), dann x, y und z (je `i32`) jedes Knotens.
+
+## mob_find_route
+
+Findet die Route, die ein Mob von seinem Standort aus nehmen würde, mit seiner Größe, seinen Pfadkosten und seinen Grenzen. Liest nur geladene Chunks und lässt den Mob und seine Zufallszahlen unberührt. Ist das Ziel unerreichbar, endet die Route so nah, wie die Suche kam. Liefert `not_found`, wenn der Mob gerade keine Route suchen kann, etwa in der Luft, wenn es keine gibt oder wenn das Ziel außerhalb der Weltgrenze oder in einem nicht geladenen Chunk liegt. Liefert `unsupported` für alles, was keinen Pfaden folgt, oder für einen Typ, dessen `pathfinding` ein Plugin beansprucht, und kann mitten im Zug eines Mobs `conflict` liefern.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 637 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_mob_find_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Der Zielblock, horizontal höchstens 30,000,000 und vertikal höchstens 4,096 Blöcke vom Ursprung entfernt. Ein Mob, der geht, steuert dort den Boden an. |
+| `reach` | `i32` | Wie viele Blöcke vom Ziel entlang der Achsen als angekommen gelten, von 0 bis 256. |
+
+Ergebnis: `bytes`. Die Route, wie `mob_route` sie liefert, mit ihrem ersten Knoten als nächstem.
+
+## mob_follow_route
+
+Schickt einen Mob auf eine Route, die für ihn gefunden wurde, nach denselben Regeln wie `mob_navigate`. Er sucht die Route beim Losgehen erneut und folgt ihr nur, wenn sie noch bei `end` endet. Sonst macht er weiter wie bisher. Die Anweisung ersetzt ein zuvor gegebenes `mob_navigate` oder `mob_stop`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 638 | 1.177 | region, live | `providers` | `providers` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_mob_follow_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, const uint8_t* end_ptr, size_t end_len, double speed);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Das Ziel der Route. |
+| `reach` | `i32` | Die Reichweite der Route, von 0 bis 256. |
+| `end` | [`layout:BlockPos`](types.md#blockpos) | Der letzte Knoten der Route. |
+| `speed` | `f64` | Der Geschwindigkeitsfaktor als endlicher Wert von 0 bis einschließlich 10. |
+
+Gibt bei Erfolg 0 zurück.
+
+## mob_navigation
+
+Liest, wie ein Mob seine Routen findet und ihnen folgt. Liefert `not_found` für einen Mob in einem Chunk, der nicht tickt, `unsupported` für alles, was keinen Pfaden folgt, und kann mitten im Zug eines Mobs `conflict` liefern.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_mob_navigation(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
+
+Ergebnis: [`layout:MobNavigation`](types.md#mobnavigation). Seine Einstellungen und Grenzen.
+
+## mob_set_navigation
+
+Legt fest, was die Routen eines Mobs dürfen, solange er geladen bleibt. Gilt bei der Rückkehr aus dem Aufruf für die nächste Route, die der Mob sucht. Ein Schutz lässt den Mob, wie er ist. In den Aufrufen eines Verhaltensziels liefert die Funktion `wrong_phase`. Manche Einstellungen setzt das Spiel selbst, etwa die Türen eines Dieners bei einem Überfall, und ersetzt damit deine.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.177 | region, live | `providers` | `providers` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_mob_set_navigation(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region, einer, der Pfaden folgt. |
+| `chosen` | `u32` | Bits 1 Schwimmen setzen, 2 darf schwimmen, 4 Türöffnen setzen, 8 darf Türen öffnen, 16 Gehen durch offene Türen setzen, 32 darf hindurchgehen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## mob_start_route
+
+Schickt einen Mob auf die Route zu einem Block und sagt dir, ob er geht. Die Suche läuft wie bei `mob_find_route`, und der Mob nimmt die Route bei der Rückkehr aus dem Aufruf, bevor seine KI-Ziele das nächste Mal laufen. False, wenn es keine Route gibt, das Ziel außerhalb der Weltgrenze oder in einem nicht geladenen Chunk liegt oder der Mob jetzt keine suchen kann oder nicht von sich aus handelt. Änderungen desselben Aufrufs an der Welt können ihn noch aufhalten. In den Aufrufen eines Providers liefert die Funktion `wrong_phase`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.177 | region, live | `providers` | `providers` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_mob_start_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, double speed, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Der Zielblock, wie bei `mob_find_route`. |
+| `reach` | `i32` | Wie viele Blöcke vom Ziel entlang der Achsen als angekommen gelten, von 0 bis 256. |
+| `speed` | `f64` | Der Geschwindigkeitsfaktor als endlicher Wert von 0 bis einschließlich 10. |
+
+Ergebnis: `bool`. Ob der Mob geht.
+
+## mob_look
+
+Weist einen Mob an, den Kopf mit einer Geschwindigkeit deiner Wahl zu einem Punkt zu drehen, nach denselben Regeln wie `mob_look_at`. Zählt als dieselbe Art von Anweisung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.177 | region, live | `providers` | `providers` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_mob_look(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, float turn, float tilt);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Der Punkt. |
+| `turn` | `f32` | Um wie viele Grad sich sein Kopf pro Tick dreht, von 0 bis 180. |
+| `tilt` | `f32` | Um wie viele Grad er höchstens nach oben oder unten blickt, von 0 bis 180. |
+
+Gibt bei Erfolg 0 zurück.
+
+## mob_behavior
+
+Liest, wie sich ein Mob von sich aus verhält. Liefert `unsupported` für alles, was kein Mob ist, für einen Enderdrachen oder ein Mannequin, und kann mitten im Zug eines Mobs `conflict` liefern.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_mob_behavior(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
+
+Ergebnis: [`layout:MobBehavior`](types.md#mobbehavior). Wie er sich jetzt verhält.
+
+## mob_set_behavior
+
+Legt fest, wie sich ein Mob von sich aus verhält. Einer, der nicht handelt, bewegt sich weiterhin, wenn er geschoben oder getroffen wird oder fällt, und schwimmt oben, wenn seine KI-Ziele das täten, befolgt aber keine Anweisungen. Gilt bei der Rückkehr aus dem Aufruf und wird mit dem Mob gespeichert. Ein Schutz lässt den Mob, wie er ist. In den Aufrufen eines Verhaltensziels liefert die Funktion `wrong_phase`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.177 | region, live | `providers` | `providers` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_mob_set_behavior(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Der Mob in dieser Region. |
+| `chosen` | `u32` | Bits 1 festlegen, ob er von sich aus handelt, 2 er tut es, 4 festlegen, was er auf Friedlich tut, 8 er verschwindet, 16 er bleibt, keins von beiden für das, was sein Typ tut. |
+
+Gibt bei Erfolg 0 zurück.

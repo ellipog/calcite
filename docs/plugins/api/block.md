@@ -566,3 +566,21 @@ int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `state` | `u32` | The runtime block-state ID to try. |
 
 Result: `u32`. `BlockCheck` bits.
+
+## chunk_block_entities
+
+Reads the positions and saved types of a full chunk's block entities, in ascending Y, Z, X order. Skips missing types and positions outside the chunk. The current entry wins over one still waiting at its position. Loads no chunks or waiting entries. Returns `not_found` for a chunk no longer full and `budget_exceeded` above 1048576 bytes, without a partial list.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.177 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_block_entities(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | A chunk in this region. |
+
+Result: `bytes`. One `world_loaded_chunks` row, then little-endian records. Each has world X, Y, Z as `i32`, flags and byte length as `u32`, then the type in UTF-8. Flag 1 means waiting, 2 a bound ticker and 4 a ticker eligible by chunk, border and quarantine checks.

@@ -1310,6 +1310,42 @@ Cómo quedaría un estado de bloque en una posición, como los bits de `block_ch
 | `survives` | 1 | Puede quedarse ahí, como una antorcha sobre piedra. No cuenta que haya otra cosa en ese lugar. |
 | `suffocates` | 2 | Quien tenga la cabeza dentro se asfixia. Una caja de shulker tiene que estar cerrada. |
 
+### RecipeStation
+
+Qué recetas probar con `live_station_preview`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `furnace` | 0 | Fundición en un horno. |
+| `blast_furnace` | 1 | Fundición en un alto horno. |
+| `smoker` | 2 | Ahumado en un ahumador. |
+| `campfire` | 3 | Cocción en una hoguera. |
+| `stonecutter` | 4 | Todas las recetas de corte de piedra que coincidan, en el orden del menú. |
+| `smithing` | 5 | La primera receta de transformación o de adorno de armadura que coincida en la mesa de herrería. |
+| `brewing` | 6 | La primera receta de pociones que coincida con el frasco y el reactivo. |
+
+### FishingHookTimer
+
+La cuenta atrás de un anzuelo que flota. Solo corre una a la vez, y solo mientras el anzuelo está en el agua.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `none` | 0 | No corre ninguna cuenta atrás. Un anzuelo que flota recibe su siguiente espera en su próximo tick en el agua. |
+| `wait` | 1 | Hasta que un pez empieza a acercarse. |
+| `approach` | 2 | Hasta que pica el pez que se acerca. |
+| `bite` | 3 | Hasta que el pez se escapa. Mientras tanto, el pescador puede recogerlo. |
+
+### PlayerView
+
+Lo que se cuenta al cliente de un jugador sobre otro jugador o una entidad, para `player_set_view`. Las versiones posteriores pueden añadir más valores.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `shown` | 0 | Como sin el plugin. |
+| `unlisted` | 1 | Un jugador que no está en la lista Tab, pero que se sigue viendo en el mundo. |
+| `hidden` | 2 | No se muestra en absoluto. Un jugador tampoco está en la lista Tab ni en la barra localizadora. |
+| `hidden_unlisted` | 3 | Oculto y además fuera de la lista de jugadores. Solo para jugadores. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.
@@ -2324,3 +2360,200 @@ Las señales de redstone en un bloque. Cada campo tiene 4 bits por lado, de 0 a 
 | `direct` | `u32` | 4 | La energía directa que este recibe del bloque de cada lado, como la que un repetidor da al bloque que tiene delante. |
 | `given` | `u32` | 8 | Lo que este bloque le da al de cada lado. |
 | `dust` | `u32` | 12 | La energía del polvo de redstone de cada lado, 0 para cualquier otro bloque. |
+
+### ServerPlaySettings
+
+Ajustes de juego del servidor. Cada opción vale 1 si está activada y 0 si está desactivada. 88 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `view_distance` | `i32` | 0 | Distancia de visión configurada, en chunks. |
+| `active_view_distance` | `i32` | 4 | Distancia de visión que usa el servidor, incluido el radio forzado. |
+| `simulation_distance` | `i32` | 8 | Distancia de simulación en chunks. |
+| `idle_minutes` | `i32` | 12 | Tiempo de inactividad en minutos. |
+| `pause_seconds` | `i32` | 16 | Segundos que tarda en pausarse un servidor vacío. |
+| `spawn_radius` | `i32` | 20 | Radio de protección del punto de aparición en bloques. |
+| `max_world_size` | `i32` | 24 | Límite absoluto del borde del mundo en bloques. |
+| `max_chained_updates` | `i32` | 28 | Límite de actualizaciones encadenadas de bloques vecinos. |
+| `entity_range_percent` | `i32` | 32 | Alcance de envío de entidades en porcentaje. |
+| `game_mode` | `i32` | 36 | `GameMode` predeterminado actual. |
+| `difficulty` | `i32` | 40 | Dificultad de 0 (pacífica) a 3 (difícil). |
+| `allow_flight` | `u32` | 44 | Permitir el vuelo. |
+| `force_game_mode` | `u32` | 48 | Forzar el modo de juego predeterminado al entrar. |
+| `hardcore` | `u32` | 52 | Modo extremo. |
+| `generate_structures` | `u32` | 56 | Generar estructuras. |
+| `hide_online_players` | `u32` | 60 | Ocultar los jugadores conectados en las respuestas de estado. |
+| `accept_transfers` | `u32` | 64 | Aceptar transferencias. |
+| `use_allowlist` | `u32` | 68 | Usar la lista de admitidos. |
+| `enforce_allowlist` | `u32` | 72 | Volver a comprobar a los jugadores cuando cambie la lista de admitidos. |
+| `secure_profiles` | `u32` | 76 | Valor configurado de `enforce-secure-profile`. |
+| `status_replies` | `u32` | 80 | Responder a las solicitudes de estado. |
+| `log_ips` | `u32` | 84 | Registrar las direcciones de red. |
+
+### LoadedChunkCounts
+
+Recuentos de los chunks completamente cargados de un mundo. 20 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `chunks` | `u32` | 0 | Número de chunks completamente cargados. |
+| `block_entities` | `u32` | 4 | Posiciones distintas de entidades de bloque, incluidas las pendientes de carga. |
+| `pending` | `u32` | 8 | Cuántas de esas posiciones siguen a la espera. |
+| `tickers` | `u32` | 12 | Cuántas tienen asignada una función de actualización por tick. |
+| `eligible` | `u32` | 16 | Cuántas funciones asignadas pasan las comprobaciones del chunk, del borde del mundo y de cuarentena. Una función puede seguir en reposo. |
+
+### MiningPreview
+
+Cómo se mina un bloque con el objeto en la mano. No comprueba los permisos, el alcance ni el botín. 32 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `state` | `u32` | 0 | El estado de bloque usado para el cálculo. |
+| `base_speed` | `f32` | 4 | La velocidad que fijan las reglas de la herramienta antes de aplicar los modificadores del jugador. |
+| `speed` | `f32` | 8 | La velocidad tras tener en cuenta los atributos, los efectos y si el jugador está en el agua o toca el suelo. |
+| `progress` | `f32` | 12 | El avance de la rotura en un tick en modo supervivencia, de cero a uno. Es cero si el bloque es irrompible. |
+| `damage_per_block` | `i32` | 16 | El coste de durabilidad que indica el componente de herramienta, o -1 si falta. |
+| `needs_tool` | `u32` | 20 | Vale uno si el bloque requiere una herramienta adecuada para soltar objetos. |
+| `correct_for_drops` | `u32` | 24 | Vale uno si la primera regla coincidente que indica si la herramienta es adecuada permite obtener objetos. |
+| `creative` | `u32` | 28 | Vale uno si el componente de herramienta permite romper bloques en modo creativo. |
+
+### LivingRecovery
+
+Flechas, aguijones y protección contra golpes sucesivos de una entidad viva. Los tiempos disminuyen con cada tick de esa entidad. 24 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `arrows` | `i32` | 0 | El número de flechas clavadas en el cuerpo. |
+| `arrow_ticks` | `i32` | 4 | Ticks hasta que se desprenda una flecha. Si hay flechas, cero inicia una nueva cuenta atrás. |
+| `stingers` | `i32` | 8 | El número de aguijones de abeja clavados en el cuerpo. |
+| `stinger_ticks` | `i32` | 12 | Ticks hasta que se desprenda un aguijón. Si hay aguijones, cero inicia una nueva cuenta atrás. |
+| `damage_cooldown` | `i32` | 16 | Los ticks que quedan de espera entre daños. |
+| `last_hurt` | `f32` | 20 | El umbral de daño de un golpe sucesivo. Puede diferir de la salud perdida. |
+
+### RecoveryPatch
+
+Cambios en la recuperación de una entidad viva que se aplican juntos. Deja a cero los valores sin seleccionar. 28 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `fields` | `u32` | 0 | Activa los bits 1 para las flechas, 2 para su temporizador, 4 para los aguijones, 8 para su temporizador, 16 para la espera entre daños y 32 para el umbral de los golpes sucesivos. Selecciona al menos un campo. |
+| `arrows` | `i32` | 4 | El nuevo número de flechas, de 0 a 30. Cambiar solo el número conserva el temporizador. |
+| `arrow_ticks` | `i32` | 8 | El nuevo temporizador de las flechas en ticks, mayor o igual a cero. |
+| `stingers` | `i32` | 12 | El nuevo número de aguijones, de 0 a 30. Cambiar solo el número conserva el temporizador. |
+| `stinger_ticks` | `i32` | 16 | El nuevo temporizador de los aguijones en ticks, mayor o igual a cero. |
+| `damage_cooldown` | `i32` | 20 | La nueva espera entre daños en ticks, mayor o igual a cero. |
+| `last_hurt` | `f32` | 24 | El nuevo umbral, finito y no negativo. |
+
+### HitSource
+
+Las reglas y la posición de la fuente de daño del golpe que produjo este evento. 32 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | La coordenada X, o cero si la posición de la fuente no es visible. |
+| `y` | `f64` | 8 | La coordenada Y, o cero si la posición de la fuente no es visible. |
+| `z` | `f64` | 16 | La coordenada Z, o cero si la posición de la fuente no es visible. |
+| `flags` | `u32` | 24 | Los diez bits inferiores siguen a `DamageSource`. El bit 1024 indica una posición explícita. El bit 2048 indica que la entidad directa no es la causante. |
+| `exhaustion` | `f32` | 28 | El agotamiento asociado al hambre que produce este tipo de daño antes de aplicar las reglas del jugador. |
+
+### FishingHook
+
+Un anzuelo de pesca tal como está ahora. Los contadores van en ticks y se dan tal como los tiene el anzuelo, así que uno que no corre puede ser cero o negativo. 88 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | Los 64 bits altos del UUID del pescador, que se conserva aunque no esté. `flags & 1` indica que está presente, aunque sea todo ceros. |
+| `owner_least` | `u64` | 8 | Los 64 bits bajos del UUID del pescador. |
+| `caught` | `u64` | 16 | El handle de la entidad enganchada, o 0. Con `flags & 2` activo, 0 significa que está en otra región o que ya no existe. El anzuelo suelta lo que ya no existe en su siguiente tick. |
+| `state` | `u32` | 24 | Qué hace el anzuelo, un `FishingHookState`. |
+| `timer` | `u32` | 28 | La cuenta atrás en marcha, un `FishingHookTimer`. |
+| `wait` | `i32` | 32 | Ticks hasta que un pez empieza a acercarse. |
+| `approach` | `i32` | 36 | Ticks hasta que pica el pez que se acerca. |
+| `bite` | `i32` | 40 | Ticks hasta que el pez se escapa. |
+| `out_of_water` | `i32` | 44 | Ticks que el anzuelo que flota ha pasado hace poco fuera del agua, hasta 10. Cada tick de vuelta en el agua resta uno. |
+| `luck` | `i32` | 48 | La bonificación de suerte de la caña al lanzarla. |
+| `lure` | `i32` | 52 | Ticks que la caña resta a cada espera, según estaba al lanzarla. |
+| `fish_angle` | `f32` | 56 | Dónde está un pez que se acerca, en grados que pueden pasar de 360 en ambos sentidos. Está a `approach / 10` bloques del anzuelo, por el seno en X y el coseno en Z. |
+| `flags` | `u32` | 60 | Bits: 1 UUID del pescador presente, 2 una entidad enganchada, 4 una picada, como la ven los clientes, 8 agua abierta, 16 Atracción acorta las esperas, 32 la lluvia acelera a un pez, 64 un techo lo frena. El juego solo comprueba el agua mientras un pez se acerca o pica. Si falla, el bit 8 queda desactivado hasta que ese pez se va. |
+| `wait_min` | `i32` | 64 | La siguiente espera más corta posible, en ticks antes de restar `lure`. El valor del juego es 100. |
+| `wait_max` | `i32` | 68 | La siguiente espera más larga posible. El valor del juego es 600. |
+| `approach_min` | `i32` | 72 | El siguiente acercamiento más corto posible, en ticks. El valor del juego es 20. |
+| `approach_max` | `i32` | 76 | El siguiente acercamiento más largo posible. El valor del juego es 80. |
+| `angle_min` | `f32` | 80 | El primer ángulo desde el que puede partir el siguiente pez, en grados como en `fish_angle`. El valor del juego es 0. |
+| `angle_max` | `f32` | 84 | El último ángulo desde el que puede partir el siguiente pez. El valor del juego es 360. |
+
+### LiveHookEdit
+
+Elige de dónde sortea un lance sus esperas y acercamientos posteriores. Los campos no seleccionados deben ser cero. 28 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `wait_min` | `i32` | 0 | La espera más corta en ticks antes de restar Atracción, al menos 1. |
+| `wait_max` | `i32` | 4 | La espera más larga, al menos `wait_min`. Si Atracción acorta las esperas, debe ser mayor que el `lure` de la caña. |
+| `approach_min` | `i32` | 8 | El acercamiento más corto en ticks, al menos 1. |
+| `approach_max` | `i32` | 12 | El acercamiento más largo, de `approach_min` a 80. |
+| `angle_min` | `f32` | 16 | El primer ángulo desde el que puede partir un pez, en grados, al menos -360. 0 es el sur y 90 es el este. |
+| `angle_max` | `f32` | 20 | El último ángulo desde el que puede partir un pez, de `angle_min` a 360. |
+| `fields` | `u32` | 24 | Bits 1 fijar las esperas, 2 fijar los acercamientos, 4 fijar los ángulos, 8 fijar Atracción, 16 Atracción acorta las esperas, 32 fijar la lluvia, 64 la lluvia acelera a un pez, 128 fijar el cielo, 256 un techo frena a un pez. |
+
+### PlayerCounters
+
+Lo que el servidor cuenta de un jugador. 40 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `idle_ms` | `i64` | 0 | Milisegundos desde que el jugador hizo algo por última vez, como los cuenta `player-idle-timeout`. |
+| `attack_ticks` | `i32` | 8 | Ticks desde que la fuerza de su ataque volvió a empezar. |
+| `attack_period` | `f32` | 12 | Ticks hasta un ataque completo con su velocidad de ataque. Infinito con una velocidad de 0. |
+| `experience_cooldown` | `i32` | 16 | Ticks hasta que pueda recoger otro orbe de experiencia. Un valor negativo impide recoger orbes hasta que se cambie. Vuelve a 0 al reaparecer, al entrar y tras un reinicio en caliente. |
+| `exhaustion` | `f32` | 20 | Agotamiento por hambre. Por encima de 4, el siguiente tick resta 4 y gasta un punto de saturación, o de alimento si ya no queda. |
+| `food_timer` | `i32` | 24 | Ticks contados hasta la próxima vez que la comida lo cure o el hambre lo dañe. Solo lectura. |
+| `warning_level` | `i32` | 28 | Advertencias de chilladores de sculk, de 0 a 4. |
+| `since_warning` | `i32` | 32 | Ticks desde la última advertencia. Al llegar a 12000 el nivel baja en 1 y esto vuelve a empezar. |
+| `warning_cooldown` | `i32` | 36 | Ticks hasta que un chillador pueda volver a advertirle. |
+
+### PlayerCountersEdit
+
+Cambia a la vez varios contadores de un jugador. Los campos no seleccionados deben ser cero. 24 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `experience_cooldown` | `i32` | 0 | Ticks hasta que pueda recoger otro orbe de experiencia. Un valor negativo impide recoger orbes hasta que se cambie. Vuelve a 0 al reaparecer, al entrar y tras un reinicio en caliente. |
+| `exhaustion` | `f32` | 4 | Agotamiento por hambre, de 0 a 40. |
+| `warning_level` | `i32` | 8 | Advertencias de chilladores, de 0 a 4. |
+| `since_warning` | `i32` | 12 | Ticks desde la última advertencia, 0 o más. |
+| `warning_cooldown` | `i32` | 16 | Ticks hasta que un chillador pueda volver a advertirle, 0 o más. |
+| `fields` | `u32` | 20 | Bits 1 reinicia el ataque, 2 cuenta como activo ahora, 4 fija la espera de experiencia, 8 fija el agotamiento, 16 fija el nivel de advertencia, 32 fija los ticks desde la advertencia, 64 fija la espera de advertencias, 128 después advierte como un chillador, salvo durante la espera. |
+
+### FoodRates
+
+Con qué frecuencia la comida cura a un jugador y el hambre lo daña, en ticks. 12 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `saturated_heal_period` | `i32` | 0 | Ticks entre curaciones con 20 de alimento mientras quede saturación. Al menos 1, normalmente 10. |
+| `heal_period` | `i32` | 4 | Ticks entre las demás curaciones, que requieren 18 de alimento o más. Al menos 1, normalmente 80. |
+| `starve_period` | `i32` | 8 | Ticks entre daños con 0 de alimento. Al menos 1, normalmente 80. Un daño menos de 10 ticks después del último no hace nada. |
+
+### MobNavigation
+
+Cómo encuentra y sigue sus rutas un mob. 24 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `flags` | `u32` | 0 | Bits: 1 puede flotar, 2 puede abrir puertas, 4 puede pasar por puertas abiertas, 8 está en una ruta. |
+| `way` | `u32` | 4 | Cómo se desplaza: 0 camina, 1 camina y trepa, 2 camina y nada, 3 vuela, 4 nada. |
+| `most_nodes` | `i32` | 8 | El máximo de nodos que visita una búsqueda. |
+| `length` | `f32` | 12 | Hasta dónde puede llegar una ruta, en bloques. |
+| `speed` | `f64` | 16 | El multiplicador de velocidad con el que siguió una ruta por última vez. 1 es la velocidad normal al andar. |
+
+### MobBehavior
+
+Cómo se comporta un mob por su cuenta. 16 bytes, con alineación de 4.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `flags` | `u32` | 0 | Bits: 1 actúa por su cuenta, salvo que tenga `NoAI`, 2 está a una luz del día que le prendería fuego si ardiera, 4 desaparece en pacífico. |
+| `peaceful` | `u32` | 4 | Lo que un plugin eligió para él en pacífico: 0 nada, así que decide su tipo, 1 desaparece, 2 se queda. |
+| `head_turn` | `f32` | 8 | Cuántos grados gira la cabeza por tick cuando mira algo. |
+| `head_tilt` | `f32` | 12 | Cuántos grados mira hacia arriba o hacia abajo como máximo. |

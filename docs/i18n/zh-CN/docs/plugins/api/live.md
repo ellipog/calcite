@@ -3923,3 +3923,159 @@ int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uin
 | `value` | `i32` | 新的数值。 |
 
 成功时返回 0。
+
+## live_player_mining
+
+用当前选中的物品测试玩家所在世界的方块。如果区块尚未完全加载，则返回 `not_found`。不会开始挖掘。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.177 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_mining(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `x` | `i32` | 方块的 X 坐标。 |
+| `y` | `i32` | 方块的 Y 坐标。 |
+| `z` | `i32` | 方块的 Z 坐标。 |
+
+结果： [`layout:MiningPreview`](types.md#miningpreview). 工具规则以及计入玩家当前属性和效果后的挖掘速度。
+
+## live_station_preview
+
+用传入的物品堆匹配当前配方，不打开菜单、不改动物品、不发放经验，也不调用插件。没有匹配的配方时返回空列表。匹配到配方也可能没有产物，例如重复应用同一种盔甲纹饰。请求和响应各限 1 MiB，最多匹配 256 个配方。预览超出限制时返回 `budget_exceeded`，不返回部分列表。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.177 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_station_preview(uint64_t ctx, uint64_t world, uint32_t station, const uint8_t* inputs_ptr, size_t inputs_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `station` | [`enum:RecipeStation`](types.md#recipestation) | 要尝试的工作站。 |
+| `inputs` | `bytes` | 烹饪或切石时，传入一个 Live 格式的物品堆。酿造时，先传入瓶子，再传入酿造原料。锻造时，依次传入模板、基础物品和附加材料。只有模板和附加材料可以为空。每个物品堆前都要加上以小端序 `u32` 表示的字节长度。 |
+
+结果： `bytes`. 先给出匹配的配方数量，再依次给出每个配方的 UTF-8 编码 ID、无名 NBT 复合标签和按配方生成的 Live 格式物品堆（没有产物时为空）。每个字段前都有其字节长度。所有长度和配方数量均为小端序 `u32`。复合标签包含 `type`、配方声明的 `ingredient` 或锻造配方中存在的输入项 `template`、`base`、`addition`，以及 `result` 或 `pattern`。酿造配方用 `input`、`reagent` 和 `output` 取代锻造或烹饪的专用字段。烹饪配方还包含以游戏刻为单位的 `cookingtime` 和浮点数 `experience`。请忽略列表之后的所有字段。
+
+## live_entity_recovery
+
+立即读取扎在身上的弹射物和连续受击保护。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.177 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 已加载的玩家、生物或盔甲架。 |
+
+结果： [`layout:LivingRecovery`](types.md#livingrecovery). 当前数量、计时和伤害阈值。
+
+## live_entity_recovery_edit
+
+立即更新恢复状态，不会造成命中、中毒或生成弹射物。有变化时返回 true。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.177 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_recovery_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 已加载的玩家、生物或盔甲架。 |
+| `patch` | [`layout:RecoveryPatch`](types.md#recoverypatch) | 要修改的字段。 |
+
+是则返回 1，否则返回 0。
+
+## live_hook_state
+
+在 live 实例中读取鱼钩，包含此前所做的 live 修改。不抽取随机数，也不查看任何方块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 627 | 1.177 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_state(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 本地的鱼钩。已不存在时返回 `stale_handle`，由其他区域处理时返回 `out_of_region`，传入其他实体时返回 `bad_argument`。 |
+
+结果： [`layout:FishingHook`](types.md#fishinghook). 鱼钩当前的状态。
+
+## live_hook_timer_set
+
+如果浮在水中的鱼钩仍处于插件读取时的倒计时，则修改该倒计时。剩余刻数已经相同时返回 false。鱼钩自身的各刻会从新的值继续。此调用不抽取随机数，也不发出进度通知。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 628 | 1.177 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_timer_set(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 钓鱼玩家当前仍能用来钓鱼的抛竿，必须位于已加载的区块中。抛竿已不存在或不再属于该玩家时返回 `stale_handle`，由其他区域处理时返回 `out_of_region`，区块未加载时返回 `not_found`，传入其他实体时返回 `bad_argument`。受保护、没有钓鱼竿、鱼线超过最大长度，或鱼钩的一刻尚未处理完时返回 `conflict`。 |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | 正在进行的倒计时。`none` 返回 `bad_argument`。 |
+| `expected` | `i32` | 它剩余的刻数。如果进行的是另一个倒计时或剩余刻数不同，则返回 `conflict`。 |
+| `ticks` | `i32` | 要设为的剩余刻数：`wait` 至少为 1，`approach` 为 1 到 80，`bite` 为 1 到 `expected`。 |
+
+是则返回 1，否则返回 0。
+
+## live_hook_restart
+
+结束浮在水中的鱼钩正在进行的倒计时，连同靠近或咬钩，并用鱼钩自身的随机数从这次抛竿的范围中抽取新的等待时间，如果饵钓有效则减去钓鱼竿的 `lure`。结果为零或更小时没有倒计时在进行，鱼钩下一次处于水中的刻会重新抽取。不会报告错过咬钩。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 629 | 1.177 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_restart(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 当前的抛竿，规则与 `live_hook_timer_set` 相同。 |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | 正在进行的倒计时，或 `none`。 |
+| `expected` | `i32` | 它剩余的刻数，`none` 时为 0。如果已发生变化，则返回 `conflict`。 |
+
+成功时返回 0。
+
+## live_hook_edit
+
+选择一次抛竿在鱼线收回之前，之后的等待时间和靠近时间从什么范围抽取。修改任何内容前会先检查整个修改。没有变化时返回 false。正在进行的倒计时会继续，此调用不抽取随机数。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.177 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_hook_edit(uint64_t ctx, uint64_t hook, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 当前的抛竿，规则与 `live_hook_timer_set` 相同。鱼钩也可以在飞行中或钩住了实体。 |
+| `patch` | [`layout:LiveHookEdit`](types.md#livehookedit) | 要修改的设置。超出限制的值返回 `bad_argument`。 |
+
+是则返回 1，否则返回 0。

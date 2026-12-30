@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 176u
-#define CALCITE_V1_ABI_VERSION 0x100b0u
-#define CALCITE_V1_FN_COUNT 611u
+#define CALCITE_V1_ABI_MINOR 177u
+#define CALCITE_V1_ABI_VERSION 0x100b1u
+#define CALCITE_V1_FN_COUNT 655u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -831,6 +831,21 @@ extern "C" {
 #define CALCITE_V1_LIVE_RAID_COUNT_WAVES 1u
 #define CALCITE_V1_BLOCK_CHECK_SURVIVES 1u
 #define CALCITE_V1_BLOCK_CHECK_SUFFOCATES 2u
+#define CALCITE_V1_RECIPE_STATION_FURNACE 0u
+#define CALCITE_V1_RECIPE_STATION_BLAST_FURNACE 1u
+#define CALCITE_V1_RECIPE_STATION_SMOKER 2u
+#define CALCITE_V1_RECIPE_STATION_CAMPFIRE 3u
+#define CALCITE_V1_RECIPE_STATION_STONECUTTER 4u
+#define CALCITE_V1_RECIPE_STATION_SMITHING 5u
+#define CALCITE_V1_RECIPE_STATION_BREWING 6u
+#define CALCITE_V1_FISHING_HOOK_TIMER_NONE 0u
+#define CALCITE_V1_FISHING_HOOK_TIMER_WAIT 1u
+#define CALCITE_V1_FISHING_HOOK_TIMER_APPROACH 2u
+#define CALCITE_V1_FISHING_HOOK_TIMER_BITE 3u
+#define CALCITE_V1_PLAYER_VIEW_SHOWN 0u
+#define CALCITE_V1_PLAYER_VIEW_UNLISTED 1u
+#define CALCITE_V1_PLAYER_VIEW_HIDDEN 2u
+#define CALCITE_V1_PLAYER_VIEW_HIDDEN_UNLISTED 3u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -956,6 +971,8 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_PROFILE_RESULT 121u
 #define CALCITE_V1_EVENT_PORTAL_EXIT 122u
 #define CALCITE_V1_EVENT_PLAYER_DROP_RESULT 123u
+#define CALCITE_V1_EVENT_PLAYER_CLIENT_OPTIONS_CHANGE 124u
+#define CALCITE_V1_EVENT_MOB_PATH_START 125u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2426,6 +2443,287 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockSignals, direct) == 4, "CalciteV
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockSignals, given) == 8, "CalciteV1BlockSignals.given is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockSignals, dust) == 12, "CalciteV1BlockSignals.dust is at 12");
 
+/* Server play settings. Each switch is 1 for on and 0 for off. */
+typedef struct CalciteV1ServerPlaySettings {
+    int32_t view_distance;
+    int32_t active_view_distance;
+    int32_t simulation_distance;
+    int32_t idle_minutes;
+    int32_t pause_seconds;
+    int32_t spawn_radius;
+    int32_t max_world_size;
+    int32_t max_chained_updates;
+    int32_t entity_range_percent;
+    int32_t game_mode;
+    int32_t difficulty;
+    uint32_t allow_flight;
+    uint32_t force_game_mode;
+    uint32_t hardcore;
+    uint32_t generate_structures;
+    uint32_t hide_online_players;
+    uint32_t accept_transfers;
+    uint32_t use_allowlist;
+    uint32_t enforce_allowlist;
+    uint32_t secure_profiles;
+    uint32_t status_replies;
+    uint32_t log_ips;
+} CalciteV1ServerPlaySettings;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1ServerPlaySettings) == 88, "CalciteV1ServerPlaySettings is 88 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, view_distance) == 0, "CalciteV1ServerPlaySettings.view_distance is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, active_view_distance) == 4, "CalciteV1ServerPlaySettings.active_view_distance is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, simulation_distance) == 8, "CalciteV1ServerPlaySettings.simulation_distance is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, idle_minutes) == 12, "CalciteV1ServerPlaySettings.idle_minutes is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, pause_seconds) == 16, "CalciteV1ServerPlaySettings.pause_seconds is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, spawn_radius) == 20, "CalciteV1ServerPlaySettings.spawn_radius is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, max_world_size) == 24, "CalciteV1ServerPlaySettings.max_world_size is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, max_chained_updates) == 28, "CalciteV1ServerPlaySettings.max_chained_updates is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, entity_range_percent) == 32, "CalciteV1ServerPlaySettings.entity_range_percent is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, game_mode) == 36, "CalciteV1ServerPlaySettings.game_mode is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, difficulty) == 40, "CalciteV1ServerPlaySettings.difficulty is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, allow_flight) == 44, "CalciteV1ServerPlaySettings.allow_flight is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, force_game_mode) == 48, "CalciteV1ServerPlaySettings.force_game_mode is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, hardcore) == 52, "CalciteV1ServerPlaySettings.hardcore is at 52");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, generate_structures) == 56, "CalciteV1ServerPlaySettings.generate_structures is at 56");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, hide_online_players) == 60, "CalciteV1ServerPlaySettings.hide_online_players is at 60");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, accept_transfers) == 64, "CalciteV1ServerPlaySettings.accept_transfers is at 64");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, use_allowlist) == 68, "CalciteV1ServerPlaySettings.use_allowlist is at 68");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, enforce_allowlist) == 72, "CalciteV1ServerPlaySettings.enforce_allowlist is at 72");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, secure_profiles) == 76, "CalciteV1ServerPlaySettings.secure_profiles is at 76");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, status_replies) == 80, "CalciteV1ServerPlaySettings.status_replies is at 80");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1ServerPlaySettings, log_ips) == 84, "CalciteV1ServerPlaySettings.log_ips is at 84");
+
+/* Counts from the full chunks of one world. */
+typedef struct CalciteV1LoadedChunkCounts {
+    uint32_t chunks;
+    uint32_t block_entities;
+    uint32_t pending;
+    uint32_t tickers;
+    uint32_t eligible;
+} CalciteV1LoadedChunkCounts;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LoadedChunkCounts) == 20, "CalciteV1LoadedChunkCounts is 20 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LoadedChunkCounts, chunks) == 0, "CalciteV1LoadedChunkCounts.chunks is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LoadedChunkCounts, block_entities) == 4, "CalciteV1LoadedChunkCounts.block_entities is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LoadedChunkCounts, pending) == 8, "CalciteV1LoadedChunkCounts.pending is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LoadedChunkCounts, tickers) == 12, "CalciteV1LoadedChunkCounts.tickers is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LoadedChunkCounts, eligible) == 16, "CalciteV1LoadedChunkCounts.eligible is at 16");
+
+/* How the held item mines a block. This does not check permission, reach or loot. */
+typedef struct CalciteV1MiningPreview {
+    uint32_t state;
+    float base_speed;
+    float speed;
+    float progress;
+    int32_t damage_per_block;
+    uint32_t needs_tool;
+    uint32_t correct_for_drops;
+    uint32_t creative;
+} CalciteV1MiningPreview;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1MiningPreview) == 32, "CalciteV1MiningPreview is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MiningPreview, state) == 0, "CalciteV1MiningPreview.state is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MiningPreview, base_speed) == 4, "CalciteV1MiningPreview.base_speed is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MiningPreview, speed) == 8, "CalciteV1MiningPreview.speed is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MiningPreview, progress) == 12, "CalciteV1MiningPreview.progress is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MiningPreview, damage_per_block) == 16, "CalciteV1MiningPreview.damage_per_block is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MiningPreview, needs_tool) == 20, "CalciteV1MiningPreview.needs_tool is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MiningPreview, correct_for_drops) == 24, "CalciteV1MiningPreview.correct_for_drops is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MiningPreview, creative) == 28, "CalciteV1MiningPreview.creative is at 28");
+
+/* Arrows, stingers and repeat-hit protection on a living entity. Times count down in ticks of that
+ * entity.
+ */
+typedef struct CalciteV1LivingRecovery {
+    int32_t arrows;
+    int32_t arrow_ticks;
+    int32_t stingers;
+    int32_t stinger_ticks;
+    int32_t damage_cooldown;
+    float last_hurt;
+} CalciteV1LivingRecovery;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LivingRecovery) == 24, "CalciteV1LivingRecovery is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivingRecovery, arrows) == 0, "CalciteV1LivingRecovery.arrows is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivingRecovery, arrow_ticks) == 4, "CalciteV1LivingRecovery.arrow_ticks is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivingRecovery, stingers) == 8, "CalciteV1LivingRecovery.stingers is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivingRecovery, stinger_ticks) == 12, "CalciteV1LivingRecovery.stinger_ticks is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivingRecovery, damage_cooldown) == 16, "CalciteV1LivingRecovery.damage_cooldown is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LivingRecovery, last_hurt) == 20, "CalciteV1LivingRecovery.last_hurt is at 20");
+
+/* Changes to a living entity's recovery, applied together. Leave unselected values zero. */
+typedef struct CalciteV1RecoveryPatch {
+    uint32_t fields;
+    int32_t arrows;
+    int32_t arrow_ticks;
+    int32_t stingers;
+    int32_t stinger_ticks;
+    int32_t damage_cooldown;
+    float last_hurt;
+} CalciteV1RecoveryPatch;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1RecoveryPatch) == 28, "CalciteV1RecoveryPatch is 28 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1RecoveryPatch, fields) == 0, "CalciteV1RecoveryPatch.fields is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1RecoveryPatch, arrows) == 4, "CalciteV1RecoveryPatch.arrows is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1RecoveryPatch, arrow_ticks) == 8, "CalciteV1RecoveryPatch.arrow_ticks is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1RecoveryPatch, stingers) == 12, "CalciteV1RecoveryPatch.stingers is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1RecoveryPatch, stinger_ticks) == 16, "CalciteV1RecoveryPatch.stinger_ticks is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1RecoveryPatch, damage_cooldown) == 20, "CalciteV1RecoveryPatch.damage_cooldown is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1RecoveryPatch, last_hurt) == 24, "CalciteV1RecoveryPatch.last_hurt is at 24");
+
+/* Source rules and position for the hit that raised this event. */
+typedef struct CalciteV1HitSource {
+    double x;
+    double y;
+    double z;
+    uint32_t flags;
+    float exhaustion;
+} CalciteV1HitSource;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1HitSource) == 32, "CalciteV1HitSource is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1HitSource, x) == 0, "CalciteV1HitSource.x is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1HitSource, y) == 8, "CalciteV1HitSource.y is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1HitSource, z) == 16, "CalciteV1HitSource.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1HitSource, flags) == 24, "CalciteV1HitSource.flags is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1HitSource, exhaustion) == 28, "CalciteV1HitSource.exhaustion is at 28");
+
+/* A fishing hook as it is now. Counters are in ticks and given as stored, so one that isn't
+ * running can be zero or negative.
+ */
+typedef struct CalciteV1FishingHook {
+    uint64_t owner_most;
+    uint64_t owner_least;
+    uint64_t caught;
+    uint32_t state;
+    uint32_t timer;
+    int32_t wait;
+    int32_t approach;
+    int32_t bite;
+    int32_t out_of_water;
+    int32_t luck;
+    int32_t lure;
+    float fish_angle;
+    uint32_t flags;
+    int32_t wait_min;
+    int32_t wait_max;
+    int32_t approach_min;
+    int32_t approach_max;
+    float angle_min;
+    float angle_max;
+} CalciteV1FishingHook;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1FishingHook) == 88, "CalciteV1FishingHook is 88 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, owner_most) == 0, "CalciteV1FishingHook.owner_most is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, owner_least) == 8, "CalciteV1FishingHook.owner_least is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, caught) == 16, "CalciteV1FishingHook.caught is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, state) == 24, "CalciteV1FishingHook.state is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, timer) == 28, "CalciteV1FishingHook.timer is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, wait) == 32, "CalciteV1FishingHook.wait is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, approach) == 36, "CalciteV1FishingHook.approach is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, bite) == 40, "CalciteV1FishingHook.bite is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, out_of_water) == 44, "CalciteV1FishingHook.out_of_water is at 44");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, luck) == 48, "CalciteV1FishingHook.luck is at 48");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, lure) == 52, "CalciteV1FishingHook.lure is at 52");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, fish_angle) == 56, "CalciteV1FishingHook.fish_angle is at 56");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, flags) == 60, "CalciteV1FishingHook.flags is at 60");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, wait_min) == 64, "CalciteV1FishingHook.wait_min is at 64");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, wait_max) == 68, "CalciteV1FishingHook.wait_max is at 68");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, approach_min) == 72, "CalciteV1FishingHook.approach_min is at 72");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, approach_max) == 76, "CalciteV1FishingHook.approach_max is at 76");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, angle_min) == 80, "CalciteV1FishingHook.angle_min is at 80");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FishingHook, angle_max) == 84, "CalciteV1FishingHook.angle_max is at 84");
+
+/* Choose what a cast draws its later waits and approaches from. Unselected fields must be zero. */
+typedef struct CalciteV1LiveHookEdit {
+    int32_t wait_min;
+    int32_t wait_max;
+    int32_t approach_min;
+    int32_t approach_max;
+    float angle_min;
+    float angle_max;
+    uint32_t fields;
+} CalciteV1LiveHookEdit;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveHookEdit) == 28, "CalciteV1LiveHookEdit is 28 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveHookEdit, wait_min) == 0, "CalciteV1LiveHookEdit.wait_min is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveHookEdit, wait_max) == 4, "CalciteV1LiveHookEdit.wait_max is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveHookEdit, approach_min) == 8, "CalciteV1LiveHookEdit.approach_min is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveHookEdit, approach_max) == 12, "CalciteV1LiveHookEdit.approach_max is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveHookEdit, angle_min) == 16, "CalciteV1LiveHookEdit.angle_min is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveHookEdit, angle_max) == 20, "CalciteV1LiveHookEdit.angle_max is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveHookEdit, fields) == 24, "CalciteV1LiveHookEdit.fields is at 24");
+
+/* What the server counts for a player. */
+typedef struct CalciteV1PlayerCounters {
+    int64_t idle_ms;
+    int32_t attack_ticks;
+    float attack_period;
+    int32_t experience_cooldown;
+    float exhaustion;
+    int32_t food_timer;
+    int32_t warning_level;
+    int32_t since_warning;
+    int32_t warning_cooldown;
+} CalciteV1PlayerCounters;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1PlayerCounters) == 40, "CalciteV1PlayerCounters is 40 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCounters, idle_ms) == 0, "CalciteV1PlayerCounters.idle_ms is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCounters, attack_ticks) == 8, "CalciteV1PlayerCounters.attack_ticks is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCounters, attack_period) == 12, "CalciteV1PlayerCounters.attack_period is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCounters, experience_cooldown) == 16, "CalciteV1PlayerCounters.experience_cooldown is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCounters, exhaustion) == 20, "CalciteV1PlayerCounters.exhaustion is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCounters, food_timer) == 24, "CalciteV1PlayerCounters.food_timer is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCounters, warning_level) == 28, "CalciteV1PlayerCounters.warning_level is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCounters, since_warning) == 32, "CalciteV1PlayerCounters.since_warning is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCounters, warning_cooldown) == 36, "CalciteV1PlayerCounters.warning_cooldown is at 36");
+
+/* Change a player's counters together. Unselected fields must be zero. */
+typedef struct CalciteV1PlayerCountersEdit {
+    int32_t experience_cooldown;
+    float exhaustion;
+    int32_t warning_level;
+    int32_t since_warning;
+    int32_t warning_cooldown;
+    uint32_t fields;
+} CalciteV1PlayerCountersEdit;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1PlayerCountersEdit) == 24, "CalciteV1PlayerCountersEdit is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCountersEdit, experience_cooldown) == 0, "CalciteV1PlayerCountersEdit.experience_cooldown is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCountersEdit, exhaustion) == 4, "CalciteV1PlayerCountersEdit.exhaustion is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCountersEdit, warning_level) == 8, "CalciteV1PlayerCountersEdit.warning_level is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCountersEdit, since_warning) == 12, "CalciteV1PlayerCountersEdit.since_warning is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCountersEdit, warning_cooldown) == 16, "CalciteV1PlayerCountersEdit.warning_cooldown is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1PlayerCountersEdit, fields) == 20, "CalciteV1PlayerCountersEdit.fields is at 20");
+
+/* How often food heals a player and hunger hurts them, in ticks. */
+typedef struct CalciteV1FoodRates {
+    int32_t saturated_heal_period;
+    int32_t heal_period;
+    int32_t starve_period;
+} CalciteV1FoodRates;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1FoodRates) == 12, "CalciteV1FoodRates is 12 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FoodRates, saturated_heal_period) == 0, "CalciteV1FoodRates.saturated_heal_period is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FoodRates, heal_period) == 4, "CalciteV1FoodRates.heal_period is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1FoodRates, starve_period) == 8, "CalciteV1FoodRates.starve_period is at 8");
+
+/* How a mob finds and follows its routes. */
+typedef struct CalciteV1MobNavigation {
+    uint32_t flags;
+    uint32_t way;
+    int32_t most_nodes;
+    float length;
+    double speed;
+} CalciteV1MobNavigation;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1MobNavigation) == 24, "CalciteV1MobNavigation is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MobNavigation, flags) == 0, "CalciteV1MobNavigation.flags is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MobNavigation, way) == 4, "CalciteV1MobNavigation.way is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MobNavigation, most_nodes) == 8, "CalciteV1MobNavigation.most_nodes is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MobNavigation, length) == 12, "CalciteV1MobNavigation.length is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MobNavigation, speed) == 16, "CalciteV1MobNavigation.speed is at 16");
+
+/* How a mob behaves on its own. */
+typedef struct CalciteV1MobBehavior {
+    uint32_t flags;
+    uint32_t peaceful;
+    float head_turn;
+    float head_tilt;
+} CalciteV1MobBehavior;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1MobBehavior) == 16, "CalciteV1MobBehavior is 16 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MobBehavior, flags) == 0, "CalciteV1MobBehavior.flags is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MobBehavior, peaceful) == 4, "CalciteV1MobBehavior.peaceful is at 4");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MobBehavior, head_turn) == 8, "CalciteV1MobBehavior.head_turn is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1MobBehavior, head_tilt) == 12, "CalciteV1MobBehavior.head_tilt is at 12");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -3048,6 +3346,50 @@ typedef struct CalciteHostV1 {
     int32_t (*block_check)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
     int32_t (*item_compost_chance)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
     int32_t (*id_translation_key)(void* host, uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_play_settings)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_loaded_chunks)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*loaded_chunks_in)(void* host, uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*chunk_block_entities)(void* host, uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_loaded_counts)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*item_tool_preview)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_player_mining)(void* host, uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_station_preview)(void* host, uint64_t ctx, uint64_t world, uint32_t station, const uint8_t* inputs_ptr, size_t inputs_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*enchantment_details)(void* host, uint64_t ctx, uint64_t enchantment, int32_t level, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*item_enchanting_offers)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t seed, int32_t shelves, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*item_enchantment_pool)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* pool_ptr, size_t pool_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*entity_recovery)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_recovery)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_recovery_edit)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+    int32_t (*event_damage_details)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*entity_fishing_hook)(void* host, uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_hook_state)(void* host, uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_hook_timer_set)(void* host, uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected, int32_t ticks);
+    int32_t (*live_hook_restart)(void* host, uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected);
+    int32_t (*live_hook_edit)(void* host, uint64_t ctx, uint64_t hook, const uint8_t* patch_ptr, size_t patch_len);
+    int32_t (*player_counters)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_counters_edit)(void* host, uint64_t ctx, uint64_t player, const uint8_t* edit_ptr, size_t edit_len);
+    int32_t (*player_set_last_death)(void* host, uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len);
+    int32_t (*player_food_rates)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_food_rates)(void* host, uint64_t ctx, uint64_t player, const uint8_t* rates_ptr, size_t rates_len);
+    int32_t (*mob_route)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mob_find_route)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mob_follow_route)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, const uint8_t* end_ptr, size_t end_len, double speed);
+    int32_t (*mob_navigation)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mob_set_navigation)(void* host, uint64_t ctx, uint64_t entity, uint32_t chosen);
+    int32_t (*mob_start_route)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, double speed, uint32_t* out);
+    int32_t (*mob_look)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, float turn, float tilt);
+    int32_t (*mob_behavior)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*mob_set_behavior)(void* host, uint64_t ctx, uint64_t entity, uint32_t chosen);
+    int32_t (*player_set_view)(void* host, uint64_t ctx, uint64_t player, uint64_t target, uint32_t view);
+    int32_t (*player_view)(void* host, uint64_t ctx, uint64_t player, uint64_t target, uint32_t* out);
+    int32_t (*player_set_list_order)(void* host, uint64_t ctx, uint64_t player, int32_t order);
+    int32_t (*player_list_order)(void* host, uint64_t ctx, uint64_t player, int32_t* out);
+    int32_t (*player_show_blocks)(void* host, uint64_t ctx, uint64_t player, const uint8_t* blocks_ptr, size_t blocks_len);
+    int32_t (*player_show_block_entity)(void* host, uint64_t ctx, uint64_t player, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+    int32_t (*player_show_destroy_progress)(void* host, uint64_t ctx, uint64_t player, uint64_t breaker, int32_t number, const uint8_t* pos_ptr, size_t pos_len, int32_t progress);
+    int32_t (*player_show_equipment)(void* host, uint64_t ctx, uint64_t player, uint64_t entity, const uint8_t* equipment_ptr, size_t equipment_len);
+    int32_t (*player_show_effect)(void* host, uint64_t ctx, uint64_t player, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
+    int32_t (*player_show_entity_event)(void* host, uint64_t ctx, uint64_t player, uint64_t entity, uint32_t event);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5207,11 +5549,12 @@ CALCITE_V1_IMPORT("world_guards_read") int32_t calcite_v1_world_guards_read(uint
 CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
 /* Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called
  * for the others. It works for `entity_death`, `entity_land`, `mob_block_contact`,
- * `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`,
- * `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use`
- * and `portal_exit`, and returns `bad_argument` for other events. For both projectile events the
- * filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at
- * each priority, with a filter or without: a second time returns `conflict`. (ID 439)
+ * `mob_path_start`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`,
+ * `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`,
+ * `projectile_enter_liquid`, `portal_use` and `portal_exit`, and returns `bad_argument` for other
+ * events. For both projectile events the filter looks at the projectile, not at what it hits. A
+ * plugin can subscribe to an event once at each priority, with a filter or without: a second time
+ * returns `conflict`. (ID 439)
  */
 CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
 /* Whether an entity, a player or not, passes a filter. (ID 440) */
@@ -6124,6 +6467,241 @@ CALCITE_V1_IMPORT("item_compost_chance") int32_t calcite_v1_item_compost_chance(
  * nothing, and `wrong_phase` during the load. (ID 610)
  */
 CALCITE_V1_IMPORT("id_translation_key") int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+/* Reads the play settings in effect at the start of this call. Returns `wrong_phase` before server
+ * facts are available. (ID 611)
+ */
+CALCITE_V1_IMPORT("server_play_settings") int32_t calcite_v1_server_play_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Lists the world's full chunks in ascending Z then X order. Never loads chunks. Returns
+ * `budget_exceeded` above 65536 chunks, without a partial list. (ID 612)
+ */
+CALCITE_V1_IMPORT("world_loaded_chunks") int32_t calcite_v1_world_loaded_chunks(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Lists full chunks within an inclusive rectangle in ascending Z then X order. Checks ownership of
+ * the whole rectangle and loads nothing. Returns `bad_argument` for reversed corners or more than
+ * 1024 chunks. (ID 613)
+ */
+CALCITE_V1_IMPORT("loaded_chunks_in") int32_t calcite_v1_loaded_chunks_in(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint8_t* out_ptr, size_t out_cap);
+/* Reads the positions and saved types of a full chunk's block entities, in ascending Y, Z, X
+ * order. Skips missing types and positions outside the chunk. The current entry wins over one
+ * still waiting at its position. Loads no chunks or waiting entries. Returns `not_found` for a
+ * chunk no longer full and `budget_exceeded` above 1048576 bytes, without a partial list. (ID 614)
+ */
+CALCITE_V1_IMPORT("chunk_block_entities") int32_t calcite_v1_chunk_block_entities(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+/* Counts full chunks and their block entities without loading chunks or promoting waiting entries.
+ * Returns `budget_exceeded` above 65536 chunks or 262144 block entities. For frequent checks, read
+ * just the chunks you need. (ID 615)
+ */
+CALCITE_V1_IMPORT("world_loaded_counts") int32_t calcite_v1_world_loaded_counts(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Checks a stack against a registered state. Uses a fresh player on dry ground with just this
+ * stack in the main hand. Returns `wrong_phase` during load. (ID 616)
+ */
+CALCITE_V1_IMPORT("item_tool_preview") int32_t calcite_v1_item_tool_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* Checks the selected item against a block in the player's world. Returns `not_found` outside a
+ * full loaded chunk. Does not start digging. (ID 617)
+ */
+CALCITE_V1_IMPORT("live_player_mining") int32_t calcite_v1_live_player_mining(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Tries supplied stacks against the current recipes without opening a menu, changing items,
+ * awarding experience or calling a plugin. No match gives an empty list. A match can have no
+ * product, for example when applying the same trim twice. The request and reply are each limited
+ * to 1 MiB, with at most 256 matches. An oversized preview returns `budget_exceeded` without a
+ * partial list. (ID 618)
+ */
+CALCITE_V1_IMPORT("live_station_preview") int32_t calcite_v1_live_station_preview(uint64_t ctx, uint64_t world, uint32_t station, const uint8_t* inputs_ptr, size_t inputs_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads the current enchantment rules and the name shown at a given level. Returns `wrong_phase`
+ * during load. (ID 619)
+ */
+CALCITE_V1_IMPORT("enchantment_details") int32_t calcite_v1_enchantment_details(uint64_t ctx, uint64_t enchantment, int32_t level, uint8_t* out_ptr, size_t out_cap);
+/* Previews all three enchanting table buttons without changing the item or the player's seed.
+ * Returns `wrong_phase` during load. (ID 620)
+ */
+CALCITE_V1_IMPORT("item_enchanting_offers") int32_t calcite_v1_item_enchanting_offers(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t seed, int32_t shelves, uint8_t* out_ptr, size_t out_cap);
+/* Selects enchantments from an ordered list under the current rules. Returns `wrong_phase` during
+ * load and `not_found` for an unknown enchantment. (ID 621)
+ */
+CALCITE_V1_IMPORT("item_enchantment_pool") int32_t calcite_v1_item_enchantment_pool(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* pool_ptr, size_t pool_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads embedded projectiles and repeat-hit protection. An unavailable entity in a restricted view
+ * can return `unsupported`. (ID 622)
+ */
+CALCITE_V1_IMPORT("entity_recovery") int32_t calcite_v1_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Reads embedded projectiles and repeat-hit protection immediately. (ID 623) */
+CALCITE_V1_IMPORT("live_entity_recovery") int32_t calcite_v1_live_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Updates recovery immediately without a hit, poison or projectile spawn. Returns true if anything
+ * changed. (ID 624)
+ */
+CALCITE_V1_IMPORT("live_entity_recovery_edit") int32_t calcite_v1_live_entity_recovery_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+/* Reads source rules from the current damage, entity death or player death event. Positions
+ * outside the caller's region are omitted. Returns `wrong_phase` outside a handler and `not_found`
+ * if the source is unavailable. (ID 625)
+ */
+CALCITE_V1_IMPORT("event_damage_details") int32_t calcite_v1_event_damage_details(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Reads a fishing hook. Draws no random number and looks at no block. (ID 626) */
+CALCITE_V1_IMPORT("entity_fishing_hook") int32_t calcite_v1_entity_fishing_hook(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+/* Reads a fishing hook in the live instance, with the live changes made before. Draws no random
+ * number and looks at no block. (ID 627)
+ */
+CALCITE_V1_IMPORT("live_hook_state") int32_t calcite_v1_live_hook_state(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+/* Changes the countdown a bobbing hook is on, if it is still the one the plugin read. Returns
+ * false if it already has that many ticks. The hook's own turns go on from there. This draws no
+ * random number and reports no progress. (ID 628)
+ */
+CALCITE_V1_IMPORT("live_hook_timer_set") int32_t calcite_v1_live_hook_timer_set(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected, int32_t ticks);
+/* Ends the countdown a bobbing hook is on, with any approach or bite, and draws a new wait from
+ * the cast's range with the hook's own random numbers, less the rod's `lure` if that counts. A
+ * draw of zero or less leaves no countdown running, and the hook's next turn in water draws again.
+ * No missed bite is reported. (ID 629)
+ */
+CALCITE_V1_IMPORT("live_hook_restart") int32_t calcite_v1_live_hook_restart(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected);
+/* Chooses what a cast draws its later waits and approaches from, for as long as its line is out.
+ * Checks the whole edit before changing anything. Returns false if nothing changes. The countdown
+ * that is running goes on, and this draws no random number. (ID 630)
+ */
+CALCITE_V1_IMPORT("live_hook_edit") int32_t calcite_v1_live_hook_edit(uint64_t ctx, uint64_t hook, const uint8_t* patch_ptr, size_t patch_len);
+/* Reads what the server counts for a player: attack strength, idle time, experience pickup, food
+ * exhaustion and sculk shrieker warnings. Edits show once the event or step they were made in is
+ * over. (ID 631)
+ */
+CALCITE_V1_IMPORT("player_counters") int32_t calcite_v1_player_counters(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Changes selected counters of a player after a successful call, all or none, once the event or
+ * step is over. Nothing is sent to the client, whose attack indicator keeps its own count. (ID
+ * 632)
+ */
+CALCITE_V1_IMPORT("player_counters_edit") int32_t calcite_v1_player_counters_edit(uint64_t ctx, uint64_t player, const uint8_t* edit_ptr, size_t edit_len);
+/* Sets the place a player last died, or forgets it, after a successful call. Their client learns
+ * it when they next join, respawn or change worlds, and a recovery compass points there from then
+ * on. (ID 633)
+ */
+CALCITE_V1_IMPORT("player_set_last_death") int32_t calcite_v1_player_set_last_death(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len);
+/* Reads how often food heals a player and hunger hurts them, including what this call and earlier
+ * handlers have set. (ID 634)
+ */
+CALCITE_V1_IMPORT("player_food_rates") int32_t calcite_v1_player_food_rates(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Sets how often food heals a player and hunger hurts them after a successful call, all three
+ * rates together and for nobody else. Reads give them at once, and they count once the event or
+ * step is over. They last until the player dies or leaves, or until a hot restart, and aren't
+ * saved. (ID 635)
+ */
+CALCITE_V1_IMPORT("player_set_food_rates") int32_t calcite_v1_player_set_food_rates(uint64_t ctx, uint64_t player, const uint8_t* rates_ptr, size_t rates_len);
+/* Reads the route a mob is on. Gives `not_found` for a mob on none, `unsupported` for something
+ * that follows no paths, as with `mob_navigate`, and `conflict` for a mob in the middle of its
+ * turn. (ID 636)
+ */
+CALCITE_V1_IMPORT("mob_route") int32_t calcite_v1_mob_route(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Finds the route a mob would take from where it is, with its own size, path costs and limits.
+ * Reads only loaded chunks, and leaves the mob and its random numbers alone. If the goal is out of
+ * reach, the route ends as near as the search got. Gives `not_found` if the mob can't look for a
+ * route now, as in the air, if there is none, or if the goal is outside the world border or in a
+ * chunk that isn't loaded. Gives `unsupported` for something that follows no paths or a type whose
+ * `pathfinding` a plugin has claimed, and can give `conflict` in the middle of a mob's turn. (ID
+ * 637)
+ */
+CALCITE_V1_IMPORT("mob_find_route") int32_t calcite_v1_mob_find_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, uint8_t* out_ptr, size_t out_cap);
+/* Orders a mob along a route it was given, with the same rules as `mob_navigate`. It looks for the
+ * route again as it sets off and follows it only if that still ends at `end`. Otherwise it goes on
+ * as it was. The order takes the place of a `mob_navigate` or `mob_stop` given before. (ID 638)
+ */
+CALCITE_V1_IMPORT("mob_follow_route") int32_t calcite_v1_mob_follow_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, const uint8_t* end_ptr, size_t end_len, double speed);
+/* Reads how a mob finds and follows its routes. Gives `not_found` for a mob in a chunk that
+ * doesn't tick, `unsupported` for something that follows no paths, and can give `conflict` in the
+ * middle of a mob's turn. (ID 639)
+ */
+CALCITE_V1_IMPORT("mob_navigation") int32_t calcite_v1_mob_navigation(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Sets what a mob's routes may do, for as long as it stays loaded. It applies when the call
+ * returns, to the next route the mob looks for. A guard keeps the mob as it is. In a goal's calls
+ * it returns `wrong_phase`. The game sets some of these itself, such as a vindicator's doors in a
+ * raid, and that replaces yours. (ID 640)
+ */
+CALCITE_V1_IMPORT("mob_set_navigation") int32_t calcite_v1_mob_set_navigation(uint64_t ctx, uint64_t entity, uint32_t chosen);
+/* Sends a mob along the route to a block and tells you whether it goes. It searches as
+ * `mob_find_route` does, and the mob takes the route as the call returns, before its goals next
+ * run. False if there is no route, if the goal is outside the world border or in a chunk that
+ * isn't loaded, or if the mob can't look for one now or doesn't act on its own. Changes the same
+ * call makes to the world can still stop it. In a provider's calls it returns `wrong_phase`. (ID
+ * 641)
+ */
+CALCITE_V1_IMPORT("mob_start_route") int32_t calcite_v1_mob_start_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, double speed, uint32_t* out);
+/* Orders a mob to turn its head toward a point at a speed you choose, with the same rules as
+ * `mob_look_at`. It counts as the same kind of order. (ID 642)
+ */
+CALCITE_V1_IMPORT("mob_look") int32_t calcite_v1_mob_look(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, float turn, float tilt);
+/* Reads how a mob behaves on its own. Gives `unsupported` for what isn't a mob, an ender dragon or
+ * a mannequin, and can give `conflict` in the middle of a mob's turn. (ID 643)
+ */
+CALCITE_V1_IMPORT("mob_behavior") int32_t calcite_v1_mob_behavior(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Sets how a mob behaves on its own. One that doesn't act still moves when it is pushed, hit or
+ * falls, and floats if its goals would, but follows no orders. It applies when the call returns
+ * and is saved with the mob. A guard keeps the mob as it is. In a goal's calls it returns
+ * `wrong_phase`. (ID 644)
+ */
+CALCITE_V1_IMPORT("mob_set_behavior") int32_t calcite_v1_mob_set_behavior(uint64_t ctx, uint64_t entity, uint32_t chosen);
+/* Sets what one player's client is told of another player or an entity, after a successful call.
+ * Only the client changes. Everyone else still sees the target, and it still moves, collides, hits
+ * and is hit. Each plugin has its own view of a target and the player gets the one that shows
+ * least, so a target is shown again once no plugin keeps it back. While it's hidden, nothing a
+ * plugin shows of it arrives, and the client can't act on it by its ID. A view lasts until the
+ * plugin sets another, stops or reloads, until either player leaves, or until the entity is gone
+ * or unloaded. Setting a view of the player themselves returns `bad_argument`. So does `unlisted`
+ * for an entity. An entity has to be in this region, and another player can be anywhere. A plugin
+ * can keep up to 1024 targets from one player, and one more returns `budget_exceeded`. (ID 645)
+ */
+CALCITE_V1_IMPORT("player_set_view") int32_t calcite_v1_player_set_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t view);
+/* Reads what plugins make of a target for one player, with what this call has set. It doesn't say
+ * whether the target is near enough to be seen. A player off the tab list because of a `tab_list`
+ * object counts as `unlisted`. (ID 646)
+ */
+CALCITE_V1_IMPORT("player_view") int32_t calcite_v1_player_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t* out);
+/* Sets where a player stands in everyone's tab list, after a successful call. Higher numbers come
+ * first and everyone starts at 0. It lasts until it's set again, the player leaves, or the plugin
+ * stops or reloads. Where two plugins set it, the last one counts. (ID 647)
+ */
+CALCITE_V1_IMPORT("player_set_list_order") int32_t calcite_v1_player_set_list_order(uint64_t ctx, uint64_t player, int32_t order);
+/* Reads the order of a player in the tab list, with what this call has set. (ID 648) */
+CALCITE_V1_IMPORT("player_list_order") int32_t calcite_v1_player_list_order(uint64_t ctx, uint64_t player, int32_t* out);
+/* Shows a player other blocks in place of the real ones, once. Nothing changes for the server or
+ * anyone else. Each stays until the player's client is next sent that block, as when it changes,
+ * the player uses it, its chunk is sent again or the player stands on it with nothing really
+ * there. Breaking one with nothing really there only takes it away for a moment. A fake block
+ * object there stays on top. Leaves out blocks above or below the world and in chunks the client
+ * doesn't have. Returns `bad_argument` for more than 4096 blocks, bytes that aren't whole rows, a
+ * state that isn't one or a position past the world's limits. (ID 649)
+ */
+CALCITE_V1_IMPORT("player_show_blocks") int32_t calcite_v1_player_show_blocks(uint64_t ctx, uint64_t player, const uint8_t* blocks_ptr, size_t blocks_len);
+/* Shows a player other data in a block entity, once, such as the text of a sign. A client ignores
+ * it unless the block it has there fits, so show that first. Only the fields clients are normally
+ * sent go out. It lasts until the client is sent other data or another block there, or the player
+ * breaks it. Left out where a block from `player_show_blocks` would be, or where a fake block
+ * object is. Returns `bad_argument` for a type clients are sent nothing of, such as a chest, or a
+ * position past the world's limits, and `bad_layout` for bytes that aren't one NBT tag. (ID 650)
+ */
+CALCITE_V1_IMPORT("player_show_block_entity") int32_t calcite_v1_player_show_block_entity(uint64_t ctx, uint64_t player, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+/* Shows a player cracks in a block, once, as if something were breaking it. A client drops them
+ * after 20 seconds unless it's shown them again, and shows them in one block at a time for each
+ * breaker or number. Does nothing above or below the world or in a chunk the client doesn't have.
+ * Returns `bad_argument` for a progress outside -1 to 9 or a position past the world's limits. (ID
+ * 651)
+ */
+CALCITE_V1_IMPORT("player_show_destroy_progress") int32_t calcite_v1_player_show_destroy_progress(uint64_t ctx, uint64_t player, uint64_t breaker, int32_t number, const uint8_t* pos_ptr, size_t pos_len, int32_t progress);
+/* Shows a player other gear on a living entity, once. The entity keeps what it has. A slot stays
+ * as shown until what's really in it changes or the player's client loses sight of the entity.
+ * Does nothing if the client doesn't have the entity. Returns `bad_argument` for an entity that
+ * isn't living, an unknown slot or a stack that doesn't read, `bad_layout` for bytes that aren't
+ * one NBT tag, `stale_handle` for a viewer who left or is dead, and `out_of_region` if the entity
+ * or the viewer is outside the region. (ID 652)
+ */
+CALCITE_V1_IMPORT("player_show_equipment") int32_t calcite_v1_player_show_equipment(uint64_t ctx, uint64_t player, uint64_t entity, const uint8_t* equipment_ptr, size_t equipment_len);
+/* Shows a player a mob effect on a living entity, once, without giving it one. A client doesn't
+ * take an effect away when its time is over, so show it gone when you're done. Does nothing if the
+ * client doesn't have the entity. Returns `bad_argument` for an entity that isn't living or a
+ * number outside its range, `bad_handle` for something that isn't a mob effect, `stale_handle` for
+ * a viewer who left or is dead, and `out_of_region` if the entity or the viewer is outside the
+ * region. (ID 653)
+ */
+CALCITE_V1_IMPORT("player_show_effect") int32_t calcite_v1_player_show_effect(uint64_t ctx, uint64_t player, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
+/* Plays an entity's event for a player, once, such as 35 for a totem being used. Nothing happens
+ * on the server. Does nothing if the client doesn't have the entity. Returns `bad_argument` for a
+ * number over 127, for 21 on anything but a guardian and for 63 on anything but a sniffer, as a
+ * client loses its connection over those, `stale_handle` for a viewer who left or is dead, and
+ * `out_of_region` if the entity or the viewer is outside the region. (ID 654)
+ */
+CALCITE_V1_IMPORT("player_show_entity_event") int32_t calcite_v1_player_show_entity_event(uint64_t ctx, uint64_t player, uint64_t entity, uint32_t event);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

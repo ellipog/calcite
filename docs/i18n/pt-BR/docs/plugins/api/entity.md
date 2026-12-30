@@ -605,3 +605,215 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | A entidade, nesta região. |
 
 Resultado: `i32`. O atraso em ticks, com sinal.
+
+## entity_recovery
+
+Lê os projéteis cravados e a proteção contra golpes consecutivos. Em uma visão restrita, a leitura de uma entidade indisponível pode retornar `unsupported`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.177 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um jogador, uma criatura ou um suporte de armaduras no escopo da chamada. |
+
+Resultado: [`layout:LivingRecovery`](types.md#livingrecovery). As quantidades, os temporizadores e o limite de dano atuais.
+
+## entity_fishing_hook
+
+Lê um anzol de pesca. Não sorteia números nem consulta nenhum bloco.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.177 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_fishing_hook(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Um anzol de pesca nesta região. Outra entidade retorna `bad_argument`. |
+
+Resultado: [`layout:FishingHook`](types.md#fishinghook). O anzol como está agora. Um handler de `fishing_hook_state` ainda encontra o estado que o anzol está deixando.
+
+## mob_route
+
+Lê a rota em que um mob está. Retorna `not_found` para um mob sem rota, `unsupported` para o que não segue caminhos, como em `mob_navigate`, e `conflict` para um mob no meio do turno dele.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 636 | 1.177 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mob_route(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
+
+Resultado: `bytes`. A rota, em little-endian: o índice do próximo nó (`u32`), 1 se ela alcança o destino (`u32`), x, y e z do destino e o alcance (`i32` cada), os blocos que faltam do último nó até o destino ao longo dos eixos (`f32`), o número de nós (`u32`) e depois x, y e z (`i32` cada) de cada nó.
+
+## mob_find_route
+
+Encontra a rota que um mob tomaria de onde está, com o próprio tamanho, os custos de caminho e os limites dele. Lê só chunks carregados e não mexe no mob nem nos números aleatórios dele. Se não dá para alcançar o destino, a rota termina o mais perto que a busca chegou. Retorna `not_found` se o mob não pode buscar uma rota agora, como no ar, se não há nenhuma ou se o destino está fora da borda do mundo ou em um chunk não carregado. Retorna `unsupported` para o que não segue caminhos ou para um tipo cujo `pathfinding` um plugin reivindicou, e pode retornar `conflict` no meio do turno de um mob.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 637 | 1.177 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mob_find_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | O bloco de destino, até 30 milhões de blocos na horizontal e 4.096 para cima ou para baixo. Um mob que anda mira no chão daquele lugar. |
+| `reach` | `i32` | A quantos blocos do destino, ao longo dos eixos, conta como chegada, de 0 a 256. |
+
+Resultado: `bytes`. A rota, como `mob_route` a dá, com o primeiro nó como próximo.
+
+## mob_follow_route
+
+Ordena a um mob que siga uma rota encontrada para ele, com as mesmas regras de `mob_navigate`. Ele busca a rota de novo ao partir e só a segue se ela ainda terminar em `end`. Senão, continua como estava. A ordem toma o lugar de um `mob_navigate` ou `mob_stop` anterior.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 638 | 1.177 | region, live | `providers` | `providers` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mob_follow_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, const uint8_t* end_ptr, size_t end_len, double speed);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | O destino da rota. |
+| `reach` | `i32` | O alcance da rota, de 0 a 256. |
+| `end` | [`layout:BlockPos`](types.md#blockpos) | O último nó da rota. |
+| `speed` | `f64` | O multiplicador de velocidade, finito e entre 0 e 10 inclusive. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## mob_navigation
+
+Lê como um mob encontra e segue as rotas dele. Retorna `not_found` para um mob em um chunk que não é processado, `unsupported` para o que não segue caminhos, e pode retornar `conflict` no meio do turno de um mob.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.177 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mob_navigation(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
+
+Resultado: [`layout:MobNavigation`](types.md#mobnavigation). Os ajustes e limites dele.
+
+## mob_set_navigation
+
+Define o que as rotas de um mob podem fazer enquanto ele continuar carregado. Vale quando a chamada retorna, a partir da próxima rota que o mob buscar. Uma proteção deixa o mob como está. Nas chamadas de um objetivo, retorna `wrong_phase`. O jogo define alguns destes ajustes por conta própria, como as portas de um vindicador em uma invasão, e isso substitui os seus.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.177 | region, live | `providers` | `providers` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mob_set_navigation(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região, um que siga caminhos. |
+| `chosen` | `u32` | Bits 1 definir se flutua, 2 pode flutuar, 4 definir se abre portas, 8 pode abrir portas, 16 definir se passa por portas abertas, 32 pode passar. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## mob_start_route
+
+Manda um mob pela rota até um bloco e diz se ele vai. Busca como `mob_find_route`, e o mob toma a rota quando a chamada retorna, antes que os objetivos dele rodem de novo. False se não há rota, se o destino está fora da borda do mundo ou em um chunk não carregado ou se o mob não pode buscar uma agora ou não age por conta própria. Mudanças que a mesma chamada faz no mundo ainda podem detê-lo. Nas chamadas de um provedor, retorna `wrong_phase`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.177 | region, live | `providers` | `providers` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mob_start_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, double speed, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | O bloco de destino, como em `mob_find_route`. |
+| `reach` | `i32` | A quantos blocos do destino, ao longo dos eixos, conta como chegada, de 0 a 256. |
+| `speed` | `f64` | O multiplicador de velocidade, finito e entre 0 e 10 inclusive. |
+
+Resultado: `bool`. Se o mob vai.
+
+## mob_look
+
+Ordena a um mob que vire a cabeça para um ponto na velocidade que você escolher, com as mesmas regras de `mob_look_at`. Conta como o mesmo tipo de ordem.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.177 | region, live | `providers` | `providers` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mob_look(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, float turn, float tilt);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
+| `at` | [`layout:Vec3`](types.md#vec3) | O ponto. |
+| `turn` | `f32` | Quantos graus a cabeça dele vira por tick, de 0 a 180. |
+| `tilt` | `f32` | Quantos graus ele olha para cima ou para baixo no máximo, de 0 a 180. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## mob_behavior
+
+Lê como um mob se comporta por conta própria. Retorna `unsupported` para o que não é um mob, um dragão do End ou um manequim, e pode retornar `conflict` no meio do turno de um mob.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.177 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mob_behavior(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
+
+Resultado: [`layout:MobBehavior`](types.md#mobbehavior). Como ele se comporta agora.
+
+## mob_set_behavior
+
+Define como um mob se comporta por conta própria. Um que não age ainda se move quando é empurrado, atingido ou cai, e flutua se os objetivos dele flutuariam, mas não cumpre ordens. Vale quando a chamada retorna e é salvo com o mob. Uma proteção deixa o mob como está. Nas chamadas de um objetivo, retorna `wrong_phase`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.177 | region, live | `providers` | `providers` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_mob_set_behavior(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | O mob, nesta região. |
+| `chosen` | `u32` | Bits 1 definir se age por conta própria, 2 age, 4 definir o que faz no pacífico, 8 some, 16 fica, nenhum dos dois para o que o tipo dele faz. |
+
+Retorna 0 se a operação for bem-sucedida.

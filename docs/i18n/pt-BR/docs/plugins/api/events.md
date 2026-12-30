@@ -1985,3 +1985,31 @@ Resultado do arremesso solicitado. Requer `world_write`. Só a instância do plu
 | `emitted` | `i32` | não | Quantidade que apareceu no mundo após as edições. É zero se o arremesso foi recusado. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A nova entidade de item, apenas em caso de sucesso. Opcional. |
 | `reason` | `str` | não | `dropped` em caso de sucesso, `denied` se o arremesso foi recusado ou `changed` se as condições iniciais deixaram de valer. |
+
+## player_client_options_change
+
+Disparado depois que o cliente de um jogador muda suas configurações durante o jogo, como o idioma ou a distância de renderização. O servidor já usa as novas. Enviar as mesmas de novo não o dispara. As configurações enviadas no estado de configuração substituem as antigas sem este evento, como ao entrar, após uma transferência ou quando o servidor configura o cliente de novo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 124 | 1.177 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `before` | `nbt` | não | As configurações até agora, com as mesmas chaves de `after`. |
+| `after` | `nbt` | não | As configurações atuais: `language` (string), `view_distance` (int, os chunks que o cliente pediu), `chat_visibility` (`full`, `system` ou `hidden`), `chat_colors` (byte), `skin_parts` (int, um bit por parte: 1 capa, 2 casaco, 4 manga esquerda, 8 manga direita, 16 perna esquerda da calça, 32 perna direita da calça, 64 chapéu), `main_hand` (`left` ou `right`), `text_filtering` (byte), `server_listing` (byte, se a lista de servidores pode mostrar o nome do jogador) e `particles` (`all`, `decreased` ou `minimal`). O idioma e os números são os que o cliente enviou. |
+
+## mob_path_start
+
+Um mob está prestes a buscar um caminho até um bloco. Roda uma vez para cada bloco aonde ele poderia ir, antes da busca. Cancele para tirar esse bloco. Se não sobra nenhum, o mob não encontra caminho. Não roda para uma rota pela qual um plugin manda o mob, nem enquanto o mob segue o caminho em que está. Um filtro seleciona o mob.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 125 | 1.177 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O mob. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco aonde ele iria. |

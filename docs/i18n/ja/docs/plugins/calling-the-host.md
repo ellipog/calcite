@@ -185,6 +185,7 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `player_sound_with`、`world_sound_with` | 対応するサウンド呼び出しの末尾に `SoundOptions` を追加します。`RegionCtx`、`ServerCtx`、`LiveCtx` で使えます。 | フラグ、範囲、未使用フィールドの値が無効な場合は `bad_argument`。 |
 | `permission_check_default` | `permission_check` と同じですが、どのプラグインも登録していないノードには呼び出し側の既定値を使います。リージョンとグローバルのスコープでも使えます。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。6 を超える既定値は `bad_argument`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players`、`level-name`。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
+| `server_play_settings` | 現在の距離、上限、スイッチを読み取ります。SDK の `ServerSettings.read(ctx)` では各スイッチを真偽値として取得できます。 | ロード中は `wrong_phase`。 |
 | `network_servers` | このサーバーが属する[ネットワーク](../guide/network.md)のサーバーの NBT リスト。このサーバー自身も含みます。SDK の `servers(ctx)` で読めます。ネットワークに属さないサーバーでは空です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
 
 ## 位置を指定したサウンド {#positional-sounds}

@@ -533,3 +533,82 @@ int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, s
 | `state` | `u32` | Kompostens blocktillstånd. I vanilla får en tom alltid det första lagret. |
 
 Resultat: `f64`. Chansen. 0 betyder också ett föremål som komposter tar emot utan att någonsin få ett lager till.
+
+## item_tool_preview
+
+Prövar en stapel mot ett registrerat blocktillstånd. Utgår från en ny spelare på torr mark med bara den här stapeln i huvudhanden. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.177 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_tool_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Stapeln som NBT, högst 262144 byte. En tom byteföljd betyder tom hand. |
+| `state` | `u32` | Ett blocktillstånds ID. |
+
+Resultat: [`layout:MiningPreview`](types.md#miningpreview). Verktygets regler och brythastigheterna.
+
+## enchantment_details
+
+Läser förtrollningens nuvarande regler och namnet som visas för en viss nivå. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.177 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_enchantment_details(uint64_t ctx, uint64_t enchantment, int32_t level, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Förtrollningen. |
+| `level` | `i32` | Nivån som visas, från 1 till 255. Det här ändrar inte maxnivån. |
+
+Resultat: `bytes`. En NBT-sammansättning med `id`, `weight`, `max_level`, `min_cost`, `max_cost`, `anvil_cost`, `slots`, `supported_items`, `primary_items` (valfritt), `exclusive_set`, `tags`, `description` (valfritt) och `display_name`. Mängderna innehåller namnen efter att taggar och föremål från pluginer har slagits upp.
+
+## item_enchanting_offers
+
+Förhandsvisar alla tre knapparna på förtrollningsbordet utan att ändra föremålet eller spelarens frö. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.177 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_enchanting_offers(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t seed, int32_t shelves, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Ett enda föremål i NBT-formatet för en stapel. |
+| `seed` | `i32` | Förtrollningsfröet, med tecken. |
+| `shelves` | `i32` | Antalet bokhyllor som når bordet, från 0 till 32. Bara de 15 första ökar kostnaderna. |
+
+Resultat: `bytes`. Tre NBT-sammansättningar i samma ordning som knapparna. Var och en har `required_level` och listan `picks` i den ordning förtrollningarna valdes. Ett erbjudande med valda förtrollningar har även `clue`, `clue_level` och den färdiga stapeln i `result`.
+
+## item_enchantment_pool
+
+Använder nuvarande regler för att välja förtrollningar ur en ordnad lista. Returnerar `wrong_phase` under inläsning och `not_found` för en okänd förtrollning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.177 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_enchantment_pool(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* pool_ptr, size_t pool_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | En icke-tom föremålsstapel som NBT med eventuella ändringar i `enchantable`. |
+| `cost` | `i32` | Kostnaden före slumpmässig justering, från 1 till 238609311. |
+| `seed` | `i64` | Fröet till en ny slumptalsgenerator av den äldre typen. |
+| `pool` | `bytes` | En NBT-lista med högst 1024 olika förtrollningsnamn. Med en tom lista väljs ingen. |
+
+Resultat: `bytes`. En NBT-lista i den ordning förtrollningarna valdes. Varje sammansättning innehåller strängen `id` och fältet `level` av typen Int.

@@ -3923,3 +3923,159 @@ int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uin
 | `value` | `i32` | Der neue Wert. |
 
 Gibt bei Erfolg 0 zurück.
+
+## live_player_mining
+
+Prüft den ausgewählten Gegenstand an einem Block in der Welt des Spielers. Gibt `not_found` zurück, wenn der Chunk nicht vollständig geladen ist. Startet keinen Abbau.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.177 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_mining(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `x` | `i32` | Die X-Koordinate des Blocks. |
+| `y` | `i32` | Die Y-Koordinate des Blocks. |
+| `z` | `i32` | Die Z-Koordinate des Blocks. |
+
+Ergebnis: [`layout:MiningPreview`](types.md#miningpreview). Die Werkzeugregeln und die Abbaugeschwindigkeiten mit den aktuellen Attributen und Effekten des Spielers.
+
+## live_station_preview
+
+Prüft die übergebenen Stapel anhand der aktuellen Rezepte, ohne ein Menü zu öffnen, Gegenstände zu ändern, Erfahrung zu vergeben oder ein Plugin aufzurufen. Passt kein Rezept, ist die Liste leer. Auch ein passendes Rezept kann ohne Ergebnis bleiben, etwa wenn du denselben Rüstungsbesatz zweimal anbringst. Anfrage und Antwort dürfen jeweils höchstens 1 MiB groß sein. Zulässig sind bis zu 256 Treffer. Überschreitet die Vorschau eine dieser Grenzen, erhältst du `budget_exceeded` und keine Teilliste.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.177 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_station_preview(uint64_t ctx, uint64_t world, uint32_t station, const uint8_t* inputs_ptr, size_t inputs_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Eine geladene Welt. |
+| `station` | [`enum:RecipeStation`](types.md#recipestation) | Die zu prüfende Arbeitsstation. |
+| `inputs` | `bytes` | Übergib für das Garen oder die Steinsäge einen Live-Stapel. Übergib beim Brauen zuerst die Flasche und dann die Brauzutat. Übergib beim Schmieden die Vorlage, den Basisgegenstand und das Zusatzmaterial in dieser Reihenfolge. Nur die Stapel für Vorlage und Zusatzmaterial dürfen leer sein. Stelle jedem Stapel seine Länge in Byte als `u32` voran, beginnend mit dem niederwertigsten Byte. |
+
+Ergebnis: `bytes`. Zuerst kommt die Anzahl der Treffer, dann für jeden Treffer die Rezept-ID in UTF-8, ein unbenannter NBT-Compound und der erzeugte Live-Stapel (leer, wenn kein Gegenstand entsteht). Jedem Feld ist seine Länge in Byte vorangestellt. Alle Längen und die Anzahl der Treffer sind als `u32` kodiert, jeweils mit dem niederwertigsten Byte zuerst. Der Compound enthält `type`, die angegebene Zutat `ingredient` oder die vorhandenen Schmiedefelder `template`, `base`, `addition` sowie `result` oder `pattern`. Braurezepte verwenden `input`, `reagent` und `output` anstelle der Felder für das Schmieden oder Garen. Garrezepte liefern zusätzlich `cookingtime` in Ticks und `experience` als Gleitkommazahl. Ignoriere alle Felder nach der Liste.
+
+## live_entity_recovery
+
+Liest die im Körper steckenden Geschosse und den Schutz vor erneuten Treffern sofort aus.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.177 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein geladener Spieler, Mob oder Rüstungsständer. |
+
+Ergebnis: [`layout:LivingRecovery`](types.md#livingrecovery). Die aktuellen Zählerstände, Timer und die Schadensschwelle.
+
+## live_entity_recovery_edit
+
+Aktualisiert die Erholung sofort, ohne einen Treffer auszulösen, zu vergiften oder ein Geschoss zu erzeugen. Gibt true zurück, wenn sich etwas geändert hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.177 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_recovery_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein geladener Spieler, Mob oder Rüstungsständer. |
+| `patch` | [`layout:RecoveryPatch`](types.md#recoverypatch) | Die zu ändernden Felder. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_hook_state
+
+Liest einen Angelhaken in der Live-Instanz, mit den zuvor gemachten Live-Änderungen. Zieht keine Zufallszahl und sieht keinen Block nach.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 627 | 1.177 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_hook_state(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Ein lokaler Angelhaken. Einer, den es nicht mehr gibt, ergibt `stale_handle`, einer, den eine andere Region tickt, `out_of_region` und eine andere Entität `bad_argument`. |
+
+Ergebnis: [`layout:FishingHook`](types.md#fishinghook). Der Haken, wie er gerade ist.
+
+## live_hook_timer_set
+
+Ändert den laufenden Countdown eines schwimmenden Hakens, wenn es noch der ist, den das Plugin gelesen hat. Gibt false zurück, wenn er schon so viele Ticks hat. Die eigenen Ticks des Hakens machen von dort weiter. Der Aufruf zieht keine Zufallszahl und meldet keinen Fortschritt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 628 | 1.177 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_hook_timer_set(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected, int32_t ticks);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Der aktuelle Wurf eines Anglers, der noch damit angeln kann, in einem geladenen Chunk. Ein Wurf, den es nicht mehr gibt oder der ihm nicht mehr gehört, ergibt `stale_handle`, einer, den eine andere Region tickt, `out_of_region`, ein nicht geladener Chunk `not_found` und eine andere Entität `bad_argument`. Ein Schutzgebiet, eine fehlende Angel, eine Leine über ihrer größten Länge oder ein Haken mitten in seinem Tick ergibt `conflict`. |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | Der laufende Countdown. `none` ergibt `bad_argument`. |
+| `expected` | `i32` | Die Ticks, die er noch hat. Läuft ein anderer Countdown oder hat er eine andere Zahl übrig, kommt `conflict`. |
+| `ticks` | `i32` | Die Ticks, die er haben soll: mindestens 1 bei `wait`, 1 bis 80 bei `approach` und 1 bis `expected` bei `bite`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_hook_restart
+
+Beendet den laufenden Countdown eines schwimmenden Hakens samt Annäherung oder Biss und zieht mit den eigenen Zufallszahlen des Hakens eine neue Wartezeit aus dem Bereich des Wurfs, abzüglich `lure` der Angel, falls das zählt. Kommt null oder weniger heraus, läuft kein Countdown, und der nächste Tick des Hakens im Wasser zieht erneut. Ein verpasster Biss wird nicht gemeldet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 629 | 1.177 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_hook_restart(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Der aktuelle Wurf, mit denselben Regeln wie bei `live_hook_timer_set`. |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | Der laufende Countdown oder `none`. |
+| `expected` | `i32` | Die Ticks, die er noch hat, 0 bei `none`. Hat sich das geändert, kommt `conflict`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_hook_edit
+
+Legt fest, woraus ein Wurf seine späteren Wartezeiten und Annäherungen zieht, solange seine Leine draußen ist. Prüft die ganze Änderung, bevor sich etwas ändert. Gibt false zurück, wenn sich nichts ändert. Der laufende Countdown läuft weiter, und der Aufruf zieht keine Zufallszahl.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.177 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_hook_edit(uint64_t ctx, uint64_t hook, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Der aktuelle Wurf, mit denselben Regeln wie bei `live_hook_timer_set`. Der Haken darf auch fliegen oder an einer Entität hängen. |
+| `patch` | [`layout:LiveHookEdit`](types.md#livehookedit) | Die Einstellungen, die sich ändern sollen. Werte außerhalb ihrer Grenzen ergeben `bad_argument`. |
+
+Gibt 1 für ja und 0 für nein zurück.
