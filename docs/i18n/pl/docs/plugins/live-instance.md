@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna. Od API 1.171 dotyczy to też `live_block_entity_write` innej wtyczki, a jej `live_block_entity_read` najpierw pyta przez `block_entity_read`. Dzięki temu wtyczka przenosząca bloki zabiera też to, co trzymasz w pamięci.
+Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna. Od API 1.173 dotyczy to też `live_block_entity_write` innej wtyczki, a jej `live_block_entity_read` najpierw pyta przez `block_entity_read`. Dzięki temu wtyczka przenosząca bloki zabiera też to, co trzymasz w pamięci.
 
 ### Generatory mobów {#spawners}
 
@@ -465,6 +465,7 @@ Użyj `ArrowEdit` dla strzał zwykłych i widmowych. Ustaw co najmniej jedno pol
 | `live_player_cooldown`, `live_player_using` | Czas do ponownego użycia przedmiotu i stan przytrzymania przycisku użycia. |
 | `live_player_stack_cooldown` | Grupa stosu z `use_cooldown` lub identyfikator przedmiotu, jeśli nie ma grupy. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Zaliczanie kryterium postępu, zwiększanie wartości statystyki i jej odczyt. |
+| `live_player_revoke` | Cofanie zaliczenia kryterium postępu lub wszystkich kryteriów. [`calcite.advancements`](players.md#advancements) odczytuje je wraz z czasem. |
 | `live_player_stat_edit` | Poprawia statystykę bez zmiany punktów. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Sprawdzanie, czy ochrona miejsca odrodzenia, granica świata, zabezpieczenia innych wtyczek i tryb gry pozwalają graczowi zmienić blok. Można też sprawdzić gracza, który jest poza grą. |
 | `live_guarded` | Sprawdza, czy zabezpieczenia innych wtyczek pozwalają samej wtyczce wprowadzać zmiany w danym miejscu. |
@@ -549,6 +550,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` to ilość, która dotarła. `unconfirmed` to ilość, której żaden koniec nie potwierdza: gdy zawiedzie wtyczka celu, mogła już zapisać zasób, więc nie jest on oddawany, bo mógłby się podwoić. Zasób przepada, gdy samo pobranie zużyło prawie cały czas, jaki zostawia watchdog zawieszeń, bo wtedy nie można już zapytać żadnego końca. Najłatwiej o to w `start` albo przy niskim `crash-hang-seconds`. Gdy inna wtyczka chroni któryś z końców, wynikiem jest `conflict`, zanim cokolwiek zostanie przeniesione. Sama symulacja nie sprawdza ochrony, więc zapytaj o `guarded`, jeśli samodzielnie używasz `extract` i `insert`. `calcite.energy` robi to samo dla energii w formie znanej z Team Reborn Energy.
 
 `slot(n)` zawęża magazyn do jednego z jego slotów lub zbiorników, liczonych od 0 tak, jak podaje je `views`: `tank.slot(1).move_to(...)`. Bez `calcite.transfer` służy do tego `live_storage_slot_move`. Właściciel odpowiada wtedy także na `storage_slot_move`, a jeśli jego magazyn nie ma osobno dostępnych slotów, zwraca bajt 0. Wynikiem jest wtedy `unsupported`, tak samo jak przy symulacji, gdy właściciel w ogóle nie odpowiada. To, czego cel ostatecznie nie przyjmie, wraca do tego samego slotu, więc jeśli nic nie można do niego włożyć, pozostaje w `unconfirmed`.
+
+Przedmioty też mogą coś zawierać, np. zbiornik lub bateria. Ich definicja ma wtedy `storage: 1b`, a instancja odpowiada na `item_storage_read` i `item_storage_move`. Inna wtyczka używa `HeldItems`, `HeldFluids` lub `HeldEnergy` z `calcite.transfer` ze stosem z jednym przedmiotem: `fill_from(ctx, tank, ...)` napełnia go z magazynu bloku, a `empty_into(ctx, tank, ...)` opróżnia go do niego. Gdy się kończą, blok jest już zmieniony, a przedmiot tylko w `stack`. Używaj ich więc tylko z przedmiotem, który wtyczka może zmienić, i zaraz potem odłóż `stack` do slotu. Inaczej to, co przeniesiono, będzie podwojone albo przepadnie. `stack` może być wtedy innym przedmiotem albo być pusty, więc zadbaj o miejsce na to, co wróci. Przedmioty z większego stosu są obsługiwane pojedynczo. Dostępne od API wtyczek 1.172.
 
 ## Menu {#menus}
 
@@ -641,6 +644,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` sprawdza wszystkie wpisy przed przeniesieniem. Podaj od 1 do 256 różnych wpisów. Użyj `none` jako źródła dla wpisów bez drużyny lub jako celu, aby opuścić drużynę. Zmiana przynależności lub numeru seryjnego powoduje błąd `conflict`.
 
+Od API 1.171 `LiveTeam.names(ctx)` podaje nazwy wszystkich drużyn. `LiveTeam.all(ctx)` odczytuje drużyny, których nazwy nie są puste i mieszczą się w limicie 128 bajtów UTF-8 dla `live_team`. `key.add(ctx, holders)` dodaje do drużyny dowolną liczbę wpisów i usuwa je z dotychczasowych drużyn. Jeśli któryś należy do drużyny o dłuższej nazwie, żaden nie jest przenoszony, a wynikiem jest `budget_exceeded`. `key.take_off(ctx, holders)` usuwa te, które do niej należą, a pozostałe pomija. Obie funkcje zwracają liczbę przeniesionych wpisów. Przenoszą do 256 naraz, więc przy błędzie część może być już przeniesiona. `key.all_members(ctx)` odczytuje drużynę dowolnej wielkości, także ponad limity `members`.
+
 W UTF-8 nazwa drużyny może zajmować do 128 bajtów, a wpis do 1 024. Stan drużyny lub zmiana ustawień może zajmować do 256 KiB. Lista członków może zawierać do 4 096 wpisów. Każda lista może zajmować do 1 MiB. Przekroczenie limitu powoduje błąd `budget_exceeded`. Większą drużynę nadal można zmieniać i dodawać do niej członków, dopóki jej nazwa, ustawienia i członkowie zajmują łącznie do 1 MiB.
 
 ### Efekty bloków {#block-effects}
@@ -686,6 +691,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 Bezpośrednie wywołania używają bezimiennych znaczników złożonych NBT. Brak wyniku oznacza zero bajtów. Pola `serial`, `value` i `expected` mają typ `Int`. `criterion` jest napisem. `slots` zawiera nazwy miejsc wyświetlania w kolejności identyfikatorów. `hearts`, `auto_update`, `read_only` i `locked` to flagi typu `Byte` o wartości 0 lub 1. `title` i `label` są komponentami tekstowymi w formacie zapisu. Pole `type` w `format` przyjmuje `minecraft:blank`, `minecraft:fixed` z komponentem w `value` albo `minecraft:styled` z polami stylu. Późniejsze wersje mogą dodać pola, miejsca i formaty. Format, którego SDK nie zna, znajdziesz w `other_format`.
 
 Ustaw `clear_label` lub `clear_format` na 1 typu `Byte` i pomiń odpowiadające mu pole. Puste zmiany, nieznane lub powtórzone klucze, sprzeczne pola i błędne typy powodują błąd `bad_argument`. Nazwy celu i wpisu muszą być niepuste. Każda może zajmować najwyżej 32 767 jednostek kodowych UTF-16 i 65 535 bajtów w zmodyfikowanym UTF-8. Odpowiedź lub zmiana NBT większa niż 256 KiB albo zagnieżdżona głębiej niż na 64 poziomy powoduje błąd `budget_exceeded`.
+
+API 1.171 pozwala wyliczyć zawartość tablicy wyników, zmienić to, co pokazują miejsca wyświetlania, i usunąć cel. Ten przykład pokazuje punkty tylko na liście graczy, czyści pasek boczny i usuwa cele z ostatniej rundy:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` i `LiveObjective.all` obejmują wszystkie cele albo tylko te z jednym kryterium, na przykład podanym przez `Statistic.criterion()`. `shown_in` znajduje cel w danym miejscu. `show` umieszcza cel w miejscu zamiast poprzedniego, a `show_only` usuwa go też z pozostałych. `DisplaySlot.TeamSidebar(color)` to pasek boczny graczy z drużyny o tym kolorze. Te wywołania zwracają false, jeśli nic się nie zmieniło. `remove` usuwa też wyniki celu. Gra pozwala na cel o pustej nazwie, ale żadne inne wywołanie nie może go odczytać, więc zawiera go tylko `names`.
+
+`score_entries` podaje wszystkie wpisy, `scores_of` odczytuje wszystkie wyniki jednego z nich, a `reset_scores` usuwa wpis wraz z nimi. Wpis, którego ostatni cel usunięto, pozostaje na liście, dopóki nie zostanie wyzerowany. Bezpośrednie wywołania to `live_scoreboard_names` i `live_team_page`, do 4 096 nazw na stronę, `live_display_slot`, `live_objective_remove` i `live_entry_reset`.
 
 ### Znaczniki na mapach {#marks-on-maps}
 
@@ -836,7 +861,7 @@ Większość tych problemów pojawiła się podczas przenoszenia moda Create do 
 - **Dane, które klient może kazać wtyczce zapamiętać.** Wysłany przez klienta komunikat może wskazywać dowolną pozycję, gracza lub liczbę. Ogranicz ilość danych przechowywanych dla każdego gracza i usuń je przy `player_leave`.
 - **Nieaktualny uchwyt.** Po przeniesieniu do innego świata byt ma inny uchwyt. Jeśli odwołanie ma pozostać ważne, zachowaj UUID i wyszukuj byt za pomocą `live_entity_by_uuid`.
 - **Odpowiedź na `craft` zależy od danych spoza siatki wytwarzania.** Serwer zapamiętuje każdą odpowiedź.
-- **Receptury z procedurą `craft`.** Oba wywołania korzystają z odpowiedzi zachowanych przez serwer. `live_craft` pomija receptury bez odpowiedzi. `live_craft_preview` zatrzymuje się na pierwszej z nich i zwraca `pending`. Zwykłe wytwarzanie dostarcza odpowiedzi, więc `pending` może trwać, dopóki ktoś nie wypróbuje tej siatki. Wywołań live nie można zagnieżdżać. Z tego samego powodu w trakcie wywołania nie pojawiają się `entity_save` ani `block_entity_read`, a `live_entity_read` zwraca ostatnio zachowane dane.
+- **Receptury z procedurą `craft`.** Oba wywołania korzystają z odpowiedzi zachowanych przez serwer. `live_craft` pomija receptury bez odpowiedzi. `live_craft_preview` zatrzymuje się na pierwszej z nich i zwraca `pending`. Zwykłe wytwarzanie dostarcza odpowiedzi, więc `pending` może trwać, dopóki ktoś nie wypróbuje tej siatki. Wywołań live nie można zagnieżdżać. Z tego samego powodu w trakcie wywołania nie pojawia się `entity_save`, a `live_entity_read` zwraca ostatnio zachowane dane.
 - **Wtyczka działa w wersji do debugowania.** Zobacz [Limity](#limits).
 
 ## Testowanie {#testing}

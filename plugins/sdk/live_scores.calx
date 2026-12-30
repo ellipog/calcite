@@ -1,13 +1,15 @@
 /// The shared scoreboard, in a live instance. Read one objective or score
-/// and keep the value you read for the next edit. Requires API 1.163.
+/// and keep the value you read for the next edit. Requires API 1.163, and 1.171
+/// to list what's there, use display slots or remove an objective.
 module live_scores
 
-import calcite.{AbiError, LiveCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED}
-import item_nbt.{item_size}
+import calcite.{AbiError, LiveCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT}
+import item_nbt.{COLORS, item_size}
 import kit.{one_tag, to_bytes}
 import pack_entries.{tag_component}
 import scoreboards.{ScoreFormat}
 import std.nbt.{Tag, parse_snbt}
+import teams.{board_names}
 
 const MAX_DETAILS: usize = 262144
 
@@ -56,6 +58,61 @@ pub struct ObjectiveEdit {
     pub clear_format: bool = false
 }
 
+/// Where the game shows an objective.
+pub enum DisplaySlot {
+    /// Beside the names in the player list.
+    PlayerList
+    Sidebar
+    /// Under the players' name tags.
+    BelowName
+    /// The sidebar of players on a team of this color, 0 to 15 as in `LiveTeam.color`.
+    TeamSidebar(i32)
+    /// A slot a later server added.
+    Other(String)
+}
+
+impl DisplaySlot {
+    /// The slot the server calls `name`, as `LiveObjective.slots` has it.
+    pub fn named(name: String) -> DisplaySlot {
+        for i in 0..COLORS.len() {
+            if name == "sidebar.team.{COLORS[i].0}" { return DisplaySlot.TeamSidebar(i32.wrap(i)) }
+        }
+        return match name {
+            "list" => DisplaySlot.PlayerList,
+            "sidebar" => DisplaySlot.Sidebar,
+            "below_name" => DisplaySlot.BelowName,
+            _ => DisplaySlot.Other(name.copy()),
+        }
+    }
+
+    /// What the server calls it. Another color gives `bad_argument`.
+    pub fn name(self) -> String ! AbiError {
+        return match self {
+            DisplaySlot.PlayerList => String("list"),
+            DisplaySlot.Sidebar => String("sidebar"),
+            DisplaySlot.BelowName => String("below_name"),
+            DisplaySlot.TeamSidebar(color) => {
+                if color < 0 or color > 15 { fail invalid() }
+                "sidebar.team.{COLORS[usize.wrap(color)].0}"
+            },
+            DisplaySlot.Other(slot) => slot.copy(),
+        }
+    }
+}
+
+/// Whether the game sets the scores of `criterion` itself, so that plugins can't.
+pub fn criterion_read_only(criterion: String) -> bool {
+    return match criterion {
+        "health" | "food" | "air" | "armor" | "xp" | "level" => true,
+        _ => false,
+    }
+}
+
+/// Whether a new objective with `criterion` shows hearts in place of numbers.
+pub fn criterion_hearts(criterion: String) -> bool {
+    return criterion == "health"
+}
+
 /// Clear an override explicitly. Leaving a field out keeps it unchanged.
 pub struct ScoreEdit {
     pub value: i32? = none
@@ -91,6 +148,34 @@ impl ObjectiveKey {
         return try ctx.live_score_edit(self.name, self.serial, holder, try changes.spec(some(expected)))
     }
 
+    /// Show the objective in `slot` in place of what's there. False if it already is.
+    pub fn show(self, ctx: LiveCtx, slot: DisplaySlot) -> bool ! AbiError {
+        return try ctx.live_display_slot(try slot.name(), self.name, self.serial)
+    }
+
+    /// Show the objective in `slot` and in no other, or nowhere with `none`. False if
+    /// that's how it was.
+    pub fn show_only(self, ctx: LiveCtx, slot: DisplaySlot?) -> bool ! AbiError {
+        let now = try LiveObjective.named(ctx, self.name)
+        if now.key.serial != self.serial { fail AbiError { code: STATUS_CONFLICT } }
+        var wanted = String()
+        var changed = false
+        // Shown first, so that players aren't sent the objective anew.
+        if let s = slot {
+            wanted = try s.name()
+            changed = try ctx.live_display_slot(wanted, self.name, self.serial)
+        }
+        for name in now.slots {
+            if name != wanted and (try ctx.live_display_slot(name, "", 0)) { changed = true }
+        }
+        return changed
+    }
+
+    /// Remove the objective and all its scores. `not_found` if it's gone already.
+    pub fn remove(self, ctx: LiveCtx) ! AbiError {
+        try ctx.live_objective_remove(self.name, self.serial)
+    }
+
     /// Remove this one score, a read-only one too. False if absent, `conflict` if
     /// the objective was replaced or the value no longer matches.
     pub fn reset(self, ctx: LiveCtx, holder: String, expected: i32) -> bool ! AbiError {
@@ -102,6 +187,34 @@ impl LiveObjective {
     /// Read an objective by name. A missing one gives `not_found`.
     pub fn named(ctx: LiveCtx, name: String) -> LiveObjective ! AbiError {
         return try LiveObjective.decode(name, try ctx.live_objective(name))
+    }
+
+    /// The name of every objective in the game's order. The game allows an empty one, which the
+    /// other calls don't take.
+    pub fn names(ctx: LiveCtx) -> List<String> ! AbiError {
+        return try board_names(ctx, 1)
+    }
+
+    /// Every objective, or only those that follow `criterion`. One with an empty name is left out.
+    pub fn all(ctx: LiveCtx, criterion: String? = none) -> List<LiveObjective> ! AbiError {
+        var out = List<LiveObjective>()
+        for name in try LiveObjective.names(ctx) {
+            if name.is_empty() { continue }
+            let o = try LiveObjective.named(ctx, name)
+            if criterion == none or criterion == some(o.criterion.copy()) { out.push(o) }
+        }
+        return out
+    }
+
+    /// The objective in `slot`, or `none` if it's empty or the objective's name is.
+    pub fn shown_in(ctx: LiveCtx, slot: DisplaySlot) -> LiveObjective? ! AbiError {
+        let wanted = try slot.name()
+        for name in try LiveObjective.names(ctx) {
+            if name.is_empty() { continue }
+            let o = try LiveObjective.named(ctx, name)
+            if o.slots.contains(wanted) { return some(o) }
+        }
+        return none
     }
 
     /// Read the reply to `live_objective` with the name used to ask for it.
@@ -146,6 +259,35 @@ impl LiveScore {
             other_format: other_format,
         })
     }
+}
+
+/// Clear a display slot. False if it was empty.
+pub fn clear_slot(ctx: LiveCtx, slot: DisplaySlot) -> bool ! AbiError {
+    return try ctx.live_display_slot(try slot.name(), "", 0)
+}
+
+/// Every entry the scoreboard keeps scores for. An entry stays when its last
+/// objective is removed, until it's reset.
+pub fn score_entries(ctx: LiveCtx) -> List<String> ! AbiError {
+    return try board_names(ctx, 3)
+}
+
+/// All scores of one entry with the objective of each. Empty if it has none. Leaves out an
+/// objective with an empty name.
+pub fn scores_of(ctx: LiveCtx, holder: String) -> List<(ObjectiveKey, LiveScore)> ! AbiError {
+    var out = List<(ObjectiveKey, LiveScore)>()
+    for name in try LiveObjective.names(ctx) {
+        if name.is_empty() { continue }
+        let key = (try LiveObjective.named(ctx, name)).key.copy()
+        if let score = try key.score(ctx, holder) { out.push((key, score)) }
+    }
+    return out
+}
+
+/// Drop an entry with all its scores, read-only ones too. False if the scoreboard has no
+/// such entry.
+pub fn reset_scores(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    return try ctx.live_entry_reset(holder)
 }
 
 fn details(bytes: List<u8>) -> LinkedMap<String, Tag> ! AbiError {
@@ -307,6 +449,21 @@ fn later_slots_and_formats_are_read() {
     assert(o.key.serial == 7 and o.slots.len() == 25 and o.format == none and o.other_format == some(odd.copy()))
     let s = LiveScore.decode(to_bytes(parse_snbt(#"{value:1,locked:1b,format:{type:'minecraft:bars',width:3}}"#)!))!!
     assert(s.value == 1 and s.format == none and s.other_format == some(odd))
+}
+
+@test
+fn slots_and_criteria_have_the_servers_names() {
+    let slots = [String("list"), String("sidebar"), String("below_name"), String("sidebar.team.black"), String("sidebar.team.light_purple"), String("sidebar.team.white")]
+    let known = [DisplaySlot.PlayerList, DisplaySlot.Sidebar, DisplaySlot.BelowName, DisplaySlot.TeamSidebar(0), DisplaySlot.TeamSidebar(13), DisplaySlot.TeamSidebar(15)]
+    for i in 0..slots.len() { assert(DisplaySlot.named(slots[i]) == known[i] and known[i].name()! == slots[i]) }
+    let later = DisplaySlot.named("hotbar")
+    assert(later == DisplaySlot.Other(String("hotbar")) and later.name()! == "hotbar")
+    for color in [-1, 16] {
+        let err(e) = DisplaySlot.TeamSidebar(color).name() else panic("took color {color}")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    assert(criterion_hearts("health") and criterion_read_only("health") and criterion_read_only("level") and not criterion_hearts("level"))
+    for free in ["dummy", "trigger", "deathCount", "playerKillCount", "minecraft.custom:minecraft.jump"] { assert(not criterion_read_only(String(free))) }
 }
 
 @test

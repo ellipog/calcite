@@ -123,6 +123,7 @@ pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
 | `player_experience(player)` | Ein `ExperienceStatus` mit den zu Beginn des Callbacks festgeschriebenen Werten für Level (`level`), Füllstand des Erfahrungsbalkens (`progress`) und gespeicherte Gesamtpunktzahl `total` (`XpTotal`). Vorgemerkte Änderungen durch `player_give_experience` sind noch nicht enthalten. | `wrong_phase`, wenn keine Momentaufnahme vorliegt. `out_of_region`, `stale_handle`. |
 | `player_enchantment_seed(player)` | Liest den Startwert für den Zaubertisch zu Beginn des Rückrufs. | `wrong_phase` ohne Momentaufnahme. `out_of_region`, `stale_handle`. |
 | `player_advancement_done(player, id)` | Gibt an, ob der Spieler einen Fortschritt wie `minecraft:story/root` abgeschlossen hat. Nur bei einem bekannten, noch offenen Fortschritt erhältst du `false`. | `bad_argument` bei ungültiger ID, `not_found` bei unbekanntem Fortschritt. `wrong_phase`, wenn keine Momentaufnahme vorliegt. `out_of_region`, `stale_handle`. |
+| `player_advancement(player, id)` | Der Stand des Spielers bei einem Fortschritt mit dem Zeitpunkt jedes Kriteriums. `AdvancementProgress.read` wertet ihn aus: siehe [Fortschritte](#advancements). | `bad_argument`, `not_found`, `budget_exceeded`, `unsupported`, `out_of_region`, `stale_handle`. |
 | `player_entity(player)` | Die `Entity` des Spielers für `entity_snapshot`. Das Handle verfällt beim Respawn, beim Weltwechsel und beim Verlassen des Servers. | `unsupported`, solange die Spielerentität noch nicht existiert. `out_of_region`, `stale_handle`. |
 | `player_inventory(player)` | Das Inventar des Spielers für diesen Aufruf. Siehe [Inventare](inventories.md). | `out_of_region`, `stale_handle`. |
 | `player_selected_slot(player)` | Der Index des ausgewählten Slots in der Schnellzugriffsleiste von `0` bis `8` (wie in `player_inventory`). | `out_of_region`, `stale_handle`. |
@@ -163,6 +164,30 @@ pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiErr
 Fehlt `recipeBook`, ist das Ergebnis `none`. Ein leeres Buch enthält zwei leere Mengen. `known` enthält die erlernten Rezepte und `highlighted` die noch zur Anzeige markierten. Beide behalten die gespeicherte Reihenfolge der IDs mit Namensraum bei. Nach dem Neuladen können in beiden Mengen IDs entfernter Rezepte verbleiben. Ein bekanntes Rezept ist nicht unbedingt herstellbar.
 
 Bei `crafting`, `furnace`, `blast_furnace` und `smoker` geben `open` und `filtering` an, ob der jeweilige Reiter geöffnet ist und ob der Spieler den Filter für herstellbare Rezepte ausgewählt hat.
+
+## Fortschritte {#advancements}
+
+`calcite.advancements` liest die geladenen Fortschritte des Servers, nachdem alle Datenpakete angewendet wurden, und den Stand eines Spielers bei einem davon. Verwende es in einem Regions-, Server- oder Live-Aufruf mit API 1.171.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.advancements.{Advancement, AdvancementProgress}
+
+pub fn to_go(ctx: RegionCtx, player: Player) -> String ! AbiError {
+    let goal = try Advancement.read(ctx, "minecraft:adventure/adventuring_time")
+    let progress = try AdvancementProgress.read(ctx, player, goal.id)
+    if progress.done { return String("Done") }
+    return "{progress.remaining().len()} of {goal.criteria.len()} criteria to go"
+}
+```
+
+`Advancement.ids(ctx)` listet die IDs aller geladenen Fortschritte auf, auch die von Rezepten. `Advancement.read` liefert zu einem Fortschritt den `name`, wie ihn der Chat zeigt, die `criteria` und den Platz im Baum mit `parent`, `root` und den direkten `children`. `requirements` enthält Gruppen von Kriterien, von denen ein Spieler je eines braucht. `display` ist `none`, wenn der Fortschritt nie angezeigt wird. `root` ist `none`, wenn ein Vorfahre nicht geladen ist.
+
+`AdvancementProgress.read` sagt mit `done`, ob der Spieler fertig ist. `awarded()` und `remaining()` teilen die Kriterien auf, und `obtained(criterion)` liefert den Zeitpunkt in Millisekunden seit 1970 UTC. Das Spiel speichert ganze Sekunden, daher gehen die Millisekunden verloren, wenn der Spieler neu beitritt oder die Datenpakete neu geladen werden. Beide Ergebnisse sind Kopien. Lies sie nach einer Änderung erneut.
+
+Ein unbekannter Fortschritt gibt `not_found` zurück und eine ungültig formatierte ID `bad_argument`. Ein Ergebnis über 1 MiB gibt `budget_exceeded` zurück, ein Aufruf ohne Zugriff auf die Daten des Servers oder die Verbindung des Spielers `unsupported`. Dahinter stehen die Aufrufe `advancement_list`, `advancement_info` und `player_advancement`.
+
+Ein natives Plugin kann den Stand in seiner [Live-Instanz](live-instance.md#players) auch ändern. Dort gibt `progress.award(ctx, criterion)` dem Spieler ein Kriterium, und `progress.revoke(ctx, criterion)` entzieht es wieder. Beide geben zurück, ob sich etwas geändert hat. Beim Entziehen bleiben Belohnungen erhalten.
 
 ## Spielerzustand ändern und Aktionen auslösen {#changing-a-player}
 
