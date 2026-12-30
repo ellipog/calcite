@@ -214,6 +214,38 @@ int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
 
+## server_pause_hold
+
+Określa, czy ta wtyczka zapobiega wstrzymaniu pustego serwera. Działa w `on_load`, poleceniu globalnym lub zadaniu globalnym. W pozostałych przypadkach zwraca `wrong_phase`, także w poleceniu wtyczki `live`, która może zamiast tego zaplanować zadanie globalne. Liczy się tylko ostatnie żądanie udanego wywołania. Nieznane polecenie lub polecenie zgłaszające błąd niczego nie zmienia. Wyłączenie lub zastąpienie wtyczki usuwa jej żądanie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `ticks` | `u32` | Przez ile ticków serwera ma działać, albo wartość z `PauseHold`. Zastępuje to, co zostało z poprzedniego żądania tej wtyczki, i nie wpływa na żądania innych. |
+
+W razie powodzenia zwraca 0.
+
+## server_paused
+
+Zwraca ostatnią decyzję o wstrzymaniu pustego serwera. Odczyt nie wpływa na odliczanie. Żądanie działa od następnej decyzji. Ta wartość jest niezależna od `/tick freeze`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
 ## scoreboard_read
 
 Obecna tablica wyników świata, bez zmian zleconych w tym wywołaniu: złożony tag NBT, w jakim zapisuje ją gra, z `Objectives`, `PlayerScores`, `DisplaySlots` i `Teams`, z których każde jest pomijane, dopóki jest puste.

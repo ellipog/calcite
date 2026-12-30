@@ -157,7 +157,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 
 ## 能力 {#capabilities}
 
-插件在 `plugin.toml` 中申请能力。默认授予管理员未在 `plugins/capabilities.toml` 中拒绝的能力，但 `ore_settings` 始终需要在该文件中明确授权。设为 `require-trusted-plugins=true` 时，申请即授予的能力不需要其他操作。其余能力需要管理员在该文件中授予，允许通过信任授予的也可以将插件列入 `trusted-plugins`（D15、D2514）。
+插件在 `plugin.toml` 中申请能力。默认授予管理员未在 `plugins/capabilities.toml` 中拒绝的能力，但 `ore_settings` 和 `pause_hold` 始终需要在该文件中明确授权。设为 `require-trusted-plugins=true` 时，申请即授予的能力不需要其他操作。其余能力需要管理员在该文件中授予，允许通过信任授予的也可以将插件列入 `trusted-plugins`（D15、D2514）。
 
 | 能力 | 位 | 申请即授予 | 允许的操作 |
 | --- | --- | --- | --- |
@@ -198,6 +198,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `web` | 32 | 否 | 把来自外部的网页请求转交给本机上的程序，这些程序原本只有本机才能访问。 |
 | `reserved_loot` | 33 | 否 | 按战利品表预留尚未打开的箱子和木桶。严格模式下，受信任的插件也需要显式授权。 |
 | `ore_settings` | 34 | 否 | 修改 `calcite.properties` 中的四项矿石设置，下次启动时生效。即使插件受信任且 `require-trusted-plugins=false`，也必须由服务器所有者明确授权。 |
+| `pause_hold` | 35 | 否 | 允许空服继续处理游戏刻。即使是受信任的插件，也必须由服主显式授权。拒绝优先。 |
 
 ### 按能力划分的导入 {#imports-by-capability}
 
@@ -239,6 +240,7 @@ Calcite 与插件之间稳定的扁平 ABI。原生插件通过传给 `calcite_v
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## 导出 {#exports}
 

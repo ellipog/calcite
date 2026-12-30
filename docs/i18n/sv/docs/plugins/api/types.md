@@ -1179,6 +1179,15 @@ Det som `flags` i `live_explode_with_source` består av. Senare versioner kan l�
 | --- | --- | --- |
 | `include_source` | 1 | Explosionen kan också skada och knuffa undan källan. Vanliga skyddsregler gäller. |
 
+### PauseHold
+
+De två särskilda värdena för `ticks` i `server_pause_hold`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `release` | 0 | Återkallar den här pluginens begäran. |
+| `until_released` | 4294967295 | Gäller tills pluginen återkallar den. |
+
 ### ProjectilePhase
 
 Vad spelaren ska göra med föremålet.

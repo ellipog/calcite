@@ -157,7 +157,7 @@ Um identificador é um `u64`: o índice do slot nos bits 0 a 31, sua geração n
 
 ## Capacidades {#capabilities}
 
-O plugin pede capacidades em `plugin.toml`. Por padrão recebe as que o administrador não negar em `plugins/capabilities.toml`, exceto `ore_settings`, que sempre exige uma concessão explícita nesse arquivo. Com `require-trusted-plugins=true`, as concedidas a pedido não exigem mais nada. Para as demais, conceda a capacidade nesse arquivo ou, se a capacidade permitir, inclua o plugin em `trusted-plugins` (D15, D2514).
+O plugin pede capacidades em `plugin.toml`. Por padrão recebe as que o administrador não negar em `plugins/capabilities.toml`, exceto `ore_settings` e `pause_hold`, que sempre exigem uma concessão explícita nesse arquivo. Com `require-trusted-plugins=true`, as concedidas a pedido não exigem mais nada. Para as demais, conceda a capacidade nesse arquivo ou, se a capacidade permitir, inclua o plugin em `trusted-plugins` (D15, D2514).
 
 | Capacidade | Bit | Concedida mediante solicitação | Permite |
 | --- | --- | --- | --- |
@@ -198,6 +198,7 @@ O plugin pede capacidades em `plugin.toml`. Por padrão recebe as que o administ
 | `web` | 32 | não | Repassar solicitações web de fora a um programa desta máquina que antes só ela alcançava. |
 | `reserved_loot` | 33 | não | Reserva baús e barris que ainda não foram abertos de acordo com a tabela de saque. No modo estrito, até plugins confiáveis precisam de autorização explícita. |
 | `ore_settings` | 34 | não | Altera quatro configurações de minérios em `calcite.properties` para a próxima inicialização. O proprietário deve autorizar isso explicitamente, mesmo para plugins confiáveis com `require-trusted-plugins=false`. |
+| `pause_hold` | 35 | não | Permite que o servidor continue processando ticks sem jogadores. O proprietário precisa conceder a capacidade explicitamente até para plugins confiáveis. A negação tem prioridade. |
 
 ### Importações por capacidade {#imports-by-capability}
 
@@ -239,6 +240,7 @@ Um `plugin.wasm` que importe uma destas funções de `calcite_v1` precisa solici
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## Exportações {#exports}
 

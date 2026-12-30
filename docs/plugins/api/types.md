@@ -1179,6 +1179,15 @@ What the `flags` of `live_explode_with_source` are made of. Later versions may a
 | --- | --- | --- |
 | `include_source` | 1 | The blast can hurt and push its source too. The usual protections apply. |
 
+### PauseHold
+
+The two special values for `ticks` in `server_pause_hold`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `release` | 0 | Ends this plugin's hold. |
+| `until_released` | 4294967295 | Holds until the plugin releases it. |
+
 ### ProjectilePhase
 
 What the player is about to do with the item.

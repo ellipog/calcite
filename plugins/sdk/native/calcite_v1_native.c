@@ -4040,6 +4040,22 @@ int32_t calcite_v1_server_ticking_worlds(uint64_t ctx) {
     return t->server_ticking_worlds(t->host, ctx);
 }
 
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 500u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_pause_hold) + sizeof(t->server_pause_hold) || t->server_pause_hold == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_pause_hold(t->host, ctx, ticks);
+}
+
+int32_t calcite_v1_server_paused(uint64_t ctx) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 501u || (size_t)t->struct_size < offsetof(CalciteHostV1, server_paused) + sizeof(t->server_paused) || t->server_paused == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->server_paused(t->host, ctx);
+}
+
 int32_t calcite_v1_command_add(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out) {
     const CalciteHostV1* t = calcite_v1_table;
     if (t == NULL || t->fn_count <= 1501u || (size_t)t->struct_size < offsetof(CalciteHostV1, command_add) + sizeof(t->command_add) || t->command_add == NULL) {

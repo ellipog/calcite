@@ -157,7 +157,7 @@ A handle is a `u64`: the slot index in bits 0 to 31, the slot's generation in bi
 
 ## Capabilities
 
-A plugin requests capabilities in `plugin.toml`. By default it gets those the operator has not denied in `plugins/capabilities.toml`, except `ore_settings`, which always needs an explicit grant there. With `require-trusted-plugins=true`, capabilities marked as granted on request need nothing more. For the rest, grant them there or, where the capability allows it, list the plugin in `trusted-plugins` (D15, D2514).
+A plugin requests capabilities in `plugin.toml`. By default it gets those the operator has not denied in `plugins/capabilities.toml`, except `ore_settings` and `pause_hold`, which always need explicit grants there. With `require-trusted-plugins=true`, capabilities marked as granted on request need nothing more. For the rest, grant them there or, where the capability allows it, list the plugin in `trusted-plugins` (D15, D2514).
 
 | Capability | Bit | Granted on request | Allows |
 | --- | --- | --- | --- |
@@ -198,6 +198,7 @@ A plugin requests capabilities in `plugin.toml`. By default it gets those the op
 | `web` | 32 | no | Pass web requests from outside on to a program on this machine, which only this machine could reach before. |
 | `reserved_loot` | 33 | no | Reserve unopened chests and barrels by loot table. Strict mode requires an explicit grant even for trusted plugins. |
 | `ore_settings` | 34 | no | Change four ore settings in `calcite.properties` for the next start. Only an explicit owner grant enables this, even for trusted plugins with `require-trusted-plugins=false`. |
+| `pause_hold` | 35 | no | Keep an empty server ticking. The owner must explicitly grant this even to trusted plugins. A denial takes precedence. |
 
 ### Imports by capability
 
@@ -239,6 +240,7 @@ A `plugin.wasm` that imports one of these `calcite_v1` functions must ask for it
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## Exports
 

@@ -1179,6 +1179,15 @@ Z czego składa się `flags` w `live_explode_with_source`. Późniejsze wersje m
 | --- | --- | --- |
 | `include_source` | 1 | Eksplozja może zranić i odrzucić również swoje źródło. Obowiązują zwykłe zasady ochrony. |
 
+### PauseHold
+
+Dwie specjalne wartości `ticks` w `server_pause_hold`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `release` | 0 | Wycofuje żądanie tej wtyczki. |
+| `until_released` | 4294967295 | Działa, dopóki wtyczka go nie wycofa. |
+
 ### ProjectilePhase
 
 Co gracz zamierza zrobić z przedmiotem.

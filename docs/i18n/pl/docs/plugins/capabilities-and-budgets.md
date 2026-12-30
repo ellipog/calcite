@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Domyślnie (`require-trusted-plugins=false`) Calcite przyznaje znane uprawnienia z pliku `plugin.toml` z wyjątkiem [`ore_settings`](data-and-config.md#server-ore-settings) i uprawnień wymienionych w `deny` w pliku `plugins/capabilities.toml`. Właściciel serwera musi jawnie przyznać `ore_settings` nawet zaufanej wtyczce. Dla tego uprawnienia `deny` ma pierwszeństwo przed `grant`. Jeśli wtyczka automatycznie otrzyma rozszerzone uprawnienia, których operator sam jej wcześniej nie przyznał, Calcite wypisze je w dzienniku przy starcie. Są to uprawnienia spoza grupy 9 podstawowych.
+Domyślnie (`require-trusted-plugins=false`) Calcite przyznaje znane uprawnienia z pliku `plugin.toml` z wyjątkiem [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` i uprawnień wymienionych w `deny` w pliku `plugins/capabilities.toml`. Właściciel serwera musi jawnie przyznać `ore_settings` i `pause_hold` nawet zaufanej wtyczce. Dla obu uprawnień `deny` ma pierwszeństwo przed `grant`. Jeśli wtyczka automatycznie otrzyma rozszerzone uprawnienia, których operator sam jej wcześniej nie przyznał, Calcite wypisze je w dzienniku przy starcie. Są to uprawnienia spoza grupy 9 podstawowych.
 
-Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 37 uprawnień. Pozostałe 28 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
+Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 38 uprawnień. Pozostałe 29 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
 
 ```toml
 [plugins.notes]
@@ -28,11 +28,28 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-W trybie ścisłym wtyczka o identyfikatorze z listy `trusted-plugins` otrzymuje na żądanie wszystkie uprawnienia z dziesięcioma wyjątkami. Uprawnienia `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` i `protect_mining` nadal trzeba przyznać jawnie. System uprawnień nie izoluje kodu natywnego w piaskownicy. W [dokumentacji API](api/README.md#capabilities) sprawdzisz, które uprawnienia wtyczki otrzymują na żądanie. Przy ustawieniu `require-trusted-plugins=true` serwer uwzględnia zgodę dostawcy uprawnień na wykonanie wbudowanego polecenia Minecrafta tylko wtedy, gdy sama wtyczka ma uprawnienie `session_op`. Odmowa obowiązuje zawsze.
+W trybie ścisłym wtyczka o identyfikatorze z listy `trusted-plugins` otrzymuje na żądanie wszystkie uprawnienia z jedenastoma wyjątkami. Uprawnienia `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player` i `protect_mining` nadal trzeba przyznać jawnie. System uprawnień nie izoluje kodu natywnego w piaskownicy. W [dokumentacji API](api/README.md#capabilities) sprawdzisz, które uprawnienia wtyczki otrzymują na żądanie. Przy ustawieniu `require-trusted-plugins=true` serwer uwzględnia zgodę dostawcy uprawnień na wykonanie wbudowanego polecenia Minecrafta tylko wtedy, gdy sama wtyczka ma uprawnienie `session_op`. Odmowa obowiązuje zawsze.
 
 Serwer wczyta wtyczkę, nawet jeśli nie otrzymała wszystkich wymaganych uprawnień. W konsoli zobaczysz, których jej brakuje. Dla każdego z nich `has_capability` zwróci fałsz, a każda funkcja wymagająca tego uprawnienia zwróci `missing_capability`. Jeśli nowa wersja wtyczki miałaby otrzymać inny zestaw uprawnień, serwer odmówi [ponownego wczytania wtyczki](reloading.md). Aby zmiana weszła w życie, trzeba wtedy ponownie uruchomić serwer.
 
 Jeśli błąd wyłączy wtyczkę, jej reguły `reserved_loot` nadal obowiązują. Gdy wtyczki brakuje, nie uda się jej wczytać lub nie ma uprawnienia, pojemniki pozostają bez ochrony.
+
+### Działanie serwera bez graczy {#keeping-an-empty-server-ticking}
+
+Poproś o `pause_hold` i zwróć się do właściciela o przyznanie uprawnienia w `plugins/capabilities.toml`. Aby praca trwała po wyjściu ostatniego gracza, wywołaj `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` w `on_load`, poleceniu globalnym lub zadaniu globalnym. Po zakończeniu wywołaj `server_pause_hold(PAUSE_HOLD_RELEASE)`. Powtórzenie żądania nie zwiększa ich liczby. Wstrzymany serwer wznowi pracę światów od następnego ticka. Gdy wycofano ostatnie żądanie i nikt nie gra, odliczanie `pause-when-empty-seconds` zaczyna się od nowa.
+
+Zamiast `PAUSE_HOLD_UNTIL_RELEASED` możesz podać liczbę ticków serwera. Żądanie wygaśnie wtedy samo. Wtyczka ma tylko jedno żądanie, więc każde wywołanie zastępuje to, co zostało z poprzedniego. Serwer zapisuje w logu początek i koniec. Wszystko to wymaga API 1.123.
+
+Świat bez graczy nadal podlega regule samej gry. Po 300 tickach jego byty i byty blokowe zatrzymują się i nie dostaje on `level_tick`. Jeśli praca ich wymaga, utrzymuj wczytany chunk tego świata poleceniem `/forceload`.
+
+`server_paused()` zwraca ostatnią decyzję o wstrzymaniu pustego serwera. Odczyt nie wpływa na odliczanie. Żądanie działa od następnej decyzji. Ta wartość jest niezależna od `/tick freeze`.
+
+```toml
+[plugins.nightwatch]
+grant = ["pause_hold"]
+```
+
+Wyłączenie wtyczki usuwa jej żądanie. Po udanym przeładowaniu lub ponownym uruchomieniu serwera wtyczka musi ponowić żądanie. Jeśli przeładowanie się nie powiedzie, pozostaje poprzednia wersja. Zmiana uprawnień wymaga ponownego uruchomienia serwera. Żądanie nie anuluje `/tick freeze` ani nie blokuje zamknięcia serwera. Dopóki trwa, serwer nie przechodzi w [głębokie uśpienie](../hosting.md#deep-sleep).
 
 ### Które porty może otwierać wtyczka {#which-ports-a-plugin-may-open}
 

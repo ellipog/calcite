@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Som standard (`require-trusted-plugins=false`) gir Calcite de kjente rettighetene i `plugin.toml`, bortsett fra [`ore_settings`](data-and-config.md#server-ore-settings) og dem som står under `deny` i `plugins/capabilities.toml`. Eieren må gi `ore_settings` uttrykkelig, også til betrodde plugins. For denne rettigheten går `deny` foran `grant`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
+Som standard (`require-trusted-plugins=false`) gir Calcite de kjente rettighetene i `plugin.toml`, bortsett fra [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` og dem som står under `deny` i `plugins/capabilities.toml`. Eieren må gi `ore_settings` og `pause_hold` uttrykkelig, også til betrodde plugins. For begge rettighetene går `deny` foran `grant`. Når en plugin automatisk får utvidede rettigheter (utenfor de 9 grunnleggende, og uten eksplisitt godkjenning), skriver Calcite dem til oppstartsloggen.
 
-Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 37 rettigheter på forespørsel, mens de andre 28 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
+Sett `require-trusted-plugins=true` i `calcite.properties` for streng modus. I streng modus gis 9 av 38 rettigheter på forespørsel, mens de andre 29 må gis av operatøren i `plugins/capabilities.toml`. Der kan `deny` ta bort en rettighet.
 
 ```toml
 [plugins.notes]
@@ -28,11 +28,28 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
+I streng modus får en plugin med ID i `trusted-plugins` alle rettighetene den ber om, unntatt `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player` og `protect_mining`, som fortsatt krever `grant`. Rettigheter fungerer ikke som en sandbox for native kode. [Referansen](api/README.md#capabilities) viser hvilke rettigheter som gis på forespørsel. Med `require-trusted-plugins=true` gjelder et ja fra en tillatelsesleverandør til en av Minecrafts kommandoer bare hvis pluginen også har `session_op`, mens et nei alltid gjelder.
 
 En plugin lastes inn selv om den ikke får alle rettighetene den ber om. Konsollen viser hvilke som mangler. `has_capability` returnerer false for dem, og funksjoner som trenger dem, returnerer `missing_capability`. Ved [omlasting](reloading.md) avvises en ny versjon hvis den ville fått andre rettigheter. Slike endringer krever omstart.
 
 Hvis en feil deaktiverer en plugin, gjelder fortsatt reglene for `reserved_loot`. Hvis pluginen mangler, ikke kan lastes eller mangler tillatelse, står beholderne ubeskyttet.
+
+### Hold serveren i gang uten spillere {#keeping-an-empty-server-ticking}
+
+Be om `pause_hold` og be eieren gi tilgang i `plugins/capabilities.toml`. Skal en jobb fortsette når alle har gått, kaller du `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` i `on_load`, en global kommando eller en global oppgave. Kall `server_pause_hold(PAUSE_HOLD_RELEASE)` når jobben er ferdig. Gjentatte forespørsler teller bare én gang. Er serveren allerede satt på pause, fortsetter verdenene fra neste tikk. Når den siste forespørselen trekkes tilbake og ingen spiller, starter nedtellingen i `pause-when-empty-seconds` på nytt.
+
+I stedet for `PAUSE_HOLD_UNTIL_RELEASED` kan du oppgi et antall servertikk. Da tar forespørselen slutt av seg selv. En plugin har bare én forespørsel, så hvert kall erstatter det som er igjen av den forrige. Serveren logger når den starter og slutter. Alt dette krever API 1.123.
+
+En verden uten spillere følger fortsatt spillets egen regel. Etter 300 tikk står entitetene og blokkentitetene stille, og den får ingen `level_tick`. Trenger jobben dem, holder du en chunk i den verdenen lastet med `/forceload`.
+
+`server_paused()` viser siste avgjørelse om pause på tom server. Avlesning endrer ikke nedtellingen. En forespørsel gjelder fra neste avgjørelse. Verdien er uavhengig av `/tick freeze`.
+
+```toml
+[plugins.nightwatch]
+grant = ["pause_hold"]
+```
+
+Når en plugin deaktiveres, fjernes forespørselen. Etter en vellykket omlasting eller en omstart må pluginen spørre på nytt. Hvis omlastingen mislykkes, beholdes den gamle versjonen. Start serveren på nytt for å endre rettigheter. Forespørselen opphever ikke `/tick freeze` og hindrer ikke avslutning. Så lenge den gjelder, går ikke serveren i [dvale](../hosting.md#deep-sleep).
 
 ### Hvilke porter en plugin kan åpne {#which-ports-a-plugin-may-open}
 

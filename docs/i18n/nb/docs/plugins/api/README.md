@@ -157,7 +157,7 @@ Et handle er en `u64` med plassindeksen i bit 0–31, generasjonen til plassen i
 
 ## Rettigheter {#capabilities}
 
-Et programtillegg ber om rettigheter i `plugin.toml`. Som standard får det alle som operatøren ikke har avslått i `plugins/capabilities.toml`, unntatt `ore_settings` som alltid krever uttrykkelig tillatelse der. Med `require-trusted-plugins=true` holder det å be om rettighetene som gis på forespørsel. De andre må operatøren gi der eller, hvis rettigheten tillater det, føre opp tillegget i `trusted-plugins` (D15, D2514).
+Et programtillegg ber om rettigheter i `plugin.toml`. Som standard får det alle som operatøren ikke har avslått i `plugins/capabilities.toml`, unntatt `ore_settings` og `pause_hold` som alltid krever uttrykkelig tillatelse der. Med `require-trusted-plugins=true` holder det å be om rettighetene som gis på forespørsel. De andre må operatøren gi der eller, hvis rettigheten tillater det, føre opp tillegget i `trusted-plugins` (D15, D2514).
 
 | Rettighet | Bit | Innvilges på forespørsel | Gir tilgang til |
 | --- | --- | --- | --- |
@@ -198,6 +198,7 @@ Et programtillegg ber om rettigheter i `plugin.toml`. Som standard får det alle
 | `web` | 32 | nei | Sende nettforespørsler utenfra videre til et program på denne maskinen, som ellers bare kunne nås herfra. |
 | `reserved_loot` | 33 | nei | Reserver uåpnede kister og tønner etter hvilken loot-tabell de bruker. I streng modus må også klarerte plugins ha uttrykkelig tillatelse. |
 | `ore_settings` | 34 | nei | Endre fire malminnstillinger i `calcite.properties` for neste oppstart. Eieren må alltid gi uttrykkelig tillatelse, selv for klarerte tillegg med `require-trusted-plugins=false`. |
+| `pause_hold` | 35 | nei | Lar en tom server fortsette å tikke. Eieren må gi uttrykkelig tillatelse selv for betrodde plugins. Et avslag går foran. |
 
 ### Importer etter rettighet {#imports-by-capability}
 
@@ -239,6 +240,7 @@ Hvis `plugin.wasm` importerer en av disse `calcite_v1`-funksjonene, må pluginen
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## Eksporter {#exports}
 

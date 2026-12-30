@@ -214,6 +214,38 @@ int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
 
 Returnerer 1 for ja og 0 for nei.
 
+## server_pause_hold
+
+Bestemmer om denne pluginen hindrer pause på tom server. Bruk `on_load`, en global kommando eller en global oppgave. Ellers returneres `wrong_phase`, også i en kommando fra en `live`-plugin, som heller kan planlegge en global oppgave. Bare den siste forespørselen i et vellykket kall gjelder. En ukjent kommando eller en kommando som melder feil, endrer ingenting. Forespørselen bortfaller når pluginen deaktiveres eller erstattes.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `ticks` | `u32` | Hvor mange servertikk forespørselen gjelder, eller en verdi fra `PauseHold`. Erstatter det som er igjen av denne pluginens forrige forespørsel, og påvirker ikke andres. |
+
+Returnerer 0 når kallet lykkes.
+
+## server_paused
+
+Viser siste avgjørelse om pause på tom server. Avlesning endrer ikke nedtellingen. En forespørsel gjelder fra neste avgjørelse. Verdien er uavhengig av `/tick freeze`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Returnerer 1 for ja og 0 for nei.
+
 ## scoreboard_read
 
 Verdenens resultattavle slik den er nå, uten det dette kallet har bedt om å endre: NBT-samlingen spillet lagrer den som, med `Objectives`, `PlayerScores`, `DisplaySlots` og `Teams`, hver av dem utelatt når den er tom.

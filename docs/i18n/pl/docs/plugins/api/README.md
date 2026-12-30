@@ -157,7 +157,7 @@ Uchwyt to liczba typu `u64`. Bity od 0 do 31 zawierają indeks slotu, bity od 32
 
 ## Uprawnienia wtyczek {#capabilities}
 
-Wtyczka żąda uprawnień w `plugin.toml`. Domyślnie otrzymuje te, których operator nie odmówił w `plugins/capabilities.toml`, z wyjątkiem `ore_settings`, które zawsze wymaga jawnej zgody w tym pliku. Przy `require-trusted-plugins=true` dla uprawnień nadawanych na żądanie nie trzeba nic więcej. Pozostałe należy nadać w tym pliku lub, jeśli dane uprawnienie na to pozwala, dodać wtyczkę do `trusted-plugins` (D15, D2514).
+Wtyczka żąda uprawnień w `plugin.toml`. Domyślnie otrzymuje te, których operator nie odmówił w `plugins/capabilities.toml`, z wyjątkiem `ore_settings` i `pause_hold`, które zawsze wymagają jawnej zgody w tym pliku. Przy `require-trusted-plugins=true` dla uprawnień nadawanych na żądanie nie trzeba nic więcej. Pozostałe należy nadać w tym pliku lub, jeśli dane uprawnienie na to pozwala, dodać wtyczkę do `trusted-plugins` (D15, D2514).
 
 | Uprawnienie | Bit | Przyznawane na żądanie | Na co pozwala |
 | --- | --- | --- | --- |
@@ -198,6 +198,7 @@ Wtyczka żąda uprawnień w `plugin.toml`. Domyślnie otrzymuje te, których ope
 | `web` | 32 | nie | Wtyczka może przekazywać żądania WWW z zewnątrz do programu na tym komputerze, który wcześniej był dostępny tylko z niego. |
 | `reserved_loot` | 33 | nie | Wtyczka może rezerwować nieotwarte skrzynie i beczki według tabeli łupów. W trybie ścisłym nawet zaufana wtyczka musi otrzymać to uprawnienie wprost. |
 | `ore_settings` | 34 | nie | Zmienia cztery ustawienia rud w `calcite.properties` na następne uruchomienie. Właściciel musi wyraźnie nadać to uprawnienie nawet zaufanym wtyczkom przy `require-trusted-plugins=false`. |
+| `pause_hold` | 35 | nie | Pozwala pustemu serwerowi przetwarzać kolejne ticki. Właściciel musi jawnie nadać to uprawnienie nawet zaufanej wtyczce. Odmowa ma pierwszeństwo. |
 
 ### Importy według uprawnień {#imports-by-capability}
 
@@ -239,6 +240,7 @@ Jeśli plik `plugin.wasm` importuje jedną z tych funkcji `calcite_v1`, wtyczka 
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## Eksporty {#exports}
 

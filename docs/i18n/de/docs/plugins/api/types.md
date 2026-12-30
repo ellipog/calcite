@@ -1179,6 +1179,15 @@ Woraus `flags` bei `live_explode_with_source` besteht. Spätere Versionen könne
 | --- | --- | --- |
 | `include_source` | 1 | Die Explosion kann auch den Verursacher verletzen und wegstoßen. Die üblichen Schutzregeln gelten. |
 
+### PauseHold
+
+Die zwei besonderen Werte für `ticks` bei `server_pause_hold`.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `release` | 0 | Beendet die Anforderung dieses Plugins. |
+| `until_released` | 4294967295 | Gilt, bis das Plugin sie aufhebt. |
+
 ### ProjectilePhase
 
 Was der Spieler mit dem Gegenstand vorhat.

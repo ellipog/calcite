@@ -165,6 +165,7 @@ extern "C" {
 #define CALCITE_V1_CAP_WEB 32u
 #define CALCITE_V1_CAP_RESERVED_LOOT 33u
 #define CALCITE_V1_CAP_ORE_SETTINGS 34u
+#define CALCITE_V1_CAP_PAUSE_HOLD 35u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -751,6 +752,8 @@ extern "C" {
 #define CALCITE_V1_QUIT_CAUSE_REPLACED 6u
 #define CALCITE_V1_QUIT_CAUSE_IDLE 7u
 #define CALCITE_V1_LIVE_EXPLODE_FLAG_INCLUDE_SOURCE 1u
+#define CALCITE_V1_PAUSE_HOLD_RELEASE 0u
+#define CALCITE_V1_PAUSE_HOLD_UNTIL_RELEASED 4294967295u
 #define CALCITE_V1_PROJECTILE_PHASE_LOAD 0u
 #define CALCITE_V1_PROJECTILE_PHASE_LAUNCH 1u
 #define CALCITE_V1_FISHING_HOOK_STATE_FLYING 0u
@@ -2839,7 +2842,9 @@ typedef struct CalciteHostV1 {
     int32_t (*block_fluid_current)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
     int32_t (*block_poi)(void* host, uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_ticking_worlds)(void* host, uint64_t ctx);
-    void* reserved_500[1001];
+    int32_t (*server_pause_hold)(void* host, uint64_t ctx, uint32_t ticks);
+    int32_t (*server_paused)(void* host, uint64_t ctx);
+    void* reserved_502[999];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -5492,6 +5497,17 @@ CALCITE_V1_IMPORT("block_poi") int32_t calcite_v1_block_poi(uint64_t ctx, uint32
  * run outside it. (ID 499)
  */
 CALCITE_V1_IMPORT("server_ticking_worlds") int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+/* Sets this plugin’s hold on the empty-server pause. Use `on_load`, a global command or a global
+ * task. Other calls return `wrong_phase`, and so does a command of a `live` plugin, which can
+ * schedule a global task instead. Only the last request in a successful call takes effect. A
+ * command that reports failure or is unknown changes nothing. Disabling or replacing the plugin
+ * drops its hold. (ID 500)
+ */
+CALCITE_V1_IMPORT("server_pause_hold") int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+/* Reports the last empty-server pause decision. Reading this flag leaves the countdown alone. A
+ * hold takes effect at the next decision. This flag is independent of `/tick freeze`. (ID 501)
+ */
+CALCITE_V1_IMPORT("server_paused") int32_t calcite_v1_server_paused(uint64_t ctx);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 1501)

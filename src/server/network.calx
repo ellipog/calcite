@@ -21882,7 +21882,7 @@ impl Network {
     /// Whether nobody's on or joining, and nothing runs that was asked for and takes a while, so the
     /// time till the server sleeps goes on (`server.sleep`). A ping of the server list isn't somebody.
     pub fn empty(self) -> bool {
-        return self.players_online() == 0 and self.seats_kept(none) == 0 and not self.has_active_players() and self.pregens.is_empty() and not self.tick_rate.sprinting() and not self.profiler.active and self.diag == none
+        return self.players_online() == 0 and self.seats_kept(none) == 0 and not self.has_active_players() and self.pregens.is_empty() and not self.tick_rate.sprinting() and not self.plugin_keeps_ticking() and not self.profiler.active and self.diag == none
     }
 
     /// Whether an empty server has nothing left under way that a stop would cut short: a command
@@ -25994,7 +25994,7 @@ impl Network {
             return true
         }
         let threshold = self.pause_when_empty.wrapping_mul(20)
-        return threshold > 0 and self.empty_ticks < threshold
+        return threshold > 0 and self.empty_ticks < threshold and not self.plugin_keeps_ticking()
     }
 
     /// With `rig-gate`, whether the next tick waits, at `now` on the caller's clock: the levels'
@@ -26606,7 +26606,12 @@ impl Network {
             self.flush()
             return false
         }
-        if self.paused() {
+        let paused = self.paused()
+        if let driver = mut self.driver.value {
+            driver.host.bindings.empty_pause = paused
+            driver.host.count_pause_holds()
+        }
+        if paused {
             self.profiler.mark_flag(FLAG_PAUSED)
             let p_net_0 = self.profiler.clock_ns()
             self.tick_connections(now)
@@ -27964,8 +27969,13 @@ impl Network {
         return not self.entity_reads_out()
     }
 
+    fn plugin_keeps_ticking(self) -> bool {
+        if let d = self.driver.value { return d.host.has_pause_hold() }
+        return false
+    }
+
     fn nobody_here(self) -> bool {
-        return self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting()
+        return self.players_online() == 0 and self.pregens.is_empty() and not self.tick_rate.sprinting() and not self.plugin_keeps_ticking()
     }
 
     // Whether `paused` is about to say so of this tick.
@@ -47250,6 +47260,7 @@ impl Network {
         }
         let anchor = if session != 0 and not suggesting { self.grant_anchor(owner, call.plugin, session) } else { none }
         var grant: InventoryGrant? = none
+        var pause_hold: (u64, u32)? = none
         var ore_settings = List<(String, String)>()
         var ore_command: (u32, i32)? = none
         if not suggesting and self.driver.value!.host.plugins[owner].granted & (1u64 << CAP_ORE_SETTINGS) != 0 {
@@ -47277,6 +47288,7 @@ impl Network {
             }
             d.host.bindings.world_borders_read_only = suggesting
             d.host.bindings.ore_command = ore_command
+            if call.global and not suggesting { d.host.bindings.pause_owner = some(u32.wrap(owner)) }
             d.host.bindings.levels = some(LentLevels.of(self.levels).beside(unsafe { u64(addr_of(self.world.scoreboard).addr()) }))
             d.host.bindings.owners = snapshot
             d.host.bindings.profiles = some(self.users.profiles_snapshot(self.clock.unix_ms))
@@ -47301,13 +47313,16 @@ impl Network {
             d.host.client = 0
             d.host.bindings.grant_command = none
             d.host.bindings.ore_command = none
+            d.host.bindings.pause_owner = none
             d.host.bindings.bans = none
             d.host.bindings.world_borders_read_only = false
             if out.fault == none and out.status != none and out.code() >= 0 {
                 result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] }, unknown: out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN), threw: if out.code() == i32.wrap(COMMAND_ANSWER_THREW) { some(String.from_utf8(d.host.output(owner)) ?? String()) } else { none } })
                 // A command can fail with a text reply even when its ABI call succeeded.
-                if not out.effects.ore_settings.is_empty() and out.code() != i32.wrap(COMMAND_ANSWER_UNKNOWN) and out.effects.replies.position(|reply| reply.1) == none {
-                    ore_settings = out.effects.ore_settings.copy()
+                if (out.effects.pause_hold != none or not out.effects.ore_settings.is_empty()) and
+                    out.code() != i32.wrap(COMMAND_ANSWER_UNKNOWN) and out.effects.replies.position(|reply| reply.1) == none {
+                    if let ticks = out.effects.pause_hold { pause_hold = some((d.host.plugins[owner].reload_epoch, ticks)) }
+                    if not out.effects.ore_settings.is_empty() { ore_settings = out.effects.ore_settings.copy() }
                 }
                 if out.effects.grant != none and out.effects.replies.position(|reply| reply.1) == none {
                     if d.host.inventory_changes.position(|change| change.player == session) != none or
@@ -47341,6 +47356,11 @@ impl Network {
         if let plan = grant {
             let original = anchor else return none
             if session != plan.player or not self.commit_grant(owner, call.plugin, original, plan) { return none }
+        }
+        if let (epoch, ticks) = pause_hold {
+            if result != none {
+                if let d = mut self.driver.value { d.host.set_pause_hold(owner, epoch, ticks) }
+            }
         }
         if not ore_settings.is_empty() and result != none {
             let job = OreJob { folder: self.access.server_folder(), plugin: call.plugin.copy(), locale: self.locale, entries: ore_settings }
@@ -69713,7 +69733,8 @@ impl Network {
         let outer_maps = self.levels[d].mining_maps
         // Nor does it ask plugins.
         let calls = if dry { self.levels[d].rule_calls.take() } else { none }
-        if dry { self.levels[d].mining_maps = true } else { self.lend_maps(d) }
+        var lent = false
+        if dry { self.levels[d].mining_maps = true } else { lent = self.maps_acquire(d) }
         let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLAYER, actor: event_source_of(con).uuid, by: String("minecraft:player") })
         let ready = if preview {
             if let part = preview_loot(f, mut self.levels[d], x, y, z, params) {
@@ -69728,30 +69749,18 @@ impl Network {
         }
         self.levels[d].end_cause(was)
         if dry { self.levels[d].rule_calls = calls }
-        if dry { self.levels[d].mining_maps = outer_maps } else { self.take_back_maps(d) }
+        if dry { self.levels[d].mining_maps = outer_maps } else { self.maps_release(d, lent) }
         self.after_loot(con, pending, ready)
         return ready
     }
 
-    // The world's maps lent to the level `d` while its loot's rolled, so it makes exploration
-    // maps (CAL-167): their index read, `getFreeMapId`'s first time, with the level's dimension
-    // and the biomes of `#water_on_map_outlines` a preview draws.
-    fn lend_maps(mut self, d: usize) {
-        let was_none = self.levels[d].map_loan == none
-        self.ready_map_index()
-        let maps = self.world.maps.copy()
-        let watery = self.cached_watery_biomes()
-        self.levels[d].map_loan = some(MapLoan { maps: maps, dimension: self.world.dims[d].id.to_string(), watery: watery.copy(), ids: self.lend_map_ids() })
-        if was_none {
-            self.map_loans_active += 1
-        }
-    }
-
-    // The world's maps moved to the level `d` for a part of its tick that may roll a container's
-    // loot of its own, as a hopper or a comparator reads it, or as an explosion, a piston, fire or
-    // a block's tick breaks it, so an exploration map is made there as vanilla's `ServerLevel`
-    // makes one wherever it rolls (CAL-899). Moved, not copied as `lend_maps` copies them, since
-    // a tick has several such parts: `maps_back` takes them back before the network goes on, at
+    // The world's maps moved to the level `d` while a container's loot is rolled in it, for
+    // a player who opens it, or in a part of its tick, as a hopper or a comparator reads it, or as
+    // an explosion, a piston, fire or a block's tick breaks it, so an exploration map is made there
+    // as vanilla's `ServerLevel` makes one wherever it rolls (CAL-167, CAL-899): their index read,
+    // `getFreeMapId`'s first time, with the level's dimension and the biomes of
+    // `#water_on_map_outlines` a preview draws. Moved, not copied, since each map's colors are 16 KB
+    // and a tick has several such parts: `maps_back` takes them back before the network goes on, at
     // the end of the part and wherever it stops for the network.
     fn maps_to(mut self, d: usize, watery: List<i32>) {
         if self.levels[d].map_loan != none {
@@ -69763,7 +69772,7 @@ impl Network {
     }
 
     // The maps `maps_to` moved to the level `d`, back with those it made, and the chunks its
-    // searches read, as `take_back_maps` takes them.
+    // searches read at `STRUCTURE_STARTS` read on the server's thread, `structure_reads_in` (CAL-526).
     fn maps_back(mut self, d: usize) {
         if let loan = self.levels[d].map_loan.take() {
             self.map_loans_active -= 1
@@ -69847,18 +69856,6 @@ impl Network {
     // The biomes of `#water_on_map_outlines`, which an exploration map's preview draws.
     fn watery_biomes(self) -> List<i32> {
         return self.biome_ids(Identifier { namespace: "minecraft", path: "water_on_map_outlines" }, true)
-    }
-
-    // The maps `lend_maps` lent the level `d`, back with those it made; then the chunks its
-    // searches read at `STRUCTURE_STARTS` read on the server's thread, `structure_reads_in`
-    // (CAL-526).
-    fn take_back_maps(mut self, d: usize) {
-        if let loan = self.levels[d].map_loan.take() {
-            self.map_loans_active -= 1
-            self.world.maps = loan.maps
-            self.give_back_map_ids(loan.ids)
-        }
-        self.structure_reads_in(d)
     }
 
     // `CriteriaTriggers.GENERATE_LOOT.trigger` for the player, the loot table `table` made into
@@ -142886,7 +142883,7 @@ impl Network {
         // dropped whole with it (CAL-710).
         if f.is_a(block, "ShulkerBoxBlock") {
             if instabuild {
-                if not preview { self.lend_maps(d) }
+                let lent = not preview and self.maps_acquire(d)
                 let ready = match self.levels[d].unpack_container_loot(f, x, y, z) {
                     ok => true,
                     err(thrown) => {
@@ -142894,7 +142891,7 @@ impl Network {
                         false
                     },
                 }
-                if not preview { self.take_back_maps(d) }
+                if not preview { self.maps_release(d, lent) }
                 if not ready {
                     return false
                 }

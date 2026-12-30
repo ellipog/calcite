@@ -1179,6 +1179,15 @@ Det `flags` i `live_explode_with_source` består av. Senere versjoner kan legge 
 | --- | --- | --- |
 | `include_source` | 1 | Eksplosjonen kan også skade og skyve bort kilden. Vanlige vern gjelder. |
 
+### PauseHold
+
+De to spesielle verdiene for `ticks` i `server_pause_hold`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `release` | 0 | Trekker tilbake denne pluginens forespørsel. |
+| `until_released` | 4294967295 | Gjelder til pluginen trekker den tilbake. |
+
 ### ProjectilePhase
 
 Hva spilleren skal gjøre med gjenstanden.

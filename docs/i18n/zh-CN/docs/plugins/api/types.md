@@ -1179,6 +1179,15 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | --- | --- | --- |
 | `include_source` | 1 | 爆炸也能伤害和击退来源实体。常规保护规则仍然生效。 |
 
+### PauseHold
+
+`server_pause_hold` 的 `ticks` 可用的两个特殊值。
+
+| 值 | 数字 | 含义 |
+| --- | --- | --- |
+| `release` | 0 | 撤销本插件的请求。 |
+| `until_released` | 4294967295 | 一直有效，直到插件撤销。 |
+
 ### ProjectilePhase
 
 玩家即将用物品执行的操作。

@@ -1179,6 +1179,15 @@ Do que os `flags` de `live_explode_with_source` são feitos. Versões posteriore
 | --- | --- | --- |
 | `include_source` | 1 | A explosão também pode ferir e empurrar a entidade de origem. Valem as proteções habituais. |
 
+### PauseHold
+
+Os dois valores especiais de `ticks` em `server_pause_hold`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `release` | 0 | Retira o pedido deste plugin. |
+| `until_released` | 4294967295 | Vale até o plugin retirar o pedido. |
+
 ### ProjectilePhase
 
 O que o jogador está prestes a fazer com o item.

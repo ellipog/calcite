@@ -42,7 +42,7 @@ import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE, EVENT_PHANTOM_SPAWN}
 import plugin.abi_v1.{PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
-import plugin.abi_v1.{CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
+import plugin.abi_v1.{CAP_PAUSE_HOLD, PAUSE_HOLD_RELEASE, PAUSE_HOLD_UNTIL_RELEASED, CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_CODE_OF_CONDUCT, EVENT_CONFIGURATION_CLICK, EVENT_CONNECTION_CONFIGURED, EVENT_COOKIE_ANSWER, EVENT_QUERY, EVENT_WHITELIST_CHANGE, EVENT_WHITELIST_TOGGLED}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_LOGIN_PROFILE, EVENT_PLAYER_ENTERING, EVENT_PLAYER_LOGIN, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
@@ -549,6 +549,9 @@ pub enum Notice {
     /// A plugin's game event, by both IDs, has a `notification` that does nothing, as the plugin is
     /// made for an API before `GAME_EVENT_PROFILES_MINOR`.
     IdleNotification(String, String)
+    /// A plugin keeps an empty server ticking from now on, for so many ticks or till it lets go.
+    PauseHeld(String, u32)
+    PauseReleased(String)
     /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
     /// claim.
     InvalidBlockRulesOverride
@@ -4520,6 +4523,9 @@ pub struct PluginHost {
     /// Whether a plugin that `follows` Paper is enabled, and the server's set to go by it (D2996). It's kept, as
     /// it's asked where every tick goes: `settle_follows` works it out as a plugin is loaded, disabled or reloaded.
     pub follows_paper: bool = false
+    // Load-order slots stay put. A replacement must ask for its own hold.
+    // The value is how many server ticks are left, or `PAUSE_HOLD_UNTIL_RELEASED`.
+    pause_holds: Map<usize, u32> = Map<usize, u32>()
     pub world_open_requests: List<OpenRequest> = []
     pub world_changes: List<(u64, WorldChange)> = []
     pub ban_changes: List<BanChange> = []
@@ -5624,6 +5630,9 @@ impl PluginHost {
         self.settle_follows()
         let last = self.plugins.len() - 1
         if ok_load { self.tell_unmarked(last) }
+        if ok_load and out.effects.pause_hold != none {
+            self.set_pause_hold(last, 0, out.effects.pause_hold!)
+        }
         return ok_load
     }
 
@@ -8231,8 +8240,41 @@ impl PluginHost {
         self.notices.push(Notice.Refused(id.copy(), Problem.MadePack(why.copy())))
     }
 
+    /// Whether a plugin is keeping an empty server ticking.
+    pub fn has_pause_hold(self) -> bool {
+        return not self.pause_holds.is_empty()
+    }
+
+    /// A command can lose its owner before its other changes commit.
+    pub fn set_pause_hold(mut self, i: usize, epoch: u64, ticks: u32) {
+        if i >= self.plugins.len() or self.plugins[i].reload_epoch != epoch { return }
+        if ticks != PAUSE_HOLD_RELEASE and self.plugins[i].enabled and not self.plugins[i].guard.disabled and
+            self.plugins[i].granted & (1u64 << CAP_PAUSE_HOLD) != 0 {
+            if self.pause_holds.get(i) == none { self.notices.push(Notice.PauseHeld(self.plugins[i].manifest.id.copy(), ticks)) }
+            self.pause_holds.insert(i, ticks)
+        } else {
+            self.end_pause_hold(i)
+        }
+    }
+
+    fn end_pause_hold(mut self, i: usize) {
+        if self.pause_holds.remove(i) != none { self.notices.push(Notice.PauseReleased(self.plugins[i].manifest.id.copy())) }
+    }
+
+    /// One server tick less for each hold with an end. The server calls this right after it has
+    /// decided whether to pause, so a hold of 1 keeps one tick going.
+    pub fn count_pause_holds(mut self) {
+        if self.pause_holds.is_empty() { return }
+        for i in 0..self.plugins.len() {
+            let left = self.pause_holds.get(i) ?? PAUSE_HOLD_UNTIL_RELEASED
+            if left == PAUSE_HOLD_UNTIL_RELEASED { continue }
+            if left <= 1 { self.end_pause_hold(i) } else { self.pause_holds.insert(i, left - 1) }
+        }
+    }
+
     // Disable only after callbacks have released the slot.
     fn disable_plugin(mut self, i: usize) {
+        self.end_pause_hold(i)
         if self.plugins[i].enabled {
             let change = if self.plugins[i].guard.budget_trip { PluginChange.Budget } else { PluginChange.Faults }
             self.queue_change(i, change)
@@ -9944,6 +9986,7 @@ impl PluginHost {
     pub fn shutdown(mut self) {
         self.running = false
         self.run_unloads(true)
+        self.pause_holds.clear()
         // Recording or replaying, what's not settled by the last tick stays out of the log, as
         // a replay settles nothing past its log's last tick (CAL-1689).
         if not self.settings.terrain_inputs { self.drain_terrain(true) }
@@ -11240,8 +11283,16 @@ impl PluginHost {
         }
         if not bound { return true }
         let scope = if f.follows == Follows.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
+        if scope == SCOPE_GLOBAL { self.bindings.pause_owner = some(u32.wrap(i)) }
         // One that runs once waits. One that repeats would lose a whole turn, which on Paper it never does.
         let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures, tick_limited: not overdue, again: f.period == 0, task_id: f.id)
+        self.bindings.pause_owner = none
+        if let ticks = out.effects.pause_hold {
+            if out.fault == none and out.status != none and out.code() >= 0 {
+                let epoch = self.plugins[i].reload_epoch
+                self.set_pause_hold(i, epoch, ticks)
+            }
+        }
         self.clear_region()
         return not self.out_of_time(i, out)
     }
@@ -13025,6 +13076,8 @@ impl PluginHost {
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
         self.settle_follows()
+        let epoch = self.plugins[i].reload_epoch
+        self.set_pause_hold(i, epoch, out.effects.pause_hold ?? PAUSE_HOLD_RELEASE)
         if let s = mut self.services { s.value.plugin_started(id, self.plugins[i].manifest.version) }
         self.reserve_loot(some(i))
         // The events the old version heard and the new one doesn't go as if no plugin heard them,

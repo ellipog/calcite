@@ -157,7 +157,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 
 ## 権限 {#capabilities}
 
-プラグインは `plugin.toml` で権限を要求します。既定では運営者が `plugins/capabilities.toml` で拒否していない権限が付与されますが、`ore_settings` は常にこのファイルで明示的に許可する必要があります。`require-trusted-plugins=true` の場合、要求時に付与される権限には他の操作は不要です。その他はこのファイルで明示的に許可するか、対象の権限が対応していれば `trusted-plugins` に登録します（D15、D2514）。
+プラグインは `plugin.toml` で権限を要求します。既定では運営者が `plugins/capabilities.toml` で拒否していない権限が付与されますが、`ore_settings` と `pause_hold` は常にこのファイルで明示的に許可する必要があります。`require-trusted-plugins=true` の場合、要求時に付与される権限には他の操作は不要です。その他はこのファイルで明示的に許可するか、対象の権限が対応していれば `trusted-plugins` に登録します（D15、D2514）。
 
 | 権限 | ビット | 要求で付与 | 許可する操作 |
 | --- | --- | --- | --- |
@@ -198,6 +198,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `web` | 32 | いいえ | 外部からのウェブリクエストを、それまで同じマシンからしか届かなかったプログラムに渡します。 |
 | `reserved_loot` | 33 | いいえ | ルートテーブルに応じて未開封のチェストと樽を予約します。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
 | `ore_settings` | 34 | いいえ | 次回起動時に使う `calcite.properties` の鉱石設定を 4 項目変更します。`require-trusted-plugins=false` でも、信頼済みのプラグインでも、所有者の明示的な許可が必要です。 |
+| `pause_hold` | 35 | いいえ | 無人のサーバーでティックを継続します。信頼されたプラグインでも所有者の明示的な許可が必要です。拒否が優先されます。 |
 
 ### 権限別インポート {#imports-by-capability}
 
@@ -239,6 +240,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `tcp_listen` | `async_tcp_listen` |
 | `web` | `web_route`, `web_url` |
 | `ore_settings` | `ore_setting` |
+| `pause_hold` | `server_pause_hold` |
 
 ## エクスポート {#exports}
 
