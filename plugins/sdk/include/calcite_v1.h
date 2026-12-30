@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 161u
-#define CALCITE_V1_ABI_VERSION 0x100a1u
-#define CALCITE_V1_FN_COUNT 562u
+#define CALCITE_V1_ABI_MINOR 162u
+#define CALCITE_V1_ABI_VERSION 0x100a2u
+#define CALCITE_V1_FN_COUNT 565u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2160,6 +2160,50 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1SoundOptions, seed) == 0, "CalciteV1S
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1SoundOptions, range) == 8, "CalciteV1SoundOptions.range is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1SoundOptions, flags) == 12, "CalciteV1SoundOptions.flags is at 12");
 
+/* Current projectile state. Unused fields are zero. Signed values are returned as stored, even for
+ * unusual counters.
+ */
+typedef struct CalciteV1LiveProjectile {
+    uint64_t owner_most;
+    uint64_t owner_least;
+    double base_damage;
+    int32_t grounded_ticks;
+    int32_t glow_ticks;
+    uint32_t family;
+    uint32_t flags;
+    int32_t pickup;
+    int32_t pierce;
+} CalciteV1LiveProjectile;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveProjectile) == 48, "CalciteV1LiveProjectile is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, owner_most) == 0, "CalciteV1LiveProjectile.owner_most is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, owner_least) == 8, "CalciteV1LiveProjectile.owner_least is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, base_damage) == 16, "CalciteV1LiveProjectile.base_damage is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, grounded_ticks) == 24, "CalciteV1LiveProjectile.grounded_ticks is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, glow_ticks) == 28, "CalciteV1LiveProjectile.glow_ticks is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, family) == 32, "CalciteV1LiveProjectile.family is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, flags) == 36, "CalciteV1LiveProjectile.flags is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, pickup) == 40, "CalciteV1LiveProjectile.pickup is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveProjectile, pierce) == 44, "CalciteV1LiveProjectile.pierce is at 44");
+
+/* Selected changes to an ordinary or spectral arrow. Unselected values are ignored. */
+typedef struct CalciteV1LiveArrowEdit {
+    double base_damage;
+    uint32_t fields;
+    int32_t pickup;
+    uint32_t critical;
+    int32_t pierce;
+    int32_t glow_ticks;
+    uint32_t reserved;
+} CalciteV1LiveArrowEdit;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveArrowEdit) == 32, "CalciteV1LiveArrowEdit is 32 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, base_damage) == 0, "CalciteV1LiveArrowEdit.base_damage is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, fields) == 8, "CalciteV1LiveArrowEdit.fields is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, pickup) == 12, "CalciteV1LiveArrowEdit.pickup is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, critical) == 16, "CalciteV1LiveArrowEdit.critical is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, pierce) == 20, "CalciteV1LiveArrowEdit.pierce is at 20");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, glow_ticks) == 24, "CalciteV1LiveArrowEdit.glow_ticks is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveArrowEdit, reserved) == 28, "CalciteV1LiveArrowEdit.reserved is at 28");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -2733,6 +2777,9 @@ typedef struct CalciteHostV1 {
     int32_t (*entity_active_item)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_active_item)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_actor_controls)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_projectile_state)(void* host, uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_arrow_edit)(void* host, uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+    int32_t (*live_projectile_can_hit)(void* host, uint64_t ctx, uint64_t projectile, uint64_t target);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5541,6 +5588,17 @@ CALCITE_V1_IMPORT("live_entity_active_item") int32_t calcite_v1_live_entity_acti
  * missing. Never requests chunks. (ID 561)
  */
 CALCITE_V1_IMPORT("live_actor_controls") int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Reads a projectile in the live instance without causing a hit or firing an event. (ID 562) */
+CALCITE_V1_IMPORT("live_projectile_state") int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+/* Validates the entire edit before changing the arrow in place. Returns true for a change and
+ * false for an equivalent edit. A later plugin failure cannot undo it. (ID 563)
+ */
+CALCITE_V1_IMPORT("live_arrow_edit") int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+/* Checks flight eligibility now, including owner, vehicle, team, previous contacts and dragon
+ * parts. Causes no hit and grants no permission. Range, protection and damage remain separate. (ID
+ * 564)
+ */
+CALCITE_V1_IMPORT("live_projectile_can_hit") int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

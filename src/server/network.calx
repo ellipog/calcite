@@ -6,6 +6,7 @@
 /// `ServerGamePacketListenerImpl` and `PlayerList` do, with players' chat as they handle it.
 module server.network
 
+import plugin.abi_v1.{LiveArrowEdit, LiveProjectile}
 import plugin.abi_v1.{EVENT_DRAGON_CLOUD, EVENT_SULFUR_CUBE_SWALLOW, EVENT_SULFUR_LAUNCH}
 import plugin.abi_v1.{EVENT_THROWN_EGG_HATCH, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE}
 import plugin.abi_v1.{CAP_MODDED_CLIENTS}
@@ -538,7 +539,8 @@ import world.pos.{BlockPos, ChunkPos}
 import world.spawn_area.{NATURAL_RADIUS, SpawnArea}
 import world.change_log.{CHANGE_ENTITY_PUT, CHANGE_ITEM_MADE, CHANGE_ITEM_TAKEN, ChangeCause, HeldView, ItemNote, held_changes, same_tag as same_data, slot_stack, slots_held, tag_bytes, whole_tag_bytes, with_slots}
 import world.edits.{COPY_BIOMES, COPY_ENTITIES, Copying, EDIT_ANY, EDIT_BYTES, EDIT_DONE, EDIT_RUNNING, EDIT_STOPPED, EditJob, EditRow, MAX_EDIT_RATE, MAX_UNDO_ROW, ROW_ADD, ROW_BIOME, ROW_BLOCK, ROW_BOX, ROW_LINE, ROW_MIX, ROW_REMOVE, ROW_SET, ROW_SLOTS, ROW_TURN, SlotEdit, Turn, put_slot, row_at, slots_in}
-import world.guards.{BLOCKS, ENTITIES, GuardMessage, GuardSet, Guards, ITEMS, Kinds, guard_bytes, guards_id}
+import world.world_causes.{cause_bit}
+import world.guards.{BLOCKS, ENTITIES, GuardBox, GuardMessage, GuardSet, Guards, ITEMS, Kinds, guard_bytes, guards_id}
 import world.world_causes.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_DROP, ACT_ENTER, ACT_FALL_HURT, ACT_HEAL, ACT_HUNGER, ACT_HURT_ANIMAL, ACT_HURT_MONSTER, ACT_LEAVE, ACT_MOB_HURT, ACT_MOB_SPAWN, ACT_MONSTER_SPAWN, ACT_OPEN, ACT_PICK_UP, ACT_PLACED_HURT, ACT_PLAYER_HURT, ACT_PVP, ACT_STEP, ACT_TRAMPLE, ACT_USE, ACT_USE_ENTITY, ACT_WARP, CAUSE_COMMAND, CAUSE_CREEPER, CAUSE_EXPLOSION, CAUSE_FALLING, CAUSE_FIREBALL, CAUSE_GROWTH, CAUSE_HOPPER, CAUSE_LIGHTNING, CAUSE_MOB, CAUSE_OTHER, CAUSE_PLAYER, CAUSE_PLUGIN, CAUSE_PORTAL, CAUSE_REDSTONE, CAUSE_TNT, CAUSE_WITHER, What, WhichBoxes}
 import plugin.abi_v1.{EVENT_EXPLOSION}
 import plugin.abi_v1.{ORB_SOURCE_BOTTLE, ORB_SOURCE_BREEDING, ORB_SOURCE_FISHING, ORB_SOURCE_TRADE}
@@ -190889,6 +190891,178 @@ fn ticking_server(net: Net) -> (Network, usize) {
 }
 
 @test
+fn live_projectiles_keep_history_and_validate_before_writing() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    var arrow = Arrow.fired(3, 71, 8.5, 64.0, 8.5, (-1i64, 0i64), stack_of("minecraft:arrow"), stack_of("minecraft:bow"))
+    arrow.body.vx = 11.0
+    arrow.body.vz = -3.5
+    arrow.life = 39
+    arrow.shake = 7
+    arrow.passed = some([15])
+    arrow.pierced = some([16])
+    arrow.shot = true
+    arrow.left_owner = true
+    arrow.data.clear_dirty()
+    let seed = arrow.body.random.raw_seed()
+    let uuid = arrow.body.uuid
+    var rows = server.take_entities(0)
+    rows.list.add_arrow(arrow)
+    server.put_entities(0, rows)
+    let shot = AbiHandle { raw: mob_handle(3) }
+    var initial = LiveProjectile {}
+    assert(server.on_live_projectile_state(shot, mut initial) == STATUS_OK)
+    assert(initial.family == 1 and initial.flags == 7 and initial.owner_most == u64.MAX and initial.owner_least == 0)
+    for bad in [
+        LiveArrowEdit {},
+        LiveArrowEdit { fields: 32 },
+        LiveArrowEdit { fields: 1, reserved: 1 },
+        LiveArrowEdit { fields: 1, pickup: -1 },
+        LiveArrowEdit { fields: 1, pickup: 3 },
+        LiveArrowEdit { fields: 3, pickup: 2, critical: 2 },
+        LiveArrowEdit { fields: 5, pickup: 2, pierce: -1 },
+        LiveArrowEdit { fields: 5, pickup: 2, pierce: 128 },
+        LiveArrowEdit { fields: 9, pickup: 2, base_damage: -1.0 },
+        LiveArrowEdit { fields: 9, pickup: 2, base_damage: 2147483648.0 },
+        LiveArrowEdit { fields: 9, pickup: 2, base_damage: f64.INFINITY },
+        LiveArrowEdit { fields: 9, pickup: 2, base_damage: f64.NAN },
+        LiveArrowEdit { fields: 31, pickup: 2, critical: 1, pierce: 4, glow_ticks: 10 },
+    ] {
+        assert(server.on_live_arrow_edit(shot, bad) == STATUS_BAD_ARGUMENT)
+        var check = LiveProjectile {}
+        assert(server.on_live_projectile_state(shot, mut check) == STATUS_OK and check == initial)
+    }
+    let patch = LiveArrowEdit { fields: 15, pickup: 2, critical: 1, pierce: 127, base_damage: f64(i32.MAX) }
+    var guards = Guards()
+    guards.set(String("wards"), GuardSet { boxes: [GuardBox { min_x: 0, min_y: 48, min_z: 0, max_x: 15, max_y: 80, max_z: 15, deny: cause_bit(CAUSE_PLUGIN) }] })
+    server.levels[0].set_guards(some(Shared(guards)))
+    assert(server.on_live_arrow_edit(shot, patch) == STATUS_CONFLICT)
+    server.levels[0].set_guards(none)
+    assert(server.on_live_arrow_edit(shot, LiveArrowEdit { fields: 1, pickup: initial.pickup, base_damage: f64.NAN }) == 0)
+    assert(not server.entities[0]!.value!.list.arrow(3).data.is_dirty())
+    assert(server.on_live_arrow_edit(shot, patch) == 1)
+    var changed = server.take_entities(0)
+    var result = changed.list.lend_arrow(3)!
+    assert(result.data.pack_dirty() != none)
+    assert(result.body.uuid == uuid and result.body.vx == 11.0 and result.body.vz == -3.5)
+    assert(result.body.random.raw_seed() == seed and result.owner == some((-1i64, 0i64)))
+    assert(result.life == 39 and result.shake == 7 and result.left_owner and result.shot)
+    assert(result.item == stack_of("minecraft:arrow") and result.weapon == some(stack_of("minecraft:bow")))
+    assert(result.passed == some([15]) and result.pierced == some([16]))
+    assert(result.crit() and result.pierce() == 127 and result.pickup == 2 and result.base_damage == f64(i32.MAX))
+    changed.list.give_back_arrow(result)
+    server.put_entities(0, changed)
+    assert(server.on_live_arrow_edit(shot, patch) == 0)
+    assert(not server.entities[0]!.value!.list.arrow(3).data.is_dirty())
+}
+
+@test
+fn live_projectiles_use_the_stored_family_and_the_current_target() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    var rows = server.take_entities(0)
+    let mob = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), ZOMBIE, 0, 7, 123, 8.5, 64.0, 8.5)
+    rows.list.add_mob(mob)
+    var returning = Arrow.thrown_trident(3, 55, 1.5, 64.0, 1.5, (0i64, 0i64), stack_of("minecraft:trident"), 3, false)
+    returning.dealt_damage = true
+    rows.list.add_arrow(returning)
+    rows.list.add_thrown(ThrownItem.snowball_thrown(4, 56, 1.5, 64.0, 1.5, (0i64, 0i64), stack_of("minecraft:snowball")))
+    rows.list.add_fireball(Fireball.dispensed(SMALL_FIREBALL, 5, 57, 1.5, 64.0, 1.5, 1.0, 0.0, 0.0))
+    rows.list.add_thrown(ThrownItem.hook_cast(6, 58, 1.5, 65.0, 1.5, 0.0f32, 0.0f32, (0i64, 0i64), 0, 0))
+    rows.list.add_arrow(Arrow.dispensed(8, 59, 1.5, 64.0, 1.5, stack_of("minecraft:spectral_arrow"), true))
+    server.put_entities(0, rows)
+    let target = AbiHandle { raw: mob_handle(7) }
+    for (i, family) in [(3, 3u32), (4, 4u32), (5, 5u32), (6, 4u32), (8, 2u32)] {
+        let entity = AbiHandle { raw: mob_handle(i) }
+        var state = LiveProjectile {}
+        assert(server.on_live_projectile_state(entity, mut state) == STATUS_OK and state.family == family)
+        assert((state.flags & 1 != 0) == (i != 5 and i != 8))
+        assert(state.owner_most == 0 and state.owner_least == 0)
+        if family >= 3 { assert(server.on_live_arrow_edit(entity, LiveArrowEdit { fields: 1 }) == STATUS_BAD_ARGUMENT) }
+        assert(server.on_live_projectile_can_hit(entity, target) == (if i == 3 { 0 } else { 1 }))
+        assert(server.on_live_projectile_can_hit(entity, entity) == 0)
+    }
+    let spectral = AbiHandle { raw: mob_handle(8) }
+    assert(server.on_live_arrow_edit(spectral, LiveArrowEdit { fields: 17, pickup: 0, glow_ticks: -1 }) == STATUS_BAD_ARGUMENT)
+    assert(server.on_live_arrow_edit(spectral, LiveArrowEdit { fields: 17, pickup: 0, glow_ticks: 0 }) == 1)
+    var changed = server.take_entities(0)
+    var hook = changed.list.lend_thrown(6)!
+    hook.set_hooked(some(7))
+    changed.list.give_back_thrown(hook)
+    changed.list.arrow_passes(8, 7, false)
+    server.put_entities(0, changed)
+    assert(server.on_live_projectile_can_hit(AbiHandle { raw: mob_handle(6) }, target) == 0)
+    assert(server.on_live_projectile_can_hit(spectral, target) == 0)
+    assert(server.on_live_projectile_can_hit(spectral, AbiHandle { raw: 0 }) == STATUS_BAD_HANDLE)
+    assert(server.on_live_projectile_can_hit(spectral, AbiHandle { raw: mob_handle(9999) }) == STATUS_STALE_HANDLE)
+}
+
+@test
+fn live_projectiles_follow_team_and_player_changes() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    server.put_conn(slot, c)
+    let (second, at) = ticking_server(net)
+    var other = second
+    var player = other.take_conn(at)!
+    player.profile = some(GameProfile { id: Uuid.new(3, 4), name: "Alex", properties: [] })
+    player.player.entity_id = 3
+    var serial = 0u64
+    let target = AbiHandle { raw: player_handle(mut player.player, mut serial) }
+    let viewing = server.connections.len()
+    server.connections.push(some(Box(some(player))))
+    server.set_entity_slot(3, viewing)
+    var rows = server.take_entities(0)
+    var a = Arrow.fired(4, 11, 1.5, 64.0, 1.5, (1i64, 2i64), stack_of("minecraft:arrow"), stack_of("minecraft:bow"))
+    a.left_owner = true
+    rows.list.add_arrow(a)
+    server.put_entities(0, rows)
+    let shot = AbiHandle { raw: mob_handle(4) }
+    let facts = server.block_facts(0)!
+    for phase in 0..5 {
+        if phase == 1 {
+            var off = server.take_entities(0)
+            off.list.pvp = false
+            server.put_entities(0, off)
+        }
+        if phase == 2 {
+            var on = server.take_entities(0)
+            on.list.pvp = true
+            server.put_entities(0, on)
+            server.world.scoreboard.add_team("red")
+            _ = server.world.scoreboard.join_team("Steve", "red")
+            _ = server.world.scoreboard.join_team("Alex", "red")
+            var team = server.world.scoreboard.team_called("red")!
+            team.friendly_fire = false
+            server.world.scoreboard.change_team(team)
+        }
+        if phase == 3 { _ = server.world.scoreboard.leave_team("Alex") }
+        if phase == 4 {
+            var watching = server.take_conn(viewing)!
+            watching.player.mode = GameType.Spectator
+            server.put_conn(viewing, watching)
+        }
+        let all = server.level_followers(0, facts)
+        let should = phase == 0 or phase == 3
+        assert((server.entities[0]!.value!.list.projectile_meets(4, 3, all) != none) == should)
+        assert(server.on_live_projectile_can_hit(shot, target) == (if should { 1 } else { 0 }))
+        // A player's attack takes the facts out while a plugin hears of the drops.
+        let lent = server.living_facts.copy()!
+        server.kept_living_facts = some(Shared(lent.copy()))
+        server.living_facts = none
+        assert(server.on_live_projectile_can_hit(shot, target) == (if should { 1 } else { 0 }))
+        server.living_facts = some(lent)
+    }
+}
+
+@test
 fn hidden_swing_still_spends_attack_strength() {
     let net = Net.new()!
     let (network, slot) = ticking_server(net)
@@ -196384,6 +196558,27 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_projectile_state(mut self, ctx: CtxToken, projectile: AbiHandle, out: mut LiveProjectile) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_projectile_state(projectile, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_arrow_edit(mut self, ctx: CtxToken, projectile: AbiHandle, patch: LiveArrowEdit) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_arrow_edit(projectile, patch)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_projectile_can_hit(mut self, ctx: CtxToken, projectile: AbiHandle, target: AbiHandle) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_projectile_can_hit(projectile, target)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_raider(mut self, ctx: CtxToken, entity: AbiHandle, out: mut LiveRaider) -> i32 {
         let n = unsafe { network_at(self.at) }
         let status = n.value.on_live_raider(entity, mut out)
@@ -199839,6 +200034,82 @@ impl Network {
         }
         out = LiveRaider { world: self.plugin_world_handle(d), raid: member ?? 0, wave: if member == none { 0 } else { wave }, raid_status: status, leader: if leads { 1 } else { 0 }, active: if active { 1 } else { 0 }, can_join: if allowed { 1 } else { 0 } }
         return STATUS_OK
+    }
+
+    fn live_shot(self, projectile: AbiHandle) -> (usize, i32) ! i32 {
+        if not projectile.is(HANDLE_ENTITY) { fail STATUS_BAD_HANDLE }
+        let found = self.live_find(projectile.raw) else fail STATUS_STALE_HANDLE
+        let LiveFound.Mob(d, id) = found else fail STATUS_BAD_ARGUMENT
+        let held = self.entities[d] else fail STATUS_STALE_HANDLE
+        let es = held.value else fail STATUS_STALE_HANDLE
+        if es.list.remote_entity(id) { fail STATUS_OUT_OF_REGION }
+        if es.list.live_place(id) == none { fail STATUS_STALE_HANDLE }
+        return (d, id)
+    }
+
+    fn on_live_projectile_state(self, projectile: AbiHandle, out: mut LiveProjectile) -> i32 {
+        let (d, id) = match self.live_shot(projectile) { ok(v) => v, err(e) => return e }
+        let state = self.entities[d]!.value!.list.live_projectile(id) else return STATUS_BAD_ARGUMENT
+        out = state
+        return STATUS_OK
+    }
+
+    fn on_live_arrow_edit(mut self, projectile: AbiHandle, patch: LiveArrowEdit) -> i32 {
+        let (d, id) = match self.live_shot(projectile) { ok(v) => v, err(e) => return e }
+        if self.entities[d]!.value!.list.hit_waits() or self.live_kept(d, id) { return STATUS_CONFLICT }
+        let held = mut self.entities[d] else return STATUS_STALE_HANDLE
+        let es = mut held.value else return STATUS_STALE_HANDLE
+        let changed = es.list.edit_live_arrow(id, patch) else return STATUS_BAD_ARGUMENT
+        return if changed { 1 } else { 0 }
+    }
+
+    // projectile_meets only asks about the named target and its shooter's
+    // relationship to it. Keep the same follower views as plugin_contact,
+    // without building and sorting a list of everyone else in the world.
+    fn on_live_projectile_can_hit(self, projectile: AbiHandle, target: AbiHandle) -> i32 {
+        if not target.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+        let (d, id) = match self.live_shot(projectile) { ok(v) => v, err(e) => return e }
+        let held = self.entities[d] else return STATUS_STALE_HANDLE
+        let es = held.value else return STATUS_STALE_HANDLE
+        let (shot, owner) = es.list.projectile_owner(id)
+        if not shot { return STATUS_BAD_ARGUMENT }
+        if es.list.hit_waits() { return STATUS_CONFLICT }
+        let found = self.live_find_part(target.raw) else return STATUS_STALE_HANDLE
+        var target_slot: usize? = none
+        let named = match found {
+            LiveFound.Mob(world, other) => {
+                if world != d { return STATUS_OUT_OF_REGION }
+                let root = if let (parent, _) = es.list.part_of(other) { parent } else { other }
+                if es.list.remote_entity(root) { return STATUS_OUT_OF_REGION }
+                if es.list.live_place(root) == none { return STATUS_STALE_HANDLE }
+                if self.plugin_entity_ticked_by(d, other) == none { return 0 }
+                other
+            },
+            LiveFound.Player(slot) => {
+                let connected = self.connections[slot] else return STATUS_STALE_HANDLE
+                let c = connected.value else return STATUS_STALE_HANDLE
+                if c.player.dim != d { return STATUS_OUT_OF_REGION }
+                if self.live_leaving != 0 and self.live_leaving == plugin_player(c) { return STATUS_STALE_HANDLE }
+                // Another region's player may have moved on from what this region's projectiles see.
+                if es.list.remote_player(c.player.entity_id) != none { return STATUS_OUT_OF_REGION }
+                if c.player.waiting_for_respawn or c.player.mode == GameType.Spectator or not player_alive(c) { return 0 }
+                target_slot = some(slot)
+                c.player.entity_id
+            },
+        }
+        var players = List<Follower>()
+        let shooter = if let who = owner { self.slot_of_uuid(d, who) } else { none }
+        if target_slot != none or shooter != none {
+            let shared = self.levels[d].shared_env() else return STATUS_CONFLICT
+            let Env { facts: f, .. } = shared.value
+            // Lent out as a player's attack kills a mob, whose drops a plugin hears of meanwhile.
+            let lf = self.living_facts.copy() ?? (if let kept = self.kept_living_facts { some(kept.value.copy()) } else { none }) else return STATUS_CONFLICT
+            if let slot = target_slot { players.push(self.follower_of(self.connections[slot]!.value!, lf, f)) }
+            if shooter != target_slot {
+                if let slot = shooter { players.push(self.follower_of(self.connections[slot]!.value!, lf, f)) }
+            }
+        }
+        return if es.list.projectile_meets(id, named, players) != none { 1 } else { 0 }
     }
 
     fn on_live_raider(self, entity: AbiHandle, out: mut LiveRaider) -> i32 {

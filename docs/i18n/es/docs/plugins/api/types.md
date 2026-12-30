@@ -2083,3 +2083,33 @@ Ajustes opcionales de variante, codificación y alcance del sonido. Deja en cero
 | `seed` | `i64` | 0 | Con el bit 1, usa esta semilla, incluso si vale cero, sin consumir la secuencia aleatoria del mundo. |
 | `range` | `f32` | 8 | Con el bit 4, radio finito y no negativo en bloques. Requiere el bit 2. |
 | `flags` | `u32` | 12 | Bits de `SoundFlag`: 1 para la semilla, 2 para enviar la definición completa incluso con un ID conocido y 4 para un alcance fijo. Los demás bits no son válidos. |
+
+### LiveProjectile
+
+Estado actual del proyectil. Los campos sin uso valen cero. Los valores con signo se devuelven tal como están guardados, incluso los contadores inusuales. 48 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | 64 bits superiores del UUID del dueño. `flags & 1` indica que hay dueño incluso si el UUID es todo ceros. |
+| `owner_least` | `u64` | 8 | 64 bits inferiores del UUID del dueño. |
+| `base_damage` | `f64` | 16 | Daño base de flechas normales y espectrales. |
+| `grounded_ticks` | `i32` | 24 | Contador de desaparición de las flechas y los tridentes clavados. Puede reiniciarse y no mide la edad. |
+| `glow_ticks` | `i32` | 28 | Duración del brillo de una flecha espectral en ticks. |
+| `family` | `u32` | 32 | 1 flecha, 2 flecha espectral, 3 tridente, 4 objeto lanzado (incluidos anzuelos y cohetes), 5 bola de fuego (incluidas balas). Las versiones posteriores pueden añadir familias. |
+| `flags` | `u32` | 36 | 1 tiene dueño, 2 se alejó del dueño, 4 disparado, 8 clavado (flechas y tridentes), 16 crítico (solo flechas). |
+| `pickup` | `i32` | 40 | Recogida de flechas y tridentes. 0 nunca, 1 permitida, 2 solo en creativo. |
+| `pierce` | `i32` | 44 | Nivel de perforación de flechas normales y espectrales. |
+
+### LiveArrowEdit
+
+Cambios seleccionados en una flecha normal o espectral. Los valores sin seleccionar se ignoran. 32 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Valor finito entre 0 y 2147483647, ambos incluidos. |
+| `fields` | `u32` | 8 | Combina 1 recogida, 2 crítico, 4 perforación, 8 daño base y 16 duración del brillo. Selecciona al menos uno y no actives otros bits. |
+| `pickup` | `i32` | 12 | 0 nunca, 1 permitida, 2 solo en creativo. |
+| `critical` | `u32` | 16 | 0 desactivado, 1 activado. |
+| `pierce` | `i32` | 20 | Nivel de perforación de 0 a 127. |
+| `glow_ticks` | `i32` | 24 | Duración en ticks mayor o igual que cero, solo en flechas espectrales. |
+| `reserved` | `u32` | 28 | Debe valer cero aunque se ignoren otros campos. |

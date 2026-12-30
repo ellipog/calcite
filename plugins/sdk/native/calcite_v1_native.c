@@ -4536,4 +4536,28 @@ int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* o
     return t->live_actor_controls(t->host, ctx, entity, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 562u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_projectile_state) + sizeof(t->live_projectile_state) || t->live_projectile_state == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_projectile_state(t->host, ctx, projectile, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 563u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_arrow_edit) + sizeof(t->live_arrow_edit) || t->live_arrow_edit == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_arrow_edit(t->host, ctx, projectile, patch_ptr, patch_len);
+}
+
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 564u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_projectile_can_hit) + sizeof(t->live_projectile_can_hit) || t->live_projectile_can_hit == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_projectile_can_hit(t->host, ctx, projectile, target);
+}
+
 #endif

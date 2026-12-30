@@ -3247,3 +3247,59 @@ int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* o
 | `entity` | [`handle:entity`](README.md#handles) | Gracz, żywy mob lub stojak na zbroję. |
 
 Wynik: `bytes`. Bezimienny znacznik NBT typu Compound o rozmiarze do 1024 bajtów. `horizontal_collision`, `vertical_collision` i opcjonalne pole `climbing` mają typ Byte (0 lub 1). Gracze mają `input_flags` (Int, 0–127). Moby i stojaki na zbroję mają `body_yaw`, `sideways`, `upward`, `forward` (Float) i `jumping` (Byte, 0 lub 1).
+
+## live_projectile_state
+
+Odczytuje pocisk w instancji live bez wywoływania trafienia ani zdarzenia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 562 | 1.162 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Lokalny pocisk. |
+
+Wynik: [`layout:LiveProjectile`](types.md#liveprojectile). Migawka rodziny, właściciela, flag i odpowiednich pól.
+
+## live_arrow_edit
+
+Sprawdza wszystkie zmiany przed bezpośrednią aktualizacją strzały. Zwraca true po zmianie, a false przy równoważnych wartościach. Późniejszy błąd wtyczki nie cofa zmiany.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 563 | 1.162 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Lokalna strzała zwykła lub widmowa. |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | Pola do zmiany. Wstrzymanie obsługi kontaktu daje `conflict`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_projectile_can_hit
+
+Sprawdza, czy lecący pocisk może teraz trafić. Uwzględnia właściciela, pojazd, drużynę, wcześniejsze kontakty i części smoka. Nie powoduje trafienia ani nie nadaje uprawnień. Zasięg, ochrona i obrażenia podlegają osobnej ocenie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 564 | 1.162 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Lokalny pocisk. |
+| `target` | [`handle:entity`](README.md#handles) | Kandydat na cel w tym samym świecie. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

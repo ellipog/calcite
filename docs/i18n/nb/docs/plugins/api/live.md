@@ -3247,3 +3247,59 @@ int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* o
 | `entity` | [`handle:entity`](README.md#handles) | En spiller, en levende mob eller et rustningsstativ. |
 
 Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1024 byte. `horizontal_collision`, `vertical_collision` og det valgfrie feltet `climbing` er av typen Byte (0 eller 1). Spillere har `input_flags` (Int, 0–127). Mobber og rustningsstativer har `body_yaw`, `sideways`, `upward`, `forward` (Float) og `jumping` (Byte, 0 eller 1).
+
+## live_projectile_state
+
+Leser et prosjektil i live-instansen uten å forårsake treff eller utløse hendelser.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 562 | 1.162 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Det lokale prosjektilet. |
+
+Resultat: [`layout:LiveProjectile`](types.md#liveprojectile). Et øyeblikksbilde av familie, eier, flagg og aktuelle felt.
+
+## live_arrow_edit
+
+Validerer hele endringen før pila oppdateres direkte. Returnerer true ved endring og false ved like verdier. En senere feil i programtillegget gjør ikke om endringen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 563 | 1.162 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | En lokal vanlig pil eller spektralpil. |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | Feltene som skal endres. En kontakt som er satt på pause, gir `conflict`. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_projectile_can_hit
+
+Sjekker om prosjektilet kan treffe nå mens det flyr. Eier, kjøretøy, lag, tidligere kontakter og dragedeler tas med. Kallet utløser ingen treff og gir ingen tillatelser. Rekkevidde, beskyttelse og skade vurderes separat.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 564 | 1.162 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Det lokale prosjektilet. |
+| `target` | [`handle:entity`](README.md#handles) | Den aktuelle målentiteten i samme verden. |
+
+Returnerer 1 for ja og 0 for nei.

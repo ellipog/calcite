@@ -2083,3 +2083,33 @@ Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända 
 | `seed` | `i64` | 0 | Med bit 1 används detta frö, även noll, utan att förbruka ett slumptal från världen. |
 | `range` | `f32` | 8 | Med bit 4 en ändlig, icke-negativ radie i block. Kräver bit 2. |
 | `flags` | `u32` | 12 | Bitar från `SoundFlag`: 1 för frö, 2 för att skicka hela definitionen även för ett känt ID och 4 för fast räckvidd. Övriga bitar är ogiltiga. |
+
+### LiveProjectile
+
+Projektilens aktuella tillstånd. Oanvända fält är noll. Värden med tecken läses som de är lagrade, även ovanliga räknarvärden. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | De högsta 64 bitarna i ägarens UUID. `flags & 1` anger att ägaren finns även om alla bitar i UUID-värdet är noll. |
+| `owner_least` | `u64` | 8 | De lägsta 64 bitarna i ägarens UUID. |
+| `base_damage` | `f64` | 16 | Grundskada för vanliga pilar och spektralpilar. |
+| `grounded_ticks` | `i32` | 24 | Räknare för när fastsittande pilar och treuddar försvinner. Den kan nollställas och mäter inte åldern. |
+| `glow_ticks` | `i32` | 28 | Hur många tick en spektralpil får målet att glöda. |
+| `family` | `u32` | 32 | 1 pil, 2 spektralpil, 3 treudd, 4 kastat föremål (även fiskekrokar och raketer), 5 eldklot (även shulkerkulor). Senare versioner kan lägga till familjer. |
+| `flags` | `u32` | 36 | 1 har ägare, 2 har lämnat ägaren, 4 avfyrad, 8 sitter fast (pilar och treuddar), 16 kritisk (bara pilar). |
+| `pickup` | `i32` | 40 | Upplockning av pilar och treuddar. 0 aldrig, 1 tillåten, 2 bara i kreativt läge. |
+| `pierce` | `i32` | 44 | Genomträngningsnivå för vanliga pilar och spektralpilar. |
+
+### LiveArrowEdit
+
+Valda ändringar av en vanlig pil eller spektralpil. Värden som inte valts ignoreras. 32 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Ändligt värde från och med 0 till och med 2147483647. |
+| `fields` | `u32` | 8 | Kombinera 1 upplockning, 2 kritisk, 4 genomträngning, 8 grundskada och 16 glödtid. Välj minst ett fält och inga andra bitar. |
+| `pickup` | `i32` | 12 | 0 aldrig, 1 tillåten, 2 bara i kreativt läge. |
+| `critical` | `u32` | 16 | 0 av, 1 på. |
+| `pierce` | `i32` | 20 | Genomträngningsnivå från 0 till 127. |
+| `glow_ticks` | `i32` | 24 | Minst 0 tick, bara för spektralpilar. |
+| `reserved` | `u32` | 28 | Måste vara noll även när andra fält ignoreras. |

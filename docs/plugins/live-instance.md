@@ -355,6 +355,7 @@ Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on th
 | `live_entity_by_uuid`, `live_entity_numbered` | Find one by UUID, or by the network ID a client's packet names. |
 | `live_player_hook`, `live_hook_pull` | Find the player's hook, then pull on the line without reeling in. A pull with nothing hooked returns false. |
 | `live_hook_retrieve` | Reel in that cast with the rod in hand 0 or 1. This handles the catch and returns the durability cost. Apply any wear yourself. It can never cast another line. It plays no sound. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Read a projectile, edit an arrow in place or check a possible target. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
@@ -427,6 +428,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 Handles stay valid while the entity is in its world. One that goes to another world is another entity with another handle there, which `live_entity_level` gives. Players keep theirs. Once an entity is gone, `live_entity` gives `not_found` and `live_entity_get` gives `stale_handle`. That's no error, just something to check each time.
 
 `entity_dismount` lets the plugin put a rider down: answer a `Vec3`, or nothing for the server's place. `entity_seen` comes only for entities whose `live_entity_spawn_data` asked for it with `when_seen`, and is answered with the payload for that player. Clients are sent an entity of the plugin's types only after its `entity_load`, so what's set there reaches them in time, for one `/summon` added too.
+
+### Projectiles
+
+Use `calcite.projectiles` in a native instance with `live`. `ProjectileState.read` gives you the family, optional owner UUID and flight flags. A family that a later server adds comes as `Other` with its number. An owner UUID can be all zeros. Fields that do not apply are `none`. Signed counters keep their stored values. On arrows and tridents, `grounded_ticks` counts toward despawning and can reset.
+
+This example raises a spectral arrow’s glow duration to 120 ticks if the target is eligible now. The change stays with the arrow even if it hits something else.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` checks the owner, vehicle, team, previous contacts and dragon parts. It triggers no hit or event and grants no permission. Range, protection and damage are separate checks. `projectile_hit_entity` still queues a hit request.
+
+Use `ArrowEdit` on ordinary and spectral arrows. Set at least one field. `pickup` takes 0 (never), 1 (allowed) or 2 (creative only). `critical` is a boolean, `pierce` runs from 0 to 127 and `base_damage` must be finite and between 0 and 2147483647 inclusive. Only spectral arrows accept `glow_ticks`, at least 0.
+
+`apply` validates the whole edit and preserves motion and contact history. It returns true for a change and false for equivalent values. A later plugin error leaves the change in place. An invalid handle gives `bad_handle`, a missing entity `stale_handle`, a remote entity or another world `out_of_region`, a wrong kind or invalid edit `bad_argument` and a paused contact `conflict`.
 
 ## Players
 

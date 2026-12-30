@@ -355,6 +355,7 @@ Use `edit` (`live_spawner_edit`) ou `edit_cart` (`live_cart_spawner_edit`) no me
 | `live_entity_by_uuid`, `live_entity_numbered` | Encontram uma pelo UUID, ou pelo ID de rede que o pacote de um cliente cita. |
 | `live_player_hook`, `live_hook_pull` | Encontre o anzol do jogador e puxe a linha sem recolhê-la. Sem captura, o resultado é false. |
 | `live_hook_retrieve` | Recolha a linha com a vara na mão 0 ou 1. A chamada processa a captura e retorna o custo de durabilidade. Aplique o desgaste se quiser. A chamada nunca lança outra linha. Ela não toca nenhum som. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Lê um projétil, altera a própria flecha ou verifica um possível alvo. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Adicionam uma, soltam uma pilha, removem uma. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Colocam-na em um lugar, movem-na até onde os blocos deixam, definem a velocidade dela, levam-na para outro mundo. |
 | `live_entity_set` | Define um número dela, por um `LIVE_FIELD_*`: vida em meios corações, fogo em ticks, distância de queda em blocos e assim por diante. |
@@ -427,6 +428,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que vai para outro mundo é outra entidade com outro handle lá, que `live_entity_level` dá. Os jogadores mantêm o deles. Quando uma entidade some, `live_entity` retorna `not_found` e `live_entity_get` retorna `stale_handle`. Isso não é um erro, só algo a verificar toda vez.
 
 `entity_dismount` deixa o plugin escolher onde colocar quem desmonta: responda um `Vec3`, ou nada para o lugar do servidor. `entity_seen` só vem para entidades cujo `live_entity_spawn_data` pediu isso com `when_seen`, e é respondido com o payload para aquele jogador. Os clientes só recebem uma entidade dos tipos do plugin depois do `entity_load` dela, então o que é definido ali chega a eles a tempo, também para uma que `/summon` adicionou.
+
+### Projéteis {#projectiles}
+
+Use `calcite.projectiles` em uma instância nativa com a permissão `live`. `ProjectileState.read` retorna a família, o UUID opcional do dono e os indicadores de voo. Uma família que um servidor posterior adicionar vem como `Other` com o número dela. O UUID do dono pode ser todo zero. Campos que não se aplicam valem `none`. Contadores com sinal mantêm os valores armazenados. Em flechas e tridentes, `grounded_ticks` conta os ticks para o desaparecimento e pode ser reiniciado.
+
+Este exemplo aumenta para 120 ticks a duração do brilho de uma flecha espectral se ela puder atingir o alvo agora. A mudança continua valendo para a flecha mesmo que ela acabe atingindo outro alvo.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` verifica o dono, o veículo, a equipe, os contatos anteriores e as partes do dragão. Não causa impactos, dispara eventos nem concede permissões. Alcance, proteção e dano são verificados à parte. `projectile_hit_entity` continua colocando o pedido de impacto na fila.
+
+Use `ArrowEdit` em flechas comuns e espectrais. Defina pelo menos um campo. `pickup` aceita 0 (nunca), 1 (permitida) ou 2 (só no criativo). `critical` é um booleano, `pierce` vai de 0 a 127 e `base_damage` deve ser finito e estar entre 0 e 2147483647, inclusive. Só flechas espectrais aceitam `glow_ticks`, com valor mínimo de 0.
+
+`apply` valida todas as alterações e preserva o movimento e o histórico de contatos. Retorna true se algo mudar e false para valores equivalentes. Uma falha posterior do plugin não desfaz a alteração. Um identificador inválido gera `bad_handle`, uma entidade que não existe mais gera `stale_handle` e uma entidade remota ou de outro mundo gera `out_of_region`. Um tipo ou alteração inválida gera `bad_argument` e um contato em pausa gera `conflict`.
 
 ## Jogadores {#players}
 

@@ -355,6 +355,7 @@ Bruk `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`) p
 | `live_entity_by_uuid`, `live_entity_numbered` | Finner en etter UUID, eller etter nettverks-ID-en i en pakke fra en klient. |
 | `live_player_hook`, `live_hook_pull` | Finn spillerens krok og dra i snøret uten å sveive inn. Tom krok gir false. |
 | `live_hook_retrieve` | Sveiv inn kastet med stanga i hånd 0 eller 1. Kallet håndterer fangsten og gir kostnaden i holdbarhet. Legg til eventuell slitasje selv. Det kaster aldri ut på nytt. Det spiller ingen lyd. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Les et prosjektil, endre pila direkte eller sjekk et mulig mål. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Legger til en, slipper en stabel, fjerner en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Setter den et sted, flytter den så langt blokkene lar den, setter farten, tar den med til en annen verden. |
 | `live_entity_set` | Setter ett tall for den, etter en `LIVE_FIELD_*`: helse i halve hjerter, brann i tick, falldistanse i blokker og så videre. |
@@ -427,6 +428,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en annen verden, er en annen entitet med et annet handle der, som `live_entity_level` gir. Spillere beholder sitt. Når en entitet er borte, gir `live_entity` resultatet `not_found` og `live_entity_get` gir `stale_handle`. Det er ingen feil, bare noe du må sjekke hver gang.
 
 `entity_dismount` lar pluginen sette ned en rytter: svar med en `Vec3`, eller ingenting for serverens sted. `entity_seen` kommer bare for entiteter der `live_entity_spawn_data` ba om det med `when_seen`, og besvares med payloaden til den spilleren. Klienter får først tilsendt en entitet av pluginens typer etter `entity_load`, så det som settes der, når dem i tide, også for en som `/summon` la til.
+
+### Prosjektiler {#projectiles}
+
+Bruk `calcite.projectiles` i en native instans med tillatelsen `live`. `ProjectileState.read` gir familien, eierens UUID hvis den finnes, og flaggene for flyging. En familie som en senere server legger til, kommer som `Other` med nummeret sitt. Alle bitene i eierens UUID kan være null. Felt som ikke gjelder, gir `none`. Tellere med fortegn beholder de lagrede verdiene. For piler og treforker avgjør `grounded_ticks` når de forsvinner. Telleren kan nullstilles.
+
+Eksemplet øker glødetiden for en spektralpil til 120 ticks hvis den kan treffe målet nå. Endringen følger pila selv om den treffer et annet mål.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` sjekker eier, kjøretøy, lag, tidligere kontakter og dragedeler. Kallet utløser ingen treff eller hendelser og gir ingen tillatelser. Rekkevidde, beskyttelse og skade vurderes separat. `projectile_hit_entity` legger fortsatt en forespørsel om treff i kø.
+
+Bruk `ArrowEdit` på vanlige piler og spektralpiler. Angi minst ett felt. `pickup` tar 0 (aldri), 1 (tillatt) eller 2 (bare i kreativ modus). `critical` er en boolsk verdi, `pierce` går fra 0 til 127 og `base_damage` må være et endelig tall fra og med 0 til og med 2147483647. Bare spektralpiler godtar `glow_ticks`, med minst 0 ticks.
+
+`apply` validerer hele endringen og bevarer bevegelse og kontakthistorikk. Den returnerer true ved endring og false ved like verdier. En senere feil i pluginen gjør ikke om endringen. Et ugyldig håndtak gir `bad_handle`, en entitet som er borte gir `stale_handle` og en ekstern entitet eller en i en annen verden gir `out_of_region`. Feil type eller ugyldig endring gir `bad_argument` og en kontakt på pause gir `conflict`.
 
 ## Spillere {#players}
 

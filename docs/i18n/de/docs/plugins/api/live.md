@@ -3247,3 +3247,59 @@ int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* o
 | `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, ein lebender Mob oder ein Rüstungsständer. |
 
 Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit höchstens 1024 Byte. `horizontal_collision`, `vertical_collision` und das optionale Feld `climbing` haben den Typ Byte (0 oder 1). Spieler haben `input_flags` (Int, 0–127). Mobs und Rüstungsständer haben `body_yaw`, `sideways`, `upward`, `forward` (Float) und `jumping` (Byte, 0 oder 1).
+
+## live_projectile_state
+
+Liest ein Projektil in der Live-Instanz, ohne einen Treffer oder ein Ereignis auszulösen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 562 | 1.162 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Das lokale Projektil. |
+
+Ergebnis: [`layout:LiveProjectile`](types.md#liveprojectile). Eine Momentaufnahme von Familie, Besitzer, Flags und zutreffenden Feldern.
+
+## live_arrow_edit
+
+Prüft alle Änderungen, bevor der Pfeil direkt aktualisiert wird. Gibt bei Änderungen true und bei gleichwertigen Werten false zurück. Ein späterer Pluginfehler macht die Änderung nicht rückgängig.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 563 | 1.162 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Ein lokaler normaler Pfeil oder Spektralpfeil. |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | Die zu ändernden Felder. Bei pausierter Kontaktverarbeitung wird `conflict` gemeldet. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_projectile_can_hit
+
+Prüft unter Berücksichtigung von Besitzer, Fahrzeug, Team, bisherigen Kontakten und Drachenteilen, ob das fliegende Projektil jetzt treffen kann. Löst keinen Treffer aus und erteilt keine Berechtigung. Reichweite, Schutz und Schaden werden gesondert geprüft.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 564 | 1.162 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Das lokale Projektil. |
+| `target` | [`handle:entity`](README.md#handles) | Die mögliche Zielentität in derselben Welt. |
+
+Gibt 1 für ja und 0 für nein zurück.

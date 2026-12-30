@@ -355,6 +355,7 @@ Aplica `edit` (`live_spawner_edit`) o `edit_cart` (`live_cart_spawner_edit`) al 
 | `live_entity_by_uuid`, `live_entity_numbered` | Encuentran una por su UUID, o por el ID de red que nombra el paquete de un cliente. |
 | `live_player_hook`, `live_hook_pull` | Busca el anzuelo del jugador y tira del sedal sin recogerlo. Si no hay captura, devuelve false. |
 | `live_hook_retrieve` | Recoge este lance con la caña de la mano 0 o 1. La llamada procesa la captura y devuelve el coste en durabilidad. Aplica tú el desgaste si hace falta. Nunca vuelve a lanzar la caña. No reproduce ningún sonido. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Lee un proyectil, modifica una flecha directamente o comprueba un posible objetivo. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
 | `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |
@@ -427,6 +428,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 Los handles siguen siendo válidos mientras la entidad está en su mundo. Una que pasa a otro mundo es allí otra entidad con otro handle, el que da `live_entity_level`. Los jugadores conservan el suyo. Cuando una entidad ya no está, `live_entity` devuelve `not_found` y `live_entity_get` devuelve `stale_handle`. No es un error, solo algo que comprobar cada vez.
 
 `entity_dismount` permite al plugin elegir dónde queda quien se baja: responde un `Vec3`, o nada para usar el lugar del servidor. `entity_seen` solo llega para las entidades cuyo `live_entity_spawn_data` lo pidió con `when_seen`, y se responde con la carga útil para ese jugador. A los clientes solo se les envía una entidad de los tipos del plugin después de su `entity_load`, así que lo que se fija ahí les llega a tiempo, también para una añadida con `/summon`.
+
+### Proyectiles {#projectiles}
+
+Usa `calcite.projectiles` en una instancia nativa con el permiso `live`. `ProjectileState.read` devuelve la familia, el UUID opcional del dueño y los indicadores de vuelo. Una familia que añada un servidor posterior llega como `Other` con su número. El UUID del dueño puede ser todo ceros. Los campos que no se aplican valen `none`. Los contadores con signo conservan el valor guardado. En flechas y tridentes, `grounded_ticks` cuenta los ticks para la desaparición y puede reiniciarse.
+
+Este ejemplo aumenta a 120 ticks la duración del brillo de una flecha espectral si ahora puede alcanzar al objetivo. El cambio se mantiene en la flecha aunque acabe impactando en otro objetivo.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` comprueba el dueño, el vehículo, el equipo, los contactos anteriores y las partes del dragón. No provoca impactos ni eventos y tampoco concede permisos. El alcance, la protección y el daño se evalúan aparte. `projectile_hit_entity` sigue poniendo en cola una solicitud de impacto.
+
+Usa `ArrowEdit` con flechas normales y espectrales. Define al menos un campo. `pickup` admite 0 (nunca), 1 (permitida) o 2 (solo en creativo). `critical` es un booleano, `pierce` va de 0 a 127 y `base_damage` debe ser finito y estar entre 0 y 2147483647, ambos incluidos. Solo las flechas espectrales admiten `glow_ticks`, con un mínimo de 0.
+
+`apply` valida todos los cambios y conserva el movimiento y el historial de contactos. Devuelve true si algo cambia y false si los valores son equivalentes. Un fallo posterior del plugin no revierte el cambio. Un identificador inválido da `bad_handle`, una entidad que ya no existe da `stale_handle` y una entidad remota o de otro mundo da `out_of_region`. Un tipo o cambio incorrecto da `bad_argument` y un contacto en pausa da `conflict`.
 
 ## Jugadores {#players}
 

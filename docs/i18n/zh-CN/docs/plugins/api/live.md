@@ -3247,3 +3247,59 @@ int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* o
 | `entity` | [`handle:entity`](README.md#handles) | 玩家、有生命的生物或盔甲架。 |
 
 结果： `bytes`. 无名 NBT 复合标签，最多 1024 字节。`horizontal_collision`、`vertical_collision` 和可选的 `climbing` 均为 Byte（0 或 1）。玩家有 `input_flags`（Int，0–127）。生物和盔甲架有 `body_yaw`、`sideways`、`upward`、`forward`（Float）和 `jumping`（Byte，0 或 1）。
+
+## live_projectile_state
+
+读取实时实例中的弹射物，不会造成命中或触发事件。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 562 | 1.162 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 本地弹射物。 |
+
+结果： [`layout:LiveProjectile`](types.md#liveprojectile). 弹射物类别、所有者、标志和适用字段的快照。
+
+## live_arrow_edit
+
+先验证全部修改，再直接更新箭。发生变化时返回 true，值相同时返回 false。插件随后出错也不会撤销修改。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 563 | 1.162 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 本地的普通箭或光灵箭。 |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | 要修改的字段。命中处理暂停时返回 `conflict`。 |
+
+是则返回 1，否则返回 0。
+
+## live_projectile_can_hit
+
+检查飞行中当前能否命中目标，考虑所有者、载具、队伍、先前接触和龙的身体部位。不会造成命中或授予权限。距离、保护和伤害另行判断。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 564 | 1.162 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | 本地弹射物。 |
+| `target` | [`handle:entity`](README.md#handles) | 同一世界中的候选目标实体。 |
+
+是则返回 1，否则返回 0。

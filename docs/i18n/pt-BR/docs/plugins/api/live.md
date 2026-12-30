@@ -3247,3 +3247,59 @@ int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* o
 | `entity` | [`handle:entity`](README.md#handles) | Um jogador, uma criatura viva ou um suporte de armaduras. |
 
 Resultado: `bytes`. Um composto NBT sem nome de até 1024 bytes. `horizontal_collision`, `vertical_collision` e o campo opcional `climbing` são Byte (0 ou 1). Jogadores têm `input_flags` (Int, 0–127). Criaturas e suportes de armaduras têm `body_yaw`, `sideways`, `upward`, `forward` (Float) e `jumping` (Byte, 0 ou 1).
+
+## live_projectile_state
+
+Lê um projétil na instância ao vivo sem causar impactos nem disparar eventos.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 562 | 1.162 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | O projétil local. |
+
+Resultado: [`layout:LiveProjectile`](types.md#liveprojectile). Um retrato da família, do dono, dos indicadores e dos campos aplicáveis.
+
+## live_arrow_edit
+
+Valida todas as alterações antes de atualizar a própria flecha. Retorna true se algo mudar e false se os valores forem equivalentes. Uma falha posterior do plugin não desfaz a alteração.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 563 | 1.162 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Uma flecha local comum ou espectral. |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | Os campos a alterar. Se o contato estiver em pausa, retorna `conflict`. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_projectile_can_hit
+
+Verifica se o projétil em voo pode atingir o alvo agora, considerando dono, veículo, equipe, contatos anteriores e partes do dragão. Não causa impactos nem concede permissões. Alcance, proteção e dano são avaliados à parte.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 564 | 1.162 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | O projétil local. |
+| `target` | [`handle:entity`](README.md#handles) | A entidade candidata no mesmo mundo. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

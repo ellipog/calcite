@@ -3247,3 +3247,59 @@ int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* o
 | `entity` | [`handle:entity`](README.md#handles) | プレイヤー、生きている Mob、または防具立て。 |
 
 結果: `bytes`. 最大 1024 バイトの無名の NBT 複合タグです。`horizontal_collision`、`vertical_collision`、任意の `climbing` は Byte（0 または 1）です。プレイヤーには `input_flags`（Int、0–127）があります。モブと防具立てには `body_yaw`、`sideways`、`upward`、`forward`（Float）と `jumping`（Byte、0 または 1）があります。
+
+## live_projectile_state
+
+ライブインスタンスの飛び道具を読み取ります。命中やイベントは発生しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 562 | 1.162 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | ローカルの飛び道具です。 |
+
+結果: [`layout:LiveProjectile`](types.md#liveprojectile). 種類、所有者、フラグ、該当する各フィールドのスナップショットです。
+
+## live_arrow_edit
+
+すべての変更を検証してから矢を直接更新します。変更があれば true、同じ値なら false を返します。その後にプラグインが失敗しても変更は残ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 563 | 1.162 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | ローカルの通常の矢または光の矢です。 |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | 変更するフィールドです。接触処理の中断中は `conflict` を返します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_projectile_can_hit
+
+所有者、乗り物、チーム、接触履歴、ドラゴンの部位を考慮して、現在の飛行中に命中できるか確認します。命中も権限の付与も行いません。距離、保護、ダメージは別に判定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 564 | 1.162 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | ローカルの飛び道具です。 |
+| `target` | [`handle:entity`](README.md#handles) | 同じワールドにいる対象候補のエンティティです。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

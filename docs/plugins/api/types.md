@@ -2083,3 +2083,33 @@ Optional control over the sound variant, encoding and hearing distance. Set unus
 | `seed` | `i64` | 0 | With bit 1, use this seed, including zero, without drawing from the level’s random sequence. |
 | `range` | `f32` | 8 | With bit 4, a finite nonnegative radius in blocks. Requires bit 2. |
 | `flags` | `u32` | 12 | Bits of `SoundFlag`: 1 for a seed, 2 to send the full definition even for a known ID, and 4 for a fixed range. Other bits are invalid. |
+
+### LiveProjectile
+
+Current projectile state. Unused fields are zero. Signed values are returned as stored, even for unusual counters. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | High 64 bits of the owner UUID. `flags & 1` marks a present owner even for an all-zero UUID. |
+| `owner_least` | `u64` | 8 | Low 64 bits of the owner UUID. |
+| `base_damage` | `f64` | 16 | Base damage for ordinary and spectral arrows. |
+| `grounded_ticks` | `i32` | 24 | Grounded despawn counter for arrows and tridents. It can reset and does not measure age. |
+| `glow_ticks` | `i32` | 28 | How many ticks a spectral arrow makes its target glow. |
+| `family` | `u32` | 32 | 1 arrow, 2 spectral arrow, 3 trident, 4 thrown (including hooks and rockets), 5 fireball (including bullets). Later versions may add families. |
+| `flags` | `u32` | 36 | 1 owner present, 2 left owner, 4 shot, 8 in ground (arrows and tridents), 16 critical (arrows only). |
+| `pickup` | `i32` | 40 | Arrows and tridents use 0 for never, 1 for allowed and 2 for creative only. |
+| `pierce` | `i32` | 44 | Piercing level for ordinary and spectral arrows. |
+
+### LiveArrowEdit
+
+Selected changes to an ordinary or spectral arrow. Unselected values are ignored. 32 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Finite, from 0 to 2147483647 inclusive. |
+| `fields` | `u32` | 8 | Combine 1 pickup, 2 critical, 4 pierce, 8 base damage and 16 glow ticks. Select at least one field and no other bits. |
+| `pickup` | `i32` | 12 | 0 never, 1 allowed, 2 creative only. |
+| `critical` | `u32` | 16 | 0 off, 1 on. |
+| `pierce` | `i32` | 20 | Piercing level from 0 to 127. |
+| `glow_ticks` | `i32` | 24 | Nonnegative duration in ticks, spectral arrows only. |
+| `reserved` | `u32` | 28 | Must be zero even when other fields are ignored. |

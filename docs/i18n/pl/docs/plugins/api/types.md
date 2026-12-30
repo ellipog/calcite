@@ -2083,3 +2083,33 @@ Opcjonalne ustawienia wariantu, kodowania i zasięgu dźwięku. Nieużywane pola
 | `seed` | `i64` | 0 | Z bitem 1 użyj tego ziarna, także zera, bez pobierania liczby losowej ze świata. |
 | `range` | `f32` | 8 | Z bitem 4 skończony, nieujemny promień w blokach. Wymaga bitu 2. |
 | `flags` | `u32` | 12 | Bity `SoundFlag`: 1 dla ziarna, 2 dla pełnej definicji nawet przy znanym identyfikatorze i 4 dla stałego zasięgu. Inne bity są nieprawidłowe. |
+
+### LiveProjectile
+
+Bieżący stan pocisku. Nieużywane pola mają wartość zero. Wartości ze znakiem są zwracane tak, jak je zapisano, nawet przy nietypowych stanach liczników. Rozmiar 48 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | Starsze 64 bity UUID właściciela. `flags & 1` wskazuje obecność właściciela nawet wtedy, gdy cały UUID składa się z zer. |
+| `owner_least` | `u64` | 8 | Młodsze 64 bity UUID właściciela. |
+| `base_damage` | `f64` | 16 | Podstawowe obrażenia strzał zwykłych i widmowych. |
+| `grounded_ticks` | `i32` | 24 | Licznik znikania wbitych strzał i trójzębów. Może się wyzerować i nie mierzy wieku pocisku. |
+| `glow_ticks` | `i32` | 28 | Czas świecenia po trafieniu widmową strzałą, w tickach. |
+| `family` | `u32` | 32 | 1 strzała, 2 widmowa strzała, 3 trójząb, 4 rzucony obiekt (także haczyki i rakiety), 5 kula ognia (także pociski shulkera). Późniejsze wersje mogą dodać rodziny. |
+| `flags` | `u32` | 36 | 1 ma właściciela, 2 opuścił właściciela, 4 wystrzelony, 8 wbity (strzały i trójzęby), 16 krytyczny (tylko strzały). |
+| `pickup` | `i32` | 40 | Podnoszenie strzał i trójzębów. 0 nigdy, 1 dozwolone, 2 tylko w trybie kreatywnym. |
+| `pierce` | `i32` | 44 | Poziom przeszycia strzał zwykłych i widmowych. |
+
+### LiveArrowEdit
+
+Wybrane zmiany zwykłej lub widmowej strzały. Niewybrane wartości są ignorowane. Rozmiar 32 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Skończona wartość od 0 do 2147483647 włącznie. |
+| `fields` | `u32` | 8 | Połącz 1 podnoszenie, 2 trafienie krytyczne, 4 przeszycie, 8 podstawowe obrażenia i 16 czas świecenia. Wybierz co najmniej jedno pole i nie ustawiaj innych bitów. |
+| `pickup` | `i32` | 12 | 0 nigdy, 1 dozwolone, 2 tylko w trybie kreatywnym. |
+| `critical` | `u32` | 16 | 0 wyłączone, 1 włączone. |
+| `pierce` | `i32` | 20 | Poziom przeszycia od 0 do 127. |
+| `glow_ticks` | `i32` | 24 | Co najmniej 0 ticków, tylko dla widmowych strzał. |
+| `reserved` | `u32` | 28 | Musi wynosić zero nawet wtedy, gdy inne pola są ignorowane. |

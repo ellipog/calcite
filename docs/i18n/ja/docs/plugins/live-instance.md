@@ -355,6 +355,7 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 | `live_entity_by_uuid`、`live_entity_numbered` | UUID で、またはクライアントのパケットが示すネットワーク ID で 1 体を見つけます。 |
 | `live_player_hook`, `live_hook_pull` | プレイヤーの釣り針を探し、糸を巻き取らずに引きます。何も掛かっていない場合は false を返します。 |
 | `live_hook_retrieve` | 手 0 または 1 の釣竿で今回の針を回収します。釣果を処理し、耐久値の消費量を返します。必要なら自分で耐久値を減らしてください。新たに針を投げることはありません。音は鳴りません。 |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | 飛び道具を読み取る、矢を直接変更する、または対象候補を調べます。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
 | `live_entity_set` | `LIVE_FIELD_*` の数値を 1 つ設定します。ハート半分単位の体力、ティック単位の炎、ブロック単位の落下距離など。 |
@@ -427,6 +428,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 ハンドルは、エンティティがそのワールドにいる間は有効です。別のワールドに移ると、そこでは別のハンドルを持つ別のエンティティになり、そのハンドルは `live_entity_level` が返します。プレイヤーのハンドルは変わりません。エンティティがいなくなると、`live_entity` は `not_found` を、`live_entity_get` は `stale_handle` を返します。これはエラーではなく、毎回確かめるべきことです。
 
 `entity_dismount` では、乗り手を降ろす場所をプラグインが決められます。`Vec3` で応答するか、何も応答せずサーバーの場所に任せます。`entity_seen` は、`live_entity_spawn_data` で `when_seen` を付けて求めたエンティティでだけ届き、そのプレイヤーに送るペイロードで応答します。プラグインの種類のエンティティは、`entity_load` の後にはじめてクライアントに送られるので、そこで設定したものは、`/summon` で加えられたエンティティでも間に合います。
+
+### 飛び道具 {#projectiles}
+
+`live` 権限を持つネイティブインスタンスで `calcite.projectiles` を使います。`ProjectileState.read` は種類、所有者の UUID（任意）、飛行フラグを返します。後のサーバーで追加された種類は、番号付きの `Other` になります。所有者の UUID は全桁がゼロの場合もあります。該当しないフィールドは `none` です。符号付きのカウンターは格納値を保ちます。矢とトライデントの `grounded_ticks` は消滅判定用のカウンターで、リセットされることがあります。
+
+この例では、現在の対象に命中できる場合に光の矢の発光時間を 120 ティックまで延ばします。別の対象に当たっても変更は矢に残ります。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` は所有者、乗り物、チーム、接触履歴、ドラゴンの部位を調べます。命中やイベントは発生せず、権限も付与しません。距離、保護、ダメージは別に判定します。`projectile_hit_entity` は従来どおり命中の要求をキューに入れます。
+
+通常の矢と光の矢には `ArrowEdit` を使います。フィールドを一つ以上設定します。`pickup` は 0（禁止）、1（許可）、2（クリエイティブのみ）です。`critical` は真偽値、`pierce` は 0 から 127、`base_damage` は 0 以上 2147483647 以下の有限値です。`glow_ticks` に 0 以上の値を指定できるのは光の矢だけです。
+
+`apply` はすべての変更を検証し、運動状態と接触履歴を保ちます。変更があれば true、同じ値なら false を返します。その後にプラグインが失敗しても変更は残ります。無効なハンドルは `bad_handle`、消滅したエンティティは `stale_handle`、リモートまたは別ワールドのエンティティは `out_of_region`、種類や変更内容の誤りは `bad_argument`、接触処理の中断中は `conflict` になります。
 
 ## プレイヤー {#players}
 
