@@ -1,0 +1,92 @@
+module rig.autosave_players_bench
+
+// Times saving every player at once, as an autosave does, with new players, players with long
+// statistics, and players with every advancement.
+//
+//     calx run --release src/rig/autosave_players_bench.calx
+
+import java.uuid.{Uuid}
+import registry.builtin.{builtin_entries}
+import resources.identifier.{Identifier}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import storage.progress.{Kind, ProgressFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, stopped}
+import world.pos.{BlockPos}
+
+const ITEMS: usize = 8
+
+fn long_stats(names: List<String>) -> String {
+    var kinds = List<String>()
+    for kind in ["mined", "crafted", "used", "picked_up", "dropped"] {
+        var each = List<String>()
+        for i in 0usize..300 {
+            let name = names[i + 1].copy()
+            each.push("'minecraft:{name}':{i + 7}")
+        }
+        let inside = each.join(",")
+        kinds.push("'minecraft:{kind}':\{{inside}\}")
+    }
+    let all = kinds.join(",")
+    return "\{'stats':\{{all}\},'DataVersion':5141\}".replace("'", "\"")
+}
+
+fn run(case: str, players: usize) {
+    let dir = temp_dir()!
+    let world = join(dir.copy(), "world")
+    let files = PlayerFiles { folder: "{world}/players/data" }
+    let stats = ProgressFiles.at(Kind.Stats, "{world}/players/stats")
+    let done = ProgressFiles.at(Kind.Advancements, "{world}/players/advancements")
+    make_dir_all(files.folder.copy())!
+    make_dir_all(stats.folder.copy())!
+    make_dir_all(done.folder.copy())!
+    if case == "stats" {
+        let text = long_stats(builtin_entries(ITEMS))
+        for i in 0..players { write(stats.file(Uuid.name_based("OfflinePlayer:P{i}".to_bytes()).to_string()), text.to_bytes())! }
+    }
+    let net = Net.new()!
+    var data = load_vanilla_data()
+    data.world.settings.max_players = 1000
+    var srv = open_server(data, net, RsaKey.generate(1024), world.copy(), true)
+    srv.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    srv.open_saving(files, world.copy())
+    srv.set_stats(some(stats))
+    srv.set_progress(some(done))
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    // The items are read with the first tick, and statistics are read by them.
+    rig.console("give @a stone")
+    rig.tick()
+    for i in 0..players { assert(rig.join("P{i}") == i, "refused") }
+    if case == "advancements" {
+        let said = answer(mut rig, "advancement grant @a everything")
+        assert(said.contains("Granted"), said)
+    }
+    for _ in 0..40 { rig.tick() }
+    var taken = List<f64>()
+    for _ in 0..12 {
+        rig.settle()
+        let began = unsafe { Instant.now() }
+        rig.server.rcon(String("save-all"))
+        taken.push(unsafe { Instant.now() }.secs_since(began) * 1000.0)
+        _ = rig.server.rcon_reply()
+        for _ in 0..20 { rig.tick() }
+    }
+    taken.sort_by(|a, b| a.total_cmp(b))
+    println("{case},{players},{taken[taken.len() / 2]:.1},{taken[0]:.1}")
+    stopped(mut rig)
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    println("case,players,median ms,best ms")
+    for players in [20usize, 100] {
+        for case in ["new", "stats", "advancements"] { run(case, players) }
+    }
+}
