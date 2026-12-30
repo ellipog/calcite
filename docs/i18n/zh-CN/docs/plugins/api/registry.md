@@ -143,7 +143,7 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 
 成功时返回 0。
 
-## advancement_list
+## advancement_ids
 
 现有的所有进度，包括只给予配方的进度。
 
@@ -152,7 +152,7 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | 1518 | 1.900 | server | 无 | `core` | 不绑定协议版本 |
 
 ```c
-int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 结果： `bytes`. 一个 NBT 列表，包含每项进度的 ID，按服务器中的顺序排列。

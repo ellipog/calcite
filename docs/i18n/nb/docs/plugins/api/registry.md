@@ -143,7 +143,7 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 
 Returnerer 0 når kallet lykkes.
 
-## advancement_list
+## advancement_ids
 
 Alle advancements som finnes, også de som bare gir oppskrifter.
 
@@ -152,7 +152,7 @@ Alle advancements som finnes, også de som bare gir oppskrifter.
 | 1518 | 1.900 | server | ingen | `core` | versjonsuavhengig |
 
 ```c
-int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Resultat: `bytes`. En NBT-liste med ID-en til hver av dem, i rekkefølgen serveren har dem.

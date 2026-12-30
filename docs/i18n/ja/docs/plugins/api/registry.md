@@ -143,7 +143,7 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 
 成功時は 0 を返します。
 
-## advancement_list
+## advancement_ids
 
 存在するすべての進捗。レシピを与えるだけのものも含みます。
 
@@ -152,7 +152,7 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | 1518 | 1.900 | server | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
-int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 結果: `bytes`. それぞれの ID の NBT リスト。サーバーが持つ順です。

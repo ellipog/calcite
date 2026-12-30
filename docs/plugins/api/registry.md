@@ -143,7 +143,7 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 
 Returns 0 on success.
 
-## advancement_list
+## advancement_ids
 
 Every advancement there is, those that only give recipes too.
 
@@ -152,7 +152,7 @@ Every advancement there is, those that only give recipes too.
 | 1518 | 1.900 | server | none | `core` | version-resilient |
 
 ```c
-int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Result: `bytes`. An NBT list with the ID of each, in the order the server has them.

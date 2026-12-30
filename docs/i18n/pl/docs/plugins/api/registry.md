@@ -143,7 +143,7 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 
 W razie powodzenia zwraca 0.
 
-## advancement_list
+## advancement_ids
 
 Wszystkie istniejące postępy, także te, które dają tylko receptury.
 
@@ -152,7 +152,7 @@ Wszystkie istniejące postępy, także te, które dają tylko receptury.
 | 1518 | 1.900 | server | brak | `core` | odporne na zmiany wersji |
 
 ```c
-int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Wynik: `bytes`. Lista NBT z ID każdego z nich, w kolejności używanej przez serwer.

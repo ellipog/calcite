@@ -143,7 +143,7 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 
 Returnerar 0 vid framgång.
 
-## advancement_list
+## advancement_ids
 
 Alla framsteg som finns, även de som bara ger recept.
 
@@ -152,7 +152,7 @@ Alla framsteg som finns, även de som bara ger recept.
 | 1518 | 1.900 | server | ingen | `core` | versionstålig |
 
 ```c
-int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Resultat: `bytes`. En NBT-lista med id:t för vart och ett, i den ordning servern har dem.

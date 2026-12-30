@@ -4864,12 +4864,12 @@ int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap)
     return t->command_names(t->host, ctx, out_ptr, out_cap);
 }
 
-int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
     const CalciteHostV1* t = calcite_v1_table;
-    if (t == NULL || t->fn_count <= 1518u || (size_t)t->struct_size < offsetof(CalciteHostV1, advancement_list) + sizeof(t->advancement_list) || t->advancement_list == NULL) {
+    if (t == NULL || t->fn_count <= 1518u || (size_t)t->struct_size < offsetof(CalciteHostV1, advancement_ids) + sizeof(t->advancement_ids) || t->advancement_ids == NULL) {
         return CALCITE_V1_STATUS_UNSUPPORTED;
     }
-    return t->advancement_list(t->host, ctx, out_ptr, out_cap);
+    return t->advancement_ids(t->host, ctx, out_ptr, out_cap);
 }
 
 int32_t calcite_v1_advancement_read(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap) {

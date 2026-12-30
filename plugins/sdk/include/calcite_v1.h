@@ -3199,7 +3199,7 @@ typedef struct CalciteHostV1 {
     int32_t (*server_data_version)(void* host, uint64_t ctx, int32_t* out);
     int32_t (*item_parse)(void* host, uint64_t ctx, const uint8_t* text_ptr, size_t text_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*command_names)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
-    int32_t (*advancement_list)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*advancement_ids)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*advancement_read)(void* host, uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_read)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_advancement_change)(void* host, uint64_t ctx, uint64_t player, const uint8_t* id_ptr, size_t id_len, const uint8_t* criterion_ptr, size_t criterion_len, uint32_t grant, uint32_t* out);
@@ -6348,7 +6348,7 @@ CALCITE_V1_IMPORT("item_parse") int32_t calcite_v1_item_parse(uint64_t ctx, cons
  */
 CALCITE_V1_IMPORT("command_names") int32_t calcite_v1_command_names(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* Every advancement there is, those that only give recipes too. (ID 1518) */
-CALCITE_V1_IMPORT("advancement_list") int32_t calcite_v1_advancement_list(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+CALCITE_V1_IMPORT("advancement_ids") int32_t calcite_v1_advancement_ids(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 /* What an advancement is: how it's shown, where it's in its tree and what it takes. `not_found` if
  * there's none with this ID. (ID 1519)
  */
