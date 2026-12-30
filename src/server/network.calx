@@ -169,8 +169,8 @@ import plugin.abi_v1.{PROVIDER_COMBAT_OP_SHIELD}
 import plugin.abi_v1.{DamageSource, PROVIDER_BLOCK_RULES, PROVIDER_BLOCK_RULES_OP_NEIGHBOR_CHANGED, PROVIDER_BLOCK_RULES_OP_RANDOM_TICK, PROVIDER_COMBAT, REGISTRY_DAMAGE_TYPE}
 import plugin.abi_v1.{BlockPowerCall, PROVIDER_BLOCK_RULES_OP_REDSTONE_POWER}
 import plugin.block_rules.{neighbor_input, power_answer, power_input, random_tick_input, rule_answer, rule_handler}
-import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_CAPS, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_RAID_WAVE, PROVIDER_SPAWNING_OP_SPAWNER_BLOCK, PROVIDER_SPAWNING_OP_SPECIAL, PROVIDER_SPAWNING_OP_TRIAL_SPAWNER}
-import plugin.spawning.{CAPS_CHAIN, NATURAL_TARGETS, RAID_CHAIN, RaidWaveAnswer, RaidWaveLimits, SPAWNER_CHAIN, SPECIAL_TARGETS, TRIAL_CHAIN, SpawnCaps, SpawnChoice, SpawnerAnswer, caps_answer, raid_wave_answer, spawn_choices, spawner_answer, spawning_handler, spawning_input}
+import plugin.abi_v1.{PROVIDER_SPAWNING, PROVIDER_SPAWNING_OP_CAPS, PROVIDER_SPAWNING_OP_NATURAL, PROVIDER_SPAWNING_OP_RAID_WAVE, PROVIDER_SPAWNING_OP_SPAWNER_BLOCK, PROVIDER_SPAWNING_OP_SPAWNER_MINECART, PROVIDER_SPAWNING_OP_SPECIAL, PROVIDER_SPAWNING_OP_TRIAL_SPAWNER}
+import plugin.spawning.{CAPS_CHAIN, NATURAL_TARGETS, RAID_CHAIN, RaidWaveAnswer, RaidWaveLimits, SPAWNER_CHAIN, SPAWNER_MINECART_CHAIN, SPECIAL_TARGETS, TRIAL_CHAIN, SpawnCaps, SpawnChoice, SpawnerAnswer, caps_answer, raid_wave_answer, spawn_choices, spawner_answer, spawning_handler, spawning_input}
 import plugin.abi_v1.{PROVIDER_PHYSICS, PROVIDER_PHYSICS_OP_MOVE}
 import plugin.abi_v1.{BLOCK_POS_SIZE, PROVIDER_PATHFINDING, PROVIDER_PATHFINDING_OP_FIND_PATH, PROVIDER_PATHFINDING_OP_NODE_COST}
 import plugin.pathfinding.{is_vanilla_path, node_price, path_answer_valid, path_find_input, path_handler, path_input}
@@ -5026,14 +5026,19 @@ impl SpawningCaller {
         return spawn_choices(self.ask(PROVIDER_SPAWNING_OP_SPECIAL, chain, fields))
     }
 
-    fn block(mut self, x: i32, y: i32, z: i32, data: JavaHashMap<String, Tag>, ominous: bool?) -> SpawnerAnswer {
-        let trial = ominous != none
-        let chain = self.chains.value[if trial { TRIAL_CHAIN } else { SPAWNER_CHAIN }].copy()
-        if chain.is_empty() { return SpawnerAnswer.Vanilla }
+    fn spawner_fields(self, x: i32, y: i32, z: i32, data: JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag> {
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("world"), Tag.Long(i64.wrap(self.world)))
         fields.insert(String("pos"), Tag.IntArray([x, y, z]))
         fields.insert(String("spawn_data"), Tag.Compound(data.copy()))
+        return fields
+    }
+
+    fn block(mut self, x: i32, y: i32, z: i32, data: JavaHashMap<String, Tag>, ominous: bool?) -> SpawnerAnswer {
+        let trial = ominous != none
+        let chain = self.chains.value[if trial { TRIAL_CHAIN } else { SPAWNER_CHAIN }].copy()
+        if chain.is_empty() { return SpawnerAnswer.Vanilla }
+        var fields = self.spawner_fields(x, y, z, data)
         if let on = ominous { fields.insert(String("ominous"), Tag.Byte(if on { 1 } else { 0 })) }
         let op = if trial { PROVIDER_SPAWNING_OP_TRIAL_SPAWNER } else { PROVIDER_SPAWNING_OP_SPAWNER_BLOCK }
         return spawner_answer(self.ask(op, chain, fields)) ?? SpawnerAnswer.Vanilla
@@ -33051,7 +33056,24 @@ impl Network {
     }
 
     fn block_spawn_data(mut self, caller: mut SpawningCaller, x: i32, y: i32, z: i32, data: own JavaHashMap<String, Tag>, ominous: bool?) -> JavaHashMap<String, Tag>? {
-        match caller.block(x, y, z, data, ominous) {
+        let answer = caller.block(x, y, z, data, ominous)
+        return self.selected_spawn_data(data, answer)
+    }
+
+    // Only a due cart gets here. Two carts at the same block have separate provider draws.
+    fn cart_spawn_data(mut self, d: usize, id: i32, x: i32, y: i32, z: i32, data: own JavaHashMap<String, Tag>) -> JavaHashMap<String, Tag>? {
+        var caller = self.spawning_caller(d) else return some(data)
+        let chain = caller.chains.value[SPAWNER_MINECART_CHAIN].copy()
+        if chain.is_empty() { return some(data) }
+        caller.seed = seed_mix(caller.seed, "spawner_minecart {id}")
+        var fields = caller.spawner_fields(x, y, z, data)
+        fields.insert(String("cart"), Tag.Long(i64.wrap(mob_handle(id))))
+        let answer = spawner_answer(caller.ask(PROVIDER_SPAWNING_OP_SPAWNER_MINECART, chain, fields)) ?? SpawnerAnswer.Vanilla
+        return self.selected_spawn_data(data, answer)
+    }
+
+    fn selected_spawn_data(mut self, data: own JavaHashMap<String, Tag>, answer: own SpawnerAnswer) -> JavaHashMap<String, Tag>? {
+        match answer {
             SpawnerAnswer.Skip => return none,
             SpawnerAnswer.Replace(replacement) => {
                 if let Tag.Compound(entity) = entity_of(replacement) {
@@ -76888,7 +76910,11 @@ impl Network {
     // `spawner_try`; and where one spawned, it's put off again.
     fn spawner_tick(mut self, d: usize, x: i32, y: i32, z: i32) {
         let data = self.ready_spawner(d, x, y, z) else return
-        let next = self.spawner_next(d, x, y, z)
+        var next = self.spawner_next(d, x, y, z)
+        if let id = self.spawner_cart {
+            let selected = self.cart_spawn_data(d, id, x, y, z, next) else return
+            next = selected
+        }
         let count = spawner_number(data, "SpawnCount", 4)
         let spread = spawner_number(data, "SpawnRange", 4)
         let most = spawner_number(data, "MaxNearbyEntities", 6)
