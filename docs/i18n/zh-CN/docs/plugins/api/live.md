@@ -3767,7 +3767,7 @@ int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr
 
 ## live_item_storage_move
 
-向其他插件的物品放入资源或从中取出资源后，它会变成什么。**调用本身不改变任何内容**：它给出将会移动的数量和变化后的物品堆，由插件用它替换原来的物品堆；如果丢弃它，就等于什么都没有发生。因此没有 `simulate`。物品的定义带有 `storage: 1b`，由其插件的实例应答 `item_storage_move`。失败情况与 `live_storage_move` 相同，但不会返回 `conflict`；物品堆不是恰好一个物品时返回 `bad_argument`。
+向其他插件的物品放入资源或从中取出资源后，它会变成什么。**调用本身不改变任何内容**：它给出将会移动的数量和变化后的物品堆，由插件用它替换原来的物品堆；如果丢弃它，就等于什么都没有发生。因此没有 `simulate`。物品的定义带有 `storage: 1b`，由其插件的实例应答 `item_storage_move`。失败情况与 `live_storage_move` 相同，但不会返回 `conflict`；其插件不作应答时返回 `not_found`；物品堆不是恰好一个物品时返回 `bad_argument`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

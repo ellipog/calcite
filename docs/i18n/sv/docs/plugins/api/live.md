@@ -3767,7 +3767,7 @@ Resultat: `bytes`. Vyerna, så som `live_storage_read` ger dem.
 
 ## live_item_storage_move
 
-Vad ett föremål från en annan plugin blir till när en resurs läggs i eller tas ut. **Anropet ändrar inget självt**: det ger hur mycket som skulle flyttas och stacken så som den är då. Pluginen lägger den i den gamlas ställe, eller kastar den, och då har inget hänt. Därför finns ingen `simulate`. Föremålets definition har `storage: 1b`, och dess plugins instans svarar på `item_storage_move`. Misslyckas som `live_storage_move`, men aldrig med `conflict`, och ger `bad_argument` för en stack som inte har exakt ett föremål.
+Vad ett föremål från en annan plugin blir till när en resurs läggs i eller tas ut. **Anropet ändrar inget självt**: det ger hur mycket som skulle flyttas och stacken så som den är då. Pluginen lägger den i den gamlas ställe, eller kastar den, och då har inget hänt. Därför finns ingen `simulate`. Föremålets definition har `storage: 1b`, och dess plugins instans svarar på `item_storage_move`. Misslyckas som `live_storage_move`, men aldrig med `conflict`. Ger `not_found` när dess plugin inte svarar något, och `bad_argument` för en stack som inte har exakt ett föremål.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

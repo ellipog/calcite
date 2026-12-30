@@ -5885,8 +5885,9 @@ CALCITE_V1_IMPORT("live_item_storage_read") int32_t calcite_v1_live_item_storage
  * nothing by itself**: it gives how much would move and the stack as it is then, and the plugin
  * puts that in the old one's place, or drops it, and then nothing happened. So there's no
  * `simulate`. The item's definition has `storage: 1b`, and its plugin's live instance answers
- * `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, and `bad_argument`
- * for a stack that isn't of exactly one. (ID 596)
+ * `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, with `not_found`
+ * where its plugin answers nothing and `bad_argument` for a stack that isn't of exactly one. (ID
+ * 596)
  */
 CALCITE_V1_IMPORT("live_item_storage_move") int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
 

@@ -3767,7 +3767,7 @@ Resultado: `bytes`. As visualizações, como `live_storage_read` as dá.
 
 ## live_item_storage_move
 
-Em que se transforma um item de outro plugin quando um recurso é colocado ou retirado. **A chamada em si não altera nada**: ela dá quanto seria movido e a pilha como ela fica, e o plugin a coloca no lugar da antiga ou a descarta, e então nada aconteceu. Por isso não há `simulate`. A definição do item tem `storage: 1b`, e a instância do plugin dele responde `item_storage_move`. Falha como `live_storage_move`, mas nunca com `conflict`, e dá `bad_argument` para uma pilha que não seja de exatamente um.
+Em que se transforma um item de outro plugin quando um recurso é colocado ou retirado. **A chamada em si não altera nada**: ela dá quanto seria movido e a pilha como ela fica, e o plugin a coloca no lugar da antiga ou a descarta, e então nada aconteceu. Por isso não há `simulate`. A definição do item tem `storage: 1b`, e a instância do plugin dele responde `item_storage_move`. Falha como `live_storage_move`, mas nunca com `conflict`; dá `not_found` quando o plugin dele não responde nada e `bad_argument` para uma pilha que não seja de exatamente um.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

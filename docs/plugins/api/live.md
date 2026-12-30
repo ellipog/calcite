@@ -3767,7 +3767,7 @@ Result: `bytes`. The views, as `live_storage_read` gives them.
 
 ## live_item_storage_move
 
-What an item of another plugin becomes as a resource is put into it or taken out. **It changes nothing by itself**: it gives how much would move and the stack as it is then, and the plugin puts that in the old one's place, or drops it, and then nothing happened. So there's no `simulate`. The item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, and `bad_argument` for a stack that isn't of exactly one.
+What an item of another plugin becomes as a resource is put into it or taken out. **It changes nothing by itself**: it gives how much would move and the stack as it is then, and the plugin puts that in the old one's place, or drops it, and then nothing happened. So there's no `simulate`. The item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, with `not_found` where its plugin answers nothing and `bad_argument` for a stack that isn't of exactly one.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

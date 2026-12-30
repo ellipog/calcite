@@ -3767,7 +3767,7 @@ Ergebnis: `bytes`. Die Ansichten, wie `live_storage_read` sie liefert.
 
 ## live_item_storage_move
 
-Was aus einem Gegenstand eines anderen Plugins wird, wenn eine Ressource hineingelegt oder entnommen wird. **Der Aufruf selbst ändert nichts**: Er liefert, wie viel bewegt würde, und den Stapel, wie er dann ist. Das Plugin legt ihn an die Stelle des alten oder verwirft ihn, und dann ist nichts geschehen. Darum gibt es kein `simulate`. Die Definition des Gegenstands hat `storage: 1b`, und die Instanz seines Plugins beantwortet `item_storage_move`. Fehler sind wie bei `live_storage_move`, aber nie `conflict`, und `bad_argument` für einen Stapel, der nicht aus genau einem Gegenstand besteht.
+Was aus einem Gegenstand eines anderen Plugins wird, wenn eine Ressource hineingelegt oder entnommen wird. **Der Aufruf selbst ändert nichts**: Er liefert, wie viel bewegt würde, und den Stapel, wie er dann ist. Das Plugin legt ihn an die Stelle des alten oder verwirft ihn, und dann ist nichts geschehen. Darum gibt es kein `simulate`. Die Definition des Gegenstands hat `storage: 1b`, und die Instanz seines Plugins beantwortet `item_storage_move`. Fehler sind wie bei `live_storage_move`, aber nie `conflict`. `not_found` kommt, wenn sein Plugin nichts antwortet, und `bad_argument` für einen Stapel, der nicht aus genau einem Gegenstand besteht.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

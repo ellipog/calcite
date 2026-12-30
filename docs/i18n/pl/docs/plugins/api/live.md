@@ -3767,7 +3767,7 @@ Wynik: `bytes`. Widoki w postaci, w jakiej zwraca je `live_storage_read`.
 
 ## live_item_storage_move
 
-Czym stanie się przedmiot innej wtyczki po włożeniu lub wyjęciu zasobu. **Samo wywołanie niczego nie zmienia**: zwraca ilość, która zostałaby przeniesiona, i stos w nowej postaci. Wtyczka umieszcza go w miejscu starego albo odrzuca, a wtedy nic się nie stało. Dlatego nie ma tu `simulate`. Definicja przedmiotu ma `storage: 1b`, a instancja jego wtyczki odpowiada na `item_storage_move`. Błędy są takie jak w `live_storage_move`, ale nigdy `conflict`, oraz `bad_argument` dla stosu, który nie składa się z dokładnie jednego przedmiotu.
+Czym stanie się przedmiot innej wtyczki po włożeniu lub wyjęciu zasobu. **Samo wywołanie niczego nie zmienia**: zwraca ilość, która zostałaby przeniesiona, i stos w nowej postaci. Wtyczka umieszcza go w miejscu starego albo odrzuca, a wtedy nic się nie stało. Dlatego nie ma tu `simulate`. Definicja przedmiotu ma `storage: 1b`, a instancja jego wtyczki odpowiada na `item_storage_move`. Błędy są takie jak w `live_storage_move`, ale nigdy `conflict`. Zwraca `not_found`, gdy jego wtyczka nic nie odpowie, oraz `bad_argument` dla stosu, który nie składa się z dokładnie jednego przedmiotu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

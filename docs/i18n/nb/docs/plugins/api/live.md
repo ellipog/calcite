@@ -3767,7 +3767,7 @@ Resultat: `bytes`. Visningene, slik `live_storage_read` gir dem.
 
 ## live_item_storage_move
 
-Hva en gjenstand fra en annen plugin blir til når en ressurs legges i eller tas ut. **Kallet endrer ingenting selv**: Det gir hvor mye som ville blitt flyttet, og stabelen slik den er da. Pluginen legger den i stedet for den gamle, eller forkaster den, og da har ingenting skjedd. Derfor finnes det ingen `simulate`. Definisjonen til gjenstanden har `storage: 1b`, og instansen til pluginen svarer på `item_storage_move`. Feiler som `live_storage_move`, men aldri med `conflict`, og gir `bad_argument` for en stabel som ikke er på nøyaktig én.
+Hva en gjenstand fra en annen plugin blir til når en ressurs legges i eller tas ut. **Kallet endrer ingenting selv**: Det gir hvor mye som ville blitt flyttet, og stabelen slik den er da. Pluginen legger den i stedet for den gamle, eller forkaster den, og da har ingenting skjedd. Derfor finnes det ingen `simulate`. Definisjonen til gjenstanden har `storage: 1b`, og instansen til pluginen svarer på `item_storage_move`. Feiler som `live_storage_move`, men aldri med `conflict`. Gir `not_found` når pluginen ikke svarer noe, og `bad_argument` for en stabel som ikke er på nøyaktig én.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
