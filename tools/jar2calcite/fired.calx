@@ -1,0 +1,346 @@
+module tools.jar2calcite.fired
+
+import tools.jar2calcite.classfile.{signature}
+import tools.jar2calcite.ir.{Body, Val, goes_on_to}
+import tools.jar2calcite.program.{Program}
+
+// Which events a program fires itself: those that get to `callEvent`. That it makes one says little, as GriefPrevention makes a
+// `BlockBreakEvent` only to hand it to a method of its own, and fires another event in the same method. So this goes back from what
+// `callEvent` is given to where that comes from: through the method's variables, as they are at that place, and where a method only
+// passes on an `Event` it was given, through every call of that method, and into what another method gives where that only says `Event`.
+//
+// Where an event comes out of a field or a list, its type there is what's known of it. If that's only `Event`, it's
+// left out: a plugin that fires what it can't name is no reason to name one.
+
+const FIRES: str = "callEvent"
+/// What `callEvent` takes where it isn't one of the event's own methods.
+const TAKES_ONE: str = "(Lorg/bukkit/event/Event;"
+/// How many methods that pass events on are followed, one to the next.
+const MOST_HELPERS: usize = 200
+
+/// Where an event comes from at some place in a method.
+enum Origin {
+    /// It's made there, or its type is known, by its class.
+    Class(String)
+    /// It's what the method was given, by the parameter's number.
+    Given(usize)
+    /// It's what another method gives, by its class, its name and its type.
+    Result(String, String)
+}
+
+// A place in a function: its number, the block and the statement.
+struct Spot {
+    function: usize
+    block: usize
+    stmt: usize
+}
+
+// What a method may be called by: its name and type, with every call of it that has an event in its type.
+struct Calls {
+    by_name: Map<String, List<Spot>> = Map()
+    fires: List<Spot> = []
+}
+
+/// Each event's class that a method of the program's fires, with that method's number: one of Paper's or a class of a plugin's own.
+pub fn fired(p: Program) -> List<(usize, String)> {
+    let calls = calls_with_events(p)
+    var out: List<(usize, String)> = []
+    var ways = Ways()
+    for s in calls.fires { note(p, s, none, mut out, mut ways) }
+    var at: usize = 0
+    while at < ways.helpers.len() and at < MOST_HELPERS {
+        let (function, param) = ways.helpers[at]
+        at += 1
+        let sites = calls.by_name.find(key_of(p, function)) else continue
+        for s in sites {
+            if calls_it(p, s, function) { note(p, s, some(param), mut out, mut ways) }
+        }
+    }
+    return out
+}
+
+fn calls_with_events(p: Program) -> Calls {
+    var out = Calls()
+    for (n, f) in p.functions.enumerate() {
+        for (b, block) in f.body.blocks.enumerate() {
+            for (i, s) in block.stmts.enumerate() {
+                // Most calls are about something else, so nothing of theirs is copied.
+                let is_about = match s.op {
+                    Call(_, m, _) => m.name == FIRES or m.desc.contains("Event;") or m.desc.contains("/event/"),
+                    MakeLambda(l, _) => l.target.name == FIRES or l.target.desc.contains("Event;") or l.target.desc.contains("/event/"),
+                    _ => false,
+                }
+                if not is_about { continue }
+                let target = match s.op {
+                    Call(_, m, _) => m.copy(),
+                    MakeLambda(l, _) => l.target.copy(),
+                    _ => continue,
+                }
+                let spot = Spot { function: n, block: b, stmt: i }
+                if target.name == FIRES and (target.desc == "()Z" or target.desc.starts_with(TAKES_ONE)) and not is_own(p, target.owner, target.name, target.desc) {
+                    out.fires.push(spot)
+                } else {
+                    let key = "{target.name}{target.desc}"
+                    if let there = mut out.by_name.find(key) { there.push(spot) } else { out.by_name.insert(key, [spot]) }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// What a call of the function names: its name and type.
+fn key_of(p: Program, function: usize) -> String {
+    let (file, method) = (p.functions[function].class, p.functions[function].method)
+    return "{p.files[file].methods[method].name}{p.files[file].methods[method].desc}"
+}
+
+// Whether a plugin's own class has that method itself, so that what comes of it is in there.
+fn is_own(p: Program, owner: String, name: String, desc: String) -> bool {
+    return p.functions.any(|f| p.files[f.class].name == owner and f.name == name and p.files[f.class].methods[f.method].desc == desc)
+}
+
+// Whether the call at `s` can end in the function, by the classes.
+fn calls_it(p: Program, s: Spot, function: usize) -> bool {
+    let target = match p.functions[s.function].body.blocks[s.block].stmts[s.stmt].op {
+        Call(_, m, _) => m.copy(),
+        MakeLambda(l, _) => l.target.copy(),
+        _ => return false,
+    }
+    return is_related(p, target.owner, function)
+}
+
+// Whether a call on the class `owner` can end in the function.
+fn is_related(p: Program, owner: String, function: usize) -> bool {
+    let its = p.files[p.functions[function].class].name.copy()
+    if owner == its { return true }
+    let one = p.class_ids.get(owner) else return false
+    let other = p.class_ids.get(its) else return false
+    return p.is_a(one, other) or p.is_a(other, one)
+}
+
+// The methods that are followed: those that fire what they're given, by the parameter's number, and those whose result is fired.
+struct Ways {
+    helpers: List<(usize, usize)> = []
+    givers: List<usize> = []
+}
+
+// Notes where the event of the call at `s` comes from. It's the last thing `callEvent` is given, or the event itself, or the parameter
+// `param` of a method that passes it on.
+fn note(p: Program, s: Spot, param: usize?, out: mut List<(usize, String)>, ways: mut Ways) {
+    var from: List<Origin> = []
+    match p.functions[s.function].body.blocks[s.block].stmts[s.stmt].op {
+        Call(_, m, args) => {
+            let k = param ?? (args.len() - 1)
+            if k >= args.len() { return }
+            from = origins(p, s, args[k])
+            // Its class is known by the call where it's asked of the event itself.
+            if param == none and m.desc == "()Z" and from.is_empty() { from.push(Origin.Class(m.owner.copy())) }
+        },
+        MakeLambda(l, held) => {
+            // What it's given as it's called comes after what it holds.
+            let ok(wants) = signature(l.exact) else return
+            let has_object = l.handle != 6 and l.handle != 8
+            let takes = if let ok(t) = signature(l.target.desc) { t.params.len() + (if has_object { 1 } else { 0 }) } else { return }
+            let k = param ?? (takes - 1)
+            if k < held.len() {
+                from = origins(p, s, held[k])
+            } else if k - held.len() < wants.params.len() {
+                from.push(Origin.Class(plain(wants.params[k - held.len()])))
+            }
+        },
+        _ => return,
+    }
+    take(p, s.function, from, mut out, mut ways)
+}
+
+// Goes on from where events come from in a function that are fired.
+fn take(p: Program, function: usize, from: List<Origin>, out: mut List<(usize, String)>, ways: mut Ways) {
+    for one in from {
+        match one {
+            Class(name) => add(p, function, name, mut out),
+            Given(k) => {
+                // Its type says enough, unless that's only an `Event`.
+                let type_of = given_type(p, function, k)
+                if is_event(p, type_of) {
+                    add(p, function, type_of, mut out)
+                } else if not ways.helpers.contains((function, k)) {
+                    ways.helpers.push((function, k))
+                }
+            },
+            Result(owner, key) => {
+                for n in 0..p.functions.len() {
+                    if ways.givers.contains(n) or key_of(p, n) != key or not is_related(p, owner, n) { continue }
+                    ways.givers.push(n)
+                    for b in 0..p.functions[n].body.blocks.len() {
+                        if let Return(some(v)) = p.functions[n].body.blocks[b].end {
+                            let end = Spot { function: n, block: b, stmt: p.functions[n].body.blocks[b].stmts.len() }
+                            take(p, n, origins(p, end, v), mut out, mut ways)
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn add(p: Program, function: usize, name: String, out: mut List<(usize, String)>) {
+    if is_event(p, name) and not out.any(|o| o.0 == function and o.1 == name) { out.push((function, name.copy())) }
+}
+
+/// The class `name` and those it extends that the library has, by their numbers there.
+pub fn library_line(p: Program, name: String) -> List<usize> {
+    var out: List<usize> = []
+    // A plugin's own class, up to the first of the library's.
+    var at = p.class_ids.get(name) ?? -1
+    var up = name.copy()
+    while at >= 0 and p.lib.by_name.get(up) == none {
+        at = p.classes[usize.wrap(at)].parent
+        if at >= 0 { up = p.classes[usize.wrap(at)].name.copy() }
+    }
+    while let k = p.lib.by_name.get(up) {
+        out.push(k)
+        up = p.lib.classes[k].super_name.copy()
+    }
+    return out
+}
+
+/// Whether somebody can listen to an event of that class: it or one above it has a `HandlerList` in Paper's API, as `BlockBreakEvent`
+/// has that of `BlockExpEvent`. A plugin's own event that only extends `Event` or the like isn't one.
+pub fn is_event(p: Program, name: String) -> bool {
+    return library_line(p, name).any(|k| p.lib.classes[k].has_list)
+}
+
+// The class of a function's parameter, its object first where it has one.
+fn given_type(p: Program, function: usize, k: usize) -> String {
+    let (file, m) = (p.functions[function].class, p.functions[function].method)
+    let is_static = p.files[file].methods[m].is_static()
+    let ok(s) = signature(p.files[file].methods[m].desc) else return String()
+    let first: usize = if is_static { 0 } else { 1 }
+    if k < first { return p.files[file].name.copy() }
+    return if k - first < s.params.len() { plain(s.params[k - first]) } else { String() }
+}
+
+// A type's class, without the letter and the sign around it.
+fn plain(desc: String) -> String {
+    return if desc.starts_with("L") and desc.ends_with(";") { desc[1..desc.len() - 1].copy() } else { desc.copy() }
+}
+
+// Where the value `v` comes from that's read at `s`.
+fn origins(p: Program, s: Spot, v: Val) -> List<Origin> {
+    var search = Search { before: before(p.functions[s.function].body) }
+    search.value(p, p.functions[s.function].body, s.block, s.stmt, v)
+    return search.found
+}
+
+struct Search {
+    found: List<Origin> = []
+    /// The blocks that go on to each, and whether that's by something thrown in them.
+    before: List<List<(usize, bool)>>
+    /// The blocks whose start was looked at, for each variable, so that a loop ends.
+    seen: List<(usize, bool, i32)> = []
+}
+
+fn before(body: Body) -> List<List<(usize, bool)>> {
+    var out: List<List<(usize, bool)>> = []
+    for _ in body.blocks { out.push([]) }
+    for (b, block) in body.blocks.enumerate() {
+        for to in goes_on_to(block.end) {
+            if not out[usize.wrap(to)].contains((b, false)) { out[usize.wrap(to)].push((b, false)) }
+        }
+        var landings: List<i32> = block.stmts.map(|s| s.landing)
+        if let Throw(_, landing) = block.end { landings.push(landing) }
+        for l in landings {
+            if l < 0 { continue }
+            for (_, to) in body.landings[usize.wrap(l)].tries {
+                if not out[usize.wrap(to)].contains((b, true)) { out[usize.wrap(to)].push((b, true)) }
+            }
+        }
+    }
+    return out
+}
+
+impl Search {
+    fn put(mut self, o: own Origin) {
+        self.found.push(o)
+    }
+
+    fn value(mut self, p: Program, body: Body, b: usize, at: usize, v: Val) {
+        match v {
+            Local(n, _) => self.held(p, body, b, at, false, n),
+            Slot(n, _) => self.held(p, body, b, at, true, n),
+            Temp(t, _) => {
+                for (k, block) in body.blocks.enumerate() {
+                    if let i = block.stmts.position(|s| s.dst == t) {
+                        self.made(p, body, k, i)
+                        return
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // What the statement `i` of the block `b` gives.
+    fn made(mut self, p: Program, body: Body, b: usize, i: usize) {
+        match body.blocks[b].stmts[i].op {
+            Copy(v) => self.value(p, body, b, i, v),
+            New(name) => self.put(Origin.Class(name.copy())),
+            Cast(name, v) => {
+                // It's at least that, and more where it was made in sight.
+                let had = self.found.len()
+                self.value(p, body, b, i, v)
+                let known = self.found[had..].any(|o| if let Class(c) = o { is_event(p, c) } else { false })
+                if not known {
+                    self.found.truncate(had)
+                    self.put(Origin.Class(name.copy()))
+                }
+            },
+            Call(_, m, _) => {
+                let ok(s) = signature(m.desc) else return
+                let gives = plain(s.result)
+                self.put(if is_event(p, gives) { Origin.Class(gives) } else { Origin.Result(m.owner.copy(), "{m.name}{m.desc}") })
+            },
+            GetField(m, _) => self.put(Origin.Class(plain(m.desc))),
+            GetStatic(m) => self.put(Origin.Class(plain(m.desc))),
+            _ => {},
+        }
+    }
+
+    // What the variable `n` holds before the statement `at` of the block `b`, or the stack at that depth where `is_slot`.
+    fn held(mut self, p: Program, body: Body, b: usize, at: usize, is_slot: bool, n: i32) {
+        var i = at
+        while i > 0 {
+            i -= 1
+            if let v = set_there(body, b, i, is_slot, n) {
+                self.value(p, body, b, i, v)
+                return
+            }
+        }
+        if self.seen.contains((b, is_slot, n)) { return }
+        self.seen.push((b, is_slot, n))
+        if b == 0 and not is_slot {
+            if let k = body.params.position(|q| q.0 == n) { self.put(Origin.Given(k)) }
+        }
+        for (from, is_thrown) in self.before[b].copy() {
+            let end = body.blocks[from].stmts.len()
+            if is_thrown {
+                // It can be thrown before or after any of what's set in there.
+                for k in 0..end {
+                    if let v = set_there(body, from, k, is_slot, n) { self.value(p, body, from, k, v) }
+                }
+                self.held(p, body, from, 0, is_slot, n)
+            } else {
+                self.held(p, body, from, end, is_slot, n)
+            }
+        }
+    }
+}
+
+fn set_there(body: Body, b: usize, i: usize, is_slot: bool, n: i32) -> Val? {
+    return match body.blocks[b].stmts[i].op {
+        SetLocal(k, v) => if not is_slot and k == n { some(v) } else { none },
+        SetSlot(k, v) => if is_slot and k == n { some(v) } else { none },
+        _ => none,
+    }
+}

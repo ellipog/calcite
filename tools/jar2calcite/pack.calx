@@ -6,6 +6,7 @@ import std.path
 import std.process.{Command}
 import std.toml.{Toml, parse as parse_toml}
 import std.zip.{Writer, Zip}
+import tools.jar2calcite.fired.{fired, is_event, library_line}
 import tools.jar2calcite.jar.{PluginInfo, names as listed}
 import tools.jar2calcite.library.{Bringer, REAL}
 import tools.jar2calcite.licences.{plain_path}
@@ -33,8 +34,10 @@ pub struct Plan {
     pub folders: List<String>
     /// What it starts after if it's there.
     pub likes: List<String>
-    /// The events of Paper's it makes and fires itself, and those it listens to: see `events_of`.
-    pub fires: List<String> = []
+    /// The events of Paper's by which it asks and tells other plugins itself, and those it listens to and may refuse or change: see
+    /// `events_of`.
+    pub asks: List<String> = []
+    pub tells: List<String> = []
     pub listens: List<String> = []
 }
 
@@ -221,52 +224,92 @@ pub fn unheard(p: Program) -> List<String> {
     return out
 }
 
-/// The events of Paper's a program makes and fires itself, as a plugin does to ask others whether something's allowed, and those it
-/// listens to, by their names in Java. Only plugins in the same bundle hear the first (CAL-2839).
+/// What a program's plugins do with Paper's events, by their names in Java. Only plugins in the same bundle hear those one fires itself
+/// (CAL-2839).
 pub struct Events {
-    /// What it makes.
-    pub makes: List<String> = []
-    /// That and the events above each, as a listener for one of those hears it too.
-    pub fires: List<String> = []
+    /// Those it fires itself that others can refuse, as a plugin does to ask whether something's allowed.
+    pub asks: List<String> = []
+    /// Those that nobody can refuse, by which it only tells of something.
+    pub tells: List<String> = []
+    /// Both of these with the events above each, as a listener for one of those hears it too.
+    pub asks_all: List<String> = []
+    pub tells_all: List<String> = []
+    /// Those it listens to and may refuse or change.
     pub listens: List<String> = []
+    /// Those it only looks at, as what logs or counts them does.
+    pub watches: List<String> = []
 }
 
-pub fn events_of(p: Program) -> Events {
+/// Of all the program's plugins, or of the one numbered `who`.
+pub fn events_of(p: Program, who: usize? = none) -> Events {
     var out = Events()
-    if p.calls.contains("callEvent") {
-        for made in p.made_events {
-            var up = made.copy()
-            var is_first = true
-            while let k = p.lib.by_name.get(up) {
-                if let name = event_name(p, k) {
-                    if is_first and not out.makes.contains(name) { out.makes.push(name.copy()) }
-                    if not out.fires.contains(name) { out.fires.push(name) }
-                    is_first = false
-                }
-                up = p.lib.classes[k].super_name.copy()
+    for (function, class) in fired(p) {
+        let n = p.world.whose(p.sources[p.functions[function].class]) else continue
+        if not is_asked(who, n) { continue }
+        let line = library_line(p, class)
+        let is_question = can_be_refused(p, line)
+        for (i, up) in line.enumerate() {
+            let name = p.lib.classes[up].name.copy()
+            if not is_event(p, name) { continue }
+            let event = name.replace("/", ".")
+            if is_question {
+                if i == 0 and not out.asks.contains(event) { out.asks.push(event.copy()) }
+                if not out.asks_all.contains(event) { out.asks_all.push(event) }
+            } else {
+                if i == 0 and not out.tells.contains(event) { out.tells.push(event.copy()) }
+                if not out.tells_all.contains(event) { out.tells_all.push(event) }
             }
         }
     }
-    for e in p.listens_to() {
-        let Origin.Library(i) = p.classes[usize.wrap(e)].origin else continue
-        if let name = event_name(p, i) { if not out.listens.contains(name) { out.listens.push(name) } }
+    for h in p.handlers {
+        let Origin.Plugin(file) = p.classes[usize.wrap(h.class)].origin else continue
+        let n = p.world.whose(p.sources[file]) else continue
+        // What listens last of all is only to look, as Bukkit has it.
+        if is_asked(who, n) { hears(p, n, h.event, h.priority < 5, mut out) }
     }
-    out.makes.sort()
-    out.fires.sort()
+    for (n, _, name) in p.event_calls {
+        if name != "registerEvent" or not is_asked(who, n) { continue }
+        for e in p.registered { hears(p, n, e, true, mut out) }
+    }
+    let says = out.listens.copy()
+    out.watches.retain(|e| not says.contains(e))
+    out.asks.sort()
+    out.tells.sort()
+    out.asks_all.sort()
+    out.tells_all.sort()
     out.listens.sort()
+    out.watches.sort()
     return out
 }
 
-// The name in Java of a class of the library's that's an event somebody can listen to: it or one above it has a `HandlerList`, as
-// `BlockBreakEvent` has that of `BlockExpEvent`.
-fn event_name(p: Program, i: usize) -> String? {
-    var up = p.lib.classes[i].name.copy()
-    while let k = p.lib.by_name.get(up) {
-        if p.lib.classes[k].has_list { return some(p.lib.classes[i].name.replace("/", ".")) }
-        up = p.lib.classes[k].super_name.copy()
-    }
-    return none
+fn is_asked(who: usize?, n: usize) -> bool {
+    return who == none or who == some(n)
 }
+
+fn can_be_refused(p: Program, line: List<usize>) -> bool {
+    return line.any(|k| p.lib.classes[k].interfaces.any(|its| its == CANCELLABLE))
+}
+
+// Notes that the plugin `n` listens to the event `class`: it has a say where its code sets anything of that event or refuses one.
+fn hears(p: Program, n: usize, class: i32, may_say: bool, out: mut Events) {
+    let Origin.Library(i) = p.classes[usize.wrap(class)].origin else return
+    let name = p.lib.classes[i].name.copy()
+    if not is_event(p, name) { return }
+    let event = name.replace("/", ".")
+    let line = library_line(p, name)
+    let is_question = can_be_refused(p, line)
+    let says = may_say and p.event_calls.any(|c| c.0 == n and SAYS.any(|w| c.2.starts_with(w)) and ((is_question and c.1 == CANCELLABLE) or line.any(|k| p.lib.classes[k].name == c.1)))
+    if says {
+        if not out.listens.contains(event) { out.listens.push(event) }
+    } else if not out.watches.contains(event) {
+        out.watches.push(event)
+    }
+}
+
+const CANCELLABLE: str = "org/bukkit/event/Cancellable"
+
+/// How the methods start by which a listener changes an event or refuses it.
+const SAYS: [str; 5] = ["set", "disallow", "allow", "deny", "cancel"]
 
 /// Names of events without their packages, for a line.
 pub fn short_events(all: List<String>) -> List<String> {
@@ -737,8 +780,8 @@ fn manifest_text(as_plugin: Plan, capabilities: List<String>) -> String {
     t.push_str("between_ticks = true\n")
     // The server does some things Paper's way while it runs, which only what was made for Paper asks (D2996).
     t.push_str("follows = \"paper\"\n")
-    // What it fires itself only the plugins in it hear. The server looks through these for one that would have on Paper.
-    for (key, events) in [("fires", as_plugin.fires.copy()), ("listens", as_plugin.listens.copy())] {
+    // Only the plugins in it are asked and told. The server looks through these for one in another that would be on Paper.
+    for (key, events) in [("asks", as_plugin.asks.copy()), ("tells", as_plugin.tells.copy()), ("listens", as_plugin.listens.copy())] {
         if not events.is_empty() { t.push_str("{key} = [{events.map(|e| "\"{e}\"").join(", ")}]\n") }
     }
     var lines: List<String> = []
@@ -767,13 +810,13 @@ pub fn plugins_in(file: String) -> List<String> ! Error {
     }
 }
 
-/// The events the plugins in a bundle that this made fire themselves, and those they listen to.
-pub fn events_in(file: String) -> (List<String>, List<String>) ! Error {
+/// The events by which the plugins in a bundle that this made ask and tell others themselves, and those they listen to and may change.
+pub fn events_in(file: String) -> Events ! Error {
     let z = try Zip.open(try read(file))
     let at = z.entries().position(|e| e.name == "plugin.toml") else fail "{file} has no plugin.toml"
     let text = String.from_utf8(try z.read(at)) else fail "the plugin.toml in {file} isn't UTF-8"
     let doc = try parse_toml(text)
-    return (texts_of(doc, "fires"), texts_of(doc, "listens"))
+    return Events { asks_all: texts_of(doc, "asks"), tells_all: texts_of(doc, "tells"), listens: texts_of(doc, "listens") }
 }
 
 fn texts_of(doc: Toml, key: str) -> List<String> {
