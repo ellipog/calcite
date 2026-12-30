@@ -4488,4 +4488,12 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
     return t->live_trial_spawner(t->host, ctx, world, x, y, z, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 556u || (size_t)t->struct_size < offsetof(CalciteHostV1, task_schedule_until_leave) + sizeof(t->task_schedule_until_leave) || t->task_schedule_until_leave == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->task_schedule_until_leave(t->host, ctx, owner, key, delay, period, callback, on_leave, captures_ptr, captures_len, out);
+}
+
 #endif

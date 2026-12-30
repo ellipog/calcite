@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 158u
-#define CALCITE_V1_ABI_VERSION 0x1009eu
-#define CALCITE_V1_FN_COUNT 556u
+#define CALCITE_V1_ABI_MINOR 159u
+#define CALCITE_V1_ABI_VERSION 0x1009fu
+#define CALCITE_V1_FN_COUNT 557u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2726,6 +2726,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_spawner_reset)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
     int32_t (*live_cart_spawner_reset)(void* host, uint64_t ctx, uint64_t cart);
     int32_t (*live_trial_spawner)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*task_schedule_until_leave)(void* host, uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5503,6 +5504,14 @@ CALCITE_V1_IMPORT("live_cart_spawner_reset") int32_t calcite_v1_live_cart_spawne
  * (ID 555)
  */
 CALCITE_V1_IMPORT("live_trial_spawner") int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Schedules a one-shot or repeating task for a player, entity or chunk. A regional handle is
+ * provisional until the barrier. If the owner leaves while the task is pending, the task keeps its
+ * handle and is due to run `on_leave` once globally on the next task tick. The usual budget and
+ * cancellation rules apply. A global owner gives `bad_argument`. A provisional entity that never
+ * appears counts as gone after 600 ticks. A one-shot whose chunk isn't fully loaded when it's due
+ * stays pending and runs late, where `task_schedule` drops it. (ID 556)
+ */
+CALCITE_V1_IMPORT("task_schedule_until_leave") int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
