@@ -8,6 +8,7 @@ import { Sub } from '@/components/ui/sub';
 import { diffuse, ordered, rank, type Bits } from '@/lib/dither/bayer';
 import { rng } from '@/lib/dither/math';
 import { level8, tileURL } from '@/lib/dither/tiles';
+import { useInk } from '@/lib/theme';
 import { ICONS } from '@/lib/brand/icons';
 import { CAMS, still } from '@/lib/brand/terrain';
 import { Crystal, Drawn, drawMap } from '@/components/pictures';
@@ -36,6 +37,7 @@ const PATS: [string, string, (t: Float32Array, c: number, r: number) => Bits][] 
 
 export function Dither() {
 	const [k, setK] = useState(23);
+	const ink = useInk();
 	return (
 		<Section id="dither" n={5} name="Dither" title="Bayer 8×8, almost always." lead="Every shade comes from one 8×8 threshold matrix. A cell is inked when the tone is above its number, so a tone of 23 inks the 23 lowest cells, spread as evenly as 64 cells allow. It tiles without seams, stays still from frame to frame, and gives that even cross-hatch that reads as printed.">
 			<div className="grid grid-cols-1 items-start gap-9 md:grid-cols-[auto_minmax(0,1fr)]">
@@ -54,7 +56,7 @@ export function Dither() {
 						</small>
 					</div>
 					<Slider label="Tone" min={0} max={64} step={1} value={k} onValueChange={setK} format={(v) => `${v} of 64 cells`} pattern="halftone" />
-					<div className={cn('h-[120px] rule bg-size-[16px_16px]', k >= 64 && 'bg-ink')} style={k > 0 && k < 64 ? { backgroundImage: tileURL(8, 8, level8((k / 64) * 100)) } : undefined} />
+					<div className={cn('h-[120px] rule bg-size-[16px_16px]', k >= 64 && 'bg-ink')} style={k > 0 && k < 64 ? { backgroundImage: tileURL(8, 8, level8((k / 64) * 100), ink) } : undefined} />
 					<p className="note">Drag to change the tone. The inked cells in the matrix are the ones the tile repeats.</p>
 				</div>
 			</div>

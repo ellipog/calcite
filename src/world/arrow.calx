@@ -52,7 +52,7 @@ import nbt.tag.{Tag}
 import resources.identifier.{Identifier}
 import world.digging.{kept_id}
 import server.log.{Entry}
-import world.body.{Body, BodyFacts, EntitySound, PROJECTILE_PORTAL_DELAY, bool_or, byte_or, int_or, short_or}
+import world.body.{Body, BodyFacts, EntitySound, PROJECTILE_AIR_DRAG, PROJECTILE_PORTAL_DELAY, bool_or, byte_or, int_or, short_or}
 import world.uuids.{uuid_of, uuid_tag}
 import world.clip.{BlockHit, clip_including_border}
 import world.callbacks.{BLOCK_PROJECTILE}
@@ -60,7 +60,7 @@ import world.collision.{Aabb, CollisionBlocks}
 import world.damage.{Aim, ShotAim}
 import world.effects.{contents_color, contents_empty}
 import world.entity_data.{AIR_SUPPLY, ARROW_FLAGS, CRIT_FLAG, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EFFECT_COLOR, EntityData, FOIL, LOYALTY, spectral_data, trident_data, GLOWING_FLAG, IN_GROUND, NO_GRAVITY, NO_PHYSICS_FLAG, ON_FIRE_FLAG, PIERCE_LEVEL, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, arrow_data}
-import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Movement, Rain, Touched, box_clip, bubble_open_above, fluid_effects, inside_told, risen, touch_block_with}
+import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Movement, Rain, Touched, box_clip, bubble_open_above, fluid_effects, inside_check_cached, risen, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
 import world.loot.{LootEntity, nonliving_snapshot}
@@ -234,15 +234,13 @@ pub fn block_reacts_to(f: Facts, state: u32, burning: bool, trident: bool) -> bo
 /// `block_reacts_to` of the block's own class alone, whatever plugins handle.
 pub fn block_reacts_itself(f: Facts, state: u32, burning: bool, trident: bool) -> bool {
     let block = f.block(state)
-    for cls in ["AmethystBlock", "AmethystClusterBlock", "ChorusFlowerBlock", "DecoratedPotBlock", "TargetBlock", "BellBlock", "BigDripleafBlock"] {
-        if f.is_a(block, String(cls)) {
-            return true
-        }
-    }
-    if trident and f.is_a(block, String("SpeleothemBlock")) {
+    if f.is_a_str(block, "AmethystBlock") or f.is_a_str(block, "AmethystClusterBlock") or f.is_a_str(block, "ChorusFlowerBlock") or f.is_a_str(block, "DecoratedPotBlock") or f.is_a_str(block, "TargetBlock") or f.is_a_str(block, "BellBlock") or f.is_a_str(block, "BigDripleafBlock") {
         return true
     }
-    return burning and (f.is_a(block, String("CampfireBlock")) or f.is_a(block, String("AbstractCandleBlock")) or f.is_a(block, String("TntBlock")))
+    if trident and f.is_a_str(block, "SpeleothemBlock") {
+        return true
+    }
+    return burning and (f.is_a_str(block, "CampfireBlock") or f.is_a_str(block, "AbstractCandleBlock") or f.is_a_str(block, "TntBlock"))
 }
 
 /// A projectile's own `can_break` of what it saved, `kept`, as `Projectile.readAdditionalSaveData`
@@ -329,7 +327,8 @@ impl Arrow {
     // `Entity`'s fields, its random first, then its UUID, at x, y, z; nothing to pick up as but an
     // arrow, `getDefaultPickupItem`.
     fn made(id: i32, seed: i64, x: f64, y: f64, z: f64) -> Arrow {
-        let body = Body.made(id, seed, x, y, z, 0.5f32, 0.5f32, 0.13f32, 0.05)
+        var body = Body.made(id, seed, x, y, z, 0.5f32, 0.5f32, 0.13f32, 0.05)
+        body.air_drag = PROJECTILE_AIR_DRAG
         let way = BlockHit { x: x, y: y, z: z, face: 0, bx: 0, by: 0, bz: 0, missed: true }
         return Arrow { body: body, data: arrow_data(), sound: hit_sound(), item: default_item(), way: way }
     }
@@ -387,6 +386,9 @@ impl Arrow {
     // `Entity`'s, its custom name, sent and saved as `CustomName`, and its custom data, saved as
     // `data` (CAL-1137).
     fn take_stack_components(mut self) {
+        if not item_has_components(self.item) {
+            return
+        }
         let Tag.Compound(stack) = self.item.copy() else return
         if not stack.contains("components") {
             return
@@ -762,19 +764,12 @@ impl Arrow {
         if self.trident or self.spectral {
             return
         }
-        var color = -1
-        if let contents = held_potion(self.item) {
-            if not contents_empty(contents.copy()) {
-                color = contents_color(contents)
-            }
-        }
-        self.data.set(EFFECT_COLOR, Value.Number(color))
+        self.data.set(EFFECT_COLOR, Value.Number(held_potion_color(self.item)))
     }
 
     // Whether its pickup item holds a potion that isn't `PotionContents.EMPTY`.
     fn tipped(self) -> bool {
-        let contents = held_potion(self.item) else return false
-        return not contents_empty(contents)
+        return has_held_potion(self.item)
     }
 
     fn set_in_ground(mut self, on: bool) {
@@ -815,15 +810,18 @@ impl Arrow {
         let physics = not self.body.no_physics
         let (bx, by, bz) = self.body.block()
         let state = blocks.collision_state(bx, by, bz) ?? 0
-        if not f.is_air(state) and physics {
-            for b in m.boxes_at(f, blocks, state, bx, by, bz, Mover.empty()) {
+        if state != 0u32 and not f.is_air(state) and physics {
+            let stuck_still = self.in_ground() and self.body.vx.to_bits() == 0u64 and self.body.vy.to_bits() == 0u64 and self.body.vz.to_bits() == 0u64
+            if not stuck_still {
                 let (px, py, pz) = (self.body.x - f64(bx), self.body.y - f64(by), self.body.z - f64(bz))
-                if px >= b.min_x and px < b.max_x and py >= b.min_y and py < b.max_y and pz >= b.min_z and pz < b.max_z {
-                    self.body.vx = 0.0
-                    self.body.vy = 0.0
-                    self.body.vz = 0.0
-                    self.set_in_ground(true)
-                    break
+                for b in m.boxes_at(f, blocks, state, bx, by, bz, Mover.empty()) {
+                    if px >= b.min_x and px < b.max_x and py >= b.min_y and py < b.max_y and pz >= b.min_z and pz < b.max_z {
+                        self.body.vx = 0.0
+                        self.body.vy = 0.0
+                        self.body.vz = 0.0
+                        self.set_in_ground(true)
+                        break
+                    }
                 }
             }
         }
@@ -969,6 +967,9 @@ impl Arrow {
     /// kept where they tie.
     pub fn hits<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, targets: List<Target>, from: (f64, f64, f64), to: (f64, f64, f64), border: (f64, f64, f64, f64)) -> List<ArrowHit> {
         var found = List<ArrowHit>()
+        if targets.is_empty() {
+            return found
+        }
         var near = List<f64>()
         let raw = f32.nearest(self.body.tick_count - 2) / 20.0f32
         let margin = f64(if raw < 0.3f32 { if raw > 0.0f32 { raw } else { 0.0f32 } } else { 0.3f32 })
@@ -1218,9 +1219,10 @@ impl Arrow {
     /// its `can_break`, its pickup stack and its speed as it met it (CAL-491).
     pub fn struck_block(self, state: u32) -> BlockStruck {
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
+        let kind = self.type_name()
         let by = EventSource { id: self.body.id, uuid: some(self.body.uuid), owner: self.owner }
-        let snap = nonliving_snapshot(String(self.type_name()), self.body, self.saved(), some(self.item.copy()))
-        return BlockStruck { x: self.way.bx, y: self.way.by, z: self.way.bz, state: state, face: self.way.face, at: (self.way.x, self.way.y, self.way.z), burning: self.body.fire > 0, owner: self.owner, can_break: kept_can_break(self.kept), own_kept: self.own_kept, kind: String(self.type_name()), item: some(self.item.copy()), by: by, speed: (vx * vx + vy * vy + vz * vz).sqrt(), name: self.body.custom_name_tag(), loot: some(snap) }
+        let snap = nonliving_snapshot(String(kind), self.body, self.saved(), some(self.item.copy()))
+        return BlockStruck { x: self.way.bx, y: self.way.by, z: self.way.bz, state: state, face: self.way.face, at: (self.way.x, self.way.y, self.way.z), burning: self.body.fire > 0, owner: self.owner, can_break: kept_can_break(self.kept), own_kept: self.own_kept, kind: String(kind), item: some(self.item.copy()), by: by, speed: (vx * vx + vy * vy + vz * vz).sqrt(), name: self.body.custom_name_tag(), loot: some(snap) }
     }
 
     /// The end of its tick, after its steps: the air's slowing, to 0.99, where it isn't in water;
@@ -1228,7 +1230,7 @@ impl Arrow {
     /// `baseTick`, as `tickNonPassenger` ends it.
     pub fn tick_end<B: CollisionBlocks + Gateways>(mut self, f: Facts, t: BodyFacts, blocks: B, min_y: i32, fast_lava: bool, sounds: mut List<EntitySound>) {
         if not self.body.in_water {
-            let drag = f64(0.99f32)
+            let drag = f64(PROJECTILE_AIR_DRAG)
             self.body.vx = self.body.vx * drag
             self.body.vy = self.body.vy * drag
             self.body.vz = self.body.vz * drag
@@ -1410,124 +1412,127 @@ impl Arrow {
         }
         let froze = self.data.number(TICKS_FROZEN) > 0
         let was = (self.body.burning(false), froze, self.body.fire)
-        var c = Collector()
-        let (inside, said) = inside_told(f, blocks, moves, self.body.width, self.body.height, self.body.fall, blocks.intersections_asked())
-        var told = said
-        for i in inside {
-            self.tell_met(told.done(), sounds.len())
-            if self.body.removed {
-                break
-            }
-            self.tell_met(told.before(i), sounds.len())
-            if i.block {
-                c.advance(i.step)
-                match touch_block_with(f, t.inside, i, mut c, false, false, self.body.on_ground, self.body.y) {
-                    Touched.Cactus => self.hurt_marked(),
-                    Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
-                    Touched.Plate(at) => {
-                        let by = self.body.event_source(self.owner)
-                        self.act(Acted.Plate((at, by)), sounds.len())
-                    },
-                    Touched.Button(at) => self.act(Acted.Pressed(at), sounds.len()),
-                    Touched.Tripwire(at) => self.act(Acted.Tripwire(at), sounds.len()),
-                    Touched.Dripleaf(at) => self.act(Acted.Dripleaf(at), sounds.len()),
-                    Touched.Rail(at) => self.act(Acted.Rail(at), sounds.len()),
-                    Touched.Portal((px, py, pz)) => {
-                        if not self.body.removed and self.body.vehicle == none {
-                            self.body.inside_portal(px, py, pz, PROJECTILE_PORTAL_DELAY, false)
-                        }
-                    },
-                    Touched.EndPortal((px, py, pz)) => {
-                        if not self.body.removed and self.body.vehicle == none {
-                            self.body.inside_portal(px, py, pz, PROJECTILE_PORTAL_DELAY, true)
-                        }
-                    },
-                    Touched.Gateway(g) => {
-                        // Gone into where it may go through it, `canUsePortal`, and the
-                        // gateway's open, its cooldown then begun by its level (D594).
-                        let (at, cursor) = g
-                        let (gx, gy, gz) = at
-                        if not self.body.removed and self.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
-                            self.body.inside_gateway(gx, gy, gz, PROJECTILE_PORTAL_DELAY)
-                            self.act(Acted.Gateway((at, cursor)), sounds.len())
-                        }
-                    },
-                    Touched.Web => self.body.web(),
-                    Touched.Honey((hx, hy, hz)) => _ = self.body.honey_slide(hx, hy, hz),
-                    Touched.Bubble((drag, (bx, by, bz))) => {
-                        // `AbstractArrow`'s: not in the ground, as any projectile's, `Projectile`'s (D700).
-                        if not self.in_ground() {
-                            let above = bubble_open_above(f, blocks, bx, by, bz)
-                            self.body.projectile_bubble_column(drag, above)
-                            if above {
-                                self.act(Acted.Bubbles((bx, by, bz)), sounds.len())
+        let asked = blocks.intersections_asked()
+        let (inside, said) = inside_check_cached(f, t.inside, blocks, moves, self.body.width, self.body.height, none, self.body.fall, asked, mut self.body.plain_env)
+        if not inside.is_empty() or not said.met.is_empty() {
+            var c = Collector()
+            var told = said
+            for i in inside {
+                self.tell_met(told.done(), sounds.len())
+                if self.body.removed {
+                    break
+                }
+                self.tell_met(told.before(i), sounds.len())
+                if i.block {
+                    c.advance(i.step)
+                    match touch_block_with(f, t.inside, i, mut c, false, false, self.body.on_ground, self.body.y) {
+                        Touched.Cactus => self.hurt_marked(),
+                        Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
+                        Touched.Plate(at) => {
+                            let by = self.body.event_source(self.owner)
+                            self.act(Acted.Plate((at, by)), sounds.len())
+                        },
+                        Touched.Button(at) => self.act(Acted.Pressed(at), sounds.len()),
+                        Touched.Tripwire(at) => self.act(Acted.Tripwire(at), sounds.len()),
+                        Touched.Dripleaf(at) => self.act(Acted.Dripleaf(at), sounds.len()),
+                        Touched.Rail(at) => self.act(Acted.Rail(at), sounds.len()),
+                        Touched.Portal((px, py, pz)) => {
+                            if not self.body.removed and self.body.vehicle == none {
+                                self.body.inside_portal(px, py, pz, PROJECTILE_PORTAL_DELAY, false)
                             }
-                        }
-                    },
-                    Touched.PowderSnow((_, sy, _)) => {
-                        if self.body.powder_snow() {
-                            let at = (self.body.x, f64(sy + 1), self.body.z)
-                            self.act(Acted.Snow(at), sounds.len())
-                        }
-                    },
-                    _ => {},
+                        },
+                        Touched.EndPortal((px, py, pz)) => {
+                            if not self.body.removed and self.body.vehicle == none {
+                                self.body.inside_portal(px, py, pz, PROJECTILE_PORTAL_DELAY, true)
+                            }
+                        },
+                        Touched.Gateway(g) => {
+                            // Gone into where it may go through it, `canUsePortal`, and the
+                            // gateway's open, its cooldown then begun by its level (D594).
+                            let (at, cursor) = g
+                            let (gx, gy, gz) = at
+                            if not self.body.removed and self.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
+                                self.body.inside_gateway(gx, gy, gz, PROJECTILE_PORTAL_DELAY)
+                                self.act(Acted.Gateway((at, cursor)), sounds.len())
+                            }
+                        },
+                        Touched.Web => self.body.web(),
+                        Touched.Honey((hx, hy, hz)) => _ = self.body.honey_slide(hx, hy, hz),
+                        Touched.Bubble((drag, (bx, by, bz))) => {
+                            // `AbstractArrow`'s: not in the ground, as any projectile's, `Projectile`'s (D700).
+                            if not self.in_ground() {
+                                let above = bubble_open_above(f, blocks, bx, by, bz)
+                                self.body.projectile_bubble_column(drag, above)
+                                if above {
+                                    self.act(Acted.Bubbles((bx, by, bz)), sounds.len())
+                                }
+                            }
+                        },
+                        Touched.PowderSnow((_, sy, _)) => {
+                            if self.body.powder_snow() {
+                                let at = (self.body.x, f64(sy + 1), self.body.z)
+                                self.act(Acted.Snow(at), sounds.len())
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if i.fluid {
+                    c.advance(i.step)
+                    fluid_effects(f, i, mut c)
                 }
             }
-            if i.fluid {
-                c.advance(i.step)
-                fluid_effects(f, i, mut c)
+            self.tell_met(told.done(), sounds.len())
+            if not self.body.removed {
+                self.tell_met(told.rest(), sounds.len())
             }
-        }
-        self.tell_met(told.done(), sounds.len())
-        if not self.body.removed {
-            self.tell_met(told.rest(), sounds.len())
-        }
-        self.body.ask_inside(f, mut c)
-        for e in c.finish() {
-            if self.body.removed {
-                break
-            }
-            match e {
-                BlockEffect.Apply(kind) => {
-                    if kind == FIRE_IGNITE {
-                        if self.body.fire_ignite(false, 0) {
+            self.body.ask_inside(f, mut c)
+            for e in c.finish() {
+                if self.body.removed {
+                    break
+                }
+                match e {
+                    BlockEffect.Apply(kind) => {
+                        if kind == FIRE_IGNITE {
+                            if self.body.fire_ignite(false, 0) {
+                                _ = self.body.set_frozen(0)
+                                self.data.set(TICKS_FROZEN, Value.Number(0))
+                            }
+                        } else if kind == LAVA_IGNITE {
+                            self.body.ignite_for(300)
+                            _ = self.body.set_frozen(0)
+                            self.data.set(TICKS_FROZEN, Value.Number(0))
+                        } else if kind == EXTINGUISH {
+                            self.body.put_out()
+                        } else if kind == FREEZE {
+                            // `InsideBlockEffectType.FREEZE` (D698): a tick more frozen, up to 140,
+                            // where its type isn't freeze immune and it isn't on fire, `canFreeze`
+                            // (CAL-1354). Below 0, as a save can have it, is counted up too, and not
+                            // saved.
+                            self.body.in_powder_snow = true
+                            if t.can_freeze(self.type_name()) and not self.body.burning(false) {
+                                let frozen = (self.data.number(TICKS_FROZEN) + 1).min(140)
+                                _ = self.body.set_frozen(frozen)
+                                self.data.set(TICKS_FROZEN, Value.Number(frozen))
+                            }
+                        } else {
                             _ = self.body.set_frozen(0)
                             self.data.set(TICKS_FROZEN, Value.Number(0))
                         }
-                    } else if kind == LAVA_IGNITE {
-                        self.body.ignite_for(300)
-                        _ = self.body.set_frozen(0)
-                        self.data.set(TICKS_FROZEN, Value.Number(0))
-                    } else if kind == EXTINGUISH {
-                        self.body.put_out()
-                    } else if kind == FREEZE {
-                        // `InsideBlockEffectType.FREEZE` (D698): a tick more frozen, up to 140,
-                        // where its type isn't freeze immune and it isn't on fire, `canFreeze`
-                        // (CAL-1354). Below 0, as a save can have it, is counted up too, and not
-                        // saved.
-                        self.body.in_powder_snow = true
-                        if t.can_freeze(self.type_name()) and not self.body.burning(false) {
-                            let frozen = (self.data.number(TICKS_FROZEN) + 1).min(140)
-                            _ = self.body.set_frozen(frozen)
-                            self.data.set(TICKS_FROZEN, Value.Number(frozen))
+                    },
+                    BlockEffect.InFire(_) => self.hurt_marked(),
+                    BlockEffect.LavaHurt => self.hurt_marked(),
+                    BlockEffect.Doused(at) => {
+                        if self.body.burning(false) {
+                            self.act(Acted.Doused(at), sounds.len())
                         }
-                    } else {
-                        _ = self.body.set_frozen(0)
-                        self.data.set(TICKS_FROZEN, Value.Number(0))
-                    }
-                },
-                BlockEffect.InFire(_) => self.hurt_marked(),
-                BlockEffect.LavaHurt => self.hurt_marked(),
-                BlockEffect.Doused(at) => {
-                    if self.body.burning(false) {
-                        self.act(Acted.Doused(at), sounds.len())
-                    }
-                },
-                BlockEffect.Melted(at) => {
-                    if self.body.burning(false) {
-                        self.act(Acted.Melted(at), sounds.len())
-                    }
-                },
+                    },
+                    BlockEffect.Melted(at) => {
+                        if self.body.burning(false) {
+                            self.act(Acted.Melted(at), sounds.len())
+                        }
+                    },
+                }
             }
         }
         for (a, heard) in self.body.land(f, t, blocks, risen(moves), self.owner, mut sounds) {
@@ -1563,18 +1568,37 @@ pub fn hit_sound() -> String {
     return String("minecraft:entity.arrow.hit")
 }
 
-// The potion contents the stack `stack`'s own components hold, none where they hold none: an
-// arrow's item, whose type gives it none but `PotionContents.EMPTY` (D513).
-fn held_potion(stack: Tag) -> Tag? {
-    let Tag.Compound(m) = stack else return none
+fn item_has_components(stack: Tag) -> bool {
+    let Tag.Compound(m) = stack else return false
+    return m.contains("components")
+}
+
+// Check potion contents on `stack` without deep-copying the Tag compound.
+fn has_held_potion(stack: Tag) -> bool {
+    let Tag.Compound(m) = stack else return false
     if not m.contains("components") {
-        return none
+        return false
     }
-    let Tag.Compound(c) = m["components"] else return none
+    let Tag.Compound(c) = m["components"] else return false
     if not c.contains("minecraft:potion_contents") {
-        return none
+        return false
     }
-    return some(c["minecraft:potion_contents"].copy())
+    return not contents_empty(c["minecraft:potion_contents"])
+}
+
+fn held_potion_color(stack: Tag) -> i32 {
+    let Tag.Compound(m) = stack else return -1
+    if not m.contains("components") {
+        return -1
+    }
+    let Tag.Compound(c) = m["components"] else return -1
+    if not c.contains("minecraft:potion_contents") {
+        return -1
+    }
+    if contents_empty(c["minecraft:potion_contents"]) {
+        return -1
+    }
+    return contents_color(c["minecraft:potion_contents"])
 }
 
 /// What an arrow's picked up as where it's told nothing else, `new ItemStack(Items.ARROW)`.

@@ -472,3 +472,43 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | Et punkt med endelige koordinater i verdenen. Ignoreres når `use_point` er usann. |
 
 Returnerer 0 når kallet lykkes.
+
+## entity_nbt_remove
+
+Fjerner ett NBT-felt på øverste nivå når endringen utføres. Hvis feltet mangler, skjer ingenting. Returnerer `denied` for en spiller og for `id`, `UUID` og `Pos`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten i denne regionen. |
+| `name` | `str` | Et bokstavelig feltnavn på 1 til 65535 byte. |
+
+Returnerer 0 når kallet lykkes.
+
+## entity_damage_with
+
+Legger et treff med kilde og data fra en plugin i kø. Serveren bestemmer skadereglene. Treffet teller selv om `direct` eller `attacker` er borte da, som en snøball etter sitt eget treff.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten som tar skade. |
+| `amount` | `f32` | Endelig skade på minst null før rustning. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Bare flagg 512 for posisjon godtas. En angriper krever en direkte entitet. Ingen av dem kan være en spiller eller et dyr med eier. |
+| `context` | `bytes` | En sammensatt NBT-tagg i nettverksformat på opptil 4096 byte. Dekoderen har en kvote på 16384 byte. Tomme byte teller som en tom sammensatt tagg. |
+
+Returnerer 0 når kallet lykkes.

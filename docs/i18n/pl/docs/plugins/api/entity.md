@@ -472,3 +472,43 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | Punkt o skończonych współrzędnych w świecie. Ignorowany, gdy `use_point` jest fałszywe. |
 
 W razie powodzenia zwraca 0.
+
+## entity_nbt_remove
+
+Usuwa jedno pole NBT najwyższego poziomu podczas wprowadzania zmiany. Brak pola niczego nie zmienia. Dla gracza oraz dla `id`, `UUID` i `Pos` zwraca `denied`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie. |
+| `name` | `str` | Dosłowna nazwa pola o długości od 1 do 65535 bajtów. |
+
+W razie powodzenia zwraca 0.
+
+## entity_damage_with
+
+Dodaje do kolejki trafienie ze źródłem i danymi wtyczki. Serwer ustala reguły obrażeń. Trafienie zadziała, nawet jeśli `direct` lub `attacker` już nie istnieje, jak śnieżka po własnym trafieniu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, który otrzyma obrażenia. |
+| `amount` | `f32` | Skończone, nieujemne obrażenia przed uwzględnieniem pancerza. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Dozwolona jest tylko flaga 512 oznaczająca położenie. Atakujący wymaga bezpośredniego źródła. Żaden z nich nie może być graczem ani zwierzęciem z właścicielem. |
+| `context` | `bytes` | Złożony znacznik NBT w formacie sieciowym do 4096 bajtów. Dekoder ma limit 16384 bajtów. Puste bajty oznaczają pusty znacznik złożony. |
+
+W razie powodzenia zwraca 0.

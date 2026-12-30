@@ -13,6 +13,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { surface, type Surface } from '@/lib/dither/canvas';
+import { live, onTheme } from '@/lib/dither/ink';
 import { clear, cracks, drawSlab, H, mineTime, Slab, Step, type View } from '@/lib/brand/slab';
 import { t } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
@@ -105,7 +106,7 @@ export function Ground({ className }: { className?: string }) {
 					put(fx + S - 1, fy + i, 0);
 				}
 			}
-			const u = surf.u32, w = Math.min(cols, surf.cols), h = Math.min(rows, surf.rows), ink = 0xffd03818;
+			const u = surf.u32, w = Math.min(cols, surf.cols), h = Math.min(rows, surf.rows), ink = live().ink32;
 			for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) u[y * surf.cols + x] = bits[y * cols + x] ? ink : 0;
 			surf.flush();
 		};
@@ -187,12 +188,15 @@ export function Ground({ className }: { className?: string }) {
 			rid = window.setTimeout(build, 150);
 		});
 		ro.observe(el);
+		// a face is shaded the other way in the other theme
+		const untheme = onTheme(paint);
 		c.addEventListener('pointermove', move);
 		c.addEventListener('pointerdown', down);
 		c.addEventListener('pointerleave', leave);
 		c.addEventListener('pointercancel', leave);
 		window.addEventListener('pointerup', up);
 		return () => {
+			untheme();
 			io.disconnect();
 			ro.disconnect();
 			cancelAnimationFrame(raf);
