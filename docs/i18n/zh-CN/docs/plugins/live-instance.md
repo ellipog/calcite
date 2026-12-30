@@ -604,6 +604,8 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 在 live 调用中，`calcite.explosions.explode(ctx, at, power, blocks)` 接受一个 `Location`、0 到 128 之间的威力（`f32`）和 `u32` 类型的 `LIVE_EXPLOSION_*` 模式，返回爆炸是否发生。其余参数的默认值依次为 `fire = false, source = none, include_source = false, damage = ""`。把 `source` 设为 `some(entity)` 可调用 `live_explode_with_source`。如果 `include_source` 为 `true`，却没有指定来源实体，就会得到 `bad_argument`。
 
+如果来源是点燃的 TNT、箭、投掷物或火球，可将 `require_owner: true` 作为最后一个参数传给 `explode`。当前所有者必须是同一世界中已加载且仍存活的玩家、生物或盔甲架。伤害归于所有者，直接来源不变。实体类型或世界不符时返回 `bad_argument`，找不到所有者时返回 `not_found`。两种情况下都不会引爆，也不会改用其他实体。`include_source` 单独控制爆炸能否波及来源实体。
+
 在 `explosion` 的区域处理函数中，向 `calcite.explosions.spare_blocks(ctx, mut event, spared)` 传入 `List<BlockPos>`。它从当前的 `blocks` 列表中移除匹配的位置，并以 `usize` 返回移除的数量。更改 `power` 会重新计算受影响的方块，并丢弃对列表的修改。其他插件可能在你的处理函数之前或之后这样做，因此返回的数量不保证这些方块会保留。必须保持完好的地方请使用 [`world_guards_set`](api/world.md#world_guards_set)。
 
 从 API 1.97 起，使用 `live_particles` 可以让振动粒子跟随移动的实体。将 `destination` 设为 `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}`，代入实体的 UUID，并将 `arrival_in_ticks` 设为正整数。粒子默认飞向目标的脚底。可在 `destination` 中用 `y_offset` 指定从脚底算起的高度，例如站立玩家的眼睛高度为 1.62。目标必须位于当前世界。即使设置了 `far` 或 `only`，也只有正在跟踪目标的玩家和作为目标的玩家本人能看到粒子。

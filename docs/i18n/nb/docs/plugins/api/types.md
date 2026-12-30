@@ -1164,6 +1164,7 @@ Det `flags` i `live_explode_with_source` består av. Senere versjoner kan legge 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
 | `include_source` | 1 | Eksplosjonen kan også skade og skyve bort kilden. Vanlige vern gjelder. |
+| `require_owner` | 2 | Tilskriv skaden fra antent TNT eller et prosjektil til eieren som er lastet inn i samme verden. Avvis eksplosjonen hvis eieren mangler. |
 
 ### PauseHold
 

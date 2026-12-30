@@ -1164,6 +1164,7 @@ Do que os `flags` de `live_explode_with_source` são feitos. Versões posteriore
 | Valor | Número | Significado |
 | --- | --- | --- |
 | `include_source` | 1 | A explosão também pode ferir e empurrar a entidade de origem. Valem as proteções habituais. |
+| `require_owner` | 2 | Atribui o dano da TNT ativada ou de um projétil ao dono carregado no mesmo mundo. Se o dono não for encontrado, impede a explosão. |
 
 ### PauseHold
 
