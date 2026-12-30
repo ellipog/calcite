@@ -2776,3 +2776,42 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
 | `flags` | `u32` | Bits de `LiveExplodeFlag`. Cualquier otro bit da `bad_argument`. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_score_triggerable
+
+Comprueba si el titular puede usar `/trigger`. Devuelve false si la puntuación no existe, está bloqueada o el criterio es otro. Devuelve `not_found` si falta el objetivo y `bad_argument` si el nombre del titular está vacío o es demasiado largo para enviarlo o guardarlo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `objective` | `str` | El nombre del objetivo. |
+| `holder` | `str` | El nombre de un jugador u otro titular de la puntuación. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_score_set_triggerable
+
+Devuelve true si cambia que el titular pueda usar `/trigger`. Si falta la puntuación, desbloquear la crea a cero y bloquear no hace nada. Devuelve `conflict` si el criterio no es `trigger`, `not_found` si falta el objetivo y `bad_argument` si el nombre del titular está vacío o es demasiado largo para enviarlo o guardarlo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `objective` | `str` | El nombre del objetivo. |
+| `holder` | `str` | El nombre de un jugador u otro titular de la puntuación. |
+| `triggerable` | `bool` | Usa true para permitir un uso de `/trigger` o false para bloquear la puntuación. |
+
+Devuelve 1 si se cumple la condición y 0 si no.

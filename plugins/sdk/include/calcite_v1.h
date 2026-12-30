@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 123u
-#define CALCITE_V1_ABI_VERSION 0x1007bu
-#define CALCITE_V1_FN_COUNT 502u
+#define CALCITE_V1_ABI_MINOR 124u
+#define CALCITE_V1_ABI_VERSION 0x1007cu
+#define CALCITE_V1_FN_COUNT 504u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2575,6 +2575,8 @@ typedef struct CalciteHostV1 {
     int32_t (*server_ticking_worlds)(void* host, uint64_t ctx);
     int32_t (*server_pause_hold)(void* host, uint64_t ctx, uint32_t ticks);
     int32_t (*server_paused)(void* host, uint64_t ctx);
+    int32_t (*live_score_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+    int32_t (*live_score_set_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5072,6 +5074,17 @@ CALCITE_V1_IMPORT("server_pause_hold") int32_t calcite_v1_server_pause_hold(uint
  * hold takes effect at the next decision. This flag is independent of `/tick freeze`. (ID 501)
  */
 CALCITE_V1_IMPORT("server_paused") int32_t calcite_v1_server_paused(uint64_t ctx);
+/* Checks whether the holder can use `/trigger`. Returns false for a missing or locked score or
+ * another criterion. Returns `not_found` for a missing objective and `bad_argument` for an empty
+ * holder or one too long to send or save. (ID 502)
+ */
+CALCITE_V1_IMPORT("live_score_triggerable") int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+/* Returns true if it changed whether the holder can use `/trigger`. Unlocking creates a missing
+ * score at zero, and locking a missing score does nothing. Returns `conflict` unless the criterion
+ * is `trigger`, `not_found` for a missing objective and `bad_argument` for an empty holder or one
+ * too long to send or save. (ID 503)
+ */
+CALCITE_V1_IMPORT("live_score_set_triggerable") int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

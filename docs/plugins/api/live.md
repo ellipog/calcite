@@ -2776,3 +2776,42 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
 | `flags` | `u32` | `LiveExplodeFlag` bits. Any other bit gives `bad_argument`. |
 
 Returns 1 for yes and 0 for no.
+
+## live_score_triggerable
+
+Checks whether the holder can use `/trigger`. Returns false for a missing or locked score or another criterion. Returns `not_found` for a missing objective and `bad_argument` for an empty holder or one too long to send or save.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `holder` | `str` | A player's name or another score holder. |
+
+Returns 1 for yes and 0 for no.
+
+## live_score_set_triggerable
+
+Returns true if it changed whether the holder can use `/trigger`. Unlocking creates a missing score at zero, and locking a missing score does nothing. Returns `conflict` unless the criterion is `trigger`, `not_found` for a missing objective and `bad_argument` for an empty holder or one too long to send or save.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `holder` | `str` | A player's name or another score holder. |
+| `triggerable` | `bool` | True to allow one use of `/trigger`, false to lock the score. |
+
+Returns 1 for yes and 0 for no.

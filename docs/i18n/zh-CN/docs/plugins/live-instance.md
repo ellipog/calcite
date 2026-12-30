@@ -490,6 +490,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_loot` | 抽取战利品表。 |
 | `live_portal_exit` | 下界传送门通向哪里。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
+| `live_score_triggerable`、`live_score_set_triggerable` | 检查或授予一次使用 `/trigger` 的权限。解锁时，如果分数不存在，就会创建一条值为 0 的记录。已有分数的值、显示名称和数字格式保持不变。命令执行成功后会再次锁定。 |
 | `live_text_resolve` | 填入文本中的分数、选择器和 NBT。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地图的位置和比例，以及插件在上面的标记。 |
 

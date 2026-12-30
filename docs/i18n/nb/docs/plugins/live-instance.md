@@ -490,6 +490,7 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | `live_loot` | Trekker fra en loot table. |
 | `live_portal_exit` | Hvor en nether-portal fører. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlen. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Sjekk eller tillat én bruk av `/trigger`. Opplåsing oppretter en manglende poengsum med verdien 0. En eksisterende poengsum beholder verdien, visningsnavnet og tallformatet. Når kommandoen lykkes, låses poengsummen igjen. |
 | `live_text_resolve` | Fyller inn poeng, selektorer og NBT i en tekst. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Stedet og målestokken til et kart, og pluginens merker på det. |
 

@@ -2776,3 +2776,42 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
 | `flags` | `u32` | `LiveExplodeFlag` のビット。ほかのビットは `bad_argument` になります。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score_triggerable
+
+スコアの保持者が `/trigger` を使えるか確認します。スコアがない場合、ロック中の場合、基準が異なる場合は false を返します。目的がなければ `not_found`、保持者名が空か、送信または保存できない長さなら `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `holder` | `str` | プレイヤー名またはその他のスコア保持者の名前。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score_set_triggerable
+
+保持者が `/trigger` を使えるかどうかが変わった場合に true を返します。スコアがなければ、解除では 0 で作成し、ロックでは何もしません。基準が `trigger` 以外なら `conflict`、目的がなければ `not_found`、保持者名が空か、送信または保存できない長さなら `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `holder` | `str` | プレイヤー名またはその他のスコア保持者の名前。 |
+| `triggerable` | `bool` | true で `/trigger` を 1 回許可し、false でスコアをロックします。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

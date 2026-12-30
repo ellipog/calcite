@@ -490,6 +490,7 @@ Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet ta
 | `live_loot` | Slår en loot table. |
 | `live_portal_exit` | Vart en netherportal leder. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlan. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Kontrollera eller tillåt en användning av `/trigger`. Upplåsning skapar en poängpost med värdet 0 om den saknas. En befintlig post behåller värdet, visningsnamnet och talformatet. När kommandot lyckas låses posten igen. |
 | `live_text_resolve` | Fyller i poängen, väljarna och NBT i en text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | En kartas plats och skala, och pluginens märken på den. |
 

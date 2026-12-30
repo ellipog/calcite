@@ -2776,3 +2776,42 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
 | `flags` | `u32` | Biter fra `LiveExplodeFlag`. Alle andre biter gir `bad_argument`. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## live_score_triggerable
+
+Sjekker om innehaveren kan bruke `/trigger`. Gir false hvis poengsummen mangler eller er låst, eller hvis kriteriet er et annet. Gir `not_found` hvis målet mangler og `bad_argument` hvis navnet på innehaveren er tomt eller for langt til å sendes eller lagres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `holder` | `str` | Navnet på en spiller eller en annen innehaver av poengsummen. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_score_set_triggerable
+
+Gir true hvis det endret om innehaveren kan bruke `/trigger`. Mangler poengsummen, oppretter opplåsing den med verdien 0, mens låsing ikke gjør noe. Gir `conflict` hvis kriteriet ikke er `trigger`, `not_found` hvis målet mangler og `bad_argument` hvis navnet på innehaveren er tomt eller for langt til å sendes eller lagres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `holder` | `str` | Navnet på en spiller eller en annen innehaver av poengsummen. |
+| `triggerable` | `bool` | Bruk true for å tillate én bruk av `/trigger` eller false for å låse poengsummen. |
+
+Returnerer 1 for ja og 0 for nei.

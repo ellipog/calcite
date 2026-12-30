@@ -2776,3 +2776,42 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
 | `flags` | `u32` | `LiveExplodeFlag` 的位。其他任何位都返回 `bad_argument`。 |
 
 是则返回 1，否则返回 0。
+
+## live_score_triggerable
+
+检查分数持有者能否使用 `/trigger`。如果分数不存在、已锁定或目标采用其他准则，则返回 false。目标不存在时返回 `not_found`。持有者名称为空或过长而无法发送或保存时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `holder` | `str` | 玩家或其他分数持有者的名称。 |
+
+是则返回 1，否则返回 0。
+
+## live_score_set_triggerable
+
+持有者能否使用 `/trigger` 因此发生变化时返回 true。如果分数不存在，解锁会创建一条值为 0 的记录，锁定则不做任何事。目标准则不是 `trigger` 时返回 `conflict`，目标不存在时返回 `not_found`，持有者名称为空或过长而无法发送或保存时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `holder` | `str` | 玩家或其他分数持有者的名称。 |
+| `triggerable` | `bool` | 设为 true 允许使用一次 `/trigger`，设为 false 锁定该分数。 |
+
+是则返回 1，否则返回 0。

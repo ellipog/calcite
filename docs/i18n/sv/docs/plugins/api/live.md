@@ -2776,3 +2776,42 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
 | `flags` | `u32` | Bitar från `LiveExplodeFlag`. Alla andra bitar ger `bad_argument`. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## live_score_triggerable
+
+Kontrollerar om innehavaren kan använda `/trigger`. Ger false om poängposten saknas, är låst eller har ett annat kriterium. Ger `not_found` om målet saknas och `bad_argument` om innehavarens namn är tomt eller för långt för att skickas eller sparas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `holder` | `str` | Namnet på en spelare eller en annan poänginnehavare. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_score_set_triggerable
+
+Ger true om det ändrade ifall innehavaren kan använda `/trigger`. Saknas posten skapar upplåsning den med värdet 0, medan låsning inte gör något. Ger `conflict` om kriteriet inte är `trigger`, `not_found` om målet saknas och `bad_argument` om innehavarens namn är tomt eller för långt för att skickas eller sparas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `holder` | `str` | Namnet på en spelare eller en annan poänginnehavare. |
+| `triggerable` | `bool` | Välj true för att tillåta en användning av `/trigger` eller false för att låsa poängposten. |
+
+Returnerar 1 för ja och 0 för nej.

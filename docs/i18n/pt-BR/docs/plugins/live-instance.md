@@ -490,6 +490,7 @@ Os dois precisam de `modded_clients`. Ele sai quando a chamada termina. Se a cha
 | `live_loot` | Sorteia uma tabela de saque. |
 | `live_portal_exit` | Aonde um portal do Nether leva. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Objetivos do placar. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Consulte ou permita um uso de `/trigger`. O desbloqueio cria a pontuação com valor zero se ela não existir. Uma pontuação existente mantém o valor, o nome de exibição e o formato numérico. Quando o comando é executado com sucesso, a pontuação volta a ser bloqueada. |
 | `live_text_resolve` | Preenche as pontuações, os seletores e o NBT em um texto. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | O lugar e a escala de um mapa, e as marcas do plugin nele. |
 
