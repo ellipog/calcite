@@ -3,6 +3,7 @@
 /// writes them.
 module protocol.frame
 
+import protocol.compression.{decompress_borrowed_range}
 import protocol.wire.{DecodeError}
 import std.net.{Conn, Event, Net}
 
@@ -40,7 +41,9 @@ impl FrameReader {
         }
         self.compact()
         let cur = self.data.len()
-        self.data.reserve(n)
+        if cur + n > self.data.capacity() {
+            self.data.reserve(n)
+        }
         unsafe {
             _ = memcpy(self.data.as_mut_ptr().add(cur), bytes.as_ptr(), n)
             self.data.set_len(cur + n)
@@ -156,6 +159,77 @@ impl FrameReader {
             self.at = 0
         }
         return some((body, stripped))
+    }
+
+    /// Reads the next whole frame and decompresses it in place from `self.data` with `threshold`
+    /// without allocating an intermediate copy of the compressed bytes.
+    pub fn next_decompressed(mut self, threshold: i32) -> List<u8>? ! DecodeError {
+        let left = self.data.len() - self.at
+        if left == 0usize {
+            self.compact()
+            return none
+        }
+        var length: usize = 0
+        var header: usize = 0
+        let b0 = unsafe { self.data.as_ptr().add(self.at).read() }
+        if b0 < 0x80u8 {
+            if b0 == 0u8 {
+                fail DecodeError { message: "Frame length cannot be zero" }
+            }
+            length = usize(b0)
+            header = 1usize
+        } else if left >= 2usize {
+            let b1 = unsafe { self.data.as_ptr().add(self.at + 1usize).read() }
+            if b1 < 0x80u8 {
+                let bits = i32(b0 & 0x7Fu8) | (i32(b1) << 7)
+                if bits == 0 {
+                    fail DecodeError { message: "Frame length cannot be zero" }
+                }
+                length = usize.wrap(bits)
+                header = 2usize
+            } else if left == 2usize {
+                self.compact()
+                return none
+            } else {
+                let b2 = unsafe { self.data.as_ptr().add(self.at + 2usize).read() }
+                if b2 >= 0x80u8 {
+                    fail DecodeError { message: "length wider than 21-bit" }
+                }
+                let bits = i32(b0 & 0x7Fu8) | (i32(b1 & 0x7Fu8) << 7) | (i32(b2) << 14)
+                if bits == 0 {
+                    fail DecodeError { message: "Frame length cannot be zero" }
+                }
+                length = usize.wrap(bits)
+                header = 3usize
+            }
+        } else {
+            self.compact()
+            return none
+        }
+        if left - header < length {
+            self.compact()
+            return none
+        }
+        let start = self.at + header
+        let end = start + length
+        match decompress_borrowed_range(self.data, start, end, threshold) {
+            ok(pkt) => {
+                self.at = end
+                if self.at == self.data.len() {
+                    self.data.clear()
+                    self.at = 0
+                }
+                return some(pkt)
+            },
+            err(e) => {
+                self.at = end
+                if self.at == self.data.len() {
+                    self.data.clear()
+                    self.at = 0
+                }
+                fail e
+            },
+        }
     }
 
     // Drops the bytes already taken once they're most of the buffer, so it doesn't grow forever.
