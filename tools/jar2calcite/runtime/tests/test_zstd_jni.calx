@@ -1,0 +1,289 @@
+// The native methods of zstd-jni against frames and a dictionary that zstd's own command made (1.6.0): all at once and
+// in pieces, with a dictionary, and broken ones.
+import code.{start}
+import jrt.base.{NULL, Ref}
+import jrt.buffers.{allocate_direct, place_of, wrap_bytes}
+import jrt.charsets.{byte_array, new_byte_array}
+import jrt.data.{Data}
+import jrt.vm.{Vm}
+import jrt.zstd_frames.{Packing, Unpacking, Until, header_at}
+import jrt.zstd_jni
+import std.bytes.{from_hex}
+import std.zstd
+
+const PLAIN: str = "one two three four five six seven eight nine ten one two three four five\n"
+/// `zstd -3 --check` of it.
+const FRAME: str = "28b52ffd2449c50100e4026f6e652074776f20746872656520666f757220666976652073697820736576656e206569676874206e69656e200a020054d510635519007c22d4"
+/// `zstd --train --maxdict=400 --dictID=4711` of thirty chests, and `zstd -3 -D` of the seventh.
+const DICTIONARY: str = "37a430ec67120000151010bd7400f8ffbfa6fe8f6eda5b4ab9a5cce8931b2333180c068398f13733b36d0344000101c10a091903820f080d091d82c982d040100c9c054110848410044110844408218410424444e401346a6ecac2890882200882200882208410420821841011117901000000040000000800000074222c2278223a37302c2279223a36342c227a223a33312c224974656d73223a5b7b22536c6f74223a31302c226964223a227374222c2278223a34322c2279223a36342c227a223a37382c224974656d73223a5b7b22536c6f74223a362c226964223a227374222c2278223a31342c2279223a36342c227a223a32362c224974656d73223a5b7b22536c6f74223a322c226964223a2274222c2278223a3136382c2279223a36342c227a223a31352c224974656d73223a5b7b22536c6f74223a32342c226964223a22536c6f74223a31392c226964223a226d696e6563726166743a73746f6e65222c22636f756e74223a33327d5d2c22437573657374222c2278223a3231302c2279223a36342c227a223a39332c"
+const CHEST: str = #"{"id":"minecraft:chest","x":49,"y":64,"z":91,"Items":[{"Slot":7,"id":"minecraft:stone","count":36}],"CustomName":"Box 7"}"#
+const CHEST_FRAME: str = "28b52ffd26671279550100a3c105bf55849b3238b677cb982b44c69451432b87e1e7258b0707fc14835b9075f56c1f47875bd6e0016e176801"
+
+fn main() {
+    var vm = start()
+    names(mut vm)
+    at_once(mut vm)
+    broken(mut vm)
+    dictionaries(mut vm)
+    in_pieces()
+    back_and_forth()
+    headers()
+    in_direct_buffers(mut vm)
+    streams(mut vm)
+    println("zstd_jni: all passed")
+}
+
+fn hex(digits: str) -> List<u8> {
+    return from_hex(digits)!
+}
+
+fn array(vm: mut Vm, bytes: List<u8>) -> Ref {
+    return new_byte_array(mut vm, bytes.copy())
+}
+
+fn room(vm: mut Vm, n: usize) -> Ref {
+    var xs: List<i8> = []
+    for _ in 0..n { xs.push(0) }
+    let o = array(mut vm, [])
+    vm.set_data(o, Data.Bytes(xs))
+    return o
+}
+
+fn first(vm: Vm, array_: Ref, n: i64) -> List<u8> {
+    return byte_array(vm, array_)![..usize.wrap(n)].copy()
+}
+
+fn name(vm: mut Vm, code: i64) -> String {
+    let said = zstd_jni.name_of_error(mut vm, code)
+    return vm.text(said)!
+}
+
+fn names(vm: mut Vm) {
+    assert(zstd_jni.is_loaded(), "the library is there")
+    assert(name(mut vm, -72) == "Src size is incorrect" and name(mut vm, 72) == "No error detected" and name(mut vm, -99) == "Unspecified error code")
+    assert(zstd_jni.code_in(-20) == 20 and zstd_jni.code_in(20) == 0 and zstd_jni.says_error(-1) and not zstd_jni.says_error(-121))
+    assert(zstd_jni.most_packed(0) == 64 and zstd_jni.most_packed(131072) == 131584 and zstd_jni.most_packed(1000000) == 1003906)
+    assert(zstd_jni.setting("-47205080") == i32.wrap(0xFD2FB528u32))
+}
+
+fn at_once(vm: mut Vm) {
+    let u = zstd_jni.new_unpacking()
+    let frame = hex(FRAME)
+    let from = array(mut vm, frame)
+    let to = room(mut vm, 100)
+    let n = zstd_jni.all_in_arrays(mut vm, "unpack", u, to, 10, 90, from, 0, i32.wrap(frame.len()))!
+    assert(n == 73 and byte_array(vm, to)![10..83] == PLAIN.to_bytes(), "what zstd packed: {n}")
+    assert(zstd_jni.size_unpacked(vm, from, 0, i32.wrap(frame.len()), false)! == 73, "how much there is, by its header")
+    assert(zstd_jni.all_in_arrays(mut vm, "unpack", u, to, 0, 72, from, 0, i32.wrap(frame.len()))! == -70, "too little room")
+    let p = zstd_jni.new_packing()
+    assert(zstd_jni.set_checksum(p, true) == 0 and zstd_jni.set_level(p, 19) == 0)
+    let plain = array(mut vm, PLAIN.to_bytes())
+    let made = zstd_jni.all_in_arrays(mut vm, "pack", p, to, 0, 100, plain, 0, 73)!
+    assert(made > 0 and made < 73, "it's smaller: {made}")
+    let again = room(mut vm, 73)
+    assert(zstd_jni.all_in_arrays(mut vm, "unpack", u, again, 0, 73, to, 0, i32.wrap(made))! == 73 and byte_array(vm, again)! == PLAIN.to_bytes())
+    zstd_jni.free(u)
+    assert(zstd_jni.all_in_arrays(mut vm, "unpack", u, again, 0, 73, to, 0, i32.wrap(made))! == -1, "one that's gone")
+    zstd_jni.free(p)
+}
+
+fn broken(vm: mut Vm) {
+    let u = zstd_jni.new_unpacking()
+    let frame = hex(FRAME)
+    var said: List<i64> = []
+    for (at, bit) in [(0usize, 1u8), (12, 8), (66, 1)] {
+        var bad = frame.copy()
+        bad[at] ^= bit
+        let from = array(mut vm, bad)
+        let to = room(mut vm, 73)
+        said.push(zstd_jni.all_in_arrays(mut vm, "unpack", u, to, 0, 73, from, 0, i32.wrap(bad.len()))!)
+    }
+    assert(said == [-10, -22, -22], "no frame, and two whose checksum is another: {said}")
+    let from = array(mut vm, frame)
+    let to = room(mut vm, 73)
+    assert(zstd_jni.all_in_arrays(mut vm, "unpack", u, to, 0, 73, from, 0, 40)! == -72, "one that's cut short")
+}
+
+fn dictionaries(vm: mut Vm) {
+    let bytes = hex(DICTIONARY)
+    let raw = array(mut vm, bytes)
+    assert(zstd_jni.dictionary_is(vm, raw)! == 4711)
+    let frame = hex(CHEST_FRAME)
+    let from = array(mut vm, frame)
+    assert(zstd_jni.frame_needs(vm, from)! == 4711)
+    let to = room(mut vm, 200)
+    let u = zstd_jni.new_unpacking()
+    assert(zstd_jni.all_in_arrays(mut vm, "unpack", u, to, 0, 200, from, 0, i32.wrap(frame.len()))! == -32, "without it")
+    let d = zstd_jni.new_dictionary(vm, raw, 0, i32.wrap(bytes.len()), 0)!
+    assert(d > 0 and zstd_jni.use_dictionary(u, d) == 0)
+    let n = zstd_jni.all_in_arrays(mut vm, "unpack", u, to, 0, 200, from, 0, i32.wrap(frame.len()))!
+    assert(first(vm, to, n) == CHEST.to_bytes(), "with it: {n}")
+    // And there again.
+    let p = zstd_jni.new_packing()
+    let for_packing = zstd_jni.new_dictionary(vm, raw, 0, i32.wrap(bytes.len()), 5)!
+    assert(zstd_jni.use_dictionary(p, for_packing) == 0)
+    let chest = array(mut vm, CHEST.to_bytes())
+    let made = zstd_jni.all_in_arrays(mut vm, "pack", p, to, 0, 200, chest, 0, i32.wrap(CHEST.len()))!
+    assert(made > 0 and made < 70 and zstd_jni.frame_needs(vm, to)! == 4711, "small, and it says which it needs: {made}")
+    let back = room(mut vm, 200)
+    let m = zstd_jni.all_in_arrays(mut vm, "unpack", u, back, 0, 200, to, 0, i32.wrap(made))!
+    assert(first(vm, back, m) == CHEST.to_bytes())
+    zstd_jni.set_named(p, false)
+    assert(zstd_jni.all_in_arrays(mut vm, "pack", p, to, 0, 200, chest, 0, i32.wrap(CHEST.len()))! == made - 2 and zstd_jni.frame_needs(vm, to)! == 0, "without its name")
+    assert(zstd_jni.all_in_arrays(mut vm, "unpack", u, back, 0, 200, to, 0, i32.wrap(made) - 2)! == i64.wrap(CHEST.len()))
+    let short = array(mut vm, [1, 2, 3])
+    assert(zstd_jni.new_dictionary(vm, short, 0, 3, 3)! == 0, "three bytes are none")
+}
+
+// Something of so many bytes, in which much comes again but not all.
+fn text(n: usize) -> List<u8> {
+    var out: List<u8> = []
+    var x = 7u32
+    while out.len() < n {
+        x = u32.wrap(u64(x) * 1103515245 + 12345)
+        out.extend("{x >> 24} of {x >> 28}, ".to_bytes())
+    }
+    out.truncate(n)
+    return out
+}
+
+// Packs with little in and little out at each step.
+fn pack(p: mut Packing, bytes: List<u8>, takes: usize, gives: usize, flush_at: usize) -> List<u8> {
+    var out: List<u8> = []
+    var at = 0usize
+    while at < bytes.len() {
+        let until = if flush_at > 0 and at >= flush_at and at < flush_at + takes { Until.Flush } else { Until.More }
+        let s = p.step(bytes, at, (at + takes).min(bytes.len()), gives, until, mut out)
+        assert(s.left >= 0 and s.gave <= gives, "a step: {s.left}")
+        at += s.used
+    }
+    loop {
+        let s = p.step(bytes, at, at, gives, Until.End, mut out)
+        assert(s.left >= 0 and s.gave <= gives)
+        if s.left == 0 { return out }
+    }
+}
+
+fn unpack(u: mut Unpacking, frame: List<u8>, takes: usize, gives: usize) -> (List<u8>, usize) {
+    var out: List<u8> = []
+    var at = 0usize
+    loop {
+        let s = u.step(frame, at, (at + takes).min(frame.len()), gives, mut out)
+        assert(s.left >= 0 and s.gave <= gives, "a step: {s.left}")
+        at += s.used
+        if s.left == 0 { return (out, at) }
+        assert(at < frame.len() or s.gave > 0, "it never ends")
+    }
+}
+
+fn in_pieces() {
+    // A frame of zstd's, a byte at a time, with something after it that isn't touched.
+    var frames = hex(FRAME)
+    frames.extend([1, 2, 3])
+    for (takes, gives) in [(1usize, 1usize), (3, 100), (100, 5), (100, 100)] {
+        var u = Unpacking()
+        let (out, used) = unpack(mut u, frames, takes, gives)
+        assert(out == PLAIN.to_bytes() and used == frames.len() - 3, "{takes} in and {gives} out: {used}")
+    }
+    // One after another in the same stream, and one that's skipped.
+    var two: List<u8> = [0x53, 0x2A, 0x4D, 0x18, 2, 0, 0, 0, 9, 9]
+    two.extend(hex(FRAME))
+    var u = Unpacking()
+    let (none_, used) = unpack(mut u, two, 7, 7)
+    assert(none_.is_empty() and used == 10, "one that's skipped")
+    let (all, more) = unpack(mut u, two[10..].copy(), 7, 7)
+    assert(all == PLAIN.to_bytes() and more == two.len() - 10)
+    var bad = hex(FRAME)
+    bad[12] ^= 8
+    var out: List<u8> = []
+    let s = u.step(bad, 0, bad.len(), 1000, mut out)
+    assert(s.left == -22, "a checksum that's another: {s.left}")
+}
+
+fn back_and_forth() {
+    let dictionary = zstd_dictionary()
+    for size in [0usize, 5, 1000, 300000] {
+        let bytes = text(size)
+        for (bare, checksum, with_dictionary, flush_at, pledged) in [
+            (false, false, false, 0usize, false), (true, true, false, 0, false), (false, true, false, 500, false), (false, false, true, 0, false), (true, false, true, 0, false),
+            (false, false, true, 500, false), (false, true, false, 0, true), (false, true, false, 500, true),
+        ] {
+            var p = Packing()
+            p.bare = bare
+            p.checksum = checksum
+            if with_dictionary { p.dictionary = some(dictionary.copy()) }
+            if pledged { p.pledged = i64.wrap(size) }
+            let made = pack(mut p, bytes, 70001, 40000, flush_at)
+            var u = Unpacking()
+            u.bare = bare
+            if with_dictionary { u.dictionaries.push(dictionary.copy()) }
+            let (back, used) = unpack(mut u, made, 9000, 50000)
+            let what = "{size} bytes, bare {bare}, checksum {checksum}, dictionary {with_dictionary}, flushed at {flush_at}, pledged {pledged}"
+            assert(back == bytes and used == made.len(), "{what}: {back.len()} back")
+            if pledged and (flush_at == 0 or size <= flush_at) {
+                assert(header_at(made, 0, false)!.content == some(u64(size)), "{what}: it says how much is in it")
+            }
+        }
+    }
+}
+
+fn zstd_dictionary() -> Shared<zstd.Dictionary> {
+    let ok(d) = zstd.Dictionary.new(hex(DICTIONARY)) else panic("the dictionary")
+    return Shared(d)
+}
+
+fn headers() {
+    let bytes = text(3000)
+    for sized in [true, false] {
+        for bare in [true, false] {
+            let p = Packing { sized: sized, bare: bare, checksum: true }
+            let made = p.whole(bytes)
+            let h = header_at(made, 0, bare)!
+            assert(h.content == (if sized { some(3000u64) } else { none }) and h.has_checksum and h.window >= 3000, "sized {sized}, bare {bare}")
+            var out: List<u8> = []
+            let u = Unpacking { bare: bare }
+            assert(u.whole(made, 3000, mut out) == 3000 and out == bytes, "sized {sized}, bare {bare}: it unpacks")
+        }
+    }
+}
+
+fn in_direct_buffers(vm: mut Vm) {
+    let from = wrap_bytes(mut vm, text(5000))
+    let to = allocate_direct(mut vm, 6000)!
+    let p = zstd_jni.new_packing()
+    let places = zstd_jni.pack_on(mut vm, p, to, 100, 6000, from, 1000, 5000, 2)!
+    assert(places < 0, "all done")
+    let (used, end) = (places & 0x7FFFFFFF, places >> 32 & 0x7FFFFFFF)
+    assert(used == 5000 and end > 100 and end < 3000, "where both are: {used} {end}")
+    let u = zstd_jni.new_unpacking()
+    let back = allocate_direct(mut vm, 4000)!
+    let again = zstd_jni.unpack_on(mut vm, u, back, 0, 4000, to, 100, i32.wrap(end))!
+    assert(again < 0 and again & 0x7FFFFFFF == end and again >> 32 & 0x7FFFFFFF == 4000)
+    let (array_, at) = place_of(vm, back)
+    assert(byte_array(vm, array_)![usize.wrap(at)..usize.wrap(at) + 4000] == text(5000)[1000..], "what came back")
+    let wrong = zstd_jni.unpack_on(mut vm, u, back, 0, 4000, from, 0, 5000)!
+    assert(wrong & 0x80000000 != 0 and wrong & 0xFF == 10, "no frame: {wrong}")
+}
+
+// The steps as the code that `rewrites.calx` gives the streams asks for them.
+fn streams(vm: mut Vm) {
+    let p = zstd_jni.new_packing()
+    assert(zstd_jni.begin_packing(NULL, p) == 0)
+    let from = array(mut vm, text(1000))
+    let to = room(mut vm, 2000)
+    let one = zstd_jni.step_in_arrays(mut vm, p, 0, to, 0, 2000, from, 100, 900)!
+    let (_, used, gave) = three(vm, one)
+    let last = zstd_jni.step_in_arrays(mut vm, p, 2, to, i32.wrap(gave), 2000 - i32.wrap(gave), NULL, 0, 0)!
+    let (left, _, rest) = three(vm, last)
+    assert(left == 0 and used == 900 and rest > 0, "{left} {used} {rest}")
+    let u = zstd_jni.new_unpacking()
+    assert(zstd_jni.begin_unpacking(NULL, u) == 131075)
+    let back = room(mut vm, 1000)
+    let done = zstd_jni.step_in_arrays(mut vm, u, 3, back, 50, 950, to, 0, i32.wrap(gave + rest))!
+    assert(three(vm, done) == (0, gave + rest, 900) and byte_array(vm, back)![50..950] == text(1000)[100..], "the stream's back")
+}
+
+fn three(vm: Vm, o: Ref) -> (i64, i64, i64) {
+    if let Longs(xs) = vm.objects[o.page()].value[o.slot()].data { return (xs[0], xs[1], xs[2]) }
+    return (-1, -1, -1)
+}

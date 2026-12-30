@@ -1,7 +1,7 @@
 module tools.jar2calcite.rewrites
 
 import tools.jar2calcite.bytecode.{INVOKEVIRTUAL, decode}
-import tools.jar2calcite.classfile.{ClassFile, Const, Handler}
+import tools.jar2calcite.classfile.{ClassFile, Code, Const, Handler}
 
 // Libraries that do something a converted plugin can't, or needn't, with a method of theirs written anew where their
 // classes are read. Each is recognised by the ends of its classes' names, since plugins move libraries to packages
@@ -22,6 +22,8 @@ import tools.jar2calcite.classfile.{ClassFile, Const, Handler}
 // - Bouncy Castle's Argon2, which is Java and works as it is, but a hash with 64 MiB takes longer converted than a plugin
 //   may take for a call. Its method that makes the hash asks the one in Calx too.
 // - BCrypt of at.favre.lib's, Bouncy Castle's and jBCrypt, for the same reason, and Bouncy Castle's PBKDF2.
+// - zstd-jni, whose C library `jrt.zstd_jni` stands in for. Those of its native methods that set a field of their object
+//   or read one of a dictionary's get code that does so by the field's name, and asks `calcite.Zstd` for the rest.
 // - SnakeYAML from 1.33 on, the server's and the copies plugins have, which takes thirty times as long converted as our own
 //   reader. `Yaml.load` asks that one first, and goes on as it was with whatever isn't plain values or has a mistake.
 // - Nashorn, which runs JavaScript by making Java classes of it as it runs. Nothing can do that here, so asking it for an
@@ -33,6 +35,7 @@ import tools.jar2calcite.classfile.{ClassFile, Const, Handler}
 const CONNECTS: str = "internal/connection/ConnectInterceptor"
 const CALLS: str = "internal/http/CallServerInterceptor"
 const HASHES: str = "argon2/BaseArgon2"
+const ZSTD: str = "com/github/luben/zstd/"
 const KINDS: str = "argon2/Argon2Factory$Argon2Types"
 const GENERATES: str = "crypto/generators/Argon2BytesGenerator"
 const BLOWFISH: [str; 3] = ["crypto/bcrypt/BCryptOpenBSDProtocol", "crypto/generators/BCrypt", "bcrypt/BCrypt"]
@@ -56,7 +59,13 @@ const ALOAD: u8 = 0x19
 const ILOAD_1: u8 = 0x1B
 const ILOAD_2: u8 = 0x1C
 const ILOAD_3: u8 = 0x1D
+const LLOAD: u8 = 0x16
 const LLOAD_1: u8 = 0x1F
+const LALOAD: u8 = 0x2F
+const LADD: u8 = 0x61
+const ISUB: u8 = 0x64
+const L2I: u8 = 0x88
+const LRETURN: u8 = 0xAD
 const ALOAD_0: u8 = 0x2A
 const ALOAD_1: u8 = 0x2B
 const ALOAD_2: u8 = 0x2C
@@ -112,6 +121,9 @@ pub fn rewritten(given: own ClassFile) -> ClassFile {
     }
     if c.name.ends_with(KINDS) {
         return without_numbers(c)
+    }
+    if c.name.starts_with(ZSTD) {
+        return packing_here(c)
     }
     if c.name.ends_with(GENERATES) {
         let its = c.name.trim_suffix("generators/Argon2BytesGenerator").copy()
@@ -338,6 +350,158 @@ fn hashing_here(c: own ClassFile, its: String) -> ClassFile {
     w.call(INVOKESTATIC, here, "check", "(ILjava/lang/String;[B)Z")
     w.op([IRETURN])
     return with_code(out, checks, w, 3)
+}
+
+const NATIVE: u16 = 0x100
+const FOR_PACKING: str = "Lcom/github/luben/zstd/ZstdDictCompress;"
+const FOR_UNPACKING: str = "Lcom/github/luben/zstd/ZstdDictDecompress;"
+
+// What a step of a stream does, as `calcite.Zstd.step` has it.
+const FLUSHES: u8 = 1
+const ENDS: u8 = 2
+const UNPACKS: u8 = 3
+
+// The native methods of zstd-jni that have to do with fields.
+fn packing_here(c: own ClassFile) -> ClassFile {
+    var out = c
+    for i in 0..out.methods.len() {
+        if out.methods[i].flags & NATIVE == 0 { continue }
+        let (name, desc) = (out.methods[i].name.copy(), out.methods[i].desc.copy())
+        let is_static = out.methods[i].flags & 8 != 0
+        var w = Writer { consts: out.consts.value.copy() }
+        if not w.packs(out.name, name, desc, is_static) { continue }
+        out.methods[i].flags = out.methods[i].flags & ~NATIVE
+        out.methods[i].code = some(Code { max_locals: 12, bytes: w.bytes.copy(), handlers: [] })
+        out.consts = Shared(w.consts.copy())
+    }
+    return out
+}
+
+impl Writer {
+    // The code of one of them, and whether it's one.
+    fn packs(mut self, owner: String, name: String, desc: String, is_static: bool) -> bool {
+        // The context's or stream's number is the first argument of nearly all.
+        let first: u8 = if is_static { 0 } else { 1 }
+        for kind in [FOR_PACKING, FOR_UNPACKING] {
+            if desc.starts_with("(J{kind})") {
+                self.op([LLOAD, first, ALOAD, first + 2])
+                self.call(GETFIELD, kind[1..kind.len() - 1], "nativePtr", "J")
+                self.call(INVOKESTATIC, "calcite/Zstd", "use", "(JJ)J")
+                self.op(if desc.ends_with("I") { [L2I, IRETURN] } else { [LRETURN] })
+                return true
+            }
+        }
+        match "{name}{desc}" {
+            "init([BIII)V" | "initDirect(Ljava/nio/ByteBuffer;III)V" | "init([BII)V" | "initDirect(Ljava/nio/ByteBuffer;II)V" => {
+                self.op([ALOAD_0, ALOAD_1, ILOAD_2, ILOAD_3])
+                // One for unpacking has no level.
+                self.op(if desc.ends_with("III)V") { [ILOAD, 4] } else { [ICONST_0] })
+                self.call(INVOKESTATIC, "calcite/Zstd", "dictionary", if desc.starts_with("([B") { "([BIII)J" } else { "(Ljava/nio/ByteBuffer;III)J" })
+                self.call(PUTFIELD, owner, "nativePtr", "J")
+                self.op([RETURN])
+            },
+            "free()V" => {
+                self.op([ALOAD_0])
+                self.call(GETFIELD, owner, "nativePtr", "J")
+                self.call(INVOKESTATIC, "calcite/Zstd", "free", "(J)V")
+                self.op([RETURN])
+            },
+            "decompressStream(J[BI[BI)I" => self.stream_step(owner, UNPACKS),
+            "compressStream(J[BI[BI)I" => self.stream_step(owner, 0),
+            "flushStream(J[BI)I" => self.stream_end(owner, FLUSHES),
+            "endStream(J[BI)I" => self.stream_end(owner, ENDS),
+            "decompressStreamNative(J[BII[BII)J" => self.buffer_step(owner, UNPACKS, "[B"),
+            "decompressStreamNative(JLjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;II)J" => self.buffer_step(owner, UNPACKS, "Ljava/nio/ByteBuffer;"),
+            "compressDirectByteBuffer(JLjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;II)J" => self.buffer_step(owner, 0, "Ljava/nio/ByteBuffer;"),
+            "flushStream(JLjava/nio/ByteBuffer;II)J" => self.buffer_end(owner, FLUSHES),
+            "endStream(JLjava/nio/ByteBuffer;II)J" => self.buffer_end(owner, ENDS),
+            "getFrameProgression0(J)Lcom/github/luben/zstd/ZstdFrameProgression;" => {
+                self.named(NEW, "com/github/luben/zstd/ZstdFrameProgression")
+                self.op([DUP])
+                for which in 0u8..4 {
+                    self.op([LLOAD, first, ICONST_0 + which])
+                    self.call(INVOKESTATIC, "calcite/Zstd", "progress", "(JI)J")
+                }
+                self.op([ICONST_0, ICONST_0])
+                self.call(INVOKESPECIAL, "com/github/luben/zstd/ZstdFrameProgression", "<init>", "(JJJJII)V")
+                self.op([ARETURN])
+            },
+            _ => return false,
+        }
+        return true
+    }
+
+    // Puts one of the three numbers of a step, in the local `at`, in a field, a `long` or an `int`, after what's added
+    // to it.
+    fn sets(mut self, owner: String, field: str, kind: str, at: u8, which: u8) {
+        self.op([ALOAD_0, ALOAD, at, ICONST_0 + which, LALOAD])
+        if kind == "I" { self.op([L2I]) }
+        self.call(PUTFIELD, owner, field, kind)
+    }
+
+    // A step over the arrays of a stream of Java's. It goes on from where the fields say, and the output of one that
+    // packs begins anew each time.
+    fn stream_step(mut self, owner: String, how: u8) {
+        self.op([LLOAD, 1, ICONST_0 + how, ALOAD, 3])
+        self.from_place(owner, "dstPos", how == UNPACKS, 4)
+        self.op([ALOAD, 5])
+        self.from_place(owner, "srcPos", true, 6)
+        self.call(INVOKESTATIC, "calcite/Zstd", "step", "(JI[BII[BII)[J")
+        self.op([ASTORE, 7])
+        self.adds(owner, "srcPos", true, 7, 1)
+        self.adds(owner, "dstPos", how == UNPACKS, 7, 2)
+        self.op([ALOAD, 7, ICONST_0, LALOAD, L2I, IRETURN])
+    }
+
+    // Where to go on in an array and how much there is from there: the field's place and the rest of the size in `size`,
+    // or the start and all of it.
+    fn from_place(mut self, owner: String, field: str, goes_on: bool, size: u8) {
+        if not goes_on {
+            self.op([ICONST_0, ILOAD, size])
+            return
+        }
+        self.op([ALOAD_0])
+        self.call(GETFIELD, owner, field, "J")
+        self.op([L2I, ILOAD, size, ALOAD_0])
+        self.call(GETFIELD, owner, field, "J")
+        self.op([L2I, ISUB])
+    }
+
+    fn adds(mut self, owner: String, field: str, goes_on: bool, at: u8, which: u8) {
+        self.op([ALOAD_0, ALOAD, at, ICONST_0 + which, LALOAD])
+        if goes_on {
+            self.op([ALOAD_0])
+            self.call(GETFIELD, owner, field, "J")
+            self.op([LADD])
+        }
+        self.call(PUTFIELD, owner, field, "J")
+    }
+
+    // The output of a stream that packs, without more input.
+    fn stream_end(mut self, owner: String, how: u8) {
+        self.op([LLOAD, 1, ICONST_0 + how, ALOAD, 3, ICONST_0, ILOAD, 4, ACONST_NULL, ICONST_0, ICONST_0])
+        self.call(INVOKESTATIC, "calcite/Zstd", "step", "(JI[BII[BII)[J")
+        self.op([ASTORE, 5])
+        self.sets(owner, "dstPos", "J", 5, 2)
+        self.op([ALOAD, 5, ICONST_0, LALOAD, L2I, IRETURN])
+    }
+
+    fn buffer_step(mut self, owner: String, how: u8, kind: str) {
+        self.op([LLOAD, 1, ICONST_0 + how, ALOAD, 3, ILOAD, 4, ILOAD, 5, ALOAD, 6, ILOAD, 7, ILOAD, 8])
+        self.call(INVOKESTATIC, "calcite/Zstd", "step", "(JI{kind}II{kind}II)[J")
+        self.op([ASTORE, 9])
+        self.sets(owner, "consumed", "I", 9, 1)
+        self.sets(owner, "produced", "I", 9, 2)
+        self.op([ALOAD, 9, ICONST_0, LALOAD, LRETURN])
+    }
+
+    fn buffer_end(mut self, owner: String, how: u8) {
+        self.op([LLOAD, 1, ICONST_0 + how, ALOAD, 3, ILOAD, 4, ILOAD, 5, ACONST_NULL, ICONST_0, ICONST_0])
+        self.call(INVOKESTATIC, "calcite/Zstd", "step", "(JILjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;II)[J")
+        self.op([ASTORE, 6])
+        self.sets(owner, "produced", "I", 6, 2)
+        self.op([ALOAD, 6, ICONST_0, LALOAD, LRETURN])
+    }
 }
 
 // The kinds' own numbers for the C library, which are JNA's, aren't needed then.
