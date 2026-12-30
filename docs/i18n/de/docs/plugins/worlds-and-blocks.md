@@ -201,6 +201,8 @@ Die folgenden Funktionen ändern die Einstellungen einer beliebigen geladenen We
 | `world_set_difficulty(world, difficulty)` | Wählt den Schwierigkeitsgrad (0 friedlich, 1 einfach, 2 normal, 3 schwer). | `bad_argument` für andere Werte. |
 | `world_set_time(world, ticks)` | Stellt die Standarduhr der Welt. Ab dann hat die Welt eine eigene Zeit, die du auch mit `/time` in dieser Welt ändern kannst. | `bad_argument` bei negativer Tickzahl. `unsupported` für eine Welt ohne Uhr. |
 | `world_set_weather(world, weather, ticks)` | Stellt das Wetter für die angegebene Dauer ein (0 klar, 1 Regen, 2 Gewitter). Löst `"weather_change"` aus. | `bad_argument` für andere Werte oder eine Dauer unter einem Tick. `unsupported` für eine Welt ohne Wetter. |
+| `world_set_biome_remap(world, pairs)` | Bildet Biom-IDs in Paketen als Little-Endian-`u32`-`(from, to)`-Paare (bis 65.536 Bytes) um, ohne gespeicherte Chunks zu ändern, und sendet aktualisierte Biome an Spieler. Benötigt `virtual`. | `bad_argument` bei falscher Länge, Überschreitung oder ungültiger ID. `stale_handle`. |
+| `world_clear_biome_remap(world)` | Entfernt eine aktive Biom-Umleitung in der Welt und sendet die ursprünglichen Biome an Spieler. Benötigt `virtual`. | `stale_handle`. |
 
 ### Schaden durch die Leere {#void-damage}
 
