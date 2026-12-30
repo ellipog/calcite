@@ -50,7 +50,7 @@ O inventário de um jogador tem 41 slots: de 0 a 8 a hotbar, de 9 a 35 o restant
 | `player_inventory(player)` | O inventário do jogador. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | O número de slots, 41. | `stale_handle` para um handle de outra chamada ou de um jogador que saiu. `out_of_region`. |
 | `inventory_get(inventory, slot)` | A pilha em um slot como NBT, ou bytes vazios para um slot vazio. | `bad_argument` para um slot acima de 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Coloca uma pilha em um slot, ou o esvazia com bytes vazios. Exige `world_write`. | `bad_argument` para um slot acima de 40, uma pilha sem um `id` do tipo string, ou componentes que não correspondem aos seus codecs. `bad_layout` se `item` não for NBT. `conflict` depois de `player_grant_items` ou `player_item_transaction` na mesma chamada. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Coloca uma pilha em um slot, ou o esvazia com bytes vazios. Exige `world_write`. | `bad_argument` para um slot acima de 40, uma pilha sem um `id` do tipo string, ou componentes que não correspondem aos seus codecs. `bad_layout` se `item` não for NBT. `conflict` depois de `player_drop_slot`, `player_drop_stack`, `player_grant_items` ou `player_item_transaction` na mesma chamada. `stale_handle`, `out_of_region`. |
 
 Essas chamadas também funcionam em outros inventários: o que um handler de `"container_open"` recebe, que pode ser alterado, os somente leitura que `"inventory_click"`, `"virtual_menu"` e `"container_close"` dão (`denied` para `inventory_set`), e um [contêiner virtual](#virtual-containers) enquanto roda a chamada que o abriu. Cada um tem o próprio tamanho, então consulte `inventory_size`. Os instantâneos de `reserved_loot` são somente leitura.
 
@@ -556,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` informa quanto falta para cada cobrança, na ordem, e pula as recompensas. `StorageQuote.Overflow` informa quanto sobrou de cada recompensa, na ordem. Ambos mantêm os zeros. `StorageQuote.Fits` inclui as alterações anteriores e contém `none` se não houver mudança líquida.
 
 A consulta mantém o plano intacto e não reserva nada. Chame `build` para verificar o tamanho da solicitação. Envie para o mesmo jogador e confira `player_item_sequence` depois. A troca ainda pode falhar se um slot tiver mudado ou se uma recompensa estiver vinculada a outra pessoa.
+
+## Arremessar itens por comando {#dropping-items-from-a-command}
+
+Com `world_write`, um comando comum de jogador pode colocar na fila um único arremesso para quem o executa. `drop_selected` usa `player_drop_slot` no slot selecionado da hotbar (de 0 a 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Para outros slots, use `drop_slot` ou `drop_equipment`. Os slots de 9 a 35 correspondem ao restante do inventário, os de 36 a 39 aos pés, pernas, peito e cabeça, e o 40 à mão secundária. `drop_stack` usa `player_drop_stack` para arremessar uma pilha fornecida pelo plugin sem retirar nada do inventário. Não é possível arremessar itens vinculados nem caixas que os contenham.
+
+O sucesso da chamada apenas coloca o arremesso na fila. Se o comando falhar, retornar uma resposta de falha ou for desconhecido, o pedido será descartado. Tanto `item_drop` quanto `entity_spawn` precisam permitir o arremesso. Se algum deles o recusar ou o slot de origem mudar, o arremesso não retira nenhum item. O mesmo vale se, desde a chamada, quem executa o comando se moveu, mudou de mundo, de modo de jogo ou de slot selecionado, ou abriu ou fechou um menu, mesmo que pelo próprio comando. Quando o arremesso é recusado, essa pessoa vê que o comando falhou e nenhuma das respostas dele, mas as outras mudanças do comando permanecem. Editar a quantidade a arremessar só altera quantos itens aparecem no mundo.
+
+Assine `player_drop_result` na região com `events` e `world_write`. Use `DropResult.read(e)` para consultar `.reason`, `.slot`, `.removed`, `.emitted` e `.entity`. Use um número positivo em `request` para identificar o resultado. Se o plugin for recarregado ou a sessão do jogador terminar, o resultado pode não chegar. O servidor também pode omitir o aviso se o orçamento de eventos se esgotar. Tentar de novo com o mesmo número pode causar dois arremessos.
 
 ## Entregar um kit inteiro {#giving-a-whole-kit}
 

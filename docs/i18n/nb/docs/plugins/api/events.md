@@ -1967,3 +1967,21 @@ Utløses én gang for entiteten som går gjennom portalen når landingsstedet og
 | `before` | `vec3` | nei | Bevegelsen som brukes i beregningen. For en spiller er det den siste bevegelsen serveren kjenner til. Et kjøretøy kan bruke førerens bevegelse. Den kan avvike fra den lagrede hastigheten. |
 | `proposed` | `vec3` | nei | Den vanlige absolutte hastigheten etter en eventuell dreining eller nullstilling, i blokker per tick. Den kan være utenfor det `velocity` godtar. |
 | `velocity` | `vec3` | ja | Absolutt hastighet for denne reisen. Feltet mangler i utgangspunktet. Hver komponent må være endelig og ligge mellom -10 og 10 blokker per tick, med begge grensene inkludert. Selv verdien i `proposed` gir absolutt hastighet når du angir den. Fjern feltet for å beholde de vanlige relative flaggene. Valgfritt. |
+
+## player_drop_result
+
+Resultatet av kastet som ble lagt i kø. Krever `world_write`. Bare plugininstansen som ba om kastet, får resultatet, og bare mens både den og spillerens økt fortsatt er aktive. Mislykkes kommandoen, forkastes forespørselen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som kjørte kommandoen. |
+| `request` | `i64` | nei | Tallet som ble sendt med kallet. |
+| `slot` | `i32` | nei | Plassen gjenstandene kom fra, eller -1 hvis pluginen oppga stabelen. |
+| `removed` | `i32` | nei | Antallet som ble tatt ut av inventaret. Null hvis kastet ble avvist eller pluginen oppga stabelen. |
+| `emitted` | `i32` | nei | Antallet som dukket opp i verden etter eventuelle endringer. Null hvis kastet ble avvist. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Den nye gjenstandsentiteten, bare hvis kastet lyktes. Valgfritt. |
+| `reason` | `str` | nei | `dropped` hvis kastet lyktes, `denied` hvis det ble avvist, eller `changed` hvis forutsetningene ikke lenger var oppfylt. |

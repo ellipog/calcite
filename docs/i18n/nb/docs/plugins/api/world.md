@@ -900,3 +900,24 @@ int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_
 | `max_z` | `i32` | Største Z for chunkene. |
 
 Resultat: `bool`. Sant i serveromfanget eller når regionen rår over alle chunkene, også dem den låner midlertidig. Usant i globale kall og livekall.
+
+## world_drop_item
+
+Legger den oppgitte stabelen i kø som en gjenstandsentitet uten å endre inventaret. Før en ID reserveres, sjekker serveren bindingene i stabelen og innholdet og om stabelen kan lagres. Reglene for virkeområde, beskyttelse og avbrudd er de samme som for `entity_spawn`. Ingen hendelser for gjenstander kastet av spillere utløses.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Posisjonen i regionen der kallet gjøres. |
+| `stack` | `bytes` | En ikke-tom stabel som NBT, høyst 262144 byte. |
+| `settings` | `bytes` | En valgfri NBT-sammensetning på høyst 1024 byte. `Health`, `Age` og `PickupDelay` er korte heltall, mens `Owner` og `Thrower` er UUID-er. Standard ventetid før gjenstanden kan plukkes opp, er ti tikk. |
+
+Resultat: [`handle:entity`](README.md#handles). Den reserverte entiteten. Ved en senere avvisning kan du sitte igjen med et ugyldig handle.

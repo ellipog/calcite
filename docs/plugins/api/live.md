@@ -3608,7 +3608,7 @@ Puts a resource into, or takes it out of, one slot or tank of other plugins' sto
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 582 | 1.169 | live | `live` | `live` | version-resilient |
+| 585 | 1.170 | live | `live` | `live` | version-resilient |
 
 ```c
 int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);

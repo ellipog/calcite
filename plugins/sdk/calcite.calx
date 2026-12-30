@@ -14,15 +14,15 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 169
+pub const ABI_MINOR: u32 = 170
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x100a9
+pub const ABI_VERSION: u32 = 0x100aa
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 583
+pub const FN_COUNT: u32 = 586
 /// How many events the ABI defines.
-pub const EVENT_COUNT: u32 = 123
+pub const EVENT_COUNT: u32 = 124
 /// How many providers the ABI defines.
 pub const PROVIDER_COUNT: u32 = 16
 
@@ -2301,6 +2301,10 @@ pub const EVENT_PLAYER_PROFILE_RESULT: u32 = 121
 /// selects the traveler. You need `world_write` to set or clear `velocity`. The event can't be
 /// cancelled. Cancel `portal_use` to stop a trip.
 pub const EVENT_PORTAL_EXIT: u32 = 122
+/// The `player_drop_result` event. The outcome of a staged drop. Requires `world_write`. Only the
+/// requesting plugin receives it, while that load and player session still exist. Failed commands
+/// discard the request.
+pub const EVENT_PLAYER_DROP_RESULT: u32 = 123
 
 /// The `worldgen` provider. Chunk generation for a dimension, whole or by stage, on chunk worker
 /// threads. A replacement of one stage leaves the rest to vanilla.
@@ -13280,6 +13284,29 @@ fn do_live_explode_at(token: u64, world: World, at: Vec3, power: f32, fire: bool
     return status != 0
 }
 
+fn do_player_drop_slot(token: u64, player: Player, request: i64, slot: u32, amount: i32, scatter: bool) ! AbiError {
+    let status = abi.player_drop_slot(token, player.raw, request, slot, amount, scatter)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_player_drop_stack(token: u64, player: Player, request: i64, stack: List<u8>, scatter: bool) ! AbiError {
+    let status = abi.player_drop_stack(token, player.raw, request, stack, scatter)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_world_drop_item(token: u64, world: World, at: Vec3, stack: List<u8>, settings: List<u8>) -> Entity ! AbiError {
+    var out: u64 = 0
+    let status = abi.world_drop_item(token, world.raw, at.encode(), stack, settings, mut out)
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+    return Entity { raw: out }
+}
+
 fn do_live_storage_slot_move(token: u64, world: World, x: i32, y: i32, z: i32, side: u32, kind: u32, slot: u32, variant: List<u8>, amount: i64, take: bool, simulate: bool) -> i64 ! AbiError {
     var out: i64 = 0
     let status = abi.live_storage_slot_move(token, world.raw, x, y, z, side, kind, slot, variant, amount, take, simulate, mut out)
@@ -13717,11 +13744,11 @@ impl RegionCtx {
     }
 
     /// Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
-    /// `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or
-    /// `player_item_transaction` in the same call. Also returns `conflict` for the player's
-    /// inventory in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`,
-    /// `projectile_fired` and `player_advancement_awarded`, including services and custom events
-    /// they call.
+    /// `inventory_click`'s, and `conflict` for a player's inventory after `player_drop_slot`,
+    /// `player_drop_stack`, `player_grant_items` or `player_item_transaction` in the same call.
+    /// Also returns `conflict` for the player's inventory in `item_damage`, `item_mend`,
+    /// `projectile_prepare`, `projectile_launch`, `projectile_fired` and
+    /// `player_advancement_awarded`, including services and custom events they call.
     pub fn inventory_set(self, inventory: Inventory, slot: u32, item: List<u8>) ! AbiError {
         try do_inventory_set(self.token, inventory, slot, item)
     }
@@ -15391,6 +15418,33 @@ impl RegionCtx {
     pub fn entity_display_delay(self, entity: Entity) -> i32 ! AbiError {
         return try do_entity_display_delay(self.token, entity)
     }
+
+    /// Stage one drop from the command sender's inventory. Returns `not_found` for an empty slot. A
+    /// second drop, grant, item transaction or write to the sender's inventory in either order
+    /// returns `conflict`. Returns `denied` for anyone but the command's sender and for a bound
+    /// item, `wrong_phase` where the command runs inside another drop or inventory change,
+    /// `stale_handle` for a player who is leaving, and `budget_exceeded` for a stack too large for
+    /// the call. A successful command still needs both `item_drop` and `entity_spawn` to allow the
+    /// drop. It's refused as `changed` if the sender moved, changed world, game mode or selected
+    /// slot, or opened or closed a menu since the call, also by the command itself. See
+    /// `player_drop_result`.
+    pub fn player_drop_slot(self, player: Player, request: i64, slot: u32, amount: i32, scatter: bool) ! AbiError {
+        try do_player_drop_slot(self.token, player, request, slot, amount, scatter)
+    }
+
+    /// Stage a new stack for the command sender to drop without taking it from their inventory.
+    /// Shares the limit and checks of `player_drop_slot`. A successful call only queues the
+    /// request.
+    pub fn player_drop_stack(self, player: Player, request: i64, stack: List<u8>, scatter: bool) ! AbiError {
+        try do_player_drop_stack(self.token, player, request, stack, scatter)
+    }
+
+    /// Queues a supplied stack as an item entity without touching an inventory. Checks bindings
+    /// inside the stack and whether it can be saved before reserving an ID. Uses `entity_spawn`
+    /// scope, protection and cancellation. No player drop events.
+    pub fn world_drop_item(self, world: World, at: Vec3, stack: List<u8>, settings: List<u8>) -> Entity ! AbiError {
+        return try do_world_drop_item(self.token, world, at, stack, settings)
+    }
 }
 
 impl GlobalCtx {
@@ -15596,9 +15650,9 @@ impl GlobalCtx {
     /// `block_break_committed`, `item_pickup_committed` and `world_restore_result`,
     /// `protect_mining` for `player_break_check` below `observe`, `mine_as_player` for
     /// `player_mined` and `player_break_result`, and `virtual` for `virtual_menu`.
-    /// `player_teleport_result` and `terrain_result` also need `world_write`. `plugin_broadcast`
-    /// requires `broadcast_filter`. Subscribing to `service_change` also needs `messaging`.
-    /// `player_profile_result` also needs `net_http`.
+    /// `player_teleport_result`, `player_drop_result` and `terrain_result` also need `world_write`.
+    /// `plugin_broadcast` requires `broadcast_filter`. Subscribing to `service_change` also needs
+    /// `messaging`. `player_profile_result` also needs `net_http`.
     pub fn event_subscribe(self, event: u32, priority: u32) -> Subscription ! AbiError {
         return try do_event_subscribe(self.token, event, priority)
     }
@@ -18963,11 +19017,11 @@ impl ServerCtx {
     }
 
     /// Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
-    /// `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or
-    /// `player_item_transaction` in the same call. Also returns `conflict` for the player's
-    /// inventory in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`,
-    /// `projectile_fired` and `player_advancement_awarded`, including services and custom events
-    /// they call.
+    /// `inventory_click`'s, and `conflict` for a player's inventory after `player_drop_slot`,
+    /// `player_drop_stack`, `player_grant_items` or `player_item_transaction` in the same call.
+    /// Also returns `conflict` for the player's inventory in `item_damage`, `item_mend`,
+    /// `projectile_prepare`, `projectile_launch`, `projectile_fired` and
+    /// `player_advancement_awarded`, including services and custom events they call.
     pub fn inventory_set(self, inventory: Inventory, slot: u32, item: List<u8>) ! AbiError {
         try do_inventory_set(self.token, inventory, slot, item)
     }
@@ -20829,6 +20883,33 @@ impl ServerCtx {
     pub fn entity_display_delay(self, entity: Entity) -> i32 ! AbiError {
         return try do_entity_display_delay(self.token, entity)
     }
+
+    /// Stage one drop from the command sender's inventory. Returns `not_found` for an empty slot. A
+    /// second drop, grant, item transaction or write to the sender's inventory in either order
+    /// returns `conflict`. Returns `denied` for anyone but the command's sender and for a bound
+    /// item, `wrong_phase` where the command runs inside another drop or inventory change,
+    /// `stale_handle` for a player who is leaving, and `budget_exceeded` for a stack too large for
+    /// the call. A successful command still needs both `item_drop` and `entity_spawn` to allow the
+    /// drop. It's refused as `changed` if the sender moved, changed world, game mode or selected
+    /// slot, or opened or closed a menu since the call, also by the command itself. See
+    /// `player_drop_result`.
+    pub fn player_drop_slot(self, player: Player, request: i64, slot: u32, amount: i32, scatter: bool) ! AbiError {
+        try do_player_drop_slot(self.token, player, request, slot, amount, scatter)
+    }
+
+    /// Stage a new stack for the command sender to drop without taking it from their inventory.
+    /// Shares the limit and checks of `player_drop_slot`. A successful call only queues the
+    /// request.
+    pub fn player_drop_stack(self, player: Player, request: i64, stack: List<u8>, scatter: bool) ! AbiError {
+        try do_player_drop_stack(self.token, player, request, stack, scatter)
+    }
+
+    /// Queues a supplied stack as an item entity without touching an inventory. Checks bindings
+    /// inside the stack and whether it can be saved before reserving an ID. Uses `entity_spawn`
+    /// scope, protection and cancellation. No player drop events.
+    pub fn world_drop_item(self, world: World, at: Vec3, stack: List<u8>, settings: List<u8>) -> Entity ! AbiError {
+        return try do_world_drop_item(self.token, world, at, stack, settings)
+    }
 }
 
 impl LiveCtx {
@@ -21274,11 +21355,11 @@ impl LiveCtx {
     }
 
     /// Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
-    /// `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or
-    /// `player_item_transaction` in the same call. Also returns `conflict` for the player's
-    /// inventory in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`,
-    /// `projectile_fired` and `player_advancement_awarded`, including services and custom events
-    /// they call.
+    /// `inventory_click`'s, and `conflict` for a player's inventory after `player_drop_slot`,
+    /// `player_drop_stack`, `player_grant_items` or `player_item_transaction` in the same call.
+    /// Also returns `conflict` for the player's inventory in `item_damage`, `item_mend`,
+    /// `projectile_prepare`, `projectile_launch`, `projectile_fired` and
+    /// `player_advancement_awarded`, including services and custom events they call.
     pub fn inventory_set(self, inventory: Inventory, slot: u32, item: List<u8>) ! AbiError {
         try do_inventory_set(self.token, inventory, slot, item)
     }
@@ -24369,6 +24450,33 @@ impl LiveCtx {
     /// if it hit nothing.
     pub fn live_explode_at(self, world: World, at: Vec3, power: f32, fire: bool, blocks: u32, damage: String) -> bool ! AbiError {
         return try do_live_explode_at(self.token, world, at, power, fire, blocks, damage)
+    }
+
+    /// Stage one drop from the command sender's inventory. Returns `not_found` for an empty slot. A
+    /// second drop, grant, item transaction or write to the sender's inventory in either order
+    /// returns `conflict`. Returns `denied` for anyone but the command's sender and for a bound
+    /// item, `wrong_phase` where the command runs inside another drop or inventory change,
+    /// `stale_handle` for a player who is leaving, and `budget_exceeded` for a stack too large for
+    /// the call. A successful command still needs both `item_drop` and `entity_spawn` to allow the
+    /// drop. It's refused as `changed` if the sender moved, changed world, game mode or selected
+    /// slot, or opened or closed a menu since the call, also by the command itself. See
+    /// `player_drop_result`.
+    pub fn player_drop_slot(self, player: Player, request: i64, slot: u32, amount: i32, scatter: bool) ! AbiError {
+        try do_player_drop_slot(self.token, player, request, slot, amount, scatter)
+    }
+
+    /// Stage a new stack for the command sender to drop without taking it from their inventory.
+    /// Shares the limit and checks of `player_drop_slot`. A successful call only queues the
+    /// request.
+    pub fn player_drop_stack(self, player: Player, request: i64, stack: List<u8>, scatter: bool) ! AbiError {
+        try do_player_drop_stack(self.token, player, request, stack, scatter)
+    }
+
+    /// Queues a supplied stack as an item entity without touching an inventory. Checks bindings
+    /// inside the stack and whether it can be saved before reserving an ID. Uses `entity_spawn`
+    /// scope, protection and cancellation. No player drop events.
+    pub fn world_drop_item(self, world: World, at: Vec3, stack: List<u8>, settings: List<u8>) -> Entity ! AbiError {
+        return try do_world_drop_item(self.token, world, at, stack, settings)
     }
 
     /// Puts a resource into, or takes it out of, one slot or tank of other plugins' storage at a

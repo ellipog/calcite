@@ -48,7 +48,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-スロットにアイテムスタックを入れます。`inventory_click` のものなど、読み取り専用のスナップショットには `denied`、同じ呼び出し内で `player_grant_items` または `player_item_transaction` を使った後のプレイヤーのインベントリには `conflict` を返します。`item_damage`、`item_mend`、`projectile_prepare`、`projectile_launch`、`projectile_fired`、`player_advancement_awarded` でも、対象プレイヤーのインベントリには `conflict` を返します。そこから呼び出したサービスやカスタムイベントも同様です。
+スロットにアイテムスタックを入れます。`inventory_click` のものなど、読み取り専用のスナップショットには `denied`、同じ呼び出し内で `player_drop_slot`、`player_drop_stack`、`player_grant_items` または `player_item_transaction` を使った後のプレイヤーのインベントリには `conflict` を返します。`item_damage`、`item_mend`、`projectile_prepare`、`projectile_launch`、`projectile_fired`、`player_advancement_awarded` でも、対象プレイヤーのインベントリには `conflict` を返します。そこから呼び出したサービスやカスタムイベントも同様です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -471,3 +471,46 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
 | `item` | [`handle:registry_entry`](README.md#handles) | アイテムの種類。 |
 
 結果: `bytes`. 完全なコンポーネント ID をキーとするバイナリ NBT の複合タグ。
+
+## player_drop_slot
+
+コマンドの送信者のインベントリからアイテムを投げる操作を一度だけ予約します。空のスロットには `not_found` を返します。同じ呼び出しで二度目の予約、アイテムの付与、アイテム取引、または送信者のインベントリへの書き込みを行うと、順序にかかわらず `conflict` を返します。コマンドの送信者以外のプレイヤーと紐付いたアイテムには `denied`、コマンドが別のドロップやインベントリの変更の途中で実行されている場合は `wrong_phase`、退出中のプレイヤーには `stale_handle`、呼び出しには大きすぎるスタックには `budget_exceeded` を返します。コマンドが成功しても、`item_drop` と `entity_spawn` の両方で許可されるまでアイテムは投げられません。呼び出しの後に送信者が移動したり、ワールド、ゲームモード、選択中のスロットを変えたり、メニューを開閉したりすると、コマンド自身による変更でも `changed` として拒否されます。`player_drop_result` を参照してください。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このコマンドを実行しているプレイヤー。 |
+| `request` | `i64` | 結果と照合するためにプラグインが選ぶ正の数。同じ番号を再利用しても、再びアイテムを投げることは防げません。 |
+| `slot` | `u32` | 防具とオフハンドを含む、0 から 40 までのインベントリのスロット番号。 |
+| `amount` | `i32` | 取り出す個数。一つ以上を指定してください。スロットにある個数が上限です。投げるアイテムを編集しても、取り出す個数は変わりません。 |
+| `scatter` | `bool` | true ならランダムな方向に、false ならプレイヤーが見ている方向にアイテムを投げます。 |
+
+成功時は 0 を返します。
+
+## player_drop_stack
+
+コマンドの送信者が新しいスタックを投げる操作を予約します。インベントリからは取り出しません。回数制限は `player_drop_slot` と共通で、同じチェックを受けます。呼び出しが成功しても、リクエストがキューに入っただけです。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このコマンドを実行しているプレイヤー。 |
+| `request` | `i64` | 結果と照合するためにプラグインが選ぶ正の数。同じ番号を再利用しても、再びアイテムを投げることは防げません。 |
+| `stack` | `bytes` | 名前のないアイテムの複合タグ一つ。最大 262144 バイト。個数はそのアイテムのスタック上限以内に収めてください。 |
+| `scatter` | `bool` | true ならランダムな方向に、false ならプレイヤーが見ている方向にアイテムを投げます。 |
+
+成功時は 0 を返します。

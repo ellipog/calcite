@@ -101,7 +101,7 @@ import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BLOCK_PHYSICS, EVENT_BREW, EVENT_
 import plugin.abi_v1.{EVENT_VIRTUAL_MENU, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, VIRTUAL_MENU_PHASE_OPENED, VIRTUAL_MENU_PHASE_CLICK, VIRTUAL_MENU_PHASE_CLOSED, VIRTUAL_MENU_PHASE_REJECTED}
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
-import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_SPIN_CONTACT, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
+import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_PLAYER_DROP_RESULT, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_SPIN_CONTACT, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
 import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_STRUCTURE_PLACED, EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CAUSE_CLIENT, STATE_CAUSE_COMMAND, STATE_CAUSE_CYCLE, STATE_CAUSE_MANAGEMENT, STATE_CAUSE_PLUGIN, STATE_CAUSE_SLEEP, STATE_CAUSE_TEST, WORLD_FLAG_FIXED_TIME, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_CLOCK, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WORLD_FLAG_TIME_RUNNING, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_PVP, WORLD_STATE_FIELD_SPAWNING, WORLD_STATE_FIELD_TIME, WORLD_STATE_FIELD_TIME_RUNNING, WORLD_STATE_FIELD_WEATHER}
@@ -120,7 +120,7 @@ import plugin.host.{BanAction, BanFrame, ClockFrame, PersonalSky, WorldChange, W
 import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{SOUND_FLAG_INLINE, SOUND_FLAG_RANGE, SOUND_FLAG_SEED, SoundOptions, Vec3 as AbiVec3}
 import plugin.host.{CONTAINER_ANSWERS_MINOR, Fare, PacketFx, SOUND_REGISTERED, gateway_position, swap_values}
-import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, damaged_item_receipts, item_sequence, player_slot_id}
+import plugin.host.{InventoryChange, InventoryDrop, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, damaged_item_receipts, item_sequence, player_slot_id}
 import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentDirectory, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockConditions, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS, REGISTRY_BIOME}
 import plugin.worldgen_selection.{WORLDGEN_LOCATE, WORLDGEN_SPAWN}
@@ -1037,6 +1037,24 @@ struct GrantAnchor {
     world: u64
     selected: i32
     position: (f64, f64, f64)
+}
+
+struct DropWatch {
+    menu: (u64, i32)
+    mode: GameType
+    teleport: i32
+    revision: u64
+    pick: i32
+}
+
+fn drop_thrower(c: Connection) -> (i64, i64)? {
+    let profile = c.profile else return none
+    return some((profile.id.most, profile.id.least))
+}
+
+fn drop_watch(c: Connection, slot: i32) -> DropWatch {
+    let n = if slot < 0 { 0usize } else { menu_of(usize.wrap(slot)) }
+    return DropWatch { menu: menu_identity(c), mode: c.player.mode, teleport: c.player.teleport_id, revision: if slot < 0 { 0u64 } else { c.player.inventory.slot_rev(n) }, pick: if slot < 0 { -1 } else { c.player.inventory.bundle_pick(n) } }
 }
 
 struct Mining {
@@ -12919,6 +12937,8 @@ pub struct Network {
     // Whether a player may see a time or a weather of their own.
     own_skies: bool = false
     applying_menus: bool = false
+    // A drop or a list of edits taken out of the host may still own its source.
+    item_drop_busy: bool = false
     effect_removals: List<(usize, u64, i32)> = []
     // Whether a plugin hears of level changes, so `told_level` is kept.
     levels_heard: bool = false
@@ -14199,9 +14219,9 @@ pub struct Network {
     // Grants held until every player is back in `self.connections`, for function rewards or when
     // `holding_grants` is set (CAL-1240, CAL-1363).
     holding_grants: bool = false
-    // Whether a move being made will be put to a plugin, and the player's belongings from before it
-    // where the move itself earned them something.
-    move_watched: bool = false
+    // The entity ID of the player whose move being made will be put to a plugin, and their belongings
+    // from before it where the move itself earned them something.
+    move_watched: i32? = none
     move_belongings: Belongings? = none
     // Announcements from cross-player grants made while `con` is out of `self.connections`,
     // delivered inline to `con` via `send_pending_grant_chat` (CAL-1446).
@@ -43792,6 +43812,132 @@ impl Network {
         return true
     }
 
+    // A drop is staged during the command. When its other changes run the source
+    // may be replaced by an indistinguishable stack, even in an unselected slot.
+    fn watch_drop(self, plan: InventoryDrop) -> DropWatch? {
+        let slot = self.plugin_slot(plan.player) else return none
+        let cell = self.connections[slot] else return none
+        let c = cell.value else return none
+        let d = self.driver.value else return none
+        if d.host.inventory_changes.position(|row| row.player == plan.player) != none or
+            d.host.kept_inventory.position(|row| row.player == plan.player) != none or
+            d.host.dosed_inventory.position(|row| row.player == plan.player) != none { return none }
+        return some(drop_watch(c, plan.slot))
+    }
+
+    fn drop_sender(self, c: Connection, owner: usize, id: String, initial: GrantAnchor, player: u64) -> bool {
+        return self.plugin_epoch(owner) == some(initial.epoch) and self.plugin_named(owner) == id and
+            plugin_player(c) == player and c.player.serial == initial.serial and not c.gone and not c.closing and
+            c.phase == Phase.Play and not c.registry_configuring and in_world(c) and player_alive(c)
+    }
+
+    fn drop_unchanged(self, c: Connection, owner: usize, id: String, initial: GrantAnchor, plan: InventoryDrop, watch: DropWatch) -> bool {
+        if not self.drop_sender(c, owner, id, initial, plan.player) or
+            self.plugin_world_handle(c.player.dim) != initial.world or c.player.selected != initial.selected or
+            (c.player.x, c.player.y, c.player.z) != initial.position or drop_watch(c, plan.slot) != watch { return false }
+        // While a spawn handler's player writes wait, the live slot still
+        // contains the old stack. Let the pending write win.
+        if plan.slot < 0 { return true }
+        let d = self.driver.value else return false
+        let source = u32.wrap(plan.slot)
+        if d.host.inventory_changes.position(|row| row.player == plan.player and row.slot == source) != none or
+            d.host.kept_inventory.position(|row| row.player == plan.player and row.slot == source) != none or
+            d.host.dosed_inventory.position(|row| row.player == plan.player and row.slot == source) != none { return false }
+        let stack = c.player.inventory.menu_slot(menu_of(usize(source))) else return false
+        return stack.java_equals(plan.stack)
+    }
+
+    // A hand drop is predicted by the client. Here the client has done
+    // nothing, and either event can still refuse the item. Keep the stack
+    // in place through the last callback and register the admitted item once.
+    fn throw_for_command(mut self, c: mut Connection, owner: usize, id: String, initial: GrantAnchor, plan: InventoryDrop, watched: DropWatch?) -> (i32, i32) ! String {
+        let watch = watched else fail String("changed")
+        if not self.drop_unchanged(c, owner, id, initial, plan, watch) { fail String("changed") }
+        if c.player.mode == GameType.Spectator or c.player.awaiting or not self.can_drop(plan.stack) { fail String("denied") }
+        let d = c.player.dim
+        if d >= self.entities.len() or self.entities[d] == none or self.entities[d]!.value == none { fail String("changed") }
+        var mask = 0u64
+        var offered = plan.stack.copy()
+        var left: Tag? = none
+        if plan.slot >= 0 {
+            if plan.slot >= 36 and plan.slot < 40 and c.player.mode != GameType.Creative {
+                let items = self.packet_items else fail String("denied")
+                if items.has_enchantment_effect(plan.stack, String("minecraft:prevent_armor_change")) { fail String("denied") }
+            }
+            if plan.slot != c.player.selected and c.player.spin_slot == menu_of(usize.wrap(plan.slot)) { fail String("denied") }
+            mask = 1u64 << u64.wrap(plan.slot)
+            left = shrunk(plan.stack, plan.amount)
+            let cut = shrunk(plan.stack, count_of(plan.stack) - plan.amount) else fail String("changed")
+            offered = if left == none and watch.pick >= 0 { bundle_marked(cut, watch.pick) } else { cut }
+        }
+        let accepted = self.offered_drop(mut c, offered, mask, watch_hand: false)
+        if not self.drop_unchanged(c, owner, id, initial, plan, watch) { fail String("changed") }
+        let marked = accepted else fail String("denied")
+        if not self.can_drop(marked) { fail String("denied") }
+        let (stack, pick) = bundle_unmarked(marked)
+        let item = stack_item(some(stack.copy()))
+        let count = count_of(stack)
+        let made = self.player_drop_entity(mut c, stack, pick, true, plan.scatter) else fail String("denied")
+        let entity = made.body.id
+        if self.uuid_refused(d, "ItemEntity", made.body) { fail String("denied") }
+        if self.plugins_listen(EVENT_ENTITY_SPAWN) {
+            let why = self.spawning_for(some(SPAWN_REASON_PLUGIN))
+            let allowed = self.spawn_let_with(d, entity, sight_of_entity(Entity.Item(made.copy())), mut c)
+            self.spawn_why = why
+            if not self.drop_unchanged(c, owner, id, initial, plan, watch) { fail String("changed") }
+            if not allowed or self.uuid_refused(d, "ItemEntity", made.body) { fail String("denied") }
+        }
+
+        var es = self.take_entities(d)
+        if plan.slot >= 0 {
+            c.player.inventory.set_menu_slot(menu_of(usize.wrap(plan.slot)), left.copy())
+            if plan.slot == c.player.selected {
+                c.player.spin_slot = spin_after_drop(c.player.spin_slot, c.player.selected, left.copy())
+            }
+        }
+        self.register_item(mut es, d, made, some(c.player.entity_id))
+        self.put_entities(d, es)
+        if plan.slot >= 0 and left == none and using_item(c) and
+            plan.slot == (if used_hand(c) == 0 { c.player.selected } else { 40 }) {
+            c.player.use_item = none
+            self.stop_using(mut c)
+        }
+        if mask != 0 { self.sync_inventory_changes(mut c, mask) }
+        _ = self.swing_hand(mut c, 0, 1, 6, true)
+        self.item_sees(d, entity, mut c)
+        c.player.attack_ticker = 0
+        c.player.stats.award(String("minecraft:dropped"), item, count)
+        c.player.stats.award_custom("drop", 1)
+        return (entity, count)
+    }
+
+    fn commit_drop(mut self, owner: usize, id: String, initial: GrantAnchor, plan: InventoryDrop, watch: DropWatch?) -> bool {
+        let slot = self.plugin_slot(plan.player) else return false
+        var c = self.take_conn(slot) else return false
+        var entity: i32? = none
+        var emitted = 0
+        let reason = match self.throw_for_command(mut c, owner, id, initial, plan, watch) {
+            ok((made, count)) => {
+                entity = some(made)
+                emitted = count
+                String("dropped")
+            },
+            err(code) => code,
+        }
+        if self.plugins_listen(EVENT_PLAYER_DROP_RESULT) and self.drop_sender(c, owner, id, initial, plan.player) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("request"), Tag.Long(plan.request))
+            fields.insert(String("slot"), Tag.Int(plan.slot))
+            fields.insert(String("removed"), Tag.Int(if entity != none { plan.amount } else { 0 }))
+            fields.insert(String("emitted"), Tag.Int(emitted))
+            if let made = entity { fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(made)))) }
+            fields.insert(String("reason"), Tag.Str(reason))
+            _ = self.client_player_event(mut c, EVENT_PLAYER_DROP_RESULT, fields, owner: some(id.copy()))
+        }
+        self.put_conn(slot, c)
+        return entity != none
+    }
+
     // `typed` is a command given to the console or over RCON, and not one in a function it runs. A
     // tick the server ran late, as its first after an idle spell rebuilding what it had freed,
     // doesn't drop one of those: only the plugin's own budget stops it.
@@ -43836,6 +43982,9 @@ impl Network {
         }
         let anchor = if session != 0 and not suggesting { self.grant_anchor(owner, call.plugin, session) } else { none }
         var grant: InventoryGrant? = none
+        var item_drop: InventoryDrop? = none
+        let allow_drop = anchor != none and not self.item_drop_busy and not self.applying_menus and not self.consuming and
+            not self.ticking_entities and not self.holding_drops and self.dry == none and self.live_leaving == 0 and not self.driver_out()
         var pause_hold: (u64, u32)? = none
         var ore_settings = List<(String, String)>()
         var ore_command: (u32, i32)? = none
@@ -43875,6 +44024,7 @@ impl Network {
             d.host.bindings.region_world = world
             d.host.bindings.region_player = session
             if let live = anchor { d.host.bindings.grant_command = some((u32.wrap(owner), live.sequence)) }
+            d.host.bindings.allow_drop = allow_drop
             d.host.bindings.draws = lent
             d.host.bindings.region_entities = if let e = entities { some(e) } else { none }
             let scope = if call.global { SCOPE_GLOBAL } else { SCOPE_REGION }
@@ -43887,14 +44037,16 @@ impl Network {
             d.host.client = 0
             d.host.bindings.grant_command = none
             d.host.bindings.ore_command = none
+            d.host.bindings.allow_drop = false
             d.host.bindings.pause_owner = none
             d.host.bindings.bans = none
             d.host.bindings.world_borders_read_only = false
             if out.fault == none and out.status != none and out.code() >= 0 {
                 result = some(CommandResult { replies: out.effects.replies.copy(), output: if suggesting { d.host.output(owner) } else { [] }, unknown: out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN) })
                 // A command can fail with a text reply even when its ABI call succeeded.
-                if (out.effects.pause_hold != none or not out.effects.ore_settings.is_empty()) and
+                if (out.effects.item_drop != none or out.effects.pause_hold != none or not out.effects.ore_settings.is_empty()) and
                     out.code() != i32.wrap(COMMAND_ANSWER_UNKNOWN) and out.effects.replies.position(|reply| reply.1) == none {
+                    item_drop = out.effects.item_drop.copy()
                     if let ticks = out.effects.pause_hold { pause_hold = some((d.host.plugins[owner].reload_epoch, ticks)) }
                     if not out.effects.ore_settings.is_empty() { ore_settings = out.effects.ore_settings.copy() }
                 }
@@ -43923,10 +44075,20 @@ impl Network {
             d.host.player_changes.clear()
         }
         self.give_back_draws(drawn)
+        var watch: DropWatch? = none
+        if let plan = item_drop {
+            watch = self.watch_drop(plan)
+            self.item_drop_busy = true
+        }
         // Set when the command ends, with what else it queued (CAL-2200, D2372).
         self.queue_plugin_writes()
         if call.global and not suggesting { self.apply_plugin_bans() }
         self.apply_player_changes(pending, slots)
+        if let plan = item_drop {
+            let dropped = session == plan.player and anchor != none and self.commit_drop(owner, call.plugin, anchor!, plan, watch)
+            self.item_drop_busy = false
+            if not dropped { return none }
+        }
         if let plan = grant {
             let original = anchor else return none
             if session != plan.player or not self.commit_grant(owner, call.plugin, original, plan) { return none }
@@ -46270,6 +46432,9 @@ impl Network {
     }
 
     fn apply_player_changes_with(mut self, pending: List<(usize, PlayerChange)>, inventory: List<InventoryChange>, menus: List<VirtualInventoryOpen>, slots: List<usize>, leaving: u64? = none) {
+        // A nested command cannot see writes detached from the host's queues.
+        let was_busy = self.item_drop_busy
+        if not inventory.is_empty() or not menus.is_empty() { self.item_drop_busy = true }
         // Changes plugins made outside the tick and outside a task, as in the tick's first
         // callbacks, a command's suggestions or a player's leaving between ticks, inventories'
         // too, are applied in a frame of their own: a hit one leads to, as an advancement's
@@ -46325,6 +46490,7 @@ impl Network {
         }
         self.expire_player_changes(slots)
         if windowed { self.close_rules() }
+        self.item_drop_busy = was_busy
     }
 
     fn step_piston_events(mut self, d: usize, checking: bool, observing: bool) -> bool {
@@ -57166,6 +57332,12 @@ impl Network {
     // (CAL-1363).
     fn award(mut self, con: mut Connection, at: usize, criterion: String) -> bool {
         let a = self.world.advancements.copy() else return false
+        // What a move earns them isn't theirs yet as a plugin hears of it.
+        if self.move_watched == some(con.player.entity_id) and self.move_belongings == none {
+            let had = Belongings.take(mut con)
+            self.move_belongings = some(had.copy())
+            had.give(mut con)
+        }
         let now = self.obtained_ms()
         let done = con.player.advancements.award(a.value, at, criterion, now)
         if not done.finished {
@@ -93549,6 +93721,9 @@ impl Network {
         if let t = self.item_facts.take() {
             var made = t
             made.freeze_immune = kind_names(lf.freeze_immune_types)
+            if let items = self.items {
+                made.apply_sound_sets(items)
+            }
             self.item_facts = some(made)
         }
     }
@@ -93558,6 +93733,9 @@ impl Network {
     // `read_living_tags` gives it them where they're made after (CAL-1354).
     fn made_item_facts(self, f: Facts) -> BodyFacts {
         var t = BodyFacts.new(f)
+        if let items = self.items {
+            t.apply_sound_sets(items)
+        }
         if let lf = self.living_facts {
             t.freeze_immune = kind_names(lf.freeze_immune_types)
         }
@@ -99987,11 +100165,11 @@ impl Network {
         self.regions.actors[k].lent.seeds = seeds
     }
 
-    // `createItemStackToDrop(stack, false, thrown)` for the player `p` (CAL-148): an item at
+    // `createItemStackToDrop(stack, scatter, thrown)` for the player `p` (CAL-148): an item at
     // their feet across and 0.3 below their eyes, which can't be picked up for 40 ticks,
-    // thrown by them where `thrown`, given `random`'s motion the way they face, a little to one
+    // thrown by them where `thrown`, scattered or given `random`'s motion the way they face, a little to one
     // side and up; nothing for nothing.
-    fn made_drop(mut self, p: Player, random: mut LegacyRandom, thrower: (i64, i64)?, stack: Tag, thrown: bool) -> ItemEntity? {
+    fn made_drop(mut self, p: Player, random: mut LegacyRandom, thrower: (i64, i64)?, stack: Tag, thrown: bool, scatter: bool = false) -> ItemEntity? {
         if count_of(stack) <= 0 {
             return none
         }
@@ -100002,6 +100180,14 @@ impl Network {
         e.pickup_delay = 40
         if thrown {
             e.thrower = thrower
+        }
+        if scatter {
+            let speed = random.next_float() * 0.5f32
+            let angle = random.next_float() * 6.2831855f32
+            e.body.vx = f64(-table_sin(f64(angle)) * speed)
+            e.body.vy = f64(0.2f32)
+            e.body.vz = f64(table_cos(f64(angle)) * speed)
+            return some(e)
         }
         let rad = 0.017453292f32
         let sin_x = table_sin(f64(p.x_rot * rad))
@@ -100071,6 +100257,18 @@ impl Network {
         return items.fits_in_save(stack, ENTITY_ITEM_DEPTH + passenger_depth)
     }
 
+    fn player_drop_entity(mut self, con: mut Connection, stack: Tag, pick: i32, thrown: bool, scatter: bool) -> ItemEntity? {
+        var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
+        let made = self.made_drop(con.player, mut random, drop_thrower(con), stack, thrown, scatter)
+        con.player.random = some(random)
+        let dropped = made else return none
+        var e = dropped
+        if pick >= 0 {
+            e.stack = bundle_marked(e.stack.copy(), pick)
+        }
+        return some(e)
+    }
+
     // `createItemStackToDrop(stack, false, thrown)` for the player `con`, out of the connections,
     // then `addFreshEntity`: the item as it's made, `DROP_ANY`; for them alone to pick up at once,
     // `DROP_THEIRS`; or a fake one, `DROP_FAKE`, which no one can pick up and goes after a tick,
@@ -100098,23 +100296,13 @@ impl Network {
             _ = self.swing_hand(mut con, 0, 1, 6, alone)
         }
         let (stack, pick) = bundle_unmarked(marked)
-        var thrower: (i64, i64)? = none
-        if let p = con.profile {
-            thrower = some((p.id.most, p.id.least))
-        }
-        var random = con.player.random.take() ?? LegacyRandom.new(self.entity_seed(con.player.entity_id))
         let item = stack_item(some(stack.copy()))
         let count = count_of(stack.copy())
-        let made = self.made_drop(con.player, mut random, thrower, stack, thrown)
-        con.player.random = some(random)
-        let dropped = made else return
-        var e = dropped
-        if pick >= 0 {
-            e.stack = bundle_marked(e.stack.copy(), pick)
-        }
+        let made = self.player_drop_entity(mut con, stack, pick, thrown, false) else return
+        var e = made
         if kind == DROP_THEIRS {
             e.pickup_delay = 0
-            e.target = thrower
+            e.target = drop_thrower(con)
         } else if kind == DROP_FAKE {
             e.pickup_delay = INFINITE_PICKUP_DELAY
             e.age = 5999
@@ -122747,7 +122935,7 @@ impl Network {
     // A player explicitly throwing an item, before removing the source. Death loot,
     // overflow on close and /give animations have no such source. Never expose a
     // bundle's private selection mark or attach it to a replacement stack.
-    fn offered_drop(mut self, con: mut Connection, marked: Tag, drop_slots: u64) -> Tag? {
+    fn offered_drop(mut self, con: mut Connection, marked: Tag, drop_slots: u64, watch_hand: bool = true) -> Tag? {
         if soulbound(marked) { return none }
         let (bx, by, bz) = (mth_floor(con.player.x), mth_floor(con.player.y), mth_floor(con.player.z))
         if self.barred(mut con, ACT_DROP, bx, by, bz, What()) { return none }
@@ -122758,14 +122946,16 @@ impl Network {
         let mode = con.player.mode
         let selected = con.player.selected
         // A callback can replace a stack with byte-identical contents.
-        // Reuse the same hand watch as delayed weapon hits.
-        let hand = if drop_slots != 0 { con.player.inventory.watch_hand(selected) } else { 0u64 }
+        // Command drops already watch the physical source slot, which
+        // can be unrelated to the selected hand.
+        let held = watch_hand and drop_slots != 0
+        let hand = if held { con.player.inventory.watch_hand(selected) } else { 0u64 }
         let menu = menu_identity(con)
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("item"), item.copy())
         let outcome = self.client_player_event(mut con, EVENT_ITEM_DROP, fields, drop_slots)
         if outcome.cancelled or con.gone or con.closing or not in_world(con) or not player_alive(con) or con.player.dim != d or con.player.teleport_id != teleport or con.player.mode != mode or con.player.selected != selected { return none }
-        if menu_identity(con) != menu or (drop_slots != 0 and hand != con.player.inventory.hand_epoch) { return none }
+        if menu_identity(con) != menu or (held and hand != con.player.inventory.hand_epoch) { return none }
         if outcome.changed("item") {
             let edited = outcome.field("item") else return none
             if not edited.java_equals(item) {
@@ -161232,10 +161422,10 @@ impl Network {
             before = some(Box(some(con.copy())))
             kept.give(mut con)
             self.move_belongings = none
-            self.move_watched = true
+            self.move_watched = some(con.player.entity_id)
         }
         let jumped = self.client_move(mut con, tx - lx, dy, tz - lz, ground)
-        self.move_watched = false
+        self.move_watched = none
         let earlier = self.move_belongings.take()
         let (wx, wz) = (tx - con.player.x, tz - con.player.z)
         let mode = con.player.mode
@@ -162647,12 +162837,6 @@ impl Network {
         self.levels[d].avoided.clear()
         for who in avoided {
             if who == con.player.entity_id {
-                // What this earns them isn't theirs yet as a plugin hears of the move.
-                if self.move_watched and self.move_belongings == none {
-                    let had = Belongings.take(mut con)
-                    self.move_belongings = some(had.copy())
-                    had.give(mut con)
-                }
                 self.trigger_simple(mut con, "minecraft:avoid_vibration")
             } else if let slot = self.slot_of_entity(who) {
                 if let taken = self.take_conn(slot) {
@@ -191751,6 +191935,70 @@ fn live_projectiles_follow_team_and_player_changes() {
 }
 
 @test
+fn command_drop_watches_every_physical_slot_and_bundle_pick() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    let bundle = parse_snbt(#"{id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[{id:"minecraft:apple",count:2}]}}"#)!
+    for source in 0..PLAYER_SLOTS {
+        let n = menu_of(usize(source))
+        c.player.inventory.set_slot(player_slot_id(source), c.player.selected, some(bundle.copy()))
+        c.player.inventory.pick_bundle_item(n, 0)
+        let first = drop_watch(c, i32.wrap(source))
+        assert(first.pick == 0)
+        let other = if source == 0 { 1 } else { 0 }
+        c.player.inventory.set_slot(other, c.player.selected, none)
+        assert(drop_watch(c, i32.wrap(source)) == first)
+        c.player.inventory.pick_bundle_item(n, -1)
+        assert(drop_watch(c, i32.wrap(source)) != first)
+        c.player.inventory.set_slot(player_slot_id(source), c.player.selected, some(bundle.copy()))
+        c.player.inventory.pick_bundle_item(n, 0)
+        let again = drop_watch(c, i32.wrap(source))
+        assert(again.revision != first.revision and again.pick == first.pick)
+    }
+    let supplied = drop_watch(c, -1)
+    c.player.inventory.set_slot(0, c.player.selected, none)
+    assert(drop_watch(c, -1) == supplied)
+    c.player.teleport_id += 1
+    assert(drop_watch(c, -1) != supplied)
+    let moved = drop_watch(c, -1)
+    c.menu_serial += 1
+    assert(drop_watch(c, -1) != moved)
+    server.put_conn(slot, c)
+}
+
+@test
+fn command_drop_uses_player_draws_and_preserves_a_selection() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    let stack = parse_snbt(#"{id:"minecraft:bundle",count:1,components:{"minecraft:bundle_contents":[{id:"minecraft:apple",count:2}]}}"#)!
+    c.player.x_rot = 0.0f32
+    c.player.y_rot = 0.0f32
+    c.player.random = some(LegacyRandom.new(145))
+    let tossed = server.player_drop_entity(mut c, stack, 0, true, true)!
+    assert(tossed.body.x == c.player.x and tossed.body.z == c.player.z)
+    assert(tossed.body.y == c.player.y + eyes_of(c.player) - f64(0.3f32))
+    assert(tossed.thrower == drop_thrower(c) and tossed.pickup_delay == 40)
+    let (bare, index) = bundle_unmarked(tossed.stack)
+    assert(bare.java_equals(stack) and index == 0)
+    var expected = LegacyRandom.new(145)
+    let speed = f64(expected.next_float() * 0.5f32)
+    _ = expected.next_float()
+    let squared = tossed.body.vx * tossed.body.vx + tossed.body.vz * tossed.body.vz
+    assert((squared - speed * speed).abs() < 0.00001 and tossed.body.vy == f64(0.2f32))
+    let aimed = server.player_drop_entity(mut c, stack, -1, true, false)!
+    assert(aimed.body.vz > 0.27 and aimed.body.vx.abs() < 0.021)
+    assert(aimed.stack.java_equals(stack) and aimed.body.id != tossed.body.id)
+    for _ in 0..4 { _ = expected.next_float() }
+    var after = c.player.random.take()!
+    assert(expected.next_float() == after.next_float())
+    server.put_conn(slot, c)
+}
+
+@test
 fn hidden_swing_still_spends_attack_strength() {
     let net = Net.new()!
     let (network, slot) = ticking_server(net)
@@ -194640,6 +194888,35 @@ fn plugin_spectator_change_clears_waypoint_cache() {
         _ = server.waypoint_dim_state(0, mover)
         assert(server.entities[0]!.value!.waypoints.value.takes(3) == (mode != GameType.Spectator))
     }
+}
+
+// A walk that plugins asked nothing of still takes back what a plugin that's gone gave the walker or
+// anyone else.
+@test
+fn plugin_changes_expire_after_a_walk() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    server.install_plugins(PluginHost.empty())
+    var mover = server.take_conn(slot)!
+    let (other, at) = ticking_server(net)
+    var second = other
+    var nearby = second.take_conn(at)!
+    nearby.player.entity_id = 3
+    nearby.profile = some(GameProfile.offline("Alex"))
+    while server.connections.len() <= at { server.connections.push(none) }
+    server.put_conn(at, nearby)
+    server.set_entity_slot(3, at)
+    mover.own_time = some((0, 0, 1, 6000))
+    assert(server.nothing_to_apply() and server.player_change_expires(mover))
+    server.finish_walk(mut mover)
+    assert(mover.own_time == none, "the walker kept a time")
+    var held = server.take_conn(at)!
+    held.own_time = some((0, 0, 1, 6000))
+    server.put_conn(at, held)
+    assert(server.nothing_to_apply() and not server.player_change_expires(mover))
+    server.finish_walk(mut mover)
+    assert(server.connections[at]!.value!.own_time == none, "someone else kept a time")
 }
 
 @test

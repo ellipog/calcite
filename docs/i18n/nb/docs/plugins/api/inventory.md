@@ -48,7 +48,7 @@ Resultat: `bytes`. Itemstabelen som NBT, eller tomt for en ledig plass.
 
 ## inventory_set
 
-Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_grant_items` eller `player_item_transaction` i samme kall. Gir også `conflict` for spillerens inventar i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` og `player_advancement_awarded`, også i tjenester og egendefinerte hendelser de kaller.
+Legger en itemstabel på en plass. Gir `denied` for et skrivebeskyttet øyeblikksbilde, for eksempel det fra `inventory_click`, og `conflict` for inventaret til en spiller etter `player_drop_slot`, `player_drop_stack`, `player_grant_items` eller `player_item_transaction` i samme kall. Gir også `conflict` for spillerens inventar i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` og `player_advancement_awarded`, også i tjenester og egendefinerte hendelser de kaller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -471,3 +471,46 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
 | `item` | [`handle:registry_entry`](README.md#handles) | Gjenstandstypen. |
 
 Resultat: `bytes`. En binær NBT-sammensetning med fullstendige komponent-ID-er som nøkler.
+
+## player_drop_slot
+
+Legger ett kast fra kommandosenderens inventar i kø. En tom plass gir `not_found`. Et nytt kast, en tildeling, en gjenstandstransaksjon eller en skriving til senderens inventar i samme kall gir `conflict` uansett rekkefølge. Gir `denied` for alle andre enn kommandosenderen og for en bundet gjenstand, `wrong_phase` når kommandoen kjører inne i et annet kast eller en inventarendring, `stale_handle` for en spiller som er på vei ut, og `budget_exceeded` for en stabel som er for stor for kallet. Selv om kommandoen lykkes, må både `item_drop` og `entity_spawn` tillate kastet. Det avvises med `changed` hvis senderen har flyttet seg, byttet verden, spillmodus eller valgt plass, eller åpnet eller lukket en meny siden kallet, også når kommandoen selv gjorde det. Se `player_drop_result`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som kjører denne kommandoen. |
+| `request` | `i64` | Et positivt tall som pluginen velger for å koble forespørselen til resultatet. Gjenbruk av tallet hindrer ikke et nytt kast. |
+| `slot` | `u32` | En plass i inventaret fra 0 til 40, inkludert plassene for rustning og den andre hånden. |
+| `amount` | `i32` | Antallet som skal tas ut. Oppgi minst én gjenstand. Det tas høyst ut så mange som er tilgjengelige. Å endre gjenstanden som skal kastes, påvirker ikke dette antallet. |
+| `scatter` | `bool` | Med true kastes gjenstanden i en tilfeldig retning. Med false kastes den i retningen spilleren ser. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_drop_stack
+
+Legger et kast av en ny stabel i kø for kommandosenderen uten å ta noe fra inventaret. Deler grensen og kontrollene med `player_drop_slot`. Et vellykket kall legger bare forespørselen i kø.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren som kjører denne kommandoen. |
+| `request` | `i64` | Et positivt tall som pluginen velger for å koble forespørselen til resultatet. Gjenbruk av tallet hindrer ikke et nytt kast. |
+| `stack` | `bytes` | Én navnløs sammensatt tagg for en gjenstand, på opptil 262144 byte. Antallet må være innenfor grensen for stabelen. |
+| `scatter` | `bool` | Med true kastes gjenstanden i en tilfeldig retning. Med false kastes den i retningen spilleren ser. |
+
+Returnerer 0 når kallet lykkes.

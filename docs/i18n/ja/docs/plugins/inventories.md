@@ -50,7 +50,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_inventory(player)` | プレイヤーのインベントリ。 | `out_of_region`、`stale_handle`。 |
 | `inventory_size(inventory)` | スロット数（41）。 | ほかの呼び出しのハンドル、または退出したプレイヤーのハンドルは `stale_handle`。`out_of_region`。 |
 | `inventory_get(inventory, slot)` | スロットのスタックの NBT。空のスロットでは空のバイト列。 | 40 を超えるスロットは `bad_argument`。`stale_handle`、`out_of_region`。 |
-| `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。同じ呼び出しで `player_grant_items` または `player_item_transaction` を呼んだ後は `conflict`。`stale_handle`、`out_of_region`。 |
+| `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。同じ呼び出しで `player_drop_slot`、`player_drop_stack`、`player_grant_items` または `player_item_transaction` を呼んだ後は `conflict`。`stale_handle`、`out_of_region`。 |
 
 これらの呼び出しは、ほかのインベントリにも使えます：`"container_open"` のハンドラーが受け取る変更可能なインベントリ、`"inventory_click"`、`"virtual_menu"`、`"container_close"` が渡す読み取り専用のインベントリ（`inventory_set` は `denied`）、そして[仮想コンテナ](#virtual-containers)（それを開いた呼び出しの実行中）です。サイズはそれぞれ異なるので、`inventory_size` で調べてください。 `reserved_loot` のスナップショットは読み取り専用です。
 
@@ -556,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` は支払い順に不足数を返し、報酬の確認を省きます。`StorageQuote.Overflow` は報酬順に入らない個数を返します。どちらも 0 を残します。`StorageQuote.Fits` には計画済みの変更も含まれ、差し引きで変更がなければ `none` になります。
 
 見積もりは計画を変えず、アイテムや空き枠も確保しません。`build` でリクエストのサイズを確認します。同じプレイヤーに対して送信し、後で `player_item_sequence` を確認してください。スロットの中身が変わった場合や報酬が別の人に紐付いている場合は、取引が失敗することがあります。
+
+## コマンドでアイテムを投げる {#dropping-items-from-a-command}
+
+`world_write` があれば、通常のプレイヤーコマンドで実行者本人に限り一度だけドロップを予約できます。`drop_selected` は `player_drop_slot` を使い、ホットバーで選択中のスロット（0 から 8）からアイテムを投げます。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+ほかのスロットには `drop_slot` または `drop_equipment` を使います。9 から 35 はインベントリの残り、36 から 39 は順に足、脚、胴、頭、40 はオフハンドです。`drop_stack` は `player_drop_stack` を使い、インベントリから何も取り出さずにプラグインが渡したスタックを投げます。プレイヤーに紐付いたアイテムや、それが入った箱は投げられません。
+
+呼び出しが成功しても、予約が済んだだけです。コマンドが失敗した場合、失敗を示す応答を返した場合、または不明なコマンドだった場合、予約は破棄されます。`item_drop` と `entity_spawn` の両方で許可される必要があります。どちらかが拒否したり、取り出し元のスロットが変わったりすると、アイテムは取り出されません。呼び出しの後に実行者が移動したり、ワールド、ゲームモード、選択中のスロットを変えたり、メニューを開閉したりした場合も、同じコマンドによる変更を含めて同様です。ドロップが拒否されると、実行者にはコマンドの失敗だけが表示され、コマンドの返信は表示されませんが、ほかの変更はそのまま残ります。投げる個数を編集しても、変わるのはワールドに出現する個数だけです。
+
+リージョンで `player_drop_result` を購読するには `events` と `world_write` が必要です。`DropResult.read(e)` で `.reason`、`.slot`、`.removed`、`.emitted`、`.entity` を確認します。結果との照合には `request` に正の数を指定します。プラグインの再読み込みやプレイヤーのセッション終了で結果が届かないことがあります。イベントの実行予算を使い切ると、サーバーが結果通知を省略することもあります。同じ番号で再試行すると、アイテムを二度投げるおそれがあります。
 
 ## キットをまとめて渡す {#giving-a-whole-kit}
 
