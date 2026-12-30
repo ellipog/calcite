@@ -374,6 +374,7 @@ Wywołanie `entity_dismount` pozwala wtyczce wybrać miejsce, w którym znajdzie
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Dostęp do ekwipunku gracza, od slotu 0 do 40. |
 | `live_player_cooldown`, `live_player_using` | Czas do ponownego użycia przedmiotu i stan przytrzymania przycisku użycia. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Zaliczanie kryterium postępu, zwiększanie wartości statystyki i jej odczyt. |
+| `live_player_stat_edit` | Poprawia statystykę bez zmiany punktów. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Sprawdzanie, czy ochrona miejsca odrodzenia, granica świata, zabezpieczenia innych wtyczek i tryb gry pozwalają graczowi zmienić blok. Można też sprawdzić gracza, który jest poza grą. |
 | `live_guarded` | Sprawdza, czy zabezpieczenia innych wtyczek pozwalają samej wtyczce wprowadzać zmiany w danym miejscu. |
 
@@ -403,6 +404,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` przyjmuje krótki identyfikator lub identyfikator z przestrzenią nazw. Wbudowane liczniki wybiera się wyłącznie po nazwie, jak w `StatisticKind.Custom.named("jump")`. Serwer sprawdza nazwę przy każdym odczycie lub zwiększeniu licznika. Nieznana nazwa daje `not_found`. Znana statystyka zaczyna się od zera.
 
 `award` domyślnie dodaje jeden. Zero lub liczba ujemna daje `bad_argument`. Serwer ogranicza wartość licznika do `2147483647` i jak zwykle aktualizuje powiązane cele na tablicy wyników.
+
+`set_count`, `increase` i `decrease` korygują licznik i zwracają nową wartość. Opcjonalna oczekiwana wartość obejmuje przyrosty uzyskane już w tym ticku. Różnica daje `conflict`. Dodawanie i odejmowanie wymagają dodatniej liczby. Wynik spoza zakresu od 0 do 2147483647 daje `bad_argument`. W obu przypadkach błędu licznik pozostaje bez zmian.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` tworzy cel na tablicy wyników dla wbudowanej statystyki. Podaj `none`, aby użyć domyślnego tytułu. Istniejący cel pozostaje bez zmian, a wywołanie zwraca `false`. Przyznawanie i zerowanie wpływają na punkty. Korekty zachowują wynik.
 
 ## Pojemniki i stosy przedmiotów {#containers-and-stacks}
 

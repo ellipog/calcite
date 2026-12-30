@@ -2776,3 +2776,26 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
 | `flags` | `u32` | Biter fra `LiveExplodeFlag`. Alle andre biter gir `bad_argument`. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## live_player_stat_edit
+
+Endrer en statistikk med en gang uten å gi poeng eller nullstille et mål. Tar med ventende endringer i tellingen. Gir `conflict` ved avvik eller en tvetydig nøkkel, `not_found` ved ukjent statistikk og `bad_argument` ved en ugyldig endring eller et resultat utenfor området 0 til 2147483647.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `kind` | `str` | Statistikktypen, for eksempel `minecraft:custom` eller `minecraft:used`. |
+| `name` | `str` | Det den teller. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | Endringen som skal utføres. |
+| `amount` | `i32` | Ny tellerverdi eller hvor mye som skal legges til eller trekkes fra. |
+| `expected` | `i32` | Forventet tellerverdi eller -1 for å hoppe over sammenligningen. |
+
+Returnerer antallet. Tellerverdien etter endringen.

@@ -374,6 +374,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_player_stack`、`live_player_stacks`、`live_player_stack_set`、`live_player_give` | 其物品栏，槽位 0 到 40。 |
 | `live_player_cooldown`、`live_player_using` | 物品的冷却，以及按住使用。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 授予进度的一个条件、增加统计数据、读取统计数据。 |
+| `live_player_stat_edit` | 修正统计值，不改变分数。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | 出生点保护、世界边界和其他插件的防护是否允许该玩家（或不在线的某人）更改方块，以及其游戏模式是否允许。 |
 | `live_guarded` | 其他插件的防护是否允许插件自己更改某位置的内容。 |
 
@@ -403,6 +404,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` 接受简短 ID 或带命名空间的 ID。内置计数器只能按名称选择，例如 `StatisticKind.Custom.named("jump")`。每次读取或增加数值时，服务器都会检查名称。未知名称会返回 `not_found`。已知统计项的初始值为零。
 
 `award` 默认加一。如果增量为零或负数，则返回 `bad_argument`。服务器将统计值限制在 `2147483647` 以内，并照常更新对应的记分板目标。
+
+使用 `set_count`、`increase` 或 `decrease` 修正计数。每次调用都返回新值。可选的预期值包括本刻已经获得的增量。值不符时返回 `conflict`。加减的数量必须为正。结果超出 0 到 2147483647 的范围时返回 `bad_argument`。两种错误都不会改变计数。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` 为内置统计数据创建记分板目标。传入 `none` 可使用默认标题。如果目标已存在，调用将保留原目标并返回 `false`。奖励和重置会影响分数，修正计数时分数保持不变。
 
 ## 容器和物品堆 {#containers-and-stacks}
 

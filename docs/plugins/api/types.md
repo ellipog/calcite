@@ -1170,6 +1170,16 @@ The two special values for `ticks` in `server_pause_hold`.
 | `release` | 0 | Ends this plugin's hold. |
 | `until_released` | 4294967295 | Holds until the plugin releases it. |
 
+### StatisticEdit
+
+A direct change to a player's statistic.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `set` | 1 | Replace the count with a nonnegative value. |
+| `increase` | 2 | Add a positive amount. |
+| `decrease` | 3 | Subtract a positive amount. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

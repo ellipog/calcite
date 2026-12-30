@@ -374,6 +374,7 @@ Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que v
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | O inventário dele, slots de 0 a 40. |
 | `live_player_cooldown`, `live_player_using` | A espera de um item, e manter o uso pressionado. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dão um critério de um progresso, somam a uma estatística, leem uma. |
+| `live_player_stat_edit` | Corrige uma estatística sem alterar a pontuação. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Se a proteção do ponto de nascimento, a borda do mundo e as proteções de outros plugins deixam que ele, ou alguém que não está online, mude um bloco, e se o modo de jogo dele deixa. |
 | `live_guarded` | Se as proteções de outros plugins deixam que o próprio plugin mude o que há em uma posição. |
 
@@ -403,6 +404,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` aceita um ID curto ou com espaço de nomes. Os contadores integrados só podem ser selecionados pelo nome, como em `StatisticKind.Custom.named("jump")`. O servidor verifica o nome a cada leitura ou incremento. Um nome desconhecido retorna `not_found`. Uma estatística conhecida começa em zero.
 
 Por padrão, `award` soma um. Se o valor for zero ou negativo, retorna `bad_argument`. O servidor limita a contagem a `2147483647` e atualiza os objetivos correspondentes do placar como de costume.
+
+`set_count`, `increase` e `decrease` corrigem a contagem e retornam o novo valor. A contagem esperada opcional inclui os ganhos deste tick. Uma diferença resulta em `conflict`. Para somar ou subtrair, use um valor positivo. Um resultado fora de 0 a 2147483647 gera `bad_argument`. Ambos os erros preservam a contagem.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` cria um objetivo no placar para uma estatística integrada. Use `none` para o título padrão. Um objetivo existente permanece intacto e a chamada retorna `false`. Conceder ou zerar afeta a pontuação. Correções preservam os pontos.
 
 ## Contêineres e pilhas {#containers-and-stacks}
 

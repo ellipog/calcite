@@ -4056,4 +4056,12 @@ int32_t calcite_v1_server_paused(uint64_t ctx) {
     return t->server_paused(t->host, ctx);
 }
 
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 502u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_player_stat_edit) + sizeof(t->live_player_stat_edit) || t->live_player_stat_edit == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_player_stat_edit(t->host, ctx, player, kind_ptr, kind_len, name_ptr, name_len, operation, amount, expected);
+}
+
 #endif

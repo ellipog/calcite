@@ -1170,6 +1170,16 @@ De to spesielle verdiene for `ticks` i `server_pause_hold`.
 | `release` | 0 | Trekker tilbake denne pluginens forespørsel. |
 | `until_released` | 4294967295 | Gjelder til pluginen trekker den tilbake. |
 
+### StatisticEdit
+
+En direkte endring av en spillers statistikk.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `set` | 1 | Sett telleren til en verdi som ikke er negativ. |
+| `increase` | 2 | Legg til en positiv verdi. |
+| `decrease` | 3 | Trekk fra en positiv verdi. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

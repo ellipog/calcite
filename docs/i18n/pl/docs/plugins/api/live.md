@@ -2776,3 +2776,26 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
 | `flags` | `u32` | Bity z `LiveExplodeFlag`. Każdy inny bit daje `bad_argument`. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_player_stat_edit
+
+Od razu zmienia statystykę bez przyznawania punktów ani zerowania celu. Uwzględnia oczekujące zmiany. Zwraca `conflict` przy innym stanie lub niejednoznacznym kluczu, `not_found` dla nieznanej statystyki, a `bad_argument` dla nieprawidłowej zmiany lub wyniku poza zakresem od 0 do 2147483647.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `kind` | `str` | Typ statystyki, np. `minecraft:custom` lub `minecraft:used`. |
+| `name` | `str` | Co zlicza statystyka. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | Rodzaj zmiany. |
+| `amount` | `i32` | Nowy stan licznika lub wartość do dodania albo odjęcia. |
+| `expected` | `i32` | Oczekiwany stan licznika lub -1, aby pominąć porównanie. |
+
+Zwraca liczbę elementów. Stan licznika po zmianie.

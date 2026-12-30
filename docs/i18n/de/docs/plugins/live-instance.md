@@ -374,6 +374,7 @@ Mit `entity_dismount` kann das Plugin festlegen, wo ein Reiter beim Absteigen la
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Greifen auf das Spielerinventar mit den Slots 0 bis 40 zu. |
 | `live_player_cooldown`, `live_player_using` | Betreffen die Abklingzeit eines Gegenstands und das Gedrückthalten der Benutzen-Taste. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Erfüllen ein Fortschrittskriterium, erhöhen eine Statistik oder lesen sie aus. |
+| `live_player_stat_edit` | Eine Statistik korrigieren, ohne Punkte zu ändern. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Prüfen, ob Spawnschutz, Weltgrenze und Schutzregeln anderer Plugins einem Spieler auch offline erlauben, einen Block zu ändern, und ob sein Spielmodus das zulässt. |
 | `live_guarded` | Prüft, ob die Schutzregeln anderer Plugins dem Plugin selbst Änderungen an einer Position erlauben. |
 
@@ -403,6 +404,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` nimmt eine kurze ID oder eine ID mit Namensraum an. Für eingebaute Zähler geht nur der Name, etwa `StatisticKind.Custom.named("jump")`. Der Server prüft den Namen bei jedem Lesen oder Erhöhen. Ein unbekannter Name ergibt `not_found`. Eine bekannte Statistik beginnt bei null.
 
 `award` addiert standardmäßig eins. Bei null oder einem negativen Betrag meldet es `bad_argument`. Der Server begrenzt den Zähler auf `2147483647` und aktualisiert die passenden Scoreboard-Ziele wie gewohnt.
+
+`set_count`, `increase` und `decrease` korrigieren den Zähler und liefern den neuen Wert. Der optionale Vergleichswert berücksichtigt bereits in diesem Tick verdiente Zuwächse. Bei einer Abweichung ergibt sich `conflict`. Zum Addieren oder Subtrahieren ist eine positive Zahl nötig. Ein Ergebnis außerhalb von 0 bis 2147483647 ergibt `bad_argument`. Bei beiden Fehlern bleibt der Wert unverändert.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` erstellt ein Scoreboard-Ziel für eine eingebaute Statistik. `none` verwendet den Standardtitel. Ein vorhandenes Ziel bleibt unverändert und der Aufruf liefert `false`. Vergabe und Zurücksetzen wirken sich auf die Punkte aus. Korrekturen lassen sie unverändert.
 
 ## Behälter und Stapel {#containers-and-stacks}
 

@@ -374,6 +374,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_player_stack`、`live_player_stacks`、`live_player_stack_set`、`live_player_give` | インベントリ。スロットは 0 から 40 です。 |
 | `live_player_cooldown`、`live_player_using` | アイテムのクールダウンと、使用ボタンを押し続けること。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 進捗の条件を与える、統計に加える、統計を読み取る。 |
+| `live_player_stat_edit` | スコアを変えずに統計値を修正します。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | スポーン地点の保護、ワールドボーダー、ほかのプラグインの保護が、そのプレイヤーやオンラインでない人にブロックの変更を許すかどうかと、ゲームモードが許すかどうか。 |
 | `live_guarded` | ある位置にあるものをプラグイン自身が変えることを、ほかのプラグインの保護が許すかどうか。 |
 
@@ -403,6 +404,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` には短い ID または名前空間付きの ID を渡します。組み込みカウンターは `StatisticKind.Custom.named("jump")` のように名前でのみ指定できます。サーバーは読み取りや加算のたびに名前を確認します。未知の名前には `not_found` を返します。既知の統計の初期値はゼロです。
 
 `award` は既定で 1 を加算します。ゼロまたは負の値を指定すると `bad_argument` を返します。サーバーはカウントの上限を `2147483647` とし、対応するスコアボードの目標を通常どおり更新します。
+
+`set_count`、`increase`、`decrease` はカウントを修正して新しい値を返します。任意の期待値には、このティックですでに獲得した分も含めます。一致しない場合は `conflict` を返します。加減する量には正の数を指定します。結果が 0 から 2147483647 の範囲を外れると `bad_argument` を返します。どちらのエラーでも値は変わりません。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` は組み込みの統計に対応するスコアボードの目標を作ります。既定のタイトルを使うには `none` を渡します。すでに目標があればそのまま残し、`false` を返します。獲得やリセットはスコアに反映されますが、値を修正してもスコアは変わりません。
 
 ## コンテナとスタック {#containers-and-stacks}
 

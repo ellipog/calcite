@@ -1170,6 +1170,16 @@ Os dois valores especiais de `ticks` em `server_pause_hold`.
 | `release` | 0 | Retira o pedido deste plugin. |
 | `until_released` | 4294967295 | Vale até o plugin retirar o pedido. |
 
+### StatisticEdit
+
+Alteração direta de uma estatística do jogador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `set` | 1 | Substitui a contagem por um valor não negativo. |
+| `increase` | 2 | Soma um valor positivo. |
+| `decrease` | 3 | Subtrai um valor positivo. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

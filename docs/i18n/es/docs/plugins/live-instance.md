@@ -374,6 +374,7 @@ Los handles siguen siendo válidos mientras la entidad está en su mundo. Una qu
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Su inventario, ranuras de 0 a 40. |
 | `live_player_cooldown`, `live_player_using` | El enfriamiento de un objeto, y mantener pulsado el uso. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dan un criterio de un avance, suman a una estadística, leen una. |
+| `live_player_stat_edit` | Corrige una estadística sin cambiar la puntuación. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Si la protección del punto de aparición, el borde del mundo y las protecciones de otros plugins les dejan cambiar un bloque, a ellos o a alguien que no está conectado, y si su modo de juego lo permite. |
 | `live_guarded` | Si las protecciones de otros plugins dejan que el propio plugin cambie lo que hay en una posición. |
 
@@ -403,6 +404,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` acepta un ID corto o con espacio de nombres. Los contadores integrados solo se seleccionan por nombre, como en `StatisticKind.Custom.named("jump")`. El servidor comprueba el nombre al leer el valor o incrementarlo. Un nombre desconocido devuelve `not_found`. Las estadísticas conocidas empiezan en cero.
 
 `award` suma uno de forma predeterminada. Si la cantidad es cero o negativa, devuelve `bad_argument`. El servidor limita el contador a `2147483647` y actualiza los objetivos correspondientes del marcador como de costumbre.
+
+`set_count`, `increase` y `decrease` corrigen el contador y devuelven el nuevo valor. El valor esperado opcional incluye lo ganado en este tick. Si difiere, se obtiene `conflict`. Para sumar o restar se necesita una cantidad positiva. Un resultado fuera del intervalo de 0 a 2147483647 da `bad_argument`. Ambos errores dejan el contador intacto.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` crea un objetivo en el marcador para una estadística integrada. Usa `none` para el título predeterminado. Si el objetivo existe, queda intacto y la llamada devuelve `false`. Otorgar o reiniciar afecta a la puntuación. Las correcciones la conservan.
 
 ## Contenedores y pilas {#containers-and-stacks}
 

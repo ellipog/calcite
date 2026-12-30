@@ -1170,6 +1170,16 @@ Dwie specjalne wartości `ticks` w `server_pause_hold`.
 | `release` | 0 | Wycofuje żądanie tej wtyczki. |
 | `until_released` | 4294967295 | Działa, dopóki wtyczka go nie wycofa. |
 
+### StatisticEdit
+
+Bezpośrednia zmiana statystyki gracza.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `set` | 1 | Zastępuje licznik wartością nieujemną. |
+| `increase` | 2 | Dodaje wartość dodatnią. |
+| `decrease` | 3 | Odejmuje wartość dodatnią. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

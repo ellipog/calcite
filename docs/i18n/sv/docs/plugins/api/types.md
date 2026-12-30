@@ -1170,6 +1170,16 @@ De två särskilda värdena för `ticks` i `server_pause_hold`.
 | `release` | 0 | Återkallar den här pluginens begäran. |
 | `until_released` | 4294967295 | Gäller tills pluginen återkallar den. |
 
+### StatisticEdit
+
+En direkt ändring av en spelares statistik.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `set` | 1 | Ersätt räknarens värde med ett icke-negativt tal. |
+| `increase` | 2 | Lägg till ett positivt belopp. |
+| `decrease` | 3 | Dra av ett positivt belopp. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

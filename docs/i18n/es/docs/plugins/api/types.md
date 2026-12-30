@@ -1170,6 +1170,16 @@ Los dos valores especiales de `ticks` en `server_pause_hold`.
 | `release` | 0 | Retira la petición de este plugin. |
 | `until_released` | 4294967295 | Se mantiene hasta que el plugin la retire. |
 
+### StatisticEdit
+
+Cambio directo de una estadística de un jugador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `set` | 1 | Sustituye el contador por un valor no negativo. |
+| `increase` | 2 | Suma una cantidad positiva. |
+| `decrease` | 3 | Resta una cantidad positiva. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

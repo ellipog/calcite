@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 123u
-#define CALCITE_V1_ABI_VERSION 0x1007bu
-#define CALCITE_V1_FN_COUNT 502u
+#define CALCITE_V1_ABI_MINOR 124u
+#define CALCITE_V1_ABI_VERSION 0x1007cu
+#define CALCITE_V1_FN_COUNT 503u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -741,6 +741,9 @@ extern "C" {
 #define CALCITE_V1_LIVE_EXPLODE_FLAG_INCLUDE_SOURCE 1u
 #define CALCITE_V1_PAUSE_HOLD_RELEASE 0u
 #define CALCITE_V1_PAUSE_HOLD_UNTIL_RELEASED 4294967295u
+#define CALCITE_V1_STATISTIC_EDIT_SET 1u
+#define CALCITE_V1_STATISTIC_EDIT_INCREASE 2u
+#define CALCITE_V1_STATISTIC_EDIT_DECREASE 3u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -2575,6 +2578,7 @@ typedef struct CalciteHostV1 {
     int32_t (*server_ticking_worlds)(void* host, uint64_t ctx);
     int32_t (*server_pause_hold)(void* host, uint64_t ctx, uint32_t ticks);
     int32_t (*server_paused)(void* host, uint64_t ctx);
+    int32_t (*live_player_stat_edit)(void* host, uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5072,6 +5076,12 @@ CALCITE_V1_IMPORT("server_pause_hold") int32_t calcite_v1_server_pause_hold(uint
  * hold takes effect at the next decision. This flag is independent of `/tick freeze`. (ID 501)
  */
 CALCITE_V1_IMPORT("server_paused") int32_t calcite_v1_server_paused(uint64_t ctx);
+/* Change a statistic immediately without awarding points or resetting an objective. Checks the
+ * count including pending changes. Returns `conflict` for a different count or an ambiguous key,
+ * `not_found` for an unknown statistic and `bad_argument` for an invalid change or a result
+ * outside 0 through 2147483647. (ID 502)
+ */
+CALCITE_V1_IMPORT("live_player_stat_edit") int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
