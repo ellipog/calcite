@@ -512,3 +512,21 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | En sammensatt NBT-tagg i nettverksformat på opptil 4096 byte. Dekoderen har en kvote på 16384 byte. Tomme byte teller som en tom sammensatt tagg. |
 
 Returnerer 0 når kallet lykkes.
+
+## entity_weapon
+
+Leser gjenstandsstabelen for angrepet nå. Andre enhetstyper gir `bad_argument`. Begrenset innsyn kan gi `unsupported` eller `wrong_phase`. Svar på over 1 MiB gir `budget_exceeded`. Kallet gir `conflict` hvis en annen tråd har ansvaret for enheten.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En enhet i denne regionen eller, med `whole_world`, en hvilken som helst innlastet enhet. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning med strengen `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` eller `ice_ball`) og en valgfri stabel `item`. `AttackWeapon.read` kontrollerer stabelen.

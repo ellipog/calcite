@@ -2915,3 +2915,21 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Vilka vätskor som räknas. |
 
 Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). En `LiveRayHit` per träff. När vätskor är avstängda återstår bara blockträffar. Inga träffar eller en linje av längden noll ger en tom lista.
+
+## live_entity_weapon
+
+Läser attackens föremålsstapel vid live-anropet, inklusive ändringar från tidigare live-anrop. Anropet ger `conflict` om en annan tråd har hand om entiteten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En entitet i valfri inläst värld. |
+
+Resultat: `bytes`. Samma sammansatta tagg och storleksgräns som för `entity_weapon`. Läs med `AttackWeapon.live`.

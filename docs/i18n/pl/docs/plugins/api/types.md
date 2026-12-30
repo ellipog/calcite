@@ -2022,3 +2022,13 @@ Jedno trafienie bloku lub płynu na odcinku. Rozmiar 48 B, wyrównanie do 8.
 | `side` | `u32` | 36 | Trafiona ściana (0 – dolna, 1 – górna, 2 – północna, 3 – południowa, 4 – zachodnia, 5 – wschodnia). |
 | `fluid` | `u32` | 40 | 1 dla płynu, 0 dla bloku. |
 | `inside` | `u32` | 44 | 1, jeśli punkt w jednej tysięcznej długości pierwotnego odcinka leży wewnątrz kształtu, w przeciwnym razie 0. Przy wartości 1 ten punkt jest zwracany jako miejsce trafienia. |
+
+### WorldVoid
+
+Obrażenia od pustki dla żywych istot we wczytanym świecie. Rozmiar 16 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Wysokość względem dolnej granicy budowania. Wartości ujemne ustawiają próg obrażeń poniżej tej granicy. Wartość domyślna to -64. Obrażenia dotyczą tylko bytów poniżej progu. |
+| `amount` | `f32` | 8 | Obrażenia na uderzenie przed zastosowaniem zwykłych zasad. Zero pomija uderzenie. |
+| `enabled` | `u32` | 12 | 1 dla włączonej zasady, 0 dla wyłączonej. |

@@ -512,3 +512,21 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | En sammansatt NBT-tagg i nätverksformat på högst 4096 byte. Avkodaren har en kvot på 16384 byte. Tomma byte räknas som en tom sammansatt tagg. |
 
 Returnerar 0 vid framgång.
+
+## entity_weapon
+
+Läser föremålsstapeln för den aktuella attacken. Andra entitetstyper ger `bad_argument`. En begränsad vy kan ge `unsupported` eller `wrong_phase`. Svar över 1 MiB ger `budget_exceeded`. Anropet ger `conflict` om en annan tråd har hand om entiteten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En entitet i regionen eller, med `whole_world`, valfri inläst entitet. |
+
+Resultat: `bytes`. En namnlös sammansatt NBT-tagg med strängen `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` eller `ice_ball`) och den valfria stapeln `item`. `AttackWeapon.read` kontrollerar stapeln.

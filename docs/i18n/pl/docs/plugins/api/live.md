@@ -2915,3 +2915,21 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Które płyny uwzględnić. |
 
 Wynik: [`layouts:LiveRayHit`](types.md#liverayhit). Jeden `LiveRayHit` na trafienie. Po wyłączeniu płynów pozostają tylko trafienia bloków. Brak trafień lub odcinek o zerowej długości daje pustą listę.
+
+## live_entity_weapon
+
+Odczytuje stos używany do ataku w chwili wywołania na żywo, z uwzględnieniem wcześniejszych zmian na żywo. Jeśli za ten byt odpowiada inny wątek, wywołanie zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w dowolnym wczytanym świecie. |
+
+Wynik: `bytes`. Taki sam znacznik złożony i limit rozmiaru jak w `entity_weapon`. Do odczytu służy `AttackWeapon.live`.

@@ -2022,3 +2022,13 @@ Ett treff på en blokk eller en væske langs linjen. 48 byte, justert til 8 byte
 | `side` | `u32` | 36 | Siden den møtte (0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst). |
 | `fluid` | `u32` | 40 | 1 for en væske, 0 for en blokk. |
 | `inside` | `u32` | 44 | 1 hvis punktet en tusendel langs den opprinnelige linjen ligger inne i formen, ellers 0. Ved 1 er dette punktet treffpunktet som returneres. |
+
+### WorldVoid
+
+Skade fra tomrommet for levende skapninger i en innlastet verden. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Høyde i forhold til nedre byggegrense. Negative verdier legger skadeterskelen under denne grensen. Standardverdien er -64. Skaden gjelder bare under terskelen. |
+| `amount` | `f32` | 8 | Skade per treff før vanlige skaderegler. Null hopper over treffet. |
+| `enabled` | `u32` | 12 | 1 hvis regelen er på, ellers 0. |

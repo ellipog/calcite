@@ -2022,3 +2022,13 @@ Ein Treffer der Strecke auf einen Block oder eine Flüssigkeit. 48 Byte, ausgeri
 | `side` | `u32` | 36 | Die getroffene Seite (0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten). |
 | `fluid` | `u32` | 40 | 1 für eine Flüssigkeit, 0 für einen Block. |
 | `inside` | `u32` | 44 | 1, wenn der Punkt bei einem Tausendstel der ursprünglichen Strecke innerhalb der Form liegt, sonst 0. Bei 1 ist dieser Punkt der gemeldete Treffer. |
+
+### WorldVoid
+
+Schaden durch die Leere für Lebewesen in einer geladenen Welt. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Höhe relativ zur unteren Baugrenze. Negative Werte legen die Grenze für den Schaden darunter. Der Standardwert ist -64. Schaden entsteht erst unterhalb dieser Schwelle. |
+| `amount` | `f32` | 8 | Schaden pro Treffer vor den üblichen Schadensregeln. Bei null entfällt der Treffer. |
+| `enabled` | `u32` | 12 | 1 bei aktiver Regel, sonst 0. |

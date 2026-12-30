@@ -2022,3 +2022,13 @@ En träff på ett block eller en vätska längs linjen. 48 byte, justerat till 8
 | `side` | `u32` | 36 | Sidan den mötte (0 ned, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster). |
 | `fluid` | `u32` | 40 | 1 för en vätska, 0 för ett block. |
 | `inside` | `u32` | 44 | 1 om punkten en tusendel längs den ursprungliga linjen ligger i formen, annars 0. Vid 1 är det den punkten som returneras som träffpunkt. |
+
+### WorldVoid
+
+Skada från tomrummet för levande varelser i en inläst värld. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
+| `amount` | `f32` | 8 | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
+| `enabled` | `u32` | 12 | 1 om regeln är aktiv, annars 0. |

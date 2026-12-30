@@ -6,7 +6,7 @@
 /// workers.
 module test.plugin_world_state
 
-import plugin.abi_v1.{AbiHandle, CAP_WORLD_WRITE, FEATURES_ALL, HANDLE_WORLD, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_PENDING, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, WorldState}
+import plugin.abi_v1.{AbiHandle, CAP_WORLD_WRITE, FEATURES_ALL, HANDLE_WORLD, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_PENDING, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, WorldState, WorldVoid}
 import plugin.bundle.{native_ext}
 import plugin.host.{HostBox}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -40,10 +40,10 @@ import calcite.{AbiError, GlobalCtx, HANDLE_REGISTRY_ENTRY, LOG_LEVEL_INFO, Regi
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Source, Text}
 import calcite.world_tools.{world_like}
-import calcite.worlds.{game_features, has_day_cycle, is_night, is_raining, is_thundering, rule_number, rule_on, time_of_day}
+import calcite.worlds.{game_features, has_day_cycle, is_night, is_raining, is_thundering, rule_number, rule_on, time_of_day, void_damage_at}
 import std.nbt.{Tag}
 
-@plugin(id: "almanac", api: "1.135")
+@plugin(id: "almanac", api: "1.148")
 pub struct Almanac {
     look: Look
     here: Here
@@ -52,6 +52,7 @@ pub struct Almanac {
     names: Names
     experiments: Experiments
     put: Put
+    depth: Depth
     broken: Broken
     spare: Spare
     world_changed: WorldChanged
@@ -82,6 +83,7 @@ pub fn look(ctx: GlobalCtx, w: i32) -> Text { return Text.plain(match looked(ctx
 
 fn looked_here(ctx: RegionCtx) -> String ! AbiError {
     let world = try ctx.world_by_name(String("minecraft:overworld"))
+    assert((try ctx.world_void_damage(world)).enabled == 1)
     assert((try game_features(ctx, world)) == ["minecraft:vanilla"])
     let nights = if try rule_on(ctx, world, String("advance_time")) { "runs" } else { "stands" }
     return "{shown(try ctx.world_state(world))} {nights} {try rule_number(ctx, world, String("random_tick_speed"))}"
@@ -98,6 +100,8 @@ fn looked_raw(ctx: GlobalCtx, high: i32, low: i32) -> String ! AbiError {
     let world = World { raw: u64(u32.wrap(high)) << 32 | u64(u32.wrap(low)) }
     let a = match ctx.world_state(world) { ok(_) => 0, err(e) => e.code }
     let b = match ctx.world_game_rule(world, String("pvp")) { ok(_) => 0, err(e) => e.code }
+    let d = match ctx.world_void_damage(world) { ok(_) => 0, err(e) => e.code }
+    assert(d == a)
     let c = match game_features(ctx, world) { ok(_) => 0, err(e) => e.code }
     assert(c == a and c == b, "state {a} rule {b} features {c}")
     return "state {a} rule {b}."
@@ -162,12 +166,50 @@ fn placed(ctx: GlobalCtx, w: i32, what: String, n: i32) -> String ! AbiError {
 @command("put")
 pub fn put(ctx: GlobalCtx, w: i32, what: String, n: i32) -> Text { return Text.plain(match placed(ctx, w, what, n) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
+// Read again before the barrier. Neither an invalid number nor a failed call can change the rule.
+fn depth_rule(ctx: GlobalCtx, w: i32, mode: i32) -> String ! AbiError {
+    let world = try named(ctx, w)
+    match mode {
+        0 => {},
+        1 => try ctx.world_set_void_damage(world, false, 2.5f32, 4.5),
+        2 => try ctx.world_set_void_damage(world, true, 2.5f32, 4.5),
+        3 => try ctx.world_set_void_damage(world, true, 0.0f32, 4.5),
+        4 => try ctx.world_set_void_damage(world, true, 4.0f32, -64.0),
+        5 => {
+            for (amount, offset) in [(-1.0f32, 0.0), (f32.NAN, 1.0), (f32.INFINITY, 2.0), (1.0f32, f64.INFINITY), (1.0f32, f64.NAN)] {
+                let err(bad) = ctx.world_set_void_damage(world, true, amount, offset) else panic("accepted an invalid rule")
+                assert(bad.code == STATUS_BAD_ARGUMENT)
+            }
+        },
+        _ => fail AbiError { code: STATUS_BAD_ARGUMENT },
+    }
+    let policy = try ctx.world_void_damage(world)
+    for info in try ctx.server_worlds() {
+        if info.world != world.raw { continue }
+        let at = f64(info.min_y) + policy.offset
+        assert(void_damage_at(policy, info, at) == 0.0f32)
+        assert(void_damage_at(policy, info, at - 0.25) == (if policy.enabled == 1 { policy.amount } else { 0.0f32 }))
+    }
+    if policy.enabled == 1 and policy.amount == 4.0f32 and policy.offset == -64.0 { return "default depth." }
+    if policy.offset != 4.5 { return "wrong threshold." }
+    if policy.amount == 0.0f32 and policy.enabled == 1 { return "zero hit." }
+    if policy.amount != 2.5f32 { return "wrong amount." }
+    return if policy.enabled == 1 { "depth on." } else { "depth off." }
+}
+
+@command("depth")
+pub fn depth(ctx: GlobalCtx, w: i32, mode: i32) -> Text {
+    return Text.plain(match depth_rule(ctx, w, mode) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
 @command("broken")
 pub fn broken(ctx: GlobalCtx) -> Text {
     let world = ctx.world_by_name(String("minecraft:overworld"))!
     ctx.world_set_difficulty(world, 1)!
     ctx.world_set_time(world, 5)!
     ctx.world_set_weather(world, 2, 1200)!
+    ctx.world_set_void_damage(world, false, 2.5f32, 4.5)!
+    assert(ctx.world_void_damage(world)!.enabled == 0)
     assert(ctx.world_state(world)!.time == 5)
     panic("broken on purpose")
 }
@@ -598,6 +640,13 @@ fn scene(rig: mut Rig) -> List<String> {
     _ = says(mut rig, "look 3", "time 24000 day 1 at 0 of 24000 moon 1 difficulty 0 flags 140 cycle true")
     _ = says(mut rig, "raw {handle}", "state 0 rule 0.")
     told(mut rig, mut trace, [])
+    _ = says(mut rig, "depth 3 0", "default depth.")
+    _ = says(mut rig, "depth 3 1", "depth off.")
+    // Another call still sees the old setting until the tick barrier.
+    _ = says(mut rig, "depth 3 0", "default depth.")
+    rig.tick()
+    _ = says(mut rig, "depth 3 0", "depth off.")
+    _ = says(mut rig, "depth 0 0", "default depth.")
     _ = says(mut rig, "put 3 difficulty 2", "difficulty 2 ")
     told(mut rig, mut trace, ["almanac:spare 2 for 3: 0 to 2"])
     // The Overworld's time was set for it alone, so it has a clock of its own. A command there moves
@@ -670,7 +719,45 @@ fn scene(rig: mut Rig) -> List<String> {
     assert(gone, "the world never went")
     for old in [made, handle] { _ = says(mut rig, "raw {old}", "state {STATUS_STALE_HANDLE} rule {STATUS_STALE_HANDLE}.") }
     told(mut rig, mut trace, [])
+    void_scene(mut rig)
     return trace
+}
+
+// The floor here is -64. A threshold 4.5 blocks above it puts the player, a cow and a
+// stand below the line. A second cow exactly on the line must stay unharmed.
+fn void_scene(rig: mut Rig) {
+    _ = says(mut rig, "depth 0 5", "default depth.")
+    _ = says(mut rig, "depth 0 1", "depth off.")
+    rig.tick()
+    rig.console("gamerule natural_health_regeneration false")
+    rig.console("fill 6 -61 6 10 -61 6 stone")
+    rig.console("tp Steve 6.5 -60 6.5")
+    rig.accept_pending(0)
+    rig.console("gamemode survival Steve")
+    rig.console(#"summon cow 7.5 -60 6.5 {Tags:["lower"],NoAI:1b,NoGravity:1b}"#)
+    rig.console(#"summon cow 8.5 -59.5 6.5 {Tags:["edge"],NoAI:1b,NoGravity:1b}"#)
+    rig.console(#"summon armor_stand 9.5 -60 6.5 {Tags:["stand"],NoGravity:1b}"#)
+    rig.tick_n(3)
+    let cow = "data get entity @e[tag=lower,limit=1] Health"
+    let edge = "data get entity @e[tag=edge,limit=1] Health"
+    let stand = "data get entity @e[tag=stand,limit=1] Health"
+    for (mode, reply) in [(0, "depth off."), (3, "zero hit.")] {
+        _ = says(mut rig, "depth 0 {mode}", String(reply))
+        rig.tick_n(2)
+        _ = says(mut rig, "data get entity Steve Health", ": 20.0f")
+        _ = says(mut rig, String(cow), ": 10.0f")
+        _ = says(mut rig, String(edge), ": 10.0f")
+        _ = says(mut rig, String(stand), ": 20.0f")
+    }
+    _ = says(mut rig, "depth 0 2", "depth on.")
+    rig.tick_n(2)
+    _ = says(mut rig, "depth 0 4", "default depth.")
+    rig.tick()
+    _ = says(mut rig, "depth 0 0", "default depth.")
+    _ = says(mut rig, "data get entity Steve Health", ": 17.5f")
+    _ = says(mut rig, String(cow), ": 7.5f")
+    _ = says(mut rig, String(edge), ": 10.0f")
+    assert(not answer(mut rig, String(stand)).contains(": 20.0f"), "the stand survived the void")
 }
 
 fn record(dir: String) {
@@ -757,6 +844,7 @@ fn unrecorded(dir: String) {
         if swapped { break }
     }
     assert(swapped, "the plugin didn't reload")
+    _ = says(mut rig, "depth 0 0", "default depth.")
     assert(was.contains("time 18000 "), was.copy())
     _ = says(mut rig, "look 0", was)
     rig.console_fast("time set 6000")
@@ -817,10 +905,12 @@ fn unit() {
     var api = h.wasm_host()
     let world = AbiHandle.make(HANDLE_WORLD, 0, 1)
     var state = WorldState()
+    var depth = WorldVoid()
     var rule = String()
     for (scope, load) in [(SCOPE_GLOBAL, true), (SCOPE_GLOBAL, false), (SCOPE_REGION, false)] {
         let ctx = h.begin(scope, load, [])
         let (a, b) = (api.world_state(ctx, world, mut state), api.world_game_rule(ctx, world, String("pvp"), mut rule))
+        assert(api.world_void_damage(ctx, world, mut depth) == STATUS_WRONG_PHASE)
         var out = List<u8>()
         assert(api.world_game_features(ctx, world, mut out) == STATUS_WRONG_PHASE and out.is_empty())
         assert(a == STATUS_WRONG_PHASE and b == STATUS_WRONG_PHASE, "scope {scope} gave {a} and {b}")
@@ -871,7 +961,7 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             let wasm = runtime == "wasm"
-            assert(build_plugin(dir.copy(), ID, String(ALMANAC), CAPABILITIES, wasm, "1.135"), "building almanac needs calx")
+            assert(build_plugin(dir.copy(), ID, String(ALMANAC), CAPABILITIES, wasm, "1.148"), "building almanac needs calx")
             assert(build_plugin(dir.copy(), WARDEN_ID, String(WARDEN), "\"commands\", \"events\", \"world_write\", \"whole_world\"", wasm, "1.135"), "building warden needs calx")
         }
         if published(dir.copy(), publish, runtime) { continue }

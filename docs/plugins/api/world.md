@@ -776,3 +776,42 @@ int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* ou
 | `world` | [`handle:world`](README.md#handles) | The loaded world. |
 
 Result: `bytes`. An NBT list of feature IDs as strings. The order can change.
+
+## world_void_damage
+
+Reads the rule with any changes queued by this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: [`layout:WorldVoid`](types.md#worldvoid). Void damage for living entities in one loaded world.
+
+## world_set_void_damage
+
+Queues the rule at the tick barrier until this world unloads. Rejects negative damage and nonfinite values with `bad_argument`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `enabled` | `bool` | Whether to apply void damage. |
+| `amount` | `f32` | Damage per hit before ordinary damage rules. Zero skips the hit. |
+| `offset` | `f64` | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
+
+Returns 0 on success.

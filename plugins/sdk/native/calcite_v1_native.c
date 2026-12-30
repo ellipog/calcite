@@ -4256,4 +4256,36 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
     return t->player_menu_view(t->host, ctx, player, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 527u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_void_damage) + sizeof(t->world_void_damage) || t->world_void_damage == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_void_damage(t->host, ctx, world, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 528u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_set_void_damage) + sizeof(t->world_set_void_damage) || t->world_set_void_damage == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_set_void_damage(t->host, ctx, world, enabled, amount, offset);
+}
+
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 529u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_weapon) + sizeof(t->entity_weapon) || t->entity_weapon == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_weapon(t->host, ctx, entity, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 530u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_entity_weapon) + sizeof(t->live_entity_weapon) || t->live_entity_weapon == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_entity_weapon(t->host, ctx, entity, out_ptr, out_cap);
+}
+
 #endif

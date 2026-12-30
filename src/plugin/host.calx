@@ -20,6 +20,7 @@ import java.uuid.{Uuid as ProfileId}
 import plugin.skins.{texture_property}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, DEFAULT_QUOTA, MAX_DEPTH, Tag, read_any}
+import world.damage.{VoidRule}
 import world.implicit_components.{op_only}
 import plugin.mining_views.{VisibilitySnapshot, ViewRow, view_page}
 import plugin.abi_v1.{EVENT_SULFUR_CUBE_SWALLOW}
@@ -35,7 +36,7 @@ import plugin.abi_v1.{CAP_BROADCAST_FILTER, CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
 import plugin.abi_v1.{ABI_MINOR, ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
-import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
+import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState, WorldVoid}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
 import plugin.item_stacks.{checked_stack}
 import plugin.particles.{read_particle}
@@ -824,6 +825,7 @@ pub enum EntityNbtRead {
 }
 
 pub interface LentRegionEntities {
+    fn entity_weapon(self, raw: u64, world: u64, out: mut List<u8>) -> i32 { return STATUS_UNSUPPORTED }
     fn entity(self, raw: u64, region_world: u64) -> EventEntity?
     fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead
     fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>)
@@ -859,6 +861,7 @@ pub interface LentRegionEntities {
 /// What a call reads of a player past what's in the directory, as they are when it asks: each of these
 /// costs too much to make for every player ahead of a call that may read none (CAL-2822, CAL-2911).
 pub interface LentPlayers {
+    fn player_weapon(self, player: u64, entity: u64, world: u64, out: mut List<u8>) -> i32 { return STATUS_UNSUPPORTED }
     /// Query one chunk or copy the player's sent set while the server lends the connection.
     fn sent(self, player: u64, world: u64, at: (i32, i32)?, out: mut List<u8>) -> (i32, bool)
     /// Their current menu, with plugin displays restricted to their owner and generation.
@@ -1811,6 +1814,7 @@ pub enum WorldChange {
     Center(f64, f64)
     Pvp(bool)
     Spawning(bool)
+    Void(VoidRule)
     Difficulty(i32)
     Time(i32)
     Weather(i32, i32)
@@ -1836,6 +1840,7 @@ impl WorldChange {
         match self {
             WorldChange.Pvp(on) => row.set(WORLD_FLAG_PVP, on),
             WorldChange.Spawning(on) => row.set(WORLD_FLAG_SPAWNING, on),
+            WorldChange.Void(rule) => row.void_rule = rule,
             WorldChange.Difficulty(id) => row.difficulty = if row.has(WORLD_FLAG_HARDCORE) { 3u32 } else { u32.wrap(id) },
             WorldChange.Time(ticks) => row.time = i64(ticks),
             WorldChange.Weather(kind, _) => {
@@ -1850,6 +1855,7 @@ impl WorldChange {
 /// A world's state as `world_state` gives it: `flags` are `WorldFlag`'s, `time` and `day_length`
 /// its default clock's, 0 where it has none, and `world` its handle, 0 for one that's gone.
 pub struct WorldRow {
+    pub void_rule: VoidRule = VoidRule()
     pub world: u64 = 0
     pub time: i64 = 0
     pub day_length: u32 = 0
@@ -9153,6 +9159,22 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn entity_weapon(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
+        if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+        let (world, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
+        let s = unsafe { state_at(self.state) }
+        var status = STATUS_WRONG_PHASE
+        if let b = s.value.bindings {
+            if player != 0 {
+                if let lent = b.players { status = lent.player_weapon(player, entity.raw, world, mut out) }
+            } else if let lent = b.region_entities {
+                status = lent.entity_weapon(entity.raw, world, mut out)
+            }
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
     fn entity_nbt_read(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
         let (_, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
         if player != 0 {
@@ -10176,6 +10198,24 @@ impl HostV1 for CoreHost {
             err(status) => return status,
         }
         return STATUS_OK
+    }
+
+    fn world_void_damage(mut self, ctx: CtxToken, world: AbiHandle, out: mut WorldVoid) -> i32 {
+        let row = match self.world_row(ctx, world) {
+            ok(found) => found,
+            err(status) => return status,
+        }
+        out = WorldVoid {
+            offset: row.void_rule.offset,
+            amount: row.void_rule.amount,
+            enabled: if row.void_rule.enabled { 1u32 } else { 0u32 },
+        }
+        return STATUS_OK
+    }
+
+    fn world_set_void_damage(mut self, ctx: CtxToken, world: AbiHandle, enabled: bool, amount: f32, offset: f64) -> i32 {
+        if not amount.is_finite() or amount < 0.0f32 or not offset.is_finite() { return STATUS_BAD_ARGUMENT }
+        return self.keep_world_change(world, WorldChange.Void(VoidRule { enabled: enabled, amount: amount, offset: offset }))
     }
 
     fn world_game_features(mut self, ctx: CtxToken, world: AbiHandle, out: mut List<u8>) -> i32 {

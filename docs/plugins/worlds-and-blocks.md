@@ -202,6 +202,27 @@ The calls that change them run in the global instance on any loaded world, need 
 | `world_set_time(world, ticks)` | Sets the world's default clock. From then on the world has a time of its own, which `/time` run in it moves too. | `bad_argument` for negative ticks. `unsupported` for a world without a clock. |
 | `world_set_weather(world, weather, ticks)` | 0 clear, 1 rain or 2 thunder, for that long. Fires `"weather_change"`. | `bad_argument` for another number or a duration below 1. `unsupported` for a world without weather. |
 
+### Void damage
+
+API 1.148 adds `world_void_damage(world)` for reads and `world_set_void_damage(world, enabled, amount, offset)` for writes. Only the global or whole-world instance with `world_write` can change it. The change applies at the tick barrier and lasts until unload.
+
+The damage line is the minimum build height plus `offset`. A negative value puts the line below the floor. The default is `-64`. Living entities take 4 damage by default when strictly below the line. An armor stand still dies on a positive hit. Use a finite offset and a finite amount of at least zero. Turning damage off leaves the other values in place. The rule does not change how items or projectiles disappear.
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### Clocks and timelines
 
 Use `calcite.clocks` to prepare data-pack files. Save the first JSON value below as `data/market/world_clock/bell.json` and the second as `data/market/timeline/day.json`. A clock file is an empty object. Its running time stays on the server. The last argument of `add_marker` makes `market:open` appear in command suggestions.

@@ -47,6 +47,26 @@ Vanlige regionhendelser, oppgaver som følger en spiller og regionkommandoer kan
 
 Kallet gir `stale_handle` hvis entiteten ikke finnes, og `out_of_region` hvis den er i en annen region.
 
+## Våpen i angrep {#attack-weapons}
+
+Bruk `AttackWeapon.read(ctx, entity)` i en region eller med `whole_world`. For en spiller sender du inn resultatet fra `ctx.player_entity(player)`. I en live-instans bruker du `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). Kallet leser stabelen slik den er nå. Endringer i kø får virkning når de er gjennomført.
+
+Feltet `source` har typen `WeaponSource`. For spillere har hånden som utfører et støt førsteprioritet, deretter et aktivt spinnangrep og til slutt hovedhånden. Spinnangrepet kan være ubevæpnet selv om spilleren holder en gjenstand. Skapninger og rustningsstativer bruker hovedhånden. Det valgfrie feltet `item` er en frittstående `ItemEdit`. Endringer i kopien påvirker ikke enheten.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+Vanlige piler og spektralpiler lagrer våpenet og gjenstanden som kan plukkes opp, hver for seg. `saved_launcher()` kjenner igjen bue og armbrøst på den lagrede ID-en og beholder andre ID-er som `SavedLauncher.Other(id)`. En kommando kan angi stabelen, og treff kan slite ut våpenet. ID-en alene sier ikke hvordan pilen ble skutt. Treforker, snøballer og iskuler bruker sin egen stabel. SDK-et beholder ukjente kilder som `WeaponSource.Other(name)`. Fyrverkeriraketter har ingen våpenplass.
+
 ## Gjenstander på bakken {#dropped-items}
 
 Bruk `calcite.dropped_items` med et `minecraft:item` i en region eller med `whole_world`. De to valgfrie UUID-ene har ulike roller. `owner` begrenser hvem som kan plukke opp gjenstanden, til én spiller. `thrower` registrerer hvem som kastet den. `ready_for` sjekker bare eieren og ventetiden. Bindingen til stabelen, beskyttelse, hendelser og plass i inventaret spiller også inn. Trakter ser bort fra både eieren og ventetiden, og mobber ser bort fra eieren.
@@ -120,6 +140,7 @@ Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Leser entiteten som beskrevet ovenfor. | `stale_handle`, `out_of_region`. |
+| `entity_weapon(entity)` | Leser gjeldende kilde og den valgfrie stabelen. | `out_of_region`, `bad_argument` for andre typer, `unsupported` eller `wrong_phase` når kallet mangler innsyn, `budget_exceeded` over 1 MiB. Kallet gir `conflict` hvis en annen tråd har ansvaret for enheten. |
 | `entities_in_box(world, box)` | Gir spillere i innloggingsrekkefølge, deretter andre entiteter sortert etter entitets-ID. | `out_of_region` hvis en av chunkene i boksen ligger utenfor regionen. `bad_argument` for en boks der hjørnene er byttet om, eller som dekker over 1024 chunker. `stale_handle` hvis verdenen ikke er lastet inn. |
 | `entity_filter(spec)` | Filteret for det `spec` ber om, en sammensatt NBT-tagg med `types`, `type_tag` og `category`, alle valgfrie. Samme `spec` gir alltid samme filter. Kalles av [`@entity_filter`](events.md#entity-filters). | `bad_argument` for en ukjent nøkkel eller kategori eller en verdi av feil type. `bad_layout` for byte som ikke er en sammensatt NBT-tagg. `budget_exceeded` ved mer enn 64 filtre i én plugin. `not_found` etter innlasting for et filter pluginen aldri laget. |
 | `entity_matches(entity, filter)` | Om en entitet, spiller eller ikke, slipper gjennom et filter. | `bad_handle` eller `stale_handle` for et filter som ikke er pluginens. `out_of_region`. |

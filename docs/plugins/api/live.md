@@ -2915,3 +2915,21 @@ int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* f
 | `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Which fluids count. |
 
 Result: [`layouts:LiveRayHit`](types.md#liverayhit). One `LiveRayHit` per contact. With fluids disabled, only block hits remain. A miss or a zero-length line gives an empty list.
+
+## live_entity_weapon
+
+Reads the current attack stack at the time of the live call, including earlier live changes. Returns `conflict` if another worker owns the entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | An entity in any loaded world. |
+
+Result: `bytes`. The same compound and size limit as `entity_weapon`. Read it with `AttackWeapon.live`.

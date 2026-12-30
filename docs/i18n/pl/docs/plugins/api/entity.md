@@ -512,3 +512,21 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | Złożony znacznik NBT w formacie sieciowym do 4096 bajtów. Dekoder ma limit 16384 bajtów. Puste bajty oznaczają pusty znacznik złożony. |
 
 W razie powodzenia zwraca 0.
+
+## entity_weapon
+
+Odczytuje stos przedmiotów używany w bieżącym ataku. Inne typy bytów zwracają `bad_argument`. Przy ograniczonym widoku wywołanie może zwrócić `unsupported` lub `wrong_phase`. Odpowiedź powyżej 1 MiB daje `budget_exceeded`. Jeśli za ten byt odpowiada inny wątek, wywołanie zwraca `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie lub dowolny wczytany byt z uprawnieniem `whole_world`. |
+
+Wynik: `bytes`. Nienazwany znacznik złożony NBT zawierający ciąg `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` lub `ice_ball`) i opcjonalny stos `item`. `AttackWeapon.read` sprawdza poprawność stosu.

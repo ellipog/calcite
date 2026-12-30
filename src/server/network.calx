@@ -362,7 +362,7 @@ import storage.poi.{PoiFormat}
 import storage.saved.{SavedFiles}
 import storage.store.{DimensionStores, ProviderCheckpoint, RecordKind, RecordStore, StoreId, StoreOwners, WorldId, store_error, store_line}
 import std.fs.{Kind as FsKind, kind as fs_kind}
-import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED}
+import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_IO_ERROR, STATUS_OUT_OF_REGION, STATUS_SERVICE_FAILED, STATUS_UNSUPPORTED}
 import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, temp_dir, write as write_bytes}
 import std.zip.{Writer as ZipWriter, Zip}
 import storage.world.{FirstLevel, file_date, join as join_path, read_compressed, write_compressed}
@@ -3594,7 +3594,91 @@ impl LentEntities {
     }
 }
 
+// Only the source and its stack cross the boundary. An empty hand or an
+// arrow with no saved launcher still has a source.
+fn put_weapon(source: str, stack: Tag?, out: mut List<u8>) -> i32 {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("source"), Tag.Str(String(source)))
+    if let held = stack {
+        let Tag.Compound(item) = held else return STATUS_BAD_LAYOUT
+        let Tag.Str(id) = item.find("id") else return STATUS_BAD_LAYOUT
+        if id.is_empty() { return STATUS_BAD_LAYOUT }
+        var amount = 1
+        if let field = item.find("count") {
+            let Tag.Int(n) = field else return STATUS_BAD_LAYOUT
+            if n < 0 { return STATUS_BAD_LAYOUT }
+            amount = n
+        }
+        // A trident that just broke still has its stack with a zero count.
+        if amount > 0 and id != "minecraft:air" { fields.insert(String("item"), held.copy()) }
+    }
+    let tag = Tag.Compound(fields)
+    if not tag.fits_depth(MAX_DEPTH) { return STATUS_BUDGET_EXCEEDED }
+    var bytes = List<u8>()
+    if let err(_) = tag.write_any(mut bytes) { return STATUS_BUDGET_EXCEEDED }
+    if bytes.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+    out = bytes
+    return STATUS_OK
+}
+
+fn player_weapon_now(con: Connection, entity: u64, out: mut List<u8>) -> i32 {
+    if con.player.plugin_entity != entity or con.player.removed or con.player.waiting_for_respawn or con.closing or con.gone { return STATUS_STALE_HANDLE }
+    if con.registry_configuring or con.registry_join_waiting { return STATUS_WRONG_PHASE }
+    let (source, stack) = weapon_and_source(con)
+    return put_weapon(source, stack, mut out)
+}
+
+// During its own turn a mob may be lent separately from the entity list.
+fn weapon_of_mob_at(at: u64, out: mut List<u8>) -> i32 {
+    if at == 0 { return STATUS_UNSUPPORTED }
+    let mob = unsafe { mob_at(at) }
+    let gone = mob.value.living.body.removed
+    let stack = mob.value.living.equipment[0].copy()
+    unsafe { _ = mob.into_ptr() }
+    if gone { return STATUS_STALE_HANDLE }
+    return put_weapon("main_hand", stack, mut out)
+}
+
+fn entity_weapon_now(list: Entities, id: i32, out: mut List<u8>, gone: bool = false) -> i32 {
+    if list.remote_entity(id) { return STATUS_CONFLICT }
+    // The cause of a hit can already be marked removed, as a creeper is when it explodes.
+    let here = if gone { list.place(id) } else { list.live_place(id) }
+    if here == none { return STATUS_STALE_HANDLE }
+    if let (kind, weapon) = list.projectile_weapon(id) {
+        return put_weapon(kind, weapon, mut out)
+    }
+    if not list.is_mob(id) and not list.is_stand(id) { return STATUS_BAD_ARGUMENT }
+    let (valid, held) = list.entity_slot(id, 98)
+    if not valid { return STATUS_UNSUPPORTED }
+    return put_weapon("main_hand", held, mut out)
+}
+
+fn entity_weapon_at(at: u64, handle: AbiHandle, out: mut List<u8>, gone: bool = false) -> i32 {
+    if at == 0 { return STATUS_STALE_HANDLE }
+    let es = unsafe { level_entities_at(at) }
+    let status = entity_weapon_now(es.value.list, i32.wrap(handle.index()), mut out, gone)
+    unsafe { _ = es.into_ptr() }
+    return status
+}
+
 impl LentRegionEntities for LentEntities {
+    fn entity_weapon(self, raw: u64, world: u64, out: mut List<u8>) -> i32 {
+        if let (s, _, at) = self.striker {
+            if raw == s.snapshot.entity {
+                if s.world != world { return STATUS_OUT_OF_REGION }
+                return weapon_of_mob_at(at, mut out)
+            }
+        }
+        if self.world_filter != 0 and self.world_filter != world { return STATUS_OUT_OF_REGION }
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return STATUS_BAD_HANDLE }
+        for dim in 0..self.count {
+            if self.worlds.value[dim].0 != world { continue }
+            return entity_weapon_at(self.place(dim), handle, mut out)
+        }
+        return STATUS_STALE_HANDLE
+    }
+
     fn uuid(self, raw: u64) -> Uuid? {
         if let (s, _, _) = self.striker {
             if raw == s.snapshot.entity { return some(Uuid.new(i64.wrap(s.snapshot.uuid_most), i64.wrap(s.snapshot.uuid_least))) }
@@ -3791,6 +3875,20 @@ struct TurnEntities {
 }
 
 impl LentRegionEntities for TurnEntities {
+    fn entity_weapon(self, raw: u64, world: u64, out: mut List<u8>) -> i32 {
+        if raw == self.subject.snapshot.entity {
+            if world != self.subject.world { return STATUS_OUT_OF_REGION }
+            return weapon_of_mob_at(self.mob, mut out)
+        }
+        if world != self.subject.world {
+            let rest = self.rest else return STATUS_OUT_OF_REGION
+            return rest.entity_weapon(raw, world, mut out)
+        }
+        let handle = AbiHandle { raw: raw }
+        if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return STATUS_BAD_HANDLE }
+        return entity_weapon_at(self.at, handle, mut out, raw == self.by)
+    }
+
     fn uuid(self, raw: u64) -> Uuid? {
         if raw == self.subject.snapshot.entity { return some(Uuid.new(i64.wrap(self.subject.snapshot.uuid_most), i64.wrap(self.subject.snapshot.uuid_least))) }
         let handle = AbiHandle { raw: raw }
@@ -3933,6 +4031,21 @@ fn sent_chunks_now(network: u64, player: u64, world: u64, pos: (i32, i32)?, out:
 }
 
 impl LentPlayers for PlayersNow {
+    fn player_weapon(self, player: u64, entity: u64, world: u64, out: mut List<u8>) -> i32 {
+        let network = unsafe { network_at(self.network) }
+        let at = network.value.conn_of(player, self.leaving)
+        var status = STATUS_STALE_HANDLE
+        if at != 0 {
+            let con = unsafe { conn_at(at) }
+            if network.value.plugin_world_handle(con.value.player.dim) == world {
+                status = player_weapon_now(con.value, entity, mut out)
+            }
+            unsafe { _ = con.into_ptr() }
+        }
+        unsafe { _ = network.into_ptr() }
+        return status
+    }
+
     fn menu_snapshot(self, player: u64, world: u64, plugin: u32, epoch: u64?, out: mut List<u8>) -> i32 {
         if self.alone { return STATUS_WRONG_PHASE }
         let network = unsafe { network_at(self.network) }
@@ -48975,7 +49088,7 @@ impl Network {
     }
 
     fn world_row(self, d: usize, clocks: Clocks) -> WorldRow {
-        var row = WorldRow { world: self.plugin_world_handle(d), type_id: u32.wrap(self.world.dims[d].type_id), difficulty: u32.wrap(self.difficulty_in(d).id()) }
+        var row = WorldRow { void_rule: self.levels[d].void_rule, world: self.plugin_world_handle(d), type_id: u32.wrap(self.world.dims[d].type_id), difficulty: u32.wrap(self.difficulty_in(d).id()) }
         if let clock = self.world.dims[d].default_clock {
             if let i = clocks.index_of(clock) {
                 row.time = clocks.clocks[i].total_ticks
@@ -49297,6 +49410,10 @@ impl Network {
                 WorldChange.Pvp(on) => {
                     self.world.dims[d].pvp_override = some(on)
                     self.world_state_changed(some(STATE_CAUSE_PLUGIN))
+                },
+                WorldChange.Void(rule) => {
+                    self.levels[d].void_rule = rule
+                    self.world_state_changed(none)
                 },
                 WorldChange.Spawning(on) => {
                     self.world.dims[d].spawn_mobs_override = some(on)
@@ -114095,7 +114212,7 @@ impl Network {
 
     // `baseTick`'s hurts of the player, before their first tick's over (D426): their fire, a tick
     // of it burning and every 20 out of lava 1 of `on_fire` (D434); in lava, their fall halved;
-    // below the level, 4 of `out_of_world`, `onBelowWorld`; whether they're on fire, the flag their
+    // below the level, its void damage, `onBelowWorld`; whether they're on fire, the flag their
     // trackers send (D434); then, alive: in a wall, 1 of `in_wall`, `isInWall`, never as a
     // spectator, `noPhysics`; else outside the world border, past its safe zone, its damage a block
     // for each block past it, floored, at least 1, of `outside_border`; then their air, with their
@@ -114125,8 +114242,9 @@ impl Network {
             con.player.fire -= 1
         }
         let (x, y, z) = (con.player.x, con.player.y, con.player.z)
-        if y < f64(self.world.dims[d].min_y - 64) {
-            _ = self.hurt_player(mut con, lf, Damage.of(lf.damage, "out_of_world"), 4.0f32)
+        let below = self.levels[d].void_rule.hit(y, self.world.dims[d].min_y)
+        if below > 0.0f32 {
+            _ = self.hurt_player(mut con, lf, Damage.of(lf.damage, "out_of_world"), below)
         }
         // `setSharedFlagOnFire`, with their visual fire, `HasVisualFire`, as they were saved with
         // it (D434).
@@ -182859,14 +182977,20 @@ fn player_aim(con: Connection) -> Aim {
 // What the player attacks with, `getWeaponItem`: the trident they spin with, `isAutoSpinAttack`,
 // as it is now, `spin_stack` (CAL-214, CAL-680), else their main hand's; in a stab, the stab's
 // slot's, `stabAttack`'s `weaponItem`, which its wear, `hurtEnemy` and post-attack effects take.
-fn weapon_of(con: Connection) -> Tag? {
+fn weapon_and_source(con: Connection) -> (str, Tag?) {
     if let hand = con.player.stab_hand {
-        return held_in(con, hand)
+        let source: str = if hand == 0 { "main_hand" } else { "off_hand" }
+        return (source, held_in(con, hand))
     }
     if (i32(con.player.entity_data.byte(LIVING_FLAGS)) & 4) != 0 and con.player.spin_item != none {
-        return spin_stack(con)
+        return ("spin", spin_stack(con))
     }
-    return held_in(con, 0)
+    return ("main_hand", held_in(con, 0))
+}
+
+fn weapon_of(con: Connection) -> Tag? {
+    let (_, stack) = weapon_and_source(con)
+    return stack
 }
 
 // The player's attacking weapon for `itemAttackInteraction` (`hurtEnemy` and
@@ -195277,6 +195401,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_weapon(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_entity_weapon(entity, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_stack(mut self, ctx: CtxToken, entity: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_stack(entity, slot, mut out)
@@ -198783,6 +198914,23 @@ impl Network {
         let items = self.items else return STATUS_UNSUPPORTED
         put_stack(items, given, mut out)
         return STATUS_OK
+    }
+
+    fn on_live_entity_weapon(self, entity: AbiHandle, out: mut List<u8>) -> i32 {
+        if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        match found {
+            LiveFound.Player(slot) => {
+                let held = self.connections[slot] else return STATUS_STALE_HANDLE
+                let con = held.value else return STATUS_STALE_HANDLE
+                return player_weapon_now(con, entity.raw, mut out)
+            },
+            LiveFound.Mob(d, id) => {
+                let held = self.entities[d] else return STATUS_STALE_HANDLE
+                let es = held.value else return STATUS_STALE_HANDLE
+                return entity_weapon_now(es.list, id, mut out)
+            },
+        }
     }
 
     fn on_live_entity_stack(mut self, entity: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {

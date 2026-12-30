@@ -2022,3 +2022,13 @@ Um contato do segmento com um bloco ou fluido. 48 bytes, com alinhamento de 8.
 | `side` | `u32` | 36 | O lado que encontrou (0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste). |
 | `fluid` | `u32` | 40 | 1 para um fluido, 0 para um bloco. |
 | `inside` | `u32` | 44 | 1 se o ponto a um milésimo do percurso original estiver dentro da forma, ou 0 caso contrário. Com 1, esse ponto é o contato retornado. |
+
+### WorldVoid
+
+Dano do vazio a seres vivos em um mundo carregado. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Altura relativa ao limite inferior de construção. Valores negativos colocam o limiar de dano abaixo desse limite. O valor padrão é -64. Só há dano abaixo do limiar. |
+| `amount` | `f32` | 8 | Dano por golpe antes das regras normais. Zero evita o golpe. |
+| `enabled` | `u32` | 12 | 1 com a regra ativa, 0 com ela desativada. |

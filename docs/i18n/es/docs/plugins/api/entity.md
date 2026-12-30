@@ -512,3 +512,21 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | Un compuesto NBT de red de hasta 4096 bytes. El decodificador dispone de 16384 bytes de cuota. Los bytes vacíos cuentan como un compuesto vacío. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## entity_weapon
+
+Lee la pila de objetos del ataque actual. Otros tipos de entidad devuelven `bad_argument`. Una vista restringida puede devolver `unsupported` o `wrong_phase`. Si la respuesta supera 1 MiB, devuelve `budget_exceeded`. Si otro hilo se encarga de la entidad, la llamada devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una entidad de esta región o, con `whole_world`, cualquier entidad cargada. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre con la cadena `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` o `ice_ball`) y la pila opcional `item`. `AttackWeapon.read` valida la pila.

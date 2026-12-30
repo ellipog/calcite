@@ -2022,3 +2022,13 @@ Un impacto del segmento con un bloque o un fluido. 48 bytes, con alineación de 
 | `side` | `u32` | 36 | El lado con el que se topó (0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este). |
 | `fluid` | `u32` | 40 | 1 para un fluido, 0 para un bloque. |
 | `inside` | `u32` | 44 | 1 si el punto situado a una milésima del recorrido original está dentro de la forma, y 0 en caso contrario. Con 1, ese punto es el impacto devuelto. |
+
+### WorldVoid
+
+Daño del vacío a los seres vivos de un mundo cargado. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Altura relativa al límite inferior de construcción. Los valores negativos sitúan el umbral por debajo de ese límite. El valor predeterminado es -64. Solo se recibe daño por debajo del umbral. |
+| `amount` | `f32` | 8 | Daño por golpe antes de aplicar las reglas habituales. Con cero se omite el golpe. |
+| `enabled` | `u32` | 12 | 1 si la regla está activa, 0 en caso contrario. |

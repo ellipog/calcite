@@ -202,6 +202,27 @@ Die folgenden Funktionen ändern die Einstellungen einer beliebigen geladenen We
 | `world_set_time(world, ticks)` | Stellt die Standarduhr der Welt. Ab dann hat die Welt eine eigene Zeit, die du auch mit `/time` in dieser Welt ändern kannst. | `bad_argument` bei negativer Tickzahl. `unsupported` für eine Welt ohne Uhr. |
 | `world_set_weather(world, weather, ticks)` | Stellt das Wetter für die angegebene Dauer ein (0 klar, 1 Regen, 2 Gewitter). Löst `"weather_change"` aus. | `bad_argument` für andere Werte oder eine Dauer unter einem Tick. `unsupported` für eine Welt ohne Wetter. |
 
+### Schaden durch die Leere {#void-damage}
+
+Mit API 1.148 liest `world_void_damage(world)` die Regel. Nur die globale Instanz oder die Instanz für die ganze Welt darf sie mit `world_write` über `world_set_void_damage(world, enabled, amount, offset)` ändern. Die Änderung gilt ab der Tick-Grenze bis zum Entladen der Welt.
+
+Die Schadensgrenze ergibt sich aus der niedrigsten Bauhöhe plus `offset`. Bei negativen Werten liegt sie unter der Baugrenze. Der Standardwert ist `-64`. Lebewesen erleiden standardmäßig 4 Schaden, sobald sie diese Grenze unterschreiten. Ein Rüstungsständer wird bei positivem Schaden weiterhin zerstört. Versatz und Schaden müssen endlich sein, der Schaden mindestens null. Beim Ausschalten bleiben die übrigen Werte erhalten. Wann Gegenstände und Geschosse verschwinden, bleibt unverändert.
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### Uhren und Zeitachsen {#clocks-and-timelines}
 
 Mit `calcite.clocks` erstellst du Dateien für ein Datenpaket. Speichere den ersten JSON-Wert als `data/market/world_clock/bell.json` und den zweiten als `data/market/timeline/day.json`. Die Uhrdatei enthält ein leeres Objekt. Die laufende Zeit verwaltet der Server. Das letzte Argument von `add_marker` sorgt dafür, dass `market:open` in den Befehlsvorschlägen erscheint.

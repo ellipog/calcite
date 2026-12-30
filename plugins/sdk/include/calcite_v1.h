@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 147u
-#define CALCITE_V1_ABI_VERSION 0x10093u
-#define CALCITE_V1_FN_COUNT 527u
+#define CALCITE_V1_ABI_MINOR 148u
+#define CALCITE_V1_ABI_VERSION 0x10094u
+#define CALCITE_V1_FN_COUNT 531u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2120,6 +2120,17 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, side) == 36, "CalciteV1Li
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, fluid) == 40, "CalciteV1LiveRayHit.fluid is at 40");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, inside) == 44, "CalciteV1LiveRayHit.inside is at 44");
 
+/* Void damage for living entities in one loaded world. */
+typedef struct CalciteV1WorldVoid {
+    double offset;
+    float amount;
+    uint32_t enabled;
+} CalciteV1WorldVoid;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1WorldVoid) == 16, "CalciteV1WorldVoid is 16 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldVoid, offset) == 0, "CalciteV1WorldVoid.offset is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldVoid, amount) == 8, "CalciteV1WorldVoid.amount is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1WorldVoid, enabled) == 12, "CalciteV1WorldVoid.enabled is at 12");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -2658,6 +2669,10 @@ typedef struct CalciteHostV1 {
     int32_t (*effect_info)(void* host, uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
     int32_t (*potion_effects)(void* host, uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_menu_view)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_void_damage)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*world_set_void_damage)(void* host, uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+    int32_t (*entity_weapon)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_weapon)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5293,6 +5308,21 @@ CALCITE_V1_IMPORT("potion_effects") int32_t calcite_v1_potion_effects(uint64_t c
  * instance screen and `budget_exceeded` above 1 MiB. (ID 526)
  */
 CALCITE_V1_IMPORT("player_menu_view") int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Reads the rule with any changes queued by this call. (ID 527) */
+CALCITE_V1_IMPORT("world_void_damage") int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Queues the rule at the tick barrier until this world unloads. Rejects negative damage and
+ * nonfinite values with `bad_argument`. (ID 528)
+ */
+CALCITE_V1_IMPORT("world_set_void_damage") int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+/* Reads the current attack stack. Other entity types return `bad_argument`. A restricted view can
+ * return `unsupported` or `wrong_phase`. A reply over 1 MiB returns `budget_exceeded`. Returns
+ * `conflict` if another worker owns the entity. (ID 529)
+ */
+CALCITE_V1_IMPORT("entity_weapon") int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Reads the current attack stack at the time of the live call, including earlier live changes.
+ * Returns `conflict` if another worker owns the entity. (ID 530)
+ */
+CALCITE_V1_IMPORT("live_entity_weapon") int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

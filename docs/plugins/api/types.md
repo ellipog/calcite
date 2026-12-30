@@ -2022,3 +2022,13 @@ One contact with a block or a fluid along the line. 48 bytes, aligned to 8.
 | `side` | `u32` | 36 | The side it met (0 down, 1 up, 2 north, 3 south, 4 west, 5 east). |
 | `fluid` | `u32` | 40 | 1 for a fluid, 0 for a block. |
 | `inside` | `u32` | 44 | 1 if the point one thousandth along the original line lies inside the shape, otherwise 0. When 1, that point is the reported contact. |
+
+### WorldVoid
+
+Void damage for living entities in one loaded world. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
+| `amount` | `f32` | 8 | Damage per hit before ordinary damage rules. Zero skips the hit. |
+| `enabled` | `u32` | 12 | 1 when the rule is enabled, 0 when disabled. |

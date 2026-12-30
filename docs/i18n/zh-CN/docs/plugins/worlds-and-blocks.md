@@ -202,6 +202,27 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_time(world, ticks)` | 设置该世界的默认时钟。此后该世界有自己的时间，在其中运行的 `/time` 也会改变它。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 为晴天，1 为下雨，2 为雷暴，持续指定的时长。会触发 `"weather_change"`。 | 其他数字，或时长小于 1 时返回 `bad_argument`。世界没有天气时返回 `unsupported`。 |
 
+### 虚空伤害 {#void-damage}
+
+从 API 1.148 开始，可通过 `world_void_damage(world)` 读取规则，并通过 `world_set_void_damage(world, enabled, amount, offset)` 修改。只有持有 `world_write` 的全局实例或全世界实例才能修改。更改在刻边界生效，直到世界卸载。
+
+伤害阈值等于世界最低建筑高度加上 `offset`。负值表示阈值位于最低建筑高度下方，默认值为 `-64`。生物低于该阈值时，默认受到 4 点伤害。正伤害仍会摧毁盔甲架。偏移量和伤害必须为有限值，伤害不能为负数。关闭伤害时会保留其他值。该规则不影响物品或投射物的消失时机。
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### 时钟和时间轴 {#clocks-and-timelines}
 
 用 `calcite.clocks` 准备数据包文件。将下面的第一个 JSON 值保存为 `data/market/world_clock/bell.json`，第二个保存为 `data/market/timeline/day.json`。时钟文件包含一个空对象，运行时间由服务器管理。`add_marker` 的最后一个参数让 `market:open` 出现在命令建议中。
