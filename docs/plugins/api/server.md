@@ -53,7 +53,7 @@ Result: [`layouts:PlayerInfo`](types.md#playerinfo). One record per online playe
 
 ## server_broadcast
 
-Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick.
+Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick. Returns `denied` during `plugin_broadcast`, including in services called by a handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -185,3 +185,77 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Result: `str`. The name, such as `world`.
+
+## server_plugins
+
+Lists the enabled plugins in load order. During a load the new version isn't listed until it takes over. A list over 1 MiB returns `budget_exceeded`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `str`. One `id version` per line, without build metadata. Skip anything a row has after them, as later versions may add more. Empty if none are enabled.
+
+## server_ticking_worlds
+
+Whether this call runs while the server is in the middle of a world's tick, whichever world that is. A frozen tick counts too. Nested calls see the same phase. Both `tick_start` and `tick_end` run outside it.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Returns 1 for yes and 0 for no.
+
+## server_pause_hold
+
+Sets this plugin’s hold on the empty-server pause. Use `on_load`, a global command or a global task. Other calls return `wrong_phase`, and so does a command of a `live` plugin, which can schedule a global task instead. Only the last request in a successful call takes effect. A command that reports failure or is unknown changes nothing. Disabling or replacing the plugin drops its hold.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `ticks` | `u32` | For how many server ticks to hold, or a `PauseHold` value. It replaces what's left of this plugin's earlier hold and doesn't touch other plugins'. |
+
+Returns 0 on success.
+
+## server_paused
+
+Reports the last empty-server pause decision. Reading this flag leaves the countdown alone. A hold takes effect at the next decision. This flag is independent of `/tick freeze`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Returns 1 for yes and 0 for no.
+
+## network_servers
+
+The servers of the network this server is in, itself among them, in the order `network.toml` has them. Empty for a server that isn't in a network.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An unnamed NBT list of compounds, one for each server: `id` and `name` strings, and `entry` and `here` bytes, 1 for the server new players go to and for this one.

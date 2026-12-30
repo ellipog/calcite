@@ -1,0 +1,277 @@
+/// Potion contents on stacks and area effect clouds.
+module potions
+
+import abi
+import block_data.{BlockCtx}
+import calcite.{AbiError, Entity, REGISTRY_MOB_EFFECT, REGISTRY_POTION, RegionCtx, RegistryEntry, STATUS_BAD_LAYOUT, Uuid}
+import items.{ItemEdit, ItemEffect}
+import kit.{Ctx, checked, field, one_tag, to_bytes}
+import pack_entries.{bad_entry, resource_key}
+import std.nbt.{Tag}
+
+/// What a stack or cloud saves. A color override keeps all 32 bits, including alpha.
+pub struct PotionContents {
+    pub base: String? = none
+    pub custom_color: i32? = none
+    pub custom_name: String? = none
+    pub custom_effects: List<ItemEffect> = []
+}
+
+impl PotionContents {
+    /// Replace just `potion_contents`. The host checks registry names when the edit is built.
+    pub fn apply(self, item: mut ItemEdit) ! AbiError {
+        var data = LinkedMap<String, Tag>()
+        if let name = self.base { data.insert("potion", Tag.String(name.copy())) }
+        if let color = self.custom_color { data.insert("custom_color", Tag.Int(color)) }
+        if let name = self.custom_name { data.insert("custom_name", Tag.String(name.copy())) }
+        if not self.custom_effects.is_empty() {
+            var effects = List<Tag>()
+            for effect in self.custom_effects { effects.push(try effect.saved()) }
+            data.insert("custom_effects", Tag.List(effects))
+        }
+        try item.set("potion_contents", Tag.Compound(data))
+    }
+
+    /// Match custom doses only. A base potion with the same effect doesn't count.
+    pub fn has_custom(self, id: String) -> bool ! AbiError {
+        let key = try resource_key(id)
+        for effect in self.custom_effects {
+            if (try resource_key(effect.id.copy())) == key { return true }
+        }
+        return false
+    }
+
+    /// Append a new type, or replace its first occurrence in place if requested.
+    /// Later occurrences keep their positions. Only changes this copy.
+    pub fn put_custom(mut self, effect: ItemEffect, replace: bool = false) -> bool ! AbiError {
+        let key = try resource_key(effect.id.copy())
+        _ = try effect.saved()
+        for i in 0..self.custom_effects.len() {
+            if (try resource_key(self.custom_effects[i].id.copy())) != key { continue }
+            if not replace { return false }
+            self.custom_effects[i] = effect.copy()
+            return true
+        }
+        self.custom_effects.push(effect.copy())
+        return true
+    }
+
+    /// Remove all custom doses of this type, keeping the order of the rest.
+    pub fn remove_custom(mut self, id: String) -> bool ! AbiError {
+        let key = try resource_key(id)
+        var kept = List<ItemEffect>()
+        for effect in self.custom_effects {
+            if (try resource_key(effect.id.copy())) != key { kept.push(effect.copy()) }
+        }
+        if kept.len() == self.custom_effects.len() { return false }
+        self.custom_effects = kept
+        return true
+    }
+}
+
+/// A snapshot before any scaling for a drink, arrow or cloud.
+pub struct PotionInfo {
+    pub contents: PotionContents
+    pub base_effects: List<ItemEffect>
+    pub color: i32
+}
+
+impl PotionInfo {
+    /// Base effects first, then the custom effects in order, including repeated types.
+    pub fn effects(self) -> List<ItemEffect> {
+        var all = self.base_effects.copy()
+        all.extend(self.contents.custom_effects.copy())
+        return all
+    }
+}
+
+fn bad() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn flag(fields: LinkedMap<String, Tag>, key: String, fallback: bool) -> bool ! AbiError {
+    let value = fields.find(key) else return fallback
+    let Tag.Byte(b) = value else fail bad()
+    return b != 0
+}
+
+fn doses(data: Tag) -> List<ItemEffect> ! AbiError {
+    let Tag.List(values) = data else fail bad()
+    var out = List<ItemEffect>()
+    for value in values {
+        let Tag.Compound(m) = value else fail bad()
+        let Tag.String(id) = m.find("id") else fail bad()
+        var ticks = 0
+        if let d = m.find("duration") {
+            let Tag.Int(n) = d else fail bad()
+            ticks = n
+        }
+        var amplifier = 0
+        if let amp = m.find("amplifier") {
+            let Tag.Byte(n) = amp else fail bad()
+            amplifier = i32(n) & 255
+        }
+        let particles = try flag(m, "show_particles", true)
+        out.push(ItemEffect {
+            id: id.copy(), ticks, amplifier, particles,
+            icon: try flag(m, "show_icon", particles),
+            ambient: try flag(m, "ambient", false),
+        })
+    }
+    return out
+}
+
+fn saved_contents(data: Tag) -> PotionContents ! AbiError {
+    let Tag.Compound(m) = data else fail bad()
+    var contents = PotionContents {}
+    if let name = m.find("potion") {
+        let Tag.String(id) = name else fail bad()
+        contents.base = some(id.copy())
+    }
+    if let name = m.find("custom_name") {
+        let Tag.String(s) = name else fail bad()
+        contents.custom_name = some(s.copy())
+    }
+    if let tint = m.find("custom_color") {
+        let Tag.Int(c) = tint else fail bad()
+        contents.custom_color = some(c)
+    }
+    if let extra = m.find("custom_effects") { contents.custom_effects = try doses(extra) }
+    return contents
+}
+
+/// Read a stack, including its item's defaults. No component gives `none`.
+/// Water and empty contents give a snapshot even when there is no effect.
+pub fn potion_of<C: Ctx>(ctx: C, stack: List<u8>) -> PotionInfo? ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.item_potion(ctx.token_of(), stack, mut out))
+    if out.is_empty() { return none }
+    let Tag.Compound(reply) = try one_tag(out) else fail bad()
+    let Tag.Int(color) = reply.find("color") else fail bad()
+    let base = reply.find("base_effects") else fail bad()
+    let value = reply.find("contents") else fail bad()
+    let contents = try saved_contents(value)
+    return some(PotionInfo { contents, base_effects: try doses(base), color })
+}
+
+fn check_cloud(ctx: RegionCtx, entity: Entity) ! AbiError {
+    let snapshot = try ctx.entity_snapshot(entity)
+    if (try ctx.id_name(RegistryEntry { raw: snapshot.kind })) != "minecraft:area_effect_cloud" { fail bad_entry() }
+}
+
+/// Saved settings of an existing area effect cloud. Age includes the wait.
+/// Contents are unscaled. The color field, if present, is an explicit override.
+pub struct CloudState {
+    pub age: i32
+    pub duration: i32
+    pub wait_time: i32
+    pub reapplication_delay: i32
+    pub duration_on_use: i32
+    pub radius: f32
+    pub radius_on_use: f32
+    pub radius_per_tick: f32
+    pub duration_scale: f32
+    pub owner: Uuid?
+    pub contents: PotionContents
+}
+
+impl CloudState {
+    /// Read the full saved entity in a region or with whole_world. Queued edits aren't visible yet.
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> CloudState ! AbiError {
+        let region = ctx.blocks_ctx()
+        try check_cloud(region, entity)
+        let Tag.Compound(m) = try one_tag(try region.entity_nbt_read(entity)) else fail bad()
+        let Tag.Int(age) = m.find("Age") else fail bad()
+        let Tag.Int(duration) = m.find("Duration") else fail bad()
+        let Tag.Int(wait_time) = m.find("WaitTime") else fail bad()
+        let Tag.Int(reapplication_delay) = m.find("ReapplicationDelay") else fail bad()
+        let Tag.Int(duration_on_use) = m.find("DurationOnUse") else fail bad()
+        let Tag.Float(radius) = m.find("Radius") else fail bad()
+        let Tag.Float(radius_on_use) = m.find("RadiusOnUse") else fail bad()
+        let Tag.Float(radius_per_tick) = m.find("RadiusPerTick") else fail bad()
+        let ok(scale) = field<f32>(m, ["potion_duration_scale"]) else fail bad()
+        let duration_scale = scale ?? 1.0f32
+        if not radius.is_finite() or not radius_on_use.is_finite() or not radius_per_tick.is_finite() or not duration_scale.is_finite() {
+            fail bad()
+        }
+        let ok(owner) = field<Uuid>(m, ["Owner"]) else fail bad()
+        var contents = PotionContents {}
+        if let value = m.find("potion_contents") { contents = try saved_contents(value) }
+        return CloudState {
+            age, duration, wait_time, reapplication_delay, duration_on_use,
+            radius, radius_on_use, radius_per_tick, duration_scale, owner, contents,
+        }
+    }
+}
+
+// The cloud reloads these fields with the built-in registries. A name that only
+// exists in a plugin registry would cause the entire contents to be discarded.
+fn cloud_key(ctx: RegionCtx, registry: u32, name: String) -> String ! AbiError {
+    let key = try resource_key(name)
+    if not key.starts_with("minecraft:") { fail bad_entry() }
+    _ = try ctx.id_resolve(registry, key.copy())
+    return key
+}
+
+/// One sparse merge. Omit a field to leave it alone. Supplying custom_effects
+/// replaces that list in order, including duplicates. An empty list clears it.
+pub struct CloudEdit {
+    /// Ticks after the wait, or -1 for no expiry. Doesn't restart the cloud's age.
+    pub duration: i32? = none
+    pub wait_time: i32? = none
+    pub reapplication_delay: i32? = none
+    pub duration_on_use: i32? = none
+    pub radius: f32? = none
+    pub radius_on_use: f32? = none
+    pub radius_per_tick: f32? = none
+    pub base: String? = none
+    pub custom_color: i32? = none
+    pub custom_effects: List<ItemEffect>? = none
+}
+
+impl CloudEdit {
+    /// Check every field before queuing one world_write operation. A successful
+    /// call doesn't guarantee the cloud will still be present at commit time.
+    pub fn apply<C: BlockCtx>(self, ctx: C, entity: Entity) ! AbiError {
+        let region = ctx.blocks_ctx()
+        try check_cloud(region, entity)
+        var patch = LinkedMap<String, Tag>()
+        if let duration = self.duration {
+            if duration < -1 { fail bad_entry() }
+            patch.insert("Duration", Tag.Int(duration))
+        }
+        if let wait = self.wait_time {
+            if wait < 0 { fail bad_entry() }
+            patch.insert("WaitTime", Tag.Int(wait))
+        }
+        if let delay = self.reapplication_delay {
+            if delay < 0 { fail bad_entry() }
+            patch.insert("ReapplicationDelay", Tag.Int(delay))
+        }
+        if let delta = self.duration_on_use { patch.insert("DurationOnUse", Tag.Int(delta)) }
+        if let radius = self.radius {
+            if not radius.is_finite() or radius < 0.0f32 or radius > 32.0f32 { fail bad_entry() }
+            patch.insert("Radius", Tag.Float(radius))
+        }
+        if let delta = self.radius_on_use {
+            if not delta.is_finite() { fail bad_entry() }
+            patch.insert("RadiusOnUse", Tag.Float(delta))
+        }
+        if let delta = self.radius_per_tick {
+            if not delta.is_finite() { fail bad_entry() }
+            patch.insert("RadiusPerTick", Tag.Float(delta))
+        }
+        var potion = LinkedMap<String, Tag>()
+        if let base = self.base { potion.insert("potion", Tag.String(try cloud_key(region, REGISTRY_POTION, base))) }
+        if let color = self.custom_color { potion.insert("custom_color", Tag.Int(color)) }
+        if let custom = self.custom_effects {
+            var effects = List<Tag>()
+            for effect in custom {
+                _ = try cloud_key(region, REGISTRY_MOB_EFFECT, effect.id.copy())
+                effects.push(try effect.saved())
+            }
+            potion.insert("custom_effects", Tag.List(effects))
+        }
+        if not potion.is_empty() { patch.insert("potion_contents", Tag.Compound(potion)) }
+        if patch.is_empty() { fail bad_entry() }
+        try region.entity_nbt_merge(entity, to_bytes(Tag.Compound(patch)))
+    }
+}

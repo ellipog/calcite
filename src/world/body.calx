@@ -27,12 +27,11 @@ import world.block_facts.{place_sound_pitches, place_sound_volumes, step_sound_n
 import world.callbacks.{BLOCK_FALL_ON, BLOCK_INSIDE, BLOCK_LAND, BLOCK_STEP_ON, BodyAsk}
 import world.event_source.{EventSource}
 import world.uuids.{uuid_tag}
-import world.vibrations.{post_chunk_reads}
 import world.clip.{ResetFacts, border_shape, close_to_border, resets_fall}
 import world.collision.{Aabb, CollisionBlocks, EnvBox, EnvRead, counted_in, full_block_at}
 import world.currents.{FlowFacts, InFluids, InOwn, apply_impulses, current_impulse, fluids_seen_in, in_own, own_impulse}
 import world.refs.{EntityRefs}
-import world.inside.{Acted, Collector, GatewayExit, GatewayMove, Gateways, InsideFacts, Movement, PortalProcess, Rain, Travel}
+import world.inside.{Acted, Collector, GatewayExit, GatewayMove, GatewayTarget, Gateways, InsideFacts, Movement, PortalProcess, Rain, Travel}
 import world.movement.{Mover, MovementStates, WHO_PLAYER, collide_with, moved, swept}
 import worldgen.facts.{BlockSet, EAST, Facts, NORTH, SOUTH, UP, WEST, step_x, step_y, step_z}
 
@@ -66,6 +65,10 @@ pub struct EntitySound {
     /// as `ShelfMushroomBlock.bounceOn` does (CAL-1437).
     pub for_all: bool = false
 }
+
+/// How much of their motion arrows and thrown items keep in air, in flight and in a bounce off a
+/// block, `getAirDrag`. A fishing hook and a firework rocket keep `Entity`'s 0.98 in a bounce.
+pub const PROJECTILE_AIR_DRAG: f32 = 0.99f32
 
 /// `SoundSource.BLOCKS`', `HOSTILE`'s, `NEUTRAL`'s and `PLAYERS`' places in its order.
 /// How long an entity that isn't a player waits after going through a portal before it may go
@@ -114,6 +117,8 @@ const BF_FARMLAND: u16 = 16
 const BF_HONEY: u16 = 32
 const BF_FENCE_GATE: u16 = 64
 const BF_SHELF_MUSHROOM: u16 = 128
+const BF_FENCE: u16 = 256
+const BF_WALL: u16 = 512
 
 /// What an entity's move reads of blocks besides their shapes: the water and bubble column
 /// blocks, the fences, walls and fence gates it stands on top of, the blocks that don't bounce,
@@ -134,8 +139,10 @@ pub struct BodyFacts {
     /// `#rails`, in which a minecart's speed isn't cut, `AbstractMinecart.getBlockSpeedFactor`
     /// (CAL-1137).
     pub rails: BlockSet
+    pub crystal: BlockSet
     pub inside: InsideFacts
     body_flags: Shared<List<u16>>
+    sculk_inactive: Shared<List<u8>>
     /// The types that never freeze, `#freeze_immune_entity_types` as the world's tags have it, by
     /// name, `Entity.canFreeze`: none from the level's facts alone, those the server's living
     /// facts read for what isn't alive (CAL-1354).
@@ -152,6 +159,8 @@ impl BodyFacts {
     pub fn new(f: Facts) -> BodyFacts {
         let water = f.block_named(String("minecraft:water")) else panic("no water block")
         let column = f.block_named(String("minecraft:bubble_column")) else panic("no bubble column block")
+        let fences = f.tag_or_empty(String("minecraft:fences"))
+        let walls = f.tag_or_empty(String("minecraft:walls"))
         var flags: List<u16> = [0u16; usize(f.block_count)]
         for b in 0..f.block_count {
             var bits = 0u16
@@ -179,13 +188,30 @@ impl BodyFacts {
             if f.is_a(b, String("ShelfMushroomBlock")) {
                 bits = bits | BF_SHELF_MUSHROOM
             }
+            if fences.contains(b) {
+                bits = bits | BF_FENCE
+            }
+            if walls.contains(b) {
+                bits = bits | BF_WALL
+            }
             flags[usize(b)] = bits
+        }
+        let n_states = usize(f.table.len())
+        var sculk_inactive: List<u8> = [0u8; n_states]
+        for s in 0usize..n_states {
+            let st = u32.wrap(s)
+            let bid = usize(f.block(st))
+            if bid < flags.len() and (flags[bid] & BF_SCULK_SENSOR) != 0u16 {
+                if (f.get_name(st, String("sculk_sensor_phase")) ?? String()) == "inactive" {
+                    sculk_inactive[s] = 1u8
+                }
+            }
         }
         return BodyFacts {
             water: water,
             bubble_column: column,
-            fences: f.tag_or_empty(String("minecraft:fences")),
-            walls: f.tag_or_empty(String("minecraft:walls")),
+            fences: fences,
+            walls: walls,
             no_bounce: f.tag_or_empty(String("minecraft:suppresses_bounce")),
             flow: FlowFacts.new(f),
             reset: ResetFacts.new(f),
@@ -194,8 +220,10 @@ impl BodyFacts {
             powered_rail: f.block_named(String("minecraft:powered_rail")),
             activator_rail: f.block_named(String("minecraft:activator_rail")),
             rails: f.tag_or_empty(String("minecraft:rails")),
+            crystal: f.tag_or_empty(String("minecraft:crystal_sound_blocks")),
             inside: InsideFacts.new(f),
             body_flags: Shared(flags),
+            sculk_inactive: Shared(sculk_inactive),
         }
     }
 
@@ -666,19 +694,23 @@ impl Body {
         if portal.end {
             return self.end_within_goes(gates, told)
         }
-        let (ex, ey, ez) = match gates.gateway_exit(portal.x, portal.y, portal.z) {
-            GatewayExit.Nowhere => return none,
-            GatewayExit.Missing(what) => return some(Acted.Missing(what)),
-            GatewayExit.At(at) => at,
+        let (x, y, z) = match gates.gateway_target(self.id, self.uuid, portal.x, portal.y, portal.z) {
+            GatewayTarget.Normal => match gates.gateway_exit(portal.x, portal.y, portal.z) {
+                GatewayExit.Nowhere => return none,
+                GatewayExit.Missing(what) => return some(Acted.Missing(what)),
+                GatewayExit.At((ex, ey, ez)) => (f64(ex) + 0.5, f64(ey), f64(ez) + 0.5),
+            },
+            GatewayTarget.Stop => return none,
+            GatewayTarget.At(at) => at,
         }
         if not gates.gateways_allowed() {
             return none
         }
         let from = (self.x, self.y, self.z, self.y_rot, self.x_rot)
-        let to = (f64(ex) + 0.5, f64(ey), f64(ez) + 0.5, 0.0f32, 0.0f32)
-        self.x = f64(ex) + 0.5
-        self.y = f64(ey)
-        self.z = f64(ez) + 0.5
+        let to = (x, y, z, 0.0f32, 0.0f32)
+        self.x = x
+        self.y = y
+        self.z = z
         if pearl {
             self.y_rot = 0.0f32
             self.x_rot = 0.0f32
@@ -939,15 +971,36 @@ impl Body {
         let fy1 = i32.wrap((i64(i32.saturate(inner.max_y.ceil())) - 1).max(i64(i32.MIN)))
         let fz1 = i32.saturate(inner.max_z.ceil()) - 1
         let dry_now = not none_seen and not self.in_water and self.water == 0.0 and self.lava == 0.0 and not self.in_swimmable and self.in_own.depth == 0.0 and self.in_own.water == 0.0 and not self.in_own.water_eyes and not self.water_eyes and not self.lava_eyes and not self.swimmable_eyes and not self.touched_water
-        if dry_now and self.dry_env.stamp.edits != 0u64 and self.dry_env.x0 == fx0 and self.dry_env.y0 == fy0 and self.dry_env.z0 == fz0 and self.dry_env.x1 == fx1 and self.dry_env.y1 == fy1 and self.dry_env.z1 == fz1 {
-            let nwg = blocks.env_hit(fx0, fy0, fz0, fx1, fy1, fz1, self.dry_env.stamp, if self.dry_scanned { EnvRead.FluidScan } else { EnvRead.FluidSections })
-            if nwg != 0u64 { self.dry_env.stamp.edits = nwg; return false }
+        if dry_now and self.dry_env.stamp.edits != 0u64 {
+            let env_match = if self.dry_scanned {
+                self.dry_env.x0 == fx0 and self.dry_env.y0 == fy0 and self.dry_env.z0 == fz0 and self.dry_env.x1 == fx1 and self.dry_env.y1 == fy1 and self.dry_env.z1 == fz1
+            } else {
+                fx0 <= fx1 and fy0 <= fy1 and fz0 <= fz1 and fx0 >= self.dry_env.x0 and fx1 <= self.dry_env.x1 and fy0 >= self.dry_env.y0 and fy1 <= self.dry_env.y1 and fz0 >= self.dry_env.z0 and fz1 <= self.dry_env.z1
+            }
+            if env_match {
+                let nwg = blocks.env_hit(fx0, fy0, fz0, fx1, fy1, fz1, self.dry_env.stamp, if self.dry_scanned { EnvRead.FluidScan } else { EnvRead.FluidSections })
+                if nwg != 0u64 { self.dry_env.stamp.edits = nwg; return false }
+            }
         }
         let r = if none_seen { InFluids() } else { fluids_seen_in(f, t.flow, blocks, whole, inner, not pushed, some(eyes)) }
         if r.dry_box and fx0 <= fx1 and fy0 <= fy1 and fz0 <= fz1 {
             let stamp = blocks.env_save(fx0 - 1, fz0 - 1, fx1 + 1, fz1 + 1)
             if stamp.edits != 0u64 {
-                self.dry_env = EnvBox { stamp: stamp, x0: fx0, y0: fy0, z0: fz0, x1: fx1, y1: fy1, z1: fz1 }
+                if not r.scanned {
+                    let cx_lo = (fx0 - 1) >> 4
+                    let cx_hi = (fx1 + 1) >> 4
+                    let cz_lo = (fz0 - 1) >> 4
+                    let cz_hi = (fz1 + 1) >> 4
+                    let sy_lo = fy0 >> 4
+                    let sy_hi = fy1 >> 4
+                    if cx_lo == cx_hi and cz_lo == cz_hi and cx_lo >= -134217720 and cx_hi <= 134217720 and cz_lo >= -134217720 and cz_hi <= 134217720 and sy_lo >= -134217720 and sy_hi <= 134217720 {
+                        self.dry_env = EnvBox { stamp: stamp, x0: cx_lo * 16 + 1, y0: sy_lo * 16, z0: cz_lo * 16 + 1, x1: cx_hi * 16 + 14, y1: sy_hi * 16 + 15, z1: cz_hi * 16 + 14 }
+                    } else {
+                        self.dry_env = EnvBox { stamp: stamp, x0: fx0, y0: fy0, z0: fz0, x1: fx1, y1: fy1, z1: fz1 }
+                    }
+                } else {
+                    self.dry_env = EnvBox { stamp: stamp, x0: fx0, y0: fy0, z0: fz0, x1: fx1, y1: fy1, z1: fz1 }
+                }
                 self.dry_scanned = r.scanned
             }
         }
@@ -1022,7 +1075,7 @@ impl Body {
                 sound = own_splash.copy()
             }
         }
-        if not self.extras.contains("Silent") {
+        if self.extras.is_empty() or not self.extras.contains("Silent") {
             sounds.push(EntitySound { sound: sound, x: self.x, y: self.y, z: self.z, volume: volume, pitch: pitch, source: self.sound_source })
         }
         self.posted.push((String("minecraft:splash"), (self.x, self.y, self.z)))
@@ -1030,6 +1083,9 @@ impl Body {
 
     /// Takes the game events it made since last asked, each where it was, `posted` (CAL-275).
     pub fn take_posted(mut self) -> List<(String, (f64, f64, f64))> {
+        if self.posted.is_empty() {
+            return List<(String, (f64, f64, f64))>()
+        }
         let out = self.posted.copy()
         self.posted.clear()
         return out
@@ -1230,18 +1286,18 @@ impl Body {
         if not (self.emits_events or self.emits_sounds) or self.vehicle != none {
             return
         }
-        let length = (went.mx * went.mx + went.my * went.my + went.mz * went.mz).sqrt()
         let across = (went.mx * went.mx + went.mz * went.mz).sqrt()
+        let length = if went.my == 0.0 { across } else { (went.mx * went.mx + went.my * went.my + went.mz * went.mz).sqrt() }
         let gone = f32.nearest(length * f64(0.6f32))
         let gone_across = f32.nearest(across * f64(0.6f32))
         let (sx, sy, sz) = self.on_pos(f, t, blocks, 1.0e-5f32)
-        let standing = blocks.collision_state(sx, sy, sz) ?? 0
+        let same = (sx, sy, sz) == went.effect
+        let standing = if same { went.effect_state } else { blocks.collision_state(sx, sy, sz) ?? 0 }
         self.move_dist = self.move_dist + (if t.climbable_state(f, standing) { gone } else { gone_across })
         // Over air, `processFlappingMovement`, which nothing that isn't alive flaps.
         if not (self.move_dist > self.next_step) or f.is_air(standing) {
             return
         }
-        let same = (sx, sy, sz) == went.effect
         let heard = self.emits_sounds
         let (ex, ey, ez) = went.effect
         var stepped = self.step_on(f, t, blocks, went.effect_state, heard, same, counted_in(f, blocks, went.effect_state, ex, ey, ez))
@@ -1281,7 +1337,20 @@ impl Body {
     /// vanilla's dispatcher does where `gameEvent` is called, in the middle of its tick: before the blocks
     /// it reads after that. Its level posts the event after the tick without asking again (CAL-3053).
     pub fn ask_event<B: CollisionBlocks>(self, blocks: B, event: str) {
-        post_chunk_reads(blocks, String(event), self.x, self.z)
+        let radius = if event == "minecraft:shriek" {
+            32
+        } else if event == "minecraft:jukebox_play" or event == "minecraft:jukebox_stop_play" {
+            10
+        } else {
+            16
+        }
+        let bx = i32.saturate(self.x.floor())
+        let bz = i32.saturate(self.z.floor())
+        for cx in ((bx - radius) >> 4)..(((bx + radius) >> 4) + 1) {
+            for cz in ((bz - radius) >> 4)..(((bz + radius) >> 4) + 1) {
+                _ = blocks.now_at(cx * 16, 0, cz * 16)
+            }
+        }
     }
 
     // `waterSwimSound`'s loudness: as fast as it moves, mostly up and down, at 0.35 of that, or as
@@ -1304,10 +1373,13 @@ impl Body {
     // it's on what chimes, 20 ticks or more since the last, `playAmethystStepSound`; a swim's,
     // `waterSwimSound`, its pitch drawn; each unheard where it's silent, `playSound`, its draws
     // made all the same; then its `STEP` of the block or its `SWIM`.
-    fn stepped_acts(mut self, f: Facts, out: mut List<(Acted, usize)>, sounds: mut List<EntitySound>) {
+    fn stepped_acts(mut self, f: Facts, crystal: BlockSet, out: mut List<(Acted, usize)>, sounds: mut List<EntitySound>) {
+        if self.stepped.is_empty() {
+            return
+        }
         let steps = self.stepped.copy()
         self.stepped.clear()
-        let silent = self.extras.contains("Silent")
+        let silent = not self.extras.is_empty() and self.extras.contains("Silent")
         for s in steps {
             let (x, y, z) = s.at
             if s.heard {
@@ -1317,7 +1389,7 @@ impl Body {
                     if not name.is_empty() {
                         sounds.push(EntitySound { sound: name, x: x, y: y, z: z, volume: volume * 0.15f32, pitch: pitch, source: self.sound_source })
                     }
-                    if f.in_set(state, f.tag_or_empty(String("minecraft:crystal_sound_blocks"))) and self.tick_count >= self.chimed_at + 20 {
+                    if f.in_set(state, crystal) and self.tick_count >= self.chimed_at + 20 {
                         self.chime = self.chime * f32.nearest(java_pow(0.997, f64(self.tick_count - self.chimed_at)))
                         self.chime = (self.chime + 0.07f32).min(1.0f32)
                         let chimed = 0.5f32 + self.chime * self.random.next_float() * 1.2f32
@@ -1346,7 +1418,20 @@ impl Body {
     /// client made has them, `handleMoveVehicle` (CAL-1106).
     pub fn take_stepped(mut self, f: Facts, sounds: mut List<EntitySound>) -> List<(Acted, usize)> {
         var out = List<(Acted, usize)>()
-        self.stepped_acts(f, mut out, mut sounds)
+        if self.stepped.is_empty() {
+            return out
+        }
+        self.stepped_acts(f, f.tag_or_empty(String("minecraft:crystal_sound_blocks")), mut out, mut sounds)
+        return out
+    }
+
+    /// Like `take_stepped`, using a precomputed `crystal` `BlockSet` from `BodyFacts`.
+    pub fn take_stepped_with(mut self, f: Facts, crystal: BlockSet, sounds: mut List<EntitySound>) -> List<(Acted, usize)> {
+        var out = List<(Acted, usize)>()
+        if self.stepped.is_empty() {
+            return out
+        }
+        self.stepped_acts(f, crystal, mut out, mut sounds)
         return out
     }
 
@@ -1392,20 +1477,43 @@ impl Body {
     /// or, where it made none, from where its tick began, `oldPosition`, to where it is. They're
     /// kept as its last, `last_moves` (D435).
     pub fn finish_moves(mut self) {
-        self.last_moves.clear()
-        for mv in self.moves {
-            self.last_moves.push(mv)
-        }
-        self.moves.clear()
+        let mlen = self.moves.len()
         let here = (self.x, self.y, self.z)
-        if self.last_moves.is_empty() {
-            self.last_moves.push(Movement { from: (self.xo, self.yo, self.zo), to: here })
-        } else {
-            let (lx, ly, lz) = self.last_moves[self.last_moves.len() - 1].to
+        if mlen == 0 {
+            if self.last_moves.len() == 1 {
+                self.last_moves[0] = Movement { from: (self.xo, self.yo, self.zo), to: here }
+            } else {
+                self.last_moves.clear()
+                self.last_moves.push(Movement { from: (self.xo, self.yo, self.zo), to: here })
+            }
+            return
+        }
+        if mlen == 1 {
+            let mv = self.moves[0]
+            self.moves.clear()
+            let (lx, ly, lz) = mv.to
             let (dx, dy, dz) = (self.x - lx, self.y - ly, self.z - lz)
             if dx * dx + dy * dy + dz * dz > f64(9.9999994e-11f32) {
+                self.last_moves.clear()
+                self.last_moves.push(mv)
                 self.last_moves.push(Movement { from: (lx, ly, lz), to: here })
+            } else if self.last_moves.len() == 1 {
+                self.last_moves[0] = mv
+            } else {
+                self.last_moves.clear()
+                self.last_moves.push(mv)
             }
+            return
+        }
+        self.last_moves.clear()
+        for i in 0..mlen {
+            self.last_moves.push(self.moves[i])
+        }
+        self.moves.clear()
+        let (lx, ly, lz) = self.last_moves[mlen - 1].to
+        let (dx, dy, dz) = (self.x - lx, self.y - ly, self.z - lz)
+        if dx * dx + dy * dy + dz * dz > f64(9.9999994e-11f32) {
+            self.last_moves.push(Movement { from: (lx, ly, lz), to: here })
         }
     }
 
@@ -1635,7 +1743,7 @@ impl Body {
         if ((burnt and not self.burning(immune)) or (froze and not freezing)) and not self.quiet_fire {
             if self.extinguish_cooldown <= 0 {
                 self.extinguish_cooldown = 20
-                if not self.extras.contains("Silent") {
+                if self.extras.is_empty() or not self.extras.contains("Silent") {
                     let a = self.random.next_float()
                     let b = self.random.next_float()
                     sounds.push(EntitySound { sound: String("entity.generic.extinguish_fire"), x: self.x, y: self.y, z: self.z, volume: 0.7f32, pitch: 1.6f32 + (a - b) * 0.4f32, source: self.sound_source })
@@ -1658,8 +1766,7 @@ impl Body {
         if self.removed or self.no_physics or not self.on_ground {
             return none
         }
-        let (x, y, z) = self.on_pos(f, t, blocks, 0.2f32)
-        let state = blocks.collision_state(x, y, z) ?? 0
+        let ((x, y, z), state) = self.on_pos_state(f, t, blocks, 0.2f32)
         self.ask_block(f, BLOCK_STEP_ON, (x, y, z), state)
         let block = f.block(state)
         let id = usize(block)
@@ -1679,8 +1786,12 @@ impl Body {
         if flags & BF_REDSTONE_ORE != 0u16 {
             return some(Acted.Lit((x, y, z)))
         }
-        if flags & BF_SCULK_SENSOR != 0u16 and (f.get_name(state, String("sculk_sensor_phase")) ?? String()) == "inactive" {
-            return some(Acted.SensorStep(((x, y, z), (self.x, self.y, self.z), EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens })))
+        if flags & BF_SCULK_SENSOR != 0u16 {
+            let si = usize(state)
+            let inactive = if si < t.sculk_inactive.value.len() { t.sculk_inactive.value[si] != 0u8 } else { (f.get_name(state, String("sculk_sensor_phase")) ?? String()) == "inactive" }
+            if inactive {
+                return some(Acted.SensorStep(((x, y, z), (self.x, self.y, self.z), EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens })))
+            }
         }
         if flags & BF_SCULK_SHRIEKER != 0u16 {
             if let owner = thrown {
@@ -1734,6 +1845,7 @@ impl Body {
                 none => false,
             }
             let try_support = not self.snaps_to_block and self.own_box == none and self.sunk == 0.0 and self.width >= 0.0f32 and self.height >= 0.0f32
+            var near_keep = List<Aabb>()
             let (cx, cy, cz) = if near.is_empty() and not has_border {
                 let dm = m.collide_move_direct_support(f, blocks, b, area, dx, dy, dz, self.mover(), self.x, self.y, self.z, f64(self.width / 2.0f32), self.no_blocks, try_support)
                 fused_support_known = dm.support_known
@@ -1741,11 +1853,14 @@ impl Body {
                 (dm.mx, dm.my, dm.mz)
             } else {
                 let border = border_shape(raw_border, self.x, self.z, area)
-                let c = m.colliders(f, blocks, area, self.mover()).after_entities_and_border(near.copy(), border)
+                if self.step > 0.0f32 and not near.is_empty() {
+                    near_keep = near.copy()
+                }
+                let c = m.colliders(f, blocks, area, self.mover()).after_entities_and_border(near, border)
                 collide_with(c, b, dx, dy, dz)
             }
-            if self.step > 0.0f32 and (dx != cx or dz != cz) {
-                let (sx, sy, sz) = self.step_up(f, m, blocks, b, dx, dy, dz, cx, cy, cz, near)
+            if self.step > 0.0f32 and (dx != cx or dz != cz) and (self.on_ground or (dy != cy and dy < 0.0)) {
+                let (sx, sy, sz) = self.step_up(f, m, blocks, b, dx, dy, dz, cx, cy, cz, near_keep)
                 if sx != cx or sy != cy or sz != cz {
                     fused_support_known = false
                 }
@@ -1797,8 +1912,7 @@ impl Body {
                 self.set_on_ground(f, m, blocks, below, mx, mz)
             }
         }
-        let (ex, ey, ez) = self.on_pos(f, t, blocks, 0.2f32)
-        let effect = blocks.collision_state(ex, ey, ez) ?? 0
+        let ((ex, ey, ez), effect) = self.on_pos_state(f, t, blocks, 0.2f32)
         // Where its own side has the say of its move, `canSimulateMovement`, a player's always.
         if self.owned or self.player { self.ask_block(f, BLOCK_LAND, (ex, ey, ez), effect) }
         return some(Moved { mx: mx, my: my, mz: mz, pos_dy: pos_dy, x_hit: x_hit, z_hit: z_hit, vertically: vertically, effect: (ex, ey, ez), effect_state: effect })
@@ -2113,6 +2227,22 @@ impl Body {
         self.vz = self.vz * speed
     }
 
+    /// Like `slow_by_block`, reusing an already-read `(effect, effect_state)` from `collide_move`
+    /// when `on_pos_state_of` lands on the same block and chunk reads have no side effects.
+    /// Returns the feet block coordinates and block state read during the check.
+    pub fn slow_by_block_known_feet<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, effect_pos: (i32, i32, i32), effect_state: u32) -> ((i32, i32, i32), u32) {
+        let (factor, feet_at, feet_state) = self.speed_factor_known_feet(f, m, t, blocks, effect_pos, effect_state)
+        let speed = f64(if self.alive { factor + self.efficiency * (1.0f32 - factor) } else { factor })
+        self.vx = self.vx * speed
+        self.vy = self.vy * 1.0
+        self.vz = self.vz * speed
+        return (feet_at, feet_state)
+    }
+
+    pub fn slow_by_block_known<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, effect_pos: (i32, i32, i32), effect_state: u32) {
+        _ = self.slow_by_block_known_feet(f, m, t, blocks, effect_pos, effect_state)
+    }
+
     /// How far the block it's in or on lets it go of what it would, `getBlockSpeedFactor`, a
     /// living entity as far again as it's efficient, `LivingEntity.getBlockSpeedFactor`.
     pub fn block_speed_factor<B: CollisionBlocks>(self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B) -> f32 {
@@ -2149,6 +2279,15 @@ impl Body {
     /// `getOnPos`, `on_pos_of` where it stands.
     pub fn on_pos<B: CollisionBlocks>(self, f: Facts, t: BodyFacts, blocks: B, offset: f32) -> (i32, i32, i32) {
         return on_pos_of(f, t, blocks, self.support, self.x, self.y, self.z, offset)
+    }
+
+    /// `on_pos` plus its collision state without reading the support block twice.
+    pub fn on_pos_state<B: CollisionBlocks>(self, f: Facts, t: BodyFacts, blocks: B, offset: f32) -> ((i32, i32, i32), u32) {
+        let (pos, state, have) = on_pos_state_of(f, t, blocks, self.support, self.x, self.y, self.z, offset)
+        if have {
+            return (pos, state)
+        }
+        return (pos, blocks.collision_state(pos.0, pos.1, pos.2) ?? 0)
     }
 
     /// `getOnPos()`, `getOnPos(1.0E-5F)`, which reads no block (CAL-674): the block it stands on,
@@ -2261,7 +2400,7 @@ impl Body {
             let by = EventSource { id: self.id, uuid: some(self.uuid), dampens: self.dampens }
             out.push((Acted.GameEventBy((String("minecraft:bounce"), at, none, by, true)), sounds.len()))
         }
-        self.stepped_acts(f, mut out, mut sounds)
+        self.stepped_acts(f, t.crystal, mut out, mut sounds)
         return out
     }
 
@@ -2274,6 +2413,33 @@ impl Body {
             }
         }
         return speed_factor_at(f, m, t, blocks, self.support, self.x, self.y, self.z, self.below)
+    }
+
+    fn speed_factor_known_feet<B: CollisionBlocks>(self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, effect_pos: (i32, i32, i32), effect_state: u32) -> (f32, (i32, i32, i32), u32) {
+        let fx = i32.saturate(self.x.floor())
+        let fy = i32.saturate(self.y.floor())
+        let fz = i32.saturate(self.z.floor())
+        let here_state = blocks.collision_state(fx, fy, fz) ?? 0
+        let here = f.block(here_state)
+        if self.cart and f.in_set(here_state, t.rails) {
+            return (1.0f32, (fx, fy, fz), here_state)
+        }
+        let speed = m.speed_factor(here)
+        if here == t.water or here == t.bubble_column {
+            return (speed, (fx, fy, fz), here_state)
+        }
+        if f64(speed) == 1.0 {
+            let ((bx, by, bz), st, have) = on_pos_state_of(f, t, blocks, self.support, self.x, self.y, self.z, self.below)
+            let under = if have {
+                st
+            } else if (bx, by, bz) == effect_pos and blocks.asks_nothing(bx, bz, bx, bz) {
+                effect_state
+            } else {
+                blocks.collision_state(bx, by, bz) ?? 0
+            }
+            return (m.speed_factor(f.block(under)), (fx, fy, fz), here_state)
+        }
+        return (speed, (fx, fy, fz), here_state)
     }
 
     /// What `saveAsPassenger` saves of it before its type's own, put in the order vanilla puts it
@@ -2522,23 +2688,28 @@ pub fn stood_on_at(support: (i32, i32, i32)?, x: f64, y: f64, z: f64) -> (i32, i
 /// `getOnPos` for feet at x, y, z standing on `support` (D418, as it was `Body`'s): the block
 /// stood on, at `offset` below the feet unless that's a fence's, wall's or fence gate's top; or
 /// the block that far below where it stands on none.
-pub fn on_pos_of<B: CollisionBlocks>(f: Facts, t: BodyFacts, blocks: B, support: (i32, i32, i32)?, x: f64, y: f64, z: f64, offset: f32) -> (i32, i32, i32) {
+pub fn on_pos_state_of<B: CollisionBlocks>(f: Facts, t: BodyFacts, blocks: B, support: (i32, i32, i32)?, x: f64, y: f64, z: f64, offset: f32) -> ((i32, i32, i32), u32, bool) {
     let below = i32.saturate((y - f64(offset)).floor())
     if let s = support {
         let (sx, sy, sz) = s
         if not (offset > 1.0e-5f32) or sy == below {
-            return (sx, sy, sz)
+            return ((sx, sy, sz), 0u32, false)
         }
         let state = blocks.collision_state(sx, sy, sz) ?? 0
-        let fence = f.in_set(state, t.fences)
-        let wall = f.in_set(state, t.walls)
-        let gate = t.has_flag(f.block(state), BF_FENCE_GATE)
-        if (not (f64(offset) <= 0.5) or not fence) and not wall and not gate {
-            return (sx, below, sz)
+        let bid = usize(f.block(state))
+        let flags = if bid < t.body_flags.value.len() { t.body_flags.value[bid] } else { 0u16 }
+        let fence = flags & BF_FENCE != 0u16
+        let wall_or_gate = flags & (BF_WALL | BF_FENCE_GATE) != 0u16
+        if (not (f64(offset) <= 0.5) or not fence) and not wall_or_gate {
+            return ((sx, below, sz), 0u32, false)
         }
-        return (sx, sy, sz)
+        return ((sx, sy, sz), state, true)
     }
-    return (i32.saturate(x.floor()), below, i32.saturate(z.floor()))
+    return ((i32.saturate(x.floor()), below, i32.saturate(z.floor())), 0u32, false)
+}
+
+pub fn on_pos_of<B: CollisionBlocks>(f: Facts, t: BodyFacts, blocks: B, support: (i32, i32, i32)?, x: f64, y: f64, z: f64, offset: f32) -> (i32, i32, i32) {
+    return on_pos_state_of(f, t, blocks, support, x, y, z, offset).0
 }
 
 /// `getBlockSpeedFactor` for feet at x, y, z standing on `support` (D418, as it was `Body`'s):
@@ -2553,8 +2724,9 @@ pub fn speed_factor_at<B: CollisionBlocks>(f: Facts, m: MovementStates, t: BodyF
         return speed
     }
     if f64(speed) == 1.0 {
-        let (bx, by, bz) = on_pos_of(f, t, blocks, support, x, y, z, below)
-        return m.speed_factor(f.block(blocks.collision_state(bx, by, bz) ?? 0))
+        let ((bx, by, bz), st, have) = on_pos_state_of(f, t, blocks, support, x, y, z, below)
+        let under = if have { st } else { blocks.collision_state(bx, by, bz) ?? 0 }
+        return m.speed_factor(f.block(under))
     }
     return speed
 }

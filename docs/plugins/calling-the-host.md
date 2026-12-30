@@ -63,11 +63,26 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Ticks since the world was created, vanilla's game time. | `unsupported` on worldgen workers. |
 | `server_now_millis` | Milliseconds since the Unix epoch, read once at the start of the tick and recorded, so every caller in the tick sees the same time. Not in worldgen. | |
 | `server_players` | A `PlayerInfo` for each online player as of the start of the tick, in a fixed order. Not in worldgen. | `wrong_phase` where the host has no player directory, such as during the load. |
-| `server_broadcast` | Sends a system message to the console and every online player, or only to players with a permission. Only in the region and global scopes. | `bad_argument` if the bytes aren't a text component, the message is over 1 MiB, or the permission isn't a valid node. `budget_exceeded` when the call runs out of effect bytes. |
+| `server_broadcast` | Queues a system message for online players, optionally restricted by permission. The console gets a copy by default. Available in the region, global and server scopes. | `bad_argument` if the bytes aren't a text component, the message is over 1 MiB, or the permission isn't a valid node. `budget_exceeded` when the call runs out of effect bytes. `denied` during `plugin_broadcast`, including in services called by its handlers. |
 | `server_protocol` | The protocol version the server speaks. | |
 | `server_game_version` | The Minecraft version, such as `26.4.1`. | |
+| `server_plugins` | The enabled plugins in load order, one `id version` per line. The version omits build metadata. Outside worldgen. Needs `messaging`. | `budget_exceeded` over 1 MiB. |
 | `random_u64` | 64 bits from the plugin's own stream in this region, the global instance or this chunk stage. Not in the net scope. | |
 | `random_bytes` | `len` bytes from the same stream. Not in the net scope. | `bad_argument` above 65,536 bytes. |
+
+`PluginList` in `calcite.plugins` reads one snapshot. `entries` keeps the order, `enabled` tests an exact ID and `version` gives `none` for an absent plugin. In `on_load` the plugin's own ID from `plugin_id` has no version yet, or the old one during a reload. A failed replacement leaves the old version in place. Read again after `plugin_enabled` or `plugin_disabled`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` orders compatible plugins when present. A listed plugin needn't export a service. Inspect the versions with `plugin_services`. Call `service_lookup` for a handle when you need to use a service.
 
 ## IDs and text
 
@@ -148,5 +163,6 @@ A call sees its own changes at once: players and entities where it moved them, b
 | `player_sound`, `world_sound` | Play a sound named as `/playsound` names it, under a `SOUND_CATEGORY_*` slider. Also in the region scope. | `bad_argument` for a name that isn't an ID or an unknown slider. |
 | `permission_check_default` | `permission_check`, with the caller's default for a node no plugin registered. Also in the region and global scopes. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `bad_argument` for a default above 6. `denied` inside a permissions provider's own check. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` and `level-name`. Also in the region and global scopes. | `wrong_phase` during the load. |
+| `network_servers` | The servers of the [network](../guide/network.md) this one is in, itself among them, as an NBT list. The SDK's `servers(ctx)` reads it. Empty for a server that isn't in one. Also in the region and global scopes. | `wrong_phase` during the load. |
 
 Signatures, scopes and layouts are in the reference: [Core](api/core.md), [Server, time and randomness](api/server.md), [Namespaced IDs](api/id.md) and [Text](api/text.md).

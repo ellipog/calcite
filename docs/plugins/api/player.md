@@ -1480,3 +1480,116 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | The absolute destination. |
 
 Result: `i64`. A positive request number. It says nothing about arrival yet.
+
+## player_reconfigure
+
+Requests another configuration for a player in play. Also requires `modded_clients`. At the next tick barrier the first request for the player wins. Only this plugin's selected task runs after registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues the request. Returns `conflict` for a busy player, `unsupported` for a translated or gated client and during a recording, `denied` for another plugin's task, and `wrong_phase` for a player who is dead or already configuring.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | version-resilient |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `task` | [`handle:config_task`](README.md#handles) | A configuration task registered by this plugin. |
+
+Returns 0 on success.
+
+## player_ally_rules
+
+Reads this plugin's temporary ally rules for a player, including edits in this call.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. A network NBT compound with one compound for each rule key, holding its `team`. Later versions may add fields.
+
+## player_set_ally_rule
+
+Adds or replaces a rule for a player. Alliance checks include mobs and armor stands on the named team while it exists. Membership and PvP stay the same. A fifth key across all plugins gives `budget_exceeded`. Later versions may allow more. Rules expire on disconnect, plugin disable or reload, or server restart.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `key` | `str` | A namespaced key belonging to this plugin, up to 128 bytes. |
+| `team` | `str` | Team name, up to 128 bytes: ASCII letters, digits, dots, underscores, hyphens or plus signs, as `/team add` takes. |
+
+Returns 0 on success.
+
+## player_remove_ally_rule
+
+Removes this plugin's rule for a player. A missing key has no effect.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+| `key` | `str` | A namespaced key belonging to this plugin, up to 128 bytes. |
+
+Returns 0 on success.
+
+## player_change_server
+
+Sends a player to another server of the network, on the connection they have. The send is queued: once the handler or callback that made the call returns, `player_change_server` fires, and a cancel drops the send. The player plays on here until the other server has a place for them. If it has none, they stay and are told why in chat. Returns `not_found` for a server that isn't in the network, `bad_argument` for this one, and `denied` in a `player_transfer` or `player_change_server` handler.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `server` | `str` | The server's ID in `network.toml`. |
+
+Returns 0 on success.
+
+## player_menu_view
+
+Reads the committed menu during a region or server call with inventory access. Returns `wrong_phase` during a mob turn, while the server commits a click or places a recipe, or while the menu's entities are unavailable. Service, provider and `mob_ai` calls also get `wrong_phase` for tracked displays. Returns `denied` for an untracked display or one owned by another plugin, `conflict` for a lost container or one that now has a `LootTable`, `unsupported` for a live instance screen and `budget_exceeded` above 1 MiB.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An unnamed NBT compound. The optional `carried` stack accompanies `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). The sparse `contents` compound uses decimal indices. Extra fields depend on the menu. `MenuView.read` decodes it. Extra fields occur in one of these groups (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` is a menu ID, `mount` for a mount or `inventory` for the player's own crafting grid. A crafter has nine inputs here and no result slot. Later versions may add fields.

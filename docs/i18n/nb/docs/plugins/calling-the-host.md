@@ -63,11 +63,26 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Antall tick siden verdenen ble opprettet, altså spilltiden i vanilla. | `unsupported` på arbeidstråder for verdensgenerering. |
 | `server_now_millis` | Millisekunder siden Unix-epoken. Tiden leses og registreres én gang ved starten av hver tick, så alle kall i samme tick får samme tid. Ikke tilgjengelig under verdensgenerering. | |
 | `server_players` | Én `PlayerInfo` for hver spiller som var pålogget ved starten av ticken, i fast rekkefølge. Ikke tilgjengelig under verdensgenerering. | `wrong_phase` når hosten mangler spilleroversikt, for eksempel ved innlasting. |
-| `server_broadcast` | Sender en systemmelding til konsollen og alle påloggede spillere, eller bare til spillere med en bestemt tillatelse. Bare i regionale og globale virkeområder. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent, meldingen er over 1 MiB, eller tillatelsen ikke er en gyldig node. `budget_exceeded` når kallet bruker opp effektbyttene. |
+| `server_broadcast` | Legger en systemmelding i kø til alle påloggede spillere, eventuelt bare dem med en bestemt rettighet. Konsollen får som standard en kopi. Kan brukes i virkeområdene region, global og server. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent, meldingen er over 1 MiB, eller tillatelsen ikke er en gyldig node. `budget_exceeded` når kallet bruker opp effektbyttene. `denied` under `plugin_broadcast`, også i tjenester som behandleren kaller. |
 | `server_protocol` | Protokollversjonen serveren bruker. | |
 | `server_game_version` | Minecraft-versjonen, for eksempel `26.4.1`. | |
+| `server_plugins` | Aktive plugins i innlastingsrekkefølge, ett par `id version` per linje uten byggmetadata. Utenom verdensgenerering. Krever `messaging`. | `budget_exceeded` over 1 MiB. |
 | `random_u64` | 64 bit fra pluginens egen strøm i denne regionen, i den globale instansen eller på dette trinnet av chunkgenereringen. Ikke tilgjengelig i nettverkskonteksten. | |
 | `random_bytes` | `len` byte fra samme strøm. Ikke tilgjengelig i nettverkskonteksten. | `bad_argument` ved mer enn 65 536 byte. |
+
+`PluginList` i `calcite.plugins` leser et øyeblikksbilde. `entries` beholder rekkefølgen, `enabled` sjekker en nøyaktig ID og `version` gir `none` for en plugin som mangler. I `on_load` har pluginens egen ID fra `plugin_id` ennå ingen versjon, eller den gamle ved ny innlasting. Mislykkes utskiftingen, fortsetter den gamle versjonen. Les på nytt etter `plugin_enabled` eller `plugin_disabled`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` ordner kompatible plugins når de finnes. En plugin på listen trenger ikke å tilby noen tjeneste. Les versjonene med `plugin_services`. Hent et handle med `service_lookup` når du skal bruke en tjeneste.
 
 ## ID-er og tekst {#ids-and-text}
 
@@ -148,5 +163,6 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | `player_sound`, `world_sound` | Spiller en lyd med samme navn som i `/playsound`, under en `SOUND_CATEGORY_*`-glidebryter. Finnes også i regionkonteksten. | `bad_argument` for et navn som ikke er en ID, eller en ukjent glidebryter. |
 | `permission_check_default` | `permission_check`, med kallerens standard for en node ingen plugin har registrert. Finnes også i region- og global-konteksten. | `bad_handle` når handlet ikke tilhører en spiller. `stale_handle` for en spiller serveren ikke kjenner. `bad_argument` for en standardverdi over 6. `denied` i tillatelsesleverandørens egen sjekk. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` og `level-name`. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
+| `network_servers` | Serverne i [nettverket](../guide/network.md) denne er med i, den selv medregnet, som en NBT-liste. `servers(ctx)` i SDK-en leser den. Tom for en server uten nettverk. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
 
 Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](api/core.md), [serveren, tid og tilfeldige tall](api/server.md), [ID-er med navnerom](api/id.md) og [tekst](api/text.md).

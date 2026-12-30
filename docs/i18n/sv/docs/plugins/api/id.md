@@ -103,7 +103,7 @@ Resultat: `str`. Tillståndet, som `minecraft:chest[facing=north,type=single,wat
 
 ## game_event_info
 
-Läser räckvidden och vibrationsfrekvensen för en inbyggd spelhändelse. En händelse från ett insticksprogram ger `unsupported`. En okänd post eller en post från ett annat register ger `bad_handle`.
+Läser räckvidd och vibrationsfrekvens. En registrerad händelse utan aviseringsinställningar ger `unsupported`. En okänd post eller en post från ett annat register ger `bad_handle`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -118,3 +118,60 @@ int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_pt
 | `event` | [`handle:registry_entry`](README.md#handles) | En post i registret över spelhändelser. |
 
 Resultat: [`layout:GameEventInfo`](types.md#gameeventinfo). Händelsens räckvidd och frekvens.
+
+## synced_entry_name
+
+Slår upp ett namn i ett synkroniserat datapaketregister. Saknas namnrymden eller är den tom används `minecraft`. Ger `wrong_phase` när insticksmodulen läses in eller innan registren har bundits, `bad_argument` om ett ID är felaktigt eller för långt och `not_found` om posten är okänd eller registret ligger utanför den här gruppen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 492 | 1.106 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `registry` | `str` | Det synkroniserade registret, till exempel `minecraft:cat_variant`. |
+| `name` | `str` | Posten som ska slås upp, till exempel `black`. |
+
+Resultat: `str`. Det fullständiga ID:t, till exempel `minecraft:black`.
+
+## effect_info
+
+Läs effektens definition och hur den ändrar attribut vid angiven styrka. En okänd post ger `bad_handle`. En förstärkare utanför intervallet 0 till 255 ger `bad_argument`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 524 | 1.145 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | En inbyggd `mob_effect`-post eller en som ett insticksprogram har registrerat. |
+| `amplifier` | `i32` | Förstärkare från 0 till 255, där 0 är första nivån. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg med `id` och `category` (strängar), `color` (int), `instant` (byte) och listan `modifiers`. Varje ändring är en sammansatt tagg med `id`, `attribute` och `operation` (strängar) samt `amount` (double). Listan är tom om inga attribut ändras. Inbyggda effekter kan också ha `particle` (sträng) med `tinted` (byte) och `sound` (sträng). Senare versioner kan lägga till nycklar.
+
+## potion_effects
+
+Läs effekterna i en grunddryck i ordning. En okänd post ger `bad_handle`. Ett registrerat namn utan inbyggd definition ger `unsupported`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 525 | 1.145 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | En `potion`-post. |
+| `scale` | `f32` | Faktor för varaktigheten. Använd 1 för att behålla den ursprungliga varaktigheten. Ett negativt värde, NaN eller oändlighet ger `bad_argument`. Med 0 blir varje positiv varaktighet en tick. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg med listan `effects`, som är tom för vatten. Varje effekt har ett `id`. Saknas `duration`, i tickar och med -1 för utan slut, eller `amplifier` är värdet 0. Saknas `ambient` är den false, `show_particles` är true och `show_icon` är samma som `show_particles`. `amplifier` är en byte som läses utan tecken, från 0 till 255. Senare versioner kan lägga till nycklar.

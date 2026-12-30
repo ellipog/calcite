@@ -67,3 +67,21 @@ int32_t calcite_v1_service_call(uint64_t ctx, uint64_t service, uint32_t functio
 | `input` | `bytes` | Argumenty zgodne z definicją usługi. |
 
 Wynik: `bytes`. Wynik zgodny z definicją usługi.
+
+## plugin_services
+
+Wyświetla usługi aktywnej wtyczki w kolejności eksportu. Odczyt nie pobiera uchwytu ani nie zapisuje wymagań dotyczących wersji. Podczas przeładowania widać poprzednie usługi, dopóki nowa wersja nie przejmie działania. `bad_argument` przy błędnym identyfikatorze, `not_found` przy nieaktywnej wtyczce.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 488 | 1.103 | region, global, net, server, live | `messaging` | `services` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `plugin` | `str` | Identyfikator wtyczki eksportującej usługi. |
+
+Wynik: `str`. Jedna para `name version` w wierszu, bez metadanych kompilacji. Pomiń wszystko, co wiersz zawiera dalej, bo późniejsze wersje mogą dodać więcej. Pusty wynik, gdy wtyczka nie eksportuje usług.

@@ -186,7 +186,80 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` listet die Namen in einem Abschnitt auf, `paths()` die Pfade aller Schlüssel auf allen Ebenen. `set_defaults` und `add_default` legen Ersatzwerte fest. `is_set` ignoriert sie, `has` berücksichtigt sie. `section` gibt eine eigene Kopie zurück. `set` und `remove` ändern die Kopie im Speicher. `encode()` erzeugt geprüftes TOML ohne Kommentare oder Ersatzwerte. Beim Laden ergänzt `write_defaults` in `config.toml` die Werte des Abschnitts, die dort fehlen, einschließlich der Ersatzwerte.
 
+Behalte einen `SectionPath` beim Neuladen und übergib `read` oder `defaults` die aktuellen Einstellungen. Beginne mit `SectionPath.root()` oder lies einen TOML-Pfad ein. `child` fügt einen einzelnen Schlüssel hinzu. Hier ist `north.east` also der Name einer Gruppe. Mit `parent` gehst du eine Ebene höher. `relative_to` liefert den Pfad relativ zu einem übergeordneten Abschnitt. `install` legt am Pfad eine Tabelle mit einer Kopie der ausdrücklich gesetzten Werte an und ersetzt dort jeden lokalen Wert, auch wenn er keine Tabelle ist. Die Vorgaben am Ziel und die Datei bleiben unverändert.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` liest ein Array von Wahrheitswerten, `get_numbers` eines mit Ganz- oder Gleitkommazahlen. Schon ein einziger Wert vom falschen Typ lässt das Lesen scheitern. `fill_defaults` ergänzt fehlende Standardwerte auch in Tabellen. Bestehende Arrays bleiben unverändert. Für mehrere Ebenen rufst du `set_defaults` mit den Werten auf, die Vorrang haben, und danach `fill_defaults` mit den nächsten. `get_defaults()` gibt eine eigene Kopie der Standardwerte zurück, auch der durch Einstellungen verdeckten Werte.
+
+Bei gemischten Arrays wählt `array(path)` das gesamte Array aus der Datei, auch wenn es leer ist. Fehlt der Schlüssel oder hat der Wert den falschen Typ, wird das Standardarray verwendet. Fehlt auch dieses, erhältst du `none`. `array_or(path, fallback)` verwendet anstelle der konfigurierten Standardwerte die angegebene Liste. Ohne diese Angabe gilt `[]`. `is_array(path)` prüft die Standardwerte nur, wenn der Schlüssel in der Datei fehlt. Ungültige Pfade und Pfade durch Skalare führen weiterhin zu einem Fehler.
+
+Dieses Beispiel behält Wellengrößen von 1 bis 64. Bei `waves.sizes = [4, "8", false, 0, 4]` liefert es `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+Die Methoden von `ConfigArray` überspringen unpassende Einträge, erhalten Reihenfolge und Duplikate und greifen danach nicht erneut auf Standardwerte zurück. `strings()` übernimmt Zeichenketten, Zahlen und Wahrheitswerte. `bools()` akzeptiert Wahrheitswerte und die exakten Zeichenketten `"true"` und `"false"`. `sections()` übernimmt nur Tabellen.
+
+`i8s()`, `i16s()`, `i32s()` und `i64s()` prüfen bei Dezimaltext den Wertebereich, auch für Ziffern aus der Unicode-Ebene BMP. Beim Verkleinern einer Ganzzahl bleiben die niedrigen Bits erhalten. `i8s()` macht aus 128 den Wert −128 und überspringt `"128"`. Gleitkommazahlen werden in Richtung null gekürzt und auf die Bereichsgrenzen beschränkt. NaN ergibt null. Für 8 oder 16 Bit werden Gleitkommazahlen zuerst in `i32` umgewandelt. Die niedrigsten Bits bleiben erhalten. `f32s()` und `f64s()` akzeptieren Zahlen als Text, NaN und Unendlichkeiten. Prüfe bei Bedarf, ob die Werte endlich sind.
+
+`utf16_units()` übernimmt Zeichenketten aus genau einer UTF-16-Codeeinheit und die niedrigsten 16 Bits von Zahlen nach der Umwandlung in `i32`. Das Ergebnis enthält `u16`-Werte. Bearbeite die unabhängige Liste `items` und schreibe sie mit `settings.set(path, Toml.Array(values.items))` in die Momentaufnahme zurück.
+
+Lies mit `get_rgb` eine 24-Bit-Farbe als Ganzzahl. Für eine Tabelle mit `x`, `y` und `z` verlangt `get_block_pos` vorzeichenbehaftete 32-Bit-Ganzzahlen und `get_vector` akzeptiert endliche Zahlen. `get_location` verlangt außerdem einen Weltnamen in `world`. Die Winkel `yaw` und `pitch` werden in Grad angegeben und sind standardmäßig null. Vorgaben können einzelne Felder ergänzen. Fehlt die Einstellung, erhältst du `none`. Unvollständige Einstellungen und falsche Typen führen zu einem Fehler.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Speichere die vollständige Dimensions-ID in `world`. Die Suche braucht den exakten Namen. Verwende für die Oberwelt `minecraft:overworld`. Die Kurzform `overworld` wird nicht aufgelöst. Erfasse sie mit `NamedLocation.capture(ctx, at)` und suche bei Bedarf mit `resolve(ctx)` nach der geladenen Welt. Dabei wird keine Welt geladen. In derselben Momentaufnahme ersetzen `set_rgb`, `set_block_pos`, `set_vector` und `set_location` jeweils die ganze Einstellung im Speicher.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+Sobald die Gegenstandsregistrierungen verfügbar sind, liest `settings.get_item(ctx, "reward")` einen vollständigen Stapel aus einer SNBT-Zeichenkette. `settings.set_item(ctx, "reward", item)` prüft vor der Änderung der Momentaufnahme, ob der Stapel nach dem Schreiben und erneuten Lesen erhalten bleibt. Beide Aufrufe verwenden die Gegenstandsprüfungen des Hosts und begrenzen den SNBT-Text auf 2 MiB. Das Inventar bleibt unverändert.
+
+Fehlt die Einstellung für den Gegenstand, ergibt das Lesen `none`. Fehler vom Typ `String` nennen den Pfad und den Grund, warum das Einlesen oder Prüfen scheiterte. Die Obergrenze von 64 verschachtelten Containern gilt für den gesamten Stapel einschließlich Wurzel und Komponenten.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Erzeinstellungen des Servers {#server-ore-settings}
 

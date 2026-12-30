@@ -390,3 +390,78 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Which shape. |
 
 Result: `bytes`. 48 bytes a box: its least corner's X, Y and Z, then its greatest's, as little-endian `f64`s in blocks from the block's least corner. Nothing for an empty shape. A box can reach past the block, as a fence's collision does.
+
+## block_fluid_current
+
+Calculates which way a state's fluid flows at a place, from the committed blocks in the four columns beside it. A block set earlier in the same call doesn't count. The result is a direction and says nothing about how hard the fluid pushes. Returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The center block and its four sides must be in loaded chunks in this region. |
+| `state` | `u32` | The runtime state to try at the center. |
+
+Result: [`layout:Vec3`](types.md#vec3). A unit direction or zero for a dry block or still fluid.
+
+## block_poi
+
+The point of interest for this block state, with the same availability as `block_info`. Reads no chunk. Returns `not_found` for a valid state with no point of interest, `bad_argument` for an invalid state and `wrong_phase` during loading or without registries.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+
+Result: `bytes`. An unnamed NBT compound with `type` (namespaced string), `max_tickets` (Int, the type's capacity) and `valid_range` (Int, how close a mob must be in blocks). Later versions can add keys, and types you don't know.
+
+## chunk_structure_starts
+
+Copies the indexed starts owned by a full chunk, in saved order. Skips starts without piece boxes and never follows references or loads chunks. Returns `not_found` if the chunk is no longer full and `budget_exceeded` above 65536 bytes, with no partial result.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | A chunk in this region, from `chunk_at` or the current `chunk_load` event. |
+
+Result: `bytes`. Little-endian chunk X and Z as `i32`, then starts to the end. Each start and each piece begins with its payload length as `u32`, excluding the length itself. A start has the UTF-8 ID length as `u32`, the reference count as `i32`, the piece count as `u32`, the ID and the pieces in saved order. Each piece has the UTF-8 kind length as `u32`, an inclusive `BlockBox` and the kind, empty if unknown. Skip any trailing bytes within a record.
+
+## block_conditions
+
+Reads a full chunk without loading or generating terrain. Returns `bad_argument` outside build height, `not_found` for missing blocks, biomes or climate data, `out_of_region` beyond the calling region and `conflict` for a pending block write visible to a server call. A permission vote or `mob_ai` call gets `wrong_phase`. Calls without access to levels get `unsupported`. An invalid world handle gives `stale_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world to read. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The block position in that world. |
+
+Result: [`layout:BlockConditions`](types.md#blockconditions). The conditions at this block.
