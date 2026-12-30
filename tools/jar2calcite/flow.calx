@@ -507,6 +507,8 @@ pub struct Flow {
     pub undecided: SortedMap<String, (String, bool)> = SortedMap()
     /// What `completed` gave, by what it was asked, and whether a name of Minecraft's was one of those.
     complete: Map<String, List<String>> = Map()
+    /// What the patterns with a hole for a name give, once that's asked.
+    patterned: List<String>? = none
     pub asks_for_vanilla: bool = false
 }
 
@@ -1492,6 +1494,19 @@ impl Flow {
         return self.any_piece()
     }
 
+    // What `append` puts in a text. A character and a truth value are numbers in the code: `package + '.' + name`.
+    fn appended(mut self, p: Program, i: usize, desc: String, v: Val) -> Piece {
+        if let Int(n) = v {
+            if desc.starts_with("(Z)") { return Piece.Fixed(String(if n == 0 { "false" } else { "true" })) }
+            if desc.starts_with("(C)") {
+                // Half a surrogate pair isn't in any class's name.
+                let letter = rune.try_from(u32.wrap(n)) else return self.any_piece()
+                return Piece.Fixed("{letter}")
+            }
+        }
+        return self.piece(p, i, v)
+    }
+
     fn any_piece(mut self) -> Piece {
         let made = self.node()
         self.add(made, Value.AnyText)
@@ -1511,7 +1526,7 @@ impl Flow {
                     if m.name != "append" or args.len() != 2 {
                         break
                     }
-                    let one = self.piece(p, i, args[1])
+                    let one = self.appended(p, i, m.desc, args[1])
                     pieces.insert(0, one)
                     at = args[0]
                 },
@@ -3075,26 +3090,50 @@ impl Flow {
         self.add_between([s[..a].copy()], end, to)
     }
 
+    // A text with something in it replaced. What isn't in there leaves it as it was, whatever would come in its place, and around what
+    // isn't known the rest still is: `net.minecraft.{version}.{name}`, as a library's table of names has it.
     fn replace(mut self, v: Value, before: usize, after: usize, to: usize) {
-        let Text(s) = v else {
-            self.add(to, Value.AnyText)
-            return
+        let (start, end): (String, String?) = match v {
+            Text(s) => (s.copy(), none),
+            Between(a, b) => (a.copy(), some(b.copy())),
+            _ => {
+                self.add(to, Value.AnyText)
+                return
+            },
         }
         for x in self.at(before) {
             let Text(a) = x else {
                 self.add(to, Value.AnyText)
                 continue
             }
+            if a.is_empty() { continue }
+            if not start.contains(a) and not (end.copy() ?? "").contains(a) {
+                self.add(to, v.copy())
+                continue
+            }
             for y in self.at(after) {
-                if let Text(b) = y {
-                    if not a.is_empty() {
-                        self.add_text(s.replace(a, b), to)
-                    }
-                } else {
-                    self.add(to, Value.AnyText)
+                match y {
+                    Text(b) => {
+                        if let last = end {
+                            self.add_between([start.replace(a, b)], last.replace(a, b), to)
+                        } else {
+                            self.add_text(start.replace(a, b), to)
+                        }
+                    },
+                    Between(b, c) => self.with_hole(start, end, a, (b.copy(), c.copy()), to),
+                    _ => self.with_hole(start, end, a, ("", ""), to),
                 }
             }
         }
+    }
+
+    // What's known around the first and the last `hole` of a text, or of what it starts and ends with, once something that starts and
+    // ends like `edges` is there.
+    fn with_hole(mut self, start: String, end: String?, hole: String, edges: (String, String), to: usize) {
+        let whole = end.copy() ?? start.copy()
+        let first = if let at = start.find(hole) { "{start[..at]}{edges.0}" } else { start.copy() }
+        let last = if let at = whole.find_last(hole) { "{edges.1}{whole[at + hole.len()..]}" } else { whole.copy() }
+        self.add_between([first], last, to)
     }
 
     // Every text the pieces can make, or how it starts and ends if there's something unknown in it.
@@ -3281,6 +3320,10 @@ impl Flow {
                 self.any_asked.insert((from, to))
                 self.by_unknown_name.insert(asker.where_at.copy(), in_library)
                 self.find_in_texts(mut p, loader, Value.AnyText, to, asker)
+                for name in self.by_patterns(p, server) {
+                    self.pieced.insert(name.copy())
+                    self.find_class(mut p, server, Value.Text(name.copy()), from, to)
+                }
                 for id in self.made_by_asker(p, asker) {
                     p.reflected.written.insert(id, true)
                     self.found(mut p, id, to, asker)
@@ -3322,6 +3365,21 @@ impl Flow {
         }
         out.sort()
         self.complete.insert(key, out.copy())
+        return out
+    }
+
+    // The library's and the server's classes that a pattern in the code gives with a name in the code: `net.minecraft.commands.arguments.{name}`
+    // and `EntityArgument`. A library that has a list of each tries them all, and out of a list a text can be any.
+    fn by_patterns(mut self, p: Program, server: Names) -> List<String> {
+        if let had = self.patterned { return had.copy() }
+        var out: List<String> = []
+        for text in self.texts.copy() {
+            let (start, end) = around_holes(text) else continue
+            for name in self.completed(p, server, start.replace(".", "/"), end.replace(".", "/")) {
+                if not out.contains(name) { out.push(name.copy()) }
+            }
+        }
+        self.patterned = some(out.copy())
         return out
     }
 
@@ -3983,6 +4041,19 @@ fn classes_named(f: ClassFile) -> Set<String> {
         out.insert(outermost(name))
     }
     return out
+}
+
+// What's before the first and after the last hole of a pattern for the names of the server's classes: `{name}`, or `%s` as `format` has
+// it. Nothing for any other text.
+fn around_holes(text: String) -> (String, String)? {
+    if not ["net.minecraft.", "org.bukkit.craftbukkit.", "io.papermc.paper.", "com.destroystokyo.paper."].any(|start| text.starts_with(start)) { return none }
+    if text.contains(" ") { return none }
+    let first = [text.find("\{"), text.find("%s")].filter(|at| at != none).map(|at| at!)
+    if first.is_empty() { return none }
+    let last = [text.find_last("\}").map(|at| at + 1), text.find_last("%s").map(|at| at + 2)].filter(|at| at != none).map(|at| at!)
+    if last.is_empty() { return none }
+    let (from, to) = (first.min()!, last.max()!)
+    return if from < to { some((text[..from].copy(), text[to..].copy())) } else { none }
 }
 
 // Whether a class file that names these has ClassGraph look for classes.
