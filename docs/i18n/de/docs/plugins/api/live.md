@@ -774,7 +774,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_entity_set
 
-Setzt einen Zahlenwert einer Entität.
+Setzt einen beschreibbaren Zahlenwert einer Entität. Bei schreibgeschützten Feldern kommt `unsupported` zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Der Spieler. |
 | `item` | `u32` | Die Laufzeit-ID des Gegenstands. |
-| `ticks` | `i32` | Anzahl der Ticks ab jetzt oder -1, um die Dauer unverändert zu lassen. |
+| `ticks` | `i32` | Anzahl der Ticks ab jetzt oder -1, um die Dauer unverändert zu lassen. `bad_argument`, wenn das Ende außerhalb des Bereichs der Uhr liegt. |
 
 Gibt die Anzahl zurück. Vor dem Aufruf verbleibende Ticks.
 
@@ -1301,7 +1301,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_container
 
-Der Container an einer Blockposition, etwa eine Truhe. Bei Doppeltruhen umfasst er beide Hälften. Fehlt ein Container, lautet das Ergebnis `not_found`. Das gilt auch für Blöcke anderer Plugins mit `container` und `container_shared` in der Definition: Deren Instanz antwortet wie bei einem Trichter. Liefert die Anzahl der Slots. Für Container des eigenen Plugins und, solange dieses Plugin selbst einen solchen Aufruf beantwortet, auch für die anderer Plugins ist das Ergebnis `not_found`. Der Zugriff auf die Behälter eines anderen Plugins ist ab Plugin-API 1.64 möglich; ein Aufrufer, der ältere Server unterstützt, sollte zuerst prüfen, dass `abi_version()` mindestens `0x10040` (1.64) ist.
+Der Container an einer Blockposition, etwa eine Truhe. Bei Doppeltruhen umfasst er beide Hälften. Fehlt ein Container, lautet das Ergebnis `not_found`. Das gilt auch für Blöcke anderer Plugins mit `container` und `container_shared` in der Definition: Deren Instanz antwortet wie bei einem Trichter. Liefert die Anzahl der Slots. Für Container des eigenen Plugins und, solange dieses Plugin selbst einen solchen Aufruf beantwortet, auch für die anderer Plugins ist das Ergebnis `not_found`. Der Zugriff auf die Behälter eines anderen Plugins ist ab Plugin-API 1.64 möglich; ein Aufrufer, der ältere Server unterstützt, sollte zuerst prüfen, dass `abi_version()` mindestens `0x10040` (1.64) ist. Dieser und die anderen Aufrufe für Container ergeben `budget_exceeded`, wenn die Zeit im Tick für andere Plugins aufgebraucht ist und das andere Plugin deshalb nicht gefragt wurde, und `service_failed`, wenn es gefragt wurde und scheiterte. Ein Plugin mit einer `api_version` unter 1.138 erhält für beides `not_found`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Ergebnis: `bytes`. Für jeden belegten Slot zuerst die Slotnummer und die Länge
 
 ## live_container_set
 
-Setzt den Inhalt eines Containerslots und benachrichtigt alle Beobachter. Schützt ein anderes Plugin den Container oder eine der beiden Hälften einer Doppeltruhe, lautet das Ergebnis `conflict`. Konnte das Plugin, dem der Container gehört, den Stapel nicht annehmen, lautet das Ergebnis `not_found`; es kann ihn aber schon abgelegt haben, bevor es scheiterte.
+Setzt den Inhalt eines Containerslots und benachrichtigt alle Beobachter. Schützt ein anderes Plugin den Container oder eine der beiden Hälften einer Doppeltruhe, lautet das Ergebnis `conflict`. Konnte das Plugin, dem der Container gehört, den Stapel nicht annehmen, lautet das Ergebnis `service_failed`; es kann ihn aber schon abgelegt haben, bevor es scheiterte.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_storage_read
 
-Liest über eine Seite den Ressourcenspeicher anderer Plugins an einer Position, so wie die Transfer API von Fabric einen `Storage<T>` liest. Erreichbar ist nur ein Block, dessen Definition `storage: 1b` hat. Seine Instanz beantwortet `storage_read`. Liefert `not_found`, wenn es dort keinen Speicher dieser Art gibt, die Instanz des Blocks nicht antwortet, der Speicher eines dritten Plugins erreicht würde, die Ressourcen-IDs unbekannt sind oder die Zeit im Tick für Speicher anderer Plugins aufgebraucht ist. Auch der eigene Speicher des Plugins und Vanilla-Blöcke ergeben `not_found`. Verfügbar ab Plugin-API 1.69. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` ist.
+Liest über eine Seite den Ressourcenspeicher anderer Plugins an einer Position, so wie die Transfer API von Fabric einen `Storage<T>` liest. Erreichbar ist nur ein Block, dessen Definition `storage: 1b` hat. Seine Instanz beantwortet `storage_read`. Liefert `not_found`, wenn es dort keinen Speicher dieser Art gibt oder der Speicher eines dritten Plugins erreicht würde, `budget_exceeded`, wenn die Zeit im Tick für andere Plugins aufgebraucht ist und die Instanz des Blocks deshalb nicht gefragt wurde, und `service_failed`, wenn sie gefragt wurde und scheiterte oder etwas Unmögliches antwortete. Auch der eigene Speicher des Plugins und Vanilla-Blöcke ergeben `not_found`. Verfügbar ab Plugin-API 1.69. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Ergebnis: `bytes`. Jede über die Seite erreichbare Ansicht der Reihe nach: ihre
 
 ## live_storage_move
 
-Legt eine Ressource in den Speicher anderer Plugins an einer Position oder entnimmt sie, wie `Storage.insert` und `Storage.extract` der Transfer API von Fabric. Erreichbar ist nur ein Block, dessen Definition `storage: 1b` hat. Seine Instanz beantwortet `storage_move`. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Ist `simulate` wahr, ändert sich nichts und die Antwort gibt nur an, wie viel bewegt würde. Liefert `bad_argument` bei einer negativen Menge, einer Seite über 6, einer unbekannten Art oder Ressource, einer fehlerhaften Variante oder einer leeren Variante bei Gegenständen und Flüssigkeiten, `conflict`, wenn eine echte Bewegung verlangt wird und ein anderes Plugin den Block schützt, und `not_found`, wenn es keinen solchen Speicher gibt, die Instanz des Blocks fehlschlägt, der Speicher eines dritten Plugins erreicht würde oder die Zeit im Tick aufgebraucht ist. Ein Besitzer kann die Ressource bewegen und danach fehlschlagen. Keine Transaktion macht das rückgängig. Der eigene Speicher des Plugins und Vanilla-Blöcke ergeben `not_found`. Verfügbar ab Plugin-API 1.69. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` ist.
+Legt eine Ressource in den Speicher anderer Plugins an einer Position oder entnimmt sie, wie `Storage.insert` und `Storage.extract` der Transfer API von Fabric. Erreichbar ist nur ein Block, dessen Definition `storage: 1b` hat. Seine Instanz beantwortet `storage_move`. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Ist `simulate` wahr, ändert sich nichts und die Antwort gibt nur an, wie viel bewegt würde. Liefert `bad_argument` bei einer negativen Menge, einer Seite über 6, einer unbekannten Art oder Ressource, einer fehlerhaften Variante oder einer leeren Variante bei Gegenständen und Flüssigkeiten, `conflict`, wenn eine echte Bewegung verlangt wird und ein anderes Plugin den Block schützt, `not_found`, wenn es keinen solchen Speicher gibt oder der Speicher eines dritten Plugins erreicht würde, `budget_exceeded`, wenn die Zeit im Tick für andere Plugins aufgebraucht ist und sich deshalb nichts bewegt hat, und `service_failed`, wenn die Instanz des Blocks gefragt wurde und scheiterte: Sie kann die Ressource vorher bewegt haben, und keine Transaktion macht das rückgängig. Nach einem Aufruf, der etwas entnommen hat, werden die nächsten zwei, die etwas einlegen, nicht wegen der Zeit im Tick abgelehnt, damit es woanders oder wieder zurück kann. Der eigene Speicher des Plugins und Vanilla-Blöcke ergeben `not_found`. Verfügbar ab Plugin-API 1.69. Wer ältere Server unterstützt, sollte zuerst prüfen, ob `abi_version()` mindestens `0x10045` ist.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_entity_get
 
-Liest einen der Zahlenwerte einer Entität, die `live_entity_set` setzt. Bisher ist das nur `fishing_max_distance`, jeder andere liefert `unsupported`. Liefert `bad_argument` für eine Entität ohne diesen Wert und für einen Wert, den es nicht gibt, und `stale_handle` für eine Entität, die nicht mehr da ist.
+Liest `fishing_max_distance`, `air_drag`, `default_gravity` oder `gravity`. Andere Felder und nicht verfügbare Bewegungswerte ergeben `unsupported`, unbekannte Felder und die Abfrage der Schnurlänge ohne Angelhaken `bad_argument`, fehlende Entitäten `stale_handle`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2776,3 +2776,183 @@ int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const 
 | `flags` | `u32` | Bits aus `LiveExplodeFlag`. Jedes andere Bit ergibt `bad_argument`. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## live_score_triggerable
+
+Prüft, ob der Inhaber `/trigger` verwenden kann. Gibt bei fehlendem oder gesperrtem Punktestand oder einem anderen Kriterium false zurück. Fehlt das Ziel, wird `not_found` zurückgegeben. Ist der Name des Inhabers leer oder zu lang zum Senden oder Speichern, wird `bad_argument` zurückgegeben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `holder` | `str` | Ein Spielername oder ein anderer Inhaber eines Punktestands. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_score_set_triggerable
+
+Gibt true zurück, wenn sich dadurch ändert, ob der Inhaber `/trigger` verwenden kann. Freigeben legt einen fehlenden Punktestand mit 0 an, Sperren bewirkt dann nichts. Gibt bei einem anderen Kriterium als `trigger` den Fehler `conflict` zurück, bei fehlendem Ziel `not_found` und bei einem leeren oder zum Senden oder Speichern zu langen Inhabernamen `bad_argument`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `holder` | `str` | Ein Spielername oder ein anderer Inhaber eines Punktestands. |
+| `triggerable` | `bool` | Mit true ist `/trigger` einmal erlaubt, mit false wird der Punktestand gesperrt. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_player_stack_cooldown
+
+Liest oder ändert die Abklingzeit des Spielers für die vom Stapel verwendete Gruppe.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `stack` | `bytes` | Ein nicht leerer Stapel aus der Live-Instanz. `bad_argument`, wenn er leer oder ungültig ist. |
+| `ticks` | `i32` | Ticks ab jetzt, 0 zum Aufheben oder -1 zum Lesen. `bad_argument`, wenn das Ende außerhalb des Bereichs der Uhr liegt. |
+
+Gibt die Anzahl zurück. Vor dem Aufruf verbleibende Ticks.
+
+## live_environment
+
+Liest die Regeln der Dimension bei aktueller Zeit und Wetterlage, bevor das Biom sie ändert.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+
+Ergebnis: `bytes`. Ein NBT-Verbund mit Flags als Bytes und Wahrscheinlichkeiten als Fließkommazahlen. `infiniburn` ist der optionale Name eines Blocktags. Die beiden Bettregeln beschreiben die Bedingungen für Schlaf, Wiedereinstiegspunkt und Zerstörung. Flags: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Wahrscheinlichkeiten: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Bettregeln: `bed_rule`, `straw_bed_rule`, jeweils ein Verbund mit den Zeichenketten `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) und den Bytes `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Spätere Versionen können Schlüssel und Bedingungen hinzufügen. Überspringe daher alle, die du nicht kennst.
+
+## live_environment_at
+
+Bezieht das Biom an diesem Block ein. Ohne vollständigen Chunk ist das Ergebnis `not_found`. Lädt keine Chunks.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Ergebnis: `bytes`. Ein Verbund mit denselben Schlüsseln wie bei `live_environment`.
+
+## live_entity_sounds
+
+Liest auch bei stummgeschalteten Entitäten die Geräusche. Die Abfrage spielt nichts ab, ändert keinen Zustand und zieht keine Zufallszahlen. `ambient` richtet sich nach dem aktuellen Zustand und liefert bei einer Zufallsauswahl den üblichen Laut.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine aktive Entität. |
+| `damage` | `str` | Schadensart für das Verletzungsgeräusch des Spielers und die Prüfung der Wolfsrüstung. Eine unbekannte Art ergibt `not_found`. |
+
+Ergebnis: `bytes`. Ein NBT-Compound enthält immer `source` (Int, ein Wert aus `SoundSource`), `step_from_block` (Byte, 0 oder 1) und die Geräusch-IDs `swim`, `splash`, `fast_splash` (String). Weitere mögliche IDs vom Typ String sind `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Nicht verfügbare oder abgeschaltete Geräusche fehlen. Fehlt `step`, bestimmt bei 1 der Block unter den Füßen das Geräusch. Bei 0 gibt es kein gewöhnliches Schrittgeräusch. Nur Mobs haben `volume` (Float) und `ambient_interval` (Int, in Ticks). Eine Schaufensterpuppe hat beides nicht. Ignoriere unbekannte Schlüssel, die später hinzukommen.
+
+## live_clip_hits
+
+Durchläuft die Zellen in der Reihenfolge von `live_clip` mit den ursprünglichen Endpunkten, höchstens 4096 Blöcke je Achse. Trifft die Strecke in einer Zelle Block und Flüssigkeit, kommen beide Treffer zurück, der nähere zuerst. Bei genau gleichem Abstand kommt der Block zuerst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Der Startpunkt. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Der Endpunkt. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Welche Form jedes Blocks zählt. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Welche Flüssigkeiten zählen. |
+
+Ergebnis: [`layouts:LiveRayHit`](types.md#liverayhit). Ein `LiveRayHit` je Treffer. Ohne Flüssigkeiten bleiben nur Blocktreffer. Ohne Treffer oder bei einer Strecke der Länge null bleibt die Liste leer.
+
+## live_entity_weapon
+
+Liest den Angriffsstapel zum Zeitpunkt des Live-Aufrufs einschließlich früherer Live-Änderungen. Ist die Entität einem anderen Thread zugewiesen, liefert der Aufruf `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine Entität in einer beliebigen geladenen Welt. |
+
+Ergebnis: `bytes`. Derselbe Verbund und dieselbe Größenbegrenzung wie bei `entity_weapon`. Zum Lesen dient `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Ändert eine Statistik sofort, ohne Punkte zu vergeben oder ein Ziel zurückzusetzen. Berücksichtigt ausstehende Änderungen. Liefert `conflict` bei abweichendem Zählerstand oder mehrdeutigem Schlüssel, `not_found` bei unbekannter Statistik und `bad_argument` bei ungültiger Änderung oder einem Ergebnis außerhalb von 0 bis 2147483647.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `kind` | `str` | Der Typ der Statistik, `minecraft:custom` oder `minecraft:used` zum Beispiel. |
+| `name` | `str` | Was gezählt wird. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | Die gewünschte Änderung. |
+| `amount` | `i32` | Der neue Zählerstand oder der zu addierende oder abzuziehende Betrag. |
+| `expected` | `i32` | Der erwartete Zählerstand oder -1, um den Vergleich auszulassen. |
+
+Gibt die Anzahl zurück. Der neue Zählerstand.

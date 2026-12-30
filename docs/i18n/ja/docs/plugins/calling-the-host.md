@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | ワールド作成からのティック数（バニラのゲーム内時間）。 | ワールド生成ワーカーでは `unsupported`。 |
 | `server_now_millis` | Unix エポックからのミリ秒。ティックの開始時に 1 回読み取って記録するため、そのティック内のすべての呼び出し元が同じ時刻を得ます。ワールド生成では使えません。 | |
 | `server_players` | ティック開始時点でオンラインの各プレイヤーの `PlayerInfo`。順序は固定です。ワールド生成では使えません。 | 読み込み中など、ホストにプレイヤーディレクトリがない場合は `wrong_phase`。 |
-| `server_broadcast` | コンソールとオンラインの全プレイヤー、または指定されたパーミッションを持つプレイヤーにシステムメッセージを送信します。region と global スコープでのみ使えます。 | バイト列がテキストコンポーネントでないか、メッセージが 1 MiB を超えるか、パーミッションが有効なノードでなければ `bad_argument`。呼び出しがエフェクトバイトを使い切ると `budget_exceeded`。 |
+| `server_broadcast` | オンラインの全プレイヤー、または指定の権限を持つプレイヤー宛てのシステムメッセージをキューに入れます。既定ではコンソールにも送信します。region、global、server スコープで使えます。 | バイト列がテキストコンポーネントでないか、メッセージが 1 MiB を超えるか、パーミッションが有効なノードでなければ `bad_argument`。呼び出しがエフェクトバイトを使い切ると `budget_exceeded`。`plugin_broadcast` の処理中はハンドラーが呼び出したサービス内でも `denied`。 |
 | `server_protocol` | サーバーが使うプロトコルバージョン。 | |
 | `server_game_version` | `26.4.1` などの Minecraft バージョン。 | |
 | `server_plugins` | 有効なプラグインを読み込み順に 1 行 1 組の `id version` で返します。ビルドメタデータは省きます。ワールド生成中は使えません。`messaging` が必要です。 | 1 MiB を超えると `budget_exceeded`。 |
@@ -161,7 +161,31 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `world_uuid` | ワールド自身の UUID。再起動後も変わりません。ワールドのフォルダーに Bukkit の `uid.dat` があればその値です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。`stale_handle` |
 | `player_op_level` | UUID で調べたオペレーターレベル。オンラインでなくても使え、それ以外の人は 0 です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
 | `player_sound`、`world_sound` | `/playsound` と同じ名前の書き方で、`SOUND_CATEGORY_*` のスライダーを指定して音を鳴らします。リージョンスコープでも使えます。 | ID でない名前や未知のスライダーには `bad_argument`。 |
+| `player_sound_with`、`world_sound_with` | 対応するサウンド呼び出しの末尾に `SoundOptions` を追加します。`RegionCtx`、`ServerCtx`、`LiveCtx` で使えます。 | フラグ、範囲、未使用フィールドの値が無効な場合は `bad_argument`。 |
 | `permission_check_default` | `permission_check` と同じですが、どのプラグインも登録していないノードには呼び出し側の既定値を使います。リージョンとグローバルのスコープでも使えます。 | プレイヤーのものでないハンドルは `bad_handle`。サーバーが知らないプレイヤーは `stale_handle`。6 を超える既定値は `bad_argument`。パーミッションプロバイダー自身のチェック内では `denied`。 |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players`、`level-name`。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
+| `network_servers` | このサーバーが属する[ネットワーク](../guide/network.md)のサーバーの NBT リスト。このサーバー自身も含みます。SDK の `servers(ctx)` で読めます。ネットワークに属さないサーバーでは空です。リージョンとグローバルのスコープでも使えます。 | ロード中は `wrong_phase`。 |
+
+## 位置を指定したサウンド {#positional-sounds}
+
+`RegionCtx` または `ServerCtx` で `calcite.sounds.SoundEvent` を使います。`play_to` はサーバー側で距離を判定せず、指定したプレイヤーだけに試聴用の音を送ります。`at` はそのプレイヤーのワールド内の位置です。`play_at` は `world` 内で音源から 24 ブロック未満の距離にいるプレイヤーに鐘の音を送ります。範囲は音を送る相手を決めます。クライアントは、パックが別の `attenuation_distance` を指定していなければ、`16 × max(1, volume)` ブロックかけて音を小さくします。そのため、この距離でも聞こえるように鐘の音量を 1.5 にしています。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
+    }
+}
+```
+
+`SoundEvent.Named` と範囲を固定していないインラインサウンドの半径は `16 × max(1, volume)` ブロックです。プラグインが範囲を指定して登録した音には、その範囲を使います。`SoundEvent.Inline` を使うと、組み込みの音でも半径を固定できます。音量とピッチの既定値は 1 です。ゼロを含む `i64` のシードを指定すると、ワールドの乱数を消費せずにクライアントが同じバリエーションを選べます。省略するとサーバーが音ごとに乱数を一つ取得します。
+
+直接呼び出す場合は `SoundOptions.flags`（`u32`）に `SoundFlag` のビットを組み合わせます。`seed` を指定する場合は `1`、音をインラインで定義する場合は `2`、`range` をブロック単位で固定する場合は `4` を設定します。距離は有限で非負の `f32` です。`4` には `2` も必要です。未使用のフィールドとビットはゼロにします。
 
 シグネチャ、スコープ、レイアウトはリファレンス（英語）にあります：[コア](../../../../../docs/plugins/api/core.md)、[サーバー、時間、乱数](../../../../../docs/plugins/api/server.md)、[名前空間付き ID](../../../../../docs/plugins/api/id.md)、[テキスト](../../../../../docs/plugins/api/text.md)。

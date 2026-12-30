@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Ticks desde a criação do mundo, o tempo de jogo do vanilla. | `unsupported` nas threads de trabalho de worldgen. |
 | `server_now_millis` | Milissegundos desde a época Unix, lidos uma vez no início do tick e gravados, para que todas as chamadas no tick vejam o mesmo horário. Não disponível em worldgen. | |
 | `server_players` | Um `PlayerInfo` para cada jogador online no início do tick, em uma ordem fixa. Não disponível em worldgen. | `wrong_phase` onde o host não tem diretório de jogadores, como durante o carregamento. |
-| `server_broadcast` | Envia uma mensagem do sistema ao console e a todos os jogadores online, ou apenas aos que têm a permissão. Só nos escopos region e global. | `bad_argument` se os bytes não forem um componente de texto, a mensagem tiver mais de 1 MiB ou a permissão não for um nó válido. `budget_exceeded` quando a chamada esgota os bytes de efeito. |
+| `server_broadcast` | Coloca na fila uma mensagem do sistema para todos os jogadores online ou apenas para os que têm uma permissão. Por padrão, o console recebe uma cópia. Disponível nos escopos region, global e server. | `bad_argument` se os bytes não forem um componente de texto, a mensagem tiver mais de 1 MiB ou a permissão não for um nó válido. `budget_exceeded` quando a chamada esgota os bytes de efeito. `denied` durante `plugin_broadcast`, inclusive nos serviços chamados pelos manipuladores do evento. |
 | `server_protocol` | A versão de protocolo que o servidor usa. | |
 | `server_game_version` | A versão do Minecraft, como `26.4.1`. | |
 | `server_plugins` | Os plugins ativos na ordem de carregamento, um par `id version` por linha, sem metadados de compilação. Fora da geração do mundo. Exige `messaging`. | `budget_exceeded` acima de 1 MiB. |
@@ -161,7 +161,31 @@ Uma chamada vê as próprias mudanças na hora: jogadores e entidades onde ela o
 | `world_uuid` | O UUID próprio de um mundo, o mesmo depois de reiniciar. Vem do `uid.dat` do Bukkit na pasta do mundo, quando existe. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. `stale_handle` |
 | `player_op_level` | O nível de um operador pelo UUID, online ou não, e 0 para qualquer outro. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
 | `player_sound`, `world_sound` | Tocam um som com o nome usado em `/playsound`, em um controle `SOUND_CATEGORY_*`. Também no escopo de região. | `bad_argument` para um nome que não é um ID ou um controle desconhecido. |
+| `player_sound_with`, `world_sound_with` | Acrescentam `SoundOptions` ao final da chamada de som correspondente. Disponíveis em `RegionCtx`, `ServerCtx` e `LiveCtx`. | `bad_argument` se os valores das flags, do alcance ou dos campos não utilizados forem inválidos. |
 | `permission_check_default` | `permission_check`, com o padrão de quem chama para um nó que nenhum plugin registrou. Também nos escopos de região e global. | `bad_handle` para um handle que não é de jogador. `stale_handle` para um jogador que o servidor não conhece. `bad_argument` para um padrão acima de 6. `denied` dentro da própria verificação de um provedor de permissões. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` e `level-name`. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+| `network_servers` | Os servidores da [rede](../guide/network.md) de que este faz parte, incluindo ele mesmo, como uma lista NBT. `servers(ctx)` do SDK a lê. Vazia para um servidor que não está em uma rede. Também nos escopos de região e global. | `wrong_phase` durante o carregamento. |
+
+## Sons posicionais {#positional-sounds}
+
+Use `calcite.sounds.SoundEvent` em `RegionCtx` ou `ServerCtx`. `play_to` envia a prévia a um jogador na posição `at` do mundo dele, sem que o servidor verifique a distância. `play_at` envia o som do sino aos jogadores de `world` que estejam a menos de 24 blocos. O alcance decide quem recebe o som. Depois, o cliente o atenua ao longo de `16 × max(1, volume)` blocos, a menos que o pacote defina outra `attenuation_distance`. Por isso o sino tem volume 1,5: assim ele é ouvido a essa distância.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
+    }
+}
+```
+
+O raio de `SoundEvent.Named` e dos sons definidos diretamente sem alcance fixo é de `16 × max(1, volume)` blocos. Um som que o seu plugin registrou com um alcance usa esse alcance. `SoundEvent.Inline` permite fixar o raio até para sons integrados. O volume e o tom têm valor padrão 1. Uma semente `i64` explícita, inclusive zero, permite ao cliente repetir uma variante sem consumir números aleatórios do mundo. Se você omitir a semente, o servidor sorteia um número por som.
+
+Nas chamadas diretas, combine os bits de `SoundFlag` em `SoundOptions.flags` (`u32`). Ative `1` para indicar `seed`, `2` para um som definido diretamente e `4` para fixar `range` em blocos (um `f32` finito e não negativo). O bit `4` exige `2`. Deixe em zero os campos e bits não utilizados.
 
 Assinaturas, escopos e layouts estão na referência (em inglês): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tempo e aleatoriedade](../../../../../docs/plugins/api/server.md), [IDs com namespace](../../../../../docs/plugins/api/id.md) e [Texto](../../../../../docs/plugins/api/text.md).

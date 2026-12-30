@@ -492,13 +492,52 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 
 Returns 0 on success.
 
+## entity_damage_with
+
+Queues one hit with a source and a plugin's data. The server determines the damage rules. The hit still lands if `direct` or `attacker` is gone by then, such as a snowball after its own hit.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity to hurt. |
+| `amount` | `f32` | Finite damage of at least zero, before armor. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Only flag 512 for an origin is accepted. An attacker needs a direct entity. Neither can be a player or an owned animal. |
+| `context` | `bytes` | A network NBT compound up to 4096 bytes. The decoder has a 16384 byte quota. Empty bytes count as an empty compound. |
+
+Returns 0 on success.
+
+## entity_weapon
+
+Reads the current attack stack. Other entity types return `bad_argument`. A restricted view can return `unsupported` or `wrong_phase`. A reply over 1 MiB returns `budget_exceeded`. Returns `conflict` if another worker owns the entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | An entity in this region or a loaded entity with `whole_world`. |
+
+Result: `bytes`. An unnamed NBT compound with a `source` string (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` or `ice_ball`) and an optional `item` stack. `AttackWeapon.read` checks the stack.
+
 ## entities_in_box_filtered
 
 Read the same positions in the same order as `entities_in_box`, keeping only entities that pass a registered filter. This tests the snapshots themselves.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.124 | region, server, live | none | `core` | version-resilient |
+| 539 | 1.154 | region, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);

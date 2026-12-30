@@ -492,13 +492,52 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 
 Returnerar 0 vid framgång.
 
+## entity_damage_with
+
+Köar en träff med källa och data från en plugin. Servern bestämmer skadereglerna. Träffen räknas även om `direct` eller `attacker` är borta då, som en snöboll efter sin egen träff.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten som tar skada. |
+| `amount` | `f32` | Ändlig skada på minst noll före rustning. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Endast flagga 512 för en position tillåts. En angripare kräver en direkt entitet. Ingen av dem får vara en spelare eller ett djur med ägare. |
+| `context` | `bytes` | En sammansatt NBT-tagg i nätverksformat på högst 4096 byte. Avkodaren har en kvot på 16384 byte. Tomma byte räknas som en tom sammansatt tagg. |
+
+Returnerar 0 vid framgång.
+
+## entity_weapon
+
+Läser föremålsstapeln för den aktuella attacken. Andra entitetstyper ger `bad_argument`. En begränsad vy kan ge `unsupported` eller `wrong_phase`. Svar över 1 MiB ger `budget_exceeded`. Anropet ger `conflict` om en annan tråd har hand om entiteten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En entitet i regionen eller, med `whole_world`, valfri inläst entitet. |
+
+Resultat: `bytes`. En namnlös sammansatt NBT-tagg med strängen `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` eller `ice_ball`) och den valfria stapeln `item`. `AttackWeapon.read` kontrollerar stapeln.
+
 ## entities_in_box_filtered
 
 Läser samma positioner i samma ordning som `entities_in_box` och behåller bara entiteter som matchar ett registrerat filter. Filtret använder själva ögonblicksbilderna.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 504 | 1.124 | region, server, live | ingen | `core` | versionstålig |
+| 539 | 1.154 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);

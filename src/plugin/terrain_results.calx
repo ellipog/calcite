@@ -30,6 +30,8 @@ pub struct TerrainReply {
     pub owner: usize
     pub epoch: u64
     pub input: List<u8>
+    /// The chunks it reports as ready. Their tickets stay until it's delivered.
+    pub ready: List<TerrainRequest> = []
     pub retry: u32? = none
 }
 
@@ -39,6 +41,17 @@ pub struct TerrainReceipts {
     open: Map<(usize, u64), usize> = Map<(usize, u64), usize>()
     waiting: List<Pending> = []
     pub ready: Deque<TerrainReply> = Deque<TerrainReply>()
+}
+
+/// How long a ready chunk stays after a batch's answer, and how many ticks waiting for answers can
+/// add to one ticket. A batch waits up to 101 checks for its slowest chunk, so 200 covers its delivery too.
+const AFTER_ANSWER: u64 = 20
+const MOST_KEPT: u64 = 200
+
+/// The ticks left and the ticks added so far of a ticket whose chunk an undelivered answer calls ready.
+pub fn keep_for_answer(left: u64, kept: u64) -> (u64, u64) {
+    if left > AFTER_ANSWER or kept >= MOST_KEPT { return (left, kept) }
+    return (AFTER_ANSWER + 1, kept + 1)
 }
 
 fn result(batch: Pending) -> List<u8> {
@@ -100,6 +113,20 @@ impl TerrainReceipts {
         return targets
     }
 
+    /// The chunks an answer that isn't delivered yet calls ready.
+    pub fn held(self) -> Set<TerrainRequest> {
+        var chunks = Set<TerrainRequest>()
+        for batch in self.waiting {
+            for row in batch.rows {
+                if row.progress == TerrainProgress.Ready { chunks.insert(row.target) }
+            }
+        }
+        for reply in self.ready {
+            for target in reply.ready { chunks.insert(target) }
+        }
+        return chunks
+    }
+
     pub fn settle(mut self, tick: i64, targets: Map<TerrainRequest, TerrainProgress>) {
         for batch in mut self.waiting {
             var complete = true
@@ -109,7 +136,11 @@ impl TerrainReceipts {
                 if row.progress == TerrainProgress.Waiting { complete = false } else { row.tick = tick }
             }
             if complete {
-                self.ready.push_last(TerrainReply { owner: batch.owner, epoch: batch.epoch, input: result(batch) })
+                var ready = List<TerrainRequest>()
+                for row in batch.rows {
+                    if row.progress == TerrainProgress.Ready { ready.push(row.target) }
+                }
+                self.ready.push_last(TerrainReply { owner: batch.owner, epoch: batch.epoch, input: result(batch), ready })
                 batch.complete = true
             }
         }
@@ -136,6 +167,23 @@ impl TerrainReceipts {
 }
 
 @test
+fn a_ticket_is_kept_for_an_answer_up_to_a_limit() {
+    assert(keep_for_answer(100, 0) == (100, 0) and keep_for_answer(21, 0) == (21, 0))
+    assert(keep_for_answer(20, 0) == (21, 1) and keep_for_answer(1, 7) == (21, 8))
+    var left = 1u64
+    var kept = 0u64
+    var ticks = 0
+    loop {
+        let (now, sum) = keep_for_answer(left, kept)
+        kept = sum
+        ticks += 1
+        if now <= 1 { break }
+        left = now - 1
+    }
+    assert(kept == MOST_KEPT and ticks == 220, "{kept} {ticks}")
+}
+
+@test
 fn terrain_receipts_freeze_each_chunk_once() {
     var q = TerrainReceipts {}
     let here = TerrainRequest { world: 44, cx: 0, cz: 0 }
@@ -149,7 +197,10 @@ fn terrain_receipts_freeze_each_chunk_once() {
     first.insert(far, TerrainProgress.Waiting)
     first.insert(gone, TerrainProgress.Waiting)
     q.settle(30, first)
+    // Both answers name `here`: the one on its way out and the one that waits for the rest.
+    assert(q.held().len() == 1 and q.held().contains(here))
     let early = q.ready.pop_first()!
+    assert(early.ready == [here] and q.held().contains(here))
     assert(early.owner == 1 and q.ready.is_empty())
     q.done(1, 1)
     var last = q.destinations()
@@ -157,7 +208,9 @@ fn terrain_receipts_freeze_each_chunk_once() {
     last.insert(far, TerrainProgress.Expired)
     // The world closed before the remaining row could be sampled.
     q.settle(39, last)
+    assert(q.held().len() == 1)
     let reply = q.ready.pop_first()!
+    assert(reply.ready == [here, here] and q.held().is_empty())
     var at = 0usize
     var quota = Accounter.new(65536, 32)
     let Tag.Compound(event) = read_any(reply.input, mut at, mut quota)! else panic("missing event")

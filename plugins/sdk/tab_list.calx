@@ -1,0 +1,177 @@
+/// Per-viewer tab lists for `virtual_create` and `virtual_update` with
+/// `VIRTUAL_KIND_TAB_LIST`. Show the object to each viewer with `virtual_show`.
+module tab_list
+
+import calcite.{AbiError, STATUS_BAD_ARGUMENT, Uuid}
+import item_nbt.{item_size}
+import kit.{one_tag, to_bytes}
+import pack_entries.{tag_component}
+import std.nbt.{Tag}
+import std.uuid.{Uuid as TextUuid}
+
+const MAX_SPEC: usize = 262144
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+fn fields(mode: str) -> LinkedMap<String, Tag> {
+    var out = LinkedMap<String, Tag>()
+    out.insert("mode", Tag.String(String(mode)))
+    return out
+}
+
+// HUD text allows 32 nested containers. Mixed lists can put another compound
+// around a value on the wire, as can a compound with just the empty key.
+fn check_depth(tag: Tag, left: i32) ! AbiError {
+    match tag {
+        Tag.Compound(parts) => {
+            if left == 0 { fail invalid() }
+            for (_, child) in parts { try check_depth(child, left - 1) }
+        },
+        Tag.List(items) => {
+            if left == 0 { fail invalid() }
+            if items.is_empty() { return }
+            let first = items[0].id()
+            let mixed = items.any(|item| item.id() != first)
+            for child in items {
+                let wrapped = if let Tag.Compound(m) = child { m.len() == 1 and m.contains("") } else { mixed }
+                let cost = if wrapped { 2 } else { 1 }
+                if left < cost { fail invalid() }
+                try check_depth(child, left - cost)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn text(value: Tag) -> Tag ! AbiError {
+    try check_depth(value, 32)
+    return try tag_component(value)
+}
+
+// The host also validates the merged fields and the contents of each component.
+fn encode(parts: own LinkedMap<String, Tag>) -> List<u8> ! AbiError {
+    let tag = Tag.Compound(parts)
+    if (try item_size(tag)) > MAX_SPEC { fail invalid() }
+    return to_bytes(tag)
+}
+
+/// A virtual entry. Set its label on creation. An update keeps omitted fields.
+pub struct TabEntry {
+    /// A literal string or a text component.
+    pub label: Tag? = none
+    /// Latency in milliseconds, zero by default.
+    pub latency: i32? = none
+    /// Higher numbers come first, zero by default.
+    pub order: i32? = none
+}
+
+impl TabEntry {
+    pub fn named(label: String) -> TabEntry {
+        return TabEntry { label: some(Tag.String(label.copy())) }
+    }
+
+    pub fn spec(self) -> List<u8> ! AbiError {
+        var out = fields("entry")
+        if let n = self.latency {
+            if n < 0 { fail invalid() }
+            out.insert("latency", Tag.Int(n))
+        }
+        if let n = self.order {
+            if n < 0 { fail invalid() }
+            out.insert("order", Tag.Int(n))
+        }
+        if let label = self.label { out.insert("label", try text(label)) }
+        return try encode(out)
+    }
+}
+
+/// The highest visible handle supplies both fields. An update keeps omitted
+/// fields. Set either field to `some(Tag.String(""))` to clear it.
+pub struct TabHeader {
+    pub header: Tag? = none
+    pub footer: Tag? = none
+}
+
+impl TabHeader {
+    pub fn spec(self) -> List<u8> ! AbiError {
+        var out = fields("header_footer")
+        if let header = self.header { out.insert("header", try text(header)) }
+        if let footer = self.footer { out.insert("footer", try text(footer)) }
+        return try encode(out)
+    }
+}
+
+/// Hide up to 64 distinct players from a viewer's tab list. An update replaces
+/// this object's entire list. A player stays hidden until the last hide ends.
+pub struct HiddenPlayers {
+    pub players: List<Uuid> = []
+}
+
+impl HiddenPlayers {
+    pub fn spec(self) -> List<u8> ! AbiError {
+        if self.players.len() > 64 { fail invalid() }
+        var seen = Set<String>()
+        var players = List<Tag>()
+        for player in self.players {
+            let id = TextUuid.new(player.most, player.least)
+            let name = "{id}"
+            if seen.contains(name) { fail invalid() }
+            seen.insert(name.copy())
+            players.push(Tag.String(name))
+        }
+        var out = fields("hidden_players")
+        out.insert("players", Tag.List(players))
+        return try encode(out)
+    }
+}
+
+@test
+fn updates_keep_omitted_fields() {
+    let entry = one_tag(TabEntry.named("Away").spec()!)!
+    assert(entry.get("mode") == some(Tag.String("entry")) and entry.get("label") == some(Tag.String("Away")))
+    assert(entry.get("latency") == none and entry.get("order") == none)
+    let patch = TabEntry { latency: some(0), order: some(i32.MAX) }
+    let changed = one_tag(patch.spec()!)!
+    assert(changed.get("label") == none and changed.get("latency") == some(Tag.Int(0)))
+    assert(changed.get("order") == some(Tag.Int(i32.MAX)))
+    let clear = TabHeader { footer: some(Tag.String("")) }
+    let header = one_tag(clear.spec()!)!
+    assert(header.get("mode") == some(Tag.String("header_footer")))
+    assert(header.get("header") == none and header.get("footer") == some(Tag.String("")))
+}
+
+@test
+fn tab_fields_reject_invalid_values() {
+    for entry in [TabEntry { latency: some(-1) }, TabEntry { order: some(-1) }, TabEntry { label: some(Tag.Int(1)) }] {
+        let err(e) = entry.spec() else panic("accepted an invalid tab entry")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    var label = Tag.String("x")
+    for _ in 0..32 { label = Tag.List([label]) }
+    let at_limit = TabEntry { label: some(label.copy()) }
+    _ = at_limit.spec()!
+    let too_deep = TabHeader { header: some(Tag.List([label])) }
+    let err(e) = too_deep.spec() else panic("accepted 33 nested lists")
+    assert(e.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn hidden_players_replace_the_list() {
+    var hidden = HiddenPlayers {}
+    let empty = one_tag(hidden.spec()!)!
+    assert(empty.get("mode") == some(Tag.String("hidden_players")))
+    assert(empty.get("players") == some(Tag.List([])))
+    let id = Uuid { most: 0x0011223344556677u64, least: 0x8899aabbccddeeffu64 }
+    hidden.players = [id]
+    let one = one_tag(hidden.spec()!)!
+    assert(one.get("players") == some(Tag.List([Tag.String("00112233-4455-6677-8899-aabbccddeeff")])))
+    hidden.players.push(id)
+    let err(duplicate) = hidden.spec() else panic("accepted a duplicate player")
+    assert(duplicate.code == STATUS_BAD_ARGUMENT)
+    hidden.players.clear()
+    for i in 0..64 { hidden.players.push(Uuid { least: u64.wrap(i) }) }
+    _ = hidden.spec()!
+    hidden.players.push(id)
+    let err(many) = hidden.spec() else panic("accepted 65 players")
+    assert(many.code == STATUS_BAD_ARGUMENT)
+}

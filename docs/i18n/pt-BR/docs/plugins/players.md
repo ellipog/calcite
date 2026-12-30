@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Cada resultado de `next()` tem um mundo, X e Z. `key()` grava X nos 32 bits inferiores e Z nos superiores. Use `rewind()` para voltar ao começo. Devolve `stale_handle` para um jogador que saiu ou que morreu e não está em nenhum mundo, `out_of_region` para um em outra região, `wrong_phase` enquanto o cliente é reconfigurado ou o jogador muda de mundo, `not_found` enquanto a visão fica oculta durante a gravação ou reprodução, e `unsupported` em uma chamada que não alcança a conexão.
 
+## Livro de receitas {#recipe-book}
+
+Use `RecipeBook.read(ctx, player)` em uma chamada de região, de servidor ou ao vivo que possa ler a entidade do jogador. A função lê a tag composta inteira de uma vez, com o limite de 1 MiB de `entity_nbt_read`. Se já tiver a tag, use `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Se `recipeBook` estiver ausente, o resultado será `none`. Um livro vazio tem dois conjuntos vazios. `known` contém as receitas que o jogador aprendeu e `highlighted` as que ainda estão marcadas para exibição. Cada conjunto preserva a ordem salva dos IDs com namespace. Após uma recarga, ambos podem manter IDs de receitas removidas. Conhecer uma receita não significa que o jogador possa fabricar o item.
+
+Em `crafting`, `furnace`, `blast_furnace` e `smoker`, os campos `open` e `filtering` indicam se a aba está aberta e se o jogador selecionou o filtro de receitas que pode fabricar.
+
 ## Alterar um jogador {#changing-a-player}
 
 | Chamada | Faz | Falha com |
@@ -123,6 +141,7 @@ Cada resultado de `next()` tem um mundo, X e Z. `key()` grava X nos 32 bits infe
 | `player_set_abilities(player, abilities)` | Muda as habilidades e as envia ao cliente. Exige `player_admin`. | `bad_argument` para flags acima de 15, a flag voando sem a flag pode voar, ou uma velocidade fora do intervalo de 0 a 1. |
 | `player_kick(player, reason)` | Desconecta um jogador com um motivo, como o `/kick` faz. A desconexão é enfileirada: quando o manipulador ou callback que fez a chamada retorna, `player_kick` é disparado como no `/kick`, e um cancelamento mantém o jogador aqui. Quem chamou vê o resultado em seu próprio manipulador de `player_kick`. Requer `player_admin`. | `bad_argument` ou `bad_layout` se o motivo não for um componente de texto NBT. `denied` em um manipulador de `"player_kick"` ou `"player_transfer"`. `stale_handle` se o jogador estiver saindo. |
 | `player_transfer(player, server, port)` | Envia o jogador para outro servidor, como `/transfer` faz. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_transfer"` dispara como para `/transfer`, e um cancelamento descarta o envio. Quem chamou vê o resultado no próprio handler de `"player_transfer"`. Precisa de `player_admin`. | `bad_argument` se `server` estiver vazio ou passar de 32767 bytes, ou se a porta não estiver entre 1 e 65535. `denied` dentro de um handler de `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
+| `player_change_server(player, server)` | Envia o jogador para outro servidor da [rede](../guide/network.md), pelo ID no `network.toml`, na conexão que ele já tem. O envio fica na fila: quando o handler ou callback que fez a chamada retorna, `"player_change_server"` dispara, e um cancelamento descarta o envio. O jogador continua jogando aqui até que o outro servidor tenha lugar para ele. Se não houver, ele fica e o chat diz o motivo. Precisa de `player_admin`. | `not_found` para um servidor que não está na rede. `bad_argument` para este servidor. `denied` dentro de um handler de `"player_change_server"` ou `"player_transfer"`. `stale_handle` para um jogador que está saindo. |
 | `player_connection(player)` | A conexão do jogador, para [payloads personalizados e pacotes brutos](raw-packets.md). Nos handlers de `player_login` e `configuration_start`, também a do jogador do evento, que ainda não está online. | `stale_handle` para um jogador que não está online ou está saindo. |
 | `connection_player(connection)` | O inverso, na thread de rede: o jogador na conexão de que trata a chamada atual, como quem enviou um payload personalizado. | `wrong_phase` fora de uma chamada de rede, ou antes de a conexão estar em jogo. |
 

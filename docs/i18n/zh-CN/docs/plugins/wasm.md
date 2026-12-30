@@ -97,7 +97,7 @@ plugin.wasm
 
 ## 能力 {#capabilities}
 
-WASM 插件在 `plugin.toml` 中申请能力，并按与原生插件相同的规则获得（见 [功能与能力](../../plugins/api/HOST_API.md#features-and-capabilities)）。默认情况下，插件会获得它申请的能力，但 `ore_settings`、`pause_hold` 和 `plugins/capabilities.toml` 中 `deny` 列出的能力除外。设为 `require-trusted-plugins=true` 时，它会获得申请即授予的能力，加上 `plugins/capabilities.toml` 授予的能力。在该模式下，`trusted-plugins` 中的 ID 会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`pause_hold`、`mine_as_player` 和 `protect_mining` 除外，在 WASM 上与原生相同。
+WASM 插件在 `plugin.toml` 中申请能力，并按与原生插件相同的规则获得（见 [功能与能力](../../plugins/api/HOST_API.md#features-and-capabilities)）。默认情况下，插件会获得它申请的能力，但 `ore_settings`、`pause_hold` 和 `plugins/capabilities.toml` 中 `deny` 列出的能力除外。设为 `require-trusted-plugins=true` 时，它会获得申请即授予的能力，加上 `plugins/capabilities.toml` 授予的能力。在该模式下，`trusted-plugins` 中的 ID 会获得它申请的所有能力，`session_op`、`action_audit`、`udp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`broadcast_filter`、`ore_settings`、`pause_hold`、`mine_as_player` 和 `protect_mining` 除外，在 WASM 上与原生相同。
 
 ## Wasmtime {#wasmtime}
 
@@ -108,6 +108,6 @@ WASM 插件在 `plugin.toml` 中申请能力，并按与原生插件相同的规
 - 直接访问系统。`wasm32` 构建会在编译时拒绝 `std.fs`、`std.net`、`std.process`、`std.thread`、`std.http`、`std.sqlite`、`std.c` 以及 Calx 的其他系统模块（见 Calx 的 [WebAssembly 目标](https://calxlang.com/reference/command/#webassembly-wasm32)）。请改用宿主的函数，例如 [数据与配置](data-and-config.md) 和 [异步 I/O](async-io.md)，并遵守相应的能力。
 - 并行运行。`parallel for` 会依次执行每一轮。
 - 导入宿主函数以外的任何东西。除了 Calx 构建自己添加的钩子外，服务器会拒绝从 `calcite_v1` 以外的模块导入的模块。
-- 加载数据包。包中的 `data/` 只会为以原生方式运行的插件加载；设为 `require-trusted-plugins=true` 时，还必须是受信任的插件。
+- 加载数据包。包中的 `data/` 只会为以原生方式运行的插件加载；设为 `require-trusted-plugins=true` 时，还必须是受信任的插件。`data_pack_file` 返回 `unsupported`。
 
 它的运行方式也与原生构建不同：`usize` 是 32 位，`plugin-heap-mb` 限制它每个实例的内存，超出时间预算的调用会在当前位置被停止，调用被停止或发生 panic 时，模块在调用之间保留在内存中的内容会丢失（见[故障](capabilities-and-budgets.md#faults)）。详情见 [配置指南](../guide/configuration.md#plugins)。

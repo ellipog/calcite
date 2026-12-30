@@ -759,24 +759,125 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Returnerar 1 för ja och 0 för nej.
 
-## terrain_request_batch
+## world_game_features
 
-Begär tillfälliga laddningsbiljetter för alla chunkar eller inga. Laddningen kan generera terräng. Prenumerera först på `terrain_result`. Delar biljettgräns med `terrain_request`.
+Listar spelfunktionerna som är aktiverade i en inläst värld.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.124 | region, global, server, live | `world_write` | `core` | versionstålig |
+| 507 | 1.135 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
-int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out);
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: `bytes`. En NBT-lista med funktions-ID:n som strängar. Ordningen kan ändras.
+
+## world_void_damage
+
+Läser regeln med ändringar som köats i det här anropet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: [`layout:WorldVoid`](types.md#worldvoid). Skada från tomrummet för levande varelser i en inläst värld.
+
+## world_set_void_damage
+
+Köar regeln till tickgränsen. Den gäller tills världen läses ur. Negativ skada och icke-ändliga värden ger `bad_argument`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+| `enabled` | `bool` | Om tomrummet ska orsaka skada. |
+| `amount` | `f32` | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
+| `offset` | `f64` | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
+
+Returnerar 0 vid framgång.
+
+## world_sound_with
+
+Som `world_sound` med valfria inställningar. En fast räckvidd, eller den som en plugin registrerade ljudet med, ersätter den volymbaserade radien. Bara spelare med ett avstånd mindre än radien får ljudet, och klienten tonar fortfarande ut det efter volymen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen, den här regionens. |
+| `sound` | `str` | Ljudets ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Reglaget det spelas under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Var. |
+| `volume` | `f32` | Volym, 1 för normal. Över 1 hörs det längre bort. |
+| `pitch` | `f32` | Tonhöjd, 1 för normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända fält till noll. |
+
+Returnerar 0 vid framgång.
+
+## world_clock
+
+Läs en klocka i den här världen, oavsett om den går eller är pausad. Ändringar av tiden som köats i detta anrop ingår. En ogiltig nyckel ger `bad_argument` och en okänd nyckel ger `not_found`. `paused` är klockans egen paus och förblir falskt medan `/tick freeze` håller klockorna stilla. En värld som är borta ger `stale_handle` och en som fortfarande öppnas ger `pending`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `name` | `str` | En nyckel i `world_clock` eller en tom sträng för standardklockan. |
+
+Resultat: `bytes`. En NBT-sammansättning med `name` (sträng), `ticks` (long), `fraction` och inställd `rate` (float) samt byteflaggorna `paused`, `advance_time`, `is_default` och `own_clocks`. Tom om ingen klocka angetts och världen saknar standardklocka.
+
+## terrain_request_batch
+
+Begär tillfälliga laddningsbiljetter för alla chunkar eller inga. Laddningen kan generera terräng. Prenumerera först på `terrain_result`. Delar biljettgräns med `terrain_request`. Gränsen gäller hela servern. En klar chunk förblir inläst tills resultatet har levererats. Om pluginen laddas om försvinner resultatet.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
 ```
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Målvärlden. |
 | `chunks` | `bytes` | Ett till sexton par chunkkoordinater. Varje par är X följt av Z som `i32` i little-endian-ordning från och med -1875000 till och med 1874999. |
+| `flags` | `u32` | 0. Andra bitar ger `bad_argument`. |
 
-Resultat: `i64`. Det positiva nummer som `terrain_request_batch` returnerar.
+Resultat: `i64`. Ett positivt nummer för denna begäran, som även står i dess `terrain_result`.
 
 ## region_owns_chunks
 
@@ -784,7 +885,7 @@ Kontrollerar om anropet råder över en rektangel av chunkar, med båda hörnen.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 503 | 1.124 | region, global, server, live | ingen | `core` | versionstålig |
+| 538 | 1.154 | region, global, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
