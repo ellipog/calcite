@@ -518,6 +518,30 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 
 `read_offers` は抽選順に独立したコピーを返します。各 `TradeItem` の個数は 1～99 です。支払いに指定したコンポーネントは完全に一致する必要があります。コンポーネントを削除できるのは取引結果のみです。`!` で始まるキーに空の複合タグを指定します。`write_offers` は保存する数値を検証し、エンコード後のサイズとデコード時の計上サイズをそれぞれ 1 MiB に制限します。サーバーがアイテムとコンポーネントの名前を検証し、購入者ごとの価格を計算します。
 
+この取引では、エメラルド 4 個で名前とエンチャントの輝きを付けたコンパスを買えます。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+支払いでは、明示的に設定したコンポーネントは、アイテムの既定値と同じ値を指定した場合もすべて照合されます。支払いの条件からそのコンポーネントを外すには `reset` を使います。支払いのアイテムも取引結果も `item.edit(ctx)` で `ItemEdit` に戻せます。支払いにはコンポーネントの削除を指定できません。ルートに `calcite:inactive_enchantments` がある場合や、保存データに余分なフィールドがある場合は変換できません。
+
+`TradeCosts.new()` は空のリストから、`offer.costs()` は既存の取引の支払いから始めます。`add` は 1 件を追加し、`set` はリスト全体を置き換えます。`items()` は順序を保ったコピーを返します。`remove(0)` は先頭の項目を取り除いて返します。`costs.offer(sell)` と `offer.with_costs(costs)` には支払いが 1 件か 2 件必要です。
+
+`offer.adjust_item(ctx, item)` は有効なスタックをコピーし、取引に保存された条件とそのスタックの上限に従って個数だけを変えます。在庫や顧客のデータは変わりません。
+
 保存された補正で最初の支払いを求めるには `offer.adjusted_buy(ctx)` を使います。評判が 10 で村の英雄 I の効果を持つ顧客なら `offer.villager_buy(ctx, 10, some(0))` を使います。効果がなければ最後の引数を省略します。どちらも需要とスタック上限を反映したコピーを返します。2 番目の支払いは変えず、在庫の確認や取引画面の表示も行いません。どちらも取引 1 件を `trade_price` に渡します。
 
 `offer.keep_special_price = true` にすると、顧客が変わったり在庫を補充したりしても `special_price` が維持されます。評判や村の英雄による値引きと割増を無視します。需要によって価格は変動します。需要も無視するには倍率を 0 にします。
