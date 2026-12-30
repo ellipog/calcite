@@ -1,0 +1,630 @@
+/// Tests for a plugin, on a real server with real players. A test is a function that gets a `Game`, a
+/// server of its own with the plugin on it:
+///
+///     import calcite_test.{Game, run_tests}
+///
+///     fn it_greets(g: mut Game) {
+///         var bob = g.player("bob")
+///         bob.hears("Welcome")
+///     }
+///
+///     fn main() { run_tests("..", [("it greets", it_greets)]) }
+///
+/// Each check waits until it's true or 100 of the server's ticks have gone by, unless it's given
+/// another number. One that never comes true fails the test, at the line that made it.
+module calcite_test
+
+import link.{Link, number_at, quoted, rows_at, text_at, whole_at}
+import runs.{ONE, run_all}
+import server.{Plan, ends, key_for, make_ready, plugin_runs, set_up, start}
+import std.env.{args}
+import std.fs.{make_dir_all, read_text, write_text}
+import std.json.{Json}
+import std.path.{join, parent_dir}
+import std.process.{Child}
+
+/// How many of the server's ticks a check waits by default: 5 seconds.
+pub const TICKS: i32 = 100
+// How long what the test did takes to reach a player at most.
+const SEEN_TICKS: i32 = 20
+// How often a walk or a dig is asked for again, which takes up to 30 seconds each time. Digging obsidian by
+// hand takes 250 seconds.
+const WALKS: i32 = 4
+const DIGS: i32 = 10
+/// The most players one server has.
+pub const PLAYERS_MAX: usize = 8
+
+/// Runs the tests of the plugin in the folder `plugin`, from the test's own file, each on a server of
+/// its own and once for each build of the plugin. The program ends with status 1 if one fails.
+pub fn run_tests(plugin: str, tests: List<(str, fn(mut Game))>) {
+    let given = args()
+    if given.len() > 0 and given[0] == ONE {
+        // Started by `run_all` for one test, whose end it reads.
+        let at = usize.parse(given[1])!
+        run_one(Plan { server: given[2].copy(), folder: given[3].copy(), bundle: given[4].copy(), id: given[5].copy(), runtime: given[6].copy(), kept: given[7].copy(), files: given[8].copy() }, tests[at].1)
+        return
+    }
+    run_all(plugin, tests.map(|t| t.0))
+}
+
+fn run_one(p: Plan, test: fn(mut Game)) {
+    let at = set_up(p)
+    let child = match start(p, at) {
+        ok(c) => c,
+        err(why) => panic(why),
+    }
+    var game = Game { plan: p.copy(), link: at.copy(), child: child, players: [] }
+    if let err(why) = make_ready(p, game.child, mut game.link) { game.link.give_up(why) }
+    test(mut game)
+    game.link.step("the test's end")
+    if let err(why) = ends(p, game.child, game.link) { game.link.give_up(why) }
+}
+
+/// The name of a block, item or entity with its namespace.
+fn named(name: String) -> String { return if name.contains(":") { name.copy() } else { "minecraft:{name}" } }
+
+/// A server with the plugin on it. Its world is flat, with grass at y -61, so players stand at y -60.
+/// It's always noon and clear, and no mobs spawn, fire spreads or crops grow unless the test changes that.
+pub struct Game {
+    plan: Plan
+    link: Link
+    child: Child
+    players: List<String>
+    // How much was done. Calx wants `mut` on a test's `g` just when the test changes it.
+    steps: i64 = 0
+}
+
+impl Game {
+    fn step(mut self, what: String) {
+        self.steps += 1
+        self.link.step(what)
+    }
+
+    /// A tool that AI agents have, called with `arguments`, a JSON object. For what has no function here.
+    @track_caller
+    pub fn tool(self, name: str, arguments: String = "\{\}") -> Json {
+        self.link.step("the tool {name} {arguments}")
+        return match self.link.call(name, arguments) {
+            ok(came) => came,
+            err(why) => self.link.give_up(why),
+        }
+    }
+
+    // Runs a command, which has to succeed or, without `works`, to fail, and gives what it said.
+    @track_caller
+    fn runs_command(self, command: String, works: bool) -> String {
+        self.link.step("the command {command}")
+        let came = match self.link.run(command) {
+            ok(c) => c,
+            err(why) => self.link.give_up(why),
+        }
+        let said = text_at(came, "/said")
+        let worked = whole_at(came, "/failed") == 0 and whole_at(came, "/succeeded") > 0
+        if worked and not works { self.link.give_up("the command {command} was to fail, but it worked: {said}") }
+        if works and not worked { self.link.give_up("the command {command} failed: {said}") }
+        return said
+    }
+
+    /// Runs a command as the console would. It has to work.
+    @track_caller
+    pub fn command(mut self, command: String) {
+        self.steps += 1
+        _ = self.runs_command(command, true)
+    }
+
+    /// Runs a command that has to fail.
+    @track_caller
+    pub fn command_fails(mut self, command: String) {
+        self.steps += 1
+        _ = self.runs_command(command, false)
+    }
+
+    /// Runs a command that has to work, and gives what it said.
+    @track_caller
+    pub fn answer(mut self, command: String) -> String {
+        self.steps += 1
+        return self.runs_command(command, true)
+    }
+
+    /// What a command says has to have `text` in it. It's run again until it does.
+    @track_caller
+    pub fn answers(mut self, command: String, text: String, ticks: i32 = TICKS) {
+        self.step("the command {command} is to answer {text}")
+        var wait = self.link.waits(ticks)
+        loop {
+            let said = match self.link.run(command) {
+                ok(came) => text_at(came, "/said"),
+                err(why) => self.link.give_up(why),
+            }
+            if said.contains(text) { return }
+            if not wait.again() { self.link.give_up("the command {command} was to answer {text}, but answered {said}") }
+        }
+    }
+
+    /// Has `ticks` of the server's ticks go by, as fast as they can.
+    @track_caller
+    pub fn runs(mut self, ticks: i32) {
+        self.steps += 1
+        let ran = whole_at(self.tool("run_ticks", #"{"ticks":#{ticks},"sprint":true}"#), "/ran")
+        if ran < i64(ticks) { self.link.give_up("the server was to run {ticks} ticks, but ran {ran}") }
+    }
+
+    /// Waits until `check` is true. `what` says what's waited for, for when it never is.
+    @track_caller
+    pub fn until(mut self, what: String, check: Fn(Game) -> bool, ticks: i32 = TICKS) {
+        self.steps += 1
+        var wait = self.link.waits(ticks)
+        loop {
+            if check(self) { return }
+            if not wait.again() { self.link.give_up("{what} never came true") }
+        }
+    }
+
+    /// The block at a place, such as `minecraft:oak_log[axis=x]`.
+    @track_caller
+    pub fn block(self, x: i32, y: i32, z: i32) -> String {
+        let came = match self.link.call("read_blocks", #"{"x1":#{x},"y1":#{y},"z1":#{z},"x2":#{x},"y2":#{y},"z2":#{z}}"#) {
+            ok(c) => c,
+            err(why) => self.link.give_up("the block at {x} {y} {z}: {why}"),
+        }
+        let rows = rows_at(came, "/rows")
+        return if rows.is_empty() { String("minecraft:air") } else { text_at(rows[0], "/4") }
+    }
+
+    /// The block at a place has to be `block`. Without properties, `oak_log` is any oak log.
+    @track_caller
+    pub fn has_block(mut self, x: i32, y: i32, z: i32, block: String, ticks: i32 = TICKS) {
+        self.step("the block at {x} {y} {z} is to be {block}")
+        let want = named(block)
+        var wait = self.link.waits(ticks)
+        loop {
+            let there = self.block(x, y, z)
+            if there == want or there.starts_with("{want}[") { return }
+            if not wait.again() { self.link.give_up("the block at {x} {y} {z} was to be {want}, but it's {there}") }
+        }
+    }
+
+    /// How many entities of a kind are loaded, in the overworld or in `dimension`.
+    @track_caller
+    pub fn count(self, kind: String, dimension: String = "minecraft:overworld") -> i64 {
+        let came = match self.link.call("list_entities", #"{"dimension":#{quoted(dimension)}}"#) {
+            ok(c) => c,
+            err(why) => self.link.give_up(why),
+        }
+        return ((came.get("counts") ?? Json.Null).get(named(kind)) ?? Json.Null).as_i64() ?? 0
+    }
+
+    /// So many entities of a kind have to be loaded.
+    @track_caller
+    pub fn has_entities(mut self, kind: String, count: i64, ticks: i32 = TICKS) {
+        self.step("there are to be {count} {named(kind)}")
+        var wait = self.link.waits(ticks)
+        loop {
+            let there = self.count(kind)
+            if there == count { return }
+            if not wait.again() { self.link.give_up("there were to be {count} {named(kind)}, but there are {there}") }
+        }
+    }
+
+    /// The server has to print a line with `text` in it, or have printed one since it started.
+    @track_caller
+    pub fn logs(mut self, text: String, ticks: i32 = TICKS) {
+        self.step("the server is to log {text}")
+        var wait = self.link.waits(ticks)
+        loop {
+            if self.link.console().contains(text) { return }
+            if not wait.again() { self.link.give_up("the server never logged {text}") }
+        }
+    }
+
+    /// The text of a file in the server's folder, such as `plugins/shop/config.toml`, or none.
+    pub fn reads(self, path: String) -> String? {
+        let ok(text) = read_text(join(self.plan.folder.copy(), path)) else return none
+        return text
+    }
+
+    /// Writes a file in the server's folder. A plugin reads its settings when it's loaded, so use
+    /// `restarts` or the command `plugin reload` after it.
+    pub fn writes(mut self, path: String, text: String) {
+        self.step("the file {path} is written")
+        let to = join(self.plan.folder.copy(), path)
+        if let folder = parent_dir(to.copy()) { make_dir_all(folder)! }
+        write_text(to, text)!
+    }
+
+    /// Has the server save, stop and start again with the same world. The players are gone after it,
+    /// until they `join` again.
+    @track_caller
+    pub fn restarts(mut self) {
+        self.step("the server restarts")
+        if let err(why) = ends(self.plan, self.child, self.link) { self.link.give_up(why) }
+        match start(self.plan, self.link) {
+            ok(c) => self.child = c,
+            err(why) => self.link.give_up(why),
+        }
+        if let err(why) = plugin_runs(self.plan, self.link) { self.link.give_up(why) }
+    }
+
+    /// A player, who joins. It's a real client's player, no operator, in survival, and is named `AI-` and
+    /// `name`, which is of lowercase letters, digits, `-` and `_`, at most 13.
+    @track_caller
+    pub fn player(mut self, name: String) -> Player {
+        self.step("{name} joins")
+        if name.len() > 13 { self.link.give_up("the player's name {name} is longer than 13") }
+        if self.players.contains(name) { self.link.give_up("there's a player {name} already") }
+        if self.players.len() == PLAYERS_MAX { self.link.give_up("one server has {PLAYERS_MAX} players at most") }
+        let key = match key_for(self.child, self.link, name, "play") {
+            ok(k) => k,
+            err(why) => self.link.give_up(why),
+        }
+        self.players.push(name.copy())
+        let theirs = Link { folder: self.link.folder.copy(), key: key }
+        var p = Player { name: "AI-{name}", link: theirs, game: self.link.copy(), heard: [] }
+        p.enters()
+        return p
+    }
+}
+
+/// A player on the test's server, as `Game.player` gives one.
+pub struct Player {
+    /// Its name in the game, for commands: `AI-bob` for `bob`.
+    pub name: String
+    link: Link
+    // The test's own line, for the time and the end.
+    game: Link
+    // What it heard that no `hears` was given yet.
+    heard: List<String>
+    // As in `Game`.
+    steps: i64 = 0
+}
+
+impl Player {
+    fn step(mut self, what: String) {
+        self.steps += 1
+        self.game.step("{self.name} {what}")
+    }
+
+    // A tool of this player's, again while its world is still loading.
+    fn asks(self, tool: str, arguments: String) -> Json ! String {
+        for _ in 0..200 {
+            match self.link.call(tool, arguments) {
+                ok(came) => return came,
+                err(why) => {
+                    if not why.contains("in a moment") { fail why }
+                    _ = try self.game.time()
+                },
+            }
+        }
+        fail "{self.name}'s world never loaded"
+    }
+
+    /// A tool that AI agents have, called as this player with `arguments`, a JSON object. For what has no
+    /// function here.
+    @track_caller
+    pub fn tool(self, name: str, arguments: String = "\{\}") -> Json {
+        self.game.step("{self.name}: the tool {name} {arguments}")
+        return self.does(name, arguments)
+    }
+
+    @track_caller
+    fn does(self, tool: str, arguments: String) -> Json {
+        return match self.asks(tool, arguments) {
+            ok(came) => came,
+            err(why) => self.game.give_up("{self.name}: {why}"),
+        }
+    }
+
+    // The same for one that says whether it was done, in `done`.
+    @track_caller
+    fn has_to(self, tool: str, arguments: String, done: str, times: i32 = WALKS) {
+        var wait = self.game.waits(SEEN_TICKS)
+        var asked: i32 = 0
+        loop {
+            // What fails was never begun, and what the test did a moment ago may have yet to reach the player.
+            let came = match self.asks(tool, arguments) {
+                ok(c) => c,
+                err(why) => {
+                    if wait.again() { continue }
+                    self.game.give_up("{self.name}: {why}")
+                },
+            }
+            if came.get(String(done)) == some(Json.Bool(true)) { return }
+            let why = text_at(came, "/why")
+            asked += 1
+            // A long one, which goes on when it's asked for again.
+            if not why.contains("Ask again") or asked == times { self.game.give_up("{self.name}: {why}") }
+        }
+    }
+
+    @track_caller
+    fn enters(mut self) {
+        let came = self.does("join_game", String("\{\}"))
+        if came.get("joined") == some(Json.Bool(false)) { self.game.give_up("{self.name} wasn't let in: {text_at(came, "/why")}") }
+        _ = self.does("inventory", String("\{\}"))
+        self.heard = []
+    }
+
+    /// Joins again, after `leaves` or `Game.restarts`.
+    @track_caller
+    pub fn joins(mut self) {
+        self.step("joins again")
+        self.enters()
+    }
+
+    /// Leaves the game.
+    @track_caller
+    pub fn leaves(mut self) {
+        self.step("leaves")
+        _ = self.does("leave_game", String("\{\}"))
+    }
+
+    /// Says something in the chat, or runs a command that starts with a slash.
+    @track_caller
+    pub fn says(mut self, text: String) {
+        self.step("says {text}")
+        _ = self.does("say", #"{"text":#{quoted(text)}}"#)
+    }
+
+    @track_caller
+    fn listens(mut self) {
+        let came = self.does("listen", String("\{\}"))
+        for row in rows_at(came, "/heard") {
+            let by = text_at(row, "/by")
+            self.heard.push(if by.is_empty() { text_at(row, "/text") } else { "<{by}> {text_at(row, "/text")}" })
+        }
+    }
+
+    /// Has to hear a message with `text` in it, in the chat or from the server. What a player says is heard
+    /// as `<AI-amy> hello`. One message does for one `hears`, in whichever order they come.
+    @track_caller
+    pub fn hears(mut self, text: String, ticks: i32 = TICKS) { _ = self.message(text, ticks) }
+
+    /// The whole of a message with `text` in it, which it has to hear as with `hears`.
+    @track_caller
+    pub fn message(mut self, text: String, ticks: i32 = TICKS) -> String {
+        self.step("is to hear {text}")
+        var wait = self.game.waits(ticks)
+        loop {
+            self.listens()
+            if let i = self.heard.position(|h| h.contains(text)) { return self.heard.remove(i) }
+            if not wait.again() {
+                let rest = if self.heard.is_empty() { String("nothing") } else { self.heard.join("\n    ") }
+                self.game.give_up("{self.name} was to hear {text}, but heard:\n    {rest}")
+            }
+        }
+    }
+
+    /// Must not hear a message with `text` in it for so many ticks.
+    @track_caller
+    pub fn doesnt_hear(mut self, text: String, ticks: i32 = 20) {
+        self.step("isn't to hear {text}")
+        var wait = self.game.waits(ticks)
+        loop {
+            self.listens()
+            if let i = self.heard.position(|h| h.contains(text)) { self.game.give_up("{self.name} wasn't to hear {text}, but heard: {self.heard[i]}") }
+            if wait.again() { continue }
+            if wait.stood_still { self.game.give_up("{self.name} wasn't to hear {text} for {ticks} ticks, but the game stands still") }
+            return
+        }
+    }
+
+    /// How many of an item it carries, with what the cursor holds. With a menu open, what it wears and has
+    /// in the off hand doesn't count.
+    @track_caller
+    pub fn count(self, item: String) -> i64 {
+        let all = self.does("inventory", String("\{\}"))
+        let want = named(item)
+        var n: i64 = 0
+        let mine = whole_at(all, "/menu/own_slots")
+        for row in rows_at(all, "/menu/slots") {
+            if whole_at(row, "/slot") >= mine and text_at(row, "/item") == want { n += whole_at(row, "/count") }
+        }
+        for row in rows_at(all, "/slots") {
+            // Slot 0 is what the crafting grid would make.
+            if whole_at(row, "/slot") > 0 and text_at(row, "/item") == want { n += whole_at(row, "/count") }
+        }
+        if text_at(all, "/cursor/item") == want { n += whole_at(all, "/cursor/count") }
+        return n
+    }
+
+    /// Has to carry exactly so many of an item.
+    @track_caller
+    pub fn has(mut self, item: String, count: i64, ticks: i32 = TICKS) {
+        self.step("is to have {count} {named(item)}")
+        var wait = self.game.waits(ticks)
+        loop {
+            let there = self.count(item)
+            if there == count { return }
+            if not wait.again() { self.game.give_up("{self.name} was to have {count} {named(item)}, but has {there}") }
+        }
+    }
+
+    /// Has to have a menu open with `title` in its title.
+    @track_caller
+    pub fn sees_menu(mut self, title: String, ticks: i32 = TICKS) {
+        self.step("is to see the menu {title}")
+        var wait = self.game.waits(ticks)
+        loop {
+            let menu = self.does("inventory", String("\{\}")).get("menu") ?? Json.Null
+            if not menu.is_null() and text_at(menu, "/title").contains(title) { return }
+            if not wait.again() {
+                let there = if menu.is_null() { String("none is open") } else { "{text_at(menu, "/title")} is open" }
+                self.game.give_up("{self.name} was to see the menu {title}, but {there}")
+            }
+        }
+    }
+
+    /// Must have no menu open.
+    @track_caller
+    pub fn sees_no_menu(mut self, ticks: i32 = TICKS) {
+        self.step("is to see no menu")
+        var wait = self.game.waits(ticks)
+        loop {
+            let menu = self.does("inventory", String("\{\}")).get("menu") ?? Json.Null
+            if menu.is_null() { return }
+            if not wait.again() { self.game.give_up("{self.name} was to see no menu, but {text_at(menu, "/title")} is open") }
+        }
+    }
+
+    // The first slot of the menu, or of its own things without one, whose item is or is named `item`.
+    @track_caller
+    fn slot_of(self, item: String) -> i64? {
+        let all = self.does("inventory", String("\{\}"))
+        let want = named(item)
+        let path = if (all.get("menu") ?? Json.Null).is_null() { "/slots" } else { "/menu/slots" }
+        for row in rows_at(all, path) {
+            if text_at(row, "/item") == want or text_at(row, "/name") == item { return some(whole_at(row, "/slot")) }
+        }
+        return none
+    }
+
+    /// Clicks an item in the menu that's open, by its kind or its name. `how` is `left`, `right`, `shift`,
+    /// `double`, `drop` or `drop_all`.
+    @track_caller
+    pub fn clicks(mut self, item: String, how: String = "left", ticks: i32 = TICKS) {
+        self.step("clicks {item}")
+        var wait = self.game.waits(ticks)
+        loop {
+            if let slot = self.slot_of(item) {
+                self.has_to("click_slot", #"{"slot":#{slot},"how":#{quoted(how)}}"#, "done")
+                return
+            }
+            if not wait.again() { self.game.give_up("{self.name} was to click {item}, which isn't there") }
+        }
+    }
+
+    /// Clicks a slot of the menu that's open, by its number from 0.
+    @track_caller
+    pub fn clicks_slot(mut self, slot: i32, how: String = "left") {
+        self.step("clicks slot {slot}")
+        self.has_to("click_slot", #"{"slot":#{slot},"how":#{quoted(how)}}"#, "done")
+    }
+
+    /// Closes the menu that's open.
+    @track_caller
+    pub fn closes_menu(mut self) {
+        self.step("closes the menu")
+        _ = self.does("close_menu", String("\{\}"))
+    }
+
+    /// Takes an item it carries in its hand.
+    @track_caller
+    pub fn holds(mut self, item: String) {
+        self.step("holds {item}")
+        self.has_to_hold(item)
+    }
+
+    @track_caller
+    fn has_to_hold(self, item: String) {
+        var wait = self.game.waits(SEEN_TICKS)
+        var found = self.slot_of(item)
+        // It may have been given a moment ago, and have yet to reach the player.
+        while found == none and wait.again() { found = self.slot_of(item) }
+        let slot = found else self.game.give_up("{self.name} was to hold {item}, but carries none")
+        if slot >= 36 and slot <= 44 {
+            _ = self.does("choose_slot", #"{"slot":#{slot - 36}}"#)
+            return
+        }
+        self.has_to("click_slot", #"{"slot":#{slot},"how":"swap","hotbar":0}"#, "done")
+        _ = self.does("choose_slot", String(#"{"slot":0}"#))
+    }
+
+    /// Where it is.
+    @track_caller
+    pub fn place(self) -> (f64, f64, f64) {
+        let now = self.does("look_around", String(#"{"radius":1}"#))
+        return (number_at(now, "/position/0"), number_at(now, "/position/1"), number_at(now, "/position/2"))
+    }
+
+    /// Its health: 20 is all of it.
+    @track_caller
+    pub fn health(self) -> f64 { return number_at(self.does("look_around", String(#"{"radius":1}"#)), "/health") }
+
+    /// Has to have so much health, to a tenth.
+    @track_caller
+    pub fn has_health(mut self, health: f64, ticks: i32 = TICKS) {
+        self.step("is to have {health} health")
+        var wait = self.game.waits(ticks)
+        loop {
+            let there = self.health()
+            if (there - health).abs() < 0.05 { return }
+            if not wait.again() { self.game.give_up("{self.name} was to have {health} health, but has {there}") }
+        }
+    }
+
+    /// Has to be at a place, at most `within` blocks from it.
+    @track_caller
+    pub fn is_at(mut self, x: f64, y: f64, z: f64, within: f64 = 1.5, ticks: i32 = TICKS) {
+        self.step("is to be at {x} {y} {z}")
+        var wait = self.game.waits(ticks)
+        loop {
+            let (px, py, pz) = self.place()
+            if ((px - x) * (px - x) + (py - y) * (py - y) + (pz - z) * (pz - z)).sqrt() <= within { return }
+            if not wait.again() { self.game.give_up("{self.name} was to be at {x} {y} {z}, but is at {px} {py} {pz}") }
+        }
+    }
+
+    /// Walks to a place, about 100 blocks away at most, until it's within so many blocks of it.
+    @track_caller
+    pub fn goes_to(mut self, x: f64, y: f64, z: f64, within: i32 = 1) {
+        self.step("goes to {x} {y} {z}")
+        self.has_to("go_to", #"{"x":#{x},"y":#{y},"z":#{z},"within":#{within}}"#, "arrived")
+    }
+
+    /// Digs a block within reach, with what it holds and as long as that takes.
+    @track_caller
+    pub fn breaks(mut self, x: i32, y: i32, z: i32) {
+        self.step("breaks the block at {x} {y} {z}")
+        self.has_to("break_block", #"{"x":#{x},"y":#{y},"z":#{z}}"#, "broken", times: DIGS)
+    }
+
+    /// Right-clicks a block within reach with what it holds: opens it, presses it, or places a block
+    /// against its `side`, which is `up`, `down`, `north`, `south`, `west` or `east`.
+    @track_caller
+    pub fn uses(mut self, x: i32, y: i32, z: i32, side: String = "up") {
+        self.step("uses the block at {x} {y} {z}")
+        self.has_to("use_block", #"{"x":#{x},"y":#{y},"z":#{z},"side":#{quoted(side)}}"#, "done")
+    }
+
+    /// Right-clicks with an item it carries, the way it looks: eats, drinks or throws it.
+    @track_caller
+    pub fn uses_item(mut self, item: String) {
+        self.step("uses {item}")
+        self.has_to_hold(item)
+        self.has_to("use_item", String("\{\}"), "done")
+    }
+
+    // Walks up to the nearest entity of a kind that it sees, and gives its number.
+    @track_caller
+    fn walks_up_to(self, kind: String) -> i64 {
+        var wait = self.game.waits(TICKS)
+        loop {
+            // The nearest one is first.
+            for row in rows_at(self.does("look_around", String(#"{"radius":1}"#)), "/entities") {
+                if text_at(row, "/type") != named(kind) { continue }
+                self.has_to("go_to", #"{"x":#{number_at(row, "/at/0")},"y":#{number_at(row, "/at/1")},"z":#{number_at(row, "/at/2")},"within":2}"#, "arrived")
+                return whole_at(row, "/id")
+            }
+            if not wait.again() { self.game.give_up("{self.name} sees no {named(kind)}") }
+        }
+    }
+
+    /// Walks up to the nearest entity of a kind that it sees and right-clicks it.
+    @track_caller
+    pub fn uses_on(mut self, kind: String) {
+        self.step("uses the nearest {kind}")
+        let id = self.walks_up_to(kind)
+        self.has_to("use_item", #"{"entity":#{id}}"#, "done")
+    }
+
+    /// Walks up to the nearest entity of a kind that it sees and hits it so many times, at most 20, or
+    /// until it's gone.
+    @track_caller
+    pub fn attacks(mut self, kind: String, times: i32 = 1) {
+        self.step("attacks the nearest {kind}")
+        let id = self.walks_up_to(kind)
+        let came = self.does("attack", #"{"entity":#{id},"times":#{times}}"#)
+        let why = text_at(came, "/why")
+        if not why.is_empty() { self.game.give_up("{self.name}: {why}") }
+    }
+}
