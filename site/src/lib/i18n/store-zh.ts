@@ -164,6 +164,7 @@ export const STORE_ZH: StoreDict = {
 		pause_hold: '在没有玩家时保持服务器运行',
 		tcp_listen: '打开自己的网络端口，用于网页或供其他程序连接',
 		world_files: '读取所有世界的文件，因此也能读取每个玩家的物品栏、末影箱和位置',
+		server_log: '接收服务器写入日志的每一行，因此也能知道玩家说的话、执行的命令和 IP 地址',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

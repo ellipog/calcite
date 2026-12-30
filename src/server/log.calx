@@ -72,7 +72,27 @@ pub struct Entry {
     pub thrown: String? = none
     pub contained: ContainedReport? = none
     pub replay_check: bool = true
+    /// Whether no plugin is told of it, as one that hears what the log says brought it about, and
+    /// whether plugins alone are, and nobody logs it (CAL-2839).
+    pub untold: bool = false
+    pub only_told: bool = false
 }
+
+/// A line of the log as plugins are told of it (CAL-2839): the message as logs/latest.log has it, but
+/// without the name in brackets that a plugin's line starts with. That's `name`, and the plugin's ID
+/// `plugin`; both are empty for a line of the server's own.
+pub struct ToldLine {
+    pub level: Level
+    pub text: String
+    pub thread: String
+    pub at: Timestamp
+    pub plugin: String = String()
+    pub name: String = String()
+}
+
+// The most lines kept till plugins are told of them. A server that logs more in one turn of its loop has
+// something wrong, and the file has them all.
+const MOST_TOLD: usize = 4096
 
 impl Entry {
     pub fn info(message: own String) -> Entry {
@@ -347,6 +367,11 @@ pub struct Log {
     file_buf_at: Timestamp = Timestamp { unix_ms: 0 }
     // What's said in words since `copy_said`, till `take_said`, where it is.
     said: List<String>? = none
+    // What's logged since `take_told`, where a plugin hears of it; the plugin whose the next line is and
+    // the name it's under; and whether no plugin is told of it (CAL-2839).
+    told: List<ToldLine>? = none
+    whose: (String, String)? = none
+    hushed: bool = false
 }
 
 // What was logged while the log was held, as it was to be logged.
@@ -490,8 +515,50 @@ impl Log {
     /// Logs `e`, on its thread, or else on `caller`.
     pub fn entry(mut self, caller: String, e: Entry) {
         let thread = e.thread_or(caller)
-        self.write(thread, e.level, e.message, e.look)
+        let hushed = self.hushed
+        self.hushed = hushed or e.untold
+        if e.only_told { self.keep_told(thread, e.level, e.message) } else { self.write(thread, e.level, e.message, e.look) }
+        self.hushed = hushed
         if let report = e.contained { self.report(thread, e.level, report) }
+    }
+
+    /// Logs `e`, a line of the plugin with the ID `plugin`, under `name`. No plugin is told of an `echo`,
+    /// which came of plugins hearing what the log says.
+    pub fn plugin_entry(mut self, caller: String, e: Entry, plugin: String, name: String, echo: bool) {
+        self.whose = some((plugin.copy(), name.copy()))
+        self.hushed = echo
+        self.entry(caller, e)
+        self.whose = none
+        self.hushed = false
+    }
+
+    /// Keeps each line logged from now on for the plugins that hear what the log says, or none any more
+    /// (CAL-2839). Where none does, a line costs one look at whether one does. Another thread's handle
+    /// keeps none.
+    pub fn tells_plugins(mut self, on: bool) {
+        if on == (self.told != none) { return }
+        self.told = if on { some(List<ToldLine>()) } else { none }
+    }
+
+    /// What's logged since this was last asked, oldest first.
+    pub fn take_told(mut self) -> List<ToldLine> {
+        let kept = self.told.take() else return []
+        self.told = some(List<ToldLine>())
+        return kept
+    }
+
+    fn keep_told(mut self, thread: String, level: Level, message: String) {
+        if self.hushed { return }
+        let kept = mut self.told else return
+        if kept.len() >= MOST_TOLD { return }
+        var kept_line = ToldLine { level: level, text: message.copy(), thread: thread.copy(), at: unsafe { Timestamp.now() } }
+        if let (plugin, name) = self.whose {
+            kept_line.plugin = plugin.copy()
+            kept_line.name = name.copy()
+            let front = "[{name}] "
+            if not name.is_empty() and message.starts_with(front) { kept_line.text = message[front.len()..].copy() }
+        }
+        kept.push(kept_line)
     }
 
     fn report(mut self, thread: String, level: Level, report: ContainedReport) {
@@ -572,6 +639,7 @@ impl Log {
             self.held.push(Held.Write(thread.copy(), level, message.copy(), look.copy()))
             return
         }
+        self.keep_told(thread, level, message)
         if let kept = mut self.said {
             match look {
                 Look.Plain | Look.Painted(_) => kept.push(message.copy()),

@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `spec` | `bytes` | An NBT compound: `path`, the literal words, the first of which may start with a `/` of its own; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players, `global` for the console too, or `live` for both, run by the plugin's live instance; `replace`, a bool, to take a name vanilla has, and `replace_calcite`, to take one of Calcite's own, which both need `whole_world`; and `namespace`, one of the plugin's data folders in small letters, to go before the name in place of the plugin's ID. |
+| `spec` | `bytes` | An NBT compound: `path`, the literal words, the first of which may start with a `/` of its own; `args`, the arguments with their Brigadier parsers; `optional_from`, the index of the first optional one; `permission`, the node; `scope`, `region` for players, `global` for the console too, or `live` for both, run by the plugin's live instance; `replace`, a bool, to take a name vanilla has, and `replace_calcite`, to take one of Calcite's own, which both need `whole_world`; and `namespace`, one of the plugin's data folders in small letters, to go before the name in place of the plugin's ID. Since 1.900 also `joins`, a bool, for a part of a command that vanilla or another plugin has: with the path `team` and `shop`, `/team shop` is the plugin's, and the rest of `/team` stays as it was, for the same people. It needs `whole_world` too. |
 
 Result: [`handle:command`](README.md#handles). The command.
 
@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `from` | `bytes` | Who runs it, an NBT compound. Empty is the console. `entity`, a handle, is an entity, and a command block minecart runs it as one. `block`, a position, and `world`, a handle, are a command block. `at`, three doubles, `yaw`, `pitch`, `world` and `level`, 0 to 4, change where the console or an entity runs it and what it may do. With `hears` 1 what it says comes back in `said`, and nobody else is told. |
+| `from` | `bytes` | Who runs it, an NBT compound. Empty is the console. `entity`, a handle, is an entity, and a command block minecart runs it as one. `block`, a position, and `world`, a handle, are a command block. `at`, three doubles, `yaw`, `pitch`, `world` and `level`, 0 to 4, change where the console or an entity runs it and what it may do. With `hears` 1 what it says comes back in `said`, and nobody else is told. Since 1.900, with `as_is` 1 a line of `/function` runs the function as the game's own code calls one: nobody asks whether they may use `/function`, its commands run whatever they may do themselves, and they're told what those say, but an `@` in one works only if they may use it. |
 | `line` | `str` | The command, without the `/`. |
 
 Result: `bytes`. An NBT compound. `fault` if the line can't be read, the game's own words in English and where in the line, with `known` 1. `later` if it's queued, and with it `known` if that's `command`. Otherwise `known`, whether it's a command they have, `success` and `result`, what came of it, and with `hears` also `said`, a list of text components.

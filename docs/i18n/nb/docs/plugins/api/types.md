@@ -278,6 +278,7 @@ Typer asynkrone sockets.
 | `udp` | 1 | En UDP-socket. |
 | `websocket` | 2 | En WebSocket-tilkobling. |
 | `tls` | 3 | En TCP-tilkobling kryptert med TLS, til en server som alltid får sertifikatet sitt kontrollert. Sertifikater i PEM etter et linjeskift i adressen brukes i stedet for systemets. |
+| `dns` | 4 | Ikke en socket, men et spørsmål til DNS, som ett resultat svarer på. Adressen er `KIND NAME`, som `SRV _minecraft._tcp.example.net`, og IP-adressen til en navnetjener kan stå etter den, med eller uten port. `KIND` er `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV` eller `TXT`, eller `HOST` for adressene systemet har for et navn. `data` har oppføringene, hver på sin linje, som `0 5 25566 mc.example.net.`, eller ingenting når det ikke finnes noen. Feilen er `NXDOMAIN` når navnet ikke finnes. |
 
 ### ProtocolState
 

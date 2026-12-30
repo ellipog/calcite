@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Por padrão (`require-trusted-plugins=false`), o Calcite concede as capacidades conhecidas de `plugin.toml`, exceto [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` e as listadas em `deny` de `plugins/capabilities.toml`. O proprietário precisa conceder `ore_settings` e `pause_hold` explicitamente até para plugins confiáveis. Para as duas capacidades, `deny` prevalece sobre `grant`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
 
-Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 38 capacidades são concedidas só por pedir e as outras 29 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
+Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 39 capacidades são concedidas só por pedir e as outras 30 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
 
 ```toml
 [plugins.notes]

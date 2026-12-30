@@ -15,8 +15,8 @@ import jrt.waits.{ACCEPT_FRAME, BIND_FRAME}
 // the other: a socket with no port of its own gets one of the server's for each address it sends to, and hears from
 // those. One with a port hears from anybody, and answers whoever wrote to it lately.
 //
-// The server doesn't say from which address something came to a port, only that it's the same one as before. So each
-// has an address of its own here, out of a range nobody has (`240.0.0.0/4`), and an answer to it finds its way.
+// The server has a number for whoever wrote to a port, and says which address they have. An answer goes to the number,
+// so it's kept by the address.
 
 // A packet: its InetAddress and its buffer. Its port, where in the buffer it is, how much is in it and how much may be.
 const ADDRESS: usize = 0
@@ -59,6 +59,8 @@ const PEER_USED: usize = 1
 const MOST_PEERS: usize = 16
 /// The most that waits for somebody to read it, as a system drops what comes past its buffer.
 const MOST_WAITING: usize = 512
+/// Of how many that wrote to ports the numbers are kept before the older half goes. The server knows 1024 for a port.
+const MOST_WAYS: usize = 4096
 /// What the server takes in one datagram of a port, and what UDP does.
 const MOST_AT_PORT: usize = 4096
 const MOST: usize = 65507
@@ -364,36 +366,50 @@ fn pull(vm: mut Vm, this: Ref) {
     }
 }
 
-// What came to a port in one go: who each is from, in eight bytes, its size, in two, and itself.
+// What came to a port in one go: the server's number for who each is from, in eight bytes, its size, in two, itself, the
+// size of their address, in one, and that.
 fn take_apart(vm: mut Vm, this: Ref, batch: List<u8>) {
+    let number = vm.peek_l(this, NUMBER)
     var at: usize = 0
     while at + 10 <= batch.len() {
         var route: u64 = 0
         for i in 0usize..8 { route = (route << 8) | u64(batch[at + i]) }
         let n = usize(batch[at + 8]) * 256 + usize(batch[at + 9])
         at += 10
-        if at + n > batch.len() { return }
-        let from = place_of(mut vm, route)
-        came(mut vm, this, batch[at..at + n].copy(), from)
+        if at + n >= batch.len() { return }
+        let said = batch[at..at + n].copy()
         at += n
+        let size = usize(batch[at])
+        at += 1
+        if at + size > batch.len() { return }
+        let text = String.from_utf8(batch[at..at + size].copy()) ?? ""
+        at += size
+        if text.is_empty() { return }
+        let from = sender(mut vm, number, route, text)
+        came(mut vm, this, said, from)
     }
 }
 
-/// The address that stands for whoever the server calls `route`: 28 bits of it in the address and the others in the port.
-fn place_of(vm: mut Vm, route: u64) -> Ref {
-    let low = route & 0xFFFFFFF
-    let port = 1024 + i32.wrap((route >> 28) % 64512)
-    return new_socket(mut vm, "{240 + (low >> 24)}.{(low >> 16) & 255}.{(low >> 8) & 255}.{low & 255}", port)
+// Who a datagram is from, by the text the server has for it: `203.0.113.7:50001`, or `[2001:db8::7]:50001`.
+fn sender(vm: mut Vm, number: i64, route: u64, text: String) -> Ref {
+    let colon = text.find_last(":") ?? text.len()
+    let host = text[..colon].trim_prefix("[").trim_suffix("]").copy()
+    let from = new_socket(mut vm, host, i32.parse(text[colon.min(text.len() - 1) + 1..].copy()) ?? 0)
+    if vm.udp_ways.len() >= MOST_WAYS {
+        vm.udp_ways_before = vm.udp_ways.copy()
+        vm.udp_ways = Map()
+    }
+    if let ok(way) = way_to(vm, number, vm.peek_r(from, 1), vm.peek_i(from, 0)) { vm.udp_ways.insert(way, route) }
+    return from
 }
 
-fn route_of(vm: Vm, address: Ref, port: i32) -> u64? ! Thrown {
-    let text = (try ip_text(vm, address)) ?? String()
-    let parts = text.split(".")
-    if parts.len() != 4 or port < 1024 { return none }
-    var low: u64 = 0
-    for p in parts { low = low << 8 | u64.wrap(i64.parse(p) ?? 0) }
-    if low >> 28 != 15 { return none }
-    return some((low & 0xFFFFFFF) | (u64.wrap(i64(port - 1024)) << 28))
+fn way_to(vm: Vm, number: i64, address: Ref, port: i32) -> String ! Thrown {
+    return "{number} {(try ip_text(vm, address)) ?? ""} {port}"
+}
+
+fn route_of(vm: Vm, number: i64, address: Ref, port: i32) -> u64? ! Thrown {
+    let way = try way_to(vm, number, address, port)
+    return vm.udp_ways.get(way) ?? vm.udp_ways_before.get(way)
 }
 
 fn peers_of(vm: Vm, this: Ref) -> List<Ref> {
@@ -475,7 +491,7 @@ pub fn send(vm: mut Vm, this: Ref, packet: Ref) ! Thrown {
         return
     }
     if n > MOST_AT_PORT { fail vm.raise(IOEXCEPTION, "Calcite's ports send at most {MOST_AT_PORT} bytes in a datagram, and this has {n}") }
-    let route = (try route_of(vm, address, port)) else fail vm.raise(IOEXCEPTION, "A plugin's own UDP port on Calcite answers whoever wrote to it, and nobody has from there. A DatagramSocket without a port can write to anybody")
+    let route = (try route_of(vm, vm.peek_l(this, NUMBER), address, port)) else fail vm.raise(IOEXCEPTION, "A plugin's own UDP port on Calcite answers whoever wrote to it, and nobody has from there. A DatagramSocket without a port can write to anybody")
     var out: List<u8> = []
     for i in 0u64..8 { out.push(u8.wrap(route >> (56 - 8 * i))) }
     out.extend(bytes)

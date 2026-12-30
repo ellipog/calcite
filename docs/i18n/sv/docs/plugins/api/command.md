@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `spec` | `bytes` | En NBT-compound: `path`, de literala orden, där det första får börja med ett eget `/`; `args`, argumenten med deras Brigadier-tolkar; `optional_from`, index för det första valfria; `permission`, noden; och `scope`, `region` för spelare, `global` även för konsolen, eller `live` för båda, körd av pluginens liveinstans. Dessutom `replace` (en bool, för att ta ett namn som vanilla har), `replace_calcite` (samma sak för ett av Calcites egna; båda kräver `whole_world`) och `namespace` (en av pluginens datamappar med små bokstäver, som står före namnet i stället för pluginens id). |
+| `spec` | `bytes` | En NBT-compound: `path`, de literala orden, där det första får börja med ett eget `/`; `args`, argumenten med deras Brigadier-tolkar; `optional_from`, index för det första valfria; `permission`, noden; och `scope`, `region` för spelare, `global` även för konsolen, eller `live` för båda, körd av pluginens liveinstans. Dessutom `replace` (en bool, för att ta ett namn som vanilla har), `replace_calcite` (samma sak för ett av Calcites egna; båda kräver `whole_world`) och `namespace` (en av pluginens datamappar med små bokstäver, som står före namnet i stället för pluginens id). Från 1.900 också `joins`, en bool, för en del av ett kommando som vanilla eller en annan plugin har: med sökvägen `team` och `shop` är `/team shop` pluginens, och resten av `/team` är som förut, för samma personer. Det kräver också `whole_world`. |
 
 Resultat: [`handle:command`](README.md#handles). Kommandot.
 
@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `from` | `bytes` | Vem som kör det, en NBT-compound. Tom är konsolen. `entity`, ett handtag, är en entitet, och en gruvvagn med kommandoblock kör det som en sådan. `block`, en position, och `world`, ett handtag, är ett kommandoblock. `at`, tre doubler, `yaw`, `pitch`, `world` och `level`, 0 till 4, ändrar var konsolen eller en entitet kör det och vad den får göra. Med `hears` 1 kommer det kommandot säger tillbaka i `said`, och ingen annan får det. |
+| `from` | `bytes` | Vem som kör det, en NBT-compound. Tom är konsolen. `entity`, ett handtag, är en entitet, och en gruvvagn med kommandoblock kör det som en sådan. `block`, en position, och `world`, ett handtag, är ett kommandoblock. `at`, tre doubler, `yaw`, `pitch`, `world` och `level`, 0 till 4, ändrar var konsolen eller en entitet kör det och vad den får göra. Med `hears` 1 kommer det kommandot säger tillbaka i `said`, och ingen annan får det. Från 1.900 kör en rad med `/function` funktionen så som spelets egen kod anropar en när `as_is` är 1: ingen frågar om de får använda `/function`, funktionens kommandon körs oavsett vad de själva får göra, och de får veta vad kommandona säger, men ett `@` i ett av dem fungerar bara om de får använda det. |
 | `line` | `str` | Kommandot, utan `/`. |
 
 Resultat: `bytes`. En NBT-compound. `fault` om raden inte kan läsas, spelets egna ord på engelska och var i raden det är, med `known` 1. `later` om det ligger i kö, och med den `known` om den är `command`. Annars `known`, om det är ett kommando de har, `success` och `result`, vad som kom av det, och med `hears` även `said`, en lista med textkomponenter.

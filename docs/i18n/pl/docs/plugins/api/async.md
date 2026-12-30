@@ -158,7 +158,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | Parametr | Typ | Opis |
 | --- | --- | --- |
-| `address` | `str` | Lokalny adres IP podany wprost lub localhost oraz port od 1024 do 65535. |
+| `address` | `str` | Lokalny adres IP podany wprost lub localhost oraz port od 1024 do 65535. Jeśli po znaku nowego wiersza stoi `from`, każdy datagram ma adres nadawcy (od 1.900). Odczytaj je za pomocą kit.udp_messages_from. |
 | `callback` | `u32` | Numer funkcji zwrotnej. |
 
 Wynik: [`handle:async_op`](README.md#handles). Gniazdo nasłuchujące. Do wysyłania użyj kit.udp_reply, a do zamknięcia gniazda użyj async_cancel.

@@ -1984,6 +1984,7 @@ Un jugador está a punto de acostarse en una cama, lo intentó en una que no sir
 | `allows` | `bool` | sí | Si se acuesta. True para `ok` y false para los demás, salvo que un manejador lo cambie. |
 | `explodes` | `bool` | sí | Si la cama explota, o si una cama de paja se rompe. Falta donde no lo haría. Opcional. |
 | `message` | `text` | sí | Lo que se le dice de una cama que no sirve. Opcional. |
+| `may_sleep` | `bool` | no | Con `enter`, si ahora se puede dormir allí en una cama así, sin contar lo que lo impida. Una cama también puede estar demasiado lejos de día. Opcional. |
 
 ## player_hide
 
@@ -4917,3 +4918,15 @@ Una explosión ha dañado y empujado lo que alcanzó y está a punto de romper b
 | `uuid` | `str` | no | El UUID de la entidad que explotó, siga o no, si el servidor lo sabe. Opcional. |
 | `actor` | `nbt` | no | Quien la provocó, como compuesto con el `uuid` en cuatro enteros, si el servidor lo sabe. Opcional. |
 | `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
+
+## log_lines
+
+El servidor ha escrito algo en el registro: líneas suyas, como quién ha entrado, lo que se dice en el chat y las advertencias, y las de los plugins. Necesita la capacidad `server_log`. Llega cuando termina una vuelta del bucle del servidor, con todas las líneas que escribió, así que un poco después de aquello de lo que hablan. Las líneas que surgen de este evento, como la que escribe un manejador, no se comunican a su vez. Si ningún plugin lo escucha, no cuesta nada.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 755 | 1.900 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `lines` | `list:nbt` | no | Las líneas, de la más antigua a la más reciente. Cada una es un compound con `level`, el número de un `LogLevel`, `text`, `thread`, el nombre del hilo, y `time`, en milisegundos desde 1970. La línea de un plugin tiene además `plugin`, su ID, y `name`, lo que aparece entre corchetes antes del texto en el registro. Un plugin también recibe sus propias líneas. Cada comando que ejecuta un jugador es una línea como `Alex issued server command: /home`, que no está en el propio registro. Un texto de más de 32.000 bytes se recorta. |

@@ -583,6 +583,7 @@ export const STORE_EN: StoreDict = {
 		pause_hold: 'Keeps an empty server ticking',
 		tcp_listen: 'Opens network ports of its own, for a web page or other programs to connect to',
 		world_files: 'Reads the files of every world, and so every player\'s inventory, ender chest and position',
+		server_log: 'Hears each line the server logs, and so what players say, the commands they run and their IP addresses',
 	},
 	targets: {
 		'linux-x64': 'Linux x64',

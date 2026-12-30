@@ -1984,6 +1984,7 @@ En spiller skal til å legge seg i en seng, prøvde å legge seg i en som ikke k
 | `allows` | `bool` | ja | Om de får legge seg. True for `ok` og false for de andre, med mindre en håndterer endrer det. |
 | `explodes` | `bool` | ja | Om sengen eksploderer, eller en halmseng går i stykker. Mangler der den ikke ville gjort det. Valgfritt. |
 | `message` | `text` | ja | Det de får beskjed om når sengen ikke kan brukes. Valgfritt. |
+| `may_sleep` | `bool` | nei | Med `enter`: om det går an å sove i en slik seng der nå, uansett hva som er i veien. En seng kan være for langt unna om dagen også. Valgfritt. |
 
 ## player_hide
 
@@ -4917,3 +4918,15 @@ En eksplosjon har skadet og skjøvet det den nådde, og skal til å ødelegge bl
 | `uuid` | `str` | nei | UUID-en til entiteten som eksploderte, borte eller ikke, når serveren vet den. Valgfritt. |
 | `actor` | `nbt` | nei | Den som utløste den, som et compound med `uuid` i fire heltall, når serveren vet det. Valgfritt. |
 | `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
+
+## log_lines
+
+Serveren har skrevet noe i loggen: egne linjer, som hvem som kom inn, det som sies i chatten, og advarsler, og linjene til plugins. Krever rettigheten `server_log`. Hendelsen kommer når en runde i serverens løkke er over, med alle linjene den skrev, altså litt etter det de handler om. Linjer som oppstår på grunn av denne hendelsen, som en som en behandler skriver, meldes ikke videre. Når ingen plugin lytter, koster det ingenting.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 755 | 1.900 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `lines` | `list:nbt` | nei | Linjene, den eldste først. Hver av dem er en compound med `level`, tallet til et `LogLevel`, `text`, `thread`, navnet på tråden, og `time`, i millisekunder siden 1970. En linje fra en plugin har også `plugin`, ID-en til pluginen, og `name`, det som står i klammer foran teksten i loggen. En plugin får også sine egne linjer. Hver kommando en spiller kjører, er en linje som `Alex issued server command: /home`, som ikke står i selve loggen. En tekst på mer enn 32 000 byte blir kuttet. |

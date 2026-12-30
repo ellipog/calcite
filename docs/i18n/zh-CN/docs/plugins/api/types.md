@@ -278,6 +278,7 @@ description: 插件 API 中的所有枚举和记录布局，包括它们的值�
 | `udp` | 1 | UDP 套接字。 |
 | `websocket` | 2 | WebSocket 连接。 |
 | `tls` | 3 | 使用 TLS 加密的 TCP 连接，始终会检查服务器的证书。地址中换行之后的 PEM 证书会代替系统的证书受到信任。 |
+| `dns` | 4 | 这不是套接字，而是一次 DNS 查询，只返回一个结果。地址的格式为 `KIND NAME`，例如 `SRV _minecraft._tcp.example.net`，其后可以加上域名服务器的 IP 地址，端口可写可不写。`KIND` 为 `A`、`AAAA`、`CNAME`、`MX`、`NS`、`PTR`、`SRV` 或 `TXT`，或用 `HOST` 查询系统中某个名称对应的地址。`data` 中每行一条记录，例如 `0 5 25566 mc.example.net.`，没有记录时为空。名称不存在时，错误为 `NXDOMAIN`。 |
 
 ### ProtocolState
 

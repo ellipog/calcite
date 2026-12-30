@@ -158,7 +158,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `address` | `str` | A local IP literal or localhost and a port from 1024 to 65535. |
+| `address` | `str` | A local IP literal or localhost and a port from 1024 to 65535. With `from` after a line break, each datagram comes with the address it's from (since 1.900): read them with kit.udp_messages_from. |
 | `callback` | `u32` | The callback number. |
 
 Result: [`handle:async_op`](README.md#handles). The listener. Use kit.udp_reply to send and async_cancel to close it.

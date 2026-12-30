@@ -1,0 +1,148 @@
+/// A name server on this machine for tests of DNS (CAL-2839). It has two servers of a `mongodb+srv` address and its
+/// settings, a name that leads to another, one with more addresses than UDP takes, one with nothing, and one it fails on.
+module test.support.name_server
+
+import plugin.dns_query.{asking}
+import std.net.{Conn, Event, Net}
+import std.thread.{Task}
+
+/// Where a question's name begins.
+pub const QUESTION_END: usize = 12
+
+fn put16(out: mut List<u8>, n: u32) {
+    out.push(u8.wrap(n >> 8))
+    out.push(u8.wrap(n))
+}
+
+fn put_name(out: mut List<u8>, name: str) {
+    for label in name.split(".") {
+        out.push(u8.wrap(label.len()))
+        out.extend(label.to_bytes())
+    }
+    out.push(0)
+}
+
+// One record of the question's name, or of `name`.
+fn put_record(out: mut List<u8>, name: str, kind: u32, data: List<u8>) {
+    // The question's own, by where it is.
+    if name.is_empty() { out.extend([0xc0, 12]) } else { put_name(mut out, name) }
+    put16(mut out, kind)
+    put16(mut out, 1)
+    for _ in 0..4 { out.push(0) }
+    put16(mut out, u32.wrap(data.len()))
+    out.extend(data)
+}
+
+fn service(priority: u32, weight: u32, port: u32, name: str) -> List<u8> {
+    var out = List<u8>()
+    for n in [priority, weight, port] { put16(mut out, n) }
+    put_name(mut out, name)
+    return out
+}
+
+fn texts(all: List<str>) -> List<u8> {
+    var out = List<u8>()
+    for t in all {
+        out.push(u8.wrap(t.len()))
+        out.extend(t.to_bytes())
+    }
+    return out
+}
+
+// The name a question asks for.
+fn asked(question: List<u8>) -> String {
+    var words = List<String>()
+    var at = QUESTION_END
+    while question[at] != 0 {
+        let size = usize(question[at])
+        words.push(String.from_utf8(question[at + 1..at + 1 + size]) ?? String())
+        at += 1 + size
+    }
+    return words.join(".")
+}
+
+// What the name server says to `question`, over TCP where `whole`.
+pub fn answer(question: List<u8>, whole: bool) -> List<u8> {
+    var records = List<u8>()
+    var count = 0u32
+    var code = 0u8
+    var is_cut = false
+    match asked(question) {
+        "_mongodb._tcp.db.test" => {
+            put_record(mut records, "", 33, service(0, 5, 27017, "one.db.test"))
+            put_record(mut records, "", 33, service(10, 0, 27018, "two.db.test"))
+            count = 2
+        },
+        "db.test" => {
+            put_record(mut records, "", 16, texts(["authSource=admin", "replicaSet=rs 0"]))
+            count = 1
+        },
+        "www.test" => {
+            put_record(mut records, "", 5, asking(0, "web.test", 0)[QUESTION_END..QUESTION_END + 10])
+            put_record(mut records, "web.test", 1, [192, 0, 2, 7])
+            put_record(mut records, "web.test", 1, [192, 0, 2, 8])
+            count = 3
+        },
+        "long.test" => {
+            is_cut = not whole
+            if whole {
+                for i in 0..200 { put_record(mut records, "", 1, [10, 0, 0, u8.wrap(i)]) }
+                count = 200
+            }
+        },
+        "empty.test" => {},
+        "broken.test" => { code = 2 },
+        _ => { code = 3 },
+    }
+    var out = question[..2]
+    out.push(if is_cut { 0x83 } else { 0x81 })
+    out.push(0x80 | code)
+    put16(mut out, 1)
+    put16(mut out, count)
+    out.extend([0, 0, 0, 0])
+    out.extend(question[QUESTION_END..])
+    out.extend(records)
+    return out
+}
+
+/// The name server, until it's told to stop. It says at which port of this machine it is.
+pub struct Serves {
+    pub ready: Sender<u16>
+    pub stop: Receiver<bool>
+}
+
+impl Task for Serves {
+    fn run(own self) {
+        var me = self
+        let net = Net.new()!
+        let port = net.listen("127.0.0.1", 0)!
+        let udp = net.bind_udp("127.0.0.1", port)!
+        me.ready.send(port)
+        var events = List<Event>()
+        while me.stop.next() == none {
+            net.poll(20, mut events)
+            while let d = udp.receive_from() {
+                // Somebody who guesses, and gets the number wrong.
+                var wrong = answer(d.bytes, false)
+                wrong[0] = wrong[0] ^ 0xff
+                udp.send_to(wrong, d.from)!
+                udp.send_to(answer(d.bytes, false), d.from)!
+            }
+            for e in events {
+                if let Event.Received(c) = e { says(net, c) }
+            }
+        }
+        net.free()
+    }
+}
+
+fn says(net: Net, c: Conn) {
+    var got = List<u8>()
+    _ = net.read(c, mut got)
+    let whole = answer(got[2..], true)
+    var out = List<u8>()
+    put16(mut out, u32.wrap(whole.len()))
+    out.extend(whole)
+    net.write(c, out)
+    net.flush()
+}

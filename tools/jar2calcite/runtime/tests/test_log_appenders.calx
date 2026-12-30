@@ -2,8 +2,10 @@
 // layouts make, by the tables of Log4j's manual.
 import code.{start}
 import jrt.base.{NULL, Ref, Thrown}
+import jrt.happenings.{Happening}
 import jrt.classes.{ABSTRACT_APPENDER, APPENDER_LOGGING_EXCEPTION, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION}
 import jrt.lang
+import jrt.players.{console, send_text}
 import jrt.log_appenders
 import jrt.log_configs
 import jrt.log_events
@@ -13,11 +15,13 @@ import jrt.log_records
 import jrt.maps.{size}
 import jrt.strings.{length}
 import jrt.vm.{Vm}
+import std.nbt.{Tag}
 
 fn main() {
     var vm = start()
     vm.hooks.append_line = hears
     listens(mut vm)!
+    hears_server(mut vm)!
     fails(mut vm)!
     patterns(mut vm)!
     layouts(mut vm)!
@@ -63,6 +67,91 @@ fn appender(vm: mut Vm, name: str, ignores: bool) -> Ref ! Thrown {
     let called = text(mut vm, name)
     try log_appenders.init_appender_errors(mut vm, a, called, NULL, NULL, ignores)
     return a
+}
+
+// A line of the server's log, as `log_lines` tells of it.
+fn line(level: i32, words: str, thread: str, plugin: String, name: str) -> Tag {
+    var of = LinkedMap<String, Tag>()
+    of.insert(String("level"), Tag.Int(level))
+    of.insert(String("text"), Tag.String(String(words)))
+    of.insert(String("thread"), Tag.String(String(thread)))
+    of.insert(String("time"), Tag.Long(1234567))
+    if not plugin.is_empty() { of.insert(String("plugin"), Tag.String(plugin.copy())) }
+    if not name.is_empty() { of.insert(String("name"), Tag.String(String(name))) }
+    return Tag.Compound(of)
+}
+
+fn told(vm: mut Vm, lines: own List<Tag>) {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String("lines"), Tag.List(lines))
+    log_appenders.hear_log(mut vm, Happening { fields: fields })
+}
+
+// The server's own lines and those of plugins elsewhere come from the server, which is only asked for them while an
+// appender is on.
+fn hears_server(vm: mut Vm) ! Thrown {
+    vm.host.done.clear()
+    assert(not vm.hears_log, "nobody has an appender on yet")
+    let root = try loggers.log4j_root(mut vm)
+    let shops = try logger(mut vm, "Shop")
+    let a = try appender(mut vm, "Console", true)
+    try log_appenders.start_part(mut vm, a)
+    vm.listeners_changed = false
+    try log_appenders.add_appender(mut vm, root, a)
+    assert(vm.hears_log and vm.listeners_changed, "the server is asked for its log")
+    let mine = vm.host.own_id()
+    told(mut vm, [
+        line(2, "Ann joined the game", "Server thread", String(), ""), line(2, "Ann issued server command: /home", "Server thread", String(), ""),
+        line(3, "Can't keep up!", "Server thread", String(), ""), line(4, "no database", "Server thread", String("other"), "Other"),
+        line(2, "mine", "Server thread", mine, "Shop"), line(2, "<Ann> Bob lost connection: no", "Server thread", String(), ""),
+    ])
+    let server = "net.minecraft.server.MinecraftServer"
+    var said = heard(mut vm)
+    assert(said == "Console got INFO <{server}> Ann joined the game|Console got INFO <net.minecraft.server.network.ServerGamePacketListenerImpl> Ann issued server command: /home|Console got WARN <{server}> Can't keep up!|Console got ERROR <Other> no database|Console got INFO <{server}> <Ann> Bob lost connection: no", said)
+    // What it logs itself as it gets one is the log's alone.
+    told(mut vm, [line(2, "again", "Server thread", String(), "")])
+    said = heard(mut vm)
+    assert(said == "Console got INFO <{server}> again|log INFO [Discord] again", said)
+    // One on another logger gets nothing of the server's.
+    try log_appenders.remove_appender(mut vm, root, a)
+    assert(not vm.hears_log, "with the last one gone the server says nothing more")
+    try log_appenders.add_appender(mut vm, shops, a)
+    told(mut vm, [line(2, "Ann left the game", "Server thread", String(), ""), line(2, "sold", "Server thread", String("other"), "Shop")])
+    said = heard(mut vm)
+    assert(said == "Console got INFO <Shop> sold", said)
+    try log_appenders.remove_appender(mut vm, shops, a)
+    // What a plugin tells the console has no logger's name, whichever plugin it is, and comes at once from its own.
+    try log_appenders.add_appender(mut vm, root, a)
+    told(mut vm, [line(2, "sale!", "Server thread", String("other"), ""), line(2, "sale!", "Server thread", mine, "")])
+    said = heard(mut vm)
+    assert(said == "Console got INFO <> sale!", said)
+    // What's wrong with a command is one line with a break in it.
+    told(mut vm, [
+        line(2, "System chat: Unknown or incomplete command. See below for error", "Server thread", String(), ""),
+        line(2, "System chat: nosuchthing here<--[HERE]", "Server thread", String(), ""), line(2, "a<--[HERE]", "Plugin Host", String("other"), "Other"),
+    ])
+    said = heard(mut vm)
+    assert(said == "Console got INFO <{server}> System chat: Unknown or incomplete command. See below for error\nnosuchthing here<--[HERE]|Console got INFO <Other> a<--[HERE]", said)
+    let there = console(mut vm)
+    try send_text(mut vm, there, "§asale §lnow")
+    said = heard(mut vm)
+    assert(said.starts_with("console \{") and said.ends_with("|Console got INFO <> sale now"), said)
+    try log_appenders.remove_appender(mut vm, root, a)
+    try send_text(mut vm, there, "over")
+    said = heard(mut vm)
+    assert(said.starts_with("console \{") and not said.contains("got"), said)
+    try log_appenders.add_appender(mut vm, shops, a)
+    // Chat is on a thread of its own on Paper.
+    for (words, thread) in [
+        ("<Ann> hi", "Async Chat Thread - #1"), ("[Not Secure] <Ann> hi", "Async Chat Thread - #1"), ("[Not Secure] * Ann waves", "Server thread"),
+        ("System chat: <3 lost connection: ", "Server thread"),
+    ] {
+        assert(log_appenders.thread_of(words, "Server thread") == thread and log_appenders.source_of(words) == server, words)
+    }
+    // The thread and the time are the line's.
+    let e = log_events.event_of_others(mut vm, "INFO", String(server), String("x"), String("User Authenticator #1"), 1234567)
+    assert((try vm.text(try log_events.event_thread_name(vm, e))) == "User Authenticator #1" and (try log_events.event_millis(vm, e)) == 1234567, "the line's own thread and time")
+    try log_appenders.remove_appender(mut vm, shops, a)
 }
 
 fn listens(vm: mut Vm) ! Thrown {

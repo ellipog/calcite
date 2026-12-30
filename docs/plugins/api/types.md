@@ -278,6 +278,7 @@ The kinds of async sockets.
 | `udp` | 1 | A UDP socket. |
 | `websocket` | 2 | A WebSocket connection. |
 | `tls` | 3 | A TCP connection encrypted with TLS, to a server whose certificate is always checked. Certificates in PEM after a line break in the address are trusted in place of the system's. |
+| `dns` | 4 | A question to DNS rather than a socket, which one result answers. The address is `KIND NAME`, such as `SRV _minecraft._tcp.example.net`, and a name server's IP address can come after it, with a port or not. `KIND` is `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV` or `TXT`, or `HOST` for the addresses the system has for a name. `data` has the records, each on a line of its own, such as `0 5 25566 mc.example.net.`, or nothing where there are none. The error is `NXDOMAIN` where there's no such name. |
 
 ### ProtocolState
 

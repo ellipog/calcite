@@ -209,7 +209,7 @@ Svaret är också ett compound:
 | --- | --- |
 | `read` | `end`, var i `text` argumentet slutar, och `value`, det som står där. Ett argument som pekar ut något som måste hittas har inget `value`. |
 | `suggest` | `options`, var och en med sin `text`, ett `tooltip` om den har ett och ett `number` om den är ett tal, och `start` och `end`, den del av `text` som de ersätter. De första 16 384 är med. Finns det fler säger `total` hur många. |
-| `find` | `found`: handtagen till entiteterna som en väljare plockar ut, `uuid` och `name` för varje spelare i en `game_profile`, platsen som koordinater pekar på, yaw och pitch för en `rotation`, talet för en `angle`, texten i ett `message` med namnen som väljarna i det plockar ut, eller en `component` där väljarna, poängen och NBT-datan är utbytta mot det de visar. |
+| `find` | `found`: handtagen till entiteterna som en väljare plockar ut, `uuid` och `name` för varje spelare i en `game_profile`, platsen som koordinater pekar på, yaw och pitch för en `rotation`, talet för en `angle`, namnet på en `function` eller namnen på alla i en tagg, texten i ett `message` med namnen som väljarna i det plockar ut, eller en `component` där väljarna, poängen och NBT-datan är utbytta mot det de visar. |
 | `test` | `passed`: 1, 0, eller -1 för ett block i en chunk som inte är inläst. |
 
 Går argumentet inte att läsa, eller finns inte den enda entitet det ska peka ut, har svaret bara `error`, vanillas meddelande som en textkomponent, och `cursor`, platsen i `text` eller -1 för ingen. Platser räknas i UTF-16-enheter, som i Brigadier.

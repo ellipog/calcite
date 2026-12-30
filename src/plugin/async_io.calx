@@ -44,12 +44,13 @@ module plugin.async_io
 
 import plugin.abi_v1.{
     AbiHandle, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_ENTRIES, FILE_OP_LIST, FILE_OP_READ, HANDLE_ASYNC_OP,
-    PACK_SOURCE_BUNDLE, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, SOCKET_KIND_TCP, SOCKET_KIND_TLS, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
+    PACK_SOURCE_BUNDLE, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, SOCKET_KIND_DNS, SOCKET_KIND_TCP, SOCKET_KIND_TLS, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
     STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_PENDING,
     STATUS_STALE_HANDLE,
 }
 import plugin.bundle.{Artifact, BUNDLE_MAX, ExtractError, Kind as ArtifactKind, device_name, read_entry, reopen}
 import plugin.db_copy.{Copier, CopyAsk, CopyEnd, DATABASE, Wanted}
+import plugin.dns_query.{Question, ask_dns, read_question}
 import plugin.hashing.{HashAsk, HashQueue, read_ask}
 import plugin.local_sql.{Database, MAX_PARAMS, MAX_STATEMENT, asks_wal, use_wal}
 import plugin.manifest.{id_problem}
@@ -553,6 +554,8 @@ const LISTEN_TCP: u32 = 0xfffffffeu32
 const MAX_LISTENERS: usize = 8
 pub const MAX_PLUGIN_LISTENERS: usize = 4
 const MAX_DATAGRAM: usize = 4096
+// What a UDP listener's address ends with where each datagram is to have the address it's from (CAL-2839).
+const WITH_SENDER: str = "\nfrom"
 pub const MAX_PEERS: usize = 1024
 const PEER_CUTS: u64 = 1200
 const BATCH_MESSAGES: usize = 256
@@ -567,7 +570,7 @@ struct UdpPeer {
     replied: bool = false
 }
 
-// Driver-owned. The guest sees routing labels, never network addresses.
+// Driver-owned. The guest sees routing labels, and network addresses only where it asked for them.
 // A label identifies a recent endpoint, not an authenticated player.
 pub struct UdpInbox {
     routes: Map<String, u64> = Map<String, u64>()
@@ -580,11 +583,13 @@ pub struct UdpInbox {
     batch: Writer? = none
     // Whether some came since the last cut that there's no room for.
     crowded: bool = false
+    // Whether each message ends with the address it's from.
+    says_from: bool = false
 }
 
 impl UdpInbox {
-    pub fn new(handle: u64) -> UdpInbox {
-        return UdpInbox { handle: handle }
+    pub fn new(handle: u64, says_from: bool = false) -> UdpInbox {
+        return UdpInbox { handle: handle, says_from: says_from }
     }
 
     pub fn peer_count(self) -> usize {
@@ -616,7 +621,9 @@ impl UdpInbox {
     pub fn accept(mut self, from: Address, data: List<u8>, next: mut u64) {
         if data.len() > MAX_DATAGRAM { return }
         let current_bytes = if let b = self.batch { b.len() } else { 0usize }
-        if self.messages >= BATCH_MESSAGES or current_bytes + 10 + data.len() > BATCH_BYTES {
+        let sender = if self.says_from { Address { ip: peer_ip(from.ip), port: from.port }.to_string().to_bytes() } else { List<u8>() }
+        let more = if self.says_from { sender.len() + 1 } else { 0usize }
+        if self.messages >= BATCH_MESSAGES or current_bytes + 10 + data.len() + more > BATCH_BYTES {
             self.crowded = true
             return
         }
@@ -646,6 +653,10 @@ impl UdpInbox {
         batch.i64(i64.wrap(route))
         batch.u16(u16.wrap(data.len()))
         batch.raw(data)
+        if self.says_from {
+            batch.u8(u8.wrap(sender.len()))
+            batch.raw(sender)
+        }
         self.messages += 1
     }
 
@@ -755,6 +766,8 @@ impl<T: Send> Line<T> {
 enum Live {
     Http(Request, bool)
     Resolving(u16, List<u8>)
+    // A question to DNS, and what stops it.
+    Asking(Sender<bool>)
     Tcp(Conn)
     Udp(Udp, Address)
     Listener(Udp)
@@ -951,6 +964,26 @@ impl Task for Lookup {
     }
 }
 
+// The thread of one question to DNS.
+struct DnsAsker {
+    handle: u64
+    question: Question
+    stops: Receiver<bool>
+    back: Line<(u64, List<u8>)>
+}
+
+impl Task for DnsAsker {
+    fn run(own self) {
+        thread_name("Plugin DNS")
+        var me = self
+        let bytes = match ask_dns(me.question, mut me.stops) {
+            ok(records) => success(some(records.join("\n").to_bytes())),
+            err(why) => failure(why),
+        }
+        me.back.send((me.handle, bytes))
+    }
+}
+
 // The thread of one password hash.
 struct HashWorker {
     handle: u64
@@ -977,6 +1010,8 @@ struct DriverState {
     requests: usize = 0
     lookups: Map<u64, Thread> = Map<u64, Thread>()
     resolved: Receiver<(u64, Ip?)>
+    askers: Map<u64, Thread> = Map<u64, Thread>()
+    answers: Receiver<(u64, List<u8>)>
     // WebSockets and TLS connections, which each have a thread, until those are done.
     websockets: usize = 0
     // The TLS connections whose first result, that they're open, has been given.
@@ -1022,7 +1057,7 @@ impl Task for Driver {
     fn run(own self) {
         thread_name("Plugin IO")
         var me = self
-        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: me.net, waker: me.waker, conns: Map<u32, u64>(), done: [], jobs: none, job_results: Receiver<(u64, List<u8>)>(), jobs_out: 0, hash_results: Receiver<(u64, List<u8>)>(), trust: me.trust.copy() }
+        var s = DriverState { live: SortedMap<u64, Live>(), resolved: Receiver<(u64, Ip?)>(), answers: Receiver<(u64, List<u8>)>(), closing: Map<u64, Thread>(), closed: Receiver<u64>(), net: me.net, waker: me.waker, conns: Map<u32, u64>(), done: [], jobs: none, job_results: Receiver<(u64, List<u8>)>(), jobs_out: 0, hash_results: Receiver<(u64, List<u8>)>(), trust: me.trust.copy() }
         loop {
             var next = me.commands.next()
             // How long to wait for the sockets, or a wake: not at all, some milliseconds, or -1 for
@@ -1270,6 +1305,18 @@ impl DriverState {
     }
 
     fn open(mut self, h: u64, k: u32, address: String, known: Known) {
+        if k == SOCKET_KIND_DNS {
+            let question = read_question(address) else return
+            if self.askers.len() >= MAX_IN_FLIGHT {
+                self.done.push((h, failure(String("too many questions to DNS")), true))
+                return
+            }
+            let stops = Receiver<bool>()
+            self.live.insert(h, Live.Asking(stops.sender()))
+            let task = DnsAsker { handle: h, question: question, stops: stops, back: Line { to: self.answers.sender(), waker: self.waker } }
+            self.askers.insert(h, unsafe { Thread.spawn(task) })
+            return
+        }
         if k == SOCKET_KIND_WEBSOCKET {
             // Reserve a close slot until the thread is joined, even across cancel/reopen.
             if self.websockets >= MAX_IN_FLIGHT {
@@ -1308,7 +1355,7 @@ impl DriverState {
             }
         }
         let n = self.net else return
-        let (host, port) = host_port(address) ?? (String(), 0u16)
+        let (host, port) = host_port(if k == LISTEN_UDP { address.trim_suffix(WITH_SENDER).copy() } else { address.copy() }) ?? (String(), 0u16)
         if k == SOCKET_KIND_TCP {
             if let ip = Ip.parse(host) {
                 self.connect(h, ip, port, [])
@@ -1330,7 +1377,7 @@ impl DriverState {
             match n.bind_udp(ip.to_string(), port) {
                 ok(u) => {
                     self.live.insert(h, Live.Listener(u))
-                    self.listeners.insert(h, UdpInbox.new(h))
+                    self.listeners.insert(h, UdpInbox.new(h, address.ends_with(WITH_SENDER)))
                     self.done.push((h, success(none), false))
                 },
                 err(e) => self.done.push((h, failure("{e}"), true)),
@@ -1450,7 +1497,7 @@ impl DriverState {
                         pending.extend(data)
                     }
                 },
-                Live.Http(_, _) => {},
+                Live.Http(_, _) | Live.Asking(_) => {},
             }
         }
         if let why = failed {
@@ -1473,6 +1520,10 @@ impl DriverState {
                 sock.close()
             },
             some(Live.Udp(u, _)) => u.close(),
+            some(Live.Asking(stops)) => {
+                var to = stops
+                to.send(true)
+            },
             some(Live.Ws(ws)) => self.close_later(h, Closing.Ws(ws)),
             some(Live.Tls(conn)) => self.close_later(h, Closing.Tls(conn)),
             some(Live.Http(req, _)) => {
@@ -1530,6 +1581,10 @@ impl DriverState {
                 thread.join()
             }
         }
+        while not self.askers.is_empty() {
+            let (h, _) = self.answers.wait() else break
+            if let thread = self.askers.remove(h) { thread.join() }
+        }
         self.hashes.stop()
         while not self.hash_threads.is_empty() {
             let (h, _) = self.hash_results.wait() else break
@@ -1566,6 +1621,10 @@ impl DriverState {
                     self.done.push((h, failure(String("could not resolve TCP address")), true))
                 }
             }
+        }
+        while let (h, bytes) = self.answers.next() {
+            if let thread = self.askers.remove(h) { thread.join() }
+            if let Live.Asking(_) = self.live.remove(h) { self.done.push((h, bytes, true)) }
         }
         while let h = self.closed.next() {
             self.joined(h)
@@ -2852,6 +2911,8 @@ impl AsyncIo {
             if host_port(to) == none or (address.contains("\n") and not are_certificates(roots)) {
                 return (STATUS_BAD_ARGUMENT, 0)
             }
+        } else if kind_of == SOCKET_KIND_DNS {
+            if read_question(address) == none { return (STATUS_BAD_ARGUMENT, 0) }
         } else {
             return (STATUS_BAD_ARGUMENT, 0)
         }
@@ -2861,7 +2922,7 @@ impl AsyncIo {
     pub fn listen_udp(mut self, queue: mut IoQueue?, plugin: String, address: String, callback: u32) -> (i32, u64) {
         if self.replays { return (STATUS_DENIED, 0) }
         if address.len() > 96 { return (STATUS_BAD_ARGUMENT, 0) }
-        let (host, port) = host_port(address) else return (STATUS_BAD_ARGUMENT, 0)
+        let (host, port) = host_port(address.trim_suffix(WITH_SENDER).copy()) else return (STATUS_BAD_ARGUMENT, 0)
         if port < 1024 or (host != "localhost" and Ip.parse(host) == none) { return (STATUS_BAD_ARGUMENT, 0) }
         let queued_listeners = match queue {
             some(q) => q.queued_listeners_of(plugin),

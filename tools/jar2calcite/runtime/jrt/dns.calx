@@ -1,0 +1,83 @@
+module jrt.dns
+
+import jrt.addresses.{by_name, bytes_of, new_address}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.classes.{INET_ADDRESS_ARRAY, UNKNOWN_HOST_EXCEPTION}
+import jrt.data.{Data}
+import jrt.jobs.{pause, until}
+import jrt.outside.{SocketNews}
+import jrt.vm.{Vm, Want}
+import jrt.waits.{DNS_FRAME}
+
+// Names looked up in DNS. The server asks, off its tick, and the job that wants to know waits for it: `HOST` for the
+// addresses the server's system has for a name, and a type of record such as `SRV` for the others.
+
+/// How long an answer is waited for. The server gives up before that by itself.
+const PATIENCE: i64 = 30000000000
+
+fn has_answer(vm: mut Vm, _on: Ref, number: i64) -> bool {
+    vm.touch()
+    return vm.host.dns_answered(number)
+}
+
+/// The records DNS has for a question such as `SRV _minecraft._tcp.example.net`, or why it gives none in the server's
+/// words, which are `NXDOMAIN` where there's no such name.
+//~ pausable
+pub fn look_up(vm: mut Vm, question: String) -> (List<String>, String) ! Thrown {
+    let number = if let back = vm.back_to(DNS_FRAME) { back.prims[0] } else { vm.host.dns_ask(question) }
+    let ends = until(mut vm, PATIENCE)
+    match pause(mut vm, Want { what: "an answer from DNS", check: has_answer, on: NULL, n: number, until: ends, outside: true, breaks: false }) {
+        ok(_) => {},
+        err(e) => fail vm.leave(e, DNS_FRAME, [], [number]),
+    }
+    let news = vm.host.socket_news(number)
+    vm.host.socket_close(number)
+    for n in news {
+        match n {
+            SocketNews.Came(bytes) => return ((String.from_utf8(bytes.copy()) ?? "").split("\n").map(|l| l.copy()), String()),
+            // There's such a name, and nothing of that type.
+            SocketNews.Opened(_) => return ([], String()),
+            SocketNews.Ended(why) => return ([], why.copy()),
+            _ => {},
+        }
+    }
+    return ([], "no name server answered")
+}
+
+fn is_known(vm: Vm, host: Ref) -> bool ! Thrown {
+    if host == NULL { return true }
+    let text = try vm.text(host)
+    return text.is_empty() or text == "localhost" or bytes_of(text) != none
+}
+
+//~ pausable
+fn addresses_of(vm: mut Vm, host: Ref) -> List<Ref> ! Thrown {
+    let name = try vm.text(host)
+    let (found, why) = try look_up(mut vm, "HOST {name}")
+    var out: List<Ref> = []
+    for text in found {
+        if let bytes = bytes_of(text) { out.push(new_address(mut vm, host, bytes)) }
+    }
+    if out.is_empty() {
+        fail vm.raise(UNKNOWN_HOST_EXCEPTION, "{name}: {if why == "NXDOMAIN" or why.is_empty() { "Name or service not known" } else { "Temporary failure in name resolution" }}")
+    }
+    return out
+}
+
+//@ java/net/InetAddress.getByName(Ljava/lang/String;)Ljava/net/InetAddress;
+//~ pausable
+pub fn get_by_name(vm: mut Vm, host: Ref) -> Ref ! Thrown {
+    if try is_known(vm, host) { return try by_name(mut vm, host) }
+    return (try addresses_of(mut vm, host))[0]
+}
+
+//@ java/net/InetAddress.getAllByName(Ljava/lang/String;)[Ljava/net/InetAddress;
+//~ pausable
+pub fn get_all_by_name(vm: mut Vm, host: Ref) -> Ref ! Thrown {
+    if try is_known(vm, host) {
+        let one = try by_name(mut vm, host)
+        return vm.new_with(INET_ADDRESS_ARRAY, Data.Refs([one]))
+    }
+    let all = try addresses_of(mut vm, host)
+    return vm.new_with(INET_ADDRESS_ARRAY, Data.Refs(all))
+}

@@ -1984,6 +1984,7 @@ A player is about to lie down in a bed, tried to in one that won't do, or gets o
 | `allows` | `bool` | yes | Whether they get in. True for `ok` and false for the others, unless a handler changes it. |
 | `explodes` | `bool` | yes | Whether the bed explodes, or a straw bed breaks. Missing where it wouldn't. Optional. |
 | `message` | `text` | yes | What they're told about a bed that won't do. Optional. |
+| `may_sleep` | `bool` | no | With `enter`, whether one may sleep in such a bed there now, whatever is in the way: a bed can be too far away by day too. Optional. |
 
 ## player_hide
 
@@ -4917,3 +4918,15 @@ An explosion has hurt and pushed what it reached, and is about to break blocks. 
 | `uuid` | `str` | no | The UUID of the entity that exploded, gone or not, where the server knows it. Optional. |
 | `actor` | `nbt` | no | Whoever set it off, as a compound with the `uuid` as four ints, where the server knows. Optional. |
 | `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
+
+## log_lines
+
+The server has logged something: lines of its own, such as who joined, what's said in chat and warnings, and those of plugins. Needs the `server_log` capability. It comes once a turn of the server's loop is over, with all the lines it logged, so a little after what they're about. Lines that came of this event, such as one a handler logs, aren't told of in turn. Where no plugin hears it, it costs nothing.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 755 | 1.900 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `lines` | `list:nbt` | no | The lines, oldest first. Each is a compound with `level`, the number of a `LogLevel`, `text`, `thread`, the thread's name, and `time`, in milliseconds since 1970. A plugin's line also has `plugin`, its ID, and `name`, what's in brackets before the text in the log. A plugin gets its own lines too. Each command a player runs is a line such as `Alex issued server command: /home`, which isn't in the log itself. A text longer than 32,000 bytes is cut. |

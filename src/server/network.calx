@@ -306,8 +306,9 @@ import server.play.{Dimension, asked_stem, DynamicDimensions, MobTypeSettings, W
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
-import server.log.{Entry, Level as LogLevel, Log, Look}
 import server.post_effects.{PostEffects}
+import plugin.abi_v1.{EVENT_LOG_LINES, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN}
+import server.log.{Entry, Level as LogLevel, Log, Look, ToldLine}
 import server.pool_use.{POOL_COUNT, POOL_LIGHT, POOL_PACKETS, POOL_RAYS, POOL_SAVE_WRITERS, TickWaits, WAIT_CHUNK, WAIT_REGION_SYNC, WAIT_SAVES, WaitTimes, wait_rows}
 import server.pregen.{Choice, MOST_STARTED_A_TICK, Run, Selection, Shape, Task as PregenTask, blocks as pregen_blocks, saved_data as pregen_data, saved_id as pregen_saved_id}
 import server.profiler.{CHUNK_SUB_BROADCAST, CHUNK_SUB_EAGER_SAVE, CHUNK_SUB_POIS, CHUNK_SUB_RANDOM, CHUNK_SUB_SPAWNERS, CHUNK_SUB_SPAWNING, CHUNK_SUB_TICKETS, CHUNK_SUB_UNLOAD, DimSnapshot, FLAG_AUTOSAVE, FLAG_JOURNAL, FLAG_PAUSED, MsptStats, PHASE_BETWEEN, PHASE_BLOCK_ENTITIES, PHASE_BLOCK_EVENTS, PHASE_BLOCK_TICKS, PHASE_CHUNKS, PHASE_ENTITIES, PHASE_FUNCTIONS, PHASE_NETWORK, PHASE_PERSISTENCE, PHASE_SCHEDULED, PluginTop, ProfileOptions, ProfileUpload, Profiler, STEP_AFTER_TICK, STEP_ALLOC_TRIM, STEP_AUTOSAVE, STEP_BARRIER, STEP_BE_END, STEP_BE_START, STEP_CLOCKS, STEP_COMMAND_TREES, STEP_CONNECTIONS, STEP_CONSOLE, STEP_DEBUG_VIEWS, STEP_DRAGON, STEP_ENCODED, STEP_ENTITIES_WAIT, STEP_ENTITY_CHANGES, STEP_ENTITY_CHUNKS, STEP_ENTITY_END, STEP_ENTITY_LOOP, STEP_ENTITY_START, STEP_FISHING_HOOKS, STEP_FLUSH, STEP_FORWARD_TERRAIN, STEP_GEN_TIMES, STEP_GRANTS, STEP_HEARING, STEP_JOURNAL, STEP_KILL_DEFERRED, STEP_LAY_OUT, STEP_LEVEL_EVENTS, STEP_LEVEL_SETUP, STEP_LISTENERS, STEP_LOCATES, STEP_PLAYER_LIST, STEP_PLAYER_TICKS, STEP_PLUGIN_BARRIER, STEP_PLUGIN_REQUESTS, STEP_PLUGIN_TURNS, STEP_PREGEN, STEP_RAIDS, STEP_READ_ARRIVED, STEP_RESPAWN_WAIT, STEP_RUN_SCHEDULED, STEP_SEND_CHUNKS, STEP_SERVICES, STEP_SETTLE, STEP_STATUS, STEP_TASKS_IN, STEP_TICK_START, ServerSnapshot, SpikeEntry, XRAY_BLOCKS, XRAY_FAKES, XRAY_FAR, XRAY_KEEP, XRAY_PART_COUNT, XRAY_RAYS, XRAY_REACH, XRAY_REPAIR, XRAY_SIGHT, XRAY_WATCH, XRAY_WRITER, XrayCounts, XrayMemory, XrayReport, XrayRow, start_upload}
@@ -744,6 +745,11 @@ const REVEAL_LIVE: i32 = 8
 /// may take on one, in nanoseconds; and the columns a player's step may have the level read for
 /// its terrain on the tick thread a tick, where no packet's encoding read them (D2490).
 const RAY_THREADS: usize = 2
+
+// How many bytes of the log's lines plugins are told of in one call, and how many of one line. In NBT its
+// text is at most 65,535 bytes, and can be up to twice as long as here (CAL-2839).
+const TOLD_BYTES: usize = 262144
+const TOLD_LINE_BYTES: usize = 32000
 const RAY_BUDGET_NS: u64 = 300000
 const RAY_FILL: i32 = 2
 /// The most blocks hidden from a player sent them as their chunk's packet sent them a tick, in
@@ -13379,6 +13385,9 @@ struct Source {
     selects: bool = false
     callback: usize = 0
     silent: bool = false
+    // The level it has itself, where `level` is raised so that it can name a function: that runs for the source as it
+    // is, as one that the game's own code calls (CAL-2839).
+    own_level: i32? = none
 }
 
 impl Source {
@@ -17522,6 +17531,80 @@ impl Network {
         return changed
     }
 
+    /// Whether a plugin hears what the log says (CAL-2839).
+    pub fn hears_log(self) -> bool {
+        if not self.hooks.has(EVENT_LOG_LINES) or self.halted { return false }
+        return if let d = self.driver.value { d.host.is_heard(EVENT_LOG_LINES) } else { false }
+    }
+
+    /// Tells the plugins that hear it what the log says since they were last told, once the server's loop
+    /// has logged all a turn of it had to. `out` keeps it for them only while one does.
+    pub fn tell_plugins_log(mut self, out: mut Log) {
+        let on = self.hears_log()
+        let lines = if on { out.take_told() } else { [] }
+        out.tells_plugins(on)
+        if lines.is_empty() { return }
+        self.link.told(lines)
+        self.told(lines)
+    }
+
+    // Nobody's told in turn of what those that hear it log themselves, or have the server log: two that log
+    // each line they hear would never end.
+    fn told(mut self, lines: List<ToldLine>) {
+        let logged = self.logs.len()
+        let noticed = if let d = self.driver.value { d.host.notices_waiting() } else { 0usize }
+        var batch = List<Tag>()
+        var room = TOLD_BYTES
+        for l in lines {
+            let words = cut_line(l.text)
+            // What the rest of it takes, at most.
+            let takes = words.len() + 512
+            if takes > room {
+                self.tell_lines(batch.copy())
+                batch.clear()
+                room = TOLD_BYTES
+            }
+            room -= takes
+            let level = match l.level {
+                LogLevel.Info => LOG_LEVEL_INFO,
+                LogLevel.Warn => LOG_LEVEL_WARN,
+                LogLevel.Error => LOG_LEVEL_ERROR,
+            }
+            var line = JavaHashMap<String, Tag>()
+            line.insert(String("level"), Tag.Int(i32.wrap(level)))
+            line.insert(String("text"), Tag.Str(words))
+            line.insert(String("thread"), Tag.Str(l.thread.copy()))
+            line.insert(String("time"), Tag.Long(l.at.unix_ms))
+            if not l.plugin.is_empty() { line.insert(String("plugin"), Tag.Str(l.plugin.copy())) }
+            if not l.name.is_empty() { line.insert(String("name"), Tag.Str(l.name.copy())) }
+            batch.push(Tag.Compound(line))
+        }
+        self.tell_lines(batch)
+        // What they asked for is done at once, so that what the server logs of it is known for theirs.
+        self.apply_waiting_changes()
+        self.drain_between()
+        for i in logged..self.logs.len() { self.logs[i].untold = true }
+        if let d = mut self.driver.value { d.host.echoes_since(noticed) }
+    }
+
+    fn tell_lines(mut self, lines: own List<Tag>) {
+        if lines.is_empty() { return }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("lines"), Tag.List(lines))
+        _ = self.global_event(EVENT_LOG_LINES, fields)
+    }
+
+    // Tells the plugins that hear the log that a player runs a command. Paper's log has a line for each, before
+    // any plugin may change it, and the vanilla one has none, so it's not in the log itself (CAL-2839).
+    fn note_command(mut self, slot: usize, command: String) {
+        let who = if let held = self.connections[slot] {
+            if let con = held.value { player_name(con) } else { return }
+        } else { return }
+        var e = Entry.info("{who} issued server command: /{command}")
+        e.only_told = true
+        self.logs.push(e)
+    }
+
     // Effective locale for a connected player: personal `/language` override, else client
     // language when `language=auto`, else the server's configured locale.
     fn player_locale(self, con: Connection) -> Locale {
@@ -21266,8 +21349,8 @@ impl Network {
         var out = List<Entry>()
         var alerts = List<List<String>>()
         for e in self.logs {
-            self.link.logged(e)
-            out.push(Entry { level: e.level, message: e.message.copy(), thread: e.thread.copy(), look: e.look.copy(), contained: if self.link.replaying() { none } else { e.contained.copy() }, replay_check: e.replay_check })
+            if not e.only_told { self.link.logged(e) }
+            out.push(Entry { level: e.level, message: e.message.copy(), thread: e.thread.copy(), look: e.look.copy(), contained: if self.link.replaying() { none } else { e.contained.copy() }, replay_check: e.replay_check, untold: e.untold, only_told: e.only_told })
             if let Look.Store(line) = e.look {
                 if line.event.provider_load_failed() {
                     var words = List<String>()
@@ -21414,6 +21497,7 @@ impl Network {
             },
             Input.Rpc(_, client, runs) => self.rpc_replayed(client, runs),
             Input.Between(id) => self.between_turn(id, 0),
+            Input.Told(lines) => self.told(lines),
             Input.Region(d, region, lines, presence) => {
                 if d >= self.levels.len() or not self.levels[d].read_region(region, lines, presence) {
                     self.link.diverged("the IO thread said which chunks region {region.x}, {region.z} of dimension {d} has, which the server didn't ask")
@@ -57692,6 +57776,12 @@ impl Network {
         if from.contains("yaw") { source.y_rot = float_field(from, "yaw", source.y_rot) }
         if from.contains("pitch") { source.x_rot = float_field(from, "pitch", source.x_rot) }
         if from.contains("level") { source.level = int_or(from, "level", source.level).max(0).min(OWNERS) }
+        if int_or(from, "as_is", 0) != 0 {
+            // It's the plugin that calls the function, so nobody asks whether they may.
+            source.own_level = some(source.level)
+            source.level = source.level.max(GAMEMASTERS)
+            source.permission_player = none
+        }
         if int_or(from, "hears", 0) != 0 { source.output = Output.Hearer }
         return some(source)
     }
@@ -61018,6 +61108,15 @@ impl Network {
             ArgValue.Shown(text) => {
                 let whole = try self.resolve_text(source, text, about, 0)
                 out.insert(String("found"), whole.to_nbt())
+            },
+            ArgValue.Function(id, tag) => {
+                // Those of a tag in its order, which may be none (CAL-2839).
+                let called = self.library_called(id.copy(), tag)
+                let has_tag = if let names = self.function_names { names.has_tag(id) } else { false }
+                if called.is_empty() and not (tag and has_tag) {
+                    fail Failure.alone(Component.translatable(if tag { "arguments.function.tag.unknown" } else { "arguments.function.unknown" }, [Component.literal(id.to_string())]))
+                }
+                out.insert(String("found"), Tag.List(called.map(|f| Tag.Str(self.functions[f].id.to_string()))))
             },
             _ => {
                 let place = found_place(ask.reads, value, self.command_origin(source)) else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "{ask.name} names nothing to find")
@@ -118815,14 +118914,15 @@ impl Network {
         fields.insert(String("what"), Tag.Str(String(what)))
         fields.insert(String("result"), Tag.Str(String(result)))
         fields.insert(String("allows"), Tag.Byte(1i8))
+        if what == "enter" { fields.insert(String("may_sleep"), Tag.Byte(1i8)) }
         let outcome = self.client_player_event(mut con, EVENT_PLAYER_BED, fields)
         return not outcome.cancelled and not (outcome.changed("allows") and (outcome.field("allows") ?? Tag.End).number_int() == some(0))
     }
 
     // The same for a bed that won't do, by `result`: whether they get in all the same, and whether it
     // `explodes`, or would. Where they don't, they're told `message`, or what plugins put in its place, and
-    // nothing where a plugin cancelled it (CAL-2835).
-    fn bed_refused(mut self, con: mut Connection, at: (i32, i32, i32), result: str, message: Component?, explodes: bool) -> (bool, bool) {
+    // nothing where a plugin cancelled it (CAL-2835). `may_sleep` is what the bed's rule says, whatever is in the way.
+    fn bed_refused(mut self, con: mut Connection, at: (i32, i32, i32), result: str, may_sleep: bool, message: Component?, explodes: bool) -> (bool, bool) {
         var said = message?.copy()
         var bursts = explodes
         if self.dry == none and self.plugins_listen(EVENT_PLAYER_BED) {
@@ -118833,6 +118933,7 @@ impl Network {
             fields.insert(String("what"), Tag.Str("enter"))
             fields.insert(String("result"), Tag.Str(String(result)))
             fields.insert(String("allows"), Tag.Byte(0i8))
+            fields.insert(String("may_sleep"), Tag.Byte(if may_sleep { 1i8 } else { 0 }))
             if explodes { fields.insert(String("explodes"), Tag.Byte(1i8)) }
             if let m = message { fields.insert(String("message"), m.to_nbt()) }
             let outcome = self.client_player_event(mut con, EVENT_PLAYER_BED, fields)
@@ -131862,7 +131963,7 @@ impl Network {
         let straw = f.is_a(f.block(state), "StrawBedBlock")
         let rule = self.bed_rule_at(d, x, y, z, straw)
         if rule.destroy_on_use {
-            let (gets_in, bursts) = self.bed_refused(mut con, (x, y, z), if straw { "not_possible_here" } else { "explosion" }, rule.error_message?.copy(), true)
+            let (gets_in, bursts) = self.bed_refused(mut con, (x, y, z), if straw { "not_possible_here" } else { "explosion" }, false, rule.error_message?.copy(), true)
             if con.player.dim != d { return }
             if gets_in { self.lie_down(mut con, f, state, false, x, y, z) } else if bursts { self.destroy_bed_on_use(mut con, d, f, state, x, y, z, straw) }
             return
@@ -132183,12 +132284,12 @@ impl Network {
         let (fx, fz) = (x - step_x(facing), z - step_z(facing))
         // Where a plugin has them get in all the same, nothing more is asked of the bed (CAL-2835).
         if not reachable_bed(con, x, y, z) and not reachable_bed(con, fx, y, fz) {
-            let (gets_in, _) = self.bed_refused(mut con, (x, y, z), "too_far_away", some(Component.translatable("block.minecraft.bed.too_far_away", [])), false)
+            let (gets_in, _) = self.bed_refused(mut con, (x, y, z), "too_far_away", can_sleep, some(Component.translatable("block.minecraft.bed.too_far_away", [])), false)
             if gets_in and con.player.dim == d { self.lie_down(mut con, f, state, false, x, y, z) }
             return
         }
         if not self.free_at(d, f, x, y + 1, z) or not self.free_at(d, f, fx, y + 1, fz) {
-            let (gets_in, _) = self.bed_refused(mut con, (x, y, z), "obstructed", some(Component.translatable("block.minecraft.bed.obstructed", [])), false)
+            let (gets_in, _) = self.bed_refused(mut con, (x, y, z), "obstructed", can_sleep, some(Component.translatable("block.minecraft.bed.obstructed", [])), false)
             if gets_in and con.player.dim == d { self.lie_down(mut con, f, state, false, x, y, z) }
             return
         }
@@ -132200,12 +132301,12 @@ impl Network {
             if con.closing or con.gone or con.player.dim != d { return }
         }
         if not can_sleep {
-            let (gets_in, _) = self.bed_refused(mut con, (x, y, z), if rule.can_sleep == NEVER { "not_possible_here" } else { "not_possible_now" }, rule.error_message?.copy(), false)
+            let (gets_in, _) = self.bed_refused(mut con, (x, y, z), if rule.can_sleep == NEVER { "not_possible_here" } else { "not_possible_now" }, false, rule.error_message?.copy(), false)
             if gets_in and con.player.dim == d { self.lie_down(mut con, f, state, can_set_spawn, x, y, z) }
             return
         }
         if con.player.mode != GameType.Creative and self.monster_near_bed(d, f, con, x, y, z) {
-            let (gets_in, _) = self.bed_refused(mut con, (x, y, z), "not_safe", some(Component.translatable("block.minecraft.bed.not_safe", [])), false)
+            let (gets_in, _) = self.bed_refused(mut con, (x, y, z), "not_safe", true, some(Component.translatable("block.minecraft.bed.not_safe", [])), false)
             if gets_in and con.player.dim == d { self.lie_down(mut con, f, state, can_set_spawn, x, y, z) }
             return
         }
@@ -153850,6 +153951,7 @@ impl Network {
                     self.death_event_client = client
                 }
                 self.task_begun()
+                if self.hears_log() { self.note_command(slot, text) }
                 if self.plugins_listen(EVENT_COMMAND_PREPROCESS) {
                     let before = self.permission_changes()
                     if let edited = self.preprocess_command(text.copy(), some(slot)) {
@@ -161391,12 +161493,21 @@ impl Network {
         }
         let given = try self.function_args(s, args)
         var function_source = s
-        if not hears_all(s.output) {
-            function_source.silent = true
+        // `ServerFunctionManager.execute` says nothing of the function, and leaves whoever it's for as they are.
+        let as_is = s.own_level != none
+        if let own_one = s.own_level {
+            function_source.level = own_one
+            function_source.own_level = none
+        } else {
+            if not hears_all(s.output) {
+                function_source.silent = true
+            }
+            function_source.level = function_source.level.min(GAMEMASTERS)
         }
-        function_source.level = function_source.level.min(GAMEMASTERS)
         function_source.callback = 0
-        if called.len() == 1 {
+        if as_is {
+            // Nobody's told.
+        } else if called.len() == 1 {
             let shown = Component.literal(self.functions[called[0]].id.to_string())
             self.success(s, Component.translatable("commands.function.scheduled.single", [shown]), true)
         } else {
@@ -161459,7 +161570,7 @@ impl Network {
     // `decorateOutputIfNeeded` (D567): `back`, after the function's result's said to `s`,
     // `commands.function.result`, where `s` isn't kept to itself.
     fn decorated(mut self, s: Source, f: usize, back: usize) -> usize {
-        if s.silent {
+        if s.silent or s.own_level != none {
             return back
         }
         let id = self.functions[f].id.copy()
@@ -204001,6 +204112,19 @@ fn on_server_thread_play(p: PlayIn) -> bool {
         PlayIn.CookieResponse(_) => false,
         _ => true,
     }
+}
+
+// A line of the log as plugins are told of it, cut where it's longer than `TOLD_LINE_BYTES`.
+fn cut_line(text: String) -> String {
+    if text.len() <= TOLD_LINE_BYTES { return text.copy() }
+    var end = 0usize
+    for r in text.runes() {
+        let code = u32(r)
+        let size = if code < 0x80 { 1usize } else if code < 0x800 { 2usize } else if code < 0x10000 { 3usize } else { 4usize }
+        if end + size > TOLD_LINE_BYTES { break }
+        end += size
+    }
+    return "{text[..end]}..."
 }
 
 // A packet read, in `isolate_owned` (CAL-1046): the packet, or why it couldn't be, as the codec

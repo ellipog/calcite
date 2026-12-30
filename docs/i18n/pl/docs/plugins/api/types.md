@@ -278,6 +278,7 @@ Rodzaje gniazd asynchronicznych.
 | `udp` | 1 | Gniazdo UDP. |
 | `websocket` | 2 | Połączenie WebSocket. |
 | `tls` | 3 | Połączenie TCP szyfrowane TLS z serwerem, którego certyfikat jest zawsze sprawdzany. Certyfikaty w formacie PEM podane w adresie po znaku nowego wiersza są uznawane za zaufane zamiast certyfikatów systemowych. |
+| `dns` | 4 | Nie gniazdo, lecz pytanie do DNS, na które odpowiada jeden wynik. Adres ma postać `KIND NAME`, na przykład `SRV _minecraft._tcp.example.net`, a po nim może stać adres IP serwera nazw, z portem lub bez. `KIND` to `A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV` albo `TXT`, albo `HOST`, czyli adresy, które dla nazwy zna system. Pole `data` zawiera rekordy, każdy w osobnym wierszu, na przykład `0 5 25566 mc.example.net.`, albo nic, jeśli ich nie ma. Jeśli nazwa nie istnieje, błąd to `NXDOMAIN`. |
 
 ### ProtocolState
 

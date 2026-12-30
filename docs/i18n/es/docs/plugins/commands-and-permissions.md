@@ -209,7 +209,7 @@ La respuesta también es un compuesto:
 | --- | --- |
 | `read` | `end`, dónde termina el argumento en `text`, y `value`, lo que dice. Un argumento que nombra algo que hay que buscar no tiene `value`. |
 | `suggest` | `options`, cada una con su `text`, un `tooltip` si lo tiene y un `number` si es un número, y `start` y `end`, la parte de `text` que sustituyen. Se dan las primeras 16 384. Si hay más, `total` dice cuántas. |
-| `find` | `found`: los handles de las entidades que elige un selector, el `uuid` y el `name` de cada jugador de un `game_profile`, el lugar que nombran unas coordenadas, el yaw y el pitch de una `rotation`, el número de un `angle`, el texto de un `message` con los nombres que eligen sus selectores, o un `component` con sus selectores, puntuaciones y NBT sustituidos por lo que dicen. |
+| `find` | `found`: los handles de las entidades que elige un selector, el `uuid` y el `name` de cada jugador de un `game_profile`, el lugar que nombran unas coordenadas, el yaw y el pitch de una `rotation`, el número de un `angle`, el nombre de una `function` o los de todas las de una etiqueta, el texto de un `message` con los nombres que eligen sus selectores, o un `component` con sus selectores, puntuaciones y NBT sustituidos por lo que dicen. |
 | `test` | `passed`: 1, 0, o -1 para un bloque en un chunk que no está cargado. |
 
 Si el argumento no se puede leer, o no está la única entidad que debe nombrar, la respuesta solo tiene `error`, el mensaje de vanilla como componente de texto, y `cursor`, su lugar en `text`, o -1 si no tiene. Los lugares se cuentan en unidades UTF-16, como en Brigadier.

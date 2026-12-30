@@ -20,7 +20,7 @@ import calcite.{
     AbiError, AsyncOp, BlockPos, CALL_KIND_COMMAND, Chunk, DATA_OWNER_CHUNK, DATA_OWNER_ENTITY, DATA_OWNER_GLOBAL,
     DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_ENTRIES, FILE_OP_LIST, FILE_OP_READ,
     FILE_OP_WRITE, Filter, GlobalCtx, LIFETIME_SESSION, LiveCtx as InstanceCtx, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
-    NetCtx, PACK_SOURCE_BUNDLE, PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, Player, RegionCtx, ServerCtx, SOCKET_KIND_TCP, SOCKET_KIND_TLS, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
+    NetCtx, PACK_SOURCE_BUNDLE, PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, Player, RegionCtx, ServerCtx, SOCKET_KIND_DNS, SOCKET_KIND_TCP, SOCKET_KIND_TLS, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
     STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
     TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
@@ -1672,8 +1672,9 @@ pub fn string_parser(reads: str) -> String {
 /// data folders in small letters, it also goes by `<namespace>:<name>` in place of `<plugin>:<name>`.
 /// An `alias` leaves `/<name>` to another plugin's command that's called that, and one that's
 /// `qualified_only` never has it. With `replace` too, vanilla's hasn't got it either, so without another
-/// plugin's `/<name>` is an unknown command.
-pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, permission: String, scope: str, replace: bool = false, namespace: String = "", blocks: bool = false, replace_calcite: bool = false, alias: bool = false, qualified_only: bool = false) -> List<u8> {
+/// plugin's `/<name>` is an unknown command. One that `joins` is a part of the command that has its first
+/// word, as `/team shop` beside vanilla's `/team add`: that keeps its name and who may use it.
+pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, permission: String, scope: str, replace: bool = false, namespace: String = "", blocks: bool = false, replace_calcite: bool = false, alias: bool = false, qualified_only: bool = false, joins: bool = false) -> List<u8> {
     var m = LinkedMap<String, Tag>()
     var p = List<Tag>()
     for w in path {
@@ -1692,6 +1693,7 @@ pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, pe
     if blocks { m.insert(String("blocks"), Tag.Byte(1)) }
     if alias { m.insert(String("alias"), Tag.Byte(1)) }
     if qualified_only { m.insert(String("qualified_only"), Tag.Byte(1)) }
+    if joins { m.insert(String("joins"), Tag.Byte(1)) }
     if not namespace.is_empty() { m.insert(String("namespace"), Tag.String(namespace.copy())) }
     return to_bytes(Tag.Compound(m))
 }
@@ -2326,6 +2328,8 @@ pub enum Socket {
     /// TCP under TLS. The server's certificate is always checked: against the system's list, or against the
     /// certificates that come after a line break in the address, in PEM.
     Tls
+    /// A question to DNS, `SRV _minecraft._tcp.example.net`, which one result answers.
+    Dns
 }
 
 /// Starts an HTTP request off the tick. Its result comes back as `callback`.
@@ -2364,6 +2368,7 @@ pub fn socket<C: TickCtx>(c: C, kind: Socket, address: String, callback: u32) ->
         Socket.Udp => SOCKET_KIND_UDP,
         Socket.WebSocket => SOCKET_KIND_WEBSOCKET,
         Socket.Tls => SOCKET_KIND_TLS,
+        Socket.Dns => SOCKET_KIND_DNS,
     }
     var out: u64 = 0
     _ = try checked(abi.async_socket(c.tick_token(), code, address, callback, mut out))
@@ -2455,6 +2460,9 @@ fn read_packs(bytes: List<u8>) -> List<PackInfo> ! String {
 pub struct UdpMessage {
     pub peer: u64
     pub data: List<u8>
+    /// The address and port it's from, such as `203.0.113.7:50001`, from a listener that asked for them, and empty
+    /// from any other.
+    pub from: String = String()
 }
 
 /// Decodes one callback's batch, in order. A bind confirmation has no data.
@@ -2471,6 +2479,31 @@ pub fn udp_messages(data: List<u8>) -> List<UdpMessage> ! AbiError {
         if peer == 0 or count > 4096 or count > data.len() - pos { fail AbiError { code: STATUS_BAD_LAYOUT } }
         messages.push(UdpMessage { peer: peer, data: data[pos..pos + count].copy() })
         pos += count
+    }
+    return messages
+}
+
+/// The same for a listener whose address ends with a line break and `from`: each message has the address it's from
+/// too. Whoever sent it can have made that address up.
+pub fn udp_messages_from(data: List<u8>) -> List<UdpMessage> ! AbiError {
+    var messages = List<UdpMessage>()
+    var pos = 0usize
+    if data.len() > 262144 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    while pos < data.len() {
+        if data.len() - pos < 11 or messages.len() >= 256 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        var peer = 0u64
+        for i in 0usize..8 { peer = (peer << 8) | u64(data[pos + i]) }
+        let count = usize(data[pos + 8]) * 256 + usize(data[pos + 9])
+        pos += 10
+        if peer == 0 or count > 4096 or count >= data.len() - pos { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        let said = data[pos..pos + count].copy()
+        pos += count
+        let size = usize(data[pos])
+        pos += 1
+        if size > data.len() - pos { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        let from = String.from_utf8(data[pos..pos + size].copy()) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        pos += size
+        messages.push(UdpMessage { peer: peer, data: said, from: from })
     }
     return messages
 }

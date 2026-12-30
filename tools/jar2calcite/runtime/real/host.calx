@@ -1,6 +1,6 @@
 module jrt.host
 
-import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockBox, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_TCP, SOCKET_KIND_TLS, SOCKET_KIND_UDP, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_PENDING, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
+import calcite.{ASYNC_WAIT_END_NOTHING, ASYNC_WAIT_END_RESULT, ASYNC_WAIT_END_TIME_UP, AbiError, AsyncOp, BlockBox, BlockPos, CAP_DATA_FOLDER, Connection, Entity, EntitySnapshot, ExperienceStatus, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_1, Player, REGISTRY_BIOME, RegistryEntry, SOCKET_KIND_DNS, SOCKET_KIND_TCP, SOCKET_KIND_TLS, SOCKET_KIND_UDP, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND, STATUS_PENDING, STATUS_DENIED, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE, ServerCtx, VIRTUAL_KIND_BOSS_BAR, VIRTUAL_KIND_SCOREBOARD, VIRTUAL_KIND_TAB_LIST, VIRTUAL_KIND_WORLD_BORDER, Vec3, World, Abilities as ServerAbilities, Uuid as ServerUuid}
 import calcite.abi
 import calcite.kit.{IoResult, Request, arg_spec, command_spec, from_bytes, to_bytes}
 import jrt.access_lists.{OPERATORS, changed, whose}
@@ -1463,6 +1463,16 @@ impl Host {
         return self.open_socket(SOCKET_KIND_TCP, address)
     }
 
+    /// Asks DNS a question such as `SRV _minecraft._tcp.example.net`. What comes of it is the number's news.
+    pub fn dns_ask(mut self, question: String) -> i64 {
+        return self.open_socket(SOCKET_KIND_DNS, question)
+    }
+
+    /// Whether the answer to the question `number` is there.
+    pub fn dns_answered(self, number: i64) -> bool {
+        return if let news = self.sockets.find(number) { not news.is_empty() } else { true }
+    }
+
     /// Has a connection that's open go on under TLS, to `name`, with `roots` as above. What comes of that is its next news.
     /// `own_check` is whether the plugin does without a check of the certificate, which the server only lets it nearby.
     /// False if it can't: it's over, or the other side has said something nobody has read yet.
@@ -1615,9 +1625,10 @@ impl Host {
         return self.open_socket(SOCKET_KIND_UDP, address)
     }
 
-    /// A UDP port. Its first news is that it's open or why not. After that each is what came in one go, as the server packs it.
+    /// A UDP port. Its first news is that it's open or why not. After that each is what came in one go, as the server packs it,
+    /// with the address each datagram is from.
     pub fn datagram_listen(mut self, address: String) -> i64 {
-        match self.ctx().async_udp_listen(address, SOCKET_CALLBACK) {
+        match self.ctx().async_udp_listen("{address}\nfrom", SOCKET_CALLBACK) {
             ok(op) => {
                 self.sockets.insert(i64.wrap(op.raw), [])
                 return i64.wrap(op.raw)
@@ -2736,6 +2747,7 @@ impl Host {
                 continue
             }
             for h in handles {
+                if h == 0 { continue }
                 let code = abi.command_remove(self.token, h)
                 _ = self.did("taking back the command /{spec.name}", code)
             }
@@ -2758,7 +2770,21 @@ impl Host {
         return []
     }
 
+    // The parts a plugin added to one of the game's commands, each registered by itself. One the server doesn't take
+    // has 0 in its place.
+    fn add_parts(mut self, spec: CommandSpec) -> List<u64> {
+        var handles: List<u64> = []
+        for part in spec.joined {
+            let args: List<Tag> = if part.takes { [arg_spec("args", "greedy_string", LinkedMap<String, Tag>(), true)] } else { [] }
+            var handle: u64 = 0
+            let made = self.register(command_spec(part.path.copy(), args, if part.runs { 0 } else { 1 }, "", "global", blocks: true, joins: true), mut handle)
+            handles.push(if self.did("the command /{part.path.join(" ")}", made) { handle } else { 0 })
+        }
+        return handles
+    }
+
     fn add_command(mut self, spec: CommandSpec) -> List<u64> {
+        if not spec.joined.is_empty() { return self.add_parts(spec) }
         // The server hides a command from a player without its one permission, as Paper does. One with
         // several to choose from is checked as it runs. A name vanilla or Calcite has is the plugin's then.
         var needed = String()
@@ -2919,9 +2945,29 @@ impl Host {
     /// can't be it runs once the call is over, and the answer says why. With `hears` it tells the plugin what it
     /// says, and nobody else. One that can't be read isn't run.
     pub fn run_now(mut self, by: RunsAs, line: String, hears: bool) -> CommandRun {
-        let known = self.known_line(line) else return CommandRun()
-        let (player, runner) = self.runner(by) else return CommandRun()
+        let (player, from) = self.runner(by) else return CommandRun()
+        return self.run_from(player, from, line, hears)
+    }
+
+    /// The same for a line that names a function, which the plugin calls for `by` as they are, from `at`: nobody asks
+    /// whether they may, and they're told what its commands say.
+    pub fn run_called(mut self, by: RunsAs, at: Place, line: String, hears: bool) -> CommandRun {
+        let whom = if let RunsAs.Player(id) = by { RunsAs.Entity(id) } else { by.copy() }
+        let (_, runner) = self.runner(whom) else return CommandRun()
         var from = runner.copy()
+        from.insert("as_is", Tag.Byte(1))
+        if by != RunsAs.Console and not from.contains("block") {
+            if let w = self.world(at.world) { from.insert("world", Tag.Long(i64.wrap(w.raw))) }
+            from.insert("at", Tag.List([Tag.Double(at.x), Tag.Double(at.y), Tag.Double(at.z)]))
+            from.insert("yaw", Tag.Float(at.yaw))
+            from.insert("pitch", Tag.Float(at.pitch))
+        }
+        return self.run_from(none, from, line, hears)
+    }
+
+    fn run_from(mut self, player: Player?, by: LinkedMap<String, Tag>, line: String, hears: bool) -> CommandRun {
+        let known = self.known_line(line) else return CommandRun()
+        var from = by.copy()
         if hears {
             from.insert("hears", Tag.Byte(1))
         }

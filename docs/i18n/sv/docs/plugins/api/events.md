@@ -1984,6 +1984,7 @@ En spelare ska just lägga sig i en säng, försökte lägga sig i en som inte g
 | `allows` | `bool` | ja | Om de får lägga sig. True för `ok` och false för de andra, om inte en hanterare ändrar det. |
 | `explodes` | `bool` | ja | Om sängen exploderar, eller en halmsäng går sönder. Saknas där den inte skulle göra det. Valfritt. |
 | `message` | `text` | ja | Vad de får veta om en säng som inte går att använda. Valfritt. |
+| `may_sleep` | `bool` | nej | Med `enter`: om det går att sova i en sådan säng där nu, vad som än är i vägen. En säng kan vara för långt bort även på dagen. Valfritt. |
 
 ## player_hide
 
@@ -4917,3 +4918,15 @@ En explosion har skadat och knuffat det den nådde och ska just bryta block. Att
 | `uuid` | `str` | nej | UUID:t för entiteten som exploderade, borta eller inte, när servern vet det. Valfritt. |
 | `actor` | `nbt` | nej | Den som utlöste den, som en compound med `uuid` i fyra heltal, när servern vet det. Valfritt. |
 | `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
+
+## log_lines
+
+Servern har skrivit något i loggen: egna rader, som vem som kom in, vad som sägs i chatten och varningar, och plugins rader. Kräver behörigheten `server_log`. Händelsen kommer när ett varv i serverns loop är över, med alla rader som skrevs under det, alltså lite efter det de handlar om. Rader som uppstår på grund av den här händelsen, som en som en hanterare skriver, meddelas inte i sin tur. När ingen plugin lyssnar kostar det ingenting.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 755 | 1.900 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `lines` | `list:nbt` | nej | Raderna, den äldsta först. Var och en är en compound med `level`, talet för en `LogLevel`, `text`, `thread`, trådens namn, och `time`, i millisekunder sedan 1970. En rad från en plugin har också `plugin`, pluginens ID, och `name`, det som står inom hakparentes före texten i loggen. En plugin får också sina egna rader. Varje kommando en spelare kör är en rad som `Alex issued server command: /home`, som inte står i själva loggen. En text på mer än 32 000 byte kortas av. |

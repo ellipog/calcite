@@ -219,6 +219,7 @@ export const STORE_PL: StoreDict = {
 		udp_listen: 'Odbiera komunikaty UDP na porcie sieciowym i na nie odpowiada',
 		tcp_listen: 'Otwiera własne porty sieciowe, na potrzeby strony internetowej lub połączeń z innych programów',
 		world_files: 'Odczytuje pliki wszystkich światów, a więc także ekwipunek, skrzynię Endu i pozycję każdego gracza',
+		server_log: 'Otrzymuje każdy wiersz zapisywany przez serwer w logu, a więc także wypowiedzi graczy, ich polecenia i adresy IP',
 		mine_from_origin: 'Kontynuuje wydobywanie po odejściu gracza, domyślnie w odległości do 16 bloków od pierwszego bloku',
 		mining_observer: 'Sprawdza, co wydobywają gracze i co pokazuje im w pobliżu ochrona przed X-ray',
 		visibility_control: 'Tymczasowo zaostrza ochronę przed X-ray dla danego gracza',

@@ -23,7 +23,7 @@ int32_t calcite_v1_command_register(uint64_t ctx, const uint8_t* spec_ptr, size_
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `spec` | `bytes` | NBT コンパウンド: リテラルの語 `path`（最初の語は、それ自体を `/` で始められます）、Brigadier パーサー付きの引数 `args`、最初の省略可能な引数のインデックス `optional_from`、ノード `permission`、そして `scope`（プレイヤー用なら `region`、コンソールでも使うなら `global`、両方で使えてプラグインの live インスタンスが実行するなら `live`）。ほかに `replace`（バニラが持つ名前を引き継ぐ bool）、`replace_calcite`（Calcite 自身の名前を引き継ぐ bool。どちらも `whole_world` が必要）、`namespace`（プラグイン ID の代わりに名前の前に付く、プラグインのデータフォルダーの小文字の名前）。 |
+| `spec` | `bytes` | NBT コンパウンド: リテラルの語 `path`（最初の語は、それ自体を `/` で始められます）、Brigadier パーサー付きの引数 `args`、最初の省略可能な引数のインデックス `optional_from`、ノード `permission`、そして `scope`（プレイヤー用なら `region`、コンソールでも使うなら `global`、両方で使えてプラグインの live インスタンスが実行するなら `live`）。ほかに `replace`（バニラが持つ名前を引き継ぐ bool）、`replace_calcite`（Calcite 自身の名前を引き継ぐ bool。どちらも `whole_world` が必要）、`namespace`（プラグイン ID の代わりに名前の前に付く、プラグインのデータフォルダーの小文字の名前）。 1.900 からは `joins`（bool）もあり、バニラやほかのプラグインのコマンドの一部を登録します。パスが `team` と `shop` なら、`/team shop` はプラグインのものになり、`/team` の残りは、使える人も含めてそのままです。これにも `whole_world` が必要です。 |
 
 結果: [`handle:command`](README.md#handles). コマンド。
 
@@ -147,7 +147,7 @@ int32_t calcite_v1_command_run_now(uint64_t ctx, const uint8_t* from_ptr, size_t
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `from` | `bytes` | 実行者を表す NBT compound。空ならコンソールです。`entity`（ハンドル）はエンティティで、コマンドブロック付きトロッコならそのトロッコとして実行します。`block`（位置）と `world`（ハンドル）はコマンドブロックです。`at`（3つの double）、`yaw`、`pitch`、`world`、`level`（0 から 4）は、コンソールやエンティティが実行する場所と権限を変えます。`hears` が 1 なら、コマンドの出力は `said` で返り、ほかの誰にも伝わりません。 |
+| `from` | `bytes` | 実行者を表す NBT compound。空ならコンソールです。`entity`（ハンドル）はエンティティで、コマンドブロック付きトロッコならそのトロッコとして実行します。`block`（位置）と `world`（ハンドル）はコマンドブロックです。`at`（3つの double）、`yaw`、`pitch`、`world`、`level`（0 から 4）は、コンソールやエンティティが実行する場所と権限を変えます。`hears` が 1 なら、コマンドの出力は `said` で返り、ほかの誰にも伝わりません。 1.900 からは、`as_is` が 1 のとき、`/function` の行はゲーム自身のコードが呼ぶのと同じように関数を実行します。`/function` を使えるかどうかは問われず、関数のコマンドは本人の権限にかかわらず実行され、その出力は本人に伝わります。ただし、中の `@` は本人が使える場合にだけ働きます。 |
 | `line` | `str` | コマンド。先頭の `/` は含みません。 |
 
 結果: `bytes`. NBT compound。行を読み取れない場合は、ゲームの英語の文言と位置の `fault` と、1 の `known` が入ります。キューに入った場合は `later`、それが `command` なら `known` も入ります。それ以外は、そのコマンドが使えるかどうかの `known`、結果の `success` と `result`、`hears` があればテキストコンポーネントのリスト `said`。

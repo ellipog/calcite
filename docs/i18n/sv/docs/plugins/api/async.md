@@ -158,7 +158,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
-| `address` | `str` | En lokal IP-adress eller `localhost` och en port från 1024 till 65535. |
+| `address` | `str` | En lokal IP-adress eller `localhost` och en port från 1024 till 65535. Med `from` efter en radbrytning kommer varje datagram med adressen det är från (sedan 1.900). Läs dem med kit.udp_messages_from. |
 | `callback` | `u32` | Återanropsnumret. |
 
 Resultat: [`handle:async_op`](README.md#handles). Lyssnaren. Använd `kit.udp_reply` för att skicka och `async_cancel` för att stänga den.

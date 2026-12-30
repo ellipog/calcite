@@ -158,7 +158,7 @@ int32_t calcite_v1_async_udp_listen(uint64_t ctx, const uint8_t* address_ptr, si
 
 | 引数 | 型 | 説明 |
 | --- | --- | --- |
-| `address` | `str` | ローカル IP アドレスまたは localhost と、1024 から 65535 までのポート番号。 |
+| `address` | `str` | ローカル IP アドレスまたは localhost と、1024 から 65535 までのポート番号。改行の後に `from` と書くと、各データグラムに送信元のアドレスが付きます（1.900 以降）。読み取りには kit.udp_messages_from を使います。 |
 | `callback` | `u32` | コールバック番号。 |
 
 結果: [`handle:async_op`](README.md#handles). 待ち受け用ソケット。返信には kit.udp_reply、終了には async_cancel を使います。

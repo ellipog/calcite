@@ -1,0 +1,141 @@
+/// A Java plugin with a UDP port of its own, as a voice chat has one, on a live server (CAL-2839). A thread of its own
+/// reads what comes and answers each with the address it's from, which is the one they really have.
+module test.plugin_java_datagrams
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.net.{Address, Event, Ip, Net, Udp}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.java_class.{jar_of}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+file plugin.yml
+name: Echo
+version: 1
+main: echo.Main
+api-version: '1.21'
+commands:
+  echo:
+    description: Opens the port and answers whoever writes to it.
+endfile
+class echo/Main extends org/bukkit/plugin/java/JavaPlugin
+method <init> ()V public
+aload_0
+invokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V
+return
+end
+method answer (Ljava/net/DatagramSocket;)V static public
+label from
+new java/net/DatagramPacket
+dup
+bipush 100
+newarray byte
+bipush 100
+invokespecial java/net/DatagramPacket.<init> ([BI)V
+astore_1
+aload_0
+aload_1
+invokevirtual java/net/DatagramSocket.receive (Ljava/net/DatagramPacket;)V
+aload_1
+invokevirtual java/net/DatagramPacket.getSocketAddress ()Ljava/net/SocketAddress;
+invokevirtual java/lang/Object.toString ()Ljava/lang/String;
+invokevirtual java/lang/String.getBytes ()[B
+astore_2
+aload_0
+new java/net/DatagramPacket
+dup
+aload_2
+aload_2
+arraylength
+aload_1
+invokevirtual java/net/DatagramPacket.getAddress ()Ljava/net/InetAddress;
+aload_1
+invokevirtual java/net/DatagramPacket.getPort ()I
+invokespecial java/net/DatagramPacket.<init> ([BILjava/net/InetAddress;I)V
+invokevirtual java/net/DatagramSocket.send (Ljava/net/DatagramPacket;)V
+goto from
+label to
+label refused
+invokevirtual java/io/IOException.printStackTrace ()V
+return
+catch from to refused java/io/IOException
+end
+method onCommand (Lorg/bukkit/command/CommandSender;Lorg/bukkit/command/Command;Ljava/lang/String;[Ljava/lang/String;)Z public
+label from
+new java/net/DatagramSocket
+dup
+aload 4
+iconst_0
+aaload
+invokestatic java/lang/Integer.parseInt (Ljava/lang/String;)I
+invokespecial java/net/DatagramSocket.<init> (I)V
+astore 5
+label to
+new java/lang/Thread
+dup
+aload 5
+lambda java/lang/Runnable.run (Ljava/net/DatagramSocket;) ()V static echo/Main.answer (Ljava/net/DatagramSocket;)V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+invokevirtual java/lang/Thread.start ()V
+iconst_1
+ireturn
+label refused
+invokevirtual java/io/IOException.printStackTrace ()V
+iconst_1
+ireturn
+catch from to refused java/io/IOException
+end
+endclass
+"#
+
+// What comes to `u` while the server goes on, sending `said` to `to` until something does: a datagram can be lost.
+fn answer(s: mut Server, net: Net, u: Udp, to: Address, said: str) -> String {
+    let began = unsafe { Instant.now() }
+    var events = List<Event>()
+    var turns = 0
+    while unsafe { Instant.now() }.secs_since(began) < 20.0 {
+        if turns % 20 == 0 { u.send_to(String(said).to_bytes(), to)! }
+        turns += 1
+        s.rig.tick_n(1)
+        net.poll(1, mut events)
+        if let d = u.receive_from() { return String.from_utf8(d.bytes) ?? "no text" }
+    }
+    return "nothing"
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Echo.jar")
+    write(jar, jar_of(PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "echo.calcite"))
+    assert(not told.contains("aren't there") and told.contains("udp_listen"), told)
+
+    let net = Net.new()!
+    let ann = net.bind_udp("127.0.0.1", 0)!
+    let bob = net.bind_udp("127.0.0.1", 0)!
+    let free = net.bind_udp("127.0.0.1", 0)!
+    let to = Address { ip: Ip.V4([127, 0, 0, 1]), port: free.port() }
+    free.close()
+
+    var s = Server.start(dir.copy(), 1)
+    s.rig.console("echo {to.port}")
+    s.rig.tick_n(3)
+    for (who, u) in [("Ann", ann), ("Bob", bob), ("Ann again", ann)] {
+        let got = answer(mut s, net, u, to, "who am I")
+        s.want(got == "/127.0.0.1:{u.port()}", "{who} is told {got}")
+    }
+    s.listen()
+    s.all_well()
+    s.stop()
+    remove_dir_all(dir)!
+    println("ok")
+}
