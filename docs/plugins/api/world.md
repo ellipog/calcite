@@ -924,7 +924,7 @@ Result: [`handle:entity`](README.md#handles). The reserved entity. A later refus
 
 ## world_set_biome_remap
 
-Installs a packet-only biome ID remap table for the selected world, applied at the tick barrier and broadcast with `chunks_biomes` to players tracking chunks there. Never mutates saved chunks on disk, and clears automatically when the owning plugin unloads or is disabled. An empty buffer clears the remap. Returns `bad_argument` when `pairs` isn't a multiple of 8 bytes or names an out-of-range biome ID.
+Shows players other biomes in the selected world by replacing biome IDs in packets only. The table applies from the tick barrier and is sent with `chunks_biomes` to players who have chunks there. All pairs apply at once, so two biomes can be swapped. Where a `from_id` is given more than once, the last one counts. A world has one table: a new one replaces the old one, even another plugin's, which isn't told and doesn't get its table back. Saved chunks never change, and the table goes when its plugin unloads or is disabled. An empty buffer, or one that changes nothing, clears this plugin's table. Each change sends every player there the biomes of all the chunks they have, so don't make one every tick. Chunks more than 33 chunks from the player can keep the biomes they were sent with until they are sent again. Returns `bad_argument` when `pairs` is over 65,536 bytes, isn't a multiple of 8 bytes or names an out-of-range biome ID.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -937,13 +937,13 @@ int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uin
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | The loaded world. |
-| `pairs` | `bytes` | Packed little-endian `[u32 from_id, u32 to_id]` runtime biome ID pairs from `id_resolve`. |
+| `pairs` | `bytes` | Packed little-endian `[u32 from_id, u32 to_id]` pairs of runtime biome IDs, at most 8,192. An ID is the low 32 bits of the handle from `id_resolve`. |
 
 Returns 0 on success.
 
 ## world_clear_biome_remap
 
-Clears any active packet-only biome remap on the selected world at the tick barrier and restores unremapped biomes to players tracking chunks there.
+Clears the biome table this plugin set with `world_set_biome_remap` on the selected world at the tick barrier, and sends the real biomes to players who have chunks there. Another plugin's table stays.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

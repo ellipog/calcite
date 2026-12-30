@@ -924,7 +924,7 @@ Wynik: [`handle:entity`](README.md#handles). Zarezerwowany byt. Jeśli serwer p�
 
 ## world_set_biome_remap
 
-Instaluje pakietową tabelę przemapowania identyfikatorów biomów dla wybranego świata, stosowaną na barierze ticku i rozsyłaną przez `chunks_biomes` do graczy śledzących tam chunki. Nigdy nie modyfikuje chunków zapisanych na dysku i jest automatycznie usuwana po wyładowaniu lub wyłączeniu wtyczki będącej właścicielem. Pusty bufor czyści przemapowanie. Zwraca `bad_argument`, gdy `pairs` nie jest wielokrotnością 8 bajtów lub zawiera ID biomu spoza zakresu.
+Pokazuje graczom inne biomy w wybranym świecie, zamieniając ID biomów tylko w pakietach. Tabela działa od bariery ticku i jest wysyłana przez `chunks_biomes` do graczy, którzy mają tam chunki. Wszystkie pary działają jednocześnie, więc można zamienić dwa biomy miejscami. Jeśli `from_id` występuje kilka razy, liczy się ostatnie. Świat ma tylko jedną tabelę: nowa zastępuje poprzednią, także należącą do innej wtyczki, która się o tym nie dowiaduje i nie odzyskuje swojej tabeli. Zapisane chunki nigdy się nie zmieniają, a tabela znika, gdy jej wtyczka zostanie wyładowana lub wyłączona. Pusty bufor albo taki, który niczego nie zmienia, usuwa tabelę tej wtyczki. Każda zmiana wysyła każdemu graczowi w tym świecie biomy wszystkich jego chunków, więc nie rób tego w każdym ticku. Chunki oddalone od gracza o ponad 33 chunki mogą zachować dotychczasowe biomy do czasu ponownego wysłania. Zwraca `bad_argument`, gdy `pairs` ma ponad 65 536 bajtów, nie jest wielokrotnością 8 bajtów lub zawiera ID biomu spoza zakresu.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -937,13 +937,13 @@ int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uin
 | Parametr | Typ | Opis |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Załadowany świat. |
-| `pairs` | `bytes` | Spakowane pary little-endian `[u32 from_id, u32 to_id]` uruchomieniowych ID biomów z `id_resolve`. |
+| `pairs` | `bytes` | Spakowane pary little-endian `[u32 from_id, u32 to_id]` uruchomieniowych ID biomów, najwyżej 8192. ID to dolne 32 bity uchwytu z `id_resolve`. |
 
 W razie powodzenia zwraca 0.
 
 ## world_clear_biome_remap
 
-Czyści aktywne pakietowe przemapowanie biomów w wybranym świecie na barierze ticku i przywraca oryginalne biomy graczom śledzącym tam chunki.
+Usuwa na barierze ticku tabelę biomów, którą ta wtyczka ustawiła przez `world_set_biome_remap` w wybranym świecie, i wysyła prawdziwe biomy graczom, którzy mają tam chunki. Tabela innej wtyczki zostaje.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

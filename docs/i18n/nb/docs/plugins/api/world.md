@@ -924,7 +924,7 @@ Resultat: [`handle:entity`](README.md#handles). Den reserverte entiteten. Ved en
 
 ## world_set_biome_remap
 
-Installerer en pakkebasert omordningstabell for biom-ID-er for den valgte verdenen, brukt ved tick-barrieren og sendt med `chunks_biomes` til spillere som sporer chunks der. Endrer aldri lagrede chunks på disk, og fjernes automatisk når eierpluginen lastes ut eller deaktiveres. En tom buffer fjerner omordningen. Returnerer `bad_argument` når `pairs` ikke er et multiplum av 8 byte eller inneholder en biom-ID utenfor gyldig område.
+Viser spillere andre biomer i den valgte verdenen ved å bytte ut biom-ID-er bare i pakkene. Tabellen gjelder fra tick-barrieren og sendes med `chunks_biomes` til spillere som har chunks der. Alle parene gjelder samtidig, så to biomer kan bytte plass. Står en `from_id` flere ganger, gjelder den siste. En verden har bare én tabell: En ny erstatter den gamle, også en annen plugins, som ikke får beskjed og ikke får tabellen sin tilbake. Lagrede chunks endres aldri, og tabellen fjernes når pluginen som eier den, lastes ut eller deaktiveres. En tom buffer, eller en som ikke endrer noe, fjerner tabellen til denne pluginen. Hver endring sender hver spiller der biomene i alle chunkene de har, så ikke gjør det i hver tick. Chunks mer enn 33 chunks fra spilleren kan beholde biomene de ble sendt med, til de sendes på nytt. Returnerer `bad_argument` når `pairs` er over 65 536 byte, ikke er et multiplum av 8 byte eller inneholder en biom-ID utenfor gyldig område.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -937,13 +937,13 @@ int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uin
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Den lastede verdenen. |
-| `pairs` | `bytes` | Pakkede little-endian `[u32 from_id, u32 to_id]`-par med kjøretids-biom-ID-er fra `id_resolve`. |
+| `pairs` | `bytes` | Pakkede little-endian `[u32 from_id, u32 to_id]`-par med kjøretids-biom-ID-er, høyst 8192. En ID er de nederste 32 bitene av handle-en fra `id_resolve`. |
 
 Returnerer 0 når kallet lykkes.
 
 ## world_clear_biome_remap
 
-Fjerner eventuell aktiv pakkebasert biom-omordning på den valgte verdenen ved tick-barrieren og gjenoppretter opprinnelige biomer for spillere som sporer chunks der.
+Fjerner ved tick-barrieren biomtabellen denne pluginen har satt med `world_set_biome_remap` i den valgte verdenen, og sender de ekte biomene til spillere som har chunks der. En annen plugins tabell blir stående.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

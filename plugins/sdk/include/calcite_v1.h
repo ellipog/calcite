@@ -6126,15 +6126,22 @@ CALCITE_V1_IMPORT("item_compost_chance") int32_t calcite_v1_item_compost_chance(
  * nothing, and `wrong_phase` during the load. (ID 610)
  */
 CALCITE_V1_IMPORT("id_translation_key") int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
-/* Installs a packet-only biome ID remap table for the selected world, applied at the tick barrier
- * and broadcast with `chunks_biomes` to players tracking chunks there. Never mutates saved chunks
- * on disk, and clears automatically when the owning plugin unloads or is disabled. An empty buffer
- * clears the remap. Returns `bad_argument` when `pairs` isn't a multiple of 8 bytes or names an
- * out-of-range biome ID. (ID 611)
+/* Shows players other biomes in the selected world by replacing biome IDs in packets only. The
+ * table applies from the tick barrier and is sent with `chunks_biomes` to players who have chunks
+ * there. All pairs apply at once, so two biomes can be swapped. Where a `from_id` is given more
+ * than once, the last one counts. A world has one table: a new one replaces the old one, even
+ * another plugin's, which isn't told and doesn't get its table back. Saved chunks never change,
+ * and the table goes when its plugin unloads or is disabled. An empty buffer, or one that changes
+ * nothing, clears this plugin's table. Each change sends every player there the biomes of all the
+ * chunks they have, so don't make one every tick. Chunks more than 33 chunks from the player can
+ * keep the biomes they were sent with until they are sent again. Returns `bad_argument` when
+ * `pairs` is over 65,536 bytes, isn't a multiple of 8 bytes or names an out-of-range biome ID. (ID
+ * 611)
  */
 CALCITE_V1_IMPORT("world_set_biome_remap") int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
-/* Clears any active packet-only biome remap on the selected world at the tick barrier and restores
- * unremapped biomes to players tracking chunks there. (ID 612)
+/* Clears the biome table this plugin set with `world_set_biome_remap` on the selected world at the
+ * tick barrier, and sends the real biomes to players who have chunks there. Another plugin's table
+ * stays. (ID 612)
  */
 CALCITE_V1_IMPORT("world_clear_biome_remap") int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
 

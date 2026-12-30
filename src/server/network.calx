@@ -17394,6 +17394,8 @@ impl Network {
         // Only for a client a plugin translates for: another's go again for anti-xray, which the new server sees
         // to itself, and it still restarts into an older build.
         if h.translator != none and (not h.resend_chunks.is_empty() or con.player.sender.to_send_again() != 0 or not h.resend_light.is_empty() or con.player.sender.owes_light()) { out.resend = true }
+        // The new server doesn't know that these chunks went out with other biomes.
+        if self.levels[con.player.dim].biome_remap != none { out.resend = true }
         let loaded = if let dr = self.driver.value { not dr.host.plugins.is_empty() } else { false }
         if loaded or self.net_hooks.active() { out.channels = h.client_channel_list() }
         for (plugin, data) in h.plugin_state {
@@ -50410,22 +50412,16 @@ impl Network {
             }
         }
         for owner in cleared {
-            for d in 0..self.levels.len() {
-                if self.levels[d].clear_biome_remap_owned_by(owner) {
-                    self.broadcast_biomes(d)
-                    self.levels[d].clear_far_biomes()
-                }
-            }
+            for d in 0..self.levels.len() { _ = self.levels[d].clear_biome_remap_owned_by(owner) }
         }
         for d in 0..self.levels.len() {
             if self.levels[d].biome_remap == none { continue }
             let owner = self.levels[d].biome_remap_owner.copy()
             let owner_gen = self.levels[d].biome_remap_owner_gen
             let alive = if let dr = self.driver.value { dr.host.plugin_generation(owner) == some(owner_gen) } else { false }
-            if not alive and self.levels[d].clear_biome_remap() {
-                self.broadcast_biomes(d)
-                self.levels[d].clear_far_biomes()
-            } else if self.levels[d].far_biomes_len() > 2048usize {
+            if not alive {
+                _ = self.levels[d].clear_biome_remap()
+            } else if self.levels[d].far_biomes_due() {
                 var seen_chunks = Set<i64>()
                 for slot in 0..self.connections.len() {
                     let con = self.take_conn(slot) else continue
@@ -50440,6 +50436,22 @@ impl Network {
                 }
                 self.levels[d].retain_far_biomes(seen_chunks)
             }
+        }
+    }
+
+    fn biome_remaps(self) -> List<Shared<List<u32>>?> {
+        var out = List<Shared<List<u32>>?>()
+        for d in 0..self.levels.len() { out.push(self.levels[d].biome_remap.copy()) }
+        return out
+    }
+
+    // Sends each world's biomes once more where its remap isn't the one it had, `had`, however many
+    // times it was set in between.
+    fn tell_biome_remaps(mut self, had: List<Shared<List<u32>>?>) {
+        for d in 0..had.len().min(self.levels.len()) {
+            if same_remap(had[d], self.levels[d].biome_remap) { continue }
+            self.broadcast_biomes(d)
+            if self.levels[d].biome_remap == none { self.levels[d].clear_far_biomes() }
         }
     }
 
@@ -50482,7 +50494,13 @@ impl Network {
     }
 
     fn apply_plugin_world_changes(mut self) {
+        let had = self.biome_remaps()
         self.clear_stale_biome_remaps()
+        self.apply_queued_world_changes()
+        self.tell_biome_remaps(had)
+    }
+
+    fn apply_queued_world_changes(mut self) {
         let changes = if let d = mut self.driver.value {
             if d.host.world_changes.is_empty() { return }
             let pending = d.host.world_changes.copy()
@@ -50494,18 +50512,13 @@ impl Network {
             match change {
                 WorldChange.BiomeRemap(owner, owner_gen, remap) => {
                     let alive = if let dr = self.driver.value { dr.host.plugin_generation(owner.copy()) == some(owner_gen) } else { false }
-                    if alive {
-                        self.levels[d].set_biome_remap(owner.copy(), owner_gen, remap.copy())
-                        self.broadcast_biomes(d)
-                    }
+                    if alive { self.levels[d].set_biome_remap(owner.copy(), owner_gen, remap.copy()) }
                     continue
                 },
                 WorldChange.BiomeRemapClear(owner, owner_gen) => {
                     let alive = if let dr = self.driver.value { dr.host.plugin_generation(owner.copy()) == some(owner_gen) } else { false }
-                    if alive and self.levels[d].clear_biome_remap() {
-                        self.broadcast_biomes(d)
-                        self.levels[d].clear_far_biomes()
-                    }
+                    // Another plugin's remap stays.
+                    if alive { _ = self.levels[d].clear_biome_remap_owned_by(owner.copy()) }
                     continue
                 },
                 _ => {},
@@ -52993,12 +53006,9 @@ impl Network {
             self.put_conn(slot, c)
         }
         self.driver.value = driver
-        for d in 0..self.levels.len() {
-            if self.levels[d].clear_biome_remap() {
-                self.broadcast_biomes(d)
-                self.levels[d].clear_far_biomes()
-            }
-        }
+        let had = self.biome_remaps()
+        for d in 0..self.levels.len() { _ = self.levels[d].clear_biome_remap() }
+        self.tell_biome_remaps(had)
     }
 
     fn clear_equipment_effects(mut self, c: mut Connection) {
@@ -207824,6 +207834,12 @@ fn signed_argument_panics_are_contained() {
     server.put_conn(slot, con)
 }
 
+fn same_remap(a: Shared<List<u32>>?, b: Shared<List<u32>>?) -> bool {
+    let x = a else return b == none
+    let y = b else return false
+    return x.value == y.value
+}
+
 fn captured_biome_packets(packets: List<List<u8>>) -> List<ClientboundChunksBiomes> {
     var out = List<ClientboundChunksBiomes>()
     let target = ClientboundChunksBiomes.id(State.Play)
@@ -207987,6 +208003,116 @@ fn world_biome_remap_applies_broadcasts_and_cleans_up() {
     let pkts4 = captured_biome_packets(c.carried.captured)
     assert(pkts4.len() == 1 and pkts4[0].chunks.len() == 1 and pkts4[0].chunks[0].buffer == orig)
     server.put_conn(slot, c)
+}
+
+// Has the client of `slot` take every biome packet it was sent since, as each chunk's bytes.
+fn take_biomes(server: mut Network, slot: usize) -> (usize, Map<i64, List<u8>>) {
+    var c = server.take_conn(slot)!
+    var out = Map<i64, List<u8>>()
+    let packets = captured_biome_packets(c.carried.captured)
+    for p in packets {
+        assert(p.chunks.len() <= 16, "a packet of {p.chunks.len()} chunks")
+        for b in p.chunks {
+            assert(not out.contains(b.pos), "a chunk was sent twice")
+            out.insert(b.pos, b.buffer.copy())
+        }
+    }
+    c.carried.captured.clear()
+    server.put_conn(slot, c)
+    return (packets.len(), out)
+}
+
+@test
+fn world_biome_remap_reaches_every_chunk_once_and_keeps_its_owner() {
+    let (network, slot) = ticking_server(Net.new()!)
+    var server = network
+    install_local_owner(mut server)
+    var test_biomes = Registry.new(Identifier { namespace: "minecraft", path: "worldgen/biome" }, true)
+    test_biomes.add(Identifier { namespace: "minecraft", path: "plains" }, some(0))
+    test_biomes.add(Identifier { namespace: "minecraft", path: "snowy_plains" }, some(1))
+    let test_table = BlockStates.new([1], [1], 2)
+    let test_fmt = ChunkFormat.new(Registries { synced: [test_biomes], builtin: builtin_registries() })!
+    server.levels[0].open(none, ChunkContext { format: test_fmt, table: test_table.copy(), min_section: -4, sections: 24, sky_light: true }, none)
+
+    // A view of more chunks than one packet takes, their biomes 0 and 1 by turns.
+    var c = server.take_conn(slot)!
+    c.phase = Phase.Play
+    c.outbound = State.Play
+    c.player.dim = 0
+    c.player.sender.move_to(ChunkPos { x: 0, z: 0 }, 3)
+    c.player.sender.mark_all()
+    var rings = Spiral()
+    var ready_chunks = AllReady()
+    let view = c.player.sender.view_chunks()
+    assert(view.len() > 32)
+    for pos in view {
+        server.levels[0].load_now(pos)
+        let chunk = Chunk.new(test_table, -64, 24, u32.wrap((pos.x + pos.z) & 1))
+        assert(server.levels[0].read_chunk(pos, [], Loaded.Saved(SavedChunk { chunk: Shared(chunk), sources: none, sky: [], block: [], lighted: true }), []))
+        c.player.sender.enter(pos)
+    }
+    for _ in 0..100 {
+        if view.all(|p| c.player.sender.sent_now(p)) { break }
+        _ = c.player.sender.next_batch(mut rings, mut ready_chunks)
+        c.player.sender.batch_received(64.0f32)
+    }
+    assert(view.all(|p| c.player.sender.sent_now(p)))
+    c.carried.adopting = true
+    c.carried.captured.clear()
+    assert(not server.handed_hooks(c).resend)
+    server.put_conn(slot, c)
+
+    var table = List<u32>()
+    for i in 0usize..server.biome_count().max(2usize) { table.push(u32.wrap(i)) }
+    table[0] = 1
+    table[1] = 0
+    let plain = [Chunk.new(test_table, -64, 24, 0).biome_bytes(), Chunk.new(test_table, -64, 24, 1).biome_bytes()]
+    let world = server.plugin_world_handle(0)
+
+    // Set twice in one barrier: sent once, each chunk with the other biome.
+    if let d = mut server.driver.value {
+        d.host.world_changes.push((world, WorldChange.BiomeRemap(String("bridge"), 0, table.copy())))
+        d.host.world_changes.push((world, WorldChange.BiomeRemap(String("bridge"), 0, table.copy())))
+    }
+    server.apply_plugin_world_changes()
+    let (packets, got) = take_biomes(mut server, slot)
+    assert(packets == (view.len() + 15usize) / 16usize and got.len() == view.len())
+    for pos in view { assert(got[pos.pack()] == plain[usize.wrap((pos.x + pos.z + 1) & 1)], "the wrong biomes at {pos.x}, {pos.z}") }
+
+    // A hot restart's new server is told to send the chunks again.
+    c = server.take_conn(slot)!
+    assert(server.handed_hooks(c).resend)
+    server.put_conn(slot, c)
+
+    // The same table again, or cleared and set again in one barrier, sends nothing.
+    if let d = mut server.driver.value {
+        d.host.world_changes.push((world, WorldChange.BiomeRemap(String("bridge"), 0, table.copy())))
+    }
+    server.apply_plugin_world_changes()
+    assert(take_biomes(mut server, slot).0 == 0)
+    if let d = mut server.driver.value {
+        d.host.world_changes.push((world, WorldChange.BiomeRemapClear(String("bridge"), 0)))
+        d.host.world_changes.push((world, WorldChange.BiomeRemap(String("bridge"), 0, table.copy())))
+    }
+    server.apply_plugin_world_changes()
+    assert(take_biomes(mut server, slot).0 == 0)
+
+    // Only its owner clears it: one set by a plugin before isn't.
+    server.levels[0].biome_remap_owner = String("other")
+    if let d = mut server.driver.value {
+        d.host.world_changes.push((world, WorldChange.BiomeRemapClear(String("bridge"), 0)))
+    }
+    server.apply_queued_world_changes()
+    assert(server.levels[0].biome_remap != none, "another plugin cleared the remap")
+    server.levels[0].biome_remap_owner = String("bridge")
+    if let d = mut server.driver.value {
+        d.host.world_changes.push((world, WorldChange.BiomeRemapClear(String("bridge"), 0)))
+    }
+    server.apply_plugin_world_changes()
+    assert(server.levels[0].biome_remap == none)
+    let (_, back) = take_biomes(mut server, slot)
+    assert(back.len() == view.len())
+    for pos in view { assert(back[pos.pack()] == plain[usize.wrap((pos.x + pos.z) & 1)]) }
 }
 
 @test
