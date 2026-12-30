@@ -399,7 +399,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`loot_cache_bench.calx`](../src/rig/loot_cache_bench.calx) | 100 `/loot replace block` rolls of `chests/simple_dungeon` and `chests/end_city_treasure` |
 | [`gate_cost.calx`](../src/rig/gate_cost.calx) | What passing connections through the supervisor costs, for `crash-keep-players` |
 | [`item_level_bench.calx`](../src/rig/item_level_bench.calx), [`item_ticks_bench.calx`](../src/rig/item_ticks_bench.calx) | Item entities' collisions and ticks |
-| [`item_merge_bench.calx`](../src/rig/item_merge_bench.calx) | Server ticks with dropped items, including the ticks when they look for stacks to merge with |
+| [`item_merge_bench.calx`](../src/rig/item_merge_bench.calx) | Server ticks with dropped items, including merge checks for named items and items with distinct serial numbers in custom data |
 | [`mass_teleport_bench.calx`](../src/rig/mass_teleport_bench.calx) | Time to show a crowd in enchanted armour to each other after a teleport, with and without shared spawn packets |
 | [`registry_load_bench.calx`](../src/rig/registry_load_bench.calx) | Loading the registries |
 | [`entity_tick_bench.calx`](../src/rig/entity_tick_bench.calx) | Server ticks with one kind of entity, including orbs, displays and mobs with waypoints (1,000 by default) |
