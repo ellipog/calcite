@@ -14570,6 +14570,8 @@ pub struct Network {
     ban_epoch: String? = none
     // The server is stopping: its players have been told, and it ticks no more.
     halted: bool
+    // Players leave whom a plugin that just went off had leave, and those that are still on hear of it, also as the server stops.
+    lets_go: bool = false
     // What restarts by transfer keep: the secret, the tokens used (CAL-910).
     restart: Restarts = Restarts()
     // The lines typed into the console, which the tick's connections run, `consoleInput`, and
@@ -50075,7 +50077,7 @@ impl Network {
     }
 
     fn quit_message(mut self, con: mut Connection, message: own Component, journal_fresh: mut bool) -> Component? {
-        if self.halted or con.player.join_refused { return some(message) }
+        if (self.halted and not self.lets_go) or con.player.join_refused { return some(message) }
         // What a plugin takes out of the menu they have open isn't saved with them.
         if self.asks_closing(con) {
             _ = self.tell_closing(mut con)
@@ -56967,11 +56969,12 @@ impl Network {
     fn plugin_entity_do(mut self, d: usize, id: i32, order: EntityOrder) {
         match order.action {
             EntityAction.Teleport(to) => {
-                let dest = self.plugin_world_slot(to.world) else return
+                let goal = self.told_place(d, id, order, to) else return
+                let dest = self.plugin_world_slot(goal.world) else return
                 let was = self.levels[dest].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
-                if not self.levels[dest].change_guarded(mth_floor(to.x), mth_floor(to.y), mth_floor(to.z)) {
+                if not self.levels[dest].change_guarded(mth_floor(goal.x), mth_floor(goal.y), mth_floor(goal.z)) {
                     let here = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: order.plugin.copy() })
-                    if let err(_) = self.entity_teleport(d, id, dest, to.x, to.y, to.z, 0, to.yaw, to.pitch, none, false, 0) {}
+                    if let err(_) = self.entity_teleport(d, id, dest, goal.x, goal.y, goal.z, 0, goal.yaw, goal.pitch, none, false, 0) {}
                     self.levels[d].end_cause(here)
                 }
                 self.levels[dest].end_cause(was)
@@ -57898,10 +57901,16 @@ impl Network {
                 return LiveAnswer.Done(Tag.Compound(out))
             },
             "kill" => {
+                // With `quiet` it dies without a hurt, which no plugin hears of then, only of its death.
+                let hears = self.levels[d].hears
+                if int_or(m, "quiet", 0) != 0 { self.levels[d].hears = hears & ~HEARS_DAMAGE }
                 match picked {
                     Picked.Entity(_, id) => self.kill_entity(d, id, told_as: text_field(m, "type")),
                     Picked.Player(slot) => {
-                        var con = self.take_conn(slot) else return refused
+                        var con = self.take_conn(slot) else {
+                            self.levels[d].hears = hears
+                            return refused
+                        }
                         if player_alive(con) {
                             if let lf = self.living_facts.take() {
                                 con.player.entity_data.set(HEALTH, Value.Float(0.0f32))
@@ -57911,6 +57920,30 @@ impl Network {
                         }
                         self.put_conn(slot, con)
                     },
+                }
+                self.levels[d].hears = hears
+                return done
+            },
+            "heal" => {
+                // Its plugin has told its own listeners, and the others may leave less of it or none (CAL-2839).
+                let amount = float_field(m, "amount", 0.0f32)
+                var gained = amount
+                var told = JavaHashMap<String, Tag>()
+                told.insert(String("amount"), Tag.Float(amount))
+                told.insert(String("reason"), Tag.Str(text_field(m, "reason") ?? String("plugin")))
+                if let outcome = self.others_say(picked, d, EVENT_ENTITY_HEAL, told, plugin) {
+                    let left = heal_left(outcome, amount) else return done
+                    gained = left
+                }
+                let had = self.health_of(picked) ?? float_field(m, "health", 0.0f32)
+                if had <= 0.0f32 { return done }
+                var now = JavaHashMap<String, Tag>()
+                now.insert(String("Health"), Tag.Float(clamp_f32(had + gained, 0.0, float_field(m, "most", had + gained))))
+                var patch = JavaHashMap<String, Tag>()
+                patch.insert(String("patch"), Tag.Compound(now))
+                match picked {
+                    Picked.Entity(_, id) => self.plugin_entity_set(d, id, patch),
+                    Picked.Player(slot) => self.plugin_player_set(slot, patch),
                 }
                 return done
             },
@@ -59506,6 +59539,19 @@ impl Network {
         return 300
     }
 
+    // The health of `who`, none for one whose health isn't kept here, as an armor stand's.
+    fn health_of(self, who: Picked) -> f32? {
+        match who {
+            Picked.Entity(d, id) => {
+                if let held = self.entities[d] { if let es = held.value { if es.list.is_mob(id) { return some(es.list.mob(id).living.health()) } } }
+            },
+            Picked.Player(slot) => {
+                if let held = self.connections[slot] { if let con = held.value { return some(con.player.entity_data.float(HEALTH)) } }
+            },
+        }
+        return none
+    }
+
     // `located_region_event`, out of the live call under way where one is, as `slot_event_apart` is.
     fn region_event_apart(mut self, d: usize, event: u32, fields: own JavaHashMap<String, Tag>, x: i32, z: i32) -> EventOutcome {
         let lend: List<(i32, i32)> = [(x >> 4, z >> 4)]
@@ -59868,11 +59914,14 @@ impl Network {
                 self.disconnect(mut con, component_field(m, "reason"))
                 self.close(mut con)
             },
-            // Broken by them, and by what they hold, as if they had mined it.
+            // Broken by them, and by what they hold, as if they had mined it. Where its plugin's own listeners have heard of it,
+            // the others are asked.
             "break_block" => {
                 let (x, y, z) = block_field(m, "pos")
                 var is_cancelled = false
+                if int_or(m, "told", 0) != 0 { self.unheard_by(EVENT_BLOCK_BREAK, plugin) }
                 let broke = self.destroy_block(mut con, x, y, z, mut is_cancelled)
+                self.heard_by_all()
                 var out = JavaHashMap<String, Tag>()
                 out.insert(String("broke"), Tag.Byte(if broke { 1 } else { 0 }))
                 answer = LiveAnswer.Done(Tag.Compound(out))
@@ -59898,15 +59947,27 @@ impl Network {
                 self.tell_distances(mut con)
             },
             "respawn_point" => {
-                con.player.respawn = none
+                var to: RespawnConfig? = none
                 if m.contains("pos") {
                     if let ok(dimension) = Identifier.parse(text_field(m, "dimension") ?? String("minecraft:overworld")) {
                         let (x, y, z) = block_field(m, "pos")
                         let yaw = wrap_degrees(float_field(m, "yaw", 0.0f32))
                         let pitch = clamp_f32(float_field(m, "pitch", 0.0f32), -90.0, 90.0)
-                        con.player.respawn = some(RespawnConfig { spawn: Spawn { dimension: dimension, pos: BlockPos { x: x, y: y, z: z }, yaw: yaw, pitch: pitch }, forced: int_or(m, "forced", 0) != 0 })
+                        to = some(RespawnConfig { spawn: Spawn { dimension: dimension, pos: BlockPos { x: x, y: y, z: z }, yaw: yaw, pitch: pitch }, forced: int_or(m, "forced", 0) != 0 })
                     }
                 }
+                // Its plugin has told its own listeners, and the others may have it elsewhere or not at all (CAL-2839).
+                var is_let = true
+                if let set = to.copy() {
+                    if int_or(m, "told", 0) != 0 {
+                        let level = self.world.dims.position(|l| l.id == set.spawn.dimension) ?? con.player.dim
+                        self.unheard_by(EVENT_PLAYER_SPAWN_SET, plugin)
+                        to = self.spawn_point_let(mut con, level, set, "plugin", false)
+                        self.heard_by_all()
+                        is_let = to != none
+                    }
+                }
+                if is_let { con.player.respawn = to }
             },
             "camera" => {
                 let to = self.handled_in(m, "to")
@@ -62829,7 +62890,9 @@ impl Network {
                 if c.player.status.food != status.food or c.player.status.saturation != status.saturation {
                     c.player.status.food = status.food
                     c.player.status.saturation = status.saturation
-                    self.sync_health(mut c, true)
+                    // Paper doesn't tell of a new saturation alone, which nobody can see.
+                    let is_told = not self.follows_paper()
+                    self.sync_health(mut c, is_told)
                 }
                 self.put_conn(slot, c)
             },
@@ -85076,7 +85139,7 @@ impl Network {
             var all = self.take_entities(d)
             var mob = all.list.lend_mob(id) else return all
             let was = mob.target_unchecked()
-            mob.give_target(left.id)
+            mob.give_target(left.id, ask.ttl)
             // `entity_target` tells of it at the barrier, as of one nobody was asked of.
             if all.list.telling_entity_targets and mob.target_unchecked() != was { all.list.plugin_targets.push((id, was)) }
             all.list.give_back_mob(mob)
@@ -117567,6 +117630,22 @@ impl Network {
         }
         let at = spot_of(outcome.field("to") ?? Tag.Int(0)) ?? to
         return some((level, at))
+    }
+
+    // Where the entity `id` of the level `d` goes that a plugin has go `to`: elsewhere or nowhere where the other plugins say so,
+    // once that one has told its own listeners (CAL-2839).
+    fn told_place(mut self, d: usize, id: i32, order: EntityOrder, to: PluginLocation) -> PluginLocation? {
+        if not order.told or not self.others_listen(EVENT_ENTITY_MOVED, order.plugin) { return some(to) }
+        let es = self.take_entities(d)
+        let from = es.list.place(id)
+        self.put_entities(d, es)
+        let was = from else return none
+        let dest = self.plugin_world_slot(to.world) else return none
+        self.unheard_by(EVENT_ENTITY_MOVED, order.plugin)
+        let left = self.moved_let(d, id, was, dest, (to.x, to.y, to.z))
+        self.heard_by_all()
+        let (level, (x, y, z)) = left else return none
+        return some(PluginLocation { world: self.plugin_world_handle(level), x: x, y: y, z: z, yaw: to.yaw, pitch: to.pitch })
     }
 
     // `entity_teleport` as a command has it, which plugins are asked of (CAL-2835).
@@ -178797,9 +178876,9 @@ impl Network {
                 let in_one = self.follows_paper()
                 var con = self.take_conn(slot) else return
                 if let c = where_ {
-                    // Paper has both in one message, on a line each (CAL-2839).
+                    // Paper has both in one message, on a line each, with nothing around them (CAL-2839).
                     if in_one {
-                        self.failure(mut con, Component { contents: Contents.Text(""), extra: [f.message.copy(), Component.literal("\n"), c] })
+                        self.system_message(mut con, Component { contents: Contents.Text(""), extra: [f.message.copy(), Component.literal("\n"), c] }.colored("red"))
                     } else {
                         self.failure(mut con, f.message.copy())
                         self.failure(mut con, c)
@@ -207547,22 +207626,33 @@ impl Network {
         }
     }
 
-    // What a plugin that went off did which only a tick's end would tell of: players it made and had leave, and who went out
+    // What a plugin that went off did which only a tick would tell of: players it kicked or made and had leave, and who went out
     // of a level. The next plugin's turn or its new version comes before one.
     fn went_off(mut self) {
-        self.made_went()
+        self.closed_leave()
         if self.plugins_listen(EVENT_ENTITY_ADD) or self.plugins_listen(EVENT_ENTITY_LEFT) { self.tell_comings(true) }
     }
 
-    // The players plugins made that they've had leave are gone now, and not with the next tick.
-    fn made_went(mut self) {
+    // Players whom a plugin kicked, or made and had leave, are gone now, and not with the next tick (CAL-2839).
+    fn closed_leave(mut self) {
+        let was = self.lets_go
+        self.lets_go = true
         for slot in 0..self.connections.len() {
-            let went = if let bx = self.connections[slot] { if let c = bx.value { c.made != none and c.gone } else { false } } else { false }
-            if not went { continue }
+            let leaves = if let bx = self.connections[slot] {
+                if let c = bx.value { if c.made != none { c.gone } else { c.closing and not c.gone and not c.handled and c.phase == Phase.Play } } else { false }
+            } else { false }
+            if not leaves { continue }
             var con = self.take_conn(slot) else continue
-            _ = self.made_leaves(mut con, false)
-            self.clear_fast_send(slot)
+            if con.made != none {
+                _ = self.made_leaves(mut con, false)
+                self.clear_fast_send(slot)
+            } else {
+                _ = self.lost_with(mut con, false)
+                con.handled = true
+                self.put_conn(slot, con)
+            }
         }
+        self.lets_go = was
     }
 
     fn server_stopping(mut self) {

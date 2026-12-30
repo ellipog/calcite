@@ -29,7 +29,7 @@ import plugin.abi_v1.{CAP_MINE_AS_PLAYER, CAP_PLAYER_ADMIN, EVENT_PLAYER_BREAK_C
 import plugin.abi_v1.{ACCESS_LIST_IP_BANS, ACCESS_LIST_OPERATORS, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_TICK_END, EVENT_TICK_START}
 import plugin.abi_v1.{EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE, EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_AIR, EVENT_PLAYER_EFFECT_GIVE, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ITEM_SPILL, EVENT_PLAYER_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_SPAWN, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field, FN_INVOCATION_INPUT}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_AIR, EVENT_ENTITY_MOVED, EVENT_PLAYER_SPAWN_SET, EVENT_PLAYER_EFFECT_GIVE, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_ITEM_SPILL, EVENT_PLAYER_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_SPAWN, EVENT_EXPLOSION_BLOCKS, EVENT_ITEM_DROP, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field, FN_INVOCATION_INPUT}
 import world.effects.{effect_entry, effect_id as gear_effect_id}
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_SERVER_LOG, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_LOG_LINES, EVENT_PLAYER_LOGIN, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, CAP_LIVE, EVENT_BLOCK_COMMAND, EVENT_COMMAND_PREPROCESS, EVENT_ENTITY_ACT, EVENT_ENTITY_MOUNT, EVENT_LOGIN_PROFILE, EVENT_PLAYER_TELEPORT, EVENT_PORTAL_USE, EVENT_RESTART_HANDOFF, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, PROTOCOL_STATE_CONFIGURATION, SCOPE_LIVE, STATUS_MISSING_CAPABILITY}
@@ -2450,6 +2450,8 @@ pub struct EntityOrder {
     pub plugin: String = ""
     /// Whether a call in the server scope gave it, so it's done wherever its target is by then.
     pub whole: bool = false
+    /// Whether its plugin's own listeners have heard of it, so the others are asked about it as it's done (CAL-2839).
+    pub told: bool = false
     /// How long the chain of `entity_spawn` handlers is that it's the end of: 0 where none gave it, 1
     /// where the one that did heard of an entity no such handler brought about, and so on (CAL-2896).
     pub chain: u32 = 0
@@ -3186,6 +3188,45 @@ fn is_told(with: Tag) -> bool {
     let Tag.Compound(m) = with else return false
     let told = m.find("told") else return false
     return (told.number_int() ?? 0) != 0
+}
+
+// Where the fields of an act have its entity go, in `world` where they name none.
+fn place_in(m: JavaHashMap<String, Tag>, world: u64) -> Location? {
+    let Tag.List(at) = m.find("to") else return none
+    if at.len() != 3 { return none }
+    let goal = if let Tag.Long(raw) = m.find("world") { u64.wrap(raw) } else { world }
+    let (x, y, z) = (at[0].number_double() ?? f64.NAN, at[1].number_double() ?? f64.NAN, at[2].number_double() ?? f64.NAN)
+    let (yaw, pitch) = (m.find("yaw")?.number_float() ?? 0.0f32, m.find("pitch")?.number_float() ?? 0.0f32)
+    return some(Location { world: goal, x: x, y: y, z: z, yaw: yaw, pitch: pitch })
+}
+
+// Whether a plugin besides `plugin` listens to `event`, for what `plugin` does in a call that has the server as it is.
+fn others_hear(live: dyn LentLive, dim: usize, plugin: String, event: u32) -> bool {
+    var asked = JavaHashMap<String, Tag>()
+    asked.insert(String("plugin"), Tag.Str(plugin.copy()))
+    asked.insert(String("event"), Tag.Int(i32.wrap(event)))
+    if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.Compound(asked)) { return said == Tag.Byte(1) }
+    return false
+}
+
+// The events by which the other plugins are asked about `act` of `entity`, which its plugin's own listeners have heard of.
+fn events_told(entity: AbiHandle, act: String, with: Tag) -> List<u32> {
+    let is_mob = entity.generation() == MOB_HANDLE_GENERATION
+    if act == "air" { return [EVENT_ENTITY_AIR] }
+    if not is_told(with) { return [] }
+    match act {
+        "effect" => return [if is_mob { EVENT_EFFECT_APPLY } else { EVENT_PLAYER_EFFECT_GIVE }],
+        "arrows" => return [EVENT_ENTITY_ACT],
+        "break_block" => return [EVENT_BLOCK_BREAK],
+        "heal" => return [EVENT_ENTITY_HEAL],
+        "respawn_point" => return [EVENT_PLAYER_SPAWN_SET],
+        "ride" => {
+            // A player who gets off is put elsewhere, which others hear of too.
+            if not is_mob { if let Tag.Compound(m) = with { if m.contains("leaves") { return [EVENT_ENTITY_MOUNT, EVENT_PLAYER_TELEPORT] } } }
+            return [EVENT_ENTITY_MOUNT]
+        },
+        _ => return [],
+    }
 }
 
 // Whether `portal_use` of `fields` takes a change of its field `name`: a nether portal of anything's, whose
@@ -7532,28 +7573,8 @@ impl CoreHost {
         if act == "hurt" {
             if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.Str(plugin.copy())) { waits = waits or said == Tag.Byte(1) }
         }
-        // Nor can an effect or air that the others may stop, once the plugin's own listeners have heard of it.
-        if act == "air" or (act == "effect" and is_told(with)) {
-            let event = if act == "air" { EVENT_ENTITY_AIR } else if entity.generation() == MOB_HANDLE_GENERATION { EVENT_EFFECT_APPLY } else { EVENT_PLAYER_EFFECT_GIVE }
-            var asked = JavaHashMap<String, Tag>()
-            asked.insert(String("plugin"), Tag.Str(plugin.copy()))
-            asked.insert(String("event"), Tag.Int(i32.wrap(event)))
-            if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.Compound(asked)) { waits = waits or said == Tag.Byte(1) }
-        }
-        // Nor can what gets on something or off it, nor arrows that stick in it, once the plugin's own
-        // listeners have heard of it. A player who gets off is put elsewhere, which others hear of too.
-        if (act == "ride" or act == "arrows") and is_told(with) {
-            var events: List<u32> = [if act == "ride" { EVENT_ENTITY_MOUNT } else { EVENT_ENTITY_ACT }]
-            if act == "ride" and entity.generation() != MOB_HANDLE_GENERATION {
-                if let Tag.Compound(m) = with { if m.contains("leaves") { events.push(EVENT_PLAYER_TELEPORT) } }
-            }
-            for event in events {
-                var asked = JavaHashMap<String, Tag>()
-                asked.insert(String("plugin"), Tag.Str(plugin.copy()))
-                asked.insert(String("event"), Tag.Int(i32.wrap(event)))
-                if let LiveAnswer.Done(said) = live.read(u64(dim), "get_heard", Tag.Compound(asked)) { waits = waits or said == Tag.Byte(1) }
-            }
-        }
+        // Nor can what the others may stop once the plugin's own listeners have heard of it.
+        for event in events_told(entity, act, with) { waits = waits or others_hear(live, dim, plugin, event) }
         // What's asked of an entity after something that waits comes after it.
         if entity.raw != 0 and s.value.effects != 0 {
             let e = s.value.changes()
@@ -7630,6 +7651,27 @@ impl CoreHost {
         }
         if at_once { return STATUS_WRONG_PHASE }
         return self.act_waits(entity, dim, act, with, size, waits, mut out)
+    }
+
+    // `entity_teleport` of one that isn't a player, which its plugin has told its own listeners of (CAL-2839): where others listen
+    // to it, it goes as the call ends, as they say.
+    fn told_teleport(self, entity: AbiHandle, m: JavaHashMap<String, Tag>, out: mut List<u8>) -> i32 {
+        let (world, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
+        if player != 0 { return STATUS_BAD_ARGUMENT }
+        let to = place_in(m, world) else return STATUS_BAD_ARGUMENT
+        let valid = in_world(Vec3 { x: to.x, y: to.y, z: to.z }) and to.yaw.is_finite() and to.pitch.is_finite()
+        var waits = false
+        if let live = self.live() {
+            let s = unsafe { state_at(self.state) }
+            let plugin = s.value.id.copy()
+            unsafe { _ = s.into_ptr() }
+            waits = others_hear(live, 0, plugin, EVENT_ENTITY_MOVED)
+        }
+        let status = self.queue_entity(entity, EntityAction.Teleport(to), valid, after: waits, told: true)
+        if status != STATUS_OK or not waits { return status }
+        var said = JavaHashMap<String, Tag>()
+        said.insert(String("later"), Tag.Byte(1))
+        return live_answer(LiveAnswer.Done(Tag.Compound(said)), mut out)
     }
 
     // Takes over what the entity `raw` wears and carries by now, for the bags the call has of it: an act
@@ -8039,7 +8081,7 @@ impl CoreHost {
         return self.queue_entity(entity, EntityAction.Modify(order), valid)
     }
 
-    fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0, after: bool = false) -> i32 {
+    fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0, after: bool = false, told: bool = false) -> i32 {
         let act: String? = match action { EntityAction.Act(what, _) => some(what.copy()), _ => none }
         let swinging = match action { EntityAction.Swing(_, _, _, _) => true, _ => false }
         let removes = if let EntityAction.Remove = action { true } else { false }
@@ -8073,7 +8115,7 @@ impl CoreHost {
             }
         }
         let is_after = after or e.value.waits_for(entity.raw) or (removes and e.value.rides_wait(entity.raw))
-        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, plugin: plugin, whole: whole, after: is_after, action: action })
+        e.value.entity_orders.push(EntityOrder { world: world, region: region, owners: owners, target: entity.raw, player: player, plugin: plugin, whole: whole, after: is_after, told: told, action: action })
         return leave(s, e, STATUS_OK)
     }
 
@@ -12240,6 +12282,7 @@ impl HostV1 for CoreHost {
         }
         if with.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
         var given = match generation_nbt(with) { ok(v) => v, err(e) => return e }
+        if act == "teleport" { return self.told_teleport(entity, given, mut out) }
         // Whether it may put something on a player, which vanilla never does, is the host's to say.
         if act == "ride" {
             _ = given.remove("on_player")

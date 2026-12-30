@@ -279,7 +279,9 @@ Estas son para cualquier entidad:
 | `set` | Cambia sus datos guardados. | `patch`, un compuesto que se combina con ellos, y `remove`, una lista de claves que se quitan antes, así que una clave que está en ambos se reemplaza. Para un jugador, solo lo que el juego guarda aparte de objetos, lugares y habilidades, como `Health`, `Fire`, `Air`, `Tags` y `data`. Con `lasts` a 1, lo que `set` cambió de un jugador se conserva cuando reaparece, igual que su velocidad al andar y al volar y su espera de portal. |
 | `attribute` | Cambia un atributo. | `attribute` y uno de `base`, un double, `reset`, `add`, el ID de un modificador con su `amount` y `operation`, o `remove`, el ID de un modificador. Un modificador añadido con `keep` 0 no se guarda. `register` da a la entidad uno que su tipo no tiene, con el valor por defecto del propio atributo. Uno que ya tiene empieza de nuevo. |
 | `hurt` | Causa daño. Responde `hurt` y `dead`. | `amount`, `type`, un tipo de daño, `by`, el atacante, `direct`, lo que golpeó, como una flecha, y `at`, de dónde vino. `final` es lo que se quita al final, lo proteja lo que lo proteja. Con `told`, los manejadores de `"entity_damage"` del propio plugin no se ejecutan. |
-| `kill` | La mata. | `type`. |
+| `kill` | La mata. Con `quiet` no sufre daño antes, así que los plugins se enteran de su muerte y de ningún daño. | `type`, y `quiet`, 0 o 1. |
+| `heal` | Le devuelve salud. Antes se pregunta a los demás plugins con `"entity_heal"`, que pueden cambiarlo o impedirlo. | `amount`, la salud máxima que puede tener, `most`, la que tiene, `health`, si no es criatura ni jugador, y un `reason`, que si falta es `plugin`. |
+| `teleport` | Mueve algo que no es un jugador. Antes se pregunta a los demás plugins con `"entity_moved"`, que pueden enviarlo a otro sitio o impedirlo. `entity_teleport` lo mueve sin preguntar. | `to` con tres números, `world`, `yaw` y `pitch`. |
 | `effect`, `remove_effect` | Da un efecto o quita uno. Responde `changed`. | `id`, `duration` en ticks, `amplifier` y `flags`, como en `entity_add_effect`. `remove_effect` sin `id` los quita todos. Con `told`, antes se pregunta a los demás plugins, que pueden impedirlo: `"player_effect_give"` para un jugador y `"effect_apply"` para una criatura. |
 | `air` | Fija cuánto aire tiene. Antes se pregunta a los demás plugins con `"entity_air"`, que pueden cambiarlo o impedirlo. | `air`, en ticks. |
 | `ride` | La monta en algo o la baja. Devuelve `conflict` donde no puede. | `on`, o nada para bajar. Con `told` se pregunta antes a los demás plugins con `"entity_mount"`, también por aquello en lo que monta justo después, `next`. `leaves` lo acompaña cuando un jugador se baja. Si `leaves` es el handle de lo que monta y la misma llamada lo elimina, solo desaparece cuando los demás ya se han enterado. Con `quiet` ningún plugin se entera. Con `free` solo monta quien no va montado en nada. `goes` es para un jugador al que se teletransporta justo después de bajarse. |
@@ -330,7 +332,7 @@ Estas son para jugadores:
 | `kick` | Desconecta al jugador. | `reason`. |
 | `say` | Dice algo en el chat como si lo hubiera escrito, así que los plugins se enteran. | `text`, hasta 256 caracteres. |
 | `respawn` | Hace reaparecer a un jugador muerto cuando termina la llamada. Para que ocurra durante la llamada, usa primero `ask`: busca el lugar y responde `world`, `at`, `yaw`, `pitch`, `kind` y `missing` como los tiene `player_respawn`, o `later` si tiene que esperar a que termine la llamada. Después, `go` lo hace aparecer allí. Así no se pregunta a tu propio controlador de `player_respawn`, solo a los de otros plugins. | `ask` o `go`. Con `go` también `world`, `at`, `yaw` y `pitch`, para que aparezca en otro lugar. |
-| `respawn_point` | Fija dónde reaparece, o lo olvida. | `pos`, `dimension`, `yaw`, `pitch` y `forced`. |
+| `respawn_point` | Fija dónde reaparece, o lo olvida. Con `told`, antes se pregunta a los demás plugins con `"player_spawn_set"`. | `pos`, `dimension`, `yaw`, `pitch`, `forced` y `told`. |
 | `sleep`, `wake` | Lo acuesta o lo levanta. `sleep` responde `slept`. | `pos`, y `forced` para dormir a cualquier hora. |
 | `sleep_ignored` | Deja que la noche pase sin contar con el jugador. | `on`. |
 | `open_sign` | Abre el editor de un cartel de su mundo, cuando termina la llamada. | `pos`, y `front`, 0 para la parte de atrás. |
@@ -339,7 +341,7 @@ Estas son para jugadores:
 | `cooldown` | Fija cuánto tiempo no se puede usar un objeto. | `group` y `ticks`. |
 | `mend` | Repara con experiencia lo que lleva puesto. Responde cuánta queda, `left`. | `amount`. |
 | `active` | Cuenta como algo que hizo, para `player-idle-timeout`. | |
-| `break_block` | Rompe un bloque con lo que tiene en la mano, como si lo hubiera minado. Responde `broke`. | `pos`. |
+| `break_block` | Rompe un bloque con lo que tiene en la mano, como si lo hubiera minado. Responde `broke`. Con `told` no se pregunta a los manejadores de `"block_break"` del propio plugin y, si otros plugins escuchan, el bloque se rompe al terminar la llamada, sin respuesta. | `pos` y `told`, 0 o 1. |
 | `view_distance` | Fija a cuántos chunks de distancia se le envían, hasta lo que envía el servidor. | `chunks`, o 0 para tantos como tenga el servidor. |
 | `simulation_distance` | Fija a cuántos chunks a su alrededor avanza el mundo, sea cual sea la distancia del servidor. | `chunks`, de 2 a 32, o 0 para tantos como tenga el servidor. |
 | `save` | Guarda al jugador ahora. | |

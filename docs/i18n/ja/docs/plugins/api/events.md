@@ -491,7 +491,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。 |
 | `amount` | `f32` | はい | 体力のポイント数。0 以上の有限の値。 |
-| `reason` | `str` | いいえ | 回復の理由。`eating`、`peaceful`、`regen`、`magic`、`wither` のいずれか。 |
+| `reason` | `str` | いいえ | 回復の理由。`eating`、`peaceful`、`regen`、`magic`、`wither`、`plugin` のいずれか。 |
 | `source` | [`enum:HealSource`](types.md#healsource) | いいえ | 体力が回復するきっかけです。1.111 で追加されました。それ以前のホストでは原因を示すのは `reason` だけです。 省略できます。 |
 
 ## effect_apply
@@ -3736,7 +3736,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 
 ## player_spawn_set
 
-ベッド、リスポーンアンカー、`/spawnpoint` によって、プレイヤーのリスポーン地点が設定される直前です。キャンセルすると、元のままです。
+ベッド、リスポーンアンカー、`/spawnpoint`、ほかのプラグインによって、プレイヤーのリスポーン地点が設定される直前です。キャンセルすると、元のままです。
 
 | ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
 | --- | --- | --- | --- | --- |
@@ -3745,7 +3745,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | フィールド | 型 | 変更可能 | 説明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
-| `why` | `str` | いいえ | 設定するもの。`bed`、`anchor`、`command` のどれか。 |
+| `why` | `str` | いいえ | 設定するもの。`bed`、`anchor`、`command`、`plugin` のどれか。 |
 | `world` | [`handle:world`](README.md#handles) | はい | その地点があるワールド。 |
 | `to` | `vec3` | はい | ブロック。 |
 | `yaw` | `f32` | はい | リスポーンするときの yaw。 |

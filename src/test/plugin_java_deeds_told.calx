@@ -1,0 +1,195 @@
+/// What a converted plugin does itself, as a plugin in another file hears of it on a live server (CAL-2839): a block it has a
+/// player break, health it gives back or takes to nothing, an entity it teleports and where it has a player come back. Its own
+/// listeners hear of each once, as it's done. The others are asked as the call ends, once each too, and what they change or
+/// refuse holds, as on Paper.
+module test.plugin_java_deeds_told
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+/// What both of them log of each event.
+const HEARS: str = #"
+on BlockBreakEvent
+  log "break", e.getPlayer().getName(), e.getBlock().getType()
+on EntityDamageEvent
+  log "damage", e.getEntity().getType(), e.getCause()
+on EntityDeathEvent
+  log "death", e.getEntity().getType()
+on EntityRegainHealthEvent
+  log "heal", e.getEntity().getType(), e.getAmount(), e.getRegainReason()
+on EntityTeleportEvent
+  log "teleport", e.getEntity().getType(), e.getFrom().getX(), e.getTo().getX()
+on PlayerSpawnChangeEvent
+  log "spawn", e.getCause(), e.getNewSpawn().getX(), e.isForced()
+on PlayerSetSpawnEvent
+  log "set", e.getCause(), e.getLocation().getX(), e.isForced()
+"#
+
+const DOER: str = #"
+field LivingEntity pig
+field LivingEntity cow
+field LivingEntity hen
+command born
+  World w = Bukkit.getWorld("world")
+  pig = w.spawnEntity(new Location(w, 2.5, -60.0, 6.5), EntityType.PIG) as LivingEntity
+  cow = w.spawnEntity(new Location(w, 4.5, -60.0, 6.5), EntityType.COW) as LivingEntity
+  hen = w.spawnEntity(new Location(w, 6.5, -60.0, 6.5), EntityType.CHICKEN) as LivingEntity
+command dig
+  World w = Bukkit.getWorld("world")
+  log "dug", Bukkit.getPlayer("Ann").breakBlock(w.getBlockAt(5, -60, 0)), Bukkit.getPlayer("Ann").breakBlock(w.getBlockAt(5, -60, 1))
+command mend
+  pig.setHealth(4.0)
+  pig.heal(3.0)
+  log "pig", pig.getHealth()
+  cow.setHealth(4.0)
+  cow.heal(3.0)
+  Bukkit.getPlayer("Ann").setHealth(4.0)
+  Bukkit.getPlayer("Ann").heal(2.0, EntityRegainHealthEvent$RegainReason.MAGIC)
+command go
+  World w = Bukkit.getWorld("world")
+  log "went", pig.teleport(new Location(w, 10.5, -60.0, 6.5)), cow.teleport(new Location(w, 12.5, -60.0, 6.5)), hen.teleport(new Location(w, 14.5, -60.0, 6.5))
+  log "at", pig.getLocation().getX()
+command home
+  World w = Bukkit.getWorld("world")
+  Bukkit.getPlayer("Ann").setRespawnLocation(new Location(w, 20.5, -60.0, 6.5), true)
+command away
+  World w = Bukkit.getWorld("world")
+  Bukkit.getPlayer("Ann").setRespawnLocation(new Location(w, 30.5, -60.0, 6.5), true)
+command end
+  pig.setHealth(0.0)
+command alone
+  int before = Bukkit.getPlayer("Ann").getRespawnLocation().getBlockX()
+  log "home at", before
+on PlayerGameModeChangeEvent
+  World w = Bukkit.getWorld("world")
+  Bukkit.getPlayer("Ann").breakBlock(w.getBlockAt(5, -60, 2))
+  hen.teleport(new Location(w, 16.5, -60.0, 6.5))
+"#
+
+/// It refuses and changes some of what the first one does, by where it is or which kind.
+const OTHER: str = #"
+on BlockBreakEvent HIGH
+  if e.getBlock().getType().equals(Material.GOLD_BLOCK)
+    e.setCancelled(true)
+  end
+on EntityRegainHealthEvent HIGH
+  if e.getEntity().getType().equals(EntityType.PIG)
+    e.setAmount(1.0)
+  end
+  if e.getEntity().getType().equals(EntityType.COW)
+    e.setCancelled(true)
+  end
+on EntityTeleportEvent HIGH
+  if e.getEntity().getType().equals(EntityType.PIG)
+    e.setTo(new Location(Bukkit.getWorld("world"), 11.5, -60.0, 7.5))
+  end
+  if e.getEntity().getType().equals(EntityType.COW)
+    e.setCancelled(true)
+  end
+on PlayerSetSpawnEvent HIGH
+  if e.getLocation().getX() > 25.0
+    e.setCancelled(true)
+  end
+"#
+
+// Runs `line` and gives what the doer and the other logged of it.
+fn told(s: mut Server, line: str) -> (List<String>, List<String>) {
+    s.log.clear()
+    s.rig.console(line)
+    s.rig.tick_n(3)
+    s.listen()
+    return (heard(s, "doer"), heard(s, "other"))
+}
+
+fn heard(s: Server, name: str) -> List<String> {
+    let start = "[{name}] "
+    return s.log.filter(|l| l.starts_with(start)).map(|l| l.trim_prefix(start).copy())
+}
+
+fn holds(s: mut Server, what: str, asked: str) {
+    let said = answer_fast(mut s.rig, "execute {asked}")
+    s.want(said.contains("passed"), "{what}: {said}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, lines) in [("Doer", "{HEARS}\n{DOER}"), ("Other", "{HEARS}\n{OTHER}")] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, lines))!
+        let made = convert(calx.copy(), [jar], join(plugins.copy(), "{name.to_lower_root()}.calcite"))
+        assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    for l in ["gamerule minecraft:spawn_mobs false", "gamerule minecraft:natural_health_regeneration false"] { s.rig.console(l) }
+    _ = s.join("Ann")
+    s.rig.tick_n(5)
+    for l in ["gamemode survival Ann", "tp Ann 2.5 -60 0.5", "setblock 5 -60 0 minecraft:stone", "setblock 5 -60 1 minecraft:gold_block", "setblock 5 -60 2 minecraft:dirt"] { s.rig.console(l) }
+    s.rig.tick_n(3)
+    s.rig.console("born")
+    s.rig.console("data merge entity @e[type=minecraft:pig,limit=1] \{NoAI:1b\}")
+    s.rig.console("data merge entity @e[type=minecraft:cow,limit=1] \{NoAI:1b\}")
+    s.rig.console("data merge entity @e[type=minecraft:chicken,limit=1] \{NoAI:1b\}")
+    s.rig.tick_n(3)
+
+    // A block she breaks for it. The other keeps the gold.
+    let (dug, dug_beside) = told(mut s, "dig")
+    let breaks: List<String> = ["break Ann STONE", "break Ann GOLD_BLOCK"]
+    s.want(dug == ["break Ann STONE", "break Ann GOLD_BLOCK", "dug true true"], "the one that breaks: {dug}")
+    s.want(dug_beside == breaks, "the other, of blocks: {dug_beside}")
+    holds(mut s, "the stone is gone", "if block 5 -60 0 minecraft:air")
+    holds(mut s, "the gold is kept", "if block 5 -60 1 minecraft:gold_block")
+
+    // Health: the pig gets 1 back, the cow nothing, and Ann all of it.
+    let (mended, mended_beside) = told(mut s, "mend")
+    s.want(mended == ["heal PIG 3.0 CUSTOM", "pig 7.0", "heal COW 3.0 CUSTOM", "heal PLAYER 2.0 MAGIC"], "the one that heals: {mended}")
+    s.want(mended_beside == ["heal PIG 3.0 CUSTOM", "heal COW 3.0 CUSTOM", "heal PLAYER 2.0 MAGIC"], "the other, of health: {mended_beside}")
+    holds(mut s, "the pig's health", "if entity @e[type=minecraft:pig,nbt=\{Health:5.0f\}]")
+    holds(mut s, "the cow's health", "if entity @e[type=minecraft:cow,nbt=\{Health:4.0f\}]")
+    holds(mut s, "Ann's health", "if entity @a[name=Ann,nbt=\{Health:6.0f\}]")
+
+    // Teleports: the pig goes elsewhere, the cow stays and the hen goes as asked.
+    let (went, went_beside) = told(mut s, "go")
+    let trips: List<String> = ["teleport PIG 2.5 10.5", "teleport COW 4.5 12.5", "teleport CHICKEN 6.5 14.5"]
+    s.want(went.filter(|l| l.starts_with("teleport")) == trips and went.contains("went true true true") and went.contains("at 10.5"), "the one that teleports: {went}")
+    s.want(went_beside == trips, "the other, of teleports: {went_beside}")
+    holds(mut s, "where the pig is", "positioned 11.5 -60 7.5 if entity @e[type=minecraft:pig,distance=..0.2]")
+    holds(mut s, "where the cow is", "positioned 4.5 -60 6.5 if entity @e[type=minecraft:cow,distance=..0.2]")
+    holds(mut s, "where the hen is", "positioned 14.5 -60 6.5 if entity @e[type=minecraft:chicken,distance=..0.2]")
+
+    // Where she comes back, and somewhere the other won't have.
+    let (home, home_beside) = told(mut s, "home")
+    s.want(home == ["spawn PLUGIN 20.5 true", "set PLUGIN 20.5 true"], "the one that sets her spawn: {home}")
+    s.want(home_beside.len() == 2 and home_beside[0].starts_with("spawn PLUGIN 20") and home_beside[1].starts_with("set PLUGIN 20"), "the other, of her spawn: {home_beside}")
+    let (_, away_beside) = told(mut s, "away")
+    s.want(away_beside.len() == 2, "the other, of the next: {away_beside}")
+    let (kept, _) = told(mut s, "alone")
+    s.want(kept == ["home at 20"], "where she comes back: {kept}")
+
+    // No health at all: it dies, and nobody hears of a hurt.
+    let (dead, dead_beside) = told(mut s, "end")
+    s.want(dead == ["death PIG"], "the one that ends it: {dead}")
+    s.want(dead_beside == ["death PIG"], "the other, of its end: {dead_beside}")
+
+    // Within an event, where all of it waits for the event's end.
+    let (within, within_beside) = told(mut s, "gamemode creative Ann")
+    let both: List<String> = ["break Ann DIRT", "teleport CHICKEN 14.5 16.5"]
+    s.want(within == both, "within an event: {within}")
+    s.want(within_beside == both, "the other, of what's done within an event: {within_beside}")
+    holds(mut s, "the dirt is gone", "if block 5 -60 2 minecraft:air")
+
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

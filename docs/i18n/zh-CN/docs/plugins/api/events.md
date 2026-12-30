@@ -491,7 +491,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | 否 | 实体。 |
 | `amount` | `f32` | 是 | 生命值点数，须为不小于 0 的有限值。 |
-| `reason` | `str` | 否 | 恢复原因：`eating`、`peaceful`、`regen`、`magic` 或 `wither`。 |
+| `reason` | `str` | 否 | 恢复原因：`eating`、`peaceful`、`regen`、`magic`、`wither` 或 `plugin`。 |
 | `source` | [`enum:HealSource`](types.md#healsource) | 否 | 使生命值恢复的具体原因。自 1.111 起提供。旧版宿主仅通过 `reason` 表明原因。 可选。 |
 
 ## effect_apply
@@ -3736,7 +3736,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 
 ## player_spawn_set
 
-玩家的重生点即将由床、重生锚或 `/spawnpoint` 设置。取消后，重生点保持原来的位置。
+玩家的重生点即将由床、重生锚、`/spawnpoint` 或其他插件设置。取消后，重生点保持原来的位置。
 
 | ID | 引入版本 | 作用域 | 可取消 | 特性 |
 | --- | --- | --- | --- | --- |
@@ -3745,7 +3745,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | 字段 | 类型 | 可更改 | 说明 |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 否 | 玩家。 |
-| `why` | `str` | 否 | 由什么设置：`bed`、`anchor` 或 `command`。 |
+| `why` | `str` | 否 | 由什么设置：`bed`、`anchor`、`command` 或 `plugin`。 |
 | `world` | [`handle:world`](README.md#handles) | 是 | 重生点所在的世界。 |
 | `to` | `vec3` | 是 | 方块。 |
 | `yaw` | `f32` | 是 | 玩家重生时的 yaw。 |

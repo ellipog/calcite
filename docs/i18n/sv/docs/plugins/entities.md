@@ -279,7 +279,9 @@ De här är för alla entiteter:
 | `set` | Ändrar dess sparade data. | `patch`, ett compound som slås ihop med dem, och `remove`, en lista över nycklar som tas bort först, så en nyckel i båda byts ut. För en spelare bara det spelet sparar utöver föremål, platser och förmågor, som `Health`, `Fire`, `Air`, `Tags` och `data`. Med `lasts` 1 finns det `set` ändrade hos en spelare kvar när spelaren återuppstår, liksom gång- och flyghastigheten och portalväntetiden. |
 | `attribute` | Ändrar ett attribut. | `attribute` och en av `base`, ett double-värde, `reset`, `add`, en modifierares id med `amount` och `operation`, eller `remove`, en modifierares id. En modifierare som läggs till med `keep` 0 sparas inte. `register` ger entiteten ett attribut som dess typ inte har, med attributets eget standardvärde. Ett den har börjar om från början. |
 | `hurt` | Tilldelar skada. Svarar med `hurt` och `dead`. | `amount`, `type`, en skadetyp, `by`, angriparen, `direct`, det som träffade, som en pil, och `at`, var det kom ifrån. `final` är det som dras av till slut, vad som än skyddar. Med `told` körs inte pluginens egna hanterare av `"entity_damage"`. |
-| `kill` | Dödar den. | `type`. |
+| `kill` | Dödar den. Med `quiet` skadas den inte först, så pluginen får veta om döden men inte om någon skada. | `type`, och `quiet`, 0 eller 1. |
+| `heal` | Ger den hälsa tillbaka. De andra pluginen tillfrågas först med `"entity_heal"` och kan ändra eller stoppa det. | `amount`, den högsta hälsa den kan ha, `most`, hälsan den har, `health`, när den varken är en mobb eller en spelare, och en `reason`, som annars är `plugin`. |
+| `teleport` | Flyttar något som inte är en spelare. De andra pluginen tillfrågas först med `"entity_moved"` och kan skicka den någon annanstans eller stoppa det. `entity_teleport` flyttar den utan att fråga. | `to` som tre tal, `world`, `yaw` och `pitch`. |
 | `effect`, `remove_effect` | Ger en mobbeffekt eller tar bort en. Svarar med `changed`. | `id`, `duration` i tickar, `amplifier` och `flags`, som i `entity_add_effect`. `remove_effect` utan `id` tar bort alla. Med `told` tillfrågas de andra pluginen först och kan stoppa det: `"player_effect_give"` för en spelare och `"effect_apply"` för en mobb. |
 | `air` | Sätter hur mycket luft den har. De andra pluginen tillfrågas först med `"entity_air"` och kan ändra eller stoppa det. | `air`, i tickar. |
 | `ride` | Sätter den på något eller får av den. Returnerar `conflict` där det inte går. | `on`, eller inget för att kliva av. Med `told` tillfrågas de andra pluginerna först med `"entity_mount"`, även om det den kliver på direkt efteråt, `next`. `leaves` hör till när en spelare kliver av. Är `leaves` handtaget till det de sitter på, och tas det bort i samma anrop, försvinner det först när de andra har fått veta det. Med `quiet` får ingen plugin höra om det. Med `free` kliver den bara på om den inte rider på något. `goes` är för en spelare som teleporteras direkt efter att ha klivit av. |
@@ -330,7 +332,7 @@ De här är för spelare:
 | `kick` | Kopplar från spelaren. | `reason`. |
 | `say` | Säger något i chatten som om spelaren skrev det, så plugins får veta det. | `text`, upp till 256 tecken. |
 | `respawn` | Får en död spelare att återuppstå när anropet är klart. För att det ska ske under anropet använder du först `ask`: Det hittar platsen och svarar med `world`, `at`, `yaw`, `pitch`, `kind` och `missing` som `player_respawn` har dem, eller `later` om det måste vänta tills anropet är klart. Sedan placerar `go` spelaren där. Då tillfrågas inte din egen `player_respawn`-hanterare, bara andra plugins. | `ask` eller `go`. Med `go` även `world`, `at`, `yaw` och `pitch`, för att placera spelaren någon annanstans. |
-| `respawn_point` | Sätter var spelaren återuppstår, eller glömmer det. | `pos`, `dimension`, `yaw`, `pitch` och `forced`. |
+| `respawn_point` | Sätter var spelaren återuppstår, eller glömmer det. Med `told` tillfrågas de andra pluginen först med `"player_spawn_set"`. | `pos`, `dimension`, `yaw`, `pitch`, `forced` och `told`. |
 | `sleep`, `wake` | Lägger spelaren i en säng eller väcker spelaren. `sleep` svarar med `slept`. | `pos`, och `forced` för att sova vad klockan än är. |
 | `sleep_ignored` | Låter natten gå utan spelaren. | `on`. |
 | `open_sign` | Öppnar redigeraren för en skylt i spelarens värld, när anropet är klart. | `pos`, och `front`, 0 för baksidan. |
@@ -339,7 +341,7 @@ De här är för spelare:
 | `cooldown` | Sätter hur länge ett föremål inte kan användas. | `group` och `ticks`. |
 | `mend` | Lagar det spelaren har på sig med erfarenhet. Svarar med hur mycket som är kvar, `left`. | `amount`. |
 | `active` | Räknas som något spelaren gjorde, för `player-idle-timeout`. | |
-| `break_block` | Har sönder ett block med det spelaren håller i, som om de hade brutit det. Svarar `broke`. | `pos`. |
+| `break_block` | Har sönder ett block med det spelaren håller i, som om de hade brutit det. Svarar `broke`. Med `told` tillfrågas inte pluginens egna hanterare av `"block_break"`, och när andra plugin lyssnar går blocket sönder när anropet är över, utan svar. | `pos` och `told`, 0 eller 1. |
 | `view_distance` | Anger hur många chunkar bort spelaren får skickade, upp till vad servern skickar. | `chunks`, eller 0 för lika många som servern har. |
 | `simulation_distance` | Anger hur många chunkar bort från spelaren världen tickar, oavsett serverns eget avstånd. | `chunks`, från 2 till 32, eller 0 för lika många som servern har. |
 | `save` | Sparar spelaren nu. | |

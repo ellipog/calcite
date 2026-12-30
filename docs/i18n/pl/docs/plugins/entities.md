@@ -279,7 +279,9 @@ Te dotyczą każdego bytu:
 | `set` | Zmienia zapisane dane bytu. | `patch`, czyli złożony tag, który zostaje w nie włączony, i `remove`, czyli lista kluczy usuwanych najpierw, więc klucz podany w obu zostaje zastąpiony. Dla gracza tylko to, co gra przechowuje oddzielnie od przedmiotów, miejsc i zdolności, np. `Health`, `Fire`, `Air`, `Tags` i `data`. Gdy `lasts` ma wartość 1, zmiany gracza wykonane przez `set` pozostają po odrodzeniu, tak samo jak prędkość chodzenia i latania oraz czas oczekiwania na portal. |
 | `attribute` | Zmienia atrybut. | `attribute` i jedno z: `base`, czyli double, `reset`, `add`, czyli ID modyfikatora z `amount` i `operation`, lub `remove`, czyli ID modyfikatora. Modyfikator dodany z `keep` równym 0 nie jest zapisywany. `register` daje bytowi atrybut, którego nie ma jego typ, z domyślną wartością atrybutu. Posiadany już zaczyna od nowa. |
 | `hurt` | Zadaje obrażenia. Odpowiada `hurt` i `dead`. | `amount`, `type`, czyli typ obrażeń, `by`, czyli napastnik, `direct`, czyli to, co trafiło, np. strzała, i `at`, czyli skąd to przyszło. `final` to ostateczna liczba odejmowana niezależnie od ochrony. Z `told` własne funkcje obsługi `"entity_damage"` wtyczki nie są dla tego wywoływane. |
-| `kill` | Zabija byt. | `type`. |
+| `kill` | Zabija byt. Z `quiet` nie otrzymuje on wcześniej obrażeń, więc wtyczki dowiadują się o śmierci, a nie o obrażeniach. | `type` oraz `quiet`, 0 lub 1. |
+| `heal` | Przywraca zdrowie. Najpierw pytane są pozostałe wtyczki przez `"entity_heal"` i mogą to zmienić lub zatrzymać. | `amount`, największe możliwe zdrowie `most`, obecne zdrowie `health`, jeśli byt nie jest mobem ani graczem, oraz `reason`, domyślnie `plugin`. |
+| `teleport` | Przenosi byt, który nie jest graczem. Najpierw pytane są pozostałe wtyczki przez `"entity_moved"` i mogą wybrać inne miejsce lub to zatrzymać. `entity_teleport` przenosi bez pytania. | `to` jako trzy liczby, `world`, `yaw` i `pitch`. |
 | `effect`, `remove_effect` | Nadaje efekt statusu lub go usuwa. Odpowiada `changed`. | `id`, `duration` w tickach, `amplifier` i `flags`, tak jak w `entity_add_effect`. `remove_effect` bez `id` usuwa wszystkie. Z `told` najpierw pytane są pozostałe wtyczki, które mogą to zatrzymać: `"player_effect_give"` dla gracza i `"effect_apply"` dla moba. |
 | `air` | Ustawia zapas powietrza. Najpierw pytane są pozostałe wtyczki przez `"entity_air"` i mogą to zmienić lub zatrzymać. | `air`, w tickach. |
 | `ride` | Sprawia, że wsiada na coś lub zsiada. Zwraca `conflict`, jeśli to niemożliwe. | `on` lub nic, aby zsiąść. Z `told` najpierw pytane są inne pluginy przez `"entity_mount"`, także o to, na co wsiada zaraz potem, `next`. `leaves` podaje się razem z nim, gdy zsiada gracz. Jeśli `leaves` to uchwyt tego, na czym siedzi, a to samo wywołanie to usuwa, znika to dopiero wtedy, gdy pozostałe się o tym dowiedzą. Z `quiet` żaden plugin się o tym nie dowiaduje. Z `free` wsiada tylko ktoś, kto na niczym nie jedzie. `goes` jest dla gracza, który zaraz po zejściu jest teleportowany. |
@@ -330,7 +332,7 @@ Te dotyczą graczy:
 | `kick` | Rozłącza gracza. | `reason`. |
 | `say` | Mówi coś na czacie, jakby gracz to wpisał, więc wtyczki się o tym dowiadują. | `text`, do 256 znaków. |
 | `respawn` | Odradza gracza po zakończeniu wywołania, jeśli nie żyje. Aby nastąpiło to podczas wywołania, użyj najpierw `ask`: ustala ono miejsce i odpowiada `world`, `at`, `yaw`, `pitch`, `kind` i `missing`, tak jak `player_respawn`, lub `later`, jeśli musi to poczekać na koniec wywołania. Potem `go` tam go umieszcza. Twoja własna funkcja obsługi `player_respawn` nie jest wtedy pytana, tylko te z innych wtyczek. | `ask` lub `go`. Z `go` także `world`, `at`, `yaw` i `pitch`, aby umieścić go gdzie indziej. |
-| `respawn_point` | Ustawia miejsce odrodzenia gracza lub je usuwa. | `pos`, `dimension`, `yaw`, `pitch` i `forced`. |
+| `respawn_point` | Ustawia miejsce odrodzenia gracza lub je usuwa. Z `told` pozostałe wtyczki są najpierw pytane przez `"player_spawn_set"`. | `pos`, `dimension`, `yaw`, `pitch`, `forced` i `told`. |
 | `sleep`, `wake` | Kładzie gracza spać lub go budzi. `sleep` odpowiada `slept`. | `pos` i `forced`, aby spać niezależnie od pory. |
 | `sleep_ignored` | Pozwala, by noc minęła bez niego. | `on`. |
 | `open_sign` | Po zakończeniu wywołania otwiera edytor tabliczki w jego świecie. | `pos` i `front`, 0 dla tyłu. |
@@ -339,7 +341,7 @@ Te dotyczą graczy:
 | `cooldown` | Ustawia, jak długo nie można używać przedmiotu. | `group` i `ticks`. |
 | `mend` | Naprawia doświadczeniem to, co gracz ma na sobie. Odpowiada `left`, czyli ile pozostało. | `amount`. |
 | `active` | Liczy się jako aktywność gracza dla `player-idle-timeout`. | |
-| `break_block` | Niszczy blok tym, co gracz trzyma, jakby sam go wydobył. Odpowiada `broke`. | `pos`. |
+| `break_block` | Niszczy blok tym, co gracz trzyma, jakby sam go wydobył. Odpowiada `broke`. Z `told` własne funkcje obsługi `"block_break"` tej wtyczki nie są pytane, a gdy nasłuchują inne wtyczki, blok zostaje zniszczony po zakończeniu wywołania, bez odpowiedzi. | `pos` i `told`, 0 lub 1. |
 | `view_distance` | Ustawia, z ilu chunków wokół otrzymuje dane, najwyżej tyle, ile wysyła serwer. | `chunks` lub 0 dla wartości serwera. |
 | `simulation_distance` | Ustawia, na ile chunków wokół niego świat wykonuje ticki, niezależnie od wartości serwera. | `chunks`, od 2 do 32, lub 0 dla wartości serwera. |
 | `save` | Zapisuje go teraz. | |

@@ -279,7 +279,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `set` | 保存データを変更します。 | マージするコンパウンド `patch` と、先に取り除くキーのリスト `remove`。両方にあるキーは置き換えられます。プレイヤーの場合は、`Health`、`Fire`、`Air`、`Tags`、`data` など、アイテム、場所、能力以外にゲームが保存するものだけです。`lasts` を 1 にすると、`set` で変えたプレイヤーの値と、歩行速度、飛行速度、ポータルのクールダウンがリスポーン後も残ります。 |
 | `attribute` | 属性を変更します。 | `attribute` と、double の `base`、`reset`、修飾子の ID である `add`（`amount` と `operation` を添えます）、修飾子の ID である `remove` のどれか。`keep` を 0 にして追加した修飾子は保存されません。`register` は、その種類のエンティティが持たない属性を、属性自体の既定値で与えます。すでに持っている属性は初期状態に戻ります。 |
 | `hurt` | ダメージを与えます。答えは `hurt` と `dead`。 | `amount`、ダメージタイプの `type`、攻撃者の `by`、矢のように当たったものを示す `direct`、どこから来たかを示す `at`。`final` は、どんな防御があっても最終的に減る量です。`told` を付けると、そのプラグイン自身の `"entity_damage"` ハンドラーは実行されません。 |
-| `kill` | 倒します。 | `type`。 |
+| `kill` | 倒します。`quiet` があれば先にダメージを受けないので、プラグインには死亡だけが知らされ、ダメージは知らされません。 | `type` と、0 か 1 の `quiet`。 |
+| `heal` | 体力を回復させます。先に `"entity_heal"` でほかのプラグインに尋ね、変えることも止めることもできます。 | `amount`、体力の上限 `most`、モブでもプレイヤーでもないときの今の体力 `health`、`reason`（なければ `plugin`）。 |
+| `teleport` | プレイヤー以外のものを移動させます。先に `"entity_moved"` でほかのプラグインに尋ね、行き先を変えることも止めることもできます。`entity_teleport` は尋ねずに移動させます。 | 3 つの数の `to`、`world`、`yaw`、`pitch`。 |
 | `effect`、`remove_effect` | ステータス効果を付与または取り除きます。答えは `changed`。 | `id`、ティック単位の `duration`、`amplifier`、`flags`。`entity_add_effect` と同じです。`id` のない `remove_effect` はすべて取り除きます。 `told` を付けると、先にほかのプラグインに尋ね、止めることもできます。プレイヤーには `"player_effect_give"`、モブには `"effect_apply"` です。 |
 | `air` | 空気の残量を設定します。先に `"entity_air"` でほかのプラグインに尋ね、変えることも止めることもできます。 | ティック単位の `air`。 |
 | `ride` | 何かに乗せるか、降ろします。できないときは `conflict` を返します。 | `on`。降ろすときは何も入れません。`told` を付けると、先にほかのプラグインに `"entity_mount"` でたずねます。直後に乗るものを `next` で示すと、それについてもたずねます。プレイヤーが降りるときは `leaves` も付けます。`leaves` が乗っているもののハンドルで、同じ呼び出しがそれを取り除く場合、ほかのプラグインに伝わってから消えます。`quiet` を付けると、どのプラグインにも知らされません。`free` を付けると、何にも乗っていないときだけ乗ります。`goes` は、降りた直後にテレポートするプレイヤーに使います。 |
@@ -330,7 +332,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `kick` | 切断します。 | `reason`。 |
 | `say` | 本人が入力したようにチャットで発言します。プラグインにも届きます。 | 256 文字までの `text`。 |
 | `respawn` | 死んでいれば、呼び出しが終わったあとにリスポーンさせます。呼び出しの途中で行うには、まず `ask` を使います。場所を探し、`player_respawn` と同じ `world`、`at`、`yaw`、`pitch`、`kind`、`missing` を返します。呼び出しが終わるまで待つ必要があれば `later` を返します。次に `go` でそこに現れます。この方法では自分の `player_respawn` ハンドラーには尋ねず、ほかのプラグインのものだけに尋ねます。 | `ask` または `go`。`go` では、別の場所にするための `world`、`at`、`yaw`、`pitch` も。 |
-| `respawn_point` | リスポーンする場所を設定するか、忘れさせます。 | `pos`、`dimension`、`yaw`、`pitch`、`forced`。 |
+| `respawn_point` | リスポーンする場所を設定するか、忘れさせます。`told` があれば、先にほかのプラグインに `"player_spawn_set"` でたずねます。 | `pos`、`dimension`、`yaw`、`pitch`、`forced`、`told`。 |
 | `sleep`、`wake` | ベッドに寝かせるか、起こします。`sleep` の答えは `slept`。 | `pos`。時刻に関係なく眠らせるなら `forced`。 |
 | `sleep_ignored` | 本人が眠らなくても夜が明けるようにします。 | `on`。 |
 | `open_sign` | 呼び出しが終わったあとに、プレイヤーのワールドにある看板の編集画面を開きます。 | `pos`。裏面なら `front` を 0 に。 |
@@ -339,7 +341,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `cooldown` | アイテムを使えない時間を設定します。 | `group` と `ticks`。 |
 | `mend` | 身に着けているものを経験値で修理します。答えは残りの量 `left`。 | `amount`。 |
 | `active` | `player-idle-timeout` に対して、何か操作したものとして数えます。 | |
-| `break_block` | 手に持っているもので、採掘したのと同じようにブロックを壊します。`broke` を返します。 | `pos`。 |
+| `break_block` | 手に持っているもので、採掘したのと同じようにブロックを壊します。`broke` を返します。`told` があれば、そのプラグイン自身の `"block_break"` ハンドラーには尋ねません。ほかのプラグインが待ち受けているときは、呼び出しが終わるときに壊れ、答えは返りません。 | `pos` と、0 か 1 の `told`。 |
 | `view_distance` | 何チャンク先まで送るかを、サーバーが送る範囲内で設定します。 | `chunks`。0 ならサーバーと同じ。 |
 | `simulation_distance` | プレイヤーから何チャンク先までワールドの tick を進めるかを、サーバー自身の距離に関係なく設定します。 | `chunks`。2 から 32 まで。0 ならサーバーと同じ。 |
 | `save` | 今すぐ保存します。 | |

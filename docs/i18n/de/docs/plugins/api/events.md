@@ -491,7 +491,7 @@ Ein Spieler oder Mob erhält gleich Lebenspunkte zurück.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `amount` | `f32` | ja | Lebenspunkte, endlich und mindestens 0. |
-| `reason` | `str` | nein | Ursache (`eating`, `peaceful`, `regen`, `magic` oder `wither`). |
+| `reason` | `str` | nein | Ursache (`eating`, `peaceful`, `regen`, `magic`, `wither` oder `plugin`). |
 | `source` | [`enum:HealSource`](types.md#healsource) | nein | Was die Heilung auslöst. Seit 1.111. Ältere Hosts geben als Ursache nur `reason` an. Optional. |
 
 ## effect_apply
@@ -3736,7 +3736,7 @@ Ein Spieler nimmt gleich das Ergebnis eines Handels aus dem Händlermenü. Ein K
 
 ## player_spawn_set
 
-Der Spawnpunkt eines Spielers wird gleich gesetzt, durch ein Bett, einen Seelenanker oder `/spawnpoint`. Bei einem Abbruch bleibt der bisherige.
+Der Spawnpunkt eines Spielers wird gleich gesetzt, durch ein Bett, einen Seelenanker, `/spawnpoint` oder ein anderes Plugin. Bei einem Abbruch bleibt der bisherige.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -3745,7 +3745,7 @@ Der Spawnpunkt eines Spielers wird gleich gesetzt, durch ein Bett, einen Seelena
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
-| `why` | `str` | nein | Wodurch er gesetzt wird: `bed`, `anchor` oder `command`. |
+| `why` | `str` | nein | Wodurch er gesetzt wird: `bed`, `anchor`, `command` oder `plugin`. |
 | `world` | [`handle:world`](README.md#handles) | ja | Die Welt, in der sie ist. |
 | `to` | `vec3` | ja | Der Block. |
 | `yaw` | `f32` | ja | Die Drehung beim Einstieg. |

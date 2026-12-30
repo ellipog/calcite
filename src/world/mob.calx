@@ -2236,6 +2236,8 @@ pub struct TargetAsk {
     pub was: i32?
     pub to: i32?
     pub why: u8
+    /// For how many ticks its brain would have it, or `i64.MAX` for as long as it can.
+    pub ttl: i64 = i64.MAX
 }
 
 /// What plugins said as they were last asked of a player whose food a mob follows, or whom an orb does: whom they were
@@ -2271,6 +2273,8 @@ pub struct MobAct {
 // The target of a mob's brain as plugins know it, none for nobody.
 struct KnownTarget {
     id: i32?
+    // For how many ticks its brain has it still.
+    ttl: i64 = i64.MAX
 }
 
 /// The sounds a plugin gave a mob in place of its kind's: none where it kept one, empty for no sound (CAL-2839).
@@ -17514,16 +17518,16 @@ impl Mob {
         }
         var brain = self.live_ai[0].brain.take() else return
         let now = brain.entity(MEMORY_ATTACK_TARGET)
-        let known = match self.known_target {
-            some(k) => k.id,
-            none => now,
+        let ttl = brain.ttl(MEMORY_ATTACK_TARGET)
+        let (known, left) = match self.known_target {
+            some(k) => (k.id, if k.id == now { ttl } else { k.ttl }),
+            none => (now, ttl),
         }
-        self.known_target = some(KnownTarget { id: known })
+        self.known_target = some(KnownTarget { id: known, ttl: left })
         if now != known {
             if let id = now {
-                let ttl = brain.ttl(MEMORY_ATTACK_TARGET)
                 if let old = known {
-                    brain.set_for(MEMORY_ATTACK_TARGET, Memo.Entity(old), ttl)
+                    brain.set_for(MEMORY_ATTACK_TARGET, Memo.Entity(old), left)
                 } else {
                     brain.erase(MEMORY_ATTACK_TARGET)
                 }
@@ -17531,7 +17535,7 @@ impl Mob {
                 if let n = self.near_of(id) {
                     if self.living.hurt_by_mob == some(n.uuid) { why = TARGET_ATTACKED_IT }
                 }
-                self.target_waits(known, some(id), why)
+                self.target_waits(known, some(id), why, ttl)
             } else {
                 self.known_target = some(KnownTarget { id: none })
                 self.target_waits(known, none, TARGET_CLOSEST)
@@ -17764,27 +17768,25 @@ impl Mob {
     }
 
     // Plugins are to be asked of its change of target from `was` to `to`, once.
-    fn target_waits(mut self, was: i32?, to: i32?, why: u8) {
+    fn target_waits(mut self, was: i32?, to: i32?, why: u8, ttl: i64 = i64.MAX) {
         let asked = self.targets.len()
         if asked > 0 and self.targets[asked - 1].to == to { return }
-        self.targets.push(TargetAsk { was: was, to: to, why: why })
+        self.targets.push(TargetAsk { was: was, to: to, why: why, ttl: ttl })
     }
 
-    /// Takes the target `id`, or none, as its level's plugins have it (CAL-2835).
-    pub fn give_target(mut self, id: i32?) {
+    /// Takes the target `id`, or none, as its level's plugins have it, for the `ttl` ticks its brain would have had its own (CAL-2835).
+    pub fn give_target(mut self, id: i32?, ttl: i64 = i64.MAX) {
         let asks = self.asks_target
         self.asks_target = false
         if (brain_targeted(self.species) or nautilus_kind(self.species)) and not self.live_ai.is_empty() {
             if let b = mut self.live_ai[0].brain {
                 if let who = id {
-                    // A piglin and a hoglin have theirs for 10 seconds.
-                    let ttl = if self.species == PIGLIN or self.species == HOGLIN { 200i64 } else { i64.MAX }
                     b.set_for(MEMORY_ATTACK_TARGET, Memo.Entity(who), ttl)
                 } else {
                     b.erase(MEMORY_ATTACK_TARGET)
                 }
             }
-            if self.known_target != none { self.known_target = some(KnownTarget { id: id }) }
+            if self.known_target != none { self.known_target = some(KnownTarget { id: id, ttl: ttl }) }
         } else {
             self.target_to(id)
         }
@@ -22206,6 +22208,7 @@ impl Mob {
     // `DefaultRandomPos.getPosTowards`.
     fn compute_path<B: CollisionBlocks + MobLight + NavLevel>(mut self, brain: mut Brain, walk: Walk, keep: mut Keep, now: i64, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) -> bool {
         let (tx, ty, tz) = self.tracked_block(walk.target) ?? self.block_position()
+        self.seeks(tx, ty, tz, none)
         let nf = nav_facts(lf, blocks, min_y)
         let w = self.walker(lf)
         let found = self.live_ai[0].navigation.create_path(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w, tx, ty, tz, 0)
@@ -33178,6 +33181,7 @@ impl Mob {
             let p = self.target_in(players) else return false
             let nf = nav_facts(lf, blocks, min_y)
             let w = self.walker(lf)
+            self.seeks(floor_of(p.x), floor_of(p.y), floor_of(p.z), some(p.id))
             g.path = self.live_ai[0].navigation.create_path(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w, floor_of(p.x), floor_of(p.y), floor_of(p.z), 0)
             // A drowned's, `DrownedAttackGoal`, only at a target it may take up (CAL-175).
             let fits = not g.drowned or ok_target(blocks, p)
@@ -33243,6 +33247,7 @@ impl Mob {
                         }
                         let nf = nav_facts(lf, blocks, min_y)
                         let w = self.walker(lf)
+                        self.seeks(floor_of(p.x), floor_of(p.y), floor_of(p.z), some(p.id))
                         let found = self.live_ai[0].navigation.create_path(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w, floor_of(p.x), floor_of(p.y), floor_of(p.z), 0)
                         let moving = if found == none { false } else { self.live_ai[0].navigation.move_along(lf, f, nf, blocks, w, found, g.speed) }
                         if not moving {
@@ -42903,6 +42908,14 @@ impl Mob {
             }
         }
         return none
+    }
+
+    // Plugins are asked of a path it looks for, to the block at `x`, `y`, `z` and toward the entity `whom` where it goes for one, unless
+    // it's on its way there already, as `createPath` has it (CAL-2839).
+    fn seeks(mut self, x: i32, y: i32, z: i32, whom: i32?) {
+        if not self.asks_go { return }
+        let on_its_way = if let p = self.live_ai[0].navigation.path { p.target == (x, y, z) and not self.live_ai[0].navigation.is_done() } else { false }
+        if not on_its_way { self.act_waits(MobAct { act: "find_path", goes: true, at: some((f64(x), f64(y), f64(z))), other: whom }, 0) }
     }
 
     // `getNavigation().moveTo(entity, speedModifier)`, for the entity at `x`, `y`, `z`: as
