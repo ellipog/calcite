@@ -3905,7 +3905,7 @@ Wynik: [`layouts:Uuid`](types.md#uuid). Gracze.
 
 ## live_raid_set
 
-Zmienia poziom omenu najazdu lub liczbę jego fal. Daje `not_found` dla najazdu, którego nie zwraca `live_raids`, `bad_argument` dla liczby, której nie może mieć, a `conflict`, gdy inna wtyczka chroni jego środek.
+Zmienia poziom omenu najazdu lub liczbę jego fal. Daje `not_found` dla najazdu, którego nie zwraca `live_raids`, `bad_argument` dla liczby, której nie może mieć, a `conflict` dla zakończonego najazdu, dla poziomu omenu poniżej 2, gdy fala dodatkowa już nadeszła, i gdy inna wtyczka chroni jego środek.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

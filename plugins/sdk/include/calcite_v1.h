@@ -6039,8 +6039,9 @@ CALCITE_V1_IMPORT("live_raids") int32_t calcite_v1_live_raids(uint64_t ctx, uint
  */
 CALCITE_V1_IMPORT("live_raid_heroes") int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, uint8_t* out_ptr, size_t out_cap);
 /* Changes a raid's omen level or how many waves it has. `not_found` for a raid `live_raids`
- * doesn't give, `bad_argument` for a number it can't have, and `conflict` where another plugin
- * guards its center. (ID 603)
+ * doesn't give, `bad_argument` for a number it can't have, and `conflict` for a raid that's over,
+ * for an omen level under 2 once the bonus wave has come, and where another plugin guards its
+ * center. (ID 603)
  */
 CALCITE_V1_IMPORT("live_raid_set") int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uint32_t what, int32_t value);
 

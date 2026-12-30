@@ -1298,8 +1298,8 @@ Co `live_raid_set` zmienia w najeździe.
 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
-| `omen` | 0 | Poziom omenu, od 0 do 5. Powyżej 1 najazd ma falę dodatkową. |
-| `waves` | 1 | Ile fal ma przed falą dodatkową, od 1 do 32767 i nie mniej, niż już nadeszło. Fala po siódmej ma tylko kilku najeźdźców. |
+| `omen` | 0 | Poziom omenu, od 0 do 5. Powyżej 1 najazd ma falę dodatkową, a gdy ta już nadeszła, poziom zostaje powyżej 1. |
+| `waves` | 1 | Ile fal ma przed falą dodatkową, od 1 do 32767 i nie mniej, niż już nadeszło. Fala po siódmej ma niewielu najeźdźców albo żadnego, tak samo jak fala dodatkowa po niej. |
 
 ## Układy rekordów {#layouts}
 
@@ -2297,7 +2297,7 @@ Najazd w świecie. Rozmiar 64 B, wyrównanie do 8.
 | `z` | `i32` | 24 | Z jego środka. |
 | `omen` | `i32` | 28 | Poziom omenu, od 0 do 5. |
 | `waves` | `i32` | 32 | Ile fal ma przed falą dodatkową. |
-| `spawned` | `i32` | 36 | Ile fal już nadeszło. |
+| `spawned` | `i32` | 36 | Ile fal już nadeszło, razem z dodatkową. |
 | `raiders` | `i32` | 40 | Ilu najeźdźców bierze w nim udział. |
 | `heroes` | `i32` | 44 | Ilu graczy zwraca `live_raid_heroes`. |
 | `health` | `f32` | 48 | Łączne zdrowie jego wczytanych najeźdźców. |

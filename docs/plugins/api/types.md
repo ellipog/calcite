@@ -1298,8 +1298,8 @@ What `live_raid_set` changes of a raid.
 
 | Value | Number | Means |
 | --- | --- | --- |
-| `omen` | 0 | Its raid omen level, 0 to 5. Over 1 it has a bonus wave. |
-| `waves` | 1 | How many waves it has before the bonus one, 1 to 32767, and no fewer than have come. A wave past the seventh has only a few raiders. |
+| `omen` | 0 | Its raid omen level, 0 to 5. Over 1 it has a bonus wave, and once that has come it stays over 1. |
+| `waves` | 1 | How many waves it has before the bonus one, 1 to 32767, and no fewer than have come. A wave past the seventh has few raiders or none, and so does the bonus wave after it. |
 
 ## Layouts
 
@@ -2297,7 +2297,7 @@ A raid of a world. 64 bytes, aligned to 8.
 | `z` | `i32` | 24 | Its center's z. |
 | `omen` | `i32` | 28 | Its raid omen level, 0 to 5. |
 | `waves` | `i32` | 32 | How many waves it has before the bonus one. |
-| `spawned` | `i32` | 36 | How many waves have come. |
+| `spawned` | `i32` | 36 | How many waves have come, the bonus one included. |
 | `raiders` | `i32` | 40 | How many raiders are in it. |
 | `heroes` | `i32` | 44 | How many players `live_raid_heroes` gives. |
 | `health` | `f32` | 48 | The health of its raiders that are loaded, together. |

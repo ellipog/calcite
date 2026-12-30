@@ -3905,7 +3905,7 @@ Resultat: [`layouts:Uuid`](types.md#uuid). Spelarna.
 
 ## live_raid_set
 
-Ändrar en räds omennivå eller hur många vågor den har. Ger `not_found` för en räd som `live_raids` inte ger, `bad_argument` för ett tal den inte kan ha, och `conflict` när en annan plugin skyddar dess mitt.
+Ändrar en räds omennivå eller hur många vågor den har. Ger `not_found` för en räd som `live_raids` inte ger, `bad_argument` för ett tal den inte kan ha, och `conflict` för en räd som är över, för en omennivå under 2 när bonusvågen har kommit och när en annan plugin skyddar dess mitt.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

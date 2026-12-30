@@ -3905,7 +3905,7 @@ Result: [`layouts:Uuid`](types.md#uuid). The players.
 
 ## live_raid_set
 
-Changes a raid's omen level or how many waves it has. `not_found` for a raid `live_raids` doesn't give, `bad_argument` for a number it can't have, and `conflict` where another plugin guards its center.
+Changes a raid's omen level or how many waves it has. `not_found` for a raid `live_raids` doesn't give, `bad_argument` for a number it can't have, and `conflict` for a raid that's over, for an omen level under 2 once the bonus wave has come, and where another plugin guards its center.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

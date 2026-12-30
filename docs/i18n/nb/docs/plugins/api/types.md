@@ -1298,8 +1298,8 @@ Hva `live_raid_set` endrer ved et raid.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
-| `omen` | 0 | Omen-nivået, 0 til 5. Over 1 har det en bonusbølge. |
-| `waves` | 1 | Hvor mange bølger det har før bonusbølgen, 1 til 32767, og ikke færre enn det har kommet. En bølge etter den sjuende har bare noen få angripere. |
+| `omen` | 0 | Omen-nivået, 0 til 5. Over 1 har det en bonusbølge, og når den har kommet, forblir nivået over 1. |
+| `waves` | 1 | Hvor mange bølger det har før bonusbølgen, 1 til 32767, og ikke færre enn det har kommet. En bølge etter den sjuende har få angripere eller ingen, og det gjelder også bonusbølgen etter den. |
 
 ## Minneoppsett {#layouts}
 
@@ -2297,7 +2297,7 @@ Et raid i en verden. 64 byte, justert til 8 byte.
 | `z` | `i32` | 24 | Z for sentrum. |
 | `omen` | `i32` | 28 | Omen-nivået, 0 til 5. |
 | `waves` | `i32` | 32 | Hvor mange bølger det har før bonusbølgen. |
-| `spawned` | `i32` | 36 | Hvor mange bølger som har kommet. |
+| `spawned` | `i32` | 36 | Hvor mange bølger som har kommet, bonusbølgen medregnet. |
 | `raiders` | `i32` | 40 | Hvor mange angripere som er med. |
 | `heroes` | `i32` | 44 | Hvor mange spillere `live_raid_heroes` gir. |
 | `health` | `f32` | 48 | Helsen til de innlastede angriperne til sammen. |

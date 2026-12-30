@@ -3905,7 +3905,7 @@ int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, 
 
 ## live_raid_set
 
-更改袭击的袭击之兆等级或波数。`live_raids` 未给出的袭击返回 `not_found`，不允许的数值返回 `bad_argument`，其他插件保护其中心时返回 `conflict`。
+更改袭击的袭击之兆等级或波数。`live_raids` 未给出的袭击返回 `not_found`，不允许的数值返回 `bad_argument`。袭击已经结束、额外一波出现后等级低于 2，或其他插件保护其中心时返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

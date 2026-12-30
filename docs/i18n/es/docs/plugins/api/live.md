@@ -3905,7 +3905,7 @@ Resultado: [`layouts:Uuid`](types.md#uuid). Los jugadores.
 
 ## live_raid_set
 
-Cambia el nivel de presagio de una incursión o cuántas oleadas tiene. Da `not_found` para una incursión que `live_raids` no da, `bad_argument` para un número que no puede tener y `conflict` si otro plugin protege su centro.
+Cambia el nivel de presagio de una incursión o cuántas oleadas tiene. Da `not_found` para una incursión que `live_raids` no da, `bad_argument` para un número que no puede tener y `conflict` para una incursión terminada, para un nivel de presagio menor que 2 cuando la oleada extra ya ha llegado y si otro plugin protege su centro.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

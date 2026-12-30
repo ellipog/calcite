@@ -3905,7 +3905,7 @@ int32_t calcite_v1_live_raid_heroes(uint64_t ctx, uint64_t world, int32_t raid, 
 
 ## live_raid_set
 
-襲撃の予感のレベル、またはウェーブの数を変えます。`live_raids` が返さない襲撃には `not_found`、取りえない数には `bad_argument`、ほかのプラグインが中心を保護している場合は `conflict` を返します。
+襲撃の予感のレベル、またはウェーブの数を変えます。`live_raids` が返さない襲撃には `not_found`、取りえない数には `bad_argument` を返します。終わった襲撃、ボーナスウェーブが来た後の 2 未満の予感のレベル、ほかのプラグインが中心を保護している場合は `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

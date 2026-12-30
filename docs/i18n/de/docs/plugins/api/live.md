@@ -3905,7 +3905,7 @@ Ergebnis: [`layouts:Uuid`](types.md#uuid). Die Spieler.
 
 ## live_raid_set
 
-Ändert die Omenstufe eines Überfalls oder wie viele Wellen er hat. Ergibt `not_found` bei einem Überfall, den `live_raids` nicht liefert, `bad_argument` bei einer Zahl, die er nicht haben kann, und `conflict`, wenn ein anderes Plugin sein Zentrum schützt.
+Ändert die Omenstufe eines Überfalls oder wie viele Wellen er hat. Ergibt `not_found` bei einem Überfall, den `live_raids` nicht liefert, `bad_argument` bei einer Zahl, die er nicht haben kann, und `conflict` bei einem Überfall, der vorbei ist, bei einer Omenstufe unter 2, sobald die Bonuswelle gekommen ist, und wenn ein anderes Plugin sein Zentrum schützt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

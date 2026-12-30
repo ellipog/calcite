@@ -3905,7 +3905,7 @@ Resultat: [`layouts:Uuid`](types.md#uuid). Spillerne.
 
 ## live_raid_set
 
-Endrer omen-nivået til et raid eller hvor mange bølger det har. Gir `not_found` for et raid som `live_raids` ikke gir, `bad_argument` for et tall det ikke kan ha, og `conflict` når en annen plugin beskytter sentrum.
+Endrer omen-nivået til et raid eller hvor mange bølger det har. Gir `not_found` for et raid som `live_raids` ikke gir, `bad_argument` for et tall det ikke kan ha, og `conflict` for et raid som er over, for et omen-nivå under 2 når bonusbølgen har kommet, og når en annen plugin beskytter sentrum.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

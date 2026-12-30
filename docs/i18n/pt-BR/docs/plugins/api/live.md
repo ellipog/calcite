@@ -3905,7 +3905,7 @@ Resultado: [`layouts:Uuid`](types.md#uuid). Os jogadores.
 
 ## live_raid_set
 
-Muda o nível de presságio de uma invasão ou quantas ondas ela tem. Resulta em `not_found` para uma invasão que `live_raids` não retorna, em `bad_argument` para um número que ela não pode ter e em `conflict` se outro plugin protege o centro dela.
+Muda o nível de presságio de uma invasão ou quantas ondas ela tem. Resulta em `not_found` para uma invasão que `live_raids` não retorna, em `bad_argument` para um número que ela não pode ter e em `conflict` para uma invasão que já acabou, para um nível de presságio abaixo de 2 depois que a onda bônus veio e se outro plugin protege o centro dela.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

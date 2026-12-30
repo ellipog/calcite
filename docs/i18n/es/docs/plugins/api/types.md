@@ -1298,8 +1298,8 @@ Qué cambia `live_raid_set` de una incursión.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `omen` | 0 | Su nivel de presagio, de 0 a 5. Por encima de 1 tiene una oleada extra. |
-| `waves` | 1 | Cuántas oleadas tiene antes de la extra, de 1 a 32767 y no menos de las que ya han llegado. Una oleada posterior a la séptima tiene pocos asaltantes. |
+| `omen` | 0 | Su nivel de presagio, de 0 a 5. Por encima de 1 tiene una oleada extra y, cuando esta ya ha llegado, el nivel sigue por encima de 1. |
+| `waves` | 1 | Cuántas oleadas tiene antes de la extra, de 1 a 32767 y no menos de las que ya han llegado. Una oleada posterior a la séptima tiene pocos asaltantes o ninguno, igual que la extra que venga después. |
 
 ## Disposiciones {#layouts}
 
@@ -2297,7 +2297,7 @@ Una incursión de un mundo. 64 bytes, con alineación de 8.
 | `z` | `i32` | 24 | La z de su centro. |
 | `omen` | `i32` | 28 | Su nivel de presagio, de 0 a 5. |
 | `waves` | `i32` | 32 | Cuántas oleadas tiene antes de la extra. |
-| `spawned` | `i32` | 36 | Cuántas oleadas han llegado. |
+| `spawned` | `i32` | 36 | Cuántas oleadas han llegado, incluida la extra. |
 | `raiders` | `i32` | 40 | Cuántos asaltantes tiene. |
 | `heroes` | `i32` | 44 | Cuántos jugadores da `live_raid_heroes`. |
 | `health` | `f32` | 48 | La salud de sus asaltantes cargados, en total. |

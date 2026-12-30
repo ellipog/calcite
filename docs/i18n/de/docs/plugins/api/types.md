@@ -1298,8 +1298,8 @@ Was `live_raid_set` an einem Überfall ändert.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
-| `omen` | 0 | Seine Omenstufe, 0 bis 5. Über 1 gibt es eine Bonuswelle. |
-| `waves` | 1 | Wie viele Wellen er vor der Bonuswelle hat, 1 bis 32767 und nicht weniger, als schon gekommen sind. Eine Welle nach der siebten hat nur wenige Angreifer. |
+| `omen` | 0 | Seine Omenstufe, 0 bis 5. Über 1 gibt es eine Bonuswelle, und sobald sie gekommen ist, bleibt die Stufe über 1. |
+| `waves` | 1 | Wie viele Wellen er vor der Bonuswelle hat, 1 bis 32767 und nicht weniger, als schon gekommen sind. Eine Welle nach der siebten hat wenige oder keine Angreifer, ebenso die Bonuswelle danach. |
 
 ## Layouts {#layouts}
 
@@ -2297,7 +2297,7 @@ Ein Überfall in einer Welt. 64 Byte, ausgerichtet auf 8.
 | `z` | `i32` | 24 | Z seines Zentrums. |
 | `omen` | `i32` | 28 | Seine Omenstufe, 0 bis 5. |
 | `waves` | `i32` | 32 | Wie viele Wellen er vor der Bonuswelle hat. |
-| `spawned` | `i32` | 36 | Wie viele Wellen schon gekommen sind. |
+| `spawned` | `i32` | 36 | Wie viele Wellen schon gekommen sind, die Bonuswelle eingeschlossen. |
 | `raiders` | `i32` | 40 | Wie viele Angreifer er hat. |
 | `heroes` | `i32` | 44 | Wie viele Spieler `live_raid_heroes` liefert. |
 | `health` | `f32` | 48 | Die Gesundheit seiner geladenen Angreifer zusammen. |

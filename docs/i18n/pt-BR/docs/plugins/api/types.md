@@ -1298,8 +1298,8 @@ O que `live_raid_set` muda em uma invasão.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
-| `omen` | 0 | O nível de presságio, de 0 a 5. Acima de 1, ela tem uma onda bônus. |
-| `waves` | 1 | Quantas ondas ela tem antes da bônus, de 1 a 32767 e não menos do que as que já vieram. Uma onda depois da sétima tem só alguns invasores. |
+| `omen` | 0 | O nível de presságio, de 0 a 5. Acima de 1, ela tem uma onda bônus e, depois que essa onda vem, o nível continua acima de 1. |
+| `waves` | 1 | Quantas ondas ela tem antes da bônus, de 1 a 32767 e não menos do que as que já vieram. Uma onda depois da sétima tem poucos invasores ou nenhum, assim como a onda bônus depois dela. |
 
 ## Layouts {#layouts}
 
@@ -2297,7 +2297,7 @@ Uma invasão de um mundo. 64 bytes, com alinhamento de 8.
 | `z` | `i32` | 24 | O z do centro. |
 | `omen` | `i32` | 28 | O nível de presságio, de 0 a 5. |
 | `waves` | `i32` | 32 | Quantas ondas ela tem antes da bônus. |
-| `spawned` | `i32` | 36 | Quantas ondas já vieram. |
+| `spawned` | `i32` | 36 | Quantas ondas já vieram, incluindo a bônus. |
 | `raiders` | `i32` | 40 | Quantos invasores estão nela. |
 | `heroes` | `i32` | 44 | Quantos jogadores `live_raid_heroes` retorna. |
 | `health` | `f32` | 48 | A vida dos invasores carregados, somada. |

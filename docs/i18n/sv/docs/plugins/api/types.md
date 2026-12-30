@@ -1298,8 +1298,8 @@ Vad `live_raid_set` ändrar hos en räd.
 
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
-| `omen` | 0 | Dess omennivå, 0 till 5. Över 1 har den en bonusvåg. |
-| `waves` | 1 | Hur många vågor den har före bonusvågen, 1 till 32767, och inte färre än som har kommit. En våg efter den sjunde har bara några få angripare. |
+| `omen` | 0 | Dess omennivå, 0 till 5. Över 1 har den en bonusvåg, och när den har kommit förblir nivån över 1. |
+| `waves` | 1 | Hur många vågor den har före bonusvågen, 1 till 32767, och inte färre än som har kommit. En våg efter den sjunde har få angripare eller inga, och det gäller även bonusvågen efter den. |
 
 ## Layouter {#layouts}
 
@@ -2297,7 +2297,7 @@ En räd i en värld. 64 byte, justerat till 8.
 | `z` | `i32` | 24 | Z för dess mitt. |
 | `omen` | `i32` | 28 | Dess omennivå, 0 till 5. |
 | `waves` | `i32` | 32 | Hur många vågor den har före bonusvågen. |
-| `spawned` | `i32` | 36 | Hur många vågor som har kommit. |
+| `spawned` | `i32` | 36 | Hur många vågor som har kommit, bonusvågen inräknad. |
 | `raiders` | `i32` | 40 | Hur många angripare som är med. |
 | `heroes` | `i32` | 44 | Hur många spelare `live_raid_heroes` ger. |
 | `health` | `f32` | 48 | Hälsan hos dess inlästa angripare sammanlagt. |
