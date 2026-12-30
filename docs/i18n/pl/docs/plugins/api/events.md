@@ -2099,7 +2099,7 @@ Wynik zleconego wyrzutu. Wymaga `world_write`. Otrzymuje go tylko instancja wtyc
 
 ## entity_change_block
 
-Byt ma zmienić blok: enderman zabiera lub stawia blok, spadający blok ląduje, owca skubie trawę, zombie wyłamuje drzwi, mob lub gracz tratuje pole uprawne, gracz zjada kawałek ciasta, stawia na nim świecę, napełnia kompostownik, zbiera świecące jagody, rozświetla złoże redstone, topi sypki śnieg lub przechyla duży spadkoliść, płonąca strzała podpala TNT, rzucona butelka wody gasi ogień, dewastator lub Wither niszczy to, co stoi mu na drodze, a łódź liść lilii wodnej. Po anulowaniu blok pozostaje. Spadający blok, któremu odmówiono, znika i nic z niego nie wypada.
+Byt ma zmienić blok: enderman zabiera lub stawia blok, spadający blok ląduje, owca skubie trawę, zombie wyłamuje drzwi, mob lub gracz tratuje pole uprawne, gracz zjada kawałek ciasta, stawia na nim świecę, napełnia kompostownik, obrabia blok motyką, łopatą lub siekierą, woskuje miedź, wkłada oko Endera w ramę, zbiera świecące jagody, rozświetla złoże redstone, topi sypki śnieg lub przechyla duży spadkoliść, płonąca strzała podpala TNT, rzucona butelka wody gasi ogień, dewastator lub Wither niszczy to, co stoi mu na drodze, a łódź liść lilii wodnej. Po anulowaniu blok pozostaje. Spadający blok, któremu odmówiono, znika i nic z niego nie wypada.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

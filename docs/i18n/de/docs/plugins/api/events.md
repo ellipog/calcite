@@ -2099,7 +2099,7 @@ Das Ergebnis des vorgemerkten Wurfs. Erfordert `world_write`. Nur die anfragende
 
 ## entity_change_block
 
-Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob oder ein Spieler zertrampelt Ackerboden, ein Spieler isst von einem Kuchen, steckt eine Kerze darauf, füllt einen Komposter, pflückt Leuchtbeeren, bringt Redstone-Erz zum Leuchten, schmilzt Pulverschnee oder neigt ein großes Tropfblatt, ein brennender Pfeil zündet TNT, eine geworfene Wasserflasche löscht ein Feuer, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
+Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob oder ein Spieler zertrampelt Ackerboden, ein Spieler isst von einem Kuchen, steckt eine Kerze darauf, füllt einen Komposter, bearbeitet einen Block mit Hacke, Schaufel oder Axt, wachst Kupfer, setzt ein Enderauge in einen Rahmen, pflückt Leuchtbeeren, bringt Redstone-Erz zum Leuchten, schmilzt Pulverschnee oder neigt ein großes Tropfblatt, ein brennender Pfeil zündet TNT, eine geworfene Wasserflasche löscht ein Feuer, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

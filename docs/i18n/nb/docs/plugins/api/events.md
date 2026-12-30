@@ -2099,7 +2099,7 @@ Resultatet av kastet som ble lagt i kø. Krever `world_write`. Bare plugininstan
 
 ## entity_change_block
 
-En entitet skal til å endre en blokk: en enderman tar eller setter ned en, en fallende blokk lander, en sau gresser, en zombie bryter ned en dør, en mob eller en spiller tråkker ned åkerjord, en spiller spiser av en kake, setter et lys på en, fyller en kompostbinge, plukker glødebær, får redstonemalm til å lyse, smelter puddersnø eller vipper et stort dryppblad, en brennende pil tenner TNT, en kastet vannflaske slukker en ild, en ravager eller en wither knuser det som står i veien, eller en båt en vannlilje. Avbryter du, blir blokken som den er. En fallende blokk som nektes, blir borte og slipper ingenting.
+En entitet skal til å endre en blokk: en enderman tar eller setter ned en, en fallende blokk lander, en sau gresser, en zombie bryter ned en dør, en mob eller en spiller tråkker ned åkerjord, en spiller spiser av en kake, setter et lys på en, fyller en kompostbinge, bearbeider en blokk med hakke, spade eller øks, vokser kobber, setter et enderøye i en ramme, plukker glødebær, får redstonemalm til å lyse, smelter puddersnø eller vipper et stort dryppblad, en brennende pil tenner TNT, en kastet vannflaske slukker en ild, en ravager eller en wither knuser det som står i veien, eller en båt en vannlilje. Avbryter du, blir blokken som den er. En fallende blokk som nektes, blir borte og slipper ingenting.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
