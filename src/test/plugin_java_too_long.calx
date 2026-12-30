@@ -1,0 +1,196 @@
+/// A call of a converted plugin that never ends (CAL-2839). Once its time is over it ends with an error of Java's that `catch (Exception)`
+/// lets through, `finally` runs, and the plugin and those in the same bundle go on with all they know. One that catches that error
+/// too, again and again, is stopped for good once plugins may hold the tick up no longer.
+module test.plugin_java_too_long
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.time.{Instant}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text, plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const STUCK: str = #"
+known class stuck/Loops java/lang/Object
+known stuck/Loops.calls()V
+known stuck/Loops.nested()V
+known stuck/Loops.held()V
+known stuck/Loops.catches()V
+known stuck/Loops.swallows()V
+known stuck/Loops.state()Ljava/lang/String;
+command calls
+  Loops.calls()
+command nested
+  Loops.nested()
+command held
+  Loops.held()
+command catches
+  Loops.catches()
+command swallows
+  Loops.swallows()
+command state
+  log Loops.state()
+"#
+
+/// `calls` has a call in its loop, `nested` another loop in a method it calls, `held` a `finally`, `catches` a handler for any `Exception`
+/// around what's in the loop, and `swallows` one for any `Throwable`.
+const LOOPS: str = #"
+class stuck/Loops
+field count I public static
+field ended I public static
+method calls ()V public static
+label again
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+pop
+getstatic stuck/Loops.count I
+iconst_1
+iadd
+putstatic stuck/Loops.count I
+goto again
+end
+method nested ()V public static
+label again
+invokestatic stuck/Loops.inner ()V
+goto again
+end
+method inner ()V public static
+iconst_0
+istore_0
+label more
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+pop
+iinc 0 1
+iload_0
+sipush 1000
+if_icmplt more
+return
+end
+method held ()V public static
+label from
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+pop
+goto from
+label to
+label caught
+astore_0
+getstatic stuck/Loops.ended I
+iconst_1
+iadd
+putstatic stuck/Loops.ended I
+aload_0
+athrow
+catch from to caught any
+end
+method catches ()V public static
+label from
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+pop
+goto from
+label to
+label caught
+pop
+goto from
+catch from to caught java/lang/Exception
+end
+method swallows ()V public static
+label from
+invokestatic java/lang/Thread.currentThread ()Ljava/lang/Thread;
+pop
+goto from
+label to
+label caught
+pop
+goto from
+catch from to caught java/lang/Throwable
+end
+method state ()Ljava/lang/String; public static
+ldc text "ended=
+getstatic stuck/Loops.ended I
+invokestatic java/lang/String.valueOf (I)Ljava/lang/String;
+invokevirtual java/lang/String.concat (Ljava/lang/String;)Ljava/lang/String;
+areturn
+end
+endclass
+"#
+
+/// It has nothing to do with the other, but for the bundle they're in.
+const BESIDE: str = #"
+field ArrayList seen
+enable
+  seen = new ArrayList()
+command counts
+  seen.add("one")
+  log "has", seen.size()
+"#
+
+/// How long a call may work here, and how long plugins may hold a tick up in all, in milliseconds. On the real clock a call has half as long again.
+const CALL_MS: i32 = 700
+const END_MS: u64 = 2500
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let (jars, plugins) = (join(dir.copy(), "jars"), join(dir.copy(), "plugins"))
+    make_dir_all(jars.copy())!
+    make_dir_all(plugins.copy())!
+    let (stuck, beside) = (join(jars.copy(), "Stuck.jar"), join(jars, "Beside.jar"))
+    write(stuck.copy(), jar_of("{class_text("Stuck", STUCK)}{LOOPS}"))!
+    write(beside.copy(), plugin_jar("Beside", BESIDE))!
+    _ = convert(calx, [stuck, beside], join(plugins, "both.calcite"))
+
+    var s = Server.start(dir.copy(), plugins: 1)
+    s.rig.tick_n(3)
+    if let d = mut s.rig.server.driver.value {
+        d.host.settings.paper_end_ns = END_MS * 1000000
+        d.host.plugins[0].guard.budgets.tick_ms = CALL_MS
+        d.host.plugins[0].guard.budgets.hold_ms = CALL_MS
+    }
+    var counted = 0
+    for (n, name) in ["calls", "nested", "held", "catches"].enumerate() {
+        s.listen()
+        s.log.clear()
+        let start = unsafe { Instant.now() }
+        s.rig.console(name)
+        let took = unsafe { Instant.now() }.secs_since(start)
+        s.rig.console("counts")
+        s.rig.console("state")
+        s.rig.tick_n(2)
+        s.listen()
+        counted += 1
+        let (log, faults) = (s.log.copy(), s.faults.copy())
+        let ends = log.filter(|l| l.contains("java.lang.InternalError: The server waited for this for as long as it may"))
+        s.want(not ends.is_empty(), "{name} ends with an error that says why: {log}")
+        s.want(took >= 0.6 and took < 10.0, "{name} took {took} s of {CALL_MS} ms")
+        s.want(log.any(|l| l.ends_with("has {counted}")), "the other one goes on where it was after {name}: {log}")
+        s.want(log.any(|l| l.ends_with("ended={if n >= 2 { 1 } else { 0 }}")), "finally ran in held alone: {log}")
+        s.want(faults.is_empty(), "{name} is no fault: {faults}")
+        s.faults.clear()
+    }
+
+    // What takes the error for one of its own goes on, and is stopped for good.
+    s.log.clear()
+    let start = unsafe { Instant.now() }
+    s.rig.console("swallows")
+    let took = unsafe { Instant.now() }.secs_since(start)
+    s.listen()
+    let faults = s.faults.copy()
+    s.want(faults.len() == 1 and took >= 1.0 and took < 15.0, "one that swallows it is stopped after {took} s: {faults}")
+    s.faults.clear()
+    s.log.clear()
+    s.rig.console("counts")
+    s.rig.tick_n(2)
+    s.listen()
+    let log = s.log.copy()
+    s.want(not log.any(|l| l.contains("has ")), "nothing in the bundle answers after that: {log}")
+    s.faults.clear()
+    s.stop()
+    s.faults.clear()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

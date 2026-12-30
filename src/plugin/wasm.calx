@@ -32,7 +32,7 @@
 module plugin.wasm
 
 import plugin.abi_v1.{
-    ABI_MAJOR, CALL_KIND_EVENT, CtxToken, FN_COUNT, FN_EVENT_FIRE, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_PROVIDER_CALL_NEXT,
+    ABI_MAJOR, CALL_KIND_EVENT, CtxToken, FN_COUNT, FN_EVENT_FIRE, FN_LATE_MARK, FN_INVOCATION_INPUT, FN_INVOCATION_OUTPUT, FN_PROVIDER_CALL_NEXT,
     FN_SERVICE_CALL, FN_TERRAIN_MAKE, FN_TERRAIN_NEXT, HostV1, Memory, SCOPE_WORLDGEN, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_MISSING_CAPABILITY,
     STATUS_OK, STATUS_STALE_CONTEXT, STATUS_UNSUPPORTED, check_call, dispatch, fn_by_name, fn_info,
 }
@@ -82,6 +82,9 @@ const HOOK_PANIC: u32 = 2
 const HOOK_WRITE: u32 = 3
 const HOOK_RANDOM: u32 = 4
 const HOOK_REGISTRATION: u32 = 5
+
+// Which part of the time to its end a call has to end itself in once it's told that it's late, and after which it's told again.
+const LATE_PARTS: u64 = 8
 
 // The pools, one per scope (`SCOPE_` 1 to 4; slot 0 is unused).
 const POOLS: usize = 5
@@ -302,6 +305,12 @@ struct StoreState {
     notice_ns: u64 = 0
     real_start_ns: u64 = 0
     host_state: u64 = 0
+    // The number in the plugin's memory that says its call has used up its time, with what's added to it (`late_mark`), 0 for none, the
+    // memory it's in, and the reading of the real clock from which on it's added again.
+    late_at: u64 = 0
+    late_step: u32 = 0
+    late_memory: List<u64> = []
+    late_again_ns: u64 = 0
     watch: Shared<LoadWatch>? = none
     folder_clock: u64 = 0
     // What it held of waits on the real clock as the call began.
@@ -684,6 +693,14 @@ unsafe fn run_import_callback(env: *u8, caller: *u8, raw: *u8) -> *u8 {
     match isolate_owned(call, run_import) {
         ok(done) => {
             set_clock(written, 0)
+            if e.id == FN_LATE_MARK and done.status == STATUS_OK {
+                var held = words(EXTERN_WORDS)
+                if unsafe { api.caller_memory(at_caller, mut held) } {
+                    state.value.late_at = args[1]
+                    state.value.late_step = u32.wrap(args[2])
+                    state.value.late_memory = held
+                }
+            }
             if e.id == FN_TERRAIN_NEXT and done.status >= STATUS_OK and counts_fuel { state.value.fuel_at_chunk = unsafe { api.fuel_left(ctx) } }
             if e.id == FN_TERRAIN_MAKE and done.status == STATUS_OK {
                 // Where the host kept the time a chunk took off the call's budget, `CoreHost.made_own`, its fuel is too.
@@ -741,6 +758,26 @@ fn budget_room_ns(state: StoreState) -> u64 {
     return if capped { room.min(state.cap_ns.saturating_sub(charged)) } else { room }
 }
 
+// How long the call may go on where the plugin can end it itself: till its time is over, which it's told then and from time to time after
+// that, and in the end till `end`. `room` is what its budget has left.
+fn late_room(api: Api, ctx: Raw, state: mut StoreState, room: u64, end: u64, now: u64) -> u64 {
+    let left = end.saturating_sub(now)
+    if left == 0 { return 0 }
+    // It needs some of the time to end in.
+    let grace = end.saturating_sub(state.real_start_ns) / LATE_PARTS
+    let room_left = if state.late_again_ns != 0 { 0u64 } else { room.min(left.saturating_sub(grace)) }
+    if room_left != 0 { return room_left }
+    if now >= state.late_again_ns {
+        state.late_again_ns = now + grace.max(1000000)
+        var mem = WasmMemory { api: api, ctx: ctx, ext: state.late_memory.copy(), found: true }
+        if let b = mem.read(state.late_at, 4) {
+            let marked = (u32(b[0]) | (u32(b[1]) << 8) | (u32(b[2]) << 16) | (u32(b[3]) << 24)).wrapping_add(state.late_step)
+            _ = mem.write(state.late_at, [u8.wrap(marked), u8.wrap(marked >> 8), u8.wrap(marked >> 16), u8.wrap(marked >> 24)])
+        }
+    }
+    return left.min(state.late_again_ns - now)
+}
+
 // Once a call has gone on for a while, has the log say who the server waits for. Gives how long it is till then, or till never.
 fn say_slow(state: mut StoreState) -> u64 {
     let now = unsafe { cx_clock_ns() }
@@ -772,7 +809,9 @@ fn epoch_callback(ctx: *u8, data: *u8, epoch_deadline_delta: *u64, update_kind: 
     let cutoff = state.value.tick_cutoff_ns
     let end = state.value.real_end_ns
     let now = if cutoff != 0 or end != 0 { unsafe { cx_clock_ns() } } else { 0u64 }
-    if end != 0 {
+    if end != 0 and state.value.ends_with_tick and state.value.late_at != 0 {
+        rem_ns = late_room(api, at_ctx, mut state.value, rem_ns, end, now)
+    } else if end != 0 {
         let waits = if state.value.ends_with_tick { 0u64 } else { clock_ns(real_wait_clock(state.value.folder_clock)).saturating_sub(state.value.waits_before) }
         rem_ns = rem_ns.min((end + waits).saturating_sub(now))
     }
@@ -1840,6 +1879,7 @@ impl WasmInstance {
         s.value.notice_ns = if self.limits.untimed { 0 } else { self.limits.notice_ns }
         s.value.real_start_ns = self.limits.real_start_ns
         s.value.host_state = self.limits.host_state
+        s.value.late_again_ns = 0
         if s.value.notice_ns != 0 and s.value.watch == none { s.value.watch = self.limits.watch.copy() }
         s.value.folder_clock = self.limits.folder_clock
         s.value.waits_before = clock_ns(real_wait_clock(self.limits.folder_clock))
@@ -1857,7 +1897,7 @@ impl WasmInstance {
             if left < ticks { ticks = if left == 0 { 1u64 } else { left } }
         }
         // The clock is first looked at where it has something to say, and once a fixed end is there.
-        for at in [if self.limits.untimed { 0u64 } else { self.limits.notice_ns }, if self.limits.ends_with_tick { self.limits.real_end_ns } else { 0 }] {
+        for at in [if self.limits.untimed { 0u64 } else { self.limits.notice_ns }, if self.limits.ends_with_tick { self.limits.real_end_ns - (self.limits.real_end_ns.saturating_sub(self.limits.real_start_ns) / LATE_PARTS) } else { 0 }] {
             if at != 0 { ticks = ticks.min((at.saturating_sub(unsafe { cx_clock_ns() }) / 1000000).max(1)) }
         }
         unsafe {

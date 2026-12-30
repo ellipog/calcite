@@ -34,7 +34,7 @@ extern "C" {
 #define CALCITE_V1_ABI_MAJOR 1u
 #define CALCITE_V1_ABI_MINOR 900u
 #define CALCITE_V1_ABI_VERSION 0x10384u
-#define CALCITE_V1_FN_COUNT 1707u
+#define CALCITE_V1_FN_COUNT 1708u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2990,6 +2990,7 @@ typedef struct CalciteHostV1 {
     int32_t (*data_pack_read)(void* host, uint64_t ctx, const uint8_t* folder_ptr, size_t folder_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*async_start_tls)(void* host, uint64_t ctx, uint64_t op, const uint8_t* server_ptr, size_t server_len, uint32_t own_check);
     int32_t (*data_folder_read_part)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*late_mark)(void* host, uint64_t ctx, uint64_t at, uint32_t step);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -6282,6 +6283,14 @@ CALCITE_V1_IMPORT("async_start_tls") int32_t calcite_v1_async_start_tls(uint64_t
  * time. (ID 1706)
  */
 CALCITE_V1_IMPORT("data_folder_read_part") int32_t calcite_v1_data_folder_read_part(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, uint64_t from, uint64_t length, uint8_t* out_ptr, size_t out_cap);
+/* Lets the plugin end its own slow calls, as one converted from Java does with an error only that
+ * call sees. When a call has used up its time, the server adds `step` to the 32-bit number at `at`
+ * in the plugin's memory, and does so again from time to time while the call goes on. The plugin's
+ * code looks at that number and ends what it does. A call that goes on until plugins may hold the
+ * tick up no longer is still stopped for good. Asked for once, as the plugin loads. For a
+ * WebAssembly plugin made for Paper with `hold_tick`. `unsupported` for any other. (ID 1707)
+ */
+CALCITE_V1_IMPORT("late_mark") int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

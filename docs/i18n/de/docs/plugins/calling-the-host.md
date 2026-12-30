@@ -47,6 +47,7 @@ Der Host initialisiert den Zufallszahlengenerator für `random_u64` mit einem de
 | `has_feature` | Ob der Host eine Funktion wie `FEATURE_ASYNC_IO` anbietet. | |
 | `has_capability` | Ob das Plugin eine bestimmte Berechtigung erhalten hat, etwa `CAP_FILES`. | |
 | `plugin_limits` | Speicherlimit des Plugins und zulässiger Stackverbrauch pro Aufruf, jeweils in Byte. Für native Plugins beträgt der Stackwert 0. | |
+| `late_mark` | Lässt den Server eine Zahl im Speicher des Plugins markieren, sobald ein Aufruf seine Zeit verbraucht hat, damit das Plugin den Aufruf selbst beenden kann. Für WebAssembly-Plugins, die für Paper gemacht sind und `hold_tick` haben. | `unsupported` für jedes andere Plugin. |
 | `last_error` | Eine Beschreibung des letzten Fehlers bei einem Aufruf in diesem Handler oder eine leere Zeichenkette. | |
 | `log` | Schreibt unter der Plugin-ID eine Zeile mit der Protokollstufe `LOG_LEVEL_*` ins Serverlog. | `budget_exceeded` bei mehr als 128 Zeilen oder 64 KiB pro Handler. |
 | `console_send` | Schreibt eine Nachricht unverändert in die Konsole, auch mit Farben und ohne die ID des Plugins. Die Logdatei enthält ihren Text. Um auf einen Befehl zu antworten, verwende `command_reply`. | Wie `log` und `bad_argument`, wenn es keine Textkomponente ist. |

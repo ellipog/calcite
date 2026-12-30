@@ -258,3 +258,22 @@ int32_t calcite_v1_guards_logins(uint64_t ctx, const uint8_t* name_ptr, size_t n
 | `on` | `bool` | Om den kontrollerar dem. |
 
 Returnerar 0 vid framgång.
+
+## late_mark
+
+Låter pluginet avsluta sina egna långsamma anrop, som ett konverterat från Java gör med ett fel som bara det anropet ser. När ett anrop har använt upp sin tid lägger servern till `step` till 32-bitarstalet på `at` i pluginets minne, och gör det igen då och då så länge anropet pågår. Pluginets kod tittar på det talet och avslutar det den gör. Ett anrop som pågår tills plugins inte längre får hålla upp ticken stoppas fortfarande för gott. Begärs en gång, när pluginet laddas. För ett WebAssembly-plugin gjort för Paper med `hold_tick`. `unsupported` för alla andra.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 1707 | 1.900 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_late_mark(uint64_t ctx, uint64_t at, uint32_t step);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `at` | `u64` | Talets adress i pluginets minne. |
+| `step` | `u32` | Det som läggs till varje gång. |
+
+Returnerar 0 vid framgång.
