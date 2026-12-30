@@ -3076,6 +3076,7 @@ Ma zapłonąć ogień w miejscu, gdzie go nie było, albo gracz ma zapalić świ
 | `source` | `str` | nie | Typ bytu, który za tym stoi, np. `minecraft:player`, lub pusta wartość, jeśli go nie ma. |
 | `actor` | `nbt` | nie | Kto za tym stoi, jako złożony tag z `uuid` w postaci czterech wartości int. Opcjonalne. |
 | `from` | `block_pos` | nie | Blok, od którego to pochodzi, jeśli taki jest. Opcjonalne. |
+| `item` | `str` | nie | Czym gracz to zapala, na przykład `minecraft:flint_and_steel`. Opcjonalne. |
 
 ## block_burn
 

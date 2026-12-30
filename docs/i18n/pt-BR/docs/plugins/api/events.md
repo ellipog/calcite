@@ -3076,6 +3076,7 @@ Fogo está prestes a ser aceso onde não havia, ou um jogador está prestes a ac
 | `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
 | `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
 | `from` | `block_pos` | não | O bloco de onde vem, se houver. Opcional. |
+| `item` | `str` | não | Com o que um jogador o acende, como `minecraft:flint_and_steel`. Opcional. |
 
 ## block_burn
 

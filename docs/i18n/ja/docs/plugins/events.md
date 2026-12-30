@@ -1121,7 +1121,7 @@ API 1.164 以降、ネザーポータル、エンドポータル、エンドゲ�
 | `"brew_mix"` | いいえ | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
 | `"compost"` | はい | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | はい | `world`, `pos`, `state`, `source` |
-| `"block_ignite"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_ignite"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`?, `item`? |
 | `"block_burn"` | はい | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_spread"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_form"` | はい | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |

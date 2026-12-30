@@ -3076,6 +3076,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
 | `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
 | `from` | `block_pos` | いいえ | 元のブロック（ある場合）。 省略できます。 |
+| `item` | `str` | いいえ | プレイヤーが火をつけるのに使うもの。`minecraft:flint_and_steel` など。 省略できます。 |
 
 ## block_burn
 

@@ -1121,7 +1121,7 @@ Set `duration` after vanilla scaling, in positive ticks or `-1` for infinite. Fo
 | `"brew_mix"` | no | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
 | `"compost"` | yes | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | yes | `world`, `pos`, `state`, `source` |
-| `"block_ignite"` | yes | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_ignite"` | yes | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`?, `item`? |
 | `"block_burn"` | yes | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_spread"` | yes | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_form"` | yes | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |

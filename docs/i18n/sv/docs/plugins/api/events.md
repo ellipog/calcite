@@ -3076,6 +3076,7 @@ Eld är på väg att tändas där det inte fanns någon, eller en spelare är p�
 | `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
 | `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
 | `from` | `block_pos` | nej | Blocket det kommer från, om det finns något. Valfritt. |
+| `item` | `str` | nej | Det en spelare tänder det med, till exempel `minecraft:flint_and_steel`. Valfritt. |
 
 ## block_burn
 

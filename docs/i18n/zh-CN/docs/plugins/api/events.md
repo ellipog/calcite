@@ -3076,6 +3076,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
 | `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
 | `from` | `block_pos` | 否 | 变化来自的方块（如果有）。 可选。 |
+| `item` | `str` | 否 | 玩家用来点燃它的物品，例如 `minecraft:flint_and_steel`。 可选。 |
 
 ## block_burn
 

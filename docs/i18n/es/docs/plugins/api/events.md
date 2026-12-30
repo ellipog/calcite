@@ -3076,6 +3076,7 @@ El fuego está a punto de encenderse donde no lo había, o un jugador está a pu
 | `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
 | `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
 | `from` | `block_pos` | no | El bloque del que viene, si lo hay. Opcional. |
+| `item` | `str` | no | Con qué lo enciende un jugador, como `minecraft:flint_and_steel`. Opcional. |
 
 ## block_burn
 

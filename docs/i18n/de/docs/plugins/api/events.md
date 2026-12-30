@@ -3076,6 +3076,7 @@ Gleich wird Feuer entzündet, wo keines war, oder ein Spieler zündet eine Kerze
 | `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
 | `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
 | `from` | `block_pos` | nein | Der Block, von dem es ausgeht, falls es einen gibt. Optional. |
+| `item` | `str` | nein | Womit ein Spieler es anzündet, etwa `minecraft:flint_and_steel`. Optional. |
 
 ## block_burn
 

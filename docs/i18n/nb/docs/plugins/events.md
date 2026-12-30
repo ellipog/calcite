@@ -1121,7 +1121,7 @@ Sett `duration` etter spillets skalering til et positivt antall tick eller `-1` 
 | `"brew_mix"` | nei | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
 | `"compost"` | ja | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | ja | `world`, `pos`, `state`, `source` |
-| `"block_ignite"` | ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_ignite"` | ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`?, `item`? |
 | `"block_burn"` | ja | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_spread"` | ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_form"` | ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |

@@ -1121,7 +1121,7 @@ Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-
 | `"brew_mix"` | não | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
 | `"compost"` | sim | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | sim | `world`, `pos`, `state`, `source` |
-| `"block_ignite"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_ignite"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`?, `item`? |
 | `"block_burn"` | sim | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_spread"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_form"` | sim | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |

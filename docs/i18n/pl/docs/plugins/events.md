@@ -1121,7 +1121,7 @@ Ustaw `duration` po uwzględnieniu standardowego skalowania w grze. Podaj dodatn
 | `"brew_mix"` | Nie | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
 | `"compost"` | Tak | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | Tak | `world`, `pos`, `state`, `source` |
-| `"block_ignite"` | Tak | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_ignite"` | Tak | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`?, `item`? |
 | `"block_burn"` | Tak | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_spread"` | Tak | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_form"` | Tak | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |

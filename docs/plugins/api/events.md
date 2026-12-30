@@ -3076,6 +3076,7 @@ Fire is about to be lit where there was none, or a player is about to light a ca
 | `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
 | `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
 | `from` | `block_pos` | no | The block it comes from, if any. Optional. |
+| `item` | `str` | no | What a player lights it with, such as `minecraft:flint_and_steel`. Optional. |
 
 ## block_burn
 

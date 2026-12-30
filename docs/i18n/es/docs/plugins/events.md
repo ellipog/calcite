@@ -1121,7 +1121,7 @@ Establece `duration` tras el ajuste del juego en ticks positivos o `-1` para que
 | `"brew_mix"` | no | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
 | `"compost"` | sí | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | sí | `world`, `pos`, `state`, `source` |
-| `"block_ignite"` | sí | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_ignite"` | sí | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`?, `item`? |
 | `"block_burn"` | sí | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_spread"` | sí | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_form"` | sí | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |

@@ -1121,7 +1121,7 @@ Setze `duration` nach der Skalierung durch Vanilla auf eine positive Tickzahl od
 | `"brew_mix"` | Nein | `world`, `pos`, `mix`, `ingredient`, `item`?, `takes`* |
 | `"compost"` | Ja | `world`, `pos`, `item`, `player`?, `levels`* |
 | `"block_physics"` | Ja | `world`, `pos`, `state`, `source` |
-| `"block_ignite"` | Ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
+| `"block_ignite"` | Ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`?, `item`? |
 | `"block_burn"` | Ja | `world`, `pos`, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_spread"` | Ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |
 | `"block_form"` | Ja | `world`, `pos`, `state`*, `was`, `cause`, `source`, `actor`?, `from`? |

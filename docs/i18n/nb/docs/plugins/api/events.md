@@ -3076,6 +3076,7 @@ Ild er i ferd med å tennes der det ikke var noen, eller en spiller skal til å 
 | `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
 | `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
 | `from` | `block_pos` | nei | Blokken det kommer fra, hvis det er noen. Valgfritt. |
+| `item` | `str` | nei | Det en spiller tenner det med, som `minecraft:flint_and_steel`. Valgfritt. |
 
 ## block_burn
 
