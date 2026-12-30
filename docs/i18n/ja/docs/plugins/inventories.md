@@ -417,6 +417,27 @@ pub fn trade(ctx: RegionCtx, e: Event) ! AbiError {
 
 `player_item_sequence(player)` に 1 を足した番号から始めます。プラグインとプレイヤーの組み合わせごとに未確定のリクエストは 1 件だけにしてください。後の呼び出しで番号を確認し、同じリクエストを再試行するときは同じ番号を使います。サーバーは取引記録をインベントリと一緒に保存します。保存前のクラッシュやバックアップの復元で両方が元に戻ることがあります。バニラは保存時に取引記録を破棄します。プラグインのデータ、コマンド、外部決済は別扱いです。
 
+### プレイヤーの装備 {#player-equipment}
+
+`PlayerEquipment.read` は選択中のホットバーのスロット、オフハンド、防具の4スロットを読み取ります。1か所を変更するか、`ArmorContents` を `replace_armor` に渡します。省略した部位は空になります。`clear_armor` は両手のアイテムを残します。`clear_hands_and_armor` は6個のスタックをすべて削除します。他の所持品は変わりません。交換前にその部位に装備できるかを確認してください。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+同じコールバック内で `world_write` を使い、正の通し番号を指定して `stage` を呼びます。この例は本人が実行するコマンドで使います。アイテムの使用を引き受ける場合は、`handled` を true にし、`stage` を呼ぶ前に同じトランザクション内で使用した手のアイテムも変更します。例では空きスロット2か所を同時に埋めます。変更がなければ `false` を返します。受理されたら後の呼び出しで `player_item_sequence` を確認し、取引が確定したかを調べます。
+
 ### 一部だけ移す計画を立てる {#planning-a-partial-transfer}
 
 同じプレイヤーの `inventory_get` の結果をそのまま `StoragePlan.of` に渡します。0 から 35 のスロットから使う順に重複なく選び、予約したスロットは除きます。次の例では 3 スロットだけにリンゴを 80 個入れようとします。

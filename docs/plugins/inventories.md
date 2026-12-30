@@ -417,6 +417,27 @@ Success only stages the plan. A command failure, cancellation or any other write
 
 Start at `player_item_sequence(player)` plus one. Keep one request outstanding per plugin and player. Check the number in a later call and retry the same request with the same number. The server saves the receipt with the inventory. A crash before saving or a backup restore can roll both back. Vanilla drops the receipts when saving. Plugin data, commands and external payments are separate.
 
+### Player equipment
+
+`PlayerEquipment.read` takes the selected hotbar slot, offhand and four armor slots. Set one slot or call `replace_armor` with `ArmorContents`. Omitted pieces are cleared. `clear_armor` keeps the hands. `clear_hands_and_armor` discards all six stacks. Other storage stays untouched. These are inventory edits. Check what fits before replacing an item.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Call `stage` in the same callback with `world_write` and a positive sequence. Use this example in the sender’s command. To adapt it to a handled item use, set `handled` to true and change the used hand in the same transaction before calling `stage`. The example fills two empty slots together. No change gives `false`. If accepted, check `player_item_sequence` in a later call to confirm the transaction.
+
 ### Planning a partial transfer
 
 Use `StoragePlan.of` with exact `inventory_get` snapshots from a single player. Choose distinct slots 0 to 35 in the order to use them. Leave reserved slots out. This example tries to fit 80 apples into just three slots.

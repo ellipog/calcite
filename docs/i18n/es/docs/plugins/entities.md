@@ -259,6 +259,20 @@ Una orden se descarta si el mob no piensa en su siguiente turno, como con `NoAI`
 
 ## Equipo de criaturas {#mob-equipment}
 
+`WornEquipment.read` lee el equipo de una entidad viva que no sea un jugador, incluidos los soportes para armaduras y los maniquíes. Usa `live` en una instancia live. Los objetos son copias independientes. `ItemEquipment.read` incluye los cambios de la pila. Usa `ItemEquipment.defaults(ctx, id)` para un objeto nuevo. A falta de una ranura preferida, `preferred_slot()` elige la mano principal. El ejemplo cuenta los modificadores que coinciden, incluso los ocultos. El número no indica los puntos de armadura. La lista también muestra modificadores que no tendrán efecto: uno posterior con el mismo atributo e ID sustituye al anterior, y un objeto roto no aplica ninguno.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
 `MobEquipment.read(ctx, mob)` obtiene una instantánea del equipo guardado de una criatura y las probabilidades base de que lo suelte. Usa `RegionCtx` o `ServerCtx` con `whole_world`. Los datos de la entidad no pueden superar 1 MiB. Esta tirada no se aplica a jugadores, soportes para armaduras ni maniquíes. `occupied()` enumera las ranuras ocupadas en el orden del juego, primero las manos, luego la armadura de los pies a la cabeza, la protección corporal y la montura. `item(ctx, slot)` devuelve una copia independiente del objeto o `none`.
 
 ```calx

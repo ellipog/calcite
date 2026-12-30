@@ -1,12 +1,13 @@
-/// Committed player equipment snapshots, set bonuses and mob equipment.
+/// Player and living entity equipment, set bonuses and mob drop chances.
 module equipment
 
 import block_data.{BlockCtx}
-import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, Entity, LiveCtx, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE}
+import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, Entity, Inventory, LiveCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE}
 import item_nbt.{item_bytes, item_size, same_item_tag}
-import items.{ItemEdit, edit_item}
+import item_transactions.{ItemTransaction}
+import items.{ItemEdit, Modifier, edit_item, new_item}
 import kit.{Ctx, Event, one_tag, to_bytes}
-import std.nbt.{Tag}
+import std.nbt.{Tag, parse_snbt}
 
 pub enum Slot {
     MainHand
@@ -54,6 +55,26 @@ fn check_living(flags: u32) ! AbiError {
     if flags & 64 == 0 or flags & 128 != 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
 }
 
+fn saved_stacks(data: LinkedMap<String, Tag>) -> LinkedMap<String, Tag> ! AbiError {
+    var stacks = LinkedMap<String, Tag>()
+    let raw = data.find("equipment") else return stacks
+    let malformed = AbiError { code: STATUS_BAD_LAYOUT }
+    let Tag.Compound(worn) = raw else fail malformed
+    for slot in mob_slots() {
+        let name = key(slot)
+        let stack = worn.find(name) else continue
+        let Tag.Compound(_) = stack else fail malformed
+        _ = try item_size(stack)
+        stacks.insert(name, stack.copy())
+    }
+    return stacks
+}
+
+fn saved_item<C: Ctx>(ctx: C, stacks: LinkedMap<String, Tag>, slot: Slot) -> ItemEdit? ! AbiError {
+    let stack = stacks.find(key(slot)) else return none
+    return some(try edit_item(ctx, try item_bytes(stack)))
+}
+
 impl MobEquipment {
     /// Read in a region or with `whole_world`. The equipment and chances come
     /// from the same saved compound. A player, stand or mannequin has no rolls.
@@ -80,16 +101,7 @@ impl MobEquipment {
         let Tag.Byte(_) = data.find("CanPickUpLoot") else fail AbiError { code: STATUS_BAD_ARGUMENT }
         let Tag.Byte(_) = data.find("PersistenceRequired") else fail AbiError { code: STATUS_BAD_ARGUMENT }
         var out = MobEquipment { entity, identity }
-        if let raw = data.find("equipment") {
-            let Tag.Compound(worn) = raw else fail malformed
-            for slot in mob_slots() {
-                let name = key(slot)
-                let stack = worn.find(name) else continue
-                let Tag.Compound(_) = stack else fail malformed
-                _ = try item_size(stack)
-                out.stacks.insert(name, stack.copy())
-            }
-        }
+        out.stacks = try saved_stacks(data)
         if let raw = data.find("drop_chances") {
             let Tag.Compound(chances) = raw else fail malformed
             for slot in mob_slots() {
@@ -110,8 +122,7 @@ impl MobEquipment {
 
     /// A detached item, checked against the current registries.
     pub fn item<C: Ctx>(self, ctx: C, slot: Slot) -> ItemEdit? ! AbiError {
-        let stack = self.stacks.find(key(slot)) else return none
-        return some(try edit_item(ctx, try item_bytes(stack)))
+        return try saved_item(ctx, self.stacks, slot)
     }
 
     /// Includes edits on this snapshot. Zero skips the roll. Above one the
@@ -180,6 +191,273 @@ fn drop_chances_follow_the_mob_and_the_edited_stacks() {
     assert(count.code == STATUS_CONFLICT)
 }
 
+/// The four armor slots, in order from feet to head. No body armor or saddle.
+pub struct ArmorContents {
+    pub feet: ItemEdit? = none
+    pub legs: ItemEdit? = none
+    pub chest: ItemEdit? = none
+    pub head: ItemEdit? = none
+}
+
+/// What a living entity other than a player holds and wears, including a stand
+/// or mannequin. Read a player's selected hand through `PlayerEquipment`.
+pub struct WornEquipment {
+    stacks: LinkedMap<String, Tag>
+}
+
+impl WornEquipment {
+    pub fn read<C: BlockCtx>(ctx: C, entity: Entity) -> WornEquipment ! AbiError {
+        let region = ctx.blocks_ctx()
+        try check_living((try region.entity_snapshot(entity)).flags)
+        return try Self.decode(try region.entity_nbt_read(entity))
+    }
+
+    pub fn live(ctx: LiveCtx, entity: Entity) -> WornEquipment ! AbiError {
+        try check_living((try ctx.live_entity(entity)).flags)
+        return try Self.decode(try ctx.live_entity_read(entity))
+    }
+
+    fn decode(bytes: List<u8>) -> WornEquipment ! AbiError {
+        if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(data) = try one_tag(bytes) else fail bad
+        // A living entity saves Health even when it has no equipment.
+        let Tag.Float(_) = data.find("Health") else fail bad
+        return WornEquipment { stacks: try saved_stacks(data) }
+    }
+
+    /// Occupied hands, then armor from feet to head, body armor and saddle.
+    pub fn occupied(self) -> List<Slot> {
+        return mob_slots().filter(|slot| self.stacks.contains(key(slot)))
+    }
+
+    /// An empty slot gives none. A stack that fails its codec gives an error.
+    pub fn item<C: Ctx>(self, ctx: C, slot: Slot) -> ItemEdit? ! AbiError {
+        return try saved_item(ctx, self.stacks, slot)
+    }
+
+    pub fn armor<C: Ctx>(self, ctx: C) -> ArmorContents ! AbiError {
+        return ArmorContents {
+            feet: try self.item(ctx, Slot.Feet),
+            legs: try self.item(ctx, Slot.Legs),
+            chest: try self.item(ctx, Slot.Chest),
+            head: try self.item(ctx, Slot.Head),
+        }
+    }
+}
+
+fn player_slots(selected: u32) -> List<(Slot, u32)> ! AbiError {
+    if selected > 8 { fail AbiError { code: STATUS_BAD_LAYOUT } }
+    return [
+        (Slot.MainHand, selected), (Slot.OffHand, 40u32),
+        (Slot.Feet, 36u32), (Slot.Legs, 37u32), (Slot.Chest, 38u32), (Slot.Head, 39u32),
+    ]
+}
+
+struct PlayerSlot {
+    slot: Slot
+    number: u32
+    before: Shared<List<u8>>
+    edited: bool = false
+    after: ItemEdit? = none
+}
+
+fn same_stack(a: List<u8>, b: List<u8>) -> bool ! AbiError {
+    if a == b { return true }
+    if a.is_empty() or b.is_empty() { return false }
+    return same_item_tag(try one_tag(a), try one_tag(b))
+}
+
+impl PlayerSlot {
+    fn plan(mut self, item: ItemEdit?) {
+        self.edited = true
+        self.after = item.copy()
+    }
+
+    // A clear of an empty slot still requires that it stayed empty.
+    fn check(self, current: List<u8>) ! AbiError {
+        if not (try same_stack(self.before.value, current)) { fail AbiError { code: STATUS_CONFLICT } }
+    }
+}
+
+/// This invocation's view of a player's two hands and four armor slots,
+/// up to 2 MiB of stack data in all.
+/// Edits stay local until `stage` submits one inventory transaction.
+pub struct PlayerEquipment {
+    player: Player
+    entity: Entity
+    inventory: Inventory
+    token: u64
+    slots: List<PlayerSlot> = []
+}
+
+impl PlayerEquipment {
+    pub fn read<C: BlockCtx>(ctx: C, player: Player) -> PlayerEquipment ! AbiError {
+        let region = ctx.blocks_ctx()
+        let entity = try region.player_entity(player)
+        let inventory = try region.player_inventory(player)
+        var gear = PlayerEquipment { player, entity, inventory, token: region.token }
+        var left = 2097152usize
+        for (slot, number) in try player_slots(try region.player_selected_slot(player)) {
+            let bytes = try region.inventory_get(inventory, number)
+            if bytes.len() > left { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+            left -= bytes.len()
+            gear.slots.push(PlayerSlot { slot, number, before: Shared(bytes) })
+        }
+        return gear
+    }
+
+    /// Includes local edits. The returned item is detached. Body and saddle
+    /// have no player inventory slot and give `bad_argument`.
+    pub fn item<C: Ctx>(self, ctx: C, slot: Slot) -> ItemEdit? ! AbiError {
+        for cell in self.slots {
+            if cell.slot != slot { continue }
+            if cell.edited { return cell.after.copy() }
+            if cell.before.value.is_empty() { return none }
+            return some(try edit_item(ctx, cell.before.value))
+        }
+        fail AbiError { code: STATUS_BAD_ARGUMENT }
+    }
+
+    pub fn armor<C: Ctx>(self, ctx: C) -> ArmorContents ! AbiError {
+        return ArmorContents {
+            feet: try self.item(ctx, Slot.Feet),
+            legs: try self.item(ctx, Slot.Legs),
+            chest: try self.item(ctx, Slot.Chest),
+            head: try self.item(ctx, Slot.Head),
+        }
+    }
+
+    /// Replace one slot or clear it with none. The last edit wins.
+    pub fn set(mut self, slot: Slot, item: ItemEdit?) ! AbiError {
+        let i = self.slots.position(|cell| cell.slot == slot) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+        self.slots[i].plan(item)
+    }
+
+    /// Empty fields clear their slots. Both hands keep their planned values.
+    pub fn replace_armor(mut self, armor: ArmorContents) {
+        for i in 0..self.slots.len() {
+            let slot = self.slots[i].slot
+            match slot {
+                Slot.Feet => self.slots[i].plan(armor.feet),
+                Slot.Legs => self.slots[i].plan(armor.legs),
+                Slot.Chest => self.slots[i].plan(armor.chest),
+                Slot.Head => self.slots[i].plan(armor.head),
+                _ => {},
+            }
+        }
+    }
+
+    pub fn clear_armor(mut self) {
+        self.replace_armor(ArmorContents {})
+    }
+
+    /// Discard the selected stack, offhand and armor. Leave other hotbar and storage slots alone.
+    pub fn clear_hands_and_armor(mut self) {
+        for i in 0..self.slots.len() { self.slots[i].plan(none) }
+    }
+
+    /// Submit in the same invocation, in a sender's command or a handled use
+    /// that changes the used stack. Requires `world_write`. False means no net
+    /// change. If true, check `player_item_sequence` in a later call for commit.
+    /// The changed stacks, before and after, fit in 262144 bytes or it gives `bad_argument`.
+    pub fn stage<C: BlockCtx>(self, ctx: C, sequence: i64) -> bool ! AbiError {
+        if sequence <= 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let region = ctx.blocks_ctx()
+        if region.token != self.token or (try region.player_entity(self.player)).raw != self.entity.raw {
+            fail AbiError { code: STATUS_STALE_HANDLE }
+        }
+        var transaction = ItemTransaction.new()
+        var changed = false
+        for cell in self.slots {
+            if not cell.edited { continue }
+            if cell.slot == Slot.MainHand and (try region.player_selected_slot(self.player)) != cell.number {
+                fail AbiError { code: STATUS_CONFLICT }
+            }
+            try cell.check(try region.inventory_get(self.inventory, cell.number))
+            let after: List<u8> = if let stack = cell.after { try stack.build(region) } else { [] }
+            if try same_stack(cell.before.value, after) { continue }
+            try transaction.replace(cell.number, cell.before.value, after)
+            changed = true
+        }
+        if not changed { return false }
+        try region.player_item_transaction(self.player, sequence, try transaction.build())
+        return true
+    }
+}
+
+@test
+fn saved_equipment_keeps_empty_armor_distinct_from_bad_data() {
+    var data = LinkedMap<String, Tag>()
+    let err(empty) = WornEquipment.decode(to_bytes(Tag.Compound(data.copy()))) else panic("missing living data")
+    assert(empty.code == STATUS_BAD_LAYOUT)
+    data.insert("Health", Tag.Float(10.0f32))
+    assert(WornEquipment.decode(to_bytes(Tag.Compound(data.copy())))!.occupied().is_empty())
+    var stack = LinkedMap<String, Tag>()
+    stack.insert("id", Tag.String("minecraft:diamond"))
+    var worn = LinkedMap<String, Tag>()
+    for name in ["saddle", "head", "body", "feet", "mainhand"] {
+        worn.insert(String(name), Tag.Compound(stack.copy()))
+    }
+    data.insert("equipment", Tag.Compound(worn.copy()))
+    let gear = WornEquipment.decode(to_bytes(Tag.Compound(data.copy())))!
+    assert(gear.occupied() == [Slot.MainHand, Slot.Feet, Slot.Head, Slot.Body, Slot.Saddle])
+    worn.insert("legs", Tag.Int(1))
+    data.insert("equipment", Tag.Compound(worn))
+    let err(bad) = WornEquipment.decode(to_bytes(Tag.Compound(data))) else panic("read malformed leggings")
+    assert(bad.code == STATUS_BAD_LAYOUT)
+}
+
+@test
+fn armor_edits_leave_both_hands_alone() {
+    var gear = PlayerEquipment {
+        player: Player { raw: 1 },
+        entity: Entity { raw: 2 },
+        inventory: Inventory { raw: 3 },
+        token: 4,
+    }
+    let err(invalid) = player_slots(9) else panic("accepted a storage slot as the selected hand")
+    assert(invalid.code == STATUS_BAD_LAYOUT)
+    for (slot, number) in player_slots(7)! {
+        gear.slots.push(PlayerSlot { slot, number, before: Shared(List<u8>()) })
+    }
+    assert(gear.slots.map(|s| s.number) == [7u32, 40, 36, 37, 38, 39])
+    for slot in [Slot.Body, Slot.Saddle] {
+        let err(bad) = gear.set(slot, none) else panic("accepted a non-inventory slot")
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    }
+    gear.set(Slot.OffHand, some(new_item("apple")!))!
+    gear.replace_armor(ArmorContents { feet: some(new_item("iron_boots")!), head: some(new_item("pumpkin")!) })
+    assert(not gear.slots[0].edited and gear.slots[1].after!.item_id() == "minecraft:apple")
+    assert(gear.slots[2].after!.item_id() == "minecraft:iron_boots")
+    assert(gear.slots[3].edited and gear.slots[3].after == none)
+    assert(gear.slots[5].after!.item_id() == "minecraft:pumpkin")
+    gear.clear_armor()
+    assert(gear.slots[1].after != none and gear.slots[5].after == none)
+    gear.clear_hands_and_armor()
+    assert(gear.slots.all(|s| s.edited and s.after == none))
+    var stack = LinkedMap<String, Tag>()
+    stack.insert("id", Tag.String("minecraft:apple"))
+    let err(stale) = gear.slots[0].check(to_bytes(Tag.Compound(stack))) else panic("cleared a new item")
+    assert(stale.code == STATUS_CONFLICT)
+}
+
+@test
+fn equipment_checks_include_stack_counts_and_ignore_key_order() {
+    var stack = LinkedMap<String, Tag>()
+    stack.insert("id", Tag.String("minecraft:apple"))
+    stack.insert("count", Tag.Int(2))
+    let before = Shared(to_bytes(Tag.Compound(stack)))
+    let cell = PlayerSlot { slot: Slot.OffHand, number: 40, before }
+    var reordered = LinkedMap<String, Tag>()
+    reordered.insert("count", Tag.Int(2))
+    reordered.insert("id", Tag.String("minecraft:apple"))
+    cell.check(to_bytes(Tag.Compound(reordered.copy())))!
+    reordered.insert("count", Tag.Int(1))
+    let err(changed) = cell.check(to_bytes(Tag.Compound(reordered))) else panic("ignored a changed count")
+    assert(changed.code == STATUS_CONFLICT)
+}
+
 fn snapshot(e: Event, previous: bool) -> LinkedMap<String, Tag> ! AbiError {
     let bad = AbiError { code: STATUS_BAD_LAYOUT }
     if e.id != EVENT_PLAYER_EQUIPMENT_CHANGED or (e.get<bool>("unavailable") ?? false) { fail bad }
@@ -241,5 +519,192 @@ impl Bonuses {
         let player = e.player("player") else fail bad
         let revision = e.get<i64>("revision") else fail bad
         try ctx.player_equipment_effects(player, revision, to_bytes(Tag.Compound(self.entries.copy())))
+    }
+}
+
+/// How this entry is shown in the tooltip. A hidden modifier still applies.
+pub enum ModifierDisplay {
+    Default
+    Hidden
+    Override(Tag)
+}
+
+pub struct EquipmentModifier {
+    pub modifier: Modifier
+    pub display: ModifierDisplay
+}
+
+fn declared_slot(name: String) -> Slot ! AbiError {
+    for slot in mob_slots() {
+        if key(slot) == name { return slot }
+    }
+    fail AbiError { code: STATUS_BAD_LAYOUT }
+}
+
+fn includes_slot(group: String, slot: Slot) -> bool {
+    return match group {
+        "any" => true,
+        "hand" => slot == Slot.MainHand or slot == Slot.OffHand,
+        "armor" => slot == Slot.Feet or slot == Slot.Legs or slot == Slot.Chest or slot == Slot.Head or slot == Slot.Body,
+        _ => group == key(slot),
+    }
+}
+
+fn declared_modifier(value: Tag) -> EquipmentModifier ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_LAYOUT }
+    let Tag.Compound(row) = value else fail bad
+    let Tag.String(attribute) = row.find("type") else fail bad
+    let Tag.String(id) = row.find("id") else fail bad
+    let raw = row.find("amount") else fail bad
+    let amount = raw.as_float() else fail bad
+    if not amount.is_finite() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    let Tag.String(op) = row.find("operation") else fail bad
+    if op != "add_value" and op != "add_multiplied_base" and op != "add_multiplied_total" { fail bad }
+    var entry = Modifier { attribute: attribute.copy(), id: id.copy(), amount: amount, operation: op.copy() }
+    if let field = row.find("slot") {
+        let Tag.String(group) = field else fail bad
+        if group != "any" and group != "hand" and group != "armor" { _ = try declared_slot(group) }
+        entry.slot = group.copy()
+    }
+    var out = EquipmentModifier { modifier: entry, display: ModifierDisplay.Default }
+    if let display = row.find("display") {
+        let Tag.String(kind) = display.get("type") else fail bad
+        if kind == "override" {
+            let text = display.get("value") else fail bad
+            out.display = ModifierDisplay.Override(text)
+        } else if kind == "hidden" {
+            out.display = ModifierDisplay.Hidden
+        } else if kind != "default" { fail bad }
+    }
+    return out
+}
+
+/// The declared equipment slot and attribute modifiers in component order.
+/// This snapshot excludes enchantment effects and the wearer's own attributes.
+/// It lists every entry. On the wearer, a later entry with the same attribute and
+/// ID replaces an earlier one in the same slot, and a broken item applies none.
+pub struct ItemEquipment {
+    pub slot: Slot? = none
+    pub modifiers: List<EquipmentModifier> = []
+}
+
+impl ItemEquipment {
+    /// Read the registered defaults on a new stack of one.
+    pub fn defaults<C: Ctx>(ctx: C, id: String) -> ItemEquipment ! AbiError {
+        return try Self.read(ctx, try new_item(id))
+    }
+
+    /// Resolve both components on this edit, including inherited values and removals.
+    /// As with ItemEdit.modifier, a nonfinite amount gives bad_argument.
+    pub fn read<C: Ctx>(ctx: C, item: ItemEdit) -> ItemEquipment ! AbiError {
+        let worn = try item.component(ctx, "equippable")
+        let entries = try item.component(ctx, "attribute_modifiers")
+        return try Self.from_components(worn, entries)
+    }
+
+    fn from_components(worn: Tag?, entries: Tag?) -> ItemEquipment ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        var out = ItemEquipment()
+        if let spec = worn {
+            let Tag.String(name) = spec.get("slot") else fail bad
+            out.slot = some(try declared_slot(name))
+        }
+        if let value = entries {
+            let Tag.List(rows) = value else fail bad
+            for row in rows { out.modifiers.push(try declared_modifier(row)) }
+        }
+        return out
+    }
+
+    /// Use the main hand when the item has no equippable component.
+    pub fn preferred_slot(self) -> Slot {
+        return self.slot ?? Slot.MainHand
+    }
+
+    fn matching(self, attribute: String?, slot: Slot?) -> List<EquipmentModifier> {
+        var found = List<EquipmentModifier>()
+        for entry in self.modifiers {
+            if let name = attribute {
+                if entry.modifier.attribute != name { continue }
+            }
+            if let target = slot {
+                if not includes_slot(entry.modifier.slot, target) { continue }
+            }
+            found.push(entry.copy())
+        }
+        return found
+    }
+
+    /// Match exact slots and groups. Armor includes the body, excluding the saddle.
+    pub fn for_slot(self, slot: Slot) -> List<EquipmentModifier> {
+        return self.matching(none, some(slot))
+    }
+
+    /// A name without a namespace is in `minecraft`. Omit the slot to include all its entries.
+    pub fn for_attribute(self, attribute: String, slot: Slot? = none) -> List<EquipmentModifier> {
+        let name = if attribute.starts_with(":") { attribute[1..].copy() } else { attribute.copy() }
+        let full = if name.contains(":") { name } else { "minecraft:{name}" }
+        return self.matching(some(full), slot)
+    }
+}
+
+@test
+fn item_equipment_matches_all_eight_slots() {
+    for slot in mob_slots() {
+        let hand = slot == Slot.MainHand or slot == Slot.OffHand
+        assert(includes_slot("any", slot))
+        assert(includes_slot("hand", slot) == hand)
+        assert(includes_slot("armor", slot) == (not hand and slot != Slot.Saddle))
+        assert(declared_slot(key(slot))! == slot)
+        for other in mob_slots() {
+            assert(includes_slot(key(other), slot) == (other == slot))
+        }
+    }
+}
+
+@test
+fn item_equipment_keeps_order_and_tooltip_choices() {
+    let body = parse_snbt("\{slot:body\}")!
+    let first = parse_snbt("\{type:'minecraft:armor',id:'kit:pair',amount:1,operation:add_value,display:\{type:hidden\}\}")!
+    let second = parse_snbt("\{type:'minecraft:luck',id:'kit:pair',amount:0.5d,operation:add_multiplied_base,slot:hand\}")!
+    let third = parse_snbt("\{type:'minecraft:armor',id:'kit:trim',amount:-0.25d,operation:add_multiplied_total,slot:armor,display:\{type:override,value:Trim\}\}")!
+    let gear = ItemEquipment.from_components(some(body), some(Tag.List([first, second, third])))!
+    assert(gear.preferred_slot() == Slot.Body)
+    assert(gear.modifiers[0].modifier.slot == "any" and gear.modifiers[0].modifier.amount == 1.0)
+    assert(gear.modifiers[0].display == ModifierDisplay.Hidden)
+    assert(gear.modifiers[1].display == ModifierDisplay.Default)
+    assert(gear.modifiers[2].display == ModifierDisplay.Override(Tag.String("Trim")))
+    var armor = gear.for_attribute("minecraft:armor", some(Slot.Body))
+    assert(armor.len() == 2 and armor[0].modifier.id == "kit:pair" and armor[1].modifier.id == "kit:trim")
+    armor.clear()
+    assert(gear.for_slot(Slot.Saddle).len() == 1)
+    assert(gear.for_slot(Slot.OffHand).len() == 2)
+    assert(gear.for_attribute("minecraft:armor").len() == 2)
+    assert(gear.for_attribute("armor").len() == 2 and gear.for_attribute(":armor").len() == 2)
+    assert(gear.for_attribute("kit:armor").is_empty())
+    assert(gear.for_attribute("minecraft:luck", some(Slot.Body)).is_empty())
+}
+
+@test
+fn item_equipment_distinguishes_absent_and_malformed_components() {
+    let plain = ItemEquipment.from_components(none, none)!
+    assert(plain.slot == none and plain.preferred_slot() == Slot.MainHand and plain.modifiers.is_empty())
+    let err(slot) = ItemEquipment.from_components(some(parse_snbt("\{slot:hand\}")!), none) else panic("group used as a slot")
+    assert(slot.code == STATUS_BAD_LAYOUT)
+    let err(list) = ItemEquipment.from_components(none, some(Tag.Int(0))) else panic("non-list modifiers")
+    assert(list.code == STATUS_BAD_LAYOUT)
+    var entry = LinkedMap<String, Tag>()
+    entry.insert("type", Tag.String("minecraft:armor"))
+    entry.insert("id", Tag.String("kit:test"))
+    entry.insert("operation", Tag.String("add_value"))
+    let err(missing) = declared_modifier(Tag.Compound(entry.copy())) else panic("no amount")
+    assert(missing.code == STATUS_BAD_LAYOUT)
+    entry.insert("amount", Tag.Double(f64.INFINITY))
+    let err(amount) = declared_modifier(Tag.Compound(entry)) else panic("infinite amount")
+    assert(amount.code == STATUS_BAD_ARGUMENT)
+    for extra in ["slot:arms", "slot:3", "display:\{type:override\}", "display:\{type:unknown\}"] {
+        let value = parse_snbt("\{type:'minecraft:armor',id:'kit:test',amount:1,operation:add_value,{extra}\}")!
+        let err(bad) = declared_modifier(value) else panic("accepted {extra}")
+        assert(bad.code == STATUS_BAD_LAYOUT)
     }
 }

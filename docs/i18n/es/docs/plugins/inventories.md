@@ -417,6 +417,27 @@ El éxito de la llamada solo deja preparado el plan. Si falla el comando, se can
 
 Empieza con `player_item_sequence(player)` más uno. Mantén una sola solicitud pendiente por plugin y jugador. Comprueba el número en otra llamada y reutilízalo si repites la misma solicitud. El servidor guarda el recibo con el inventario. Un fallo antes de guardar o la restauración de una copia de seguridad puede revertir ambos. Vanilla elimina los recibos al guardar. Los datos del plugin, los comandos y los pagos externos son independientes.
 
+### Equipo del jugador {#player-equipment}
+
+`PlayerEquipment.read` toma la ranura seleccionada de la barra rápida, la mano secundaria y las cuatro ranuras de armadura. Cambia una ranura o llama a `replace_armor` con `ArmorContents`. Las piezas omitidas se eliminan. `clear_armor` conserva ambas manos. `clear_hands_and_armor` descarta las seis pilas. El resto del inventario queda intacto. Comprueba qué objetos caben antes de sustituirlos.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Llama a `stage` en la misma función con `world_write` y una secuencia positiva. Usa este ejemplo en un comando del jugador. Si lo adaptas a una acción de uso que gestiona el plugin, pon `handled` en true y modifica también la mano usada en la misma transacción antes de llamar a `stage`. El ejemplo llena dos ranuras vacías a la vez. Si no hay cambios, devuelve `false`. Si se acepta, comprueba `player_item_sequence` en una llamada posterior para confirmar la transacción.
+
 ### Planificar un traslado parcial {#planning-a-partial-transfer}
 
 Pasa a `StoragePlan.of` las instantáneas exactas de `inventory_get` de un solo jugador. Elige ranuras distintas de la 0 a la 35 en el orden en que quieras usarlas. Omite las reservadas. Este ejemplo intenta guardar 80 manzanas en solo tres ranuras.
