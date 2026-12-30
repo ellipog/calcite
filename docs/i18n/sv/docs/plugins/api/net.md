@@ -647,3 +647,17 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 | `highest_section` | `i32` | Den högsta sektionens Y-koordinat. Den precis ovanför världen har också ljus, och det som ligger längre upp utelämnas. |
 
 Returnerar 0 vid framgång.
+
+## net_payload_kind
+
+Anger vad indata i det aktuella anropet till `config_task` eller `message` avser. Mål och indatabyte förblir oförändrade. Ger `wrong_phase` utanför anrop för pluginens egna kanaler eller uppgifter.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | versionstålig |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+Resultat: [`enum:NetPayloadKind`](types.md#netpayloadkind). Typen av indata för det här anropet.

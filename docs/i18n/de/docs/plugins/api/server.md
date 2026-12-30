@@ -53,7 +53,7 @@ Ergebnis: [`layouts:PlayerInfo`](types.md#playerinfo). Ein Datensatz pro angemel
 
 ## server_broadcast
 
-Sendet eine Systemnachricht an alle angemeldeten Spieler oder nur an Spieler mit einer bestimmten Berechtigung. Die Verteilung erfolgt noch im selben Tick an der Tick-Barriere.
+Sendet eine Systemnachricht an alle angemeldeten Spieler oder nur an Spieler mit einer bestimmten Berechtigung. Die Verteilung erfolgt noch im selben Tick an der Tick-Barriere. Während `plugin_broadcast` lautet das Ergebnis `denied`, auch in Diensten, die ein Handler aufruft.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

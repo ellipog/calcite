@@ -1575,3 +1575,63 @@ int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uin
 | `server` | `str` | Serverns ID i `network.toml`. |
 
 Returnerar 0 vid framgång.
+
+## player_menu_view
+
+Läser den aktuella menyn i ett region- eller serveranrop med åtkomst till inventariet. Ger `wrong_phase` under en varelses tur, när ett klick eller recept tillfälligt tar menyn i anspråk, när nödvändiga entiteter är otillgängliga eller när en tjänst, en leverantör eller `mob_ai` läser en spårad vy. Ger `denied` för en vy utan spårning eller en annan insticksmoduls vy, `conflict` för en ogiltig behållare eller en som har fått en `LootTable`, `unsupported` för en vy från en liveinstans och `budget_exceeded` över 1 MiB.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+
+Resultat: `bytes`. En namnlös NBT-tagg av typen compound. Den valfria stapeln `carried` följer med `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Fältet `contents` använder decimalindex och utelämnar tomma platser. Extra fält beror på menyn. Läs den med `MenuView.read`. Extra fält bildar en av dessa grupper (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` är ett meny-ID, `mount` för ett riddjur eller `inventory` för spelarens eget tillverkningsrutnät. En tillverkare har här nio inmatningsplatser utan resultatplats. Senare versioner kan lägga till fält.
+
+## player_sound_with
+
+Som `player_sound` med valfria inställningar. Paketet innehåller den fasta räckvidden. Servern skickar det till spelaren oavsett avstånd.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `sound` | `str` | Ljudets ID, till exempel `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Reglaget det spelas under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Var i spelarens värld. |
+| `volume` | `f32` | Volym, 1 för normal. |
+| `pitch` | `f32` | Tonhöjd, 1 för normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända fält till noll. |
+
+Returnerar 0 vid framgång.
+
+## player_sky
+
+Läs den tid och det väder som angetts för en spelare, inklusive väntande ändringar från anropet. Spelarens egen tid påverkar bara standardklockan. En spelare i en annan region ger `out_of_region`. Senare versioner kan lägga till fler värden för `mode` och `weather`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
+
+Resultat: `bytes`. En NBT-sammansättning med `mode` och `ticks` från `player_set_time`, `weather` från `player_set_weather` (heltal) och `has_weather` (byte). Om det finns en standardklocka innehåller `clock` fälten `name`, `ticks`, `fraction` och `rate` som servern skulle skicka dem.

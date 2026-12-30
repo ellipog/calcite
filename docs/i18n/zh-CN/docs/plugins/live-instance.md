@@ -339,6 +339,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_read`、`live_entity_write` | 它的保存数据，像 `/data` 那样读取和合并。比其他函数慢。 |
 | `live_entity_kept`、`live_entity_keep` | 插件保存在任意实体上的自己的数据，随实体一起保存。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | 伤害它、执行攻击之后的动作、给予或移除效果、向客户端发送它的事件、挥动它的手臂。 |
+| `live_entity_sounds` | `calcite.sounds` 中的 `EntitySounds.read(ctx, who)` 也能读取静音实体的音效配置。最后一个参数可指定伤害类型以查询受伤音效。`fall(5)` 选择较重的摔落音效。 |
 | `live_entity_hurt_animation` | 立即显示受击动画，不造成伤害。参数与 `entity_hurt_animation` 相同。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 骑乘、谁在骑乘、骑乘者坐在哪里。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 使用袭击 ID 前先检查 `raid_status`。加入另一场袭击前需先退出当前袭击。向 `live_raider_leave` 传入 false 可防止附近的袭击重新招募该袭击者。袭击者所在位置或袭击中心的保护规则可拒绝更改。 |
@@ -347,7 +348,41 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 它的碰撞箱、它穿过的方块，以及它所在的方块对它的影响。 |
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
 | `live_watchers` | 能看到它的玩家。 |
-| `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
+| `live_collide`、`live_clip`、`live_clip_hits` | 盒子能移动多远，以及一条线会碰到什么。 |
+
+`live_clip` 仍只返回一个 `LiveHit`。`live_clip_hits` 为每次命中返回一个 `LiveRayHit`，其中 `fluid` 为 0 表示方块，为 1 表示流体。同一格内可以返回两次命中，较近的在前。距离完全相等时方块在前。禁用流体后，方块命中与原来相同。线段端点保持不变，无法读取的格子会被跳过。
+
+`Ray.directed` 接受起点、非零方向和以方块为单位的有限距离。`Ray.first_block` 将每次方块或流体命中以 `LiveRayHit` 传给筛选函数，返回类型为 `LiveRayHit?`，取第一个符合条件的命中。示例 `first_water` 忽略所有方块，包括墙壁。
+
+`Ray.first` 还会检查 `live_entities` 按指定掩码返回的包围盒。两份列表都读完后才执行筛选。若起点位于实体包围盒内，命中点就是起点，没有命中面。零长度线段没有目标。将 `padding` 设为 0 到 4096，只扩大实体的包围盒。
+
+结果可以是 `RayTarget.Block(LiveRayHit)`、`RayTarget.Fluid(LiveRayHit)` 或 `RayTarget.Entity`。只有实体比已接受的方块或流体命中点更近，且距离差大于 `1e-7` 格时，才优先选择实体。若从玩家眼睛发射射线，请像 `aim` 那样排除该玩家本人。
+
+若从原线段起点前进全长的千分之一后落在形状内部，`inside` 为 1。返回的命中点保持不变。仅在比较距离时，如果起点位于命中的格内，`Ray.first` 才将这种命中的距离视为零。各轴的范围包含下限，不包含上限。
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
+
+`source` 指明使用 `SoundSource` 中的哪个音量控制项。僵尸在 `step` 中有自己的脚步声。若没有 `step`，请检查 `step_from_block`。玩家的值为 `true`，脚步声由脚下的方块决定。蜜蜂的值为 `false`，没有常规脚步声。仅生物有 `volume` 和 `ambient_interval`，间隔以游戏刻为单位。假人没有这两个字段。
+
+`ambient` 反映实体的当前状态。水中的溺尸返回 `minecraft:entity.drowned.ambient_water`。如果播放时需要随机选择，查询会返回通常使用的音效。查询不会改变状态或消耗随机数。骷髅马的 `swim` 为 `minecraft:entity.skeleton_horse.swim`。有效的末影龙部位只有基本的游泳声和溅水声，不含末影龙本身的叫声。
 
 从 API 1.130 起，`ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` 返回在空气中保留的竖直速度比例。`LIVE_FIELD_DEFAULT_GRAVITY` 的单位为方块每刻平方，包含当前的属性修饰符。矿车为 0.04，在水中为 0.005，鱿鱼始终为 0.08。`LIVE_FIELD_GRAVITY` 是同一个数，重力关闭时为 0。这些只读值均在缓降等效果生效前取得，仅凭这些值无法预测下一刻的速度。
 
@@ -379,6 +414,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_player_cooldown`、`live_player_using` | 物品的冷却，以及按住使用。 |
 | `live_player_stack_cooldown` | 使用物品堆的 `use_cooldown` 组。没有组时使用物品 ID。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 授予进度的一个条件、增加统计数据、读取统计数据。 |
+| `live_player_stat_edit` | 修正统计值，不改变分数。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | 出生点保护、世界边界和其他插件的防护是否允许该玩家（或不在线的某人）更改方块，以及其游戏模式是否允许。 |
 | `live_guarded` | 其他插件的防护是否允许插件自己更改某位置的内容。 |
 
@@ -408,6 +444,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` 接受简短 ID 或带命名空间的 ID。内置计数器只能按名称选择，例如 `StatisticKind.Custom.named("jump")`。每次读取或增加数值时，服务器都会检查名称。未知名称会返回 `not_found`。已知统计项的初始值为零。
 
 `award` 默认加一。如果增量为零或负数，则返回 `bad_argument`。服务器将统计值限制在 `2147483647` 以内，并照常更新对应的记分板目标。
+
+使用 `set_count`、`increase` 或 `decrease` 修正计数。每次调用都返回新值。可选的预期值包括本刻已经获得的增量。值不符时返回 `conflict`。加减的数量必须为正。结果超出 0 到 2147483647 的范围时返回 `bad_argument`。两种错误都不会改变计数。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` 为内置统计数据创建记分板目标。传入 `none` 可使用默认标题。如果目标已存在，调用将保留原目标并返回 `false`。奖励和重置会影响分数，修正计数时分数保持不变。已有的目标可能统计的是另一项数据。新建的目标在插件移除后仍会保留，因此请在名称中加入插件的 ID。
 
 ## 容器和物品堆 {#containers-and-stacks}
 
@@ -581,11 +631,12 @@ pub fn pig_files() -> (Json, Json) ! AbiError {
 
 在 live 调用中，区域和全局作用域中不依赖区域的函数也可以使用：`log`、`id_resolve`、`player_send`、`data_read` 和 `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` 等。它们对任何位置的任何玩家都有效，所需能力与在别处相同。它们的更改在调用结束后发生，调用失败则完全不会发生。
 
-以下函数不可用，请改用 live 函数：
+在 live 回调中无法使用下列常规函数。
 
-| 代替 | 它返回 | 使用 |
+| 代替 | 它返回 | 替代方式 |
 | --- | --- | --- |
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
+| `block_conditions` | `out_of_region` | 在区域或服务器作用域中调用。 |
 | `entity_spawn` 以及对区域内实体的其他调用 | `wrong_phase` 或 `unsupported` | `live_entity_spawn` 及其他函数 |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -631,7 +682,7 @@ impl Notes {
 | 内存 | `plugin-heap-mb`，默认 256 MiB，或 `plugins/capabilities.toml` 中该插件自己的 `heap-mb`，最高 1024。实例运行期间保存的所有内容都在其中。 |
 | 日志 | 一次调用 128 行或 64 KiB。 |
 | `live_blocks_read` | 4,096 个方块。 |
-| `live_clip` | 每个轴 4,096 个方块。 |
+| `live_clip`、`live_clip_hits` | 每个轴 4,096 个方块。 |
 | `live_collide`、`live_entity_move`、`live_entity_box` | 盒子及其路径覆盖 33,554,432 个方块，且路径在每个轴上为 1,000。 |
 | `live_tick_schedule` | 72,000 刻。 |
 | 位置 | x 和 z 距中心 30,000,000 个方块，y 为 20,000,000。 |

@@ -2874,3 +2874,85 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `bytes`. Un compuesto con las mismas claves que da `live_environment`.
+
+## live_entity_sounds
+
+Consulta los sonidos incluso si la entidad está silenciada. La consulta no reproduce nada, no cambia el estado ni consume números aleatorios. `ambient` refleja el estado actual y devuelve el sonido habitual si la elección depende del azar.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una entidad activa. |
+| `damage` | `str` | Tipo de daño para elegir el sonido del jugador herido y comprobar la armadura del lobo. Un tipo desconocido devuelve `not_found`. |
+
+Resultado: `bytes`. Un compuesto NBT incluye siempre `source` (Int, un valor de `SoundSource`), `step_from_block` (Byte, 0 o 1) y los ID de sonido `swim`, `splash`, `fast_splash` (String). Los ID opcionales de tipo String son `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Se omiten los sonidos no disponibles o desactivados. Si falta `step`, el valor 1 indica que el bloque bajo los pies determina el sonido y el 0 que no hay sonido de pasos habitual. Solo los mobs tienen `volume` (Float) y `ambient_interval` (Int, en ticks). Un maniquí no tiene ninguno de los dos. Ignora las claves desconocidas que se añadan más adelante.
+
+## live_clip_hits
+
+Recorre las celdas en el orden de `live_clip` con los extremos originales, hasta 4096 bloques por eje. Si el segmento toca un bloque y un fluido en la misma celda, devuelve ambos impactos, primero el más cercano. En un empate exacto va primero el bloque.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Dónde empieza. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Dónde termina. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Qué forma de cada bloque cuenta. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Qué fluidos cuentan. |
+
+Resultado: [`layouts:LiveRayHit`](types.md#liverayhit). Un `LiveRayHit` por impacto. Al desactivar los fluidos solo quedan los impactos con bloques. Si no hay impacto o el segmento tiene longitud cero, la lista está vacía.
+
+## live_entity_weapon
+
+Lee la pila del ataque en el momento de la llamada en vivo. Incluye los cambios en vivo anteriores. Si otro hilo se encarga de la entidad, la llamada devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una entidad de cualquier mundo cargado. |
+
+Resultado: `bytes`. El mismo compuesto y límite de tamaño que `entity_weapon`. Se lee con `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Cambia una estadística de inmediato sin otorgar puntos ni reiniciar objetivos. Comprueba el contador con los cambios pendientes. Devuelve `conflict` si el total difiere o la clave es ambigua, `not_found` si se desconoce la estadística y `bad_argument` si el cambio no es válido o el resultado queda fuera de 0 a 2147483647.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `kind` | `str` | El tipo de la estadística, `minecraft:custom` o `minecraft:used` por ejemplo. |
+| `name` | `str` | Lo que cuenta. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | El cambio que se aplicará. |
+| `amount` | `i32` | El nuevo total o la cantidad que se sumará o restará. |
+| `expected` | `i32` | El total que debe coincidir, o -1 para omitir la comparación. |
+
+Devuelve la cantidad. El total resultante.

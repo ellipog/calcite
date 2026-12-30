@@ -339,6 +339,7 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_read`, `live_entity_write` | Odczyt i scalanie zapisanych danych bytu tak jak w poleceniu `/data`. Te funkcje działają wolniej od pozostałych. |
 | `live_entity_kept`, `live_entity_keep` | Dostęp do własnych danych wtyczki przechowywanych w dowolnym bycie i zapisywanych razem z nim. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Zadawanie obrażeń, stosowanie skutków ataku, dodawanie lub usuwanie efektu, wysyłanie zdarzenia bytu do klientów i wykonywanie zamachu ręką. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` z `calcite.sounds` odczytuje ustawienia dźwięku nawet dla wyciszonego bytu. Podaj typ obrażeń jako ostatni argument, aby sprawdzić dźwięk zranienia. `fall(5)` wybiera dźwięk ciężkiego upadku. |
 | `live_entity_hurt_animation` | Natychmiast pokazuje trafienie bez obrażeń. Przyjmuje te same argumenty co `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Obsługa jazdy, sprawdzanie listy pasażerów i ustalanie miejsca, w którym siedzi pasażer. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Przed użyciem identyfikatora najazdu sprawdź `raid_status`. Przed dołączeniem do innego najazdu opuść obecny. Przekaż false do `live_raider_leave`, aby pobliski najazd nie odzyskał najeźdźcy. Ochrona na pozycji najeźdźcy lub w centrum najazdu może zablokować zmianę. |
@@ -347,7 +348,41 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dostęp do bryły ograniczającej bytu, bloku, przez który byt przechodzi, i efektów wywieranych na byt przez bloki, w których się znajduje. |
 | `live_entity_watch` | Zgłasza zapotrzebowanie na wywołania `entity_load`, `entity_unload` i `entity_tick` dla bytów określonego typu z podstawowej wersji gry lub na wywołanie `item_come`. |
 | `live_watchers` | Zwraca graczy, którzy widzą ten byt. |
-| `live_collide`, `live_clip` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
+
+`live_clip` nadal zwraca jeden `LiveHit`. `live_clip_hits` zwraca `LiveRayHit` dla każdego trafienia. Pole `fluid` ma wartość 0 dla bloku lub 1 dla płynu. W jednej komórce mogą wystąpić oba trafienia, zaczynając od bliższego. Przy dokładnie równych odległościach pierwsze jest trafienie bloku. Po wyłączeniu płynów trafienia bloków są takie jak wcześniej. Końce odcinka pozostają bez zmian, a niedostępne komórki są pomijane.
+
+`Ray.directed` przyjmuje początek, niezerowy kierunek i skończony zasięg w blokach. `Ray.first_block` przekazuje każde trafienie bloku lub płynu do filtra jako `LiveRayHit` i zwraca pierwsze pasujące trafienie jako `LiveRayHit?`. Przykład `first_water` pomija bloki, nawet ściany.
+
+`Ray.first` sprawdza też bryły zwrócone przez `live_entities` dla podanej maski. Obie listy są odczytywane przed filtrowaniem. Początek wewnątrz bryły bytu oznacza trafienie w punkcie początkowym bez ściany. Odcinek zerowej długości nie ma celu. `padding` od 0 do 4096 powiększa tylko bryły bytów.
+
+Wynikiem może być `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` lub `RayTarget.Entity`. Byt ma pierwszeństwo tylko wtedy, gdy jest bliżej niż zaakceptowane trafienie bloku lub płynu o więcej niż `1e-7` bloku. Jeśli promień wychodzi z oczu gracza, wyklucz tego gracza tak jak w `aim`.
+
+`inside` ma wartość 1, gdy punkt w jednej tysięcznej długości pierwotnego odcinka leży wewnątrz kształtu. Wynik zachowuje ten punkt. Tylko przy porównywaniu odległości `Ray.first` przyjmuje dla takiego trafienia odległość zero, jeśli początek leży w trafionej komórce. Komórka obejmuje dolne granice współrzędnych, ale nie górne.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
+
+`source` wskazuje regulator głośności z `SoundSource`. Zombie ma własny odgłos kroków w `step`. Jeśli brakuje `step`, sprawdź `step_from_block`. U gracza ma ono wartość `true`, więc dźwięk zależy od bloku pod stopami. U pszczoły ma wartość `false`, więc nie ma zwykłego odgłosu kroków. Tylko moby mają `volume` i `ambient_interval`. Odstęp mierzy się w tickach. Manekin nie ma żadnego z tych pól.
+
+`ambient` zależy od bieżącego stanu bytu. Utopiec w wodzie zwraca `minecraft:entity.drowned.ambient_water`. Gdy gra wybrałaby dźwięk losowo, odczyt zwraca zwykły odgłos. Nie zmienia stanu ani nie zużywa liczb losowych. Koń szkielet zwraca `minecraft:entity.skeleton_horse.swim` w polu `swim`. Prawidłowa część ciała smoka ma podstawowe dźwięki pływania i plusku bez odgłosów samego smoka.
 
 Od wersji API 1.130 wywołanie `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` podaje część prędkości pionowej zachowywaną w powietrzu. `LIVE_FIELD_DEFAULT_GRAVITY` podaje się w blokach na tick do kwadratu i obejmuje bieżące modyfikatory atrybutów. Wagonik ma 0,04, a w wodzie 0,005, natomiast kałamarnice zawsze mają 0,08. `LIVE_FIELD_GRAVITY` to ta sama liczba albo 0, gdy grawitacja jest wyłączona. Te pola tylko do odczytu opisują wartości przed efektami takimi jak powolne opadanie. Same nie wystarczą do przewidzenia następnej prędkości.
 
@@ -379,6 +414,7 @@ Wywołanie `entity_dismount` pozwala wtyczce wybrać miejsce, w którym znajdzie
 | `live_player_cooldown`, `live_player_using` | Czas do ponownego użycia przedmiotu i stan przytrzymania przycisku użycia. |
 | `live_player_stack_cooldown` | Grupa stosu z `use_cooldown` lub identyfikator przedmiotu, jeśli nie ma grupy. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Zaliczanie kryterium postępu, zwiększanie wartości statystyki i jej odczyt. |
+| `live_player_stat_edit` | Poprawia statystykę bez zmiany punktów. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Sprawdzanie, czy ochrona miejsca odrodzenia, granica świata, zabezpieczenia innych wtyczek i tryb gry pozwalają graczowi zmienić blok. Można też sprawdzić gracza, który jest poza grą. |
 | `live_guarded` | Sprawdza, czy zabezpieczenia innych wtyczek pozwalają samej wtyczce wprowadzać zmiany w danym miejscu. |
 
@@ -408,6 +444,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` przyjmuje krótki identyfikator lub identyfikator z przestrzenią nazw. Wbudowane liczniki wybiera się wyłącznie po nazwie, jak w `StatisticKind.Custom.named("jump")`. Serwer sprawdza nazwę przy każdym odczycie lub zwiększeniu licznika. Nieznana nazwa daje `not_found`. Znana statystyka zaczyna się od zera.
 
 `award` domyślnie dodaje jeden. Zero lub liczba ujemna daje `bad_argument`. Serwer ogranicza wartość licznika do `2147483647` i jak zwykle aktualizuje powiązane cele na tablicy wyników.
+
+`set_count`, `increase` i `decrease` korygują licznik i zwracają nową wartość. Opcjonalna oczekiwana wartość obejmuje przyrosty uzyskane już w tym ticku. Różnica daje `conflict`. Dodawanie i odejmowanie wymagają dodatniej liczby. Wynik spoza zakresu od 0 do 2147483647 daje `bad_argument`. W obu przypadkach błędu licznik pozostaje bez zmian.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` tworzy cel na tablicy wyników dla wbudowanej statystyki. Podaj `none`, aby użyć domyślnego tytułu. Istniejący cel pozostaje bez zmian, a wywołanie zwraca `false`. Przyznawanie i zerowanie wpływają na punkty. Korekty zachowują wynik. Może on śledzić inną statystykę. Nowy cel pozostaje po usunięciu wtyczki, więc umieść w nazwie jej ID.
 
 ## Pojemniki i stosy przedmiotów {#containers-and-stacks}
 
@@ -581,11 +631,12 @@ Aby określić naturalne pojawianie się zwierząt, dodaj wpisy `SpawnRule` do `
 
 Podczas wywołania live działają też funkcje zakresu regionalnego i globalnego, które nie zależą od konkretnego regionu. Są to między innymi `log`, `id_resolve`, `player_send`, `data_read` i `data_write`, `task_schedule`, `message_send`, `async_file` oraz `custom_payload_send`. Można ich użyć dla dowolnego gracza niezależnie od jego położenia. Wymagają tych samych uprawnień co w innych zakresach. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. W razie błędu serwer je odrzuca.
 
-Poniższe funkcje nie działają w tym zakresie. Skorzystaj z ich odpowiedników w trybie live.
+Te zwykłe funkcje są niedostępne w wywołaniu live.
 
-| Niedostępne funkcje | Zwracany błąd | Odpowiedniki w trybie live |
+| Niedostępne funkcje | Zwracany błąd | Co zrobić |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Wywołaj ją w zakresie regionu lub serwera. |
 | `entity_spawn` i inne operacje na bytach w regionie | `wrong_phase` lub `unsupported` | `live_entity_spawn` i pozostałe funkcje tego rodzaju |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -631,7 +682,7 @@ Aby ten przykład działał, metoda `part_call` musi przekazywać wywołania `CA
 | Pamięć | Obowiązuje wartość `plugin-heap-mb` (domyślnie 256 MiB) lub ustawienie `heap-mb` danej wtyczki w pliku `plugins/capabilities.toml`, maksymalnie 1024 MiB. Limit obejmuje wszystkie dane, które instancja przechowuje w pamięci przez cały czas działania. |
 | Dziennik | 128 wierszy lub 64 KiB na wywołanie. |
 | `live_blocks_read` | 4096 bloków. |
-| `live_clip` | 4096 bloków wzdłuż każdej osi. |
+| `live_clip`, `live_clip_hits` | 4096 bloków wzdłuż każdej osi. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33 554 432 bloki w obszarze zajmowanym przez bryłę na całej trasie ruchu oraz przesunięcie do 1000 bloków wzdłuż każdej osi. |
 | `live_tick_schedule` | 72 000 ticków. |
 | Współrzędne | Od środka świata do 30 000 000 bloków wzdłuż osi x i z oraz do 20 000 000 wzdłuż osi y. |

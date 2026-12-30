@@ -1870,3 +1870,66 @@ Un mob ha tocado un bloque que puede afectarle. Cancela para omitir el efecto de
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `pos` | `block_pos` | no | El bloque que ha tocado el mob. |
 | `state` | `u32` | no | El identificador de ejecución del estado del bloque en el momento del contacto. |
+
+## structure_placed
+
+Un comando `/place structure` terminó de colocar la estructura en todos los chunks sin errores. Se emite una vez en la región de la posición solicitada. Se excluyen la generación natural y otros comandos de colocación.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del comando. |
+| `structure` | `str` | no | El ID de la estructura con su espacio de nombres. |
+| `pos` | `block_pos` | no | La posición de bloque solicitada. |
+| `min` | `block_pos` | no | Las coordenadas mínimas de las piezas tras la colocación, incluidas. |
+| `max` | `block_pos` | no | Las coordenadas máximas de las piezas tras la colocación, incluidas. |
+| `piece_count` | `i32` | no | La cantidad de piezas del inicio de estructura final. |
+
+## plugin_broadcast
+
+Un mensaje del sistema de un plugin está listo en la barrera. Requiere `broadcast_filter`. Cancelarlo impide el envío a los jugadores y a la consola.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | ID del plugin que envió el anuncio. Un plugin también recibe sus propios anuncios. |
+| `message` | `text` | sí | El componente de texto que se enviará. |
+| `permission` | `str` | no | El nodo de permiso original o una cadena vacía para todos. |
+| `players` | [`list:handle:player`](README.md#handles) | no | Jugadores conectados con permiso en orden de entrada. Ningún manejador puede añadir jugadores. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | sí | Omite a estos jugadores. La lista nueva sustituye las exclusiones anteriores. Los identificadores desconocidos o duplicados no tienen efecto. Opcional. |
+| `console` | `bool` | sí | Indica si la consola recibe una copia. El valor inicial es verdadero. |
+
+## service_change
+
+Otro plugin empezó o dejó de exportar un servicio. Requiere `events` y `messaging`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | no | `services` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | El ID del plugin que exporta el servicio. |
+| `name` | `str` | no | El nombre público del servicio, sin el prefijo `live:`. |
+| `version` | `str` | no | La versión exportada, sin metadatos de compilación. |
+| `reason` | `str` | no | `export` da de alta un registro. Los avisos `reload`, `unload`, `faults` y `budget` lo dan de baja. |
+
+## terrain_result
+
+Envía los resultados a la instancia del plugin que los pidió. Cada fila describe una comprobación anterior. Vuelve a comprobar el chunk antes de usarlo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número positivo que devuelve `terrain_request_batch`. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo solicitado. Su identificador puede haber caducado. |
+| `chunks` | `nbt` | no | En el orden de la solicitud, con duplicados. Cada compuesto incluye las coordenadas de chunk `x` y `z`, el `tick` del servidor y un `status` de `ready`, `expired` o `closed`. `tick` es el momento de la comprobación según `server_tick`. Las versiones posteriores pueden añadir más estados. |

@@ -102,6 +102,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+In einer nativen Live-Instanz löst `set.snapshot(ctx)` ein Tag in Packreihenfolge auf oder prüft eine explizite Liste in Einfügereihenfolge. Der `RegistrySnapshot` enthält jeden Namen genau einmal. Ein leeres Tag ist gültig. Ein fehlendes Tag liefert `not_found`, Beutetabellen und Dimensionen liefern `unsupported`. Ein Tag-Snapshot überspringt stillgelegte Gegenstände und behält die Reihenfolge der übrigen Einträge bei. Für explizite Listen funktioniert `set.explicit_snapshot(ctx)` in jedem Geltungsbereich, auch in WebAssembly.
+
+Lies die Anzahl mit `len()`, durchlaufe `names()` oder prüfe einen gespeicherten Namen mit `contains_name`. Mit `contains(ctx, entry)` prüfst du ein aktuelles Handle. `entries(ctx)` löst alle Namen erneut auf. Schlägt eine Suche fehl, bekommst du keine Teilliste. Ein in der Live-Instanz gespeicherter Snapshot behält seine Namen auch nach `/reload`. Erstelle einen neuen Snapshot der ursprünglichen Menge, um Änderungen zu sehen. `/plugin reload` ersetzt die Live-Instanz und verwirft ihre Snapshots.
+
+`intersection` und `difference` behalten die Reihenfolge der linken Seite bei. `union` hängt neue Namen in der Reihenfolge der rechten Seite an. Verschiedene Registrys zu kombinieren führt auch bei leeren Snapshots zu `bad_argument`.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## Tiervarianten auswählen {#choosing-animal-variants}
 
 Nach dem Laden des Plugins liefert `ctx.synced_entry_name("cat_variant", "black")` für einen aktiven Eintrag `minecraft:black`. Die Abfrage nutzt die an den Aufruf gebundene synchronisierte Registry. Eine Datei auf der Festplatte allein aktiviert keinen Eintrag. Bei einem fehlenden Namen oder einer Registry außerhalb dieser Gruppe erhältst du `not_found`.
@@ -139,6 +157,10 @@ Ein `radius` von 16 reicht für jeden Empfänger im Spiel. Ein Sculk-Sensor hör
 
 Ältere API-Versionen und Definitionen ohne `notification` reservieren nur den Namen. Das Lesen der Einstellungen liefert `unsupported`, das Senden des Ereignisses `not_found`.
 
+## Effekte und Tränke {#effects-and-potions}
+
+`calcite.status_effects` ist in jedem Kontext verfügbar. `EffectType.read(ctx, speed, 1)` (`effect_info`) liefert die Farbe und die Kategorie von Schnelligkeit II. Die Liste `modifiers` zeigt, um wie viel sich die Bewegungsgeschwindigkeit ändert. `potion_effects(ctx, potion, 0.5f32)` liefert eine `List<ItemEffect>` mit halbierter Dauer, abgerundet auf ganze Ticks, mindestens einen. Mit `effect(ctx, dose)` erhältst du die Definition des Effekts in der Stärke dieser Dosis. Die Aufrufe verwenden Registry-Handles. Sie wenden keine Effekte an und lassen eigene Effekte der Flasche aus.
+
 ## Tag-Dateien {#tag-files}
 
 Mit `calcite.tag_files` schreibst du ein Tag in ein Datenpaket. Speichere die JSON-Daten aus `tools_file` unter dem zurückgegebenen Pfad `data/garden/tags/item/tools.json`. Gib `TagEntry.id` ohne vorangestelltes `#` an. Mit `tag: true` bindest du ein anderes Tag derselben Registry ein. Mit `required: false` werden fehlende Verweise übersprungen.
@@ -163,6 +185,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` und `TagFile.json` behalten die Reihenfolge und mehrfache Verweise innerhalb einer Datei bei. Ohne Namespace gilt `minecraft`. Der Server führt die Pakete der Reihe nach zusammen, löst verschachtelte Tags auf und behält jeden Eintrag beim ersten Auftreten. Mit `replace: true` verwirfst du die Beiträge früherer Pakete. Mit `live_tag` liest du die aktuellen Mitglieder.
 
+## Dialoglisten {#dialog-lists}
+
+Erstelle mit `calcite.dialog_lists` ein Menü für ein Datenpaket. Speichere das zurückgegebene JSON unter `data/garden/dialog/guide.json` und definiere das Tag unter `data/garden/tags/dialog/trails.json`. Soll dein Plugin die Antwort erhalten, lies den Abschnitt zu [virtuellen Dialogen](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` nimmt die Tag-ID für die gesamte Liste ohne `#` entgegen. `Dialogs.Entries` behält die Reihenfolge und Wiederholungen von benannten und direkt eingebetteten Dialogen bei. `DialogList.read` akzeptiert auch eine leere Liste oder ein einzelnes Ziel. `json` schreibt ein einzelnes Ziel ohne umgebende Liste. Namen und Tags ohne Namensraum erhalten `minecraft`.
+
+`columns` hat den Standardwert 2 und muss positiv sein. `button_width` hat den Standardwert 150 und reicht von 1 bis 1024. Für `after_action` mit dem Wert `none` musst du `pause` auf false setzen. `DialogList.live` liest die ausgewählte Paketdatei anhand ihrer ID. Beim Laden der Pakete löst der Server IDs und Tags auf und prüft formatierten Text, Aktionen, Inhaltselemente und Eingabefelder.
+
+`/reload` liest die Tags erneut ein und behält die beim Start geladenen Dialogdefinitionen bei. Nach einer Änderung an einer Dialogdatei kann `DialogList.live` die neue Fassung lesen. Die Spieler erhalten bis zum nächsten Serverstart noch die alte Fassung.
+
+Um eine Liste mit [`dialog_show`](virtual-objects.md#pause-screen-dialogs) anzuzeigen oder über den Esc-Bildschirm zu öffnen, wandle ihr JSON mit `to_bytes(parse_snbt("{json}")!)` in NBT um. `to_bytes` liegt in `calcite.kit` und `parse_snbt` in `std.nbt`. Beide Aufrufe nehmen höchstens 64 Verschachtelungsebenen an. Eine Datei in einem Datenpaket kann mehr haben.
+
 ## Registrierbare Einträge {#what-can-be-registered}
 
 | Registry | Schlüssel der Definition |
@@ -179,7 +233,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_SOUND_EVENT` | `range` ist die feste Hörweite. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` sowie `fallback` als Vanilla-Argumenttyp (Standardwert `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category` ist `beneficial`, `harmful` oder `neutral`. `color` verwendet das Format `0xRRGGBB`. Hinzu kommt `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category` ist `beneficial`, `harmful` oder `neutral`. `color` verwendet das Format `0xRRGGBB`. Hinzu kommt `instant`. `modifiers` listet auf, was er ändert, solange er anhält, jeweils mit `attribute`, einem Vanilla-Attribut, das nur einmal vorkommen darf, `amount` als Wert je Stufe und `operation`: `add_value` (Standard), `add_multiplied_base` oder `add_multiplied_total`. Alles andere, was er bewirkt, übernimmt das Plugin. Spieler und Mobs behalten ihn beim Speichern, und `/effect` vergibt ihn über seine ID. Ein Client erfährt nur davon, wenn eine Neuzuordnung ihn enthält. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` benennt die Grafik im Atlas `map_decorations` des Clients (standardmäßig die eigene ID). `show_on_item_frame` bestimmt die Sichtbarkeit auf Karten in Rahmen (standardmäßig aus). `track_count` bestimmt, ob die Markierung zum Limit von 256 Dekorationen zählt, ab dem die Karte keine weiteren Banner annimmt (standardmäßig aus). Mit [`live_map_mark`](live-instance.md#marks-on-maps) setzt du solche Markierungen auf Karten. Clients, die den Typ nicht kennen, erhalten sie nicht. |
 
 Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Biome und Schadensarten behalten die übergebene Definition bei. Der Host prüft [Verzauberungen](#enchantments) mit demselben Codec wie ein Datenpaket.
@@ -251,6 +305,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Probiere mit einem Schwert in der Hand `/enchant @s runes:edge 2` aus. `level_on` liest aktive Stufen, `stored_in` gespeicherte Stufen und `book` erstellt ein verzaubertes Buch. `Levels.of` wählt die Komponente für ein `ItemEdit`. Bei `Levels.set` entfernt 0 die Verzauberung. Werte von 1 bis 255 setzen die Stufe ohne Prüfung der üblichen Grenzen und Konflikte. Rufe vor dem Erstellen des Stapels `Levels.put` auf.
+
+Prüfe nach dem Laden den Gegenstandstyp mit `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) aus `calcite.enchantments`. Mit `primary: true` prüfst du, ob der Gegenstand zu den primären Gegenständen zählt. Bei einem normalen Buch (`minecraft:book`) entfällt diese Prüfung bei der Auswahl nach Stufen. `conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) prüft Ausschlüsse in beide Richtungen und erkennt auch zweimal dieselbe Verzauberung als Konflikt. Nutze `levels.conflicts(ctx, id)` für aktive oder gespeicherte Stufen. Ein unbekannter Name führt auch dann zu einem Fehler, wenn bereits ein Konflikt vorliegt.
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) liefert für Kosten von 20 Stufen und den Startwert 42 eine unabhängige `List` von Paaren (vollständige Verzauberungs-ID, Stufe) in der Reihenfolge der Auswahl. Die Auswahl verwendet den Wert von `enchantable` auf dem Stapel und `minecraft:in_enchanting_table`. Mit `tag: ""` stehen alle Verzauberungen zur Wahl. Ein fehlendes Tag führt zu einem Fehler. Kommt nichts infrage, bleibt die Liste leer. Bei einem normalen Buch zeigt die Vorschau, welche Stufen gespeichert werden können. Prüfe vorhandene Stufen vor dem Kombinieren separat. Gegenstand, Inventar, Erfahrung und Startwert des Spielers bleiben unverändert. Die Vorschau endet vor den letzten Schritten am Verzauberungstisch. Hat der Tisch für ein normales Buch mehrere Verzauberungen ausgewählt, entfernt er eine davon nach dem Zufallsprinzip. Bleibt mindestens eine übrig, wählt er einen Hinweis aus.
 
 Vanilla-Clients erhalten den Eintrag bei der Konfiguration. Ergänze die ID in einem Datenpaket im Tag `#minecraft:in_enchanting_table`, damit die Verzauberung am Zaubertisch angeboten wird. Verwende nach einem Neustart dieselbe ID. Eine doppelte ID in einem Paket verhindert das Laden. Beim Neuladen darf keine Verzauberung entfallen.
 
@@ -503,6 +561,26 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 Die Live-Aufrufe lesen die Datei aus dem ausgewählten Paket mit der höchsten Priorität. Fehlt sie, geben sie `not_found` zurück. Beschreibungen von Rüstungsbesätzen, Bildtitel und Urheber behalten ihre Textformatierung. Fehlt `decal`, gilt der Wert false.
 
 Für ein `ItemEdit` unterstützen `ArmorTrim.set` und `ArmorTrim.read` sowohl benannte als auch direkt eingebettete Einträge. Dasselbe gilt für `set_banner_layers` und `banner_layers`. Eingebettete Beschreibungen von Rüstungsbesätzen verwenden `Tag`. Verwende `TrimMaterialRef.set` für eine Schmiedezutat. `set_painting` und `set_pottery_pattern` erwarten Registrierungsschlüssel. Mit `build` prüfst du die Verweise.
+
+### Platzierte Banner und verzierte Krüge {#placed-banners-and-decorated-pots}
+
+Lies geladene Blöcke in deiner Region oder verwende `whole_world` im Serverkontext. Lies den Block, bevor du Änderungen daran einreihst. `PlacedBanner.read` ermittelt die Grundfarbe aus dem Blockzustand und erhält die Formatierung des Namens und die Reihenfolge der Muster. `DecoratedPot.read` erfasst den Inhalt, ohne den Krug zu öffnen. Beide lesen gespeicherte Daten mit `decode(ctx, state, bytes)`.
+
+Die Seiten `back`, `left`, `right` und `front` richten sich nach der Blickrichtung des Krugs. Jede Seite kann eine `ItemEdit`-Vorlage enthalten. Eine fehlende Angabe bleibt von einem ausdrücklich gesetzten Ziegel unterscheidbar. Mit `pot_decorations(ctx, item)` liest du dieselben Seiten eines Gegenstands. Die Verzierungen behalten inaktive Verzauberungen. Sowohl die Vorlagen der Seiten als auch der Stapel im Krug behalten gespeicherte Stückzahlen von 1 bis 99 bei, selbst wenn die aktuelle Stapelgrenze niedriger ist. Prüfe jeden Stapel vor dem Schreiben mit `build(ctx)`.
+
+`PotContents.Empty` steht für einen leeren Krug, `PotContents.Item` für einen gespeicherten Stapel und `PotContents.Loot` für eine noch nicht ausgewertete Beutetabelle mit ihrem Startwert. Ein numerischer Wert für `LootTableSeed` wird abgerundet. Fehlt er, gilt 0. Ohne `LootTable` wird der Startwert ignoriert.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
 
 ## Rezepte {#recipes}
 

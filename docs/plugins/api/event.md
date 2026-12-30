@@ -11,7 +11,7 @@ Subscribing to events, changing and cancelling the current one, and plugin-defin
 
 ## event_subscribe
 
-Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so an unused event costs nothing. Some events need a capability besides `events`, and return `missing_capability` without it: `action_audit` for `block_break_check`, `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining` for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` also needs `world_write`.
+Subscribes the plugin to an event. The host dispatches only events some plugin subscribed to, so an unused event costs nothing. Some events need a capability besides `events`, and return `missing_capability` without it: `action_audit` for `block_break_check`, `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining` for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` and `terrain_result` also need `world_write`. `plugin_broadcast` requires `broadcast_filter`. Subscribing to `service_change` also needs `messaging`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
