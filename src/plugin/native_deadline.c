@@ -349,14 +349,15 @@ static uint64_t switch_reasons(void) {
 }
 #endif
 
-// On Windows, takes the time the calling thread was off its processor since this was last asked off its
-// clock, if it could have run all along: whether that moved the clock (CAL-3090). Windows says why a
-// thread was off, not for how long each time, so with a sleep or a wait among the reasons nothing comes
-// off.
+// Tests only: takes `ns` off the calling thread's clock, as if the machine had held it back for so long.
 void calcite_waits_hold_for_test(uint64_t ns) {
     __atomic_store_n(&waits.held, waits.held + ns, __ATOMIC_RELAXED);
 }
 
+// On Windows, takes the time the calling thread was off its processor since this was last asked off its
+// clock, if it could have run all along: whether that moved the clock (CAL-3090). Windows says why a
+// thread was off, not for how long each time, so with a sleep or a wait among the reasons nothing comes
+// off.
 int calcite_waits_switches(void) {
 #ifdef _WIN32
     uint64_t wall, cpu, why = 0;
