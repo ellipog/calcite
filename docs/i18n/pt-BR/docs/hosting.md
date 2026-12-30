@@ -613,6 +613,7 @@ Para mover um mundo, pare o servidor, faça um backup e inicie-o uma vez com `--
 - Esta versão precisa já ter aberto o mundo antes, e `rescue-journal` precisa continuar ativado.
 - O log mostra quais registros danificados o servidor ignorou e quantos foram. A conversão para se uma leitura falhar ou se não for possível abrir um arquivo de região.
 - Enquanto um plugin guarda o mundo, um reinício é sempre completo: os jogadores são desconectados, e o plugin precisa estar presente para o servidor iniciar. O vanilla e as ferramentas que leem arquivos de região não veem os chunks até você movê-los de volta.
+- Antes de voltar para um Calcite mais antigo, pare o servidor normalmente e confira se o log não diz que ainda há salvamentos no diário de resgate. Se houver, uma versão anterior à 1.2 pode parar ao iniciar e informar `truncated section value`. Nesse caso, nada está danificado. Mantenha a pasta `rescue/` e inicie de novo a versão mais recente.
 
 ## Sono profundo {#deep-sleep}
 

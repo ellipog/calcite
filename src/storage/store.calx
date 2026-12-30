@@ -54,7 +54,7 @@ import storage.held.{Contents, HELD_LIMIT, Held, HeldCount, HeldSaves, Known, PA
 import storage.region.{Compression, External, ReadError, Stored, empty_stream, encode, unpack}
 import storage.regions.{CLOSE_FAILED, ChunkRead, RegionStorage, SyncThreads, unpack_root}
 import storage.section_follow.{follow}
-import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, SectionState, decode_section_entry, read_section_state, section_revision, validate_section_snapshot, validate_zstd_frame, wire_section_revision}
+import storage.section_delta.{MAX_SECTION_PAYLOAD, SectionEntry, SectionResult, SectionState, decode_section_entry, read_section_state, section_revision, validate_section_snapshot, validate_zstd_frame, wire_section_revision}
 import storage.unsynced.{Unsynced}
 import storage.world.{FirstLevel, join}
 import world.pos.{ChunkPos}
@@ -234,6 +234,8 @@ pub interface StorageInstance {
     fn takes_sections(self) -> bool { return false }
     fn takes_raw_sections(self) -> bool { return false }
     fn takes_zstd_sections(self) -> bool { return false }
+    /// Whether a change of a chunk's sections may have values as patches of what it has.
+    fn takes_patches(self) -> bool { return false }
     fn batches_revisions(self) -> bool { return false }
     /// Per-call CPU budget in nanoseconds when the instance enforces one (0 otherwise).
     fn call_budget_ns(self) -> u64 { return 0 }
@@ -274,6 +276,7 @@ struct EndedInstance {
     sections: bool
     raw: bool
     zstd: bool = false
+    patches: bool = false
 }
 
 impl StorageInstance for EndedInstance {
@@ -293,6 +296,7 @@ impl StorageInstance for EndedInstance {
     fn takes_sections(self) -> bool { return self.sections }
     fn takes_raw_sections(self) -> bool { return self.raw }
     fn takes_zstd_sections(self) -> bool { return self.zstd }
+    fn takes_patches(self) -> bool { return self.patches }
     fn load_revision(mut self, kind: RecordKind, pos: ChunkPos) -> RevisionRead { return RevisionRead.Failed(true, self.why.copy()) }
     fn write_revision(mut self, mutation: JournalWrite) -> String? { return some(self.why.copy()) }
     fn write_revision_checked(mut self, mutation: JournalWrite) -> RevisionWrite { return RevisionWrite.Failed(self.why.copy()) }
@@ -823,8 +827,9 @@ struct Repair {
     entity_bases: LinkedMap<RecordKey, ([u8; 16], List<u8>)> = LinkedMap<RecordKey, ([u8; 16], List<u8>)>()
     // When the clock `saves` is told the time by began.
     began: Instant
-    // Whether the instance opened last takes a chunk's sections, as bytes alone, and Zstd-compressed.
-    takes: (bool, bool, bool) = (false, false, false)
+    // Whether the instance opened last takes a chunk's sections, as bytes alone, Zstd-compressed, and as
+    // patches.
+    takes: (bool, bool, bool, bool) = (false, false, false, false)
     // Why the provider has ended, if it has. Where the journal couldn't be read then, when that's tried
     // again, and the records it may not have on its disk.
     why_ended: String = String()
@@ -1220,7 +1225,7 @@ impl Repair {
     // the next save of it goes on from there. `chunks` is what the provider said of its regions.
     fn end(mut self, id: StoreId, why: String, unflushed: List<RecordKey>, chunks: LinkedMap<i64, List<u64>>, instance: mut InstanceBox, open: mut bool) {
         if open { instance.inner.close() }
-        instance.inner = EndedInstance { why: why.copy(), sections: self.takes.0, raw: self.takes.1, zstd: self.takes.2 }
+        instance.inner = EndedInstance { why: why.copy(), sections: self.takes.0, raw: self.takes.1, zstd: self.takes.2, patches: self.takes.3 }
         open = true
         self.found = none
         self.chunks = chunks.copy()
@@ -1312,7 +1317,7 @@ impl Repair {
         let refused = instance.inner.open(id.copy())
         open = refused == none
         if let why = refused { return some(why) }
-        self.takes = (instance.inner.takes_sections(), instance.inner.takes_raw_sections(), instance.inner.takes_zstd_sections())
+        self.takes = (instance.inner.takes_sections(), instance.inner.takes_raw_sections(), instance.inner.takes_zstd_sections(), instance.inner.takes_patches())
         self.found = none
         self.dirty_since_flush = true
         self.saves.restart(self.now())
@@ -1628,7 +1633,7 @@ impl Repair {
             Base.Failed(why) => return Prepared.Failed(why.copy()),
         }
         let prepared = match contents {
-            Contents.Sections(desired) => prepare_sections(id, pos, base, from, desired),
+            Contents.Sections(desired) => prepare_sections(id, pos, base, from, desired, instance.inner.takes_patches()),
             Contents.Nbt(nbt) => Prepared.Write(JournalWrite { id: id.copy(), kind: kind, pos: pos, nbt: nbt.copy(), revision: unordered(), provider: some(ProviderRevision { base: base, next: new_revision() }) }),
             Contents.Changes(_) => Prepared.Failed(String("a save needs the whole record")),
         }
@@ -1805,7 +1810,7 @@ impl Repair {
             if let known = self.known_base(key) {
                 var state = known
                 let from = state.revision
-                if let entry = follow(mut state, raw.value, from + 1) {
+                if let entry = follow(mut state, raw.value, from + 1, patches: instance.inner.takes_patches()) {
                     if entry.is_empty() {
                         self.bases.remember(key, from, state)
                         return Prepared.Same
@@ -1901,7 +1906,7 @@ impl Repair {
         }
         return match on {
             Base.At(base, from) => {
-                let prepared = prepare_sections(id, pos, base, from, desired)
+                let prepared = prepare_sections(id, pos, base, from, desired, instance.inner.takes_patches())
                 // Retain this decoded snapshot for refusal, retry or the next edit.
                 item = SaveItem.Contents(Contents.Sections(desired))
                 prepared
@@ -2009,6 +2014,10 @@ impl Repair {
                     break
                 }
                 if writes[k].sections == none and writes[k].section_bytes != none and not instance.inner.takes_raw_sections() {
+                    all_eligible = false
+                    break
+                }
+                if has_patches(writes[k]) and not instance.inner.takes_patches() {
                     all_eligible = false
                     break
                 }
@@ -2838,12 +2847,12 @@ fn new_revision() -> [u8; 16] {
 
 // What the journal is to have of a chunk saved as `desired` on the revision `base`: what changed of
 // `from`, the sections `base` has, or all of it where they aren't known.
-fn prepare_sections(id: StoreId, pos: ChunkPos, base: [u8; 16]?, from: own SectionState?, desired: SectionState) -> Prepared {
+fn prepare_sections(id: StoreId, pos: ChunkPos, base: [u8; 16]?, from: own SectionState?, desired: SectionState, patches: bool) -> Prepared {
     let number = section_number(base) else return Prepared.Failed(String("invalid provider section revision"))
     if number == 0xFFFFFFFFFFFFFFFFu64 { return Prepared.Failed(String("section revision exhausted")) }
     let full = from == none
     let start = from ?? SectionState { revision: number }
-    let entry = match start.change(desired, number + 1, full) {
+    let entry = match start.change(desired, number + 1, full, patches: patches) {
         ok(e) => e,
         err(why) => return Prepared.Failed(why),
     }
@@ -2887,8 +2896,38 @@ fn merged(id: StoreId, found: Found, held: Held) -> JournalWrite ! String {
     }
 }
 
+fn has_patches(write: JournalWrite) -> bool {
+    let entry = write.sections else return false
+    return entry.has_patches()
+}
+
+// Gives a provider that takes no patches a change that has some, with the values that they make of what it
+// has. The journal has them from a version of its plugin that does.
+fn put_whole_values(instance: mut InstanceBox, write: JournalWrite) -> RevisionWrite {
+    let entry = write.sections else return RevisionWrite.Failed(String("invalid provider section mutation"))
+    match instance.inner.load_revision(write.kind, write.pos) {
+        RevisionRead.Sections(_, state) => {
+            if state.revision == entry.revision { return if entry.matches(state) { RevisionWrite.Accepted } else { RevisionWrite.Conflict } }
+            var after = state.copy()
+            match after.apply(entry) {
+                ok(SectionResult.Applied) => {},
+                ok(_) => return RevisionWrite.Conflict,
+                err(why) => return RevisionWrite.Failed(why),
+            }
+            return match state.change(after, entry.revision, false) {
+                ok(whole) => instance.inner.write_revision_checked(section_write(write.id, write.pos, whole)),
+                err(why) => RevisionWrite.Failed(why),
+            }
+        },
+        RevisionRead.Corrupt(why) => return RevisionWrite.Failed(why.copy()),
+        RevisionRead.Failed(_, why) => return RevisionWrite.Failed(why.copy()),
+        _ => return RevisionWrite.Conflict,
+    }
+}
+
 // Gives the provider `write`: a chunk's changes in a call that says whether it wants the whole chunk.
 fn put_in(instance: mut InstanceBox, write: JournalWrite) -> RevisionWrite {
+    if has_patches(write) and not instance.inner.takes_patches() { return put_whole_values(mut instance, write) }
     if let entry = write.sections {
         if not entry.snapshot { return instance.inner.write_revision_checked(write) }
     }
@@ -2972,6 +3011,7 @@ fn record_matches(read: InstanceRead, nbt: List<u8>?) -> bool {
 }
 
 fn apply_journal(instance: mut InstanceBox, write: JournalWrite) -> String? {
+    if has_patches(write) and not instance.inner.takes_patches() { return put_whole_values(mut instance, write).problem() }
     return instance.inner.write_revision(write)
 }
 
@@ -3250,7 +3290,7 @@ impl Task for StoreService {
                 opened = instance.inner.open(self.id.copy())
                 open = opened == none
                 if let live = mut repair {
-                    if open { live.takes = (instance.inner.takes_sections(), instance.inner.takes_raw_sections(), instance.inner.takes_zstd_sections()) }
+                    if open { live.takes = (instance.inner.takes_sections(), instance.inner.takes_raw_sections(), instance.inner.takes_zstd_sections(), instance.inner.takes_patches()) }
                     if health_now(mut live.health, live.bound).fault != none {
                         live.after_timeout(self.id, mut instance, mut open)
                         continue
