@@ -187,7 +187,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `event_subscribe` | 在加载时以某个优先级订阅事件。`@on` 会调用它。 | 事件[需要某项能力](#events-that-need-another-capability)而插件没有该能力时返回 `missing_capability`，在同一优先级第二次订阅时返回 `conflict`，订阅插件自己的事件返回 `denied`，没有任何插件定义过的插件事件返回 `not_found`，此服务器没有的内置事件或优先级超过 `Observe` 返回 `bad_argument`，加载之后调用返回 `wrong_phase`。 |
 | `event_subscribe_filtered` | 在加载时订阅事件，但只针对[过滤器](#entity-filters)接受的实体。带有 `filter` 时 `@on` 会调用它。 | 与 `event_subscribe` 相同；此外，事件不支持过滤器时返回 `bad_argument`，过滤器不属于本插件时返回 `bad_handle` 或 `stale_handle`。 |
-| `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中、对无法取消的事件调用，或试图撤回对 `"player_break_check"` 或 `"block_break_check"` 的否决时返回 `denied`，在事件处理函数之外返回 `wrong_phase`。没有 `world_write` 时，取消 `portal_exit` 或撤销取消会返回 `missing_capability`。 |
+| `event_cancel` | 取消或撤销取消当前事件。 | 在 `Observe` 处理函数中、对无法取消的事件调用，或试图撤回对 `"player_break_check"` 或 `"block_break_check"` 的否决时返回 `denied`，在事件处理函数之外返回 `wrong_phase`。 |
 | `event_cancelled` | 当前事件到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |
 | `event_flags` | 处理函数可以对当前事件做什么，以 `EVENT_FLAG_` 位表示：能否取消它或更改某个字段，以及它到目前为止是否已被取消。 | 在事件处理函数之外返回 `wrong_phase`。 |
 | `event_set_field` | 以 NBT 形式修改当前事件的一个可变字段。传入空字节会省略可选字段。 | 事件没有该字段时返回 `not_found`，字段不可变或已无法更改，或在 `Observe` 处理函数中返回 `denied`，值的类型错误或超出范围，或者物品无效或无法保存（例如未知物品）时返回 `bad_argument`，没有 `console` 能力却修改控制台 `"command_preprocess"` 或 `"player_sign_command"` 的命令时返回 `missing_capability`。没有 `world_write` 时，设置或清除 `portal_exit` 的 `velocity` 会返回 `missing_capability`。 |
@@ -735,7 +735,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities`、`cause`?、`source`?、`actor`? |
 | `"entity_target"` | 是 | `entity`、`target`*? |
 | `"portal_use"` | 是 | `entity`, `from`, `to`, `entry`, `gateway_exact`?, `gateway_link`?, `gateway_destination`*? |
-| `"portal_exit"` | 是 | `entity`, `from`, `to`, `portal`, `destination`, `before`, `proposed`, `velocity`*? |
+| `"portal_exit"` | 否 | `entity`, `from`, `to`, `portal`, `destination`, `before`, `proposed`, `velocity`*? |
 
 在下一个插件屏障处，`"entity_target"` 会比较生物在本回合首次更换目标前的目标与当前目标。两者相同则不触发事件。取消事件会恢复仍然有效的原目标，否则会清除目标。已经发起的攻击无法撤销。
 
@@ -832,9 +832,9 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 自 API 1.141 起，实体穿过下界传送门、末地传送门或末地折跃门时，`"portal_exit"` 对发起传送的实体触发一次。此时 `"portal_use"` 已结束，`"player_teleport"` 的修改已处理，服务器已确定落点和速度，尚未应用它们。传送仍可能失败。乘客、跟随者和正在旁观该实体的玩家不会单独触发此事件。命令传送和末影珍珠所有者随后发生的传送也不会触发它。
 
-`entity` 是 `from` 世界中要传送的实体，过滤器筛选该实体。`portal` 保留最初的传送途径（`nether`、`end` 或 `gateway`）。`to` 和 `destination` 给出最终世界和落点坐标。`before` 是计算所用的运动向量。服务器使用最后获知的玩家移动量，载具也可能使用驾驶者的移动量。该值可能与存储的速度不同。`proposed` 是正常转向或重置后的绝对速度。
+`entity` 是 `from` 世界中要传送的实体，过滤器筛选该实体。除玩家外，请用 `entity_snapshot` 读取。此时无法读取它的 NBT；前往其他世界时，其余调用会返回 `stale_handle`。要读取或修改实体本身，请使用 `portal_use`。骑乘它的实体此时仍在 `from` 中。`portal` 保留最初的传送途径（`nether`、`end` 或 `gateway`）。`to` 和 `destination` 给出最终世界和落点坐标。`before` 是计算所用的运动向量。服务器使用最后获知的玩家移动量，载具也可能使用驾驶者的移动量。该值可能与存储的速度不同。`proposed` 是正常转向或重置后的绝对速度，可能超出 `velocity` 允许的范围。
 
-拥有 `world_write` 时，可以设置本次传送的 `velocity`，单位为格每刻。每个分量都必须是 -10 到 10 之间的有限数，含两端。此字段起初不存在。即使设为 `proposed`，也会使用绝对速度。清除此字段或让事件最终保持取消状态，服务器和客户端都会沿用原有的运动规则，包括相对标志。最终取消会丢弃所有速度修改。要在建造出口前阻止传送，请取消 `portal_use`。速度只在传送瞬间生效。必须静止的实体仍会保持静止，之后的物理模拟可能改变速度。
+拥有 `world_write` 时，可以设置本次传送的 `velocity`，单位为格每刻。每个分量都必须是 -10 到 10 之间的有限数，含两端。此字段起初不存在。即使设为 `proposed`，也会使用绝对速度。清除此字段后，服务器和客户端会沿用原有的运动规则，包括相对标志。此事件无法取消。要在建造出口前阻止传送，请取消 `portal_use`。速度只在传送瞬间生效。必须静止的实体仍会保持静止，之后的物理模拟可能改变速度。
 
 命中、伤害、恢复和实体传送的事件在服务器线程上逐个触发。同一区域内按实体的刻顺序触发。不要依赖区域之间的顺序。
 

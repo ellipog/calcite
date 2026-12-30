@@ -1873,7 +1873,7 @@ Um mob tocou um bloco que pode afetá-lo. Cancele para ignorar o efeito desse bl
 
 ## portal_exit
 
-Disparado uma vez para a entidade que atravessa o portal quando o ponto de chegada e a velocidade já foram definidos, após `portal_use` e as mudanças de `player_teleport`. O filtro seleciona essa entidade. A viagem ainda pode falhar. Definir ou remover `velocity`, cancelar o evento ou desfazer o cancelamento exige `world_write`. O cancelamento descarta as mudanças de velocidade e deixa a viagem prosseguir.
+Disparado uma vez para a entidade que atravessa o portal quando o ponto de chegada e a velocidade já foram definidos, após `portal_use` e as mudanças de `player_teleport`. O filtro seleciona essa entidade. A viagem ainda pode falhar. Definir ou remover `velocity` exige `world_write`. O evento não pode ser cancelado. Cancele `portal_use` para impedir uma viagem.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1881,11 +1881,11 @@ Disparado uma vez para a entidade que atravessa o portal quando o ponto de chega
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que viaja, no mundo de origem. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que viaja, no mundo de origem. Se não for um jogador, leia com `entity_snapshot`. O NBT dela não pode ser lido aqui e, a caminho de outro mundo, as outras chamadas retornam `stale_handle`. |
 | `from` | [`handle:world`](README.md#handles) | não | O mundo de onde ela sai. |
 | `to` | [`handle:world`](README.md#handles) | não | O mundo de destino após as alterações. |
 | `portal` | `str` | não | A rota original, `nether`, `end` ou `gateway`. |
 | `destination` | `vec3` | não | As coordenadas finais de chegada em `to`. |
 | `before` | `vec3` | não | O movimento usado no cálculo. Para um jogador, é o último movimento conhecido pelo servidor. Um veículo pode usar o movimento de quem o conduz. Esse valor pode diferir da velocidade armazenada. |
-| `proposed` | `vec3` | não | A velocidade absoluta padrão depois de mudar de direção ou zerar a velocidade, em blocos por tick. |
+| `proposed` | `vec3` | não | A velocidade absoluta padrão depois de mudar de direção ou zerar a velocidade, em blocos por tick. Pode passar do que `velocity` aceita. |
 | `velocity` | `vec3` | sim | Velocidade absoluta para esta viagem. O campo começa ausente. Cada componente deve ser finito e ficar entre -10 e 10 blocos por tick, inclusive. Mesmo com o valor de `proposed`, a velocidade passa a ser absoluta. Remova o campo para manter os sinalizadores relativos habituais. Opcional. |

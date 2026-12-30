@@ -1873,7 +1873,7 @@ A mob touched a block that can affect it. Cancel to skip this block's effect on 
 
 ## portal_exit
 
-Fires once for the root traveler after `portal_use` and any `player_teleport` edits. The landing and motion are known, but the trip can still fail. A filter selects the traveler. You need `world_write` to set or clear `velocity` and to cancel or uncancel the event. Cancellation discards the motion edits and lets the trip proceed.
+Fires once for the root traveler after `portal_use` and any `player_teleport` edits. The landing and motion are known, but the trip can still fail. A filter selects the traveler. You need `world_write` to set or clear `velocity`. The event can't be cancelled. Cancel `portal_use` to stop a trip.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1881,11 +1881,11 @@ Fires once for the root traveler after `portal_use` and any `player_teleport` ed
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
-| `entity` | [`handle:entity`](README.md#handles) | no | The traveler in the source world. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The traveler in the source world. For anything but a player, read it with `entity_snapshot`. Its NBT can't be read here, and on the way to another world the other calls return `stale_handle`. |
 | `from` | [`handle:world`](README.md#handles) | no | The world the traveler leaves. |
 | `to` | [`handle:world`](README.md#handles) | no | The destination world after any edits. |
 | `portal` | `str` | no | The original route, `nether`, `end` or `gateway`. |
 | `destination` | `vec3` | no | The final landing coordinates in `to`. |
 | `before` | `vec3` | no | The movement used to calculate the exit. For a player this is the last movement known to the server. A vehicle can use its driver's movement. It can differ from the stored velocity. |
-| `proposed` | `vec3` | no | The default absolute velocity after the portal turns or resets the movement, in blocks per tick. |
+| `proposed` | `vec3` | no | The default absolute velocity after the portal turns or resets the movement, in blocks per tick. It can be past what `velocity` accepts. |
 | `velocity` | `vec3` | yes | An absolute velocity for this trip, initially absent. Each component must be finite and between -10 and 10 blocks per tick, inclusive. Even a value equal to `proposed` makes the motion absolute. Clear it to keep the usual relative flags. Optional. |

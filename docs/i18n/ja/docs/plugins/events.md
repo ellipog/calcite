@@ -187,7 +187,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | --- | --- | --- |
 | `event_subscribe` | 読み込み時に、ある優先度でイベントを購読します。`@on` がこれを呼び出します。 | [別の権限も必要なイベント](#events-that-need-another-capability)で、プラグインにその権限がなければ `missing_capability`、同じ優先度での 2 回目の購読は `conflict`、プラグイン自身のイベントは `denied`、誰も定義していないプラグインのイベントは `not_found`、このサーバーにない組み込みイベントと `Observe` を超える優先度は `bad_argument`、読み込み後は `wrong_phase`。 |
 | `event_subscribe_filtered` | 読み込み時に、[フィルター](#entity-filters)を通るエンティティについてだけイベントを購読します。`filter` があると `@on` がこれを呼び出します。 | `event_subscribe` と同じ。加えて、フィルターを使えないイベントは `bad_argument`、プラグインのものでないフィルターは `bad_handle` または `stale_handle`。 |
-| `event_cancel` | 現在のイベントをキャンセル、またはキャンセルを取り消します。 | `Observe` ハンドラー内、キャンセルできないイベントの場合、`"player_break_check"` や `"block_break_check"` の拒否を取り消そうとした場合は `denied`、イベントハンドラーの外では `wrong_phase`。`world_write` なしで `portal_exit` をキャンセルしたりキャンセルを解除したりすると `missing_capability` が返ります。 |
+| `event_cancel` | 現在のイベントをキャンセル、またはキャンセルを取り消します。 | `Observe` ハンドラー内、キャンセルできないイベントの場合、`"player_break_check"` や `"block_break_check"` の拒否を取り消そうとした場合は `denied`、イベントハンドラーの外では `wrong_phase`。 |
 | `event_cancelled` | 現在のイベントがこの時点でキャンセルされているかどうか。 | イベントハンドラーの外では `wrong_phase`。 |
 | `event_flags` | ハンドラーが現在のイベントに対してできることを `EVENT_FLAG_` のビットで返す。キャンセルできるか、フィールドを変更できるか、この時点でキャンセルされているか。 | イベントハンドラーの外では `wrong_phase`。 |
 | `event_set_field` | 現在のイベントの変更可能なフィールドを 1 つ、NBT で変更します。空のバイト列を渡すと、省略可能なフィールドを省きます。 | イベントにないフィールドは `not_found`、変更可能でないフィールドやもう変更できないフィールド、`Observe` ハンドラー内では `denied`、型の違う値や範囲外の値、未知のアイテムなど無効なアイテムや保存できないアイテムは `bad_argument`、`console` なしでコンソールの `"command_preprocess"` または `"player_sign_command"` のコマンドを変更しようとした場合は `missing_capability`。`world_write` なしで `portal_exit` の `velocity` を設定または削除すると `missing_capability` が返ります。 |
@@ -735,7 +735,7 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 | `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | はい | `entity`, `target`*? |
 | `"portal_use"` | はい | `entity`, `from`, `to`, `entry`, `gateway_exact`?, `gateway_link`?, `gateway_destination`*? |
-| `"portal_exit"` | はい | `entity`, `from`, `to`, `portal`, `destination`, `before`, `proposed`, `velocity`*? |
+| `"portal_exit"` | いいえ | `entity`, `from`, `to`, `portal`, `destination`, `before`, `proposed`, `velocity`*? |
 
 次のプラグインバリアで `"entity_target"` はモブのターン中の最初の変更前のターゲットと現在のターゲットを比較します。同じなら発火しません。キャンセルすると以前のターゲットがまだ有効なら復元し、無効ならターゲットを解除します。すでに行った攻撃は取り消せません。
 
@@ -832,9 +832,9 @@ API 1.125 以降、エンドゲートウェイを通る移動にはフィール�
 
 API 1.141 以降、ネザーポータル、エンドポータル、エンドゲートウェイを通る主体のエンティティに対して `"portal_exit"` が一度だけ発生します。`"portal_use"` と `"player_teleport"` での変更を終え、着地点と速度が決まってから適用するまでの間です。移動はまだ失敗することがあります。同乗者、後を追うエンティティ、観戦中のプレイヤーには個別に発生しません。コマンドによる移動や、後からエンダーパールの持ち主がテレポートするときにも発生しません。
 
-`entity` は `from` にいる移動主体で、フィルターはこれを選びます。`portal` は元の経路（`nether`、`end`、`gateway`）を保ちます。`to` と `destination` は最終的なワールドと着地点の座標です。`before` は計算に使う移動量です。プレイヤーではサーバーが最後に把握した移動量を使い、乗り物では操縦者の移動量を使う場合があります。保存された速度と異なることがあります。`proposed` は通常の向きの変更やリセットを経た後の絶対速度です。
+`entity` は `from` にいる移動主体で、フィルターはこれを選びます。プレイヤー以外は `entity_snapshot` で読みます。ここでは NBT を読めず、別のワールドへ移動するときは、ほかの呼び出しが `stale_handle` を返します。エンティティ自体を読んだり変更したりするには `portal_use` を使います。乗っているものはまだ `from` にいます。`portal` は元の経路（`nether`、`end`、`gateway`）を保ちます。`to` と `destination` は最終的なワールドと着地点の座標です。`before` は計算に使う移動量です。プレイヤーではサーバーが最後に把握した移動量を使い、乗り物では操縦者の移動量を使う場合があります。保存された速度と異なることがあります。`proposed` は通常の向きの変更やリセットを経た後の絶対速度です。`velocity` に設定できる範囲を超えることがあります。
 
-`world_write` があれば今回の `velocity` を設定できます。各成分は 1 ティックあたり -10 から 10 ブロックまでの有限値で、両端を含みます。最初はこのフィールドがありません。`proposed` と同じ値でも、設定すれば絶対速度になります。フィールドを削除するか、イベントがキャンセルされたまま終わると、サーバーとクライアントは相対フラグを含む通常の動きを保ちます。最終的にキャンセルされると速度の変更はすべて破棄されます。出口を作る前に移動を止めるには `portal_use` をキャンセルします。速度の指定が効くのは移動の瞬間だけです。静止する必要のあるエンティティは静止したままで、その後は物理演算で速度が変わることがあります。
+`world_write` があれば今回の `velocity` を設定できます。各成分は 1 ティックあたり -10 から 10 ブロックまでの有限値で、両端を含みます。最初はこのフィールドがありません。`proposed` と同じ値でも、設定すれば絶対速度になります。フィールドを削除すると、サーバーとクライアントは相対フラグを含む通常の動きを保ちます。このイベントはキャンセルできません。出口を作る前に移動を止めるには `portal_use` をキャンセルします。速度の指定が効くのは移動の瞬間だけです。静止する必要のあるエンティティは静止したままで、その後は物理演算で速度が変わることがあります。
 
 命中、ダメージ、回復、エンティティの移動のイベントは、サーバーのスレッドで 1 つずつ発火します。同じリージョンの中では、エンティティのティック順に発火します。リージョン間の順序には依存しないでください。
 

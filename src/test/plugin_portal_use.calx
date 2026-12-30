@@ -22,7 +22,7 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 import world.pos.{BlockPos}
 
 const ARCHWAY: str = #"
-import calcite.{AbiError, BlockPos, Entity, EntitySnapshot, LOG_LEVEL_INFO, Location, Player, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, TELEPORT_CAUSE_PORTAL, Vec3, World}
+import calcite.{AbiError, BlockBox, BlockPos, Entity, EntitySnapshot, LOG_LEVEL_INFO, Location, Player, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, TELEPORT_CAUSE_PORTAL, Vec3, World}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event}
 import std.nbt.{Tag}
@@ -162,22 +162,36 @@ pub fn leaving(ctx: RegionCtx, e: Event) ! AbiError {
     let destination = e.get<Vec3>("destination")!
     let before = e.get<Vec3>("before")!
     let proposed = e.get<Vec3>("proposed")!
-    assert(not e.fields.contains("velocity") and not (try ctx.event_cancelled()))
+    assert(not e.fields.contains("velocity"))
     assert(destination.x.is_finite() and destination.y.is_finite() and destination.z.is_finite())
-    if at.flags & 128 != 0 { return }
+    var trip = e.copy()
+    if at.flags & 128 != 0 {
+        if portal == "nether" and at.z == 0.5 { try trip.set(ctx, "velocity", lift()) }
+        return
+    }
 
     let kind = try ctx.id_name(RegistryEntry { raw: at.kind })
-    var trip = e.copy()
     if portal == "nether" and kind == "minecraft:pig" {
+        // The pig has left the world it comes from, but what rides it hasn't.
+        let err(gone) = ctx.entity_nbt_read(e.entity("entity")!) else fail AbiError { code: -1 }
+        assert(gone.code == STATUS_STALE_HANDLE)
+        let about = BlockBox { min_x: 0, min_y: 62, min_z: -2, max_x: 3, max_y: 68, max_z: 3 }
+        var riding = 0
+        for near in try ctx.entities_in_box(World { raw: e.get<u64>("from")! }, about) {
+            if (try ctx.id_name(RegistryEntry { raw: near.kind })) == "minecraft:chicken" { riding += 1 }
+        }
+        assert(riding == 1, "{riding} chickens")
         try ctx.block_set(World { raw: e.get<u64>("from")! }, BlockPos { x: 8, y: 69, z: 5 }, try ctx.block_state_resolve("minecraft:emerald_block"), 3u32)
     }
     if portal == "gateway" and destination.x == 7.25 {
         assert(destination == Vec3 { x: 7.25, y: 204.0, z: 0.75 })
         assert(proposed == before)
         if kind == "minecraft:pig" {
-            // Cancelling this edit still lets the pig and its passenger through.
+            // The trip can't be cancelled any more. Both ends of the range are fine.
+            let err(late) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
+            assert(late.code == STATUS_DENIED)
             try trip.set(ctx, "velocity", Vec3 { x: -10.0, y: 10.0 })
-            try Event.cancel(ctx, true)
+            try trip.unset(ctx, "velocity")
         } else if kind == "minecraft:small_fireball" {
             assert(before.z < 0.0)
             try trip.set(ctx, "velocity", Vec3 { x: 10.0 })
@@ -205,11 +219,6 @@ pub fn leaving(ctx: RegionCtx, e: Event) ! AbiError {
     let err(fixed) = trip.set(ctx, "proposed", lift()) else fail AbiError { code: -1 }
     assert(fixed.code == STATUS_DENIED)
     try trip.set(ctx, "velocity", lift())
-    if portal == "end" {
-        try Event.cancel(ctx, true)
-        assert(try ctx.event_cancelled())
-        try Event.cancel(ctx, false)
-    }
     for v in [f64.NAN, f64.INFINITY, -10.01, 10.01] {
         let err(bad) = trip.set(ctx, "velocity", Vec3 { z: v }) else fail AbiError { code: -1 }
         assert(bad.code == STATUS_BAD_ARGUMENT)
@@ -229,12 +238,11 @@ pub fn landing(ctx: RegionCtx, e: Event) ! AbiError {
         return
     }
     let selected = e.get<Vec3>("velocity")
-    let cancelled = try ctx.event_cancelled()
     var trip = e.copy()
     let err(fixed) = trip.unset(ctx, "velocity") else fail AbiError { code: -1 }
     assert(fixed.code == STATUS_DENIED)
-    if not cancelled and selected != none { assert(selected == some(lift())) }
-    let choice = if cancelled { "cancelled" } else if selected != none { "edited" } else { "normal" }
+    if selected != none { assert(selected == some(lift())) }
+    let choice = if selected != none { "edited" } else { "normal" }
     try ctx.log(LOG_LEVEL_INFO, "exit {traveler(e, at)}")
     try ctx.log(LOG_LEVEL_INFO, "{portal} {choice}")
 }
@@ -442,7 +450,7 @@ fn redirected(rig: mut Rig, trace: mut List<String>) {
     rig.console("{here} setblock 3 200 0 minecraft:end_gateway\{Age:1000L\}")
     rig.console("{here} summon pig 3.5 200 0.5 \{{STILL},Passengers:[\{id:\"minecraft:chicken\",{STILL}\}]\}")
     rig.tick_n(5)
-    expect(mut rig, mut trace, "pig the_end to the_end false, gateway cancelled")
+    expect(mut rig, mut trace, "pig the_end to the_end false, gateway normal")
     passes(mut rig, "in minecraft:the_end positioned 7.25 204 0.75 if entity @e[type=pig,distance=..0.01]")
     passes(mut rig, "in minecraft:the_end positioned 7.25 204 0.75 if entity @e[type=chicken,distance=..2]")
     cleared(mut rig)
@@ -637,8 +645,19 @@ fn scene(rig: mut Rig) -> List<String> {
     expect(mut rig, mut trace, "")
     rig.console("gamerule allow_entering_nether_using_portals true")
     aside(mut rig, mut trace, steve)
+    rig.clients[steve].play_bytes = some([])
     put(mut rig, steve, "overworld", "1.5 64 0.5", 3)
     expect(mut rig, mut trace, "overworld to the_nether false, in the_nether")
+    var arrivals = 0
+    for (id, bytes) in rig.clients[steve].play_bytes.take()! {
+        if id != ClientboundPlayerPosition.id(State.Play) { continue }
+        var r = Reader.new(bytes.copy())
+        let p = ClientboundPlayerPosition.read(mut r)!
+        if (p.delta_x, p.delta_y, p.delta_z) == (0.0, 0.0, 0.0) { continue }
+        assert(p.relatives == 24 and (p.delta_x, p.delta_y, p.delta_z) == (-0.25, 0.5, 0.125), "{p}")
+        arrivals += 1
+    }
+    assert(arrivals == 1, "{arrivals} arrivals with a chosen velocity")
     passes(mut rig, "in minecraft:the_nether if block 0 64 0 minecraft:nether_portal")
     aside(mut rig, mut trace, steve)
 
