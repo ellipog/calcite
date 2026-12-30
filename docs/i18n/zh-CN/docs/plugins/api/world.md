@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | 可选的 NBT 复合标签，最多 1024 字节。`Health`、`Age` 和 `PickupDelay` 使用短整型，`Owner` 和 `Thrower` 使用 UUID。默认拾取延迟为十刻。 |
 
 结果： [`handle:entity`](README.md#handles). 预留的实体。如果生成请求随后被拒绝，此句柄可能会失效。
+
+## world_set_biome_remap
+
+只在数据包中替换群系 ID，让玩家在所选世界看到别的群系。该表在刻屏障处生效，并通过 `chunks_biomes` 发送给拥有该世界区块的玩家。所有映射对同时生效，因此可以互换两个群系；同一个 `from_id` 出现多次时，以最后一个为准。每个世界只有一张表：新表会取代旧表，包括其他插件的表，对方不会收到通知，其表也不会恢复。保存的区块不会改变，所属插件卸载或禁用时该表自动清除。传入空缓冲区或不改变任何群系的缓冲区，会清除本插件的表。每次更改都会向该世界的每名玩家发送其所有区块的群系，因此不要每刻都更改。距离玩家超过 33 个区块的区块可能保留发送时的群系，直到再次发送。当 `pairs` 超过 65,536 字节、长度不是 8 字节的倍数或包含越界的群系 ID 时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `pairs` | `bytes` | 打包的小端 `[u32 from_id, u32 to_id]` 运行时群系 ID 对，最多 8,192 对。ID 是 `id_resolve` 所返回句柄的低 32 位。 |
+
+成功时返回 0。
+
+## world_clear_biome_remap
+
+在刻屏障处清除本插件用 `world_set_biome_remap` 为所选世界设置的群系表，并向拥有该世界区块的玩家重新发送真实群系。其他插件的表保持不变。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+成功时返回 0。

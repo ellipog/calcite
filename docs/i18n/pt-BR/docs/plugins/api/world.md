@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | Um composto NBT opcional de até 1024 bytes. Aceita `Health`, `Age` e `PickupDelay` como inteiros curtos e `Owner` e `Thrower` como UUIDs. O tempo de espera padrão para a coleta é de dez ticks. |
 
 Resultado: [`handle:entity`](README.md#handles). A entidade reservada. Se a criação for recusada depois, o handle poderá ficar inválido.
+
+## world_set_biome_remap
+
+Mostra aos jogadores outros biomas no mundo selecionado, trocando os IDs de bioma somente nos pacotes. A tabela vale a partir da barreira de tick e é enviada com `chunks_biomes` aos jogadores que têm chunks lá. Todos os pares valem ao mesmo tempo, então dá para trocar dois biomas entre si. Se um `from_id` aparece mais de uma vez, vale o último. Cada mundo tem uma só tabela: uma nova substitui a anterior, mesmo a de outro plugin, que não é avisado e não recebe a sua de volta. Os chunks salvos nunca mudam, e a tabela é removida quando o plugin dono é descarregado ou desativado. Um buffer vazio, ou um que não muda nada, remove a tabela deste plugin. Cada mudança envia a cada jogador de lá os biomas de todos os seus chunks, então não faça isso a cada tick. Chunks a mais de 33 chunks do jogador podem manter os biomas com que foram enviados até serem enviados de novo. Retorna `bad_argument` quando `pairs` passa de 65.536 bytes, não é múltiplo de 8 bytes ou contém um ID de bioma fora do intervalo.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+| `pairs` | `bytes` | Pares little-endian empacotados `[u32 from_id, u32 to_id]` de IDs de bioma em tempo de execução, no máximo 8.192. Um ID são os 32 bits baixos do handle que `id_resolve` retorna. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_clear_biome_remap
+
+Remove na barreira de tick a tabela de biomas que este plugin definiu com `world_set_biome_remap` no mundo selecionado e envia de novo os biomas reais aos jogadores que têm chunks lá. A tabela de outro plugin permanece.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+
+Retorna 0 se a operação for bem-sucedida.

@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | Ein optionaler NBT-Verbund mit höchstens 1024 Byte. `Health`, `Age` und `PickupDelay` sind kurze Ganzzahlen, `Owner` und `Thrower` sind UUIDs. Die Wartezeit vor dem Aufheben beträgt standardmäßig zehn Ticks. |
 
 Ergebnis: [`handle:entity`](README.md#handles). Die reservierte Entität. Wird das Erzeugen später abgelehnt, kann das Handle ungültig werden.
+
+## world_set_biome_remap
+
+Zeigt Spielern in der gewählten Welt andere Biome, indem Biom-IDs nur in den Paketen ersetzt werden. Die Tabelle gilt ab der Tick-Barriere und wird mit `chunks_biomes` an Spieler gesendet, die dort Chunks haben. Alle Paare gelten gleichzeitig, sodass sich zwei Biome vertauschen lassen. Steht eine `from_id` mehrmals darin, zählt die letzte. Eine Welt hat nur eine Tabelle: Eine neue ersetzt die alte, auch die eines anderen Plugins, das davon nichts erfährt und dessen Tabelle nicht zurückkommt. Gespeicherte Chunks ändern sich nie, und die Tabelle verschwindet, wenn ihr Plugin entladen oder deaktiviert wird. Ein leerer Puffer oder einer, der nichts ändert, löscht die Tabelle dieses Plugins. Jede Änderung sendet jedem Spieler dort die Biome aller seiner Chunks, also nicht in jedem Tick ändern. Chunks, die mehr als 33 Chunks vom Spieler entfernt sind, können ihre bisherigen Biome behalten, bis sie erneut gesendet werden. Gibt `bad_argument` zurück, wenn `pairs` länger als 65.536 Bytes ist, kein Vielfaches von 8 Bytes ist oder eine ungültige Biom-ID enthält.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+| `pairs` | `bytes` | Gepackte Little-Endian-Paare `[u32 from_id, u32 to_id]` von Laufzeit-Biom-IDs, höchstens 8.192. Eine ID sind die unteren 32 Bit des Handles aus `id_resolve`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## world_clear_biome_remap
+
+Löscht an der Tick-Barriere die Biom-Tabelle, die dieses Plugin mit `world_set_biome_remap` für die gewählte Welt gesetzt hat, und sendet Spielern mit Chunks dort wieder die echten Biome. Die Tabelle eines anderen Plugins bleibt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+
+Gibt bei Erfolg 0 zurück.

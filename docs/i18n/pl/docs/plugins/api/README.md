@@ -7,7 +7,7 @@ description: Zasady działania API wtyczek Calcite, w tym konwencja wywołań, w
 
 Wygenerowano za pomocą tools/gen_plugin_abi.calx na podstawie plugins/api/v1/calcite_v1.toml. Nie edytuj.
 
-Wersja 1.177 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Wersja 1.178 na podstawie [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Opis projektu znajduje się w [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Stabilny, płaski interfejs ABI między Calcite a wtyczkami. Wtyczki natywne korzystają z niego przez tablicę funkcji hosta przekazaną do `calcite_v1_bind`. Wtyczki WASM importują te same funkcje z modułu `calcite_v1`. Argumentami są wyłącznie proste wartości języka C i WASM: liczby całkowite i zmiennoprzecinkowe, 64-bitowe uchwyty, token kontekstu oraz pary złożone ze wskaźnika do pamięci własnej wtyczki i długości danych.
 
@@ -211,7 +211,7 @@ Jeśli plik `plugin.wasm` importuje jedną z tych funkcji `calcite_v1`, wtyczka 
 | `player_admin` | `player_set_game_mode`, `player_kick`, `player_transfer`, `player_set_abilities`, `player_reconfigure`, `player_change_server` |
 | `persistence` | `data_read`, `data_write`, `data_remove`, `player_data_read`, `player_data_write` |
 | `messaging` | `event_define`, `event_fire`, `message_send_plugin`, `service_export`, `service_lookup`, `service_call`, `server_plugins`, `plugin_services`, `plugin_description` |
-| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive`, `player_set_suffix`, `pause_dialog_set`, `dialog_show` |
+| `virtual` | `inventory_open_virtual`, `virtual_create`, `virtual_update`, `virtual_show`, `virtual_hide`, `virtual_destroy`, `player_set_prefix`, `player_set_prefix_layer`, `player_open_book`, `inventory_track_virtual`, `inventory_edit_virtual`, `inventory_close_virtual`, `inventory_set_virtual_title`, `player_set_skin`, `player_reset_skin`, `inventory_set_virtual_interactive`, `player_set_suffix`, `pause_dialog_set`, `dialog_show`, `world_set_biome_remap`, `world_clear_biome_remap` |
 | `files` | `async_file` |
 | `sqlite` | `async_sql` |
 | `registries` | `registry_register`, `block_states_register`, `recipe_register`, `data_pack_file`, `loot_table_add` |

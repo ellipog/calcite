@@ -201,6 +201,8 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_difficulty(world, difficulty)` | 0 はピースフル、1 はイージー、2 はノーマル、3 はハード。 | ほかの数値は `bad_argument`。 |
 | `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。以後そのワールドは独自の時刻を持ち、そこで実行した `/time` もその時刻を動かします。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 は晴れ、1 は雨、2 は雷雨で、指定した時間だけ続きます。`"weather_change"` を発火します。 | ほかの数値と、1 未満の時間は `bad_argument`。天候のないワールドは `unsupported`。 |
+| `world_set_biome_remap(world, pairs)` | API 1.178 以降、保存されたチャンクを変更せずに、プレイヤーに別のバイオームを見せます。`pairs` はリトルエンディアンの `u32` のペア（バイオームのIDと、代わりに見せるID）で、最大 65,536 バイトです。新しい表は、別のプラグインのものも含めてワールドの前の表を置き換えます。`world_write` ではなく `virtual` が必要です。 | 長さが正しくない場合、バイト数が多すぎる場合、IDが範囲外の場合は `bad_argument`。 |
+| `world_clear_biome_remap(world)` | API 1.178 以降、このプラグインが表を設定していた場合に本来のバイオームへ戻します。`world_write` ではなく `virtual` が必要です。 | |
 
 ### 奈落のダメージ {#void-damage}
 

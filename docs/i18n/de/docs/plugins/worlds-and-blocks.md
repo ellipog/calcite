@@ -201,6 +201,8 @@ Die folgenden Funktionen ändern die Einstellungen einer beliebigen geladenen We
 | `world_set_difficulty(world, difficulty)` | Wählt den Schwierigkeitsgrad (0 friedlich, 1 einfach, 2 normal, 3 schwer). | `bad_argument` für andere Werte. |
 | `world_set_time(world, ticks)` | Stellt die Standarduhr der Welt. Ab dann hat die Welt eine eigene Zeit, die du auch mit `/time` in dieser Welt ändern kannst. | `bad_argument` bei negativer Tickzahl. `unsupported` für eine Welt ohne Uhr. |
 | `world_set_weather(world, weather, ticks)` | Stellt das Wetter für die angegebene Dauer ein (0 klar, 1 Regen, 2 Gewitter). Löst `"weather_change"` aus. | `bad_argument` für andere Werte oder eine Dauer unter einem Tick. `unsupported` für eine Welt ohne Wetter. |
+| `world_set_biome_remap(world, pairs)` | Seit API 1.178: Zeigt Spielern andere Biome, ohne gespeicherte Chunks zu ändern. `pairs` enthält Little-Endian-`u32`-Paare, die ID eines Bioms und die, die stattdessen gezeigt wird, höchstens 65.536 Bytes. Eine neue Tabelle ersetzt die alte der Welt, auch die eines anderen Plugins. Benötigt `virtual`, nicht `world_write`. | `bad_argument` bei falscher Länge, zu vielen Bytes oder einer ID außerhalb des Bereichs. |
+| `world_clear_biome_remap(world)` | Seit API 1.178: Zeigt wieder die echten Biome, wenn dieses Plugin die Tabelle gesetzt hat. Benötigt `virtual`, nicht `world_write`. | |
 
 ### Schaden durch die Leere {#void-damage}
 

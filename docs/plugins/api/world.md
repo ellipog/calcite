@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | An optional NBT compound of up to 1024 bytes. Accepts `Health`, `Age` and `PickupDelay` as shorts and `Owner` and `Thrower` as UUIDs. The pickup delay defaults to ten ticks. |
 
 Result: [`handle:entity`](README.md#handles). The reserved entity. A later refusal can leave this handle stale.
+
+## world_set_biome_remap
+
+Shows players other biomes in the selected world by replacing biome IDs in packets only. The table applies from the tick barrier and is sent with `chunks_biomes` to players who have chunks there. All pairs apply at once, so two biomes can be swapped. Where a `from_id` is given more than once, the last one counts. A world has one table: a new one replaces the old one, even another plugin's, which isn't told and doesn't get its table back. Saved chunks never change, and the table goes when its plugin unloads or is disabled. An empty buffer, or one that changes nothing, clears this plugin's table. Each change sends every player there the biomes of all the chunks they have, so don't make one every tick. Chunks more than 33 chunks from the player can keep the biomes they were sent with until they are sent again. Returns `bad_argument` when `pairs` is over 65,536 bytes, isn't a multiple of 8 bytes or names an out-of-range biome ID.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `pairs` | `bytes` | Packed little-endian `[u32 from_id, u32 to_id]` pairs of runtime biome IDs, at most 8,192. An ID is the low 32 bits of the handle from `id_resolve`. |
+
+Returns 0 on success.
+
+## world_clear_biome_remap
+
+Clears the biome table this plugin set with `world_set_biome_remap` on the selected world at the tick barrier, and sends the real biomes to players who have chunks there. Another plugin's table stays.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | version-resilient |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Returns 0 on success.

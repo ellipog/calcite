@@ -201,6 +201,8 @@ As chamadas que os mudam rodam na instância global em qualquer mundo carregado,
 | `world_set_difficulty(world, difficulty)` | 0 pacífica, 1 fácil, 2 normal ou 3 difícil. | `bad_argument` para outro número. |
 | `world_set_time(world, ticks)` | Define o relógio padrão do mundo. A partir daí o mundo tem um horário próprio, que `/time` executado nele também muda. | `bad_argument` para ticks negativos. `unsupported` para um mundo sem relógio. |
 | `world_set_weather(world, weather, ticks)` | 0 limpo, 1 chuva ou 2 tempestade, por esse tempo. Dispara `"weather_change"`. | `bad_argument` para outro número ou uma duração abaixo de 1. `unsupported` para um mundo sem clima. |
+| `world_set_biome_remap(world, pairs)` | Desde a API 1.178, mostra aos jogadores outros biomas sem mudar os chunks salvos. `pairs` contém pares `u32` little-endian, o ID de um bioma e o que aparece no lugar dele, até 65.536 bytes. Uma tabela nova substitui a anterior do mundo, mesmo a de outro plugin. Precisa de `virtual`, não de `world_write`. | `bad_argument` para um tamanho errado, bytes demais ou um ID fora do intervalo. |
+| `world_clear_biome_remap(world)` | Desde a API 1.178, traz de volta os biomas reais se foi este plugin que definiu a tabela. Precisa de `virtual`, não de `world_write`. | |
 
 ### Dano do vazio {#void-damage}
 

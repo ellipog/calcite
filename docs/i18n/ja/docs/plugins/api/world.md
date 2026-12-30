@@ -921,3 +921,40 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | 省略可能な NBT コンパウンド。最大 1024 バイトです。`Health`、`Age`、`PickupDelay` は short 型、`Owner` と `Thrower` は UUID で指定します。拾えるまでの待ち時間は既定で十ティックです。 |
 
 結果: [`handle:entity`](README.md#handles). 予約したエンティティです。後で出現が拒否されると、このハンドルは無効になることがあります。
+
+## world_set_biome_remap
+
+選択したワールドで、パケット内のバイオームIDだけを置き換え、プレイヤーに別のバイオームを見せます。表はティックバリアで適用され、そこのチャンクを持つプレイヤーに `chunks_biomes` で送信されます。すべてのペアは同時に適用されるため、2つのバイオームを入れ替えられます。同じ `from_id` が複数ある場合は最後のものが有効です。表はワールドごとに1つだけです。新しい表は、別のプラグインのものも含めて前の表を置き換えます。置き換えられたプラグインには通知されず、その表は戻りません。保存されたチャンクは変更されず、表は所有プラグインのアンロードまたは無効化時に解除されます。空のバッファ、または何も変えないバッファは、このプラグインの表を解除します。変更のたびに、そこにいる各プレイヤーへ持っているすべてのチャンクのバイオームを送信するため、毎ティック変更しないでください。プレイヤーから33チャンクより遠いチャンクは、再送されるまで以前のバイオームのままになることがあります。`pairs` が 65,536 バイトを超える場合、8 バイトの倍数でない場合、範囲外のバイオームIDを含む場合は `bad_argument` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールド。 |
+| `pairs` | `bytes` | ランタイムバイオームIDのリトルエンディアン `[u32 from_id, u32 to_id]` ペア列。最大 8,192 ペアです。IDは `id_resolve` が返すハンドルの下位 32 ビットです。 |
+
+成功時は 0 を返します。
+
+## world_clear_biome_remap
+
+このプラグインが `world_set_biome_remap` で選択したワールドに設定したバイオームの表をティックバリアで解除し、そこのチャンクを持つプレイヤーに本来のバイオームを送り直します。別のプラグインの表は残ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 読み込み済みのワールド。 |
+
+成功時は 0 を返します。
