@@ -1948,3 +1948,22 @@ Resultado para la instancia del plugin que hizo la consulta. Requiere `net_http`
 | `cached` | `bool` | no | Acierto en la caché de perfiles compartida y de tamaño limitado, incluso si la respuesta guardada era negativa. |
 | `status` | `i32` | no | `ok` si hay un perfil, `not_found` si ninguna cuenta coincide o si no está en la caché al consultar solo la caché, `io_error` si los servicios de cuentas fallaron o están en pausa tras varios fallos, `budget_exceeded` si el perfil es demasiado grande. |
 | `profile` | `nbt` | no | UUID, nombre y propiedades con firmas opcionales. El servidor puede agrupar las propiedades por nombre al preparar el evento. Opcional. |
+
+## portal_exit
+
+Se dispara una vez para la entidad que atraviesa el portal cuando ya se conocen el destino y la velocidad, tras `portal_use` y los cambios de `player_teleport`. El filtro selecciona esa entidad. El viaje aún puede fallar. Para fijar o borrar `velocity` hace falta `world_write`. El evento no se puede cancelar. Cancela `portal_use` para detener un viaje.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad que viaja, en el mundo de origen. Si no es un jugador, léela con `entity_snapshot`. Aquí no se puede leer su NBT y, de camino a otro mundo, las demás llamadas devuelven `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | no | El mundo del que sale. |
+| `to` | [`handle:world`](README.md#handles) | no | El mundo de destino tras los cambios. |
+| `portal` | `str` | no | La ruta original, `nether`, `end` o `gateway`. |
+| `destination` | `vec3` | no | Las coordenadas finales de llegada en `to`. |
+| `before` | `vec3` | no | El movimiento que se usa en el cálculo. Para un jugador es el último que conoce el servidor. Un vehículo puede usar el de quien lo conduce. Puede diferir de la velocidad guardada. |
+| `proposed` | `vec3` | no | La velocidad absoluta predeterminada tras el giro o el reinicio de la velocidad, en bloques por tick. Puede superar lo que admite `velocity`. |
+| `velocity` | `vec3` | sí | Velocidad absoluta para este viaje. Al principio se omite. Cada componente debe ser finito y estar entre -10 y 10 bloques por tick, ambos incluidos. Incluso si se fija el valor de `proposed`, la velocidad pasa a ser absoluta. Borra el campo para conservar los indicadores relativos habituales. Opcional. |

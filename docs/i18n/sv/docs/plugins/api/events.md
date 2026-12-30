@@ -1948,3 +1948,22 @@ Resultatet skickas till den instans av pluginen som frågade. Kräver `net_http`
 | `cached` | `bool` | nej | Träff i den delade profilcachen med begränsat utrymme. Även sparade negativa svar räknas. |
 | `status` | `i32` | nej | `ok` för en profil, `not_found` om inget konto stämmer eller ett uppslag enbart i cachen inte hittar något, `io_error` om kontotjänsterna misslyckades eller har paus efter fel, `budget_exceeded` om profilen är för stor. |
 | `profile` | `nbt` | nej | UUID, namn och egenskaper med eventuella signaturer. Servern kan gruppera egenskaperna efter namn när händelsen skapas. Valfritt. |
+
+## portal_exit
+
+Utlöses en gång för entiteten som går genom portalen när landningsplatsen och hastigheten är kända, efter `portal_use` och eventuella ändringar i `player_teleport`. Filtret väljer den entiteten. Resan kan fortfarande misslyckas. Det krävs `world_write` för att ange eller ta bort `velocity`. Händelsen kan inte avbrytas. Avbryt `portal_use` för att stoppa en resa.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som reser, i världen den ger sig av från. Allt utom spelare läser du med `entity_snapshot`. Dess NBT kan inte läsas här, och på väg till en annan värld ger de andra anropen `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
+| `to` | [`handle:world`](README.md#handles) | nej | Målvärlden efter eventuella ändringar. |
+| `portal` | `str` | nej | Den ursprungliga vägen, `nether`, `end` eller `gateway`. |
+| `destination` | `vec3` | nej | De slutliga koordinaterna för landningen i `to`. |
+| `before` | `vec3` | nej | Rörelsen som används i beräkningen. För en spelare är det den senaste rörelse som servern känner till. Ett fordon kan använda förarens rörelse. Den kan skilja sig från den lagrade hastigheten. |
+| `proposed` | `vec3` | nej | Den vanliga absoluta hastigheten efter en eventuell vridning eller nollställning, i block per tick. Den kan ligga utanför det `velocity` godtar. |
+| `velocity` | `vec3` | ja | Absolut hastighet för den här resan. Fältet saknas från början. Varje komponent måste vara ett ändligt tal från och med -10 till och med 10 block per tick. Även värdet i `proposed` ger absolut hastighet när du anger det. Ta bort fältet för att behålla de vanliga relativa flaggorna. Valfritt. |

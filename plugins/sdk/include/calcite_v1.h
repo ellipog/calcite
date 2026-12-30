@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 163u
-#define CALCITE_V1_ABI_VERSION 0x100a3u
+#define CALCITE_V1_ABI_MINOR 164u
+#define CALCITE_V1_ABI_VERSION 0x100a4u
 #define CALCITE_V1_FN_COUNT 570u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -887,6 +887,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_SERVICE_CHANGE 119u
 #define CALCITE_V1_EVENT_TERRAIN_RESULT 120u
 #define CALCITE_V1_EVENT_PLAYER_PROFILE_RESULT 121u
+#define CALCITE_V1_EVENT_PORTAL_EXIT 122u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -4928,10 +4929,10 @@ CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx
 /* Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called
  * for the others. It works for `entity_death`, `entity_land`, `mob_block_contact`,
  * `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`,
- * `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` and
- * `portal_use`, and returns `bad_argument` for other events. For both projectile events the filter
- * looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each
- * priority, with a filter or without: a second time returns `conflict`. (ID 439)
+ * `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use`
+ * and `portal_exit`, and returns `bad_argument` for other events. For both projectile events the
+ * filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at
+ * each priority, with a filter or without: a second time returns `conflict`. (ID 439)
  */
 CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
 /* Whether an entity, a player or not, passes a filter. (ID 440) */

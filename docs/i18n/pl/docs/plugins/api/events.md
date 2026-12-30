@@ -1948,3 +1948,22 @@ Wynik dla instancji wtyczki, która wysłała zapytanie. Wymaga `net_http`. Prze
 | `cached` | `bool` | nie | Trafienie we wspólnej pamięci podręcznej profili o ograniczonej pojemności. Dotyczy też zapisanych odpowiedzi negatywnych. |
 | `status` | `i32` | nie | `ok` po znalezieniu profilu, `not_found`, gdy żadne konto nie pasuje lub zapytanie tylko do pamięci podręcznej nic nie znalazło, `io_error`, gdy usługi kont zawiodły lub mają przerwę po błędach, `budget_exceeded` przy zbyt dużym profilu. |
 | `profile` | `nbt` | nie | UUID, nazwa i właściwości z opcjonalnymi podpisami. Serwer może grupować właściwości według nazwy podczas tworzenia zdarzenia. Opcjonalne. |
+
+## portal_exit
+
+Zdarzenie występuje raz dla bytu przechodzącego przez portal, gdy znane są już miejsce lądowania i prędkość, po `portal_use` i zmianach w `player_teleport`. Filtr wybiera ten byt. Podróż może się jeszcze nie udać. Ustawienie lub usunięcie `velocity` wymaga `world_write`. Tego zdarzenia nie można anulować. Aby zatrzymać podróż, anuluj `portal_use`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Podróżujący byt w świecie początkowym. Jeśli to nie gracz, odczytaj go przez `entity_snapshot`. Jego NBT nie da się tu odczytać, a w drodze do innego świata pozostałe wywołania zwracają `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | nie | Świat, który byt opuszcza. |
+| `to` | [`handle:world`](README.md#handles) | nie | Świat docelowy po uwzględnieniu zmian. |
+| `portal` | `str` | nie | Pierwotna droga przez portal, `nether`, `end` lub `gateway`. |
+| `destination` | `vec3` | nie | Ostateczne współrzędne lądowania w `to`. |
+| `before` | `vec3` | nie | Ruch użyty do obliczeń. Dla gracza jest to ostatni ruch znany serwerowi. W przypadku pojazdu może to być ruch kierującego. Może się różnić od zapisanej prędkości. |
+| `proposed` | `vec3` | nie | Domyślna prędkość bezwzględna po ewentualnym obrocie lub wyzerowaniu, w blokach na tick. Może wykraczać poza zakres, który przyjmuje `velocity`. |
+| `velocity` | `vec3` | tak | Prędkość bezwzględna na tę podróż. Początkowo pole jest nieobecne. Każda składowa musi być liczbą skończoną od -10 do 10 bloków na tick włącznie. Nawet wpisanie wartości z `proposed` ustawia prędkość bezwzględną. Usuń pole, aby zachować zwykłe flagi względne. Opcjonalne. |

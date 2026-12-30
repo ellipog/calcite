@@ -1948,3 +1948,22 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `cached` | `bool` | 否 | 表示在容量有限的共享档案缓存中命中结果。已缓存的未找到结果也算命中。 |
 | `status` | `i32` | 否 | 找到档案时为 `ok`，没有匹配的账户或仅查缓存而未找到时为 `not_found`，账户服务出错或因出错而暂停查询时为 `io_error`，档案过大时为 `budget_exceeded`。 |
 | `profile` | `nbt` | 否 | UUID、名称、属性以及可选的签名。服务器组装事件时可能会按名称对属性分组。 可选。 |
+
+## portal_exit
+
+服务器确定落点和速度后，即将穿过传送门的主体实体会触发一次此事件。此时 `portal_use` 已结束，`player_teleport` 的修改也已生效。过滤器筛选该实体。传送仍可能失败。设置或清除 `velocity` 需要 `world_write`。此事件无法取消。要阻止传送，请取消 `portal_use`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 否 | 出发世界中要传送的实体。除玩家外，请用 `entity_snapshot` 读取。此时无法读取它的 NBT；前往其他世界时，其余调用会返回 `stale_handle`。 |
+| `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
+| `to` | [`handle:world`](README.md#handles) | 否 | 修改后的目标世界。 |
+| `portal` | `str` | 否 | 最初的传送途径，取值为 `nether`、`end` 或 `gateway`。 |
+| `destination` | `vec3` | 否 | 在 `to` 中的最终落点坐标。 |
+| `before` | `vec3` | 否 | 计算出口速度时使用的运动向量。对玩家使用服务器最后获知的移动量，载具也可能使用驾驶者的移动量。该值可能与存储的速度不同。 |
+| `proposed` | `vec3` | 否 | 经过传送门正常的转向或重置后得到的绝对速度，单位为格每刻。它可能超出 `velocity` 允许的范围。 |
+| `velocity` | `vec3` | 是 | 本次传送的绝对速度，初始时没有此字段。每个分量都必须是 -10 到 10 之间的有限数，含两端，单位为格每刻。即使设为 `proposed`，也会使用绝对速度。清除此字段可保留原有的相对标志。 可选。 |
