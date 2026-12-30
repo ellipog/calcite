@@ -245,3 +245,17 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## network_servers
+
+Os servidores da rede de que este servidor faz parte, incluindo ele mesmo, na ordem do `network.toml`. Vazio para um servidor que não está em uma rede.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Uma lista NBT sem nome de compostos, um para cada servidor: as strings `id` e `name`, e os bytes `entry` e `here`, que valem 1 para o servidor em que os novos jogadores entram e para este.

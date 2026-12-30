@@ -1556,3 +1556,22 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 | `key` | `str` | Ein Schlüssel im Namensraum dieses Plugins mit höchstens 128 Byte. |
 
 Gibt bei Erfolg 0 zurück.
+
+## player_change_server
+
+Schickt einen Spieler über seine bestehende Verbindung auf einen anderen Server des Netzwerks. Der Wechsel wird vorgemerkt: Sobald der aufrufende Handler oder Callback zurückkehrt, wird `player_change_server` ausgelöst, und ein Abbruch verwirft den Wechsel. Der Spieler spielt hier weiter, bis der andere Server einen Platz für ihn hat. Hat er keinen, bleibt der Spieler und erfährt den Grund im Chat. Gibt `not_found` für einen Server zurück, der nicht zum Netzwerk gehört, `bad_argument` für diesen Server und `denied` in einem Handler von `player_transfer` oder `player_change_server`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `server` | `str` | Die ID des Servers in `network.toml`. |
+
+Gibt bei Erfolg 0 zurück.

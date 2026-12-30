@@ -75,7 +75,7 @@ import plugin.bundle.{Artifact}
 import plugin.block_info.{BlockBook}
 import plugin.block_views.{BlockView}
 import plugin.capabilities.{Budgets}
-import plugin.service_host.{Departures, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
+import plugin.service_host.{Departures, NetworkServer, OwnWorld, ServerFacts, Snapshot as PluginSnapshot}
 import plugin.permissions.{Answer as PermissionAnswer}
 import plugin.async_io.{Completion as PluginCompletion}
 import plugin.db_copy.{CopyAsk, CopyEnd}
@@ -96,7 +96,7 @@ import plugin.abi_v1.{EVENT_VIRTUAL_MENU, LOOT_ACTION_RESUME, LOOT_ACTION_ROLL, 
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE}
 import plugin.abi_v1.{EVENT_PLAYER_BOXES_CHANGED}
 import plugin.abi_v1.{EVENT_BLOCK_PLACED, EVENT_BLOCK_PLACE, EVENT_CRAFT_ITEM, EVENT_INVENTORY_CLICK, EVENT_ITEM_DROP, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_ATTACK_ENTITY, EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_SPIN_CONTACT, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_USE_ITEM}
-import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
+import plugin.abi_v1.{EVENT_PLAYER_ACTION, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_CHANGE_WORLD, EVENT_PLAYER_EQUIPMENT_CHANGED, EVENT_PLAYER_RESPAWN}
 import plugin.abi_v1.{EVENT_WEATHER_CHANGE}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE, STATE_CAUSE_CLIENT, STATE_CAUSE_COMMAND, STATE_CAUSE_CYCLE, STATE_CAUSE_MANAGEMENT, STATE_CAUSE_PLUGIN, STATE_CAUSE_SLEEP, STATE_CAUSE_TEST, WORLD_FLAG_FIXED_TIME, WORLD_FLAG_HARDCORE, WORLD_FLAG_HAS_CLOCK, WORLD_FLAG_HAS_WEATHER, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WORLD_FLAG_TIME_RUNNING, WORLD_STATE_FIELD_DIFFICULTY, WORLD_STATE_FIELD_PVP, WORLD_STATE_FIELD_SPAWNING, WORLD_STATE_FIELD_TIME, WORLD_STATE_FIELD_TIME_RUNNING, WORLD_STATE_FIELD_WEATHER}
 import plugin.abi_v1.{EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_ENDER_PEARL, TELEPORT_CAUSE_PLUGIN, TELEPORT_CAUSE_PORTAL}
@@ -233,7 +233,7 @@ import server.config.{CRASH_MESSAGE_BACK, RESTART_BACK, RESTART_FAILED, RESTART_
 import server.client_ids.{client_block_state, client_entity_type, client_explosion, client_falling_body, client_menu_slot, client_offers, client_packet, filter_metadata, mapped, mapped_chunks, plain_chunk, shares_view, view_only}
 import server.client_debug_info.{ClientDebugInfo}
 import server.fake_blocks.{FakeSpot, FakeView, overlaid}
-import server.configuration.{Configuration, strip_color, update_tags}
+import server.configuration.{Configuration, strip_color}
 import server.plugin_resource_pack.{Listener as PluginPackListener, Settings as PluginPackSettings, pack_id as plugin_pack_id, url as plugin_pack_url}
 import server.handoff.{HandedClaim, HandedHooks, HandedIntercept, HandedPack, HandedPlayer, HandedServer, needs_configuring}
 import server.i18n.{log_player_back_here, log_player_moved_here, server_lost, server_not_taken, server_sent_back, server_waking}
@@ -12006,6 +12006,12 @@ pub struct Network {
     members: List<String> = List<String>()
     // What players are told each of those is called, empty for their IDs.
     member_names: List<String> = List<String>()
+    // Which of them this one is, and which new players go to.
+    member: String = String()
+    member_entry: String = String()
+    // Which of plugins' dialogs clients are configured with: how many times plugins had been put in, and
+    // the dialogs had changed (D2761).
+    dialogs_told: (u64, u64) = (0, 0)
     // Whether the clients it's done with go to the network's entry, which it isn't.
     falls_back: bool = false
     pages_stopped: bool = false
@@ -14064,6 +14070,9 @@ impl Network {
         self.falls_back = not entry.is_empty() and entry != here
         self.members = members.copy()
         self.member_names = names.copy()
+        self.member = here.copy()
+        self.member_entry = entry.copy()
+        self.facts_told = none
     }
 
     /// The tick rate a server of a network starts with, 20 for none, and whether its world stands still,
@@ -16015,7 +16024,10 @@ impl Network {
     pub fn handoff_contract(mut self, old: List<u8> = []) -> List<u8> {
         var out = String()
         out.push_str("protocol={PROTOCOL_VERSION}\n")
-        let first = self.configuration.opening.copy()
+        // Without plugins' dialogs, which only the old server of the two has by now.
+        var told = self.configuration.copy()
+        if let r = self.world.registries { told = told.without_dialogs(r.value) }
+        let first = told.opening.copy()
         var links = List<u8>()
         var features = List<u8>()
         for i in 1..first.len() {
@@ -16028,17 +16040,17 @@ impl Network {
         out.push_str("features={hashed(features)}\n")
         var registries = List<u8>()
         var tags = List<u8>()
-        for i in 0..self.configuration.synced.len() {
-            if i + 1 == self.configuration.synced.len() {
-                tags.extend(self.configuration.synced[i])
+        for i in 0..told.synced.len() {
+            if i + 1 == told.synced.len() {
+                tags.extend(told.synced[i])
             } else {
-                registries.extend(self.configuration.synced[i])
+                registries.extend(told.synced[i])
             }
         }
-        let full_pkts = if not self.configuration.full.is_empty() {
-            self.configuration.full.copy()
+        let full_pkts = if not told.full.is_empty() {
+            told.full.copy()
         } else if let r = self.world.registries {
-            self.configuration.build_full(r.value)
+            told.build_full(r.value)
         } else {
             List<List<u8>>()
         }
@@ -42365,7 +42377,12 @@ impl Network {
         for d in 0..self.world.dims.len() {
             if not self.world.dims[d].inactive { worlds.push(self.own_world(d)) }
         }
-        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), ops: self.access.op_levels(), worlds: worlds }
+        var network = List<NetworkServer>()
+        for i in 0..self.members.len() {
+            let id = self.members[i].copy()
+            network.push(NetworkServer { id: id.copy(), name: if i < self.member_names.len() { self.member_names[i].copy() } else { id.copy() }, entry: id == self.member_entry, here: id == self.member })
+        }
+        let facts = ServerFacts { online_mode: self.settings.online_mode, max_players: self.world.settings.max_players, level_name: self.level_name.copy(), ops: self.access.op_levels(), worlds: worlds, network: network }
         if let d = mut self.driver.value { d.host.know_facts(facts) }
     }
 
@@ -45114,14 +45131,15 @@ impl Network {
                 windowed = true
             }
         }
-        // A queued send fires `player_transfer`, whose handlers' changes are applied in turn, so
-        // it goes once the rest of what queued it is applied, inventories too (D2336). A queued
+        // A queued send fires `player_transfer`, or `player_change_server` in a network, whose
+        // handlers' changes are applied in turn, so it goes once the rest of what queued it is applied, inventories too (D2336). A queued
         // kick's `player_kick` is the same, and disconnecting the player mid-loop would stale
         // the handles the rest of what queued it still holds.
         var sends = List<(usize, PlayerChange)>()
         for (owner, change) in pending {
             let send = match change {
                 PlayerChange.Transfer(_, _, _) => true,
+                PlayerChange.ChangeServer(_, _) => true,
                 PlayerChange.Kick(_, _) => true,
                 _ => false,
             }
@@ -45679,6 +45697,32 @@ impl Network {
         self.send(mut con, ClientboundTransfer { host: to_host, port: to_port }, State.Play)
         self.put_conn(slot, con)
         return true
+    }
+
+    // Sends the player in `slot` to the server of the network called `to`, unless the plugins'
+    // `player_change_server` cancels it; its handlers may say another, which `event_set_field` has
+    // only be another server of the network (D2760).
+    fn change_server(mut self, slot: usize, to: own String) {
+        let (id, raw) = match self.connections[slot] {
+            some(seat) => {
+                let c = seat.value else panic("empty conn")
+                (player_id(c), plugin_player(c))
+            },
+            none => return,
+        }
+        var going = to
+        if self.plugins_listen(EVENT_PLAYER_CHANGE_SERVER) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("player"), Tag.Long(i64.wrap(raw)))
+            fields.insert(String("server"), Tag.Str(going.copy()))
+            let outcome = self.slot_event(slot, EVENT_PLAYER_CHANGE_SERVER, fields, client: raw)
+            if outcome.cancelled { return }
+            if let Tag.Str(other) = outcome.field("server") ?? Tag.End {
+                if other != self.member and self.members.contains(other) { going = other.copy() }
+            }
+        }
+        // One the gate can't move, as a client a plugin translates for.
+        if not self.send_on(id, going) { self.tell_slot(slot, Component.translatable("multiplayer.status.cannot_connect", []).colored("red")) }
     }
 
     // Disconnects the player in `slot` with `reason` and closes their connection, unless the
@@ -50626,6 +50670,19 @@ impl Network {
                 let slot = self.plugin_slot(raw) else return
                 _ = self.transfer_player(slot, host.copy(), port)
             },
+            // `player_change_server`, sent from the player's region (D2760).
+            PlayerChange.ChangeServer(raw, to) => {
+                let slot = self.plugin_slot(raw) else return
+                self.change_server(slot, to.copy())
+            },
+            PlayerChange.ShowDialog(raw, dialog) => {
+                let slot = self.plugin_slot(raw) else return
+                var c = self.take_conn(slot) else return
+                c.virtual_dialog = none
+                let holder = dialog_holder(dialog, self.world.registries)
+                self.send(mut c, ClientboundShowDialog { dialog: holder }, State.Play)
+                self.put_conn(slot, c)
+            },
             // `player_kick`, disconnected from the player's region as `/kick` disconnects them;
             // the reason is the checked wire NBT `player_kick` queued, read back as
             // `PlayerChange.Send` reads its text. A handler's cancel keeps the player here.
@@ -50706,6 +50763,7 @@ impl Network {
             PlayerChange.Send(raw, _, _) => (raw, 0u64),
             PlayerChange.Title(raw, _, _, _, _, _) => (raw, 0u64),
             PlayerChange.ClearTitle(raw, _) => (raw, 0u64),
+            PlayerChange.ShowDialog(raw, _) => (raw, 0u64),
             _ => return false,
         }
         if place == 0 and (owner >= driver.host.plugins.len() or not driver.host.plugins[owner].whole()) { return false }
@@ -51989,10 +52047,29 @@ impl Network {
         }
     }
 
+    // Has the clients configured from now on shown the dialogs plugins have in the pause screen now.
+    fn refresh_dialogs(mut self) {
+        var now = (self.plugin_hosts, 0u64)
+        var dialogs = List<(String, Tag)>()
+        if let d = self.driver.value {
+            now.1 = d.host.pause_changes()
+            if now == self.dialogs_told { return }
+            dialogs = d.host.pause_dialogs()
+        }
+        if now == self.dialogs_told { return }
+        self.dialogs_told = now
+        if dialogs.is_empty() and self.configuration.dialogs.is_empty() { return }
+        let registries = self.world.registries.copy() else return
+        if let err(e) = self.configuration.set_dialogs(registries.value, dialogs) {
+            self.logs.push(Entry.warn("Plugins' dialogs can't be shown in the pause screen: {e}"))
+        }
+    }
+
     // Sends the registries, as `SynchronizeRegistriesTask.handleResponse`: the entries of the
     // packs a client knows by name alone if `known`, as it has every pack it was asked about, and
     // every entry with its contents if not.
     fn synchronize(mut self, con: mut Connection, known: bool) {
+        self.refresh_dialogs()
         if not known and self.configuration.full.is_empty() {
             if let r = self.world.registries.copy() {
                 self.configuration.ensure_full(r.value)
@@ -138741,7 +138818,7 @@ impl Network {
         // The functions read against the new commands, in the library's place at once,
         // `replaceLibrary` (CAL-827).
         self.replace_library()
-        let tags = update_tags(registries.value)
+        let tags = self.configuration.tags_of(registries.value)
         for i in 0..self.connections.len() {
             if not self.playing(i) {
                 continue

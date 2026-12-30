@@ -1836,3 +1836,16 @@ Pusten til en drage eller en ildkule fra en drage er i ferd med å danne en sky.
 | `duration` | `i32` | nei | Antall aktive tikk etter ventetiden, med mindre skyen fjernes tidligere. |
 | `targets` | [`list:handle:entity`](README.md#handles) | nei | For en ildkule, opptil 1024 kandidater til midtpunktet i søkerekkefølge. Listen kan være tom. Kandidatene blir ikke nødvendigvis truffet. Valgfritt. |
 | `more` | `bool` | nei | For en ildkule, sann hvis noen kandidater ble utelatt. Valgfritt. |
+
+## player_change_server
+
+En spiller skal sendes til en annen server i nettverket med `player_change_server`. Avbryter du, blir spilleren her. Hendelsen utløses ikke når nettverket sender en spiller tilbake til inngangsserveren, for eksempel etter en utkastelse.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `server` | `str` | ja | Den andre serverens ID. Er det ikke en annen server i nettverket, beholdes forrige verdi. |

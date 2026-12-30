@@ -1836,3 +1836,16 @@ A dragon's breath or a dragon fireball is about to create a cloud. Cancel to pre
 | `duration` | `i32` | no | Active ticks after the wait, unless removed earlier. |
 | `targets` | [`list:handle:entity`](README.md#handles) | no | For a fireball, up to 1024 candidates for the center in search order. Can be empty. These are not necessarily hit. Optional. |
 | `more` | `bool` | no | For a fireball, true if any candidates were omitted. Optional. |
+
+## player_change_server
+
+A player is about to be sent to another server of the network by `player_change_server`. Cancelling keeps them here. It doesn't fire for a player the network sends back to its entry, such as after a kick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `server` | `str` | yes | The other server's ID. One that isn't another server of the network keeps the one before. |

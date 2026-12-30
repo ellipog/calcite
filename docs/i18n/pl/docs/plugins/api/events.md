@@ -1836,3 +1836,16 @@ Smoczy oddech lub smocza kula ognia zaraz utworzy chmurę. Anulowanie zapobiega 
 | `duration` | `i32` | nie | Liczba ticków działania po odczekaniu, o ile chmura nie zniknie wcześniej. |
 | `targets` | [`list:handle:entity`](README.md#handles) | nie | Dla kuli ognia do 1024 kandydatów do wyznaczenia środka w kolejności wyszukiwania. Lista może być pusta. Obecność na niej nie oznacza trafienia. Opcjonalne. |
 | `more` | `bool` | nie | Dla kuli ognia wartość prawdziwa, gdy pominięto któregoś z kandydatów. Opcjonalne. |
+
+## player_change_server
+
+Gracz ma zostać przeniesiony na inny serwer sieci za pomocą `player_change_server`. Po anulowaniu pozostaje tutaj. Zdarzenie nie jest wywoływane, gdy sieć odsyła gracza na serwer wejściowy, na przykład po wyrzuceniu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `server` | `str` | tak | ID drugiego serwera. Jeśli nie jest to inny serwer sieci, zostaje poprzednia wartość. |

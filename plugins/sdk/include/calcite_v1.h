@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 135u
-#define CALCITE_V1_ABI_VERSION 0x10087u
-#define CALCITE_V1_FN_COUNT 510u
+#define CALCITE_V1_ABI_MINOR 136u
+#define CALCITE_V1_ABI_VERSION 0x10088u
+#define CALCITE_V1_FN_COUNT 514u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -862,6 +862,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_SULFUR_CUBE_SWALLOW 112u
 #define CALCITE_V1_EVENT_SULFUR_LAUNCH 113u
 #define CALCITE_V1_EVENT_DRAGON_CLOUD 114u
+#define CALCITE_V1_EVENT_PLAYER_CHANGE_SERVER 115u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2594,6 +2595,10 @@ typedef struct CalciteHostV1 {
     int32_t (*world_game_features)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_environment)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_environment_at)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*network_servers)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_change_server)(void* host, uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+    int32_t (*pause_dialog_set)(void* host, uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+    int32_t (*dialog_show)(void* host, uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5131,6 +5136,33 @@ CALCITE_V1_IMPORT("live_environment") int32_t calcite_v1_live_environment(uint64
  * call never loads one. (ID 509)
  */
 CALCITE_V1_IMPORT("live_environment_at") int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* The servers of the network this server is in, itself among them, in the order `network.toml` has
+ * them. Empty for a server that isn't in a network. (ID 510)
+ */
+CALCITE_V1_IMPORT("network_servers") int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Sends a player to another server of the network, on the connection they have. The send is
+ * queued: once the handler or callback that made the call returns, `player_change_server` fires,
+ * and a cancel drops the send. The player plays on here until the other server has a place for
+ * them. If it has none, they stay and are told why in chat. Returns `not_found` for a server that
+ * isn't in the network, `bad_argument` for this one, and `denied` in a `player_transfer` or
+ * `player_change_server` handler. (ID 511)
+ */
+CALCITE_V1_IMPORT("player_change_server") int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+/* Sets the dialog this plugin shows from the pause screen, for players who join from now on, or
+ * takes it away. The client opens it by itself, from a button named by the dialog's
+ * `external_title` or with its quick actions key. With other dialogs there, from data packs or
+ * other plugins, one button leads to them all. Set it in `server_started`, before anyone can join,
+ * and again after a live reload, which takes it away. Returns `bad_argument` for a dialog vanilla
+ * can't read, and `wrong_phase` while the server starts, before the world has its registries. (ID
+ * 512)
+ */
+CALCITE_V1_IMPORT("pause_dialog_set") int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+/* Shows a player a dialog the way vanilla has them, in place of any they have open. The plugin
+ * hears nothing of what they click: the buttons do what the dialog says, such as run a command as
+ * the player. For answers, use a `dialog` of `virtual_create`. Returns `bad_argument` for a dialog
+ * vanilla can't read. (ID 513)
+ */
+CALCITE_V1_IMPORT("dialog_show") int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -245,3 +245,17 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## network_servers
+
+このサーバーが属するネットワークのサーバー。このサーバー自身も含み、`network.toml` での順に並びます。ネットワークに属さないサーバーでは空です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. 無名の NBT リストで、サーバーごとに 1 つのコンパウンドがあります。文字列 `id` と `name`、バイト `entry` と `here` を持ち、それぞれ新しいプレイヤーが入るサーバーとこのサーバーで 1 になります。

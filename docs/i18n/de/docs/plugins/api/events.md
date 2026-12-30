@@ -1836,3 +1836,16 @@ Der Atem eines Drachen oder ein Drachenfeuerball erzeugt gleich eine Wolke. Abbr
 | `duration` | `i32` | nein | Aktive Ticks nach der Wartezeit, sofern die Wolke nicht früher entfernt wird. |
 | `targets` | [`list:handle:entity`](README.md#handles) | nein | Bei einem Feuerball bis zu 1024 Kandidaten für den Mittelpunkt in Suchreihenfolge. Die Liste kann leer sein. Die Kandidaten werden nicht unbedingt getroffen. Optional. |
 | `more` | `bool` | nein | Bei einem Feuerball wahr, wenn Kandidaten fehlen. Optional. |
+
+## player_change_server
+
+Ein Spieler soll über `player_change_server` auf einen anderen Server des Netzwerks wechseln. Bei einem Abbruch bleibt er hier. Das Ereignis wird nicht ausgelöst, wenn das Netzwerk einen Spieler auf den Einstiegsserver zurückschickt, etwa nach einem Kick.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `server` | `str` | ja | Die ID des anderen Servers. Ist es kein anderer Server des Netzwerks, bleibt die bisherige Angabe erhalten. |

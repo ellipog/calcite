@@ -1556,3 +1556,22 @@ int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const 
 | `key` | `str` | Klucz w przestrzeni nazw tej wtyczki, do 128 bajtów. |
 
 W razie powodzenia zwraca 0.
+
+## player_change_server
+
+Przenosi gracza na inny serwer sieci w ramach istniejącego połączenia. Zlecenie trafia do kolejki. Po zakończeniu funkcji obsługi lub funkcji zwrotnej, która zleciła przeniesienie, wywoływane jest `player_change_server`, a anulowanie odrzuca zlecenie. Gracz gra tutaj dalej, dopóki drugi serwer nie ma dla niego miejsca. Jeśli go nie ma, gracz zostaje i dowiaduje się z czatu dlaczego. Zwraca `not_found` dla serwera spoza sieci, `bad_argument` dla tego serwera i `denied` w funkcji obsługi `player_transfer` lub `player_change_server`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+| `server` | `str` | ID serwera w `network.toml`. |
+
+W razie powodzenia zwraca 0.

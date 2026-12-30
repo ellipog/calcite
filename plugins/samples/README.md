@@ -48,6 +48,12 @@ Web link puts the pages of a program on this machine at the address players join
 
 Build [`weblink.calx`](weblink/weblink.calx) from `weblink/` with `calx build --plugin weblink.calx` or `calx build --target wasm32 weblink.calx`. Install the binary beside [`weblink.toml`](weblink/weblink.toml). In `plugins/weblink/config.toml`, set `path`, such as `"/"`, and the program's `address`, such as `"127.0.0.1:8000"`. With `require-trusted-plugins=true`, it needs a grant for `web`. See [Web pages](../../docs/plugins/web-pages.md).
 
+## Servers
+
+Servers takes players from one server of a [network](../../docs/guide/network.md) to another. The Esc screen gets a button that lists the other servers, `/server` shows the same list, and `/server <id>` goes straight to one. The commands use `servers.use`.
+
+Build [`servers.calx`](servers/servers.calx) from `servers/` with `calx build --plugin servers.calx` or `calx build --target wasm32 servers.calx`. In the network's `plugins/`, beside `network.toml`, put the binary and [`servers.toml`](servers/servers.toml): every server gets them from there. In `plugins/servers/config.toml`, `button`, `title` and `icon` set the texts and the icon beside them, `icons` gives servers an icon, such as `["survival=iron_sword"]`, and `hidden` leaves servers out of the list. With `require-trusted-plugins=true` it needs grants for `player_admin` and `virtual`.
+
 ## Modded client showcase
 
 Build [`modded_showcase.calx`](modded_showcase/modded_showcase.calx) from `modded_showcase/` with `calx build --plugin modded_showcase.calx` or `calx build --target wasm32 modded_showcase.calx`. Install the binary beside [`modded_showcase.toml`](modded_showcase/modded_showcase.toml). It needs grants for `registries` and `modded_clients`, under `[plugins.modded_showcase]` in `plugins/capabilities.toml`.

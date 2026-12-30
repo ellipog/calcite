@@ -1836,3 +1836,16 @@ El aliento del dragón o una bola de fuego de dragón está a punto de crear una
 | `duration` | `i32` | no | Duración en ticks después de la espera, salvo que la nube se retire antes. |
 | `targets` | [`list:handle:entity`](README.md#handles) | no | Para una bola de fuego, hasta 1024 candidatos al centro en orden de búsqueda. La lista puede estar vacía. Los candidatos no tienen por qué recibir daño. Opcional. |
 | `more` | `bool` | no | Para una bola de fuego, verdadero si se omitió algún candidato. Opcional. |
+
+## player_change_server
+
+Un jugador va a ser enviado a otro servidor de la red mediante `player_change_server`. Cancelar hace que se quede aquí. No se dispara cuando la red devuelve a un jugador a su servidor de entrada, por ejemplo tras una expulsión.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `server` | `str` | sí | El ID del otro servidor. Si no es otro servidor de la red, se conserva el valor anterior. |
