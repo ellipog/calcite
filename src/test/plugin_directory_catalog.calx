@@ -16,7 +16,7 @@ import plugin.directory_handover.{Owner}
 import plugin.directory_index.{Directory, Seen, verify_text}
 import plugin.directory_review.{Decision, Review}
 import plugin.directory_sign.{DocType, INDEX_LIFETIME_MAX}
-import plugin.directory_store.{ACTIVITY_DAYS, CiSource, DAY_COUNT_MAX, DirectoryStore, FeaturedSet, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Source, Staged, StoreError, trend_score, unix_day}
+import plugin.directory_store.{ACTIVITY_DAYS, CiSource, DAY_COUNT_MAX, DOWNLOAD_DAYS, DirectoryStore, FeaturedSet, INDEX_ISSUED_AHEAD_MAX, ReleasePin, Source, Staged, StoreError, trend_score, unix_day}
 import server.i18n.{Locale}
 import std.fs.{is_file, make_dir_all, remove_dir_all, temp_dir}
 import std.json
@@ -780,6 +780,7 @@ pub fn main() {
     failed_rollback()
     stronger_badges()
     pages_and_downloads()
+    downloads_count_once()
     languages_stay_out_of_the_index()
     visits()
     trends()
@@ -849,7 +850,7 @@ fn pages_and_downloads() {
     let release = store.download(first.sha256.copy())!!.release
     let day: i64 = 86400
     for at in [NOW - 20 * day, NOW - day, NOW, NOW + 5] {
-        store.count_download(release.copy(), at)!
+        store.count_download(release.copy(), "client {at}", at)!
     }
     let counted = store.counted(store.listings(none, 10)!, NOW)!
     check(counted[0].id == "another" and counted[0].downloads == 0 and counted[0].trend == 0, "nothing downloaded")
@@ -861,6 +862,54 @@ fn pages_and_downloads() {
     rows.close()!
     store.close()!
     remove_dir_all(dir)!
+}
+
+// A client's downloads of a release count once in `DOWNLOAD_DAYS` days, also after a restart, and
+// each release and each client counts apart. The catalog never has the client's address.
+fn downloads_count_once() {
+    let dir = temp_dir()!
+    let keys = "{dir}/keys"
+    make_dir_all(keys.copy())!
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + 2 * MONTH)])
+    let signer = loaded(keys.copy(), 7, "online-1", list.copy(), NOW)
+    let store = DirectoryStore.open("{dir}/store")!
+    var releases: List<Review> = []
+    for version in ["1.0.0", "1.1.0"] {
+        let r = staged(store, upload("sample", version, version), alice())
+        check(approve(store, r) and store.publish(r.sha256.copy(), signer, NOW)!, "publish {version}")
+        releases.push(store.download(r.sha256.copy())!!.release)
+    }
+    let me = "192.0.2.1"
+    for i in 0i64..50 {
+        store.count_download(releases[0].copy(), me, NOW + i)!
+    }
+    check(downloads(store, NOW) == 1, "one client over and over counts once: {downloads(store, NOW)}")
+    store.count_download(releases[0].copy(), "192.0.2.2", NOW)!
+    check(downloads(store, NOW) == 2, "another client counts")
+    store.count_download(releases[1].copy(), me, NOW)!
+    check(downloads(store, NOW) == 3, "and so does the next release")
+    store.close()!
+
+    let again = DirectoryStore.open("{dir}/store")!
+    let day: i64 = 86400
+    let last = NOW + (DOWNLOAD_DAYS - 1) * day
+    again.prune_activity(last)!
+    again.count_download(releases[0].copy(), me, last)!
+    check(downloads(again, last) == 3, "still counted after a restart, to the last of the days")
+    let rows = Database.open("{dir}/store/catalog.sqlite")!
+    check(rows.query_one("SELECT count(*), sum(client LIKE '%192.0.2%') FROM download_clients")!! == [Value.Int(3), Value.Int(0)].to_list(), "no address is kept")
+    again.prune_activity(last + day)!
+    check(rows.query("SELECT client FROM download_clients")!.is_empty(), "and nothing of the clients after them")
+    again.count_download(releases[0].copy(), me, last + day)!
+    check(downloads(again, last + day) == 4, "when a download counts again")
+    rows.close()!
+    again.close()!
+    remove_dir_all(dir)!
+}
+
+// The downloads of `sample`, as its listing gives them.
+fn downloads(store: DirectoryStore, now: i64) -> i64 {
+    return store.counted(store.listing("sample")!, now)![0].downloads
 }
 
 // A listed plugin ID's page views count by source and day, and its saves by day, up to a day's
@@ -882,7 +931,7 @@ fn visits() {
     check(not store.count_view(String("waiting"), Source.Browse, NOW)! and not store.count_save(String("waiting"), NOW)!, "nothing counts for an ID that isn't listed")
     check(not store.count_view(String("missing"), Source.Featured, NOW)!, "or one that isn't there")
     let release = store.download(first.sha256.copy())!!.release
-    store.count_download(release.copy(), NOW)!
+    store.count_download(release.copy(), "192.0.2.1", NOW)!
 
     let today = unix_day(NOW)
     let mine = store.activity_of(alice(), today - 1, today)!

@@ -65,6 +65,10 @@ pub const DAY_COUNT_MAX: i64 = 100000
 /// `prune_activity` removes older ones.
 pub const ACTIVITY_DAYS: i64 = 56
 
+/// The Unix days a download from one client keeps its next ones of the same release from counting,
+/// the day it was made among them. `prune_activity` forgets the client after them.
+pub const DOWNLOAD_DAYS: i64 = 30
+
 /// The days of downloads a listing's trend is scored from.
 pub const TREND_DAYS: i64 = 14
 
@@ -447,6 +451,10 @@ fn open_catalog(root: String) -> LiveDb ! StoreError {
         if let err(_) = db.close() {}
         fail e
     }
+    if let err(e) = add_download_clients(db) {
+        if let err(_) = db.close() {}
+        fail e
+    }
     // The first connection follows a symlink to the catalog, so a later one does too.
     return LiveDb.of(db, path, false, CATALOG_SETTINGS)
 }
@@ -513,6 +521,14 @@ fn add_credits(db: Database) ! StoreError {
 // start.
 fn add_reviews_by_id(db: Database) ! StoreError {
     try db.execute_script("CREATE INDEX IF NOT EXISTS reviews_by_id ON reviews(id, staged_at DESC, sha256);")
+}
+
+// download_clients: who has had a download counted in the last `DOWNLOAD_DAYS` days, and the Unix
+// day it was, so the same client's next ones of that release don't count (D3028). `client` is a
+// SHA-256 of the release's digest and the client's address, never the address itself. It isn't part
+// of the format, as media_pixels isn't: a store from before it counts every download.
+fn add_download_clients(db: Database) ! StoreError {
+    try db.execute_script("CREATE TABLE IF NOT EXISTS download_clients (client TEXT PRIMARY KEY NOT NULL, day INTEGER NOT NULL);")
 }
 
 // media_removals (CAL-2113): the listing images whose public file is still to be removed, by
@@ -709,8 +725,8 @@ fn add_handover_provenance(db: Database) ! StoreError {
 }
 
 // Format 5 to 6 (CAL-2253): `page`, what the directory serves beside the entry, as `page_json`
-// gives it, or null for a review staged before. downloads: how many times each release's blob
-// was served whole on each day, by Unix day, with nothing about who fetched it.
+// gives it, or null for a review staged before. downloads: how many downloads of each release
+// counted on each day, by Unix day, with nothing about who made them.
 fn add_listing_pages(db: Database) ! StoreError {
     try db.execute_script(#"
         BEGIN;
@@ -2930,10 +2946,18 @@ impl DirectoryStore {
         }
     }
 
-    /// Counts one download of `release`, its blob served whole at `now`, on that Unix day.
-    pub fn count_download(self, release: Review, now: i64) ! StoreError {
+    /// Counts one download of `release`, its blob served whole at `now`, on that Unix day, unless
+    /// one by `client`, as `directory.routes.downloader` names it, counted in the last
+    /// `DOWNLOAD_DAYS` days.
+    pub fn count_download(self, release: Review, client: String, now: i64) ! StoreError {
+        let day = unix_day(now)
+        let added = try self.db.execute("INSERT OR IGNORE INTO download_clients(client,day) VALUES(?,?)",
+            [Value.Text(hex(sha256("{release.sha256} {client}".to_bytes()))), Value.Int(day)])
+        if added == 0 {
+            return
+        }
         _ = try self.db.execute("INSERT INTO downloads(id,release,day,count) VALUES(?,?,?,1) ON CONFLICT(id,release,day) DO UPDATE SET count=count+1",
-            [Value.Text(release.id.copy()), Value.Text(release.version.copy()), Value.Int(unix_day(now))])
+            [Value.Text(release.id.copy()), Value.Text(release.version.copy()), Value.Int(day)])
     }
 
     /// Counts one view of the plugin ID's page, from `source`, at `now`, on that Unix day, or
@@ -2957,11 +2981,13 @@ impl DirectoryStore {
         return true
     }
 
-    /// Removes the page views and saves from before the last `ACTIVITY_DAYS` Unix days at `now`.
+    /// Removes the page views and saves from before the last `ACTIVITY_DAYS` Unix days at `now`,
+    /// and the clients whose downloads count again.
     pub fn prune_activity(self, now: i64) ! StoreError {
         let first = unix_day(now) - ACTIVITY_DAYS + 1
         _ = try self.db.execute("DELETE FROM visits WHERE day < ?", [Value.Int(first)])
         _ = try self.db.execute("DELETE FROM saves WHERE day < ?", [Value.Int(first)])
+        _ = try self.db.execute("DELETE FROM download_clients WHERE day <= ?", [Value.Int(unix_day(now) - DOWNLOAD_DAYS)])
     }
 
     // Removes the page views and saves of the release `digest`'s plugin ID once none of its
