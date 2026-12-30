@@ -491,3 +491,24 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | 1 から 65535 バイトのフィールド名。文字どおりに扱います。 |
 
 成功時は 0 を返します。
+
+## entity_damage_with
+
+発生源とプラグインのデータを持つ攻撃をキューに入れます。ダメージの規則はサーバーが決めます。その時点で `direct` や `attacker` が存在しなくても攻撃は有効です。たとえば、自身の命中後に消えた雪玉です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | ダメージを受けるエンティティ。 |
+| `amount` | `f32` | 防具による軽減前の有限で非負のダメージ。 |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | 位置を示すフラグ 512 のみ指定できます。攻撃者には直接の発生源も必要です。どちらもプレイヤーや飼い主のいる動物は指定できません。 |
+| `context` | `bytes` | 最大 4096 バイトのネットワーク NBT 複合タグ。デコードの割り当て上限は 16384 バイトです。空のバイト列は空の複合タグとして扱われます。 |
+
+成功時は 0 を返します。

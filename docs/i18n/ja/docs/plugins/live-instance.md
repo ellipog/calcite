@@ -296,6 +296,7 @@ fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! Abi
 | `live_signal`、`live_signal_set` | レッドストーン信号を読み取り、プラグインのブロックが出す信号を設定します。 |
 | `live_tick_schedule`、`live_fluid_tick` | その場所のブロックや液体のティックを予約します。ブロックは最大 72,000 ティック先までです。 |
 | `live_block_entity_read`、`live_block_entity_write`、`live_block_entity_client` | ブロックエンティティの保存データと、クライアントが受け取るもの。 |
+| `live_sign_editor`、`live_sign_editor_set` | 読み込み済みの看板の編集予約を確認、設定、解除します。予約しても画面は開かず、予約はメモリ内にのみ保持されます。送信されたテキストには引き続きサーバーのチェックが適用されます。編集画面は、プレイヤーが看板をクリックするか、プラグインが `raw_packets` でパケットを送ると開きます。 |
 | `live_chunk_state`、`live_chunk_watchers` | チャンクがどこまで読み込まれているか、だれに見えているか。 |
 | `live_chunk_pause` | チャンクを止める、または再開する。 |
 | `live_drops`、`live_tree` | ブロックが何を落とすか、苗木が何に育つか。 |
@@ -334,7 +335,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
 | `live_entity_set` | `LIVE_FIELD_*` の数値を 1 つ設定します。ハート半分単位の体力、ティック単位の炎、ブロック単位の落下距離など。 |
-| `live_entity_get` | `LIVE_FIELD_*` の数値を 1 つ読み取ります。現在読み取れるのは、釣り針が持ち主から離れられる距離 `LIVE_FIELD_FISHING_MAX_DISTANCE` だけです。ほかの多くは `live_entity` と `live_entity_read` で得られます。 |
+| `live_entity_get` | 釣り針の `LIVE_FIELD_FISHING_MAX_DISTANCE` または以下の運動フィールドのいずれかを読み取ります。その他の値は `live_entity` と `live_entity_read` を参照してください。 |
 | `live_entity_read`、`live_entity_write` | 保存データを、`/data` と同じように読み取り、マージします。ほかの関数より遅くなります。 |
 | `live_entity_kept`、`live_entity_keep` | どのエンティティにも持たせられる、プラグイン自身のデータ。エンティティと一緒に保存されます。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | ダメージを与える、攻撃の後に起きることをする、効果を与える・取り除く、イベントをクライアントに送る、腕を振らせる。 |
@@ -347,6 +348,10 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_watch` | ある種類のバニラのエンティティの `entity_load`、`entity_unload`、`entity_tick`、または `item_come` を求めます。 |
 | `live_watchers` | それが見えているプレイヤー。 |
 | `live_collide`、`live_clip` | 箱がどこまで動けるか、線が何に当たるか。 |
+
+API 1.130 以降では `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` で空中で維持される垂直速度の割合を取得できます。`LIVE_FIELD_DEFAULT_GRAVITY` の単位はブロック毎ティック毎ティックで、現在の属性修飾子を含みます。トロッコは 0.04、水中では 0.005 で、イカは常に 0.08 です。`LIVE_FIELD_GRAVITY` は同じ値ですが、重力が無効な間は 0 です。これらは低速落下などの効果を適用する前の読み取り専用の値で、これだけでは次の速度は分かりません。
+
+3 つのフィールドはモブ、防具立て、ドロップしたアイテム、経験値オーブ、着火済みの TNT、落下中のブロック、ボート、トロッコ、矢、トライデント、ラマの唾を含む通常の投てき物で使えます。プレイヤー、火の玉、ロケット花火、釣り針、独自の種類など、その他のエンティティでは `unsupported` を返します。削除後は `stale_handle` を確認してください。
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` は `entity_swing` と同じ引数で即座に腕を振る。前の動作の前半は次の動作を開始できない。プレイヤーの手に持ったアイテムが腕振りを禁止している場合も同様。`live_entity_swing` は引き続き 6 ティックの振り下ろしを使う。
 
@@ -361,7 +366,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-ハンドルは、エンティティがそのワールドにいる間は有効です。別のワールドに移ると、そこでは別のハンドルを持つ別のエンティティになり、そのハンドルは `live_entity_level` が返します。プレイヤーのハンドルは変わりません。エンティティがいなくなると、関数は `not_found` を返します。これはエラーではなく、毎回確かめるべきことです。
+ハンドルは、エンティティがそのワールドにいる間は有効です。別のワールドに移ると、そこでは別のハンドルを持つ別のエンティティになり、そのハンドルは `live_entity_level` が返します。プレイヤーのハンドルは変わりません。エンティティがいなくなると、`live_entity` は `not_found` を、`live_entity_get` は `stale_handle` を返します。これはエラーではなく、毎回確かめるべきことです。
 
 `entity_dismount` では、乗り手を降ろす場所をプラグインが決められます。`Vec3` で応答するか、何も応答せずサーバーの場所に任せます。`entity_seen` は、`live_entity_spawn_data` で `when_seen` を付けて求めたエンティティでだけ届き、そのプレイヤーに送るペイロードで応答します。プラグインの種類のエンティティは、`entity_load` の後にはじめてクライアントに送られるので、そこで設定したものは、`/summon` で加えられたエンティティでも間に合います。
 
@@ -372,6 +377,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_player` | 位置、届く距離、ゲームモード、選択中のスロット、満腹度、レベル、フラグを `LivePlayer` として返します。 |
 | `live_player_stack`、`live_player_stacks`、`live_player_stack_set`、`live_player_give` | インベントリ。スロットは 0 から 40 です。 |
 | `live_player_cooldown`、`live_player_using` | アイテムのクールダウンと、使用ボタンを押し続けること。 |
+| `live_player_stack_cooldown` | スタックの `use_cooldown` のグループを使い、グループがなければアイテム ID を使います。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 進捗の条件を与える、統計に加える、統計を読み取る。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | スポーン地点の保護、ワールドボーダー、ほかのプラグインの保護が、そのプレイヤーやオンラインでない人にブロックの変更を許すかどうかと、ゲームモードが許すかどうか。 |
 | `live_guarded` | ある位置にあるものをプラグイン自身が変えることを、ほかのプラグインの保護が許すかどうか。 |
@@ -380,7 +386,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 何かを移すプラグインは、ある呼び出しで取り出し、別の呼び出しで渡します。このとき、最初の呼び出しだけが拒否されることがあります。保護された場所の端にある機械は、そこのチェストを中身ごと複製したり、そこに落ちているアイテムを毎 tick 複製したりしてしまいます。そのため、取り出したり渡したりする前に、それぞれの位置を `live_guarded` で確認し、保護されているものはないものとして扱ってください。プラグインが何も変えられない位置では 2、保護されているのがほかの位置だけなら 1、ワールドに保護されているものが何もなければ 0 を返し、0 なら確認は 1 回で足ります。
 
-ほかのプラグインのイベントのうち、live 呼び出し中に発火するのは `"entity_damage"` と `"entity_heal"` だけです。そのハンドラーは、呼び出しがプレイヤーやモブに与えるダメージや回復を変更したり、キャンセルしたりできます。攻撃がキャンセルされると `live_entity_hurt` は false を返し、押し出しも `entity_hit` もドロップもありません。先に確認されるのは保護です。保護で拒否された攻撃では、どのハンドラーも呼ばれません。プラグイン自身のこの 2 つのハンドラーは、自分の live 呼び出し中には実行されません。その呼び出しから使われているサービスのプラグインや、その呼び出しが発火したイベントを処理しているプラグインのハンドラーも同じです。プラグインの型のエンティティでは発火せず、いつもどおり `hurt` コールバックが呼ばれます。ハンドラーによる変更は live 呼び出しの後に適用されますが、攻撃を受けているプレイヤーに渡したものだけはすぐに使われます。このときハンドラーはチャンクの読み込みもワールドの作成もできず、かかった時間は live 呼び出しの時間に数えられます。
+ほかのプラグインのイベントのうち、live 呼び出し中に発火するのは `"entity_damage"` と `"entity_heal"` です。そのハンドラーは、呼び出しがプレイヤーやモブに与えるダメージや回復を変更したり、キャンセルしたりできます。攻撃がキャンセルされると `live_entity_hurt` は false を返し、押し出しも `entity_hit` もドロップもありません。先に確認されるのは保護です。保護で拒否された攻撃では、どのハンドラーも呼ばれません。プラグイン自身のこの 2 つのハンドラーは、自分の live 呼び出し中には実行されません。その呼び出しから使われているサービスのプラグインや、その呼び出しが発火したイベントを処理しているプラグインのハンドラーも同じです。プラグインの型のエンティティでは発火せず、いつもどおり `hurt` コールバックが呼ばれます。ハンドラーによる変更は live 呼び出しの後に適用されますが、攻撃を受けているプレイヤーに渡したものだけはすぐに使われます。このときハンドラーはチャンクの読み込みもワールドの作成もできず、かかった時間は live 呼び出しの時間に数えられます。live 呼び出し中に `"explosion"` が発火するのは `live_explode_with_source` だけです。そのハンドラーにも同じことが当てはまり、プラグイン自身のものは実行されず、かかった時間は live 呼び出しの時間に数えられます。
 
 クリックの呼び出しは、サーバーがクリックに対して何かをする前に届きます。1 で応答すると、処理は済んだことになり、ブロックは使われず、アイテムは置かれず、ほかのプラグインの live インスタンスにも尋ねません。自分に関わるクリックにだけ、そう応答してください。
 
@@ -413,7 +419,8 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 | `live_container_side`、`live_container_may` | ある面から届くスロットと、スタックを出し入れできるかどうか。 |
 | `live_storage_read`、`live_storage_move` | ほかのプラグインのリソースストレージを、面を通して Fabric の Transfer API の `Storage<T>` と同じ形で扱う：アイテム、液体、エネルギーのビュー、指定した量までの出し入れ、または移動する量の確認だけ。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | パケットの形で書いたスタック、パケットから読み取ったスタック、レシピの JSON から読み取ったスタック。 |
-| `live_item`、`live_burn_time` | アイテムの既定のコンポーネントと、燃える時間。 |
+| `live_item`、`live_item_info`、`live_burn_time` | アイテムの既定のコンポーネント、設置するブロックとコンテナアイテムに入るかどうか、燃える時間。 |
+| `live_fluid_info` | あるワールドでの液体の性質。`calcite.fluids.FluidInfo` として、翻訳キー、ブロック、バケツ、流れ方、物理を返します。 |
 | `live_craft` | クラフトのグリッドから何ができるか。 |
 | `live_craft_preview` | live スタックを行順に並べて `calcite.crafting.preview(ctx, world, width, height, grid)` に渡すと、`recipe`、`result`、1 回のクラフト後の `matrix`、元のマスに収まらない `overflow` (それぞれ `slot` 付き) が得られます。アイテムを移動したりプレイヤーイベントを発生させたりしません。プレイヤーのクラフト欄や作業台でのクラフトを調べます。クラフターはレシピが返すアイテムをすべて排出し、`player_only` の付いたレシピは作りません。 |
 | `live_act`、`live_dispense` | プレイヤーなしで、プレイヤーと同じようにスタックを使う、またはディスペンサーと同じように使う。 |
@@ -481,12 +488,15 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | --- | --- |
 | `live_worlds`、`live_world` | 開いているワールドと、その時刻、天気、高さ、難易度、フラグ。 |
 | `live_light`、`live_biome` | ある位置の明るさとバイオーム。 |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. ディメンションのルールだけを読むか、ブロックのバイオームも反映できます。ベッドは頭側を指定します。眠れる条件とリスポーン地点を設定できる条件は別です。乱数の消費やチャンクの読み込みはありません。 |
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 近くのプレイヤーへの音、パーティクル、レベルイベント、ひび。 |
 | `live_game_event`、`live_explode` | スカルクセンサーに知らせる、爆発を起こす。 |
 | `live_minecart_explode` | TNT 付きトロッコを爆発させます。ダメージは `igniter` に帰属し、`none` の場合はトロッコに点火した者に帰属します。`speed` は 1 ティックあたりのブロック数で、`-1.0` を渡すとトロッコ自身の水平速度を使います。`tnt_explodes` が無効なら false を返し、点火済みのトロッコだけを削除します。ダメージのハンドラーは実行できますが、入れ子の `explosion` イベントは発生しません。 |
+| `live_explode_with_source` | `live_explode` と違い、発生元のエンティティを必ず指定します。`flags` に `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` を入れると発生元もダメージとノックバックの対象になります。どちらの設定でも、他のプラグインは `explosion` で威力を変えたり、ブロックを破壊対象から外したり、爆発をキャンセルしたりできます。イベントの `entities` には、爆発が当たりうる場合に発生元が入りますが、ほかのプレイヤーは入りません。爆発が起きなかった場合（たいていはキャンセルされたとき）は false を返します。`live_explode` は発生元を対象から外し、呼び出し中に `explosion` を発火しません。 |
 | `live_loot` | ルートテーブルを引きます。 |
 | `live_portal_exit` | ネザーポータルの行き先。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | スコアボードの目的。 |
+| `live_score_triggerable`、`live_score_set_triggerable` | `/trigger` を 1 回使えるか確認したり、使用を許可したりします。ロックを解除すると、スコアがなければ 0 で作成します。既存の値、表示名、数値の書式は変わりません。コマンドが成功すると再びロックされます。 |
 | `live_text_resolve` | テキストの中のスコア、セレクター、NBT を埋めます。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地図の場所と縮尺、そこにあるプラグインの印。 |
 

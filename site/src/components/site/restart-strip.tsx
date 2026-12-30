@@ -16,6 +16,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useLocale } from '@/components/locale-provider';
 import { Button } from '@/components/ui/button';
 import { surface, type Surface } from '@/lib/dither/canvas';
+import { live as colours } from '@/lib/dither/ink';
 import { still } from '@/lib/dither/motion';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { cn } from '@/lib/cn';
@@ -54,7 +55,6 @@ const NONE = 0, TICK = 1, LOST = 2, HELD = 3, DOWN = 4;
 const IDLE = 180, REVIVE = 50;
 /** The ticks that the longest of what's said of a stop, a start and a crash runs over, in any language, and the pixels kept between two of them. */
 const STOP_ROOM = 19, START_ROOM = 20, CRASH_ROOM = 43, GAP = 8;
-const INK = 0xffd03818;
 
 interface Chip {
 	id: number;
@@ -160,7 +160,7 @@ export function RestartStrip({ copy, numbers, className }: { copy: StripCopy; nu
 			const { cols, rows, u32 } = S;
 			u32.fill(0);
 			const set = (x: number, y: number) => {
-				if (x >= 0 && x < cols && y < rows) u32[y * cols + x] = INK;
+				if (x >= 0 && x < cols && y < rows) u32[y * cols + x] = colours().ink32;
 			};
 			lanes.forEach((lane, l) => {
 				const y0 = l * (top + FOOT) + top, line = y0 + BAR_H + 1;

@@ -9,9 +9,10 @@
 
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { cn } from '@/lib/cn';
-import { INK } from '@/lib/dither/math';
+import { live } from '@/lib/dither/ink';
 import { still } from '@/lib/dither/motion';
 import { d4, q4, q8, tileURL, type Cell } from '@/lib/dither/tiles';
+import { useInk } from '@/lib/theme';
 
 const md = (v: number, n: number) => ((v % n) + n) % n;
 // Bayer 4×4 ranks below which a cell is ink, two cells each: 75, 50 and 25%.
@@ -106,7 +107,7 @@ export function Slider({ label, min = 0, max = 100, step = 1, value, defaultValu
 			fl.style.width = x0 >= cols ? '100%' : Math.max(0, x0) * s.cell + 'px';
 			c.style.transform = `translateX(${x0 * s.cell}px)`;
 			g.clearRect(0, 0, c.width, c.height);
-			g.fillStyle = INK;
+			g.fillStyle = live().ink;
 			for (let y = 0; y < ROWS; y++) {
 				const lean = P.slant ? y - half : 0;
 				for (let i = 0; i < w; i++) {
@@ -132,7 +133,7 @@ export function Slider({ label, min = 0, max = 100, step = 1, value, defaultValu
 		c.style.width = cols * s.cell + 'px';
 		c.style.height = 3 * s.cell + 'px';
 		const g = c.getContext('2d')!, now = Math.round(frac(valRef.current) * n);
-		g.fillStyle = INK;
+		g.fillStyle = live().ink;
 		for (let i = 0; i <= n; i++) g.fillRect(Math.round((i / n) * (cols - 1)) * D, 0, D, (i === now ? 3 : 1) * D);
 	}, [ticks, step, max, min, frac]);
 
@@ -217,7 +218,8 @@ export function Slider({ label, min = 0, max = 100, step = 1, value, defaultValu
 
 	const unitText = (val === 1 && unitOne) || unit;
 	const text = format ? format(val) : val.toLocaleString('en-US', { minimumFractionDigits: decimals ?? places(step), maximumFractionDigits: decimals ?? places(step) }) + (unitText ? ' ' + unitText : '');
-	const empty = tileURL(P.tile[0], P.tile[1], P.empty);
+	const ink = useInk();
+	const empty = tileURL(P.tile[0], P.tile[1], P.empty, ink);
 
 	return (
 		<div className={cn('block font-mono text-[13px] leading-[1.2] text-ink select-none', className)} data-own-focus>
@@ -246,7 +248,7 @@ export function Slider({ label, min = 0, max = 100, step = 1, value, defaultValu
 					// only for the keyboard: a click or drag never lights it, a key press on the slider does
 					'[&:focus-visible:not([data-pointer])]:after:animate-[march-cell_0.48s_steps(4)_infinite] [&:focus-visible:not([data-pointer])]:after:opacity-100',
 				)}
-				style={{ ['--ring' as string]: tileURL(4, 4, (x, y) => (x + y) % 4 < 2) }}
+				style={{ ['--ring' as string]: tileURL(4, 4, (x, y) => (x + y) % 4 < 2, ink) }}
 				onBlur={() => delete wrap.current!.dataset.pointer}
 				onPointerDown={(e) => {
 					if (disabled || e.button > 0) return;
@@ -310,7 +312,7 @@ export function Slider({ label, min = 0, max = 100, step = 1, value, defaultValu
 					<div
 						ref={fill}
 						className={cn('absolute inset-y-0 left-0', disabled ? 'bg-(image:--half) bg-size-[calc(2*var(--cell))_calc(2*var(--cell))]' : 'bg-ink')}
-						style={{ width: `${frac(val) * 100}%`, ['--half' as string]: tileURL(2, 2, (x, y) => (x + y) % 2 === 0) }}
+						style={{ width: `${frac(val) * 100}%`, ['--half' as string]: tileURL(2, 2, (x, y) => (x + y) % 2 === 0, ink) }}
 					/>
 					<canvas ref={edge} hidden className="absolute top-0 left-0 [image-rendering:pixelated]" />
 				</div>

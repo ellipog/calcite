@@ -167,7 +167,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks` (0 a 72000) mostra a recarga do vanilla no item, e só funciona com `"player_use_item"`. O balanço do braço não pode ser cancelado, então marcá-lo como tratado não impede o ataque.
+- `cooldown_ticks` (0 a 72000) mostra a recarga do vanilla no item, e só funciona com `"player_use_item"`. Assumir um movimento do braço mantém a animação. Use `Event.cancel` para ocultá-la dos outros jogadores. O ataque é tratado separadamente.
 - Para gastar uma carga ao iniciar a recarga, defina `after_use: some(try item.build(ctx))` na regra `Ability` enviada para `claim` em `player_use_item`. Isso propõe uma alteração. Não mexa no espaço até o fim do evento. Use `after_use: some([])` para esvaziar a mão. Omita o argumento para manter o item.
 - Um clique em um bloco também pode enviar um uso. `AbilityGate`, mantido por jogador, deixa uma habilidade rodar no máximo uma vez por tick.
 - Compare pelo ID do item ou por um componente privado, nunca pelo nome ou pela lore, que um jogador consegue copiar.
@@ -180,6 +180,26 @@ Outros módulos ajudam com o resto:
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` dá o índice da primeira regra que corresponde a um evento, por item, mão, bloco, mundo, permissão e assim por diante. Não executa nada. |
 | `calcite.item_instances` | Itens únicos. Cada um recebe um número de série e uma revisão em componentes privados e um registro salvo, e uma cópia de uma revisão antiga é recusada. Chame-o só da instância global. O cabeçalho do módulo explica como entregar um item com segurança. |
 | `calcite.item_models` | Para uma ferramenta de build: gera as definições de itens, os modelos, as texturas e os arquivos de equipamento de um pacote de recursos (`ModelPack`), que vão na pasta do plugin antes de ele ser empacotado. |
+
+### Confira as imagens antes de montar o pacote {#check-image-files-before-packing}
+
+`TextureAsset.new` associa um ID ao seu PNG. `identifier()` retorna o ID, `texture_path()` a chave do recurso e `file()` o caminho relativo à raiz do plugin. `TextureAsset.from_file` deduz o ID usual. Uma segunda chave explícita descreve onde o cliente já procura a imagem. Ela não muda esse local.
+
+Um caminho explícito deve indicar um PNG em `textures/`, como `smith:textures/entity/ash.png`. Use `none` como animação nas aparências dos animais e nos equipamentos vestidos. Os metadados de animação se aplicam aos sprites de um atlas, como as texturas de blocos e itens.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` lista cada imagem uma única vez, começando pelos adultos. `EquipmentLayers.textures()` mantém a ordem de desenho. Partes do corpo diferentes podem usar o mesmo ID com arquivos distintos. `missing_textures` lista uma vez cada arquivo ausente neste espaço de nomes. Defina `include_external` como `true` para incluir os outros espaços. A verificação só considera os arquivos adicionados a esta compilação.
 
 ### Conjuntos de equipamento e atributos {#equipment-sets-and-stats}
 
@@ -241,6 +261,7 @@ Crie uma estrela com `FireworkExplosion` e escolha uma forma com `FireworkShape`
 | --- | --- | --- |
 | `item_make(item, count, components)` | Monta uma pilha de `count` de `item`, a entrada de registro de um item, com `components`: um compound de patches de componentes de dados, como o `components` de uma pilha os guarda, em que `!` antes de um ID remove esse componente, ou bytes vazios para nenhum. Retorna a pilha como NBT, como `inventory_set` a aceita. A pilha é verificada como o vanilla verifica uma montada a partir do argumento de item de um comando: cada componente com o codec dele, e a quantidade de 1 até o tamanho máximo de pilha do item. | `bad_handle` para uma entrada que não é um item. `bad_argument` para ar, uma quantidade fora de 1 até o tamanho da pilha, um tipo de componente que não existe, um valor que o codec dele não aceita, um componente de plugin que é enviado mas nunca salvo, um `custom_data` que define `"calcite:item"`, uma pilha com mais de 2 MiB de NBT, ou `components` que não é um compound. `bad_layout` se `components` não for NBT. `wrong_phase` antes de o mundo ter os registros dele, como em `on_load`. |
 | `item_component(stack, component)` | Um componente de dados de uma pilha como NBT, dada a entrada de registro do tipo de componente: o valor da própria pilha, ou senão o padrão do item dela. Bytes vazios quando nenhum dos dois o tem, ou para uma pilha vazia. | `bad_handle` para uma entrada que não é um tipo de componente. `bad_argument` para uma pilha que não é lida como uma. `bad_layout` se `stack` não for NBT. `wrong_phase` antes de o mundo ter os registros dele. |
+| `item_potion(stack)` | Lê o conteúdo de poção de uma pilha, os efeitos básicos antes do uso e a cor exibida. Não aplica efeitos. Um composto NBT com o valor salvo `contents`, a lista `base_effects` e o inteiro de 32 bits `color`. Retorna zero bytes se o componente não existir ou a pilha estiver vazia. | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | Retorna o item que costuma ficar na grade de fabricação ao gastar uma unidade do ingrediente. Fica um, com os componentes padrão. | `not_found` se não sobrar nenhum item ou se ele estiver indisponível. `bad_handle` se a entrada for inválida, o item tiver sido retirado ou a entrada pertencer a outro registro. `wrong_phase` durante o carregamento ou antes de os registros de itens estarem prontos. |
 
 Um balde de água deixa um balde vazio. Para um item personalizado, atribua a `ItemType.crafting_remainder` um valor como `some(String("minecraft:bowl"))` antes de registrá-lo. A receita pode determinar o que sobra, como na cópia de um livro. O componente `minecraft:use_remainder` se aplica ao usar um item.
@@ -252,6 +273,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+Ao editar uma poção ou flecha com efeito, mantenha os efeitos básicos separados. Incluí-los na lista de efeitos personalizados duplicaria a dose. `effects()` lista os dois grupos em ordem antes do ajuste da duração.
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## Contêineres virtuais {#virtual-containers}
@@ -409,6 +442,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` completa as pilhas correspondentes antes de usar espaços vazios. Vale o menor valor entre `max_stack_size` do item e o limite opcional por espaço (de 1 a 99, padrão 99). `remove` retira os itens correspondentes na ordem indicada. Ambos usam a quantidade pedida, ignoram a quantidade da amostra e devolvem quanto moveram. Os dados privados, as quantidades dos itens internos e os encantamentos inativos precisam coincidir. `stack(slot)` lê o resultado planejado.
 
 O plano não altera o inventário. Se nada mudou, `transaction()` devolve `none`. Caso contrário, monte a solicitação e envie-a com `player_item_transaction` para o mesmo jogador. Só os espaços alterados são comparados com o estado inicial. Cada cópia do inventário selecionado admite até 262144 bytes. A solicitação completa continua sujeita ao limite acima.
+
+### Conferir uma troca {#checking-a-trade}
+
+Consulte o plano atual com `stock`. Para três pilhas correspondentes de 5, 2 e 5 esmeraldas, `slots` lista os números dos slots e as quantidades na ordem escolhida. Com uma amostra de cinco, `exact` traz os números do primeiro e do terceiro slot. `units` vale 12.
+
+A troca custa sete esmeraldas e uma maçã. `quote` simula até 36 cobranças em ordem antes de tentar acomodar até 36 recompensas. Cada par indica a quantidade. Zero pula a entrada.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` informa quanto falta para cada cobrança, na ordem, e pula as recompensas. `StorageQuote.Overflow` informa quanto sobrou de cada recompensa, na ordem. Ambos mantêm os zeros. `StorageQuote.Fits` inclui as alterações anteriores e contém `none` se não houver mudança líquida.
+
+A consulta mantém o plano intacto e não reserva nada. Chame `build` para verificar o tamanho da solicitação. Envie para o mesmo jogador e confira `player_item_sequence` depois. A troca ainda pode falhar se um slot tiver mudado ou se uma recompensa estiver vinculada a outra pessoa.
 
 ## Entregar um kit inteiro {#giving-a-whole-kit}
 

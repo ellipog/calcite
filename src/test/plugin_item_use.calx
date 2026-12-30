@@ -2,7 +2,7 @@
 // interaction with one and four workers after comparing it with a vanilla control.
 module test.plugin_item_use
 
-import plugin.abi_v1.{EVENT_PLAYER_USE_ITEM}
+import plugin.abi_v1.{EVENT_PLAYER_USE_ITEM, EVENT_SULFUR_CUBE_SWALLOW, EVENT_SULFUR_LAUNCH}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.play.{ClientboundAddEntity, ClientboundBlockUpdate, ClientboundContainerSetContent, ClientboundCooldown, ClientboundOpenScreen, ClientboundSetEntityData, ClientboundSetPlayerInventory, ServerboundClientTickEnd, ServerboundContainerClose, ServerboundInteract, ServerboundPlayerAction, ServerboundPlayerCommand, ServerboundMovePlayerPos, ServerboundMovePlayerRot, ServerboundPlayerInput, ServerboundPunch, ServerboundUseItem, ServerboundUseItemOn}
@@ -20,6 +20,7 @@ import world.digging.{RELEASE_USE_ITEM}
 import world.pos.{BlockPos}
 
 const ACTION: str = #"
+import calcite.{BlockBox, RegistryEntry, STATUS_CONFLICT}
 import calcite.item_triggers.{Filter, Trigger, first_trigger}
 import calcite.{AbiError, BlockPos, EVENT_ITEM_PICKUP_COMMITTED, EVENT_REDSTONE_CHANGE, FACE_NORTH, FACE_UP, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_SWING, HAND_MAIN, HAND_OFF, LOG_LEVEL_INFO, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED}
 import calcite.attrs.{Owner, Priority, on, plugin, session}
@@ -28,7 +29,7 @@ import calcite.items.{edit_item, new_item}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "action", api: "1.57")
+@plugin(id: "action", api: "1.133")
 pub struct Action {
     gate: ActionGate
     offer: Offer
@@ -39,6 +40,78 @@ pub struct Action {
     hit_entity: HitEntity
     punch: Punch
     observed: Observed
+    swallow: Swallow
+    launch: Launch
+}
+
+@on("sulfur_cube_swallow")
+pub fn swallow(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else fail AbiError { code: -30 }
+    assert((try ctx.player_name(p)) == "Alex")
+    let who = try ctx.entity_snapshot(e.entity("entity")!)
+    assert((try ctx.id_name(RegistryEntry { raw: who.kind })) == "minecraft:sulfur_cube")
+    assert(not (try ctx.entity_nbt_read(e.entity("entity")!)).is_empty())
+    var pigs = 0
+    let world = try ctx.world_by_name("minecraft:overworld")
+    for near in try ctx.entities_in_box(world, BlockBox { min_x: 18, min_y: -62, min_z: -2, max_x: 26, max_y: -55, max_z: 6 }) {
+        if (try ctx.id_name(RegistryEntry { raw: near.kind })) == "minecraft:pig" { pigs += 1 }
+    }
+    assert(pigs == 1)
+    let hand = e.get<i32>("hand")!
+    let Tag.Compound(item) = e.fields["item"] else fail AbiError { code: -31 }
+    let Tag.String(id) = item["id"] else fail AbiError { code: -32 }
+    assert(item["count"] == Tag.Int(1))
+    let inv = try ctx.player_inventory(p)
+    let slot = if hand == 0 { 0u32 } else { 40u32 }
+    let err(locked) = ctx.inventory_set(inv, slot, try ctx.inventory_get(inv, slot)) else fail AbiError { code: -33 }
+    assert(locked.code == STATUS_CONFLICT)
+    if not e.fields.contains("old") {
+        assert(hand == 1 and id == "minecraft:oak_planks")
+        let two = try new_item("dirt", 2)
+        let err(count) = ctx.event_set_field("item", try two.build(ctx)) else fail AbiError { code: -34 }
+        assert(count.code == STATUS_BAD_ARGUMENT)
+        let err(empty) = ctx.event_set_field("item", []) else fail AbiError { code: -35 }
+        assert(empty.code == STATUS_BAD_ARGUMENT)
+        let dirt = try new_item("dirt")
+        try ctx.event_set_field("item", try dirt.build(ctx))
+        try ctx.log(LOG_LEVEL_INFO, "swallow replacement")
+        return
+    }
+    let Tag.Compound(old) = e.fields["old"] else fail AbiError { code: -36 }
+    let err(fixed) = ctx.event_set_field("old", to_bytes(Tag.Compound(old.copy()))) else fail AbiError { code: -37 }
+    assert(fixed.code == STATUS_DENIED)
+    if id == "minecraft:dirt" {
+        assert(old["id"] == Tag.String(String("minecraft:oak_planks")))
+        let stick = try new_item("stick")
+        try ctx.event_set_field("item", try stick.build(ctx))
+        try ctx.log(LOG_LEVEL_INFO, "swallow ineligible")
+    } else {
+        assert(id == "minecraft:oak_planks" and old["id"] == Tag.String(String("minecraft:dirt")))
+        if hand == 0 {
+            try Event.cancel(ctx, true)
+            try ctx.log(LOG_LEVEL_INFO, "swallow refused")
+        } else {
+            try ctx.event_set_field("item", to_bytes(Tag.Compound(item.copy())))
+            try ctx.log(LOG_LEVEL_INFO, "swallow normal")
+        }
+    }
+}
+
+@on("sulfur_launch")
+pub fn launch(ctx: RegionCtx, e: Event) ! AbiError {
+    let who = try ctx.entity_snapshot(e.entity("entity")!)
+    let kind = try ctx.id_name(RegistryEntry { raw: who.kind })
+    assert(e.get<i64>("world")! != 0)
+    assert(e.fields["pos"] == Tag.IntArray([8, -62, 0]))
+    assert(e.fields["source"] == Tag.IntArray([8, -60, 0]))
+    let lift = Tag.List([Tag.Double(0.0), Tag.Double(f64(0.2f32)), Tag.Double(0.0)])
+    assert(e.fields["velocity"] == lift)
+    let Tag.List(motion) = e.fields["motion"] else fail AbiError { code: -38 }
+    let Tag.Double(vy) = motion[1] else fail AbiError { code: -39 }
+    assert(vy > 0.0 and motion.len() == 3)
+    let err(readonly) = ctx.event_set_field("velocity", to_bytes(lift)) else fail AbiError { code: -40 }
+    assert(readonly.code == STATUS_DENIED)
+    try ctx.log(LOG_LEVEL_INFO, "sulfur launch {kind}")
 }
 
 @on("player_action")
@@ -387,15 +460,26 @@ pub fn request(ctx: RegionCtx, e: Event) ! AbiError {
 // A second plugin can replace the proposal or give the use back to the game.
 const LATER: str = #"
 import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx}
-import calcite.attrs.{Priority, on, plugin}
+import calcite.attrs.{Priority, entity_filter, on, plugin}
 import calcite.items.{edit_item}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "later", api: "1.57")
+@plugin(id: "later", api: "1.133")
 pub struct Later {
     revise: Revise
     watch: Watch
+    people: People
+    player_lift: PlayerLift
+}
+
+@entity_filter(types: "player")
+pub struct People {}
+
+@on("sulfur_launch", priority: Priority.Observe, filter: "People")
+pub fn player_lift(ctx: RegionCtx, e: Event) ! AbiError {
+    assert(try People.has(ctx, e.entity("entity")!))
+    try ctx.log(LOG_LEVEL_INFO, "filtered player lift")
 }
 
 @on("player_use_item", priority: Priority.Late)
@@ -765,6 +849,61 @@ fn parts(rig: mut Rig, alex: usize, active: bool) {
     tap(mut rig, alex, 9, 272, not active)
 }
 
+fn feed_cube(rig: mut Rig, player: usize, cube: i32, hand: i32, item: str, left: i32, body: str) {
+    let which = if hand == 0 { "mainhand" } else { "offhand" }
+    rig.console("item replace entity Alex weapon.{which} with minecraft:{item} 2")
+    rig.clients[player].play_bytes = some([])
+    rig.send(player, packet(ServerboundInteract { entity_id: cube, hand: hand, rest: [0u8, 0u8] }, State.Play))
+    rig.tick_n(2)
+    if left == 2 and body != item {
+        // The client took one off its stack by itself, and the plugin's block left it whole.
+        var sent = false
+        for (pid, _) in rig.clients[player].play_bytes.copy()! { if pid == ClientboundContainerSetContent.id(State.Play) { sent = true } }
+        assert(sent, "the inventory after feeding {item} from {which}")
+    }
+    let result = answer(mut rig, "execute if items entity Alex weapon.{which} minecraft:{item}")
+    assert(result == "Test passed. Count: {left}", "fed {item} from {which}: {result}")
+    check(mut rig, "if items entity @e[type=minecraft:sulfur_cube,limit=1] armor.body minecraft:{body}")
+}
+
+fn sulfur(rig: mut Rig, alex: usize, active: bool) {
+    rig.console("tp Alex 20.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+    rig.clients[alex].play_bytes = some([])
+    rig.console("summon minecraft:sulfur_cube 20.5 -60 2.5 \{NoAI:1b,Age:0\}")
+    rig.tick_n(4)
+    let cube = launched(rig, alex)
+    rig.console("summon minecraft:pig 24.5 -60 2.5 \{NoAI:1b\}")
+    // The plugin substitutes dirt. Offering dirt now is a pass, with no callback.
+    feed_cube(mut rig, alex, cube, 1, "oak_planks", if active { 2 } else { 1 }, if active { "dirt" } else { "oak_planks" })
+    feed_cube(mut rig, alex, cube, 0, "dirt", if active { 2 } else { 1 }, "dirt")
+    // Refusal keeps both stacks. Echoing the offhand offer still spends one and
+    // ejects exactly one previous block. An ineligible replacement changes neither.
+    feed_cube(mut rig, alex, cube, 0, "oak_planks", if active { 2 } else { 1 }, if active { "dirt" } else { "oak_planks" })
+    let drops = "entity @e[type=minecraft:item,x=20,y=-60,z=2,distance=..4,nbt=\{Item:\{id:\"minecraft:dirt\"\}\}]"
+    if active { check(mut rig, "unless {drops}") }
+    feed_cube(mut rig, alex, cube, 1, "oak_planks", if active { 1 } else { 2 }, "oak_planks")
+    let dropped = answer(mut rig, "execute if {drops}")
+    assert(dropped == "Test passed. Count: 1", "ejected dirt: {dropped}")
+    feed_cube(mut rig, alex, cube, 0, "dirt", if active { 2 } else { 1 }, if active { "oak_planks" } else { "dirt" })
+
+    // One pulse. The second pig is already rising too fast to receive a lift.
+    rig.console("setblock 8 -63 0 minecraft:lava")
+    rig.console("fill 7 -62 -1 9 -56 1 minecraft:glass")
+    rig.console("fill 8 -61 0 8 -55 0 minecraft:air")
+    rig.console("setblock 8 -61 0 minecraft:water")
+    rig.console("tp Alex 8.5 -58 0.5")
+    rig.accept_pending(alex)
+    rig.console("summon minecraft:pig 8.5 -59.8 0.5 \{NoAI:1b,Tags:[\"lifted\"]\}")
+    rig.console("summon minecraft:pig 8.5 -57 0.5 \{NoAI:1b,Motion:[0.0d,0.95d,0.0d]\}")
+    rig.console("setblock 8 -62 0 minecraft:potent_sulfur[potent_sulfur_state=continuous]")
+    rig.tick_n(1)
+    rig.console("setblock 8 -62 0 minecraft:stone")
+    let motion = answer(mut rig, "data get entity @e[tag=lifted,limit=1] Motion[1]")
+    assert(motion.contains("data: 0."), "pig missed the geyser: {motion}")
+}
+
 fn scene(rig: mut Rig, active: bool) -> List<String> {
     // A slime spawned while the second player joins can kill the target
     // before the interaction checks.
@@ -1041,6 +1180,7 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
     rig.console("gamemode spectator Steve")
     rig.tick_n(3)
     request(mut rig, steve, 1, 24, [])
+    sulfur(mut rig, alex, active)
     parts(mut rig, alex, active)
     let driver = mut rig.server.driver.value else panic("missing item-use driver")
     let got = notices(mut driver.host)
@@ -1073,6 +1213,8 @@ fn scene(rig: mut Rig, active: bool) -> List<String> {
         String("action sprint_start -1 -"), String("action sprint_stop -1 -"), String("action sneak_start -1 -"),
         String("block"), String("gated"), String("entity"), String("swing"), String("shift offhand"), String("action sneak_stop -1 -"), String("action plate_press -1 -"), String("action jump -1 -"),
         "action mount {cart} -", String("action sneak_start -1 -"), "action dismount {cart} -", String("action sneak_stop -1 -"),
+        String("swallow replacement"), String("swallow refused"), String("swallow normal"), String("swallow ineligible"),
+        String("sulfur launch minecraft:pig"), String("sulfur launch minecraft:player"), String("filtered player lift"),
         String("click 9 0"), String("click 10 0"), String("click 11 0"), String("click 12 1"), String("click 13 0"), String("click 13 0"),
         String("action sneak_start -1 -"), String("click 10 0"), String("action sneak_stop -1 -"),
         String("click 11 0"), String("click 11 0"), String("click 11 0"), String("click 11 0"), String("click 9 0"),
@@ -1092,6 +1234,8 @@ fn exercise(dir: String, active: bool, replay: bool) {
     settings.budgets.tick_ms = 500
     if not active { settings.quarantined = ["action", "later"] }
     let (vanilla, host) = load_vanilla_data_for(PluginHost.start(settings, []))
+    assert(host.listens(EVENT_SULFUR_CUBE_SWALLOW) == active)
+    assert(host.listens(EVENT_SULFUR_LAUNCH) == active)
     assert(host.listens(EVENT_PLAYER_USE_ITEM) == active)
     let net = Net.new()!
     let link = if replay { Link.replay(read("{dir}/inputs")!)! } else { Link.record(net) }
@@ -1103,14 +1247,14 @@ fn exercise(dir: String, active: bool, replay: bool) {
         assert(report.same(), report.to_string())
         let driver = mut server.driver.value else panic("missing replay driver")
         let got = notices(mut driver.host)
-        assert(got.len() == 88 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
+        assert(got.len() == 95 and got.join("\n") == read_text("{dir}/events")!!, "item use replay changed {got}")
         driver.host.shutdown()
         return
     }
     let port = server.listen("127.0.0.1", 0)!
     var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
     let trace = scene(mut rig, active)
-    assert(trace.len() == (if active { 88usize } else { 0usize }), "item use events {trace}")
+    assert(trace.len() == (if active { 95usize } else { 0usize }), "item use events {trace}")
     stopped(mut rig)
     if active {
         write_text("{dir}/events", trace.join("\n"))!
@@ -1139,8 +1283,8 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "action", String(ACTION), "\"events\", \"world_write\", \"virtual\", \"persistence\"", runtime == "wasm", "1.57"))
-            assert(build_plugin(dir.copy(), "later", String(LATER), "\"events\", \"world_write\"", runtime == "wasm", "1.57"))
+            assert(build_plugin(dir.copy(), "action", String(ACTION), "\"events\", \"world_write\", \"virtual\", \"persistence\"", runtime == "wasm", "1.133"))
+            assert(build_plugin(dir.copy(), "later", String(LATER), "\"events\", \"world_write\"", runtime == "wasm", "1.133"))
         }
         if not published(dir.copy(), publish, runtime) {
             run_child("plugin_item_use", "CALCITE_ITEM_USE_CONTROL", dir.copy(), true)

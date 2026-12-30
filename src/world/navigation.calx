@@ -29,7 +29,7 @@ import world.loot.{LootEntity, LootParams}
 import random.source.{RandomSource}
 import world.body.{clamp_pitch}
 import world.brain.{BrainEdit}
-import world.clip.{clip_collider, clip_collider_fluids}
+import world.clip.{clip_collider_fluids, clip_collider_misses}
 import world.collision.{Aabb, CollisionBlocks, PathCalls, PathSubject}
 import world.entity_facts.{PATH_DAMAGING_IN_NEIGHBOR, PATH_FIRE_IN_NEIGHBOR, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER}
 import world.living.{Living, LivingFacts}
@@ -959,7 +959,7 @@ impl Navigation {
         let close = xd < f64(self.waypoint) and zd < f64(self.waypoint) and yd < up_down
         // A frog's cuts none by a water's border, `FrogPathNavigation.canCutCorner` (CAL-207).
         let cuts = can_cut_corner(n.kind) and not (self.frog and n.kind == PATH_WATER_BORDER)
-        if close or (cuts and self.toward_next(f, m, blocks, w, at)) {
+        if close or (cuts and self.toward_next(f, m, blocks, w, at, n)) {
             self.advance(at)
         }
         self.stuck_check(nf, at, w)
@@ -967,12 +967,11 @@ impl Navigation {
 
     // `shouldTargetNextNodeInDirection`: whether the mob, within 2 of its next node, is closer to
     // the one after or within its block, and heading past it.
-    fn toward_next<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, w: Walker, at: Spot) -> bool {
+    fn toward_next<B: CollisionBlocks>(self, f: Facts, m: MovementStates, blocks: B, w: Walker, at: Spot, n: Node) -> bool {
         let p = self.path else return false
         if self.next + 1 >= p.nodes.len() {
             return false
         }
-        let n = p.nodes[self.next]
         let current = bottom_center(n.x, n.y, n.z)
         if not (spot_distance_sqr(at, current) < 2.0 * 2.0) {
             return false
@@ -982,23 +981,21 @@ impl Navigation {
             // between it and its next node's place half its height up, fluids let through,
             // `isClearForMovementBetween` (CAL-175); and a swimming one's anywhere,
             // `WaterBoundPathNavigation.canMoveDirectly` (CAL-178).
-            if let next = self.next_spot(w.width) {
-                let to = (next.x, next.y + f64(w.height) * 0.5, next.z)
-                if clip_collider(f, m, blocks, Mover { y: w.y, fall: w.fall, walks_on_snow: w.walks_on_snow, stands_on_lava: self.on_lava }, (at.x, at.y, at.z), to).missed {
-                    return true
-                }
+            let across = f64(i32.saturate(f64(w.width + 1.0f32))) * 0.5
+            let to = (f64(n.x) + across, f64(n.y) + f64(w.height) * 0.5, f64(n.z) + across)
+            if clip_collider_misses(f, m, blocks, Mover { y: w.y, fall: w.fall, walks_on_snow: w.walks_on_snow, stands_on_lava: self.on_lava }, (at.x, at.y, at.z), to) {
+                return true
             }
         }
         if self.flying {
             // `FlyingPathNavigation.canMoveDirectly`: as the amphibious one's, anywhere, a fluid
             // stopping it too (CAL-177).
-            if let next = self.next_spot(w.width) {
-                let to = (next.x, next.y + f64(w.height) * 0.5, next.z)
-                let mover = Mover { y: w.y, fall: w.fall, walks_on_snow: w.walks_on_snow, stands_on_lava: self.on_lava }
-                let clear = if self.fluids_pass { clip_collider(f, m, blocks, mover, (at.x, at.y, at.z), to).missed } else { clip_collider_fluids(f, m, blocks, mover, (at.x, at.y, at.z), to).missed }
-                if clear {
-                    return true
-                }
+            let across = f64(i32.saturate(f64(w.width + 1.0f32))) * 0.5
+            let to = (f64(n.x) + across, f64(n.y) + f64(w.height) * 0.5, f64(n.z) + across)
+            let mover = Mover { y: w.y, fall: w.fall, walks_on_snow: w.walks_on_snow, stands_on_lava: self.on_lava }
+            let clear = if self.fluids_pass { clip_collider_misses(f, m, blocks, mover, (at.x, at.y, at.z), to) } else { clip_collider_fluids(f, m, blocks, mover, (at.x, at.y, at.z), to).missed }
+            if clear {
+                return true
             }
         }
         let a = p.nodes[self.next + 1]
@@ -1009,6 +1006,16 @@ impl Navigation {
         let next_sqr = to_next.x * to_next.x + to_next.y * to_next.y + to_next.z * to_next.z
         if not (next_sqr < current_sqr) and not (current_sqr < 0.5) {
             return false
+        }
+        let eps2 = 1.1e-10
+        if current_sqr >= eps2 and next_sqr >= eps2 {
+            let scale = current_sqr * next_sqr
+            if scale.is_finite() {
+                let dot = to_next.x * to_current.x + to_next.y * to_current.y + to_next.z * to_current.z
+                if dot * dot > 1.0e-24 * scale {
+                    return dot < 0.0
+                }
+            }
         }
         let md = normalize(to_current)
         let pd = normalize(to_next)
@@ -1233,7 +1240,7 @@ fn ground_y<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, target: 
     let y = i32.saturate(target.y.floor())
     let z = i32.saturate(target.z.floor())
     let below = state_at(blocks, x, y - 1, z)
-    if f.is_air(below) {
+    if below == 0u32 or f.is_air(below) {
         return target.y
     }
     return f64(y - 1) + (m.shape_top_at(f, blocks, below, x, y - 1, z) ?? 0.0)
@@ -1243,7 +1250,8 @@ fn ground_y<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, target: 
 // that isn't air where there's nothing below it; then up out of what's solid.
 fn surface_of<B: CollisionBlocks>(f: Facts, nf: NavFacts, blocks: B, x: i32, y: i32, z: i32) -> i32 {
     var at = y
-    if f.is_air(state_at(blocks, x, y, z)) {
+    var state = state_at(blocks, x, y, z)
+    if f.is_air(state) {
         var down = y - 1
         while down >= nf.min_y and f.is_air(state_at(blocks, x, down, z)) {
             down -= 1
@@ -1252,12 +1260,18 @@ fn surface_of<B: CollisionBlocks>(f: Facts, nf: NavFacts, blocks: B, x: i32, y: 
             return down + 1
         }
         var up = y + 1
-        while up <= nf.top_y and f.is_air(state_at(blocks, x, up, z)) {
+        var up_state = 0u32
+        while up <= nf.top_y {
+            up_state = state_at(blocks, x, up, z)
+            if not f.is_air(up_state) {
+                break
+            }
             up += 1
         }
         at = up
+        state = if up <= nf.top_y { up_state } else { state_at(blocks, x, up, z) }
     }
-    if not f.is_solid(state_at(blocks, x, at, z)) {
+    if not f.is_solid(state) {
         return at
     }
     var up = at + 1
@@ -1469,7 +1483,7 @@ impl MoveControl {
             let state = state_at(blocks, px, py, pz)
             let wide = if w.width > 1.0f32 { w.width } else { 1.0f32 }
             var jumps = yd > f64(w.step) and xd * xd + zd * zd < f64(wide)
-            if not jumps {
+            if not jumps and state != 0u32 and not (f.is_air(state) and f.collision_empty(state)) {
                 if let top = m.shape_top_at(f, blocks, state, px, py, pz) {
                     jumps = w.y < top + f64(py) and not f.in_set(state, lf.doors) and not f.in_set(state, lf.fences)
                 }
