@@ -36,6 +36,14 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `stages:` 用掩码选择声明覆盖的内容：每个 [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage) 为 `1 << stage`，出生点为 128，结构查找为 256。`stages: 36` 覆盖 `terrain` 和 `features`。省略 `replace: true` 即可包装区块阶段。使用 `stages:` 时，`@override` 用 `worldgen_claim` 而不是 `provider_claim` 注册。掩码为空、含有未知位，或目标既不是 `*` 也不是命名空间 ID 时，`worldgen_claim` 返回 `bad_argument`；插件已为该目标声明其中某个阶段时返回 `conflict`；加载之后调用返回 `wrong_phase`。
 
+**`complete` (1.132)**. 仅在 `--render-generator` 和 `--check-generator` 使用单个插件时提供此阶段。服务器不提供此功能。从空气开始生成包含生物群系和地物的独立区块。Calcite 负责计算高度图。工具会跳过原版的初始生物生成，并比较生成器提供的实体。`complete` 要求启用 `complete_worldgen`，使用替换模式、指定单个维度且掩码仅为 512。对同一维度上其他区块阶段的声明（包括通配符）以及对地物类型的声明会导致 `conflict`。出生点位置（128）和结构查找（256）可以分别用单独的声明同时注册。
+
+`@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)`
+
+在运行中的服务器上，此声明会以 `unsupported` 失败，插件也不会加载，因此请仅在专为这些工具编写的插件中使用。要预览你发布的插件，请按[何时运行](#when-it-runs)所述手动注册：当 `has_feature(FEATURE_COMPLETE_WORLDGEN)` 为 true 时声明 512，否则声明你平常的阶段。
+
+为省略的空气区段返回 `calcite.complete_chunk.biome_plane(columns)`，按 `4 * quart_z + quart_x` 排列 16 个已注册的生物群系 ID。写入的区段使用自己的 64 个 ID。调用失败或平面无效时，所有写入都会被丢弃。顺序和重试不应影响结果。切勿跨区块边界写入。整个区块共用一个阶段的时间预算，默认为 500 毫秒。
+
 ## 何时运行 {#when-it-runs}
 
 原生库可以生成地形，由你构建或由服务器构建都行。预编译的原生库的要求与其他预编译原生库相同：在 `require-trusted-plugins=true` 时，其 ID 须列在 `trusted-plugins` 中。要让服务器从源码构建，请设置 `compile-source-plugins=true`，并将 ID 列在 `trusted-source-plugins` 中。WASM 提供者不需要这些设置。在 Calcite 1.0 和 1.1 上，预编译的原生库不能生成地形。录制会保存已提交的地形结果；回放读取这些结果，不调用提供者。
@@ -166,7 +174,7 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_config()` | 插件用于当前所生成世界的配置：世界保存的配置，或通过 `worldgen_config_offer` 提供的配置。 | 如果没有则为空。 |
 | `worldgen_section_read(section_y)` | 一个 `ChunkSection`：按索引 `(y * 16 + z) * 16 + x` 排列的 4096 个方块状态 ID、64 个生物群系 ID，以及非空气方块数。`section_y` 是区块段的索引，即方块 Y 除以 16。 | 区块段超出世界范围时返回 `bad_argument`。 |
 | `worldgen_section_write(section_y, section)` | 无。宿主会重新计算 `non_air`。 | 区块段超出世界范围，或方块状态 ID、生物群系 ID 未知时返回 `bad_argument`。`states` 或 `biomes` 长度错误，或 `reserved` 不为 0 时返回 `bad_layout`。在 `initial_mobs` 中返回 `wrong_phase`。 |
-| `worldgen_heightmap_write(heightmap, heights)` | 无。 | 按 `z * 16 + x` 排列的 256 个小端序 `i32` 高度，表示第一个空闲方块，范围为 `min_y` 到 `min_y + height`，含两端。高度图不存在，或高度超出该范围时返回 `bad_argument`。`heights` 不是 1024 字节时返回 `bad_layout`。在 `initial_mobs` 中返回 `wrong_phase`。 |
+| `worldgen_heightmap_write(heightmap, heights)` | 无。 | 按 `z * 16 + x` 排列的 256 个小端序 `i32` 高度，表示第一个空闲方块，范围为 `min_y` 到 `min_y + height`，含两端。高度图不存在，或高度超出该范围时返回 `bad_argument`。`heights` 不是 1024 字节时返回 `bad_layout`。在 `initial_mobs`, `complete` 中返回 `wrong_phase`。 |
 | `worldgen_add_entity(kind, at, nbt)` | 无。 | 坐标必须在区块内。附加 NBT 可以为空，或是一个不含乘客的无名复合标签。宿主设置类型和坐标。坐标不是有限值或超出世界界限、非空 NBT 不是单个复合标签，或 NBT 含有 `Passengers` 时返回 `bad_argument`；坐标在区块外，或在世界上方或下方时返回 `out_of_region`；句柄不是实体类型时返回 `bad_handle`；NBT 格式错误时返回 `bad_layout`。 |
 | `worldgen_add_block_entity(pos, nbt)` | 无。 | 携带已知方块实体 `id` 的无名复合标签。宿主使用指定坐标，仅当地形生成后该坐标有匹配方块时才保留结果。NBT 格式错误时返回 `bad_layout`；NBT 不是单个复合标签，或 `id` 缺失、不是标识符、或未指名任何方块实体时返回 `bad_argument`；坐标在区块外，或在世界上方或下方时返回 `out_of_region`；在 `initial_mobs` 中返回 `wrong_phase`。 |
 | `worldgen_density(function, x, y, z)` | 某个方块处的密度。 | 在阶段调用中使用 `id_resolve` 从 `REGISTRY_DENSITY_FUNCTION` 解析函数。采样使用正在生成的维度的种子和数据包，不消耗阶段的随机数。句柄不是密度函数注册表条目时返回 `bad_handle`。阶段没有密度源时返回 `wrong_phase`。采样失败时返回 `bad_argument`。 |

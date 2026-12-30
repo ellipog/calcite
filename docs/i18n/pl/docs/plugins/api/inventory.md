@@ -354,3 +354,42 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | Wpis składnika w rejestrze przedmiotów. |
 
 Wynik: [`handle:registry_entry`](README.md#handles). Wpis pozostałego przedmiotu w rejestrze.
+
+## item_potion
+
+Odczytuje zawartość mikstury w stosie, efekty bazowe przed użyciem i wyświetlany kolor. Nie nakłada efektów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos w formacie NBT. |
+
+Wynik: `bytes`. Złożony znacznik NBT z zapisaną wartością `contents`, listą `base_effects` i 32-bitową liczbą całkowitą `color`. Każdy efekt ma `id`. Brak `duration`, podanego w tickach, gdzie -1 oznacza brak końca, lub `amplifier` oznacza 0. Brak `ambient` oznacza false, brak `show_particles` true, a brak `show_icon` tę samą wartość co `show_particles`. `amplifier` to bajt odczytywany bez znaku, od 0 do 255. Brak bajtów, gdy brakuje komponentu lub stos jest pusty.
+
+## trade_price
+
+Oblicza pierwszy koszt według tych samych zasad co menu handlu. Nie zmienia oferty, zapasów ani gracza. Zwraca `wrong_phase` w czasie ładowania i zanim rejestry przedmiotów będą gotowe, a `bad_argument` dla nieprawidłowej oferty lub klienta.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `offer` | `bytes` | Nienazwana lista NBT dostawcy wymian z dokładnie jedną ofertą, do 1 MiB. |
+| `villager` | `bool` | Oblicza cenę specjalną dla klienta osadnika. Przy false używa zapisanej wartości. |
+| `reputation` | `i32` | Reputacja u tego osadnika. Dla zapisanej ceny podaj 0. |
+| `hero` | `i32` | Wzmacniacz efektu Bohater wioski od 0 do 255 albo -1 bez efektu. Dla zapisanej ceny podaj -1. |
+
+Wynik: `i32`. Liczba przedmiotów pierwszego kosztu od 1 do limitu stosu.

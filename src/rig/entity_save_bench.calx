@@ -1,0 +1,60 @@
+module rig.entity_save_bench
+
+// Time save-all flush on a server with a crowded chunk. Read the saved
+// entities back before stopping the server to compare their order and data.
+//     calx run --release src/rig/entity_save_bench.calx -- --workers 4
+
+import nbt.tag.{Tag}
+import server.log.{Entry}
+import std.bytes.{hex}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.hash.{sha256}
+import std.pool.{set_workers}
+import std.time.{Instant}
+import storage.regions.{RegionStorage}
+import test.support.hostile.{WORLDS, answer_fast, load_vanilla_data, one_player, stopped}
+import world.pos.{ChunkPos}
+
+@cli(name: "entity-save")
+struct Args {
+    /// How many workers are available for saving the chunk.
+    workers: usize = 4
+    /// Number of cows in the chunk.
+    mobs: usize = 512
+}
+
+pub fn main() {
+    let args = Args.parse()
+    assert(args.mobs > 0)
+    set_workers(args.workers)
+    let name = String("entity_save_bench")
+    let (made, _) = one_player(load_vanilla_data(), RsaKey.generate(1024), name.copy(), String("Alex"), true)
+    var rig = made
+    rig.server.seed_entities(1665)
+    rig.tick_n(20)
+    for i in 0..args.mobs {
+        let reply = answer_fast(mut rig, "summon cow {i % 16}.5 -60 {i / 16 % 16}.5 \{NoAI:1b,Tags:[\"cow_{i}\"]\}")
+        assert(reply.contains("Summoned"), reply)
+    }
+    var times = List<f64>()
+    for i in 0..14 {
+        let start = unsafe { Instant.now() }
+        let reply = answer_fast(mut rig, String("save-all flush"))
+        let elapsed = unsafe { Instant.now() }.secs_since(start) * 1000.0
+        assert(reply.contains("Saved the game"), reply)
+        if i >= 3 { times.push(elapsed) }
+    }
+    var storage = RegionStorage.new("{WORLDS}/{name}/dim0/entities", false)
+    var log = List<Entry>()
+    let chunk = storage.read(ChunkPos { x: 0, z: 0 }, mut log)!!
+    storage.close()!
+    let Tag.Compound(root) = chunk else panic("not an entity chunk")
+    let Tag.List(rows) = root["Entities"] else panic("missing entities")
+    assert(rows.len() == args.mobs, "{rows.len()} of {args.mobs} cows saved")
+    var bytes = List<u8>()
+    chunk.write_unnamed(mut bytes)
+    times.sort_by(|a, b| a.total_cmp(b))
+    println("mobs={args.mobs} workers={args.workers} median flush {times[5]:.4} ms, {bytes.len()} bytes, digest {hex(sha256(bytes))}")
+    stopped(mut rig)
+}

@@ -391,13 +391,51 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 
 Resultado: `bytes`. 48 bytes por caixa: X, Y e Z do canto menor e depois do maior, como `f64` little-endian, em blocos a partir do canto menor do bloco. Nada para uma forma vazia. Uma caixa pode passar do bloco, como a colisão de uma cerca.
 
+## block_fluid_current
+
+Calcula em que direção o fluido de um estado corre em um lugar, a partir dos blocos já aplicados nas quatro colunas vizinhas. Um bloco colocado antes na mesma chamada não conta. O resultado é uma direção e não diz nada sobre a força do empurrão. Retorna `bad_argument` para estado ou altura inválidos, `out_of_region` ao cruzar o limite de uma região, `not_found` se um chunk vizinho não estiver carregado ou estiver sendo descarregado, e `wrong_phase` na chamada de um provedor ou em uma verificação de permissão.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | O bloco central e seus quatro vizinhos precisam estar em chunks carregados desta região. |
+| `state` | `u32` | O ID do estado a testar no centro. |
+
+Resultado: [`layout:Vec3`](types.md#vec3). Um vetor unitário ou zero se o bloco estiver seco ou o fluido estiver parado.
+
+## block_poi
+
+O ponto de interesse deste estado de bloco. A chamada tem a mesma disponibilidade de `block_info` e não lê nenhum chunk. Retorna `not_found` para um estado válido sem ponto de interesse, `bad_argument` para um estado inválido e `wrong_phase` durante o carregamento ou sem os registros.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `state` | `u32` | O ID de estado de bloco em tempo de execução. |
+
+Resultado: `bytes`. Um composto NBT sem nome com `type` (string com namespace), `max_tickets` (Int, capacidade do tipo) e `valid_range` (Int, distância em blocos a que um mob precisa chegar). Versões futuras podem adicionar chaves, e tipos que você não conhece.
+
 ## chunk_structure_starts
 
 Copia na ordem salva os inícios de estruturas indexados que pertencem a um chunk totalmente carregado. Ignora inícios sem caixas delimitadoras das peças, não segue referências nem carrega chunks. Retorna `not_found` se o chunk já não estiver totalmente carregado e `budget_exceeded` acima de 65536 bytes, sem resultado parcial.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.100 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 516 | 1.141 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);

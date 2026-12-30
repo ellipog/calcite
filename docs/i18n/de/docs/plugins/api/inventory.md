@@ -354,3 +354,42 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | Der Eintrag der Zutat im Gegenstandsregister. |
 
 Ergebnis: [`handle:registry_entry`](README.md#handles). Der Registereintrag des verbleibenden Gegenstands.
+
+## item_potion
+
+Liest den Trankinhalt eines Stapels, die Grundeffekte vor der Anwendung und die angezeigte Farbe. Dabei wird kein Effekt angewendet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Der Stapel als NBT. |
+
+Ergebnis: `bytes`. Ein NBT-Verbund mit den gespeicherten `contents`, der Liste `base_effects` und der 32-Bit-Ganzzahl `color`. Jeder Effekt hat eine `id`. Fehlt `duration`, in Ticks und mit -1 für unbegrenzt, oder `amplifier`, gilt 0. Fehlt `ambient`, gilt false, bei `show_particles` true und bei `show_icon` derselbe Wert wie bei `show_particles`. `amplifier` ist ein Byte ohne Vorzeichen von 0 bis 255. Leere Bytefolge bei fehlender Komponente oder leerem Stapel.
+
+## trade_price
+
+Berechnet die erste Zahlung nach den Regeln des Handelsmenüs. Ändert weder Angebot noch Vorrat oder Spieler. Liefert beim Laden oder vor dem Aufbau der Gegenstandsregister `wrong_phase`, bei ungültigem Angebot oder Kunden `bad_argument`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `offer` | `bytes` | Die unbenannte NBT-Liste eines Handelsanbieters mit genau einem Angebot, höchstens 1 MiB. |
+| `villager` | `bool` | Den Sonderpreis für den Kunden eines Dorfbewohners neu berechnen. Bei false gilt der gespeicherte Wert. |
+| `reputation` | `i32` | Ruf bei diesem Dorfbewohner. Für den gespeicherten Preis 0 verwenden. |
+| `hero` | `i32` | Verstärker von Held des Dorfes von 0 bis 255 oder -1 ohne Effekt. Für den gespeicherten Preis -1 verwenden. |
+
+Ergebnis: `i32`. Anzahl der Gegenstände der ersten Zahlung von 1 bis zur Stapelgrenze.

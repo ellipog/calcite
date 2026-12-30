@@ -36,6 +36,7 @@ import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache,
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
+import plugin.pause_dialogs.{PauseDialogs}
 import plugin.text.{checked_wire, component_bytes, component_tag, markup as parse_markup, read_component}
 import plugin.virtual.{Draft, Step, VirtualTable, object_handle, object_id, read_spec_given, read_spec_with, read_step}
 import plugin.web.{Asked, Route, RouteTable, valid_page}
@@ -86,6 +87,28 @@ fn text_plain_puts_translations_in_english() {
         assert(host.text_plain(CtxToken { raw: 0 }, component_bytes(c), mut shown) == STATUS_OK)
         assert(shown == want, "want {want}, got {shown}")
     }
+}
+
+@test
+fn server_plugins_keeps_the_order_and_limits_the_whole_reply() {
+    var host = ServiceHost.new(String(), String(), 0, false, Snapshot {})
+    let ctx = CtxToken { raw: 0 }
+    var rows = String()
+    assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows.is_empty())
+    host.plugin_started(String("z"), Version.parse(String("v1.2+build"))!)
+    host.plugin_started(String("a"), Version.parse(String("3.0.1-rc.4"))!)
+    assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows == "z 1.2.0\na 3.0.1-rc.4")
+    host.plugin_started(String("z"), Version.parse(String("2"))!)
+    assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows == "z 2.0.0\na 3.0.1-rc.4")
+    host.plugin_stopped(String("a"))
+    // Exactly the limit, then one more row. Never return part of the list.
+    host.plugin_started(String("z"), Version { major: 1, minor: 0, patch: 0, pre: "x".repeat(MAX_PLUGIN_LIST_BYTES - 8) })
+    assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows.len() == MAX_PLUGIN_LIST_BYTES)
+    host.plugin_started(String("a"), Version.parse(String("1"))!)
+    rows = String()
+    assert(host.server_plugins(ctx, mut rows) == STATUS_BUDGET_EXCEEDED and rows.is_empty())
+    host.plugin_stopped(String("z"))
+    assert(host.server_plugins(ctx, mut rows) == STATUS_OK and rows == "a 1.0.0")
 }
 
 @test
@@ -181,6 +204,17 @@ pub struct ServerFacts {
     /// The operators and their levels, online or not.
     pub ops: List<(Uuid, i32)> = []
     pub worlds: List<OwnWorld> = []
+    /// The servers of the network it's in, itself among them, or none (D2760).
+    pub network: List<NetworkServer> = []
+}
+
+/// A server of a network, as `network_servers` gives it (D2760).
+pub struct NetworkServer {
+    pub id: String
+    pub name: String
+    /// Whether it's the one new players go to, and whether it's this one.
+    pub entry: bool = false
+    pub here: bool = false
 }
 
 /// A world as `world_uuid` needs it (CAL-2839).
@@ -321,6 +355,9 @@ pub fn valid_console_line(line: String) -> bool {
 // Pending exports reserve names and count against the same per-provider limit.
 const MAX_SERVICES: usize = 256
 
+// The largest answer to `server_plugins`. Never return a partial list.
+const MAX_PLUGIN_LIST_BYTES: usize = 1024 * 1024
+
 // The most events a plugin defines (CAL-2085).
 const MAX_PLUGIN_EVENTS: usize = 256
 
@@ -336,6 +373,19 @@ struct Service {
     // The plugins that found it with `service_lookup`. A live reload keeps its handle only for a
     // new version that meets what each of them asked.
     callers: List<Caller> = []
+}
+
+// Each provider can publish at most MAX_SERVICES entries, with bounded names and versions.
+fn listed_services(services: List<Service>) -> String {
+    var rows = String()
+    for service in services {
+        if service.pending != none { continue }
+        if not rows.is_empty() { rows.push_str("\n") }
+        rows.push_str(service.name)
+        rows.push_str(" ")
+        rows.push_str("{service.version}")
+    }
+    return rows
 }
 
 // A plugin that looked a service up, with the requirements it asked, or `exact` where it asked
@@ -635,6 +685,8 @@ pub struct Aside {
     rpc: List<RpcMethod> = []
     // The web pages it had routes for (CAL-2732).
     routes: List<Route> = []
+    // The dialog it had in the pause screen (D2761).
+    dialog: Tag? = none
 }
 
 /// The services, behind `HostV1`.
@@ -654,6 +706,8 @@ pub struct ServiceHost {
     pub io: AsyncIo
     /// The plugins' web pages (CAL-2732).
     pub web: RouteTable = RouteTable {}
+    /// The dialogs plugins have in the pause screen (D2761).
+    pub dialogs: PauseDialogs = PauseDialogs {}
     /// Lines plugins logged: the plugin, the level and the line.
     pub logs: List<(String, u32, String)>
     /// The permissions providers whose yes to a command didn't count, each with that command's node, and those
@@ -698,6 +752,9 @@ pub struct ServiceHost {
     event_chunk: (AbiHandle, (String, i32, i32))? = none
     provider: dyn PermissionProvider?
     plugins: Map<String, Plugin>
+    // Only committed versions, in load order. The services above can be open for a plugin
+    // still loading, or set aside while a replacement tries to load.
+    enabled_versions: LinkedMap<String, String?> = LinkedMap<String, String?>()
     // Slot 0 is unused so live call slots start at 1; ended slots are recycled via `free_slots`.
     calls: List<Call?> = [none]
     free_slots: List<u32> = []
@@ -967,6 +1024,22 @@ impl ServiceHost {
         }
     }
 
+    /// A successful load or replacement. A replacement keeps the plugin's place. Keep only
+    /// the normalized version, without the build suffix or any of its other manifest fields.
+    pub fn plugin_started(mut self, id: String, version: Version) {
+        let value: String? = if version.pre.len() > MAX_PLUGIN_LIST_BYTES { none } else { some("{version}") }
+        if let previous = mut self.enabled_versions.find(id) {
+            previous = value
+        } else {
+            self.enabled_versions.insert(id.copy(), value)
+        }
+    }
+
+    /// Once the plugin has stopped, even if its services haven't been released yet.
+    pub fn plugin_stopped(mut self, id: String) {
+        _ = self.enabled_versions.remove(id.copy())
+    }
+
     /// Adds plugin `id`, whose folder is `folder` and capabilities `granted`, reading its config:
     /// why its config can't be read, if it can't, and its global data loaded.
     pub fn add_plugin(mut self, id: String, folder: String, granted: u64) -> String? {
@@ -1029,6 +1102,7 @@ impl ServiceHost {
     /// Drops plugin `id` as it unloads: its exports, commands, RPC methods, nodes, tasks, mail, I/O
     /// and streams. Its saved data stays with the host.
     pub fn remove_plugin(mut self, id: String) {
+        self.plugin_stopped(id)
         self.invalidate_calls(id)
         _ = self.plugins.remove(id.copy())
         _ = self.swapping.remove(id.copy())
@@ -1045,6 +1119,7 @@ impl ServiceHost {
         self.io.drop_plugin(id)
         self.folders.drop_plugin(id)
         _ = self.web.take(id)
+        _ = self.dialogs.take(id)
         self.randoms.forget(id)
         self.drop_events(id)
         self.virtuals.drop_plugin(id)
@@ -1122,6 +1197,11 @@ impl ServiceHost {
         return config.reread()
     }
 
+    /// Has the calling plugin's dialog in the pause screen be `dialog`, which is checked, or none.
+    pub fn set_pause_dialog(mut self, ctx: CtxToken, dialog: Tag?) {
+        self.dialogs.set(self.plugin_of(ctx), dialog)
+    }
+
     /// Sets plugin `id`'s registrations aside as a live reload swaps its versions, the old one's
     /// `on_unload` done (CAL-1734): its commands, RPC methods, permission nodes and tasks go, its
     /// configuration is read again, and what the new version starts of async I/O is held. Its
@@ -1146,6 +1226,7 @@ impl ServiceHost {
         aside.looked = self.take_lookups(id)
         aside.rpc = self.rpc.of(id)
         aside.routes = self.web.take(id)
+        aside.dialog = self.dialogs.take(id)
         // Its events stay found by their IDs, but the new version defines them again.
         for k in 0..self.events.len() {
             if self.events[k].owner == id and self.events[k].live {
@@ -1191,6 +1272,7 @@ impl ServiceHost {
         self.store.put_back(id, aside.store)
         self.virtuals.put_back(id)
         self.web.put_back(id, aside.routes)
+        self.dialogs.set(id, aside.dialog)
         let old = self.swapping.remove(id.copy()) ?? List<Service>()
         if let p = mut self.plugins.find(id) {
             if let c = aside.config { p.config = c.copy() }
@@ -2384,6 +2466,21 @@ impl HostV1 for ServiceHost {
         return STATUS_OK
     }
 
+    fn server_plugins(mut self, ctx: CtxToken, out: mut String) -> i32 {
+        var rows = String()
+        for (id, version) in self.enabled_versions {
+            let text = version else return STATUS_BUDGET_EXCEEDED
+            let separator = if rows.is_empty() { 0usize } else { 1usize }
+            if rows.len() + separator + id.len() + 1 + text.len() > MAX_PLUGIN_LIST_BYTES { return STATUS_BUDGET_EXCEEDED }
+            if separator != 0 { rows.push_str("\n") }
+            rows.push_str(id)
+            rows.push_str(" ")
+            rows.push_str(text)
+        }
+        out = rows
+        return STATUS_OK
+    }
+
     fn invocation_input(mut self, ctx: CtxToken, out: mut List<u8>) -> i32 {
         let i = usize(ctx.slot())
         if i >= self.calls.len() { return STATUS_INTERNAL }
@@ -2804,6 +2901,21 @@ impl HostV1 for ServiceHost {
             self.next_service += 1
         }
         p.services.push(Service { name: exposed, version: parsed, handle: out, pending: some(ctx.raw), callers: callers })
+        return STATUS_OK
+    }
+
+    fn plugin_services(mut self, ctx: CtxToken, plugin: String, out: mut String) -> i32 {
+        if plugin.len() > ID_MAX or id_problem(plugin) != none { return STATUS_BAD_ARGUMENT }
+        if not self.enabled_versions.contains(plugin) { return STATUS_NOT_FOUND }
+        // Keep showing the committed exports until the replacement takes over. Inspection
+        // never records a caller or constrains the versions a reload can install.
+        if let old = self.swapping.find(plugin.copy()) {
+            out = listed_services(old)
+        } else if let p = self.plugins.find(plugin) {
+            out = listed_services(p.services)
+        } else {
+            out = String()
+        }
         return STATUS_OK
     }
 

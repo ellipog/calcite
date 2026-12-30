@@ -1,0 +1,263 @@
+/// Placement modifier XZ domain validation, as vanilla 26.4's `PlacementModifier.modifyXzDomain`
+/// and `Biome.validateRegistry` do it:
+/// 1. Each placement modifier changes a chunk-relative XZ domain as its `modifyXzDomain` does,
+///    including the provider bounds of `offset` and `cuboid`, `fixed_placement`'s chunk boundary
+///    rounding and `randomly_selected`'s union of its branches over the same incoming domain.
+/// 2. A placed feature's domain must fit within `[-16, 31]`.
+/// 3. Registry loading validates each biome's feature steps in registry order and each placed
+///    feature once across all biomes, with tag steps expanded in the placed feature registry's
+///    tag order, invalid steps and holders dropped as the biome codec's `promotePartial` leaves
+///    them, and an inline placed feature named `[unregistered]`.
+module test.placement_domains
+
+import json.tree.{parse}
+import pack.resources.{Pack, Resources}
+import registry.load.{load_registries}
+import registry.registries.{Registries}
+import registry.registry.{Registry, Tag}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.zip.{Zip}
+import worldgen.placement_domain.{Domain, check_biomes, read_placement_domain}
+
+fn same(got: String, want: String, what: str) {
+    if got != want {
+        panic("{what}: got {got}, want {want}")
+    }
+}
+
+fn domain_of(placement: str) -> Domain {
+    let text = "\{\"feature\":\"minecraft:no_op\",\"placement\":{placement}\}"
+    let json = parse(text.copy()) ?? panic("not JSON: {text}")
+    return match read_placement_domain(json) {
+        ok(d) => d,
+        err(e) => panic("placement domain didn't read: {e}"),
+    }
+}
+
+fn same_domain(placement: str, want: str, what: str) {
+    let d = domain_of(placement)
+    same("{d.min},{d.max}", String(want), what)
+}
+
+fn rejects_domain(placement: str, what: str) {
+    let text = "\{\"feature\":\"minecraft:no_op\",\"placement\":{placement}\}"
+    let json = parse(text.copy()) ?? panic("not JSON: {text}")
+    match read_placement_domain(json) {
+        ok(d) => panic("{what}: read [{d.min}, {d.max}]"),
+        err(_) => {},
+    }
+}
+
+fn domains() {
+    same_domain("[]", "0,0", "empty placement")
+    same_domain(#"[{"type":"minecraft:biome"}]"#, "0,0", "biome modifier")
+    same_domain(#"[{"type":"minecraft:in_square"}]"#, "0,15", "in_square")
+    same_domain(#"[{"type":"minecraft:in_square"},{"type":"minecraft:in_square"}]"#, "0,30", "two in_square")
+    same_domain(#"[{"type":"minecraft:count_on_every_layer","count":1}]"#, "0,15", "count_on_every_layer")
+    same_domain(#"[{"type":"minecraft:cuboid","xz_size":4,"y_size":1}]"#, "0,3", "cuboid constant")
+    same_domain(#"[{"type":"minecraft:cuboid","xz_size":{"type":"minecraft:uniform","min_inclusive":2,"max_inclusive":5},"y_size":1}]"#, "0,4", "cuboid uniform uses max")
+    same_domain(#"[{"type":"minecraft:cuboid","xz_size":{"type":"minecraft:clamped","source":{"type":"minecraft:uniform","min_inclusive":1,"max_inclusive":8},"min_inclusive":2,"max_inclusive":5},"y_size":1}]"#, "0,4", "cuboid clamped uses clamped max")
+    same_domain(#"[{"type":"minecraft:offset","x":{"type":"minecraft:uniform","min_inclusive":-3,"max_inclusive":5},"y":0,"z":-2}]"#, "-3,5", "offset x and z ranges")
+    same_domain(#"[{"type":"minecraft:in_square"},{"type":"minecraft:offset","x":{"type":"minecraft:uniform","min_inclusive":-3,"max_inclusive":5},"y":0,"z":-2}]"#, "-3,20", "offset after in_square")
+    same_domain(#"[{"type":"minecraft:offset","x":-16,"y":0,"z":16},{"type":"minecraft:in_square"}]"#, "-16,31", "allowed bounds")
+    same_domain(#"[{"type":"minecraft:fixed_placement","positions":[[5,0,7],[-2,0,-7]]}]"#, "5,14", "fixed placement well and negatives")
+    same_domain(#"[{"type":"minecraft:offset","x":-10,"y":0,"z":-10},{"type":"minecraft:offset","x":-10,"y":0,"z":-10},{"type":"minecraft:fixed_placement","positions":[[-1,0,0]]}]"#, "-32,-17", "fixed placement negative chunk boundary")
+    same_domain(#"[{"type":"minecraft:in_square"},{"type":"minecraft:fixed_placement","positions":[[1,0,2]]}]"#, "1,2", "fixed placement discards incoming domain")
+    same_domain(#"[{"type":"minecraft:in_square"},{"type":"minecraft:fixed_placement","positions":[[1,0,2],[13,0,14]]}]"#, "1,14", "fixed placement unions positions")
+    same_domain(#"[{"type":"minecraft:randomly_selected","placements":[{"type":"minecraft:in_square"},{"type":"minecraft:offset","x":16,"y":0,"z":16}]}]"#, "0,16", "randomly_selected union")
+    same_domain(#"[{"type":"minecraft:in_square"},{"type":"minecraft:randomly_selected","placements":[{"type":"minecraft:offset","x":-16,"y":0,"z":-16},{"type":"minecraft:offset","x":16,"y":0,"z":16}]}]"#, "-16,31", "randomly_selected branches share incoming domain")
+    same_domain(#"[{"type":"minecraft:in_square"},{"type":"minecraft:randomly_selected","placements":[{"type":"minecraft:randomly_selected","placements":[{"type":"minecraft:count"},{"type":"minecraft:offset","x":4,"y":0,"z":4}]},{"type":"minecraft:biome"}]}]"#, "0,19", "nested randomly_selected")
+    same_domain(#"[{"type":"minecraft:biome"},{"type":"minecraft:count","count":2},{"type":"minecraft:height_range","height":{"absolute":0}},{"type":"minecraft:heightmap","heightmap":"WORLD_SURFACE_WG"},{"type":"minecraft:noise_based_count","noise_to_count_ratio":1,"noise_factor":1.0},{"type":"minecraft:noise_threshold_count","noise_level":0.5,"below_noise":1,"above_noise":2},{"type":"minecraft:random_chance","chance":0.5},{"type":"minecraft:rarity_filter","chance":3},{"type":"minecraft:surface_relative_threshold_filter","heightmap":"WORLD_SURFACE_WG"},{"type":"minecraft:surface_water_depth_filter","max_water_depth":2}]"#, "0,0", "unchanged modifiers")
+    let edge = Domain { min: -16, max: 31 }
+    let low = Domain { min: -17, max: 31 }
+    let high = Domain { min: -16, max: 32 }
+    assert(edge.allowed(), "[-16, 31] must be allowed")
+    assert(not low.allowed(), "[-17, 31] must not be allowed")
+    assert(not high.allowed(), "[-16, 32] must not be allowed")
+    rejects_domain(#"[{"type":"minecraft:nope"}]"#, "unknown modifier")
+    rejects_domain(#"[{"type":"minecraft:cuboid","xz_size":17,"y_size":1}]"#, "cuboid over 16")
+    rejects_domain(#"[{"type":"minecraft:cuboid","xz_size":0,"y_size":1}]"#, "cuboid below 1")
+    rejects_domain(#"[{"type":"minecraft:offset","x":17,"y":0,"z":0}]"#, "offset over 16")
+    rejects_domain(#"[{"type":"minecraft:fixed_placement","positions":[]}]"#, "fixed placement empty")
+    rejects_domain(#"[{"type":"minecraft:fixed_placement","positions":[[1,2]]}]"#, "fixed placement two coords")
+    rejects_domain(#"[{"type":"minecraft:randomly_selected","placements":[]}]"#, "randomly selected empty")
+    rejects_domain(#"[{"type":"minecraft:randomly_selected","placements":[{"type":"minecraft:nope"}]}]"#, "randomly selected bad branch")
+    let missing = parse(String(#"{"feature":"minecraft:no_op"}"#)) ?? panic("not JSON")
+    match read_placement_domain(missing) {
+        ok(_) => panic("placed feature without placement must fail"),
+        err(_) => {},
+    }
+    let not_list = parse(String(#"{"feature":"minecraft:no_op","placement":1}"#)) ?? panic("not JSON")
+    match read_placement_domain(not_list) {
+        ok(_) => panic("placement that isn't a list must fail"),
+        err(_) => {},
+    }
+}
+
+fn id(text: str) -> Identifier {
+    return Identifier.parse(String(text))!
+}
+
+fn placed_file(placement: String) -> String {
+    return "\{\"feature\":\"minecraft:no_op\",\"placement\":{placement}\}"
+}
+
+fn biome_file(features: str) -> String {
+    return "\{\"has_precipitation\":false,\"temperature\":0.5,\"downfall\":0.5,\"effects\":\{\"water_color\":\"#3f76e4\"\},\"carvers\":[],\"features\":{features}\}"
+}
+
+// The placement JSON of each test feature.
+fn low_placement() -> String {
+    return String(#"[{"type":"minecraft:offset","x":-16,"y":0,"z":-16},{"type":"minecraft:offset","x":-16,"y":0,"z":-16}]"#)
+}
+
+fn high_placement() -> String {
+    return String(#"[{"type":"minecraft:in_square"},{"type":"minecraft:in_square"},{"type":"minecraft:in_square"}]"#)
+}
+
+fn edge_placement() -> String {
+    return String(#"[{"type":"minecraft:offset","x":{"type":"minecraft:uniform","min_inclusive":-16,"max_inclusive":16},"y":0,"z":{"type":"minecraft:uniform","min_inclusive":-16,"max_inclusive":16}},{"type":"minecraft:in_square"}]"#)
+}
+
+// A temp folder pack with `files`, each a path under it and its text.
+fn opened(files: List<(String, String)>) -> (Resources, String) {
+    let dir = temp_dir()!
+    for (name, text) in files {
+        let path = "{dir}/{name}"
+        let slash = path.find_last("/") ?? panic("no folder in {path}")
+        make_dir_all(path[..slash])!
+        write(path.copy(), text.to_bytes())!
+    }
+    let archives = List<Zip>()
+    var logs = List<Entry>()
+    let resources = Resources.new(archives, [Pack.folder(String("file/test"), [dir.copy()], none, [])], mut logs)
+    return (resources, dir)
+}
+
+fn plus_files(a: List<(String, String)>, b: List<(String, String)>) -> List<(String, String)> {
+    var out = a.copy()
+    for (name, text) in b {
+        out.push((name.copy(), text.copy()))
+    }
+    return out
+}
+
+fn base_exception(details: str) -> String {
+    return "java.lang.IllegalStateException: Placement(s) cover too large domain in XZ plane, must be at most [-16, 31]: {details}"
+}
+
+fn check_biome_domains() {
+    let files: List<(String, String)> = [
+        (String("data/test/worldgen/placed_feature/low.json"), placed_file(low_placement())),
+        (String("data/test/worldgen/placed_feature/high.json"), placed_file(high_placement())),
+        (String("data/test/worldgen/placed_feature/edge.json"), placed_file(edge_placement())),
+        (String("data/test/worldgen/placed_feature/shift.json"), placed_file(high_placement())),
+        (String("data/test/worldgen/placed_feature/tagged.json"), placed_file(high_placement())),
+        (String("data/test/worldgen/biome/valid.json"), biome_file(#"[["test:edge"]]"#)),
+        (String("data/test/worldgen/biome/bad.json"), biome_file(##"[[],["test:low","test:low","test:high"],"#test:tag"]"##)),
+        (String("data/test/worldgen/biome/other.json"), biome_file(#"[["test:low","test:high","test:tagged"]]"#)),
+        (String("data/test/worldgen/biome/inline.json"), biome_file(#"[[{"feature":"minecraft:no_op","placement":[{"type":"minecraft:in_square"},{"type":"minecraft:in_square"},{"type":"minecraft:in_square"}]}]]"#)),
+        (String("data/test/worldgen/biome/shifted.json"), biome_file(#"["minecraft:ore_dirt",[123,"test:shift"]]"#)),
+    ]
+    let (resources, dir) = opened(files)
+    var biomes = Registry.new(id("worldgen/biome"), true)
+    for name in ["test:valid", "test:bad", "test:other", "test:inline", "test:shifted"] {
+        biomes.add(id(name), some(0))
+    }
+    var placed = Registry.new(id("worldgen/placed_feature"), true)
+    for name in ["test:low", "test:high", "test:edge", "test:shift", "test:tagged"] {
+        placed.add(id(name), some(0))
+    }
+    // `#test:tag` holds `test:tagged` then `test:low`.
+    placed.tags.push(Tag { name: id("test:tag"), values: [4i32, 0i32] })
+    let registries = Registries { synced: [biomes], builtin: [], world: [placed] }
+    let problems = match check_biomes(resources, registries) {
+        ok(p) => p,
+        err(e) => panic("check_biomes failed: {e}"),
+    }
+    remove_dir_all(dir)!
+    same("{problems.len()}", String("3"), "problem count")
+    same(problems[0].biome.to_string(), String("test:bad"), "first biome")
+    same(problems[0].exception, base_exception("test:low (features[1][0]) has [-32, -32], test:high (features[1][2]) has [0, 45], test:tagged (features[2][0]) has [0, 45]"), "bad biome features")
+    same(problems[1].biome.to_string(), String("test:inline"), "second biome")
+    same(problems[1].exception, base_exception("[unregistered] (features[0][0]) has [0, 45]"), "inline feature")
+    same(problems[2].biome.to_string(), String("test:shifted"), "third biome")
+    same(problems[2].exception, base_exception("test:shift (features[0][0]) has [0, 45]"), "dropped invalid steps and holders")
+}
+
+// The mob variants registry loading requires to be non-empty.
+fn sounds(names: List<str>) -> String {
+    var out = String("\{")
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("\"{names[i]}_sound\":\"block.stone.step\"")
+    }
+    out.push_str("\}")
+    return out
+}
+
+fn grown(set: String) -> String {
+    return "\{\"adult_sounds\":{set},\"baby_sounds\":{set}\}"
+}
+
+fn variants() -> List<(String, String)> {
+    let one = String(#"{"asset_id":"a","spawn_conditions":[]}"#)
+    let both = String(#"{"asset_id":"a","baby_asset_id":"b","spawn_conditions":[]}"#)
+    let wolf = String(#"{"assets":{"wild":"a","tame":"a","angry":"a"},"baby_assets":{"wild":"a","tame":"a","angry":"a"},"spawn_conditions":[]}"#)
+    return [
+        (String("data/minecraft/frog_variant/a.json"), one.copy()),
+        (String("data/minecraft/zombie_nautilus_variant/a.json"), one),
+        (String("data/minecraft/cat_variant/a.json"), both.copy()),
+        (String("data/minecraft/cow_variant/a.json"), both.copy()),
+        (String("data/minecraft/chicken_variant/a.json"), both.copy()),
+        (String("data/minecraft/pig_variant/a.json"), both),
+        (String("data/minecraft/wolf_variant/a.json"), wolf),
+        (String("data/minecraft/painting_variant/a.json"), String(#"{"asset_id":"a","width":1,"height":1}"#)),
+        (String("data/minecraft/wolf_sound_variant/a.json"), grown(sounds(["ambient", "death", "growl", "hurt", "pant", "whine", "step"]))),
+        (String("data/minecraft/pig_sound_variant/a.json"), grown(sounds(["ambient", "hurt", "death", "step", "eat"]))),
+        (String("data/minecraft/cat_sound_variant/a.json"), grown(sounds(["ambient", "stray_ambient", "hiss", "hurt", "death", "eat", "beg_for_food", "purr", "purreow"]))),
+        (String("data/minecraft/chicken_sound_variant/a.json"), grown(sounds(["ambient", "hurt", "death", "step"]))),
+        (String("data/minecraft/cow_sound_variant/a.json"), sounds(["ambient", "hurt", "death", "step"])),
+    ]
+}
+
+fn check_registry_load() {
+    // A pack whose biome lists an invalid feature directly and another through a tag fails the
+    // load with both errors in one message.
+    let extra: List<(String, String)> = [
+        (String("data/test/worldgen/placed_feature/low.json"), placed_file(low_placement())),
+        (String("data/test/worldgen/placed_feature/high.json"), placed_file(high_placement())),
+        (String("data/test/worldgen/biome/bad.json"), biome_file(##"[["test:low"],"#test:high"]"##)),
+        (String("data/test/tags/worldgen/placed_feature/high.json"), String(#"{"values":["test:high"]}"#)),
+    ]
+    let (resources, dir) = opened(plus_files(variants(), extra))
+    var logs = List<Entry>()
+    let loaded = load_registries(resources, none, mut logs)
+    remove_dir_all(dir)!
+    assert(loaded == none, "invalid biome domains must fail registry load")
+    same("{logs.len()}", String("1"), "error log count")
+    same(logs[0].message, "Registry loading errors:\n> Errors in registry minecraft:worldgen/biome:\n>> Errors in element test:bad:\njava.lang.IllegalStateException: Placement(s) cover too large domain in XZ plane, must be at most [-16, 31]: test:low (features[0][0]) has [-32, -32], test:high (features[1][0]) has [0, 45]\n", "registry load error")
+
+    // A biome whose feature covers exactly [-16, 31] loads without a problem.
+    let valid: List<(String, String)> = [
+        (String("data/test/worldgen/placed_feature/edge.json"), placed_file(edge_placement())),
+        (String("data/test/worldgen/biome/valid.json"), biome_file(#"[["test:edge"]]"#)),
+    ]
+    let (resources2, dir2) = opened(plus_files(variants(), valid))
+    var logs2 = List<Entry>()
+    let loaded2 = load_registries(resources2, none, mut logs2)
+    remove_dir_all(dir2)!
+    assert(loaded2 != none, "a biome covering [-16, 31] must load")
+    same("{logs2.len()}", String("0"), "valid load logs")
+}
+
+pub fn main() {
+    domains()
+    check_biome_domains()
+    check_registry_load()
+    println("ok")
+}
