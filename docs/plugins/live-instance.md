@@ -548,7 +548,7 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `amount` is what arrived. `unconfirmed` is what neither end answers for: where the target's plugin fails, it may have stored the resource, so it isn't put back, which could double it. The resource is lost where taking it used up nearly all the time the hang watchdog leaves, since then neither end can be asked again. That's likeliest in `start` or with a low `crash-hang-seconds`. It gives `conflict` where another plugin guards either end, before anything moves. Simulating alone doesn't see a guard, so ask `guarded` where you use `extract` and `insert` yourself. `calcite.energy` does the same for energy in the shape of Team Reborn Energy.
 
-`slot(n)` narrows a storage down to one of its slots or tanks, counted from 0 as `views` lists them: `tank.slot(1).move_to(...)`. Without `calcite.transfer` that's `live_storage_slot_move`. Its owner answers `storage_slot_move` too for that; where it doesn't, it's `unsupported`.
+`slot(n)` narrows a storage down to one of its slots or tanks, counted from 0 as `views` lists them: `tank.slot(1).move_to(...)`. Without `calcite.transfer` that's `live_storage_slot_move`. Its owner answers `storage_slot_move` too for that, or the byte 0 where its storage has no slots to reach. Then it's `unsupported`, as it is when simulating where the owner doesn't answer at all. What the target doesn't take after all goes back into the same slot, so where nothing can be put into that slot, it stays `unconfirmed`.
 
 ## Menus
 

@@ -5786,9 +5786,10 @@ CALCITE_V1_IMPORT("live_explode_at") int32_t calcite_v1_live_explode_at(uint64_t
  * position, as Fabric's `SlottedStorage.getSlot` and the item and fluid handlers of NeoForge and
  * Forge do. Slots are counted from 0 as `live_storage_read` lists the views of the same side.
  * Otherwise it's as `live_storage_move`, and gives what that gives. Gives `unsupported` where the
- * storage's plugin doesn't answer `storage_slot_move` as it's tried, as its parts can't be reached
- * one by one, and `0` for a slot it doesn't have. A real move that isn't answered gives
- * `service_failed`, since it may have happened, so try first. (ID 582)
+ * storage can't be reached by slot, and `0` for a slot it doesn't have. With `simulate` it's
+ * `unsupported` too where the storage's plugin doesn't answer `storage_slot_move`, also because
+ * the block has no storage of that kind at that side, which `live_storage_read` tells. A real move
+ * that isn't answered gives `service_failed`, since it may have happened, so try first. (ID 582)
  */
 CALCITE_V1_IMPORT("live_storage_slot_move") int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
 

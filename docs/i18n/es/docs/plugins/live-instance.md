@@ -548,7 +548,7 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `amount` es lo que llegó. `unconfirmed` es lo que ningún extremo confirma: si falla el plugin del destino, puede haber guardado el recurso, así que no se devuelve, porque podría duplicarse. El recurso se pierde si sacarlo consumió casi todo el tiempo que deja el watchdog de bloqueos, pues entonces ya no se puede preguntar a ningún extremo. Es más probable en `start` o con un `crash-hang-seconds` bajo. Da `conflict` si otro plugin protege alguno de los extremos, antes de mover nada. La simulación por sí sola no comprueba las protecciones, así que consulta `guarded` si usas `extract` e `insert` directamente. `calcite.energy` ofrece lo mismo para la energía con la forma de Team Reborn Energy.
 
-`slot(n)` limita un almacenamiento a una de sus ranuras o tanques, contando desde 0 como los enumera `views`: `tank.slot(1).move_to(...)`. Sin `calcite.transfer` es `live_storage_slot_move`. Para ello, el propietario responde además `storage_slot_move`; si no lo hace, el resultado es `unsupported`.
+`slot(n)` limita un almacenamiento a una de sus ranuras o tanques, contando desde 0 como los enumera `views`: `tank.slot(1).move_to(...)`. Sin `calcite.transfer` es `live_storage_slot_move`. Para ello, el propietario responde además `storage_slot_move`, o el byte 0 si su almacenamiento no tiene ranuras a las que llegar. Entonces el resultado es `unsupported`, igual que al simular si el propietario no responde nada. Lo que el destino no acepta al final vuelve a la misma ranura, así que, si en ella no se puede poner nada, queda en `unconfirmed`.
 
 ## Menús {#menus}
 

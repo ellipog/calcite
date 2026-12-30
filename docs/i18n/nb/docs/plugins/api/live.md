@@ -3604,7 +3604,7 @@ Returnerer 1 for ja og 0 for nei.
 
 ## live_storage_slot_move
 
-Legger en ressurs i én enkelt plass eller tank i lageret til andre plugins på en posisjon, eller tar den ut derfra, slik Fabrics `SlottedStorage.getSlot` og håndtererne for gjenstander og væsker i NeoForge og Forge gjør. Plassene telles fra 0 i den rekkefølgen `live_storage_read` lister visningene for samme side. Ellers er alt som for `live_storage_move`, også det den gir. Gir `unsupported` når pluginen til lageret ikke svarer på `storage_slot_move`, fordi delene ikke kan nås én for én, og `0` for en plass den ikke har. En ekte flytting som ikke blir besvart, gir `service_failed`, for den kan ha skjedd. Simuler derfor først.
+Legger en ressurs i én enkelt plass eller tank i lageret til andre plugins på en posisjon, eller tar den ut derfra, slik Fabrics `SlottedStorage.getSlot` og håndtererne for gjenstander og væsker i NeoForge og Forge gjør. Plassene telles fra 0 i den rekkefølgen `live_storage_read` lister visningene for samme side. Ellers er alt som for `live_storage_move`, også det den gir. Gir `unsupported` når lageret ikke kan nås plass for plass, og `0` for en plass den ikke har. Med `simulate` gir den også `unsupported` når pluginen til lageret ikke svarer på `storage_slot_move`, også fordi blokken ikke har et lager av den typen på den siden. Det viser `live_storage_read`. En ekte flytting som ikke blir besvart, gir `service_failed`, for den kan ha skjedd. Simuler derfor først.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

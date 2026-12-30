@@ -548,7 +548,7 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 
 `amount` er det som kom fram. `unconfirmed` er det ingen av endene svarer for: Feiler pluginen til målet, kan den ha lagret ressursen, så den legges ikke tilbake, for da kunne den blitt doblet. Ressursen går tapt når uttaket brukte opp nesten all tiden hengvakten gir, for da kan ingen av endene spørres igjen. Det er mest sannsynlig i `start` eller med en lav `crash-hang-seconds`. Den gir `conflict` når en annen plugin beskytter en av endene, før noe flyttes. Simulering alene sjekker ikke beskyttelsen, så spør `guarded` når du bruker `extract` og `insert` selv. `calcite.energy` gjør det samme for energi i samme form som Team Reborn Energy.
 
-`slot(n)` begrenser et lager til én av plassene eller tankene, telt fra 0 slik `views` lister dem: `tank.slot(1).move_to(...)`. Uten `calcite.transfer` er det `live_storage_slot_move`. Eieren svarer da også på `storage_slot_move`; gjør den ikke det, blir resultatet `unsupported`.
+`slot(n)` begrenser et lager til én av plassene eller tankene, telt fra 0 slik `views` lister dem: `tank.slot(1).move_to(...)`. Uten `calcite.transfer` er det `live_storage_slot_move`. Eieren svarer da også på `storage_slot_move`, eller med byten 0 når lageret ikke har plasser som kan nås. Da blir resultatet `unsupported`, og det blir det også ved simulering når eieren ikke svarer i det hele tatt. Det målet likevel ikke tar imot, går tilbake til samme plass, så hvis ingenting kan legges inn der, blir det stående i `unconfirmed`.
 
 ## Menyer {#menus}
 

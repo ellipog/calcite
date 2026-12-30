@@ -3604,7 +3604,7 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 
 ## live_storage_slot_move
 
-ある位置にあるほかのプラグインのストレージの、1 つのスロットまたはタンクだけにリソースを入れるか、そこから取り出します。Fabric の `SlottedStorage.getSlot` や、NeoForge と Forge のアイテムと液体のハンドラーと同じです。スロットは、`live_storage_read` が同じ面のビューを並べる順に 0 から数えます。それ以外は返す値も含めて `live_storage_move` と同じです。ストレージのプラグインが `storage_slot_move` に応答せず、個々の部分に届かない場合は `unsupported`、存在しないスロットでは `0` を返します。実際の移動に応答がなければ、移動が済んでいる可能性があるため `service_failed` を返します。先にシミュレートしてください。
+ある位置にあるほかのプラグインのストレージの、1 つのスロットまたはタンクだけにリソースを入れるか、そこから取り出します。Fabric の `SlottedStorage.getSlot` や、NeoForge と Forge のアイテムと液体のハンドラーと同じです。スロットは、`live_storage_read` が同じ面のビューを並べる順に 0 から数えます。それ以外は返す値も含めて `live_storage_move` と同じです。スロットごとに届かないストレージでは `unsupported`、存在しないスロットでは `0` を返します。`simulate` では、ストレージのプラグインが `storage_slot_move` に応答しない場合も `unsupported` です。その面にその種類のストレージがない場合も含まれ、それは `live_storage_read` でわかります。実際の移動に応答がなければ、移動が済んでいる可能性があるため `service_failed` を返します。先にシミュレートしてください。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

@@ -3604,7 +3604,7 @@ Returns 1 for yes and 0 for no.
 
 ## live_storage_slot_move
 
-Puts a resource into, or takes it out of, one slot or tank of other plugins' storage at a position, as Fabric's `SlottedStorage.getSlot` and the item and fluid handlers of NeoForge and Forge do. Slots are counted from 0 as `live_storage_read` lists the views of the same side. Otherwise it's as `live_storage_move`, and gives what that gives. Gives `unsupported` where the storage's plugin doesn't answer `storage_slot_move` as it's tried, as its parts can't be reached one by one, and `0` for a slot it doesn't have. A real move that isn't answered gives `service_failed`, since it may have happened, so try first.
+Puts a resource into, or takes it out of, one slot or tank of other plugins' storage at a position, as Fabric's `SlottedStorage.getSlot` and the item and fluid handlers of NeoForge and Forge do. Slots are counted from 0 as `live_storage_read` lists the views of the same side. Otherwise it's as `live_storage_move`, and gives what that gives. Gives `unsupported` where the storage can't be reached by slot, and `0` for a slot it doesn't have. With `simulate` it's `unsupported` too where the storage's plugin doesn't answer `storage_slot_move`, also because the block has no storage of that kind at that side, which `live_storage_read` tells. A real move that isn't answered gives `service_failed`, since it may have happened, so try first.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

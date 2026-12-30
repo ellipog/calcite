@@ -3604,7 +3604,7 @@ Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
 
 ## live_storage_slot_move
 
-Wkłada zasób do jednego slotu lub zbiornika w magazynie innych wtyczek we wskazanym miejscu lub go z niego wyjmuje, tak jak `SlottedStorage.getSlot` z Fabrica oraz handlery przedmiotów i płynów z NeoForge i Forge. Sloty są liczone od 0 w kolejności, w jakiej `live_storage_read` podaje widoki dla tej samej strony. Poza tym wszystko, także wyniki, jest takie jak w `live_storage_move`. Zwraca `unsupported`, gdy wtyczka magazynu nie odpowiada na `storage_slot_move`, bo do jego części nie można dotrzeć osobno, oraz `0` dla slotu, którego nie ma. Rzeczywiste przeniesienie bez odpowiedzi daje `service_failed`, bo mogło się odbyć, więc najpierw je zasymuluj.
+Wkłada zasób do jednego slotu lub zbiornika w magazynie innych wtyczek we wskazanym miejscu lub go z niego wyjmuje, tak jak `SlottedStorage.getSlot` z Fabrica oraz handlery przedmiotów i płynów z NeoForge i Forge. Sloty są liczone od 0 w kolejności, w jakiej `live_storage_read` podaje widoki dla tej samej strony. Poza tym wszystko, także wyniki, jest takie jak w `live_storage_move`. Zwraca `unsupported`, gdy do magazynu nie można dotrzeć slot po slocie, oraz `0` dla slotu, którego nie ma. Przy `simulate` zwraca `unsupported` także wtedy, gdy wtyczka magazynu nie odpowiada na `storage_slot_move`, również dlatego, że blok nie ma po tej stronie magazynu tego rodzaju, co pokazuje `live_storage_read`. Rzeczywiste przeniesienie bez odpowiedzi daje `service_failed`, bo mogło się odbyć, więc najpierw je zasymuluj.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

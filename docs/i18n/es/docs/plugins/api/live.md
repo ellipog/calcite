@@ -3604,7 +3604,7 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## live_storage_slot_move
 
-Pone un recurso en una sola ranura o un solo tanque del almacenamiento de otros plugins en una posición, o lo saca de ahí, como `SlottedStorage.getSlot` de Fabric y los manejadores de objetos y fluidos de NeoForge y Forge. Las ranuras se cuentan desde 0 en el orden en que `live_storage_read` enumera las vistas del mismo lado. Por lo demás es igual que `live_storage_move` y da lo mismo. Da `unsupported` si el plugin del almacenamiento no responde `storage_slot_move`, porque no se puede llegar a sus partes una por una, y `0` para una ranura que no tiene. Un movimiento real sin respuesta da `service_failed`, porque puede haberse hecho, así que simúlalo primero.
+Pone un recurso en una sola ranura o un solo tanque del almacenamiento de otros plugins en una posición, o lo saca de ahí, como `SlottedStorage.getSlot` de Fabric y los manejadores de objetos y fluidos de NeoForge y Forge. Las ranuras se cuentan desde 0 en el orden en que `live_storage_read` enumera las vistas del mismo lado. Por lo demás es igual que `live_storage_move` y da lo mismo. Da `unsupported` si no se puede llegar al almacenamiento por ranuras, y `0` para una ranura que no tiene. Con `simulate` también da `unsupported` si el plugin del almacenamiento no responde `storage_slot_move`, incluso porque el bloque no tiene almacenamiento de ese tipo en ese lado, lo que indica `live_storage_read`. Un movimiento real sin respuesta da `service_failed`, porque puede haberse hecho, así que simúlalo primero.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

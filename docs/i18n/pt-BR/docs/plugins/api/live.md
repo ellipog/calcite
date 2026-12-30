@@ -3604,7 +3604,7 @@ Retorna 1 se a condição for verdadeira e 0 caso contrário.
 
 ## live_storage_slot_move
 
-Coloca um recurso em um único slot ou tanque do armazenamento de outros plugins em uma posição, ou o retira dele, como `SlottedStorage.getSlot` do Fabric e os manipuladores de itens e fluidos do NeoForge e do Forge. Os slots são contados a partir de 0 na ordem em que `live_storage_read` lista as visualizações do mesmo lado. No resto é igual a `live_storage_move`, inclusive no que retorna. Dá `unsupported` quando o plugin do armazenamento não responde `storage_slot_move`, pois suas partes não podem ser acessadas uma a uma, e `0` para um slot que ele não tem. Um movimento real sem resposta dá `service_failed`, pois pode ter acontecido, então simule primeiro.
+Coloca um recurso em um único slot ou tanque do armazenamento de outros plugins em uma posição, ou o retira dele, como `SlottedStorage.getSlot` do Fabric e os manipuladores de itens e fluidos do NeoForge e do Forge. Os slots são contados a partir de 0 na ordem em que `live_storage_read` lista as visualizações do mesmo lado. No resto é igual a `live_storage_move`, inclusive no que retorna. Dá `unsupported` quando o armazenamento não pode ser acessado por slot, e `0` para um slot que ele não tem. Com `simulate`, também dá `unsupported` quando o plugin do armazenamento não responde `storage_slot_move`, inclusive porque o bloco não tem armazenamento desse tipo nesse lado, o que `live_storage_read` mostra. Um movimento real sem resposta dá `service_failed`, pois pode ter acontecido, então simule primeiro.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

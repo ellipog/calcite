@@ -3604,7 +3604,7 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 
 ## live_storage_slot_move
 
-向某位置上其他插件存储中的单个槽位或储罐放入资源，或从中取出资源，与 Fabric 的 `SlottedStorage.getSlot` 以及 NeoForge 和 Forge 的物品与流体处理器相同。槽位从 0 开始计数，顺序与 `live_storage_read` 对同一面列出的视图相同。其余均与 `live_storage_move` 相同，包括返回的结果。存储所属的插件不应答 `storage_slot_move`、因而无法逐个访问其各部分时，返回 `unsupported`；槽位不存在时返回 `0`。实际移动没有得到应答时返回 `service_failed`，因为移动可能已经发生，所以请先模拟。
+向某位置上其他插件存储中的单个槽位或储罐放入资源，或从中取出资源，与 Fabric 的 `SlottedStorage.getSlot` 以及 NeoForge 和 Forge 的物品与流体处理器相同。槽位从 0 开始计数，顺序与 `live_storage_read` 对同一面列出的视图相同。其余均与 `live_storage_move` 相同，包括返回的结果。存储不能按槽位访问时返回 `unsupported`，槽位不存在时返回 `0`。使用 `simulate` 时，如果存储所属的插件不应答 `storage_slot_move`，也返回 `unsupported`，包括方块在该面没有这种存储的情况，这一点可用 `live_storage_read` 查明。实际移动没有得到应答时返回 `service_failed`，因为移动可能已经发生，所以请先模拟。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
