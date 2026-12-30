@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Commands, structures and items put NBT into a block entity without asking. `block_entity_data` says so, with the data after 24 bytes of world, position and state. It comes after `place`, but `/setblock` and `/fill` with `strict` leave `place` out, so take in a block entity you don't know there too.
+Commands, structures and items put NBT into a block entity without asking. `block_entity_data` says so, with the data after 24 bytes of world, position and state. It comes after `place`, but `/setblock` and `/fill` with `strict` leave `place` out, so take in a block entity you don't know there too. Another plugin's `live_block_entity_write` says so too since API 1.173, and its `live_block_entity_read` asks with `block_entity_read` first. So a plugin that moves blocks takes along what you keep in memory.
 
 ### Spawners
 
@@ -550,6 +550,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` is what arrived. `unconfirmed` is what neither end answers for: where the target's plugin fails, it may have stored the resource, so it isn't put back, which could double it. The resource is lost where taking it used up nearly all the time the hang watchdog leaves, since then neither end can be asked again. That's likeliest in `start` or with a low `crash-hang-seconds`. It gives `conflict` where another plugin guards either end, before anything moves. Simulating alone doesn't see a guard, so ask `guarded` where you use `extract` and `insert` yourself. `calcite.energy` does the same for energy in the shape of Team Reborn Energy.
 
 `slot(n)` narrows a storage down to one of its slots or tanks, counted from 0 as `views` lists them: `tank.slot(1).move_to(...)`. Without `calcite.transfer` that's `live_storage_slot_move`. Its owner answers `storage_slot_move` too for that, or the byte 0 where its storage has no slots to reach. Then it's `unsupported`, as it is when simulating where the owner doesn't answer at all. What the target doesn't take after all goes back into the same slot, so where nothing can be put into that slot, it stays `unconfirmed`.
+
+Items can hold something too, such as a tank or a battery. Their definition has `storage: 1b` then, and the instance answers `item_storage_read` and `item_storage_move`. Another plugin uses `HeldItems`, `HeldFluids` or `HeldEnergy` from `calcite.transfer` with a stack of one: `fill_from(ctx, tank, ...)` fills it from a block's storage, and `empty_into(ctx, tank, ...)` empties it into one. When they return, the block has already changed, but the item only in `stack`. So use them only with an item that's the plugin's to change, and put `stack` back in its slot right after: otherwise what moved is there twice, or lost. `stack` can be another item then, or empty, so have a place for whatever comes back. The items of a larger stack go one by one. This is from plugin API 1.172.
 
 ## Menus
 
@@ -859,7 +861,7 @@ Most of these came up while the Create mod was made into a plugin.
 - **What clients can make the plugin remember.** A payload can name any position, player or number. Limit how much is kept for each player, and drop it at `player_leave`.
 - **An old handle.** An entity in another world has another handle. Keep UUIDs for what has to last, and look them up with `live_entity_by_uuid`.
 - **An answer to `craft` that depends on more than the grid.** The server keeps each answer.
-- **Recipes with a `craft` handler.** Both calls use answers the server has kept. `live_craft` skips unanswered recipes. `live_craft_preview` stops at the first with `pending`. Normal crafting supplies the answer, so it can stay `pending` until someone tries that grid. A live call cannot start another. For the same reason `entity_save` and `block_entity_read` don't come during a call: `live_entity_read` gives what was kept last.
+- **Recipes with a `craft` handler.** Both calls use answers the server has kept. `live_craft` skips unanswered recipes. `live_craft_preview` stops at the first with `pending`. Normal crafting supplies the answer, so it can stay `pending` until someone tries that grid. A live call cannot start another. For the same reason `entity_save` doesn't come during a call: `live_entity_read` gives what was kept last.
 - **A debug build in use.** See [limits](#limits).
 
 ## Testing

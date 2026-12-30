@@ -204,7 +204,7 @@ Returns 0 on success.
 
 ## live_block_entity_read
 
-The saved data of the block entity at a position. Gives `not_found` where there's none.
+The saved data of the block entity at a position. Gives `not_found` where there's none. Since 1.173 another plugin's is asked with `block_entity_read` first, so what it kept in memory is in it. One in the middle of a call, or whose instance isn't up, isn't asked, and none is while this plugin is itself being asked by another: that gives what was written last. Gives `budget_exceeded` once other plugins took as long in a tick as the watchdog lets them.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Result: `bytes`. A nameless binary NBT compound.
 
 ## live_block_entity_write
 
-Sets the data of the block entity at a position. Its type and place stay as they are. For a block entity of the plugin's, `client` is what clients get, now and with the chunk; for any other, vanilla decides.
+Sets the data of the block entity at a position. Its type and place stay as they are. For a block entity of the plugin's, `client` is what clients get, now and with the chunk; for any other, vanilla decides. Since 1.173 the plugin of another's block entity is told with `block_entity_data`, after the block's `place`. Until then, container and storage calls on that block give `conflict`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3745,3 +3745,44 @@ int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, siz
 | `holder` | `str` | The exact holder name. |
 
 Returns 1 for yes and 0 for no.
+
+## live_item_storage_read
+
+What an item of another plugin holds, such as a tank or a battery carried along, as Fabric's `ItemStorage.ITEM` and its like read it and the item capabilities of NeoForge and Forge. The item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_read`. The answer and its failures are as for `live_storage_read`: `not_found` for vanilla's items, the plugin's own and those without storage of that kind. `bad_argument` for a stack that isn't of exactly one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack, of one. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What's asked for. |
+
+Result: `bytes`. The views, as `live_storage_read` gives them.
+
+## live_item_storage_move
+
+What an item of another plugin becomes as a resource is put into it or taken out. **It changes nothing by itself**: it gives how much would move and the stack as it is then, and the plugin puts that in the old one's place, or drops it, and then nothing happened. So there's no `simulate`. The item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, with `not_found` where its plugin answers nothing and `bad_argument` for a stack that isn't of exactly one.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack, of one. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | What the item holds. |
+| `variant` | `bytes` | The resource variant, as for `live_storage_move`. |
+| `amount` | `i64` | The most to move: item counts, fluid droplets, or energy units. |
+| `take` | `bool` | Whether it's taken out, otherwise put in. |
+
+Result: `bytes`. The amount as a little-endian `i64`, then the stack as it is then, nothing for an empty one.

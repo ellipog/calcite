@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråga. `block_entity_data` säger det, med datan efter 24 byte värld, position och tillstånd. Det kommer efter `place`, men `/setblock` och `/fill` med `strict` utelämnar `place`, så ta emot en blockentitet som du inte känner till där också.
+Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråga. `block_entity_data` säger det, med datan efter 24 byte värld, position och tillstånd. Det kommer efter `place`, men `/setblock` och `/fill` med `strict` utelämnar `place`, så ta emot en blockentitet som du inte känner till där också. Sedan API 1.173 gäller det också en annan plugins `live_block_entity_write`, och dess `live_block_entity_read` frågar först med `block_entity_read`. Så tar en plugin som flyttar block med sig det du har i minnet.
 
 ### Monstergeneratorer {#spawners}
 
@@ -550,6 +550,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` är det som kom fram. `unconfirmed` är det som ingen av ändarna svarar för: misslyckas målets plugin kan den ha lagrat resursen, så den läggs inte tillbaka, eftersom den då kunde dubbleras. Resursen går förlorad när uttaget förbrukade nästan all tid som hängvakten lämnar, för då kan ingen av ändarna tillfrågas igen. Det är troligast i `start` eller med ett lågt `crash-hang-seconds`. Den ger `conflict` när en annan plugin skyddar någon av ändarna, innan något flyttas. Enbart simulering kontrollerar inte skyddet, så fråga `guarded` om du använder `extract` och `insert` själv. `calcite.energy` gör samma sak för energi i samma form som Team Reborn Energy.
 
 `slot(n)` begränsar ett lager till en av dess platser eller tankar, räknade från 0 så som `views` listar dem: `tank.slot(1).move_to(...)`. Utan `calcite.transfer` är det `live_storage_slot_move`. Ägaren svarar då även på `storage_slot_move`, eller med byten 0 när lagret inte har platser som går att nå. Då blir resultatet `unsupported`, och det blir det även vid simulering när ägaren inte svarar alls. Det som målet ändå inte tar emot går tillbaka till samma plats, så om inget kan läggas in där blir det kvar i `unconfirmed`.
+
+Föremål kan också innehålla något, till exempel en tank eller ett batteri. Då har deras definition `storage: 1b`, och instansen svarar på `item_storage_read` och `item_storage_move`. En annan plugin använder `HeldItems`, `HeldFluids` eller `HeldEnergy` från `calcite.transfer` med en stack med ett föremål: `fill_from(ctx, tank, ...)` fyller det från ett blocks lager, och `empty_into(ctx, tank, ...)` tömmer det dit. När de är klara har blocket redan ändrats, men föremålet bara i `stack`. Använd dem därför bara med ett föremål som pluginen får ändra, och lägg tillbaka `stack` på sin plats direkt efteråt. Annars finns det som flyttades två gånger, eller så går det förlorat. `stack` kan då vara ett annat föremål eller tom, så ha en plats för det som kommer tillbaka. Föremålen i en större stack hanteras ett i taget. Det finns från plugin-API 1.172.
 
 ## Menyer {#menus}
 
@@ -859,7 +861,7 @@ De flesta av de här dök upp när Create-modden gjordes om till en plugin.
 - **Vad klienter kan få pluginen att minnas.** En payload kan ange vilken position, spelare eller vilket tal som helst. Begränsa hur mycket som behålls för varje spelare, och kasta det vid `player_leave`.
 - **Ett gammalt handtag.** En entitet i en annan värld har ett annat handtag. Behåll UUID:n för det som måste vara, och slå upp dem med `live_entity_by_uuid`.
 - **Ett svar på `craft` som beror på mer än rutnätet.** Servern behåller varje svar.
-- **Recept med en `craft`-hanterare.** Båda anropen använder svar som servern sparat. `live_craft` hoppar över obesvarade recept. `live_craft_preview` stannar vid det första och ger `pending`. Vanlig tillverkning ger svaret, så det kan fortsätta vara `pending` tills någon provar det rutnätet. Ett liveanrop kan inte starta ett annat. Av samma skäl kommer inte `entity_save` och `block_entity_read` under ett anrop: `live_entity_read` ger det som senast behölls.
+- **Recept med en `craft`-hanterare.** Båda anropen använder svar som servern sparat. `live_craft` hoppar över obesvarade recept. `live_craft_preview` stannar vid det första och ger `pending`. Vanlig tillverkning ger svaret, så det kan fortsätta vara `pending` tills någon provar det rutnätet. Ett liveanrop kan inte starta ett annat. Av samma skäl kommer inte `entity_save` under ett anrop: `live_entity_read` ger det som senast behölls.
 - **Ett debugbygge i bruk.** Se [gränser](#limits).
 
 ## Testning {#testing}

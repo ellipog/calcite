@@ -7,7 +7,7 @@
 /// blob gives its length from the store's catalog, 404 when its file is gone, and isn't counted.
 /// Everything under `/api/v1/` is a JSON object, never a bare array, and is never cached. A refused request gets
 /// `{"error": CODE, "message": TEXT}`, with `TEXT` in the language its `Accept-Language` asks
-/// for, of the five Calcite speaks. Past the service's caps on calls to the sign-in provider
+/// for, of the nine Calcite speaks. Past the service's caps on calls to the sign-in provider
 /// and on requests with no account waiting for the store, a request is refused with `busy`
 /// (503) and a `Retry-After`.
 ///
@@ -16,8 +16,8 @@
 /// `same-origin`, and its `X-Form-Token` is the session's form token. CI uploads carry a token of
 /// their own instead of a session.
 ///
-/// Writes other than uploads take a JSON object of at most `BODY_MAX` bytes. `ACCOUNT` is
-/// `{"provider": "github", "account_id": "<digits>"}`.
+/// Unless stated otherwise, writes other than uploads take a JSON object of at most
+/// `BODY_MAX` bytes. `ACCOUNT` is `{"provider": "github", "account_id": "<digits>"}`.
 ///
 /// - `POST /api/v1/ids/<id>/handover`: `{"to": ACCOUNT}`.
 /// - `PUT /api/v1/ids/<id>/ci-repositories`: `{"repositories": [<repository ID>, ...]}`.
@@ -145,6 +145,52 @@
 /// whether that account is `verified`, and the `login` it last signed in with, when the directory
 /// has one.
 ///
+/// `GET /api/v1/forum/status` gives `{"mode":"off"}`, `"read_only"` or `"on"`. Off (the default)
+/// refuses other forum routes with `not_found` (404). Read-only refuses every forum write
+/// with `forum_read_only` (403), including moderation. The mode is set at service start.
+///
+/// Posts are public. Signed-in readers also see their votes and saved threads. Other than
+/// status, forum answers are for the directory's own pages only. Each write takes up to
+/// `LONG_BODY_MAX` bytes so an edit can include both versions of a post.
+///
+/// - `GET /api/v1/forum`: `{"threads": [THREAD, ...], "next", "viewer_blocked"}`, newest activity first.
+///   Filters are `area` (general, guide or release outside a plugin), `plugin`, `version`, `kind`,
+///   `q` (3 to 200 characters) and `filter` (solved, unanswered, mine, following, reported,
+///   hidden or blocked). Mine and following need a session. Reported, hidden and blocked need
+///   an admin. Blocked returns `blocked_accounts` (accounts with logins) and an empty thread list.
+/// - `GET /api/v1/forum/<thread>`: `{"thread": THREAD, "replies": [POST, ...], "next", "viewer_blocked"}`.
+///   Both reads take an opaque `after` from `next`, and `limit` from 1 to 50, default 20.
+/// - `POST /api/v1/forum`: `{"area", "kind", "plugin", "version", "title", "body", "nonce"}` for a
+///   question, discussion, suggestion or comment. A title takes up to 110 characters and is
+///   empty for a comment. A post or reply takes up to 4000 characters, 100 lines and two
+///   consecutive blank lines. Admins can also send `{"action","provider":"github","account_id"}`
+///   with `block`, `unblock` or `erase_account` and a GitHub ID as decimal text. Erasure removes posts,
+///   votes, saves, reports and rate history even for an account with no surviving posts. A
+///   moderation block stays in effect until an admin explicitly lifts it.
+/// - `POST /api/v1/forum/<thread>`: `{"action": "reply", "body", "nonce"}` to reply. A new thread
+///   or reply answers `{"id"}`. Give each a nonce of 8 to 64 ASCII letters, digits, hyphens or
+///   underscores. Keep it when retrying. Other actions answer `{"changed": BOOL}`, false when
+///   already done. `edit` takes `post`, `original` and `body`, `solve` takes `post` and `enabled`,
+///   `vote` and `follow` (save) take `enabled`, `report` takes `post` and `reason` (1 to 300
+///   characters). Authors and admins may `delete` with `post`. The first post's ID is the thread's.
+///   Admins may `lock` a thread with `enabled`, `moderate` a post (true hides) or `block` its author
+///   with `post` and `enabled`. `dismiss` clears reports for a `post`. `hide_all` and `erase_account`
+///   apply to every post by the author of `post`. When an author deletes a reported post, only
+///   admins can still see the author and snapshots, until dismissal or permanent erasure.
+///
+/// `POST` has `id`, `author`, `body`, `created_at`, `edited_at`, `developer` and `deleted`. `THREAD` adds
+/// `title`, `area`, `plugin`, `version`, `kind`, `replies`, `updated_at`, `solution`, `votes`, `voted`,
+/// `following` and `locked`. Admins also see `archived` on threads, `moderation_post` for reports or
+/// hidden posts, and `hidden`, `blocked`, `protected`, `reported`, `report_count` and `reports` (up to
+/// 20 recent reasons and snapshots) on posts. Report webhooks carry IDs, plugin and count only.
+///
+/// Each account may make 20 changes a minute. For seven days from its first post, it may post
+/// 5 times an hour and 20 a day, then 30 an hour and 100 a day. Of the shared 20 posts per
+/// minute and 200 per hour, new contributors can use up to half. Posts from admins and blocked
+/// accounts do not count toward shared limits. Moderation is exempt. A stale edit returns
+/// `changed` (409). A personal limit returns `rate_limited`, a shared one `forum_full`
+/// (both 429 with `Retry-After`).
+///
 /// Images (CAL-1954) need the settings' `[media]`, and are refused with `media_off` (404)
 /// without it. Each is sent as its file's bytes, at most 2 MiB for an icon and 8 MiB for a
 /// gallery image, to `POST /api/v1/ids/<id>/media?kind=icon|gallery|trailer&alt=<text>` by the
@@ -264,6 +310,7 @@
 module directory.routes
 
 import directory.blobs.{canonical_digest}
+import directory.forum.{ForumQuery, ForumResult}
 import directory.limits.{Over}
 import directory.media.{MediaKind}
 import plugin.directory_canonical.{SAFE_INTEGER}
@@ -276,7 +323,7 @@ import plugin.directory_listing.{FieldProblem, NOT_TEXT, characters, field_probl
 import plugin.directory_members.{Creator, github_login_ok}
 import plugin.escape.{hidden}
 import plugin.manifest.{id_problem}
-import server.i18n.{Locale, directory_account_busy, directory_bad_field, directory_bad_request, directory_busy, directory_daily, directory_hourly, directory_service_busy, directory_storage, directory_too_large}
+import server.i18n.{Locale, directory_account_busy, directory_bad_field, directory_bad_request, directory_busy, directory_daily, directory_forum_changed, directory_forum_forbidden, directory_forum_full, directory_forum_limited, directory_hourly, directory_not_found, directory_service_busy, directory_storage, directory_too_large}
 import std.http.{Header}
 import std.http.server.{Request, Response}
 import std.json
@@ -287,9 +334,9 @@ import std.url.{form_decode}
 pub const DOCUMENT_MAX_AGE: i64 = 60
 /// How long a request the service is too busy for is asked to wait, in seconds.
 pub const BUSY_SECONDS: i64 = 10
-/// The most bytes the JSON body of a route other than an upload may have.
+/// The usual limit on a JSON request body, in bytes.
 pub const BODY_MAX: usize = 16384
-/// The most bytes a decision with feedback, or the featured shelves, may have.
+/// The most bytes a forum write, a decision with feedback or the featured shelves may have.
 pub const LONG_BODY_MAX: usize = 65536
 pub const PROJECT_BODY_MAX: usize = 524288
 /// The most bytes the reason for an image's rejection or takedown, or a release's revoke or
@@ -311,6 +358,10 @@ pub enum Route {
     /// `GET /api/v1/listings`, `GET /api/v1/listings/<id>`.
     Listings
     Listing(String)
+    /// `GET` and `POST /api/v1/forum` (0) or `/api/v1/forum/<thread>` (its positive ID).
+    ForumStatus
+    Forum(i64)
+    PostForum(i64)
     /// `GET /api/v1/search` (CAL-3663).
     Search
     /// `POST /api/v1/listings/<id>/view` and `POST /api/v1/listings/<id>/save` (CAL-2310).
@@ -433,6 +484,7 @@ impl Route {
     pub fn writes(self) -> bool {
         return match self {
             Route.SignOut => true,
+            Route.PostForum(_) => true,
             Route.IssueCreatorKey => true,
             Route.RevokeCreatorKey(_) => true,
             Route.Upload => true,
@@ -482,6 +534,7 @@ impl Route {
             Route.Listings => true,
             Route.Listing(_) => true,
             Route.Search => true,
+            Route.ForumStatus => true,
             Route.Publisher(_, _) => true,
             Route.Handovers(_) => true,
             Route.Featured => true,
@@ -592,6 +645,14 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     let parts = path[8..].split("/")
     let n = parts.len()
     let p0 = parts[0].copy()
+    if p0 == "forum" and n == 2 and parts[1] == "status" {
+        return some((Route.ForumStatus, "GET"))
+    }
+    if p0 == "forum" and n <= 2 {
+        let thread = (if n == 1 { some(0i64) } else { positive_decimal(parts[1].copy()) }) else return none
+        if thread > SAFE_INTEGER { return none }
+        return some((if method == "POST" { Route.PostForum(thread) } else { Route.Forum(thread) }, "GET, POST"))
+    }
     if n == 1 {
         return match p0.copy() {
             "listings" => some((Route.Listings, "GET")),
@@ -611,7 +672,7 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
     }
     let p1 = parts[1].copy()
     if p0 == "credits" {
-        let credit = path_number(p1) else return none
+        let credit = positive_decimal(p1) else return none
         if credit > SAFE_INTEGER { return none }
         if n == 2 { return some((Route.RemoveCredit(credit), "DELETE")) }
         if n == 3 and parts[2] == "accept" { return some((Route.AcceptCredit(credit), "POST")) }
@@ -717,7 +778,7 @@ fn target(method: String, path: String, callback: String) -> (Route, str)? {
         return some((if method == "DELETE" { Route.Unverify(who.provider, who.account) } else { Route.Verify(who.provider, who.account) }, "PUT, DELETE"))
     }
     if p1 == "webhooks" and (n == 3 or n == 4) {
-        let id = path_number(parts[2].copy()) else return none
+        let id = positive_decimal(parts[2].copy()) else return none
         if n == 3 {
             return some((Route.DeleteWebhook(id), "DELETE"))
         }
@@ -789,7 +850,7 @@ pub fn same_site(origin: String?, fetch_site: String?, public_url: String) -> bo
     return true
 }
 
-/// The language an `Accept-Language` header asks for first, of the five Calcite speaks, or
+/// The language an `Accept-Language` header asks for first, of the nine Calcite speaks, or
 /// English. Tags are taken by their `q`, highest first, and in their order between equals; one
 /// with `q=0` isn't wanted.
 pub fn locale_of(accept: String?) -> Locale {
@@ -1095,8 +1156,8 @@ pub fn credit_login(doc: Json) -> String? {
     return if github_login_ok(login.copy()) { some(login) } else { none }
 }
 
-// A webhook or credit ID in a path, a positive decimal without leading zeros.
-fn path_number(text: String) -> i64? {
+// A positive decimal in a path or query, without a sign or leading zeros.
+fn positive_decimal(text: String) -> i64? {
     if text.is_empty() or text.len() > 18 or text.starts_with("0") {
         return none
     }
@@ -1242,6 +1303,58 @@ fn paged(query: String, key: PageKey, standard: usize, max: usize) -> Page? {
         }
     }
     return some(Page { after: after, limit: limit })
+}
+
+/// Filters belong to the thread list. Both the list and a single thread take a page.
+/// Reject ambiguous or unknown keys instead of silently showing a different set of posts.
+pub fn forum_query(query: String, thread: i64) -> ForumQuery? {
+    var page = ForumQuery {}
+    var seen = Set<String>()
+    for (k, v) in form_decode(query) {
+        if seen.contains(k.copy()) { return none }
+        seen.insert(k.copy())
+        if k == "limit" {
+            let limit = positive_decimal(v.copy()) else return none
+            if limit > 50 { return none }
+            page.limit = limit
+        } else if k == "after" {
+            page.after = v.copy()
+        } else if thread != 0 {
+            return none
+        } else {
+            match k.copy() {
+                "area" => page.area = v.copy(),
+                "plugin" => page.plugin = v.copy(),
+                "version" => page.version = v.copy(),
+                "kind" => page.kind = v.copy(),
+                "filter" => page.filter = v.copy(),
+                "q" => {
+                    let text = v.trim().copy()
+                    if text.len() > 800 { return none }
+                    let length = characters(text)
+                    if length < 3 or length > 200 { return none }
+                    page.q = text
+                },
+                _ => return none,
+            }
+        }
+    }
+    return some(page)
+}
+
+/// The store's answer to a forum request, with any refusal in the reader's language.
+pub fn forum_answer(result: own ForumResult, loc: Locale) -> Response {
+    return match result {
+        ForumResult.Data(doc) => answer(200, doc),
+        ForumResult.Reported(_) => answer(200, wrapped("changed", Json.Bool(true))),
+        ForumResult.Busy => too_busy(loc),
+        ForumResult.Invalid => refusal(400, "bad_request", directory_bad_request(loc)),
+        ForumResult.Missing => refusal(404, "not_found", directory_not_found(loc)),
+        ForumResult.Forbidden => refusal(403, "forbidden", directory_forum_forbidden(loc)),
+        ForumResult.Conflict => refusal(409, "changed", directory_forum_changed(loc)),
+        ForumResult.Limited(seconds) => refusal(429, "rate_limited", directory_forum_limited(loc)).with_header(String("Retry-After"), "{seconds}"),
+        ForumResult.Full(seconds) => refusal(429, "forum_full", directory_forum_full(loc)).with_header(String("Retry-After"), "{seconds}"),
+    }
 }
 
 /// The most bytes a search's text may have, and the most plugins it finds.

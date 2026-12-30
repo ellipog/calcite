@@ -204,7 +204,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_block_entity_read
 
-Die gespeicherten Daten der Blockentität an einer Position. Fehlt sie, lautet das Ergebnis `not_found`.
+Die gespeicherten Daten der Blockentität an einer Position. Fehlt sie, lautet das Ergebnis `not_found`. Seit 1.173 wird das andere Plugin vorher mit `block_entity_read` gefragt, sodass auch enthalten ist, was es nur im Speicher hielt. Nicht gefragt wird ein Plugin, das mitten in einem Aufruf ist oder dessen Instanz nicht läuft. Solange ein anderes Plugin dieses hier fragt, wird keines gefragt: Dann kommt, was zuletzt geschrieben wurde. Hielten andere Plugins den Tick schon so lange auf, wie der Watchdog es zulässt, lautet das Ergebnis `budget_exceeded`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Ergebnis: `bytes`. Ein namenloses binäres NBT-Compound.
 
 ## live_block_entity_write
 
-Setzt die Daten der Blockentität an einer Position. Typ und Position bleiben unverändert. Bei einer Blockentität des Plugins bestimmt `client`, welche Daten Clients jetzt und zusammen mit dem Chunk erhalten. Sonst entscheidet Vanilla.
+Setzt die Daten der Blockentität an einer Position. Typ und Position bleiben unverändert. Bei einer Blockentität des Plugins bestimmt `client`, welche Daten Clients jetzt und zusammen mit dem Chunk erhalten. Sonst entscheidet Vanilla. Seit 1.173 erfährt das Plugin einer fremden Blockentität davon durch `block_entity_data`, nach `place` des Blocks. Bis dahin ergeben Container- und Speicheraufrufe für diesen Block `conflict`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3745,3 +3745,44 @@ int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, siz
 | `holder` | `str` | Der genaue Name des Eintrags. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## live_item_storage_read
+
+Was ein Gegenstand eines anderen Plugins enthält, etwa ein mitgeführter Tank oder Akku, so wie es `ItemStorage.ITEM` und Ähnliches bei Fabric und die Item-Capabilities von NeoForge und Forge lesen. Die Definition des Gegenstands hat `storage: 1b`, und die Instanz seines Plugins beantwortet `item_storage_read`. Antwort und Fehler sind wie bei `live_storage_read`: `not_found` für Vanilla-Gegenstände, die des eigenen Plugins und solche ohne Speicher dieser Art. `bad_argument` für einen Stapel, der nicht aus genau einem Gegenstand besteht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Der Stapel aus einem Gegenstand. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+
+Ergebnis: `bytes`. Die Ansichten, wie `live_storage_read` sie liefert.
+
+## live_item_storage_move
+
+Was aus einem Gegenstand eines anderen Plugins wird, wenn eine Ressource hineingelegt oder entnommen wird. **Der Aufruf selbst ändert nichts**: Er liefert, wie viel bewegt würde, und den Stapel, wie er dann ist. Das Plugin legt ihn an die Stelle des alten oder verwirft ihn, und dann ist nichts geschehen. Darum gibt es kein `simulate`. Die Definition des Gegenstands hat `storage: 1b`, und die Instanz seines Plugins beantwortet `item_storage_move`. Fehler sind wie bei `live_storage_move`, aber nie `conflict`. `not_found` kommt, wenn sein Plugin nichts antwortet, und `bad_argument` für einen Stapel, der nicht aus genau einem Gegenstand besteht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Der Stapel aus einem Gegenstand. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Was der Speicher enthält. |
+| `variant` | `bytes` | Die Ressourcenvariante: bei Energie leer. Bei einem Gegenstand oder einer Flüssigkeit die Laufzeit-ID als `u32` in Little-Endian-Reihenfolge und, falls sie Komponenten hat, ein namenloses binäres NBT-Compound. |
+| `amount` | `i64` | Die Höchstmenge: Stückzahl der Gegenstände, Droplets einer Flüssigkeit oder Energieeinheiten. |
+| `take` | `bool` | Ob entnommen wird, sonst wird eingelegt. |
+
+Ergebnis: `bytes`. Die Menge als `i64` in Little-Endian-Reihenfolge, dann der Stapel, wie er dann ist, nichts für einen leeren.
