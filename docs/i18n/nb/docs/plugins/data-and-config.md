@@ -186,7 +186,61 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` viser navnene i en del, og `paths()` viser stien til hver nøkkel på alle nivåer. `set_defaults` og `add_default` angir reserveverdier. `is_set` ser bort fra dem, og `has` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Under innlasting legger `write_defaults` til de verdiene i delen som mangler i `config.toml`, også reserveverdiene.
 
+Behold en `SectionPath` mellom omlastinger og gi `read` eller `defaults` de nyeste innstillingene. Start med `SectionPath.root()` eller les en TOML-sti. `child` legger til én bokstavelig nøkkel, så `north.east` er navnet på én gruppe her. Bruk `parent` for å gå opp ett nivå eller `relative_to` for å hente stien fra en overordnet del. `install` legger en tabell med en kopi av de eksplisitte verdiene på stien og erstatter enhver lokal verdi der, også en som ikke er en tabell. Standardverdiene i målet og filen forblir uendret.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` leser en liste med boolske verdier og `get_numbers` en liste med heltall eller flyttall. Én verdi av feil type gjør at lesingen mislykkes. `fill_defaults` fyller inn manglende standardverdier, også i tabeller. Eksisterende lister beholdes som de er. For å legge standardverdier i lag kaller du `set_defaults` med dem som skal gjelde først, og så `fill_defaults` med de neste. `get_defaults()` gir en egen kopi av standardverdiene, også dem som innstillingene overstyrer.
+
+Bruk `get_rgb` for å lese en 24-biters farge som heltall. I en tabell med `x`, `y` og `z` krever `get_block_pos` 32-biters heltall med fortegn, mens `get_vector` godtar endelige tall. `get_location` krever også et verdensnavn i `world`. Vinklene `yaw` og `pitch` er i grader og har null som standard. Standardverdier kan fylle ut enkeltfelt. En manglende innstilling gir `none`. En ufullstendig innstilling eller feil type gir en feil.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Lagre hele dimensjons-ID-en i `world`. Oppslaget krever at navnet stemmer nøyaktig. For oververdenen bruker du `minecraft:overworld`. Kortformen `overworld` gir ingen treff. Bruk `NamedLocation.capture(ctx, at)` for å hente den og `resolve(ctx)` for å finne den innlastede verdenen når du trenger posisjonen. Oppslaget laster aldri inn en verden. I det samme øyeblikksbildet erstatter `set_rgb`, `set_block_pos`, `set_vector` og `set_location` hver sin innstilling i sin helhet i minnet.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+Når gjenstandsregistrene er tilgjengelige, leser `settings.get_item(ctx, "reward")` en hel stabel fra én SNBT-streng. `settings.set_item(ctx, "reward", item)` sjekker at stabelen er den samme etter skriving og ny lesing før øyeblikksbildet endres. Begge kallene bruker vertens gjenstandskontroller og begrenser SNBT-teksten til 2 MiB. Ingen av dem endrer inventaret.
+
+Mangler innstillingen for gjenstanden, gir lesingen `none`. Feil av typen `String` angir stien og hva som gikk galt under tolkingen eller valideringen. Grensen på 64 nivåer med nøstede beholdere gjelder hele stabelen, inkludert roten og komponentene.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Serverens innstillinger for å skjule malm {#server-ore-settings}
 

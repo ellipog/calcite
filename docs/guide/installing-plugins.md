@@ -46,6 +46,8 @@ Only a rollback restarts the server by itself. For the others, use `/restart` wh
 
 Everything comes from the official store. The server checks the store's signature and the file's SHA-256 before it puts a plugin in, and there's no way to skip that. If you've set a [plugin directory](configuration.md#the-plugin-directory) of your own, `/plugin` doesn't install from it. Use `/update --plugins` instead.
 
+During a longer download, the console says how far it is every 10 seconds, and a player who ran the command sees it above the hotbar. If you use `/restart` meanwhile, the server says that it waits for the plugin, and restarts once the change is done.
+
 ## Removing a plugin
 
 A plugin that another one needs can't be removed before that one is.

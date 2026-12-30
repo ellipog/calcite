@@ -152,7 +152,7 @@ Resultado: [`enum:EventFlag`](types.md#eventflag). Os bits de `EventFlag`.
 
 ## event_subscribe_filtered
 
-Inscreve o plugin em um evento para as entidades que um filtro aceita, de modo que seu manipulador não é chamado para as outras. Funciona com `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` e `portal_use`, e retorna `bad_argument` para outros eventos. Nos dois eventos de projétil, o filtro se aplica ao projétil, não ao que ele atinge. Um plugin pode se inscrever em um evento uma vez por prioridade, com ou sem filtro: a segunda retorna `conflict`.
+Inscreve o plugin em um evento para as entidades que um filtro aceita, de modo que seu manipulador não é chamado para as outras. Funciona com `entity_death`, `entity_land`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` e `portal_use`, e retorna `bad_argument` para outros eventos. Nos dois eventos de projétil, o filtro se aplica ao projétil, não ao que ele atinge. Um plugin pode se inscrever em um evento uma vez por prioridade, com ou sem filtro: a segunda retorna `conflict`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | Se as quebras são negadas sem o manipulador. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## event_mend_plan
+
+Durante `item_mend`, consulte a proposta atual com as alterações de alvo, quantidade e experiência restante. Se houver cancelamento ou o alvo for inválido, não há gasto de experiência. Fora desse evento retorna `wrong_phase`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT sem nome com os campos Int `target`, `amount`, `spent` e `left`, e o Byte `cancelled`. O reparo é limitado ao dano do alvo. Os próximos manipuladores ainda podem alterar a proposta.

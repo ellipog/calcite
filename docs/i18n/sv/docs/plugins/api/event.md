@@ -152,7 +152,7 @@ Resultat: [`enum:EventFlag`](types.md#eventflag). Bitarna i `EventFlag`.
 
 ## event_subscribe_filtered
 
-Prenumererar på en händelse för de entiteter som ett filter släpper igenom, så att hanteraren inte anropas för de andra. Det fungerar för `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` och `portal_use`, och ger `bad_argument` för andra händelser. För båda projektilhändelserna gäller filtret själva projektilen. En plugin kan prenumerera på en händelse en gång per prioritet, med eller utan filter. En andra gång returneras `conflict`.
+Prenumererar på en händelse för de entiteter som ett filter släpper igenom, så att hanteraren inte anropas för de andra. Det fungerar för `entity_death`, `entity_land`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` och `portal_use`, och ger `bad_argument` för andra händelser. För båda projektilhändelserna gäller filtret själva projektilen. En plugin kan prenumerera på en händelse en gång per prioritet, med eller utan filter. En andra gång returneras `conflict`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | Om brytningar nekas utan hanteraren. |
 
 Returnerar 0 vid framgång.
+
+## event_mend_plan
+
+Under `item_mend` kan du se förslaget för det här steget med alla ändringar hittills av mål, mängd och kvarvarande erfarenhet. Om reparationen avbryts eller målet är ogiltigt förbrukas ingen erfarenhet. Utanför händelsen returneras `wrong_phase`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En namnlös NBT-sammansättning med Int-fälten `target`, `amount`, `spent` och `left` samt Byte-fältet `cancelled`. Mängden begränsas av skadan på målet. Senare hanterare kan ändra förslaget.

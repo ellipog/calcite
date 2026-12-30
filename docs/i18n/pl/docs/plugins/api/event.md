@@ -152,7 +152,7 @@ Wynik: [`enum:EventFlag`](types.md#eventflag). Bity `EventFlag`.
 
 ## event_subscribe_filtered
 
-Subskrybuje zdarzenie dla bytów spełniających warunki filtra, więc dla pozostałych funkcja obsługi nie jest wywoływana. Działa dla `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` i `portal_use`, a dla innych zdarzeń zwraca `bad_argument`. W obu zdarzeniach dotyczących pocisków filtr sprawdza sam pocisk. Wtyczka może subskrybować zdarzenie raz dla każdego priorytetu, z filtrem lub bez niego. Kolejna próba zwraca `conflict`.
+Subskrybuje zdarzenie dla bytów spełniających warunki filtra, więc dla pozostałych funkcja obsługi nie jest wywoływana. Działa dla `entity_death`, `entity_land`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` i `portal_use`, a dla innych zdarzeń zwraca `bad_argument`. W obu zdarzeniach dotyczących pocisków filtr sprawdza sam pocisk. Wtyczka może subskrybować zdarzenie raz dla każdego priorytetu, z filtrem lub bez niego. Kolejna próba zwraca `conflict`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | Czy bez funkcji obsługi niszczenie bloków jest odrzucane. |
 
 W razie powodzenia zwraca 0.
+
+## event_mend_plan
+
+Podczas `item_mend` sprawdza propozycję dla tego kroku po dotychczasowych zmianach celu, wielkości naprawy i pozostałego doświadczenia. Anulowanie lub nieprawidłowy cel nie zużywa doświadczenia. Poza tym zdarzeniem zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Nienazwany złożony tag NBT z polami Int `target`, `amount`, `spent` i `left` oraz polem Byte `cancelled`. Wielkość naprawy ogranicza uszkodzenie celu. Kolejne procedury obsługi mogą zmienić tę propozycję.

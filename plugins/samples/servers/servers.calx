@@ -1,0 +1,160 @@
+// Build with `calx build --plugin servers.calx` or `calx build --target wasm32 servers.calx`.
+// It's for a network, which `network.toml` starts: install it once, in the `plugins` folder beside that.
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_WARN, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND}
+import calcite.attrs.{config, on, on_reload, permission, plugin}
+import calcite.kit.{CommandInput, Event, NetworkServer, Part, Text, arg_spec, arg_text, command_spec, is_command, log, reply, servers, suggest, to_bytes}
+import server_icons.{compound, icon}
+import std.nbt.{Tag}
+
+@plugin(id: "servers", name: "Servers", version: "0.1.0")
+pub struct Servers {
+    config: Config
+    use_servers: UseServers
+    started: Started
+    reloaded: Reloaded
+    commands: Commands
+}
+
+@config
+pub struct Config {
+    /// The button on the pause screen. Empty for "Servers" in each player's language.
+    pub button: String = ""
+    /// The text at the top of the list. Empty for "Servers" in each player's language.
+    pub title: String = ""
+    /// The icon beside both. Empty for none.
+    pub icon: String = ""
+    /// Icons of the servers, such as "survival=iron_sword". An icon is an item such as iron_sword, a block's
+    /// face such as block/grass_block_side, or a player's head such as player:Notch.
+    pub icons: List<String> = []
+    /// Servers left out of the list. `/server ID` still goes there.
+    pub hidden: List<String> = []
+}
+
+@permission("servers.use")
+pub struct UseServers {}
+
+// With more buttons than this they go in two columns, so they needn't be scrolled through.
+const ONE_COLUMN: usize = 8
+
+fn text(said: String) -> Tag {
+    return compound([("text", Tag.String(said.copy()))])
+}
+
+fn translated(key: str) -> Tag {
+    return compound([("translate", Tag.String(String(key)))])
+}
+
+// `said`, or the client's own word for servers where that's empty.
+fn called(said: String) -> Tag {
+    return if said.is_empty() { translated("options.online.servers.header") } else { text(said) }
+}
+
+// `shown` after the icon `name`, where that's one. What's wrong with it goes in `wrong`.
+fn with_icon(ctx: u64, name: String, shown: own Tag, wrong: mut List<String>) -> Tag {
+    if name.is_empty() { return shown }
+    match icon(ctx, name) {
+        ok(picture) => return compound([("text", Tag.String(String())), ("extra", Tag.List([picture, text(String(" ")), shown]))]),
+        err(why) => {
+            wrong.push("The icon {name} isn't shown: {why}")
+            return shown
+        },
+    }
+}
+
+fn icon_of(cfg: Config, id: String) -> String {
+    for line in cfg.icons {
+        if let at = line.find("=") {
+            if line[..at].trim() == id { return line[at + 1..].trim().copy() }
+        }
+    }
+    return String()
+}
+
+// The list for players on this server: a button for each other one, which runs `/server` as if they'd typed
+// it. None where there's no other to go to.
+fn list(ctx: u64, cfg: Config, all: List<NetworkServer>, wrong: mut List<String>) -> Tag? {
+    var buttons = List<Tag>()
+    for s in all {
+        if s.here or cfg.hidden.contains(s.id) { continue }
+        let runs = compound([("type", Tag.String(String("minecraft:run_command"))), ("command", Tag.String("/server {s.id}"))])
+        let label = with_icon(ctx, icon_of(cfg, s.id), text(s.name), mut wrong)
+        buttons.push(compound([("label", label), ("width", Tag.Int(200)), ("action", runs)]))
+    }
+    if buttons.is_empty() { return none }
+    let columns = if buttons.len() > ONE_COLUMN { 2i32 } else { 1i32 }
+    return some(compound([
+        ("type", Tag.String(String("minecraft:multi_action"))),
+        ("title", with_icon(ctx, cfg.icon, called(cfg.title), mut wrong)),
+        ("external_title", with_icon(ctx, cfg.icon, called(cfg.button), mut wrong)),
+        ("actions", Tag.List(buttons)),
+        ("columns", Tag.Int(columns)),
+        ("exit_action", compound([("label", translated("gui.back")), ("width", Tag.Int(200))])),
+    ]))
+}
+
+// Puts the list on the pause screen of whoever joins this server from now on.
+fn offer(ctx: GlobalCtx) ! AbiError {
+    var wrong = List<String>()
+    if let dialog = list(ctx.token, try Config.get(ctx), try servers(ctx), mut wrong) {
+        try ctx.pause_dialog_set(to_bytes(dialog))
+    }
+    for why in wrong { try log(ctx, LOG_LEVEL_WARN, why) }
+}
+
+@on("server_started")
+pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try offer(ctx)
+}
+
+@on_reload
+pub fn reloaded(ctx: GlobalCtx, _previous: String) ! AbiError {
+    try offer(ctx)
+}
+
+fn run(ctx: RegionCtx, cmd: CommandInput, p: Player) ! Text {
+    let all = try servers(ctx)
+    if let (_, partial) = cmd.suggest {
+        var choices = List<String>()
+        for s in all {
+            if not s.here and s.id.starts_with(partial.to_lower_root()) { choices.push(s.id.copy()) }
+        }
+        try suggest(ctx, choices)
+        return
+    }
+    if all.is_empty() { fail Text.plain("This server isn't in a network.") }
+    let id = (try arg_text(cmd, "id")) ?? String()
+    if id.is_empty() {
+        // What's wrong with the icons was logged as the server started.
+        var wrong = List<String>()
+        let dialog = list(ctx.token, try Config.get(ctx), all, mut wrong) else fail Text.plain("There's no other server to go to.")
+        try ctx.dialog_show(p, to_bytes(dialog))
+        return
+    }
+    // Where the other server has no place for them, they're told by the server they're on.
+    if let err(problem) = ctx.player_change_server(p, id) {
+        if problem.code == STATUS_NOT_FOUND { fail Text.plain("There's no server called {id}.") }
+        if problem.code == STATUS_BAD_ARGUMENT { fail Text.plain("You're already on {id}.") }
+        fail Text.plain("You can't go to {id} now.")
+    }
+}
+
+// Argument.suggest_arg can't ask which servers there are. A Part can.
+pub struct Commands {}
+
+impl Part for Commands {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.command_register(command_spec([String("server")], [arg_spec("id", "word", LinkedMap<String, Tag>(), true)], 0, "servers.use", "region"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if not is_command(kind) { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        let p = cmd.sender.player() else return none
+        let ctx = RegionCtx { token: token }
+        if let err(why) = run(ctx, cmd, p) {
+            if let err(e) = reply(ctx, why, true) { return some(e.code) }
+        }
+        return some(0)
+    }
+}

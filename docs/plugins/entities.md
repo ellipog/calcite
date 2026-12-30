@@ -69,6 +69,31 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` accepts -32768 to 32767. At 6000 ticks the item despawns. `FROZEN_AGE` stops aging. `pickup_delay` accepts 0 to 32767 ticks. Some mobs also check this delay. `NEVER_PICKUP` keeps the delay from counting down. Either special value prevents merging. Set the corresponding field to 0 to restart the lifetime or end the delay. A live instance can change the timers immediately with `live_set_age` and `live_set_pickup_delay`.
 
+## Area effect clouds
+
+Use `CloudState.read` on an existing `minecraft:area_effect_cloud` in a region or with `whole_world`. It reads the full entity NBT. The owner UUID is read-only here. The saved doses precede duration scaling and `custom_color` is only an explicit override.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` counts ticks after the wait. `-1` disables expiry by time. Changing it preserves age. The radius must be finite and between 0 and 32. Wait and reapplication times cannot be negative. Use built-in potions and effects only. A shrinking cloud with a radius below `0.5` disappears on its next active tick.
+
+`put_custom` skips an existing type by default. `replace: true` replaces the first match. `remove_custom` removes all matches. `CloudEdit.apply` queues one `world_write` merge. Omitted fields stay unchanged. `custom_effects` replaces the whole list, so combine changes before applying. An empty list clears it. Read again in a later callback to check what took effect.
+
+In `CloudEdit`, `none` keeps the current `base` or `custom_color`. Neither can be cleared this way. If two plugins read the same effects list and each add an effect, both calls can succeed and the second list replaces the first.
+
 ## Villager gossip
 
 Read a villager or zombie villager in a region or with `whole_world`. A live instance can use `VillagerGossip.live(ctx, entity)`. Both read the full entity compound once. Keep the snapshot to look up several UUIDs.
@@ -105,6 +130,7 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | `entity_swing(entity, hand, kind, duration, to_self)` | Queues a swing without resetting attack strength. The main hand is 0 and the off hand is 1. The kind is 0 for none, 1 for a whack or 2 for a stab. The duration is in ticks. Set `to_self` to include the player. The call succeeds without a swing during the first half of an earlier one, or if the item in the player's hand doesn't swing. A swing can't be ended early, so a long one hides the entity's other swings for half its length. | `bad_argument` for a nonliving entity, an unknown hand or kind, or a negative duration. `out_of_region`. |
 | `projectile_hit_entity(projectile, target, use_point, at)` | Asks a projectile to hit another entity. The server checks both entities, their chunks, the region and protection again before `projectile_hit`. Cancelling the hit lets the projectile pass that target. Nothing happens when the projectile couldn't hit the target in flight: an item or a marker, a player its owner may not hurt, an arrow stuck in a block, or a trident that has dealt its damage. A supplied point sets where the landing game event occurs. It does not move the projectile or advance its flight. | `bad_argument` for a non-projectile, a self-hit or an invalid point. `out_of_region` for different worlds or a point outside the region. |
 | `entity_damage(entity, amount, source, attacker)` | Deals damage under the server's damage rules, as `/damage` does. `source` is a damage type and `attacker` a mob in this region, or the null handle for none. No player is credited, though a mob a player hurt in the last 100 ticks still counts as their kill. | `bad_argument` for an amount that's negative or not finite, a `source` that isn't a damage type, or an attacker that's a player or a tame animal with an owner. `out_of_region`. |
+| `entity_damage_with(entity, amount, source, context)` | Queues a hit with a `DamageSource`. Set `damage_type` to a damage type's handle. Set `direct` for a dealer, `attacker` for its cause and flag 512 for a position. Other flags and `reserved` must be zero. Send a network NBT compound of at most 4096 bytes. The hit still lands if `direct` or `attacker` is gone by then, such as a snowball after its own hit. API 1.128. | `bad_argument` for an invalid source, amount or length. `bad_layout` for invalid NBT. `out_of_region`. Unavailable in a mob's own turn. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Queues a visible hit without damage or knockback. Choose one viewer per call or use `none` for all players tracking the entity. Players don't track themselves, so set `to_self` to show it to the hit player as well. `yaw` is where the hit comes from, clockwise from the front in degrees. It tilts the hit player's own camera, and everyone else sees the same animation at any angle. | `bad_argument` for a nonliving entity or a nonfinite angle. `stale_handle` for a viewer who left or is dead. `out_of_region` if the entity or viewer is outside the region. |
 | `entity_heal(entity, amount)` | Heals up to maximum health. | `bad_argument` for an amount that's negative or not finite. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Adds a mob effect. `duration` is ticks, or -1 for no end. `flags`: 1 ambient, 2 show particles, 4 show the icon. | `bad_argument` for a duration of 0 or below -1, an amplifier outside 0 to 255 or another flag. `out_of_region`. |
@@ -150,6 +176,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 It needs `events` and `world_write`. Near the edge of a region the box can reach past it, and `entities_in_box` then fails with `out_of_region`.
+
+## Entity templates
+
+`EntityTemplate.parse(ctx, text)` reads up to 64 KiB of SNBT with at most 64 levels of nesting. Use `EntityTemplate.from_nbt(ctx, tag)` for a compound you already have. Both resolve the string `id` as an entity type. `id()` gives the full name and `nbt()` returns a fresh copy. You can keep the template between calls.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Supply the position when spawning. Templates reject `Pos`, `leash` and `RaidId` at the root and reserve `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` and `RootVehicle` at every depth, even in custom data. Other references, such as an owner, a team or a brain's memories, are copied as they are.
+
+`spawn` resolves the name again and calls `entity_spawn` in a region, or on the server with `whole_world`. It needs `world_write`. An ID alone keeps the usual spawn defaults. Parsing doesn't check whether the type can be summoned. Each accepted request reserves a new handle. The world can still refuse the spawn after the call.
 
 ## Displays and interactions
 
@@ -212,6 +256,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 The mob follows an order once, the next time it thinks. Its own goals or Brain keep running and can change its path or target after that, so give an order again to hold a mob to it. The last order of each kind counts. If a [`"mob_ai"` provider](providers.md#mob-ai) replaces or wraps the type, what its `act` orders comes before an order of the same kind given here.
 
 An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, or if its chunk doesn't tick entities. It waits while `/tick freeze` is on. What isn't a mob returns `unsupported`, as do an ender dragon and a mannequin. A mob in another region returns `out_of_region`. Which targets a mob takes and what `mob_attack` can hit is the same as in [mob AI](providers.md#mob-ai).
+
+## Mob equipment
+
+`MobEquipment.read(ctx, mob)` takes a snapshot of a mob's saved equipment and base drop chances. Use a `RegionCtx` or a `ServerCtx` with `whole_world`. The entity data must fit in 1 MiB. Players, armor stands and mannequins have no such rolls. `occupied()` lists occupied slots in game order, hands first, then feet to head, body armor and saddle. `item(ctx, slot)` returns a detached item or `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+A base chance of `0` skips the normal equipment roll. Up to and including `1`, a player must get credit for the kill and the item can take damage. A value above `1` removes the player requirement and preserves existing damage. Enchantments, vanishing and the mob's own loot rules can still affect what drops. This chance also decides whether a mob drops its old item when it picks up a better one. At `0` the old item is destroyed.
+
+Use finite, nonnegative chances. `set_drop_chance(slot)` restores the default of `0.085`. The last edit to a slot wins. `apply(ctx)` queues a single `world_write` merge of just the edited chances. Read again in a later callback to see the result. A live instance uses `MobEquipment.live(ctx, mob)` and `apply_live(ctx)` for an immediate change.
+
+Both calls reread the mob. If the item, count or components in any edited slot have changed, the entire edit fails with `STATUS_CONFLICT`. In a region the equipment can still change between this check and the queued merge.
 
 ## Armor stands
 

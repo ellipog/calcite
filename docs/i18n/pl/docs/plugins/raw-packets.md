@@ -78,6 +78,7 @@ Każdy pakiet wysłany przez klienta powoduje wywołanie sieciowe. Czas wywołan
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 Wywołanie `connection_player` nie wymaga uprawnień. W [dokumentacji API](api/net.md) znajdziesz wymagane uprawnienia dla poszczególnych operacji na połączeniach i ramkach, z których korzysta translator protokołu.
 
@@ -188,19 +189,49 @@ Po zakończeniu wywołania sieciowego pakiet jest wysyłany przez połączenie, 
 
 ### Rysowanie na mapie {#drawing-on-a-map}
 
-Za pomocą `calcite.maps` wyślesz prostokąt pikseli do jednego połączenia. Wysyłanie wymaga `raw_packets` i protokołu 779. Ozdoby i zapisane dane mapy pozostają bez zmian. Kolejne aktualizacje z serwera mogą zakryć rysunek. `filled_map(id)` tworzy przedmiot dla istniejącego identyfikatora. `map_id(ctx, item)` go odczytuje. Pobierz skalę i stan blokady przez `live_map` w aktywnej instancji.
+Za pomocą `calcite.maps` wyślesz prostokąt pikseli do jednego połączenia. Wysyłanie wymaga `raw_packets` i protokołu 779. `Patch.send` zawsze zachowuje znaczniki. Zapisana mapa pozostaje bez zmian. Kolejne aktualizacje z serwera mogą zakryć rysunek. `filled_map(id)` tworzy przedmiot dla istniejącego identyfikatora. `map_id(ctx, item)` go odczytuje. Pobierz skalę i stan blokady przez `live_map` w aktywnej instancji.
+
+Użyj `send_markers`, aby wysłać same znaczniki. Aby przesłać je razem z pikselami, przekaż `markers: list` do `Patch.send_with_markers`. Obie listy zastępują wszystkie znaczniki widoczne dla tego gracza na mapie, również te z serwera. Pusta lista je usuwa. Kolejna aktualizacja mapy może znów je zastąpić. Do zapisania znacznika użyj `live_map_mark`.
+
+`MarkerKind.named` przyjmuje 40 kluczy z podstawowej wersji gry, które `marker_names()` zwraca jako `List<String>`. Współrzędne `x` i `y` obiektu `Marker` liczy się w połówkach piksela od środka mapy, w zakresie od -128 do 127. Dodatnie wartości `x` wskazują w prawo, a dodatnie wartości `y` w dół. Na każdej osi pikselowi `p` na płótnie odpowiada współrzędna znacznika `2 * p - 128`. `rotation` ma wartość od 0 do 15 w jednostkach jednej szesnastej obrotu. Opcjonalne pole `label` zawiera zwykły tekst. SDK dopuszcza do 256 znaczników i łącznie 65 535 bajtów w zmodyfikowanym UTF-8 dla wszystkich etykiet. Nieprawidłowe dane powodują zwrócenie `bad_argument` przed wysłaniem jakiejkolwiek części aktualizacji.
 
 Każdy odmienny widok wymaga osobnego `Canvas`. `Canvas.new()` zaczyna od przezroczystego tła. `Canvas.new(base)` przyjmuje 16 384 bajty w kolejności wierszy. W `put` i `fill` wartość `none` odsłania tło. Bajty 0–3 rysują przezroczyste piksele, a wartości 248–255 są nieprawidłowe. `draw` sprawdza całe źródło przed przycięciem do współrzędnych 0–127. `packed` łączy `map_color` bloku z odcieniem od 0 do 3. Przekaż do `Palette.from_rgb` swoje 244 kolory w kolejności bajtów 4–247. `nearest` sprawdza co najwyżej 244 kolory i zwraca 0 dla wartości alfa poniżej 128.
 
+Jeśli masz jasny odcień każdego koloru bazowego, przekaż do `Palette.from_bases` 61 wartości w formacie `0xRRGGBB` w kolejności od koloru bazowego 1 do 61. W ten sposób uzyskasz wszystkie cztery odcienie. Dla pikseli `0xAARRGGBB` funkcje `nearest_argb`, `pack_argb` i `draw_argb` domyślnie używają tych samych stałych wag RGB co `nearest` (`ColorMatch.Fixed`). Wybierz `ColorMatch.RedMean`, aby dostosować wagi czerwieni i błękitu do średniej wartości czerwieni w każdej parze kolorów. Przy równej odległości wygrywa mniejsza wartość bajtu.
+
+Nawet przy użyciu pamięci podręcznej konwersja szczegółowego obrazu o wymiarach 128 na 128 pikseli z wieloma różnymi kolorami może przekroczyć budżet wtyczki na jeden tick. Jeśli możesz zachować wynik, wykonaj konwersję w `on_load`. Możesz też podzielić obraz na pasy i przetwarzać je przez kilka ticków.
+
+Obie operacje na listach przyjmują do 16 384 pikseli. Rysowanie wymaga dodatnich wymiarów i dokładnie jednego piksela na pozycję w kolejności wierszy, także poza płótnem. Wartość alfa poniżej 128 zasłania tło bajtem 0. `Palette.argb` i `Patch.argb` eksportują bajty 0–3 jako zero, a kolory nieprzezroczyste z wartością alfa 255. Poniższy podgląd umieszcza ikonę o wymiarach 8 × 8 na środku całej mapy.
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 
@@ -229,7 +260,11 @@ Wywołanie sieciowe nie ma dostępu do świata. Aby zareagować w grze na odebra
 
 ## Zadania konfiguracyjne {#configuration-tasks}
 
-Wywołanie `config_task_register(name)` rejestruje zadanie podczas ładowania wtyczki. Gdy połączenie przechodzi do stanu konfiguracji, zadania wtyczek trafiają do kolejki tego połączenia. Po synchronizacji rejestrów serwera z klientem Calcite wykonuje zadania w kolejności rejestracji. Konfiguracja kończy się dopiero po zakończeniu wszystkich zadań.
+Wywołanie `config_task_register(name)` rejestruje zadanie podczas ładowania wtyczki. Podczas logowania połączenie uruchamia wszystkie zadania w kolejności ich rejestracji po synchronizacji rejestrów i czeka na zakończenie każdego z nich.
+
+Aby powtórzyć jedno zadanie gracza, który już jest w grze, wywołaj `player_reconfigure(player, task)` w zakresie regionu gracza lub serwera z uprawnieniami `player_admin` i `modded_clients`. Użyj zadania zarejestrowanego przez swoją wtyczkę. Powodzenie oznacza umieszczenie żądania w kolejce, a o jego wykonaniu świadczy wywołanie samego zadania. Zajęty gracz daje `conflict`: taki, który śpi, ma otwarte menu, trzyma przedmioty na kursorze albo w siatce wytwarzania lub dopiero co dołączył albo został teleportowany. Spróbuj ponownie nieco później. Klient tłumaczony przez wtyczkę lub połączony przez bramę daje `unsupported`, podobnie jak każde żądanie podczas nagrywania lub odtwarzania. W punkcie synchronizacji ticku żądanie nadal może zostać odrzucone, jeśli gracz stał się zajęty w tym samym ticku, inna wtyczka poprosiła wcześniej albo serwer się zatrzymuje, uruchamia ponownie lub zmienia rejestry.
+
+Gracz pozostaje w świecie, a inni mogą dołączyć. Po potwierdzeniu zmiany przez klienta i synchronizacji rejestrów uruchamia się tylko wybrane zadanie. Za pomocą `connection_state_write` i `connection_state_read` możesz zapamiętać poprzednie wykonanie. Odpowiedz przez `config_task_finish` w wywołaniu zwrotnym zadania. Akceptacja rozpoczyna końcowe uzgadnianie z klientem. Odmowa, błąd, wyłączenie lub wymiana wtyczki będącej właścicielem zadania albo przekroczenie 30 sekund na całą wymianę powoduje rozłączenie gracza. Nadal obowiązują zwykłe terminy potwierdzeń klienta. W tym czasie gracz nie może działać, ale nadal może odnieść obrażenia, więc wybierz bezpieczny moment.
 
 Zadanie rozpoczyna się od wywołania `CALL_KIND_CONFIG_TASK` w zakresie sieciowym. Celem jest uchwyt zadania, a danymi wejściowymi są nazwy kanałów zgłoszonych dotychczas przez klienta, rozdzielone bajtami NUL. Zadanie może zakończyć się w tym wywołaniu lub poczekać na klienta. W trakcie oczekiwania każda wiadomość wysłana przez klienta na jednym z kanałów wtyczki trafia do zadania jako kolejne wywołanie. Jego dane wejściowe zaczynają się od nazwy kanału zapisanej w formacie tekstowym protokołu (długość jako VarInt, a następnie tekst w UTF-8). Po nazwie następuje treść wiadomości.
 

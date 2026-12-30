@@ -16,7 +16,7 @@ A [network](network-design.md) is what starts several servers behind one gate. A
 
 ## A move
 
-`Network.send_on` starts it, on the server the player is on.
+`Network.send_on` starts it, on the server the player is on, once a plugin's `player_change_server` has asked for it and no handler of the event of that name has cancelled it.
 
 1. The server sends the gate a `MOVE` record with the other server's ID.
 2. The gate asks the other server for a place with `admit`, giving the player's profile and address. One that's asleep is started first, and the player plays on meanwhile.

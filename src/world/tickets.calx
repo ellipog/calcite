@@ -457,6 +457,9 @@ pub struct TicketStorage {
     // How many tickets in use have a timeout, the only ones a purge can run down. With none, a
     // purge does nothing, so it doesn't go through every chunk's tickets each tick.
     timed: usize = 0
+    // Subset of `timed` whose `TicketType` lacks `can_expire_if_unloaded()`, i.e. the only
+    // tickets for which `runs_down` queries `holders.ready_for_saving(chunk)`.
+    timed_holder_checked: usize = 0
     // Fast-path lists for 1-tick `Unknown` tickets whose chunk is already loaded & simulated
     // at least 2 levels deeper (`cur <= level - 2`). `shadow_u1` holds ticks_left == 1 and
     // `shadow_u0` holds ticks_left == 0; materialized on demand whenever any nearby ticket is
@@ -493,6 +496,11 @@ impl TicketStorage {
     /// Whether any ticket in use has a timeout or pending shadow ticket.
     pub fn has_timed(self) -> bool {
         return self.timed > 0 or self.has_any_shadow()
+    }
+
+    /// Whether any timed ticket in use requires `holders.ready_for_saving(chunk)` during purge.
+    pub fn needs_holder_ready(self) -> bool {
+        return self.timed_holder_checked > 0
     }
 
     fn ensure_shadow_grids(mut self) {
@@ -753,6 +761,9 @@ impl TicketStorage {
         }
         if has_to {
             self.timed += 1
+            if not ticket.kind.can_expire_if_unloaded() {
+                self.timed_holder_checked += 1
+            }
             if push_timed {
                 self.timed_list.push(chunk)
             }
@@ -1045,8 +1056,12 @@ impl TicketStorage {
             }
             if let i = at {
                 found = true
-                if slot.remove_at(i).kind.has_timeout() {
+                let gone = slot.remove_at(i)
+                if gone.kind.has_timeout() {
                     self.timed -= 1
+                    if not gone.kind.can_expire_if_unloaded() {
+                        self.timed_holder_checked -= 1
+                    }
                     slot.timed -= 1u16
                 }
                 if n == 1usize {
@@ -1246,6 +1261,7 @@ impl TicketStorage {
             let pgen = self.purge_gen
             var notifying = List<i64>()
             var timed_out_fast: usize = 0
+            var timed_holder_out_fast: usize = 0
             var forced_gone_fast = false
             var refresh_npt_fast = List<i64>()
             var w_list: usize = 0
@@ -1324,6 +1340,9 @@ impl TicketStorage {
                                     let u = slot.get(ti)
                                     if u.kind.has_timeout() {
                                         timed_out_fast += 1
+                                        if not u.kind.can_expire_if_unloaded() {
+                                            timed_holder_out_fast += 1
+                                        }
                                     }
                                     if u.kind == TicketType.Forced {
                                         forced_gone_fast = true
@@ -1343,6 +1362,9 @@ impl TicketStorage {
                                     if out {
                                         if u.kind.has_timeout() {
                                             timed_out_fast += 1
+                                            if not u.kind.can_expire_if_unloaded() {
+                                                timed_holder_out_fast += 1
+                                            }
                                         }
                                         if u.kind == TicketType.Forced {
                                             forced_gone_fast = true
@@ -1394,6 +1416,7 @@ impl TicketStorage {
                 _ = self.timed_list.pop()
             }
             self.timed -= timed_out_fast
+            self.timed_holder_checked -= timed_holder_out_fast
             for k in refresh_npt_fast {
                 self.refresh_non_player_ticking(k)
             }
@@ -1405,6 +1428,7 @@ impl TicketStorage {
             }
             if notifying.len() == 1usize {
                 var timed_out_n: usize = 0
+                var timed_holder_out_n: usize = 0
                 var forced_n = false
                 for k in notifying {
                     var lost_kinds: i32 = 0
@@ -1437,6 +1461,9 @@ impl TicketStorage {
                             if out {
                                 if u.kind.has_timeout() {
                                     timed_out_n += 1
+                                    if not u.kind.can_expire_if_unloaded() {
+                                        timed_holder_out_n += 1
+                                    }
                                 }
                                 lost_kinds = lost_kinds | u.kind.flags()
                                 if u.kind == TicketType.Forced {
@@ -1493,6 +1520,7 @@ impl TicketStorage {
                     }
                 }
                 self.timed -= timed_out_n
+                self.timed_holder_checked -= timed_holder_out_n
                 if forced_n {
                     self.update_forced_chunks()
                 }
@@ -1513,6 +1541,7 @@ impl TicketStorage {
         var any_emptied = false
         // The timed tickets that go, every one of which a chunk's left loses.
         var timed_out: usize = 0
+        var timed_holder_out: usize = 0
         var at: usize = 0
         for (k, slot) in self.tickets {
             if purging and (slot.timed == 0u16 or (use_pending_filter and not pending_filter.contains(k))) {
@@ -1538,6 +1567,9 @@ impl TicketStorage {
                 if out {
                     if t.kind.has_timeout() {
                         timed_out += 1
+                        if not t.kind.can_expire_if_unloaded() {
+                            timed_holder_out += 1
+                        }
                     }
                     kinds = kinds | t.kind.flags()
                     if t.kind == TicketType.Forced {
@@ -1564,6 +1596,7 @@ impl TicketStorage {
             return false
         }
         self.timed -= timed_out
+        self.timed_holder_checked -= timed_holder_out
         // The tickets of the chunks with none left, which deactivating keeps, before they go.
         var whole = List<List<Ticket>>()
         if any_emptied and not purging {

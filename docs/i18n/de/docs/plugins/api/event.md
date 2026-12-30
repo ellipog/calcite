@@ -152,7 +152,7 @@ Ergebnis: [`enum:EventFlag`](types.md#eventflag). Die Bits von `EventFlag`.
 
 ## event_subscribe_filtered
 
-Abonniert ein Ereignis für die Entitäten, die ein Filter zulässt. Für alle anderen wird der Handler des Plugins nicht aufgerufen. Das funktioniert bei `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` und `portal_use`. Andere Ereignisse ergeben `bad_argument`. Bei beiden Projektilereignissen prüft der Filter das Projektil selbst. Ein Plugin kann ein Ereignis mit jeder Priorität nur einmal abonnieren, mit oder ohne Filter. Ein zweites Mal ergibt `conflict`.
+Abonniert ein Ereignis für die Entitäten, die ein Filter zulässt. Für alle anderen wird der Handler des Plugins nicht aufgerufen. Das funktioniert bei `entity_death`, `entity_land`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` und `portal_use`. Andere Ereignisse ergeben `bad_argument`. Bei beiden Projektilereignissen prüft der Filter das Projektil selbst. Ein Plugin kann ein Ereignis mit jeder Priorität nur einmal abonnieren, mit oder ohne Filter. Ein zweites Mal ergibt `conflict`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | Ob der Abbau ohne den Handler verweigert wird. |
 
 Gibt bei Erfolg 0 zurück.
+
+## event_mend_plan
+
+Fragt während `item_mend` den Vorschlag für diesen Schritt mit allen bisherigen Änderungen an Ziel, Menge und verbleibender Erfahrung ab. Bei einem Abbruch oder einem ungeeigneten Ziel wird keine Erfahrung verbraucht. Außerhalb dieses Ereignisses kommt `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `bytes`. Ein unbenannter NBT-Verbund mit den Int-Feldern `target`, `amount`, `spent` und `left` sowie dem Byte `cancelled`. Der Schaden am Ziel begrenzt die Reparaturmenge. Spätere Handler können den Vorschlag ändern.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 99u
-#define CALCITE_V1_ABI_VERSION 0x10063u
-#define CALCITE_V1_FN_COUNT 484u
+#define CALCITE_V1_ABI_MINOR 138u
+#define CALCITE_V1_ABI_VERSION 0x1008au
+#define CALCITE_V1_FN_COUNT 515u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -131,6 +131,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_STORAGE_JOBS 17u
 #define CALCITE_V1_FEATURE_DATA_FOLDER 13u
 #define CALCITE_V1_FEATURE_WEB 16u
+#define CALCITE_V1_FEATURE_COMPLETE_WORLDGEN 18u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -167,6 +168,7 @@ extern "C" {
 #define CALCITE_V1_CAP_WEB 32u
 #define CALCITE_V1_CAP_RESERVED_LOOT 33u
 #define CALCITE_V1_CAP_ORE_SETTINGS 34u
+#define CALCITE_V1_CAP_PAUSE_HOLD 35u
 
 #define CALCITE_V1_HANDLE_PLAYER 1u
 #define CALCITE_V1_HANDLE_ENTITY 2u
@@ -499,12 +501,17 @@ extern "C" {
 #define CALCITE_V1_SPAWN_REASON_STRUCTURE 7u
 #define CALCITE_V1_SPAWN_REASON_CONVERSION 8u
 #define CALCITE_V1_SPAWN_REASON_OTHER 9u
+#define CALCITE_V1_ORB_SOURCE_BOTTLE 0u
+#define CALCITE_V1_ORB_SOURCE_TRADE 1u
+#define CALCITE_V1_ORB_SOURCE_BREEDING 2u
+#define CALCITE_V1_ORB_SOURCE_FISHING 3u
 #define CALCITE_V1_WORLDGEN_STAGE_STRUCTURE_STARTS 0u
 #define CALCITE_V1_WORLDGEN_STAGE_BIOMES 1u
 #define CALCITE_V1_WORLDGEN_STAGE_TERRAIN 2u
 #define CALCITE_V1_WORLDGEN_STAGE_SURFACE_AND_CARVERS 3u
 #define CALCITE_V1_WORLDGEN_STAGE_FEATURES 5u
 #define CALCITE_V1_WORLDGEN_STAGE_INITIAL_MOBS 6u
+#define CALCITE_V1_WORLDGEN_STAGE_COMPLETE 9u
 #define CALCITE_V1_PATH_TYPE_BLOCKED 0u
 #define CALCITE_V1_PATH_TYPE_OPEN 1u
 #define CALCITE_V1_PATH_TYPE_WALKABLE 2u
@@ -670,6 +677,9 @@ extern "C" {
 #define CALCITE_V1_LIVE_FIELD_DAMAGE_COOLDOWN 80u
 #define CALCITE_V1_LIVE_FIELD_NEEDS_SYNC 81u
 #define CALCITE_V1_LIVE_FIELD_FISHING_MAX_DISTANCE 82u
+#define CALCITE_V1_LIVE_FIELD_AIR_DRAG 83u
+#define CALCITE_V1_LIVE_FIELD_DEFAULT_GRAVITY 84u
+#define CALCITE_V1_LIVE_FIELD_GRAVITY 85u
 #define CALCITE_V1_LIVE_SLOT_MAIN_HAND 0u
 #define CALCITE_V1_LIVE_SLOT_OFF_HAND 1u
 #define CALCITE_V1_LIVE_SLOT_FEET 2u
@@ -718,6 +728,28 @@ extern "C" {
 #define CALCITE_V1_LIVE_RAID_STATUS_VICTORY 2u
 #define CALCITE_V1_LIVE_RAID_STATUS_LOSS 3u
 #define CALCITE_V1_LIVE_RAID_STATUS_STOPPED 4u
+#define CALCITE_V1_QUIT_CAUSE_DISCONNECTED 0u
+#define CALCITE_V1_QUIT_CAUSE_KICKED 1u
+#define CALCITE_V1_QUIT_CAUSE_TIMED_OUT 2u
+#define CALCITE_V1_QUIT_CAUSE_FAULT 3u
+#define CALCITE_V1_QUIT_CAUSE_SERVER 4u
+#define CALCITE_V1_QUIT_CAUSE_TRANSFERRED 5u
+#define CALCITE_V1_QUIT_CAUSE_REPLACED 6u
+#define CALCITE_V1_QUIT_CAUSE_IDLE 7u
+#define CALCITE_V1_FISHING_HOOK_PROGRESS_LURED 0u
+#define CALCITE_V1_FISHING_HOOK_PROGRESS_BITE 1u
+#define CALCITE_V1_FISHING_HOOK_PROGRESS_MISSED 2u
+#define CALCITE_V1_HEAL_SOURCE_REGENERATION 0u
+#define CALCITE_V1_HEAL_SOURCE_PASSIVE 1u
+#define CALCITE_V1_HEAL_SOURCE_WITHER_SPAWN 2u
+#define CALCITE_V1_HEAL_SOURCE_INSTANT_EFFECT 3u
+#define CALCITE_V1_HEAL_SOURCE_PEACEFUL 4u
+#define CALCITE_V1_HEAL_SOURCE_FOOD 5u
+#define CALCITE_V1_HEAL_SOURCE_INTERACTION 6u
+#define CALCITE_V1_HEAL_SOURCE_WITHER_SKULL 7u
+#define CALCITE_V1_LIVE_EXPLODE_FLAG_INCLUDE_SOURCE 1u
+#define CALCITE_V1_PAUSE_HOLD_RELEASE 0u
+#define CALCITE_V1_PAUSE_HOLD_UNTIL_RELEASED 4294967295u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -826,6 +858,15 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLAYER_TELEPORT_RESULT 104u
 #define CALCITE_V1_EVENT_PHANTOM_SPAWN 105u
 #define CALCITE_V1_EVENT_ENTITY_EFFECT_TICK 106u
+#define CALCITE_V1_EVENT_FISHING_HOOK_PROGRESS 107u
+#define CALCITE_V1_EVENT_PLAYER_BLOCK_CONTACT 108u
+#define CALCITE_V1_EVENT_PLAYER_SPIN_CONTACT 109u
+#define CALCITE_V1_EVENT_THROWN_EGG_HATCH 110u
+#define CALCITE_V1_EVENT_ENTITY_CONSTRUCT 111u
+#define CALCITE_V1_EVENT_SULFUR_CUBE_SWALLOW 112u
+#define CALCITE_V1_EVENT_SULFUR_LAUNCH 113u
+#define CALCITE_V1_EVENT_DRAGON_CLOUD 114u
+#define CALCITE_V1_EVENT_PLAYER_CHANGE_SERVER 115u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -851,6 +892,7 @@ extern "C" {
 #define CALCITE_V1_PROVIDER_SPAWNING_OP_TRIAL_SPAWNER 3u
 #define CALCITE_V1_PROVIDER_SPAWNING_OP_CAPS 4u
 #define CALCITE_V1_PROVIDER_SPAWNING_OP_RAID_WAVE 5u
+#define CALCITE_V1_PROVIDER_SPAWNING_OP_SPAWNER_MINECART 6u
 #define CALCITE_V1_PROVIDER_COMBAT 5u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_DAMAGE 0u
 #define CALCITE_V1_PROVIDER_COMBAT_OP_ATTACK_STRENGTH 1u
@@ -2008,7 +2050,7 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, modified) == 8, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, kind) == 16, "CalciteV1DataFolderStat.kind is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, reserved) == 20, "CalciteV1DataFolderStat.reserved is at 20");
 
-/* How the server notifies listeners of a built-in game event. */
+/* How the server notifies listeners of a game event. */
 typedef struct CalciteV1GameEventInfo {
     int32_t range;
     int32_t frequency;
@@ -2531,6 +2573,37 @@ typedef struct CalciteHostV1 {
     int32_t (*live_craft_preview)(void* host, uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*chunk_entities_loaded)(void* host, uint64_t ctx, uint64_t world, int32_t chunk_x, int32_t chunk_z);
     int32_t (*entity_nbt_remove)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+    int32_t (*player_reconfigure)(void* host, uint64_t ctx, uint64_t player, uint64_t task);
+    int32_t (*live_item_info)(void* host, uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_fluid_info)(void* host, uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_plugins)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*plugin_services)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*item_potion)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_sign_editor)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_sign_editor_set)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+    int32_t (*synced_entry_name)(void* host, uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_ally_rules)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_set_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+    int32_t (*player_remove_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+    int32_t (*live_explode_with_source)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+    int32_t (*block_fluid_current)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_poi)(void* host, uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_ticking_worlds)(void* host, uint64_t ctx);
+    int32_t (*server_pause_hold)(void* host, uint64_t ctx, uint32_t ticks);
+    int32_t (*server_paused)(void* host, uint64_t ctx);
+    int32_t (*live_score_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+    int32_t (*live_score_set_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+    int32_t (*entity_damage_with)(void* host, uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+    int32_t (*live_player_stack_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+    int32_t (*data_pack_file)(void* host, uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+    int32_t (*world_game_features)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_environment)(void* host, uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_environment_at)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*network_servers)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_change_server)(void* host, uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+    int32_t (*pause_dialog_set)(void* host, uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+    int32_t (*dialog_show)(void* host, uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+    int32_t (*event_mend_plan)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2942,7 +3015,9 @@ CALCITE_V1_IMPORT("worldgen_seed") int32_t calcite_v1_worldgen_seed(uint64_t ctx
 CALCITE_V1_IMPORT("worldgen_section_read") int32_t calcite_v1_worldgen_section_read(uint64_t ctx, int32_t section_y, uint8_t* out_ptr, size_t out_cap);
 /* Replaces a section of the chunk being generated. (ID 105) */
 CALCITE_V1_IMPORT("worldgen_section_write") int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const uint8_t* section_ptr, size_t section_len);
-/* Replaces one of the chunk's heightmaps, for generators that know their heights. (ID 106) */
+/* Replaces one of the chunk's heightmaps, for generators that know their heights. Returns
+ * `wrong_phase` during `complete` and `initial_mobs`. (ID 106)
+ */
 CALCITE_V1_IMPORT("worldgen_heightmap_write") int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, const uint8_t* heights_ptr, size_t heights_len);
 /* Adds an entity to the chunk being generated. (ID 107) */
 CALCITE_V1_IMPORT("worldgen_add_entity") int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -3268,7 +3343,10 @@ CALCITE_V1_IMPORT("player_particles") int32_t calcite_v1_player_particles(uint64
 /* Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup are
  * replace-only; a wrap mask containing either operation returns `bad_argument`. Use the same mask
  * for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim
- * only covers terrain. (ID 168)
+ * only covers terrain. `complete` requires the `complete_worldgen` feature (otherwise
+ * `unsupported`), replacement mode, a single named dimension and no other bits. It conflicts with
+ * claims of other chunk stages on that dimension, including wildcards, and with feature types. (ID
+ * 168)
  */
 CALCITE_V1_IMPORT("worldgen_claim") int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
 /* Offers negotiated storage for a named target. The host refuses an empty target and the reserved
@@ -4092,7 +4170,11 @@ CALCITE_V1_IMPORT("live_destroy_progress") int32_t calcite_v1_live_destroy_progr
 CALCITE_V1_IMPORT("live_sound") int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
 /* Shows particles, as `ServerLevel.sendParticles` does. (ID 320) */
 CALCITE_V1_IMPORT("live_particles") int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
-/* Tells sculk sensors and other listeners of a game event. (ID 321) */
+/* Tells sculk sensors and other listeners of a game event, the game's or a plugin's. Returns
+ * `not_found` for an event the server doesn't know or that has no notification settings, and
+ * `wrong_phase` before the world's block data is ready. Where the chunk isn't loaded it succeeds
+ * and nobody hears it. (ID 321)
+ */
 CALCITE_V1_IMPORT("live_game_event") int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
 /* Sets off an explosion, as `Level.explode` does. Chunks that aren't loaded are air to it. (ID
  * 322)
@@ -4135,7 +4217,7 @@ CALCITE_V1_IMPORT("live_entity_place") int32_t calcite_v1_live_entity_place(uint
 CALCITE_V1_IMPORT("live_entity_move") int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
 /* Sets an entity's velocity. (ID 336) */
 CALCITE_V1_IMPORT("live_entity_motion") int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
-/* Sets one number of an entity. (ID 337) */
+/* Sets a writable number of an entity. Writing a read-only field returns `unsupported`. (ID 337) */
 CALCITE_V1_IMPORT("live_entity_set") int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
 /* An entity's saved data, as `/data get entity` shows it. (ID 338) */
 CALCITE_V1_IMPORT("live_entity_read") int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -4221,7 +4303,7 @@ CALCITE_V1_IMPORT("live_menu_close") int32_t calcite_v1_live_menu_close(uint64_t
  * while this one answers such a call itself. This and the other calls for containers give
  * `budget_exceeded` where the tick's time for other plugins was used up, so the other one wasn't
  * asked, and `service_failed` where it was asked and failed. A plugin whose `api_version` is below
- * 1.99 gets `not_found` for both. Reaching another plugin's containers is from plugin API 1.64; a
+ * 1.138 gets `not_found` for both. Reaching another plugin's containers is from plugin API 1.64; a
  * caller that supports older servers should check first that `abi_version()` is at least `0x10040`
  * (1.64). (ID 364)
  */
@@ -4661,11 +4743,11 @@ CALCITE_V1_IMPORT("world_guards_read") int32_t calcite_v1_world_guards_read(uint
 CALCITE_V1_IMPORT("entity_filter") int32_t calcite_v1_entity_filter(uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
 /* Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called
  * for the others. It works for `entity_death`, `entity_land`, `player_attack_entity`,
- * `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`,
- * `projectile_enter_liquid` and `portal_use`, and returns `bad_argument` for other events. For
- * both projectile events the filter looks at the projectile, not at what it hits. A plugin can
- * subscribe to an event once at each priority, with a filter or without: a second time returns
- * `conflict`. (ID 439)
+ * `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`,
+ * `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` and `portal_use`, and returns
+ * `bad_argument` for other events. For both projectile events the filter looks at the projectile,
+ * not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or
+ * without: a second time returns `conflict`. (ID 439)
  */
 CALCITE_V1_IMPORT("event_subscribe_filtered") int32_t calcite_v1_event_subscribe_filtered(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t filter, uint64_t* out);
 /* Whether an entity, a player or not, passes a filter. (ID 440) */
@@ -4836,10 +4918,9 @@ CALCITE_V1_IMPORT("player_chunk_sent") int32_t calcite_v1_player_chunk_sent(uint
  * recording or replay, and `unsupported` in a call that can't reach their connection. (ID 464)
  */
 CALCITE_V1_IMPORT("player_sent_chunks") int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
-/* Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only
- * `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity
- * that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an
- * entity that's gone. (ID 465)
+/* Reads `fishing_max_distance`, `air_drag`, `default_gravity` or `gravity`. Returns `unsupported`
+ * for other fields or an unavailable motion value, `bad_argument` for an unknown field or a line
+ * limit on a non-hook, and `stale_handle` for a missing entity. (ID 465)
  */
 CALCITE_V1_IMPORT("live_entity_get") int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
 /* Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only
@@ -4850,8 +4931,9 @@ CALCITE_V1_IMPORT("entity_hurt_animation") int32_t calcite_v1_entity_hurt_animat
  * `entity_hurt_animation`. The entity takes no damage or knockback. (ID 467)
  */
 CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
-/* Reads the range and vibration frequency of a built-in game event. A plugin's event returns
- * `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID 468)
+/* Reads the range and vibration frequency. A registered event without notification settings
+ * returns `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID
+ * 468)
  */
 CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
 /* Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes
@@ -4931,6 +5013,172 @@ CALCITE_V1_IMPORT("chunk_entities_loaded") int32_t calcite_v1_chunk_entities_loa
  * `denied` for a player and for `id`, `UUID` and `Pos`. (ID 483)
  */
 CALCITE_V1_IMPORT("entity_nbt_remove") int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+/* Requests another configuration for a player in play. Also requires `modded_clients`. At the next
+ * tick barrier the first request for the player wins. Only this plugin's selected task runs after
+ * registry sync. Use `config_task_finish` in its net callback to resume or refuse. Success queues
+ * the request. Returns `conflict` for a busy player, `unsupported` for a translated or gated
+ * client and during a recording, `denied` for another plugin's task, and `wrong_phase` for a
+ * player who is dead or already configuring. (ID 484)
+ */
+CALCITE_V1_IMPORT("player_reconfigure") int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+/* Reads what an item's default components don't say, for vanilla's items and plugins' alike: the
+ * block it places and whether it goes in container items. A shulker box doesn't, nor does a
+ * plugin's item whose definition says so with `can_fit_inside_container` or whose block has a
+ * shulker box as its `template`. `item_crafting_remainder` gives what it leaves behind in
+ * crafting. Gives `bad_argument` for air, `not_found` for an unknown or retired item, and
+ * `unsupported` while the server isn't ready. (ID 485)
+ */
+CALCITE_V1_IMPORT("live_item_info") int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+/* Reads what a fluid is like: water, lava or a plugin's. With `world` it's as the fluid flows
+ * there. Lava is faster and goes further where the dimension has fast lava, as the Nether does,
+ * and game rules say whether two sources of water or lava make a third. With 0 it's as in the
+ * overworld with the rules at their defaults. A plugin's fluid is the same in every world. Gives
+ * `bad_argument` for `minecraft:empty`, `not_found` for an unknown or retired fluid,
+ * `stale_handle` for a world that isn't loaded and `unsupported` while the server isn't ready. (ID
+ * 486)
+ */
+CALCITE_V1_IMPORT("live_fluid_info") int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+/* Lists the enabled plugins in load order. During a load the new version isn't listed until it
+ * takes over. A list over 1 MiB returns `budget_exceeded`. (ID 487)
+ */
+CALCITE_V1_IMPORT("server_plugins") int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Lists an enabled plugin's services in export order. Reading the list takes no handle and records
+ * no version requirement. During a reload it shows the old services until the replacement takes
+ * over. `bad_argument` for a malformed ID, `not_found` if the plugin isn't enabled. (ID 488)
+ */
+CALCITE_V1_IMPORT("plugin_services") int32_t calcite_v1_plugin_services(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+/* Read a stack's potion contents, base effects before delivery and displayed color. This applies
+ * no effects. (ID 489)
+ */
+CALCITE_V1_IMPORT("item_potion") int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+/* The player who has the turn to edit a loaded sign. The server still checks the text they send.
+ * Gives `not_found` for no editor or no loaded sign. (ID 490)
+ */
+CALCITE_V1_IMPORT("live_sign_editor") int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Reserve the sign for a player near enough to click it who may build there, or release it. Both
+ * sides must be editable and unwaxed to reserve it. A guard or another editor gives `conflict`. A
+ * refusal gives `denied`. 0 releases the sign whoever has it, so check with `live_sign_editor`
+ * first that it's your player. (ID 491)
+ */
+CALCITE_V1_IMPORT("live_sign_editor_set") int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+/* Looks up one name in a synchronized data pack registry. An omitted or empty namespace means
+ * `minecraft`. Returns `wrong_phase` during plugin load or before the registries are bound,
+ * `bad_argument` for a malformed or oversized ID and `not_found` for an unknown entry or a
+ * registry outside that set. (ID 492)
+ */
+CALCITE_V1_IMPORT("synced_entry_name") int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, size_t registry_len, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads this plugin's temporary ally rules for a player, including edits in this call. (ID 493) */
+CALCITE_V1_IMPORT("player_ally_rules") int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+/* Adds or replaces a rule for a player. Alliance checks include mobs and armor stands on the named
+ * team while it exists. Membership and PvP stay the same. A fifth key across all plugins gives
+ * `budget_exceeded`. Later versions may allow more. Rules expire on disconnect, plugin disable or
+ * reload, or server restart. (ID 494)
+ */
+CALCITE_V1_IMPORT("player_set_ally_rule") int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+/* Removes this plugin's rule for a player. A missing key has no effect. (ID 495) */
+CALCITE_V1_IMPORT("player_remove_ally_rule") int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+/* Sets off an explosion with a source. Other plugins can cancel it, change its power or spare
+ * blocks. The center chunk must be loaded. Returns true if it went off, false if it didn't,
+ * usually because it was cancelled. (ID 496)
+ */
+CALCITE_V1_IMPORT("live_explode_with_source") int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+/* Calculates which way a state's fluid flows at a place, from the committed blocks in the four
+ * columns beside it. A block set earlier in the same call doesn't count. The result is a direction
+ * and says nothing about how hard the fluid pushes. Returns `bad_argument` for an invalid state or
+ * height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't
+ * loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check. (ID
+ * 497)
+ */
+CALCITE_V1_IMPORT("block_fluid_current") int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* The point of interest for this block state, with the same availability as `block_info`. Reads no
+ * chunk. Returns `not_found` for a valid state with no point of interest, `bad_argument` for an
+ * invalid state and `wrong_phase` during loading or without registries. (ID 498)
+ */
+CALCITE_V1_IMPORT("block_poi") int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* Whether this call runs while the server is in the middle of a world's tick, whichever world that
+ * is. A frozen tick counts too. Nested calls see the same phase. Both `tick_start` and `tick_end`
+ * run outside it. (ID 499)
+ */
+CALCITE_V1_IMPORT("server_ticking_worlds") int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+/* Sets this plugin’s hold on the empty-server pause. Use `on_load`, a global command or a global
+ * task. Other calls return `wrong_phase`, and so does a command of a `live` plugin, which can
+ * schedule a global task instead. Only the last request in a successful call takes effect. A
+ * command that reports failure or is unknown changes nothing. Disabling or replacing the plugin
+ * drops its hold. (ID 500)
+ */
+CALCITE_V1_IMPORT("server_pause_hold") int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+/* Reports the last empty-server pause decision. Reading this flag leaves the countdown alone. A
+ * hold takes effect at the next decision. This flag is independent of `/tick freeze`. (ID 501)
+ */
+CALCITE_V1_IMPORT("server_paused") int32_t calcite_v1_server_paused(uint64_t ctx);
+/* Checks whether the holder can use `/trigger`. Returns false for a missing or locked score or
+ * another criterion. Returns `not_found` for a missing objective and `bad_argument` for an empty
+ * holder or one too long to send or save. (ID 502)
+ */
+CALCITE_V1_IMPORT("live_score_triggerable") int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+/* Returns true if it changed whether the holder can use `/trigger`. Unlocking creates a missing
+ * score at zero, and locking a missing score does nothing. Returns `conflict` unless the criterion
+ * is `trigger`, `not_found` for a missing objective and `bad_argument` for an empty holder or one
+ * too long to send or save. (ID 503)
+ */
+CALCITE_V1_IMPORT("live_score_set_triggerable") int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+/* Queues one hit with a source and a plugin's data. The server determines the damage rules. The
+ * hit still lands if `direct` or `attacker` is gone by then, such as a snowball after its own hit.
+ * (ID 504)
+ */
+CALCITE_V1_IMPORT("entity_damage_with") int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+/* Reads or changes the player's cooldown for the group the stack uses. (ID 505) */
+CALCITE_V1_IMPORT("live_player_stack_cooldown") int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+/* Adds a file to this plugin's own data pack, `plugin/<id>`, as if the plugin had shipped it. Use
+ * it for files that depend on the plugin's config. It wins over a file the plugin ships at the
+ * same path, and a second call for a path replaces the first. The files are for this start only,
+ * so add them each time the plugin loads. Only for a plugin running native, as with a bundle's
+ * `data/`. A WASM plugin gets `unsupported`. With `require-trusted-plugins=true` they're left out
+ * unless the plugin is trusted. A plugin that adds files can't be reloaded live. (ID 506)
+ */
+CALCITE_V1_IMPORT("data_pack_file") int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+/* Lists the game features enabled in a loaded world. (ID 507) */
+CALCITE_V1_IMPORT("world_game_features") int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Reads a dimension's gameplay rules at its current time and weather, before biome overrides. (ID
+ * 508)
+ */
+CALCITE_V1_IMPORT("live_environment") int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+/* Reads the same rules with the biome at this block. A missing full chunk gives `not_found`. The
+ * call never loads one. (ID 509)
+ */
+CALCITE_V1_IMPORT("live_environment_at") int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* The servers of the network this server is in, itself among them, in the order `network.toml` has
+ * them. Empty for a server that isn't in a network. (ID 510)
+ */
+CALCITE_V1_IMPORT("network_servers") int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Sends a player to another server of the network, on the connection they have. The send is
+ * queued: once the handler or callback that made the call returns, `player_change_server` fires,
+ * and a cancel drops the send. The player plays on here until the other server has a place for
+ * them. If it has none, they stay and are told why in chat. Returns `not_found` for a server that
+ * isn't in the network, `bad_argument` for this one, and `denied` in a `player_transfer` or
+ * `player_change_server` handler. (ID 511)
+ */
+CALCITE_V1_IMPORT("player_change_server") int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+/* Sets the dialog this plugin shows from the pause screen, for players who join from now on, or
+ * takes it away. The client opens it by itself, from a button named by the dialog's
+ * `external_title` or with its quick actions key. With other dialogs there, from data packs or
+ * other plugins, one button leads to them all. Set it in `server_started`, before anyone can join,
+ * and again after a live reload, which takes it away. Returns `bad_argument` for a dialog vanilla
+ * can't read, and `wrong_phase` while the server starts, before the world has its registries. (ID
+ * 512)
+ */
+CALCITE_V1_IMPORT("pause_dialog_set") int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
+/* Shows a player a dialog the way vanilla has them, in place of any they have open. The plugin
+ * hears nothing of what they click: the buttons do what the dialog says, such as run a command as
+ * the player. For answers, use a `dialog` of `virtual_create`. Returns `bad_argument` for a dialog
+ * vanilla can't read. (ID 513)
+ */
+CALCITE_V1_IMPORT("dialog_show") int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+/* During `item_mend`, preview this step after all edits so far, including changes to the target,
+ * amount and remainder. A cancellation or unusable target spends nothing. Returns `wrong_phase`
+ * outside this event. (ID 514)
+ */
+CALCITE_V1_IMPORT("event_mend_plan") int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |
