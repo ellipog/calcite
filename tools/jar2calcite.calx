@@ -18,7 +18,7 @@ import tools.jar2calcite.licences.{UNSAID, data_notices, packed_in, terms}
 import tools.jar2calcite.loaders.{Boot, LibraryJar, Member, Missed, World, new_world, open_library, ours}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, GAME, Store, artifact, is_not_there, open_store}
 import tools.jar2calcite.moved.{put_back}
-import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, first_start, likely_size, most_module, pack, plan, plugin_id, plugins_in, server_files, too_large, unheard, why_unheard, write_all, write_data}
+import tools.jar2calcite.pack.{Ask, PACKETS, Plan, asks_for, events_in, events_of, first_start, likely_size, most_module, pack, plan, plugin_id, plugins_in, server_files, short_events, too_large, unheard, why_unheard, write_all, write_data}
 import tools.jar2calcite.needs.{needs_of}
 import tools.jar2calcite.old_names.{names_for, with_new_classes}
 import tools.jar2calcite.program.{Program, shown}
@@ -38,14 +38,17 @@ Turns a Java plugin for Bukkit or Paper into a Calcite plugin. No Java is needed
       plugin and goes in the folder this is run from.
   calx tools/jar2calcite.calx A.jar B.jar... OUT.calcite
   calx tools/jar2calcite.calx FOLDER [OUT.calcite]
-      Makes one bundle of several plugins, or of all in a folder. Plugins that use each other, as many
-      do Vault or PlaceholderAPI, have to be in one: apart, they can't reach each other's Java objects.
-      Each keeps its name, its settings and its commands. Plugins that don't need each other take less
-      memory and load faster apart, with --each.
+      Makes one bundle of several plugins, or of all in a folder. Best is one with all of a server's plugins.
+      Those that use each other, as many do Vault or PlaceholderAPI, have to be in one: apart, they can't
+      reach each other's Java objects. So do those that ask each other with an event, as one that fells trees
+      asks one that protects land: apart, the second never hears of it. Each keeps its name, its settings
+      and its commands. Plugins that have nothing to do with each other take less memory and load faster
+      apart, with --each.
   calx tools/jar2calcite.calx FOLDER --each OUT
       Makes as many bundles as it can of the plugins in a folder, and puts them in the folder OUT. Those
       that need each other go into one, called after the plugin the others need, and each of the rest gets
-      its own. It says first which go together and why. A jar that can't be converted doesn't stop the rest.
+      its own. It says first which go together and why, and at the end which don't hear an event another
+      fires. A jar that can't be converted doesn't stop the rest.
   calx tools/jar2calcite.calx --inspect PLUGIN.jar...
       Says what's in the jar, what works differently on Calcite and what's missing. Makes nothing.
   calx tools/jar2calcite.calx --traces ...
@@ -658,6 +661,8 @@ struct Beside {
     there: List<(String, String)> = []
     /// What there's to say about them.
     lines: List<String> = []
+    /// Which of its plugins would do as well in bundles of their own.
+    apart: List<String> = []
 }
 
 // What the bundle is called on the server.
@@ -688,7 +693,7 @@ fn convert_jars(jars: List<String>, wanted: String) ! Error {
     let name = path.file_stem(if wanted.is_empty() { path.normalize(jars[0]) } else { wanted.copy() }) ?? "plugins"
     let as_plugin = try plan_of(r, name, Beside {})
     let out = if wanted.is_empty() { "{as_plugin.id}.calcite" } else { wanted.copy() }
-    if let size = try make_bundle(r, as_plugin, out, started, Beside { lines: try better_apart(jars, r, out) }) {
+    if let size = try make_bundle(r, as_plugin, out, started, Beside { apart: try better_apart(jars, r, out) }) {
         let why = too_large(size, most_module())
         if r.group.all.len() == 1 {
             fail why
@@ -732,6 +737,11 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
     let others = others_of(p)
     let deaf = unheard(p)
     let asks = asks_for(p)
+    let events = events_of(p)
+    let asks_within = events.fires.any(|e| events.listens.contains(e))
+    var marked = as_plugin.copy()
+    marked.fires = events.fires.copy()
+    marked.listens = events.listens.copy()
 
     let notes = p.reflected.notes.copy()
     let statistics = [("bStats", "bstats/"), ("FastStats", "faststats/")].filter(|s| p.files.any(|f| f.name.contains(s.1)))
@@ -745,7 +755,7 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
         return some(likely)
     }
     say("building {as_plugin.id} from {methods} methods, which takes the most of the time")
-    let packed = try pack(files, data, notices, as_plugin, asks.map(|a| a.capability.copy()), out)
+    let packed = try pack(files, data, notices, marked, asks.map(|a| a.capability.copy()), out)
     if packed.module_size > most_module() {
         return some(packed.module_size)
     }
@@ -773,6 +783,9 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
         tell_absent(r.group, one, beside)
         tell_differences(one, r.notes[n], alone)
     }
+    if not events.makes.is_empty() { say_whole("  {why_together_with(events.makes, alone)}") }
+    // Those that ask each other are better off as they are.
+    if not asks_within { for l in beside.apart { say_whole("  {l}") } }
     for l in beside.lines {
         say_whole("  {l}")
     }
@@ -785,6 +798,36 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
     tell_unasked(unasked)
     tell_notes(notes)
     return none
+}
+
+// What to say of a bundle whose plugins fire `events` of Paper's themselves.
+fn why_together_with(events: List<String>, alone: bool) -> String {
+    let (who, whose, them) = if alone { ("it fires", "itself", "it") } else { ("its plugins fire", "themselves", "them") }
+    return "{who} {listed(short_events(events))} {whose}, as a plugin does to ask or tell others, such as one that protects land, counts blocks or stops teleports. On Calcite only plugins in the same bundle hear of that, so convert {them} together with those"
+}
+
+// Which of the bundles `made` in `folder` have a plugin that fires an event itself, and which others listen to it in vain.
+fn fired_apart(folder: String, made: List<String>) -> List<String> ! Error {
+    var all: List<(String, List<String>, List<String>)> = []
+    for file in made {
+        let (fires, listens) = try events_in(path.join(folder, file))
+        all.push((file.copy(), fires, listens))
+    }
+    var out: List<String> = []
+    for (file, fires, _) in all {
+        var events: List<String> = []
+        var others: List<String> = []
+        for (other, _, listens) in all {
+            let heard = fires.filter(|e| other != file and listens.contains(e))
+            if heard.is_empty() { continue }
+            others.push(other.copy())
+            for e in heard { if not events.contains(e) { events.push(e.copy()) } }
+        }
+        if others.is_empty() { continue }
+        let apart_as = if others.len() == 1 { "a bundle of its own" } else { "bundles of their own" }
+        out.push("{file} fires {listed(short_events(events))} itself. On Paper {listed(others)} would hear of that, but not in {apart_as}. Where a plugin there protects land, counts blocks or stops teleports, convert their jars together into one bundle")
+    }
+    return out
 }
 
 // Makes a bundle of the plugins that need each other, and one of each of the rest, in the folder `out`.
@@ -868,6 +911,9 @@ fn convert_each(files: List<String>, out: String) ! Error {
     say("{how_many(made.len(), "bundle")} in {out}, with {how_many(plugins.len(), "plugin")}")
     for n in notes {
         say("  {n}")
+    }
+    for l in try fired_apart(out, made) {
+        say_whole("  {l}")
     }
     for l in try left_there(out, made, plugins) {
         say("  {l}")
@@ -1360,6 +1406,8 @@ fn inspect(files: List<String>) ! Error {
     for name in unheard(p) {
         say("  {why_unheard(name)}")
     }
+    let events = events_of(p)
+    if not events.makes.is_empty() { say_whole("  {why_together_with(events.makes, alone)}") }
     tell_asks(asks_for(p))
 
     tell_notes(p.reflected.notes)

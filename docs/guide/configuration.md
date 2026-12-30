@@ -317,7 +317,9 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 
 Everything else stays as in the game, and so does all of it on a server without such a plugin. To keep these as in the game too, set `follow-paper=false` in `calcite.properties`. The default is `true`. A converted plugin that counts on one of them may then work differently than on Paper.
 
-Convert several plugins with `--each`, as in `calx tools/jar2calcite.calx FOLDER --each plugins`. Plugins that need each other then go into one bundle, and each of the others gets its own. In one bundle, plugins that don't need each other take more memory and longer to load.
+Plugins that work together belong in one bundle, best all converted plugins of a server: `calx tools/jar2calcite.calx FOLDER plugins/converted.calcite`. Some plugins ask others by firing one of Paper's events themselves. One that fells whole trees fires `BlockBreakEvent` for each block, so that a plugin that protects land can refuse. Only plugins in the same bundle hear such an event, so converted separately, the first breaks blocks on protected land. The converter names the events that a plugin fires, and the server's log names the plugins that don't hear them.
+
+One bundle for everything has drawbacks too. It takes more memory and longer to load. To update one plugin, you convert all of them again. If one crashes or a call of it takes too long, all of them stop until you reload the bundle. And a bundle can hold at most 256 MiB of code. For plugins that don't fit or have nothing to do with each other, use `--each`, as in `calx tools/jar2calcite.calx FOLDER --each plugins`. Plugins that need each other's classes then go into one bundle, and each of the others gets its own.
 
 The first start with a new or updated plugin compiles it, which takes longer and needs more memory than later starts. Six plugins took about 30 seconds on an i9-13900K with 8 threads, and at most 0.8 GiB with a bundle each. As one bundle they took about 40 seconds and 2 GiB. Later starts took less than a second and at most 0.4 GiB. The log warns before the server compiles a plugin that needs more memory than is free.
 
