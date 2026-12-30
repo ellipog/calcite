@@ -200,6 +200,20 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 
 Ergebnis: `str`. Pro Zeile ein Paar `id version` ohne Build-Metadaten. Überspringe, was eine Zeile danach enthält, da spätere Versionen mehr ergänzen können. Leer, wenn kein Plugin aktiviert ist.
 
+## server_ticking_worlds
+
+Gibt an, ob dieser Aufruf läuft, während der Server mitten im Tick einer Welt ist, egal welcher. Auch ein eingefrorener Tick zählt. Verschachtelte Aufrufe sehen dieselbe Phase. `tick_start` und `tick_end` liegen beide außerhalb dieser Phase.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Gibt 1 für ja und 0 für nein zurück.
+
 ## scoreboard_read
 
 Das jetzige Scoreboard der Welt, ohne die in diesem Aufruf verlangten Änderungen: das NBT-Compound, als das das Spiel es speichert, mit `Objectives`, `PlayerScores`, `DisplaySlots` und `Teams`, die jeweils fehlen, solange sie leer sind.

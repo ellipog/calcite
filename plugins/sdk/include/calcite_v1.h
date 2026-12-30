@@ -750,6 +750,7 @@ extern "C" {
 #define CALCITE_V1_QUIT_CAUSE_TRANSFERRED 5u
 #define CALCITE_V1_QUIT_CAUSE_REPLACED 6u
 #define CALCITE_V1_QUIT_CAUSE_IDLE 7u
+#define CALCITE_V1_LIVE_EXPLODE_FLAG_INCLUDE_SOURCE 1u
 #define CALCITE_V1_PROJECTILE_PHASE_LOAD 0u
 #define CALCITE_V1_PROJECTILE_PHASE_LAUNCH 1u
 #define CALCITE_V1_FISHING_HOOK_STATE_FLYING 0u
@@ -2299,7 +2300,7 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, total) == 0, "Calcit
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, free) == 8, "CalciteV1DataFolderSpace.free is at 8");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderSpace, usable) == 16, "CalciteV1DataFolderSpace.usable is at 16");
 
-/* How the server notifies listeners of a built-in game event. */
+/* How the server notifies listeners of a game event. */
 typedef struct CalciteV1GameEventInfo {
     int32_t range;
     int32_t frequency;
@@ -2834,7 +2835,11 @@ typedef struct CalciteHostV1 {
     int32_t (*player_ally_rules)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
     int32_t (*player_set_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
     int32_t (*player_remove_ally_rule)(void* host, uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
-    void* reserved_496[1005];
+    int32_t (*live_explode_with_source)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+    int32_t (*block_fluid_current)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_poi)(void* host, uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_ticking_worlds)(void* host, uint64_t ctx);
+    void* reserved_500[1001];
     int32_t (*command_add)(void* host, uint64_t ctx, const uint8_t* spec_ptr, size_t spec_len, uint64_t* out);
     int32_t (*command_remove)(void* host, uint64_t ctx, uint64_t command);
     int32_t (*player_run_command)(void* host, uint64_t ctx, uint64_t player, const uint8_t* line_ptr, size_t line_len);
@@ -4562,7 +4567,11 @@ CALCITE_V1_IMPORT("live_destroy_progress") int32_t calcite_v1_live_destroy_progr
 CALCITE_V1_IMPORT("live_sound") int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
 /* Shows particles, as `ServerLevel.sendParticles` does. (ID 320) */
 CALCITE_V1_IMPORT("live_particles") int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
-/* Tells sculk sensors and other listeners of a game event. (ID 321) */
+/* Tells sculk sensors and other listeners of a game event, the game's or a plugin's. Returns
+ * `not_found` for an event the server doesn't know or that has no notification settings, and
+ * `wrong_phase` before the world's block data is ready. Where the chunk isn't loaded it succeeds
+ * and nobody hears it. (ID 321)
+ */
 CALCITE_V1_IMPORT("live_game_event") int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
 /* Sets off an explosion, as `Level.explode` does. Chunks that aren't loaded are air to it. (ID
  * 322)
@@ -5314,8 +5323,9 @@ CALCITE_V1_IMPORT("entity_hurt_animation") int32_t calcite_v1_entity_hurt_animat
  * `entity_hurt_animation`. The entity takes no damage or knockback. (ID 467)
  */
 CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
-/* Reads the range and vibration frequency of a built-in game event. A plugin's event returns
- * `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID 468)
+/* Reads the range and vibration frequency. A registered event without notification settings
+ * returns `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID
+ * 468)
  */
 CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
 /* Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes
@@ -5459,6 +5469,29 @@ CALCITE_V1_IMPORT("player_ally_rules") int32_t calcite_v1_player_ally_rules(uint
 CALCITE_V1_IMPORT("player_set_ally_rule") int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
 /* Removes this plugin's rule for a player. A missing key has no effect. (ID 495) */
 CALCITE_V1_IMPORT("player_remove_ally_rule") int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+/* Sets off an explosion with a source. Other plugins can cancel it, change its power or spare
+ * blocks. The center chunk must be loaded. Returns true if it went off, false if it didn't,
+ * usually because it was cancelled. (ID 496)
+ */
+CALCITE_V1_IMPORT("live_explode_with_source") int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+/* Calculates which way a state's fluid flows at a place, from the committed blocks in the four
+ * columns beside it. A block set earlier in the same call doesn't count. The result is a direction
+ * and says nothing about how hard the fluid pushes. Returns `bad_argument` for an invalid state or
+ * height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't
+ * loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check. (ID
+ * 497)
+ */
+CALCITE_V1_IMPORT("block_fluid_current") int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* The point of interest for this block state, with the same availability as `block_info`. Reads no
+ * chunk. Returns `not_found` for a valid state with no point of interest, `bad_argument` for an
+ * invalid state and `wrong_phase` during loading or without registries. (ID 498)
+ */
+CALCITE_V1_IMPORT("block_poi") int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+/* Whether this call runs while the server is in the middle of a world's tick, whichever world that
+ * is. A frozen tick counts too. Nested calls see the same phase. Both `tick_start` and `tick_end`
+ * run outside it. (ID 499)
+ */
+CALCITE_V1_IMPORT("server_ticking_worlds") int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
 /* Registers a command, as `command_register` does, once the plugin has loaded. Players have it in
  * the commands they're sent next, by the next tick. If the call faults, it isn't registered. A
  * plugin can have 4096 commands. (ID 1501)

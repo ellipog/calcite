@@ -1171,6 +1171,14 @@ Dlaczego gracz opuścił serwer.
 | `replaced` | 6 | To samo konto zalogowało się ponownie, tutaj lub na innym serwerze sieci. |
 | `idle` | 7 | Gracz był nieaktywny dłużej, niż pozwala serwer. |
 
+### LiveExplodeFlag
+
+Z czego składa się `flags` w `live_explode_with_source`. Późniejsze wersje mogą dodać kolejne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `include_source` | 1 | Eksplozja może zranić i odrzucić również swoje źródło. Obowiązują zwykłe zasady ochrony. |
+
 ### ProjectilePhase
 
 Co gracz zamierza zrobić z przedmiotem.
@@ -2053,7 +2061,7 @@ Wynik `data_folder_space`, każda wartość w bajtach. Rozmiar 24 B, wyrównanie
 
 ### GameEventInfo
 
-Sposób, w jaki serwer powiadamia odbiorców o wbudowanym zdarzeniu gry. Rozmiar 8 B, wyrównanie do 4.
+Jak serwer powiadamia odbiorców o zdarzeniu w grze. Rozmiar 8 B, wyrównanie do 4.
 
 | Pole | Typ | Przesunięcie | Znaczenie |
 | --- | --- | --- | --- |

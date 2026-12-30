@@ -1171,6 +1171,14 @@ Hvorfor en spiller forlot serveren.
 | `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
 | `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
 
+### LiveExplodeFlag
+
+Det `flags` i `live_explode_with_source` består av. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `include_source` | 1 | Eksplosjonen kan også skade og skyve bort kilden. Vanlige vern gjelder. |
+
 ### ProjectilePhase
 
 Hva spilleren skal gjøre med gjenstanden.
@@ -2053,7 +2061,7 @@ Det `data_folder_space` fant, alt i byte. 24 byte, justert til 8 byte.
 
 ### GameEventInfo
 
-Hvordan serveren varsler lyttere om en innebygd spillhendelse. 8 byte, justert til 4 byte.
+Hvordan serveren varsler lyttere om en spillhendelse. 8 byte, justert til 4 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |

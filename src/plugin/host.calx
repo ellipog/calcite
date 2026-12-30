@@ -44,6 +44,7 @@ import plugin.abi_v1.{EVENT_ENTITY_LAND, EVENT_EXPERIENCE_ORB_RULES, EVENT_PLAYE
 import world.effects.{contents_color, effect_names, potion_effects}
 import plugin.abi_v1.{EVENT_ITEM_PICKUP}
 import plugin.abi_v1.{EVENT_PLAYER_INTERACT_ENTITY}
+import plugin.abi_v1.{ABI_MINOR}
 import plugin.item_stacks.{checked_stack}
 import plugin.load_packs.{MadePack, runs_commands}
 import plugin.particles.{read_particle}
@@ -155,6 +156,7 @@ import world.menu.{Clicker, add_item, count_of, same_held_components}
 import world.blocks.{STATE_COUNT}
 import world.light_again.{LightAgain, add_light}
 import world.entity_facts.{PEACEFUL, SUMMON, types as type_facts}
+import world.poi.{max_tickets, valid_range}
 import world.spawn_area.{NATURAL_RADIUS}
 import world.entity_facts.{living_type_index}
 import world.item.{ItemStack, SentStack}
@@ -1113,6 +1115,11 @@ pub interface LentWorlds {
     /// The block state at `x`, `y`, `z` of world `dim`, as `MobBlocks.state` reads it; none where
     /// its chunk isn't full or there's no such world.
     fn state(self, dim: usize, x: i32, y: i32, z: i32) -> u32?
+    /// The current for `state` at `pos` in this world, from its committed neighbors.
+    fn fluid_current(self, dim: usize, pos: BlockPos, state: u32) -> Vec3? {
+        _ = (dim, pos, state)
+        return none
+    }
     /// The block states of `box` in world `dim`, as `MobBlocks.read` reads them.
     fn read(self, dim: usize, box: BlockBox, out: mut List<u8>) -> bool
     /// The height of a column of world `dim`, as `MobBlocks.top` reads it.
@@ -1579,6 +1586,9 @@ pub const ENCHANTMENT_STACKS_MINOR: u32 = 56
 /// The first interface whose `container_open` has a title to change. One for an earlier interface
 /// is told the event is writable only when it decides about reserved loot, as it always was.
 pub const MENU_TITLE_MINOR: u32 = 900
+
+/// Older plugins could register a game event with any compound as its definition.
+pub const GAME_EVENT_PROFILES_MINOR: u32 = 122
 
 // A spinning player isn't checked for floating, so a plugin's spin has an end.
 const MAX_SPIN_TICKS: i32 = 1200
@@ -3145,7 +3155,7 @@ fn checked_brew(before: Tag, tag: Tag, bindings: Bindings) -> Tag ! i32 {
             continue
         }
         var next = proposed.copy()
-        if bindings.legacy_enchantments { keep_levels(previous, mut next) }
+        if bindings.api_minor < ENCHANTMENT_STACKS_MINOR { keep_levels(previous, mut next) }
         let stack = try checked_result(next, bindings, CONTAINER_STACK_DEPTH)
         if soulbound(stack) or count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
         results.insert(slot.copy(), stack)
@@ -3828,8 +3838,8 @@ fn after_orders(orders: List<EntityOrder>, raw: u64, view: own EventEntity?, spa
 }
 
 pub struct Bindings {
-    /// The original SDK rejects an unknown root key on an item stack.
-    pub legacy_enchantments: bool = false
+    /// The calling plugin's declared API version within this major.
+    pub api_minor: u32 = ABI_MINOR
     pub visibility_settings: Shared<List<u8>>? = none
     pub visibility_stats: Shared<List<u8>>? = none
     pub menu_owner: (u32, u64)? = none
@@ -3966,6 +3976,8 @@ pub struct Bindings {
     /// Whether the server makes the call where it can run a command before the call goes on: with every
     /// player in place, and where it does what the call did to them as soon as it's over (D2905).
     pub open: bool = false
+    /// True while the server ticks a level. Nested calls keep it even when their chunk access changes.
+    pub ticking_worlds: bool = false
     /// Whether the call is made in the middle of a live instance's, whose own changes are yet to be
     /// made, so no world is made or opened: both calls' could get one handle (CAL-2676).
     pub midway: bool = false
@@ -3996,7 +4008,7 @@ pub struct Bindings {
     /// Vanilla's block states and the custom blocks', which `block_state_resolve` and
     /// `block_state_name` read once loading is over (CAL-2140).
     pub states: Shared<StateCodec>? = none
-    /// Where the calls keep what those states are like, for `block_info` and `block_shape`.
+    /// Where the calls keep what those states are like, for `block_info`, `block_shape` and `block_poi`.
     pub block_book: BlockBook? = none
     pub custom: Shared<PluginRegistries>
     pub hooks: Shared<Declarations>
@@ -4112,6 +4124,19 @@ pub struct CallAside {
     terrain_held: Shared<Set<TerrainRequest>>?
     voter: dyn PermissionProvider?
     router: dyn ServiceRouter?
+}
+
+@test
+fn nested_calls_keep_the_world_tick_phase_when_chunk_access_changes() {
+    var bindings = Bindings.empty(none)
+    assert(not bindings.ticking_worlds)
+    for ticking in [false, true] {
+        bindings.ticking_worlds = ticking
+        let outer = bindings.put_aside()
+        assert(bindings.in_level and bindings.ticking_worlds == ticking)
+        bindings.take_back(outer)
+        assert(not bindings.in_level and bindings.ticking_worlds == ticking)
+    }
 }
 
 impl Bindings {
@@ -5003,7 +5028,7 @@ impl CoreState {
         return (vanilla_states(b.vanilla).with_blocks(blocks), none)
     }
 
-    // What `block_info` and `block_shape` answer from, made here if no call has asked before. The
+    // What `block_info`, `block_shape` and `block_poi` answer from, made here if no call has asked before. The
     // time that takes is kept off the plugin's budgets, as a data folder call's is, a terrain
     // worker's call's too. None for a call without registries, and for one in a lane that has no tables
     // yet, which runs again in its turn. A replay's run in its turn makes them: the recording's found
@@ -9107,6 +9132,28 @@ fn write_status(b: Bindings, world: AbiHandle, box: BlockBox, states: List<u32>,
     return STATUS_UNSUPPORTED
 }
 
+// The server reads the four sides and the blocks just above and below those sides.
+// A corner can belong to another region and the current never reads it. A chunk that's leaving
+// counts as missing, or the current there would come out as none.
+fn fluid_current_at(b: Bindings, world: AbiHandle, pos: BlockPos, state: u32, out: mut Vec3) -> i32 {
+    let (x, y, z) = (pos.x, pos.y, pos.z)
+    if x == i32.MIN or x == i32.MAX or y == i32.MIN or y == i32.MAX or z == i32.MIN or z == i32.MAX { return STATUS_BAD_ARGUMENT }
+    let across = BlockBox { min_x: x - 1, min_y: y, min_z: z, max_x: x + 1, max_y: y, max_z: z }
+    let east_west = write_status(b, world, across, [])
+    if east_west != STATUS_OK { return east_west }
+    // Only at these edges can the north or south neighbor be in another chunk.
+    if (z & 15) == 0 or (z & 15) == 15 {
+        let along = BlockBox { min_x: x, min_y: y, min_z: z - 1, max_x: x, max_y: y, max_z: z + 1 }
+        let north_south = write_status(b, world, along, [])
+        if north_south != STATUS_OK { return north_south }
+    }
+    let dim = world_slot(b.worlds!.value, world)!
+    if state >= b.levels!.states(dim) { return STATUS_BAD_ARGUMENT }
+    let current = b.levels!.fluid_current(dim, pos, state) else return STATUS_UNSUPPORTED
+    out = current
+    return STATUS_OK
+}
+
 fn written_nbt(fields: own JavaHashMap<String, Tag>, out: mut List<u8>) -> i32 {
     out.clear()
     if let err(_) = Tag.Compound(fields).write_any(mut out) { return STATUS_INTERNAL }
@@ -9717,6 +9764,13 @@ impl HostV1 for CoreHost {
         return STATUS_OK
     }
 
+    fn server_ticking_worlds(mut self, ctx: CtxToken) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings { if b.ticking_worlds { 1 } else { 0 } } else { STATUS_UNSUPPORTED }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
     fn server_online_mode(mut self, ctx: CtxToken) -> i32 {
         let facts = match self.server_facts() { ok(f) => f, err(e) => return e }
         return if facts.value.online_mode { 1 } else { 0 }
@@ -10142,7 +10196,7 @@ impl HostV1 for CoreHost {
         }
         if let item = mut stack {
             var s = unsafe { state_at(self.state) }
-            let older = if let b = s.value.bindings { b.legacy_enchantments } else { false }
+            let older = if let b = s.value.bindings { b.api_minor < ENCHANTMENT_STACKS_MINOR } else { false }
             if older and older_stack(mut item) and not s.value.older_reads.contains((inventory.raw, slot)) {
                 s.value.older_reads.push((inventory.raw, slot))
             }
@@ -12806,6 +12860,13 @@ impl HostV1 for CoreHost {
         return status
     }
 
+    fn block_fluid_current(mut self, ctx: CtxToken, world: AbiHandle, pos: BlockPos, state: u32, out: mut Vec3) -> i32 {
+        let s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings { fluid_current_at(b, world, pos, state, mut out) } else { STATUS_UNSUPPORTED }
+        unsafe { _ = s.into_ptr() }
+        return status
+    }
+
     fn blocks_read(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<u8>) -> i32 {
         let s = unsafe { state_at(self.state) }
         var status = STATUS_UNSUPPORTED
@@ -14443,17 +14504,28 @@ impl HostV1 for CoreHost {
         if registry != REGISTRY_GAME_EVENT { return STATUS_BAD_HANDLE }
         // Built-in IDs index the same tables as post. A plugin's entries
         // follow them, including while the plugin is still loading.
-        let s = unsafe { state_at(self.state) }
-        let base = if let b = s.value.bindings { b.custom.value.base(registry) } else { 0u32 }
-        unsafe { _ = s.into_ptr() }
-        let i = usize(id)
-        if id >= base or i >= EVENT_RADIUS_BY_IDX.len() {
-            var name = String()
-            let status = self.id_name(ctx, event, mut name)
-            return if status == STATUS_OK { STATUS_UNSUPPORTED } else { status }
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_BAD_HANDLE
+        if let b = s.value.bindings {
+            if id < b.custom.value.base(registry) {
+                let i = usize(id)
+                if i < EVENT_RADIUS_BY_IDX.len() {
+                    out = GameEventInfo { range: EVENT_RADIUS_BY_IDX[i], frequency: EVENT_FREQ_BY_IDX[i] }
+                    status = STATUS_OK
+                } else {
+                    status = STATUS_UNSUPPORTED
+                }
+            } else {
+                status = b.custom.value.game_event_info(id, mut out)
+            }
         }
-        out = GameEventInfo { range: EVENT_RADIUS_BY_IDX[i], frequency: EVENT_FREQ_BY_IDX[i] }
-        return STATUS_OK
+        if status == STATUS_BAD_HANDLE and ctx.in_load() and s.value.effects != 0 {
+            let e = s.value.changes()
+            if let reg = e.value.load { status = reg.custom.game_event_info(id, mut out) }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
     }
 
     // The custom blocks aren't numbered until every plugin has loaded, nor are the packs read.
@@ -14475,6 +14547,27 @@ impl HostV1 for CoreHost {
         unsafe { _ = s.into_ptr() }
         let known = tables else return STATUS_WRONG_PHASE
         return if known.value.shape(state, kind, mut out) { STATUS_OK } else { STATUS_BAD_ARGUMENT }
+    }
+
+    fn block_poi(mut self, ctx: CtxToken, state: u32, out: mut List<u8>) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        var s = unsafe { state_at(self.state) }
+        let tables = s.value.block_tables(ctx)
+        let vanilla = if let b = s.value.bindings { b.vanilla.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        let known = tables else return STATUS_WRONG_PHASE
+        let kind = known.value.poi(state) else return STATUS_BAD_ARGUMENT
+        if kind < 0 { return STATUS_NOT_FOUND }
+        let regs = vanilla else return STATUS_WRONG_PHASE
+        let at = regs.value.find_builtin(String("point_of_interest_type")) else return STATUS_INTERNAL
+        let index = usize.wrap(kind)
+        if index >= regs.value.builtin[at].entries.len() { return STATUS_INTERNAL }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("type"), Tag.Str(regs.value.builtin[at].entries[index].to_string()))
+        fields.insert(String("max_tickets"), Tag.Int(max_tickets(kind)))
+        fields.insert(String("valid_range"), Tag.Int(valid_range(kind)))
+        if let err(_) = Tag.Compound(fields).write_any(mut out) { return STATUS_INTERNAL }
+        return STATUS_OK
     }
 
     // Whether `entry` is in the tag `tag` of its registry, as data packs define it now, over
@@ -14618,10 +14711,11 @@ impl HostV1 for CoreHost {
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
         let vanilla = s.value.bindings!.vanilla.copy()
-        let legacy = s.value.bindings!.legacy_enchantments
+        let minor = s.value.bindings!.api_minor
         let (status, h) = if let reg = mut e.value.load {
             reg.custom.last_error.clear()
-            let made = reg.custom.register_budgeted(plugin, s.value.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0, legacy)
+            let made = reg.custom.register_budgeted(plugin, s.value.id, registry, name, definition, mut s.value.effect_left, vanilla,
+                ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0, minor < ENCHANTMENT_STACKS_MINOR, minor >= GAME_EVENT_PROFILES_MINOR)
             if registry == REGISTRY_ENCHANTMENT and made.0 < 0 and not reg.custom.last_error.is_empty() {
                 s.value.error = "registry_register: {status_name(made.0)}: {reg.custom.last_error}".to_bytes()
                 s.value.said = true
@@ -17377,9 +17471,9 @@ impl HostBox {
         return none
     }
 
-    pub fn attach(mut self, bindings: Bindings, epoch: u64 = 0, legacy_enchantments: bool = false) -> u64 {
+    pub fn attach(mut self, bindings: Bindings, epoch: u64 = 0, api_minor: u32 = ABI_MINOR) -> u64 {
         self.state.value.bindings = some(bindings.copy())
-        if let b = mut self.state.value.bindings { b.legacy_enchantments = legacy_enchantments }
+        if let b = mut self.state.value.bindings { b.api_minor = api_minor }
         self.state.value.reload_epoch = epoch
         return self.ctx.value.state
     }

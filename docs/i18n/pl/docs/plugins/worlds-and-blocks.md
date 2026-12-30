@@ -340,6 +340,12 @@ Funkcja zwraca kształt samego bloku, bez uwzględniania otoczenia. W świecie k
 
 Przy pierwszym z tych wywołań serwer jednorazowo oblicza dane wszystkich stanów. Ten czas nie obciąża budżetu wtyczki na tick.
 
+### Punkty zainteresowania {#points-of-interest}
+
+Od API 1.120 funkcja `point_of_interest(ctx, state)` z modułu `calcite.blocks` zwraca `PointOfInterest` lub `none`. Przy wezgłowiu czerwonego łóżka `kind` ma wartość `minecraft:home`. Druga połowa łóżka i łóżko ze słomy nie mają punktu. Blok wtyczki na razie nie ma punktu, bez względu na to, co ma jego szablon. Późniejsze wersje mogą na to pozwolić.
+
+Dla dzwonu `kind` ma wartość `minecraft:meeting`, `max_tickets` wynosi 32, a `valid_range` to 6 bloków. Limit pozostaje stały, gdy moby zajmują miejsca. Ul ma punkt o limicie zero. Funkcja zamienia `not_found` z `block_poi(state)` na `none` i przekazuje pozostałe błędy. Podobnie jak `block_info`, nie wymaga świata ani uprawnień.
+
 ### Wysokość płynu {#fluid-height}
 
 `FluidState.of(info)` odczytuje `BlockInfo` bez wywołania serwera. W suchym bloku `entry` ma wartość `none`, a `amount` wynosi 0. Zarówno źródło (`source`), jak i spadający płyn mają ilość równą 8. Funkcja `is_falling()` pozwala sprawdzić, czy płyn spada.
@@ -358,6 +364,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Prąd płynu {#fluid-current}
+
+Od API 1.119 `block_fluid_current(world, pos, state)` podaje kierunek, w którym płyn płynie w danym miejscu, czyli dokąd popycha tam byty. To wektor o długości 1 albo zerowy, jeśli blok jest suchy lub płyn stoi, i nie mówi nic o sile popychania. Przekaż wynik `block_get`, aby poznać obecny prąd, albo inny stan, aby go wypróbować. Krawędź może skierować nurt w bok, a ściana skierować spadającą wodę w dół.
+
+Liczą się tylko zastosowane zmiany u sąsiadów. W zakresie serwera `block_get` pokazuje blok, który wywołanie właśnie ustawiło, ale prąd jest jeszcze taki jak wcześniej.
+
+Funkcja zwraca `bad_argument` dla błędnego stanu lub wysokości, `out_of_region` po przekroczeniu granicy regionu, `not_found`, gdy sąsiedni chunk nie jest wczytany lub jest właśnie wyładowywany, oraz `wrong_phase` w wywołaniu dostawcy lub podczas sprawdzania uprawnień.
 
 ## Ogniska {#campfires}
 

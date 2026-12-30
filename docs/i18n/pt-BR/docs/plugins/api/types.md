@@ -1171,6 +1171,14 @@ Por que um jogador saiu.
 | `replaced` | 6 | A mesma conta entrou de novo, aqui ou em outro servidor da rede. |
 | `idle` | 7 | O jogador ficou inativo por mais tempo do que o servidor permite. |
 
+### LiveExplodeFlag
+
+Do que os `flags` de `live_explode_with_source` são feitos. Versões posteriores podem adicionar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `include_source` | 1 | A explosão também pode ferir e empurrar a entidade de origem. Valem as proteções habituais. |
+
 ### ProjectilePhase
 
 O que o jogador está prestes a fazer com o item.
@@ -2053,7 +2061,7 @@ O que `data_folder_space` encontrou, tudo em bytes. 24 bytes, com alinhamento de
 
 ### GameEventInfo
 
-Como o servidor avisa os ouvintes sobre um evento de jogo integrado. 8 bytes, com alinhamento de 4.
+Como o servidor avisa os ouvintes de um evento do jogo. 8 bytes, com alinhamento de 4.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |

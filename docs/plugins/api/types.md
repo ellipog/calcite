@@ -1171,6 +1171,14 @@ Why a player left.
 | `replaced` | 6 | The same account logged in again, here or on another server of the network. |
 | `idle` | 7 | The player did nothing for longer than the server allows. |
 
+### LiveExplodeFlag
+
+What the `flags` of `live_explode_with_source` are made of. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `include_source` | 1 | The blast can hurt and push its source too. The usual protections apply. |
+
 ### ProjectilePhase
 
 What the player is about to do with the item.
@@ -2053,7 +2061,7 @@ What `data_folder_space` found, each in bytes. 24 bytes, aligned to 8.
 
 ### GameEventInfo
 
-How the server notifies listeners of a built-in game event. 8 bytes, aligned to 4.
+How the server notifies listeners of a game event. 8 bytes, aligned to 4.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |

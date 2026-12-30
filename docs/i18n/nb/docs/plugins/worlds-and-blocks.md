@@ -340,6 +340,12 @@ Formen er blokkens egen, uten hensyn til det som er rundt. I verdenen står blom
 
 Det første av disse kallene får serveren til å regne ut alle tilstandene, én gang. Den tiden teller ikke i tick-budsjettet til en plugin.
 
+### Interessepunkter {#points-of-interest}
+
+Fra API 1.120 gir `point_of_interest(ctx, state)` i `calcite.blocks` et `PointOfInterest` eller `none`. Hodeenden av en rød seng har `kind` lik `minecraft:home`. Fotenden og en halmseng har ikke noe interessepunkt. En blokk fra en plugin har ikke noe i dag, uansett hva malen har. Senere versjoner kan gi den et.
+
+For en klokke er `kind` lik `minecraft:meeting`, `max_tickets` er 32 og `valid_range` er 6 blokker. Grensen er den samme når skapninger tar plasser. En bikube har et interessepunkt med grense null. Funksjonen gjør `not_found` fra `block_poi(state)` om til `none` og sender andre feil videre. Som `block_info` krever den verken verden eller tillatelse.
+
 ### Væskehøyde {#fluid-height}
 
 `FluidState.of(info)` leser en `BlockInfo` uten å kalle opp serveren. I en tørr blokk er `entry` lik `none` og `amount` lik 0. Både en kilde (`source`) og en fallende væske har mengden 8. Bruk `is_falling()` for å sjekke om væsken faller.
@@ -358,6 +364,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Strøm i en væske {#fluid-current}
+
+Siden API 1.119 gir `block_fluid_current(world, pos, state)` retningen en væske strømmer i på ett sted, som er den veien den skyver entiteter. Det er en vektor med lengde 1, eller null for en tørr blokk eller stillestående væske, og den sier ingenting om hvor hardt væsken skyver. Bruk resultatet av `block_get` for strømmen som er der nå, eller en annen tilstand for å prøve den ut. En kant kan lede strømmen til siden og en vegg føre fallende vann nedover.
+
+Bare utførte endringer hos naboene teller. I serveromfanget viser `block_get` en blokk kallet nettopp har satt, men strømmen er fortsatt den fra før.
+
+Funksjonen gir `bad_argument` for ugyldig tilstand eller høyde, `out_of_region` over en regiongrense, `not_found` hvis en nabochunk ikke er lastet eller er i ferd med å lastes ut, og `wrong_phase` i kallet til en leverandør eller i en tillatelsessjekk.
 
 ## Bål {#campfires}
 

@@ -340,6 +340,12 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 これらの呼び出しが最初に行われたとき、サーバーは全ステートの情報を一度だけ計算します。その時間はプラグインの tick 予算に数えません。
 
+### 関心地点 {#points-of-interest}
+
+API 1.120 以降、`calcite.blocks` の `point_of_interest(ctx, state)` は `PointOfInterest` または `none` を返します。赤色のベッドの頭側では `kind` が `minecraft:home` になります。足側やわらのベッドには関心地点がありません。プラグインのブロックには、テンプレートに関心地点があっても今のところ関心地点がありません。今後のバージョンで持てるようになる可能性があります。
+
+鐘の場合、`kind` は `minecraft:meeting`、`max_tickets` は 32、`valid_range` は 6 ブロックです。Mob がチケットを取得しても定員は変わりません。養蜂箱は定員が 0 の関心地点です。この関数は `block_poi(state)` の `not_found` を `none` に変換し、それ以外のエラーはそのまま返します。`block_info` と同様にワールドや権限は不要です。
+
 ### 流体の高さ {#fluid-height}
 
 `FluidState.of(info)` はサーバーを呼び出さずに `BlockInfo` を読み取ります。流体のないブロックでは `entry` は `none`、`amount` は 0 です。流体源（`source`）も落下中の流体も量は 8 です。落下中かどうかは `is_falling()` で確認できます。
@@ -358,6 +364,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### 流体の流れ {#fluid-current}
+
+API 1.119 以降、`block_fluid_current(world, pos, state)` は、ある場所で流体が流れる向き、つまりそこにいるエンティティを押す向きを返します。長さ 1 のベクトルで、流体がない場合や流れがない場合はゼロベクトルです。押す強さは分かりません。現在の流れには `block_get` の結果を渡し、試したいときは別の状態を渡します。段差があると横へ流れ、落下中の水は壁に沿って下へ流れることがあります。
+
+隣のブロックは反映済みの状態だけを使います。サーバースコープでは、その呼び出しで置いたばかりのブロックが `block_get` で見えますが、流れはまだ置く前のものです。
+
+状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
 
 ## 焚き火 {#campfires}
 

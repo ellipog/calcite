@@ -440,7 +440,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 
 ## live_game_event
 
-把游戏事件通知幽匿感测体和其他监听者。
+把游戏或插件的游戏事件通知幽匿感测体和其他监听者。事件不为服务器所知或没有通知设置时返回 `not_found`，世界的方块数据就绪之前返回 `wrong_phase`。所在区块未加载时调用成功，但没有监听者能听到。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2751,3 +2751,28 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | 此世界中的在线玩家，传入 0 解除预留。 可以是空句柄。 |
 
 成功时返回 0。
+
+## live_explode_with_source
+
+指定来源实体并引发爆炸。其他插件可以取消爆炸、调整威力或保留部分方块。爆心所在的区块必须已加载。爆炸发生时返回 true，没有发生时返回 false，通常是因为被取消。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `power` | `f32` | 威力范围为 0 至 128，TNT 的威力为 4。 |
+| `fire` | `bool` | 是否留下火焰。 |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | 对方块的作用。 |
+| `source` | [`handle:entity`](README.md#handles) | 引发爆炸的实体。 |
+| `damage` | `str` | 伤害类型的 ID；没有内容则为爆炸自身的类型。 |
+| `flags` | `u32` | `LiveExplodeFlag` 的位。其他任何位都返回 `bad_argument`。 |
+
+是则返回 1，否则返回 0。

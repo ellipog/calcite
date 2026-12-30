@@ -200,6 +200,20 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 
 Resultat: `str`. Ett par `id version` per rad utan byggmetadata. Hoppa över det en rad har efter dem, eftersom senare versioner kan lägga till mer. Tomt om inga pluginer är aktiva.
 
+## server_ticking_worlds
+
+Anger om anropet sker medan servern är mitt i en världs tick, oavsett vilken. En fryst tick räknas också. Nästlade anrop ser samma fas. Både `tick_start` och `tick_end` körs utanför den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Returnerar 1 för ja och 0 för nej.
+
 ## scoreboard_read
 
 Världens resultattavla som den är nu, utan det som det här anropet har bett om att ändra: NBT-samlingen som spelet sparar den som, med `Objectives`, `PlayerScores`, `DisplaySlots` och `Teams`, var och en utelämnad när den är tom.

@@ -340,6 +340,12 @@ Formen är blockets egen, utan hänsyn till det som finns runt om. I världen st
 
 Det första av de här anropen får servern att räkna ut alla tillstånd, en enda gång. Den tiden räknas inte in i en plugins tickbudget.
 
+### Intressepunkter {#points-of-interest}
+
+Från API 1.120 ger `point_of_interest(ctx, state)` i `calcite.blocks` en `PointOfInterest` eller `none`. Huvudänden av en röd säng har `kind` lika med `minecraft:home`. Fotänden och en halmsäng saknar intressepunkt. Ett block från en plugin har ingen i dag, vad mallen än har. Senare versioner kan ge det en.
+
+För en klocka är `kind` lika med `minecraft:meeting`, `max_tickets` är 32 och `valid_range` är 6 block. Gränsen är densamma när varelser tar platser. En bikupa har en intressepunkt med gränsen noll. Funktionen omvandlar `not_found` från `block_poi(state)` till `none` och skickar övriga fel vidare. Precis som `block_info` kräver den varken värld eller behörighet.
+
 ### Vätskehöjd {#fluid-height}
 
 `FluidState.of(info)` läser ett `BlockInfo` utan att anropa servern. I ett torrt block är `entry` lika med `none` och `amount` lika med 0. Både en källa (`source`) och en fallande vätska har mängden 8. Använd `is_falling()` för att se om vätskan faller.
@@ -358,6 +364,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Ström i en vätska {#fluid-current}
+
+Sedan API 1.119 ger `block_fluid_current(world, pos, state)` riktningen som en vätska strömmar i på en plats, alltså åt vilket håll den knuffar entiteter. Det är en vektor med längden 1, eller noll för ett torrt block eller stillastående vätska, och den säger inget om hur hårt vätskan knuffar. Använd resultatet från `block_get` för strömmen som är där nu, eller ett annat tillstånd för att pröva det. En kant kan leda strömmen åt sidan och en vägg styra fallande vatten nedåt.
+
+Bara genomförda ändringar hos grannarna räknas. I serveromfånget visar `block_get` ett block som anropet just har satt, men strömmen är fortfarande den från innan.
+
+Funktionen ger `bad_argument` för ogiltigt tillstånd eller ogiltig höjd, `out_of_region` över en regiongräns, `not_found` om en grannchunk inte är inläst eller håller på att laddas ur, och `wrong_phase` i anropet till en leverantör eller i en behörighetskontroll.
 
 ## Lägereldar {#campfires}
 

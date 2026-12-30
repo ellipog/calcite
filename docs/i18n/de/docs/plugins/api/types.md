@@ -1171,6 +1171,14 @@ Warum ein Spieler den Server verlassen hat.
 | `replaced` | 6 | Dasselbe Konto hat sich erneut angemeldet, hier oder auf einem anderen Server des Netzwerks. |
 | `idle` | 7 | Der Spieler war länger inaktiv, als der Server erlaubt. |
 
+### LiveExplodeFlag
+
+Woraus `flags` bei `live_explode_with_source` besteht. Spätere Versionen können weitere ergänzen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `include_source` | 1 | Die Explosion kann auch den Verursacher verletzen und wegstoßen. Die üblichen Schutzregeln gelten. |
+
 ### ProjectilePhase
 
 Was der Spieler mit dem Gegenstand vorhat.
@@ -2053,7 +2061,7 @@ Was `data_folder_space` ermittelt hat, jeweils in Bytes. 24 Byte, ausgerichtet a
 
 ### GameEventInfo
 
-Wie der Server Empfänger über ein eingebautes Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
+Wie der Server Empfänger über ein Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
 
 | Feld | Typ | Offset | Bedeutung |
 | --- | --- | --- | --- |

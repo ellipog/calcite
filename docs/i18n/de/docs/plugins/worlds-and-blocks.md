@@ -340,6 +340,12 @@ Die Form ist die des Blocks selbst, ohne Rücksicht auf seine Umgebung. In der W
 
 Beim ersten dieser Aufrufe berechnet der Server einmalig alle Zustände. Diese Zeit zählt nicht zum Tick-Budget des Plugins.
 
+### Orte von Interesse {#points-of-interest}
+
+Seit API 1.120 liefert `point_of_interest(ctx, state)` aus `calcite.blocks` ein `PointOfInterest` oder `none`. Am Kopfende eines roten Betts ist `kind` gleich `minecraft:home`. Das Fußende und ein Strohbett haben keinen solchen Ort. Der Block eines Plugins hat derzeit keinen, egal was seine Vorlage hat. Spätere Versionen können das ändern.
+
+Bei einer Glocke ist `kind` gleich `minecraft:meeting`, `max_tickets` ist 32 und `valid_range` beträgt 6 Blöcke. Die Grenze bleibt gleich, wenn Mobs Tickets belegen. Ein Bienenstock ist ein solcher Ort mit einer Grenze von null. Die Funktion übersetzt `not_found` von `block_poi(state)` in `none` und reicht andere Fehler weiter. Wie `block_info` braucht sie weder Welt noch Berechtigung.
+
 ### Flüssigkeitshöhe {#fluid-height}
 
 `FluidState.of(info)` liest ein `BlockInfo` ohne Serveraufruf aus. Bei einem trockenen Block ist `entry` gleich `none` und `amount` gleich 0. Sowohl eine Quelle (`source`) als auch eine fallende Flüssigkeit haben die Menge 8. Mit `is_falling()` prüfst du, ob die Flüssigkeit fällt.
@@ -358,6 +364,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Strömung einer Flüssigkeit {#fluid-current}
+
+Seit API 1.119 gibt `block_fluid_current(world, pos, state)` an, in welche Richtung eine Flüssigkeit an einer Stelle fließt und Entitäten dort schiebt. Das Ergebnis ist ein Vektor der Länge 1 oder null bei einem trockenen Block oder ruhender Flüssigkeit. Es sagt nichts über die Stärke des Schubs aus. Übergib das Ergebnis von `block_get` für die jetzige Strömung oder einen anderen Zustand, um ihn auszuprobieren. Eine Kante kann die Strömung seitwärts lenken und eine Wand fallendes Wasser nach unten.
+
+Nur bereits übernommene Nachbarblöcke zählen. Im Server-Bereich zeigt `block_get` einen Block, den der Aufruf gerade gesetzt hat. Die Strömung ist aber noch die von vorher.
+
+Die Funktion gibt `bad_argument` bei ungültigem Zustand oder ungültiger Höhe zurück, `out_of_region` an einer Regionsgrenze, `not_found`, wenn ein benachbarter Chunk nicht geladen ist oder gerade entladen wird, und `wrong_phase` im Aufruf eines Providers oder bei einer Berechtigungsprüfung.
 
 ## Lagerfeuer {#campfires}
 

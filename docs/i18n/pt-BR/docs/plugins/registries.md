@@ -125,7 +125,19 @@ Os campos omitidos mantêm seus valores. Se a chamada tiver êxito, a alteraçã
 
 Em qualquer escopo, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` para obter o identificador de um passo. Passe esse identificador para `ctx.game_event_info` para ler o alcance (`range`) de 16 blocos e a frequência (`frequency`) de 1. A leitura dispensa permissões adicionais. Um plugin com instância ao vivo pode enviar o evento com `live_game_event`.
 
-O alcance determina quais seções de chunk o servidor pesquisa. Cada ouvinte também verifica a própria distância. Use `id_in_tag` para conferir as tags atuais dos pacotes de dados. Uma frequência de 0 significa que o evento não tem frequência de vibração. Eventos próprios de plugins retornam `unsupported`.
+O alcance determina quais seções de chunk o servidor pesquisa. Cada ouvinte também verifica a própria distância. Use `id_in_tag` para conferir as tags atuais dos pacotes de dados. Uma frequência de 0 significa que o evento não tem frequência de vibração.
+
+A partir da API 1.122 o plugin pode definir o alcance e a frequência dos próprios eventos. Ao carregar, passe a `registry_register` o registro `REGISTRY_GAME_EVENT`, o nome `bell` e este composto NBT.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+No espaço de nomes `camp` o ID é `camp:bell`. Para que os sensores ouçam o sino, inclua esse ID em `data/minecraft/tags/game_event/vibrations.json` de um pacote de dados. Um plugin em modo live pode chamar `live_game_event` com esse ID. Ao recarregar os pacotes, valem as tags dos novos pacotes.
+
+Um `radius` de 16 basta para todos os ouvintes do jogo. Um sensor de sculk ouve a até 8 blocos de distância, e um sensor calibrado, um warden ou um allay a até 16. Um valor maior só dá ao servidor mais seções de chunk para percorrer. Em um plugin feito para uma API mais antiga, esse `notification` fica como dados comuns e o servidor registra um aviso.
+
+Versões anteriores da API e definições sem `notification` reservam apenas o nome. A leitura das configurações retorna `unsupported` e o envio do evento retorna `not_found`.
 
 ## Arquivos de tags {#tag-files}
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block`, seu bloco de fluido, cuja propriedade `level` diz quanto dele há, 0 para uma fonte, de 1 a 7 cada vez menos e 8 para o que cai (sem ela, ele não corre); `bucket`, seu balde, que jogadores e ejetores esvaziam e enchem; `tick_rate`, os ticks entre os passos dele (padrão 5); `spread`, até onde ele corre em terreno plano, de 1 a 8 (padrão 4; as regras do vanilla não têm nenhuma das distâncias de 4 a 6, então elas dão 3; a da água é 7); `slope_distance`, até onde ele procura uma descida, de 1 a 8 (padrão 4); `source_conversion`, se duas fontes formam uma terceira (padrão true); `turns_lava`, dois estados de bloco, como `minecraft:oak_log[axis=x]`, em que uma fonte de lava e a lava corrente ao lado dele se transformam; `physics`, como se move o que está nele: `none`, como no ar (padrão), `water`, para que nade, flutue e se afogue como na água, ou `lava`, para que fique lento como em lava rasa e não queime, e os itens afundem; `translation_key`, a chave que o cliente traduz para o nome dele (padrão a do bloco, `block.<namespace>.<path>`); e `fall_distance`, a parte de uma queda que resta depois de cada movimento nele, de 0 a 1 (padrão 0 para `water`, 0.5 para `lava`, 1 para `none`). Outro fluido só toma o lugar dele se o bloco dele está na tag de blocos `minecraft:washed_away_by_fluids`, como a água e a lava, que o data pack do plugin adiciona. Há espaço para 29 fluidos, somando todos os plugins. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | O composto opcional `notification` aceita somente dois inteiros, `radius` de 0 a 128 e `frequency` de 0 a 15. Com essas configurações o ID completo pode ter até 256 bytes. |
 | `REGISTRY_SOUND_EVENT` | `range`, a distância fixa em que é ouvido. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, um tipo de argumento do vanilla (padrão `brigadier:string`). |

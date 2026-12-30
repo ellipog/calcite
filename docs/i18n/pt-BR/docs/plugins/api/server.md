@@ -200,6 +200,20 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 
 Resultado: `str`. Um par `id version` por linha, sem metadados de compilação. Ignore o que uma linha tiver depois deles, pois versões posteriores podem acrescentar mais. Vazio se não houver plugins ativos.
 
+## server_ticking_worlds
+
+Indica se esta chamada ocorre enquanto o servidor está no meio do tick de um mundo, seja qual for. Um tick congelado também conta. As chamadas aninhadas veem a mesma fase. Tanto `tick_start` quanto `tick_end` ocorrem fora dela.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
 ## scoreboard_read
 
 O placar do mundo como está agora, sem o que esta chamada pediu para mudar: o composto NBT em que o jogo o salva, com `Objectives`, `PlayerScores`, `DisplaySlots` e `Teams`, cada um omitido quando vazio.

@@ -340,6 +340,12 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
 
+### 兴趣点 {#points-of-interest}
+
+从 API 1.120 起，`calcite.blocks` 中的 `point_of_interest(ctx, state)` 返回 `PointOfInterest` 或 `none`。红色床的床头对应的 `kind` 为 `minecraft:home`。床尾和稻草床没有兴趣点。无论模板有没有兴趣点，插件的方块目前都没有。以后的版本可能会允许它拥有兴趣点。
+
+钟的 `kind` 为 `minecraft:meeting`，`max_tickets` 为 32，`valid_range` 为 6 格。生物占用名额后，上限保持不变。蜂箱是上限为零的兴趣点。此函数将 `block_poi(state)` 返回的 `not_found` 转为 `none`，其他错误照常传递。与 `block_info` 一样，它无需指定世界或申请权限。
+
 ### 流体高度 {#fluid-height}
 
 `FluidState.of(info)` 直接读取 `BlockInfo`，无需调用服务器。在不含流体的方块中，`entry` 为 `none`，`amount` 为 0。流体源（`source`）和下落中的流体的量都是 8。可以用 `is_falling()` 判断流体是否正在下落。
@@ -358,6 +364,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### 流体的流向 {#fluid-current}
+
+从 API 1.119 起，`block_fluid_current(world, pos, state)` 给出流体在某处的流动方向，也就是它在那里推动实体的方向。结果是长度为 1 的向量，方块没有流体或流体静止时为零向量。它不表示推力的大小。传入 `block_get` 的结果可获取该处当前的流向，也可以传入其他状态来试算。落差会使水流偏向一侧，墙壁会使下落的水沿墙向下流动。
+
+相邻方块只计入已生效的变化。在服务器作用域中，`block_get` 能看到本次调用刚放置的方块，但流向仍是放置之前的。
+
+状态或高度无效时返回 `bad_argument`，跨越区域边界时返回 `out_of_region`，相邻区块未加载或正在卸载时返回 `not_found`，在提供者的调用或权限检查中返回 `wrong_phase`。
 
 ## 营火 {#campfires}
 
