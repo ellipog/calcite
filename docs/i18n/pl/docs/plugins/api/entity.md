@@ -512,3 +512,40 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | Złożony znacznik NBT w formacie sieciowym do 4096 bajtów. Dekoder ma limit 16384 bajtów. Puste bajty oznaczają pusty znacznik złożony. |
 
 W razie powodzenia zwraca 0.
+
+## entity_display_update
+
+Zmienia ustawienia istniejącego bytu wyświetlającego bez ponownego wczytywania zawartości. Interpolacja rozpoczyna się od nowa tylko po jawnym podaniu opóźnienia startu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie. |
+| `nbt` | `bytes` | Ustawienia w złożonym tagu NBT. |
+
+W razie powodzenia zwraca 0.
+
+## entity_display_delay
+
+Odczytuje opóźnienie startu, które śledzi byt wyświetlający.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie. |
+
+Wynik: `i32`. Opóźnienie w taktach jako liczba ze znakiem.

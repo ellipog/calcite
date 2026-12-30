@@ -512,3 +512,40 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | Un compuesto NBT de red de hasta 4096 bytes. El decodificador dispone de 16384 bytes de cuota. Los bytes vacíos cuentan como un compuesto vacío. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## entity_display_update
+
+Cambia los ajustes de una entidad de visualización existente sin volver a cargar su contenido. La interpolación solo se reinicia si se indica explícitamente el retardo de inicio.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+| `nbt` | `bytes` | Los ajustes en un compuesto NBT. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_display_delay
+
+Lee el retardo de inicio que mantiene la entidad de visualización.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+
+Resultado: `i32`. El retardo en ticks, con signo.

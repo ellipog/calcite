@@ -512,3 +512,40 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | 最多 4096 字节的网络 NBT 复合标签。解码配额为 16384 字节。空字节视为空的复合标签。 |
 
 成功时返回 0。
+
+## entity_display_update
+
+更改已有展示实体的设置，无需重新加载其内容。只有显式指定开始延迟时才会重新开始插值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+| `nbt` | `bytes` | 以 NBT 复合标签表示的设置。 |
+
+成功时返回 0。
+
+## entity_display_delay
+
+读取展示实体当前记录的开始延迟。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+
+结果： `i32`. 以游戏刻为单位的有符号延迟值。

@@ -8,7 +8,7 @@ module server.network
 
 import plugin.abi_v1.{EVENT_DRAGON_CLOUD, EVENT_SULFUR_CUBE_SWALLOW, EVENT_SULFUR_LAUNCH}
 import plugin.abi_v1.{EVENT_THROWN_EGG_HATCH, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE}
-import plugin.abi_v1.{CAP_MODDED_CLIENTS}
+import plugin.abi_v1.{CAP_MODDED_CLIENTS, STATUS_OUT_OF_REGION}
 import plugin.net_hooks.{CraftingTransfer, MAX_PAYLOAD}
 import plugin.recipes.{prepare as prepare_recipe_stream}
 import world.menu.{transfer_crafting}
@@ -3540,7 +3540,41 @@ impl LentEntities {
     }
 }
 
+// Read through the same owner view as an entity snapshot. A queued
+// spawn does not have a tracked delay until its prop exists.
+fn display_start_at(at: u64, raw: u64) -> i32 ! i32 {
+    let handle = AbiHandle { raw }
+    if not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { fail STATUS_BAD_HANDLE }
+    if at == 0 { fail STATUS_STALE_HANDLE }
+    let id = i32.wrap(handle.index())
+    let es = unsafe { level_entities_at(at) }
+    let present = es.value.list.contains(id) or es.value.list.part_body(id) != none
+    let ticks = es.value.list.display_start(id)
+    unsafe { _ = es.into_ptr() }
+    if not present { fail STATUS_STALE_HANDLE }
+    let value = ticks else fail STATUS_BAD_ARGUMENT
+    return value
+}
+
 impl LentRegionEntities for LentEntities {
+    fn display_start(self, raw: u64, world: u64?) -> i32 ! i32 {
+        if let w = world {
+            if self.world_filter != 0 and self.world_filter != w { fail STATUS_OUT_OF_REGION }
+        }
+        if let (s, _, _) = self.striker {
+            if raw == s.snapshot.entity { fail STATUS_BAD_ARGUMENT }
+        }
+        for dim in 0..self.count {
+            let w = self.worlds.value[dim].0
+            if w == 0 or (world != none and world != some(w)) { continue }
+            match display_start_at(self.place(dim), raw) {
+                ok(ticks) => return ticks,
+                err(status) => if status != STATUS_STALE_HANDLE { fail status },
+            }
+        }
+        fail STATUS_STALE_HANDLE
+    }
+
     fn uuid(self, raw: u64) -> Uuid? {
         if let (s, _, _) = self.striker {
             if raw == s.snapshot.entity { return some(Uuid.new(i64.wrap(s.snapshot.uuid_most), i64.wrap(s.snapshot.uuid_least))) }
@@ -3737,6 +3771,18 @@ struct TurnEntities {
 }
 
 impl LentRegionEntities for TurnEntities {
+    fn display_start(self, raw: u64, world: u64?) -> i32 ! i32 {
+        if raw == self.subject.snapshot.entity { fail STATUS_BAD_ARGUMENT }
+        if world == none or world == some(self.subject.world) {
+            match display_start_at(self.at, raw) {
+                ok(ticks) => return ticks,
+                err(status) => if world != none or status != STATUS_STALE_HANDLE { fail status },
+            }
+        }
+        let rest = self.rest else fail STATUS_STALE_HANDLE
+        return try rest.display_start(raw, world)
+    }
+
     fn uuid(self, raw: u64) -> Uuid? {
         if raw == self.subject.snapshot.entity { return some(Uuid.new(i64.wrap(self.subject.snapshot.uuid_most), i64.wrap(self.subject.snapshot.uuid_least))) }
         let handle = AbiHandle { raw: raw }
@@ -49655,6 +49701,13 @@ impl Network {
             EntityAction.HurtAnimation(yaw, viewer, watching, _) => { _ = self.plugin_hurt_animation(d, id, yaw, viewer, watching) },
             EntityAction.DamageWith(_, _, _, _) => self.plugin_damage_with(d, Picked.Entity(d, id), order),
             EntityAction.Modify(op) => self.plugin_mob_entity_order(d, id, op),
+            EntityAction.Display(settings) => {
+                let held = mut self.entities[d] else return
+                let es = mut held.value else return
+                var prop = es.list.lend_prop(id) else return
+                if not prop.body.removed { prop.update_settings(settings) }
+                es.list.give_back_prop(prop)
+            },
             EntityAction.RemoveNbt(name) => {
                 // Read at commit so an earlier merge or removal in this call is still visible.
                 var after = self.data_read(Accessor.Entity(d, id))

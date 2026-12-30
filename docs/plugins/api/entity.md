@@ -512,3 +512,40 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | A network NBT compound up to 4096 bytes. The decoder has a 16384 byte quota. Empty bytes count as an empty compound. |
 
 Returns 0 on success.
+
+## entity_display_update
+
+Change settings on an existing display without reloading its content. Only an explicit start delay restarts interpolation.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `nbt` | `bytes` | The settings as an NBT compound. |
+
+Returns 0 on success.
+
+## entity_display_delay
+
+Read the start delay tracked by a display.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+
+Result: `i32`. The signed delay in ticks.

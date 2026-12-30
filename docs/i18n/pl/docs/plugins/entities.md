@@ -218,6 +218,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 Ostatni argument `DisplayEdit.apply` wyznacza nowe opóźnienie rozpoczęcia interpolacji w taktach. Serwer wysyła je do obserwatorów i pomija przy zapisie. `teleport_duration` przyjmuje od 0 do 59 taktów. `Brightness` ustawia światło bloków i nieba, każde od 0 do 15. `clear_brightness` usuwa to ustawienie i przywraca oświetlenie świata. Edytor odrzuca ujemne wymiary i czasy trwania, przekształcenia z wartościami nieskończonymi lub NaN oraz kwaterniony obrotu o zerowej długości.
 
+`DisplayEdit.update` używa `entity_display_update`, aby umieścić w kolejce zmianę ustawień jednego istniejącego bytu wyświetlającego bez ponownego wczytywania zawartości. Wymaga `world_write`. Ten przykład zwraca poprzednie opóźnienie startu i zastępuje przekształcenie dwukrotnym skalowaniem we wszystkich osiach.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+Podaj co najmniej jedno ustawienie. Pomiń `text`, `block`, `style` i `item_display`. Jeśli używasz `matrix`, przekaż 16 wartości `f32` wierszami i pomiń `transformation`. Użyj `clear_brightness`, aby przywrócić oświetlenie świata. Ustaw `glow_color_override` na `some(-1)`, aby usunąć ustawiony kolor poświaty.
+
+`interpolation_delay` wywołuje `entity_display_delay`, aby odczytać śledzone przez serwer opóźnienie startu w taktach jako liczbę ze znakiem. Ta wartość nie wskazuje, ile czasu pozostało po stronie klienta. Pominięcie `start_interpolation` pozostawia interpolację bez zmian. Jawne podanie opóźnienia rozpoczyna ją od nowa, nawet gdy ponownie podasz zero. Po ustawieniu `teleport_duration` poczekaj na jedną aktualizację śledzenia bytu, zanim go przesuniesz.
+
+`entity_display_update` przyjmuje złożony tag NBT bez nazwy o rozmiarze do 4096 bajtów. Użyj nazw pól z zapisu i opcjonalnie pola `start_interpolation` typu int. `interpolation_duration`, `teleport_duration` i `glow_color_override` mają typ int. `billboard` jest ciągiem znaków. `view_range`, `shadow_radius`, `shadow_strength`, `width` i `height` to skończone, nieujemne wartości typu float. W polu `brightness` przekaż złożony tag z polami `block` i `sky` typu int lub bajt `0b`, aby usunąć ustawienie. `transformation` przyjmuje listę 16 wartości typu float ułożonych wierszami albo złożony tag z czterema listami wartości typu float. `translation` i `scale` zawierają po 3 wartości, a `left_rotation` i `right_rotation` po 4.
+
 Dla `ItemEdit` użyj `DisplayEdit.spawn` z `DisplayKind.Item(some(stack))`. Potem możesz zmienić `item_display` i zachować stos. Scalanie komponentów przedmiotu nie gwarantuje zastąpienia całego stosu. Aby wyświetlić blok, podaj ustalony stan `BlockData`.
 
 ## Polecenia dla mobów {#mob-orders}

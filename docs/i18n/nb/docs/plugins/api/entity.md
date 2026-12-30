@@ -512,3 +512,40 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | En sammensatt NBT-tagg i nettverksformat på opptil 4096 byte. Dekoderen har en kvote på 16384 byte. Tomme byte teller som en tom sammensatt tagg. |
 
 Returnerer 0 når kallet lykkes.
+
+## entity_display_update
+
+Endre innstillingene for en eksisterende visningsentitet uten å laste innholdet på nytt. Interpolasjonen starter bare på nytt hvis du angir startforsinkelsen uttrykkelig.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten i denne regionen. |
+| `nbt` | `bytes` | Innstillingene i en NBT-compound. |
+
+Returnerer 0 når kallet lykkes.
+
+## entity_display_delay
+
+Les startforsinkelsen som er registrert for visningsentiteten.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten i denne regionen. |
+
+Resultat: `i32`. Forsinkelsen i tikk, med fortegn.

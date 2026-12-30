@@ -512,3 +512,40 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | 最大 4096 バイトのネットワーク NBT 複合タグ。デコードの割り当て上限は 16384 バイトです。空のバイト列は空の複合タグとして扱われます。 |
 
 成功時は 0 を返します。
+
+## entity_display_update
+
+既存の表示エンティティの内容を再読み込みせずに設定を変更します。開始までの遅延を明示した場合だけ、補間を最初からやり直します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+| `nbt` | `bytes` | 設定を格納した NBT コンパウンド。 |
+
+成功時は 0 を返します。
+
+## entity_display_delay
+
+表示エンティティが保持している開始までの遅延を読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | このリージョン内のエンティティ。 |
+
+結果: `i32`. 符号付きの遅延値（ティック単位）。

@@ -218,6 +218,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 `DisplayEdit.apply` の最後の引数で、補間を開始するまでの遅延をティック単位で毎回指定します。サーバーはこの値を表示先に送りますが、保存はしません。`teleport_duration` は 0～59 ティックです。`Brightness` にはブロック光と天空光をそれぞれ 0～15 で指定します。`clear_brightness` を使うとこの設定を解除し、ワールドの明るさに戻せます。エディターは負の寸法や継続時間、有限値でない変換、長さがゼロの回転クォータニオンを拒否します。
 
+`DisplayEdit.update` は `entity_display_update` を使い、既存の表示エンティティ 1 体の設定変更をキューに入れます。内容の再読み込みはありません。`world_write` が必要です。この例では、変更前の開始遅延を返し、変換を全軸一律 2 倍の拡大に置き換えます。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+設定を 1 つ以上指定します。`text`、`block`、`style`、`item_display` は指定できません。`matrix` を使うときは 16 個の `f32` 値を行ごとに並べ、`transformation` を省きます。`clear_brightness` でワールドの明るさに戻し、`glow_color_override` に `some(-1)` を指定すると発光色の指定を解除できます。
+
+`interpolation_delay` は `entity_display_delay` を呼び、サーバーが保持する符号付きの開始遅延をティック単位で読み取ります。クライアント側の残り時間はわかりません。`start_interpolation` を省くと補間の状態はそのままです。遅延を明示すると、もう一度ゼロを指定した場合でも補間が最初から始まります。`teleport_duration` を設定したら、追跡情報が 1 回更新されてから表示エンティティを動かしてください。
+
+`entity_display_update` には 4096 バイト以内の無名の NBT コンパウンドを渡します。保存時のフィールド名に加え、必要に応じて int 型の `start_interpolation` を指定できます。`interpolation_duration`、`teleport_duration`、`glow_color_override` は int 型、`billboard` は文字列です。`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height` は 0 以上の有限な float 値です。`brightness` には int 型の `block` と `sky` を含むコンパウンドを渡し、解除するときはバイト値 `0b` を渡します。`transformation` には 16 個の float 値を行順に並べたリストか、4 つの float リストを持つコンパウンドを指定します。`translation` と `scale` は各 3 要素、`left_rotation` と `right_rotation` は各 4 要素です。
+
 `ItemEdit` を使うには `DisplayEdit.spawn` に `DisplayKind.Item(some(stack))` を渡します。後からスタックを保持したまま `item_display` を変更できます。アイテムのコンポーネントをマージしてもスタック全体を確実に置き換えることはできません。ブロックを表示するには解決済みの `BlockData` を渡します。
 
 ## モブへの命令 {#mob-orders}

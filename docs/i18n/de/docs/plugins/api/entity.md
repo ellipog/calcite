@@ -512,3 +512,40 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | Ein Netzwerk-NBT-Compound von bis zu 4096 Byte. Der Decoder hat ein Kontingent von 16384 Byte. Leere Bytes gelten als leeres Compound. |
 
 Gibt bei Erfolg 0 zurück.
+
+## entity_display_update
+
+Ändert die Einstellungen einer vorhandenen Anzeigeentität, ohne ihren Inhalt neu zu laden. Die Interpolation startet nur dann neu, wenn du die Startverzögerung ausdrücklich angibst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region. |
+| `nbt` | `bytes` | Die Einstellungen als NBT-Compound. |
+
+Gibt bei Erfolg 0 zurück.
+
+## entity_display_delay
+
+Liest die aktuelle Startverzögerung der Anzeigeentität.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region. |
+
+Ergebnis: `i32`. Die Verzögerung in Ticks mit Vorzeichen.

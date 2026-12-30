@@ -4168,4 +4168,20 @@ int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t of
     return t->trade_price(t->host, ctx, offer_ptr, offer_len, villager, reputation, hero, out);
 }
 
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 516u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_display_update) + sizeof(t->entity_display_update) || t->entity_display_update == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_display_update(t->host, ctx, entity, nbt_ptr, nbt_len);
+}
+
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 517u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_display_delay) + sizeof(t->entity_display_delay) || t->entity_display_delay == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_display_delay(t->host, ctx, entity, out);
+}
+
 #endif

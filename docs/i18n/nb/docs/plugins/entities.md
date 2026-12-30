@@ -218,6 +218,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 Det siste argumentet til `DisplayEdit.apply` angir en ny forsinkelse i tikk før interpolasjonen starter. Serveren sender den til alle som ser visningen, og utelater den ved lagring. `teleport_duration` godtar 0 til 59 tikk. `Brightness` setter blokklys og himmellys fra 0 til 15 hver. `clear_brightness` fjerner overstyringen, slik at verden lyser opp visningen igjen. Redigereren avviser negative mål og varigheter, transformasjoner med ikke-endelige verdier og rotasjonskvaternioner med lengde null.
 
+`DisplayEdit.update` bruker `entity_display_update` til å legge nye innstillinger for én eksisterende visningsentitet i kø uten å laste innholdet på nytt. Det krever `world_write`. Eksempelet gir tilbake den forrige startforsinkelsen og erstatter transformasjonen med en skalering på 2 langs alle akser.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+Angi minst én innstilling. Utelat `text`, `block`, `style` og `item_display`. Bruker du `matrix`, oppgir du 16 `f32`-verdier rad for rad og utelater `transformation`. Bruk `clear_brightness` for å få tilbake lyset fra verden og sett `glow_color_override` til `some(-1)` for å fjerne den valgte glødefargen.
+
+`interpolation_delay` kaller `entity_display_delay` for å lese startforsinkelsen som serveren holder rede på, i tikk med fortegn. Den sier ikke hvor mye tid som gjenstår hos klienten. Utelater du `start_interpolation`, fortsetter interpolasjonen som før. Angir du en forsinkelse, starter interpolasjonen på nytt selv om du oppgir null en gang til. Angi `teleport_duration` og vent på neste sporingsoppdatering før du flytter visningsentiteten.
+
+`entity_display_update` tar en navnløs NBT-compound på opptil 4096 byte. Bruk feltnavnene fra lagringen og eventuelt heltallet `start_interpolation`. `interpolation_duration`, `teleport_duration` og `glow_color_override` er heltall. `billboard` er en streng. `view_range`, `shadow_radius`, `shadow_strength`, `width` og `height` er endelige, ikke-negative verdier av typen float. For `brightness` sender du en compound med heltallene `block` og `sky` eller byteverdien `0b` for å fjerne overstyringen. `transformation` tar en liste med 16 float-verdier rad for rad eller en compound med fire lister med float-verdier. `translation` og `scale` har 3 verdier hver, `left_rotation` og `right_rotation` har 4 hver.
+
 Bruk `DisplayEdit.spawn` med `DisplayKind.Item(some(stack))` for en `ItemEdit`. Senere kan du endre `item_display` og beholde stabelen. Sammenslåing av gjenstandskomponenter erstatter ikke nødvendigvis hele stabelen. For en blokkvisning gir du en ferdig oppslått `BlockData`.
 
 ## Ordrer til mobs {#mob-orders}
