@@ -261,6 +261,73 @@ Bei Aufrufen aus einer Region oder der globalen Instanz bedeutet Erfolg, dass di
 
 Netzwerkaufrufe haben keinen Zugriff auf die Welt. Um im Spiel auf Nutzdaten zu reagieren, ermittelst du den Absender mit `connection_player` und sendest mit `message_send` eine Nachricht an seine Region (siehe [Aufgaben und Nachrichten](tasks-and-messages.md)). Nur bei erfolgreichem Aufruf geht die Nachricht an die Region, die sie am nächsten Synchronisationspunkt erhält. Als Nutzdaten eignen sich die NBT-Daten und der Kanal einer `@message`-Struktur, etwa `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Nachrichten an Listener verteilen {#routing-messages-to-listeners}
+
+`Channels` aus `calcite.channels` gibt jede Nachricht aus dem Spiel an die Listener auf ihrem Kanal weiter. Ein Listener ist ein eigener Typ, etwa ein Enum, der `ChannelListener` implementiert. `listen` setzt einen auf einen Kanal und liefert seine Registrierung, und mit `allow` erlaubst du das Senden auf einem Kanal. Namen brauchen ihren Namespace und dürfen bis zu 128 Byte lang sein. Kanäle, die der Server für sich behält, führen zu `conflict`. Hier wird jede Nachricht auf `waypoints:share` dem Client bestätigt und an die Region des Spielers weitergeschickt.
+
+```calx
+import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, MESSAGE_TARGET_PLAYER, NetCtx}
+import calcite.attrs.{plugin}
+import calcite.channels.{ChannelListener, ChannelMessage, Channels}
+import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload}
+
+@plugin(id: "waypoints", api: "1.150", name: "Waypoints", version: "0.1.0")
+pub struct Waypoints {
+    routes: Routes
+}
+
+pub struct Routes {}
+
+// The number the region gets its messages under.
+const SHARED: u32 = 1
+
+enum Listener {
+    Confirm
+    Forward
+}
+
+impl ChannelListener for Listener {
+    fn receive(self, ctx: NetCtx, channels: Channels<Listener>, message: ChannelMessage) ! AbiError {
+        match self {
+            Listener.Confirm => try channels.send(ctx, message.sender, "waypoints:received", []),
+            Listener.Forward => {
+                let player = try ctx.connection_player(message.sender)
+                try ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, SHARED, message.payload, 0)
+            },
+        }
+    }
+}
+
+fn routes() -> Channels<Listener> ! AbiError {
+    var channels = Channels<Listener>()
+    _ = try channels.listen("waypoints:share", Listener.Confirm)
+    _ = try channels.listen("waypoints:share", Listener.Forward)
+    try channels.allow("waypoints:received")
+    return channels
+}
+
+impl Part for Routes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try (try routes()).register(ctx)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE { return none }
+        let ctx = NetCtx { token: token }
+        let ok(input) = NetPayload.from_input(ctx, data) else return none
+        let ok(channels) = routes() else return none
+        return if channels.dispatch(ctx, input).is_empty() { none } else { some(0) }
+    }
+}
+```
+
+Nur `register` öffnet Kanäle beim Server, und zwar nur beim Laden. Der Aufruf nimmt die bis dahin vorhandenen, und zwar für das Spiel oder für andere `states`, wenn du sie angibst. Listener und erlaubte Kanäle liegen im Speicher deines Plugins und zeigen nichts von anderen Plugins. Ein Listener, den du später auf einen weiteren Kanal setzt, erhält keine Nachrichten. Neue Kanäle oder Zustände brauchen einen Neustart, denn beim [Neuladen im laufenden Betrieb](reloading.md) können sie nicht hinzukommen.
+
+`dispatch` geht die Listener in der Reihenfolge durch, in der sie hinzugefügt wurden, und liefert für jeden `none` oder seinen Fehler. Die Liste ist leer, wenn niemand auf dem Kanal zuhört. Schlägt ein Listener fehl, kommt der nächste trotzdem dran. `send` scheitert auf einem nicht erlaubten Kanal mit `denied` und bei mehr als 1 MiB mit `bad_argument`. Danach prüft der Server den Aufruf wie jedes `custom_payload_send`.
+
+Ein Netzwerkaufruf beginnt mit leerem Speicher, deshalb legt das Beispiel die Kanäle jedes Mal neu an. Eine Änderung für einen einzelnen Client merkst du dir mit `connection_state_write`. Eine [Live-Instanz](live-instance.md) kann die Kanäle behalten und für die Nutzdaten, die sie erhält, `registrations()` durchgehen. `remove(|r| r.channel == name)` entfernt Listener, und `revoke` macht dasselbe für Kanäle zum Senden. `is_valid` sagt, ob eine Registrierung noch gilt. Fügst du denselben Listener erneut hinzu, bleibt die alte Registrierung ungültig.
+
 ## Konfigurationsaufgaben {#configuration-tasks}
 
 `config_task_register(name)` registriert beim Laden eine Aufgabe. Bei der Anmeldung führt die Verbindung nach dem Registry-Abgleich alle Aufgaben in der Reihenfolge ihrer Registrierung aus und wartet jeweils auf den Abschluss.

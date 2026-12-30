@@ -312,6 +312,8 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 
 `preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) 返回独立的 `List`，其中按选取顺序列出花费 20 级、种子为 42 时选中的每一对（完整附魔 ID、等级）。它使用物品堆叠的 `enchantable` 值和 `minecraft:in_enchanting_table`。传入 `tag: ""` 可从所有附魔中选择。标签不存在时会报错。如果没有符合条件的附魔，列表为空。对于普通书，选中的等级是可供存储的候选等级。合并前请另行检查现有等级。预览不会改变物品、物品栏、经验或玩家的种子。预览显示的是附魔台执行最后几步之前的结果。如果为普通书选中了多个附魔，附魔台会随机移除其中一个。如果还有附魔，就会抽取一条提示。
 
+通过 `details(ctx, id, level)` 使用 [`enchantment_details`](api/inventory.md#enchantment_details)，可读取当前的花费、装备槽位组、解析后的物品和显示名称。`Levels.change` 会先检查每个等级，再应用全部修改。`preview_from` 使用 [`item_enchantment_pool`](api/inventory.md#item_enchantment_pool)，将选取范围限定为一个名称列表，并遵循给出的顺序。对于单个物品，`table(ctx, item, seed, shelves)` 使用 [`item_enchanting_offers`](api/inventory.md#item_enchanting_offers) 返回三个按钮，有提示和结果时也会一并返回。物品、经验和种子都不会改变。
+
 原版客户端在配置时收到条目。要在附魔台提供此魔咒，请用数据包将其 ID 加入 `#minecraft:in_enchanting_table`。重启后请沿用原 ID。如果数据包中的 ID 与之重复，加载就会停止。重载时也不能移除魔咒。
 
 魔咒可以引用插件稍后才会注册的物品、方块、实体类型、声音和状态效果。服务器会从发给原版客户端的副本中略去客户端无法读取的效果。如果数据包加载后仍找不到引用的内容，Calcite 会发出警告并跳过受影响的部分。从 API 1.56 起，若定义无效并返回 `bad_argument`，请查看 `last_error`。旧版插件（包括使用 1.0 的插件）仍可传入零字节数据或任意 NBT 复合标签。Calcite 会保留能读取的字段，其余字段填入默认值，并为每个受影响的定义发出一次警告。

@@ -1237,6 +1237,40 @@ Bei einem Regions- oder `whole_world`-Aufruf speichert `calcite.chunk_view.Chunk
 
 Für die Spaltenhöhen übergib `some(HEIGHTMAP_WORLD_SURFACE)` als letztes Argument an `capture`. Das erfordert 256 weitere Lesezugriffe. `top_y(x, z)` liefert die Y-Koordinate direkt über dem höchsten passenden Block, bei fehlender Höhenkarte oder außerhalb des Chunks `none`.
 
+### Geladene Chunks und Blockentitäten {#loaded-chunks-and-block-entities}
+
+In `RegionCtx` oder `ServerCtx` listest du mit `ctx.loaded_chunks_in(world, min_x, min_z, max_x, max_z)` die vollständig geladenen Chunks auf. Gib die Chunk-Koordinaten von -134217728 bis 134217727 mit den kleinsten Werten zuerst an. Beide Ecken zählen zur Obergrenze von 1024 Chunks. Das ganze Rechteck muss zur aufrufenden Region gehören, auch die ungeladenen Chunks.
+
+Nur `ServerCtx` mit `whole_world` kann `ctx.world_loaded_chunks(world)` und `ctx.world_loaded_counts(world)` aufrufen. Beide erlauben bis zu 65536 Chunks. Die Zählung umfasst höchstens 262144 Blockentitäten und liefert die Felder `chunks`, `block_entities`, `pending`, `tickers` und `eligible`. Auch ein Ticker, der alle Prüfungen besteht, kann noch ruhen.
+
+Dekodiere beide Listen mit `LoadedChunks.read(bytes)` aus `calcite.loaded_chunks`. Jede Zeile in `.chunks` hat die Felder `.x`, `.z` und `.inhabited_ticks`. Prüfe `.block_ticking()`, `.entity_ticking()`, `.paused()`, `.entities_ready()`, `.forced()` oder `.may_have_block_entities()`, bevor du weitere Details abfragst.
+
+In beiden Fällen liefert `ctx.chunk_block_entities(chunk)` Positionen und Typen ohne Inventarinhalte, bis zu 1048576 Byte. Diese Aufrufe laden keine Chunks nach und aktivieren keine wartenden Einträge.
+
+Suche die Trichter in einem geladenen Chunk und prüfe, wie das Werkzeug den ersten abbauen würde. Der Gegenstandsstapel und der Block bleiben unverändert.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.loaded_chunks.{ChunkBlockEntities}
+import calcite.mining.{Mining}
+
+fn hopper_positions(ctx: RegionCtx, world: World, x: i32, z: i32) -> List<BlockPos> ! AbiError {
+    let chunk = try ctx.chunk_at(world, x, z)
+    let bytes = try ctx.chunk_block_entities(chunk)
+    let snapshot = try ChunkBlockEntities.read(bytes)
+    return snapshot.positions(String("minecraft:hopper"))
+}
+
+pub fn preview_hopper(ctx: RegionCtx, world: World, x: i32, z: i32, stack: List<u8>) -> Mining? ! AbiError {
+    let hoppers = try hopper_positions(ctx, world, x, z)
+    if hoppers.is_empty() { return none }
+    let state = try ctx.block_get(world, hoppers[0])
+    return some(try Mining.preview(ctx, stack, state))
+}
+```
+
+Jede Zeile in `.entries` bietet `.pos`, `.kind`, `.pending()`, `.has_ticker()` und `.eligible()`. Rufe `ctx.block_entity_nbt_read(world, pos)` nur auf, wenn du die NBT-Daten brauchst. Lies die NBT-Daten eines wartenden Eintrags erst, wenn er aktiv ist.
+
 ## Eine Auswahl spiegeln und drehen {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` übernimmt die Bytes, die `blocks_read` für einen Quader geliefert hat, spiegelt die Auswahl, dreht sie anschließend und gibt die Bytes für `blocks_write` zurück. Treppen, Türen und ähnliche Blöcke drehen sich wie bei Vanilla-Strukturen mit. Die Funktion selbst ändert keine Blöcke. Die Bytes enthalten weder Blockentitäten noch andere Entitäten. Eine kopierte Truhe ist daher leer.

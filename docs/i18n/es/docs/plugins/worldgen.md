@@ -126,6 +126,53 @@ Las ventanas no comparten cambios, así que lo que cruza el borde de una ventana
 
 [Mapas de mundos y generadores](../guide/maps.md) explica cómo dibujar sin un servidor lo que crea un generador y cómo comprobar que crea los mismos chunks cada vez.
 
+## Ruido {#noise}
+
+`calcite.noise` crea formas aleatorias suaves para colinas, cuevas y vetas de mineral. Este generador levanta colinas de piedra con cuatro capas de ruido simplex:
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.noise.{Scale, Simplex}
+
+@plugin(id: "hills")
+pub struct Hills {
+    terrain: Terrain
+}
+
+// Vanilla's runtime block-state ID for stone.
+const STONE: u32 = 1
+
+// Hills up to 30 blocks above or below Y 64.
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    var hills = try Simplex.octaves(try ctx.worldgen_raw_seed(), 4)
+    hills.scale = Scale.all(1.0 / 200.0)
+    var heights = List<i32>()
+    for i in 0..256 {
+        let x = f64(stage.chunk_x * 16 + i % 16)
+        let z = f64(stage.chunk_z * 16 + i / 16)
+        let hill = hills.at2(x, z, frequency: 2.0, amplitude: 0.5, normalized: true)
+        heights.push(i32.saturate(64.0 + 30.0 * hill))
+    }
+    for y in stage.min_y / 16..6 {
+        var section = try ctx.worldgen_section_read(y)
+        for i in 0usize..4096 {
+            if y * 16 + i32.wrap(i / 256) < heights[i % 256] { section.states[i] = STONE }
+        }
+        try ctx.worldgen_section_write(y, section)
+    }
+    return []
+}
+```
+
+Hay dos tipos. El ruido simplex tiene formas más cerradas y empinadas, y el de Perlin, más amplias y suaves. Los valores van de -1 a 1, aunque el ruido de Perlin puede pasarse 0,04 de cada extremo. `Simplex.seeded(seed)` y `Perlin.seeded(seed)` son un solo campo cada uno. De `at1` a `at3`, los métodos leen el valor en un punto de una a tres coordenadas, y el ruido simplex tiene también `at4`.
+
+`octaves` apila hasta 1024 campos distintos y falla con `bad_argument` si pides más. El primero cuenta por completo. Cada uno de los siguientes tiene `frequency` veces la frecuencia y `amplitude` veces el peso del anterior. `normalized` divide la suma entre los pesos y la mantiene en el rango de un solo campo. Sin esa opción, cuatro capas con `amplitude: 0.5` pueden alcanzar 1,875 veces ese rango. `scale` multiplica las coordenadas, cada una por su propio número. Con 1/200, las colinas más grandes quedan a unos 200 bloques unas de otras. Mantén las coordenadas ya escaladas a menos de dos mil millones de 0, también en la última capa, porque más allá los valores pueden ser enormes.
+
+La misma semilla y las mismas coordenadas dan el mismo valor en todos los chunks, y no se usan los números aleatorios del servidor. Parte de `worldgen_raw_seed()`, porque `worldgen_seed()` cambia según el chunk y cortaría el terreno en cada borde de chunk. Usa otra semilla para cada forma, como `seed.wrapping_add(1)` para las cuevas. `unseeded()` es un campo fijo que no necesita semilla. Una pila también puede contener varias veces el mismo campo, como en `Octaves<Perlin> { layers: [one; 4] }`, o un tipo tuyo que implemente `Noise`. Para el ruido del propio terreno de vanilla, usa [`worldgen_density`](#calls).
+
 ## Caché del trabajador {#worker-cache}
 
 Activa `init` (3) con `provider_claim_ops(claim, 9)` durante la carga, o `init` y `shutdown` (4) con la máscara `25`. Solo se aplica a reclamaciones de chunks; las del punto de aparición y la búsqueda de estructuras no cambian. `init` recibe la semilla bruta, la Y mínima, la altura y el ID del mundo. Devuelve hasta 64 KiB mediante `invocation_output`. Las etapas leen esos bytes después del ID de operación en `invocation_input`. El host mantiene el caché inmutable por reclamación y copia del trabajador.

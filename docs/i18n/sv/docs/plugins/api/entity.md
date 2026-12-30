@@ -605,3 +605,215 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
 
 Resultat: `i32`. Fördröjningen i tick, med tecken.
+
+## entity_recovery
+
+Läser av projektilerna som sitter i kroppen och skyddet mot upprepade träffar. En otillgänglig entitet i en begränsad vy kan ge `unsupported`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.177 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spelare, en mobb eller ett rustningsställ som anropet har åtkomst till. |
+
+Resultat: [`layout:LivingRecovery`](types.md#livingrecovery). Aktuella antal, nedräkningar och skadetröskel.
+
+## entity_fishing_hook
+
+Läser en fiskekrok. Drar inga slumptal och tittar inte på något block.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.177 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_fishing_hook(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En fiskekrok i den här regionen. En annan entitet ger `bad_argument`. |
+
+Resultat: [`layout:FishingHook`](types.md#fishinghook). Kroken som den är nu. En hanterare för `fishing_hook_state` hittar fortfarande det tillstånd som kroken är på väg ur.
+
+## mob_route
+
+Läser rutten som en mobb är på. Ger `not_found` för en mobb utan rutt, `unsupported` för något som inte följer några vägar, som med `mob_navigate`, och `conflict` för en mobb mitt i sin tur.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 636 | 1.177 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_route(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
+
+Resultat: `bytes`. Rutten i little-endian: nästa nods index (`u32`), 1 om den når sitt mål (`u32`), målets x, y och z och räckvidden (`i32` vardera), blocken som är kvar från dess sista nod till målet längs axlarna (`f32`), antalet noder (`u32`), och sedan x, y och z (`i32` vardera) för varje nod.
+
+## mob_find_route
+
+Hittar rutten som en mobb skulle ta från där den är, med sin egen storlek, sina vägkostnader och sina gränser. Läser bara inladdade chunkar och lämnar mobben och dess slumptal i fred. Om målet inte går att nå slutar rutten så nära som sökningen kom. Ger `not_found` om mobben inte kan söka efter en rutt nu, som i luften, om det inte finns någon eller om målet ligger utanför världsgränsen eller i en chunk som inte är inladdad. Ger `unsupported` för något som inte följer några vägar eller för en typ vars `pathfinding` en plugin har tagit över, och kan ge `conflict` mitt i en mobbs tur.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 637 | 1.177 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_find_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Blocket att ta sig till, inom 30 000 000 block i sidled och 4 096 uppåt eller nedåt. En mobb som går siktar på marken där. |
+| `reach` | `i32` | Hur många block från målet, längs axlarna, som räknas som framme, från 0 till 256. |
+
+Resultat: `bytes`. Rutten, som `mob_route` ger den, med sin första nod som nästa.
+
+## mob_follow_route
+
+Beordrar en mobb att följa en rutt som hittats åt den, med samma regler som `mob_navigate`. Den söker efter rutten igen när den ger sig av och följer den bara om den fortfarande slutar vid `end`. Annars fortsätter den som förut. Ordern ersätter en tidigare `mob_navigate` eller `mob_stop`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 638 | 1.177 | region, live | `providers` | `providers` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_follow_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, const uint8_t* end_ptr, size_t end_len, double speed);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Ruttens mål. |
+| `reach` | `i32` | Ruttens räckvidd, från 0 till 256. |
+| `end` | [`layout:BlockPos`](types.md#blockpos) | Ruttens sista nod. |
+| `speed` | `f64` | Dess hastighetsmodifierare, ändlig och mellan 0 och 10 inklusive. |
+
+Returnerar 0 vid framgång.
+
+## mob_navigation
+
+Läser hur en mobb hittar och följer sina rutter. Ger `not_found` för en mobb i en chunk som inte tickar, `unsupported` för något som inte följer några vägar, och kan ge `conflict` mitt i en mobbs tur.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.177 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_navigation(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
+
+Resultat: [`layout:MobNavigation`](types.md#mobnavigation). Dess inställningar och gränser.
+
+## mob_set_navigation
+
+Anger vad en mobbs rutter får göra så länge den är inladdad. Det gäller när anropet returnerar, från nästa rutt som mobben söker efter. Ett skydd lämnar mobben som den är. I ett måls anrop returneras `wrong_phase`. Spelet ställer in en del av detta självt, som dörrarna för en vindicator under en räd, och det ersätter dina.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.177 | region, live | `providers` | `providers` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_set_navigation(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen, en som följer vägar. |
+| `chosen` | `u32` | Bitarna 1 ange om den flyter, 2 får flyta, 4 ange om den öppnar dörrar, 8 får öppna dörrar, 16 ange om den går genom öppna dörrar, 32 får gå igenom. |
+
+Returnerar 0 vid framgång.
+
+## mob_start_route
+
+Skickar en mobb längs rutten till ett block och berättar om den går. Den söker som `mob_find_route`, och mobben tar rutten när anropet returnerar, innan dess mål körs nästa gång. False om det inte finns någon rutt, om målet ligger utanför världsgränsen eller i en chunk som inte är inladdad eller om mobben inte kan söka efter en nu eller inte agerar på egen hand. Ändringar som samma anrop gör i världen kan fortfarande stoppa den. I en leverantörs anrop returneras `wrong_phase`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.177 | region, live | `providers` | `providers` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_start_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, double speed, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Blocket att ta sig till, som i `mob_find_route`. |
+| `reach` | `i32` | Hur många block från målet, längs axlarna, som räknas som framme, från 0 till 256. |
+| `speed` | `f64` | Dess hastighetsmodifierare, ändlig och mellan 0 och 10 inklusive. |
+
+Resultat: `bool`. Om mobben går.
+
+## mob_look
+
+Beordrar en mobb att vända huvudet mot en punkt med en hastighet du väljer, med samma regler som `mob_look_at`. Den räknas som samma sorts order.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.177 | region, live | `providers` | `providers` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_look(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, float turn, float tilt);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Punkten. |
+| `turn` | `f32` | Hur många grader huvudet vrids per tick, från 0 till 180. |
+| `tilt` | `f32` | Hur många grader den tittar upp eller ned som mest, från 0 till 180. |
+
+Returnerar 0 vid framgång.
+
+## mob_behavior
+
+Läser hur en mobb beter sig på egen hand. Ger `unsupported` för något som inte är en mobb, en enderdrake eller en skyltdocka, och kan ge `conflict` mitt i en mobbs tur.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.177 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_behavior(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
+
+Resultat: [`layout:MobBehavior`](types.md#mobbehavior). Hur den beter sig nu.
+
+## mob_set_behavior
+
+Anger hur en mobb beter sig på egen hand. En som inte agerar rör sig fortfarande när den knuffas, träffas eller faller, och flyter om dess mål skulle göra det, men följer inga order. Det gäller när anropet returnerar och sparas med mobben. Ett skydd lämnar mobben som den är. I ett måls anrop returneras `wrong_phase`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.177 | region, live | `providers` | `providers` | versionstålig |
+
+```c
+int32_t calcite_v1_mob_set_behavior(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mobben, i den här regionen. |
+| `chosen` | `u32` | Bitarna 1 ange om den agerar på egen hand, 2 den gör det, 4 ange vad den gör på fredlig, 8 den försvinner, 16 den stannar, ingen av dem för vad dess typ gör. |
+
+Returnerar 0 vid framgång.

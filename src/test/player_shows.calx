@@ -1,0 +1,453 @@
+/// What a plugin shows one player once (D3048), without a server. Each call goes through the ABI's
+/// own dispatcher from a guest's memory, with what it leaves to be sent or why it's refused. Then
+/// come the packets that tell a client of blocks, read back as a client reads them, under a fake
+/// block too, and what clients are told of a block entity. `test.plugin_player_shows` has the rest.
+module test.player_shows
+
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import plugin.abi_v1.{AbiHandle, BLOCK_POS_SIZE, BlockBox, BlockPos, CAP_MODDED_CLIENTS, CAP_REGISTRIES, CAP_VIRTUAL, EntitySnapshot, FEATURES_ALL, FN_PLAYER_SHOW_BLOCKS, FN_PLAYER_SHOW_BLOCK_ENTITY, FN_PLAYER_SHOW_DESTROY_PROGRESS, FN_PLAYER_SHOW_EFFECT, FN_PLAYER_SHOW_ENTITY_EVENT, FN_PLAYER_SHOW_EQUIPMENT, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, Memory, PlayerInfo, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT, SCOPE_GLOBAL, SCOPE_LIVE, SCOPE_REGION, SCOPE_SERVER, dispatch}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, STATUS_WRONG_SCOPE}
+import plugin.host.{Bindings, Effects, EntityAction, EntityNbtRead, EntityShow, EventEntity, HostBox, LentRegionEntities, MobCall, MobView, OnlinePlayer, PlayerChange, REAL_BLOCK, collect_effects, mob_handle}
+import plugin.registries.{PluginRegistries, entry_handle}
+import plugin.virtual.{FakeBlock}
+import protocol.play.{ClientboundBlockUpdate, ClientboundSectionBlocksUpdate}
+import protocol.state.{State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import server.fake_blocks.{FakeView, SectionPacket, blocks_by_section, section_packet}
+import server.level.{Level}
+import server.regions.{Owners}
+import std.bytes.{put_i32_le, put_u32_le}
+import world.blocks.{STATE_COUNT}
+import world.chunk.{BlockStates}
+import world.pos.{BlockPos as WorldPos}
+
+struct ListMemory {
+    bytes: List<u8>
+}
+
+impl Memory for ListMemory {
+    fn read(self, ptr: u64, len: u64) -> List<u8>? {
+        return if self.fits(ptr, len) { some(self.bytes[usize.wrap(ptr)..usize.wrap(ptr + len)].copy()) } else { none }
+    }
+
+    fn fits(self, ptr: u64, len: u64) -> bool { return ptr <= u64(self.bytes.len()) and len <= u64(self.bytes.len()) - ptr }
+    fn write(mut self, ptr: u64, data: List<u8>) -> bool { return false }
+}
+
+// The number of `name` in the registry `registry` as vanilla lists it.
+fn entry_number(registry: str, name: str) -> u32 {
+    let at = builtin_names().position(|n| n == registry)!
+    return u32.wrap(builtin_entries(at).position(|n| n == name)!)
+}
+
+const ZOMBIE: i32 = 1
+const GUARDIAN: i32 = 2
+const ELDER: i32 = 3
+const SNIFFER: i32 = 4
+const ARROW: i32 = 5
+// A zombie of another region's.
+const FAR: i32 = 6
+
+struct Mobs {}
+
+impl LentRegionEntities for Mobs {
+    fn entity(self, raw: u64, region_world: u64) -> EventEntity? { return self.anywhere(raw) }
+
+    fn anywhere(self, raw: u64) -> EventEntity? {
+        for (id, name) in [(ZOMBIE, "zombie"), (GUARDIAN, "guardian"), (ELDER, "elder_guardian"), (SNIFFER, "sniffer"), (ARROW, "arrow"), (FAR, "zombie")] {
+            if raw != mob_handle(id) { continue }
+            let kind = entry_handle(REGISTRY_ENTITY_TYPE, entry_number("entity_type", name)).raw
+            return some(EventEntity { world: world(), region: if id == FAR { 5 } else { 2 }, snapshot: EntitySnapshot { entity: raw, kind: kind, flags: if id == ARROW { 0 } else { 64 } } })
+        }
+        return none
+    }
+
+    fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead { return EntityNbtRead.Missing }
+    fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>) {}
+}
+
+fn world() -> u64 { return AbiHandle.make(HANDLE_WORLD, 0, 1).raw }
+
+fn player(n: u32) -> u64 { return AbiHandle.make(HANDLE_PLAYER, n, 7).raw }
+
+fn body(n: u32) -> u64 { return AbiHandle.make(HANDLE_ENTITY, n, 10).raw }
+
+fn person(n: u32, region: u32 = 2, removed: bool = false, departing: bool = false) -> OnlinePlayer {
+    let kind = entry_handle(REGISTRY_ENTITY_TYPE, entry_number("entity_type", "player")).raw
+    return OnlinePlayer {
+        info: PlayerInfo { player: player(n), world: world() }, name: "Player{n}", region: region, removed: removed, departing: departing,
+        entity: body(n), entity_id: 40 + i32.wrap(n), snapshot: EntitySnapshot { entity: body(n), kind: kind, flags: 64 },
+    }
+}
+
+// Region 2, with players 1 and 2 in it, 3 in another, 4 dead and 5 leaving.
+fn bindings() -> Bindings {
+    let regs = Shared(Registries { builtin: builtin_registries(), synced: [] })
+    var b = Bindings.empty(some(regs.copy()))
+    b.custom = Shared(PluginRegistries.of(regs.value, STATE_COUNT))
+    b.items = some(Shared(ItemCodecs.new(regs)))
+    b.prepare_states()
+    b.online = some(Shared([person(1), person(2), person(3, region: 5), person(4, removed: true), person(5, departing: true)]))
+    b.owners = some(Shared(Owners()))
+    b.region = 2
+    b.region_world = world()
+    b.region_entities = some(Mobs {})
+    return b
+}
+
+// What the call `id` returns and leaves to be done, made with `data` at the start of its memory.
+fn called(b: Bindings, id: u32, args: List<u64>, data: List<u8> = [], scope: u32 = SCOPE_REGION, granted: u64 = 1u64 << u64(CAP_VIRTUAL), keep: bool = true) -> (i32, Effects) {
+    var h = HostBox.new(String("conjurer"), granted, FEATURES_ALL)
+    let state = h.attach(b.copy())
+    let ctx = h.begin(scope, false, [])
+    var host = h.wasm_host()
+    var memory: dyn Memory = ListMemory { bytes: data.copy() }
+    let got = dispatch(mut host, mut memory, id, ctx, args)
+    let left = collect_effects(state, keep)
+    h.end()
+    assert((got == STATUS_OK and keep) or (left.players.is_empty() and left.entity_orders.is_empty()), "a refusal left something to send")
+    return (got, left)
+}
+
+fn status(b: Bindings, id: u32, args: List<u64>, data: List<u8> = []) -> i32 { return called(b, id, args, data).0 }
+
+fn nbt(snbt: String) -> List<u8> {
+    var out = List<u8>()
+    parse(snbt)!.write_any(mut out)!
+    return out
+}
+
+fn rows(blocks: List<(i32, i32, i32, u32)>) -> List<u8> {
+    var out = List<u8>()
+    for (x, y, z, state) in blocks {
+        for n in [x, y, z] { put_i32_le(mut out, n) }
+        put_u32_le(mut out, state)
+    }
+    return out
+}
+
+fn show_blocks(b: Bindings, blocks: List<(i32, i32, i32, u32)>) -> i32 {
+    let data = rows(blocks)
+    return status(b, FN_PLAYER_SHOW_BLOCKS, [player(1), 0, u64(data.len())], data)
+}
+
+fn check_blocks(b: Bindings) {
+    let data = rows([(-17, -64, 30, 1), (5, 1000, -6, STATE_COUNT - 1), (-30000000, 0, 29999999, REAL_BLOCK)])
+    let (good, left) = called(b, FN_PLAYER_SHOW_BLOCKS, [player(1), 0, u64(data.len())], data)
+    assert(good == STATUS_OK and left.players.len() == 1)
+    let PlayerChange.ShowBlocks(to, there, asked) = left.players[0] else panic("no blocks to show")
+    assert(to == player(1) and there == world() and asked.len() == 3)
+    assert(asked[0] == FakeBlock { x: -17, y: -64, z: 30, state: 1 } and asked[1].state == STATE_COUNT - 1 and asked[2] == FakeBlock { x: -30000000, y: 0, z: 29999999, state: REAL_BLOCK })
+    assert(show_blocks(b, []) == STATUS_OK)
+    // The first number that's no state, and the last before the one for a real block.
+    for bad in [STATE_COUNT, REAL_BLOCK - 1] { assert(show_blocks(b, [(0, 0, 0, 1), (0, 0, 1, bad)]) == STATUS_BAD_ARGUMENT) }
+    for (x, z) in [(30000000, 0), (0, 30000000), (-30000001, 0), (0, i32.MIN)] { assert(show_blocks(b, [(x, 0, z, 1)]) == STATUS_BAD_ARGUMENT) }
+    let most = rows([(0, 0, 0, 1); 4096])
+    assert(status(b, FN_PLAYER_SHOW_BLOCKS, [player(1), 0, u64(most.len())], most) == STATUS_OK)
+    assert(show_blocks(b, [(0, 0, 0, 1); 4097]) == STATUS_BAD_ARGUMENT)
+    for cut in [1u64, 15, 17] { assert(status(b, FN_PLAYER_SHOW_BLOCKS, [player(1), 0, cut], data) == STATUS_BAD_ARGUMENT) }
+    // Past the guest's own memory.
+    assert(status(b, FN_PLAYER_SHOW_BLOCKS, [player(1), 8, u64(data.len())], data) == STATUS_BAD_ARGUMENT)
+    println("ok blocks")
+}
+
+fn block_entity(b: Bindings, x: i32, tag: List<u8>) -> (i32, Effects) {
+    var data = BlockPos { x: x, y: 70, z: -9 }.encode()
+    data.extend(tag)
+    return called(b, FN_PLAYER_SHOW_BLOCK_ENTITY, [player(1), 0, u64(BLOCK_POS_SIZE), u64(BLOCK_POS_SIZE), u64(tag.len())], data)
+}
+
+fn check_block_entities(b: Bindings) {
+    for id in ["sign", "minecraft:sign"] {
+        let (good, left) = block_entity(b, -8, nbt("\{id:'{id}',front_text:\{messages:['Hi','','','']\}\}"))
+        assert(good == STATUS_OK and left.players.len() == 1)
+        let PlayerChange.ShowBlockEntity(to, there, pos, kind, tags) = left.players[0] else panic("no data to show")
+        assert(to == player(1) and there == world() and (pos.x, pos.y, pos.z) == (-8, 70, -9) and kind == "minecraft:sign" and tags.contains("front_text"))
+    }
+    for (bad, want) in [
+        // Clients are never told what's in a chest.
+        ("\{id:'minecraft:chest',Items:[]\}", STATUS_BAD_ARGUMENT), ("\{id:'minecraft:nothing'\}", STATUS_BAD_ARGUMENT), ("\{id:'Not An ID'\}", STATUS_BAD_ARGUMENT),
+        ("\{id:3\}", STATUS_BAD_ARGUMENT), ("\{front_text:\{\}\}", STATUS_BAD_ARGUMENT), ("[1,2]", STATUS_BAD_ARGUMENT),
+    ] { assert(block_entity(b, 0, nbt(String(bad))).0 == want, "{bad}") }
+    var trailing = nbt("\{id:'minecraft:sign'\}")
+    trailing.push(0)
+    assert(block_entity(b, 0, trailing).0 == STATUS_BAD_LAYOUT and block_entity(b, 0, []).0 == STATUS_BAD_LAYOUT)
+    assert(block_entity(b, 30000000, nbt("\{id:'minecraft:sign'\}")).0 == STATUS_BAD_ARGUMENT)
+    assert(block_entity(b, 0, [0u8; 1048577]).0 == STATUS_BUDGET_EXCEEDED)
+
+    // A plugin's own type goes by whether its definition has clients told.
+    var quarry = b.copy()
+    quarry.custom = Shared(defining([("shown", "\{blocks:[]\}"), ("secret", "\{blocks:[],sync:0b\}")]))
+    quarry.prepare_states()
+    assert(block_entity(quarry, 0, nbt("\{id:'quarry:shown',level:3\}")).0 == STATUS_OK and block_entity(quarry, 0, nbt("\{id:'quarry:secret',level:3\}")).0 == STATUS_BAD_ARGUMENT)
+    println("ok block entities")
+}
+
+// The registries of a plugin with these block entity types.
+fn defining(kinds: List<(str, str)>) -> PluginRegistries {
+    var h = HostBox.new(String("quarry"), (1u64 << u64(CAP_REGISTRIES)) | (1u64 << u64(CAP_MODDED_CLIENTS)), FEATURES_ALL)
+    var before = Bindings.empty(some(Shared(Registries { builtin: builtin_registries(), synced: [] })))
+    before.before_packs = true
+    let state = h.attach(before)
+    let load = h.begin_load()
+    var host = h.wasm_host()
+    var made = AbiHandle { raw: 0 }
+    for (name, definition) in kinds { assert(host.registry_register(load, REGISTRY_BLOCK_ENTITY_TYPE, String(name), nbt(String(definition)), mut made) == STATUS_OK, "{name}") }
+    let effects = collect_effects(state, true)
+    h.end()
+    var custom = effects.load!.custom.copy()
+    custom.freeze()
+    return custom
+}
+
+fn check_cracks(b: Bindings) {
+    let pos = BlockPos { x: 7, y: -3, z: -40 }.encode()
+    // By a number, then by who breaks it: a mob, another player and the player who sees it.
+    for (breaker, stage, whose) in [(0u64, -1, -5), (0, 0, -5), (0, 9, -5), (mob_handle(ZOMBIE), 4, ZOMBIE), (body(2), 4, 42), (body(1), 4, 41)] {
+        let (good, left) = called(b, FN_PLAYER_SHOW_DESTROY_PROGRESS, [player(1), breaker, u64.wrap(-5), 0, u64(BLOCK_POS_SIZE), u64.wrap(stage)], pos)
+        assert(good == STATUS_OK and left.players.len() == 1)
+        let PlayerChange.ShowDestroyProgress(to, there, shown_as, at, progress) = left.players[0] else panic("no cracks to show")
+        assert(to == player(1) and there == world() and shown_as == whose and (at.x, at.y, at.z) == (7, -3, -40) and progress == stage)
+    }
+    for stage in [-2, 10, i32.MIN, i32.MAX] {
+        assert(status(b, FN_PLAYER_SHOW_DESTROY_PROGRESS, [player(1), 0, 1, 0, u64(BLOCK_POS_SIZE), u64.wrap(stage)], pos) == STATUS_BAD_ARGUMENT)
+    }
+    assert(status(b, FN_PLAYER_SHOW_DESTROY_PROGRESS, [player(1), 0, 1, 0, u64(BLOCK_POS_SIZE), 0], BlockPos { x: 0, y: 0, z: -30000001 }.encode()) == STATUS_BAD_ARGUMENT)
+    // A breaker who's gone or elsewhere doesn't turn into the number.
+    for (breaker, want) in [
+        (mob_handle(FAR), STATUS_OUT_OF_REGION), (body(3), STATUS_OUT_OF_REGION), (mob_handle(99), STATUS_STALE_HANDLE), (body(4), STATUS_STALE_HANDLE), (body(5), STATUS_STALE_HANDLE), (player(2), STATUS_BAD_HANDLE),
+    ] { assert(status(b, FN_PLAYER_SHOW_DESTROY_PROGRESS, [player(1), breaker, 1, 0, u64(BLOCK_POS_SIZE), 4], pos) == want, "cracks by {breaker}") }
+    println("ok cracks")
+}
+
+// What a call left to be shown of `entity`, for player 1 in the body they had then.
+fn shown(left: Effects, entity: u64) -> EntityShow {
+    assert(left.entity_orders.len() == 1 and left.players.is_empty())
+    let order = left.entity_orders[0].copy()
+    let EntityAction.Show(to, me, what) = order.action else panic("nothing to show")
+    assert(order.target == entity and to == player(1) and me == body(1))
+    return what.copy()
+}
+
+fn wear(b: Bindings, entity: u64, gear: str) -> (i32, Effects) {
+    let data = nbt(String(gear))
+    return called(b, FN_PLAYER_SHOW_EQUIPMENT, [player(1), entity, 0, u64(data.len())], data)
+}
+
+fn check_equipment(b: Bindings) {
+    let zombie = mob_handle(ZOMBIE)
+    // By their place among the slots, whatever order they're given in. Feet, chest and head are 2, 4 and 5.
+    let (good, left) = wear(b, zombie, "\{head:\{id:'minecraft:carved_pumpkin',count:1\},feet:\{\},mainhand:\{id:'minecraft:stick',count:3\}\}")
+    assert(good == STATUS_OK)
+    let EntityShow.Equipment(slots) = shown(left, zombie) else panic("no equipment to show")
+    assert(slots.len() == 3 and slots[0].0 == 0 and slots[1] == (2usize, none) and slots[2].0 == 5)
+    let held = slots[0].1 else panic("no stick")
+    let Tag.Compound(stick) = held else panic("no stick")
+    assert(stick["id"] == Tag.Str(String("minecraft:stick")) and stick["count"] == Tag.Int(3))
+    // Nothing given puts back what's real, and a player can be the one looked at, themselves too.
+    for (entity, gear) in [(zombie, "\{\}"), (body(1), "\{\}"), (body(2), "\{saddle:\{\},body:\{\}\}")] {
+        let (fine, kept) = wear(b, entity, gear)
+        assert(fine == STATUS_OK)
+        let EntityShow.Equipment(given) = shown(kept, entity) else panic("no equipment to show")
+        assert(given.len() == (if gear == "\{\}" { 0usize } else { 2usize }))
+    }
+    for (entity, gear, want) in [
+        (zombie, "\{hat:\{\}\}", STATUS_BAD_ARGUMENT), (zombie, "\{head:\{id:'minecraft:nothing',count:1\}\}", STATUS_BAD_ARGUMENT),
+        (zombie, "\{head:'minecraft:stick'\}", STATUS_BAD_ARGUMENT), (zombie, "[]", STATUS_BAD_ARGUMENT), (mob_handle(ARROW), "\{\}", STATUS_BAD_ARGUMENT),
+    ] { assert(wear(b, entity, gear).0 == want, "{gear}") }
+    assert(status(b, FN_PLAYER_SHOW_EQUIPMENT, [player(1), zombie, 0, 0]) == STATUS_BAD_LAYOUT)
+    let huge: List<u8> = [0u8; 1048577]
+    assert(status(b, FN_PLAYER_SHOW_EQUIPMENT, [player(1), zombie, 0, u64(huge.len())], huge) == STATUS_BUDGET_EXCEEDED)
+    println("ok equipment")
+}
+
+fn check_effects(b: Bindings) {
+    let zombie = mob_handle(ZOMBIE)
+    let glowing = entry_handle(REGISTRY_MOB_EFFECT, entry_number("mob_effect", "glowing")).raw
+    for (duration, amplifier, flags) in [(0, 0, 0u32), (-1, 255, 7), (1, 0, 4), (i32.MAX, 3, 1)] {
+        let (good, left) = called(b, FN_PLAYER_SHOW_EFFECT, [player(1), zombie, glowing, u64.wrap(duration), u64.wrap(amplifier), u64(flags)])
+        assert(good == STATUS_OK)
+        let EntityShow.Effect(name, ticks, level, bits) = shown(left, zombie) else panic("no effect to show")
+        assert(name == "minecraft:glowing" and ticks == duration and level == amplifier and bits == flags)
+    }
+    for (duration, amplifier, flags) in [(-2, 0, 0u32), (1, -1, 0), (1, 256, 0), (1, 0, 8)] {
+        assert(status(b, FN_PLAYER_SHOW_EFFECT, [player(1), zombie, glowing, u64.wrap(duration), u64.wrap(amplifier), u64(flags)]) == STATUS_BAD_ARGUMENT)
+    }
+    let stick = entry_handle(REGISTRY_ITEM, entry_number("item", "stick")).raw
+    assert(status(b, FN_PLAYER_SHOW_EFFECT, [player(1), zombie, stick, 1, 0, 0]) == STATUS_BAD_HANDLE)
+    assert(status(b, FN_PLAYER_SHOW_EFFECT, [player(1), mob_handle(ARROW), glowing, 1, 0, 0]) == STATUS_BAD_ARGUMENT)
+    println("ok effects")
+}
+
+fn check_events(b: Bindings) {
+    for (entity, event, want) in [
+        (ZOMBIE, 0u64, STATUS_OK), (ZOMBIE, 127, STATUS_OK), (ZOMBIE, 128, STATUS_BAD_ARGUMENT), (ZOMBIE, u64.MAX, STATUS_BAD_ARGUMENT), (ARROW, 0, STATUS_OK),
+        // A client takes the entity of these two for one of these without a look.
+        (ZOMBIE, 21, STATUS_BAD_ARGUMENT), (GUARDIAN, 21, STATUS_OK), (ELDER, 21, STATUS_OK), (SNIFFER, 21, STATUS_BAD_ARGUMENT),
+        (ZOMBIE, 63, STATUS_BAD_ARGUMENT), (SNIFFER, 63, STATUS_OK), (GUARDIAN, 63, STATUS_BAD_ARGUMENT),
+    ] {
+        let (got, left) = called(b, FN_PLAYER_SHOW_ENTITY_EVENT, [player(1), mob_handle(entity), event])
+        assert(got == want, "event {event} of {entity}: {got}")
+        if got != STATUS_OK { continue }
+        let EntityShow.Event(sent) = shown(left, mob_handle(entity)) else panic("no event to show")
+        assert(u64.wrap(sent) == event)
+    }
+    for event in [21u64, 63] { assert(status(b, FN_PLAYER_SHOW_ENTITY_EVENT, [player(1), body(2), event]) == STATUS_BAD_ARGUMENT) }
+    println("ok events")
+}
+
+// Who may call each of them, for whom, and when.
+fn check_rules(b: Bindings) {
+    let pos = BlockPos {}.encode()
+    var data = pos.copy()
+    data.extend(nbt("\{id:'minecraft:sign'\}"))
+    let size = u64(BLOCK_POS_SIZE)
+    let speed = entry_handle(REGISTRY_MOB_EFFECT, entry_number("mob_effect", "speed")).raw
+    let empty = nbt("\{\}")
+    let zombie = mob_handle(ZOMBIE)
+    let calls: List<(u32, List<u64>, List<u8>, bool)> = [
+        (FN_PLAYER_SHOW_BLOCKS, [player(1), 0, 16], rows([(1, 2, 3, 4)]), false), (FN_PLAYER_SHOW_BLOCK_ENTITY, [player(1), 0, size, size, u64(data.len()) - size], data, false),
+        (FN_PLAYER_SHOW_DESTROY_PROGRESS, [player(1), 0, 1, 0, size, 5], pos, false), (FN_PLAYER_SHOW_EQUIPMENT, [player(1), zombie, 0, u64(empty.len())], empty, true),
+        (FN_PLAYER_SHOW_EFFECT, [player(1), zombie, speed, 9, 0, 0], [], true), (FN_PLAYER_SHOW_ENTITY_EVENT, [player(1), zombie, 9], [], true),
+    ]
+    var mob = b.copy()
+    mob.mob = some(MobCall { entity: zombie, acting: true, seed: 0, mobs: Shared(List<MobView>()), index: Shared(Map<u64, usize>()) })
+    var whole = b.copy()
+    whole.whole = true
+    whole.region = 0
+    for (id, args, memory, of_entity) in calls {
+        assert(called(b, id, args, memory).0 == STATUS_OK, "{id}")
+        assert(called(b, id, args, memory, granted: 0).0 == STATUS_MISSING_CAPABILITY, "{id} without a grant")
+        assert(called(b, id, args, memory, scope: SCOPE_GLOBAL).0 == STATUS_WRONG_SCOPE, "{id} in the global scope")
+        assert(called(mob, id, args, memory).0 == STATUS_WRONG_PHASE, "{id} in a mob's turn")
+        // A live instance has the whole server, and no region to look an entity up in.
+        assert(called(b, id, args, memory, scope: SCOPE_LIVE).0 == (if of_entity { STATUS_UNSUPPORTED } else { STATUS_OK }), "{id} in a live call")
+        // A call that fails after it leaves nothing.
+        _ = called(b, id, args, memory, keep: false)
+        // Player 1 as they were before they came back, one in another region, a dead one, one leaving
+        // and something that's no player.
+        for (raw, want) in [
+            (AbiHandle.make(HANDLE_PLAYER, 1, 6).raw, STATUS_STALE_HANDLE), (player(3), STATUS_OUT_OF_REGION), (player(4), STATUS_STALE_HANDLE), (player(5), STATUS_STALE_HANDLE),
+            (body(1), STATUS_BAD_HANDLE), (0u64, STATUS_BAD_HANDLE),
+        ] {
+            var other = args.copy()
+            other[0] = raw
+            assert(called(b, id, other, memory).0 == want, "{id} for {raw}")
+        }
+        // The server scope reaches every region, and still nobody who's gone.
+        var elsewhere = args.copy()
+        elsewhere[0] = player(3)
+        if of_entity { elsewhere[1] = mob_handle(FAR) }
+        assert(called(whole, id, elsewhere, memory, scope: SCOPE_SERVER).0 == STATUS_OK, "{id} from the server scope")
+        elsewhere[0] = player(4)
+        assert(called(whole, id, elsewhere, memory, scope: SCOPE_SERVER).0 == STATUS_STALE_HANDLE)
+        if not of_entity { continue }
+        for (raw, want) in [(mob_handle(FAR), STATUS_OUT_OF_REGION), (mob_handle(99), STATUS_STALE_HANDLE), (body(3), STATUS_OUT_OF_REGION), (body(4), STATUS_STALE_HANDLE), (player(1), STATUS_BAD_HANDLE)] {
+            var other = args.copy()
+            other[1] = raw
+            assert(called(b, id, other, memory).0 == want, "{id} of {raw}")
+        }
+    }
+    println("ok rules")
+}
+
+// A packet as the server writes it, its number first.
+fn wire<T: Wire + Packet>(p: T) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, State.Play, mut w)
+    return w.into_bytes()
+}
+
+// The blocks a client makes of the packets for `blocks`, under what `view` lays over them, and how
+// many packets there were of each kind.
+fn seen(blocks: List<FakeBlock>, view: FakeView) -> (SortedMap<(i32, i32, i32), i32>, usize, usize) {
+    var out = SortedMap<(i32, i32, i32), i32>()
+    let table = BlockStates.new([], [], 1)
+    var (singles, sections) = (0usize, 0usize)
+    for (key, section) in blocks_by_section(blocks) {
+        var known = List<(i32, i32, i32, u32)>()
+        for ((x, y, z), state) in section { known.push((x, y, z, state)) }
+        let sent = match section_packet(key, known)! {
+            SectionPacket.One(p) => wire(p),
+            SectionPacket.Many(p) => wire(p),
+        }
+        var r = Reader.new(view.overlay(0, -64, table, sent)!!)
+        if r.varint()! == ClientboundBlockUpdate.id(State.Play) {
+            singles += 1
+            let p = ClientboundBlockUpdate.read(mut r)!
+            assert(not out.contains((p.pos.x, p.pos.y, p.pos.z)))
+            out.insert((p.pos.x, p.pos.y, p.pos.z), p.state)
+        } else {
+            sections += 1
+            let p = ClientboundSectionBlocksUpdate.read(mut r)!
+            assert(p.blocks.len() > 1)
+            let (sx, sy, sz) = (i32.wrap(p.section >> 42), i32.wrap((p.section << 44) >> 44), i32.wrap((p.section << 22) >> 42))
+            for b in p.blocks {
+                let at = i32.wrap(b & 4095)
+                let place = (sx * 16 + (at >> 8), sy * 16 + (at & 15), sz * 16 + ((at >> 4) & 15))
+                assert(not out.contains(place))
+                out.insert(place, i32.wrap(b >> 12))
+            }
+        }
+        assert(r.left() == 0)
+    }
+    return (out, singles, sections)
+}
+
+fn check_packets() {
+    // Two neighbours either side of the origin, two that share a section and one place given twice.
+    let asked: List<FakeBlock> = [
+        FakeBlock { x: -1, y: -1, z: -1, state: 10 }, FakeBlock { x: 0, y: 0, z: 0, state: 11 }, FakeBlock { x: -33, y: -64, z: 40, state: 1 },
+        FakeBlock { x: -46, y: -49, z: 33, state: STATE_COUNT - 1 }, FakeBlock { x: 100, y: 319, z: -100, state: 12 }, FakeBlock { x: 100, y: 319, z: -100, state: 13 },
+    ]
+    let (plain, singles, sections) = seen(asked, FakeView {})
+    assert(singles == 3 and sections == 1 and plain.len() == 5)
+    for (at, state) in [((-1, -1, -1), 10), ((0, 0, 0), 11), ((-33, -64, 40), 1), ((-46, -49, 33), i32.wrap(STATE_COUNT) - 1), ((100, 319, -100), 13)] {
+        assert(plain.get(at) == some(state), "{at}: {plain.get(at)}")
+    }
+    // A fake block object at two of them stays on top.
+    var view = FakeView {}
+    _ = view.set(1, some(0), [FakeBlock { x: 0, y: 0, z: 0, state: 77 }, FakeBlock { x: -33, y: -64, z: 40, state: 78 }])
+    let (under, _, _) = seen(asked, view)
+    assert(under.get((0, 0, 0)) == some(77) and under.get((-33, -64, 40)) == some(78) and under.get((-1, -1, -1)) == some(10) and under.len() == 5)
+    assert(section_packet((0, 0, 0), []) == none and blocks_by_section([]).is_empty())
+    println("ok packets")
+}
+
+// What a client is sent of a block entity's data, whatever else a plugin puts with it.
+fn check_data() {
+    var level = Level.new(0, 0)
+    let pos = WorldPos { x: -8, y: 70, z: -9 }
+    for (kind, given, want) in [
+        ("sign", "\{id:'minecraft:sign',x:1,y:2,z:3,front_text:\{messages:['Hi','','','']\},is_waxed:1b,components:\{\}\}", "\{front_text:\{messages:['Hi','','','']\},is_waxed:1b\}"),
+        ("mob_spawner", "\{SpawnData:\{entity:\{id:'minecraft:pig'\}\},SpawnPotentials:[\{weight:1\}],Delay:20s\}", "\{SpawnData:\{entity:\{id:'minecraft:pig'\}\},Delay:20s\}"),
+        ("vault", "\{shared_data:\{display_item:\{id:'minecraft:stick',count:1\}\},server_data:\{rewarded_players:[]\}\}", "\{shared_data:\{display_item:\{id:'minecraft:stick',count:1\}\}\}"),
+        ("trial_spawner", "\{spawn_data:\{entity:\{\}\},cooldown_ends_at:5L\}", "\{spawn_data:\{entity:\{\}\}\}"),
+        ("trial_spawner", "\{next_mob_spawns_at:7L,registered_players:[]\}", "\{next_mob_spawns_at:7L\}"),
+    ] {
+        let Tag.Compound(tags) = parse(String(given))! else panic("{given}")
+        let p = level.shown_block_entity(pos, "minecraft:{kind}", tags) else panic("nothing sent of a {kind}")
+        assert((p.pos.x, p.pos.y, p.pos.z) == (-8, 70, -9) and p.kind == i32.wrap(entry_number("block_entity_type", kind)))
+        assert(p.tag == parse(String(want))!, "{kind}: {p.tag}")
+    }
+    assert(level.shown_block_entity(pos, "minecraft:chest", JavaHashMap<String, Tag>()) == none)
+    println("ok data")
+}
+
+pub fn main() {
+    let b = bindings()
+    check_blocks(b)
+    check_block_entities(b)
+    check_cracks(b)
+    check_equipment(b)
+    check_effects(b)
+    check_events(b)
+    check_rules(b)
+    check_packets()
+    check_data()
+    println("ok")
+}

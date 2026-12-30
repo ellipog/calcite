@@ -921,3 +921,61 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | Ein optionaler NBT-Verbund mit höchstens 1024 Byte. `Health`, `Age` und `PickupDelay` sind kurze Ganzzahlen, `Owner` und `Thrower` sind UUIDs. Die Wartezeit vor dem Aufheben beträgt standardmäßig zehn Ticks. |
 
 Ergebnis: [`handle:entity`](README.md#handles). Die reservierte Entität. Wird das Erzeugen später abgelehnt, kann das Handle ungültig werden.
+
+## world_loaded_chunks
+
+Listet die vollständig geladenen Chunks der Welt aufsteigend nach Z und dann nach X auf. Lädt nie Chunks nach. Bei mehr als 65536 Chunks wird `budget_exceeded` ohne Teilliste zurückgegeben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | server | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_loaded_chunks(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+
+Ergebnis: `bytes`. Zeilen mit je 20 Byte im Little-Endian-Format. Jede Zeile enthält die Chunk-Koordinaten X und Z als `i32`, die Flags als `u32` und die bewohnte Zeit in Ticks als `i64`. Flag 1 bedeutet vollständig geladen, 2 steht für Block-Ticks, 4 für Entitäts-Ticks, 8 für einen pausierten Chunk, 16 für einsatzbereite Entitäten, 32 für erzwungenes Laden und 64 für mögliche Blockentitäten.
+
+## loaded_chunks_in
+
+Listet die vollständig geladenen Chunks im Rechteck einschließlich der Ränder aufsteigend nach Z und dann nach X auf. Prüft die Zuständigkeit für das gesamte Rechteck und lädt nichts nach. Bei vertauschten Ecken oder mehr als 1024 Chunks wird `bad_argument` zurückgegeben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_loaded_chunks_in(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+| `min_x` | `i32` | Kleinste X-Koordinate der Chunks. |
+| `min_z` | `i32` | Kleinste Z-Koordinate der Chunks. |
+| `max_x` | `i32` | Größte X-Koordinate der Chunks. |
+| `max_z` | `i32` | Größte Z-Koordinate der Chunks. |
+
+Ergebnis: `bytes`. Zeilen wie bei `world_loaded_chunks`.
+
+## world_loaded_counts
+
+Zählt vollständig geladene Chunks und ihre Blockentitäten, ohne Chunks nachzuladen oder wartende Einträge zu aktivieren. Bei mehr als 65536 Chunks oder 262144 Blockentitäten wird `budget_exceeded` zurückgegeben. Lies bei häufigen Prüfungen nur die benötigten Chunks.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.177 | server | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_loaded_counts(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+
+Ergebnis: [`layout:LoadedChunkCounts`](types.md#loadedchunkcounts). Die Zählwerte zum Zeitpunkt dieses Aufrufs.

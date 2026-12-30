@@ -84,7 +84,7 @@ import server.holding.{PASSED}
 import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_stubs, packed_block_entity_at, piece_box}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
-import std.bytes.{put_i32_le, put_u32_le}
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
 import std.crypto.{random_bytes}
 import std.env.{variable}
 import std.fs.{is_file, read as read_file}
@@ -104,7 +104,7 @@ import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse, ITEM_DISPENSED}
 import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
-import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND}
+import plugin.abi_v1.{LoadedChunkCounts, REGISTRY_BLOCK_ENTITY_TYPE, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_WRONG_PHASE}
 import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
 import plugin.filters.{KindSet}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
@@ -6046,6 +6046,7 @@ pub struct Level {
     pub landing_types: KindSet = KindSet()
     /// The mob types with a listener for direct block reactions.
     pub mob_contact_types: KindSet = KindSet()
+    pub path_start_types: KindSet = KindSet()
     /// What plugins are asked about in the middle of a turn here this tick, as the bits
     /// `HEARS_DAMAGE`, `HEARS_HEAL`, `HEARS_LAND`, `HEARS_MOB_BLOCK_CONTACT`, `HEARS_EFFECT_TICK` and `HEARS_BODY_WEAR` (CAL-2822).
     /// Mobs that can ask are kept on the server thread.
@@ -6174,6 +6175,32 @@ pub fn parse_check_terrain(raw: String?) -> bool {
 
 fn terrain_check_env() -> bool {
     return parse_check_terrain(variable("CALCITE_CHECK_TERRAIN"))
+}
+
+// Use the same entries for totals and for one chunk. A count keeps no rows.
+// Check the space for a row before keeping it, so a long list fails before the sort.
+struct BlockEntityScan {
+    counts: LoadedChunkCounts = LoadedChunkCounts {}
+    listing: bool = false
+    rows: List<(BlockPos, String, u32)> = []
+    room: usize = 1048576 - 20
+}
+
+impl BlockEntityScan {
+    fn add(mut self, pos: BlockPos, kind: own String, flags: u32) -> bool {
+        if self.listing {
+            if self.room < 20 or kind.len() > self.room - 20 { return false }
+            self.room -= 20 + kind.len()
+            self.rows.push((pos, kind, flags))
+        } else {
+            if self.counts.block_entities == 262144 { return false }
+            self.counts.block_entities += 1
+            if flags & 1 != 0 { self.counts.pending += 1 }
+            if flags & 2 != 0 { self.counts.tickers += 1 }
+            if flags & 4 != 0 { self.counts.eligible += 1 }
+        }
+        return true
+    }
 }
 
 // Read kinds on demand so every loaded chunk doesn't have to hold a second
@@ -25501,6 +25528,23 @@ impl Level {
         return some(ClientboundBlockEntityData { pos: pos, kind: id, tag: Tag.Compound(update) })
     }
 
+    /// What a client is sent for a block entity of type `kind` at `pos` that saved `tags`, as
+    /// `block_entity_update` sends one that's there: a plugin shows it to one player (D3048). None
+    /// for a type clients are sent nothing of.
+    pub fn shown_block_entity(mut self, pos: BlockPos, kind: String, tags: JavaHashMap<String, Tag>) -> ClientboundBlockEntityData? {
+        if let id = self.custom_block_entity_id(kind.copy()) {
+            return self.custom_block_entities!.value.block_entity_update(id, pos, custom_update_tag(tags))
+        }
+        if not sends_update_packet(kind.copy()) { return none }
+        if self.block_entity_ids.is_empty() {
+            self.block_entity_ids = block_entity_ids()
+        }
+        let id = self.block_entity_ids.get(kind) else return none
+        // Only an active trial spawner says when its next mob comes.
+        let active = tags.contains("next_mob_spawns_at")
+        return some(ClientboundBlockEntityData { pos: pos, kind: id, tag: Tag.Compound(update_tag(kind, tags, active, self.shared_items)) })
+    }
+
     /// `ClientboundBlockEntityData.create(blockEntity, BlockEntity::saveCustomOnly)` of the block
     /// entity at x, y, z, where there's one (CAL-503): its type and what it saves of its own,
     /// without its ID, place or components.
@@ -33044,6 +33088,124 @@ impl Level {
         return self.saved_snapshot(k)
     }
 
+    // An open level tracks its full chunks. Before it opens, as in a test level, the
+    // distance manager decides which slots are full. Neither path asks for a ticket.
+    fn plugin_full_keys(self) -> List<i64> ! i32 {
+        var keys = List<i64>()
+        if self.opened {
+            if self.full_chunks.len() > 65536 { fail STATUS_BUDGET_EXCEEDED }
+            for k in self.full_chunks { keys.push(k) }
+        } else {
+            for (k, _) in self.columns.slots {
+                if not self.full(unpacked(k)) { continue }
+                if keys.len() == 65536 { fail STATUS_BUDGET_EXCEEDED }
+                keys.push(k)
+            }
+        }
+        return keys
+    }
+
+    // Keep the first four flags as live_chunk_state has them. A ticket to tick a
+    // chunk doesn't mean its saved entities are in yet.
+    fn put_loaded_chunk(self, pos: ChunkPos, out: mut List<u8>) {
+        let k = pos.pack()
+        var flags = 1u32
+        if self.block_ticking(pos) { flags |= 2 }
+        if self.entity_ticking(pos) { flags |= 4 }
+        if self.is_paused(pos) { flags |= 8 }
+        if self.entities_are_in(k) { flags |= 16 }
+        if self.is_forced(k) { flags |= 32 }
+        if self.chunk_has_block_entities(k) { flags |= 64 }
+        put_i32_le(mut out, pos.x)
+        put_i32_le(mut out, pos.z)
+        put_u32_le(mut out, flags)
+        put_i64_le(mut out, self.inhabited_time(pos))
+    }
+
+    /// Full chunks in Z, X order. The host checks the size and ownership of the rectangle.
+    pub fn plugin_loaded_chunks(self, bounds: (i32, i32, i32, i32)?) -> List<u8> ! i32 {
+        if self.terrain != none { fail STATUS_WRONG_PHASE }
+        var out = List<u8>()
+        if let (x0, z0, x1, z1) = bounds {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    let pos = ChunkPos { x: x, z: z }
+                    if self.full(pos) { self.put_loaded_chunk(pos, mut out) }
+                }
+            }
+        } else {
+            var keys = try self.plugin_full_keys()
+            keys.sort_by_key(|k| (i32.wrap(k >> 32), i32.wrap(k)))
+            out.reserve(keys.len() * 20)
+            for k in keys { self.put_loaded_chunk(unpacked(k), mut out) }
+        }
+        return out
+    }
+
+    // Just the types, without the items or the read that would promote a waiting entry.
+    // A position can still be in both maps. Follow the current map as block_entity_at does.
+    fn scan_block_rows(self, k: i64, held: OpenHashMap<BlockPos, Tag>, found: mut BlockEntityScan) -> bool {
+        for (pos, tag) in held {
+            if pos.chunk().pack() != k or not self.in_height(pos.y) { continue }
+            let kind = kind_of(tag) else continue
+            if kind.is_empty() { continue }
+            let p = pos.pack()
+            var flags = 0u32
+            if self.bindings.contains(p) {
+                flags = 2
+                if self.ticks_block_entity_in(pos, k) and not self.quarantined.contains(p) { flags |= 4 }
+            }
+            if not found.add(pos, kind, flags) { return false }
+        }
+        if let waiting = self.columns.pending.find(k) {
+            for (pos, tag) in waiting {
+                if held.contains(pos) or pos.chunk().pack() != k or not self.in_height(pos.y) { continue }
+                let kind = kind_of(tag) else continue
+                if not kind.is_empty() and not found.add(pos, kind, 1) { return false }
+            }
+        }
+        return true
+    }
+
+    fn scan_block_entities(self, k: i64, found: mut BlockEntityScan) -> bool {
+        if not self.chunk_has_block_entities(k) { return true }
+        if let held = self.columns.block_entities.find(k) { return self.scan_block_rows(k, held, mut found) }
+        let held = block_entity_map(self.columns.rests.block_entity_stubs(k))
+        return self.scan_block_rows(k, held, mut found)
+    }
+
+    /// The chunk itself, then the positions and saved types in Y, Z, X order.
+    pub fn plugin_chunk_block_entities(self, pos: ChunkPos) -> List<u8> ! i32 {
+        if self.terrain != none { fail STATUS_WRONG_PHASE }
+        if not self.full(pos) { fail STATUS_NOT_FOUND }
+        var out = List<u8>()
+        self.put_loaded_chunk(pos, mut out)
+        var found = BlockEntityScan { listing: true }
+        if not self.scan_block_entities(pos.pack(), mut found) { fail STATUS_BUDGET_EXCEEDED }
+        found.rows.sort_by_key(|r| (r.0.y, r.0.z, r.0.x))
+        for (at, kind, flags) in found.rows {
+            put_i32_le(mut out, at.x)
+            put_i32_le(mut out, at.y)
+            put_i32_le(mut out, at.z)
+            put_u32_le(mut out, flags)
+            put_u32_le(mut out, u32.wrap(kind.len()))
+            out.extend(kind.to_bytes())
+        }
+        return out
+    }
+
+    /// Count a position once, whether it has a ticker or still waits to enter the level.
+    pub fn plugin_loaded_counts(self) -> LoadedChunkCounts ! i32 {
+        if self.terrain != none { fail STATUS_WRONG_PHASE }
+        let keys = try self.plugin_full_keys()
+        var found = BlockEntityScan {}
+        found.counts.chunks = u32.wrap(keys.len())
+        for k in keys {
+            if not self.scan_block_entities(k, mut found) { fail STATUS_BUDGET_EXCEEDED }
+        }
+        return found.counts
+    }
+
     /// The valid starts owned by this full chunk, in the order of its index. Never follow
     /// References here. Looking up those other starts can ticket chunks and wait for generation.
     pub fn plugin_structure_starts(self, pos: ChunkPos) -> List<u8> ! i32 {
@@ -36664,6 +36826,146 @@ fn override_test_start(bb: List<i32>, kind: str = "") -> Tag {
     start.insert("references", Tag.Int(0))
     start.insert("Children", Tag.List([Tag.Compound(piece)]))
     return Tag.Compound(start)
+}
+
+@test
+fn plugin_loaded_positions_are_full_in_signed_order_and_never_ticket() {
+    let home = ChunkPos { x: -1, z: 2 }
+    let far = ChunkPos { x: 100, z: 90 }
+    var level = held_spawn_lookup_level(home.pack())
+    let first = ChunkPos { x: 7, z: -1 }
+    let last = ChunkPos { x: 1, z: 2 }
+    for pos in [last, first, home] {
+        level.set_full_chunk(pos.pack(), true)
+        cf_set(mut level.columns.chunk_flags, mut level.columns.grid_flags, level.columns.cf_origin_x, level.columns.cf_origin_z, pos.pack(), CF_FULL)
+    }
+    level.inhabited_set_k(home.pack(), 5000000000i64)
+    let before = level.asked_chunks.slots()
+    let waiting = level.reads_waiting()
+    var expected = List<u8>()
+    for pos in [first, home, last] {
+        put_i32_le(mut expected, pos.x)
+        put_i32_le(mut expected, pos.z)
+        put_u32_le(mut expected, 17)
+        put_i64_le(mut expected, if pos == home { 5000000000i64 } else { 0i64 })
+    }
+    assert(level.plugin_loaded_chunks(none)! == expected)
+    assert(level.plugin_loaded_chunks(some((-3, 0, 2, 2)))! == expected[20..])
+    assert(level.plugin_loaded_chunks(some((-1, 2, -1, 2)))! == expected[20..40])
+    assert(level.plugin_loaded_chunks(some((5, 8, 9, 12)))!.is_empty())
+    assert(level.plugin_loaded_counts()! == LoadedChunkCounts { chunks: 3 })
+    let err(missing) = level.plugin_chunk_block_entities(far) else panic("read an absent chunk")
+    assert(missing == STATUS_NOT_FOUND)
+    assert(level.asked_chunks.slots() == before and level.reads_waiting() == waiting and not level.full(far))
+}
+
+@test
+fn plugin_loaded_block_entries_prefer_held_and_keep_waiting_entries_asleep() {
+    let pos = ChunkPos { x: -1, z: 2 }
+    let k = pos.pack()
+    var level = held_spawn_lookup_level(k)
+    level.set_full_chunk(k, true)
+    let left = BlockPos { x: -14, y: -5, z: 37 }
+    let right = BlockPos { x: -3, y: -5, z: 37 }
+    let next = BlockPos { x: -16, y: 2, z: 32 }
+    let chest = parse_compound("\{x:-14,y:-5,z:37,id:\"minecraft:chest\",Items:[\{Slot:1b,id:\"minecraft:gold_ingot\",count:13\}]\}")!
+    let old = parse_compound("\{x:-14,y:-5,z:37,id:\"minecraft:hopper\"\}")!
+    let hopper = parse_compound("\{x:-3,y:-5,z:37,id:\"minecraft:hopper\"\}")!
+    let other = parse_compound("\{x:0,y:0,z:32,id:\"test:outside\"\}")!
+    let high = parse_compound("\{x:-1,y:16,z:32,id:\"test:high\"\}")!
+    let empty = parse_compound("\{x:-2,y:2,z:32\}")!
+    let packed = PackedRest.of(ChunkRest.empty(2)).with_block_entities([hopper, old.copy(), other, high, empty, chest.copy()])
+    level.columns.rests.put(k, packed)
+    var waiting = JavaHashMap<BlockPos, Tag>()
+    waiting.insert(left, old)
+    waiting.insert(next, parse_compound("\{x:-16,y:2,z:32,id:\"test:oven\"\}")!)
+    level.columns.pending.insert(k, waiting)
+    level.bind_ticker(right.pack(), 1, HOPPER_TICKER)
+    var expected = List<u8>()
+    put_i32_le(mut expected, -1)
+    put_i32_le(mut expected, 2)
+    put_u32_le(mut expected, 81)
+    put_i64_le(mut expected, 0)
+    for (at, name, flags) in [(left, "minecraft:chest", 0u32), (right, "minecraft:hopper", 2u32), (next, "test:oven", 1u32)] {
+        put_i32_le(mut expected, at.x)
+        put_i32_le(mut expected, at.y)
+        put_i32_le(mut expected, at.z)
+        put_u32_le(mut expected, flags)
+        put_u32_le(mut expected, u32.wrap(name.len()))
+        expected.extend(name.to_bytes())
+    }
+    for owned in [false, true] {
+        if owned { level.columns.block_entities.insert(k, level.columns.block_entities_of(k)) }
+        assert(level.plugin_chunk_block_entities(pos)! == expected)
+        assert(level.plugin_loaded_counts()! == LoadedChunkCounts { chunks: 1, block_entities: 3, pending: 1, tickers: 1 })
+        assert(level.columns.pending[k].len() == 2 and level.columns.block_entities.contains(k) == owned)
+        assert(level.held_block_entity(k, left) == some(chest.copy()))
+        assert(level.held_block_entity(k, next) == none)
+    }
+}
+
+@test
+fn plugin_loaded_tickers_follow_readiness_pauses_and_quarantine() {
+    let pos = ChunkPos { x: -1, z: 2 }
+    let k = pos.pack()
+    var level = held_spawn_lookup_level(k)
+    level.set_full_chunk(k, true)
+    let at = BlockPos { x: -4, y: 0, z: 39 }
+    let tag = parse_compound("\{x:-4,y:0,z:39,id:\"minecraft:hopper\"\}")!
+    level.columns.block_entities.insert(k, block_entity_map([tag]))
+    level.bind_ticker(at.pack(), 1, HOPPER_TICKER)
+    assert(level.dm.update_forced(pos, true))
+    _ = level.dm.run_all_updates()
+    level.ticking.insert(k)
+    level.entities_load = true
+    assert(level.plugin_loaded_counts()!.eligible == 0)
+    level.entities_loaded(k, true)
+    assert(level.ticks_block_entity(at))
+    assert(level.plugin_loaded_counts()!.eligible == 1)
+    assert(level.plugin_loaded_chunks(none)![8] & 0x72 == 0x72)
+    level.dm.set_paused([(k, true)])
+    assert(level.plugin_loaded_chunks(none)![8] & 14 == 8)
+    assert(level.plugin_loaded_counts()!.eligible == 0)
+    level.dm.set_paused([(k, false)])
+    level.quarantined.insert(at.pack())
+    assert(level.plugin_loaded_counts()! == LoadedChunkCounts { chunks: 1, block_entities: 1, tickers: 1 })
+    level.quarantined.remove(at.pack())
+    assert(level.plugin_loaded_counts()!.eligible == 1)
+    level.remove_binding(at.pack())
+    assert(level.plugin_loaded_counts()! == LoadedChunkCounts { chunks: 1, block_entities: 1 })
+    level.opened = false
+    level.full_chunks.clear()
+    assert(level.plugin_loaded_counts()!.chunks == 1)
+}
+
+@test
+fn plugin_loaded_replies_fit_exactly_or_fail_without_a_prefix() {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var level = held_spawn_lookup_level(0)
+    for n in [1048536usize, 1048537usize] {
+        var tag = JavaHashMap<String, Tag>()
+        tag.insert("id", Tag.Str(String("a").repeat(n)))
+        level.columns.block_entities.insert(0, block_entity_map([Tag.Compound(tag)]))
+        if n == 1048536 {
+            assert(level.plugin_chunk_block_entities(pos)!.len() == 1048576)
+        } else {
+            let err(code) = level.plugin_chunk_block_entities(pos) else panic("cut the entry short")
+            assert(code == STATUS_BUDGET_EXCEEDED)
+        }
+    }
+    var counts = BlockEntityScan {}
+    counts.counts.block_entities = 262143
+    assert(level.scan_block_entities(0, mut counts))
+    assert(counts.counts.block_entities == 262144 and counts.rows.is_empty())
+    assert(not level.scan_block_entities(0, mut counts))
+    assert(counts.counts.block_entities == 262144 and counts.rows.is_empty())
+    for i in 0..65536 { level.full_chunks.insert(pack_chunk(i, 0)) }
+    assert(level.plugin_full_keys()!.len() == 65536)
+    level.full_chunks.insert(pack_chunk(-1, 0))
+    let err(code) = level.plugin_loaded_chunks(none) else panic("cut the chunk list short")
+    assert(code == STATUS_BUDGET_EXCEEDED)
+    let err(over) = level.plugin_loaded_counts() else panic("returned partial counts")
+    assert(over == STATUS_BUDGET_EXCEEDED)
 }
 
 @test
@@ -40514,9 +40816,9 @@ impl Warding for Level {
     }
 
     // What plugins' `entity_damage` leaves of a hit, as `combat_damage` (CAL-2822).
-    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, amount: f32, push: f64) -> (f32, f64)? {
+    fn ask_hurt(self, mob: u64, victim: Victim, d: Damage, types: DamageTypes, amount: f32, push: f64) -> (f32, f64)? {
         let calls = self.plugin_combat else return some((amount, push))
-        return calls.hurt(unsafe { u64(addr_of(self).addr()) }, mob, victim, d, amount, push)
+        return calls.hurt(unsafe { u64(addr_of(self).addr()) }, mob, victim, d, types, amount, push)
     }
 
     // What plugins' `entity_heal` leaves of a heal, as `ask_hurt` (CAL-2822).
@@ -47085,6 +47387,15 @@ impl CollisionBlocks for Level {
     fn allow_mob_contact(self, subject: LivingView, state: u32, at: (i32, i32, i32)) -> bool {
         let calls = self.plugin_combat else return true
         return calls.mob_contact(unsafe { u64(addr_of(self).addr()) }, subject, state, at)
+    }
+
+    fn asks_path_start(self, kind: u32) -> bool {
+        return self.plugin_combat != none and self.path_start_types.has(kind)
+    }
+
+    fn allowed_goals(self, subject: LivingView, goals: List<(i32, i32, i32)>) -> List<(i32, i32, i32)> {
+        let calls = self.plugin_combat else return goals.copy()
+        return calls.path_start(unsafe { u64(addr_of(self).addr()) }, subject, goals)
     }
 
     fn claims_travel(self, kind: u32) -> bool {

@@ -1,5 +1,6 @@
 // The same bytes can begin a task or be the reply that finishes it. A
 // declined login query and an empty answer have identical inputs too.
+// Play payloads go through the plugin's own listeners.
 module test.plugin_net_payload
 
 import plugin.abi_v1.{CALL_KIND_MESSAGE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, SCOPE_NET, STATUS_OK}
@@ -14,8 +15,9 @@ import std.path.{join}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
 
 const HANDSHAKE: str = #"
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_WRONG_PHASE}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_WRONG_PHASE}
 import calcite.attrs.{plugin}
+import calcite.channels.{ChannelListener, ChannelMessage, Channels}
 import calcite.kit.{Part}
 import calcite.negotiation.{NetPayload, current_connection}
 
@@ -24,11 +26,59 @@ pub struct Handshake {
     check: Check
 }
 
+const MAIN: str = "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+const OPEN: u32 = (1u32 << PROTOCOL_STATE_CONFIGURATION) | (1u32 << PROTOCOL_STATE_LOGIN) | (1u32 << PROTOCOL_STATE_PLAY)
+
+enum Route {
+    First
+    Broken
+    Second
+    Other
+}
+
+impl ChannelListener for Route {
+    fn receive(self, ctx: NetCtx, channels: Channels<Route>, message: ChannelMessage) ! AbiError {
+        assert(message.payload == [0u8, 255, 0] and message.sender.raw == current_connection().raw)
+        assert(message.channel == if self == Route.Other { "handshake:other" } else { MAIN })
+        match self {
+            Route.First => {
+                try channels.send(ctx, message.sender, message.channel, [6])
+                let err(closed) = channels.send(ctx, message.sender, "handshake:quiet", [1]) else panic("sent on a channel that isn't allowed")
+                assert(closed.code == STATUS_DENIED)
+                // Allowing a channel here doesn't open it or make it this plugin's.
+                var wider = channels.copy()
+                try wider.allow("handshake:late")
+                try wider.allow("witness:own")
+                let err(late) = wider.send(ctx, message.sender, "handshake:late", [1]) else panic("sent on a channel nobody registered")
+                let err(theirs) = wider.send(ctx, message.sender, "witness:own", [1]) else panic("sent on another plugin's channel")
+                assert(late.code == STATUS_NOT_FOUND and theirs.code == STATUS_DENIED)
+            },
+            Route.Broken => fail AbiError { code: STATUS_BAD_LAYOUT },
+            Route.Second => try channels.send(ctx, message.sender, message.channel, [8]),
+            Route.Other => try channels.send(ctx, message.sender, message.channel, [9]),
+        }
+    }
+}
+
+// Nothing stays in memory between net calls, so each one makes these again.
+fn routes() -> Channels<Route> ! AbiError {
+    var channels = Channels<Route>()
+    for route in [Route.First, Route.Broken, Route.Second] { _ = try channels.listen(MAIN, route) }
+    _ = try channels.listen("handshake:other", Route.Other)
+    for name in channels.incoming() { try channels.allow(name) }
+    return channels
+}
+
 pub struct Check {}
 
 impl Part for Check {
     fn part_load(ctx: GlobalCtx) ! AbiError {
-        try ctx.channel_register("handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", (1u32 << PROTOCOL_STATE_CONFIGURATION) | (1u32 << PROTOCOL_STATE_LOGIN) | (1u32 << PROTOCOL_STATE_PLAY))
+        var channels = try routes()
+        // Open with the server, but nobody listens in a net call.
+        _ = try channels.listen("handshake:quiet", Route.Other)
+        try channels.register(ctx, OPEN)
+        let err(again) = channels.register(ctx) else panic("opened a channel with other states")
+        assert(again.code == STATUS_CONFLICT)
         _ = try ctx.config_task_register("greet")
     }
 
@@ -51,6 +101,13 @@ impl Part for Check {
         let witness = ctx.service_lookup("witness", "kind", "1")!
         if let err(e) = ctx.service_call(witness, 0, []) { return some(e.code) }
         if NetPayload.read(ctx)! != got { return some(-16) }
+        if let NetPayload.PlayPayload(channel, _) = got {
+            let broken = some(AbiError { code: STATUS_BAD_LAYOUT })
+            let want: List<AbiError?> = if channel == MAIN { [none, broken, none] } else if channel == "handshake:other" { [none] } else { [] }
+            let ended = routes()!.dispatch(ctx, got)
+            assert(ended == want, "{channel}: {ended}")
+            return some(0)
+        }
         let con = current_connection()
         if kind == CALL_KIND_CONFIG_TASK {
             let err(no_channel) = ctx.custom_payload_channel() else return some(-12)
@@ -80,11 +137,7 @@ impl Part for Check {
                 assert(channel == "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" and bytes == [0u8, 255, 0])
                 5
             },
-            NetPayload.PlayPayload(channel, bytes) => {
-                assert(channel == "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" and bytes == [0u8, 255, 0])
-                6
-            },
-            NetPayload.Other(_, _) => return some(-15),
+            NetPayload.PlayPayload(_, _) | NetPayload.Other(_, _) => return some(-15),
         }
         ctx.custom_payload_send(con, "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", [answer])!
         return some(0)
@@ -93,7 +146,7 @@ impl Part for Check {
 "#
 
 const WITNESS: str = #"
-import calcite.{AbiError, CALL_KIND_SERVICE, GlobalCtx, NetCtx, STATUS_WRONG_PHASE}
+import calcite.{AbiError, CALL_KIND_SERVICE, GlobalCtx, NetCtx, PROTOCOL_STATE_PLAY, STATUS_WRONG_PHASE}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
 
@@ -107,6 +160,7 @@ pub struct Kind {}
 impl Part for Kind {
     fn part_load(ctx: GlobalCtx) ! AbiError {
         _ = try ctx.service_export("kind", "1")
+        try ctx.channel_register("witness:own", 1u32 << PROTOCOL_STATE_PLAY)
     }
 
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
@@ -120,6 +174,13 @@ impl Part for Kind {
 fn received(con: mut ConnHooks, wanted: u8) {
     let out = con.take_outbox()
     assert(out.len() == 1 and out[0].channel == "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" and out[0].payload == [wanted], "expected {wanted}, received {out}")
+}
+
+// What the listeners sent, in the order they were added.
+fn routed(con: mut ConnHooks, wanted: List<(str, u8)>) {
+    let out = con.take_outbox()
+    assert(out.len() == wanted.len(), "expected {wanted}, received {out}")
+    for (i, (channel, byte)) in wanted.enumerate() { assert(out[i].channel == channel and out[i].payload == [byte], "expected {wanted}, received {out}") }
 }
 
 fn exercise(dir: String) {
@@ -164,7 +225,13 @@ fn exercise(dir: String) {
         _ = con.take_outbox()
         _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_PLAY, register, String("handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").to_bytes(), 14)
         _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_PLAY, channel, [0u8, 255, 0], 15)
-        received(mut con, 6)
+        routed(mut con, [("handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 6), ("handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 8)])
+        _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_PLAY, Identifier.parse("handshake:other")!, [0u8, 255, 0], 16)
+        routed(mut con, [("handshake:other", 9)])
+        for closed in ["handshake:quiet", "handshake:late"] {
+            _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_PLAY, Identifier.parse(closed)!, [0u8, 255, 0], 17)
+            routed(mut con, [])
+        }
         if let d = mut driver {
             let bare = d.host.call(0, "check", SCOPE_NET, Budget.Tick, CALL_KIND_MESSAGE, 0, [6])
             assert(bare.code() == 0)

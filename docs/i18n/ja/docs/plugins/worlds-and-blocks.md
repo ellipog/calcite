@@ -1237,6 +1237,40 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 
 列の高さが必要なら `capture` の最後の引数に `some(HEIGHTMAP_WORLD_SURFACE)` を渡します。読み取りが 256 回増えます。`top_y(x, z)` は条件に合う最も高いブロックの 1 つ上の Y 座標を返します。高さマップがない場合やチャンクの範囲外では `none` を返します。
 
+### 読み込み済みのチャンクとブロックエンティティ {#loaded-chunks-and-block-entities}
+
+`RegionCtx` または `ServerCtx` で `ctx.loaded_chunks_in(world, min_x, min_z, max_x, max_z)` を使うと、完全に読み込まれたチャンクを一覧にできます。チャンク座標は -134217728 から 134217727 までで、最小値から順に渡します。両端を含めて最大 1024 チャンクです。リージョンから呼ぶ場合、未読み込みのチャンクを含む長方形全体がそのリージョンの管理下にある必要があります。
+
+`ServerCtx` で `whole_world` が許可されている場合に限り、`ctx.world_loaded_chunks(world)` と `ctx.world_loaded_counts(world)` を呼び出せます。どちらも上限は 65536 チャンクです。集計ではブロックエンティティの上限も 262144 件です。集計結果のフィールドは `chunks`、`block_entities`、`pending`、`tickers`、`eligible` です。処理の条件を満たすティッカーでも休止中の場合があります。
+
+どちらの一覧も `LoadedChunks.read(bytes)` でデコードします。このメソッドは `calcite.loaded_chunks` にあります。`.chunks` の各行には `.x`、`.z`、`.inhabited_ticks` があります。詳しく調べる前に `.block_ticking()`、`.entity_ticking()`、`.paused()`、`.entities_ready()`、`.forced()`、`.may_have_block_entities()` を確認できます。
+
+どちらのスコープでも `ctx.chunk_block_entities(chunk)` は位置や種類を最大 1048576 バイトで返します。インベントリの中身は含みません。これらの呼び出しでチャンクを読み込んだり、読み込み待ちのエントリを有効にしたりすることはありません。
+
+読み込み済みのチャンクにあるホッパーを探し、最初のホッパーを道具で採掘した場合の結果を調べます。アイテムスタックもブロックも変化しません。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.loaded_chunks.{ChunkBlockEntities}
+import calcite.mining.{Mining}
+
+fn hopper_positions(ctx: RegionCtx, world: World, x: i32, z: i32) -> List<BlockPos> ! AbiError {
+    let chunk = try ctx.chunk_at(world, x, z)
+    let bytes = try ctx.chunk_block_entities(chunk)
+    let snapshot = try ChunkBlockEntities.read(bytes)
+    return snapshot.positions(String("minecraft:hopper"))
+}
+
+pub fn preview_hopper(ctx: RegionCtx, world: World, x: i32, z: i32, stack: List<u8>) -> Mining? ! AbiError {
+    let hoppers = try hopper_positions(ctx, world, x, z)
+    if hoppers.is_empty() { return none }
+    let state = try ctx.block_get(world, hoppers[0])
+    return some(try Mining.preview(ctx, stack, state))
+}
+```
+
+`.entries` の各要素には `.pos`、`.kind`、`.pending()`、`.has_ticker()`、`.eligible()` があります。NBT が必要なときだけ `ctx.block_entity_nbt_read(world, pos)` を呼び出します。読み込み待ちのエントリは有効になってから NBT を読んでください。
+
 ## 選択範囲の反転と回転 {#mirror-and-rotate-a-selection}
 
 `blocks_transform(box, states, mirror, rotation)` は、`blocks_read` がボックスについて返したバイト列を受け取り、反転してから回転し、`blocks_write` に渡すバイト列を返します。階段やドアなどは、バニラの構造物と同じように、ボックスと一緒に向きが変わります。ブロックは変更しません。ブロックエンティティとエンティティはバイト列に含まれないので、チェストは空になります。

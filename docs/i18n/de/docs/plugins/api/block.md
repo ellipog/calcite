@@ -566,3 +566,21 @@ int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `state` | `u32` | Die Laufzeit-ID des Blockzustands, der ausprobiert wird. |
 
 Ergebnis: `u32`. Bits von `BlockCheck`.
+
+## chunk_block_entities
+
+Liest die Positionen und gespeicherten Typen der Blockentitäten eines vollständig geladenen Chunks aufsteigend nach Y, Z und X. Überspringt Einträge ohne Typ und Positionen außerhalb des Chunks. An derselben Position hat der aktuelle Eintrag Vorrang vor einem noch zu ladenden Eintrag. Lädt weder Chunks noch wartende Einträge nach. Ist der Chunk nicht mehr vollständig geladen, wird `not_found` zurückgegeben, bei mehr als 1048576 Byte `budget_exceeded`. Es gibt keine Teilliste.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_chunk_block_entities(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | Ein Chunk in dieser Region. |
+
+Ergebnis: `bytes`. Eine Zeile wie bei `world_loaded_chunks`, gefolgt von Datensätzen im Little-Endian-Format. Jeder enthält die Weltkoordinaten X, Y und Z als `i32`, Flags und Bytelänge als `u32` und anschließend den Typ in UTF-8. Flag 1 bedeutet, dass der Eintrag noch auf das Laden wartet, 2 steht für einen zugeordneten Ticker und 4 für einen Ticker, der die Prüfungen für Chunk, Weltgrenze und Quarantäne besteht.

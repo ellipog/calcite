@@ -1985,3 +1985,31 @@ Resultado del lanzamiento solicitado. Requiere `world_write`. Solo lo recibe la 
 | `emitted` | `i32` | no | Cantidad que apareció en el mundo tras aplicar los cambios. Es cero si se rechazó el lanzamiento. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La nueva entidad de objeto, solo si el lanzamiento tuvo éxito. Opcional. |
 | `reason` | `str` | no | `dropped` si se lanzó el objeto, `denied` si se rechazó el lanzamiento o `changed` si ya no se cumplen las condiciones previas. |
+
+## player_client_options_change
+
+Se dispara después de que el cliente de un jugador cambie sus ajustes en plena partida, como el idioma o la distancia de renderizado. El servidor ya usa los nuevos. Enviar otra vez los mismos no lo dispara. Los ajustes que llegan en el estado de configuración sustituyen a los anteriores sin este evento, como al entrar, tras una transferencia o cuando el servidor vuelve a configurar el cliente.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 124 | 1.177 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `before` | `nbt` | no | Los ajustes hasta ahora, con las mismas claves que `after`. |
+| `after` | `nbt` | no | Los ajustes actuales: `language` (cadena), `view_distance` (int, los chunks que pidió), `chat_visibility` (`full`, `system` o `hidden`), `chat_colors` (byte), `skin_parts` (int, un bit por parte: 1 capa, 2 chaqueta, 4 manga izquierda, 8 manga derecha, 16 pernera izquierda, 32 pernera derecha, 64 sombrero), `main_hand` (`left` o `right`), `text_filtering` (byte), `server_listing` (byte, si la lista de servidores puede mostrar el nombre del jugador) y `particles` (`all`, `decreased` o `minimal`). El idioma y los números son los que envió el cliente. |
+
+## mob_path_start
+
+Un mob está a punto de buscar una ruta hasta un bloque. Se ejecuta una vez por cada bloque al que podría ir, antes de la búsqueda. Cancela para quitar ese bloque. Si no queda ninguno, el mob no encuentra ruta. No se ejecuta con una ruta por la que un plugin manda al mob, ni mientras el mob sigue en su ruta. Un filtro selecciona el mob.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 125 | 1.177 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | El mob. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque al que iría. |

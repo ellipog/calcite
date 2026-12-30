@@ -261,6 +261,73 @@ Przy wysyłaniu z regionu lub instancji globalnej powodzenie oznacza dodanie dan
 
 Wywołanie sieciowe nie ma dostępu do świata. Aby zareagować w grze na odebrane dane, ustal nadawcę za pomocą `connection_player` i wyślij wiadomość do regionu gracza za pomocą `message_send` (zobacz [Zadania i wiadomości](tasks-and-messages.md)). Wiadomość zostanie wysłana tylko wtedy, gdy wywołanie się powiedzie. Region otrzyma ją w następnym punkcie synchronizacji. Do przesłania danych możesz użyć formatu NBT i kanału struktury `@message`, na przykład `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Przekazywanie wiadomości do odbiorców {#routing-messages-to-listeners}
+
+`Channels` z `calcite.channels` przekazuje każdą wiadomość ze stanu gry odbiorcom na jej kanale. Odbiorca to twój własny typ, np. enum, który implementuje `ChannelListener`. `listen` dodaje go do kanału i zwraca jego rejestrację, a `allow` pozwala wysyłać danym kanałem. Nazwy wymagają przestrzeni nazw i mogą mieć do 128 bajtów. Kanały, które serwer zachowuje dla siebie, powodują błąd `conflict`. W tym przykładzie każda wiadomość na `waypoints:share` jest potwierdzana klientowi i przekazywana do regionu gracza.
+
+```calx
+import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, MESSAGE_TARGET_PLAYER, NetCtx}
+import calcite.attrs.{plugin}
+import calcite.channels.{ChannelListener, ChannelMessage, Channels}
+import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload}
+
+@plugin(id: "waypoints", api: "1.150", name: "Waypoints", version: "0.1.0")
+pub struct Waypoints {
+    routes: Routes
+}
+
+pub struct Routes {}
+
+// The number the region gets its messages under.
+const SHARED: u32 = 1
+
+enum Listener {
+    Confirm
+    Forward
+}
+
+impl ChannelListener for Listener {
+    fn receive(self, ctx: NetCtx, channels: Channels<Listener>, message: ChannelMessage) ! AbiError {
+        match self {
+            Listener.Confirm => try channels.send(ctx, message.sender, "waypoints:received", []),
+            Listener.Forward => {
+                let player = try ctx.connection_player(message.sender)
+                try ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, SHARED, message.payload, 0)
+            },
+        }
+    }
+}
+
+fn routes() -> Channels<Listener> ! AbiError {
+    var channels = Channels<Listener>()
+    _ = try channels.listen("waypoints:share", Listener.Confirm)
+    _ = try channels.listen("waypoints:share", Listener.Forward)
+    try channels.allow("waypoints:received")
+    return channels
+}
+
+impl Part for Routes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try (try routes()).register(ctx)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE { return none }
+        let ctx = NetCtx { token: token }
+        let ok(input) = NetPayload.from_input(ctx, data) else return none
+        let ok(channels) = routes() else return none
+        return if channels.dispatch(ctx, input).is_empty() { none } else { some(0) }
+    }
+}
+```
+
+Tylko `register` otwiera kanały na serwerze i tylko podczas ładowania. Bierze te, które już wtedy istnieją, i otwiera je w stanie gry albo w innych stanach podanych w `states`. Odbiorcy i dozwolone kanały są w pamięci twojej wtyczki i nie pokazują niczego o innych wtyczkach. Odbiorca dodany później do innego kanału nie dostanie wiadomości. Nowe kanały lub stany wymagają restartu, bo [przeładowanie na działającym serwerze](reloading.md) nie może ich dodać.
+
+`dispatch` przechodzi przez odbiorców w kolejności dodania i dla każdego zwraca `none` albo jego błąd. Lista jest pusta, gdy nikt nie słucha na kanale. Błąd jednego odbiorcy nie zatrzymuje następnego. `send` zgłasza `denied` na kanale, na który nie zezwolono, i `bad_argument` powyżej 1 MiB. Potem serwer sprawdza wywołanie jak każde `custom_payload_send`.
+
+Wywołanie sieciowe zaczyna z pustą pamięcią, dlatego przykład za każdym razem tworzy kanały od nowa. Aby zapamiętać zmianę dla jednego klienta, zapisz ją przez `connection_state_write`. [Instancja live](live-instance.md) może zachować kanały i przechodzić przez `registrations()` dla danych, które otrzymuje. `remove(|r| r.channel == name)` usuwa odbiorców, a `revoke` robi to samo z kanałami do wysyłania. `is_valid` mówi, czy rejestracja nadal obowiązuje. Po ponownym dodaniu tego samego odbiorcy stara rejestracja pozostaje nieważna.
+
 ## Zadania konfiguracyjne {#configuration-tasks}
 
 Wywołanie `config_task_register(name)` rejestruje zadanie podczas ładowania wtyczki. Podczas logowania połączenie uruchamia wszystkie zadania w kolejności ich rejestracji po synchronizacji rejestrów i czeka na zakończenie każdego z nich.

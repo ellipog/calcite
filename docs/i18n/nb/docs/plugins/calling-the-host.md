@@ -185,6 +185,7 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | `player_sound_with`, `world_sound_with` | Legger til `SoundOptions` sist i det tilsvarende lydkallet. Tilgjengelig i `RegionCtx`, `ServerCtx` og `LiveCtx`. | `bad_argument` ved ugyldige flagg, ugyldig rekkevidde eller feil verdier i ubrukte felt. |
 | `permission_check_default` | `permission_check`, med kallerens standard for en node ingen plugin har registrert. Finnes også i region- og global-konteksten. | `bad_handle` når handlet ikke tilhører en spiller. `stale_handle` for en spiller serveren ikke kjenner. `bad_argument` for en standardverdi over 6. `denied` i tillatelsesleverandørens egen sjekk. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` og `level-name`. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
+| `server_play_settings` | Les gjeldende avstander, grenser og brytere. SDK-et gir bryterne som boolske verdier via `ServerSettings.read(ctx)`. | `wrong_phase` under innlasting. |
 | `network_servers` | Serverne i [nettverket](../guide/network.md) denne er med i, den selv medregnet, som en NBT-liste. `servers(ctx)` i SDK-en leser den. Tom for en server uten nettverk. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
 
 ## Lyder fra en bestemt posisjon {#positional-sounds}

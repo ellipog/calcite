@@ -220,6 +220,65 @@ Um plugin nativo também pode mudar a situação em sua [instância live](live-i
 
 Um teleporte dispara `"player_teleport"` com sua `cause`: um comando, uma pérola do Ender, uma fruta do coro, um portal ou um plugin.
 
+## Contadores e última morte {#counters-and-last-death}
+
+`player_counters(player)` lê de uma vez o que o servidor conta de um jogador. Um `CounterEdit` de `calcite.player_counters` muda isso. Os dois exigem a API 1.177.
+
+| Campo | O que conta | Pode mudar para |
+| --- | --- | --- |
+| `idle_ms` | Milissegundos desde que o jogador fez algo pela última vez, como `player-idle-timeout` conta. | 0, com `mark_active`. |
+| `attack_ticks`, `attack_period` | Ticks desde que a força do ataque recomeçou e ticks até um ataque completo na velocidade de ataque atual. `attack_strength(counters)` dá a parte que o próximo ataque terá, de 0 a 1. | 0 ticks, com `restart_attack`. |
+| `experience_cooldown` | Ticks até poder pegar outro orbe de experiência. | Um valor negativo impede a coleta até ser mudado. Volta a 0 ao renascer (também após os créditos do End), ao entrar e depois de um hot restart. |
+| `exhaustion` | Exaustão da fome. Acima de 4, o próximo tick tira 4 e gasta um ponto de saturação, ou de alimento quando ela acabar. | De 0 a 40. |
+| `food_timer` | Ticks até a próxima vez que a comida cure ou a fome cause dano. | Somente leitura. |
+| `warning_level`, `since_warning`, `warning_cooldown` | Avisos de emissores de sculk, ticks desde o último e ticks até o próximo poder contar. Depois de 12.000 ticks sem nenhum, o nível cai 1. | De 0 a 4 para o nível, 0 ou mais para os ticks. `warn` acrescenta um aviso como um emissor faz. |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{CounterEdit, attack_strength}
+
+// In `player_attack_entity`, a parry costs the attacker their attack strength and leaves them hungrier.
+pub fn parried(ctx: RegionCtx, attacker: Player) -> bool ! AbiError {
+    let now = try ctx.player_counters(attacker)
+    if attack_strength(now) < 0.9f32 { return false }
+    let tired = (now.exhaustion + 2.0f32).min(40.0f32)
+    try CounterEdit { restart_attack: true, exhaustion: some(tired) }.apply(ctx, attacker)
+    return true
+}
+```
+
+Chame `parried` em `"player_attack_entity"`, que dispara antes do golpe. Em `"entity_damage"`, o golpe já reiniciou a força do ataque, e `parried` retorna `false`. A mudança também é aplicada antes do golpe, então `restart_attack` enfraquece esse mesmo golpe.
+
+Uma mudança exige `world_write`. Se a chamada for bem-sucedida, o servidor a aplica inteira quando o evento ou o [passo](worlds-and-blocks.md#when-blocks-are-set) termina. Até lá, a mesma chamada e os handlers seguintes ainda leem os valores antigos, então, se dois deles somarem ao mesmo contador, só a última mudança vale. Uma mudança vazia ou com um valor fora do intervalo falha com `bad_argument`. Um jogador de outra região dá `out_of_region`, e um que saiu, ou que morreu e não está em nenhum mundo, dá `stale_handle`. O cliente não fica sabendo, e o indicador de ataque dele tem contagem própria. Sem o SDK, `player_counters_edit` recebe as mesmas mudanças como um registro com um bit para cada uma.
+
+`player_food_rates(player)` lê com que frequência a comida cura um jogador e a fome causa dano a ele. `player_set_food_rates(player, rates)` muda isso só para esse jogador.
+
+| Campo | Ticks entre | Normalmente |
+| --- | --- | --- |
+| `saturated_heal_period` | Curas com 20 de alimento enquanto houver saturação. | 10 |
+| `heal_period` | As outras curas, que exigem 18 de alimento ou mais. | 80 |
+| `starve_period` | Danos com 0 de alimento. | 80 |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{normal_food_rates}
+
+// Food heals someone resting at an inn twice as often, until they leave it.
+pub fn rest(ctx: RegionCtx, player: Player, resting: bool) ! AbiError {
+    var rates = normal_food_rates()
+    if resting { rates.heal_period = 40 }
+    try ctx.player_set_food_rates(player, rates)
+}
+```
+
+Mudar as frequências exige `world_write`. Se a chamada for bem-sucedida, as três mudam juntas quando o evento ou o passo termina. A mesma chamada e os handlers seguintes já leem as novas, então leia-as primeiro para mudar uma e manter as outras. Uma menor que 1 falha com `bad_argument` e não muda nada. O que `food_timer` já contou permanece, então um período mais curto pode terminar no próximo tick. Por mais curto que seja `starve_period`, a fome causa dano a um jogador no máximo a cada 10 ticks. A cura própria da dificuldade pacífica e a regra do jogo `natural_health_regeneration` funcionam como antes.
+
+As frequências permanecem quando o jogador muda de mundo, sai do End ou volta à configuração, e quando o plugin é desativado. Depois de uma morte, ao entrar e depois de um hot restart, o jogador volta a ter as normais, que `normal_food_rates()` fornece. Elas nunca são salvas.
+
+Para definir de novo as frequências ou um `experience_cooldown` negativo, use `"player_join"` e `"hot_restart_adopt"`. `"player_respawn"` dispara antes de o novo jogador existir, então o que você definir ali falha com `stale_handle` ou se perde. Em vez disso, agende ali uma [tarefa para o jogador](tasks-and-messages.md#tasks) com um `delay` de 1.
+
+`player_set_last_death(player, world, pos)` muda o lugar em `PlayerHistory` onde um jogador morreu pela última vez. Passe `none` e `BlockPos {}` para esquecê-lo. O cliente fica sabendo na próxima vez que o jogador entrar, renascer ou mudar de mundo, e a partir daí uma bússola de retomada aponta para lá. O mundo deve estar carregado e Y deve ir de -2048 a 2047. Exige `world_write`.
+
 ## Banimentos de jogadores {#player-bans}
 
 Estas exigem `moderation` e só rodam nos comandos e callbacks agendados da instância global (`wrong_phase` em outro lugar). Elas leem e alteram os mesmos banimentos que `/ban` e `/pardon`, pelo UUID, então o jogador pode estar offline.
@@ -329,6 +388,45 @@ A partir da API 1.112, um plugin com `world_write` pode dar a um jogador da sua 
 
 Use uma chave de até 128 bytes no espaço de nomes do plugin. Reutilizar a chave substitui a regra. Um jogador pode ter quatro regras ao mesmo tempo, somando as de todos os plugins. A quinta retorna `budget_exceeded`. Versões futuras podem permitir mais. `player_ally_rules(player)` retorna suas regras em um composto NBT no formato de rede, como `{"camp:visit": {team: "keepers"}}`, incluindo edições pendentes nesta chamada. Versões futuras podem acrescentar campos. `player_remove_ally_rule(player, key)` remove uma regra. Se a chamada falhar, as alterações serão descartadas. As regras expiram quando o jogador se desconecta, o plugin é desativado ou recarregado ou o servidor reinicia.
 
+## Ocultar jogadores e entidades {#hiding-players-and-entities}
+
+A partir da API 1.177, um plugin pode definir o que o cliente de um jogador mostra de outro jogador ou de uma entidade. Nada mais muda. Um jogador oculto ainda se move, colide, ataca e é atacado, e os comandos e seletores ainda o encontram.
+
+| Chamada | Efeito | Falha com |
+| --- | --- | --- |
+| `player_set_view(player, target, view)` | Define um `PlayerView` para o handle de um jogador ou de uma entidade. `hidden` não mostra nada, e um jogador também fica fora da lista Tab e da barra localizadora. `unlisted` só tira um jogador da lista Tab. `shown` encerra a visão deste plugin. Exige `virtual`. | `bad_argument` para o próprio jogador ou para `unlisted` com uma entidade. `out_of_region` se o jogador ou a entidade não estiver nesta região. `budget_exceeded` acima de 1024 alvos. |
+| `player_view(player, target)` | Lê a visão que o jogador recebe nos bits 0 a 7 e a deste plugin nos bits 8 a 15. Exige `virtual`. | `out_of_region`. `stale_handle`. |
+| `player_set_list_order(player, order)` | Coloca um jogador em uma posição na lista Tab de todos. Números maiores vêm primeiro e todos começam em 0. Exige `virtual`. | `bad_argument` abaixo de 0. `out_of_region`. |
+| `player_list_order(player)` | Lê essa posição. | `out_of_region`. `stale_handle`. |
+
+`calcite.visibility` encapsula essas chamadas. Esta função oculta alguém ou volta a mostrá-lo, e retorna se o espectador pode vê-lo agora:
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.visibility.{hide_player, show_player, view_of_player}
+
+pub fn toggle(ctx: RegionCtx, viewer: Player, other: Player) -> bool ! AbiError {
+    if (try view_of_player(ctx, viewer, other)).can_see() {
+        try hide_player(ctx, viewer, other)
+    } else {
+        try show_player(ctx, viewer, other)
+    }
+    return (try view_of_player(ctx, viewer, other)).can_see()
+}
+```
+
+Em `calcite.visibility`, `hide_player` e `show_player` mudam a visibilidade no mundo. `unlist_player` e `list_player` controlam a lista de jogadores separadamente. Com as duas restrições, `ours` vale `HiddenUnlisted` e o cliente vê `Hidden`. Ao voltar a aparecer no mundo, o jogador continua fora da lista.
+
+Cada plugin tem sua própria visão, e o jogador recebe a que menos mostra. Se você encerrar a sua, alguém continua oculto enquanto outro plugin o ocultar. Um objeto `HiddenPlayers` também conta e deixa um jogador fora da lista Tab seja qual for a visão. Uma leitura inclui o que a mesma chamada definiu.
+
+Ocultar prevalece sobre [mostrar algo uma única vez](virtual-objects.md#showing-something-once). Enquanto um jogador ou uma entidade está oculto, o equipamento, os efeitos, os eventos e as rachaduras que qualquer plugin mostrar dele não chegam ao espectador, e o cliente do espectador não pode agir sobre ele pelo ID. Quando volta a ser mostrado, o espectador o recebe como está naquele momento.
+
+O espectador precisa estar na região que faz a chamada, assim como uma entidade. Outro jogador pode estar em qualquer lugar. Para ocultar alguém de todos, faça isso para cada espectador a partir da região em que ele está.
+
+Uma visão termina quando o plugin para ou é recarregado, quando um dos dois jogadores sai ou quando a entidade some ou é descarregada. Uma reinicialização a quente também volta a mostrar todos. Quem entra aparece até um plugin ocultá-lo, então oculte-o de novo em `"player_join"`. O que o espectador monta continua à vista até ele descer.
+
+O que um jogador oculto diz no chat ainda chega, mas sem o perfil assinado. Seus sons, partículas, projéteis, mudanças em blocos e marcas em mapas compartilhados ainda podem ser notados. Não conte só com a ocultação para guardar um segredo.
+
 ## Títulos, alimento e livros {#titles-food-and-books}
 
 Estas exigem um manifesto da API 1.1 e funcionam com um jogador na região que faz a chamada.
@@ -414,5 +512,31 @@ A conta não muda, e uma camada é removida quando o jogador se desconecta ou o 
 `kit.player_head(ctx, player)` retorna uma cabeça de jogador com a skin que os outros veem, como o NBT de uma pilha de itens.
 
 Em uma [instância live](live-instance.md#players) essas chamadas funcionam para todos os jogadores, e `live_player` e outras agem na hora.
+
+## Texturas e cabeças {#textures-and-heads}
+
+`ProfileTextures`, de `calcite.profiles`, lê a skin, a capa e os élitros em uma lista de propriedades de perfil, como as de um `PlayerProfile`. Mude os campos e grave de volta com `write`. As outras propriedades ficam como estão. `read` falha com `bad_layout` se as texturas estiverem malformadas.
+
+Uma `Texture` é o hash que a identifica no servidor de texturas do jogo, de 40 a 64 dígitos hexadecimais minúsculos. `Texture.at` aceita o endereço completo e recusa qualquer outro servidor. Nada é baixado, então um hash sem textura passa despercebido.
+
+Uma assinatura só vale para as texturas com que veio. Depois de uma mudança, `write` cria uma propriedade sem assinatura nem horário. Os clientes passam a mostrar a skin padrão no jogador, enquanto cabeças não precisam de assinatura. As mesmas texturas deixam a propriedade como estava. O servidor repassa as assinaturas sem verificá-las, então ter uma não prova nada.
+
+`HeadProfile` é o perfil de uma cabeça de jogador. `of_item` o lê de uma pilha e `put_on` o define, também com o que um pacote de recursos acrescenta. Só com um nome ou um ID, o jogo procura o jogador. Assim se faz uma cabeça a partir de um hash:
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{new_item}
+import calcite.profiles.{HeadProfile, ProfileTextures, Skin, Texture}
+
+fn trophy(ctx: RegionCtx, hash: String) -> List<u8> ! AbiError {
+    var head = HeadProfile {}
+    ProfileTextures { skin: some(Skin { texture: try Texture.of(hash) }) }.write(mut head.properties)
+    var item = try new_item("player_head")
+    try head.put_on(mut item)
+    return try item.build(ctx)
+}
+```
+
+`text()` dá a cabeça para uma linha de texto, e `item_hover(ctx, item)` o `hover_event` que mostra uma pilha. `visible_skin(ctx, player)` lê como propriedade a skin que os outros veem, e `skin()` transforma uma propriedade nos bytes para `player_set_skin`.
 
 Referência (em inglês): [player](../../../../../docs/plugins/api/player.md).

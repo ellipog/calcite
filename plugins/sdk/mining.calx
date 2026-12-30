@@ -1,0 +1,93 @@
+/// Check how a tool will mine a block without starting to dig or changing the item.
+module mining
+
+import abi
+import block_data.{BlockData}
+import calcite.{AbiError, BlockPos, LiveCtx, MiningPreview, Player, STATUS_BAD_LAYOUT}
+import items.{ItemEdit}
+import kit.{Ctx, checked}
+
+/// A snapshot of the rules used to dig one block in survival.
+pub struct Mining {
+    /// The effective state. A live block can count as another state.
+    pub state: u32
+    /// The tool's speed before any player modifiers.
+    pub base_speed: f32
+    /// The speed with player modifiers.
+    pub speed: f32
+    /// The fraction of the block that one tick would break, at most one.
+    pub progress: f32
+    /// The tool's configured wear, including zero. Absent without a tool component.
+    pub damage_per_block: i32?
+    /// Whether the block requires the right tool to qualify for drops.
+    pub needs_tool: bool
+    /// What the tool says, even on a block that doesn't require a tool.
+    pub correct_for_drops: bool
+    /// Whether the tool allows breaking blocks in creative.
+    pub creative: bool
+}
+
+impl Mining {
+    /// Test a saved stack on dry ground without other equipment or effects. Pass an empty
+    /// list for a bare hand. The state must be registered and loading must have finished.
+    pub fn preview<C: Ctx>(ctx: C, stack: List<u8>, state: u32) -> Mining ! AbiError {
+        var bytes = List<u8>()
+        _ = try checked(abi.item_tool_preview(ctx.token_of(), stack, state, mut bytes))
+        let answer = MiningPreview.decode(bytes) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return try from_preview(answer)
+    }
+
+    /// Include the editor's pending changes without saving them to an inventory.
+    pub fn tool<C: Ctx>(ctx: C, tool: ItemEdit, block: BlockData) -> Mining ! AbiError {
+        return try Mining.preview(ctx, try tool.build(ctx), block.id())
+    }
+
+    /// Check the selected item, equipment, effects and surroundings of a player. The block
+    /// must already be loaded in that player's world. The call does not check reach or claims.
+    pub fn live(ctx: LiveCtx, player: Player, pos: BlockPos) -> Mining ! AbiError {
+        return try from_preview(try ctx.live_player_mining(player, pos.x, pos.y, pos.z))
+    }
+
+    /// Whether the tool requirement is satisfied. A loot table can still give nothing.
+    pub fn harvestable(self) -> bool {
+        return not self.needs_tool or self.correct_for_drops
+    }
+}
+
+fn from_preview(row: MiningPreview) -> Mining ! AbiError {
+    if row.needs_tool > 1 or row.correct_for_drops > 1 or row.creative > 1 or row.damage_per_block < -1 {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    if not row.base_speed.is_finite() or not row.speed.is_finite() or not row.progress.is_finite() {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    if row.progress < 0.0f32 or row.progress > 1.0f32 {
+        fail AbiError { code: STATUS_BAD_LAYOUT }
+    }
+    return Mining {
+        state: row.state, base_speed: row.base_speed, speed: row.speed, progress: row.progress,
+        damage_per_block: if row.damage_per_block == -1 { none } else { some(row.damage_per_block) },
+        needs_tool: row.needs_tool == 1, correct_for_drops: row.correct_for_drops == 1, creative: row.creative == 1,
+    }
+}
+
+@test
+fn harvest_depends_on_both_the_block_and_the_tool() {
+    for need in 0u32..2u32 {
+        for correct in 0u32..2u32 {
+            let view = from_preview(MiningPreview { damage_per_block: -1, needs_tool: need, correct_for_drops: correct })!
+            assert(view.damage_per_block == none)
+            assert(view.harvestable() == (need == 0 or correct == 1))
+        }
+    }
+}
+
+@test
+fn free_use_is_distinct_from_no_tool() {
+    let ok(view) = from_preview(MiningPreview { damage_per_block: 0, creative: 1 }) else panic("zero wear")
+    assert(view.creative and view.damage_per_block == some(0))
+    for row in [MiningPreview { damage_per_block: -2 }, MiningPreview { needs_tool: 2 }, MiningPreview { creative: 2 }, MiningPreview { progress: 1.01f32 }] {
+        let err(e) = from_preview(row) else panic("bad preview")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+}

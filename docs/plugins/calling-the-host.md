@@ -185,6 +185,7 @@ A call sees its own changes at once: players and entities where it moved them, b
 | `player_sound_with`, `world_sound_with` | Append `SoundOptions` to the corresponding sound call. Available in `RegionCtx`, `ServerCtx` and `LiveCtx`. | `bad_argument` for invalid flags, range or unused fields. |
 | `permission_check_default` | `permission_check`, with the caller's default for a node no plugin registered. Also in the region and global scopes. | `bad_handle` for a handle that isn't a player's. `stale_handle` for a player the server doesn't know. `bad_argument` for a default above 6. `denied` inside a permissions provider's own check. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` and `level-name`. Also in the region and global scopes. | `wrong_phase` during the load. |
+| `server_play_settings` | Read the current distances, limits and switches. The SDK exposes the switches as booleans through `ServerSettings.read(ctx)`. | `wrong_phase` during the load. |
 | `network_servers` | The servers of the [network](../guide/network.md) this one is in, itself among them, as an NBT list. The SDK's `servers(ctx)` reads it. Empty for a server that isn't in one. Also in the region and global scopes. | `wrong_phase` during the load. |
 
 ## Positional sounds

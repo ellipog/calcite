@@ -185,6 +185,7 @@ Una llamada ve sus propios cambios al momento: los jugadores y entidades donde l
 | `player_sound_with`, `world_sound_with` | Añaden `SoundOptions` al final de la llamada de sonido correspondiente. Disponibles en `RegionCtx`, `ServerCtx` y `LiveCtx`. | `bad_argument` si los indicadores, el alcance o los campos sin usar tienen valores no válidos. |
 | `permission_check_default` | `permission_check`, con el valor por defecto de quien llama para un nodo que ningún plugin registró. También en los ámbitos de región y global. | `bad_handle` para un handle que no es de un jugador. `stale_handle` para un jugador que el servidor no conoce. `bad_argument` para un valor predeterminado mayor que 6. `denied` dentro de la propia comprobación de un proveedor de permisos. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` y `level-name`. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
+| `server_play_settings` | Lee las distancias, los límites y las opciones actuales. El SDK ofrece las opciones como valores booleanos mediante `ServerSettings.read(ctx)`. | `wrong_phase` durante la carga. |
 | `network_servers` | Los servidores de la [red](../guide/network.md) a la que pertenece este, incluido él mismo, como una lista NBT. La lee `servers(ctx)` del SDK. Vacía para un servidor que no está en ninguna. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
 
 ## Sonidos posicionales {#positional-sounds}

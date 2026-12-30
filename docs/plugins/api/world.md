@@ -921,3 +921,61 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | An optional NBT compound of up to 1024 bytes. Accepts `Health`, `Age` and `PickupDelay` as shorts and `Owner` and `Thrower` as UUIDs. The pickup delay defaults to ten ticks. |
 
 Result: [`handle:entity`](README.md#handles). The reserved entity. A later refusal can leave this handle stale.
+
+## world_loaded_chunks
+
+Lists the world's full chunks in ascending Z then X order. Never loads chunks. Returns `budget_exceeded` above 65536 chunks, without a partial list.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_loaded_chunks(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: `bytes`. Little-endian rows of 20 bytes. Each has chunk X and Z as `i32`, flags as `u32` and inhabited ticks as `i64`. Flag 1 means full, 2 blocks tick, 4 entities tick, 8 paused, 16 entities ready, 32 forced and 64 may have block entities.
+
+## loaded_chunks_in
+
+Lists full chunks within an inclusive rectangle in ascending Z then X order. Checks ownership of the whole rectangle and loads nothing. Returns `bad_argument` for reversed corners or more than 1024 chunks.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.177 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_loaded_chunks_in(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+| `min_x` | `i32` | Least chunk X. |
+| `min_z` | `i32` | Least chunk Z. |
+| `max_x` | `i32` | Greatest chunk X. |
+| `max_z` | `i32` | Greatest chunk Z. |
+
+Result: `bytes`. Rows as in `world_loaded_chunks`.
+
+## world_loaded_counts
+
+Counts full chunks and their block entities without loading chunks or promoting waiting entries. Returns `budget_exceeded` above 65536 chunks or 262144 block entities. For frequent checks, read just the chunks you need.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.177 | server | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_loaded_counts(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: [`layout:LoadedChunkCounts`](types.md#loadedchunkcounts). The counts at this call.

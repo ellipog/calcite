@@ -533,3 +533,82 @@ int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, s
 | `state` | `u32` | 堆肥桶的方块状态。在原版中，空堆肥桶总能得到第一层。 |
 
 结果： `f64`. 概率。堆肥桶接受但永远不会增加层数的物品也是 0。
+
+## item_tool_preview
+
+用已注册的方块状态测试物品堆。模拟一名站在干燥地面上的新玩家，主手只拿着这堆物品。加载期间返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.177 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_tool_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `stack` | `bytes` | 物品堆的 NBT，最多 262144 字节。空字节序列表示空手。 |
+| `state` | `u32` | 方块状态 ID。 |
+
+结果： [`layout:MiningPreview`](types.md#miningpreview). 工具规则和挖掘速度。
+
+## enchantment_details
+
+读取附魔的当前规则，以及在指定等级下显示的名称。加载期间返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.177 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_enchantment_details(uint64_t ctx, uint64_t enchantment, int32_t level, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | 要检查的附魔。 |
+| `level` | `i32` | 用于显示的等级，范围为 1 到 255。不会改变最高等级。 |
+
+结果： `bytes`. NBT 复合标签，包含 `id`、`weight`、`max_level`、`min_cost`、`max_cost`、`anvil_cost`、`slots`、`supported_items`、`primary_items`（可选）、`exclusive_set`、`tags`、`description`（可选）和 `display_name`。各集合包含解析标签和插件物品后得到的名称。
+
+## item_enchanting_offers
+
+预览附魔台的全部三个按钮，不改变物品或玩家的种子。加载期间返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.177 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_enchanting_offers(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t seed, int32_t shelves, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `stack` | `bytes` | 以物品堆 NBT 表示的单个物品。 |
+| `seed` | `i32` | 有符号的附魔种子。 |
+| `shelves` | `i32` | 能影响附魔台的书架数量，范围为 0 到 32。只有前 15 个会增加花费。 |
+
+结果： `bytes`. 依按钮顺序排列的三个 NBT 复合标签。每个都包含 `required_level` 和按选取顺序排列的 `picks`。选中了附魔的选项还包含 `clue`、`clue_level`，附魔后的物品堆则存放在 `result` 中。
+
+## item_enchantment_pool
+
+按当前规则从有序列表中选择附魔。加载期间返回 `wrong_phase`，附魔不存在时返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.177 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_enchantment_pool(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* pool_ptr, size_t pool_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `stack` | `bytes` | 以 NBT 表示的非空物品堆，包含对 `enchantable` 的修改。 |
+| `cost` | `i32` | 随机调整前的花费，范围为 1 到 238609311。 |
+| `seed` | `i64` | 用于新建传统随机数源的种子。 |
+| `pool` | `bytes` | NBT 列表，最多包含 1024 个互不重复的附魔名称。列表为空时不会选中任何附魔。 |
+
+结果： `bytes`. 按选取顺序排列的 NBT 列表。每个复合标签都包含字符串类型的 `id` 和 Int 类型的 `level`。

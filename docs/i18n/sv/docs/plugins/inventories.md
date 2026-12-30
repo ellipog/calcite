@@ -129,6 +129,35 @@ Bind en stapel med `edit.bind_to(ctx, owner)`, där `owner` är spelarens UUID. 
 
 Ägaren kan flytta föremålet och bära det som utrustning men kan inte kasta det eller lägga det i en kista. Ett bundet block kan inte placeras. En bunden båt, gruvvagn, ett rustningsställ eller en tavla kan det, och blir ett vanligt föremål när det förstörs. Ägaren behåller det vid dödsfall även med försvinnandets förbannelse. Begränsningen gäller också påsar och lådor som innehåller föremålet. Trattar kan inte flytta det. Föremålet kan fortfarande slitas eller förbrukas. Operatörer och insticksprogram med skrivåtkomst kan ersätta eller ta bort det.
 
+### Prova ett gruvverktyg {#previewing-a-mining-tool}
+
+Prova en annan hastighet för att bryta sten med en kopia av stapeln. Den nya regeln anger bara `speed`. Den första regeln som matchar och anger `correct_for_drops` avgör fortfarande om verktyget är rätt. Om stapeln saknar verktygskomponent returnerar `preview_stone` värdet `none`. Inventariet lämnas oförändrat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_data.{BlockData}
+import calcite.items.{ToolRule, edit_item}
+import calcite.mining.{Mining}
+
+pub fn preview_stone(ctx: RegionCtx, stack: List<u8>) -> Mining? ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var tool = try item.current_tool(ctx) else return none
+    try tool.insert_rule(0, ToolRule { blocks: [String("stone")], speed: some(9.0f32) })
+    _ = try item.edit_tool(ctx, tool)
+    let stone = try BlockData.parse(ctx, "minecraft:stone")
+    return some(try Mining.tool(ctx, item, stone))
+}
+```
+
+`edit_tool` kontrollerar hela stapeln innan kopian ändras. `Mining.preview(ctx, stack, state)` utgår från en ny spelare på torr mark. Skicka en tom byteföljd för att prova med tom hand. `Mining.live(ctx, player, pos)` använder det valda föremålet i spelarens värld och returnerar `not_found` om chunken inte är helt inläst.
+
+| SDK | ABI |
+|---|---|
+| `Mining.preview` | `item_tool_preview` |
+| `Mining.live` | `live_player_mining` |
+
+Jämför `base_speed` med `speed` efter att spelarens modifierare har tillämpats. `progress` anger hur stor del av blocket som bryts under ett tick i överlevnadsläge. `harvestable()` kontrollerar bara verktygskravet. Det är ingen garanti för att blocket släpper föremål.
+
 ### Verktygstips och modelldata {#tooltips-and-model-data}
 
 Exemplet döljer förtrollningarna i verktygstipset och ersätter `strings` med en lista som bara innehåller `reward`. Resurspaketet måste använda värdet för att föremålets utseende ska ändras. `mark_reward` returnerar en separat stack utan att ändra inventariet.

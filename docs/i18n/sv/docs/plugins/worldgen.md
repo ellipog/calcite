@@ -126,6 +126,53 @@ Fönstren delar inga ändringar, så det som korsar ett fönsters kant kan bli a
 
 [Kartor över världar och generatorer](../guide/maps.md) visar hur du ritar det en generator gör utan en server, och hur du kontrollerar att den gör samma chunkar varje gång.
 
+## Brus {#noise}
+
+`calcite.noise` skapar mjuka, slumpmässiga former för kullar, grottor och malmådror. Den här generatorn bygger stenkullar av fyra lager simplexbrus:
+
+```calx
+import calcite.{AbiError, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.noise.{Scale, Simplex}
+
+@plugin(id: "hills")
+pub struct Hills {
+    terrain: Terrain
+}
+
+// Vanilla's runtime block-state ID for stone.
+const STONE: u32 = 1
+
+// Hills up to 30 blocks above or below Y 64.
+@override("worldgen", target: "minecraft:overworld", replace: true)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    var hills = try Simplex.octaves(try ctx.worldgen_raw_seed(), 4)
+    hills.scale = Scale.all(1.0 / 200.0)
+    var heights = List<i32>()
+    for i in 0..256 {
+        let x = f64(stage.chunk_x * 16 + i % 16)
+        let z = f64(stage.chunk_z * 16 + i / 16)
+        let hill = hills.at2(x, z, frequency: 2.0, amplitude: 0.5, normalized: true)
+        heights.push(i32.saturate(64.0 + 30.0 * hill))
+    }
+    for y in stage.min_y / 16..6 {
+        var section = try ctx.worldgen_section_read(y)
+        for i in 0usize..4096 {
+            if y * 16 + i32.wrap(i / 256) < heights[i % 256] { section.states[i] = STONE }
+        }
+        try ctx.worldgen_section_write(y, section)
+    }
+    return []
+}
+```
+
+Det finns två sorter. Simplexbrus ger tätare och brantare former, Perlinbrus bredare och mjukare. Värdena går från -1 till 1, men Perlinbrus kan gå 0,04 utanför i varje ände. `Simplex.seeded(seed)` och `Perlin.seeded(seed)` är ett enda fält var. `at1` till `at3` läser värdet i en punkt med en till tre koordinater, och simplexbrus har även `at4`.
+
+`octaves` lägger upp till 1024 olika fält ovanpå varandra och ger `bad_argument` för fler. Det första räknas fullt ut. Vart och ett av de följande har `frequency` gånger frekvensen och `amplitude` gånger vikten hos det föregående. `normalized` delar summan med vikterna, så att den håller sig inom området för ett enda fält. Utan det valet kan fyra lager med `amplitude: 0.5` nå 1,875 gånger det området. `scale` multipliceras med koordinaterna, var och en med sitt eget tal. Med 1/200 ligger de största kullarna ungefär 200 block från varandra. Håll de skalade koordinaterna inom två miljarder från 0, även i det sista lagret, för längre ut kan värdena bli enorma.
+
+Samma frö och koordinater ger samma värde i alla chunkar, och serverns slumptal används inte. Utgå från `worldgen_raw_seed()`, eftersom `worldgen_seed()` varierar mellan chunkar och skulle bryta terrängen vid varje chunkkant. Använd ett eget frö för varje form, till exempel `seed.wrapping_add(1)` för grottor. `unseeded()` är ett fast fält som inte behöver något frö. En stapel kan också innehålla samma fält flera gånger, som i `Octaves<Perlin> { layers: [one; 4] }`, eller en egen typ som implementerar `Noise`. Använd [`worldgen_density`](#calls) för bruset i vanillas egen terräng.
+
 ## Arbetarcache {#worker-cache}
 
 Välj `init` (3) med `provider_claim_ops(claim, 9)` vid laddningen, eller `init` och `shutdown` (4) med masken `25`. Bara chunkanspråk stöder detta; spawn och lokalisering är oförändrade. `init` får rå seed, minsta Y, höjd och världens id. Returnera upp till 64 KiB med `invocation_output`. Chunksteg läser de bytena efter åtgärdens id i `invocation_input`. Värden håller bytena oföränderliga för det anspråket i varje arbetarkopia.

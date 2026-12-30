@@ -261,6 +261,73 @@ Desde una región o la instancia global, el éxito significa que el payload est�
 
 Una llamada de red no puede tocar el mundo. Para actuar en el juego a partir de un payload, el manejador obtiene quién lo envió con `connection_player` y manda un mensaje a la región de ese jugador con `message_send` (consulta [Tareas y mensajes](tasks-and-messages.md)). El mensaje solo sale si la llamada termina con éxito, y la región lo recibe en la siguiente barrera. El NBT y el canal de una struct `@message` sirven como payload: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Repartir mensajes entre oyentes {#routing-messages-to-listeners}
+
+`Channels`, de `calcite.channels`, pasa cada mensaje del juego a los oyentes de su canal. Un oyente es un tipo tuyo, como un enum, que implementa `ChannelListener`. `listen` pone uno en un canal y devuelve su registro, y `allow` te deja enviar por un canal. Los nombres necesitan su espacio de nombres y pueden tener hasta 128 bytes. Los canales que el servidor se reserva dan `conflict`. Aquí cada mensaje de `waypoints:share` se confirma al cliente y se reenvía a la región del jugador.
+
+```calx
+import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, MESSAGE_TARGET_PLAYER, NetCtx}
+import calcite.attrs.{plugin}
+import calcite.channels.{ChannelListener, ChannelMessage, Channels}
+import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload}
+
+@plugin(id: "waypoints", api: "1.150", name: "Waypoints", version: "0.1.0")
+pub struct Waypoints {
+    routes: Routes
+}
+
+pub struct Routes {}
+
+// The number the region gets its messages under.
+const SHARED: u32 = 1
+
+enum Listener {
+    Confirm
+    Forward
+}
+
+impl ChannelListener for Listener {
+    fn receive(self, ctx: NetCtx, channels: Channels<Listener>, message: ChannelMessage) ! AbiError {
+        match self {
+            Listener.Confirm => try channels.send(ctx, message.sender, "waypoints:received", []),
+            Listener.Forward => {
+                let player = try ctx.connection_player(message.sender)
+                try ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, SHARED, message.payload, 0)
+            },
+        }
+    }
+}
+
+fn routes() -> Channels<Listener> ! AbiError {
+    var channels = Channels<Listener>()
+    _ = try channels.listen("waypoints:share", Listener.Confirm)
+    _ = try channels.listen("waypoints:share", Listener.Forward)
+    try channels.allow("waypoints:received")
+    return channels
+}
+
+impl Part for Routes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try (try routes()).register(ctx)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE { return none }
+        let ctx = NetCtx { token: token }
+        let ok(input) = NetPayload.from_input(ctx, data) else return none
+        let ok(channels) = routes() else return none
+        return if channels.dispatch(ctx, input).is_empty() { none } else { some(0) }
+    }
+}
+```
+
+Solo `register` abre canales en el servidor, y solo durante la carga. Toma los que haya en ese momento, para el juego si no indicas otros `states`. Los oyentes y los canales permitidos están en la memoria de tu plugin y no muestran nada de otros plugins. Un oyente puesto más tarde en otro canal no recibe mensajes. Los canales o estados nuevos necesitan un reinicio, porque una [recarga en vivo](reloading.md) no puede añadirlos.
+
+`dispatch` recorre los oyentes en el orden en que se añadieron y devuelve `none` o el error de cada uno. La lista está vacía si nadie escucha en el canal. Si un oyente falla, el siguiente recibe el mensaje igualmente. `send` falla con `denied` en un canal que no has permitido y con `bad_argument` por encima de 1 MiB. Después, el servidor lo comprueba como cualquier `custom_payload_send`.
+
+Una llamada de red empieza con la memoria vacía, así que el ejemplo vuelve a crear los canales cada vez. Para recordar un cambio de un cliente, guárdalo con `connection_state_write`. Una [instancia live](live-instance.md) puede conservar los canales y recorrer `registrations()` con los payloads que recibe. `remove(|r| r.channel == name)` quita oyentes, y `revoke` hace lo mismo con los canales de envío. `is_valid` dice si un registro sigue vigente. Si añades otra vez el mismo oyente, el registro antiguo sigue sin ser válido.
+
 ## Tareas de configuración {#configuration-tasks}
 
 `config_task_register(name)` registra una tarea al cargar. Al iniciar sesión, la conexión ejecuta todas las tareas en orden de registro tras sincronizar los registros y espera a que termine cada una.

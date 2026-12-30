@@ -291,3 +291,17 @@ int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 结果： `bytes`. 一个未命名的 NBT 复合标签。字符串 `channel` 和 `game_version`，int 值 `protocol`，long 值 `api_major` 和 `api_minor`，以及可选字符串 `tag`、`commit`、`commit_time` 和 `base_time`。`channel` 为 `release`、`nightly`、`maintenance`、`custom` 或 `dev`，以后的版本可能增加新的值。`tag` 是 `v1.1.0` 这样的发布标签，`commit` 是完整的提交哈希，时间为 UTC，例如 `2026-12-25T03:27:28Z`。
+
+## server_play_settings
+
+读取本次调用开始时生效的游戏设置。服务器信息尚不可用时返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_play_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： [`layout:ServerPlaySettings`](types.md#serverplaysettings). 距离、限制和开关。不返回地址或文件路径。

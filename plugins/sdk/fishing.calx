@@ -1,0 +1,301 @@
+/// One cast of a fishing rod: whose it is, what's on the hook, how long until a fish comes and what
+/// later waits are drawn from. Any plugin can read the casts in its region. A live plugin can also
+/// change the countdown and the draws.
+module fishing
+
+import block_data.{BlockCtx}
+import calcite.{
+    AbiError, Entity, FISHING_HOOK_STATE_BOBBING, FISHING_HOOK_STATE_FLYING, FISHING_HOOK_STATE_HOOKED,
+    FISHING_HOOK_TIMER_APPROACH, FISHING_HOOK_TIMER_BITE, FISHING_HOOK_TIMER_NONE, FISHING_HOOK_TIMER_WAIT,
+    FishingHook, LiveCtx, LiveHookEdit, Player, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, Uuid,
+}
+
+pub enum CastState {
+    Flying
+    /// On an entity.
+    Hooked
+    Bobbing
+    /// A state a later server added, by its number.
+    Other(u32)
+}
+
+/// The countdown a bobbing hook is on, with the ticks left. It stands still out of water.
+pub enum CastTimer {
+    /// Until a fish starts approaching.
+    Wait(i32)
+    /// Until the approaching fish bites.
+    Approach(i32)
+    /// Until the fish gets away. The angler can reel it in meanwhile.
+    Bite(i32)
+}
+
+/// A snapshot. Read the cast again to see what has changed.
+pub struct Cast {
+    pub hook: Entity
+    pub state: CastState
+    /// The angler's UUID, kept while they're offline or in another world.
+    pub angler: Uuid? = none
+    /// Whether an entity is on the hook, even one that has just gone.
+    pub attached: bool
+    /// That entity, unless it's gone or in another region.
+    pub caught: Entity? = none
+    /// Absent when none runs. A bobbing hook then gets its next wait on its next turn in water.
+    pub timer: CastTimer? = none
+    /// The three counters as stored. One that isn't running can be zero or negative.
+    pub wait: i32
+    pub approach: i32
+    pub bite: i32
+    /// Whether clients see the bobber pulled under.
+    pub biting: bool
+    /// Whether a catch now counts as from open water, which treasure needs. The game tests the water
+    /// only while a fish approaches or bites, and one failed test holds until that fish is gone.
+    pub open_water: bool
+    /// Ticks lately spent out of water, up to 10.
+    pub out_of_water: i32
+    /// The rod's luck bonus when it was cast.
+    pub luck: i32
+    /// Ticks the rod takes off each wait, from when it was cast.
+    pub lure: i32
+    /// The way to an approaching fish, in degrees that can pass 360 either way. It's a tenth of
+    /// `approach` in blocks from the hook, times the sine along X and the cosine along Z.
+    pub fish_angle: f32
+    /// The shortest and longest wait the next one is drawn from, in ticks before Lure.
+    pub wait_range: (i32, i32)
+    /// The shortest and longest approach the next one is drawn from, in ticks.
+    pub approach_range: (i32, i32)
+    /// The angles the next fish can start from, in degrees. 0 is south and 90 is east.
+    pub angle_range: (f32, f32)
+    /// Whether the rod's Lure shortens waits.
+    pub lure_counts: bool
+    /// Whether rain speeds a fish up.
+    pub rain_counts: bool
+    /// Whether a roof slows it down.
+    pub sky_counts: bool
+}
+
+impl Cast {
+    /// Read a hook in this region, or any loaded one with `whole_world`.
+    pub fn read<C: BlockCtx>(ctx: C, hook: Entity) -> Cast ! AbiError {
+        return snapshot(hook, try ctx.blocks_ctx().entity_fishing_hook(hook))
+    }
+
+    /// Read a hook in a live call, with the live changes made before.
+    pub fn live(ctx: LiveCtx, hook: Entity) -> Cast ! AbiError {
+        return snapshot(hook, try ctx.live_hook_state(hook))
+    }
+
+    /// The player's own cast, or none without a line out in their world.
+    pub fn of(ctx: LiveCtx, player: Player) -> Cast? ! AbiError {
+        let hook = match ctx.live_player_hook(player) {
+            ok(v) => v,
+            err(e) => {
+                if e.code == STATUS_NOT_FOUND { return none }
+                fail e
+            },
+        }
+        return some(try Self.live(ctx, hook))
+    }
+
+    /// Leave this many ticks on the countdown in this snapshot. Returns false if it has that many.
+    /// Fails with `conflict` if the countdown has gone on since, and with `bad_argument` if none
+    /// ran. A wait takes any number from 1, an approach 1 to 80 and a bite no more than it has.
+    pub fn retime(self, ctx: LiveCtx, ticks: i32) -> bool ! AbiError {
+        let (timer, left) = self.running()
+        return try ctx.live_hook_timer_set(self.hook, timer, left, ticks)
+    }
+
+    /// End the approach or bite and draw a new wait from the cast's range. Fails with `conflict` if
+    /// the countdown in this snapshot has gone on since, or the hook isn't bobbing.
+    pub fn restart(self, ctx: LiveCtx) ! AbiError {
+        let (timer, left) = self.running()
+        try ctx.live_hook_restart(self.hook, timer, left)
+    }
+
+    // The countdown as the calls that change it name it.
+    fn running(self) -> (u32, i32) {
+        let timer = self.timer else return (FISHING_HOOK_TIMER_NONE, 0)
+        return match timer {
+            CastTimer.Wait(left) => (FISHING_HOOK_TIMER_WAIT, left),
+            CastTimer.Approach(left) => (FISHING_HOOK_TIMER_APPROACH, left),
+            CastTimer.Bite(left) => (FISHING_HOOK_TIMER_BITE, left),
+        }
+    }
+}
+
+/// What a cast draws its later waits and approaches from. Choose at least one. The others stay as
+/// they are. A new cast starts with the game's own.
+pub struct CastEdit {
+    /// The shortest and longest wait, in ticks before Lure, at least 1. The game's own is 100 to 600.
+    pub wait: (i32, i32)? = none
+    /// The shortest and longest approach, from 1 to 80 ticks. The game's own is 20 to 80.
+    pub approach: (i32, i32)? = none
+    /// The angles a fish can start from, from -360 to 360 degrees. The game's own is 0 to 360.
+    pub angle: (f32, f32)? = none
+    /// Whether the rod's Lure shortens waits. The longest wait must then be more than `Cast.lure`.
+    pub lure: bool? = none
+    /// Whether rain speeds a fish up.
+    pub rain: bool? = none
+    /// Whether a roof slows it down.
+    pub sky: bool? = none
+}
+
+impl CastEdit {
+    /// Applies the whole edit or nothing, for as long as this line is out. Returns true if the cast
+    /// changed. The countdown it's on goes on. `Cast.restart` draws from the new range at once.
+    pub fn apply(self, ctx: LiveCtx, hook: Entity) -> bool ! AbiError {
+        return try ctx.live_hook_edit(hook, try self.patch())
+    }
+
+    fn patch(self) -> LiveHookEdit ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+        var out = LiveHookEdit {}
+        if let (least, most) = self.wait {
+            if least < 1 or least > most { fail bad }
+            out.wait_min = least
+            out.wait_max = most
+            out.fields |= 1
+        }
+        if let (least, most) = self.approach {
+            if least < 1 or least > most or most > 80 { fail bad }
+            out.approach_min = least
+            out.approach_max = most
+            out.fields |= 2
+        }
+        if let (first, last) = self.angle {
+            if not (first >= -360.0f32 and first <= last and last <= 360.0f32) { fail bad }
+            out.angle_min = first
+            out.angle_max = last
+            out.fields |= 4
+        }
+        for (counts, bit) in [(self.lure, 8u32), (self.rain, 32u32), (self.sky, 128u32)] {
+            if let on = counts { out.fields |= if on { bit * 3 } else { bit } }
+        }
+        if out.fields == 0 { fail bad }
+        return out
+    }
+}
+
+fn snapshot(hook: Entity, raw: FishingHook) -> Cast {
+    let state = match raw.state {
+        FISHING_HOOK_STATE_FLYING => CastState.Flying,
+        FISHING_HOOK_STATE_HOOKED => CastState.Hooked,
+        FISHING_HOOK_STATE_BOBBING => CastState.Bobbing,
+        n => CastState.Other(n),
+    }
+    var cast = Cast {
+        hook, state, attached: raw.flags & 2 != 0, wait: raw.wait, approach: raw.approach, bite: raw.bite,
+        biting: raw.flags & 4 != 0, open_water: raw.flags & 8 != 0, out_of_water: raw.out_of_water,
+        luck: raw.luck, lure: raw.lure, fish_angle: raw.fish_angle,
+        wait_range: (raw.wait_min, raw.wait_max), approach_range: (raw.approach_min, raw.approach_max),
+        angle_range: (raw.angle_min, raw.angle_max), lure_counts: raw.flags & 16 != 0,
+        rain_counts: raw.flags & 32 != 0, sky_counts: raw.flags & 64 != 0,
+    }
+    if raw.flags & 1 != 0 { cast.angler = some(Uuid { most: raw.owner_most, least: raw.owner_least }) }
+    if raw.caught != 0 { cast.caught = some(Entity { raw: raw.caught }) }
+    cast.timer = match raw.timer {
+        FISHING_HOOK_TIMER_WAIT => some(CastTimer.Wait(raw.wait)),
+        FISHING_HOOK_TIMER_APPROACH => some(CastTimer.Approach(raw.approach)),
+        FISHING_HOOK_TIMER_BITE => some(CastTimer.Bite(raw.bite)),
+        _ => none,
+    }
+    return cast
+}
+
+@test
+fn cast_flags_and_angler() {
+    let hook = Entity { raw: 77 }
+    for bits in 0..128 {
+        let cast = snapshot(hook, FishingHook { state: 2, flags: u32.wrap(bits) })
+        assert(cast.hook.raw == 77 and cast.state == CastState.Bobbing)
+        // An angler whose UUID is all zeros is still there.
+        assert(cast.angler == (if bits % 2 == 1 { some(Uuid {}) } else { none }))
+        assert(cast.attached == (bits / 2 % 2 == 1) and cast.caught == none)
+        assert(cast.biting == (bits / 4 % 2 == 1) and cast.open_water == (bits / 8 % 2 == 1))
+        assert(cast.lure_counts == (bits / 16 % 2 == 1) and cast.rain_counts == (bits / 32 % 2 == 1))
+        assert(cast.sky_counts == (bits / 64 == 1))
+        assert(cast.timer == none and cast.running() == (FISHING_HOOK_TIMER_NONE, 0))
+    }
+    let held = snapshot(hook, FishingHook { owner_most: u64.MAX, owner_least: 7, caught: 91, state: 1, flags: 3 })
+    assert(held.state == CastState.Hooked and held.attached and held.caught!.raw == 91)
+    assert(held.angler == some(Uuid { most: u64.MAX, least: 7 }))
+    assert(snapshot(hook, FishingHook {}).state == CastState.Flying)
+    let CastState.Other(n) = snapshot(hook, FishingHook { state: 9 }).state else panic("lost a later state")
+    assert(n == 9)
+}
+
+@test
+fn cast_countdowns() {
+    let raw = FishingHook {
+        state: 2, wait: -140, approach: -1, bite: 25, out_of_water: 3, luck: 2, lure: 300, fish_angle: -372.5f32,
+        wait_min: 1, wait_max: i32.MAX, approach_min: 5, approach_max: 6, angle_min: -90.0f32, angle_max: 0.5f32,
+    }
+    let cases: List<(u32, CastTimer?, i32)> = [
+        (FISHING_HOOK_TIMER_NONE, none, 0), (FISHING_HOOK_TIMER_WAIT, some(CastTimer.Wait(-140)), -140),
+        (FISHING_HOOK_TIMER_APPROACH, some(CastTimer.Approach(-1)), -1), (FISHING_HOOK_TIMER_BITE, some(CastTimer.Bite(25)), 25),
+    ]
+    for (timer, want, left) in cases {
+        var now = raw
+        now.timer = timer
+        let cast = snapshot(Entity { raw: 77 }, now)
+        assert(cast.timer == want and cast.running() == (timer, left))
+        // The counters stay as they came, whichever runs.
+        assert(cast.wait == -140 and cast.approach == -1 and cast.bite == 25)
+        assert(cast.out_of_water == 3 and cast.luck == 2 and cast.lure == 300 and cast.fish_angle == -372.5f32)
+        assert(cast.wait_range == (1, i32.MAX) and cast.approach_range == (5, 6) and cast.angle_range == (-90.0f32, 0.5f32))
+    }
+    // One this SDK doesn't know isn't one it can change.
+    var later = raw
+    later.timer = 7
+    let unknown = snapshot(Entity { raw: 77 }, later)
+    assert(unknown.timer == none and unknown.running() == (FISHING_HOOK_TIMER_NONE, 0))
+}
+
+@test
+fn cast_edits_select_what_they_set() {
+    for bits in 1..64 {
+        var edit = CastEdit {}
+        var fields = 0u32
+        if bits % 2 == 1 {
+            edit.wait = some((1, i32.MAX))
+            fields |= 1
+        }
+        if bits / 2 % 2 == 1 {
+            edit.approach = some((1, 80))
+            fields |= 2
+        }
+        if bits / 4 % 2 == 1 {
+            edit.angle = some((-360.0f32, 360.0f32))
+            fields |= 4
+        }
+        if bits / 8 % 2 == 1 {
+            edit.lure = some(false)
+            fields |= 8
+        }
+        if bits / 16 % 2 == 1 {
+            edit.rain = some(true)
+            fields |= 96
+        }
+        if bits / 32 == 1 {
+            edit.sky = some(false)
+            fields |= 128
+        }
+        let patch = edit.patch()!
+        let (wait, approach, angle) = (bits % 2 == 1, bits / 2 % 2 == 1, bits / 4 % 2 == 1)
+        assert(patch.fields == fields)
+        assert(patch.wait_min == (if wait { 1 } else { 0 }) and patch.wait_max == (if wait { i32.MAX } else { 0 }))
+        assert(patch.approach_min == (if approach { 1 } else { 0 }) and patch.approach_max == (if approach { 80 } else { 0 }))
+        assert(patch.angle_min == (if angle { -360.0f32 } else { 0.0f32 }) and patch.angle_max == (if angle { 360.0f32 } else { 0.0f32 }))
+    }
+    assert(CastEdit { lure: some(true), rain: some(false), sky: some(true) }.patch()!.fields == 440)
+    for edit in [
+        CastEdit {}, CastEdit { wait: some((0, 5)) }, CastEdit { wait: some((6, 5)) }, CastEdit { approach: some((0, 5)) },
+        CastEdit { approach: some((6, 5)) }, CastEdit { approach: some((20, 81)) }, CastEdit { angle: some((-361.0f32, 0.0f32)) },
+        CastEdit { angle: some((0.0f32, 361.0f32)) }, CastEdit { angle: some((2.0f32, 1.0f32)) },
+        CastEdit { angle: some((f32.NAN, 0.0f32)) }, CastEdit { angle: some((0.0f32, f32.NAN)) },
+        // One that's wrong spoils the rest.
+        CastEdit { wait: some((5, 6)), approach: some((20, 81)), rain: some(false) },
+    ] {
+        let err(e) = edit.patch() else panic("accepted an invalid cast edit")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}

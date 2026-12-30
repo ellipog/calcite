@@ -1,0 +1,613 @@
+/// A native and a Wasm plugin read and change what the server counts for a player: attack strength,
+/// idle time, the wait between experience orbs, food exhaustion, shrieker warnings, how often food
+/// heals and hunger hurts, and the place they last died. Each change is followed tick by tick, up to
+/// the damage an attack does and the kick for being idle. What isn't theirs to change, or out of
+/// range, is refused and changes nothing. A replay on 1 and 4 workers sees the same.
+module test.plugin_player_counters
+
+import plugin.loader.{Notice, PluginHost}
+import protocol.play.{ClientboundRespawn, PERFORM_RESPAWN, ServerboundAttack, ServerboundClientCommand, ServerboundSetCarriedItem}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, closed, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
+}
+import world.pos.{BlockPos}
+
+// Every tick, on the player's own task so that nothing they send counts as activity, it does what the
+// console last ordered and then logs their counters, health and food rates.
+const COUNTERS: str = #"
+import calcite.{
+    AbiError, BlockPos, DATA_OWNER_GLOBAL, FoodRates, GlobalCtx, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, PlayerCountersEdit,
+    RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, World,
+}
+import calcite.attrs.{command, on, plugin, task}
+import calcite.kit.{Event, Source, TaskOn, Text, from_bytes, to_bytes}
+import calcite.player_counters.{CounterEdit, attack_strength, normal_food_rates}
+import calcite.player_history.{PlayerHistory}
+import std.nbt.{Tag}
+
+@plugin(id: "counters", api: "1.177")
+pub struct Counters {
+    join: Join
+    death: Death
+    check_rates: CheckRates
+    ask: Ask
+    undo: Undo
+    discard: Discard
+    watch: Watch
+}
+
+fn note(name: str, value: own Tag) -> List<u8> {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert(String(name), value)
+    return to_bytes(Tag.Compound(fields))
+}
+
+fn noted(ctx: RegionCtx, record: String, name: str) -> Tag? ! AbiError {
+    let Tag.Compound(fields) = try from_bytes(try ctx.data_read(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, record)) else return none
+    if let value = fields.find(name) { return some(value.copy()) }
+    return none
+}
+
+fn known(ctx: RegionCtx, name: String) -> Player ! AbiError {
+    let Tag.Long(raw) = (try noted(ctx, name, "player"))! else panic("a bad note")
+    return Player { raw: u64.wrap(raw) }
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player")!
+    let name = try ctx.player_name(p)
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, name.copy(), note("player", Tag.Long(i64.wrap(p.raw))))
+    if name == "Bob" {
+        var rates = try ctx.player_food_rates(p)
+        rates.heal_period = 37
+        try ctx.player_set_food_rates(p, rates)
+        assert((try ctx.player_food_rates(p)) == rates)
+        _ = try CheckRates.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(Tag.Long(i64.wrap(p.raw))))
+    }
+    if name == "Alex" { _ = try Watch.after(ctx, TaskOn.Player(p), 1, 1, to_bytes(Tag.Long(i64.wrap(p.raw)))) }
+}
+
+// Two plugins each set a different period on joining, in either order.
+@task
+pub fn check_rates(ctx: RegionCtx, data: List<u8>) ! AbiError {
+    let Tag.Long(raw) = try from_bytes(data) else return
+    let rates = try ctx.player_food_rates(Player { raw: u64.wrap(raw) })
+    assert(rates.saturated_heal_period == 10 and rates.heal_period == 37 and rates.starve_period == 54)
+    try ctx.log(LOG_LEVEL_INFO, "both periods")
+}
+
+@on("player_death")
+pub fn death(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player")!
+    if (try ctx.player_name(p)) != "Alex" { return }
+    let here = try ctx.player_location(p)
+    try ctx.player_set_last_death(p, some(World { raw: here.world }), BlockPos { x: -17, y: 65, z: 31 })
+}
+
+@command("ask")
+pub fn ask(ctx: GlobalCtx, step: String) -> Text ! Text {
+    try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "order", note("step", Tag.String(step.copy())))
+    return Text.plain("ordered")
+}
+
+@command("undo")
+pub fn undo(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let me = src.player()!
+    _ = try Discard.after(ctx, TaskOn.Player(me), 1, 0, to_bytes(Tag.Long(i64.wrap(me.raw))))
+    return Text.plain("scheduled")
+}
+
+// An error reply still finishes the command. Fail the task itself after all three writes.
+@task
+pub fn discard(ctx: RegionCtx, data: List<u8>) ! AbiError {
+    let Tag.Long(raw) = try from_bytes(data) else return
+    let me = Player { raw: u64.wrap(raw) }
+    try CounterEdit { exhaustion: some(39.0f32), warn: true }.apply(ctx, me)
+    try ctx.player_set_last_death(me, none, BlockPos {})
+    assert(rates_code(ctx, me, 3, 3, 3) == 0)
+    fail AbiError { code: -77 }
+}
+
+fn code(ctx: RegionCtx, p: Player, edit: PlayerCountersEdit) -> i32 {
+    return match ctx.player_counters_edit(p, edit) { ok => 0, err(e) => e.code }
+}
+
+fn death_code(ctx: RegionCtx, p: Player, world: u64, x: i32, y: i32, z: i32) -> i32 {
+    return match ctx.player_set_last_death(p, if world == 0 { none } else { some(World { raw: world }) }, BlockPos { x: x, y: y, z: z }) { ok => 0, err(e) => e.code }
+}
+
+fn rates_code(ctx: RegionCtx, p: Player, saturated: i32, heal: i32, starve: i32) -> i32 {
+    let rates = FoodRates { saturated_heal_period: saturated, heal_period: heal, starve_period: starve }
+    return match ctx.player_set_food_rates(p, rates) { ok => 0, err(e) => e.code }
+}
+
+// Leaves them with this much food and saturation, and no exhaustion to spend first.
+fn feed(ctx: RegionCtx, me: Player, food: i32, saturation: f32) ! AbiError {
+    try ctx.player_set_food(me, food, saturation)
+    try CounterEdit { exhaustion: some(0.0f32) }.apply(ctx, me)
+}
+
+fn refusals(ctx: RegionCtx, me: Player) ! AbiError {
+    let nan = 0.0f32 / 0.0f32
+    for edit in [
+        PlayerCountersEdit {}, PlayerCountersEdit { fields: 256 }, PlayerCountersEdit { fields: 1, exhaustion: 1.0f32 },
+        PlayerCountersEdit { fields: 1, experience_cooldown: -1 }, PlayerCountersEdit { fields: 8, exhaustion: nan },
+        PlayerCountersEdit { fields: 8, exhaustion: 1.0f32 / 0.0f32 }, PlayerCountersEdit { fields: 8, exhaustion: 40.5f32 },
+        PlayerCountersEdit { fields: 8, exhaustion: -1.0f32 }, PlayerCountersEdit { fields: 16, warning_level: 5 },
+        PlayerCountersEdit { fields: 32, since_warning: -1 }, PlayerCountersEdit { fields: 64, warning_cooldown: -1 },
+    ] {
+        assert(code(ctx, me, edit) == STATUS_BAD_ARGUMENT, "{edit.fields}")
+    }
+    let err(none_asked) = CounterEdit {}.apply(ctx, me) else panic("an empty edit was made")
+    assert(none_asked.code == STATUS_BAD_ARGUMENT, "empty edit: {none_asked.code}")
+    // The good ones beside a bad one aren't taken either.
+    for (saturated, heal, starve) in [(0, 7, 7), (7, 0, 7), (7, 7, 0), (7, 7, -1), (i32.MIN, 7, 7), (0, 0, 0)] {
+        assert(rates_code(ctx, me, saturated, heal, starve) == STATUS_BAD_ARGUMENT, "{saturated} {heal} {starve}")
+    }
+    let world = (try ctx.player_location(me)).world
+    for (x, y, z) in [(30000000, 0, 0), (-30000001, 0, 0), (0, 2048, 0), (0, -2049, 0), (0, 0, 30000000)] {
+        assert(death_code(ctx, me, world, x, y, z) == STATUS_BAD_ARGUMENT, "{x} {y} {z}")
+    }
+    let misplaced = death_code(ctx, me, 0, 0, 1, 0)
+    let wrong_kind = death_code(ctx, me, me.raw, 0, 0, 0)
+    let missing = death_code(ctx, me, world + 900, 0, 0, 0)
+    assert(misplaced == STATUS_BAD_ARGUMENT, "clear with a position: {misplaced}")
+    assert(wrong_kind == STATUS_BAD_HANDLE, "player as a world: {wrong_kind}")
+    assert(missing == STATUS_STALE_HANDLE, "missing world: {missing}")
+
+    let active = PlayerCountersEdit { fields: 2 }
+    for (who, want) in [(try known(ctx, "Bob"), STATUS_OUT_OF_REGION), (try known(ctx, "Cara"), STATUS_STALE_HANDLE), (Player { raw: 0 }, STATUS_BAD_HANDLE)] {
+        let err(unread) = ctx.player_counters(who) else panic("read someone who isn't here")
+        assert(unread.code == want and code(ctx, who, active) == want and death_code(ctx, who, world, 0, 0, 0) == want, "{unread.code}")
+        let err(unrated) = ctx.player_food_rates(who) else panic("read the rates of someone who isn't here")
+        assert(unrated.code == want and rates_code(ctx, who, 7, 7, 7) == want, "{unrated.code}")
+    }
+    try ctx.log(LOG_LEVEL_INFO, "refused")
+}
+
+fn follow(ctx: RegionCtx, me: Player, step: String) ! AbiError {
+    match step {
+        "restart" => try CounterEdit { restart_attack: true, mark_active: true, exhaustion: some(4.5f32) }.apply(ctx, me),
+        "swing" => try CounterEdit { restart_attack: true }.apply(ctx, me),
+        "active" => try CounterEdit { mark_active: true }.apply(ctx, me),
+        "full" => try feed(ctx, me, 20, 20.0f32),
+        "fed" => try feed(ctx, me, 20, 0.0f32),
+        "empty" => try feed(ctx, me, 0, 0.0f32),
+        "quick" => {
+            // One after another in the same call, each from what the call has set so far.
+            for (i, ticks) in [(0, 4), (1, 6), (2, 12)] {
+                var rates = try ctx.player_food_rates(me)
+                match i {
+                    0 => rates.saturated_heal_period = ticks,
+                    1 => rates.heal_period = ticks,
+                    _ => rates.starve_period = ticks,
+                }
+                try ctx.player_set_food_rates(me, rates)
+            }
+        },
+        "rapid" => assert(rates_code(ctx, me, 4, 6, 5) == 0),
+        "normal" => try ctx.player_set_food_rates(me, normal_food_rates()),
+        "holdorbs" => try CounterEdit { experience_cooldown: some(-1) }.apply(ctx, me),
+        "orbs" => try CounterEdit { experience_cooldown: some(30) }.apply(ctx, me),
+        "warned" => try CounterEdit { warning_level: some(2), since_warning: some(100), warning_cooldown: some(3), warn: true }.apply(ctx, me),
+        "warn" => try CounterEdit { warn: true }.apply(ctx, me),
+        "fade" => try CounterEdit { since_warning: some(12000) }.apply(ctx, me),
+        "died" => {
+            let here = try ctx.player_location(me)
+            try ctx.player_set_last_death(me, some(World { raw: here.world }), BlockPos { x: 7, y: -60, z: -9 })
+        },
+        "forget" => try ctx.player_set_last_death(me, none, BlockPos {}),
+        "refuse" => try refusals(ctx, me),
+        "gone" => {
+            assert(code(ctx, me, PlayerCountersEdit { fields: 1 }) == STATUS_STALE_HANDLE and death_code(ctx, me, 0, 0, 0, 0) == STATUS_STALE_HANDLE)
+            assert(rates_code(ctx, me, 7, 7, 7) == STATUS_STALE_HANDLE)
+            try ctx.log(LOG_LEVEL_INFO, "gone")
+        },
+        _ => {},
+    }
+}
+
+@task
+pub fn watch(ctx: RegionCtx, data: List<u8>) ! AbiError {
+    let Tag.Long(raw) = try from_bytes(data) else return
+    let me = Player { raw: u64.wrap(raw) }
+    let c = try ctx.player_counters(me)
+    let food = try ctx.player_food(me)
+    let rates = try ctx.player_food_rates(me)
+    // Nothing on the death screen has health.
+    let health = match ctx.player_entity(me) { ok(e) => (try ctx.entity_snapshot(e)).health, err(_) => 0.0f32 }
+    // The strength the server gives an attack now, and a full one once the ticker is there.
+    let strength = attack_strength(c)
+    assert(strength == ((f32.nearest(f64(c.attack_ticks)) + 0.5f32) / c.attack_period).min(1.0f32))
+    assert(attack_strength(c, -1000000.0f32) == 0.0f32 and attack_strength(c, 1000000.0f32) == 1.0f32)
+    let thousandths = i32.saturate(f64(c.exhaustion) * 1000.0)
+    try ctx.log(LOG_LEVEL_INFO, "{c.idle_ms} {c.attack_ticks} {i32.saturate(f64(c.attack_period) * 1000.0)} {c.experience_cooldown} {thousandths} {c.food_timer} {food.food} {i32.saturate(f64(food.saturation) * 1000.0)} {c.warning_level} {c.since_warning} {c.warning_cooldown} {i32.saturate(f64(health) * 1000.0)} {rates.saturated_heal_period} {rates.heal_period} {rates.starve_period}")
+    if let Tag.String(step) = (try noted(ctx, "order", "step")) ?? Tag.End {
+        try ctx.data_remove(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "order")
+        if step == "place" {
+            let place = (try PlayerHistory.read(ctx, me)).last_death
+            try ctx.log(LOG_LEVEL_INFO, if let at = place { "place {at.dimension} {at.pos.x} {at.pos.y} {at.pos.z}" } else { "place none" })
+        }
+        try follow(ctx, me, step)
+    }
+}
+"#
+
+// Without `world_write` a plugin still reads, and changes nothing.
+const HUNGER: str = #"
+import calcite.{AbiError, RegionCtx}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "hunger", api: "1.177")
+pub struct Hunger {
+    join: Join
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player")!
+    if (try ctx.player_name(p)) != "Bob" { return }
+    var rates = try ctx.player_food_rates(p)
+    rates.starve_period = 54
+    try ctx.player_set_food_rates(p, rates)
+    assert((try ctx.player_food_rates(p)) == rates)
+}
+"#
+
+const READER: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx, STATUS_MISSING_CAPABILITY}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+import calcite.player_counters.{CounterEdit, normal_food_rates}
+
+@plugin(id: "reader", api: "1.177")
+pub struct Reader {
+    join: Join
+}
+
+@on("player_join")
+pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player")!
+    assert((try ctx.player_counters(p)).exhaustion >= 0.0f32)
+    let err(edit) = CounterEdit { mark_active: true }.apply(ctx, p) else panic("changed without world_write")
+    let err(place) = ctx.player_set_last_death(p, none, BlockPos {}) else panic("changed without world_write")
+    if (try ctx.player_name(p)) != "Bob" { assert((try ctx.player_food_rates(p)) == normal_food_rates()) }
+    let err(rates) = ctx.player_set_food_rates(p, normal_food_rates()) else panic("changed without world_write")
+    assert(edit.code == STATUS_MISSING_CAPABILITY and place.code == STATUS_MISSING_CAPABILITY and rates.code == STATUS_MISSING_CAPABILITY)
+    try ctx.log(LOG_LEVEL_INFO, "read only")
+}
+"#
+
+fn lines_of(host: mut PluginHost) -> List<String> {
+    var out = List<String>()
+    for n in host.take_notices() {
+        match n {
+            Notice.Log(_, _, line) => out.push(line.copy()),
+            Notice.Faulted(f) => {
+                assert(f.plugin == "counters" and f.kind.name() == "failed" and f.message.contains("returned -77 ("), "{f.plugin}, {f.handler}: {f.message}")
+                out.push(String("discarded"))
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
+fn lines(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugins")
+    return lines_of(mut d.host)
+}
+
+// The counters after one more tick, in the order the plugin logs them.
+fn next(rig: mut Rig, all: mut List<String>) -> List<i64> {
+    rig.tick()
+    let heard = lines(mut rig)
+    all.extend(heard.copy())
+    let counted = heard.filter(|l| l.split(" ").len() == 15)
+    assert(counted.len() == 1, "one tick logged {heard}")
+    return counted[0].split(" ").map(|n| i64.parse(n)!)
+}
+
+// Orders `step`, which the plugin follows in the next tick, and gives the counters of the tick after.
+fn ordered(rig: mut Rig, all: mut List<String>, step: str) -> List<i64> {
+    let reply = answer(mut rig, "counters:ask {step}")
+    assert(reply.contains("ordered"), reply)
+    _ = next(mut rig, mut all)
+    return next(mut rig, mut all)
+}
+
+fn points(rig: mut Rig) -> String { return answer(mut rig, "xp query Alex points") }
+
+fn rates_in(counted: List<i64>) -> (i64, i64, i64) { return (counted[12], counted[13], counted[14]) }
+
+// The ticks till their health is no longer `was` thousandths, and the change.
+fn until_health(rig: mut Rig, all: mut List<String>, was: i64) -> (i64, i64) {
+    for ticks in 1..200 {
+        let health = next(mut rig, mut all)[11]
+        if health != was { return (i64(ticks), health - was) }
+    }
+    panic("their health stayed at {was}")
+}
+
+// Food heals them and hunger hurts them as often as their own rates say, to the tick.
+fn food_rates(rig: mut Rig, all: mut List<String>) {
+    rig.console("damage Alex 12")
+    for (step, period, change) in [("full", 10i64, 1000i64), ("quick", 4, 1000), ("fed", 6, 1000), ("empty", 12, -1000)] {
+        let start = ordered(mut rig, mut all, step)
+        // What was counted before still counts.
+        let first = until_health(mut rig, mut all, start[11])
+        assert(first == (period - start[5], change), "{step}: {first} after {start}")
+        let second = until_health(mut rig, mut all, start[11] + change)
+        assert(second == (period, change), "{step}: {second} after the first")
+    }
+    // Due every 5 ticks, hunger still hurts only every 10. Nobody can be hurt as much again sooner.
+    let rapid = ordered(mut rig, mut all, "rapid")
+    _ = until_health(mut rig, mut all, rapid[11])
+    let (gap, _) = until_health(mut rig, mut all, rapid[11] - 1000)
+    assert(gap == 10, "hurt again after {gap}")
+    let normal = ordered(mut rig, mut all, "normal")
+    let slow = until_health(mut rig, mut all, normal[11])
+    assert(rates_in(normal) == (10, 80, 80) and slow == (80 - normal[5], -1000), "{normal}, {slow}")
+    _ = ordered(mut rig, mut all, "full")
+}
+
+fn pig_health(rig: mut Rig) -> f64 {
+    let reply = answer(mut rig, "data get entity @e[type=minecraft:pig,limit=1] Health")
+    let words = reply.split(" ")
+    let number = words[words.len() - 1].copy()
+    return f64.parse(number[..number.len() - 1]) ?? panic(reply)
+}
+
+// An empty hand does 1 damage, and 0.2 with none of its strength back: 0.2 and 0.8 times the
+// strength squared.
+fn attacks(rig: mut Rig, all: mut List<String>, alex: usize) {
+    rig.console("tp Alex 20.5 -60 0.5 0 0")
+    rig.accept_pending(alex)
+    rig.console("summon minecraft:pig 20.5 -60 2.5 \{NoAI:1b,Health:100.0f,attributes:[\{id:\"minecraft:max_health\",base:100.0d\}]\}")
+    rig.tick_n(20)
+    all.extend(lines(mut rig))
+    let pig = rig.clients[alex].seen[rig.clients[alex].seen.len() - 1]
+    rig.send(alex, packet(ServerboundAttack { entity_id: pig }, State.Play))
+    _ = next(mut rig, mut all)
+    let struck = pig_health(mut rig)
+    assert((struck - 99.0).abs() < 0.001, "a full attack left {struck}")
+
+    // As long a wait, but the plugin starts the strength over in the last tick, which then counts 1.
+    rig.console("tp @e[type=minecraft:pig,limit=1] 20.5 -60 2.5")
+    rig.tick_n(20)
+    all.extend(lines(mut rig))
+    _ = answer(mut rig, "counters:ask swing")
+    let ready = next(mut rig, mut all)
+    assert(ready[1] >= 5, "{ready}")
+    rig.send(alex, packet(ServerboundAttack { entity_id: pig }, State.Play))
+    _ = next(mut rig, mut all)
+    let strength = 1.5 / 5.0
+    let left = pig_health(mut rig)
+    assert((left - (99.0 - (0.2 + strength * strength * 0.8))).abs() < 0.001, "an attack starting over left {left}")
+    rig.console("kill @e[type=minecraft:pig]")
+}
+
+// A tick `ms` milliseconds later than the usual one.
+fn delayed(rig: mut Rig, all: mut List<String>, ms: u64) -> List<i64> {
+    rig.now += ms * 1000000
+    return next(mut rig, mut all)
+}
+
+// Who does nothing for longer than the limit is kicked, unless a plugin counted them as active since.
+fn idle_limit(rig: mut Rig, all: mut List<String>, alex: usize, bob: usize) {
+    for who in [alex, bob] { rig.send(who, packet(ServerboundSetCarriedItem { slot: 4 }, State.Play)) }
+    // The server counts the slot changes when it handles them on the next tick.
+    let acted = next(mut rig, mut all)
+    assert(acted[0] == 0, "{acted}")
+    rig.console("setidletimeout 1")
+    for _ in 0..30 { _ = delayed(mut rig, mut all, 950) }
+    let marked = ordered(mut rig, mut all, "active")
+    assert(marked[0] == 50, "{marked}")
+    for _ in 0..29 { _ = delayed(mut rig, mut all, 950) }
+    assert(not rig.clients[bob].closed, "Bob was kicked within the limit")
+    let past = delayed(mut rig, mut all, 950)
+    assert(past[0] == 30050 and not rig.clients[alex].closed, "after Bob's minute: {past}")
+    assert(rig.closes(bob), "Bob stayed connected past the idle limit")
+    // Alex has a minute of their own, and not a tick more.
+    for _ in 0..29 { _ = delayed(mut rig, mut all, 950) }
+    let last = delayed(mut rig, mut all, 900)
+    assert(last[0] == 60000 and not rig.clients[alex].closed, "kicked at the limit: {last}")
+    rig.tick()
+    all.extend(lines(mut rig))
+    assert(rig.closes(alex), "not kicked past the limit")
+    // On the next tick the server removes Alex and logs the reason.
+    rig.tick()
+    let logs = rig.server.take_logs()
+    for name in ["Alex", "Bob"] {
+        let why = logs.filter(|e| e.message.contains("{name} lost connection: "))
+        assert(why.len() > 0 and why[why.len() - 1].message.contains("idl"), "{name} wasn't kicked for being idle")
+    }
+}
+
+fn scene(rig: mut Rig) -> List<String> {
+    var all = List<String>()
+    rig.console("gamerule spawn_mobs false")
+    rig.console("difficulty normal")
+    let cara = rig.join("Cara")
+    closed(mut rig, cara)
+    let bob = rig.join("Bob")
+    rig.console("tp Bob 6000 -60 6000")
+    rig.accept_pending(bob)
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.console("tp Alex 20.5 -60 0.5")
+    rig.accept_pending(alex)
+    rig.tick_n(10)
+    let joined = lines(mut rig)
+    assert(joined.filter(|l| l == "both periods").len() == 1, "{joined}")
+    assert(joined.filter(|l| l == "read only").len() == 3, "{joined}")
+
+    // An empty hand is ready again after 5 ticks. An attack starting over counts up from there.
+    let was = next(mut rig, mut all)
+    assert(was[0] > 0 and was[1] >= 5 and was[2] == 5000 and was[3] == 0, "{was}")
+    let hit = ordered(mut rig, mut all, "restart")
+    assert(hit[0] == 50 and hit[1] == 1, "started over: {hit}")
+    // The next tick took 4 exhaustion off, and a point of saturation with it.
+    assert(hit[4] == 500 and hit[6] == was[6] and hit[7] == was[7] - 1000, "exhaustion: {was}, {hit}")
+    let later = next(mut rig, mut all)
+    assert(later[0] == 100 and later[1] == 2 and later[4] == 500 and later[7] == hit[7], "{later}")
+
+    // No orb is theirs until the wait is over, however close it is.
+    let before = points(mut rig)
+    let held = ordered(mut rig, mut all, "holdorbs")
+    assert(held[3] == -1, "{held}")
+    rig.console("execute at Alex run summon minecraft:experience_orb ~ ~ ~ \{Value:5s\}")
+    for _ in 0..6 { assert(next(mut rig, mut all)[3] == -1) }
+    assert(points(mut rig) == before, "took an orb while pickups were off")
+    let wait = ordered(mut rig, mut all, "orbs")
+    assert(wait[3] == 29, "{wait}")
+    // The task reads before the player's turn. A wait of 2 still blocks this turn. A wait
+    // of 1 reaches zero before the player checks the orbs touching them on that same turn.
+    for left in 0..27 { assert(next(mut rig, mut all)[3] == i64(28 - left)) }
+    assert(points(mut rig) == before, "took an orb too early")
+    assert(next(mut rig, mut all)[3] == 1)
+    assert(points(mut rig) != before, "did not take the orb on the first eligible tick")
+    assert(next(mut rig, mut all)[3] == 2, "pickup did not start the next wait")
+    rig.tick_n(39)
+    all.extend(lines(mut rig))
+
+    // The edit's own cooldown keeps its warning off, and so does what's left of it. After it a
+    // warning counts, and one that's 12000 ticks old fades.
+    let set = ordered(mut rig, mut all, "warned")
+    assert(set[8] == 2 and set[9] == 101 and set[10] == 2, "{set}")
+    let early = ordered(mut rig, mut all, "warn")
+    assert(early[8] == 2 and early[9] == 103 and early[10] == 0, "{early}")
+    let warned = ordered(mut rig, mut all, "warn")
+    assert(warned[8] == 3 and warned[9] == 1 and warned[10] == 199, "{warned}")
+    let faded = ordered(mut rig, mut all, "fade")
+    assert(faded[8] == 2 and faded[9] == 0 and faded[10] == 197, "{faded}")
+
+    // A refused call, or one that fails later on, leaves everything as it was.
+    let kept = ordered(mut rig, mut all, "refuse")
+    assert(all[all.len() - 2] == "refused", "{all[all.len() - 3..]}")
+    assert(kept[4] == faded[4] and kept[8] == 2 and kept[9] == 2 and kept[10] == 195, "{faded}, {kept}")
+    assert(rates_in(kept) == (10, 80, 80), "{kept}")
+    _ = ordered(mut rig, mut all, "died")
+    let scheduled = typed(mut rig, alex, "counters:undo")
+    assert(scheduled.contains("scheduled"), scheduled)
+    all.extend(lines(mut rig))
+    // This command ran between ticks. The region hands the task over at the next
+    // barrier, so only the following tick can run it.
+    _ = next(mut rig, mut all)
+    assert(all.filter(|s| s == "discarded").len() == 0, "the task ran before the region handed it over")
+    _ = next(mut rig, mut all)
+    assert(all.filter(|s| s == "discarded").len() == 1, "the task did not fail after its writes")
+    let calm = ordered(mut rig, mut all, "place")
+    assert(calm[4] < 1000 and calm[8] == 2 and rates_in(calm) == (10, 80, 80), "{calm}")
+    assert(all[all.len() - 2] == "place minecraft:overworld 7 -60 -9", "{all[all.len() - 3..]}")
+
+    food_rates(mut rig, mut all)
+
+    // The client is told of the place as it changes worlds, where the rates stay the player's.
+    _ = ordered(mut rig, mut all, "quick")
+    rig.clients[alex].play_bytes = some([])
+    rig.console("execute in minecraft:the_nether run tp Alex 0.5 64 0.5")
+    rig.accept_pending(alex)
+    rig.tick_n(5)
+    var told = List<BlockPos>()
+    for (id, body) in rig.clients[alex].play_bytes.copy()! {
+        if id != ClientboundRespawn.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        if let place = ClientboundRespawn.read(mut r)!.spawn.last_death_location { told.push(place.pos) }
+    }
+    rig.clients[alex].play_bytes = none
+    assert(told == [BlockPos { x: 7, y: -60, z: -9 }], "told of {told.len()} places")
+    all.extend(lines(mut rig))
+    let there = next(mut rig, mut all)
+    assert(rates_in(there) == (4, 6, 12), "changing worlds undid the rates: {there}")
+    _ = ordered(mut rig, mut all, "forget")
+    _ = ordered(mut rig, mut all, "place")
+    assert(all[all.len() - 2] == "place none", "{all[all.len() - 3..]}")
+
+    // Dead and out of the world, they can still be read but not changed.
+    rig.console("kill Alex")
+    rig.tick_n(30)
+    all.extend(lines(mut rig))
+    _ = ordered(mut rig, mut all, "gone")
+    assert(all[all.len() - 2] == "gone", "{all[all.len() - 3..]}")
+
+    // A new life starts with the usual rates, and so does the next visit, as no save has them.
+    rig.send(alex, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick()
+    rig.accept_pending(alex)
+    rig.tick_n(5)
+    all.extend(lines(mut rig))
+    let reborn = next(mut rig, mut all)
+    assert(rates_in(reborn) == (10, 80, 80) and reborn[11] == 20000, "{reborn}")
+    _ = ordered(mut rig, mut all, "place")
+    assert(all[all.len() - 2] == "place minecraft:the_nether -17 65 31", "{all[all.len() - 3..]}")
+    assert(rates_in(ordered(mut rig, mut all, "quick")) == (4, 6, 12))
+    closed(mut rig, alex)
+    let again = rig.join("Alex")
+    rig.tick_n(5)
+    all.extend(lines(mut rig))
+    let back = next(mut rig, mut all)
+    assert(rates_in(back) == (10, 80, 80), "a save kept the rates: {back}")
+
+    attacks(mut rig, mut all, again)
+    idle_limit(mut rig, mut all, again, bob)
+    assert(all.filter(|s| s == "discarded").len() == 1)
+    return all
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_COUNTERS_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["counters", "reader"], join(dir.copy(), "world"), exists("{dir}/plugins/counters.wasm"))
+        var rig = start
+        rig.server.server_started()
+        let all = scene(mut rig)
+        stopped(mut rig)
+        write_text(join(dir.copy(), "counted"), all.join("\n"))!
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_COUNTERS_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["counters", "reader"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/counters.wasm"))
+        server.server_started()
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        let d = mut server.driver.value else panic("no plugins")
+        let replayed = lines_of(mut d.host).join("\n")
+        // Every line in one piece, from after the players joined.
+        assert("\n{replayed}\n".contains("\n{read_text(join(dir, "counted"))!!}\n"), "{workers} workers counted differently: {replayed}")
+        return
+    }
+    let prebuilt = variable("CALCITE_COUNTERS_FIXTURES")
+    let publish = "CALCITE_BUILD_COUNTERS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["counters", "hunger", "reader"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "counters", String(COUNTERS), "\"commands\", \"events\", \"persistence\", \"world_write\"", runtime == "wasm", "1.177"), "building counters needs calx")
+            assert(build_plugin(dir.copy(), "hunger", String(HUNGER), "\"events\", \"world_write\"", runtime == "wasm", "1.177"), "building hunger needs calx")
+            assert(build_plugin(dir.copy(), "reader", String(READER), "\"events\"", runtime == "wasm", "1.177"), "building reader needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_player_counters", "CALCITE_COUNTERS_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_player_counters", "CALCITE_COUNTERS_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} player counters, 1 and 4 worker replay")
+    }
+    println("ok")
+}

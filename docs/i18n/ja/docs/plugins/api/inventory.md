@@ -533,3 +533,82 @@ int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, s
 | `state` | `u32` | コンポスターのブロック状態。バニラでは、空のコンポスターには必ず最初の層ができます。 |
 
 結果: `f64`. 確率。コンポスターが受け取っても層が増えないアイテムも 0 です。
+
+## item_tool_preview
+
+登録済みのブロック状態に対してスタックを試します。新しいプレイヤーが乾いた地面に立ち、メインハンドにこのスタックだけを持った状態で計算します。読み込み中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.177 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_tool_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | NBT 形式のスタックです。最大 262144 バイトです。空のバイト列は素手を表します。 |
+| `state` | `u32` | ブロック状態の ID です。 |
+
+結果: [`layout:MiningPreview`](types.md#miningpreview). 道具のルールと採掘速度です。
+
+## enchantment_details
+
+エンチャントの現在のルールと、指定したレベルで表示される名前を読み取ります。ロード中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.177 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_enchantment_details(uint64_t ctx, uint64_t enchantment, int32_t level, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | 調べるエンチャント。 |
+| `level` | `i32` | 表示に使うレベル。1 から 255 です。最大レベルは変わりません。 |
+
+結果: `bytes`. `id`、`weight`、`max_level`、`min_cost`、`max_cost`、`anvil_cost`、`slots`、`supported_items`、`primary_items`（省略可能）、`exclusive_set`、`tags`、`description`（省略可能）、`display_name` を含む NBT コンパウンド。各集合には、タグとプラグインのアイテムを解決した後の名前が入ります。
+
+## item_enchanting_offers
+
+アイテムもプレイヤーのシードも変えずに、エンチャントテーブルの 3 つのボタンをすべてプレビューします。ロード中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.177 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_enchanting_offers(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t seed, int32_t shelves, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | アイテム 1 個だけのスタックを表す NBT。 |
+| `seed` | `i32` | 符号付きのエンチャントシード。 |
+| `shelves` | `i32` | テーブルに届く本棚の数。0 から 32 です。コストを増やすのは最初の 15 個だけです。 |
+
+結果: `bytes`. ボタン順に並んだ 3 つの NBT コンパウンド。それぞれに `required_level` と、選択順に並んだ `picks` が入ります。エンチャントが選ばれた候補には、`clue`、`clue_level` と、エンチャント後のスタックを表す `result` も入ります。
+
+## item_enchantment_pool
+
+現在のルールに従い、順序付きのリストからエンチャントを抽選します。ロード中は `wrong_phase`、エンチャントが存在しない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.177 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_enchantment_pool(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* pool_ptr, size_t pool_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | `enchantable` の変更を含む、空でないアイテムスタックの NBT。 |
+| `cost` | `i32` | ランダムな調整を加える前のコスト。1 ～ 238609311 です。 |
+| `seed` | `i64` | 新しい従来方式の乱数生成器に渡すシード。 |
+| `pool` | `bytes` | 重複のないエンチャント名を最大 1024 個含む NBT リスト。空のリストでは何も選ばれません。 |
+
+結果: `bytes`. 選択順に並んだ NBT リスト。各コンパウンドには文字列の `id` と Int 型の `level` が入ります。

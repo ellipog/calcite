@@ -533,3 +533,82 @@ int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, s
 | `state` | `u32` | Stan bloku kompostownika. W vanilli pusty zawsze zyskuje pierwszą warstwę. |
 
 Wynik: `f64`. Szansa. 0 oznacza też przedmiot, który kompostowniki przyjmują, nigdy nie zyskując warstwy.
+
+## item_tool_preview
+
+Sprawdza stos dla zarejestrowanego stanu bloku. Przyjmuje, że nowy gracz stoi na suchym podłożu i trzyma tylko ten stos w głównej ręce. Podczas ładowania zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.177 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_tool_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos w formacie NBT, maksymalnie 262144 bajty. Pusta sekwencja bajtów oznacza pustą ręką. |
+| `state` | `u32` | Identyfikator stanu bloku. |
+
+Wynik: [`layout:MiningPreview`](types.md#miningpreview). Reguły narzędzia i szybkości wydobycia.
+
+## enchantment_details
+
+Odczytuje bieżące reguły zaklęcia i nazwę wyświetlaną dla podanego poziomu. Podczas wczytywania zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.177 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_enchantment_details(uint64_t ctx, uint64_t enchantment, int32_t level, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Zaklęcie. |
+| `level` | `i32` | Wyświetlany poziom, od 1 do 255. Nie zmienia to maksymalnego poziomu. |
+
+Wynik: `bytes`. Tag złożony NBT zawierający `id`, `weight`, `max_level`, `min_cost`, `max_cost`, `anvil_cost`, `slots`, `supported_items`, `primary_items` (opcjonalnie), `exclusive_set`, `tags`, `description` (opcjonalnie) i `display_name`. Zbiory zawierają nazwy po rozwinięciu tagów i uwzględnieniu przedmiotów z wtyczek.
+
+## item_enchanting_offers
+
+Pokazuje podgląd wszystkich trzech przycisków stołu do zaklinania bez zmiany przedmiotu ani ziarna gracza. Podczas wczytywania zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.177 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_enchanting_offers(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t seed, int32_t shelves, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Pojedynczy przedmiot jako stos w formacie NBT. |
+| `seed` | `i32` | Ziarno zaklinania jako liczba ze znakiem. |
+| `shelves` | `i32` | Liczba biblioteczek w zasięgu stołu, od 0 do 32. Tylko pierwsze 15 zwiększa koszty. |
+
+Wynik: `bytes`. Trzy tagi złożone NBT w kolejności przycisków. Każdy zawiera `required_level` i listę `picks` w kolejności wyboru. Oferta z wybranymi zaklęciami zawiera też `clue`, `clue_level` i wynikowy stos w `result`.
+
+## item_enchantment_pool
+
+Zgodnie z bieżącymi regułami losuje zaklęcia z uporządkowanej listy. Zwraca `wrong_phase` podczas wczytywania i `not_found` dla nieznanego zaklęcia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.177 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_enchantment_pool(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* pool_ptr, size_t pool_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Niepusty stos przedmiotów w formacie NBT z ewentualnymi zmianami `enchantable`. |
+| `cost` | `i32` | Koszt przed losową korektą, od 1 do 238609311. |
+| `seed` | `i64` | Ziarno dla nowego generatora liczb losowych starszego typu. |
+| `pool` | `bytes` | Lista NBT zawierająca do 1024 różnych nazw zaklęć. Przy pustej liście nic nie zostaje wybrane. |
+
+Wynik: `bytes`. Lista NBT w kolejności wyboru. Każdy tag złożony zawiera ciąg znaków `id` i pole `level` typu Int.

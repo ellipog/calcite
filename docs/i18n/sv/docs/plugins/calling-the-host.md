@@ -185,6 +185,7 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | `player_sound_with`, `world_sound_with` | Lägger till `SoundOptions` sist i motsvarande ljudanrop. Tillgängliga i `RegionCtx`, `ServerCtx` och `LiveCtx`. | `bad_argument` för ogiltiga flaggor, ogiltig räckvidd eller fel värden i oanvända fält. |
 | `permission_check_default` | `permission_check`, med anroparens standard för en nod som inget plugin har registrerat. Finns även i region- och global-omfånget. | `bad_handle` för ett handtag som inte är en spelares. `stale_handle` för en spelare som servern inte känner till. `bad_argument` för ett standardvärde över 6. `denied` inne i en behörighetsleverantörs egen kontroll. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` och `level-name`. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
+| `server_play_settings` | Läs aktuella avstånd, gränser och omkopplare. SDK:t tillhandahåller omkopplarna som booleska värden via `ServerSettings.read(ctx)`. | `wrong_phase` under laddningen. |
 | `network_servers` | Servrarna i [nätverket](../guide/network.md) som den här ingår i, den själv inräknad, som en NBT-lista. SDK:ns `servers(ctx)` läser den. Tom för en server utan nätverk. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
 
 ## Positionsbundna ljud {#positional-sounds}

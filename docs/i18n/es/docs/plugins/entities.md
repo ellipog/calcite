@@ -328,6 +328,70 @@ El ataque de un guardián cuenta desde -10. Su láser se enciende en 0 y golpea 
 
 `mob_target` da none para un objetivo que el mob ya no puede atacar, como un jugador que ha pasado al modo creativo. Un wither solo atraviesa portales cuando activas `LIVE_FIELD_PORTALS`. No se guarda, así que vuelve a estar desactivado cuando el wither sale al otro lado.
 
+## Lances de pesca {#fishing-casts}
+
+`Cast`, en `calcite.fishing`, es una instantánea de un lance de la caña de pescar. Incluye el UUID del pescador, qué hace el anzuelo, la entidad enganchada, los ticks que faltan para que un pez se acerque, pique o se escape, si el agua cuenta como abierta, la suerte y la Atracción que tenía la caña al lanzarla y de dónde se sortean las esperas posteriores. Leerlo no comprueba el agua, no genera números aleatorios y no carga ningún chunk.
+
+`Cast.read(ctx, hook)` funciona en una región o con `whole_world`. Úsalo con el `hook` de [`"fishing_hook_state"` y `"fishing_hook_progress"`](events.md#entities). En el primero, el anzuelo sigue en el estado que está dejando, pero ya lleva lo que acaba de enganchar. Una instancia live usa `Cast.live(ctx, hook)`, o `Cast.of(ctx, player)` para el lance del propio jugador. `of` devuelve `none` si el jugador no tiene el sedal echado en su mundo.
+
+Un anzuelo que flota solo tiene una cuenta atrás en marcha a la vez. `timer` es `Wait` hasta que un pez empieza a acercarse, `Approach` hasta que pica y después `Bite` hasta que se escapa, cada uno con los ticks que quedan. Con `none`, el juego sortea la siguiente espera en el próximo tick en que el anzuelo esté en el agua. Fuera del agua, la cuenta atrás se detiene. La lluvia puede acelerar una espera o un acercamiento y un techo puede frenarlos, así que guíate por los avisos y no por el reloj.
+
+Solo una instancia live puede cambiar un lance. Este ejemplo reduce a 100 ticks una espera más larga.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.fishing.{Cast, CastTimer}
+
+pub fn hurry(ctx: LiveCtx, player: Player) -> bool ! AbiError {
+    let cast = try Cast.of(ctx, player) else return false
+    let CastTimer.Wait(left) = cast.timer else return false
+    if left <= 100 { return false }
+    return try cast.retime(ctx, 100)
+}
+```
+
+`retime` deja esos ticks en la cuenta atrás y devuelve `true` solo si eso la cambió. Una espera admite cualquier número a partir de 1, un acercamiento de 1 a 80 y una picada no más de los que le quedan. `restart` termina un acercamiento o una picada y sortea una espera nueva. Ambos actúan al instante. Del resto se encargan los siguientes ticks del anzuelo, con los sonidos, las partículas y los avisos de siempre. `restart` no avisa de una picada perdida. Con Atracción, el sorteo puede dar cero o menos, y entonces `timer` se queda en `none` hasta el próximo tick en que el anzuelo esté en el agua.
+
+Ambos comparan primero la instantánea con el anzuelo. Si ya corre otra cuenta atrás o le quedan otros ticks, no cambian nada y dan `conflict`. Vuelve a leer el lance en cada tick y después de cada cambio. El pescador debe poder pescar con ese lance: estar vivo, no ser espectador, llevar una caña en cualquiera de las manos y no alejarse más de lo que da el sedal. Un lance que ya no existe, que se ha sustituido o que quedó en otro mundo da `stale_handle`, un chunk que no está completamente cargado da `not_found` y una protección en el anzuelo o en el pescador da `conflict`. Un anzuelo ocupado también da `conflict`. Cuando el servidor procesa las entidades en varios hilos, todos los anzuelos están ocupados durante `LIVE_CALL_ENTITY_TICK`. En ese caso, usa `LIVE_CALL_TICK_END`.
+
+`CastEdit` elige de dónde sortea un lance sus esperas y acercamientos posteriores. Aplícalo en el mismo tick del lanzamiento y también valdrá para la primera espera. En este ejemplo, cada pez de un lance empieza a acercarse tras 40 a 80 ticks en el agua, sea cual sea la caña y haga el tiempo que haga.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.fishing.{Cast, CastEdit}
+
+pub fn steady(ctx: LiveCtx, player: Player) -> bool ! AbiError {
+    let cast = try Cast.of(ctx, player) else return false
+    let edit = CastEdit { wait: some((40, 80)), lure: some(false), rain: some(false), sky: some(false) }
+    return try edit.apply(ctx, cast.hook)
+}
+```
+
+| `CastEdit` | En `Cast` | Valor del juego | Qué elige |
+| --- | --- | --- | --- |
+| `wait` | `wait_range` | 100 a 600 | Los ticks hasta que un pez empieza a acercarse, antes de restar Atracción. Al menos 1. |
+| `approach` | `approach_range` | 20 a 80 | Los ticks hasta que pica, de 1 a 80. |
+| `angle` | `angle_range` | 0 a 360 | Dónde empieza, en grados de -360 a 360. 0 es al sur del anzuelo y 90 al este. A partir de ahí se va desviando. |
+| `lure` | `lure_counts` | `true` | Si la Atracción de la caña acorta las esperas. |
+| `rain` | `rain_counts` | `true` | Si la lluvia acelera a un pez. |
+| `sky` | `sky_counts` | `true` | Si un techo lo frena. |
+
+Lo que omites se queda como está. `apply` comprueba primero todo el cambio y devuelve `true` solo si algo cambió. Hace falta un pescador que pueda pescar con el lance, como arriba, pero da igual lo que esté haciendo el anzuelo. La cuenta atrás en marcha continúa, así que llama a `restart` para sortear al instante con el nuevo rango. Si la Atracción cuenta, la espera más larga debe ser mayor que `cast.lure`. Si no, nunca vendría ningún pez, y `apply` da `bad_argument`.
+
+Estos ajustes valen para todos los peces de ese lance y lo acompañan si el anzuelo pasa a otro mundo. El siguiente lance empieza con los valores del juego. Un lance que nadie cambia genera los mismos números aleatorios que sin plugin. Ningún plugin puede iniciar un acercamiento o una picada, elegir cuánto dura una picada nueva ni poner una entidad en el anzuelo, y `"projectile_launch"` no puede elegir estos ajustes.
+
+La tabla de botín se guía por `open_water`. El juego solo comprueba el agua mientras un pez se acerca o pica, y una comprobación fallida vale hasta que ese pez se va. El resto del tiempo es `true`, sea como sea el agua. `attached` sin `caught` significa que la entidad está en otra región o ya no existe, algo que el anzuelo nota en su siguiente tick. Ni las cuentas atrás ni los ajustes se guardan.
+
+| SDK | Función |
+| --- | --- |
+| `Cast.read` | `entity_fishing_hook` |
+| `Cast.live` | `live_hook_state` |
+| `retime` | `live_hook_timer_set` |
+| `restart` | `live_hook_restart` |
+| `CastEdit.apply` | `live_hook_edit` |
+
+Una instancia live también puede [tirar del sedal o recogerlo](live-instance.md#entities).
+
 ## Llamadas {#calls}
 
 Todas las llamadas que reciben una entidad también pueden fallar con `stale_handle` para una que ya no existe y con `bad_handle` para un handle que no es de una entidad. Las llamadas que cambian algo requieren `world_write`, y una entidad que genera una llamada se puede cambiar más adelante en esa misma llamada.
@@ -336,6 +400,7 @@ Todas las llamadas que reciben una entidad también pueden fallar con `stale_han
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Lee la entidad, como se indica arriba. | `stale_handle`, `out_of_region`. |
 | `entity_weapon(entity)` | Lee el origen actual y la pila opcional. | `out_of_region`, `bad_argument` para otros tipos, `unsupported` o `wrong_phase` si la llamada carece de acceso a la vista, `budget_exceeded` por encima de 1 MiB. Si otro hilo se encarga de la entidad, la llamada devuelve `conflict`. |
+| `entity_fishing_hook(hook)` | Lee un anzuelo de pesca, como [`Cast.read`](#fishing-casts). | `bad_argument` para otra entidad. `out_of_region`. |
 | `entities_in_box(world, box)` | Jugadores por orden de conexión, seguidos de las demás entidades por ID. | `out_of_region` si algún chunk de la caja está fuera de la región. `bad_argument` para una caja con los extremos invertidos o de más de 1024 chunks. `stale_handle` para un mundo que no está cargado. |
 | `entity_filter(spec)` | El filtro para lo que pide `spec`, un compuesto NBT con `types`, `type_tag` y `category`, todos opcionales. El mismo `spec` siempre da el mismo filtro. [`@entity_filter`](events.md#entity-filters) la llama. | `bad_argument` para una clave o categoría desconocida o un valor de otro tipo. `bad_layout` para bytes que no son un compuesto NBT. `budget_exceeded` a partir de 64 filtros en un plugin. `not_found` después de la carga para un filtro que el plugin no creó. |
 | `entity_matches(entity, filter)` | Si una entidad, sea o no un jugador, pasa un filtro. | `bad_handle` o `stale_handle` para un filtro que no es del plugin. `out_of_region`. |
@@ -392,6 +457,50 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Necesita `events` y `world_write`. Cerca del borde de una región, la caja puede pasarse de ella, y entonces `entities_in_box` falla con `out_of_region`.
+
+## Daño y recuperación {#damage-and-recovery}
+
+Llama a `explain_hit` desde un manejador de `entity_damage` para examinar un golpe. El valor de `amount` del evento se calcula antes de aplicar el escudo y la armadura. Durante la espera entre daños puede incluir solo lo que supera el umbral del golpe anterior.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_DEBUG, RegionCtx}
+import calcite.hits.{HitDetails}
+import calcite.kit.{Event}
+
+pub fn explain_hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let amount = e.get<f32>("amount") else return
+    let hit = try HitDetails.read(ctx)
+    try ctx.log(LOG_LEVEL_DEBUG, "amount={amount} projectile={hit.projectile()} bypasses_armor={hit.bypasses_armor()}")
+}
+```
+
+`HitDetails.read(ctx)` también funciona en `entity_death` y `player_death`. La posición visible en `origin` puede proceder de la entidad directa. `explicit_origin()` solo devuelve el punto indicado expresamente para el golpe. Ambos omiten las posiciones fuera de tu región.
+
+Para encolar un golpe con `world_write`, usa `HitRequest.queue(ctx, target, amount)` con un `damage_type` registrado. Si indicas `attacker`, debes especificar también la entidad `direct`. Ninguna de las dos puede ser un jugador ni un animal con dueño. El servidor aplica las reglas de daño y el golpe aún puede cancelarse.
+
+Usa `Recovery.read(ctx, entity)` en una llamada de región o servidor, o `Recovery.live(ctx, entity)` en una llamada en vivo. Para jugadores, mobs y soportes para armaduras, `last_hurt` es el umbral del siguiente golpe y puede diferir de la salud perdida.
+
+Si solo cambias la cantidad, se conserva el temporizador. Pon ambos a cero en una llamada en vivo para quitar de inmediato las flechas y los aguijones clavados. La operación deja intactos `damage_cooldown` y `last_hurt` y solo devuelve true si algo cambió.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.hits.{RecoveryEdit}
+
+pub fn clear_marks(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let edit = RecoveryEdit {
+        arrows: some(0), arrow_ticks: some(0),
+        stingers: some(0), stinger_ticks: some(0),
+    }
+    return try edit.apply(ctx, entity)
+}
+```
+
+| SDK | ABI |
+|---|---|
+| `HitDetails.read` | `event_damage_details` |
+| `Recovery.read` | `entity_recovery` |
+| `Recovery.live` | `live_entity_recovery` |
+| `RecoveryEdit.apply` | `live_entity_recovery_edit` |
 
 ## Plantillas de entidades {#entity-templates}
 
@@ -498,6 +607,84 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 El mob cumple una orden una vez, la próxima vez que piensa. Sus propias metas o su Brain siguen ejecutándose y pueden cambiar después su ruta o su objetivo, así que repite la orden para que la mantenga. Cuenta la última orden de cada tipo. Si un [proveedor `"mob_ai"`](providers.md#mob-ai) reemplaza o envuelve el tipo, lo que ordena su `act` va antes que una orden del mismo tipo dada aquí.
 
 Una orden se descarta si el mob no piensa en su siguiente turno, como con `NoAI`, o si su chunk no procesa entidades. Espera mientras `/tick freeze` está activo. Lo que no es un mob devuelve `unsupported`, igual que un dragón del End y un maniquí. Un mob de otra región devuelve `out_of_region`. Los objetivos que toma un mob y lo que puede golpear `mob_attack` son los mismos que en la [IA de mobs](providers.md#mob-ai).
+
+### Rutas de mobs {#mob-routes}
+
+`Route.find` da la ruta que un mob tomaría hasta un bloque, con su propio tamaño, sus costes de ruta y sus límites. No mueve nada. `Route.current` da la ruta en la que está el mob, y `follow` lo manda por una. Esta función manda un mob a un portón solo si puede llegar a 2 bloques de él recorriendo como máximo 24 bloques:
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx}
+import calcite.routes.{Route}
+
+pub fn send_to_gate(ctx: RegionCtx, mob: Entity, gate: BlockPos) -> bool ! AbiError {
+    let route = try Route.find(ctx, mob, gate, reach: 2) else return false
+    if not route.arrives or route.nodes.len() > 24 { return false }
+    try route.follow(ctx, mob, speed: 1.25)
+    return true
+}
+```
+
+Una búsqueda empieza donde está el mob. Uno que camina tiene que estar en el suelo, en un líquido o montado en algo. La búsqueda solo lee chunks cargados y visita como máximo `most_nodes` bloques, como las del propio mob. Si no se puede llegar al destino, `arrives` es false y la ruta termina lo más cerca que llegó la búsqueda. Obtienes `none` si no hay ruta, si el mob no puede buscar una ahora o si el destino está fuera del borde del mundo o en un chunk sin cargar. Para una ruta hasta una entidad, pasa el bloque en el que está. Cada búsqueda cuesta tanto como una del propio mob, así que no hagas una por cada mob en cada tick.
+
+Una ruta es una instantánea. Los bloques cambian y el mob se mueve, así que vuelve a buscar la ruta al ponerse en marcha y solo va si sigue terminando en el mismo bloque. Si no, sigue como estaba. Una orden no da ningún resultado, así que lee `Route.current` en un tick posterior para ver si el mob fue. `follow` es una orden del mismo tipo que `mob_navigate` y `mob_stop`.
+
+`Route.start` busca y pone en marcha al mob en una sola llamada, y devuelve si va. El mob toma la ruta al volver la llamada, así que la respuesta vale salvo que la misma llamada cambie también el mundo en su camino. Es false si no hay ruta, si el destino está fuera del borde del mundo o en un chunk sin cargar o si el mob no puede salir ahora, por ejemplo con `NoAI`. Después, sus propias metas pueden volver a cambiar su ruta, como tras cualquier orden.
+
+`RouteRules.read` da cómo se desplaza el mob, sus límites y lo que pueden hacer sus rutas. `RouteEdit` cambia lo que pueden hacer. Con `floats`, las rutas cruzan por la superficie del agua en vez de por el fondo. Con `opens_doors` pasan por puertas de madera cerradas, y con `passes_doors` por puertas abiertas. Esto aleja de todas las puertas las rutas de un mob:
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.routes.{RouteEdit, RouteRules}
+
+pub fn avoid_doors(ctx: RegionCtx, mob: Entity) -> bool ! AbiError {
+    let rules = try RouteRules.read(ctx, mob)
+    if not rules.passes_doors { return false }
+    try RouteEdit { passes_doors: some(false) }.apply(ctx, mob)
+    return true
+}
+```
+
+Un cambio se aplica al volver la llamada, a la siguiente ruta que busque el mob. Una ruta que pasa por una puerta cerrada no la abre. Para eso el mob necesita una IA que lo haga, como la de un aldeano, y una vaca se queda parada delante. Los ajustes duran mientras el mob siga cargado y no se guardan. El juego fija algunos por su cuenta, como las puertas de un vindicador en un asalto, y eso reemplaza los tuyos.
+
+| Función | SDK | Dónde funciona |
+| --- | --- | --- |
+| `mob_route` | `Route.current` | llamadas de `region` y `server` |
+| `mob_find_route` | `Route.find` | llamadas de `region` y `server` |
+| `mob_navigation` | `RouteRules.read` | llamadas de `region` y `server` |
+| `mob_start_route` | `Route.start` | llamadas de `region`, con `providers` |
+| `mob_follow_route` | `Route.follow` | llamadas de `region`, con `providers` |
+| `mob_set_navigation` | `RouteEdit.apply` | llamadas de `region`, con `providers` |
+
+Estas funciones llegaron en la API 1.177. Lo que no puede cumplir `mob_navigate` devuelve `unsupported`. También lo hace `mob_find_route` si un plugin [busca las rutas](providers.md#pathfinding) del tipo del mob, y un mob así tampoco sigue una ruta. En las llamadas de un proveedor, como `mob_ai`, las lecturas y `mob_start_route` devuelven `wrong_phase`. En un evento en mitad del turno de un mob, como el daño que causa, pueden devolver `conflict`. En ese caso, pregunta desde una tarea en el siguiente tick.
+
+### Comportamiento de los mobs {#mob-behavior}
+
+`Behavior.read` te dice si un mob actúa por su cuenta, si desaparece en pacífico, si está a la luz del día y cómo gira la cabeza. `BehaviorEdit` cambia los dos primeros. Esto deja quieto a un mob y lo conserva en pacífico:
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.mob_behavior.{Behavior, BehaviorEdit, Peaceful}
+
+pub fn park(ctx: RegionCtx, mob: Entity) -> bool ! AbiError {
+    if not (try Behavior.read(ctx, mob)).acts { return false }
+    try BehaviorEdit { acts: some(false), peaceful: some(Peaceful.Stays) }.apply(ctx, mob)
+    return true
+}
+```
+
+Un mob que no actúa no ejecuta metas, no cumple órdenes y no busca rutas. Sigue moviéndose cuando lo empujan, lo golpean o cae, cosa que un mob con `NoAI` no hace, y flota si sus metas lo harían. Las dos elecciones se guardan con el mob y duran hasta que un plugin las retira. `Peaceful.ByType` vuelve a lo que hace su tipo.
+
+`in_daylight` es la prueba con la que el juego prende fuego a los no muertos: luz en los ojos del mob, a cielo abierto, seco y fuera de la nieve en polvo. Omite el azar de cada tick y vale para cualquier mob que esté ahí, incluso uno que nunca arde.
+
+`mob_look` es `mob_look_at` a tu propia velocidad. `turn` es cuántos grados gira la cabeza en cada tick y `tilt` cuántos sube o baja como máximo, ambos de 0 a 180. `head_turn` y `head_tilt` son los que usa el mob por su cuenta.
+
+| Función | SDK | Dónde funciona |
+| --- | --- | --- |
+| `mob_behavior` | `Behavior.read` | llamadas de `region` y `server` |
+| `mob_set_behavior` | `BehaviorEdit.apply` | llamadas de `region`, con `providers` |
+| `mob_look` | `ctx.mob_look` | llamadas de `region`, con `providers` |
+
+Estas también llegaron en la API 1.177. Lo que no es un mob devuelve `unsupported`, igual que un dragón del End y un maniquí. En las llamadas de un proveedor, `mob_behavior` devuelve `wrong_phase`.
 
 ## Equipo de criaturas {#mob-equipment}
 

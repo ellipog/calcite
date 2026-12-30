@@ -533,3 +533,82 @@ int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, s
 | `state` | `u32` | Blokktilstanden til kompostbingen. I vanilla får en tom alltid det første laget. |
 
 Resultat: `f64`. Sjansen. 0 betyr også et item kompostbinger tar uten noen gang å få et lag til.
+
+## item_tool_preview
+
+Prøver en stabel mot en registrert blokktilstand. Tar utgangspunkt i en ny spiller på tørr bakke med bare denne stabelen i hovedhånden. Returnerer `wrong_phase` under lasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.177 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_tool_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | Stabelen som NBT, høyst 262144 byte. En tom bytefølge betyr tom hånd. |
+| `state` | `u32` | ID-en til en blokktilstand. |
+
+Resultat: [`layout:MiningPreview`](types.md#miningpreview). Verktøyreglene og brytehastighetene.
+
+## enchantment_details
+
+Leser de gjeldende reglene for fortryllelsen og navnet som vises for et gitt nivå. Returnerer `wrong_phase` under innlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.177 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_enchantment_details(uint64_t ctx, uint64_t enchantment, int32_t level, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Fortryllelsen. |
+| `level` | `i32` | Nivået som vises, fra 1 til 255. Dette endrer ikke maksnivået. |
+
+Resultat: `bytes`. En NBT-sammensetning med `id`, `weight`, `max_level`, `min_cost`, `max_cost`, `anvil_cost`, `slots`, `supported_items`, `primary_items` (valgfritt), `exclusive_set`, `tags`, `description` (valgfritt) og `display_name`. Mengdene inneholder navnene etter at tagger og gjenstander fra plugins er slått opp.
+
+## item_enchanting_offers
+
+Forhåndsviser alle tre knappene på trolldomsbordet uten å endre gjenstanden eller spillerens frø. Returnerer `wrong_phase` under innlasting.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.177 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_enchanting_offers(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t seed, int32_t shelves, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | Én enkelt gjenstand i NBT-formatet for en stabel. |
+| `seed` | `i32` | Fortryllelsesfrøet, med fortegn. |
+| `shelves` | `i32` | Antall bokhyller som når bordet, fra 0 til 32. Bare de 15 første øker kostnadene. |
+
+Resultat: `bytes`. Tre NBT-sammensetninger i samme rekkefølge som knappene. Hver har `required_level` og listen `picks` i den rekkefølgen fortryllelsene ble valgt. Et tilbud med valgte fortryllelser har også `clue`, `clue_level` og den ferdige stabelen i `result`.
+
+## item_enchantment_pool
+
+Bruker gjeldende regler til å velge fortryllelser fra en ordnet liste. Returnerer `wrong_phase` under innlasting og `not_found` ved ukjent fortryllelse.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.177 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_enchantment_pool(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* pool_ptr, size_t pool_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | En ikke-tom stabel som NBT, med eventuelle endringer i `enchantable`. |
+| `cost` | `i32` | Kostnaden før tilfeldig justering, fra 1 til 238609311. |
+| `seed` | `i64` | Frøet til en ny tilfeldig tallgenerator av den gamle typen. |
+| `pool` | `bytes` | En NBT-liste med opptil 1024 forskjellige fortryllelsesnavn. Med en tom liste velges ingen. |
+
+Resultat: `bytes`. En NBT-liste i den rekkefølgen fortryllelsene ble valgt. Hver sammensetning har en streng `id` og et felt `level` av typen Int.

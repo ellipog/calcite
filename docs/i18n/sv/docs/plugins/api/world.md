@@ -921,3 +921,61 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | En valfri sammansatt NBT-tagg på högst 1024 byte. `Health`, `Age` och `PickupDelay` är korta heltal och `Owner` och `Thrower` är UUID:n. Väntetiden innan föremålet kan plockas upp är normalt tio tick. |
 
 Resultat: [`handle:entity`](README.md#handles). Den reserverade entiteten. Om den senare nekas kan handtaget bli ogiltigt.
+
+## world_loaded_chunks
+
+Listar världens helt inlästa chunkar i stigande ordning efter Z och sedan X. Läser aldrig in chunkar. Vid fler än 65536 chunkar returneras `budget_exceeded` utan någon ofullständig lista.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_loaded_chunks(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: `bytes`. Rader på 20 byte med minst signifikanta byte först. Varje rad innehåller chunkens X och Z som `i32`, flaggor som `u32` och bebodd tid i tick som `i64`. Flagga 1 betyder helt inläst, 2 att block får tick, 4 att entiteter får tick, 8 att chunken är pausad, 16 att entiteterna är redo, 32 att chunken tvångsladdas och 64 att det kan finnas blockentiteter.
+
+## loaded_chunks_in
+
+Listar helt inlästa chunkar inom en rektangel, inklusive kanterna, i stigande ordning efter Z och sedan X. Kontrollerar ägarskapet för hela rektangeln och läser inte in något. Returnerar `bad_argument` om hörnen är omkastade eller området omfattar fler än 1024 chunkar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.177 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_loaded_chunks_in(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+| `min_x` | `i32` | Lägsta X-koordinat för chunkarna. |
+| `min_z` | `i32` | Lägsta Z-koordinat för chunkarna. |
+| `max_x` | `i32` | Högsta X-koordinat för chunkarna. |
+| `max_z` | `i32` | Högsta Z-koordinat för chunkarna. |
+
+Resultat: `bytes`. Rader som i `world_loaded_chunks`.
+
+## world_loaded_counts
+
+Räknar helt inlästa chunkar och deras blockentiteter utan att läsa in chunkar eller aktivera väntande poster. Returnerar `budget_exceeded` vid fler än 65536 chunkar eller 262144 blockentiteter. Läs bara de chunkar du behöver om du kontrollerar ofta.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.177 | server | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_loaded_counts(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: [`layout:LoadedChunkCounts`](types.md#loadedchunkcounts). Antalen vid det här anropet.

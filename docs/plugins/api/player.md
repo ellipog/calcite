@@ -1692,3 +1692,297 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | The advancement ID. The namespace defaults to `minecraft`. |
 
 Result: `bytes`. An unnamed NBT compound with the string `id`, the byte flag `done` and the list `criteria`. Each criterion is a compound with the string `name` and, if the player has it, the long `obtained` in milliseconds since 1970 UTC. The game saves whole seconds, so the milliseconds are gone once the progress has been loaded again. Later versions can add fields.
+
+## player_counters
+
+Reads what the server counts for a player: attack strength, idle time, experience pickup, food exhaustion and sculk shrieker warnings. Edits show once the event or step they were made in is over.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.177 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_counters(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: [`layout:PlayerCounters`](types.md#playercounters). The counters now.
+
+## player_counters_edit
+
+Changes selected counters of a player after a successful call, all or none, once the event or step is over. Nothing is sent to the client, whose attack indicator keeps its own count.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 632 | 1.177 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_counters_edit(uint64_t ctx, uint64_t player, const uint8_t* edit_ptr, size_t edit_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `edit` | [`layout:PlayerCountersEdit`](types.md#playercountersedit) | The changes. |
+
+Returns 0 on success.
+
+## player_set_last_death
+
+Sets the place a player last died, or forgets it, after a successful call. Their client learns it when they next join, respawn or change worlds, and a recovery compass points there from then on.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 633 | 1.177 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_last_death(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `world` | [`handle:world`](README.md#handles) | The world, loaded now, or 0 to forget the place. May be the null handle. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The block, with Y from -2048 to 2047. All zero to forget the place. |
+
+Returns 0 on success.
+
+## player_food_rates
+
+Reads how often food heals a player and hunger hurts them, including what this call and earlier handlers have set.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 634 | 1.177 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_food_rates(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: [`layout:FoodRates`](types.md#foodrates). The rates now.
+
+## player_set_food_rates
+
+Sets how often food heals a player and hunger hurts them after a successful call, all three rates together and for nobody else. Reads give them at once, and they count once the event or step is over. They last until the player dies or leaves, or until a hot restart, and aren't saved.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 635 | 1.177 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_food_rates(uint64_t ctx, uint64_t player, const uint8_t* rates_ptr, size_t rates_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `rates` | [`layout:FoodRates`](types.md#foodrates) | The rates. |
+
+Returns 0 on success.
+
+## player_set_view
+
+Sets what one player's client is told of another player or an entity, after a successful call. Only the client changes. Everyone else still sees the target, and it still moves, collides, hits and is hit. Each plugin has its own view of a target and the player gets the one that shows least, so a target is shown again once no plugin keeps it back. While it's hidden, nothing a plugin shows of it arrives, and the client can't act on it by its ID. A view lasts until the plugin sets another, stops or reloads, until either player leaves, or until the entity is gone or unloaded. Setting a view of the player themselves returns `bad_argument`. So does `unlisted` for an entity. An entity has to be in this region, and another player can be anywhere. A plugin can keep up to 1024 targets from one player, and one more returns `budget_exceeded`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.177 | region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t view);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player whose client it is, in this region. |
+| `target` | `u64` | A player's or an entity's handle. |
+| `view` | [`enum:PlayerView`](types.md#playerview) | `shown` ends this plugin's view. A value this server doesn't have returns `bad_argument`. |
+
+Returns 0 on success.
+
+## player_view
+
+Reads what plugins make of a target for one player, with what this call has set. It doesn't say whether the target is near enough to be seen. A player off the tab list because of a `tab_list` object counts as `unlisted`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.177 | region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player whose client it is, in this region. |
+| `target` | `u64` | A player's or an entity's handle, as for `player_set_view`. |
+
+Result: `u32`. The `PlayerView` the player gets in bits 0 to 7, and this plugin's own in bits 8 to 15. Ignore the other bits.
+
+## player_set_list_order
+
+Sets where a player stands in everyone's tab list, after a successful call. Higher numbers come first and everyone starts at 0. It lasts until it's set again, the player leaves, or the plugin stops or reloads. Where two plugins set it, the last one counts.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 647 | 1.177 | region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_set_list_order(uint64_t ctx, uint64_t player, int32_t order);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `order` | `i32` | The order, at least 0. 0 also ends this plugin's order. |
+
+Returns 0 on success.
+
+## player_list_order
+
+Reads the order of a player in the tab list, with what this call has set.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 648 | 1.177 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_list_order(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+
+Result: `i32`. The order, 0 unless a plugin set one.
+
+## player_show_blocks
+
+Shows a player other blocks in place of the real ones, once. Nothing changes for the server or anyone else. Each stays until the player's client is next sent that block, as when it changes, the player uses it, its chunk is sent again or the player stands on it with nothing really there. Breaking one with nothing really there only takes it away for a moment. A fake block object there stays on top. Leaves out blocks above or below the world and in chunks the client doesn't have. Returns `bad_argument` for more than 4096 blocks, bytes that aren't whole rows, a state that isn't one or a position past the world's limits.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 649 | 1.177 | region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_show_blocks(uint64_t ctx, uint64_t player, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `blocks` | `bytes` | One 16-byte row for each block, little-endian: X, Y and Z as `i32`, then the block state as a `u32`, or 0xFFFFFFFF for what the player would see there without this call. Of two rows for one place, the later counts. |
+
+Returns 0 on success.
+
+## player_show_block_entity
+
+Shows a player other data in a block entity, once, such as the text of a sign. A client ignores it unless the block it has there fits, so show that first. Only the fields clients are normally sent go out. It lasts until the client is sent other data or another block there, or the player breaks it. Left out where a block from `player_show_blocks` would be, or where a fake block object is. Returns `bad_argument` for a type clients are sent nothing of, such as a chest, or a position past the world's limits, and `bad_layout` for bytes that aren't one NBT tag.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.177 | region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_show_block_entity(uint64_t ctx, uint64_t player, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Where the block is, in the player's world. |
+| `nbt` | `bytes` | The data as an NBT compound, as `block_entity_nbt_read` gives it. Its `id` is the type. |
+
+Returns 0 on success.
+
+## player_show_destroy_progress
+
+Shows a player cracks in a block, once, as if something were breaking it. A client drops them after 20 seconds unless it's shown them again, and shows them in one block at a time for each breaker or number. Does nothing above or below the world or in a chunk the client doesn't have. Returns `bad_argument` for a progress outside -1 to 9 or a position past the world's limits.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.177 | region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_show_destroy_progress(uint64_t ctx, uint64_t player, uint64_t breaker, int32_t number, const uint8_t* pos_ptr, size_t pos_len, int32_t progress);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player, in this region. |
+| `breaker` | [`handle:entity`](README.md#handles) | Who seems to break it, in this region, or null to go by `number`. May be the null handle. |
+| `number` | `i32` | Whose cracks they are without a breaker: a number of the plugin's own below 0, or an entity's network ID. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Where the block is, in the player's world. |
+| `progress` | `i32` | 0 to 9, or -1 to clear them. |
+
+Returns 0 on success.
+
+## player_show_equipment
+
+Shows a player other gear on a living entity, once. The entity keeps what it has. A slot stays as shown until what's really in it changes or the player's client loses sight of the entity. Does nothing if the client doesn't have the entity. Returns `bad_argument` for an entity that isn't living, an unknown slot or a stack that doesn't read, `bad_layout` for bytes that aren't one NBT tag, `stale_handle` for a viewer who left or is dead, and `out_of_region` if the entity or the viewer is outside the region.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.177 | region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_show_equipment(uint64_t ctx, uint64_t player, uint64_t entity, const uint8_t* equipment_ptr, size_t equipment_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The viewer, in this region. |
+| `entity` | [`handle:entity`](README.md#handles) | Whose gear it is, in this region. It can be the viewer. |
+| `equipment` | `bytes` | A compound of stacks as `item_make` gives them, by slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` and `saddle`. An empty compound shows the slot empty, and a slot left out stays as it is. With no slots at all, shows what the entity really has again. |
+
+Returns 0 on success.
+
+## player_show_effect
+
+Shows a player a mob effect on a living entity, once, without giving it one. A client doesn't take an effect away when its time is over, so show it gone when you're done. Does nothing if the client doesn't have the entity. Returns `bad_argument` for an entity that isn't living or a number outside its range, `bad_handle` for something that isn't a mob effect, `stale_handle` for a viewer who left or is dead, and `out_of_region` if the entity or the viewer is outside the region.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.177 | region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_show_effect(uint64_t ctx, uint64_t player, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The viewer, in this region. |
+| `entity` | [`handle:entity`](README.md#handles) | Who seems to have it, in this region. It can be the viewer. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | The mob effect. |
+| `duration` | `i32` | Ticks, at least 1, -1 for no end, or 0 to show it gone. |
+| `amplifier` | `i32` | The level minus one, from 0 to 255. |
+| `flags` | `u32` | Bits: 1 ambient, 2 show particles, 4 show icon. No other bits. |
+
+Returns 0 on success.
+
+## player_show_entity_event
+
+Plays an entity's event for a player, once, such as 35 for a totem being used. Nothing happens on the server. Does nothing if the client doesn't have the entity. Returns `bad_argument` for a number over 127, for 21 on anything but a guardian and for 63 on anything but a sniffer, as a client loses its connection over those, `stale_handle` for a viewer who left or is dead, and `out_of_region` if the entity or the viewer is outside the region.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.177 | region, server, live | `virtual` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_show_entity_event(uint64_t ctx, uint64_t player, uint64_t entity, uint32_t event);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The viewer, in this region. |
+| `entity` | [`handle:entity`](README.md#handles) | Whose event it is, in this region. It can be the viewer. |
+| `event` | `u32` | The event's number, 0 to 127. |
+
+Returns 0 on success.

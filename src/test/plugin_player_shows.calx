@@ -1,0 +1,579 @@
+/// What plugins show one player once (D3048), with real clients that read each packet back: blocks
+/// alone and by the section, a sign's text, cracks, gear, effects and entity events. Each reaches
+/// the one it's for, if their client has the block or the entity, and the world stays as it is. A
+/// plugin held to its region, one with the whole server and a live instance each do their part, the
+/// first two natively and on Wasmtime. The session is replayed on one and four workers.
+module test.plugin_player_shows
+
+import nbt.snbt.{parse as parse_snbt}
+import plugin.abi_v1.{AbiHandle}
+import protocol.play.{
+    ClientboundAddEntity, ClientboundBlockDestruction, ClientboundBlockEntityData, ClientboundBlockUpdate, ClientboundEntityEvent, ClientboundLevelChunkWithLight,
+    ClientboundRemoveMobEffect, ClientboundSectionBlocksUpdate, ClientboundSetEquipment, ClientboundUpdateMobEffect, ServerboundMovePlayerPos, ServerboundPlayerAction,
+    ServerboundUseItemOn,
+}
+import protocol.state.{State}
+import protocol.wire.{Reader, Writer}
+import registry.builtin.{builtin_entries, builtin_names}
+import registry.registries.{Registries, builtin_registries}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, chunks_received, packet, stopped}
+import test.support.live_probe.{joined, probe, step}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed}
+import world.attributes.{slot_names}
+import world.digging.{START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+import world.states.{StateCodec}
+
+// Held to the region of whoever runs its command.
+const CONJURER: str = #"
+import calcite.{AbiError, BlockBox, BlockPos, Entity, Player, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegionCtx, VIRTUAL_KIND_FAKE_BLOCK, Vec3}
+import calcite.attrs.{command, plugin}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, break_event, crack_stage, hide_effect, restore_effect, restore_gear, show_effect}
+import calcite.items.{ItemEffect}
+import calcite.kit.{Source, Text, to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "conjurer", api: "1.177")
+pub struct Conjurer {
+    show: Show
+}
+
+fn at(x: i32, y: i32, z: i32) -> BlockPos { return BlockPos { x: x, y: y, z: z } }
+
+fn nbt(snbt: String) -> List<u8> { return to_bytes(parse_snbt(snbt)!) }
+
+fn item(ctx: RegionCtx, name: String) -> List<u8> ! AbiError { return try ctx.item_make(try ctx.id_resolve(REGISTRY_ITEM, name), 1, []) }
+
+fn block(ctx: RegionCtx, viewer: Player, pos: BlockPos, name: String) ! AbiError {
+    var one = ShownBlocks {}
+    one.put(pos, try ctx.block_state_resolve(name))
+    try one.send(ctx, viewer)
+}
+
+fn pig(ctx: RegionCtx) -> Entity ! AbiError {
+    let near = try ctx.entities_in_box(try ctx.world_by_name("minecraft:overworld"), BlockBox { min_x: 6, min_y: -60, min_z: 6, max_x: 7, max_y: -57, max_z: 7 })
+    assert(near.len() == 1, "{near.len()} pigs")
+    return Entity { raw: near[0].entity }
+}
+
+@command("show")
+pub fn show(ctx: RegionCtx, src: Source, what: String, name: String) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    return Text.plain(match shown(ctx, me, try ctx.player_by_name(name), what) {
+        ok(said) => said,
+        err(e) => String(e.name()),
+    })
+}
+
+fn shown(ctx: RegionCtx, me: Player, viewer: Player, what: String) -> String ! AbiError {
+    let body = try ctx.player_entity(me)
+    match what {
+        "blocks" => {
+            let gold = try ctx.block_state_resolve("minecraft:gold_block")
+            var some_blocks = ShownBlocks {}
+            some_blocks.put(at(3, -58, 3), gold)
+            some_blocks.put(at(4, -58, 3), gold)
+            some_blocks.put(at(20, -58, 3), gold)
+            // Over the world and in a chunk no client here has.
+            some_blocks.put(at(3, 400, 3), gold)
+            some_blocks.put(at(4000, -58, 3), gold)
+            some_blocks.put(at(3, -58, 3), try ctx.block_state_resolve("minecraft:emerald_block"))
+            try some_blocks.send(ctx, viewer)
+        },
+        "restore" => {
+            var back = ShownBlocks {}
+            for pos in [at(3, -58, 3), at(3, -61, 3), at(5, -60, 3)] { back.restore(pos) }
+            try back.send(ctx, viewer)
+        },
+        "one" => try block(ctx, viewer, at(3, -58, 3), "minecraft:gold_block"),
+        "sign" => {
+            try block(ctx, viewer, at(4, -58, 3), "minecraft:oak_sign")
+            try ctx.player_show_block_entity(viewer, at(4, -58, 3), nbt("\{id:'minecraft:sign',x:9,front_text:\{messages:['Hello','','','']\}\}"))
+        },
+        // A fake block object keeps what it hides to itself.
+        "under" => {
+            let diamond = try ctx.block_state_resolve("minecraft:diamond_block")
+            let o = try ctx.virtual_create(VIRTUAL_KIND_FAKE_BLOCK, nbt("\{world:'overworld',blocks:[\{pos:[I;4,-57,4],state:{diamond}\}]\}"))
+            try ctx.virtual_show(o, viewer)
+        },
+        "over" => {
+            try block(ctx, viewer, at(4, -57, 4), "minecraft:oak_sign")
+            try ctx.player_show_block_entity(viewer, at(4, -57, 4), nbt("\{id:'minecraft:sign'\}"))
+        },
+        "cracks" => try ctx.player_show_destroy_progress(viewer, some(body), 0, at(3, -61, 3), try crack_stage(0.5f32)),
+        "own_cracks" => try ctx.player_show_destroy_progress(viewer, some(try ctx.player_entity(viewer)), 0, at(3, -61, 3), 9),
+        "pig_cracks" => try ctx.player_show_destroy_progress(viewer, some(try pig(ctx)), -7, at(3, -61, 3), 0),
+        "numbered" => try ctx.player_show_destroy_progress(viewer, none, -7, at(3, -61, 3), 2),
+        "clear" => try ctx.player_show_destroy_progress(viewer, none, -7, at(3, -61, 3), try crack_stage(0.0f32)),
+        "gear" => {
+            var gear = ShownGear {}
+            try gear.wear(Slot.Head, try item(ctx, "minecraft:carved_pumpkin"))
+            try gear.wear(Slot.MainHand, [])
+            try gear.send(ctx, viewer, body)
+        },
+        "real_gear" => try restore_gear(ctx, viewer, body),
+        "saddle" => {
+            var gear = ShownGear {}
+            try gear.wear(Slot.Saddle, try item(ctx, "minecraft:saddle"))
+            try gear.send(ctx, viewer, try pig(ctx))
+        },
+        // On one that isn't there yet.
+        "fresh" => {
+            let world = try ctx.world_by_name("minecraft:overworld")
+            let cow = try ctx.entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:cow"), Vec3 { x: 5.5, y: -60.0, z: 5.5 }, nbt("\{NoAI:1b,Silent:1b\}"))
+            var gear = ShownGear {}
+            try gear.wear(Slot.Head, try item(ctx, "minecraft:carved_pumpkin"))
+            try gear.send(ctx, viewer, cow)
+            return "{cow.raw}"
+        },
+        "effect" => try show_effect(ctx, viewer, body, ItemEffect { id: "minecraft:speed", ticks: 200, amplifier: 1, particles: false }),
+        "endless" => try show_effect(ctx, viewer, try pig(ctx), ItemEffect { id: "minecraft:levitation", ticks: -1, ambient: true }),
+        "no_effect" => try hide_effect(ctx, viewer, body, "minecraft:haste"),
+        "real_effect" => try restore_effect(ctx, viewer, "haste"),
+        "real_none" => try restore_effect(ctx, viewer, "minecraft:speed"),
+        "totem" => try ctx.player_show_entity_event(viewer, body, 35),
+        "level" => try ctx.player_show_entity_event(viewer, body, 28),
+        "break" => try ctx.player_show_entity_event(viewer, try pig(ctx), break_event(Slot.Head)),
+        "refused" => return refused(ctx, viewer, body),
+        _ => return "unknown",
+    }
+    return "shown"
+}
+
+// What each call says to something it can't show.
+fn refused(ctx: RegionCtx, viewer: Player, body: Entity) -> String {
+    var said = List<String>()
+    for n in 0..9 {
+        said.push(match wrong(ctx, viewer, body, n) {
+            ok => "fine",
+            err(e) => String(e.name()),
+        })
+    }
+    return said.join(" ")
+}
+
+fn wrong(ctx: RegionCtx, viewer: Player, body: Entity, n: i32) ! AbiError {
+    let here = at(3, -58, 3)
+    let gone = Entity { raw: body.raw + 1 }
+    match n {
+        0 => try ctx.player_show_blocks(viewer, [1, 2, 3]),
+        1 => try ctx.player_show_block_entity(viewer, here, nbt("\{id:'minecraft:chest'\}")),
+        2 => try ctx.player_show_destroy_progress(viewer, none, 1, here, 10),
+        3 => try ctx.player_show_destroy_progress(viewer, some(gone), 1, here, 1),
+        4 => try ctx.player_show_equipment(viewer, body, nbt("\{hat:\{\}\}")),
+        5 => try ctx.player_show_equipment(viewer, gone, nbt("\{\}")),
+        6 => try ctx.player_show_effect(viewer, body, try ctx.id_resolve(REGISTRY_ITEM, "minecraft:stick"), 1, 0, 0),
+        // A guardian's and a sniffer's.
+        7 => try ctx.player_show_entity_event(viewer, body, 21),
+        _ => try ctx.player_show_entity_event(viewer, body, 63),
+    }
+}
+"#
+
+// Has every region, so what a client hasn't got is left to the server to tell.
+const ORACLE: str = #"
+import calcite.{AbiError, BlockPos, ServerCtx}
+import calcite.attrs.{command, plugin}
+import calcite.equipment.{Slot}
+import calcite.illusions.{ShownBlocks, ShownGear, hide_effect, show_effect}
+import calcite.items.{ItemEffect}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "oracle", api: "1.177")
+pub struct Oracle {
+    show: Show
+}
+
+@command("show")
+pub fn show(ctx: ServerCtx, src: Source, what: String, name: String) -> Text ! Text {
+    let me = src.player() else fail Text.plain("players only")
+    let viewer = try ctx.player_by_name(name)
+    let body = try ctx.player_entity(me)
+    if what == "blocks" {
+        var blocks = ShownBlocks {}
+        let gold = try ctx.block_state_resolve("minecraft:gold_block")
+        for x in [3, 4097] { blocks.put(BlockPos { x: x, y: -58, z: 3 }, gold) }
+        try blocks.send(ctx, viewer)
+        for x in [3, 4097] { try ctx.player_show_destroy_progress(viewer, some(body), 0, BlockPos { x: x, y: -61, z: 3 }, 6) }
+        return Text.plain("shown")
+    }
+    var gear = ShownGear {}
+    try gear.wear(Slot.MainHand, [])
+    try gear.send(ctx, viewer, body)
+    try show_effect(ctx, viewer, body, ItemEffect { id: "minecraft:luck", ticks: 1 })
+    try hide_effect(ctx, viewer, body, "minecraft:luck")
+    try ctx.player_show_entity_event(viewer, body, 35)
+    return Text.plain("shown")
+}
+"#
+
+// It has no region to look an entity up in, so whoever breaks a block goes by their number.
+const LIVE: str = #"
+struct Probe {
+    viewer: u64 = 0
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, _world: World, player: Player) ! AbiError {
+        let me = Entity { raw: (try ctx.live_player(player)).entity }
+        let viewer = Player { raw: self.viewer }
+        let at = BlockPos { x: 5, y: -58, z: 3 }
+        if n == 0 {
+            self.viewer = player.raw
+        } else if n == 1 {
+            var blocks = ShownBlocks {}
+            blocks.put(at, try ctx.block_state_resolve("minecraft:oak_sign"))
+            for part in blocks.parts() { try ctx.player_show_blocks(viewer, part) }
+            try ctx.player_show_block_entity(viewer, at, nbt("\{id:'minecraft:sign',is_waxed:1b\}"))
+            try ctx.player_show_destroy_progress(viewer, none, (try ctx.live_entity(me)).id, at, 7)
+        } else if n == 2 {
+            if let err(e) = ctx.player_show_destroy_progress(viewer, some(me), 0, at, 7) { say(ctx, String(e.name())) }
+            if let err(e) = ctx.player_show_equipment(viewer, me, nbt("\{\}")) { say(ctx, String(e.name())) }
+            if let err(e) = ctx.player_show_effect(viewer, me, try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:speed"), 1, 0, 0) { say(ctx, String(e.name())) }
+            if let err(e) = ctx.player_show_entity_event(viewer, me, 35) { say(ctx, String(e.name())) }
+        }
+    }
+}
+"#
+
+fn entries(registry: str) -> List<String> {
+    return builtin_entries(builtin_names().position(|n| n == registry)!)
+}
+
+// The gear of a packet, each slot with its item.
+fn worn(slots: ClientboundSetEquipment) -> String {
+    let names = slot_names()
+    var out = List<String>()
+    for w in slots.slots.slots {
+        var bytes = Writer.new()
+        w.stack.write(mut bytes)
+        var r = Reader.new(bytes.into_bytes())
+        let item = if r.varint()! == 0 { String("nothing") } else { entries("item")[usize.wrap(r.varint()!)].copy() }
+        out.push("{names[usize.wrap(w.slot)]}={item}")
+    }
+    return out.join(" ")
+}
+
+// What the client `at` was told since `watch` of blocks, gear, effects and entity events, in order.
+fn told(rig: mut Rig, at: usize, states: StateCodec) -> List<String> {
+    let play = State.Play
+    let effects = entries("mob_effect")
+    var out = List<String>()
+    for (id, body) in rig.clients[at].play_bytes.take()! {
+        var r = Reader.new(body.copy())
+        if id == ClientboundBlockUpdate.id(play) {
+            let p = ClientboundBlockUpdate.read(mut r)!
+            out.push("block {p.pos.x} {p.pos.y} {p.pos.z} {states.command_text(u32.wrap(p.state))}")
+        } else if id == ClientboundSectionBlocksUpdate.id(play) {
+            let p = ClientboundSectionBlocksUpdate.read(mut r)!
+            let (sx, sy, sz) = (i32.wrap(p.section >> 42), i32.wrap((p.section << 44) >> 44), i32.wrap((p.section << 22) >> 42))
+            var blocks = List<String>()
+            for b in p.blocks {
+                let spot = i32.wrap(b & 4095)
+                blocks.push("{sx * 16 + (spot >> 8)} {sy * 16 + (spot & 15)} {sz * 16 + ((spot >> 4) & 15)} {states.command_text(u32.wrap(b >> 12))}")
+            }
+            out.push("section {blocks.join(", ")}")
+        } else if id == ClientboundBlockEntityData.id(play) {
+            let p = ClientboundBlockEntityData.read(mut r)!
+            out.push("data {p.pos.x} {p.pos.y} {p.pos.z} {entries("block_entity_type")[usize.wrap(p.kind)]} {p.tag}")
+        } else if id == ClientboundBlockDestruction.id(play) {
+            let p = ClientboundBlockDestruction.read(mut r)!
+            out.push("cracks {p.entity_id} {p.pos.x} {p.pos.y} {p.pos.z} {p.progress}")
+        } else if id == ClientboundSetEquipment.id(play) {
+            let p = ClientboundSetEquipment.read(mut r)!
+            out.push("gear {p.entity_id} {worn(p)}")
+        } else if id == ClientboundUpdateMobEffect.id(play) {
+            let p = ClientboundUpdateMobEffect.read(mut r)!
+            out.push("effect {p.entity_id} {effects[usize.wrap(p.effect)]} {p.amplifier} {p.duration} {p.flags}")
+        } else if id == ClientboundRemoveMobEffect.id(play) {
+            let p = ClientboundRemoveMobEffect.read(mut r)!
+            out.push("no effect {p.entity_id} {effects[usize.wrap(p.effect)]}")
+        } else if id == ClientboundEntityEvent.id(play) {
+            let p = ClientboundEntityEvent.read(mut r)!
+            out.push("event {p.entity_id} {p.event}")
+        } else { continue }
+        assert(r.left() == 0, "{r.left()} bytes after {out[out.len() - 1]}")
+    }
+    return out
+}
+
+fn tag_text(snbt: str) -> String { return "{parse_snbt(String(snbt))!}" }
+
+fn watch(rig: mut Rig, all: List<usize>) {
+    for at in all { rig.clients[at].play_bytes = some([]) }
+}
+
+// Exactly `want` reached the client `viewer` since `watch`, and nothing anyone else.
+@track_caller
+fn only(rig: mut Rig, all: List<usize>, states: StateCodec, viewer: usize, want: List<String>) {
+    rig.tick_n(2)
+    for at in all {
+        let got = told(mut rig, at, states)
+        let due = if at == viewer { want.copy() } else { List<String>() }
+        assert(got == due, "client {at} was told {got.join("; ")}, not {due.join("; ")}")
+    }
+}
+
+// Ticks till the client `at` is sent the chunk `x`, 0, which is made on another thread, since
+// `watch`.
+fn has_chunk(rig: mut Rig, at: usize, x: i32) {
+    for _ in 0..400 {
+        for (id, body) in rig.clients[at].play_bytes.copy()! {
+            if id != ClientboundLevelChunkWithLight.id(State.Play) { continue }
+            var r = Reader.new(body.copy())
+            if r.i32()! == x and r.i32()! == 0 { return }
+        }
+        watch(mut rig, [at])
+        rig.tick_n(1)
+        rig.send(at, chunks_received())
+        rig.wait_step()
+    }
+    panic("client {at} was never sent chunk {x}, 0")
+}
+
+fn is_there(rig: mut Rig, x: i32, y: i32, z: i32, block: str) -> bool {
+    return answer(mut rig, "execute if block {x} {y} {z} {block}").contains("Test passed")
+}
+
+fn scene(rig: mut Rig) {
+    let registries = Registries { synced: [], builtin: builtin_registries() }
+    let states = StateCodec.new(registries.builtin[registries.find_builtin(String("block"))!])
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    let steve = joined(mut rig, "Steve")
+    let alex = joined(mut rig, "Alex")
+    let sam = joined(mut rig, "Sam")
+    let all: List<usize> = [steve, alex, sam]
+    for at in all {
+        for _ in 0..6 {
+            rig.tick_n(1)
+            rig.send(at, chunks_received())
+        }
+        rig.send(at, packet(ServerboundMovePlayerPos { x: 2.0, y: -60.0, z: 3.125, flags: 1u8 }, State.Play))
+        rig.tick_n(2)
+    }
+    for command in [
+        "item replace entity Steve weapon.mainhand with minecraft:diamond_sword", "item replace entity Steve armor.feet with minecraft:golden_boots",
+        "effect give Steve minecraft:haste infinite 2", "setblock 5 -60 3 minecraft:oak_sign\{front_text:\{messages:['Real','','','']\}\}",
+        "summon minecraft:pig 6.5 -60 6.5 \{NoAI:1b,Silent:1b,NoGravity:1b\}",
+    ] { rig.console(String(command)) }
+    rig.tick_n(4)
+    let (me, other) = (rig.clients[steve].id, rig.clients[alex].id)
+    watch(mut rig, all)
+    assert(typed(mut rig, steve, "conjurer:show restore Alex") == "shown")
+    rig.tick_n(2)
+    let real = told(mut rig, alex, states)
+    // The ground, the air over it and a real sign, whose text comes after it.
+    assert(real.len() == 2 and real[0].starts_with("section 3 -61 3 minecraft:grass_block[snowy=false], 3 -58 3 minecraft:air, 5 -60 3 minecraft:oak_sign["), "{real.join("; ")}")
+    assert(real[1].starts_with("data 5 -60 3 sign ") and real[1].contains("Real"), real[1].copy())
+
+    let air = String("minecraft:air")
+    let gold = String("minecraft:gold_block")
+    let pig_id = {
+        watch(mut rig, all)
+        assert(typed(mut rig, steve, "conjurer:show saddle Alex") == "shown")
+        rig.tick_n(2)
+        let got = told(mut rig, alex, states)
+        assert(got.len() == 1 and got[0].starts_with("gear ") and got[0].ends_with(" saddle=saddle"), "{got.join("; ")}")
+        got[0].split(" ")[1].copy()
+    }
+    let plain_sign = states.command_text(states.default_state(u32.wrap(entries("block").position(|n| n == "oak_sign")!)))
+    let shows: List<(str, usize, List<String>)> = [
+        ("blocks", alex, ["section 3 -58 3 minecraft:emerald_block, 4 -58 3 {gold}", "block 20 -58 3 {gold}"]),
+        // The text as clients are sent it, its place left out, once the sign is there.
+        ("sign", alex, ["block 4 -58 3 {plain_sign}", "data 4 -58 3 sign {tag_text("\{front_text:\{messages:['Hello','','','']\}\}")}"]),
+        ("under", alex, ["block 4 -57 4 minecraft:diamond_block"]),
+        ("over", alex, ["block 4 -57 4 minecraft:diamond_block"]),
+        ("cracks", alex, ["cracks {me} 3 -61 3 4"]),
+        ("own_cracks", alex, ["cracks {other} 3 -61 3 9"]),
+        ("pig_cracks", alex, ["cracks {pig_id} 3 -61 3 0"]),
+        ("numbered", alex, ["cracks -7 3 -61 3 2"]),
+        ("clear", alex, ["cracks -7 3 -61 3 255"]),
+        ("gear", alex, ["gear {me} mainhand=nothing head=carved_pumpkin"]),
+        ("real_gear", alex, ["gear {me} mainhand=diamond_sword offhand=nothing feet=golden_boots legs=nothing chest=nothing head=nothing body=nothing saddle=nothing"]),
+        // Players see their own too.
+        ("gear", steve, ["gear {me} mainhand=nothing head=carved_pumpkin"]),
+        ("effect", alex, ["effect {me} speed 1 200 12"]),
+        ("endless", alex, ["effect {pig_id} levitation 0 -1 15"]),
+        ("no_effect", steve, ["no effect {me} haste"]),
+        ("real_effect", steve, ["effect {me} haste 2 -1 14"]),
+        ("real_none", steve, ["no effect {me} speed"]),
+        ("totem", alex, ["event {me} 35"]),
+        ("level", steve, ["event {me} 28"]),
+        ("break", alex, ["event {pig_id} 49"]),
+    ]
+    for (what, viewer, want) in shows {
+        watch(mut rig, all)
+        let name = if viewer == steve { "Steve" } else { "Alex" }
+        let said = typed(mut rig, steve, "conjurer:show {what} {name}")
+        assert(said == "shown", "{what}: {said}")
+        only(mut rig, all, states, viewer, want)
+    }
+    // Nothing of it happened.
+    assert(is_there(mut rig, 3, -58, 3, "minecraft:air") and is_there(mut rig, 4, -58, 3, "minecraft:air") and is_there(mut rig, 3, -61, 3, "minecraft:grass_block"))
+    assert(answer(mut rig, "execute if items entity Steve weapon.mainhand minecraft:diamond_sword").contains("Test passed"))
+
+    // Refused, nothing goes out.
+    watch(mut rig, all)
+    let refused = typed(mut rig, steve, "conjurer:show refused Alex")
+    assert(refused == "bad_argument bad_argument bad_argument stale_handle bad_argument stale_handle bad_handle bad_argument bad_argument", refused.copy())
+    only(mut rig, all, states, alex, [])
+
+    // One the same call spawns is there first, and only the viewer sees it wear anything.
+    watch(mut rig, all)
+    let fresh = typed(mut rig, steve, "conjurer:show fresh Alex")
+    let cow = i32.wrap(AbiHandle { raw: u64.parse(fresh.trim()) ?? panic("fresh: {fresh}") }.index())
+    rig.tick_n(2)
+    var order = List<str>()
+    for (id, body) in rig.clients[alex].play_bytes.copy()! {
+        var r = Reader.new(body.copy())
+        if id == ClientboundAddEntity.id(State.Play) and r.varint()! == cow { order.push("there") }
+        else if id == ClientboundSetEquipment.id(State.Play) and r.varint()! == cow { order.push("worn") }
+    }
+    assert(order == ["there", "worn"], "the cow: {order.join(" ")}")
+    only(mut rig, all, states, alex, ["gear {cow} head=carved_pumpkin"])
+
+    // Alex breaks a block only they see, which the server has nothing to say to, and their client
+    // puts it back. Used, it's gone, with what's really there and next to it.
+    rig.console("gamemode survival Alex")
+    rig.tick_n(2)
+    assert(typed(mut rig, steve, "conjurer:show one Alex") == "shown")
+    rig.tick_n(2)
+    let spot = BlockPos { x: 3, y: -58, z: 3 }
+    watch(mut rig, all)
+    for (n, action) in [START_DESTROY_BLOCK, STOP_DESTROY_BLOCK].enumerate() {
+        rig.send(alex, packet(ServerboundPlayerAction { action: action, pos: spot, direction: 1u8, sequence: 1 + i32.wrap(n) }, State.Play))
+        rig.tick_n(2)
+    }
+    let broken = told(mut rig, alex, states)
+    assert(broken.is_empty(), "breaking it: {broken.join("; ")}")
+    watch(mut rig, all)
+    rig.send(alex, packet(ServerboundUseItemOn { hand: 0, pos: spot, direction: 1, cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32, inside: false, border: false, sequence: 3 }, State.Play))
+    rig.tick_n(2)
+    let used = told(mut rig, alex, states)
+    assert(used == ["block 3 -58 3 {air}", "block 3 -57 3 {air}"], "using it: {used.join("; ")}")
+
+    // A live instance shows what doesn't go by an entity of a region.
+    assert(step(mut rig, alex, 0).is_empty())
+    watch(mut rig, [alex, sam])
+    let live = step(mut rig, steve, 1)
+    assert(live.is_empty(), "live: {live.join("; ")}")
+    only(mut rig, [alex, sam], states, alex, ["block 5 -58 3 {plain_sign}", "data 5 -58 3 sign {tag_text("\{is_waxed:1b\}")}", "cracks {me} 5 -58 3 7"])
+    watch(mut rig, [alex, sam])
+    let unknown = step(mut rig, steve, 2)
+    assert(unknown == ["unsupported", "unsupported", "unsupported", "unsupported"], "live entities: {unknown.join("; ")}")
+    only(mut rig, [alex, sam], states, alex, [])
+
+    // Far away, Sam is out of the region's reach. From the whole server, they're told of what their
+    // client has: the block and the ground by them, and nothing of Steve or where Steve is.
+    watch(mut rig, all)
+    rig.console("tp Sam 4096 -60 3")
+    rig.accept_pending(sam)
+    has_chunk(mut rig, sam, 256)
+    watch(mut rig, all)
+    for what in ["blocks", "sign", "cracks", "gear", "effect", "totem"] {
+        let said = typed(mut rig, steve, "conjurer:show {what} Sam")
+        assert(said == "out_of_region", "{what} for Sam: {said}")
+    }
+    only(mut rig, all, states, sam, [])
+    let whole: List<(str, str, usize, List<String>)> = [
+        ("blocks", "Alex", alex, ["block 3 -58 3 {gold}", "cracks {me} 3 -61 3 6"]),
+        ("blocks", "Sam", sam, ["block 4097 -58 3 {gold}", "cracks {me} 4097 -61 3 6"]),
+        ("steve", "Alex", alex, ["gear {me} mainhand=nothing", "effect {me} luck 0 1 14", "no effect {me} luck", "event {me} 35"]),
+        ("steve", "Sam", sam, []),
+    ]
+    for (what, name, viewer, want) in whole {
+        watch(mut rig, all)
+        let said = typed(mut rig, steve, "oracle:show {what} {name}")
+        assert(said == "shown", "{what} to {name}: {said}")
+        only(mut rig, all, states, viewer, want)
+    }
+
+    // Nobody dead is shown anything.
+    rig.console("kill Alex")
+    rig.tick_n(25)
+    watch(mut rig, all)
+    for what in ["blocks", "sign", "numbered", "gear", "effect", "totem"] {
+        let said = typed(mut rig, steve, "conjurer:show {what} Alex")
+        assert(said == "stale_handle", "{what} for dead Alex: {said}")
+    }
+    for what in ["blocks", "steve"] {
+        let said = typed(mut rig, steve, "oracle:show {what} Alex")
+        assert(said.contains("stale_handle"), "{what} from the whole server for dead Alex: {said}")
+    }
+    only(mut rig, all, states, alex, [])
+}
+
+const NAME: str = "plugin_player_shows"
+const RECORD: str = "CALCITE_PLAYER_SHOWS_RECORD"
+const SPLIT: str = "CALCITE_PLAYER_SHOWS_SPLIT"
+const REPLAY: str = "CALCITE_PLAYER_SHOWS_REPLAY"
+
+fn plugins() -> List<String> { return ["probe", "conjurer", "oracle"] }
+
+pub fn main() {
+    if let dir = variable(RECORD) {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), plugins(), join(dir.copy(), "world"), exists("{dir}/plugins/conjurer.wasm"))
+        var rig = start
+        rig.server.server_started()
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable(SPLIT) {
+        // The same with each owner's entities in turns of their own.
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), plugins(), join(dir.copy(), "world-split"), exists("{dir}/plugins/conjurer.wasm"))
+        var rig = start
+        rig.server.split_entities_for_test()
+        rig.server.server_started()
+        scene(mut rig)
+        stopped(mut rig)
+        return
+    }
+    if let dir = variable(REPLAY) {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), plugins(), join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/conjurer.wasm"))
+        server.server_started()
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_PLAYER_SHOWS_FIXTURES")
+    let publish = "CALCITE_BUILD_PLAYER_SHOWS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["conjurer", "oracle"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            let wasm = runtime == "wasm"
+            let live = probe("AbiError, BlockPos, Entity, REGISTRY_MOB_EFFECT", LIVE).replace("import calcite.abi\n", "import calcite.abi\nimport calcite.illusions.\{ShownBlocks\}\n")
+            assert(build_plugin(dir.copy(), "probe", live, "\"live\", \"virtual\"", false, "1.177"), "building the probe needs calx")
+            assert(build_plugin(dir.copy(), "conjurer", String(CONJURER), "\"commands\", \"virtual\", \"world_write\"", wasm, "1.177"), "building conjurer needs calx")
+            assert(build_plugin(dir.copy(), "oracle", String(ORACLE), "\"commands\", \"virtual\", \"whole_world\"", wasm, "1.177"), "building oracle needs calx")
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on(NAME, RECORD, dir.copy(), 1, true)
+        run_child_on(NAME, SPLIT, dir.copy(), 4, true)
+        for workers in [1usize, 4usize] { run_child_on(NAME, REPLAY, dir.copy(), workers, true) }
+        remove_dir_all(dir)!
+        println("{runtime}: shown alike to real clients, by region, server and live instance, and on 1 and 4 workers")
+    }
+    println("ok")
+}

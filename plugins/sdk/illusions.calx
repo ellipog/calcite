@@ -1,0 +1,202 @@
+/// What one player's client is shown for a while: other blocks, cracks, gear, effects and entity
+/// events. The world, the entity and what everyone else sees stay as they are. It's all sent once and
+/// needs the `virtual` capability. For blocks and entities that stay until you take them away, use
+/// virtual objects.
+module illusions
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, BlockPos, Entity, Player, REGISTRY_MOB_EFFECT, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import equipment.{Slot, key as slot_key}
+import items.{ItemEffect}
+import kit.{one_tag, to_bytes}
+import std.bytes.{put_i32_le, put_u32_le}
+import status_effects.{doses}
+import std.nbt.{Tag, parse_snbt}
+
+// The state that stands for the real block, how long a row is, and how many a call takes.
+const REAL_BLOCK: u32 = 0xFFFFFFFF
+const ROW: usize = 16
+const MOST: usize = 4096
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+/// Blocks to show a player together. Of two for one place, the later counts.
+pub struct ShownBlocks {
+    rows: List<u8> = List<u8>()
+}
+
+impl ShownBlocks {
+    /// Shows a block of `state` at `pos`.
+    pub fn put(mut self, pos: BlockPos, state: u32) {
+        for n in [pos.x, pos.y, pos.z] { put_i32_le(mut self.rows, n) }
+        put_u32_le(mut self.rows, state)
+    }
+
+    /// Shows what the player would see at `pos` without this, such as the real block.
+    pub fn restore(mut self, pos: BlockPos) { self.put(pos, REAL_BLOCK) }
+
+    /// How many it holds.
+    pub fn len(self) -> usize { return self.rows.len() / ROW }
+
+    /// Sends them, 4096 in a call.
+    pub fn send<C: BlockCtx>(self, ctx: C, player: Player) ! AbiError {
+        for part in self.parts() { try ctx.blocks_ctx().player_show_blocks(player, part) }
+    }
+
+    /// Its rows for `player_show_blocks`, 4096 in a part, for a live instance, whose calls `send`
+    /// doesn't take.
+    pub fn parts(self) -> List<List<u8>> {
+        var out = List<List<u8>>()
+        var at = 0usize
+        while at < self.rows.len() {
+            let end = (at + MOST * ROW).min(self.rows.len())
+            out.push(self.rows[at..end].copy())
+            at = end
+        }
+        return out
+    }
+}
+
+/// How far cracks have gone for `player_show_destroy_progress`, from 0 for a whole block, which has
+/// none, to 1 for one about to break.
+pub fn crack_stage(progress: f32) -> i32 ! AbiError {
+    if not (progress >= 0.0f32 and progress <= 1.0f32) { fail invalid() }
+    return if progress == 0.0f32 { -1 } else { i32.saturate(progress * 9.0f32) }
+}
+
+/// Gear to show on an entity. A slot you don't mention stays as it is.
+pub struct ShownGear {
+    slots: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
+}
+
+impl ShownGear {
+    /// Shows `stack`, as `item_make` gives it, in the slot. No bytes show the slot empty.
+    pub fn wear(mut self, slot: Slot, stack: List<u8>) ! AbiError {
+        let item = if stack.is_empty() { Tag.Compound(LinkedMap<String, Tag>()) } else { try one_tag(stack) }
+        let Tag.Compound(_) = item else fail malformed()
+        self.slots.insert(slot_key(slot), item)
+    }
+
+    /// Shows it to `viewer` on `entity`. Nothing happens without a slot.
+    pub fn send<C: BlockCtx>(self, ctx: C, viewer: Player, entity: Entity) ! AbiError {
+        if self.slots.is_empty() { return }
+        try ctx.blocks_ctx().player_show_equipment(viewer, entity, to_bytes(Tag.Compound(self.slots.copy())))
+    }
+}
+
+/// Shows `viewer` what `entity` really holds and wears again.
+pub fn restore_gear<C: BlockCtx>(ctx: C, viewer: Player, entity: Entity) ! AbiError {
+    try ctx.blocks_ctx().player_show_equipment(viewer, entity, to_bytes(Tag.Compound(LinkedMap<String, Tag>())))
+}
+
+/// The number of the entity event for an item breaking in a slot, with its sound and particles.
+pub fn break_event(slot: Slot) -> u32 {
+    return match slot {
+        Slot.MainHand => 47,
+        Slot.OffHand => 48,
+        Slot.Head => 49,
+        Slot.Chest => 50,
+        Slot.Legs => 51,
+        Slot.Feet => 52,
+        Slot.Body => 65,
+        Slot.Saddle => 68,
+    }
+}
+
+fn effect_flags(dose: ItemEffect) -> u32 {
+    return (if dose.ambient { 1u32 } else { 0u32 }) | (if dose.particles { 2u32 } else { 0u32 }) | (if dose.icon { 4u32 } else { 0u32 })
+}
+
+/// Shows `viewer` an effect on `entity`, who can be themselves. A client keeps it after its time is
+/// over, so hide it when you're done.
+pub fn show_effect<C: BlockCtx>(ctx: C, viewer: Player, entity: Entity, dose: ItemEffect) ! AbiError {
+    if dose.ticks == 0 { fail invalid() }
+    let region = ctx.blocks_ctx()
+    try region.player_show_effect(viewer, entity, try region.id_resolve(REGISTRY_MOB_EFFECT, dose.id), dose.ticks, dose.amplifier, effect_flags(dose))
+}
+
+/// Shows `viewer` the entity without the effect `id`, such as `minecraft:speed`.
+pub fn hide_effect<C: BlockCtx>(ctx: C, viewer: Player, entity: Entity, id: String) ! AbiError {
+    let region = ctx.blocks_ctx()
+    try region.player_show_effect(viewer, entity, try region.id_resolve(REGISTRY_MOB_EFFECT, id), 0, 0, 0)
+}
+
+/// Shows a player the effect `id` on themselves as they really have it, or that they haven't. No
+/// client is told the effects of others, so hide one of theirs instead.
+pub fn restore_effect<C: BlockCtx>(ctx: C, player: Player, id: String) ! AbiError {
+    let region = ctx.blocks_ctx()
+    let me = try region.player_entity(player)
+    let name = if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+    if let dose = try held_effect(try region.entity_nbt_read(me), name) {
+        // One in its last tick is as good as gone.
+        if dose.ticks != 0 {
+            try show_effect(ctx, player, me, dose)
+            return
+        }
+    }
+    try hide_effect(ctx, player, me, name)
+}
+
+// The effect `id` among those saved in an entity's data.
+fn held_effect(data: List<u8>, id: String) -> ItemEffect? ! AbiError {
+    let Tag.Compound(entity) = try one_tag(data) else fail malformed()
+    let saved = entity.find("active_effects") else return none
+    for dose in try doses(saved) {
+        if dose.id == id { return some(dose.copy()) }
+    }
+    return none
+}
+
+@test
+fn blocks_keep_their_order_and_split_into_calls() {
+    var few = ShownBlocks {}
+    few.put(BlockPos { x: -2, y: -64, z: 300 }, 9)
+    few.restore(BlockPos { x: 1, y: 2, z: 3 })
+    assert(few.len() == 2 and few.parts().len() == 1)
+    assert(few.parts()[0] == [254u8, 255, 255, 255, 192, 255, 255, 255, 44, 1, 0, 0, 9, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 255, 255, 255, 255])
+    var many = ShownBlocks {}
+    for x in 0..4097 { many.put(BlockPos { x: x, y: 0, z: 0 }, 1) }
+    let parts = many.parts()
+    assert(parts.len() == 2 and parts[0].len() == 65536 and parts[1].len() == 16 and parts[1][0] == 0u8 and parts[1][1] == 16u8)
+    assert(ShownBlocks {}.parts().is_empty())
+}
+
+@test
+fn cracks_begin_with_the_first_damage() {
+    for (progress, stage) in [(0.0f32, -1), (0.01f32, 0), (0.12f32, 1), (0.99f32, 8), (1.0f32, 9)] { assert(crack_stage(progress)! == stage, "{progress}") }
+    for bad in [-0.01f32, 1.01f32, f32.NAN, f32.INFINITY] {
+        let err(e) = crack_stage(bad) else panic("{bad}")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn gear_names_its_slots() {
+    var gear = ShownGear {}
+    try_wear(mut gear, Slot.Head, to_bytes(parse_snbt("\{id:'minecraft:stone',count:1\}")!))
+    try_wear(mut gear, Slot.OffHand, [])
+    assert(gear.slots.len() == 2 and gear.slots.contains("head") and gear.slots.contains("offhand"))
+    let err(e) = gear.wear(Slot.Feet, to_bytes(Tag.Int(3))) else panic("wore a number")
+    assert(e.code == STATUS_BAD_LAYOUT and gear.slots.len() == 2)
+}
+
+fn try_wear(gear: mut ShownGear, slot: Slot, stack: List<u8>) {
+    if let err(e) = gear.wear(slot, stack) { panic("{e.code}") }
+}
+
+@test
+fn a_real_effect_is_read_as_the_game_saves_it() {
+    let bytes = to_bytes(parse_snbt("\{active_effects:[\{id:'minecraft:speed',amplifier:2b,duration:-1,ambient:1b,show_particles:0b,show_icon:1b\},\{id:'minecraft:luck',duration:7,amplifier:-56b\}]\}")!)
+    let speed = held_effect(bytes, "minecraft:speed")!!
+    assert(speed.ticks == -1 and speed.amplifier == 2 and speed.ambient and not speed.particles and speed.icon and effect_flags(speed) == 5)
+    let luck = held_effect(bytes, "minecraft:luck")!!
+    // The game saves the level as one byte.
+    assert(luck.ticks == 7 and luck.amplifier == 200 and effect_flags(luck) == 6)
+    assert(held_effect(bytes, "minecraft:haste")! == none and held_effect(to_bytes(parse_snbt("\{\}")!), "minecraft:speed")! == none)
+    for bad in ["\{active_effects:3\}", "\{active_effects:[3]\}", "\{active_effects:[\{duration:3\}]\}", "\{active_effects:[\{id:'minecraft:speed',duration:'x'\}]\}", "[]"] {
+        let err(e) = held_effect(to_bytes(parse_snbt(bad)!), "minecraft:speed") else panic(bad)
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+}

@@ -171,7 +171,9 @@ import world.menu.{count_of, empty_stack, held_count, same_components, same_held
 import world.modes.{Difficulty}
 import world.clip.{box_within_border, clip_collider, clip_outline, clip_visual, border_collides, widest_border, within_border}
 import world.movement.{Mover, MovementStates, none_marked}
-import world.navigation.{same_nodes, BodyRotation, HEAD_ROT_SPEED, LookControl, MAX_HEAD_X_ROT, MAX_HEAD_Y_ROT, MOVE_JUMPING, MOVE_TO, MOVE_WAIT, MoveControl, NavFacts, NavLevel, Navigation, Walker, clamp, rotate_towards, rotlerp}
+import plugin.abi_v1.{MobNavigation}
+import world.routes.{behavior_bytes, navigation_seen, route_bytes, route_on}
+import world.navigation.{paths_claimed, same_nodes, BodyRotation, HEAD_ROT_SPEED, LookControl, MAX_HEAD_X_ROT, MAX_HEAD_Y_ROT, MOVE_JUMPING, MOVE_TO, MOVE_WAIT, MoveControl, NavFacts, NavLevel, Navigation, Walker, clamp, rotate_towards, rotlerp}
 import world.paths.{PathTypeCache, state_at}
 import world.poi.{HOME, MEETING, Occupancy, Pois, types_of, valid_range}
 import world.path_ahead.{PathAhead, PathAsk}
@@ -751,8 +753,15 @@ pub enum MobOrder {
     Navigate(f64, f64, f64, f64)
     /// Drop its path, `PathNavigation.stop`.
     Stop
+    /// Take the route found to a block within a reach, where it still ends at the last block, at a speed
+    /// modifier (D3047).
+    Follow((i32, i32, i32), i32, (i32, i32, i32), f64)
+    /// Take that route as the call returns, out of its turn (D3047).
+    Start((i32, i32, i32), i32, (i32, i32, i32), f64)
     /// Turn its head toward a point at its usual speeds, `LookControl.setLookAt`.
     LookAt(f64, f64, f64)
+    /// Turn its head toward a point this many degrees a tick, up or down to this many (D3047).
+    Look(f64, f64, f64, f32, f32)
     /// Its motion, `setDeltaMovement`.
     Velocity(f64, f64, f64)
     /// Take up the mob or player with this entity ID as its target, or drop its target,
@@ -771,22 +780,30 @@ pub enum MobOrder {
     Effect(String, i32, i32, u32)
     /// Lose its effect of the kind named, `removeEffect` (CAL-1799).
     RemoveEffect(String)
+    /// What its paths may do from now on, whether to float, open doors and pass open ones: a bit that
+    /// chooses each, then whether it may (D3047).
+    Paths(u32)
+    /// Whether it acts on its own and whether it stays in peaceful, `Mob.choose_manner` (D3047).
+    Manner(u32)
     /// Run its goals here, where its type's chain of `mob_ai` claims reached vanilla's AI in its
     /// `act` (CAL-1800): the orders before it apply before its goals run, those after it after.
     Goals
 }
 
 /// What `MobOrder.Goals` sets, `MobOrder.control`.
-const GOALS_CONTROL: i32 = 8
+const GOALS_CONTROL: i32 = 11
 
 impl MobOrder {
     // What it sets: 0 the mob's path, 1 where it looks, 2 its motion, 3 its target, 4 its hit,
-    // 5 its hurt, 6 its heal, 7 one of its effects, which `effect` names, 8 where its goals run.
+    // 5 its hurt, 6 its heal, 7 one of its effects, which `effect` names, 8 what its paths may do, 9
+    // how it behaves, 10 a route it takes at once, 11 where its goals run.
     fn control(self) -> i32 {
         return match self {
             MobOrder.Navigate(_, _, _, _) => 0,
             MobOrder.Stop => 0,
+            MobOrder.Follow(_, _, _, _) => 0,
             MobOrder.LookAt(_, _, _) => 1,
+            MobOrder.Look(_, _, _, _, _) => 1,
             MobOrder.Velocity(_, _, _) => 2,
             MobOrder.Target(_) => 3,
             MobOrder.Attack(_) => 4,
@@ -794,6 +811,9 @@ impl MobOrder {
             MobOrder.Heal(_) => 6,
             MobOrder.Effect(_, _, _, _) => 7,
             MobOrder.RemoveEffect(_) => 7,
+            MobOrder.Paths(_) => 8,
+            MobOrder.Manner(_) => 9,
+            MobOrder.Start(_, _, _, _) => 10,
             MobOrder.Goals => GOALS_CONTROL,
         }
     }
@@ -822,6 +842,25 @@ impl MobOrder {
 /// hurt, heal and effects apply as the `act` returns, wherever they came. The goals run once, at
 /// the first marker (CAL-1800).
 pub fn queue_order(orders: mut List<MobOrder>, order: own MobOrder) {
+    if let MobOrder.Paths(chosen) = order {
+        // Each thing its paths may do counts by itself.
+        for k in 0..orders.len() {
+            if let MobOrder.Paths(before) = orders[k] {
+                let again = (chosen & PATHS_CHOSEN) * 3
+                orders[k] = MobOrder.Paths((before & ~again) | chosen)
+                return
+            }
+        }
+    }
+    if let MobOrder.Manner(chosen) = order {
+        for k in 0..orders.len() {
+            if let MobOrder.Manner(before) = orders[k] {
+                let again = (if chosen & 1 != 0 { 3u32 } else { 0u32 }) | (if chosen & 4 != 0 { 28u32 } else { 0u32 })
+                orders[k] = MobOrder.Manner((before & ~again) | chosen)
+                return
+            }
+        }
+    }
     let control = order.control()
     var from: usize = 0
     for k in 0..orders.len() {
@@ -839,6 +878,16 @@ pub fn queue_order(orders: mut List<MobOrder>, order: own MobOrder) {
     kept.push(order)
     orders = kept
 }
+
+// Its brain told to walk to `goal`, so it doesn't drop the route it was sent along.
+fn head_for(brain: mut Brain, goal: (i32, i32, i32), reach: i32, speed: f64) {
+    let (x, y, z) = goal
+    let spot = Spot { x: x, y: y, z: z, px: f64(x) + 0.5, py: f64(y) + 0.5, pz: f64(z) + 0.5 }
+    brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk { target: Tracker.Block(spot), speed: f32.nearest(speed), close_enough: reach }))
+}
+
+/// The bits of `MobOrder.Paths` that choose what to set; the one after each says whether it may.
+pub const PATHS_CHOSEN: u32 = 21
 
 pub fn brain_driven(species: i32) -> bool {
     let brains = [BREEZE, CREAKING, WARDEN, ZOGLIN, PIGLIN_BRUTE, PIGLIN, TADPOLE, COPPER_GOLEM, VILLAGER, ARMADILLO, GOAT, FROG, AXOLOTL, ALLAY, HAPPY_GHAST, NAUTILUS, ZOMBIE_NAUTILUS, HOGLIN, CAMEL, CAMEL_HUSK, SNIFFER]
@@ -2345,6 +2394,12 @@ pub struct Mob {
     pub sound_volume: f32 = 1.0f32
     /// Whether its type is allowed in peaceful, `isAllowedInPeaceful`, and it's an animal, `Animal`.
     pub peaceful_ok: bool = true
+    /// What a plugin chose for it in peaceful, in place of its type's rule: 0 nothing, 1 it goes, 2 it
+    /// stays. And whether one keeps it from acting on its own. Both are saved with it (D3047).
+    pub peaceful_choice: i32 = 0
+    pub unaware: bool = false
+    // Whether a plugin is asked about its path searches in its turn (D3047).
+    path_told: bool = false
     pub animal: bool = false
     /// Whether it ages, and an ageable mob's age and forced age; an animal's love, `inLove`; and
     /// how many ticks more a baby fed older shows it, `forcedAgeTimer`, which isn't saved (D415).
@@ -8539,12 +8594,12 @@ impl Mob {
     /// `false` without mutating `no_action_time` or drawing from `random`.
     pub fn check_despawn_noop(self, peaceful: bool, nearest: f64?) -> bool {
         if self.species == WITHER_BOSS {
-            return not peaceful and self.no_action_time == 0
+            return (not peaceful or self.stays_in_peaceful()) and self.no_action_time == 0
         }
         if self.species == ENDER_DRAGON or self.species == MANNEQUIN {
             return true
         }
-        if peaceful and not self.peaceful_ok {
+        if peaceful and not self.stays_in_peaceful() {
             return false
         }
         let d = nearest else return true
@@ -8577,7 +8632,7 @@ impl Mob {
         if self.species == WITHER_BOSS {
             // `WitherBoss.checkDespawn` (CAL-401): gone in peaceful, else never, its idle time
             // none.
-            if peaceful {
+            if peaceful and not self.stays_in_peaceful() {
                 return true
             }
             self.no_action_time = 0
@@ -8588,7 +8643,7 @@ impl Mob {
             // `Entity.checkDespawn`'s, as it's no mob (CAL-485).
             return false
         }
-        if peaceful and not self.peaceful_ok {
+        if peaceful and not self.stays_in_peaceful() {
             return true
         }
         let d = nearest else return false
@@ -8622,7 +8677,7 @@ impl Mob {
     /// without touching RNG, or `2` if `check_despawn` must run with mutable access.
     pub fn check_despawn_readonly(self, peaceful: bool, nearest: f64?) -> i32 {
         if self.species == WITHER_BOSS {
-            if peaceful {
+            if peaceful and not self.stays_in_peaceful() {
                 return 1
             }
             return if self.no_action_time == 0 { 0 } else { 2 }
@@ -8630,7 +8685,7 @@ impl Mob {
         if self.species == ENDER_DRAGON or self.species == MANNEQUIN {
             return 0
         }
-        if peaceful and not self.peaceful_ok {
+        if peaceful and not self.stays_in_peaceful() {
             return 1
         }
         let d = nearest else return 0
@@ -11111,7 +11166,7 @@ impl Mob {
         if not self.living.fast_slime_ready(lf, surf_y) {
             return none
         }
-        if self.dodge_due or self.teleport_due or self.split_due or self.grown_from != none or self.target != none or self.last_hurt_mob != none or self.ai_orders != none or self.ai_after != none or self.thought or self.asks_plugins or not self.ghosts.is_empty() or not self.prey.is_empty() or self.steering != none or self.controlled or self.in_boat or self.carries_mob or self.look.looking() or self.override_look_control or self.in_love != 0 or self.forced_age_timer != 0 or self.age != 0 or self.age_lock_particles != 0 {
+        if self.dodge_due or self.teleport_due or self.split_due or self.grown_from != none or self.target != none or self.last_hurt_mob != none or self.ai_orders != none or self.ai_after != none or self.thought or self.unaware or self.asks_plugins or not self.ghosts.is_empty() or not self.prey.is_empty() or self.steering != none or self.controlled or self.in_boat or self.carries_mob or self.look.looking() or self.override_look_control or self.in_love != 0 or self.forced_age_timer != 0 or self.age != 0 or self.age_lock_particles != 0 {
             return none
         }
         if self.live_ai.len() != 1usize or not self.live_ai[0].navigation.tick_idle_ok() or self.live_ai[0].held_brain != none {
@@ -11884,6 +11939,11 @@ impl Mob {
             if self.monster {
                 self.read_held(items)
             }
+            if self.unaware {
+                self.idle_unaware(f)
+                return true
+            }
+            self.path_told = blocks.asks_path_start(self.living.kind)
             self.think(lf, f, m, blocks, mut rows, mut wake_ctx, players, min_y, mut sounds)
         } else {
             // Orders it didn't think through this tick are stale by its next, and so is a hit by them.
@@ -11891,6 +11951,26 @@ impl Mob {
             self.struck_by_order = false
         }
         return true
+    }
+
+    // All it does while a plugin keeps it from acting on its own: its orders are dropped, it steers nowhere,
+    // or a walk it had begun would carry it on for seconds, and it floats where it has the goal to, so it
+    // doesn't sink (D3047).
+    fn idle_unaware(mut self, f: Facts) {
+        self.ai_orders = none
+        self.struck_by_order = false
+        self.living.xxa = 0.0f32
+        self.living.yya = 0.0f32
+        self.living.zza = 0.0f32
+        self.jump = false
+        if self.live_ai[0].goals.has_float() and self.float_goal(GOAL_CAN_USE, f) { _ = self.float_goal(GOAL_TICK, f) }
+        self.living.jumping = self.jump
+        self.jump = false
+    }
+
+    /// Whether it may stay in peaceful: what a plugin chose for it, else its type's rule (D3047).
+    pub fn stays_in_peaceful(self) -> bool {
+        return if self.peaceful_choice == 0 { self.peaceful_ok } else { self.peaceful_choice == 2 }
     }
 
     /// Whether a wither's at half its health or less, `isPowered` (CAL-401).
@@ -27359,7 +27439,8 @@ impl Mob {
         if self.live_ai[0].navigation.can_update(w) { return orders }
         var now = List<MobOrder>()
         for o in orders {
-            if let MobOrder.Navigate(_, _, _, _) = o {
+            let walk = match o { MobOrder.Navigate(_, _, _, _) | MobOrder.Follow(_, _, _, _) => true, _ => false }
+            if walk {
                 if not self.living.body.on_ground and self.living.body.vehicle == none { self.ai_orders = some([o.copy()]) }
             } else {
                 now.push(o.copy())
@@ -27386,6 +27467,11 @@ impl Mob {
                     let spot = Spot { x: i32.saturate(x.floor()), y: i32.saturate(y.floor()), z: i32.saturate(z.floor()), px: x, py: y, pz: z }
                     brain.set(MEMORY_WALK_TARGET, Memo.Walk(Walk { target: Tracker.Block(spot), speed: f32.nearest(speed), close_enough: 0 }))
                     _ = self.move_to(lf, f, m, blocks, mut cache, min_y, x, y, z, speed)
+                },
+                MobOrder.Follow(goal, reach, end, speed) => {
+                    if self.follow_route(goal, reach, end, speed, lf, f, m, blocks, mut cache, min_y) {
+                        head_for(mut brain, goal, reach, speed)
+                    }
                 },
                 MobOrder.Stop => {
                     brain.erase(MEMORY_WALK_TARGET)
@@ -27418,6 +27504,7 @@ impl Mob {
                     }
                 },
                 MobOrder.LookAt(x, y, z) => self.look.set_look_at(x, y, z, self.head_rot_speed(), self.max_head_x_rot()),
+                MobOrder.Look(x, y, z, turn, tilt) => self.look.set_look_at(x, y, z, turn, tilt),
                 MobOrder.Velocity(x, y, z) => {
                     self.living.body.vx = x
                     self.living.body.vy = y
@@ -27484,7 +27571,11 @@ impl Mob {
                     _ = self.live_ai[0].navigation.move_to(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w, x, y, z, speed)
                 },
                 MobOrder.Stop => self.live_ai[0].navigation.stop(),
+                MobOrder.Follow(goal, reach, end, speed) => {
+                    _ = self.follow_route(goal, reach, end, speed, lf, f, m, blocks, mut cache, min_y)
+                },
                 MobOrder.LookAt(x, y, z) => self.look.set_look_at(x, y, z, self.head_rot_speed(), self.max_head_x_rot()),
+                MobOrder.Look(x, y, z, turn, tilt) => self.look.set_look_at(x, y, z, turn, tilt),
                 MobOrder.Velocity(x, y, z) => {
                     self.living.body.vx = x
                     self.living.body.vy = y
@@ -27523,6 +27614,9 @@ impl Mob {
                 MobOrder.Heal(_) => {},
                 MobOrder.Effect(_, _, _, _) => {},
                 MobOrder.RemoveEffect(_) => {},
+                MobOrder.Paths(_) => {},
+                MobOrder.Manner(_) => {},
+                MobOrder.Start(_, _, _, _) => {},
                 // `think` runs its goals at the marker, never here.
                 MobOrder.Goals => {},
             }
@@ -27649,8 +27743,17 @@ impl Mob {
     /// a mob without an attack or a path to follow ignores that kind of order.
     pub fn add_order(mut self, order: own MobOrder) {
         if not takes_orders(self.species) { return }
-        if let MobOrder.Navigate(_, _, _, _) = order {
-            if not follows_paths(self.species) { return }
+        if let MobOrder.Paths(chosen) = order {
+            self.choose_paths(chosen)
+            return
+        }
+        if let MobOrder.Manner(chosen) = order {
+            self.choose_manner(chosen)
+            return
+        }
+        match order {
+            MobOrder.Navigate(_, _, _, _) | MobOrder.Follow(_, _, _, _) => if not follows_paths(self.species) { return },
+            _ => {},
         }
         if let MobOrder.Attack(_) = order {
             if not self.strikes() { return }
@@ -42532,6 +42635,102 @@ impl Mob {
         self.live_ai[0].navigation.recompute(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w)
     }
 
+    // Whether it goes along the route to `goal` within `reach` from here, one that still ends at `end`.
+    fn follow_route<B: CollisionBlocks + NavLevel>(mut self, goal: (i32, i32, i32), reach: i32, end: (i32, i32, i32), speed: f64, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, cache: mut PathTypeCache, min_y: i32) -> bool {
+        let nf = nav_facts(lf, blocks, min_y)
+        let w = self.walker(lf)
+        if paths_claimed(blocks, w) { return false }
+        return self.live_ai[0].navigation.follow_to(lf, f, nf, m, blocks, mut cache, mut self.living.body.random, w, goal, reach, end, speed)
+    }
+
+    /// Whether it acts on its own: it ticks, has its AI, and no plugin keeps it from it.
+    pub fn acts(self) -> bool { return self.thinks() and not self.no_ai() and not self.unaware }
+
+    /// Takes the route to `goal` within `reach` out of its turn, `MobOrder.Start`; whether it does (D3047).
+    pub fn start_route<B: CollisionBlocks + NavLevel>(mut self, goal: (i32, i32, i32), reach: i32, end: (i32, i32, i32), speed: f64, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) -> bool {
+        if not self.acts() { return false }
+        var cache = PathTypeCache.new()
+        if not self.follow_route(goal, reach, end, speed, lf, f, m, blocks, mut cache, min_y) { return false }
+        // A stop or a walk left for this mob's turn mustn't undo the newer route. Keep orders
+        // about other controls, and keep even the old walk if the new search failed.
+        if let pending = self.ai_orders.take() {
+            var orders = pending
+            var i = orders.len()
+            while i > 0 {
+                i -= 1
+                if orders[i].control() == MobOrder.Stop.control() { _ = orders.remove(i) }
+            }
+            if not orders.is_empty() { self.ai_orders = some(orders) }
+        }
+        if let held = self.live_ai[0].brain.take() {
+            var brain = held
+            head_for(mut brain, goal, reach, speed)
+            self.live_ai[0].brain = some(brain)
+        }
+        return true
+    }
+
+    /// Whether it's where daylight sets what burns in it alight, `isSunBurnTick` without its draw: bright
+    /// enough at its eyes, under the sky, dry and out of powder snow (D3047).
+    pub fn in_daylight<B: MobLight + Rain>(self, blocks: B) -> bool {
+        let x = i32.saturate(self.living.body.x.floor())
+        let z = i32.saturate(self.living.body.z.floor())
+        if not blocks.monsters_burn(x, i32.saturate(self.living.body.y.floor()), z) or not (self.magic_light(blocks) > 0.5f32) { return false }
+        if self.living.body.in_water or self.living.body.in_rain(blocks) or self.living.body.in_powder_snow or self.living.body.was_in_powder_snow { return false }
+        return blocks.sees_sky(x, i32.saturate((self.living.body.y + f64(self.living.body.eyes)).floor()), z)
+    }
+
+    /// How it behaves, as plugins read it, little-endian: 1 where it acts on its own, 2 where it's in
+    /// daylight, 4 where it goes in peaceful; what a plugin chose for that; how many degrees its head turns
+    /// a tick, and how far it goes up or down (D3047).
+    pub fn manner<B: MobLight + Rain>(self, blocks: B) -> List<u8> {
+        let flags = (if self.unaware { 0u32 } else { 1u32 }) | (if self.in_daylight(blocks) { 2u32 } else { 0u32 }) | (if self.stays_in_peaceful() { 0u32 } else { 4u32 })
+        return behavior_bytes(flags, u32.wrap(self.peaceful_choice), self.head_rot_speed(), self.max_head_x_rot())
+    }
+
+    /// Sets how it behaves, `MobOrder.Manner`: bits 1 choose whether it acts on its own, 2 for so; 4 choose
+    /// what it does in peaceful, 8 for going and 16 for staying, neither for its type's rule (D3047).
+    pub fn choose_manner(mut self, chosen: u32) {
+        if not takes_orders(self.species) { return }
+        if chosen & 1 != 0 { self.unaware = chosen & 2 == 0 }
+        if chosen & 4 != 0 { self.peaceful_choice = i32.wrap((chosen >> 3) & 3) }
+    }
+
+    /// The route it's on, `route_bytes`, none where it's on none (D3047).
+    pub fn route(self) -> List<u8>? {
+        if self.live_ai.is_empty() { return none }
+        return route_on(self.live_ai[0].navigation)
+    }
+
+    /// Whether it has the AI of a mob that ticks, which goes away with its chunk's ticking.
+    pub fn thinks(self) -> bool { return not self.live_ai.is_empty() }
+
+    /// The route it would find from here to `to` within `reach`, as `route` gives one, which leaves it,
+    /// its random numbers and what its level keeps of paths as they were (D3047).
+    pub fn route_to<B: CollisionBlocks + NavLevel>(self, to: (i32, i32, i32), reach: i32, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, min_y: i32) -> List<u8>? {
+        self.require_live_ai("route_to")
+        let nf = nav_facts(lf, blocks, min_y)
+        let w = self.walker(lf)
+        var random = self.living.body.random
+        var cache = PathTypeCache.new()
+        let found = self.live_ai[0].navigation.search_to(lf, f, nf, m, blocks, mut cache, mut random, w, to.0, to.1, to.2, reach) else return none
+        return some(route_bytes(found, 0, reach))
+    }
+
+    /// How its paths go, as plugins read it (D3047).
+    pub fn navigation_now(self, lf: LivingFacts) -> MobNavigation {
+        self.require_live_ai("navigation_now")
+        return navigation_seen(self.live_ai[0].navigation, self.walker(lf))
+    }
+
+    /// Sets what its paths may do, `MobOrder.Paths`: only what `chosen` chooses (D3047).
+    pub fn choose_paths(mut self, chosen: u32) {
+        if self.live_ai.is_empty() or not takes_orders(self.species) or not follows_paths(self.species) { return }
+        if chosen & 1 != 0 { self.live_ai[0].navigation.can_float = chosen & 2 != 0 }
+        if chosen & 4 != 0 { self.live_ai[0].navigation.can_open_doors = chosen & 8 != 0 }
+        if chosen & 16 != 0 { self.live_ai[0].navigation.can_pass_doors = chosen & 32 != 0 }
+    }
+
     // What its navigation and move control read of it: its place, box and size, whether it's on
     // the ground, in water or lava and in water it floats in, how far it's fallen, its step
     // height, `maxUpStep`, its speed, its follow range and movement speed, and whether it rides
@@ -42567,6 +42766,7 @@ impl Mob {
             free_water: self.species == SNIFFER and (self.living.on_fire() or self.living.body.in_water),
             walks_on_snow: self.living.walks_on_snow(),
             keeps_turn: self.override_look_control,
+            asked: if self.path_told { some(self.living.victim()) } else { none },
         }
     }
 
@@ -43858,6 +44058,9 @@ impl Mob {
         }
         death.cause = d.cause
         death.dealt_by = d.direct
+        death.source_at = d.at
+        death.source_raw = d.raw
+        death.source_living = d.living_cause
         death.experience_drops = self.experience_drops()
         death.last_hurt_by = self.living.hurt_by_mob
         // `LivingEntity.die` emits `ENTITY_DIE` before `dropAllDeathLoot`: when a sculk catalyst
@@ -47343,6 +47546,9 @@ impl Mob {
         self.living.y_body_rot_o = turn
         self.can_pick_up_loot = reader.bool_or(tag, "CanPickUpLoot")
         self.persistence_required = reader.bool_or(tag, "PersistenceRequired")
+        self.unaware = reader.bool_or(tag, "calcite:unaware")
+        self.peaceful_choice = 0
+        if let Tag.Byte(n) = reader.value(tag, "calcite:peaceful") { self.peaceful_choice = if n == 1 or n == 2 { i32(n) } else { 0 } }
         self.set_flag(LEFT_HANDED_FLAG, reader.bool_or(tag, "LeftHanded"))
         self.set_flag(NO_AI_FLAG, reader.bool_or(tag, "NoAI"))
         if self.ageable {
@@ -48210,6 +48416,9 @@ impl Mob {
         }
         t.insert(String("CanPickUpLoot"), flag_tag(self.picks_up_loot()))
         t.insert(String("PersistenceRequired"), flag_tag(self.persistence_required))
+        // Only where a plugin chose them, so any other mob saves as it always has (D3047).
+        if self.unaware { t.insert(String("calcite:unaware"), flag_tag(true)) }
+        if self.peaceful_choice != 0 { t.insert(String("calcite:peaceful"), Tag.Byte(i8.wrap(self.peaceful_choice))) }
         self.put_kept(mut t, "drop_chances")
         // `writeLeashData`: its holder's UUID, a knot's place, or what it was saved with till
         // that's found; and its home (CAL-179).

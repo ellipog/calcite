@@ -921,3 +921,61 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | 可选的 NBT 复合标签，最多 1024 字节。`Health`、`Age` 和 `PickupDelay` 使用短整型，`Owner` 和 `Thrower` 使用 UUID。默认拾取延迟为十刻。 |
 
 结果： [`handle:entity`](README.md#handles). 预留的实体。如果生成请求随后被拒绝，此句柄可能会失效。
+
+## world_loaded_chunks
+
+列出该世界中已完全加载的区块，先按 Z 再按 X 升序排列。不会加载区块。超过 65536 个区块时返回 `budget_exceeded`，不返回部分列表。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_loaded_chunks(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： `bytes`. 每行 20 字节，采用小端序。每行依次为区块坐标 X 和 Z（`i32`）、标志（`u32`）和玩家居住时长（`i64`，单位为刻）。标志 1 表示已完全加载，2 表示方块参与每刻更新，4 表示实体参与每刻更新，8 表示已暂停，16 表示实体已就绪，32 表示强制加载，64 表示可能有方块实体。
+
+## loaded_chunks_in
+
+列出矩形范围内已完全加载的区块，包括边界，先按 Z 再按 X 升序排列。检查整个矩形是否都归调用方管辖，不加载任何数据。若两个角的坐标顺序颠倒或范围超过 1024 个区块，则返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_loaded_chunks_in(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `min_x` | `i32` | 区块 X 坐标的最小值。 |
+| `min_z` | `i32` | 区块 Z 坐标的最小值。 |
+| `max_x` | `i32` | 区块 X 坐标的最大值。 |
+| `max_z` | `i32` | 区块 Z 坐标的最大值。 |
+
+结果： `bytes`. 行格式与 `world_loaded_chunks` 相同。
+
+## world_loaded_counts
+
+统计已完全加载的区块及其中的方块实体，不加载区块，也不使待加载条目生效。超过 65536 个区块或 262144 个方块实体时返回 `budget_exceeded`。若需频繁检查，请只读取所需的区块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.177 | server | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_loaded_counts(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： [`layout:LoadedChunkCounts`](types.md#loadedchunkcounts). 本次调用时的统计数据。

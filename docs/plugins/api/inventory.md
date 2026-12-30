@@ -533,3 +533,82 @@ int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, s
 | `state` | `u32` | The composter's block state. In vanilla an empty one always gains the first layer. |
 
 Result: `f64`. The chance. 0 also means an item that composters take without ever gaining a layer.
+
+## item_tool_preview
+
+Checks a stack against a registered state. Uses a fresh player on dry ground with just this stack in the main hand. Returns `wrong_phase` during load.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.177 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_tool_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack as NBT, at most 262144 bytes. Empty bytes mean an empty hand. |
+| `state` | `u32` | A block state ID. |
+
+Result: [`layout:MiningPreview`](types.md#miningpreview). The tool rules and mining speeds.
+
+## enchantment_details
+
+Reads the current enchantment rules and the name shown at a given level. Returns `wrong_phase` during load.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.177 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_enchantment_details(uint64_t ctx, uint64_t enchantment, int32_t level, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | The enchantment. |
+| `level` | `i32` | The display level, from 1 to 255. This does not change the maximum level. |
+
+Result: `bytes`. An NBT compound with `id`, `weight`, `max_level`, `min_cost`, `max_cost`, `anvil_cost`, `slots`, `supported_items`, optional `primary_items`, `exclusive_set`, `tags`, `display_name` and optional `description`. Sets contain names after resolving tags and plugin items.
+
+## item_enchanting_offers
+
+Previews all three enchanting table buttons without changing the item or the player's seed. Returns `wrong_phase` during load.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.177 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_enchanting_offers(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t seed, int32_t shelves, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | One item as stack NBT. |
+| `seed` | `i32` | The signed enchanting seed. |
+| `shelves` | `i32` | The number of bookshelves in reach, from 0 to 32. Only the first 15 increase costs. |
+
+Result: `bytes`. Three NBT compounds in button order. Each has `required_level` and `picks` in selection order. A choice with picks has `clue`, `clue_level` and the resulting stack in `result`.
+
+## item_enchantment_pool
+
+Selects enchantments from an ordered list under the current rules. Returns `wrong_phase` during load and `not_found` for an unknown enchantment.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.177 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_enchantment_pool(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* pool_ptr, size_t pool_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | A nonempty stack as NBT, including any change to `enchantable`. |
+| `cost` | `i32` | The cost before random adjustment, from 1 to 238609311. |
+| `seed` | `i64` | The seed for a fresh legacy random source. |
+| `pool` | `bytes` | An NBT list of up to 1024 distinct enchantment names. An empty list gives no picks. |
+
+Result: `bytes`. An NBT list in selection order. Each compound has a string `id` and an Int `level`.

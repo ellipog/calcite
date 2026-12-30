@@ -261,6 +261,73 @@ Från en region eller den globala instansen betyder framgång att payloaden har 
 
 Ett nätanrop kan inte röra världen. För att agera på en payload i spelet hämtar en hanterare dess avsändare med `connection_player` och skickar ett meddelande till den spelarens region med `message_send` (se [Uppgifter och meddelanden](tasks-and-messages.md)). Meddelandet går ut bara om anropet lyckas, och regionen får det vid nästa barriär. En `@message`-structs NBT och kanal fungerar som payloaden: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Skicka meddelanden vidare till lyssnare {#routing-messages-to-listeners}
+
+`Channels` från `calcite.channels` skickar varje meddelande från spelet vidare till lyssnarna på dess kanal. En lyssnare är en egen typ, till exempel en enum, som implementerar `ChannelListener`. `listen` sätter en på en kanal och ger dess registrering, och `allow` låter dig skicka på en kanal. Namn behöver sin namnrymd och får vara högst 128 byte långa. Kanalerna som servern behåller för egen del ger `conflict`. Här bekräftas varje meddelande på `waypoints:share` för klienten och skickas vidare till spelarens region.
+
+```calx
+import calcite.{AbiError, CALL_KIND_MESSAGE, GlobalCtx, MESSAGE_TARGET_PLAYER, NetCtx}
+import calcite.attrs.{plugin}
+import calcite.channels.{ChannelListener, ChannelMessage, Channels}
+import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload}
+
+@plugin(id: "waypoints", api: "1.150", name: "Waypoints", version: "0.1.0")
+pub struct Waypoints {
+    routes: Routes
+}
+
+pub struct Routes {}
+
+// The number the region gets its messages under.
+const SHARED: u32 = 1
+
+enum Listener {
+    Confirm
+    Forward
+}
+
+impl ChannelListener for Listener {
+    fn receive(self, ctx: NetCtx, channels: Channels<Listener>, message: ChannelMessage) ! AbiError {
+        match self {
+            Listener.Confirm => try channels.send(ctx, message.sender, "waypoints:received", []),
+            Listener.Forward => {
+                let player = try ctx.connection_player(message.sender)
+                try ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, SHARED, message.payload, 0)
+            },
+        }
+    }
+}
+
+fn routes() -> Channels<Listener> ! AbiError {
+    var channels = Channels<Listener>()
+    _ = try channels.listen("waypoints:share", Listener.Confirm)
+    _ = try channels.listen("waypoints:share", Listener.Forward)
+    try channels.allow("waypoints:received")
+    return channels
+}
+
+impl Part for Routes {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try (try routes()).register(ctx)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE { return none }
+        let ctx = NetCtx { token: token }
+        let ok(input) = NetPayload.from_input(ctx, data) else return none
+        let ok(channels) = routes() else return none
+        return if channels.dispatch(ctx, input).is_empty() { none } else { some(0) }
+    }
+}
+```
+
+Bara `register` öppnar kanaler hos servern, och bara vid laddningen. Anropet tar dem som finns då, för spel om du inte anger andra `states`. Lyssnare och tillåtna kanaler ligger i din plugins eget minne och visar inget om andra plugins. En lyssnare som läggs på en annan kanal senare får inga meddelanden. Nya kanaler eller tillstånd kräver en omstart, eftersom en [live-omladdning](reloading.md) inte kan lägga till dem.
+
+`dispatch` går igenom lyssnarna i den ordning de lades till och ger `none` eller felet för var och en. Listan är tom om ingen lyssnar på kanalen. En lyssnare som misslyckas stoppar inte nästa. `send` misslyckas med `denied` på en kanal du inte har tillåtit och med `bad_argument` över 1 MiB. Därefter kontrollerar servern anropet som vilket `custom_payload_send` som helst.
+
+Ett nätanrop börjar med tomt minne, så exemplet skapar kanalerna på nytt varje gång. Vill du komma ihåg en ändring för en klient sparar du den med `connection_state_write`. En [liveinstans](live-instance.md) kan behålla kanalerna och gå igenom `registrations()` för de payloads den får. `remove(|r| r.channel == name)` tar bort lyssnare, och `revoke` gör detsamma för kanaler att skicka på. `is_valid` säger om en registrering fortfarande gäller. Lägger du till samma lyssnare igen förblir den gamla registreringen ogiltig.
+
 ## Konfigurationsuppgifter {#configuration-tasks}
 
 `config_task_register(name)` registrerar en uppgift vid laddningen. Vid inloggning kör anslutningen alla uppgifter i registreringsordning efter registersynkroniseringen och väntar tills var och en är klar.

@@ -1985,3 +1985,31 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `emitted` | `i32` | いいえ | 編集を反映した後、実際にワールドに出現した個数。拒否された場合はゼロ。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | 新しいアイテムエンティティ。成功時のみ。 省略できます。 |
 | `reason` | `str` | いいえ | 成功時は `dropped`、拒否された場合は `denied`、前提条件が満たされなくなった場合は `changed`。 |
+
+## player_client_options_change
+
+プレイ中にプレイヤーのクライアントが言語や描画距離などの設定を変更した後に発生します。サーバーはすでに新しい設定を使っています。同じ設定がもう一度送られても発生しません。参加時、転送後、サーバーがクライアントを再び設定状態に戻したときなど、設定状態の間に届いた内容は、このイベントなしで前の設定と置き換わります。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 124 | 1.177 | region | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
+| `before` | `nbt` | いいえ | 変更前の設定。キーは `after` と同じです。 |
+| `after` | `nbt` | いいえ | 現在の設定です。`language`（文字列）、`view_distance`（int、クライアントが求めたチャンク数）、`chat_visibility`（`full`、`system`、`hidden` のいずれか）、`chat_colors`（byte）、`skin_parts`（int、部位ごとのビット：1 マント、2 上着、4 左袖、8 右袖、16 ズボンの左脚、32 ズボンの右脚、64 帽子）、`main_hand`（`left` または `right`）、`text_filtering`（byte）、`server_listing`（byte、サーバーリストにプレイヤー名を表示してよいか）、`particles`（`all`、`decreased`、`minimal` のいずれか）があります。言語と数値はクライアントが送ったままの値です。 |
+
+## mob_path_start
+
+Mob があるブロックまでの経路を探す直前です。探索の前に、行き先になりうるブロックごとに実行されます。キャンセルすると、そのブロックが候補から外れます。一つも残らなければ、Mob は経路を見つけられません。プラグインが Mob にたどらせる経路や、Mob が今の経路をたどっている間は実行されません。フィルターで Mob を選びます。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 125 | 1.177 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | いいえ | Mob。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | ワールド。 |
+| `pos` | `block_pos` | いいえ | 行き先になりうるブロック。 |

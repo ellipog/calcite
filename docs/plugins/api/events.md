@@ -1985,3 +1985,31 @@ The outcome of a staged drop. Requires `world_write`. Only the requesting plugin
 | `emitted` | `i32` | no | How many appeared in the world after any edits. Zero on refusal. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The new item entity, only on success. Optional. |
 | `reason` | `str` | no | `dropped` on success, `denied` for a refused drop or `changed` if its preconditions no longer hold. |
+
+## player_client_options_change
+
+Fires after a player's client changes its settings in play, such as its language or render distance. The server already uses the new ones. The same settings sent again don't fire it. Settings sent while the client is configuring replace the old ones without it, as on joining, after a transfer or when the server configures the client again.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 124 | 1.177 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `before` | `nbt` | no | The settings until now, with the same keys as `after`. |
+| `after` | `nbt` | no | The settings now: `language` (string), `view_distance` (int, the chunks it asked for), `chat_visibility` (`full`, `system` or `hidden`), `chat_colors` (byte), `skin_parts` (int, a bit each: 1 cape, 2 jacket, 4 left sleeve, 8 right sleeve, 16 left trouser leg, 32 right trouser leg, 64 hat), `main_hand` (`left` or `right`), `text_filtering` (byte), `server_listing` (byte, whether the server list may show the player's name) and `particles` (`all`, `decreased` or `minimal`). The language and the numbers are as the client sent them. |
+
+## mob_path_start
+
+A mob is about to look for a path to a block. It runs once for each block it could go to, before the search. Cancel to take that block away. With none left the mob finds no path. It doesn't run for a route a plugin sends the mob along, or while the mob keeps to the path it's on. A filter selects the mob.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 125 | 1.177 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The mob. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block it would go to. |

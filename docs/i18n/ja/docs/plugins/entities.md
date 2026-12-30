@@ -328,6 +328,70 @@ pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
 
 クリエイティブモードに切り替えたプレイヤーなど、モブがもう攻撃できないターゲットに対しては、`mob_target` は none を返します。ウィザーは `LIVE_FIELD_PORTALS` をオンにするまでポータルを通りません。この設定は保存されないため、ウィザーが反対側に出るとオフに戻ります。
 
+## 釣竿のキャスト {#fishing-casts}
+
+`calcite.fishing` の `Cast` は、釣竿を 1 回投げたキャストのスナップショットです。釣り人の UUID、釣り針の状態、掛かっているエンティティ、魚が来るまで、食いつくまで、または逃げるまでのティック数、水が開けた水域として扱われるか、投げたときの釣竿の幸運と入れ食い、その後の待ち時間を引く範囲が入っています。読み取っても水は調べず、乱数も引かず、チャンクも読み込みません。
+
+`Cast.read(ctx, hook)` はリージョン内、または `whole_world` がある場合に使えます。[`"fishing_hook_state"` と `"fishing_hook_progress"`](events.md#entities) の `hook` に使ってください。前者では釣り針はまだ変わる前の状態ですが、そこで掛かったエンティティはすでに付いています。live インスタンスでは `Cast.live(ctx, hook)` を、プレイヤー自身のキャストには `Cast.of(ctx, player)` を使います。プレイヤーが今いるワールドで糸を垂らしていなければ、`of` は `none` を返します。
+
+水に浮いている釣り針では、一度に 1 つのカウントダウンだけが進みます。`timer` は魚が近づき始めるまでは `Wait`、食いつくまでは `Approach`、その後逃げるまでは `Bite` で、それぞれ残りのティック数を持ちます。`none` の場合は、釣り針が次に水中でティックを迎えたときに、ゲームが次の待ち時間を引きます。水から出ている間、カウントダウンは止まります。待ち時間と接近は雨で速まり、屋根で遅くなることがあるため、時計ではなく通知に合わせてください。
+
+キャストを変更できるのは live インスタンスだけです。次の例では、長い待ち時間を 100 ティックに縮めます。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.fishing.{Cast, CastTimer}
+
+pub fn hurry(ctx: LiveCtx, player: Player) -> bool ! AbiError {
+    let cast = try Cast.of(ctx, player) else return false
+    let CastTimer.Wait(left) = cast.timer else return false
+    if left <= 100 { return false }
+    return try cast.retime(ctx, 100)
+}
+```
+
+`retime` はカウントダウンの残りをそのティック数にし、それで変わったときだけ `true` を返します。待ち時間は 1 以上の任意の数、接近は 1 ～ 80、食いつきは残りのティック数までです。`restart` は接近または食いつきを終わらせ、新しい待ち時間を引きます。どちらもすぐに反映されます。続きは釣り針の次のティックが、いつもの音、パーティクル、通知とともに処理します。`restart` では、食いつきを逃したという通知は出ません。入れ食いがあると結果がゼロ以下になることがあり、その場合は釣り針が次に水中でティックを迎えるまで `timer` が `none` のままになります。
+
+どちらも最初にスナップショットと釣り針を比べます。別のカウントダウンに移っているか、残りのティック数が違っていれば、何も変えずに `conflict` を返します。ティックごとに、また変更のたびにキャストを読み直してください。釣り人はそのキャストで釣りができる状態でなければなりません。生きていて、スペクテイターではなく、どちらかの手に釣竿を持ち、糸の届く範囲にいる必要があります。なくなったキャスト、投げ直されたキャスト、別のワールドに残されたキャストは `stale_handle`、完全にロードされていないチャンクは `not_found`、釣り針か釣り人の場所が保護されている場合は `conflict` になります。釣り針が処理中のときも `conflict` です。サーバーが複数のスレッドでエンティティを処理する場合、`LIVE_CALL_ENTITY_TICK` の間はすべての釣り針が処理中です。その場合は `LIVE_CALL_TICK_END` を使ってください。
+
+`CastEdit` は、キャストがその後の待ち時間と接近をどの範囲から引くかを決めます。投げたのと同じティックで適用すれば、最初の待ち時間にも使われます。次の例では、釣竿や天気にかかわらず、そのキャストのどの魚も水中で 40 ～ 80 ティック経つと近づき始めます。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.fishing.{Cast, CastEdit}
+
+pub fn steady(ctx: LiveCtx, player: Player) -> bool ! AbiError {
+    let cast = try Cast.of(ctx, player) else return false
+    let edit = CastEdit { wait: some((40, 80)), lure: some(false), rain: some(false), sky: some(false) }
+    return try edit.apply(ctx, cast.hook)
+}
+```
+
+| `CastEdit` | `Cast` では | ゲーム本来の値 | 決める内容 |
+| --- | --- | --- | --- |
+| `wait` | `wait_range` | 100 ～ 600 | 魚が近づき始めるまでのティック数。入れ食いで差し引く前の値で、1 以上です。 |
+| `approach` | `approach_range` | 20 ～ 80 | 食いつくまでのティック数。1 ～ 80 です。 |
+| `angle` | `angle_range` | 0 ～ 360 | 魚が現れる方向。-360 ～ 360 度で、0 は釣り針の南、90 は東です。そこから少しずつそれていきます。 |
+| `lure` | `lure_counts` | `true` | 釣竿の入れ食いで待ち時間が短くなるか。 |
+| `rain` | `rain_counts` | `true` | 雨で魚が速くなるか。 |
+| `sky` | `sky_counts` | `true` | 屋根で魚が遅くなるか。 |
+
+省略したものはそのまま残ります。`apply` は最初に変更全体を確認し、何かが変わったときだけ `true` を返します。上と同じく、そのキャストで釣りができる釣り人が必要ですが、釣り針の状態は問いません。進行中のカウントダウンはそのまま続くので、新しい範囲からすぐに引くには `restart` を呼び出してください。入れ食いが有効な場合、最長の待ち時間は `cast.lure` より大きくなければなりません。そうでなければ魚は決して来ないため、`apply` は `bad_argument` を返します。
+
+この設定はそのキャストのすべての魚に適用され、釣り針が別のワールドに移っても引き継がれます。次のキャストはゲーム本来の値から始まります。誰も変更していないキャストは、プラグインがない場合と同じ乱数を引きます。プラグインが接近や食いつきを始めさせたり、新しい食いつきの長さを選んだり、釣り針にエンティティを付けたりすることはできません。`"projectile_launch"` でこの設定を選ぶこともできません。
+
+ルートテーブルは `open_water` に従います。ゲームが水を調べるのは魚が近づいている間と食いついている間だけで、一度不合格になると、その魚がいなくなるまで変わりません。それ以外のときは、水の状態にかかわらず `true` です。`caught` がないのに `attached` が真なら、そのエンティティは別のリージョンにいるか、もう存在しません。存在しなければ、釣り針が次のティックで気づきます。カウントダウンも設定も保存されません。
+
+| SDK | 関数 |
+| --- | --- |
+| `Cast.read` | `entity_fishing_hook` |
+| `Cast.live` | `live_hook_state` |
+| `retime` | `live_hook_timer_set` |
+| `restart` | `live_hook_restart` |
+| `CastEdit.apply` | `live_hook_edit` |
+
+live インスタンスは[糸を引いたり巻き取ったりする](live-instance.md#entities)こともできます。
+
 ## 呼び出し {#calls}
 
 エンティティを受け取る呼び出しはどれも、なくなったエンティティに対しては `stale_handle` で、エンティティのものでないハンドルに対しては `bad_handle` で失敗することがあります。何かを変更する呼び出しには `world_write` が必要です。呼び出し内でスポーンさせたエンティティは、同じ呼び出しの中でその後に変更できます。
@@ -336,6 +400,7 @@ pub fn sneeze_soon(ctx: LiveCtx, panda: Entity) ! AbiError {
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
 | `entity_weapon(entity)` | 現在の取得元と任意のスタックを読み取ります。 | `out_of_region`、対象外の種類は `bad_argument`、参照できないときは `unsupported` または `wrong_phase`、1 MiB を超えると `budget_exceeded`。別のスレッドがそのエンティティを処理中の場合は `conflict` を返します。 |
+| `entity_fishing_hook(hook)` | [`Cast.read`](#fishing-casts) と同じように釣り針を読み取ります。 | 別のエンティティは `bad_argument`。`out_of_region`。 |
 | `entities_in_box(world, box)` | 参加順のプレイヤーに続き、ID 順のその他のエンティティ。 | 範囲のチャンクが 1 つでもリージョンの外にあれば `out_of_region`。最小と最大が逆の範囲、または 1024 チャンクを超える範囲は `bad_argument`。読み込まれていないワールドは `stale_handle`。 |
 | `entity_filter(spec)` | `spec` が求めるもののフィルター。`spec` は `types`、`type_tag`、`category` を持つ NBT コンパウンドで、どれも省略できます。同じ `spec` からは常に同じフィルターが返ります。[`@entity_filter`](events.md#entity-filters) がこれを呼び出します。 | 知らないキーやカテゴリー、型の違う値は `bad_argument`。NBT コンパウンドでないバイト列は `bad_layout`。1 つのプラグインで 64 個を超えると `budget_exceeded`。読み込み後、プラグインが作っていないフィルターは `not_found`。 |
 | `entity_matches(entity, filter)` | プレイヤーを含むエンティティがフィルターを通るかどうか。 | プラグインのものでないフィルターは `bad_handle` または `stale_handle`。`out_of_region`。 |
@@ -392,6 +457,50 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 `events` と `world_write` が必要です。リージョンの端の近くでは範囲がリージョンの外に出ることがあり、その場合 `entities_in_box` は `out_of_region` で失敗します。
+
+## ダメージと回復 {#damage-and-recovery}
+
+`entity_damage` のハンドラーから `explain_hit` を呼び出すと、一回の攻撃を調べられます。イベントの `amount` は盾や防具を適用する前のダメージです。クールダウン中は、前の攻撃のしきい値を超えた分だけになることがあります。
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_DEBUG, RegionCtx}
+import calcite.hits.{HitDetails}
+import calcite.kit.{Event}
+
+pub fn explain_hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let amount = e.get<f32>("amount") else return
+    let hit = try HitDetails.read(ctx)
+    try ctx.log(LOG_LEVEL_DEBUG, "amount={amount} projectile={hit.projectile()} bypasses_armor={hit.bypasses_armor()}")
+}
+```
+
+`HitDetails.read(ctx)` は `entity_death` と `player_death` でも使えます。参照可能な `origin` は直接当たったエンティティの位置である場合があります。`explicit_origin()` が返すのは攻撃時に明示した位置だけです。どちらもリージョン外の位置は返しません。
+
+`world_write` で攻撃をキューに入れるには、登録済みの `damage_type` を指定して `HitRequest.queue(ctx, target, amount)` を呼び出します。`attacker` を指定するには `direct` のエンティティも必要です。どちらにもプレイヤーや飼い主のいる動物は指定できません。サーバーがダメージの規則を適用し、攻撃がキャンセルされることもあります。
+
+リージョンやサーバーの呼び出しでは `Recovery.read(ctx, entity)`、ライブ呼び出しでは `Recovery.live(ctx, entity)` を使います。プレイヤー、モブ、防具立ての `last_hurt` は次の攻撃に対するしきい値で、実際に失った体力とは異なる場合があります。
+
+本数だけを変えてもタイマーはそのままです。ライブ呼び出しで本数とタイマーをともにゼロにすると、刺さった矢とハチの針を直ちに取り除けます。`damage_cooldown` と `last_hurt` は変わりません。変更があった場合にだけ true を返します。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.hits.{RecoveryEdit}
+
+pub fn clear_marks(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let edit = RecoveryEdit {
+        arrows: some(0), arrow_ticks: some(0),
+        stingers: some(0), stinger_ticks: some(0),
+    }
+    return try edit.apply(ctx, entity)
+}
+```
+
+| SDK | ABI |
+|---|---|
+| `HitDetails.read` | `event_damage_details` |
+| `Recovery.read` | `entity_recovery` |
+| `Recovery.live` | `live_entity_recovery` |
+| `RecoveryEdit.apply` | `live_entity_recovery_edit` |
 
 ## エンティティのテンプレート {#entity-templates}
 
@@ -498,6 +607,84 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 モブは、次に思考するときに命令へ一度だけ従います。モブ自身のゴールや Brain は動き続け、そのあとで経路やターゲットを変えることがあるため、続けさせるには命令を出し直します。種類ごとに最後の命令だけが有効です。[`"mob_ai"` プロバイダー](providers.md#mob-ai)がその種類を置き換えるかラップしている場合は、`act` の命令が、ここで出した同じ種類の命令より優先されます。
 
 `NoAI` の場合など、モブが次の番で思考しないとき、またはチャンクがエンティティをティックしないとき、命令は破棄されます。`/tick freeze` の間は待機します。モブでないもの、エンダードラゴン、マネキンは `unsupported` を返し、別のリージョンのモブは `out_of_region` を返します。モブが取れるターゲットと `mob_attack` で攻撃できる相手は、[モブの AI](providers.md#mob-ai) と同じです。
+
+### モブの経路 {#mob-routes}
+
+`Route.find` は、モブがあるブロックまで進むときの経路を、そのモブの大きさ、経路コスト、上限に従って返します。何も動かしません。`Route.current` はモブが今たどっている経路を返し、`follow` はモブに経路をたどらせます。次の関数は、最大 24 ブロックの経路で門から 2 ブロック以内に着ける場合だけ、モブを門へ向かわせます：
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx}
+import calcite.routes.{Route}
+
+pub fn send_to_gate(ctx: RegionCtx, mob: Entity, gate: BlockPos) -> bool ! AbiError {
+    let route = try Route.find(ctx, mob, gate, reach: 2) else return false
+    if not route.arrives or route.nodes.len() > 24 { return false }
+    try route.follow(ctx, mob, speed: 1.25)
+    return true
+}
+```
+
+探索はモブの現在位置から始まります。歩くモブは、地面の上か液体の中にいるか、何かに乗っている必要があります。探索は読み込み済みのチャンクだけを読み、モブ自身の探索と同じく、調べるブロックは最大 `most_nodes` 個です。目的地に届かない場合、`arrives` は false になり、経路は探索が最も近づいた所で終わります。経路がないとき、モブが今は探せないとき、目的地がワールドボーダーの外か読み込まれていないチャンクにあるときは `none` になります。エンティティまでの経路には、そのエンティティがいるブロックを渡します。どの探索にもモブ自身の探索と同じだけの負荷がかかるため、毎ティックすべてのモブについて行わないでください。
+
+経路はスナップショットです。ブロックは変わり、モブも動くため、モブは出発するときに経路を探し直し、同じブロックで終わる場合だけ進みます。そうでなければ、それまでの行動を続けます。命令は結果を返さないので、モブが進んだかどうかは後のティックで `Route.current` を読んで確かめてください。`follow` は `mob_navigate` や `mob_stop` と同じ種類の命令です。
+
+`Route.start` は、一度の呼び出しで経路を探してモブを出発させ、進むかどうかを返します。モブは呼び出しが戻るときに経路をたどり始めるので、同じ呼び出しで途中の地形も変えない限り、答えは正しいままです。経路がないとき、目的地がワールドボーダーの外か読み込まれていないチャンクにあるとき、`NoAI` などでモブが今は出発できないときは false です。その後は、ほかの命令と同じように、モブ自身のゴールが経路を変えることがあります。
+
+`RouteRules.read` は、モブの移動方法、上限、経路で許されることを返します。`RouteEdit` は経路で許されることを変更します。`floats` があると、経路は水底ではなく水面を通ります。`opens_doors` があると閉じた木のドアを、`passes_doors` があると開いたドアを通ります。次の関数は、モブの経路がどのドアも通らないようにします：
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.routes.{RouteEdit, RouteRules}
+
+pub fn avoid_doors(ctx: RegionCtx, mob: Entity) -> bool ! AbiError {
+    let rules = try RouteRules.read(ctx, mob)
+    if not rules.passes_doors { return false }
+    try RouteEdit { passes_doors: some(false) }.apply(ctx, mob)
+    return true
+}
+```
+
+変更は呼び出しが戻るときに適用され、モブが次に探す経路から有効です。閉じたドアを通る経路でも、ドアが開くわけではありません。開けるには、村人のようにドアを開ける AI が必要で、ウシはドアの前で止まります。設定はモブが読み込まれている間だけ続き、保存されません。襲撃中のヴィンディケーターのドアのように、ゲーム自身が設定するものもあり、その場合はプラグインの設定が置き換えられます。
+
+| 関数 | SDK | 使える呼び出し |
+| --- | --- | --- |
+| `mob_route` | `Route.current` | `region` と `server` の呼び出し |
+| `mob_find_route` | `Route.find` | `region` と `server` の呼び出し |
+| `mob_navigation` | `RouteRules.read` | `region` と `server` の呼び出し |
+| `mob_start_route` | `Route.start` | `region` の呼び出し（`providers` が必要） |
+| `mob_follow_route` | `Route.follow` | `region` の呼び出し（`providers` が必要） |
+| `mob_set_navigation` | `RouteEdit.apply` | `region` の呼び出し（`providers` が必要） |
+
+これらの関数は API 1.177 で追加されました。`mob_navigate` に従えないものは `unsupported` を返します。モブの種類の[経路をプラグインが探す](providers.md#pathfinding)場合は `mob_find_route` も同じで、そのようなモブは経路をたどることもしません。`mob_ai` などのプロバイダーの呼び出しでは、読み取りと `mob_start_route` は `wrong_phase` を返します。モブが与えるダメージなど、モブの番の途中のイベントでは `conflict` を返すことがあります。その場合は次のティックのタスクから読み取ってください。
+
+### モブのふるまい {#mob-behavior}
+
+`Behavior.read` は、モブが自分で行動するか、ピースフルで消えるか、日光の下にいるか、頭をどう動かすかを返します。`BehaviorEdit` は最初の二つを変更します。次の関数は、モブをその場にとどめ、ピースフルでも残します：
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.mob_behavior.{Behavior, BehaviorEdit, Peaceful}
+
+pub fn park(ctx: RegionCtx, mob: Entity) -> bool ! AbiError {
+    if not (try Behavior.read(ctx, mob)).acts { return false }
+    try BehaviorEdit { acts: some(false), peaceful: some(Peaceful.Stays) }.apply(ctx, mob)
+    return true
+}
+```
+
+行動しないモブはゴールを動かさず、命令に従わず、経路も探しません。押されたとき、攻撃されたとき、落ちるときには動く点が `NoAI` のモブと違い、ゴールが浮かせるはずのモブは水に浮きます。どちらの選択もモブとともに保存され、プラグインが取り消すまで続きます。`Peaceful.ByType` で種類どおりに戻ります。
+
+`in_daylight` は、ゲームがアンデッドを燃やすときの判定です。モブの目の位置が明るく、空の下にあり、濡れておらず、粉雪の中でもないことを調べます。ティックごとの乱数は含まず、燃えないモブでも、その場所にいれば true です。
+
+`mob_look` は、速さを指定できる `mob_look_at` です。`turn` は頭がティックごとに回る角度、`tilt` は上下に動く最大の角度で、どちらも 0 から 180 です。`head_turn` と `head_tilt` は、モブ自身が使う値です。
+
+| 関数 | SDK | 使える呼び出し |
+| --- | --- | --- |
+| `mob_behavior` | `Behavior.read` | `region` と `server` の呼び出し |
+| `mob_set_behavior` | `BehaviorEdit.apply` | `region` の呼び出し（`providers` が必要） |
+| `mob_look` | `ctx.mob_look` | `region` の呼び出し（`providers` が必要） |
+
+これらも API 1.177 で追加されました。モブでないもの、エンダードラゴン、マネキンは `unsupported` を返します。プロバイダーの呼び出しでは `mob_behavior` は `wrong_phase` を返します。
 
 ## モブの装備 {#mob-equipment}
 

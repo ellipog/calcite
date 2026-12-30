@@ -1985,3 +1985,31 @@ Das Ergebnis des vorgemerkten Wurfs. Erfordert `world_write`. Nur die anfragende
 | `emitted` | `i32` | nein | Anzahl der Gegenstände, die nach allen Änderungen in der Welt erschienen sind. Null bei Ablehnung. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die neue Gegenstandsentität, nur bei Erfolg. Optional. |
 | `reason` | `str` | nein | `dropped` bei Erfolg, `denied` bei Ablehnung oder `changed`, wenn die Voraussetzungen nicht mehr erfüllt sind. |
+
+## player_client_options_change
+
+Wird ausgelöst, nachdem der Client eines Spielers im Spiel seine Einstellungen geändert hat, etwa die Sprache oder die Sichtweite. Der Server verwendet die neuen bereits. Werden dieselben Einstellungen erneut gesendet, wird es nicht ausgelöst. Einstellungen aus der Konfigurationsphase ersetzen die alten ohne dieses Ereignis, etwa beim Beitritt, nach einem Transfer oder wenn der Server den Client neu konfiguriert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 124 | 1.177 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `before` | `nbt` | nein | Die bisherigen Einstellungen mit denselben Schlüsseln wie `after`. |
+| `after` | `nbt` | nein | Die aktuellen Einstellungen: `language` (String), `view_distance` (int, die vom Client gewünschten Chunks), `chat_visibility` (`full`, `system` oder `hidden`), `chat_colors` (byte), `skin_parts` (int, ein Bit pro Teil: 1 Umhang, 2 Jacke, 4 linker Ärmel, 8 rechter Ärmel, 16 linkes Hosenbein, 32 rechtes Hosenbein, 64 Hut), `main_hand` (`left` oder `right`), `text_filtering` (byte), `server_listing` (byte, ob die Serverliste den Namen des Spielers zeigen darf) und `particles` (`all`, `decreased` oder `minimal`). Sprache und Zahlen stehen hier so, wie der Client sie gesendet hat. |
+
+## mob_path_start
+
+Ein Mob sucht gleich einen Weg zu einem Block. Das Ereignis läuft vor der Suche einmal für jeden Block, zu dem er gehen könnte. Brich es ab, um diesen Block auszuschließen. Bleibt keiner übrig, findet der Mob keinen Weg. Es läuft nicht für eine Route, auf die ein Plugin den Mob schickt, und nicht, solange der Mob auf seinem Weg bleibt. Ein Filter wählt den Mob aus.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 125 | 1.177 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Mob. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block, zu dem er gehen würde. |

@@ -152,7 +152,7 @@ Resultado: [`enum:EventFlag`](types.md#eventflag). Los bits de `EventFlag`.
 
 ## event_subscribe_filtered
 
-Suscribe el plugin a un evento para las entidades que acepta un filtro, de modo que su manejador no se llama para las demás. Funciona con `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` y `portal_exit`, y devuelve `bad_argument` para otros eventos. En ambos eventos de proyectil, el filtro se aplica al proyectil, no a aquello en lo que impacta. Un plugin puede suscribirse a un evento una vez por prioridad, con filtro o sin él: la segunda devuelve `conflict`.
+Suscribe el plugin a un evento para las entidades que acepta un filtro, de modo que su manejador no se llama para las demás. Funciona con `entity_death`, `entity_land`, `mob_block_contact`, `mob_path_start`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` y `portal_exit`, y devuelve `bad_argument` para otros eventos. En ambos eventos de proyectil, el filtro se aplica al proyectil, no a aquello en lo que impacta. Un plugin puede suscribirse a un evento una vez por prioridad, con filtro o sin él: la segunda devuelve `conflict`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -203,3 +203,17 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Resultado: `bytes`. Un compuesto NBT sin nombre con los campos Int `target`, `amount`, `spent` y `left`, y el Byte `cancelled`. La cantidad se limita al daño del objeto de destino. Los controladores posteriores pueden cambiar esta propuesta.
+
+## event_damage_details
+
+Lee las reglas de la fuente de daño del evento actual de daño, muerte de entidad o muerte de jugador. Omite las posiciones fuera de la región de la llamada. Devuelve `wrong_phase` fuera de un manejador y `not_found` si la fuente no está disponible.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.177 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_event_damage_details(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: [`layout:HitSource`](types.md#hitsource). Los detalles de la fuente de daño de este evento.

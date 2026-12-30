@@ -566,3 +566,21 @@ int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `state` | `u32` | 要试用的方块状态的运行时 ID。 |
 
 结果： `u32`. `BlockCheck` 的位。
+
+## chunk_block_entities
+
+读取一个已完全加载的区块中方块实体的位置和保存的类型，按 Y、Z、X 依次升序排列。跳过缺少类型的条目和区块外的位置。同一位置若存在尚待加载的条目，以当前条目为准。不会加载区块或待加载条目。若区块不再处于完全加载状态，返回 `not_found`。超过 1048576 字节时返回 `budget_exceeded`，不返回部分列表。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_block_entities(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | 本区域中的一个区块。 |
+
+结果： `bytes`. 先是一行 `world_loaded_chunks` 数据，后接小端序记录。每条记录依次为世界坐标 X、Y、Z（`i32`）、标志和字节长度（`u32`），然后是以 UTF-8 编码的类型。标志 1 表示待加载，2 表示已绑定每刻更新函数，4 表示该函数通过了区块、世界边界和隔离检查。

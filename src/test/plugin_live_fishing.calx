@@ -1,6 +1,9 @@
 /// A live plugin can tug a catch without bringing the line in, or retrieve a particular
 /// cast. An old handle, the wrong hand and a protected catch leave the line alone. A bite gives one
-/// catch and one orb however often it's asked for, and a line past its length gives nothing.
+/// catch and one orb however often it's asked for, and a line past its length gives nothing. It reads
+/// what the hook is doing and can cut the countdown it read short or start it over: the game's own
+/// turns do the rest, and a bite that's started over leaves nothing to reel in. The waits it chooses for
+/// a cast hold for one fish after another, and the next cast has the game's again.
 module test.plugin_live_fishing
 
 import std.env.{variable}
@@ -15,9 +18,11 @@ import world.world_causes.{CAUSE_PLUGIN, cause_bit}
 
 const ID: str = "probe"
 const SEED: i64 = 27420
-const IMPORTS: str = "Aabb, AbiError, Entity, LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_ON_GROUND, HAND_MAIN, HAND_OFF, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE"
+const IMPORTS: str = "Aabb, AbiError, Entity, LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_ON_GROUND, FISHING_HOOK_TIMER_BITE, HAND_MAIN, HAND_OFF, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE"
 
 const CODE: str = #"
+import calcite.fishing.{Cast, CastEdit, CastState, CastTimer}
+
 struct Probe {
     old: u64 = 0
 }
@@ -30,6 +35,16 @@ fn lying(ctx: LiveCtx, world: World) -> (usize, usize) ! AbiError {
     return ((try ctx.live_entities(world, all, LIVE_ENTITIES_ITEMS)).len(), (try ctx.live_entities(world, all, LIVE_ENTITIES_OTHERS)).len())
 }
 
+// What the cast waits for, in a word.
+fn stage(cast: Cast) -> str {
+    let timer = cast.timer else return if cast.state == CastState.Bobbing { "idle" } else { "landing" }
+    return match timer {
+        CastTimer.Wait(_) => "wait",
+        CastTimer.Approach(_) => "approach",
+        CastTimer.Bite(_) => "bite",
+    }
+}
+
 impl Probe {
     fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
         _ = self
@@ -40,6 +55,9 @@ impl Probe {
         if n == 0 {
             let err(missing) = ctx.live_player_hook(player) else fail AbiError { code: -1 }
             assert(missing.code == STATUS_NOT_FOUND)
+            assert((try Cast.of(ctx, player)) == none)
+            let err(no_hook) = Cast.live(ctx, try ctx.player_entity(player)) else fail AbiError { code: -1 }
+            assert(no_hook.code == STATUS_BAD_ARGUMENT)
             let err(wrong_entity) = ctx.live_hook_pull(try ctx.player_entity(player)) else fail AbiError { code: -1 }
             assert(wrong_entity.code == STATUS_BAD_ARGUMENT)
             say(ctx, "{world.raw}")
@@ -52,6 +70,13 @@ impl Probe {
             assert(hand.code == STATUS_BAD_ARGUMENT)
             let err(empty) = ctx.live_hook_retrieve(hook, HAND_OFF) else fail AbiError { code: -1 }
             assert(empty.code == STATUS_CONFLICT)
+            // In the air there's no countdown to change yet.
+            let cast = (try Cast.of(ctx, player))!
+            assert(cast.hook.raw == hook.raw and cast.state == CastState.Flying and cast.timer == none)
+            assert(cast.angler == some(try ctx.player_uuid(player)) and not cast.attached and cast.caught == none)
+            let err(unset) = cast.retime(ctx, 5) else fail AbiError { code: -1 }
+            let err(early) = cast.restart(ctx) else fail AbiError { code: -1 }
+            assert(unset.code == STATUS_BAD_ARGUMENT and early.code == STATUS_CONFLICT)
             assert(not (try ctx.live_hook_pull(hook)))
             assert((try ctx.live_player_hook(player)).raw == hook.raw)
             say(ctx, "free {try ctx.live_hook_retrieve(hook, HAND_MAIN)}")
@@ -60,6 +85,9 @@ impl Probe {
             try ctx.live_entity_set(hook, LIVE_FIELD_ON_GROUND, 1.0)
             say(ctx, "ground {try ctx.live_hook_retrieve(hook, HAND_MAIN)}")
         } else if n == 5 {
+            let cast = try Cast.live(ctx, hook)
+            let CastTimer.Bite(left) = cast.timer else fail AbiError { code: -1 }
+            assert(cast.biting and left == cast.bite and left <= 40 and cast.lure > 0 and cast.luck == 0)
             let (items, others) = try lying(ctx, world)
             let wear = try ctx.live_hook_retrieve(hook, HAND_MAIN)
             let (after, orbs) = try lying(ctx, world)
@@ -77,22 +105,101 @@ impl Probe {
             assert(old.raw != hook.raw)
             let err(stale) = ctx.live_hook_retrieve(old, HAND_MAIN) else fail AbiError { code: -1 }
             assert(stale.code == STATUS_STALE_HANDLE)
+            let err(read) = Cast.live(ctx, old) else fail AbiError { code: -1 }
+            assert(read.code == STATUS_STALE_HANDLE)
             let err(moved) = ctx.live_hook_retrieve(hook, HAND_MAIN) else fail AbiError { code: -1 }
             assert(moved.code == STATUS_CONFLICT)
             let pen = Aabb { min_x: 4.0, min_y: -62.0, min_z: 1.0, max_x: 7.0, max_y: -56.0, max_z: 4.0 }
             let cows = try ctx.live_entities(world, pen, LIVE_ENTITIES_LIVING)
             assert(cows.len() == 1)
             let catch = Entity { raw: cows[0].entity }
+            let cast = try Cast.live(ctx, hook)
+            assert(cast.state == CastState.Hooked and cast.attached and cast.caught!.raw == catch.raw and cast.timer == none)
+            let err(hanging) = cast.restart(ctx) else fail AbiError { code: -1 }
+            assert(hanging.code == STATUS_CONFLICT)
             say(ctx, "tug {try ctx.live_hook_pull(hook)}")
             let pulled = try ctx.live_entity(catch)
             assert(pulled.vx < cows[0].vx)
             assert((try ctx.live_player_hook(player)).raw == hook.raw)
             say(ctx, "catch {try ctx.live_hook_retrieve(hook, HAND_OFF)}")
             assert((try ctx.live_entity(catch)).vx < pulled.vx)
+        } else if n == 7 {
+            say(ctx, String(stage(try Cast.live(ctx, hook))))
+            return
+        } else if n == 8 {
+            try (try Cast.live(ctx, hook)).restart(ctx)
+            let cast = try Cast.live(ctx, hook)
+            let CastTimer.Wait(left) = cast.timer else fail AbiError { code: -1 }
+            // This rod has no Lure.
+            assert(cast.lure == 0 and left >= 100 and left <= 600 and cast.approach == 0 and cast.bite == 0)
+            let err(empty) = cast.retime(ctx, 0) else fail AbiError { code: -1 }
+            assert(empty.code == STATUS_BAD_ARGUMENT)
+            assert(not (try cast.retime(ctx, left)))
+            assert(try cast.retime(ctx, 1))
+            // The snapshot has the old number, so it can't change the new one.
+            let err(again) = cast.retime(ctx, 2) else fail AbiError { code: -1 }
+            let err(anew) = cast.restart(ctx) else fail AbiError { code: -1 }
+            assert(again.code == STATUS_CONFLICT and anew.code == STATUS_CONFLICT)
+            assert((try Cast.live(ctx, hook)).timer == some(CastTimer.Wait(1)))
+            say(ctx, "waits")
+            return
+        } else if n == 9 {
+            let cast = try Cast.live(ctx, hook)
+            let CastTimer.Approach(left) = cast.timer else fail AbiError { code: -1 }
+            assert(left > 1 and left <= 80 and not cast.biting)
+            let err(far) = cast.retime(ctx, 81) else fail AbiError { code: -1 }
+            let err(other) = ctx.live_hook_timer_set(hook, FISHING_HOOK_TIMER_BITE, left, 1) else fail AbiError { code: -1 }
+            assert(far.code == STATUS_BAD_ARGUMENT and other.code == STATUS_CONFLICT)
+            assert(try cast.retime(ctx, 1))
+            say(ctx, "comes")
+            return
+        } else if n == 10 {
+            let cast = try Cast.live(ctx, hook)
+            let CastTimer.Bite(left) = cast.timer else fail AbiError { code: -1 }
+            assert(cast.biting and left > 1 and left <= 40)
+            let err(longer) = cast.retime(ctx, left + 1) else fail AbiError { code: -1 }
+            assert(longer.code == STATUS_BAD_ARGUMENT)
+            assert(try cast.retime(ctx, 1))
+            say(ctx, "bites")
+            return
+        } else if n == 11 {
+            let (items, _) = try lying(ctx, world)
+            let cast = try Cast.live(ctx, hook)
+            assert(cast.biting)
+            try cast.restart(ctx)
+            let calm = try Cast.live(ctx, hook)
+            assert(not calm.biting and calm.bite == 0 and calm.approach == 0 and calm.wait >= 100)
+            let wear = try ctx.live_hook_retrieve(hook, HAND_MAIN)
+            assert((try lying(ctx, world)).0 == items)
+            say(ctx, "lost {wear}")
+        } else if n == 12 {
+            // Not in the water yet, so its first wait is still to be drawn.
+            let cast = try Cast.live(ctx, hook)
+            assert(cast.wait_range == (100, 600) and cast.approach_range == (20, 80) and cast.angle_range == (0.0f32, 360.0f32))
+            assert(cast.lure_counts and cast.rain_counts and cast.sky_counts and cast.wait == 0)
+            var quick = CastEdit { wait: some((2, 4)), approach: some((3, 3)), rain: some(false), sky: some(false) }
+            // The rod's Lure would leave nothing of so short a wait.
+            assert(cast.lure > 4)
+            let err(nothing) = quick.apply(ctx, hook) else fail AbiError { code: -1 }
+            assert(nothing.code == STATUS_BAD_ARGUMENT and (try Cast.live(ctx, hook)).wait_range == (100, 600))
+            quick.lure = some(false)
+            assert(try quick.apply(ctx, hook))
+            assert(not (try quick.apply(ctx, hook)))
+            say(ctx, "quick")
+            return
+        } else if n == 13 {
+            let cast = try Cast.live(ctx, hook)
+            assert(cast.wait_range == (2, 4) and cast.approach_range == (3, 3) and cast.angle_range == (0.0f32, 360.0f32))
+            assert(not cast.lure_counts and not cast.rain_counts and not cast.sky_counts)
+            assert(cast.wait <= 4 and cast.approach <= 3 and cast.bite <= 40)
+            say(ctx, String(stage(cast)))
+            return
         } else {
             let err(pull) = ctx.live_hook_pull(hook) else fail AbiError { code: -1 }
             let err(reel) = ctx.live_hook_retrieve(hook, HAND_MAIN) else fail AbiError { code: -1 }
             assert(pull.code == STATUS_CONFLICT and reel.code == STATUS_CONFLICT)
+            // A guard keeps a plugin from changing the cast, not from looking at it.
+            assert((try Cast.live(ctx, hook)).attached)
             assert((try ctx.live_player_hook(player)).raw == hook.raw)
             say(ctx, "protected")
             return
@@ -149,6 +256,43 @@ fn bite(rig: mut Rig, steve: usize) {
     panic("no bite")
 }
 
+// Ticks till the plugin's step `look` finds the cast at `at`.
+fn comes(rig: mut Rig, steve: usize, look: i32, at: str) {
+    for n in 0..300 {
+        if step(mut rig, steve, look) == [String(at)] { return }
+        if n % 20 == 0 { rig.send(steve, chunks_received()) }
+    }
+    panic("the cast never came to {at}")
+}
+
+// One cast through two fish. The first gets away as its bite is cut short, and the second as the
+// cast starts over in the middle of it.
+fn hurried(rig: mut Rig, steve: usize) {
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:fishing_rod")
+    rig.tick_n(5)
+    rig.send(steve, use_item(6, 0.0f32, 10.0f32))
+    for (at, n, said) in [("wait", 8, "waits"), ("approach", 9, "comes"), ("bite", 10, "bites"), ("wait", 8, "waits"), ("approach", 9, "comes"), ("bite", 11, "lost 0")] {
+        comes(mut rig, steve, 7, at)
+        says(mut rig, steve, n, [said])
+    }
+}
+
+// Two casts with waits of the plugin's own, each chosen before the hook is in the water. Every fish of
+// the first takes the few ticks chosen for it, and the second starts with the game's again.
+fn quickened(rig: mut Rig, steve: usize) {
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:fishing_rod[minecraft:enchantments=\{\"minecraft:lure\":3\}]")
+    rig.tick_n(5)
+    rig.send(steve, use_item(7, 0.0f32, 10.0f32))
+    rig.tick()
+    says(mut rig, steve, 12, ["quick"])
+    for at in ["wait", "approach", "bite", "wait", "approach", "bite", "wait"] { comes(mut rig, steve, 13, at) }
+    rig.send(steve, use_item(8, 0.0f32, 10.0f32))
+    rig.tick_n(2)
+    rig.send(steve, use_item(9, 0.0f32, 10.0f32))
+    rig.tick()
+    says(mut rig, steve, 12, ["quick"])
+}
+
 fn rod(rig: mut Rig) {
     rig.console("gamemode survival Steve")
     rig.console("item replace entity Steve weapon.mainhand with minecraft:fishing_rod[minecraft:damage=11]")
@@ -183,6 +327,8 @@ fn recorded(dir: String) {
     rig.send(steve, use_item(5, 0.0f32, 10.0f32))
     rig.tick_n(10)
     says(mut rig, steve, 6, ["long 0"])
+    hurried(mut rig, steve)
+    quickened(mut rig, steve)
     stopped(mut rig)
     _ = rig.server.take_logs()
     write(join(dir, "inputs"), rig.server.take_log())!
@@ -211,7 +357,7 @@ pub fn main() {
         stopped(mut rig)
         return
     }
-    let built = live_fixture("fishing", ID, probe(IMPORTS, CODE), "\"live\"") else return
+    let built = live_fixture("fishing", ID, probe(IMPORTS, CODE), "\"live\"", api: "1.177") else return
     run_child_on("plugin_live_fishing", "CALCITE_LIVE_FISHING_RECORD", built, 1, true)
     for workers in [1usize, 4usize] { run_child_on("plugin_live_fishing", "CALCITE_LIVE_FISHING_REPLAY", built, workers, true) }
     run_child("plugin_live_fishing", "CALCITE_LIVE_FISHING_GUARD", built)

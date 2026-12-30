@@ -2,6 +2,8 @@
 module enchantments
 
 import abi
+import enchanting.{Clue, Offer}
+import item_nbt.{item_bytes}
 import calcite.{AbiError, GlobalCtx, REGISTRY_ENCHANTMENT, REGISTRY_ITEM, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
 import items.{ItemEdit, edit_item, new_item}
 import kit.{Ctx, TickCtx, checked, one_tag, to_bytes}
@@ -131,6 +133,79 @@ pub fn supports<C: TickCtx>(ctx: C, enchantment: String, item: String, primary: 
     return try checked(abi.enchantment_supports(ctx.tick_token(), id, kind, primary)) != 0
 }
 
+/// An enchantment after the server has resolved its tags and plugin items.
+/// The display name includes the level and any style the game supplies.
+pub struct EnchantmentInfo {
+    pub id: String
+    pub max_level: i32
+    pub weight: i32
+    pub anvil_cost: i32
+    pub min_cost: Cost
+    pub max_cost: Cost
+    pub slots: List<String>
+    pub supported: List<String>
+    /// Absent when every supported item is primary.
+    pub primary: List<String>? = none
+    /// The entries this enchantment excludes. For both directions use conflicts.
+    pub exclusive: List<String>
+    pub tags: List<String>
+    pub description: Tag? = none
+    pub display_name: Tag
+}
+
+fn names_in(tag: Tag) -> List<String> ! AbiError {
+    let Tag.List(values) = tag else fail unread()
+    var names = List<String>()
+    for value in values {
+        let Tag.String(name) = value else fail unread()
+        names.push(name.copy())
+    }
+    return names
+}
+
+fn cost_in(tag: Tag) -> Cost ! AbiError {
+    let Tag.Compound(m) = tag else fail unread()
+    let Tag.Int(base) = m.find("base") else fail unread()
+    let Tag.Int(per) = m.find("per_level_above_first") else fail unread()
+    return Cost { base: base, per_level: per }
+}
+
+/// Look up the current rules. The display level can exceed the usual maximum
+/// for a stack that a command or another plugin has already enchanted.
+pub fn details<C: TickCtx>(ctx: C, enchantment: String, level: i32 = 1) -> EnchantmentInfo ! AbiError {
+    let handle = try resolve(ctx, REGISTRY_ENCHANTMENT, enchantment)
+    var bytes = List<u8>()
+    _ = try checked(abi.enchantment_details(ctx.tick_token(), handle, level, mut bytes))
+    let Tag.Compound(m) = try one_tag(bytes) else fail unread()
+    let Tag.String(id) = m.find("id") else fail unread()
+    let Tag.Int(max_level) = m.find("max_level") else fail unread()
+    let Tag.Int(weight) = m.find("weight") else fail unread()
+    let Tag.Int(anvil) = m.find("anvil_cost") else fail unread()
+    let display = m.find("display_name") else fail unread()
+    let min_cost = m.find("min_cost") else fail unread()
+    let max_cost = m.find("max_cost") else fail unread()
+    let slots = m.find("slots") else fail unread()
+    let supported_items = m.find("supported_items") else fail unread()
+    let exclusive_set = m.find("exclusive_set") else fail unread()
+    let tags = m.find("tags") else fail unread()
+    var info = EnchantmentInfo {
+        id: id.copy(),
+        max_level: max_level,
+        weight: weight,
+        anvil_cost: anvil,
+        min_cost: try cost_in(min_cost),
+        max_cost: try cost_in(max_cost),
+        slots: try names_in(slots),
+        supported: try names_in(supported_items),
+        exclusive: try names_in(exclusive_set),
+        tags: try names_in(tags),
+        display_name: display.copy(),
+    }
+    if let primary = m.find("primary_items") { info.primary = some(try names_in(primary)) }
+    if let description = m.find("description") { info.description = some(description.copy()) }
+    return info
+}
+
 /// The full IDs and levels in selection order, before a table removes one
 /// pick for a plain book with several picks. Existing levels are ignored.
 /// Use an empty tag name for all enchantments. The input stays as it was.
@@ -138,7 +213,11 @@ pub fn preview<C: Ctx + TickCtx>(ctx: C, item: ItemEdit, cost: i32, seed: i64, t
     let stack = try item.build(ctx)
     var bytes = List<u8>()
     _ = try checked(abi.item_enchantment_preview(ctx.tick_token(), stack, cost, seed, tag, mut bytes))
-    let Tag.List(picks) = try one_tag(bytes) else fail unread()
+    return try picked(try one_tag(bytes))
+}
+
+fn picked(tag: Tag) -> List<(String, i32)> ! AbiError {
+    let Tag.List(picks) = tag else fail unread()
     var result = List<(String, i32)>()
     for pick in picks {
         let Tag.Compound(fields) = pick else fail unread()
@@ -147,6 +226,52 @@ pub fn preview<C: Ctx + TickCtx>(ctx: C, item: ItemEdit, cost: i32, seed: i64, t
         result.push((id.copy(), level))
     }
     return result
+}
+
+/// Select from these enchantments, in the order given, with the same
+/// random source as preview. An empty pool gives no picks.
+pub fn preview_from<C: Ctx + TickCtx>(ctx: C, item: ItemEdit, cost: i32, seed: i64, pool: List<String>) -> List<(String, i32)> ! AbiError {
+    if pool.len() > 1024 { fail invalid() }
+    let stack = try item.build(ctx)
+    var bytes = List<u8>()
+    _ = try checked(abi.item_enchantment_pool(ctx.tick_token(), stack, cost, seed, to_bytes(strings(pool)), mut bytes))
+    return try picked(try one_tag(bytes))
+}
+
+/// One button before any menu handlers run. A button can have a cost
+/// but no matching enchantments, in which case it gives no item.
+pub struct TableButton {
+    pub offer: Offer
+    pub result: ItemEdit? = none
+}
+
+/// Forecast all three buttons for one item at a table. The seed, levels,
+/// lapis and item are left alone. A book stores only the final picks.
+pub fn table<C: Ctx + TickCtx>(ctx: C, item: ItemEdit, seed: i32, shelves: i32) -> List<TableButton> ! AbiError {
+    let stack = try item.build(ctx)
+    var bytes = List<u8>()
+    _ = try checked(abi.item_enchanting_offers(ctx.tick_token(), stack, seed, shelves, mut bytes))
+    let Tag.List(rows) = try one_tag(bytes) else fail unread()
+    if rows.len() != 3 { fail unread() }
+    var buttons = List<TableButton>()
+    for row in rows {
+        let Tag.Compound(m) = row else fail unread()
+        let Tag.Int(cost) = m.find("required_level") else fail unread()
+        let values = m.find("picks") else fail unread()
+        var offer = Offer.new(cost, try picked(values))
+        var result: ItemEdit? = none
+        if offer.enchantments.is_empty() {
+            offer.clue = Clue.Hidden
+        } else {
+            let Tag.String(id) = m.find("clue") else fail unread()
+            let Tag.Int(level) = m.find("clue_level") else fail unread()
+            let output = m.find("result") else fail unread()
+            offer.clue = Clue.Shown(id.copy(), level)
+            result = some(try edit_item(ctx, try item_bytes(output)))
+        }
+        buttons.push(TableButton { offer: offer, result: result })
+    }
+    return buttons
 }
 
 fn decoded(value: Tag, stored: bool) -> Levels ! AbiError {
@@ -198,6 +323,24 @@ impl Levels {
         return out
     }
 
+    /// Apply the whole list or leave these levels untouched. Names must
+    /// resolve and occur once. Zero removes a level. This checks level
+    /// limits for both active and stored enchantments. Use supports and
+    /// conflicts separately when a recipe needs those restrictions too.
+    pub fn change<C: TickCtx>(mut self, ctx: C, changes: List<(String, i32)>) -> bool ! AbiError {
+        var names = Set<String>()
+        var edits = List<(String, i32)>()
+        for (id, level) in changes {
+            if level < 0 or level > 255 { fail invalid() }
+            let info = try details(ctx, id)
+            if level > info.max_level or names.contains(info.id) { fail invalid() }
+            names.insert(info.id.copy())
+            if self.level(info.id) != level { edits.push((info.id.copy(), level)) }
+        }
+        for (id, level) in edits { try self.set(id, level) }
+        return not edits.is_empty()
+    }
+
     /// Sets the raw level, bypassing gameplay limits and conflicts. Zero removes it.
     pub fn set(mut self, id: String, level: i32) ! AbiError {
         if level < 0 or level > 255 { fail invalid() }
@@ -242,4 +385,50 @@ pub fn stored_in<C: Ctx>(ctx: C, stack: List<u8>, id: String) -> i32 ! AbiError 
     let item = try edit_item(ctx, stack)
     let levels = try Levels.read(ctx, item, true)
     return levels.level(id)
+}
+
+@test
+fn enchantment_details_require_both_cost_terms() {
+    let price = Cost { base: 4, per_level: 3 }
+    let read = cost_in(price.as_tag())!
+    assert(read.at(1) == 4 and read.at(3) == 10)
+    var bad = LinkedMap<String, Tag>()
+    bad.insert("base", Tag.Int(1))
+    let err(short) = cost_in(Tag.Compound(bad.copy())) else panic("missing increment")
+    bad.insert("per_level_above_first", Tag.String(String("3")))
+    let err(text) = cost_in(Tag.Compound(bad)) else panic("non-integer increment")
+    assert(short.code == STATUS_BAD_LAYOUT and text.code == STATUS_BAD_LAYOUT)
+}
+
+@test
+fn enchantment_lists_keep_order_and_reject_bad_entries() {
+    let keys: List<String> = [String("sample:edge"), String("minecraft:sharpness")]
+    assert(names_in(strings(keys))! == keys)
+    let err(mixed) = names_in(Tag.List([Tag.String(String("first")), Tag.Int(1)])) else panic("non-name")
+    let err(wrong) = picked(Tag.Int(1)) else panic("missing list")
+    assert(mixed.code == STATUS_BAD_LAYOUT and wrong.code == STATUS_BAD_LAYOUT)
+    var first = LinkedMap<String, Tag>()
+    first.insert("id", Tag.String(keys[0].copy()))
+    first.insert("level", Tag.Int(3))
+    var second = LinkedMap<String, Tag>()
+    second.insert("id", Tag.String(keys[1].copy()))
+    let err(missing) = picked(Tag.List([Tag.Compound(first.copy()), Tag.Compound(second.copy())])) else panic("missing level")
+    assert(missing.code == STATUS_BAD_LAYOUT)
+    second.insert("level", Tag.Int(2))
+    let rows = picked(Tag.List([Tag.Compound(first), Tag.Compound(second)]))!
+    assert(rows == [(keys[0].copy(), 3), (keys[1].copy(), 2)])
+}
+
+@test
+fn raw_levels_keep_active_and_stored_separate() {
+    var stored = Levels { stored: true }
+    stored.set("sharpness", 255)!
+    stored.raise("minecraft:sharpness", 4)!
+    assert(stored.all() == [(String("minecraft:sharpness"), 255)])
+    let err(over) = stored.set("sharpness", 256) else panic("overflow")
+    let err(negative) = stored.raise("sharpness", -1) else panic("negative")
+    assert(over.code == STATUS_BAD_ARGUMENT and negative.code == STATUS_BAD_ARGUMENT)
+    assert(stored.level("sharpness") == 255 and stored.component() != Levels {}.component())
+    stored.set("minecraft:sharpness", 0)!
+    assert(stored.is_empty())
 }

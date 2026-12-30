@@ -1985,3 +1985,31 @@ Resultatet av kastet som ble lagt i kø. Krever `world_write`. Bare plugininstan
 | `emitted` | `i32` | nei | Antallet som dukket opp i verden etter eventuelle endringer. Null hvis kastet ble avvist. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Den nye gjenstandsentiteten, bare hvis kastet lyktes. Valgfritt. |
 | `reason` | `str` | nei | `dropped` hvis kastet lyktes, `denied` hvis det ble avvist, eller `changed` hvis forutsetningene ikke lenger var oppfylt. |
+
+## player_client_options_change
+
+Utløses etter at spillerens klient har endret innstillingene sine i spillet, for eksempel språk eller render distance. Serveren bruker allerede de nye. De samme innstillingene sendt på nytt utløser den ikke. Innstillinger som sendes i konfigurasjonstilstanden, erstatter de gamle uten denne hendelsen, som ved tilkobling, etter en overføring eller når serveren konfigurerer klienten på nytt.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 124 | 1.177 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `before` | `nbt` | nei | Innstillingene til nå, med de samme nøklene som `after`. |
+| `after` | `nbt` | nei | Innstillingene nå: `language` (streng), `view_distance` (int, antall chunker klienten ba om), `chat_visibility` (`full`, `system` eller `hidden`), `chat_colors` (byte), `skin_parts` (int, én bit per del: 1 kappe, 2 jakke, 4 venstre erme, 8 høyre erme, 16 venstre bukseben, 32 høyre bukseben, 64 hatt), `main_hand` (`left` eller `right`), `text_filtering` (byte), `server_listing` (byte, om serverlisten kan vise spillerens navn) og `particles` (`all`, `decreased` eller `minimal`). Språket og tallene er slik klienten sendte dem. |
+
+## mob_path_start
+
+En mob skal til å lete etter en sti til en blokk. Hendelsen kjøres én gang for hver blokk den kan gå til, før søket. Avbryt for å ta bort den blokken. Er det ingen igjen, finner moben ingen sti. Den kjøres ikke for en rute en plugin sender moben langs, eller mens moben holder seg på stien den er på. Et filter velger moben.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 125 | 1.177 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Moben. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken den ville gått til. |

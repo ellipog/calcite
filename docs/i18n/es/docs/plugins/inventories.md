@@ -129,6 +129,35 @@ Vincula una pila con `edit.bind_to(ctx, owner)`, donde `owner` es el UUID del ju
 
 El dueño puede mover y equipar el objeto, pero no tirarlo ni guardarlo en un cofre. Un bloque vinculado no se puede colocar. Una barca, una vagoneta, un soporte para armaduras o un cuadro vinculados sí, y al romperlos dejan un objeto normal. Lo conserva al morir, incluso con la maldición de desaparición. La restricción se extiende a los sacos y cajas que lo contienen. Las tolvas no pueden moverlo. El objeto se puede gastar o consumir. Los operadores y los plugins con acceso de escritura pueden sustituirlo o eliminarlo.
 
+### Probar una herramienta de minado {#previewing-a-mining-tool}
+
+Prueba otra velocidad de minado de piedra en una copia de la pila. La nueva regla solo fija `speed`, así que la primera regla coincidente que especifique `correct_for_drops` sigue decidiendo si la herramienta es adecuada. Si la pila no tiene el componente de herramienta, `preview_stone` devuelve `none`. El inventario queda intacto.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_data.{BlockData}
+import calcite.items.{ToolRule, edit_item}
+import calcite.mining.{Mining}
+
+pub fn preview_stone(ctx: RegionCtx, stack: List<u8>) -> Mining? ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var tool = try item.current_tool(ctx) else return none
+    try tool.insert_rule(0, ToolRule { blocks: [String("stone")], speed: some(9.0f32) })
+    _ = try item.edit_tool(ctx, tool)
+    let stone = try BlockData.parse(ctx, "minecraft:stone")
+    return some(try Mining.tool(ctx, item, stone))
+}
+```
+
+`edit_tool` comprueba toda la pila antes de modificar la copia. `Mining.preview(ctx, stack, state)` simula a un jugador nuevo sobre suelo seco. Pasa una secuencia vacía de bytes para probar con la mano vacía. `Mining.live(ctx, player, pos)` usa el objeto seleccionado en el mundo del jugador y devuelve `not_found` si el chunk no está completamente cargado.
+
+| SDK | ABI |
+|---|---|
+| `Mining.preview` | `item_tool_preview` |
+| `Mining.live` | `live_player_mining` |
+
+Compara `base_speed` con `speed` tras aplicar los modificadores del jugador. `progress` es la fracción del bloque que se rompe en un tick en modo supervivencia. `harvestable()` solo comprueba si se cumple el requisito de herramienta. No garantiza que el bloque suelte objetos.
+
 ### Información emergente y datos del modelo {#tooltips-and-model-data}
 
 Este ejemplo oculta los encantamientos en la información emergente y deja `reward` como único valor de `strings`. Para que cambie el aspecto del objeto, el paquete de recursos debe usar ese valor. `mark_reward` devuelve una pila independiente sin modificar el inventario.

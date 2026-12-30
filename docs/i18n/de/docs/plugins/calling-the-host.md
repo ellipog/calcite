@@ -185,6 +185,7 @@ Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spi
 | `player_sound_with`, `world_sound_with` | Ergänze den jeweiligen Soundaufruf um `SoundOptions`. Verfügbar in `RegionCtx`, `ServerCtx` und `LiveCtx`. | `bad_argument` bei ungültigen Flags, ungültiger Reichweite oder falsch belegten ungenutzten Feldern. |
 | `permission_check_default` | Wie `permission_check`, verwendet aber für Knoten, die kein Plugin registriert hat, den vom Aufrufer vorgegebenen Standardwert. Auch im regionalen und globalen Scope verfügbar. | `bad_handle`, wenn das Handle nicht zu einem Spieler gehört. `stale_handle`, wenn der Server den Spieler nicht kennt. `bad_argument` bei einem Standardwert über 6. `denied` innerhalb der eigenen Prüfung eines Berechtigungsanbieters. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` und `level-name`. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
+| `server_play_settings` | Liest die aktuellen Distanzen, Grenzwerte und Schalter. Das SDK liefert die Schalter über `ServerSettings.read(ctx)` als boolesche Werte. | `wrong_phase` beim Laden. |
 | `network_servers` | Die Server des [Netzwerks](../guide/network.md), zu dem dieser gehört, er selbst eingeschlossen, als NBT-Liste. `servers(ctx)` aus dem SDK liest sie. Leer für einen Server ohne Netzwerk. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
 
 ## Positionsabhängige Sounds {#positional-sounds}

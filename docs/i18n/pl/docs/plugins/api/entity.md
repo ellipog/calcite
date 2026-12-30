@@ -605,3 +605,215 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie. |
 
 Wynik: `i32`. Opóźnienie w taktach jako liczba ze znakiem.
+
+## entity_recovery
+
+Odczytuje pociski tkwiące w ciele i ochronę przed kolejnymi trafieniami. Dla bytu niedostępnego w ograniczonym widoku wywołanie może zwrócić `unsupported`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.177 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, mob lub stojak na zbroję w zakresie wywołania. |
+
+Wynik: [`layout:LivingRecovery`](types.md#livingrecovery). Bieżące liczby, czasy odliczania i próg obrażeń.
+
+## entity_fishing_hook
+
+Odczytuje haczyk wędki. Nie losuje liczb i nie sprawdza żadnego bloku.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.177 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_fishing_hook(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Haczyk wędki w tym regionie. Inny byt zwraca `bad_argument`. |
+
+Wynik: [`layout:FishingHook`](types.md#fishinghook). Haczyk w obecnym stanie. Funkcja obsługi `fishing_hook_state` zastaje jeszcze stan, z którego haczyk wychodzi.
+
+## mob_route
+
+Odczytuje trasę, na której jest mob. Zwraca `not_found` dla moba bez trasy, `unsupported` dla bytu, który tak jak przy `mob_navigate` nie chodzi po ścieżkach, a `conflict` dla moba w środku jego tury.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 636 | 1.177 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_mob_route(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
+
+Wynik: `bytes`. Trasa w kolejności little-endian: indeks następnego węzła (`u32`), 1, jeśli dociera do celu (`u32`), x, y i z celu oraz zasięg (każde `i32`), liczba bloków od ostatniego węzła do celu wzdłuż osi (`f32`), liczba węzłów (`u32`), a potem x, y i z (każde `i32`) każdego węzła.
+
+## mob_find_route
+
+Znajduje trasę, którą mob poszedłby z miejsca, w którym jest, z uwzględnieniem jego rozmiaru, kosztów ścieżek i limitów. Czyta tylko załadowane chunki i nie zmienia moba ani jego liczb losowych. Jeśli celu nie da się osiągnąć, trasa kończy się tak blisko, jak dotarło wyszukiwanie. Zwraca `not_found`, gdy mob nie może teraz szukać trasy, np. w powietrzu, gdy trasy nie ma lub gdy cel leży poza granicą świata lub w niezaładowanym chunku. Zwraca `unsupported` dla bytu, który nie chodzi po ścieżkach, lub typu, którego `pathfinding` zajęła wtyczka, a w środku tury moba może zwrócić `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 637 | 1.177 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_mob_find_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Blok docelowy, do 30,000,000 bloków w poziomie i 4,096 w górę lub w dół. Mob, który chodzi, kieruje się na podłoże w tym miejscu. |
+| `reach` | `i32` | Ile bloków od celu, wzdłuż osi, liczy się jako dotarcie, od 0 do 256. |
+
+Wynik: `bytes`. Trasa w postaci zwracanej przez `mob_route`, z pierwszym węzłem jako następnym.
+
+## mob_follow_route
+
+Nakazuje mobowi pójść trasą, którą dla niego znaleziono, na tych samych zasadach co `mob_navigate`. Ruszając, mob szuka trasy ponownie i idzie nią tylko wtedy, gdy nadal kończy się w `end`. W przeciwnym razie robi dalej to, co robił. Polecenie zastępuje wydane wcześniej `mob_navigate` lub `mob_stop`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 638 | 1.177 | region, live | `providers` | `providers` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_mob_follow_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, const uint8_t* end_ptr, size_t end_len, double speed);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Cel trasy. |
+| `reach` | `i32` | Zasięg trasy, od 0 do 256. |
+| `end` | [`layout:BlockPos`](types.md#blockpos) | Ostatni węzeł trasy. |
+| `speed` | `f64` | Modyfikator prędkości będący liczbą skończoną od 0 do 10 włącznie. |
+
+W razie powodzenia zwraca 0.
+
+## mob_navigation
+
+Odczytuje, jak mob znajduje swoje trasy i nimi podąża. Zwraca `not_found` dla moba w chunku, który nie jest aktualizowany, `unsupported` dla bytu, który nie chodzi po ścieżkach, a w środku tury moba może zwrócić `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.177 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_mob_navigation(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
+
+Wynik: [`layout:MobNavigation`](types.md#mobnavigation). Jego ustawienia i limity.
+
+## mob_set_navigation
+
+Ustawia, na co pozwalają trasy moba, dopóki pozostaje załadowany. Zmiana wchodzi w życie przy powrocie z wywołania i dotyczy następnej trasy, której mob szuka. Ochrona pozostawia moba bez zmian. W wywołaniach zadania zwraca `wrong_phase`. Niektóre z tych ustawień zmienia sama gra, np. drzwi vindicatora podczas najazdu, i zastępuje wtedy twoje.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.177 | region, live | `providers` | `providers` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_mob_set_navigation(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie, który chodzi po ścieżkach. |
+| `chosen` | `u32` | Bity 1 ustaw unoszenie się na wodzie, 2 może się unosić, 4 ustaw otwieranie drzwi, 8 może otwierać drzwi, 16 ustaw przechodzenie przez otwarte drzwi, 32 może przechodzić. |
+
+W razie powodzenia zwraca 0.
+
+## mob_start_route
+
+Wysyła moba trasą do bloku i podaje, czy mob idzie. Wyszukuje tak jak `mob_find_route`, a mob rusza trasą przy powrocie z wywołania, zanim jego zadania wykonają się następnym razem. Wynik to false, gdy trasy nie ma, gdy cel leży poza granicą świata lub w niezaładowanym chunku lub gdy mob nie może teraz szukać trasy albo nie działa samodzielnie. Zmiany, które to samo wywołanie wprowadza w świecie, mogą go jeszcze zatrzymać. W wywołaniach dostawcy zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.177 | region, live | `providers` | `providers` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_mob_start_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, double speed, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | Blok docelowy, tak jak w `mob_find_route`. |
+| `reach` | `i32` | Ile bloków od celu, wzdłuż osi, liczy się jako dotarcie, od 0 do 256. |
+| `speed` | `f64` | Modyfikator prędkości będący liczbą skończoną od 0 do 10 włącznie. |
+
+Wynik: `bool`. Czy mob idzie.
+
+## mob_look
+
+Nakazuje mobowi obrócić głowę w stronę punktu z wybraną prędkością, na tych samych zasadach co `mob_look_at`. Liczy się jako ten sam rodzaj polecenia.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.177 | region, live | `providers` | `providers` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_mob_look(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, float turn, float tilt);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Punkt. |
+| `turn` | `f32` | O ile stopni głowa obraca się w każdym ticku, od 0 do 180. |
+| `tilt` | `f32` | O ile stopni najwyżej patrzy w górę lub w dół, od 0 do 180. |
+
+W razie powodzenia zwraca 0.
+
+## mob_behavior
+
+Odczytuje, jak mob zachowuje się samodzielnie. Zwraca `unsupported` dla bytu, który nie jest mobem, oraz dla smoka Endu i manekina, a w środku tury moba może zwrócić `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.177 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_mob_behavior(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
+
+Wynik: [`layout:MobBehavior`](types.md#mobbehavior). Jak zachowuje się teraz.
+
+## mob_set_behavior
+
+Ustawia, jak mob zachowuje się samodzielnie. Mob, który nie działa, nadal się porusza, gdy ktoś go popchnie lub uderzy albo gdy spada, i unosi się na wodzie, jeśli robiłyby to jego zadania, ale nie wykonuje poleceń. Zmiana wchodzi w życie przy powrocie z wywołania i zapisuje się razem z mobem. Ochrona pozostawia moba bez zmian. W wywołaniach zadania zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.177 | region, live | `providers` | `providers` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_mob_set_behavior(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Mob w tym regionie. |
+| `chosen` | `u32` | Bity 1 ustaw, czy działa samodzielnie, 2 działa, 4 ustaw, co robi na poziomie pokojowym, 8 znika, 16 zostaje, żaden z nich dla zachowania jego typu. |
+
+W razie powodzenia zwraca 0.

@@ -533,3 +533,82 @@ int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, s
 | `state` | `u32` | Der Blockzustand des Komposters. In Vanilla gewinnt ein leerer immer die erste Schicht. |
 
 Ergebnis: `f64`. Die Wahrscheinlichkeit. 0 steht auch für einen Gegenstand, den Komposter annehmen, ohne je eine Schicht zu gewinnen.
+
+## item_tool_preview
+
+Prüft einen Stapel anhand eines registrierten Blockzustands. Geht von einem neuen Spieler auf trockenem Boden aus, der nur diesen Stapel in der Haupthand hält. Gibt während des Ladens `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 616 | 1.177 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_tool_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Der Stapel als NBT, höchstens 262144 Byte. Eine leere Bytefolge steht für eine leere Hand. |
+| `state` | `u32` | Die ID eines Blockzustands. |
+
+Ergebnis: [`layout:MiningPreview`](types.md#miningpreview). Die Werkzeugregeln und die Abbaugeschwindigkeiten.
+
+## enchantment_details
+
+Liest die aktuellen Regeln der Verzauberung und den Namen, der für eine bestimmte Stufe angezeigt wird. Gibt beim Laden `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 619 | 1.177 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_enchantment_details(uint64_t ctx, uint64_t enchantment, int32_t level, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Die Verzauberung. |
+| `level` | `i32` | Die angezeigte Stufe, von 1 bis 255. Die maximale Stufe ändert sich dadurch nicht. |
+
+Ergebnis: `bytes`. Ein NBT-Compound mit `id`, `weight`, `max_level`, `min_cost`, `max_cost`, `anvil_cost`, `slots`, `supported_items`, `primary_items` (optional), `exclusive_set`, `tags`, `description` (optional) und `display_name`. Die Mengen enthalten die Namen nach dem Auflösen von Tags und Plugin-Gegenständen.
+
+## item_enchanting_offers
+
+Zeigt eine Vorschau aller drei Schaltflächen des Zaubertischs, ohne den Gegenstand oder den Startwert des Spielers zu ändern. Gibt beim Laden `wrong_phase` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 620 | 1.177 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_enchanting_offers(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t seed, int32_t shelves, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Ein einzelner Gegenstand im NBT-Format eines Stapels. |
+| `seed` | `i32` | Der vorzeichenbehaftete Startwert für die Verzauberung. |
+| `shelves` | `i32` | Die Anzahl der Bücherregale in Reichweite, von 0 bis 32. Nur die ersten 15 erhöhen die Kosten. |
+
+Ergebnis: `bytes`. Drei NBT-Compounds in der Reihenfolge der Schaltflächen. Jedes enthält `required_level` und die Liste `picks` in der Reihenfolge der Auswahl. Ein Angebot mit ausgewählten Verzauberungen enthält außerdem `clue`, `clue_level` und den resultierenden Stapel in `result`.
+
+## item_enchantment_pool
+
+Wählt nach den aktuellen Regeln Verzauberungen aus einer geordneten Liste aus. Gibt beim Laden `wrong_phase` und bei einer unbekannten Verzauberung `not_found` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 621 | 1.177 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_enchantment_pool(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* pool_ptr, size_t pool_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Ein nicht leerer Gegenstandsstapel als NBT mit allen Änderungen an `enchantable`. |
+| `cost` | `i32` | Die Kosten vor der zufälligen Anpassung, von 1 bis 238609311. |
+| `seed` | `i64` | Der Startwert für einen neuen Zufallszahlengenerator nach dem alten Verfahren. |
+| `pool` | `bytes` | Eine NBT-Liste mit bis zu 1024 verschiedenen Verzauberungsnamen. Bei einer leeren Liste wird nichts ausgewählt. |
+
+Ergebnis: `bytes`. Eine NBT-Liste in der Reihenfolge der Auswahl. Jedes Compound enthält `id` als Zeichenkette und `level` vom Typ Int.

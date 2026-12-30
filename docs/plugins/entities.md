@@ -328,6 +328,70 @@ A guardian's attack counts from -10. Its laser comes on at 0 and hits at 80, or 
 
 `mob_target` gives none for a target the mob can no longer attack, such as a player who switched to creative mode. A wither goes through portals only once you turn `LIVE_FIELD_PORTALS` on. That isn't saved, so it's off again when the wither comes out on the other side.
 
+## Fishing casts
+
+`Cast` in `calcite.fishing` is a snapshot of one cast of a fishing rod. It has the angler’s UUID, what the hook is doing, the entity on it, the ticks until a fish comes, bites or gets away, whether the water counts as open, the luck and Lure the rod had when it was cast, and what later waits are drawn from. A read tests no water, draws no random number and loads no chunk.
+
+`Cast.read(ctx, hook)` works in a region or with `whole_world`. Use it on the `hook` of [`"fishing_hook_state"` and `"fishing_hook_progress"`](events.md#entities). In the first, the hook still has the state it’s leaving, with what it caught on it already. A live instance uses `Cast.live(ctx, hook)`, or `Cast.of(ctx, player)` for the player’s own cast. `of` gives `none` without a line out in their world.
+
+A bobbing hook is on one countdown at a time. `timer` is `Wait` until a fish starts approaching, `Approach` until it bites, then `Bite` until it gets away, each with the ticks left. With `none`, the game draws the next wait on the hook’s next turn in water. A countdown stands still out of water. Rain can speed up a wait or an approach and a roof can slow it down, so go by the notices, not the clock.
+
+Only a live instance can change a cast. This example cuts a longer wait to 100 ticks.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.fishing.{Cast, CastTimer}
+
+pub fn hurry(ctx: LiveCtx, player: Player) -> bool ! AbiError {
+    let cast = try Cast.of(ctx, player) else return false
+    let CastTimer.Wait(left) = cast.timer else return false
+    if left <= 100 { return false }
+    return try cast.retime(ctx, 100)
+}
+```
+
+`retime` leaves that many ticks on the countdown and returns `true` only if that changed it. A wait takes any number from 1, an approach 1 to 80 and a bite no more than it has left. `restart` ends an approach or a bite and draws a new wait. Both act at once. The hook’s next turns do the rest, with the usual sounds, particles and notices. `restart` reports no missed bite. With Lure its draw can come out at zero or less, which leaves `timer` at `none` until the hook’s next turn in water.
+
+Both compare the snapshot with the hook first. If another countdown runs by now or it has a different number of ticks left, they change nothing and give `conflict`. Read the cast again in each tick and after each change. The angler must be able to fish with that cast: alive, not a spectator, with a rod in either hand and within the length of the line. A cast that’s gone, replaced or left in another world gives `stale_handle`, a chunk that isn’t fully loaded `not_found`, and protection at the hook or the angler `conflict`. A busy hook gives `conflict` too. When the server ticks entities on several threads, every hook is busy during `LIVE_CALL_ENTITY_TICK`, so use `LIVE_CALL_TICK_END` there.
+
+`CastEdit` chooses what a cast draws its later waits and approaches from. Apply it in the tick of the cast, and the first wait uses it too. In this example, every fish of a cast starts approaching after 40 to 80 ticks in water, whatever the rod and the weather.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.fishing.{Cast, CastEdit}
+
+pub fn steady(ctx: LiveCtx, player: Player) -> bool ! AbiError {
+    let cast = try Cast.of(ctx, player) else return false
+    let edit = CastEdit { wait: some((40, 80)), lure: some(false), rain: some(false), sky: some(false) }
+    return try edit.apply(ctx, cast.hook)
+}
+```
+
+| `CastEdit` | In `Cast` | The game’s own | What it chooses |
+| --- | --- | --- | --- |
+| `wait` | `wait_range` | 100 to 600 | The ticks until a fish starts approaching, before Lure. At least 1. |
+| `approach` | `approach_range` | 20 to 80 | The ticks until it bites, from 1 to 80. |
+| `angle` | `angle_range` | 0 to 360 | Where it starts, in degrees from -360 to 360. 0 is south of the hook and 90 is east. It wanders from there. |
+| `lure` | `lure_counts` | `true` | Whether the rod’s Lure shortens waits. |
+| `rain` | `rain_counts` | `true` | Whether rain speeds a fish up. |
+| `sky` | `sky_counts` | `true` | Whether a roof slows it down. |
+
+What you leave out stays as it is. `apply` checks the whole edit first and returns `true` only if it changed something. It needs an angler who can fish with the cast, as above, but works whatever the hook is doing. The countdown that’s running goes on, so call `restart` to draw from the new range at once. If Lure counts, the longest wait has to be more than `cast.lure`. Otherwise no fish would ever come, and `apply` gives `bad_argument`.
+
+These settings hold for every fish of that cast and go along if the hook gets to another world. The next cast starts with the game’s own. A cast that nobody edits draws the same random numbers as without a plugin. No plugin can start an approach or a bite, choose how long a new bite lasts or put an entity on the hook, and `"projectile_launch"` can’t choose these settings.
+
+`open_water` is what the loot table goes by. The game tests the water only while a fish approaches or bites, and one failed test holds until that fish is gone. The rest of the time it’s `true`, whatever the water is like. `attached` without `caught` means that the entity is in another region, or gone, which the hook notices on its next turn. Neither the countdowns nor the settings are saved.
+
+| SDK | Function |
+| --- | --- |
+| `Cast.read` | `entity_fishing_hook` |
+| `Cast.live` | `live_hook_state` |
+| `retime` | `live_hook_timer_set` |
+| `restart` | `live_hook_restart` |
+| `CastEdit.apply` | `live_hook_edit` |
+
+A live instance can also [pull on the line or reel it in](live-instance.md#entities).
+
 ## Calls
 
 Every call that takes an entity can also fail with `stale_handle` for one that's gone and `bad_handle` for a handle that isn't an entity's. The calls that change something need `world_write`, and an entity a call spawns can be changed later in that same call.
@@ -336,6 +400,7 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Reads the entity, as above. | `stale_handle`, `out_of_region`. |
 | `entity_weapon(entity)` | Reads the current source and optional stack. | `out_of_region`, `bad_argument` for other types, `unsupported` or `wrong_phase` when the call lacks the view, `budget_exceeded` above 1 MiB. Returns `conflict` if another worker owns the entity. |
+| `entity_fishing_hook(hook)` | Reads a fishing hook, as [`Cast.read`](#fishing-casts) does. | `bad_argument` for another entity. `out_of_region`. |
 | `entities_in_box(world, box)` | Players in join order, then non-players in entity ID order. | `out_of_region` where any chunk of the box is outside the region. `bad_argument` for a box the wrong way round or over 1024 chunks. `stale_handle` for a world that isn't loaded. |
 | `entity_filter(spec)` | The filter for what `spec` asks for, an NBT compound with `types`, `type_tag` and `category`, each optional. The same `spec` always gives the same filter. [`@entity_filter`](events.md#entity-filters) calls it. | `bad_argument` for an unknown key or category or a value of the wrong type. `bad_layout` for bytes that aren't an NBT compound. `budget_exceeded` past 64 filters in one plugin. `not_found` after load for a filter the plugin never made. |
 | `entity_matches(entity, filter)` | Whether an entity, a player or not, passes a filter. | `bad_handle` or `stale_handle` for a filter that isn't the plugin's. `out_of_region`. |
@@ -392,6 +457,50 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 It needs `events` and `world_write`. Near the edge of a region the box can reach past it, and `entities_in_box` then fails with `out_of_region`.
+
+## Damage and recovery
+
+Call `explain_hit` from an `entity_damage` handler to inspect one hit. The event's `amount` is measured before shields and armor. During the cooldown it can be just the damage above the previous hit's threshold.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_DEBUG, RegionCtx}
+import calcite.hits.{HitDetails}
+import calcite.kit.{Event}
+
+pub fn explain_hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let amount = e.get<f32>("amount") else return
+    let hit = try HitDetails.read(ctx)
+    try ctx.log(LOG_LEVEL_DEBUG, "amount={amount} projectile={hit.projectile()} bypasses_armor={hit.bypasses_armor()}")
+}
+```
+
+`HitDetails.read(ctx)` also works in `entity_death` and `player_death`. The visible `origin` can come from the direct entity. `explicit_origin()` returns only a point supplied with the hit. Both omit positions outside your region.
+
+To queue a hit with `world_write`, use `HitRequest.queue(ctx, target, amount)` with a registered `damage_type`. An `attacker` requires a `direct` entity. Neither can be a player or an owned animal. The server applies the damage rules and the hit can still be cancelled.
+
+Use `Recovery.read(ctx, entity)` in a region or server call, or `Recovery.live(ctx, entity)` in a live call. On a player, mob or armor stand, `last_hurt` is the threshold for another hit and can differ from health lost.
+
+Changing a count alone keeps its timer. Clear both in a live call to remove embedded arrows and stingers immediately. This leaves `damage_cooldown` and `last_hurt` alone and returns true only if something changed.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.hits.{RecoveryEdit}
+
+pub fn clear_marks(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let edit = RecoveryEdit {
+        arrows: some(0), arrow_ticks: some(0),
+        stingers: some(0), stinger_ticks: some(0),
+    }
+    return try edit.apply(ctx, entity)
+}
+```
+
+| SDK | ABI |
+|---|---|
+| `HitDetails.read` | `event_damage_details` |
+| `Recovery.read` | `entity_recovery` |
+| `Recovery.live` | `live_entity_recovery` |
+| `RecoveryEdit.apply` | `live_entity_recovery_edit` |
 
 ## Entity templates
 
@@ -498,6 +607,84 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 The mob follows an order once, the next time it thinks. Its own goals or Brain keep running and can change its path or target after that, so give an order again to hold a mob to it. The last order of each kind counts. If a [`"mob_ai"` provider](providers.md#mob-ai) replaces or wraps the type, what its `act` orders comes before an order of the same kind given here.
 
 An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, or if its chunk doesn't tick entities. It waits while `/tick freeze` is on. What isn't a mob returns `unsupported`, as do an ender dragon and a mannequin. A mob in another region returns `out_of_region`. Which targets a mob takes and what `mob_attack` can hit is the same as in [mob AI](providers.md#mob-ai).
+
+### Mob routes
+
+`Route.find` gives the route a mob would take to a block, with its own size, path costs and limits. It moves nothing. `Route.current` gives the one the mob is on, and `follow` sends it along one. This function sends a mob to a gate only if it can get within 2 blocks of it over at most 24 blocks:
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx}
+import calcite.routes.{Route}
+
+pub fn send_to_gate(ctx: RegionCtx, mob: Entity, gate: BlockPos) -> bool ! AbiError {
+    let route = try Route.find(ctx, mob, gate, reach: 2) else return false
+    if not route.arrives or route.nodes.len() > 24 { return false }
+    try route.follow(ctx, mob, speed: 1.25)
+    return true
+}
+```
+
+A search starts where the mob is. One that walks has to be on the ground, in a liquid or riding. The search reads only loaded chunks and visits at most `most_nodes` blocks, as the mob's own do. If the goal is out of reach, `arrives` is false and the route ends as near as the search got. You get `none` if there's no route, if the mob can't look for one now, or if the goal is outside the world border or in a chunk that isn't loaded. For a route to an entity, pass the block it stands in. Each search costs as much as one of the mob's own, so don't run one for every mob in every tick.
+
+A route is a snapshot. Blocks change and the mob moves, so it looks for the route again as it sets off and goes only if that still ends at the same block. Otherwise it goes on as it was. An order gives no result, so read `Route.current` in a later tick to see whether the mob went. `follow` is an order of the same kind as `mob_navigate` and `mob_stop`.
+
+`Route.start` searches and sends the mob off in one call, and returns whether it goes. The mob takes the route as the call returns, so the answer holds unless the same call also changes the world in its way. It's false if there's no route, if the goal is outside the world border or in a chunk that isn't loaded, or if the mob can't set off now, for example with `NoAI`. After that its own goals can change its path again, as after any order.
+
+`RouteRules.read` gives how the mob gets about, its limits and what its routes may do. `RouteEdit` changes what they may do. With `floats`, routes cross the top of water instead of the bottom. With `opens_doors` they lead through closed wooden doors, and with `passes_doors` through open ones. This keeps a mob's routes away from every door:
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.routes.{RouteEdit, RouteRules}
+
+pub fn avoid_doors(ctx: RegionCtx, mob: Entity) -> bool ! AbiError {
+    let rules = try RouteRules.read(ctx, mob)
+    if not rules.passes_doors { return false }
+    try RouteEdit { passes_doors: some(false) }.apply(ctx, mob)
+    return true
+}
+```
+
+An edit applies as the call returns, to the next route the mob looks for. A route through a closed door doesn't open it. That takes AI that does, as a villager has, and a cow stops there. The settings last while the mob stays loaded and aren't saved. The game sets some itself, such as a vindicator's doors in a raid, and that replaces yours.
+
+| Function | SDK | Works in |
+| --- | --- | --- |
+| `mob_route` | `Route.current` | `region` and `server` calls |
+| `mob_find_route` | `Route.find` | `region` and `server` calls |
+| `mob_navigation` | `RouteRules.read` | `region` and `server` calls |
+| `mob_start_route` | `Route.start` | `region` calls, with `providers` |
+| `mob_follow_route` | `Route.follow` | `region` calls, with `providers` |
+| `mob_set_navigation` | `RouteEdit.apply` | `region` calls, with `providers` |
+
+These came in API 1.177. What can't follow `mob_navigate` returns `unsupported`. So does `mob_find_route` if a plugin [finds the paths](providers.md#pathfinding) of the mob's type, and such a mob doesn't go along a route either. In a provider's calls, such as `mob_ai`, the reads and `mob_start_route` return `wrong_phase`. In an event from the middle of a mob's turn, such as damage it deals, they can return `conflict`. Then ask from a task in the next tick.
+
+### Mob behavior
+
+`Behavior.read` tells you whether a mob acts on its own, whether it goes in peaceful, whether it stands in daylight and how it turns its head. `BehaviorEdit` changes the first two. This parks a mob and keeps it there in peaceful:
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.mob_behavior.{Behavior, BehaviorEdit, Peaceful}
+
+pub fn park(ctx: RegionCtx, mob: Entity) -> bool ! AbiError {
+    if not (try Behavior.read(ctx, mob)).acts { return false }
+    try BehaviorEdit { acts: some(false), peaceful: some(Peaceful.Stays) }.apply(ctx, mob)
+    return true
+}
+```
+
+A mob that doesn't act runs no goals, follows no orders and looks for no paths. It still moves when it's pushed, hit or falls, which a mob with `NoAI` doesn't, and it floats if its goals would. Both choices are saved with the mob and last until a plugin takes them back. `Peaceful.ByType` goes back to what its type does.
+
+`in_daylight` is the game's test for setting undead alight: bright at the mob's eyes, under the sky, dry and out of powder snow. It leaves out the random chance of each tick and is true for any mob there, even one that never burns.
+
+`mob_look` is `mob_look_at` at your own speed. `turn` is how many degrees the head turns each tick and `tilt` how many it goes up or down at most, both from 0 to 180. `head_turn` and `head_tilt` are what the mob uses by itself.
+
+| Function | SDK | Works in |
+| --- | --- | --- |
+| `mob_behavior` | `Behavior.read` | `region` and `server` calls |
+| `mob_set_behavior` | `BehaviorEdit.apply` | `region` calls, with `providers` |
+| `mob_look` | `ctx.mob_look` | `region` calls, with `providers` |
+
+These came in API 1.177 too. What isn't a mob returns `unsupported`, and so do an ender dragon and a mannequin. In a provider's calls `mob_behavior` returns `wrong_phase`.
 
 ## Mob equipment
 

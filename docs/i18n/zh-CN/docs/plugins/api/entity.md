@@ -605,3 +605,215 @@ int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* 
 | `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
 
 结果： `i32`. 以游戏刻为单位的有符号延迟值。
+
+## entity_recovery
+
+读取扎在身上的弹射物和连续受击保护。在受限视图中，无法访问的实体可能返回 `unsupported`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 622 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 作用域内的玩家、生物或盔甲架。 |
+
+结果： [`layout:LivingRecovery`](types.md#livingrecovery). 当前数量、计时和伤害阈值。
+
+## entity_fishing_hook
+
+读取鱼钩。不抽取随机数，也不查看任何方块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 626 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_fishing_hook(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | 此区域中的鱼钩。传入其他实体时返回 `bad_argument`。 |
+
+结果： [`layout:FishingHook`](types.md#fishinghook). 鱼钩当前的状态。在 `fishing_hook_state` 的处理函数中，读到的仍是鱼钩即将离开的状态。
+
+## mob_route
+
+读取生物当前所走的路线。没有路线的生物返回 `not_found`，与 `mob_navigate` 一样，不沿路径移动的实体返回 `unsupported`，正处于自己回合中途的生物返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 636 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mob_route(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
+
+结果： `bytes`. 路线，小端序：下一个节点的索引（`u32`），能到达目标时为 1（`u32`），目标的 x、y、z 和到达范围（各为 `i32`），从最后一个节点沿坐标轴到目标还剩的方块数（`f32`），节点数（`u32`），随后是每个节点的 x、y、z（各为 `i32`）。
+
+## mob_find_route
+
+按生物自己的体型、路径代价和上限，寻找它从所在位置出发会走的路线。只读取已加载的区块，不影响生物及其随机数。如果目标无法到达，路线在搜索到达的最近处结束。生物现在无法搜索路线（例如在空中）、没有路线或目标位于世界边界之外或在未加载的区块中时，返回 `not_found`。不沿路径移动的实体，或 `pathfinding` 已被插件认领的类型，返回 `unsupported`。在生物回合中途可能返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 637 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mob_find_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | 要到达的方块，水平不超过 30,000,000 个方块，上下不超过 4,096。行走的生物以该处的地面为目标。 |
+| `reach` | `i32` | 沿坐标轴距目标多少个方块以内算作到达，0 至 256。 |
+
+结果： `bytes`. 路线，格式与 `mob_route` 相同，下一个节点为第一个节点。
+
+## mob_follow_route
+
+让生物沿为它找到的路线走，规则与 `mob_navigate` 相同。它在出发时重新搜索路线，只有路线仍在 `end` 结束时才会走，否则保持原来的行为。此命令取代之前给出的 `mob_navigate` 或 `mob_stop`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 638 | 1.177 | region, live | `providers` | `providers` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mob_follow_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, const uint8_t* end_ptr, size_t end_len, double speed);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | 路线的目标。 |
+| `reach` | `i32` | 路线的到达范围，0 至 256。 |
+| `end` | [`layout:BlockPos`](types.md#blockpos) | 路线的最后一个节点。 |
+| `speed` | `f64` | 速度倍率，必须有限且在 0 至 10 之间（含端点）。 |
+
+成功时返回 0。
+
+## mob_navigation
+
+读取生物寻找和沿走路线的方式。所在区块不运算的生物返回 `not_found`，不沿路径移动的实体返回 `unsupported`，在生物回合中途可能返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 639 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mob_navigation(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
+
+结果： [`layout:MobNavigation`](types.md#mobnavigation). 它的设置和上限。
+
+## mob_set_navigation
+
+设置生物的路线可以做什么，在它保持加载期间有效。在调用返回时生效，用于生物下一次搜索的路线。受保护的生物保持不变。在目标的调用中返回 `wrong_phase`。有些设置由游戏自己更改，例如袭击中卫道士的门，这会取代你的设置。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 640 | 1.177 | region, live | `providers` | `providers` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mob_set_navigation(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内，且沿路径移动。 |
+| `chosen` | `u32` | 标志位 1 设置是否浮水，2 可以浮水，4 设置是否开门，8 可以开门，16 设置是否穿过打开的门，32 可以穿过。 |
+
+成功时返回 0。
+
+## mob_start_route
+
+让生物沿通往某个方块的路线走，并告诉你它是否会走。搜索方式与 `mob_find_route` 相同，生物在调用返回时、其目标下一次运行之前开始沿路线走。没有路线、目标位于世界边界之外或在未加载的区块中、生物现在无法搜索路线或不自主行动时，结果为 false。同一次调用对世界所做的更改仍可能让它停下。在提供者的调用中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 641 | 1.177 | region, live | `providers` | `providers` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mob_start_route(uint64_t ctx, uint64_t entity, const uint8_t* goal_ptr, size_t goal_len, int32_t reach, double speed, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
+| `goal` | [`layout:BlockPos`](types.md#blockpos) | 要到达的方块，与 `mob_find_route` 相同。 |
+| `reach` | `i32` | 沿坐标轴距目标多少个方块以内算作到达，0 至 256。 |
+| `speed` | `f64` | 速度倍率，必须有限且在 0 至 10 之间（含端点）。 |
+
+结果： `bool`. 生物是否会走。
+
+## mob_look
+
+让生物以你选择的速度把头转向某个点，规则与 `mob_look_at` 相同，并算作同一类命令。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 642 | 1.177 | region, live | `providers` | `providers` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mob_look(uint64_t ctx, uint64_t entity, const uint8_t* at_ptr, size_t at_len, float turn, float tilt);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 该点。 |
+| `turn` | `f32` | 头部每刻转动的度数，0 至 180。 |
+| `tilt` | `f32` | 向上或向下看的最大度数，0 至 180。 |
+
+成功时返回 0。
+
+## mob_behavior
+
+读取生物自主行为的方式。不是生物的实体、末影龙和人体模型返回 `unsupported`，在生物回合中途可能返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 643 | 1.177 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mob_behavior(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
+
+结果： [`layout:MobBehavior`](types.md#mobbehavior). 它现在的行为方式。
+
+## mob_set_behavior
+
+设置生物自主行为的方式。不行动的生物在被推动、被击中或下落时仍会移动，如果它的目标会让它浮水，它也会浮起，但不执行命令。在调用返回时生效，并随生物保存。受保护的生物保持不变。在目标的调用中返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 644 | 1.177 | region, live | `providers` | `providers` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_mob_set_behavior(uint64_t ctx, uint64_t entity, uint32_t chosen);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 生物，必须在此区域内。 |
+| `chosen` | `u32` | 标志位 1 设置是否自主行动，2 自主行动，4 设置在和平难度下怎么做，8 消失，16 留下，两者都不设则按其类型。 |
+
+成功时返回 0。

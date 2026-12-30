@@ -921,3 +921,61 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 | `settings` | `bytes` | Opcjonalny tag złożony NBT o rozmiarze do 1024 bajtów. `Health`, `Age` i `PickupDelay` to krótkie liczby całkowite, a `Owner` i `Thrower` to identyfikatory UUID. Domyślnie przedmiot można podnieść po dziesięciu tickach. |
 
 Wynik: [`handle:entity`](README.md#handles). Zarezerwowany byt. Jeśli serwer później odmówi utworzenia bytu, uchwyt może utracić ważność.
+
+## world_loaded_chunks
+
+Zwraca listę w pełni wczytanych chunków świata w kolejności rosnącej według Z, a następnie X. Nigdy nie wczytuje chunków. Powyżej 65536 chunków zwraca `budget_exceeded` bez częściowej listy.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 612 | 1.177 | server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_loaded_chunks(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+
+Wynik: `bytes`. Wiersze po 20 bajtów w kolejności little-endian. Każdy zawiera współrzędne chunka X i Z jako `i32`, flagi jako `u32` i czas zamieszkania w tickach jako `i64`. Flaga 1 oznacza pełne wczytanie, 2 aktualizowanie bloków, 4 aktualizowanie bytów, 8 wstrzymanie chunka, 16 gotowość bytów, 32 wymuszone wczytanie, a 64 możliwą obecność bytów blokowych.
+
+## loaded_chunks_in
+
+Zwraca listę w pełni wczytanych chunków w prostokącie wraz z jego brzegami, w kolejności rosnącej według Z, a następnie X. Sprawdza, czy cały prostokąt należy do obszaru wywołania, i niczego nie wczytuje. Zwraca `bad_argument` przy zamienionych narożnikach lub obszarze większym niż 1024 chunki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 613 | 1.177 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_loaded_chunks_in(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+| `min_x` | `i32` | Najmniejsza współrzędna X chunka. |
+| `min_z` | `i32` | Najmniejsza współrzędna Z chunka. |
+| `max_x` | `i32` | Największa współrzędna X chunka. |
+| `max_z` | `i32` | Największa współrzędna Z chunka. |
+
+Wynik: `bytes`. Wiersze takie jak w `world_loaded_chunks`.
+
+## world_loaded_counts
+
+Zlicza w pełni wczytane chunki i ich byty blokowe bez wczytywania chunków ani aktywowania oczekujących wpisów. Zwraca `budget_exceeded` po przekroczeniu 65536 chunków lub 262144 bytów blokowych. Jeśli często sprawdzasz te dane, odczytuj tylko potrzebne chunki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 615 | 1.177 | server | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_loaded_counts(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+
+Wynik: [`layout:LoadedChunkCounts`](types.md#loadedchunkcounts). Wyniki zliczania w chwili tego wywołania.

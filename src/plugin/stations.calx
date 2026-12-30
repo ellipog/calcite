@@ -1,0 +1,219 @@
+/// Station previews use the current menu and cooking tables. No slot, recipe hint or
+/// player belongs to the request.
+module plugin.stations
+
+import nbt.snbt.{parse}
+import nbt.tag.{Accounter, Tag}
+import plugin.abi_v1.{RECIPE_STATION_BLAST_FURNACE, RECIPE_STATION_BREWING, RECIPE_STATION_CAMPFIRE, RECIPE_STATION_FURNACE, RECIPE_STATION_SMITHING, RECIPE_STATION_SMOKER, RECIPE_STATION_STONECUTTER}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_UNSUPPORTED}
+import plugin.live_stack.{LIVE_NBT_DEPTH, put_sized_stack, read_sized_stacks}
+import registry.components.{ItemCodecs}
+import registry.registries.{Registries, builtin_registries}
+import resources.identifier.{Identifier}
+import std.bytes.{put_u32_le, u32_le}
+import world.brewing.{brewing_for}
+import world.furnace.{cooking_for}
+import world.loot.{Loot}
+import world.menu.{matching_cuts}
+import world.recipes.{Cutting, Ingredient, Recipe, Recipes}
+import world.smithing.{smithing_find, smithing_made}
+import world.strict_stack.{template_created}
+
+const LIMIT: usize = 1048576
+const CHOICES: usize = 256
+
+pub fn station_recipe_type(station: u32) -> String? {
+    return match station {
+        RECIPE_STATION_FURNACE => some(String("minecraft:smelting")),
+        RECIPE_STATION_BLAST_FURNACE => some(String("minecraft:blasting")),
+        RECIPE_STATION_SMOKER => some(String("minecraft:smoking")),
+        RECIPE_STATION_CAMPFIRE => some(String("minecraft:campfire_cooking")),
+        RECIPE_STATION_BREWING => some(String("minecraft:brewing")),
+        _ => none,
+    }
+}
+
+pub fn station_inputs(items: ItemCodecs, station: u32, bytes: List<u8>) -> List<Tag?> ! i32 {
+    if station != RECIPE_STATION_STONECUTTER and station != RECIPE_STATION_SMITHING and station_recipe_type(station) == none {
+        fail STATUS_BAD_ARGUMENT
+    }
+    if bytes.len() > LIMIT { fail STATUS_BUDGET_EXCEEDED }
+    let cells = match station {
+        RECIPE_STATION_SMITHING => 3usize,
+        RECIPE_STATION_BREWING => 2usize,
+        _ => 1usize,
+    }
+    let stacks = read_sized_stacks(items, bytes, some(cells), strict_empty: true) else fail STATUS_BAD_ARGUMENT
+    if station == RECIPE_STATION_SMITHING {
+        if stacks[1] == none { fail STATUS_BAD_ARGUMENT }
+    } else if stacks.contains(none) {
+        fail STATUS_BAD_ARGUMENT
+    }
+    return stacks
+}
+
+// Pass only the fields that explain this choice. A tag stays a tag and a list
+// keeps its declared order. Item sets used for matching would lose both.
+fn describe(out: mut List<u8>, recipe: Recipe, budget: mut Accounter, heat: (i32, f32)? = none) ! i32 {
+    let id = recipe.id.to_string()
+    if out.len() + 12 + id.len() > LIMIT { fail STATUS_BUDGET_EXCEEDED }
+    let Tag.Compound(data) = recipe.read_tag(mut budget) else fail STATUS_BUDGET_EXCEEDED
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("type"), Tag.Str(recipe.kind.copy()))
+    for key in ["ingredient", "template", "base", "addition", "result", "pattern", "input", "reagent", "output"] {
+        if let value = data.find(key) { fields.insert(String(key), value.copy()) }
+    }
+    if let (ticks, xp) = heat {
+        fields.insert(String("cookingtime"), Tag.Int(ticks))
+        fields.insert(String("experience"), Tag.Float(xp))
+    }
+    let info = Tag.Compound(fields)
+    if not info.fits_network(LIMIT - out.len() - 12 - id.len(), LIVE_NBT_DEPTH) { fail STATUS_BUDGET_EXCEEDED }
+    var encoded = List<u8>()
+    if let err(_) = info.write_any(mut encoded) { fail STATUS_BAD_LAYOUT }
+    put_u32_le(mut out, u32.wrap(id.len()))
+    out.extend(id.to_bytes())
+    put_u32_le(mut out, u32.wrap(encoded.len()))
+    out.extend(encoded)
+}
+
+fn product(out: mut List<u8>, items: ItemCodecs, made: Tag?) ! i32 {
+    if out.len() + 4 > LIMIT { fail STATUS_BUDGET_EXCEEDED }
+    if let stack = made {
+        if not stack.fits_network(LIMIT - out.len() - 4, LIVE_NBT_DEPTH) { fail STATUS_BUDGET_EXCEEDED }
+    }
+    let start = out.len()
+    put_sized_stack(items, made, mut out)
+    if made != none and out.len() == start + 4 { fail STATUS_BAD_LAYOUT }
+    if out.len() > LIMIT { fail STATUS_BUDGET_EXCEEDED }
+}
+
+/// Build the complete reply privately. On overflow even a correct prefix of
+/// stonecutter choices would give a plugin the wrong menu.
+pub fn station_preview(items: ItemCodecs, recipes: Recipes, loot: Shared<Loot>?, station: u32, stacks: List<Tag?>) -> List<u8> ! i32 {
+    var out = List<u8>()
+    var budget = Accounter.with_quota(i64.wrap(LIMIT))
+    var warned = List<String>()
+    if station == RECIPE_STATION_STONECUTTER {
+        let choices = matching_cuts(recipes, stacks[0], CHOICES) else fail STATUS_BUDGET_EXCEEDED
+        put_u32_le(mut out, u32.wrap(choices.len()))
+        for i in choices {
+            let at = recipes.cutting[i].at
+            try describe(mut out, recipes.all[at], mut budget)
+            let made = template_created(items, recipes.cutting[i].result, mut warned)
+            try product(mut out, items, made)
+        }
+    } else if station == RECIPE_STATION_SMITHING {
+        if let i = smithing_find(recipes, stacks[0], stacks[1], stacks[2]) {
+            put_u32_le(mut out, 1)
+            try describe(mut out, recipes.all[recipes.smithing[i].at], mut budget)
+            let made = smithing_made(recipes, i, stacks[1], stacks[2], items, mut warned)
+            try product(mut out, items, made)
+        } else {
+            put_u32_le(mut out, 0)
+        }
+    } else if station == RECIPE_STATION_BREWING {
+        let tables = loot else fail STATUS_UNSUPPORTED
+        if let i = brewing_for(tables.value, stacks[0], stacks[1]) {
+            let at = recipes.find(tables.value.brewing[i].id) else fail STATUS_UNSUPPORTED
+            if recipes.all[at].kind != "minecraft:brewing" { fail STATUS_UNSUPPORTED }
+            put_u32_le(mut out, 1)
+            try describe(mut out, recipes.all[at], mut budget)
+            let made = template_created(items, tables.value.brewing[i].output, mut warned)
+            try product(mut out, items, made)
+        } else {
+            put_u32_le(mut out, 0)
+        }
+    } else {
+        let kind = station_recipe_type(station) else fail STATUS_BAD_ARGUMENT
+        let tables = loot else fail STATUS_UNSUPPORTED
+        if let i = cooking_for(tables.value, kind, stacks[0]) {
+            let id = tables.value.cooking[i].id.copy()
+            let at = recipes.find(id) else fail STATUS_UNSUPPORTED
+            if recipes.all[at].kind != kind { fail STATUS_UNSUPPORTED }
+            let xp = recipes.cooking_experience(id) else fail STATUS_UNSUPPORTED
+            put_u32_le(mut out, 1)
+            try describe(mut out, recipes.all[at], mut budget, some((tables.value.cooking[i].time, xp)))
+            let made = template_created(items, tables.value.cooking[i].result, mut warned)
+            try product(mut out, items, made)
+        } else {
+            put_u32_le(mut out, 0)
+        }
+    }
+    return out
+}
+
+@test
+fn station_inputs_are_exact() {
+    let items = ItemCodecs.new(Shared(Registries { builtin: builtin_registries(), synced: [] }))
+    let stone = parse(#"{id:"minecraft:stone",count:1}"#)!
+    var cell = List<u8>()
+    put_sized_stack(items, some(stone.copy()), mut cell)
+    assert(cell.len() == 12)
+    let stacks = station_inputs(items, RECIPE_STATION_FURNACE, cell)!
+    assert(stacks.len() == 1 and stacks[0] == some(stone.copy()))
+    var middle: List<u8> = [0, 0, 0, 0]
+    middle.extend(cell)
+    put_u32_le(mut middle, 0)
+    let slots = station_inputs(items, RECIPE_STATION_SMITHING, middle)!
+    assert(slots.len() == 3 and slots[0] == none and slots[1] == some(stone.copy()) and slots[2] == none)
+    // A corrupt optional stack must not silently select a template-free transform.
+    let invalid_empty: List<u8> = [9, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    var before = invalid_empty.copy()
+    before.extend(cell)
+    put_u32_le(mut before, 0)
+    var after: List<u8> = [0, 0, 0, 0]
+    after.extend(cell)
+    after.extend(invalid_empty)
+    for bad in [before, after] {
+        let err(invalid_slot) = station_inputs(items, RECIPE_STATION_SMITHING, bad) else panic("malformed optional input")
+        assert(invalid_slot == STATUS_BAD_ARGUMENT)
+    }
+    if let ok(_) = station_inputs(items, RECIPE_STATION_BREWING, cell) { panic("missing reagent") }
+    if let ok(_) = station_inputs(items, 999, cell) { panic("unknown station") }
+    if let ok(_) = station_inputs(items, RECIPE_STATION_SMITHING, cell) { panic("missing slots") }
+    if let ok(_) = station_inputs(items, RECIPE_STATION_SMITHING, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) { panic("no base") }
+    var too_many = cell.copy()
+    too_many[8] = 100
+    var unknown = cell.copy()
+    for i in 4usize..8 { unknown[i] = 255 }
+    var trailing = cell.copy()
+    trailing.push(0)
+    var invalid = trailing.copy()
+    invalid[0] = 9
+    let malformed_cells: List<List<u8>> = [[], [0, 0, 0, 0], [8, 0, 0], [255, 255, 255, 255], middle, unknown, too_many, trailing, invalid]
+    for malformed in malformed_cells {
+        if let ok(_) = station_inputs(items, RECIPE_STATION_STONECUTTER, malformed) { panic("invalid input accepted") }
+    }
+    let err(status) = station_preview(items, Recipes {}, none, RECIPE_STATION_FURNACE, stacks) else panic("missing tables")
+    assert(status == STATUS_UNSUPPORTED)
+}
+
+@test
+fn station_limits_are_all_or_nothing() {
+    let items = ItemCodecs.new(Shared(Registries { builtin: builtin_registries(), synced: [] }))
+    let stone = parse(#"{id:"minecraft:stone",count:1}"#)!
+    let given: List<Tag?> = [some(stone.copy())]
+    var recipes = Recipes {}
+    let none_found = station_preview(items, recipes, none, RECIPE_STATION_STONECUTTER, given)!
+    assert(none_found == [0, 0, 0, 0])
+    let value = parse(#"{type:"minecraft:stonecutting",ingredient:"minecraft:stone",result:{id:"minecraft:stone_slab",count:2}}"#)!
+    recipes.all.push(Recipe { id: Identifier.parse("kit:slab")!, kind: String("minecraft:stonecutting"), value })
+    var takes = Ingredient {}
+    takes.items.insert(String("minecraft:stone"))
+    let cut = Cutting { at: 0, input: takes, result: parse(#"{id:"minecraft:stone_slab",count:2}"#)! }
+    for _ in 0..CHOICES { recipes.cutting.push(cut.copy()) }
+    let full = station_preview(items, recipes, none, RECIPE_STATION_STONECUTTER, given)!
+    assert(usize(u32_le(full, 0)) == CHOICES)
+    recipes.cutting.push(cut)
+    let err(status) = station_preview(items, recipes, none, RECIPE_STATION_STONECUTTER, given) else panic("truncated list")
+    assert(status == STATUS_BUDGET_EXCEEDED)
+    var prefix = List<u8>()
+    prefix.push(1)
+    var budget = Accounter.with_quota(i64.wrap(LIMIT))
+    var large = JavaHashMap<String, Tag>()
+    large.insert(String("ingredient"), Tag.Str("x".repeat(65536)))
+    recipes.all[0].value = Tag.Compound(large)
+    let err(oversized) = describe(mut prefix, recipes.all[0], mut budget) else panic("oversized ingredient")
+    assert(oversized == STATUS_BUDGET_EXCEEDED and prefix == [1])
+}

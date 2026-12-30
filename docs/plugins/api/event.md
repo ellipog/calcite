@@ -152,7 +152,7 @@ Result: [`enum:EventFlag`](types.md#eventflag). The `EventFlag` bits.
 
 ## event_subscribe_filtered
 
-Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` and `portal_exit`, and returns `bad_argument` for other events. For both projectile events the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
+Subscribes the plugin to an event for the entities a filter takes, so its handler isn't called for the others. It works for `entity_death`, `entity_land`, `mob_block_contact`, `mob_path_start`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` and `portal_exit`, and returns `bad_argument` for other events. For both projectile events the filter looks at the projectile, not at what it hits. A plugin can subscribe to an event once at each priority, with a filter or without: a second time returns `conflict`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -203,3 +203,17 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Result: `bytes`. An unnamed NBT compound with Int `target`, `amount`, `spent` and `left`, and Byte `cancelled`. The amount is capped at the target’s damage. Later handlers can change this proposal.
+
+## event_damage_details
+
+Reads source rules from the current damage, entity death or player death event. Positions outside the caller's region are omitted. Returns `wrong_phase` outside a handler and `not_found` if the source is unavailable.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.177 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_event_damage_details(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: [`layout:HitSource`](types.md#hitsource). The source details for this event.

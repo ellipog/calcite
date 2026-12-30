@@ -1985,3 +1985,31 @@ Wynik zleconego wyrzutu. Wymaga `world_write`. Otrzymuje go tylko instancja wtyc
 | `emitted` | `i32` | nie | Liczba przedmiotów, które pojawiły się w świecie po uwzględnieniu zmian. Zero w razie odmowy. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Nowy byt przedmiotu, tylko w razie powodzenia. Opcjonalne. |
 | `reason` | `str` | nie | `dropped` po udanym wyrzucie, `denied` w razie odmowy lub `changed`, jeśli warunki wstępne nie są już spełnione. |
+
+## player_client_options_change
+
+Zdarzenie występuje po tym, jak klient gracza zmieni w trakcie gry swoje ustawienia, na przykład język lub zasięg widzenia. Serwer używa już nowych. Ponowne wysłanie tych samych ustawień go nie wywołuje. Ustawienia wysłane w stanie konfiguracji zastępują stare bez tego zdarzenia, na przykład przy dołączaniu, po transferze lub gdy serwer ponownie konfiguruje klienta.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 124 | 1.177 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `before` | `nbt` | nie | Dotychczasowe ustawienia z tymi samymi kluczami co `after`. |
+| `after` | `nbt` | nie | Obecne ustawienia: `language` (ciąg znaków), `view_distance` (int, liczba chunków, o którą poprosił klient), `chat_visibility` (`full`, `system` lub `hidden`), `chat_colors` (byte), `skin_parts` (int, po jednym bicie na część: 1 peleryna, 2 kurtka, 4 lewy rękaw, 8 prawy rękaw, 16 lewa nogawka, 32 prawa nogawka, 64 nakrycie głowy), `main_hand` (`left` lub `right`), `text_filtering` (byte), `server_listing` (byte, czy lista serwerów może pokazywać nazwę gracza) i `particles` (`all`, `decreased` lub `minimal`). Język i liczby są takie, jakie wysłał klient. |
+
+## mob_path_start
+
+Mob ma zacząć szukać ścieżki do bloku. Zdarzenie wykonuje się przed wyszukiwaniem, raz dla każdego bloku, do którego mob może pójść. Anuluj je, aby wykluczyć ten blok. Jeśli nie zostanie żaden, mob nie znajdzie ścieżki. Nie wykonuje się dla trasy, którą wtyczka wysyła moba, ani dopóki mob trzyma się swojej ścieżki. Filtr wybiera moba.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 125 | 1.177 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Mob. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok, do którego by poszedł. |

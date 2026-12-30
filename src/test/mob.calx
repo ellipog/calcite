@@ -28,9 +28,11 @@
 /// their codecs read them, its conditions, a zombie's use of it, and what it hit spared a while.
 module test.mob
 
+import std.bytes.{i32_le}
 import nbt.snbt.{parse}
 import nbt.tag.{Accounter, Tag, read_unnamed}
 import plugin.abi_v1.{LIVE_FIELD_AIR_DRAG, LIVE_FIELD_DEFAULT_GRAVITY, LIVE_FIELD_GRAVITY}
+import plugin.abi_v1.{FISHING_HOOK_TIMER_APPROACH, FISHING_HOOK_TIMER_BITE, FISHING_HOOK_TIMER_WAIT}
 import plugin.value_codec.{Codec, ComponentDef}
 import random.source.{RandomSource}
 import random.legacy.{LegacyRandom}
@@ -64,16 +66,17 @@ import world.loot.{Asks, LootEntity, LootParams}
 import world.lodestone.{with_component}
 import world.modes.{Difficulty}
 import world.dragon.{CHARGING_PLAYER, HOLDING_PATTERN, STRAFE_PLAYER}
-import world.goals.{DoorGoal, Flock, Goal, TURTLE_LAY_EGG}
+import world.goals.{DoorGoal, Flock, Goal, Stroll, TURTLE_LAY_EGG}
 import world.gossip.{TRADING}
-import world.mob.{COD, held_owner, with_component as mob_with_component, without_component, MobOrder, WANDERING_TRADER, AXOLOTL, Hatch, HOGLIN, TURTLE, PANDA, DOLPHIN, BREEZE, FROG, CREAKING, PARROT, brain_targeted, BABY_START_AGE, GHAST, POLAR_BEAR, ZOMBIFIED_PIGLIN, PIGLIN, COPPER_GOLEM, ZOGLIN, PIGLIN_BRUTE, CAMEL, CAMEL_HUSK, CAT, FOX, CHICKEN, COW, CREEPER, DONKEY, DROWNED, ENDER_DRAGON, HAPPY_GHAST, HUSK, RAVAGER, STRIDER, WARDEN, SHULKER, ZOMBIE_NAUTILUS, ENDERMAN, HORSE, MONSTER_OWN, Making, Mob, MobLight, OWN, Occasion, PIG, SHEEP, SKELETON, SLIME, SPIDER, SpawnGroup, Unmade, VINDICATOR, WITCH, VILLAGER, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, type_name, brain_read, BLAZE, MAGMA_CUBE, ALLAY, BAT, BEE, PHANTOM, VEX, PILLAGER, OwnSlot, WOLF, ARMADILLO, GOAT, INTERACT_PASS, INTERACT_SERVER, INTERACT_SUCCESS, IRON_GOLEM, SULFUR_CUBE, TADPOLE, SQUID, SNIFFER, goat_horn_of, OMINOUS_LAYERS, is_ominous_banner, ominous_banner, kept_stack_item, raiders_tagged}
+import world.mob.{COD, held_owner, with_component as mob_with_component, without_component, MobOrder, WANDERING_TRADER, AXOLOTL, Hatch, HOGLIN, TURTLE, PANDA, DOLPHIN, BREEZE, FROG, CREAKING, PARROT, brain_targeted, BABY_START_AGE, GHAST, POLAR_BEAR, ZOMBIFIED_PIGLIN, PIGLIN, COPPER_GOLEM, ZOGLIN, PIGLIN_BRUTE, CAMEL, CAMEL_HUSK, CAT, FOX, CHICKEN, COW, CREEPER, DONKEY, DROWNED, ENDER_DRAGON, HAPPY_GHAST, HUSK, RAVAGER, STRIDER, WARDEN, SHULKER, ZOMBIE_NAUTILUS, ENDERMAN, HORSE, MONSTER_OWN, Making, Mob, MobLight, OWN, Occasion, PIG, SHEEP, SKELETON, SLIME, SPIDER, SpawnGroup, Unmade, VINDICATOR, WITCH, VILLAGER, ZOMBIE, ZOMBIE_HORSE, ZOMBIE_VILLAGER, type_name, brain_read, BLAZE, MAGMA_CUBE, ALLAY, BAT, BEE, PHANTOM, VEX, PILLAGER, OwnSlot, WOLF, ARMADILLO, GOAT, INTERACT_PASS, INTERACT_SERVER, INTERACT_SUCCESS, IRON_GOLEM, SULFUR_CUBE, TADPOLE, SQUID, SNIFFER, goat_horn_of, OMINOUS_LAYERS, is_ominous_banner, ominous_banner, kept_stack_item, raiders_tagged, queue_order}
 import world.leash.{Held, Leash}
 import world.be_components.{no_lock}
 import world.boat.{Boat}
 import world.minecart.{Minecart}
 import world.knot.{LeashKnot}
 import world.display.{MARKER, Prop}
-import world.thrown.{HOOK_BOBBING, HOOK_FLYING, HOOK_HOOKED, RocketBurst, Stuck, ThrownItem, rocket_item}
+import world.fishing.{HookEdit}
+import world.thrown.{HOOK_BOBBING, HOOK_FLYING, HOOK_HOOKED, HookDraws, RocketBurst, Stuck, ThrownItem, rocket_item}
 import world.arrow.{ALLOWED, Arrow}
 import world.brain.{ACTIVITY_PANIC, ACTIVITY_PLAY, ACTIVITY_REST, GlobalPos, MEMORY_ADMIRING_ITEM, MEMORY_ANGRY_AT, MEMORY_JOB_SITE, MEMORY_NEAREST_HOSTILE, MEMORY_POTENTIAL_JOB_SITE, MEMORY_WALK_TARGET, Keep, Memo, Near, PLAYER, SENSOR_NEAREST_BED, Sensor}
 import java.text.{string_hash}
@@ -4236,6 +4239,279 @@ fn hook_state_turns(s: Setup) {
     }
 }
 
+// Puts the hook `left` ticks from the end of the countdown `timer`.
+fn count_down(hook: mut ThrownItem, timer: u32, left: i32) {
+    if timer == FISHING_HOOK_TIMER_WAIT { hook.until_lured = left }
+    if timer == FISHING_HOOK_TIMER_APPROACH { hook.until_hooked = left }
+    if timer == FISHING_HOOK_TIMER_BITE {
+        hook.nibble = left
+        hook.biting = true
+        hook.data.set(BITING, Value.Bool(true))
+    }
+}
+
+// A countdown a plugin changed runs on as one the game gave the same number: the same notices, sounds
+// and particles, and the same draws after them. One started over tells of no missed bite.
+fn hook_changes_run_on(s: Setup) {
+    let stone = f_state(s.f, "minecraft:stone")
+    let water = f_state(s.f, "minecraft:water")
+    let fisher = Follower { id: 50, x: 4.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false, object: 9u64, uuid: some((1i64, 2i64)), fishing_rod: true }
+    let cases: List<(u32, i32, i32?, bool, bool, str)> = [
+        (FISHING_HOOK_TIMER_WAIT, 250, some(1), false, false, "lured"),
+        (FISHING_HOOK_TIMER_APPROACH, 60, some(1), true, false, "bite"),
+        (FISHING_HOOK_TIMER_BITE, 30, some(1), false, true, "missed"),
+        (FISHING_HOOK_TIMER_APPROACH, 60, some(80), true, true, ""),
+        (FISHING_HOOK_TIMER_APPROACH, 60, none, true, true, ""),
+        (FISHING_HOOK_TIMER_BITE, 30, none, false, false, ""),
+    ]
+    for (timer, left, ticks, rain, cover, expected) in cases {
+        let w = World { stone: stone, water: some(water), raining: rain, covered: cover }
+        var baseline = List<String>()
+        for changed in [false, true] {
+            var store = Entities.new()
+            store.watches_hook_progress = true
+            store.away = [fisher.copy()]
+            var hook = ThrownItem.hook_cast(7, 155, 0.5, 2.5, 0.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, 300)
+            hook.hook_state = HOOK_BOBBING
+            if changed {
+                count_down(mut hook, timer, left)
+            } else if let n = ticks {
+                count_down(mut hook, timer, n)
+            } else {
+                hook.draw_wait()
+            }
+            store.add_thrown(hook)
+            if changed {
+                let edit = if let n = ticks { HookEdit.Timer((timer, left, n)) } else { HookEdit.Restart((timer, left)) }
+                check(store.change_hook(7, edit) == 1, "a hook between its turns kept its countdown")
+            }
+            store.begin_tick()
+            var sounds = List<EntitySound>()
+            var phases = List<String>()
+            var trace = List<String>()
+            while store.tick_next(u64.MAX, s.f, s.m, s.t, s.lf, Sizes {}, w, -64, false, List<Follower>(), mut sounds) {
+                for shown in store.take_shown() {
+                    if let Shown.HookProgress(comes, biting) = shown { phases.push(String(if biting > 0 { "bite" } else if comes > 0 { "lured" } else { "missed" })) }
+                    if let Shown.Spread(p) = shown { trace.push("{p.particle} {p.x} {p.y} {p.z} {p.count}") }
+                }
+            }
+            store.end_tick()
+            if phases.join(",") != expected { panic("countdown {timer} from {left}, changed {changed}: {phases}, not {expected}") }
+            for sound in sounds { trace.push("{sound.sound} {sound.volume} {sound.pitch}") }
+            var done = store.lend_thrown(7) else panic("missing bobber")
+            check(done.biting == (done.nibble > 0) and done.biting == done.data.flag(BITING), "a changed bite disagrees with its metadata")
+            trace.push("{done.until_lured} {done.until_hooked} {done.nibble} {done.fish_angle} {done.open_water}")
+            trace.push("{done.body.x} {done.body.y} {done.body.z} {done.body.vy} {done.body.random.next_long()}")
+            if not changed {
+                baseline = trace
+            } else if trace != baseline {
+                panic("countdown {timer} from {left}: {trace} vs {baseline}")
+            }
+        }
+    }
+}
+
+// How a hook afloat in `w`, cast with `lure` and drawing from `draws`, is after each of `turns` turns, with
+// the state of its random numbers.
+fn hook_turns(s: Setup, w: World, lure: i32, draws: HookDraws, turns: i32) -> List<ThrownItem> {
+    let fisher = Follower { id: 50, x: 4.5, y: 1.0, z: 0.5, eyes: 1.62f32, spectator: false, dead: false, object: 9u64, uuid: some((1i64, 2i64)), fishing_rod: true }
+    var store = Entities.new()
+    store.away = [fisher]
+    var hook = ThrownItem.hook_cast(7, 155, 0.5, 2.5, 0.5, 0.0f32, 0.0f32, (1i64, 2i64), 0, lure)
+    hook.hook_state = HOOK_BOBBING
+    if draws != HookDraws() { hook.draws = some(Box(draws)) }
+    store.add_thrown(hook)
+    var out = List<ThrownItem>()
+    for _ in 0..turns {
+        tick_once(s, mut store, w, [])
+        _ = store.take_shown()
+        let now = store.lend_thrown(7) else panic("missing bobber")
+        out.push(now.copy())
+        store.give_back_thrown(now)
+    }
+    return out
+}
+
+fn hook_trace(turns: List<ThrownItem>) -> List<String> {
+    return turns.map(|p| "{p.until_lured} {p.until_hooked} {p.nibble} {p.biting} {p.fish_angle} {p.open_water} {p.body.x} {p.body.y} {p.body.z} {p.body.vy} {p.body.random.raw_seed()}")
+}
+
+// Leaving out the rain, the sky or the lure draws every random number all the same, so a hook fishes just
+// as one where there's none of it. Ranges of its own hold for one fish after another.
+fn hook_draws_hold(s: Setup) {
+    let stone = f_state(s.f, "minecraft:stone")
+    let water = f_state(s.f, "minecraft:water")
+    let open = World { stone: stone, water: some(water) }
+    let rainy = World { stone: stone, water: some(water), raining: true }
+    let roofed = World { stone: stone, water: some(water), covered: true }
+    let both = World { stone: stone, water: some(water), raining: true, covered: true }
+    let plain = hook_trace(hook_turns(s, open, 100, HookDraws(), 3000))
+    let quick = hook_trace(hook_turns(s, open, 0, HookDraws(), 3000))
+    for (what, w, lure, draws, same) in [
+        ("rain", rainy, 100, HookDraws { rain: false }, plain.copy()),
+        ("a roof", roofed, 100, HookDraws { sky: false }, plain.copy()),
+        ("rain and a roof", both, 100, HookDraws { rain: false, sky: false }, plain),
+        ("the lure", open, 100, HookDraws { lure: false }, quick),
+    ] {
+        if hook_trace(hook_turns(s, w, lure, HookDraws(), 3000)) == same { panic("{what} makes no difference here") }
+        let got = hook_trace(hook_turns(s, w, lure, draws, 3000))
+        for n in 0..same.len() {
+            if got[n] != same[n] { panic("without {what}, turn {n}: {got[n]}, not {same[n]}") }
+        }
+    }
+
+    let chosen = HookDraws { wait: (3, 5), approach: (2, 4), angle: (90.0f32, 90.0f32), lure: false, rain: false, sky: false }
+    var last = (0, 0, 0)
+    var waits = Set<i32>()
+    var approaches = Set<i32>()
+    var bites = 0
+    for p in hook_turns(s, both, 300, chosen, 2000) {
+        check(p.draws != none and p.draws!.value == chosen, "a hook forgot what it draws from")
+        if p.until_lured > 0 and last.0 <= 0 { waits.insert(p.until_lured) }
+        if p.until_hooked > 0 and last.1 <= 0 {
+            approaches.insert(p.until_hooked)
+            check(p.fish_angle == 90.0f32, "a fish came from another side")
+        }
+        if p.nibble > 0 and last.2 <= 0 {
+            check(p.nibble >= 20 and p.nibble <= 40, "the bite isn't the game's")
+            bites += 1
+        }
+        last = (p.until_lured, p.until_hooked, p.nibble)
+    }
+    for n in waits { check(n >= 3 and n <= 5, "a wait outside its range") }
+    for n in approaches { check(n >= 2 and n <= 4, "an approach outside its range") }
+    if bites < 10 or waits.len() != 3 or approaches.len() != 3 { panic("{bites} bites, {waits.len()} waits and {approaches.len()} approaches") }
+}
+
+// A pig on the ground at 0.5, 1, 0.5.
+fn landed_pig(s: Setup) -> Mob {
+    var pig = animal(s, PIG, "pig", 7, 155)
+    pig.living.snap_to(0.5, 1.0, 0.5, 0.0f32, 0.0f32)
+    pig.living.body.on_ground = true
+    return pig
+}
+
+// A route found is the one a walk there takes, whether or not it gets there, and finding it leaves the pig
+// as it was. The pig goes along one only while that still ends where it did.
+fn mob_routes(s: Setup) {
+    let stone = f_state(s.f, "minecraft:stone")
+    for (what, w, goal, gets_there) in [("in the open", World { stone: stone }, (5, 1, 4), true), ("out of a pen", World { stone: stone, pen: true }, (9, 1, 0), false)] {
+        let pig = landed_pig(s)
+        let before = pig.nav_snapshot_for_test()
+        let found = pig.route_to(goal, 1, s.lf, s.f, s.m, w, -64) else panic("{what}: no route")
+        check(pig.route_to(goal, 1, s.lf, s.f, s.m, w, -64) == some(found.copy()), "a second search found another route")
+        check(pig.nav_snapshot_for_test() == before and pig.route() == none, "a search changed the pig")
+        check((found[4] == 1) == gets_there, "a route gets where it can't, or not where it can")
+        let nodes = (found.len() - 32) / 12
+        let last = 32 + (nodes - 1) * 12
+        let end = (i32_le(found, last), i32_le(found, last + 4), i32_le(found, last + 8))
+        let (x, y, z) = goal
+        for (order, goes) in [
+            (MobOrder.Navigate(f64(x) + 0.5, f64(y), f64(z) + 0.5, 1.0), true), (MobOrder.Follow(goal, 1, end, 1.0), true),
+            (MobOrder.Follow(goal, 1, (end.0, end.1, end.2 + 1), 1.0), false),
+        ] {
+            var store = Entities.new()
+            store.add_mob(landed_pig(s))
+            store.add_order(7, order.copy())
+            tick_once(s, mut store, w, [])
+            let taken = store.mob(7).route()
+            if goes {
+                let route = taken else panic("{what}: the pig went nowhere")
+                // All but the next node, which it may have reached.
+                if route[4..].copy() != found[4..].copy() { panic("{what}: it went {route}, not {found}") }
+            } else if let other = taken {
+                check(other[8..20].copy() != found[8..20].copy(), "the pig took a route that ends elsewhere")
+            }
+        }
+    }
+
+    // A pig floats and passes open doors. Each of the three is set by itself.
+    var store = Entities.new()
+    store.add_mob(landed_pig(s))
+    for (chosen, flags) in [(0u32, 5u32), (12, 7), (1, 6), (16, 2), (55, 5)] {
+        if chosen != 0 { store.add_order(7, MobOrder.Paths(chosen)) }
+        check(store.mob(7).navigation_now(s.lf).flags & 7 == flags, "the wrong path settings")
+    }
+    var orders = List<MobOrder>()
+    for chosen in [5u32, 12, 3] { queue_order(mut orders, MobOrder.Paths(chosen)) }
+    check(orders == [MobOrder.Paths(15)], "one path setting replaced another")
+}
+
+// A pig sent along a route out of its turn gets to the route's end, though it was told to stop just before, once
+// it's been idle for too long to stroll. A stroll of its own ends the route for good.
+fn sent_off(s: Setup) {
+    let w = World { stone: f_state(s.f, "minecraft:stone") }
+    for strolls in [false, true] {
+        var pig = landed_pig(s)
+        pig.no_action_time = 100
+        if strolls {
+            let at = pig.live_goals().entries_for_test().position(|e| match e.2 { some(Goal.Stroll(_)) => true, _ => false })!
+            pig.set_goal_for_test(at, Goal.Stroll(Stroll { speed: 1.0, force: true }), false)
+        }
+        pig.add_order(MobOrder.Stop)
+        // Farther than a stroll goes, so none ends there.
+        check(pig.start_route((12, 1, 0), 0, (12, 1, 0), 1.0, s.lf, s.f, s.m, w, -64), "a pig wasn't sent off")
+        let sent = pig.route()![8..20].copy()
+        var store = Entities.new()
+        store.add_mob(pig)
+        var left: f64? = none
+        for _ in 0..160 {
+            tick_once(s, mut store, w, [])
+            let now = store.mob(7)
+            let on_it = if let r = now.route() { r[8..20].copy() == sent } else { false }
+            check(left == none or not on_it, "a route a pig had left came back")
+            if left == none and not on_it { left = some(now.living.body.x) }
+        }
+        let x = left ?? panic("a pig never got to its route's end")
+        if (x > 12.0) == strolls { panic("a pig sent to 12.5 left its route at {x}, with a stroll: {strolls}") }
+    }
+}
+
+// Daylight sets a mob alight only where it's bright, dry and under the sky. One that doesn't act goes nowhere
+// and saves so, what a plugin chose for peaceful comes first, and a head turns as far as it's told.
+fn mob_behaviors(s: Setup) {
+    let stone = f_state(s.f, "minecraft:stone")
+    let day = World { stone: stone, lit: 1.0f32, burn: true }
+    for (w, want) in [(day, true), (World { stone: stone, lit: 0.4f32, burn: true }, false), (World { stone: stone, lit: 1.0f32 }, false), (World { stone: stone, lit: 1.0f32, burn: true, raining: true }, false), (World { stone: stone, lit: 1.0f32, burn: true, covered: true }, false)] {
+        check(landed_pig(s).in_daylight(w) == want, "the wrong daylight")
+    }
+    let w = World { stone: stone }
+    var store = Entities.new()
+    store.add_mob(landed_pig(s))
+    store.add_order(7, MobOrder.Manner(1))
+    check(not store.mob(7).acts() and store.mob(7).stays_in_peaceful(), "it still acts")
+    store.add_order(7, MobOrder.Navigate(5.5, 1.0, 4.5, 1.0))
+    for _ in 0..5 { tick_once(s, mut store, w, []) }
+    check(store.mob(7).route() == none and store.mob(7).living.body.x == 0.5 and store.mob(7).living.body.z == 0.5, "a pig that doesn't act went off")
+    store.add_order(7, MobOrder.Manner(14))
+    check(store.mob(7).acts() == false and not store.mob(7).stays_in_peaceful(), "one choice changed the other")
+    store.add_order(7, MobOrder.Manner(7))
+    check(store.mob(7).acts() and store.mob(7).stays_in_peaceful() and store.mob(7).peaceful_choice == 0, "a choice wasn't taken back")
+    store.add_order(7, MobOrder.Navigate(5.5, 1.0, 4.5, 1.0))
+    for _ in 0..6 { tick_once(s, mut store, w, []) }
+    check(store.mob(7).living.body.x > 0.5, "the pig didn't set off")
+    store.add_order(7, MobOrder.Manner(1))
+    for _ in 0..20 { tick_once(s, mut store, w, []) }
+    let stopped = store.mob(7).living.body.x
+    for _ in 0..20 { tick_once(s, mut store, w, []) }
+    check(store.mob(7).living.body.x == stopped, "a pig that stopped acting walked on")
+    for (order, least, most) in [(MobOrder.LookAt(-9.5, 1.0, 10.5), 9.9f32, 10.1f32), (MobOrder.Look(-9.5, 1.0, 10.5, 90.0f32, 40.0f32), 44.0f32, 46.0f32)] {
+        var alone = Entities.new()
+        var pig = landed_pig(s)
+        // snap_to keeps the random turn of the head at spawn. Measure both orders from zero.
+        pig.living.y_head_rot = 0.0f32
+        pig.living.y_body_rot = 0.0f32
+        alone.add_mob(pig)
+        alone.add_order(7, order.copy())
+        tick_once(s, mut alone, w, [])
+        let yaw = alone.mob(7).living.y_head_rot
+        if yaw < least or yaw > most { panic("its head turned to {yaw}") }
+    }
+    var orders = List<MobOrder>()
+    for chosen in [3u32, 20, 1] { queue_order(mut orders, MobOrder.Manner(chosen)) }
+    check(orders == [MobOrder.Manner(21)], "one choice replaced another")
+}
+
 // The game chooses the timers and plays the splash with or without a
 // listener. An angler away in another level can keep a hook alive too.
 fn hook_progress_turns(s: Setup) {
@@ -5493,8 +5769,13 @@ pub fn main() {
     pearl_owners(s)
     job_site_elsewhere(s)
     hook_owner_away(s)
+    hook_changes_run_on(s)
+    hook_draws_hold(s)
     hook_state_turns(s)
     hook_progress_turns(s)
+    mob_routes(s)
+    sent_off(s)
+    mob_behaviors(s)
     wolf_credit(s)
     named_death(s)
     hurt_awake(s)

@@ -1692,3 +1692,297 @@ int32_t calcite_v1_player_advancement(uint64_t ctx, uint64_t player, const uint8
 | `id` | `str` | Die ID des Fortschritts. Der Standardnamensraum ist `minecraft`. |
 
 Ergebnis: `bytes`. Ein unbenannter NBT-Verbund mit der Zeichenkette `id`, dem Byte-Flag `done` und der Liste `criteria`. Jedes Kriterium ist ein Verbund mit der Zeichenkette `name` und, falls der Spieler es hat, dem Long `obtained` in Millisekunden seit 1970 UTC. Das Spiel speichert ganze Sekunden, daher gehen die Millisekunden verloren, sobald der Stand neu geladen wird. Spätere Versionen können Felder hinzufügen.
+
+## player_counters
+
+Liest, was der Server für einen Spieler zählt: Angriffsstärke, untätige Zeit, Aufnahme von Erfahrung, Erschöpfung durch Hunger und Warnungen durch Sculk-Kreischer. Änderungen sind sichtbar, sobald das Ereignis oder der Schritt vorbei ist, zu dem sie gehören.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 631 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_counters(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: [`layout:PlayerCounters`](types.md#playercounters). Die aktuellen Zähler.
+
+## player_counters_edit
+
+Ändert nach erfolgreichem Aufruf ausgewählte Zähler eines Spielers, entweder alle oder keinen, sobald das Ereignis oder der Schritt vorbei ist. Der Client erfährt nichts davon, seine Angriffsanzeige zählt selbst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 632 | 1.177 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_counters_edit(uint64_t ctx, uint64_t player, const uint8_t* edit_ptr, size_t edit_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `edit` | [`layout:PlayerCountersEdit`](types.md#playercountersedit) | Die Änderungen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_set_last_death
+
+Setzt nach erfolgreichem Aufruf den Ort, an dem ein Spieler zuletzt gestorben ist, oder vergisst ihn. Der Client erfährt davon, wenn der Spieler das nächste Mal beitritt, wieder einsteigt oder die Welt wechselt. Ab dann zeigt ein Bergungskompass dorthin.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 633 | 1.177 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_set_last_death(uint64_t ctx, uint64_t player, uint64_t world, const uint8_t* pos_ptr, size_t pos_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `world` | [`handle:world`](README.md#handles) | Die Welt, die gerade geladen sein muss, oder 0, um den Ort zu vergessen. Kann das Null-Handle sein. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Der Block, mit Y von -2048 bis 2047. Alles null, um den Ort zu vergessen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_food_rates
+
+Liest, wie oft Nahrung einen Spieler heilt und Hunger ihm schadet, einschließlich der Werte, die dieser Aufruf und frühere Handler gesetzt haben.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 634 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_food_rates(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: [`layout:FoodRates`](types.md#foodrates). Die aktuellen Werte.
+
+## player_set_food_rates
+
+Setzt nach erfolgreichem Aufruf, wie oft Nahrung einen Spieler heilt und Hunger ihm schadet, alle drei Werte zusammen und für niemanden sonst. Abfragen liefern sie sofort, wirksam werden sie, sobald das Ereignis oder der Schritt vorbei ist. Sie gelten, bis der Spieler stirbt oder geht oder der Server einen Hot Restart macht, und werden nicht gespeichert.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 635 | 1.177 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_set_food_rates(uint64_t ctx, uint64_t player, const uint8_t* rates_ptr, size_t rates_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `rates` | [`layout:FoodRates`](types.md#foodrates) | Die Werte. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_set_view
+
+Legt nach erfolgreichem Aufruf fest, was der Client eines Spielers über einen anderen Spieler oder eine Entität erfährt. Nur der Client ändert sich. Alle anderen sehen das Ziel weiterhin, und es bewegt sich, kollidiert, trifft und wird getroffen wie zuvor. Jedes Plugin hat seine eigene Ansicht eines Ziels, und der Spieler bekommt die, die am wenigsten zeigt. Ein Ziel erscheint also wieder, sobald kein Plugin es zurückhält. Solange es ausgeblendet ist, kommt nichts an, was ein Plugin davon zeigt, und der Client kann über die ID nichts damit tun. Eine Ansicht gilt, bis das Plugin eine andere festlegt, gestoppt oder neu geladen wird, bis einer der beiden Spieler geht oder bis die Entität verschwunden oder entladen ist. Eine Ansicht des Spielers selbst ergibt `bad_argument`. Das gilt auch für `unlisted` bei einer Entität. Eine Entität muss in dieser Region sein, ein anderer Spieler kann überall sein. Ein Plugin kann einem Spieler bis zu 1024 Ziele vorenthalten, eines mehr ergibt `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 645 | 1.177 | region, server, live | `virtual` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_set_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t view);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler, dem der Client gehört, in dieser Region. |
+| `target` | `u64` | Das Handle eines Spielers oder einer Entität. |
+| `view` | [`enum:PlayerView`](types.md#playerview) | `shown` beendet die Ansicht dieses Plugins. Ein Wert, den dieser Server nicht kennt, ergibt `bad_argument`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_view
+
+Liest, was die Plugins für einen Spieler aus einem Ziel machen, einschließlich dessen, was dieser Aufruf festgelegt hat. Ob das Ziel nah genug ist, um gesehen zu werden, geht daraus nicht hervor. Ein Spieler, der wegen eines `tab_list`-Objekts nicht in der Tab-Liste steht, zählt als `unlisted`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 646 | 1.177 | region, server, live | `virtual` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_view(uint64_t ctx, uint64_t player, uint64_t target, uint32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler, dem der Client gehört, in dieser Region. |
+| `target` | `u64` | Das Handle eines Spielers oder einer Entität, wie bei `player_set_view`. |
+
+Ergebnis: `u32`. Der `PlayerView`, den der Spieler bekommt, in den Bits 0 bis 7 und der dieses Plugins in den Bits 8 bis 15. Ignoriere die übrigen Bits.
+
+## player_set_list_order
+
+Legt nach erfolgreichem Aufruf fest, wo ein Spieler in der Tab-Liste aller steht. Höhere Zahlen kommen zuerst, und alle beginnen bei 0. Das gilt bis zur nächsten Änderung, bis der Spieler geht oder bis das Plugin gestoppt oder neu geladen wird. Bei zwei Plugins zählt die letzte Einstellung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 647 | 1.177 | region, server, live | `virtual` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_set_list_order(uint64_t ctx, uint64_t player, int32_t order);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `order` | `i32` | Die Reihenfolge, mindestens 0. 0 beendet auch die Reihenfolge dieses Plugins. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_list_order
+
+Liest die Reihenfolge eines Spielers in der Tab-Liste, einschließlich dessen, was dieser Aufruf festgelegt hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 648 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_list_order(uint64_t ctx, uint64_t player, int32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `i32`. Die Reihenfolge, 0, wenn kein Plugin eine andere festgelegt hat.
+
+## player_show_blocks
+
+Zeigt einem Spieler einmalig andere Blöcke anstelle der echten. Für den Server und alle anderen ändert sich nichts. Jeder Block bleibt sichtbar, bis der Client des Spielers ihn das nächste Mal erhält, etwa wenn er sich ändert, der Spieler ihn benutzt, sein Chunk erneut gesendet wird oder der Spieler darauf steht, obwohl dort in Wirklichkeit nichts ist. Baut der Spieler einen Block ab, wo in Wirklichkeit nichts ist, verschwindet er nur für einen Moment. Ein virtueller Block eines Objekts an derselben Stelle bleibt sichtbar. Blöcke über oder unter der Welt und in Chunks, die der Client nicht hat, werden ausgelassen. Liefert `bad_argument` bei mehr als 4096 Blöcken, unvollständigen Zeilen, einem ungültigen Blockzustand oder Koordinaten außerhalb des zulässigen Bereichs.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 649 | 1.177 | region, server, live | `virtual` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_show_blocks(uint64_t ctx, uint64_t player, const uint8_t* blocks_ptr, size_t blocks_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `blocks` | `bytes` | Eine 16-Byte-Zeile pro Block in Little-Endian-Reihenfolge: X, Y und Z als `i32`, dann der Blockzustand als `u32` oder 0xFFFFFFFF für das, was der Spieler dort ohne diesen Aufruf sähe. Bei zwei Zeilen für dieselbe Stelle zählt die spätere. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_show_block_entity
+
+Zeigt einem Spieler einmalig andere Daten in einer Blockentität, etwa den Text eines Schilds. Der Client ignoriert sie, wenn sie nicht zu dem Block passen, den er dort hat. Zeige deshalb zuerst den Block. Gesendet werden nur die Felder, die Clients üblicherweise erhalten. Die Daten bleiben, bis der Client dort andere Daten oder einen anderen Block erhält oder der Spieler den Block abbaut. Nichts wird gesendet, wo ein Block aus `player_show_blocks` ausgelassen würde oder ein virtueller Block eines Objekts liegt. Liefert `bad_argument` für einen Typ, von dem Clients nichts erhalten, etwa eine Truhe, oder für Koordinaten außerhalb des zulässigen Bereichs und `bad_layout` für Bytes, die kein einzelnes NBT-Tag sind.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 650 | 1.177 | region, server, live | `virtual` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_show_block_entity(uint64_t ctx, uint64_t player, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position des Blocks in der Welt des Spielers. |
+| `nbt` | `bytes` | Die Daten als NBT-Compound, wie `block_entity_nbt_read` sie liefert. Der Wert von `id` ist der Typ. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_show_destroy_progress
+
+Zeigt einem Spieler einmalig Risse in einem Block, als würde er gerade abgebaut. Der Client entfernt sie nach 20 Sekunden, wenn er sie nicht erneut erhält. Für jede abbauende Entität und jede Nummer zeigt er Risse immer nur in einem Block. Tut nichts über oder unter der Welt und in Chunks, die der Client nicht hat. Liefert `bad_argument` bei einem Fortschritt außerhalb von -1 bis 9 oder Koordinaten außerhalb des zulässigen Bereichs.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 651 | 1.177 | region, server, live | `virtual` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_show_destroy_progress(uint64_t ctx, uint64_t player, uint64_t breaker, int32_t number, const uint8_t* pos_ptr, size_t pos_len, int32_t progress);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `breaker` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region, die den Block scheinbar abbaut, oder null, damit `number` gilt. Kann das Null-Handle sein. |
+| `number` | `i32` | Wem die Risse ohne abbauende Entität zugeordnet werden: eine eigene Nummer des Plugins unter 0 oder die Netzwerk-ID einer Entität. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Die Position des Blocks in der Welt des Spielers. |
+| `progress` | `i32` | 0 bis 9 oder -1 zum Entfernen. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_show_equipment
+
+Zeigt einem Spieler einmalig andere Ausrüstung an einer lebenden Entität. Die Entität behält, was sie hat. Ein Slot bleibt wie gezeigt, bis sich sein tatsächlicher Inhalt ändert oder der Client des Spielers die Entität aus den Augen verliert. Tut nichts, wenn der Client die Entität nicht hat. Liefert `bad_argument` für eine nicht lebende Entität, einen unbekannten Slot oder einen unlesbaren Stapel, `bad_layout` für Bytes, die kein einzelnes NBT-Tag sind, `stale_handle` für einen Betrachter, der gegangen oder tot ist, und `out_of_region`, wenn sich die Entität oder der Betrachter außerhalb der Region befindet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 652 | 1.177 | region, server, live | `virtual` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_show_equipment(uint64_t ctx, uint64_t player, uint64_t entity, const uint8_t* equipment_ptr, size_t equipment_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Betrachter in dieser Region. |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region, deren Ausrüstung gezeigt wird. Sie kann auch der Betrachter sein. |
+| `equipment` | `bytes` | Ein Compound aus Stapeln, wie `item_make` sie liefert, nach Slot: `mainhand`, `offhand`, `head`, `chest`, `legs`, `feet`, `body` und `saddle`. Ein leerer Compound zeigt den Slot leer, ein ausgelassener Slot bleibt unverändert. Ganz ohne Slots wird wieder gezeigt, was die Entität tatsächlich hat. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_show_effect
+
+Zeigt einem Spieler einmalig einen Statuseffekt an einer lebenden Entität, ohne ihn zu verleihen. Der Client entfernt einen abgelaufenen Effekt nicht von selbst. Zeige ihn deshalb am Ende als verschwunden. Tut nichts, wenn der Client die Entität nicht hat. Liefert `bad_argument` für eine nicht lebende Entität oder eine Zahl außerhalb ihres Bereichs, `bad_handle` für etwas, das kein Statuseffekt ist, `stale_handle` für einen Betrachter, der gegangen oder tot ist, und `out_of_region`, wenn sich die Entität oder der Betrachter außerhalb der Region befindet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 653 | 1.177 | region, server, live | `virtual` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_show_effect(uint64_t ctx, uint64_t player, uint64_t entity, uint64_t effect, int32_t duration, int32_t amplifier, uint32_t flags);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Betrachter in dieser Region. |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region, die den Effekt zu haben scheint. Sie kann auch der Betrachter sein. |
+| `effect` | [`handle:registry_entry`](README.md#handles) | Der Statuseffekt. |
+| `duration` | `i32` | Dauer in Ticks, mindestens 1, -1 für unbegrenzte Dauer oder 0, um den Effekt als verschwunden zu zeigen. |
+| `amplifier` | `i32` | Die Effektstufe minus eins, von 0 bis 255. |
+| `flags` | `u32` | Bits: 1 Umgebungseffekt, 2 Partikel anzeigen, 4 Symbol anzeigen. Keine weiteren Bits. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_show_entity_event
+
+Spielt einem Spieler einmalig ein Ereignis einer Entität vor, etwa 35 für ein benutztes Totem. Auf dem Server geschieht nichts. Tut nichts, wenn der Client die Entität nicht hat. Liefert `bad_argument` für eine Zahl über 127, für 21 bei etwas anderem als einem Wächter und für 63 bei etwas anderem als einem Schnüffler, weil ein Client dabei die Verbindung verliert, `stale_handle` für einen Betrachter, der gegangen oder tot ist, und `out_of_region`, wenn sich die Entität oder der Betrachter außerhalb der Region befindet.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 654 | 1.177 | region, server, live | `virtual` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_show_entity_event(uint64_t ctx, uint64_t player, uint64_t entity, uint32_t event);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Betrachter in dieser Region. |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region, um deren Ereignis es geht. Sie kann auch der Betrachter sein. |
+| `event` | `u32` | Die Nummer des Ereignisses, 0 bis 127. |
+
+Gibt bei Erfolg 0 zurück.

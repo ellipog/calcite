@@ -1,0 +1,185 @@
+/// What plugins keep from one player's client (D3049): entities and players it isn't shown, and
+/// players who are off its tab list. It says only what the client is told. The server goes on
+/// with everything as it is, and so does everyone else.
+///
+/// Each plugin has a view of its own of an entity, and the player gets the one that shows least.
+/// A view lasts as long as the version of the plugin that gave it runs.
+module plugin.views
+
+import plugin.abi_v1.{PLAYER_VIEW_HIDDEN, PLAYER_VIEW_HIDDEN_UNLISTED, PLAYER_VIEW_SHOWN, PLAYER_VIEW_UNLISTED}
+
+/// The most players and entities one plugin keeps from one player.
+pub const MOST_VIEWS: usize = 1024
+
+// A plugin's view of what has the UUID `who`: the plugin by its place in the load order, and which
+// load of it gave the view.
+struct View {
+    who: (i64, i64)
+    owner: usize
+    epoch: u64
+    view: u32
+}
+
+impl View {
+    // The extra bit is for the owner, which can put the player back on the list while keeping them
+    // hidden. To the viewer both kinds of hiding look the same.
+    fn shown(self) -> u32 {
+        return if self.view == PLAYER_VIEW_HIDDEN_UNLISTED { PLAYER_VIEW_HIDDEN } else { self.view }
+    }
+}
+
+/// The views of one player's client.
+pub struct Views {
+    // In order of `who`, so a look for one is quick in a list that's cheap to copy.
+    rows: List<View> = []
+}
+
+impl Views {
+    /// Whether nothing is kept from the client.
+    pub fn is_empty(self) -> bool {
+        return self.rows.is_empty()
+    }
+
+    // Where the rows of `who` start, or would.
+    fn start(self, who: (i64, i64)) -> usize {
+        var low = 0usize
+        var high = self.rows.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if self.rows[mid].who < who { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
+
+    /// What the client gets of `who`: the view of all the plugins that shows least.
+    pub fn view(self, who: (i64, i64)) -> u32 {
+        var least = PLAYER_VIEW_SHOWN
+        var at = self.start(who)
+        while at < self.rows.len() and self.rows[at].who == who {
+            least = least.max(self.rows[at].shown())
+            at += 1
+        }
+        return least
+    }
+
+    /// Whether the client isn't shown `who` at all.
+    pub fn hides(self, who: (i64, i64)) -> bool {
+        return self.view(who) == PLAYER_VIEW_HIDDEN
+    }
+
+    /// The view the plugin `owner` itself gave of `who`.
+    pub fn given_by(self, who: (i64, i64), owner: usize, epoch: u64) -> u32 {
+        var at = self.start(who)
+        while at < self.rows.len() and self.rows[at].who == who {
+            let v = self.rows[at]
+            if v.owner == owner and v.epoch == epoch { return v.view }
+            at += 1
+        }
+        return PLAYER_VIEW_SHOWN
+    }
+
+    /// How many the plugin `owner` keeps from the client.
+    pub fn count(self, owner: usize, epoch: u64) -> usize {
+        var n = 0usize
+        for v in self.rows { if v.owner == owner and v.epoch == epoch { n += 1 } }
+        return n
+    }
+
+    /// Gives `who` the plugin's `view` in place of the one it had. `PLAYER_VIEW_SHOWN` ends it, and
+    /// leaves other plugins' as they are.
+    pub fn set(mut self, who: (i64, i64), owner: usize, epoch: u64, view: u32) {
+        let start = self.start(who)
+        var at = start
+        while at < self.rows.len() and self.rows[at].who == who {
+            if self.rows[at].owner == owner {
+                _ = self.rows.remove(at)
+                break
+            }
+            at += 1
+        }
+        if view != PLAYER_VIEW_SHOWN { self.rows.insert(start, View { who: who, owner: owner, epoch: epoch, view: view }) }
+    }
+
+    /// Forgets every view of `who`, who left or is gone.
+    pub fn forget(mut self, who: (i64, i64)) {
+        self.rows.retain(|v| v.who != who)
+    }
+
+    /// Everything kept from the client and what it gets of each, in order of their UUIDs.
+    pub fn all(self) -> List<((i64, i64), u32)> {
+        var out = List<((i64, i64), u32)>()
+        for v in self.rows {
+            if not out.is_empty() and out[out.len() - 1].0 == v.who {
+                let last = out.len() - 1
+                out[last].1 = out[last].1.max(v.shown())
+            } else { out.push((v.who, v.shown())) }
+        }
+        return out
+    }
+
+    /// Whether a view is of a plugin that stopped or was loaded again. `epoch_of` has the load of
+    /// the plugin at each place, or none for one that doesn't run.
+    pub fn expires<F: Fn(usize) -> u64?>(self, epoch_of: F) -> bool {
+        return self.rows.any(|v| epoch_of(v.owner) != some(v.epoch))
+    }
+
+    /// Takes those views out.
+    pub fn expire<F: Fn(usize) -> u64?>(mut self, epoch_of: F) {
+        self.rows.retain(|v| epoch_of(v.owner) == some(v.epoch))
+    }
+}
+
+@test
+fn the_view_that_shows_least_counts_until_its_own_plugin_ends_it() {
+    let (steve, alex) = ((1i64, 2i64), (3i64, 4i64))
+    var views = Views()
+    assert(views.is_empty() and views.view(steve) == PLAYER_VIEW_SHOWN and not views.hides(steve))
+    // Ending what was never there changes nothing.
+    views.set(steve, 0, 1, PLAYER_VIEW_SHOWN)
+    assert(views.is_empty())
+    views.set(steve, 0, 1, PLAYER_VIEW_UNLISTED)
+    views.set(steve, 1, 7, PLAYER_VIEW_HIDDEN)
+    views.set(alex, 1, 7, PLAYER_VIEW_UNLISTED)
+    assert(views.hides(steve) and views.given_by(steve, 0, 1) == PLAYER_VIEW_UNLISTED and views.given_by(steve, 1, 7) == PLAYER_VIEW_HIDDEN)
+    assert(views.given_by(steve, 2, 1) == PLAYER_VIEW_SHOWN and views.given_by(steve, 1, 6) == PLAYER_VIEW_SHOWN)
+    assert(views.count(0, 1) == 1 and views.count(1, 7) == 2 and views.count(1, 6) == 0)
+    assert(views.all() == [(steve, PLAYER_VIEW_HIDDEN), (alex, PLAYER_VIEW_UNLISTED)])
+    // One who was never named has no row, on either side of those who have.
+    assert(views.view((0, 9)) == PLAYER_VIEW_SHOWN and views.view((1, 3)) == PLAYER_VIEW_SHOWN and views.view((9, 9)) == PLAYER_VIEW_SHOWN)
+    // The other plugin's end leaves this one's.
+    views.set(steve, 1, 7, PLAYER_VIEW_SHOWN)
+    assert(views.view(steve) == PLAYER_VIEW_UNLISTED and not views.hides(steve))
+    // A plugin's later view replaces its own, whichever shows more.
+    views.set(steve, 0, 1, PLAYER_VIEW_HIDDEN_UNLISTED)
+    assert(views.hides(steve) and views.given_by(steve, 0, 1) == PLAYER_VIEW_HIDDEN_UNLISTED)
+    assert(views.all() == [(steve, PLAYER_VIEW_HIDDEN), (alex, PLAYER_VIEW_UNLISTED)])
+    views.set(steve, 0, 1, PLAYER_VIEW_HIDDEN)
+    views.set(steve, 0, 1, PLAYER_VIEW_UNLISTED)
+    assert(views.view(steve) == PLAYER_VIEW_UNLISTED and views.count(0, 1) == 1)
+    views.set(steve, 0, 1, PLAYER_VIEW_SHOWN)
+    views.forget(alex)
+    assert(views.is_empty() and views.all().is_empty())
+}
+
+@test
+fn views_end_with_the_load_that_gave_them() {
+    let (steve, alex) = ((1i64, 2i64), (3i64, 4i64))
+    var views = Views()
+    views.set(steve, 0, 1, PLAYER_VIEW_HIDDEN)
+    views.set(steve, 1, 1, PLAYER_VIEW_UNLISTED)
+    views.set(alex, 1, 1, PLAYER_VIEW_HIDDEN)
+    assert(not views.expires(|_| some(1u64)))
+    // The first was loaded again and the other still runs.
+    let reloaded = |owner: usize| if owner == 0 { some(2u64) } else { some(1u64) }
+    assert(views.expires(reloaded))
+    views.expire(reloaded)
+    assert(views.all() == [(steve, PLAYER_VIEW_UNLISTED), (alex, PLAYER_VIEW_HIDDEN)] and not views.expires(reloaded))
+    // The new load starts without the old one's.
+    views.set(steve, 0, 2, PLAYER_VIEW_HIDDEN)
+    assert(views.given_by(steve, 0, 2) == PLAYER_VIEW_HIDDEN and views.hides(steve))
+    // One that stopped leaves nothing.
+    views.expire(|owner| if owner == 1 { none } else { some(2u64) })
+    assert(views.all() == [(steve, PLAYER_VIEW_HIDDEN)])
+    views.expire(|_| none)
+    assert(views.is_empty())
+}

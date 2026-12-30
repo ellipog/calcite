@@ -291,3 +291,17 @@ int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
 Resultado: `bytes`. Um composto NBT sem nome. Strings `channel` e `game_version`, o int `protocol`, os long `api_major` e `api_minor` e as strings opcionais `tag`, `commit`, `commit_time` e `base_time`. `channel` é `release`, `nightly`, `maintenance`, `custom` ou `dev`, e versões futuras podem adicionar mais. `tag` é uma tag de lançamento como `v1.1.0`, `commit` é um hash de commit completo e os horários estão em UTC, como `2026-12-25T03:27:28Z`.
+
+## server_play_settings
+
+Lê as configurações de jogo em vigor no início desta chamada. Retorna `wrong_phase` enquanto os dados do servidor não estiverem disponíveis.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 611 | 1.177 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_play_settings(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: [`layout:ServerPlaySettings`](types.md#serverplaysettings). As distâncias, os limites e as opções. Não retorna endereços nem caminhos de arquivos.

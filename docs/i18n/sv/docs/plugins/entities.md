@@ -328,6 +328,70 @@ En guardians anfall räknas från -10. Lasern slås på vid 0 och träffar vid 8
 
 `mob_target` ger none för ett mål som mobben inte längre kan anfalla, som en spelare som har bytt till kreativt läge. En wither går bara genom portaler när du har slagit på `LIVE_FIELD_PORTALS`. Det sparas inte, så det är av igen när withern kommer ut på andra sidan.
 
+## Kast med fiskespö {#fishing-casts}
+
+`Cast` i `calcite.fishing` är en ögonblicksbild av ett kast med fiskespöet. Den har fiskarens UUID, vad kroken gör, entiteten på den, hur många tick det är kvar tills en fisk kommer, nappar eller släpper taget, om vattnet räknas som öppet, vilken tur och hur mycket Bete spöet hade vid kastet och vad senare väntetider dras ur. Läsningen testar inget vatten, drar inga slumptal och läser inte in någon chunk.
+
+`Cast.read(ctx, hook)` fungerar i en region eller med `whole_world`. Använd den på `hook` från [`"fishing_hook_state"` och `"fishing_hook_progress"`](events.md#entities). I det första har kroken fortfarande det tillstånd den är på väg ur, men det den fångade sitter redan på den. En liveinstans använder `Cast.live(ctx, hook)`, eller `Cast.of(ctx, player)` för spelarens eget kast. `of` ger `none` när spelaren inte har linan ute i sin värld.
+
+En krok som flyter har bara en nedräkning åt gången. `timer` är `Wait` tills en fisk börjar närma sig, `Approach` tills den nappar och sedan `Bite` tills den släpper taget, var och en med de tick som är kvar. Vid `none` drar spelet nästa väntetid vid nästa tick då kroken är i vattnet. Utanför vattnet står nedräkningen still. Regn kan göra en väntan eller ett närmande snabbare och ett tak kan göra dem långsammare, så gå efter meddelandena och inte klockan.
+
+Bara en liveinstans kan ändra ett kast. Det här exemplet kortar en längre väntetid till 100 tick.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.fishing.{Cast, CastTimer}
+
+pub fn hurry(ctx: LiveCtx, player: Player) -> bool ! AbiError {
+    let cast = try Cast.of(ctx, player) else return false
+    let CastTimer.Wait(left) = cast.timer else return false
+    if left <= 100 { return false }
+    return try cast.retime(ctx, 100)
+}
+```
+
+`retime` sätter nedräkningen till så många tick och returnerar `true` bara om det ändrade den. En väntetid tar vilket tal som helst från 1, ett närmande 1 till 80 och ett napp högst så många som det har kvar. `restart` avslutar ett närmande eller ett napp och drar en ny väntetid. Båda verkar direkt. Resten sköter krokens nästa tick, med de vanliga ljuden, partiklarna och meddelandena. `restart` meddelar inget missat napp. Med Bete kan dragningen ge noll eller mindre, och då står `timer` kvar på `none` till nästa tick då kroken är i vattnet.
+
+Båda jämför först ögonblicksbilden med kroken. Om en annan nedräkning pågår nu eller om den har ett annat antal tick kvar ändrar de ingenting och ger `conflict`. Läs kastet på nytt vid varje tick och efter varje ändring. Fiskaren måste kunna fiska med kastet: vara vid liv, inte vara åskådare, ha ett fiskespö i någon av händerna och vara inom linans längd. Ett kast som är borta, ersatt eller kvar i en annan värld ger `stale_handle`, en chunk som inte är helt inläst ger `not_found` och skydd vid kroken eller fiskaren ger `conflict`. En upptagen krok ger också `conflict`. När servern behandlar entiteter på flera trådar är alla krokar upptagna under `LIVE_CALL_ENTITY_TICK`. Använd då `LIVE_CALL_TICK_END`.
+
+`CastEdit` väljer vad ett kast drar senare väntetider och närmanden ur. Använd den i samma tick som kastet, så gäller den även den första väntetiden. I det här exemplet börjar varje fisk i ett kast närma sig efter 40 till 80 tick i vattnet, oavsett spö och väder.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.fishing.{Cast, CastEdit}
+
+pub fn steady(ctx: LiveCtx, player: Player) -> bool ! AbiError {
+    let cast = try Cast.of(ctx, player) else return false
+    let edit = CastEdit { wait: some((40, 80)), lure: some(false), rain: some(false), sky: some(false) }
+    return try edit.apply(ctx, cast.hook)
+}
+```
+
+| `CastEdit` | I `Cast` | Spelets eget värde | Vad den väljer |
+| --- | --- | --- | --- |
+| `wait` | `wait_range` | 100 till 600 | Antal tick tills en fisk börjar närma sig, före Bete. Minst 1. |
+| `approach` | `approach_range` | 20 till 80 | Antal tick tills den nappar, från 1 till 80. |
+| `angle` | `angle_range` | 0 till 360 | Var den börjar, i grader från -360 till 360. 0 är söder om kroken och 90 är öster. Därifrån viker den av efter hand. |
+| `lure` | `lure_counts` | `true` | Om spöets Bete kortar väntetiderna. |
+| `rain` | `rain_counts` | `true` | Om regn gör en fisk snabbare. |
+| `sky` | `sky_counts` | `true` | Om ett tak gör den långsammare. |
+
+Det du utelämnar förblir som det är. `apply` kontrollerar hela ändringen först och returnerar `true` bara om något ändrades. Den kräver en fiskare som kan fiska med kastet, som ovan, men fungerar vad kroken än gör. Nedräkningen som pågår fortsätter, så anropa `restart` för att dra ur det nya intervallet direkt. Om Bete räknas måste den längsta väntetiden vara mer än `cast.lure`. Annars skulle det aldrig komma någon fisk, och `apply` ger `bad_argument`.
+
+Inställningarna gäller varje fisk i det kastet och följer med om kroken hamnar i en annan värld. Nästa kast börjar med spelets egna värden. Ett kast som ingen ändrar drar samma slumptal som utan plugin. Ingen plugin kan starta ett närmande eller ett napp, välja hur länge ett nytt napp varar eller sätta en entitet på kroken, och `"projectile_launch"` kan inte välja de här inställningarna.
+
+`open_water` är det som loot-tabellen går efter. Spelet testar vattnet bara medan en fisk närmar sig eller nappar, och ett misslyckat test gäller tills den fisken är borta. Resten av tiden är värdet `true`, hur vattnet än ser ut. `attached` utan `caught` betyder att entiteten är i en annan region eller borta, vilket kroken märker vid nästa tick. Varken nedräkningarna eller inställningarna sparas.
+
+| SDK | Funktion |
+| --- | --- |
+| `Cast.read` | `entity_fishing_hook` |
+| `Cast.live` | `live_hook_state` |
+| `retime` | `live_hook_timer_set` |
+| `restart` | `live_hook_restart` |
+| `CastEdit.apply` | `live_hook_edit` |
+
+En liveinstans kan också [dra i linan eller veva in den](live-instance.md#entities).
+
 ## Anrop {#calls}
 
 Varje anrop som tar en entitet kan också misslyckas med `stale_handle` för en som är borta och `bad_handle` för ett handtag som inte är en entitets. Anropen som ändrar något kräver `world_write`, och en entitet som ett anrop spawnar kan ändras senare i samma anrop.
@@ -336,6 +400,7 @@ Varje anrop som tar en entitet kan också misslyckas med `stale_handle` för en 
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Läser entiteten, som ovan. | `stale_handle`, `out_of_region`. |
 | `entity_weapon(entity)` | Läser aktuell källa och valfri stapel. | `out_of_region`, `bad_argument` för andra typer, `unsupported` eller `wrong_phase` när anropet saknar åtkomst till vyn, `budget_exceeded` över 1 MiB. Anropet ger `conflict` om en annan tråd har hand om entiteten. |
+| `entity_fishing_hook(hook)` | Läser en fiskekrok, som [`Cast.read`](#fishing-casts). | `bad_argument` för en annan entitet. `out_of_region`. |
 | `entities_in_box(world, box)` | Spelare i anslutningsordning, sedan icke-spelare i ordning efter entitets-id. | `out_of_region` där någon av lådans chunkar ligger utanför regionen. `bad_argument` för en låda som är vänd åt fel håll eller över 1024 chunkar. `stale_handle` för en värld som inte är inläst. |
 | `entity_filter(spec)` | Filtret för det som `spec` ber om, ett NBT-compound med `types`, `type_tag` och `category`, alla valfria. Samma `spec` ger alltid samma filter. [`@entity_filter`](events.md#entity-filters) anropar det. | `bad_argument` för en okänd nyckel eller kategori eller ett värde av fel typ. `bad_layout` för byte som inte är ett NBT-compound. `budget_exceeded` vid fler än 64 filter i en plugin. `not_found` efter laddningen för ett filter som pluginen aldrig skapade. |
 | `entity_matches(entity, filter)` | Om en entitet, spelare eller inte, går igenom ett filter. | `bad_handle` eller `stale_handle` för ett filter som inte är pluginens. `out_of_region`. |
@@ -392,6 +457,50 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Den kräver `events` och `world_write`. Nära kanten av en region kan lådan nå utanför den, och då misslyckas `entities_in_box` med `out_of_region`.
+
+## Skada och återhämtning {#damage-and-recovery}
+
+Anropa `explain_hit` i en hanterare för `entity_damage` för att undersöka en träff. Händelsens `amount` anger skadan innan hänsyn tas till sköld och rustning. Under nedkylningen kan värdet vara bara den del som överstiger tröskeln från förra träffen.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_DEBUG, RegionCtx}
+import calcite.hits.{HitDetails}
+import calcite.kit.{Event}
+
+pub fn explain_hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let amount = e.get<f32>("amount") else return
+    let hit = try HitDetails.read(ctx)
+    try ctx.log(LOG_LEVEL_DEBUG, "amount={amount} projectile={hit.projectile()} bypasses_armor={hit.bypasses_armor()}")
+}
+```
+
+`HitDetails.read(ctx)` fungerar också i `entity_death` och `player_death`. Den synliga positionen i `origin` kan komma från entiteten som träffade direkt. `explicit_origin()` returnerar bara en punkt som uttryckligen angavs för träffen. Båda utelämnar positioner utanför din region.
+
+Använd `HitRequest.queue(ctx, target, amount)` med en registrerad `damage_type` för att köa en träff med `world_write`. Om du anger `attacker` måste du också ange en entitet i `direct`. Ingen av dem får vara en spelare eller ett djur med ägare. Servern tillämpar skadereglerna och träffen kan fortfarande avbrytas.
+
+Använd `Recovery.read(ctx, entity)` i ett region- eller serveranrop och `Recovery.live(ctx, entity)` i ett liveanrop. För spelare, mobbar och rustningsställ är `last_hurt` tröskeln för nästa träff. Den kan skilja sig från den hälsa som gick förlorad.
+
+Om du bara ändrar antalet fortsätter nedräkningen. Nollställ båda i ett liveanrop för att genast ta bort pilar och gaddar som sitter i kroppen. Det lämnar `damage_cooldown` och `last_hurt` oförändrade och returnerar true bara om något har ändrats.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.hits.{RecoveryEdit}
+
+pub fn clear_marks(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let edit = RecoveryEdit {
+        arrows: some(0), arrow_ticks: some(0),
+        stingers: some(0), stinger_ticks: some(0),
+    }
+    return try edit.apply(ctx, entity)
+}
+```
+
+| SDK | ABI |
+|---|---|
+| `HitDetails.read` | `event_damage_details` |
+| `Recovery.read` | `entity_recovery` |
+| `Recovery.live` | `live_entity_recovery` |
+| `RecoveryEdit.apply` | `live_entity_recovery_edit` |
 
 ## Entitetsmallar {#entity-templates}
 
@@ -498,6 +607,84 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Mobben följer en order en gång, nästa gång den tänker. Dess egna mål eller Brain fortsätter att köras och kan ändra dess väg eller mål efter det, så ge ordern igen för att hålla mobben till den. Den sista ordern av varje sort räknas. Om en [`"mob_ai"`-leverantör](providers.md#mob-ai) ersätter eller omsluter typen går det som dess `act` beordrar före en order av samma sort som ges här.
 
 En order släpps om mobben inte tänker under sin nästa tur, som med `NoAI`, eller om dess chunk inte tickar entiteter. Den väntar medan `/tick freeze` är på. Det som inte är en mobb returnerar `unsupported`, liksom en enderdrake och en skyltdocka. En mobb i en annan region returnerar `out_of_region`. Vilka mål en mobb tar och vad `mob_attack` kan träffa är samma som i [Mobb-AI](providers.md#mob-ai).
+
+### Mobbars rutter {#mob-routes}
+
+`Route.find` ger rutten en mobb skulle ta till ett block, med sin egen storlek, sina vägkostnader och sina gränser. Inget flyttas. `Route.current` ger rutten som mobben är på, och `follow` skickar den längs en rutt. Den här funktionen skickar en mobb till en port bara om den kan komma inom 2 block från porten över högst 24 block:
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx}
+import calcite.routes.{Route}
+
+pub fn send_to_gate(ctx: RegionCtx, mob: Entity, gate: BlockPos) -> bool ! AbiError {
+    let route = try Route.find(ctx, mob, gate, reach: 2) else return false
+    if not route.arrives or route.nodes.len() > 24 { return false }
+    try route.follow(ctx, mob, speed: 1.25)
+    return true
+}
+```
+
+En sökning börjar där mobben är. En mobb som går måste stå på marken, vara i en vätska eller rida på något. Sökningen läser bara inladdade chunkar och besöker högst `most_nodes` block, som mobbens egna sökningar. Om målet inte går att nå är `arrives` false och rutten slutar så nära som sökningen kom. Du får `none` om det inte finns någon rutt, om mobben inte kan söka efter en nu eller om målet ligger utanför världsgränsen eller i en chunk som inte är inladdad. För en rutt till en entitet anger du blocket den står i. Varje sökning kostar lika mycket som en av mobbens egna, så kör inte en för varje mobb i varje tick.
+
+En rutt är en ögonblicksbild. Block ändras och mobben rör sig, så den söker efter rutten igen när den ger sig av och går bara om den fortfarande slutar vid samma block. Annars fortsätter den som förut. En order ger inget resultat, så läs `Route.current` i en senare tick för att se om mobben gick. `follow` är en order av samma sort som `mob_navigate` och `mob_stop`.
+
+`Route.start` söker och skickar iväg mobben i ett anrop, och returnerar om den går. Mobben tar rutten när anropet returnerar, så svaret håller om inte samma anrop också ändrar världen längs vägen. Det är false om det inte finns någon rutt, om målet ligger utanför världsgränsen eller i en chunk som inte är inladdad eller om mobben inte kan ge sig av nu, till exempel med `NoAI`. Sedan kan dess egna mål ändra rutten igen, som efter vilken order som helst.
+
+`RouteRules.read` ger hur mobben tar sig fram, dess gränser och vad dess rutter får göra. `RouteEdit` ändrar vad de får göra. Med `floats` går rutterna längs vattenytan i stället för botten. Med `opens_doors` går de genom stängda trädörrar, och med `passes_doors` genom öppna dörrar. Så här håller du en mobbs rutter borta från alla dörrar:
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.routes.{RouteEdit, RouteRules}
+
+pub fn avoid_doors(ctx: RegionCtx, mob: Entity) -> bool ! AbiError {
+    let rules = try RouteRules.read(ctx, mob)
+    if not rules.passes_doors { return false }
+    try RouteEdit { passes_doors: some(false) }.apply(ctx, mob)
+    return true
+}
+```
+
+En ändring gäller när anropet returnerar, från nästa rutt som mobben söker efter. En rutt genom en stängd dörr öppnar den inte. Då måste mobben ha en AI som gör det, som en bybo har. En ko blir stående framför dörren. Inställningarna gäller så länge mobben är inladdad och sparas inte. Spelet ställer in en del självt, som dörrarna för en vindicator under en räd, och det ersätter dina.
+
+| Funktion | SDK | Fungerar i |
+| --- | --- | --- |
+| `mob_route` | `Route.current` | anrop i `region` och `server` |
+| `mob_find_route` | `Route.find` | anrop i `region` och `server` |
+| `mob_navigation` | `RouteRules.read` | anrop i `region` och `server` |
+| `mob_start_route` | `Route.start` | anrop i `region`, med `providers` |
+| `mob_follow_route` | `Route.follow` | anrop i `region`, med `providers` |
+| `mob_set_navigation` | `RouteEdit.apply` | anrop i `region`, med `providers` |
+
+De här funktionerna kom i API 1.177. Det som inte kan följa `mob_navigate` returnerar `unsupported`. Det gör även `mob_find_route` om en plugin [hittar vägarna](providers.md#pathfinding) för mobbens typ, och en sådan mobb följer inte heller någon rutt. I en leverantörs anrop, som `mob_ai`, returnerar läsningarna och `mob_start_route` `wrong_phase`. I en händelse mitt i en mobbs tur, som skada den gör, kan de returnera `conflict`. Fråga då från en uppgift i nästa tick.
+
+### Mobbars beteende {#mob-behavior}
+
+`Behavior.read` berättar om en mobb agerar på egen hand, om den försvinner på fredlig, om den står i dagsljus och hur den vrider huvudet. `BehaviorEdit` ändrar de två första. Så här parkerar du en mobb och behåller den på fredlig:
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.mob_behavior.{Behavior, BehaviorEdit, Peaceful}
+
+pub fn park(ctx: RegionCtx, mob: Entity) -> bool ! AbiError {
+    if not (try Behavior.read(ctx, mob)).acts { return false }
+    try BehaviorEdit { acts: some(false), peaceful: some(Peaceful.Stays) }.apply(ctx, mob)
+    return true
+}
+```
+
+En mobb som inte agerar kör inga mål, följer inga order och söker inga vägar. Den rör sig fortfarande när den knuffas, träffas eller faller, vilket en mobb med `NoAI` inte gör, och den flyter om dess mål skulle göra det. Båda valen sparas med mobben och gäller tills en plugin tar tillbaka dem. `Peaceful.ByType` återgår till vad dess typ gör.
+
+`in_daylight` är testet som spelet använder för att tända eld på odöda: ljust vid mobbens ögon, under bar himmel, torrt och utanför pudersnö. Det utelämnar slumpen i varje tick och gäller alla mobbar som står där, även en som aldrig brinner.
+
+`mob_look` är `mob_look_at` med din egen hastighet. `turn` är hur många grader huvudet vrids per tick och `tilt` hur många det går upp eller ned som mest, båda från 0 till 180. `head_turn` och `head_tilt` är vad mobben själv använder.
+
+| Funktion | SDK | Fungerar i |
+| --- | --- | --- |
+| `mob_behavior` | `Behavior.read` | anrop i `region` och `server` |
+| `mob_set_behavior` | `BehaviorEdit.apply` | anrop i `region`, med `providers` |
+| `mob_look` | `ctx.mob_look` | anrop i `region`, med `providers` |
+
+Även dessa kom i API 1.177. Det som inte är en mobb returnerar `unsupported`, liksom en enderdrake och en skyltdocka. I en leverantörs anrop returnerar `mob_behavior` `wrong_phase`.
 
 ## Utrustning på varelser {#mob-equipment}
 

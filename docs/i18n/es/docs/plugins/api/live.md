@@ -3923,3 +3923,159 @@ int32_t calcite_v1_live_raid_set(uint64_t ctx, uint64_t world, int32_t raid, uin
 | `value` | `i32` | El nuevo valor. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## live_player_mining
+
+Prueba el objeto seleccionado contra un bloque del mundo del jugador. Devuelve `not_found` si el chunk no está completamente cargado. No inicia el minado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 617 | 1.177 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_player_mining(uint64_t ctx, uint64_t player, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `x` | `i32` | La coordenada X del bloque. |
+| `y` | `i32` | La coordenada Y del bloque. |
+| `z` | `i32` | La coordenada Z del bloque. |
+
+Resultado: [`layout:MiningPreview`](types.md#miningpreview). Las reglas de la herramienta y las velocidades de minado con los atributos y efectos actuales del jugador.
+
+## live_station_preview
+
+Compara las pilas recibidas con las recetas actuales sin abrir un menú, modificar objetos, otorgar experiencia ni llamar a ningún plugin. Si ninguna receta coincide, devuelve una lista vacía. Una receta puede coincidir sin producir nada, por ejemplo al aplicar dos veces el mismo adorno de armadura. La solicitud y la respuesta tienen un límite de 1 MiB cada una. Se admiten hasta 256 coincidencias. Si la vista previa supera algún límite, devuelve `budget_exceeded` sin enviar una lista parcial.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 618 | 1.177 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_station_preview(uint64_t ctx, uint64_t world, uint32_t station, const uint8_t* inputs_ptr, size_t inputs_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Un mundo cargado. |
+| `station` | [`enum:RecipeStation`](types.md#recipestation) | La estación de trabajo que se quiere probar. |
+| `inputs` | `bytes` | Para la cocción o el corte de piedra, pasa una pila en formato Live. Para preparar pociones, pasa primero el frasco y después el reactivo. Para la herrería, pasa la plantilla, la base y la adición, en ese orden. Solo la plantilla y la adición pueden estar vacías. Antepon a cada pila su longitud en bytes como `u32` con el byte menos significativo primero. |
+
+Resultado: `bytes`. Primero se indica el número de coincidencias y luego, por cada una, el ID de la receta en UTF-8, un compuesto NBT sin nombre y la pila resultante en formato Live (vacía si no se produce nada). Cada campo va precedido de su longitud en bytes. Todas las longitudes y el número de coincidencias se codifican como `u32` con el byte menos significativo primero. El compuesto contiene `type`, el ingrediente declarado en `ingredient` o los campos de herrería `template`, `base` y `addition` que estén presentes, y `result` o `pattern`. Las recetas de pociones usan `input`, `reagent` y `output` en lugar de los campos específicos de herrería o cocción. Las recetas de cocción también incluyen `cookingtime` en ticks y `experience` como número de coma flotante. Ignora los campos que aparezcan después de la lista.
+
+## live_entity_recovery
+
+Lee de inmediato los proyectiles clavados y la protección contra golpes sucesivos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 623 | 1.177 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_recovery(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un jugador, un mob o un soporte para armaduras cargado. |
+
+Resultado: [`layout:LivingRecovery`](types.md#livingrecovery). Las cantidades, los temporizadores y el umbral de daño actuales.
+
+## live_entity_recovery_edit
+
+Actualiza la recuperación de inmediato sin golpear, envenenar ni generar proyectiles. Devuelve true si algo cambió.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 624 | 1.177 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_recovery_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un jugador, un mob o un soporte para armaduras cargado. |
+| `patch` | [`layout:RecoveryPatch`](types.md#recoverypatch) | Los campos que se van a cambiar. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_hook_state
+
+Lee un anzuelo de pesca en la instancia live, con los cambios live hechos antes. No genera números aleatorios ni mira ningún bloque.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 627 | 1.177 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_hook_state(uint64_t ctx, uint64_t hook, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | Un anzuelo de pesca local. Uno que ya no existe da `stale_handle`, uno que procesa otra región da `out_of_region` y otra entidad da `bad_argument`. |
+
+Resultado: [`layout:FishingHook`](types.md#fishinghook). El anzuelo tal como está ahora.
+
+## live_hook_timer_set
+
+Cambia la cuenta atrás en marcha de un anzuelo que flota, si sigue siendo la que leyó el plugin. Devuelve false si ya le quedan esos ticks. Los ticks del propio anzuelo siguen desde ahí. No genera números aleatorios ni avisa de ningún progreso.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 628 | 1.177 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_hook_timer_set(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected, int32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | El lance actual de un pescador que todavía puede pescar con él, en un chunk cargado. Un lance que ya no existe o ya no es suyo da `stale_handle`, uno que procesa otra región da `out_of_region`, un chunk sin cargar da `not_found` y otra entidad da `bad_argument`. Una protección, la falta de una caña, un sedal que supera su longitud máxima o un anzuelo en mitad de su tick da `conflict`. |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | La cuenta atrás en marcha. `none` da `bad_argument`. |
+| `expected` | `i32` | Los ticks que le quedan. Si corre otra cuenta atrás o le quedan otros, da `conflict`. |
+| `ticks` | `i32` | Los ticks que debe tener: al menos 1 para `wait`, de 1 a 80 para `approach` y de 1 a `expected` para `bite`. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_hook_restart
+
+Termina la cuenta atrás en marcha de un anzuelo que flota, con cualquier acercamiento o picada, y sortea una espera nueva del rango del lance con los números aleatorios del propio anzuelo, menos el `lure` de la caña si cuenta. Si sale cero o menos, no queda ninguna cuenta atrás, y el próximo tick del anzuelo en el agua vuelve a sortear. No se avisa de ninguna picada perdida.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 629 | 1.177 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_hook_restart(uint64_t ctx, uint64_t hook, uint32_t timer, int32_t expected);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | El lance actual, con las mismas reglas que `live_hook_timer_set`. |
+| `timer` | [`enum:FishingHookTimer`](types.md#fishinghooktimer) | La cuenta atrás en marcha, o `none`. |
+| `expected` | `i32` | Los ticks que le quedan, 0 para `none`. Si eso ha cambiado, da `conflict`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## live_hook_edit
+
+Elige de dónde sortea un lance sus esperas y acercamientos posteriores mientras su sedal esté echado. Comprueba todo el cambio antes de cambiar nada. Devuelve false si nada cambia. La cuenta atrás en marcha continúa, y no se generan números aleatorios.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 630 | 1.177 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_hook_edit(uint64_t ctx, uint64_t hook, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | El lance actual, con las mismas reglas que `live_hook_timer_set`. El anzuelo también puede estar en vuelo o enganchado a una entidad. |
+| `patch` | [`layout:LiveHookEdit`](types.md#livehookedit) | Los ajustes que se cambian. Los valores fuera de sus límites dan `bad_argument`. |
+
+Devuelve 1 si se cumple la condición y 0 si no.

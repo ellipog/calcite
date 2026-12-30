@@ -566,3 +566,21 @@ int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_
 | `state` | `u32` | 試すブロック状態の実行時 ID。 |
 
 結果: `u32`. `BlockCheck` のビット。
+
+## chunk_block_entities
+
+完全に読み込まれたチャンクから、ブロックエンティティの位置と保存された種類を Y、Z、X の順にそれぞれ昇順で取得します。種類のないエントリとチャンク外の位置は除外します。同じ位置に読み込み待ちのエントリがあれば、現在のエントリを優先します。チャンクも読み込み待ちのエントリも読み込みません。チャンクが完全に読み込まれた状態でなくなれば `not_found`、1048576 バイトを超えれば `budget_exceeded` を返し、一覧の一部だけを返すことはありません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 614 | 1.177 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_block_entities(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | このリージョン内のチャンクです。 |
+
+結果: `bytes`. `world_loaded_chunks` と同じ形式の行に続いて、リトルエンディアンのレコードが並びます。各レコードにはワールド座標 X、Y、Z が `i32`、フラグとバイト長が `u32`、最後に種類が UTF-8 で入ります。フラグは 1 が読み込み待ち、2 がティッカー割り当て済み、4 がチャンク、ワールド境界、隔離のチェックを通ったティッカーを示します。

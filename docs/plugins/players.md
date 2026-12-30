@@ -220,6 +220,65 @@ A native plugin can also change progress in its [live instance](live-instance.md
 
 A teleport fires `"player_teleport"` with its `cause`: a command, an ender pearl, a chorus fruit, a portal or a plugin.
 
+## Counters and last death
+
+`player_counters(player)` reads what the server counts for a player, all at once. A `CounterEdit` from `calcite.player_counters` changes it. Both need API 1.177.
+
+| Field | What it counts | Change it to |
+| --- | --- | --- |
+| `idle_ms` | Milliseconds since the player last did something, as `player-idle-timeout` counts them. | 0, with `mark_active`. |
+| `attack_ticks`, `attack_period` | Ticks since attack strength last started over, and the ticks to a full attack at their attack speed. `attack_strength(counters)` gives the share the next attack has, from 0 to 1. | 0 ticks, with `restart_attack`. |
+| `experience_cooldown` | Ticks until they can take another experience orb. | A negative value blocks pickups until it's changed. A respawn (also after the End credits), a join and a hot restart set it back to 0. |
+| `exhaustion` | Food exhaustion. Above 4, the next tick takes 4 off and spends a point of saturation, or of food once that's gone. | 0 to 40. |
+| `food_timer` | Ticks toward the next time food heals or hunger hurts them. | Read only. |
+| `warning_level`, `since_warning`, `warning_cooldown` | Sculk shrieker warnings, the ticks since the last one and the ticks until the next can count. After 12,000 ticks without one the level goes down by 1. | 0 to 4 for the level, 0 or more for the ticks. `warn` adds a warning as a shrieker does. |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{CounterEdit, attack_strength}
+
+// In `player_attack_entity`, a parry costs the attacker their attack strength and leaves them hungrier.
+pub fn parried(ctx: RegionCtx, attacker: Player) -> bool ! AbiError {
+    let now = try ctx.player_counters(attacker)
+    if attack_strength(now) < 0.9f32 { return false }
+    let tired = (now.exhaustion + 2.0f32).min(40.0f32)
+    try CounterEdit { restart_attack: true, exhaustion: some(tired) }.apply(ctx, attacker)
+    return true
+}
+```
+
+Call `parried` from `"player_attack_entity"`, which fires before the hit. By `"entity_damage"` the hit has already started attack strength over, and `parried` returns `false`. The edit is made before the hit too, so `restart_attack` also weakens that hit.
+
+An edit needs `world_write`. If the call succeeds, the server makes all of it once the event or [step](worlds-and-blocks.md#when-blocks-are-set) is over. Until then the same call and later handlers still read the old values, so if two of them add to the same counter, only the last edit counts. An edit without changes or with a value out of range fails with `bad_argument`. A player in another region gives `out_of_region`, and one who has left, or who died and isn't in a world, gives `stale_handle`. The client isn't told, and its attack indicator keeps its own count. Without the SDK, `player_counters_edit` takes the same changes as a record with a bit for each.
+
+`player_food_rates(player)` reads how often food heals a player and hunger hurts them. `player_set_food_rates(player, rates)` changes it for that player only.
+
+| Field | Ticks between | Normally |
+| --- | --- | --- |
+| `saturated_heal_period` | Heals at 20 food while saturation is left. | 10 |
+| `heal_period` | Other heals, which take 18 food or more. | 80 |
+| `starve_period` | Hurts at 0 food. | 80 |
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_counters.{normal_food_rates}
+
+// Food heals someone resting at an inn twice as often, until they leave it.
+pub fn rest(ctx: RegionCtx, player: Player, resting: bool) ! AbiError {
+    var rates = normal_food_rates()
+    if resting { rates.heal_period = 40 }
+    try ctx.player_set_food_rates(player, rates)
+}
+```
+
+Setting them needs `world_write`. If the call succeeds, all three change together once the event or step is over. The same call and later handlers read the new rates at once, so read them first to change one and keep the others. A rate below 1 fails with `bad_argument` and changes nothing. What `food_timer` has counted stays, so a shorter period can be over on the next tick. However short `starve_period` is, hunger hurts a player at most every 10 ticks. The separate healing of peaceful difficulty and the `natural_health_regeneration` game rule work as before.
+
+The rates stay when the player changes worlds, leaves the End or returns to configuration, and when the plugin is disabled. After a death, on joining and after a hot restart the player has the normal ones again, which `normal_food_rates()` gives. They are never saved.
+
+To set the rates or a negative `experience_cooldown` again, use `"player_join"` and `"hot_restart_adopt"`. `"player_respawn"` fires before the new player exists, so what you set there fails with `stale_handle` or is lost. Schedule a [task on the player](tasks-and-messages.md#tasks) there instead, with a `delay` of 1.
+
+`player_set_last_death(player, world, pos)` changes the place in `PlayerHistory` where a player last died. Pass `none` and `BlockPos {}` to forget it. Their client learns it when they next join, respawn or change worlds, and a recovery compass points there from then on. The world must be loaded and Y from -2048 to 2047. Needs `world_write`.
+
 ## Player bans
 
 These need `moderation`, and run only in the global instance's commands and scheduled callbacks (`wrong_phase` elsewhere). They read and change the same bans as `/ban` and `/pardon`, by UUID, so the player can be offline.
@@ -329,6 +388,45 @@ From API 1.112, a plugin with `world_write` can give a player in its region a tr
 
 Use a key in your plugin's namespace, up to 128 bytes. Reusing it replaces the rule. A player can have four rules at once, counting every plugin's. A fifth returns `budget_exceeded`. Later versions may allow more. `player_ally_rules(player)` returns your rules as a network NBT compound, such as `{"camp:visit": {team: "keepers"}}`, including pending edits in this call. Later versions may add fields. `player_remove_ally_rule(player, key)` removes one. A failed call discards its edits. Rules expire when the player disconnects, the plugin stops or reloads, or the server restarts.
 
+## Hiding players and entities
+
+From API 1.177, a plugin can set what one player's client shows of another player or an entity. Nothing else changes. A hidden player still moves, collides, hits and is hit, and commands and selectors still find them.
+
+| Call | Effect | Fails with |
+| --- | --- | --- |
+| `player_set_view(player, target, view)` | Sets a `PlayerView` of a player's or an entity's handle. `hidden` shows nothing of it, and a player is off the tab list and the locator bar too. `unlisted` only keeps a player off the tab list. `shown` ends this plugin's view. Needs `virtual`. | `bad_argument` for the player themselves, or for `unlisted` with an entity. `out_of_region` if the player or the entity isn't in this region. `budget_exceeded` past 1024 targets. |
+| `player_view(player, target)` | Reads the view the player gets in bits 0 to 7 and this plugin's own in bits 8 to 15. Needs `virtual`. | `out_of_region`. `stale_handle`. |
+| `player_set_list_order(player, order)` | Puts a player at a place in everyone's tab list. Higher numbers come first and everyone starts at 0. Needs `virtual`. | `bad_argument` below 0. `out_of_region`. |
+| `player_list_order(player)` | Reads that place. | `out_of_region`. `stale_handle`. |
+
+`calcite.visibility` wraps these calls. This hides someone or shows them again, and returns whether the viewer can see them now:
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.visibility.{hide_player, show_player, view_of_player}
+
+pub fn toggle(ctx: RegionCtx, viewer: Player, other: Player) -> bool ! AbiError {
+    if (try view_of_player(ctx, viewer, other)).can_see() {
+        try hide_player(ctx, viewer, other)
+    } else {
+        try show_player(ctx, viewer, other)
+    }
+    return (try view_of_player(ctx, viewer, other)).can_see()
+}
+```
+
+In `calcite.visibility`, `hide_player` and `show_player` change visibility in the world. `unlist_player` and `list_player` change the tab list separately. If both restrictions apply, `ours` is `HiddenUnlisted` and the client sees `Hidden`. Showing that player again leaves them off the list.
+
+Each plugin has a view of its own, and the player gets the one that shows least. If you end yours, someone stays hidden while another plugin hides them. A `HiddenPlayers` object counts too and keeps a player off the tab list whatever their view is. A read includes what the same call has set.
+
+Hiding wins over [showing something once](virtual-objects.md#showing-something-once). While a player or an entity is hidden, the gear, effects, events and cracks that any plugin shows of it don't reach the viewer, and the viewer's client can't act on it by its ID. Once it's shown again, the viewer gets it as it is by then.
+
+The viewer has to be in the calling region, and so does an entity. Another player can be anywhere. To hide someone from everyone, set it for each viewer from the region that viewer is in.
+
+A view ends when the plugin stops or reloads, when either player leaves, or when the entity is gone or unloaded. A hot restart shows everyone again as well. Whoever joins is shown until a plugin hides them, so hide them again in `"player_join"`. What the viewer rides stays in sight until they get off.
+
+What a hidden player says in chat still arrives, but without their signed profile. Their sounds, particles, projectiles, changes to blocks and marks on shared maps can still be noticed. Don't rely on hiding alone to keep a secret.
+
 ## Titles, food and books
 
 These need an API 1.1 manifest and work on a player in the calling region.
@@ -414,5 +512,31 @@ The account doesn't change, and a layer goes when the player disconnects or the 
 `kit.player_head(ctx, player)` returns a player head with the skin others see, as an item stack's NBT.
 
 In a [live instance](live-instance.md#players) these calls work for every player, and `live_player` and others act at once.
+
+## Textures and heads
+
+`ProfileTextures` from `calcite.profiles` reads the skin, cape and elytra in a list of profile properties, such as those of a `PlayerProfile`. Change its fields and `write` it back. Other properties stay as they are. `read` fails with `bad_layout` if the textures are malformed.
+
+A `Texture` is the hash that names it on the game's texture server, 40 to 64 lowercase hexadecimal digits. `Texture.at` takes the whole address and refuses any other server. Nothing is fetched, so a hash without a texture goes unnoticed.
+
+A signature only covers the textures it came with. After a change, `write` makes a property without a signature or a time. Clients then show the default skin on a player, while heads don't need a signature. The same textures leave the property as it was. The server passes signatures on without checking them, so having one proves nothing.
+
+`HeadProfile` is the profile of a player head. `of_item` reads it from a stack and `put_on` sets it, along with what a resource pack adds. With just a name or an ID, the game looks the player up. This makes a head from a hash:
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{new_item}
+import calcite.profiles.{HeadProfile, ProfileTextures, Skin, Texture}
+
+fn trophy(ctx: RegionCtx, hash: String) -> List<u8> ! AbiError {
+    var head = HeadProfile {}
+    ProfileTextures { skin: some(Skin { texture: try Texture.of(hash) }) }.write(mut head.properties)
+    var item = try new_item("player_head")
+    try head.put_on(mut item)
+    return try item.build(ctx)
+}
+```
+
+`text()` gives the head for a line of text, and `item_hover(ctx, item)` the `hover_event` that shows a stack. `visible_skin(ctx, player)` reads the skin others see as a property, and `skin()` turns one into the bytes for `player_set_skin`.
 
 Reference: [player](api/player.md).

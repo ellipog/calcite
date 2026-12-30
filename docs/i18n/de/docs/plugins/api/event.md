@@ -152,7 +152,7 @@ Ergebnis: [`enum:EventFlag`](types.md#eventflag). Die Bits von `EventFlag`.
 
 ## event_subscribe_filtered
 
-Abonniert ein Ereignis für die Entitäten, die ein Filter zulässt. Für alle anderen wird der Handler des Plugins nicht aufgerufen. Das funktioniert bei `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` und `portal_exit`. Andere Ereignisse ergeben `bad_argument`. Bei beiden Projektilereignissen prüft der Filter das Projektil selbst. Ein Plugin kann ein Ereignis mit jeder Priorität nur einmal abonnieren, mit oder ohne Filter. Ein zweites Mal ergibt `conflict`.
+Abonniert ein Ereignis für die Entitäten, die ein Filter zulässt. Für alle anderen wird der Handler des Plugins nicht aufgerufen. Das funktioniert bei `entity_death`, `entity_land`, `mob_block_contact`, `mob_path_start`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid`, `portal_use` und `portal_exit`. Andere Ereignisse ergeben `bad_argument`. Bei beiden Projektilereignissen prüft der Filter das Projektil selbst. Ein Plugin kann ein Ereignis mit jeder Priorität nur einmal abonnieren, mit oder ohne Filter. Ein zweites Mal ergibt `conflict`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -203,3 +203,17 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Ergebnis: `bytes`. Ein unbenannter NBT-Verbund mit den Int-Feldern `target`, `amount`, `spent` und `left` sowie dem Byte `cancelled`. Der Schaden am Ziel begrenzt die Reparaturmenge. Spätere Handler können den Vorschlag ändern.
+
+## event_damage_details
+
+Liest die Regeln der Schadensquelle aus dem aktuellen Ereignis für Schaden, den Tod einer Entität oder den Tod eines Spielers. Positionen außerhalb der Region des Aufrufers entfallen. Gibt außerhalb eines Ereignishandlers `wrong_phase` zurück und bei nicht verfügbarer Quelle `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 625 | 1.177 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_event_damage_details(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: [`layout:HitSource`](types.md#hitsource). Die Angaben zur Schadensquelle dieses Ereignisses.

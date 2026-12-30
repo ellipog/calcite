@@ -1,0 +1,147 @@
+/// What one player's client shows of other players and entities, and where players stand in the
+/// tab list. Only clients change. Hidden players and entities still move, collide, hit and are
+/// hit, and commands still find them.
+module visibility
+
+import abi
+import calcite.{AbiError, Entity, PLAYER_VIEW_HIDDEN, PLAYER_VIEW_HIDDEN_UNLISTED, PLAYER_VIEW_SHOWN, PLAYER_VIEW_UNLISTED, Player, STATUS_UNSUPPORTED}
+import kit.{Ctx, checked}
+
+/// What a player's client is told of another player or an entity.
+pub enum View {
+    /// As without a plugin. Whether they're near enough to be seen is another matter.
+    Shown
+    /// A player who's off the tab list and still seen in the world.
+    Unlisted
+    /// Not shown at all, and off the tab list and the locator bar.
+    Hidden
+    /// The plugin both hid this player and took them off the list.
+    HiddenUnlisted
+    /// A view a later server added, by its `PlayerView` value.
+    Other(u32)
+}
+
+impl View {
+    fn of(value: u32) -> View {
+        return if value == PLAYER_VIEW_SHOWN { View.Shown } else if value == PLAYER_VIEW_UNLISTED { View.Unlisted } else if value == PLAYER_VIEW_HIDDEN { View.Hidden } else if value == PLAYER_VIEW_HIDDEN_UNLISTED { View.HiddenUnlisted } else { View.Other(value) }
+    }
+}
+
+/// What a player gets of someone, and what this plugin asked for.
+pub struct ViewStatus {
+    /// The view that shows least of all plugins' views.
+    pub view: View
+    /// The view this plugin set, `Shown` if it set none.
+    pub ours: View
+}
+
+impl ViewStatus {
+    /// Whether no plugin hides them from the player. They may still be too far away to be seen. A
+    /// view this SDK doesn't know counts as hidden.
+    pub fn can_see(self) -> bool {
+        return self.view == View.Shown or self.view == View.Unlisted
+    }
+
+    /// Whether they're on the player's tab list, for another player.
+    pub fn is_listed(self) -> bool {
+        return self.view == View.Shown
+    }
+
+    // Bits 0 to 7 have the player's view and 8 to 15 this plugin's. A later server can use the rest.
+    fn read(bits: u32) -> ViewStatus {
+        return ViewStatus { view: View.of(bits & 255), ours: View.of((bits >> 8) & 255) }
+    }
+}
+
+// The two choices belong to this plugin. A later change, even in the same call, keeps the other
+// choice and never takes over what another plugin set.
+fn change<C: Ctx>(ctx: C, viewer: Player, target: u64, flag: u32, on: bool) ! AbiError {
+    let current = try read(ctx, viewer, target)
+    let bits = match current.ours {
+        View.Shown => PLAYER_VIEW_SHOWN,
+        View.Hidden => PLAYER_VIEW_HIDDEN,
+        View.Unlisted => PLAYER_VIEW_UNLISTED,
+        View.HiddenUnlisted => PLAYER_VIEW_HIDDEN_UNLISTED,
+        View.Other(_) => fail AbiError { code: STATUS_UNSUPPORTED },
+    }
+    let view = if on { bits | flag } else { bits & (PLAYER_VIEW_HIDDEN_UNLISTED ^ flag) }
+    _ = try checked(abi.player_set_view(ctx.token_of(), viewer.raw, target, view))
+}
+
+fn read<C: Ctx>(ctx: C, viewer: Player, target: u64) -> ViewStatus ! AbiError {
+    var bits = 0u32
+    _ = try checked(abi.player_view(ctx.token_of(), viewer.raw, target, mut bits))
+    return ViewStatus.read(bits)
+}
+
+/// Hide `other` from `viewer`, in the world, on the tab list and on the locator bar. The viewer has
+/// to be in this region and the other player can be anywhere. Needs `virtual`.
+pub fn hide_player<C: Ctx>(ctx: C, viewer: Player, other: Player) ! AbiError {
+    try change(ctx, viewer, other.raw, PLAYER_VIEW_HIDDEN, true)
+}
+
+/// Keep `other` off the tab list of `viewer`, leaving their visibility in the world alone. Needs `virtual`.
+pub fn unlist_player<C: Ctx>(ctx: C, viewer: Player, other: Player) ! AbiError {
+    try change(ctx, viewer, other.raw, PLAYER_VIEW_UNLISTED, true)
+}
+
+/// Undo this plugin's `unlist_player`. A hidden player stays off the list until shown. Needs `virtual`.
+pub fn list_player<C: Ctx>(ctx: C, viewer: Player, other: Player) ! AbiError {
+    try change(ctx, viewer, other.raw, PLAYER_VIEW_UNLISTED, false)
+}
+
+/// Undo this plugin's `hide_player`, keeping the choice it made for the tab list. Needs `virtual`.
+pub fn show_player<C: Ctx>(ctx: C, viewer: Player, other: Player) ! AbiError {
+    try change(ctx, viewer, other.raw, PLAYER_VIEW_HIDDEN, false)
+}
+
+/// Hide an entity in this region from `viewer`. What the viewer rides is hidden once they're off
+/// it. Needs `virtual`.
+pub fn hide_entity<C: Ctx>(ctx: C, viewer: Player, entity: Entity) ! AbiError {
+    try change(ctx, viewer, entity.raw, PLAYER_VIEW_HIDDEN, true)
+}
+
+/// End this plugin's hiding of an entity in this region from `viewer`. Needs `virtual`.
+pub fn show_entity<C: Ctx>(ctx: C, viewer: Player, entity: Entity) ! AbiError {
+    try change(ctx, viewer, entity.raw, PLAYER_VIEW_HIDDEN, false)
+}
+
+/// What plugins let `viewer` see of `other`, with what this call has set. Needs `virtual`.
+pub fn view_of_player<C: Ctx>(ctx: C, viewer: Player, other: Player) -> ViewStatus ! AbiError {
+    return try read(ctx, viewer, other.raw)
+}
+
+/// What plugins let `viewer` see of an entity in this region, with what this call has set. Needs
+/// `virtual`.
+pub fn view_of_entity<C: Ctx>(ctx: C, viewer: Player, entity: Entity) -> ViewStatus ! AbiError {
+    return try read(ctx, viewer, entity.raw)
+}
+
+/// Put `player` at `order` in everyone's tab list. Higher numbers come first and everyone starts at
+/// 0, which also ends this plugin's order. Needs `virtual`.
+pub fn set_list_order<C: Ctx>(ctx: C, player: Player, order: i32) ! AbiError {
+    _ = try checked(abi.player_set_list_order(ctx.token_of(), player.raw, order))
+}
+
+/// Where `player` stands in the tab list, 0 unless a plugin put them somewhere.
+pub fn list_order<C: Ctx>(ctx: C, player: Player) -> i32 ! AbiError {
+    var order = 0
+    _ = try checked(abi.player_list_order(ctx.token_of(), player.raw, mut order))
+    return order
+}
+
+@test
+fn a_status_reads_both_views_and_fails_closed_on_a_new_one() {
+    let plain = ViewStatus.read(0)
+    assert(plain.view == View.Shown and plain.ours == View.Shown and plain.can_see() and plain.is_listed())
+    // Another plugin hides them, and this one only keeps them off the list.
+    let both = ViewStatus.read(PLAYER_VIEW_HIDDEN | (PLAYER_VIEW_UNLISTED << 8))
+    assert(both.view == View.Hidden and both.ours == View.Unlisted and not both.can_see() and not both.is_listed())
+    let ours = ViewStatus.read(PLAYER_VIEW_HIDDEN | (PLAYER_VIEW_HIDDEN_UNLISTED << 8))
+    assert(ours.view == View.Hidden and ours.ours == View.HiddenUnlisted and not ours.can_see() and not ours.is_listed())
+    let unlisted = ViewStatus.read(PLAYER_VIEW_UNLISTED)
+    assert(unlisted.ours == View.Shown and unlisted.can_see() and not unlisted.is_listed())
+    // A later server's bits past those are left alone, and a view of its own isn't taken for shown.
+    let later = ViewStatus.read(0xff0000 | (9 << 8) | 7)
+    assert(later.view == View.Other(7) and later.ours == View.Other(9) and not later.can_see() and not later.is_listed())
+}
