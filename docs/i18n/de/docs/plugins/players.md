@@ -318,6 +318,26 @@ Für diese Aufrufe brauchst du ein Manifest für API 1.1. Der Spieler muss sich 
 | `player_set_food(player, food, saturation)` | Setzt beide Werte und übermittelt sie an den Client. Die Erschöpfung bleibt unverändert. Benötigt `world_write`. | `bad_argument` bei Werten außerhalb dieser Bereiche. |
 | `player_open_book(player, book)` | Öffnet ein beschriebenes Buch auf dem Bildschirm des Spielers, ohne es ihm zu geben. `book` ist ein Gegenstandsstapel im NBT-Format. Der Client meldet weder das Umblättern noch das Schließen des Buchs. Verwende für Bestätigungen daher einen [Dialog](virtual-objects.md). Benötigt `virtual`. | `bad_argument`, wenn der Stapel kein `minecraft:written_book` mit `written_book_content` ist oder mehr als 1 MiB umfasst. |
 
+Mit `WritableBook` und `WrittenBook` aus `calcite.books` bearbeitest du eine unabhängige Kopie. Hier erstellt `.signed` eine signierte Kopie. Der Entwurf hat weiterhin eine Seite, der Spieler sieht zwei. Zum Öffnen brauchst du `virtual`. Der Client meldet das Umblättern nicht.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+Bei beiden Typen kopiert `.read(ctx, item)` die Buchdaten aus einem `ItemEdit`. `.write(ctx, mut item)` prüft das Buch, bevor es den Editor ändert. `.build(ctx)` erstellt einen neuen Bücherstapel. Um das Buch mit Feder eines Spielers zu signieren, rufe `.sign(ctx, mut item)` auf dem `WrittenBook` auf. Der Gegenstand wird zu einem beschriebenen Buch und behält Namen, Beschreibung und übrige Daten. `.write` auf ein Buch mit Feder gibt `bad_argument` zurück. Die Seitenzahlen für `.set_page` beginnen bei 1.
+
+`BookText` enthält den ursprünglichen String `raw` und optional den gefilterten String `filtered`. `BookPage` verwendet für beide Felder NBT-Textkomponenten. Ein unsigniertes Buch fasst bis zu 100 Seiten mit jeweils höchstens 1024 UTF-16-Codeeinheiten. Der Titel eines signierten Buchs darf bis zu 32 Codeeinheiten lang sein. `generation` reicht von 0 bis 3. Der Server prüft die formatierten Seiten signierter Bücher.
+
 `player_post_effects` liest die geordnete Liste der Shader, die der Client auf die Welt anwendet. `player_set_post_effects` nimmt eine Liste von IDs entgegen, `player_change_post_effect` eine ID und einen Schalter. Beide melden, ob sich die Liste geändert hat. Eine leere Liste entfernt alle Effekte. Änderungen erreichen den Client normalerweise am Ende des Ticks. `player_resend_post_effects` fordert bei erfolgreichem Aufruf ein neues Paket an. Ändern und erneutes Senden erfordern `world_write`.
 
 Verwende eine namenlose NBT-Liste aus Zeichenketten mit höchstens 1.024 IDs und 1 MiB vor und nach dem Ergänzen der Namensräume. Eine vollständige ID darf bis zu 32.767 ASCII-Bytes lang sein. Fehlerhaftes NBT ergibt `bad_layout`, eine ungültige ID oder eine zu große Liste `bad_argument`. Bei einer zu großen gespeicherten Liste liefern Lesen, Ändern eines Eintrags und erneutes Senden `budget_exceeded`. Die Liste lässt sich weiterhin ersetzen oder leeren.

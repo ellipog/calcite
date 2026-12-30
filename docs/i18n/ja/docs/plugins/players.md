@@ -318,6 +318,26 @@ API 1.112 以降、`world_write` を持つプラグインは、同じリージ�
 | `player_set_food(player, food, saturation)` | 両方を設定し、クライアントに知らせます。疲労度は変わりません。`world_write` が必要です。 | これらの範囲の外は `bad_argument`。 |
 | `player_open_book(player, book)` | 署名済みの本を、プレイヤーに渡さずに画面に開きます。`book` は NBT のアイテムスタックです。ページをめくったことや本を閉じたことはクライアントから通知されないので、何かを確認するには[ダイアログ](virtual-objects.md)を使います。`virtual` が必要です。 | スタックが `written_book_content` を持つ `minecraft:written_book` でない場合、または 1 MiB を超える場合は `bad_argument`。 |
 
+`calcite.books` の `WritableBook` と `WrittenBook` では、独立したコピーを編集できます。この例では `.signed` で署名済みのコピーを作ります。下書きは 1 ページのままで、プレイヤーには 2 ページの本が開きます。本を開くには `virtual` が必要です。ページをめくってもクライアントからの通知はありません。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+どちらの型も `.read(ctx, item)` で `ItemEdit` から本のデータをコピーします。`.write(ctx, mut item)` は本を検証してからエディターを更新します。`.build(ctx)` は本のアイテムスタックを新しく作ります。プレイヤーが持つ本と羽根ペンに署名するときは、`WrittenBook` の `.sign(ctx, mut item)` を呼びます。アイテムは記入済みの本になり、名前、説明文、その他のデータは残ります。本と羽根ペンに `.write` を使うと `bad_argument` が返ります。`.set_page` のページ番号は 1 から始まります。
+
+`BookText` は元の文字列 `raw` と省略可能なフィルター済みの文字列 `filtered` を持ちます。`BookPage` ではどちらも NBT テキストコンポーネントです。署名前の本は最大 100 ページで、各ページは UTF-16 で 1024 コード単位までです。署名済みの本のタイトルは 32 コード単位まで、`generation` は 0～3 です。書式付きのページは署名済みの本を扱う際にサーバーが検証します。
+
 `player_post_effects` はクライアントがワールドに適用するシェーダーを順に読み取る。`player_set_post_effects` には ID のリストを、`player_change_post_effect` には ID とフラグを渡す。どちらもリストが変わったかを返す。空のリストで全解除できる。通常、変更はティックの最後にクライアントへ届く。`player_resend_post_effects` は呼び出し成功時に再送を要求する。変更と再送には `world_write` が必要。
 
 無名の NBT 文字列リストを使う。ID は 1,024 個まで、名前空間の補完前後で各 1 MiB まで。完全な ID は最大 32,767 ASCII バイト。不正な NBT は `bad_layout`、無効な ID や上限を超えたリストは `bad_argument` になる。保存済みのリストが上限を超えると、読み取り、1 件の変更、再送は `budget_exceeded` になる。リスト全体の置換と消去はできる。

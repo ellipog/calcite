@@ -318,6 +318,26 @@ Dessa kräver ett manifest för API 1.1 och fungerar på en spelare i den anropa
 | `player_set_food(player, food, saturation)` | Sätter båda och meddelar klienten. Utmattningen ändras inte. Kräver `world_write`. | `bad_argument` utanför de intervallen. |
 | `player_open_book(player, book)` | Öppnar en skriven bok på spelarens skärm utan att ge den till hen. `book` är en NBT-föremålsstack. Klienten säger inte till när en sida vänds eller boken stängs, så använd en [dialog](virtual-objects.md) för att bekräfta något. Kräver `virtual`. | `bad_argument` om stacken inte är en `minecraft:written_book` med `written_book_content`, eller är över 1 MiB. |
 
+Med `WritableBook` och `WrittenBook` från `calcite.books` redigerar du en fristående kopia. Här skapar `.signed` en signerad kopia. Utkastet har fortfarande en sida och spelaren ser två. För att öppna boken krävs `virtual`. Klienten meddelar inte när spelaren bläddrar.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+Båda typerna använder `.read(ctx, item)` för att kopiera bokdata från en `ItemEdit`. `.write(ctx, mut item)` kontrollerar boken innan den ändrar innehållet i redigeraren. `.build(ctx)` skapar en ny bokstapel. Om du vill signera spelarens egen bok och fjäderpenna anropar du `.sign(ctx, mut item)` på `WrittenBook`. Föremålet blir en skriven bok och behåller namnet, beskrivningen och andra data. `.write` på en bok och fjäderpenna ger `bad_argument`. Sidnumren för `.set_page` börjar på 1.
+
+`BookText` innehåller den ursprungliga strängen `raw` och den valfria filtrerade strängen `filtered`. `BookPage` använder NBT-textkomponenter i båda fälten. En osignerad bok kan ha högst 100 sidor med upp till 1024 UTF-16-kodenheter per sida. Titeln på en signerad bok får ha högst 32 kodenheter och `generation` går från 0 till 3. Servern kontrollerar formaterade sidor i signerade böcker.
+
 `player_post_effects` läser den ordnade listan över shaders som klienten använder på världen. `player_set_post_effects` tar en lista med ID:n och `player_change_post_effect` tar ett ID och en flagga. Båda anger om listan ändrades. En tom lista tar bort alla effekter. Ändringar når normalt klienten i slutet av tickningen. `player_resend_post_effects` begär ett nytt paket när anropet lyckas. Ändring eller omsändning kräver `world_write`.
 
 Använd en namnlös NBT-lista med strängar, högst 1 024 ID:n och 1 MiB före och efter att namnrymder fyllts i. Ett fullständigt ID får vara högst 32 767 ASCII-byte. Felaktig NBT ger `bad_layout`, ett ogiltigt ID eller en för stor lista ger `bad_argument`. Om en sparad lista överskrider gränserna ger läsning, ändring av en post och omsändning `budget_exceeded`. Du kan fortfarande ersätta eller tömma listan.
