@@ -1053,6 +1053,8 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。`out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
 
+`ChunkSection` を書き込むと、各ブロックに `states` の対応する値が使われます。`biomes` の 64 項目には、各 4×4×4 セルで X、Y、Z がすべて最小のブロックのバイオームが入ります。`/fillbiome` で 1 ブロックだけ変えると、セル内に複数のバイオームが混在することがあります。セクションの書き込みやキューに入れたバイオーム編集では、この角の値が変わるとセル全体を塗り替えます。値が変わらないセルや保護されたセルでは各ブロックのバイオームが残ります。キュー経由の編集を取り消す行には角の元の値しか残らず、混在していた配置は復元できません。
+
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
 
 リージョンまたは `whole_world` の呼び出しでは、`calcite.chunk_view.ChunkView` で読み込み済みチャンクのコピーを保持できます。1 セクションだけなら `sy = y >> 4` として `ChunkView.section(ctx, world, cx, sy, cz)` を使います。`ChunkView.capture(ctx, world, cx, cz)` は全セクションを順に読み取ります。どちらも地形をロードしません。途中で読み取りに失敗すると取得全体が失敗します。

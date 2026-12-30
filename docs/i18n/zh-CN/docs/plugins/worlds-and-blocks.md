@@ -1053,6 +1053,8 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_at(world, chunk_x, chunk_z)` | 某个区块坐标处的区块，用于访问其 NBT、[记录](data-and-config.md#owners-and-lifetimes)和任务。 | 区块坐标超出 -134217728 到 134217727 时返回 `bad_argument`。`out_of_region`、`not_found`。服务器的区块句柄用尽时返回 `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | 区块按 Anvil 格式保存的 NBT，放在临时缓冲区中，供 `scratch_read` 读取。 | `out_of_region`、`not_found`。区块句柄已失效时返回 `stale_handle`。临时缓冲区过多时返回 `budget_exceeded`。 |
 
+写入 `ChunkSection` 时，每个方块用 `states` 中对应的状态。`biomes` 的 64 项分别取每个 4×4×4 单元中 X、Y、Z 都最小的方块的生物群系。`/fillbiome` 可以只改一个方块，让同一单元内出现多种生物群系。写入区块段或执行队列中的生物群系编辑时，只有采样值变化的单元才会整体填充。采样值不变或受保护的单元内，每个方块都保留原来的生物群系。队列中编辑的撤销行只保存原采样值，无法还原单元内多种生物群系的分布。
+
 方块实体和区块数据调用需要在普通区域调用中操作该区域内已完整加载的区块。写入仅在调用成功后生效；读取只能看到已提交的数据。`chunk_at` 返回的句柄可以跨调用保留。区块事件提供的句柄仅在回调期间有效。每次读取都会检查区块是否仍在调用方区域内完整加载。用 `scratch_read` 读取未压缩的 Anvil NBT，用 `scratch_free` 释放缓冲区。
 
 在区域调用或 `whole_world` 调用中，可用 `calcite.chunk_view.ChunkView` 保存已加载区块的副本。用 `ChunkView.section(ctx, world, cx, sy, cz)` 读取单个区段，其中 `sy = y >> 4`。`ChunkView.capture(ctx, world, cx, cz)` 依次读取所有区段。两者都不会加载地形。任何一次读取失败都会中止整个操作。
