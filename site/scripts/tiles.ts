@@ -5,10 +5,12 @@
 import { writeFileSync } from 'node:fs';
 import { houseTiles } from '../src/lib/dither/tiles';
 import { markBits, markSVG } from '../src/lib/dither/mark';
-import { INK, PAPER } from '../src/lib/dither/math';
+import { DARK_INK, DARK_PAPER, INK, PAPER } from '../src/lib/dither/math';
 import { bitsToPNG, ico } from '../src/lib/png';
 
 const tiles = houseTiles();
+const code = (hex: string) => hex.replace('#', '%23');
+const dark = (url: string) => url.replaceAll(code(INK), code(DARK_INK)).replaceAll(code(PAPER), code(DARK_PAPER));
 const lines = [
 	'/* Calcite dither tiles. Made by scripts/tiles.ts from src/lib/dither/tiles.ts; edit those, not this.',
 	'   Each is an SVG drawn 2 px a cell, so give it its natural size:',
@@ -21,11 +23,16 @@ const lines = [
 	"     --check2 a 50% bar (4px), --tail a tooltip's point (10px 6px), --chevron (10px 8px),",
 	'     --plus and --minus (10px); --solid is plain ink, for layering with the rest.',
 	'   The tint utilities: tint-{6..88} and tint-100, tint-paper-{6,12,25,50}, tint4-{6..75}, and',
-	'   tile-ring. Each also sets --tile, its tile, which march-8 and march-16 draw moving. */',
+	'   tile-ring. Each also sets --tile, its tile, which march-8 and march-16 draw moving.',
+	'   The dark theme has the same tiles in its own ink and paper. Inside .light they stay the light ones. */',
 	'',
-	':root {',
+	':root,',
+	'.light {',
 	'\t--solid: linear-gradient(var(--color-ink), var(--color-ink));',
 	...tiles.map(([n, u]) => `\t--${n}: ${u};`),
+	'}',
+	":root[data-theme='dark'] {",
+	...tiles.map(([n, u]) => `\t--${n}: ${dark(u)};`),
 	'}',
 	'',
 ];

@@ -19,10 +19,10 @@ import world.game_events.{post_at_block}
 import world.level_writer.{UPDATE_LIMIT}
 import world.pos.{BlockPos}
 import worldgen.access.{BlockAccess}
-import worldgen.facts.{DOWN, EAST, Facts, IMMOVEABLE, NORTH, POPPED, PUSH_ONLY, PUSH_PULL, SOUTH, UP, WEST, direction_name, opposite, step_x, step_y, step_z}
+import worldgen.facts.{DOWN, EAST, Facts, IMMOVEABLE, NORTH, POPPED, PUSH_ONLY, PUSH_PULL, SIGNAL_FROM_WORLD, SOUTH, UP, WEST, direction_name, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
 import worldgen.shapes.{update_from_neighbours}
-import worldgen.signals.{ROUTED_POWER, VANILLA_POWER, has_signal_with}
+import worldgen.signals.{ROUTED_POWER, has_signal_with, redstone_conductor_at, vanilla_strong_of, vanilla_weak_of}
 import worldgen.survive.{Env, facing_of}
 
 /// `PistonStructureResolver.MAX_PUSH_DEPTH`: the most blocks a piston moves.
@@ -55,9 +55,21 @@ impl PistonPlan {
     }
 
     // Whether every position `done` writes is one this plan names.
-    fn covers(self, done: PistonPlan) -> bool {
-        for p in done.affected {
-            if not self.affects(p) { return false }
+    fn covers_moves(self, pos: BlockPos, facing: i32, planned: Moves?) -> bool {
+        if not self.affects(pos) or not self.affects(offset(pos, facing, 1)) {
+            return false
+        }
+        if let r = planned {
+            for p in r.to_push {
+                if not self.affects(p) or not self.affects(offset(p, r.push, 1)) {
+                    return false
+                }
+            }
+            for p in r.to_destroy {
+                if not self.affects(p) {
+                    return false
+                }
+            }
         }
         return true
     }
@@ -98,11 +110,10 @@ fn piston_plan(pos: BlockPos, facing: i32, planned: Moves?) -> PistonPlan {
 /// piston, not yet half way or not yet ticked this tick, or while the level's ticks run.
 pub fn check_if_extend<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32) ! Thrown {
     let facing = try facing_of(f, state)
-    let signal = try neighbour_signal(f, level, x, y, z, facing)
-    let extended = f.get_bool(state, "extended")
+    let signal = try neighbour_signal(f, level, state, x, y, z, facing)
+    let extended = f.state_extended(state)
     if signal and not extended {
-        let found = try resolve(f, level, x, y, z, facing, true)
-        if found != none {
+        if try can_resolve_extend(f, level, x, y, z, facing) {
             level.block_event(x, y, z, f.block(state), 0, facing)
         }
         return
@@ -141,9 +152,9 @@ pub fn check_if_extend<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, stat
 pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockPos, bool, PistonPlan) -> bool>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, b0: i32, b1: i32, listening: bool, observing: bool, notify: F) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     let facing = try facing_of(f, state)
-    let out = try f.with_bool(state, "extended", true)
-    let signal = try neighbour_signal(f, level, x, y, z, facing)
+    let signal = try neighbour_signal(f, level, state, x, y, z, facing)
     if signal and (b0 == 1 or b0 == 2) {
+        let out = try piston_with_extended(f, state, true)
         _ = level.set_block_limited(x, y, z, out, 2, UPDATE_LIMIT)
         return false
     }
@@ -185,6 +196,7 @@ pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockP
         if not try move_blocks(e, mut level, x, y, z, facing, true, sticky, planned, mut receipt) {
             return false
         }
+        let out = try piston_with_extended(f, state, true)
         _ = level.set_block_limited(x, y, z, out, 67, UPDATE_LIMIT)
         let pitch = level.next_float() * 0.25f32 + 0.6f32
         level.play_sound(x, y, z, "block.piston.extend", 0.5f32, pitch)
@@ -201,10 +213,16 @@ pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockP
     if let head = level.moving_piston(hx, hy, hz) {
         try final_tick(e, mut level, hx, hy, hz, head)
     }
-    let moving = try typed(f, f.ids.moving_piston, facing, sticky)
+    let moving = moving_piston_state(f, facing, sticky)
     _ = level.set_block_limited(x, y, z, moving, 276, UPDATE_LIMIT)
     // `Direction.from3DDataValue`, of the facing's three bits.
-    let base = try f.with_name(f.default_state(f.block(state)), "facing", direction_name((b1 & 7) % 6))
+    let base_dir = (b1 & 7) % 6
+    let state_blk = f.block(state)
+    let base = if state_blk == f.ids.piston or state_blk == f.ids.sticky_piston {
+        piston_base_state(f, state_blk, base_dir, false)
+    } else {
+        try f.with_name(f.default_state(state_blk), "facing", direction_name(base_dir))
+    }
     level.put_moving_piston(x, y, z, MovingPiston { moved: base, facing: facing, extending: false, source: true })
     level.update_neighbours(x, y, z, f.ids.moving_piston)
     level.neighbour_shapes(moving, x, y, z, 2)
@@ -231,7 +249,7 @@ pub fn trigger_event<L: BlockAccess + BlockLevel + RandomSource, F: FnMut(BlockP
                     let head = BlockPos { x: hx, y: hy, z: hz }
                     let pulled = if f.block(try level.state(f, hx, hy, hz)) == f.ids.piston_head { some(head) } else { none }
                     let found = try resolve(f, level, x, y, z, facing, false, pulled)
-                    if plan.covers(piston_plan(pos, facing, found.copy())) {
+                    if plan.covers_moves(pos, facing, found) {
                         _ = try move_blocks(e, mut level, x, y, z, facing, false, sticky, found, mut receipt)
                     } else {
                         _ = try remove_block(f, mut level, hx, hy, hz)
@@ -266,9 +284,13 @@ pub fn push_of(f: Facts, state: u32) -> u32 {
     if f.is_air(state) {
         return PUSH_PULL
     }
+    return push_of_non_air(f, state)
+}
+
+fn push_of_non_air(f: Facts, state: u32) -> u32 {
     let block = f.block(state)
     if block == f.ids.piston or block == f.ids.sticky_piston {
-        if f.get_bool(state, "extended") {
+        if f.state_extended(state) {
             return IMMOVEABLE
         }
     } else {
@@ -302,7 +324,7 @@ pub fn is_pushable<L: BlockAccess + BlockLevel>(f: Facts, level: L, state: u32, 
     if push == UP and not level.in_height(y + 1) {
         return false
     }
-    return match push_of(f, state) {
+    return match push_of_non_air(f, state) {
         IMMOVEABLE => false,
         POPPED => destroy,
         PUSH_ONLY => push == facing,
@@ -326,15 +348,15 @@ pub fn tick_moving<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mu
         if f.block(try level.state(f, x, y, z)) != f.ids.moving_piston {
             return none
         }
-        let shaped = try update_from_neighbours(e, mut level, now.moved, x, y, z)
+        let shaped = if f.is_plain_shape(f.block(now.moved)) { now.moved } else { try update_from_neighbours(e, mut level, now.moved, x, y, z) }
         if f.is_air(shaped) {
             _ = level.set_block_limited(x, y, z, now.moved, 340, UPDATE_LIMIT)
             try update_or_destroy(e, mut level, now.moved, shaped, x, y, z, 3, UPDATE_LIMIT)
             return none
         }
         var placed = shaped
-        if f.has(placed, "waterlogged") and f.get_bool(placed, "waterlogged") {
-            placed = try f.with_bool(placed, "waterlogged", false)
+        if f.state_waterlogged(placed) {
+            placed = f.with_waterlogged(placed, false) ?? (try f.with_bool(placed, "waterlogged", false))
         }
         _ = level.set_block_limited(x, y, z, placed, 67, UPDATE_LIMIT)
         // Told with the orientation `initialOrientation` draws where the world has
@@ -374,15 +396,14 @@ pub fn piston_whole(f: Facts, m: MovingPiston) -> bool {
 pub fn moving_pieces(f: Facts, m: MovingPiston, noclip: i32) -> List<(u32, f64, f64, f64)> ! Thrown {
     var out = List<(u32, f64, f64, f64)>()
     if not m.extending and m.source and is_base(f, m.moved) {
-        out.push((try f.with_bool(m.moved, "extended", true), 0.0, 0.0, 0.0))
+        out.push((try piston_with_extended(f, m.moved, true), 0.0, 0.0, 0.0))
     }
     if m.progress < 1.0f32 and noclip == movement_of(m) {
         return out
     }
     var state = m.moved
     if m.source {
-        let faced = try f.with_name(f.default_state(f.ids.piston_head), "facing", direction_name(m.facing))
-        state = try f.with_bool(faced, "short", m.extending != (1.0f32 - m.progress < 0.25f32))
+        state = piston_head_state(f, m.facing, m.extending != (1.0f32 - m.progress < 0.25f32), false)
     }
     let along = extended_progress(m, m.progress)
     out.push((state, f64(f32.nearest(step_x(m.facing)) * along), f64(f32.nearest(step_y(m.facing)) * along), f64(f32.nearest(step_z(m.facing)) * along)))
@@ -396,9 +417,7 @@ pub fn moving_pieces(f: Facts, m: MovingPiston, noclip: i32) -> List<(u32, f64, 
 fn pushed(f: Facts, x: i32, y: i32, z: i32, m: MovingPiston) -> PistonPush ! Thrown {
     var state = m.moved
     if not m.extending and m.source and is_base(f, m.moved) {
-        let faced = try f.with_name(f.default_state(f.ids.piston_head), "facing", direction_name(try facing_of(f, m.moved)))
-        let typed_head = try f.with_name(faced, "type", if f.block(m.moved) == f.ids.sticky_piston { String("sticky") } else { String("normal") })
-        state = try f.with_bool(typed_head, "short", m.progress > 0.25f32)
+        state = piston_head_state(f, try facing_of(f, m.moved), m.progress > 0.25f32, f.block(m.moved) == f.ids.sticky_piston)
     }
     let movement = movement_of(m)
     let next = m.progress + 0.5f32
@@ -420,7 +439,8 @@ pub fn push_area(boxes: List<Aabb>, p: PistonPush) -> Aabb? {
         return none
     }
     var b = boxes[0]
-    for o in boxes {
+    for i in 1..boxes.len() {
+        let o = boxes[i]
         b = Aabb { min_x: b.min_x.min(o.min_x), min_y: b.min_y.min(o.min_y), min_z: b.min_z.min(o.min_z), max_x: b.max_x.max(o.max_x), max_y: b.max_y.max(o.max_y), max_z: b.max_z.max(o.max_z) }
     }
     let here = placed_at(b, p)
@@ -437,9 +457,13 @@ pub fn push_area(boxes: List<Aabb>, p: PistonPush) -> Aabb? {
 /// `getMovement`, till that's as far as the piston goes; then no further than that, and 0.01
 /// more. None where none meets it or it needn't move.
 pub fn push_by(boxes: List<Aabb>, p: PistonPush, eb: Aabb) -> f64? {
+    let dx = f64(p.x) + p.current * f64(step_x(p.facing))
+    let dy = f64(p.y) + p.current * f64(step_y(p.facing))
+    let dz = f64(p.z) + p.current * f64(step_z(p.facing))
     var delta = 0.0
     for b in boxes {
-        let moving = movement_area(placed_at(b, p), p.movement, p.delta)
+        let placed = Aabb { min_x: b.min_x + dx, min_y: b.min_y + dy, min_z: b.min_z + dz, max_x: b.max_x + dx, max_y: b.max_y + dy, max_z: b.max_z + dz }
+        let moving = movement_area(placed, p.movement, p.delta)
         if moving.intersects(eb.min_x, eb.min_y, eb.min_z, eb.max_x, eb.max_y, eb.max_z) {
             delta = delta.max(movement_out(moving, p.movement, eb))
             if delta >= p.delta {
@@ -577,7 +601,7 @@ pub fn final_tick<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut
     if f.block(try level.state(f, x, y, z)) != f.ids.moving_piston {
         return
     }
-    let placed = if m.source { f.ids.air_state } else { try update_from_neighbours(e, mut level, m.moved, x, y, z) }
+    let placed = if m.source { f.ids.air_state } else if f.is_plain_shape(f.block(m.moved)) { m.moved } else { try update_from_neighbours(e, mut level, m.moved, x, y, z) }
     _ = level.set_block_limited(x, y, z, placed, 3, UPDATE_LIMIT)
     // Told with the orientation `initialOrientation` draws where the world has
     // `redstone_experiments`, facing the way it was pushed, `getPushDirection` (CAL-704).
@@ -588,44 +612,149 @@ pub fn final_tick<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut
 /// `PistonHeadBlock.isFittingBase`: whether `base` is the piston the head `head` is out of: of
 /// its type, extended, facing its way.
 pub fn fitting_base(f: Facts, head: u32, base: u32) -> bool ! Thrown {
-    let want = if (f.get_name(head, "type") ?? String("normal")) == "normal" { f.ids.piston } else { f.ids.sticky_piston }
-    if f.block(base) != want or not f.get_bool(base, "extended") {
+    let base_block = f.block(base)
+    if (base_block != f.ids.piston and base_block != f.ids.sticky_piston) or not f.state_extended(base) {
         return false
     }
-    return try facing_of(f, base) == try facing_of(f, head)
+    if try facing_of(f, base) != try facing_of(f, head) {
+        return false
+    }
+    let want = if f.block(head) == f.ids.piston_head {
+        if ((head - (f.default_state(f.ids.piston_head) - 2u32)) & 1u32) == 0u32 { f.ids.piston } else { f.ids.sticky_piston }
+    } else if (f.get_name(head, "type") ?? String("normal")) == "normal" {
+        f.ids.piston
+    } else {
+        f.ids.sticky_piston
+    }
+    return base_block == want
+}
+
+// Property value index for `facing` (`[north, east, south, west, up, down]`).
+fn facing_prop_index(d: i32) -> u32 {
+    return match d {
+        NORTH => 0u32,
+        EAST => 1u32,
+        SOUTH => 2u32,
+        WEST => 3u32,
+        UP => 4u32,
+        _ => 5u32,
+    }
+}
+
+fn piston_base_state(f: Facts, block: u32, facing: i32, extended: bool) -> u32 {
+    return f.default_state(block) - (if extended { 6u32 } else { 0u32 }) + facing_prop_index(facing)
+}
+
+fn piston_with_extended(f: Facts, state: u32, extended: bool) -> u32 ! Thrown {
+    let block = f.block(state)
+    if block == f.ids.piston or block == f.ids.sticky_piston {
+        if f.state_extended(state) == extended {
+            return state
+        }
+        return if extended { state - 6u32 } else { state + 6u32 }
+    }
+    return try f.with_bool(state, "extended", extended)
+}
+
+fn moving_piston_state(f: Facts, facing: i32, sticky: bool) -> u32 {
+    return f.default_state(f.ids.moving_piston) + facing_prop_index(facing) * 2u32 + (if sticky { 1u32 } else { 0u32 })
+}
+
+fn piston_head_state(f: Facts, facing: i32, short: bool, sticky: bool) -> u32 {
+    let first = f.default_state(f.ids.piston_head) - 2u32
+    return first + facing_prop_index(facing) * 4u32 + (if short { 0u32 } else { 2u32 }) + (if sticky { 1u32 } else { 0u32 })
+}
+
+fn has_vanilla_signal_at<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32, d: i32, known_dir: i32, known_state: u32) -> bool ! Thrown {
+    let w = f.weak_signal(state, d)
+    if w != 0 {
+        if w <= 15 {
+            return true
+        }
+        if w != SIGNAL_FROM_WORLD or f.wire_power(state) > 0 {
+            if try vanilla_weak_of(f, r, state, x, y, z, d, true) > 0 {
+                return true
+            }
+        }
+    }
+    if redstone_conductor_at(f, r, state, x, y, z) and f.passes_power(state) {
+        for sd in 0..6 {
+            let sx = x + step_x(sd)
+            let sy = y + step_y(sd)
+            let sz = z + step_z(sd)
+            let ns = if sd == known_dir { known_state } else { try r.state(f, sx, sy, sz) }
+            let st = f.strong_signal(ns, sd)
+            if st != 0 {
+                if st <= 15 {
+                    return true
+                }
+                if st != SIGNAL_FROM_WORLD or f.wire_power(ns) > 0 {
+                    if try vanilla_strong_of(f, r, ns, sx, sy, sz, sd, true) > 0 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
 }
 
 // `getNeighborSignal`: whether any side but its front gives the piston at x, y, z a signal, or
 // below it, or any side of the block above but its bottom, as a piston's powered from above.
-fn neighbour_signal<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, facing: i32) -> bool ! Thrown {
+fn neighbour_signal<R: BlockAccess>(f: Facts, r: R, state: u32, x: i32, y: i32, z: i32, facing: i32) -> bool ! Thrown {
     if r.has_power_rule() {
-        return try neighbour_signal_with<R, ROUTED_POWER>(f, r, x, y, z, facing)
+        return try neighbour_signal_routed(f, r, x, y, z, facing)
     }
-    return try neighbour_signal_with<R, VANILLA_POWER>(f, r, x, y, z, facing)
-}
-
-fn neighbour_signal_with<R: BlockAccess, const ROUTED: usize>(f: Facts, r: R, x: i32, y: i32, z: i32, facing: i32) -> bool ! Thrown {
+    var have_up = false
+    var up_state = 0u32
     for d in 0..6 {
-        if d != facing and try has_signal_with<R, ROUTED>(f, r, x + step_x(d), y + step_y(d), z + step_z(d), d, true) {
+        if d != facing {
+            let nx = x + step_x(d)
+            let ny = y + step_y(d)
+            let nz = z + step_z(d)
+            let ns = try r.state(f, nx, ny, nz)
+            if d == UP {
+                have_up = true
+                up_state = ns
+            }
+            if try has_vanilla_signal_at(f, r, ns, nx, ny, nz, d, opposite(d), state) {
+                return true
+            }
+        }
+    }
+    if f.weak_signal(state, DOWN) != 0 or f.redstone_conductor(state) {
+        if try has_vanilla_signal_at(f, r, state, x, y, z, DOWN, -1, 0u32) {
             return true
         }
     }
-    if try has_signal_with<R, ROUTED>(f, r, x, y, z, DOWN, true) {
-        return true
-    }
-    for d in 0..6 {
-        if d != DOWN and try has_signal_with<R, ROUTED>(f, r, x + step_x(d), y + 1 + step_y(d), z + step_z(d), d, true) {
+    for d in 1..6 {
+        let nx = x + step_x(d)
+        let ny = y + 1 + step_y(d)
+        let nz = z + step_z(d)
+        let ns = try r.state(f, nx, ny, nz)
+        let kd = if have_up { opposite(d) } else { -1 }
+        if try has_vanilla_signal_at(f, r, ns, nx, ny, nz, d, kd, up_state) {
             return true
         }
     }
     return false
 }
 
-// The block's default state facing `facing`, with its `type` sticky if `sticky`, as a piston's
-// head and moving piston are.
-fn typed(f: Facts, block: u32, facing: i32, sticky: bool) -> u32 ! Thrown {
-    let faced = try f.with_name(f.default_state(block), "facing", direction_name(facing))
-    return try f.with_name(faced, "type", if sticky { String("sticky") } else { String("normal") })
+fn neighbour_signal_routed<R: BlockAccess>(f: Facts, r: R, x: i32, y: i32, z: i32, facing: i32) -> bool ! Thrown {
+    for d in 0..6 {
+        if d != facing and try has_signal_with<R, ROUTED_POWER>(f, r, x + step_x(d), y + step_y(d), z + step_z(d), d, true) {
+            return true
+        }
+    }
+    if try has_signal_with<R, ROUTED_POWER>(f, r, x, y, z, DOWN, true) {
+        return true
+    }
+    for d in 0..6 {
+        if d != DOWN and try has_signal_with<R, ROUTED_POWER>(f, r, x + step_x(d), y + 1 + step_y(d), z + step_z(d), d, true) {
+            return true
+        }
+    }
+    return false
 }
 
 // `moveBlocks`: what the piston at x, y, z facing `facing` moves, out if `extending`, else in,
@@ -636,7 +765,7 @@ fn typed(f: Facts, block: u32, facing: i32, sticky: bool) -> u32 ! Thrown {
 // head's place is the head's moving piston. Where a block was and none's come, it's air, with
 // flags 82; then each place a block left is given its shapes, each broken block tells the
 // blocks around it went, and each pushed one, then the head, tells those around where it was.
-fn move_blocks<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, facing: i32, extending: bool, sticky: bool, planned: Moves?, receipt: mut PistonPlan?) -> bool ! Thrown {
+fn move_blocks<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, x: i32, y: i32, z: i32, facing: i32, extending: bool, sticky: bool, planned: own Moves?, receipt: mut PistonPlan?) -> bool ! Thrown {
     let Env { facts: f, .. } = e
     let hx = x + step_x(facing)
     let hy = y + step_y(facing)
@@ -644,22 +773,67 @@ fn move_blocks<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L,
     if not extending and f.block(try level.state(f, hx, hy, hz)) == f.ids.piston_head {
         _ = level.set_block_limited(hx, hy, hz, f.ids.air_state, 276, UPDATE_LIMIT)
     }
-    let found = if planned != none { planned.copy() } else { try resolve(f, level, x, y, z, facing, extending) }
-    let r = found else return false
-    // The places left, a `HashMap` of each pushed block's place to its state, in Java's order.
-    var left = JavaHashMap<BlockPos, u32>()
-    var states = List<u32>()
-    for p in r.to_push {
-        let s = try level.state(f, p.x, p.y, p.z)
-        states.push(s)
-        left.insert(p, s)
+    var push_pos: [BlockPos; 12] = [BlockPos { x: 0, y: 0, z: 0 }; 12]
+    var states: [u32; 12] = [0u32; 12]
+    var push_len: usize = 0
+    var to_destroy = List<BlockPos>()
+    var straight = true
+    let push_dir = if extending { facing } else { opposite(facing) }
+    var have_states = false
+    match planned {
+        some(r) => {
+            push_len = r.to_push.len()
+            for idx in 0..push_len {
+                push_pos[idx] = r.to_push[idx]
+            }
+            to_destroy = r.to_destroy
+            straight = r.straight_line
+        },
+        none => {
+            var buf = ResolveBuf {
+                piston: BlockPos { x: x, y: y, z: z },
+                piston_pack: BlockPos { x: x, y: y, z: z }.pack(),
+                push: push_dir,
+            }
+            if not try resolve_into(f, level, mut buf, x, y, z, facing, extending, none) {
+                return false
+            }
+            push_len = buf.push_len
+            for idx in 0..push_len {
+                push_pos[idx] = buf.push_pos[idx]
+                states[idx] = buf.push_state[idx]
+            }
+            to_destroy = buf.to_destroy
+            straight = not buf.has_branches
+            have_states = true
+        },
     }
-    let dir = if extending { facing } else { opposite(facing) }
+    let destroy_len = to_destroy.len()
+    let ddx = step_x(push_dir)
+    let ddy = step_y(push_dir)
+    let ddz = step_z(push_dir)
+    // Straight-line extensions leave no emptied positions; straight-line pulls leave at most 1.
+    // Only branching moves need `JavaHashMap<BlockPos, u32>` for Java iteration order.
+    let use_left_map = not straight and push_len > 0
+    var left = JavaHashMap<BlockPos, u32>()
+    if not have_states or use_left_map {
+        for idx in 0..push_len {
+            let p = push_pos[idx]
+            let s = if have_states { states[idx] } else { try level.state(f, p.x, p.y, p.z) }
+            states[idx] = s
+            if use_left_map {
+                left.insert(p, s)
+            }
+        }
+    }
     var affected = List<u32>()
-    var i = r.to_destroy.len()
+    if destroy_len > 0 or not straight {
+        affected.reserve(destroy_len + if straight { 0usize } else { push_len })
+    }
+    var i = destroy_len
     while i > 0 {
         i -= 1
-        let p = r.to_destroy[i]
+        let p = to_destroy[i]
         let s = try level.state(f, p.x, p.y, p.z)
         // `dropResources(state, level, pos, blockEntity)`.
         let be = if f.has_block_entity(s) { level.block_entity_tag(p.x, p.y, p.z) } else { none }
@@ -671,68 +845,92 @@ fn move_blocks<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L,
         try post_at_block(f, mut level, "block_destroy", p.x, p.y, p.z, some(s))
         affected.push(s)
     }
-    let moving = try f.with_name(f.default_state(f.ids.moving_piston), "facing", direction_name(facing))
-    i = r.to_push.len()
-    while i > 0 {
-        i -= 1
-        let p = r.to_push[i]
-        let s = try level.state(f, p.x, p.y, p.z)
-        let to = BlockPos { x: p.x + step_x(dir), y: p.y + step_y(dir), z: p.z + step_z(dir) }
-        _ = left.remove(to)
-        _ = level.set_block_limited(to.x, to.y, to.z, moving, 324, UPDATE_LIMIT)
-        level.put_moving_piston(to.x, to.y, to.z, MovingPiston { moved: states[i], facing: facing, extending: extending, source: false })
-        if let done = mut receipt {
-            // Record the installed moving block, before neighbour updates.
-            // Settlement can still change its state or remove it entirely.
-            if let m = level.moving_piston(to.x, to.y, to.z) {
-                if not m.source and m.moved == states[i] and m.facing == facing and m.extending == extending {
-                    done.moved.push(p)
-                    done.destinations.push(to)
-                    done.states.push(i32.wrap(states[i]))
+    if push_len > 0 {
+        let moving_normal = moving_piston_state(f, facing, false)
+        i = push_len
+        while i > 0 {
+            i -= 1
+            let p = push_pos[i]
+            let s = if straight { states[i] } else { try level.state(f, p.x, p.y, p.z) }
+            let to = BlockPos { x: p.x + ddx, y: p.y + ddy, z: p.z + ddz }
+            if use_left_map {
+                _ = left.remove(to)
+            }
+            _ = level.set_block_limited(to.x, to.y, to.z, moving_normal, 324, UPDATE_LIMIT)
+            level.put_moving_piston(to.x, to.y, to.z, MovingPiston { moved: states[i], facing: facing, extending: extending, source: false })
+            if let done = mut receipt {
+                // Record the installed moving block, before neighbour updates.
+                // Settlement can still change its state or remove it entirely.
+                if let m = level.moving_piston(to.x, to.y, to.z) {
+                    if not m.source and m.moved == states[i] and m.facing == facing and m.extending == extending {
+                        done.moved.push(p)
+                        done.destinations.push(to)
+                        done.states.push(i32.wrap(states[i]))
+                    }
                 }
             }
+            if not straight {
+                affected.push(s)
+            }
         }
-        affected.push(s)
     }
     if extending {
-        let head = try typed(f, f.ids.piston_head, facing, sticky)
-        let head_moving = try typed(f, f.ids.moving_piston, facing, sticky)
-        _ = left.remove(BlockPos { x: hx, y: hy, z: hz })
+        let head = piston_head_state(f, facing, false, sticky)
+        let head_moving = moving_piston_state(f, facing, sticky)
+        if use_left_map {
+            _ = left.remove(BlockPos { x: hx, y: hy, z: hz })
+        }
         _ = level.set_block_limited(hx, hy, hz, head_moving, 324, UPDATE_LIMIT)
         level.put_moving_piston(hx, hy, hz, MovingPiston { moved: head, facing: facing, extending: true, source: true })
     }
-    var places = List<(BlockPos, u32)>()
-    for (p, s) in left {
-        places.push((p, s))
-    }
-    for (p, _) in places {
+    if use_left_map {
+        if not left.is_empty() {
+            var places = List<(BlockPos, u32)>()
+            places.reserve(left.len())
+            for (p, s) in left {
+                places.push((p, s))
+            }
+            for (p, _) in places {
+                _ = level.set_block_limited(p.x, p.y, p.z, f.ids.air_state, 82, UPDATE_LIMIT)
+            }
+            for (p, s) in places {
+                level.indirect_shapes(s, p.x, p.y, p.z, 2)
+                level.neighbour_shapes(f.ids.air_state, p.x, p.y, p.z, 2)
+                level.indirect_shapes(f.ids.air_state, p.x, p.y, p.z, 2)
+            }
+        }
+    } else if not extending and push_len > 0 {
+        let p = push_pos[0]
+        let s = states[0]
         _ = level.set_block_limited(p.x, p.y, p.z, f.ids.air_state, 82, UPDATE_LIMIT)
-    }
-    for (p, s) in places {
         level.indirect_shapes(s, p.x, p.y, p.z, 2)
         level.neighbour_shapes(f.ids.air_state, p.x, p.y, p.z, 2)
         level.indirect_shapes(f.ids.air_state, p.x, p.y, p.z, 2)
     }
     // The blocks around each told with one orientation, which `initialOrientation` draws here
     // where the world has `redstone_experiments`, facing the way they're pushed (CAL-704).
-    let o = level.initial_orientation(some(r.push), none)
+    let o = level.initial_orientation(some(push_dir), none)
     var n: usize = 0
-    i = r.to_destroy.len()
+    i = destroy_len
     while i > 0 {
         i -= 1
         let s = affected[n]
         n += 1
-        let p = r.to_destroy[i]
+        let p = to_destroy[i]
         level.after_removal_of(s, p.x, p.y, p.z, false)
         level.indirect_shapes(s, p.x, p.y, p.z, 2)
         level.update_neighbours_with(p.x, p.y, p.z, f.block(s), o, none)
     }
-    i = r.to_push.len()
+    i = push_len
     while i > 0 {
         i -= 1
-        let p = r.to_push[i]
-        level.update_neighbours_with(p.x, p.y, p.z, f.block(affected[n]), o, none)
-        n += 1
+        let p = push_pos[i]
+        let st = if straight { states[i] } else {
+            let v = affected[n]
+            n += 1
+            v
+        }
+        level.update_neighbours_with(p.x, p.y, p.z, f.block(st), o, none)
     }
     if extending {
         level.update_neighbours_with(hx, hy, hz, f.ids.piston_head, o, none)
@@ -748,6 +946,168 @@ struct Moves {
     pulled_head: BlockPos? = none
     to_push: List<BlockPos>
     to_destroy: List<BlockPos>
+    straight_line: bool = false
+}
+
+// Zero-allocation stack state for `PistonStructureResolver` (at most `MAX_PUSH = 12` pushed blocks).
+struct ResolveBuf {
+    piston: BlockPos
+    piston_pack: i64
+    push: i32
+    has_pulled_head: bool = false
+    pulled_head_pack: i64 = 0i64
+    push_pos: [BlockPos; 12] = [BlockPos { x: 0, y: 0, z: 0 }; 12]
+    push_pack: [i64; 12] = [0i64; 12]
+    push_state: [u32; 12] = [0u32; 12]
+    push_len: usize = 0
+    min_x: i32 = i32.MAX
+    max_x: i32 = i32.MIN
+    min_y: i32 = i32.MAX
+    max_y: i32 = i32.MIN
+    min_z: i32 = i32.MAX
+    max_z: i32 = i32.MIN
+    branched: u32 = 0u32
+    has_branches: bool = false
+    track_destroy: bool = true
+    to_destroy: List<BlockPos> = List<BlockPos>()
+}
+
+impl ResolveBuf {
+    fn index_of_pack(self, pk: i64) -> i32 {
+        for i in 0..self.push_len {
+            if self.push_pack[i] == pk {
+                return i32.wrap(i)
+            }
+        }
+        return -1
+    }
+
+    fn contains_pos(self, x: i32, y: i32, z: i32, pk: i64) -> bool {
+        if self.push_len == 0 or x < self.min_x or x > self.max_x or y < self.min_y or y > self.max_y or z < self.min_z or z > self.max_z {
+            return false
+        }
+        return self.index_of_pack(pk) >= 0
+    }
+
+    fn push_block(mut self, pos: BlockPos, pk: i64, st: u32) {
+        let idx = self.push_len
+        self.push_pos[idx] = pos
+        self.push_pack[idx] = pk
+        self.push_state[idx] = st
+        self.push_len = idx + 1
+        if pos.x < self.min_x { self.min_x = pos.x }
+        if pos.x > self.max_x { self.max_x = pos.x }
+        if pos.y < self.min_y { self.min_y = pos.y }
+        if pos.y > self.max_y { self.max_y = pos.y }
+        if pos.z < self.min_z { self.min_z = pos.z }
+        if pos.z > self.max_z { self.max_z = pos.z }
+    }
+}
+
+// Zero-allocation extend feasibility check for `check_if_extend`: handles air, popped, blocked,
+// straight lines, and sticky structures entirely on the stack without allocating `Moves`.
+fn can_resolve_extend<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32, z: i32, facing: i32) -> bool ! Thrown {
+    let dx = step_x(facing)
+    let dy = step_y(facing)
+    let dz = step_z(facing)
+    var cx = x + dx
+    var cy = y + dy
+    var cz = z + dz
+    var state = try level.state(f, cx, cy, cz)
+    if not level.in_height(cy) or not level.in_border(cx, cz) {
+        return f.push_reaction(f.block(state)) == POPPED
+    }
+    if f.is_air(state) {
+        return true
+    }
+    if (facing == DOWN and not level.in_height(cy - 1)) or (facing == UP and not level.in_height(cy + 1)) {
+        return f.push_reaction(f.block(state)) == POPPED
+    }
+    let first_push = push_of_non_air(f, state)
+    if first_push == IMMOVEABLE {
+        return f.push_reaction(f.block(state)) == POPPED
+    }
+    if first_push == POPPED {
+        return true
+    }
+    if is_sticky(f, state) {
+        let p = BlockPos { x: x, y: y, z: z }
+        var buf = ResolveBuf { piston: p, piston_pack: p.pack(), push: facing, track_destroy: false }
+        return try resolve_into_line(f, level, mut buf, BlockPos { x: cx, y: cy, z: cz }, state, facing)
+    }
+    var count: usize = 1
+    loop {
+        cx += dx
+        cy += dy
+        cz += dz
+        state = try level.state(f, cx, cy, cz)
+        if f.is_air(state) {
+            return true
+        }
+        if (dy != 0 and not level.in_height(cy)) or not level.in_border(cx, cz) {
+            return false
+        }
+        if (facing == DOWN and not level.in_height(cy - 1)) or (facing == UP and not level.in_height(cy + 1)) {
+            return false
+        }
+        let kind = push_of_non_air(f, state)
+        if kind == IMMOVEABLE {
+            return false
+        }
+        if kind == POPPED {
+            return true
+        }
+        if count >= MAX_PUSH {
+            return false
+        }
+        if is_sticky(f, state) {
+            let p = BlockPos { x: x, y: y, z: z }
+            var buf = ResolveBuf { piston: p, piston_pack: p.pack(), push: facing, track_destroy: false }
+            return try resolve_into(f, level, mut buf, x, y, z, facing, true, none)
+        }
+        count += 1
+    }
+}
+
+fn resolve_into_line<L: BlockAccess + BlockLevel>(f: Facts, level: L, buf: mut ResolveBuf, start: BlockPos, state: u32, push: i32) -> bool ! Thrown {
+    if not try add_line(f, level, mut buf, start, state, push, true) {
+        return false
+    }
+    var i: usize = 0
+    while i < buf.push_len {
+        let bit = 1u32 << u32.wrap(i)
+        if (buf.branched & bit) == 0u32 {
+            let st = buf.push_state[i]
+            if is_sticky(f, st) {
+                let pos = buf.push_pos[i]
+                if not try add_branches(f, level, mut buf, pos, st) {
+                    return false
+                }
+                buf.branched = buf.branched | bit
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn resolve_into<L: BlockAccess + BlockLevel>(f: Facts, level: L, buf: mut ResolveBuf, x: i32, y: i32, z: i32, facing: i32, extending: bool, pulled_head: BlockPos?) -> bool ! Thrown {
+    let push = if extending { facing } else { opposite(facing) }
+    let reach = if extending { 1 } else { 2 }
+    let start = BlockPos { x: x + reach * step_x(facing), y: y + reach * step_y(facing), z: z + reach * step_z(facing) }
+    let state = try level.state(f, start.x, start.y, start.z)
+    if not is_pushable(f, level, state, start.x, start.y, start.z, push, false, facing) {
+        if extending and f.push_reaction(f.block(state)) == POPPED {
+            if buf.track_destroy {
+                buf.to_destroy.push(start)
+            }
+            return true
+        }
+        return false
+    }
+    buf.has_pulled_head = pulled_head != none
+    buf.pulled_head_pack = if let h = pulled_head { h.pack() } else { 0i64 }
+    return try resolve_into_line(f, level, mut buf, start, state, push)
 }
 
 // `resolve`: what the piston at x, y, z facing `facing` moves, out if `extending`, from the block
@@ -756,34 +1116,35 @@ struct Moves {
 // each sticky block in it brings along.
 fn resolve<L: BlockAccess + BlockLevel>(f: Facts, level: L, x: i32, y: i32, z: i32, facing: i32, extending: bool, pulled_head: BlockPos? = none) -> Moves? ! Thrown {
     let push = if extending { facing } else { opposite(facing) }
-    let reach = if extending { 1 } else { 2 }
-    let start = BlockPos { x: x + reach * step_x(facing), y: y + reach * step_y(facing), z: z + reach * step_z(facing) }
-    var r = Moves { piston: BlockPos { x: x, y: y, z: z }, push: push, pulled_head: pulled_head, to_push: List<BlockPos>(), to_destroy: List<BlockPos>() }
-    let state = try level.state(f, start.x, start.y, start.z)
-    if not is_pushable(f, level, state, start.x, start.y, start.z, push, false, facing) {
-        if extending and f.push_reaction(f.block(state)) == POPPED {
-            r.to_destroy.push(start)
-            return some(r)
-        }
+    let piston_pos = BlockPos { x: x, y: y, z: z }
+    var buf = ResolveBuf {
+        piston: piston_pos,
+        piston_pack: piston_pos.pack(),
+        push: push,
+    }
+    if not try resolve_into(f, level, mut buf, x, y, z, facing, extending, pulled_head) {
         return none
     }
-    if not try add_line(f, level, mut r, start, push) {
-        return none
-    }
-    var i: usize = 0
-    while i < r.to_push.len() {
-        let p = r.to_push[i]
-        if is_sticky(f, try level.state(f, p.x, p.y, p.z)) and not try add_branches(f, level, mut r, p) {
-            return none
+    var to_push = List<BlockPos>()
+    if buf.push_len > 0 {
+        to_push.reserve(buf.push_len)
+        for k in 0..buf.push_len {
+            to_push.push(buf.push_pos[k])
         }
-        i += 1
     }
-    return some(r)
+    return some(Moves {
+        piston: piston_pos,
+        push: push,
+        pulled_head: pulled_head,
+        to_push: to_push,
+        to_destroy: buf.to_destroy,
+        straight_line: not buf.has_branches,
+    })
 }
 
-fn move_state<L: BlockAccess>(f: Facts, level: L, r: Moves, pos: BlockPos) -> u32 ! Thrown {
-    if let head = r.pulled_head {
-        if same(head, pos) { return f.ids.air_state }
+fn move_state<L: BlockAccess>(f: Facts, level: L, r: ResolveBuf, pos: BlockPos, pk: i64) -> u32 ! Thrown {
+    if r.has_pulled_head and pk == r.pulled_head_pack {
+        return f.ids.air_state
     }
     return try level.state(f, pos.x, pos.y, pos.z)
 }
@@ -793,108 +1154,224 @@ fn move_state<L: BlockAccess>(f: Facts, level: L, r: Moves, pos: BlockPos) -> u3
 // blocks behind it each sticky block pulls along, then those in front it pushes, up to the first
 // air, or a block that pops, broken. Where the line runs into blocks pushed already, those are
 // put after it, and the sticky blocks up to there bring theirs. Whether the piston can still move.
-fn add_line<L: BlockAccess + BlockLevel>(f: Facts, level: L, r: mut Moves, origin: BlockPos, d: i32) -> bool ! Thrown {
-    var state = try move_state(f, level, r, origin)
+fn add_line<L: BlockAccess + BlockLevel>(f: Facts, level: L, r: mut ResolveBuf, origin: BlockPos, initial_state: u32, d: i32, already_pushable: bool) -> bool ! Thrown {
+    let origin_pk = origin.pack()
+    var state = if already_pushable and r.has_pulled_head and origin_pk == r.pulled_head_pack { f.ids.air_state } else { initial_state }
     if f.is_air(state) {
         return true
     }
-    if not is_pushable(f, level, state, origin.x, origin.y, origin.z, r.push, false, d) {
+    if not already_pushable and not is_pushable(f, level, state, origin.x, origin.y, origin.z, r.push, false, d) {
         return true
     }
-    if same(origin, r.piston) or index_of(r.to_push, origin) >= 0 {
+    if origin_pk == r.piston_pack or r.contains_pos(origin.x, origin.y, origin.z, origin_pk) {
         return true
     }
-    var count = 1
-    if usize.wrap(count) + r.to_push.len() > MAX_PUSH {
-        return false
+    let prev_len = r.push_len
+    let pmin_x = r.min_x
+    let pmax_x = r.max_x
+    let pmin_y = r.min_y
+    let pmax_y = r.max_y
+    let pmin_z = r.min_z
+    let pmax_z = r.max_z
+    if prev_len > 0 {
+        r.has_branches = true
     }
-    let back = opposite(r.push)
-    while is_sticky(f, state) {
-        let behind = offset(origin, back, count)
-        let before = state
-        state = try move_state(f, level, r, behind)
-        if f.is_air(state) or not stick_together(f, before, state) or not is_pushable(f, level, state, behind.x, behind.y, behind.z, r.push, false, back) or same(behind, r.piston) {
-            break
-        }
-        count += 1
-        if usize.wrap(count) + r.to_push.len() > MAX_PUSH {
+    var added: i32 = 0
+    if not is_sticky(f, state) {
+        if prev_len >= MAX_PUSH {
             return false
         }
-    }
-    var added = 0
-    var j = count - 1
-    while j >= 0 {
-        r.to_push.push(offset(origin, back, j))
-        added += 1
-        j -= 1
-    }
-    var k = 1
-    loop {
-        let next = offset(origin, r.push, k)
-        let collision = index_of(r.to_push, next)
-        if collision > -1 {
-            reorder(mut r.to_push, added, collision)
-            var l = 0
-            while l <= collision + added {
-                let p = r.to_push[usize.wrap(l)]
-                if is_sticky(f, try level.state(f, p.x, p.y, p.z)) and not try add_branches(f, level, mut r, p) {
-                    return false
-                }
-                l += 1
-            }
-            return true
+        r.push_block(origin, origin_pk, state)
+        added = 1
+    } else {
+        var back_pos: [BlockPos; 12] = [BlockPos { x: 0, y: 0, z: 0 }; 12]
+        var back_pack: [i64; 12] = [0i64; 12]
+        var back_state: [u32; 12] = [0u32; 12]
+        back_pos[0] = origin
+        back_pack[0] = origin_pk
+        back_state[0] = state
+        var count: usize = 1
+        if count + prev_len > MAX_PUSH {
+            return false
         }
-        state = try move_state(f, level, r, next)
+        let back = opposite(r.push)
+        let bdx = step_x(back)
+        let bdy = step_y(back)
+        let bdz = step_z(back)
+        var bx = origin.x
+        var by = origin.y
+        var bz = origin.z
+        while is_sticky(f, state) {
+            let sticky_blk = f.block(state)
+            bx += bdx
+            by += bdy
+            bz += bdz
+            let behind = BlockPos { x: bx, y: by, z: bz }
+            let behind_pk = behind.pack()
+            state = try move_state(f, level, r, behind, behind_pk)
+            if f.is_air(state) or not stick_with_sticky(f, sticky_blk, state) or not is_pushable(f, level, state, bx, by, bz, r.push, false, back) or behind_pk == r.piston_pack {
+                break
+            }
+            if count + prev_len >= MAX_PUSH {
+                return false
+            }
+            back_pos[count] = behind
+            back_pack[count] = behind_pk
+            back_state[count] = state
+            count += 1
+        }
+        var j = count
+        while j > 0 {
+            j -= 1
+            r.push_block(back_pos[j], back_pack[j], back_state[j])
+            added += 1
+        }
+    }
+    let fdx = step_x(r.push)
+    let fdy = step_y(r.push)
+    let fdz = step_z(r.push)
+    let has_pulled = r.has_pulled_head
+    let px = r.piston.x
+    let py = r.piston.y
+    let pz = r.piston.z
+    var fx = origin.x
+    var fy = origin.y
+    var fz = origin.z
+    var last_push_pull = u32.MAX
+    loop {
+        fx += fdx
+        fy += fdy
+        fz += fdz
+        var next_pk = 0i64
+        var have_pk = false
+        if prev_len > 0 and fx >= pmin_x and fx <= pmax_x and fy >= pmin_y and fy <= pmax_y and fz >= pmin_z and fz <= pmax_z {
+            next_pk = BlockPos { x: fx, y: fy, z: fz }.pack()
+            have_pk = true
+            let collision = r.index_of_pack(next_pk)
+            if collision > -1 {
+                reorder_buf(mut r, added, collision)
+                var l = 0
+                while l <= collision + added {
+                    let lu = usize.wrap(l)
+                    let bit = 1u32 << u32.wrap(lu)
+                    if (r.branched & bit) == 0u32 {
+                        let st = r.push_state[lu]
+                        if is_sticky(f, st) {
+                            let pos = r.push_pos[lu]
+                            if not try add_branches(f, level, mut r, pos, st) {
+                                return false
+                            }
+                            r.branched = r.branched | bit
+                        }
+                    }
+                    l += 1
+                }
+                return true
+            }
+        }
+        if has_pulled {
+            if not have_pk {
+                next_pk = BlockPos { x: fx, y: fy, z: fz }.pack()
+                have_pk = true
+            }
+            state = if next_pk == r.pulled_head_pack { f.ids.air_state } else { try level.state(f, fx, fy, fz) }
+        } else {
+            state = try level.state(f, fx, fy, fz)
+        }
         if f.is_air(state) {
             return true
         }
-        if not is_pushable(f, level, state, next.x, next.y, next.z, r.push, true, r.push) or same(next, r.piston) {
+        if (fx == px and fy == py and fz == pz) or (fdy != 0 and not level.in_height(fy)) or not level.in_border(fx, fz) {
             return false
         }
-        if f.push_reaction(f.block(state)) == POPPED {
-            r.to_destroy.push(next)
-            return true
-        }
-        if r.to_push.len() >= MAX_PUSH {
+        if (r.push == DOWN and not level.in_height(fy - 1)) or (r.push == UP and not level.in_height(fy + 1)) {
             return false
         }
-        r.to_push.push(next)
+        if state != last_push_pull {
+            let kind = push_of_non_air(f, state)
+            if kind == IMMOVEABLE {
+                return false
+            }
+            if kind == POPPED {
+                if r.track_destroy {
+                    r.to_destroy.push(BlockPos { x: fx, y: fy, z: fz })
+                }
+                return true
+            }
+            if kind == PUSH_PULL {
+                last_push_pull = state
+            }
+        }
+        if r.push_len >= MAX_PUSH {
+            return false
+        }
+        if not have_pk {
+            next_pk = BlockPos { x: fx, y: fy, z: fz }.pack()
+        }
+        r.push_block(BlockPos { x: fx, y: fy, z: fz }, next_pk, state)
         added += 1
-        k += 1
     }
 }
 
 // `reorderListAtCollision`: the blocks pushed, the last `added` of them put just before the one
 // at `collision`, which the line they're in runs into.
-fn reorder(to_push: mut List<BlockPos>, added: i32, collision: i32) {
-    let size = i32.wrap(to_push.len())
-    var out = List<BlockPos>()
-    for i in 0..collision {
-        out.push(to_push[usize.wrap(i)])
+fn reorder_buf(r: mut ResolveBuf, added: i32, collision: i32) {
+    let size = r.push_len
+    let add_u = usize.wrap(added)
+    let col_u = usize.wrap(collision)
+    let tail_start = size - add_u
+    var tmp_pos: [BlockPos; 12] = [BlockPos { x: 0, y: 0, z: 0 }; 12]
+    var tmp_pack: [i64; 12] = [0i64; 12]
+    var tmp_state: [u32; 12] = [0u32; 12]
+    var new_branched = 0u32
+    var out: usize = 0
+    for i in 0..col_u {
+        tmp_pos[out] = r.push_pos[i]
+        tmp_pack[out] = r.push_pack[i]
+        tmp_state[out] = r.push_state[i]
+        if (r.branched & (1u32 << u32.wrap(i))) != 0u32 {
+            new_branched = new_branched | (1u32 << u32.wrap(out))
+        }
+        out += 1
     }
-    for i in size - added..size {
-        out.push(to_push[usize.wrap(i)])
+    for i in tail_start..size {
+        tmp_pos[out] = r.push_pos[i]
+        tmp_pack[out] = r.push_pack[i]
+        tmp_state[out] = r.push_state[i]
+        if (r.branched & (1u32 << u32.wrap(i))) != 0u32 {
+            new_branched = new_branched | (1u32 << u32.wrap(out))
+        }
+        out += 1
     }
-    for i in collision..size - added {
-        out.push(to_push[usize.wrap(i)])
+    for i in col_u..tail_start {
+        tmp_pos[out] = r.push_pos[i]
+        tmp_pack[out] = r.push_pack[i]
+        tmp_state[out] = r.push_state[i]
+        if (r.branched & (1u32 << u32.wrap(i))) != 0u32 {
+            new_branched = new_branched | (1u32 << u32.wrap(out))
+        }
+        out += 1
     }
-    to_push.clear()
-    for p in out {
-        to_push.push(p)
+    for i in 0..size {
+        r.push_pos[i] = tmp_pos[i]
+        r.push_pack[i] = tmp_pack[i]
+        r.push_state[i] = tmp_state[i]
     }
+    r.branched = new_branched
 }
 
 // `addBranchingBlocks`: the line from each block beside the sticky block at `from`, but those in
 // line with the push, that sticks to it. Whether the piston can still move.
-fn add_branches<L: BlockAccess + BlockLevel>(f: Facts, level: L, r: mut Moves, from: BlockPos) -> bool ! Thrown {
-    let state = try level.state(f, from.x, from.y, from.z)
+fn add_branches<L: BlockAccess + BlockLevel>(f: Facts, level: L, r: mut ResolveBuf, from: BlockPos, state: u32) -> bool ! Thrown {
+    let sticky_blk = f.block(state)
     for d in 0..6 {
         if d >> 1 == r.push >> 1 {
             continue
         }
-        let p = offset(from, d, 1)
-        let beside = try move_state(f, level, r, p)
-        if stick_together(f, beside, state) and not try add_line(f, level, mut r, p, d) {
+        let p = BlockPos { x: from.x + step_x(d), y: from.y + step_y(d), z: from.z + step_z(d) }
+        let pk = p.pack()
+        let beside = try move_state(f, level, r, p, pk)
+        if not f.is_air(beside) and stick_with_sticky(f, sticky_blk, beside) and not try add_line(f, level, mut r, p, beside, d, false) {
             return false
         }
     }
@@ -907,17 +1384,13 @@ fn is_sticky(f: Facts, state: u32) -> bool {
     return block == f.ids.slime_block or block == f.ids.honey_block
 }
 
-// `canStickToEachOther`: honey and slime don't stick together; else a sticky block sticks to any.
-fn stick_together(f: Facts, a: u32, b: u32) -> bool {
-    let first = f.block(a)
-    let second = f.block(b)
-    if first == f.ids.honey_block and second == f.ids.slime_block {
-        return false
+// `canStickToEachOther` when `sticky_blk` is already known to be slime or honey.
+fn stick_with_sticky(f: Facts, sticky_blk: u32, other: u32) -> bool {
+    let other_blk = f.block(other)
+    if sticky_blk == f.ids.honey_block {
+        return other_blk != f.ids.slime_block
     }
-    if first == f.ids.slime_block and second == f.ids.honey_block {
-        return false
-    }
-    return is_sticky(f, a) or is_sticky(f, b)
+    return other_blk != f.ids.honey_block
 }
 
 fn offset(p: BlockPos, d: i32, n: i32) -> BlockPos {
@@ -926,14 +1399,4 @@ fn offset(p: BlockPos, d: i32, n: i32) -> BlockPos {
 
 fn same(a: BlockPos, b: BlockPos) -> bool {
     return a.x == b.x and a.y == b.y and a.z == b.z
-}
-
-// `List.indexOf`: where `p` is first among `ps`, or -1.
-fn index_of(ps: List<BlockPos>, p: BlockPos) -> i32 {
-    for i in 0..ps.len() {
-        if same(ps[i], p) {
-            return i32.wrap(i)
-        }
-    }
-    return -1
 }

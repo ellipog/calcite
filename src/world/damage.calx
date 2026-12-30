@@ -144,14 +144,12 @@ impl DamageTypes {
     /// (CAL-675): as the world's registry has it where it was read, a tag it hasn't matching
     /// nothing; else as the bits or vanilla's members have it; none where it isn't known.
     pub fn in_tag(self, id: i32, name: String) -> bool? {
-        if self.named_tags.contains(name) {
-            return some(self.named_tags[name].contains(id))
+        if let members = self.named_tags.find(name) {
+            return some(members.contains(id))
         }
-        let names = damage_tag_names()
-        for i in 0..names.len() {
-            if name == "minecraft:{names[i]}" {
-                return some(self.is(id, 1u32 << u32.wrap(i)))
-            }
+        let bit = damage_tag_bit_full(name)
+        if bit != 0u32 {
+            return some(self.is(id, bit))
         }
         return if self.tags_read { some(false) } else { none }
     }
@@ -159,7 +157,11 @@ impl DamageTypes {
     /// The ID of the type named `name`, without `minecraft:`, -1 where there's none.
     /// `id` of a type's ID as text, `minecraft:` before it or not (D442).
     pub fn id_named(self, name: String) -> i32 {
-        let bare = if name.starts_with("minecraft:") { name[10..name.len()] } else { name.copy() }
+        let bare = name.trim_prefix("minecraft:")
+        let hint = vanilla_damage_id(bare)
+        if hint >= 0 and usize.wrap(hint) < self.names.len() and self.names[usize.wrap(hint)] == bare {
+            return hint
+        }
         for i in 0..self.names.len() {
             if self.names[i] == bare {
                 return i32.wrap(i)
@@ -169,9 +171,12 @@ impl DamageTypes {
     }
 
     pub fn id(self, name: str) -> i32 {
-        let wanted = String(name)
+        let hint = vanilla_damage_id_str(name)
+        if hint >= 0 and usize.wrap(hint) < self.names.len() and str_eq(self.names[usize.wrap(hint)], name) {
+            return hint
+        }
         for i in 0..self.names.len() {
-            if self.names[i] == wanted {
+            if str_eq(self.names[i], name) {
                 return i32.wrap(i)
             }
         }
@@ -180,6 +185,10 @@ impl DamageTypes {
 
     /// `id` of a name held as a `String` (CAL-402).
     pub fn id_of(self, name: String) -> i32 {
+        let hint = vanilla_damage_id(name)
+        if hint >= 0 and usize.wrap(hint) < self.names.len() and self.names[usize.wrap(hint)] == name {
+            return hint
+        }
         for i in 0..self.names.len() {
             if self.names[i] == name {
                 return i32.wrap(i)
@@ -271,16 +280,17 @@ impl DamageRules {
     /// Whether they keep a player from being hurt by the type `id`: the first of its tags
     /// `is_drowning`, `is_fall`, `is_fire` and `is_freezing` it's in decides.
     pub fn spare(self, types: DamageTypes, id: i32) -> bool {
-        if types.is(id, IS_DROWNING) {
+        let bits = types.tags_of(id)
+        if bits & IS_DROWNING != 0u32 {
             return not self.drowning
         }
-        if types.is(id, IS_FALL) {
+        if bits & IS_FALL != 0u32 {
             return not self.fall
         }
-        if types.is(id, IS_FIRE) {
+        if bits & IS_FIRE != 0u32 {
             return not self.fire
         }
-        return types.is(id, IS_FREEZING) and not self.freeze
+        return (bits & IS_FREEZING != 0u32) and not self.freeze
     }
 }
 
@@ -404,25 +414,27 @@ impl Damage {
 pub fn resists(resistant: Tag?, types: DamageTypes, kind: i32) -> bool {
     let found = resistant else return false
     let Tag.Compound(r) = found else return false
-    if not r.contains("types") or kind < 0 or usize.wrap(kind) >= types.names.len() {
+    if kind < 0 or usize.wrap(kind) >= types.names.len() {
         return false
     }
-    let name = types.names[usize.wrap(kind)].copy()
-    match r["types"] {
+    let val = r.find("types") else return false
+    match val {
         Tag.Str(s) => {
             if s.starts_with("#") {
-                let tag = s[1..].copy()
-                let ok(id) = Identifier.read_codec(tag) else return false
+                if s.starts_with("#minecraft:") and valid_path_range(s, 11, s.len()) {
+                    return types.in_tag(kind, s.trim_prefix("#")) ?? false
+                }
+                let ok(id) = Identifier.read_codec(s.trim_prefix("#")) else return false
                 return types.in_tag(kind, id.to_string()) ?? false
             }
-            let ok(id) = Identifier.read_codec(s) else return false
-            return id.is_named(name)
+            return id_str_matches(s, types.names[usize.wrap(kind)]) ?? false
         },
         Tag.List(l) => {
+            let idx = usize.wrap(kind)
             for each in l {
                 if let Tag.Str(s) = each {
-                    let ok(id) = Identifier.read_codec(s) else return false
-                    if id.is_named(name) {
+                    let matched = id_str_matches(s, types.names[idx]) else return false
+                    if matched {
                         return true
                     }
                 }
@@ -430,5 +442,244 @@ pub fn resists(resistant: Tag?, types: DamageTypes, kind: i32) -> bool {
             return false
         },
         _ => return false,
+    }
+}
+
+fn str_eq(a: String, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a.byte_at(i) != b.byte_at(i) {
+            return false
+        }
+    }
+    return true
+}
+
+fn valid_path_range(s: String, from: usize, to: usize) -> bool {
+    for i in from..to {
+        let c = s.byte_at(i)
+        let allowed = c == 95 or c == 45 or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 47 or c == 46
+        if not allowed {
+            return false
+        }
+    }
+    return true
+}
+
+fn valid_ns_range(s: String, from: usize, to: usize) -> bool {
+    if to - from == 2 and s.byte_at(from) == 46 and s.byte_at(from + 1) == 46 {
+        return false
+    }
+    for i in from..to {
+        let c = s.byte_at(i)
+        let allowed = c == 95 or c == 45 or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 46
+        if not allowed {
+            return false
+        }
+    }
+    return true
+}
+
+fn slice_eq_range(a: String, a_from: usize, b: String, b_from: usize, n: usize) -> bool {
+    for i in 0..n {
+        if a.byte_at(a_from + i) != b.byte_at(b_from + i) {
+            return false
+        }
+    }
+    return true
+}
+
+// Validates `s` as an `Identifier` and checks `id.is_named(name)` without allocations.
+// Returns `none` when `s` is not a valid resource location.
+fn id_str_matches(s: String, name: String) -> bool? {
+    var colon = s.len()
+    for i in 0..s.len() {
+        if s.byte_at(i) == 58u8 {
+            colon = i
+            break
+        }
+    }
+    let has_colon = colon < s.len()
+    let has_ns = has_colon and colon > 0
+    let path_start = if has_colon { colon + 1 } else { 0usize }
+    let path_len = s.len() - path_start
+    if has_ns {
+        if not valid_ns_range(s, 0, colon) {
+            return none
+        }
+    }
+    if not valid_path_range(s, path_start, s.len()) {
+        return none
+    }
+    let ns_is_mc = not has_ns or (colon == 9 and s.starts_with("minecraft"))
+    if has_ns {
+        if name.len() == colon + 1 + path_len and name.byte_at(colon) == 58u8 and slice_eq_range(name, 0, s, 0, colon) and slice_eq_range(name, colon + 1, s, path_start, path_len) {
+            return some(true)
+        }
+        if not ns_is_mc {
+            return some(false)
+        }
+    } else {
+        if name.len() == 10 + path_len and name.starts_with("minecraft:") and slice_eq_range(name, 10, s, path_start, path_len) {
+            return some(true)
+        }
+    }
+    if name.len() == path_len + 1 and name.byte_at(0) == 58u8 and slice_eq_range(name, 1, s, path_start, path_len) {
+        return some(true)
+    }
+    return some(name.len() == path_len and slice_eq_range(name, 0, s, path_start, path_len))
+}
+
+fn damage_tag_bit_full(name: String) -> u32 {
+    return match name {
+        "minecraft:bypasses_cooldown" => BYPASSES_COOLDOWN,
+        "minecraft:no_knockback" => NO_KNOCKBACK,
+        "minecraft:no_impact" => NO_IMPACT,
+        "minecraft:panic_causes" => PANIC_CAUSES,
+        "minecraft:is_fire" => IS_FIRE,
+        "minecraft:is_fall" => IS_FALL,
+        "minecraft:bypasses_invulnerability" => BYPASSES_INVULNERABILITY,
+        "minecraft:bypasses_armor" => BYPASSES_ARMOR,
+        "minecraft:no_anger" => NO_ANGER,
+        "minecraft:is_player_attack" => IS_PLAYER_ATTACK,
+        "minecraft:bypasses_effects" => BYPASSES_EFFECTS,
+        "minecraft:bypasses_enchantments" => BYPASSES_ENCHANTMENTS,
+        "minecraft:is_projectile" => IS_PROJECTILE,
+        "minecraft:is_explosion" => IS_EXPLOSION,
+        "minecraft:is_drowning" => IS_DROWNING,
+        "minecraft:is_freezing" => IS_FREEZING,
+        "minecraft:damages_helmet" => DAMAGES_HELMET,
+        "minecraft:always_most_significant_fall" => ALWAYS_MOST_SIGNIFICANT_FALL,
+        "minecraft:burn_from_stepping" => BURN_FROM_STEPPING,
+        "minecraft:ignites_armor_stands" => IGNITES_ARMOR_STANDS,
+        "minecraft:burns_armor_stands" => BURNS_ARMOR_STANDS,
+        "minecraft:can_break_armor_stand" => CAN_BREAK_ARMOR_STAND,
+        "minecraft:always_kills_armor_stands" => ALWAYS_KILLS_ARMOR_STANDS,
+        "minecraft:witch_resistant_to" => WITCH_RESISTANT_TO,
+        "minecraft:panic_environmental_causes" => PANIC_ENVIRONMENTAL_CAUSES,
+        "minecraft:bypasses_resistance" => BYPASSES_RESISTANCE,
+        "minecraft:always_triggers_silverfish" => ALWAYS_TRIGGERS_SILVERFISH,
+        "minecraft:no_wolf_retaliation" => NO_WOLF_RETALIATION,
+        "minecraft:bypasses_wolf_armor" => BYPASSES_WOLF_ARMOR,
+        "minecraft:bypasses_shield" => BYPASSES_SHIELD,
+        "minecraft:wither_immune_to" => WITHER_IMMUNE_TO,
+        "minecraft:sulfur_cube_with_block_immune_to" => SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO,
+        _ => 0u32,
+    }
+}
+
+fn vanilla_damage_id(name: String) -> i32 {
+    return match name {
+        "arrow" => 0,
+        "bad_respawn_point" => 1,
+        "cactus" => 2,
+        "campfire" => 3,
+        "cramming" => 4,
+        "dragon_breath" => 5,
+        "drown" => 6,
+        "dry_out" => 7,
+        "ender_pearl" => 8,
+        "explosion" => 9,
+        "fall" => 10,
+        "falling_anvil" => 11,
+        "falling_block" => 12,
+        "falling_stalactite" => 13,
+        "fireball" => 14,
+        "fireworks" => 15,
+        "fly_into_wall" => 16,
+        "freeze" => 17,
+        "generic" => 18,
+        "generic_kill" => 19,
+        "hot_floor" => 20,
+        "in_fire" => 21,
+        "in_wall" => 22,
+        "indirect_magic" => 23,
+        "lava" => 24,
+        "lightning_bolt" => 25,
+        "mace_smash" => 26,
+        "magic" => 27,
+        "mob_attack" => 28,
+        "mob_attack_no_aggro" => 29,
+        "mob_projectile" => 30,
+        "on_fire" => 31,
+        "out_of_world" => 32,
+        "outside_border" => 33,
+        "player_attack" => 34,
+        "player_explosion" => 35,
+        "sonic_boom" => 36,
+        "spear" => 37,
+        "spit" => 38,
+        "stalagmite" => 39,
+        "starve" => 40,
+        "sting" => 41,
+        "sulfur_cube_hot" => 42,
+        "sweet_berry_bush" => 43,
+        "thorns" => 44,
+        "thrown" => 45,
+        "trident" => 46,
+        "unattributed_fireball" => 47,
+        "wind_charge" => 48,
+        "wither" => 49,
+        "wither_skull" => 50,
+        _ => -1,
+    }
+}
+
+fn vanilla_damage_id_str(name: str) -> i32 {
+    return match name {
+        "arrow" => 0,
+        "bad_respawn_point" => 1,
+        "cactus" => 2,
+        "campfire" => 3,
+        "cramming" => 4,
+        "dragon_breath" => 5,
+        "drown" => 6,
+        "dry_out" => 7,
+        "ender_pearl" => 8,
+        "explosion" => 9,
+        "fall" => 10,
+        "falling_anvil" => 11,
+        "falling_block" => 12,
+        "falling_stalactite" => 13,
+        "fireball" => 14,
+        "fireworks" => 15,
+        "fly_into_wall" => 16,
+        "freeze" => 17,
+        "generic" => 18,
+        "generic_kill" => 19,
+        "hot_floor" => 20,
+        "in_fire" => 21,
+        "in_wall" => 22,
+        "indirect_magic" => 23,
+        "lava" => 24,
+        "lightning_bolt" => 25,
+        "mace_smash" => 26,
+        "magic" => 27,
+        "mob_attack" => 28,
+        "mob_attack_no_aggro" => 29,
+        "mob_projectile" => 30,
+        "on_fire" => 31,
+        "out_of_world" => 32,
+        "outside_border" => 33,
+        "player_attack" => 34,
+        "player_explosion" => 35,
+        "sonic_boom" => 36,
+        "spear" => 37,
+        "spit" => 38,
+        "stalagmite" => 39,
+        "starve" => 40,
+        "sting" => 41,
+        "sulfur_cube_hot" => 42,
+        "sweet_berry_bush" => 43,
+        "thorns" => 44,
+        "thrown" => 45,
+        "trident" => 46,
+        "unattributed_fireball" => 47,
+        "wind_charge" => 48,
+        "wither" => 49,
+        "wither_skull" => 50,
+        _ => -1,
     }
 }
