@@ -654,7 +654,7 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 496 | 1.118 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);

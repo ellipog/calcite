@@ -81,6 +81,8 @@ pub const OMEN_TRACKING_RANGE: i32 = 8
 pub const OMEN_UPDATE_INTERVAL: i32 = 3
 
 /// What a tracker sends the players that see its item, in the order it sends them.
+/// The packet of a new one also goes in `intercepts_tracked` in `src/server/network.calx`, or it can be
+/// framed past a plugin that intercepts it.
 pub enum Sent {
     /// `ClientboundSetEntityMotionPacket`.
     Motion(f64, f64, f64)
@@ -234,10 +236,6 @@ pub struct Tracker {
     pub section: (i32, i32, i32)
     /// Whether `lastSectionPos` changed in `ChunkMap.tick()` before `ChunkMap.sendEntityChanges()` (26.4, CAL-1525).
     pub section_changed: bool = false
-    /// O(1) membership mirror of `seen_by`.
-    pub seen_set: OpenHashSet<i32> = OpenHashSet<i32>()
-    /// Overflow bitset for connection slots >= 128.
-    seen_bits: List<u64> = List<u64>()
     // A visibility snapshot walks every tracker. Keep its position, viewer lists,
     // slot bits and row indices together, next to the ID and range.
     pub see_snap_x: f64 = 0.0
@@ -263,6 +261,10 @@ pub struct Tracker {
     pub see_ent_idx: usize = 0
     /// Connection slot if this tracker belongs to a player (`-1` for non-player entities).
     pub player_slot: i32 = -1
+    /// O(1) membership mirror of `seen_by`.
+    pub seen_set: OpenHashSet<i32> = OpenHashSet<i32>()
+    /// Overflow bitset for connection slots >= 128.
+    seen_bits: List<u64> = List<u64>()
     // What rode it at its last run, `lastPassengers`, and whether it rode anything then,
     // `wasRiding`, which has its next move sent whole (D708).
     passengers: List<i32> = List<i32>()
@@ -642,7 +644,7 @@ impl Tracker {
     /// and motion, not as last sent, and 0 data, `ClientboundAddEntityPacket(entity, data, pos)`,
     /// as a leash knot's is sent (CAL-179).
     pub fn add_entity_at(e: Body, item_type: i32, x: f64, y: f64, z: f64) -> List<u8> {
-        var w = Writer.new()
+        var w = Writer.with_capacity(64)
         let (most, least) = e.uuid
         w.i64(most)
         w.i64(least)
@@ -674,7 +676,7 @@ impl Tracker {
 
     /// `add_entity_at` with the data `data`, as a hanging entity's is the way it faces (CAL-354).
     pub fn add_entity_at_with(e: Body, item_type: i32, x: f64, y: f64, z: f64, data: i32) -> List<u8> {
-        var w = Writer.new()
+        var w = Writer.with_capacity(64)
         let (most, least) = e.uuid
         w.i64(most)
         w.i64(least)
@@ -692,7 +694,7 @@ impl Tracker {
 
     /// The same with the data `data`, as a projectile's is its owner's ID, or 0 (CAL-159).
     pub fn add_entity_with(self, e: Body, item_type: i32, data: i32) -> List<u8> {
-        var w = Writer.new()
+        var w = Writer.with_capacity(64)
         let (most, least) = e.uuid
         w.i64(most)
         w.i64(least)
@@ -759,7 +761,7 @@ impl Tracker {
         if due and vehicle != none {
             let y_rot = pack_degrees(y_rot_f)
             let x_rot = pack_degrees(x_rot_f)
-            if (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1 {
+            if y_rot != self.sent_y_rot or x_rot != self.sent_x_rot {
                 out.push(Sent.Rot(y_rot, x_rot, on_ground))
                 self.sent_y_rot = y_rot
                 self.sent_x_rot = x_rot
@@ -775,7 +777,7 @@ impl Tracker {
         } else if due {
             let y_rot = pack_degrees(y_rot_f)
             let x_rot = pack_degrees(x_rot_f)
-            let turned = self.arrow or (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1
+            let turned = self.arrow or y_rot != self.sent_y_rot or x_rot != self.sent_x_rot
             self.teleport_delay += 1
             let has_path = self.finish_path(x, y, z)
             let dx = x - self.base_x
@@ -783,11 +785,6 @@ impl Tracker {
             let dz = z - self.base_z
             let changed = dx * dx + dy * dy + dz * dz >= f64(7.6293945e-6f32)
             let send_position = self.arrow or changed or self.tick_count % 60 == 0
-            let mx = vx - self.sent_vx
-            let my = vy - self.sent_vy
-            let mz = vz - self.sent_vz
-            let diff = mx * mx + my * my + mz * mz
-            let still = vx * vx + vy * vy + vz * vz == 0.0
             var moved: Sent? = none
             var has_position = false
             var has_rotation = false
@@ -842,11 +839,17 @@ impl Tracker {
             if sent_head_in_sync and self.living {
                 self.sent_head = pack_degrees(head_rot)
             }
-            if (self.deltas or fall_flying) and (diff > 1.0e-7 or (diff > 0.0 and still)) {
-                self.sent_vx = vx
-                self.sent_vy = vy
-                self.sent_vz = vz
-                out.push(Sent.Motion(vx, vy, vz))
+            if self.deltas or fall_flying {
+                let mx = vx - self.sent_vx
+                let my = vy - self.sent_vy
+                let mz = vz - self.sent_vz
+                let diff = mx * mx + my * my + mz * mz
+                if diff > 1.0e-7 or (diff > 0.0 and vx * vx + vy * vy + vz * vz == 0.0) {
+                    self.sent_vx = vx
+                    self.sent_vy = vy
+                    self.sent_vz = vz
+                    out.push(Sent.Motion(vx, vy, vz))
+                }
             }
             if let m = moved {
                 out.push(m)
@@ -862,7 +865,9 @@ impl Tracker {
                 self.sent_x_rot = x_rot
             }
             self.was_riding = false
-            self.send_head(y_head_rot, mut out)
+            if not (sent_head_in_sync and self.living) {
+                self.send_head(y_head_rot, mut out)
+            }
         }
         self.tick_count += 1
     }
@@ -945,7 +950,7 @@ impl Tracker {
         if (e.needs_sync or due or dirty) and e.vehicle != none {
             let y_rot = pack_degrees(e.y_rot)
             let x_rot = pack_degrees(e.x_rot)
-            if (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1 {
+            if y_rot != self.sent_y_rot or x_rot != self.sent_x_rot {
                 self.sent_y_rot = y_rot
                 self.sent_x_rot = x_rot
             }
@@ -960,18 +965,13 @@ impl Tracker {
         } else if e.needs_sync or due or dirty {
             let y_rot = pack_degrees(e.y_rot)
             let x_rot = pack_degrees(e.x_rot)
-            let turned = (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1
+            let turned = y_rot != self.sent_y_rot or x_rot != self.sent_x_rot
             self.teleport_delay += 1
             let dx = e.x - self.base_x
             let dy = e.y - self.base_y
             let dz = e.z - self.base_z
             let changed = dx * dx + dy * dy + dz * dz >= f64(7.6293945e-6f32)
             let send_position = changed or self.tick_count % 60 == 0
-            let mx = e.vx - self.sent_vx
-            let my = e.vy - self.sent_vy
-            let mz = e.vz - self.sent_vz
-            let diff = mx * mx + my * my + mz * mz
-            let still = e.vx * e.vx + e.vy * e.vy + e.vz * e.vz == 0.0
             var has_position = false
             var has_rotation = false
             if e.precise or self.teleport_delay > 400 or self.was_riding or self.was_on_ground != e.on_ground {
@@ -991,10 +991,16 @@ impl Tracker {
             } else if turned {
                 has_rotation = true
             }
-            if (self.deltas or e.needs_sync or e.fall_flying) and (diff > 1.0e-7 or (diff > 0.0 and still)) {
-                self.sent_vx = e.vx
-                self.sent_vy = e.vy
-                self.sent_vz = e.vz
+            if self.deltas or e.needs_sync or e.fall_flying {
+                let mx = e.vx - self.sent_vx
+                let my = e.vy - self.sent_vy
+                let mz = e.vz - self.sent_vz
+                let diff = mx * mx + my * my + mz * mz
+                if diff > 1.0e-7 or (diff > 0.0 and e.vx * e.vx + e.vy * e.vy + e.vz * e.vz == 0.0) {
+                    self.sent_vx = e.vx
+                    self.sent_vy = e.vy
+                    self.sent_vz = e.vz
+                }
             }
             has_dirty = true
             if has_position {
@@ -1027,7 +1033,7 @@ impl Tracker {
             self.run(mut e, dirty, Changed {}, 0.0f32, mut out)
             return false
         }
-        if e.passengers != self.passengers {
+        if (not e.passengers.is_empty() or not self.passengers.is_empty()) and e.passengers != self.passengers {
             out.push(Sent.Passengers(e.passengers.copy()))
             self.passengers = e.passengers.copy()
         }
@@ -1040,7 +1046,7 @@ impl Tracker {
         if e.needs_sync or due or dirty {
             let y_rot = pack_degrees(e.y_rot)
             let x_rot = pack_degrees(e.x_rot)
-            let turned = (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1
+            let turned = y_rot != self.sent_y_rot or x_rot != self.sent_x_rot
             self.send_dirty(dirty, Changed {}, mut out)
             if steps.is_empty() {
                 let (mx, my, mz) = (e.vx - self.sent_vx, e.vy - self.sent_vy, e.vz - self.sent_vz)
@@ -1119,7 +1125,7 @@ impl Tracker {
             // from where it is, and its values; its path forgotten (D708).
             let y_rot = pack_degrees(e.y_rot)
             let x_rot = pack_degrees(e.x_rot)
-            if (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1 {
+            if y_rot != self.sent_y_rot or x_rot != self.sent_x_rot {
                 out.push(Sent.Rot(y_rot, x_rot, e.on_ground))
                 self.sent_y_rot = y_rot
                 self.sent_x_rot = x_rot
@@ -1136,7 +1142,7 @@ impl Tracker {
         } else if e.needs_sync or due or dirty {
             let y_rot = pack_degrees(e.y_rot)
             let x_rot = pack_degrees(e.x_rot)
-            let turned = self.arrow or (i32(y_rot) - i32(self.sent_y_rot)).abs() >= 1 or (i32(x_rot) - i32(self.sent_x_rot)).abs() >= 1
+            let turned = self.arrow or y_rot != self.sent_y_rot or x_rot != self.sent_x_rot
             self.teleport_delay += 1
             let has_path = self.finish_path(e.x, e.y, e.z)
             let dx = e.x - self.base_x
@@ -1144,13 +1150,6 @@ impl Tracker {
             let dz = e.z - self.base_z
             let changed = dx * dx + dy * dy + dz * dz >= f64(7.6293945e-6f32)
             let send_position = self.arrow or changed or self.tick_count % 60 == 0
-            // The motion, `trackDelta`'s, where it's to be synced or while it glides (CAL-187),
-            // where it changed by more than 1.0E-7, or to none.
-            let mx = e.vx - self.sent_vx
-            let my = e.vy - self.sent_vy
-            let mz = e.vz - self.sent_vz
-            let diff = mx * mx + my * my + mz * mz
-            let still = e.vx * e.vx + e.vy * e.vy + e.vz * e.vz == 0.0
             // `createMovePacket` comes first, though the motion's sent before what it makes.
             var moved: Sent? = none
             var has_position = false
@@ -1180,11 +1179,13 @@ impl Tracker {
                 }
                 has_position = true
             } else if send_position {
-                let xa = round(e.x * 4096.0) - round(self.base_x * 4096.0)
+                let rx = round(e.x * 4096.0)
+                let rz = round(e.z * 4096.0)
+                let xa = rx - round(self.base_x * 4096.0)
                 let ya = round(e.y * 4096.0) - round(self.base_y * 4096.0)
-                let za = round(e.z * 4096.0) - round(self.base_z * 4096.0)
+                let za = rz - round(self.base_z * 4096.0)
                 let big = xa < -32768 or xa > 32767 or ya < -32768 or ya > 32767 or za < -32768 or za > 32767
-                if big or (self.item and full_precision(e, xa, za)) {
+                if big or (self.item and full_precision(e, xa, za, rx, rz)) {
                     moved = some(Sent.Sync(e.x, e.y, e.z, e.y_rot, e.x_rot, head_rot, e.on_ground))
                     has_rotation = true
                     sent_head_in_sync = true
@@ -1203,11 +1204,19 @@ impl Tracker {
             if sent_head_in_sync and (self.living or self.head != none) {
                 self.sent_head = pack_degrees(head_rot)
             }
-            if (self.deltas or e.needs_sync or e.fall_flying) and (diff > 1.0e-7 or (diff > 0.0 and still)) {
-                self.sent_vx = e.vx
-                self.sent_vy = e.vy
-                self.sent_vz = e.vz
-                out.push(Sent.Motion(e.vx, e.vy, e.vz))
+            // The motion, `trackDelta`'s, where it's to be synced or while it glides (CAL-187),
+            // where it changed by more than 1.0E-7, or to none.
+            if self.deltas or e.needs_sync or e.fall_flying {
+                let mx = e.vx - self.sent_vx
+                let my = e.vy - self.sent_vy
+                let mz = e.vz - self.sent_vz
+                let diff = mx * mx + my * my + mz * mz
+                if diff > 1.0e-7 or (diff > 0.0 and e.vx * e.vx + e.vy * e.vy + e.vz * e.vz == 0.0) {
+                    self.sent_vx = e.vx
+                    self.sent_vy = e.vy
+                    self.sent_vz = e.vz
+                    out.push(Sent.Motion(e.vx, e.vy, e.vz))
+                }
             }
             if let m = moved {
                 out.push(m)
@@ -1223,7 +1232,9 @@ impl Tracker {
                 self.sent_x_rot = x_rot
             }
             self.was_riding = false
-            self.send_head(y_head_rot, mut out)
+            if not (sent_head_in_sync and self.living) {
+                self.send_head(y_head_rot, mut out)
+            }
             e.needs_sync = false
         }
         self.tick_count += 1
@@ -1262,7 +1273,7 @@ impl Tracker {
     fn send_head(mut self, y_head_rot: f32, out: mut List<Sent>) {
         if self.living or self.head != none {
             let head = pack_degrees(y_head_rot)
-            if (i32(head) - i32(self.sent_head)).abs() >= 1 {
+            if head != self.sent_head {
                 out.push(Sent.Head(head))
                 self.sent_head = head
             }
@@ -1310,21 +1321,25 @@ fn sync_of(e: Body, path: own List<PathStep>, y_head_rot: f32, start_immediately
 // `VecDelta.Stepped.tryEncode`: each step's move from the one before, the first's from x, y, z,
 // in 4096ths; none where one's too far for a short.
 fn deltas_of(x: f64, y: f64, z: f64, path: List<PathStep>) -> List<DeltaStep>? {
-    var bx = x
-    var by = y
-    var bz = z
+    var rbx = round(x * 4096.0)
+    var rby = round(y * 4096.0)
+    var rbz = round(z * 4096.0)
     var out = List<DeltaStep>()
+    out.reserve(path.len())
     for s in path {
-        let xa = round(s.x * 4096.0) - round(bx * 4096.0)
-        let ya = round(s.y * 4096.0) - round(by * 4096.0)
-        let za = round(s.z * 4096.0) - round(bz * 4096.0)
+        let rx = round(s.x * 4096.0)
+        let ry = round(s.y * 4096.0)
+        let rz = round(s.z * 4096.0)
+        let xa = rx - rbx
+        let ya = ry - rby
+        let za = rz - rbz
         if xa < -32768 or xa > 32767 or ya < -32768 or ya > 32767 or za < -32768 or za > 32767 {
             return none
         }
         out.push(DeltaStep { ticks: s.ticks, xa: i16.wrap(xa), ya: i16.wrap(ya), za: i16.wrap(za) })
-        bx = s.x
-        by = s.y
-        bz = s.z
+        rbx = rx
+        rby = ry
+        rbz = rz
     }
     return some(out)
 }
@@ -1348,7 +1363,7 @@ pub fn write_delta(w: mut Writer, steps: List<DeltaStep>, start_immediately: boo
 }
 
 pub fn delta_bytes(steps: List<DeltaStep>, start_immediately: bool = false) -> List<u8> {
-    var w = Writer.new()
+    var w = Writer.with_capacity(1 + steps.len() * 11)
     write_delta(mut w, steps, start_immediately)
     return w.into_bytes()
 }
@@ -1356,7 +1371,7 @@ pub fn delta_bytes(steps: List<DeltaStep>, start_immediately: bool = false) -> L
 /// `ClientboundMoveEntityPacket.PosRot`'s stepped body: `delta_bytes`, then yaw and pitch in
 /// 256ths of a turn.
 pub fn delta_rot_bytes(steps: List<DeltaStep>, start_immediately: bool, y_rot: i8, x_rot: i8) -> List<u8> {
-    var w = Writer.new()
+    var w = Writer.with_capacity(3 + steps.len() * 11)
     write_delta(mut w, steps, start_immediately)
     w.i8(y_rot)
     w.i8(x_rot)
@@ -1366,7 +1381,7 @@ pub fn delta_rot_bytes(steps: List<DeltaStep>, start_immediately: bool, y_rot: i
 /// The path as `PositionPath.STREAM_CODEC` writes a stepped one (26.4): its type, 1, how many
 /// steps, each where and its ticks, then `start_immediately` AFTER the steps loop.
 pub fn path_bytes(steps: List<PathStep>, start_immediately: bool = false) -> List<u8> {
-    var w = Writer.new()
+    var w = Writer.with_capacity(8 + steps.len() * 29)
     write_path_steps(mut w, steps, start_immediately)
     return w.into_bytes()
 }
@@ -1386,7 +1401,7 @@ fn write_path_steps(w: mut Writer, steps: List<PathStep>, start_immediately: boo
 /// `ClientboundEntityPositionSyncPacket`'s stepped body: `path_bytes`, then yaw, pitch, head yaw,
 /// and whether it's on the ground.
 pub fn path_sync_bytes(steps: List<PathStep>, start_immediately: bool, y_rot: f32, x_rot: f32, y_head_rot: f32, on_ground: bool) -> List<u8> {
-    var w = Writer.new()
+    var w = Writer.with_capacity(21 + steps.len() * 29)
     write_path_sync(mut w, steps, start_immediately, y_rot, x_rot, y_head_rot, on_ground)
     return w.into_bytes()
 }
@@ -1403,7 +1418,7 @@ pub fn write_path_sync(w: mut Writer, steps: List<PathStep>, start_immediately: 
 /// `MinecartStep.STREAM_CODEC`, a list: where, its motion, its yaw and pitch as bytes, its weight
 /// (CAL-315).
 pub fn cart_steps_bytes(steps: List<CartStep>) -> List<u8> {
-    var w = Writer.new()
+    var w = Writer.with_capacity(5 + steps.len() * 54)
     w.varint(i32.wrap(steps.len()))
     for step in steps {
         w.f64(step.x)
@@ -1421,19 +1436,19 @@ pub fn cart_steps_bytes(steps: List<CartStep>) -> List<u8> {
 
 // `isFullPrecisionEncodingRequired` for an item: where it hit something and the 4096ths of a move
 // across would leave it a little off.
-fn full_precision(e: Body, xa: i64, za: i64) -> bool {
-    if e.vertical_collision and ((xa != 0 and loss(e.x) != 0.0) or (za != 0 and loss(e.z) != 0.0)) {
+fn full_precision(e: Body, xa: i64, za: i64, rx: i64, rz: i64) -> bool {
+    if e.vertical_collision and ((xa != 0 and loss_rounded(e.x, rx) != 0.0) or (za != 0 and loss_rounded(e.z, rz) != 0.0)) {
         return true
     }
-    if e.horizontal_collision and ((xa != 0 and loss(e.z) != 0.0) or (za != 0 and loss(e.x) != 0.0)) {
+    if e.horizontal_collision and ((xa != 0 and loss_rounded(e.z, rz) != 0.0) or (za != 0 and loss_rounded(e.x, rx) != 0.0)) {
         return true
     }
     return false
 }
 
 // `VecDeltaCodec.encodingPrecisionLoss`.
-fn loss(d: f64) -> f64 {
-    return f64.nearest(round(d * 4096.0)) / 4096.0 - d
+fn loss_rounded(d: f64, r: i64) -> f64 {
+    return f64.nearest(r) / 4096.0 - d
 }
 
 /// The section the entity's in, `SectionPos.of`.
@@ -1480,7 +1495,7 @@ pub fn lp_vec3(w: mut Writer, x0: f64, y0: f64, z0: f64) {
 
 /// The motion as `lp_vec3` writes it, on its own.
 pub fn lp_vec3_bytes(x: f64, y: f64, z: f64) -> List<u8> {
-    var w = Writer.new()
+    var w = Writer.with_capacity(11)
     lp_vec3(mut w, x, y, z)
     return w.into_bytes()
 }

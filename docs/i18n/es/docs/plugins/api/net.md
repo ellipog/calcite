@@ -650,11 +650,11 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## net_payload_kind
 
-Identifica la entrada de la llamada actual a `config_task` o `message`. Conserva el destino y los bytes de entrada. Devuelve `wrong_phase` fuera de las llamadas para los canales o tareas del propio complemento.
+Identifica la entrada de la llamada actual a `config_task` o `message`. Conserva el destino y los bytes de entrada. Devuelve `wrong_phase` fuera de las llamadas para los canales o tareas del propio plugin.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 496 | 1.118 | net | `modded_clients` | `modded_clients` | independiente de la versión del protocolo |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);

@@ -17,7 +17,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part}
 import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -253,7 +253,7 @@ Ved innlogging sender serveren data som en forespørsel. Hvis klienten avslår, 
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registrerer en kanal ved innlasting. Navn uten navnerom får `minecraft:`. Gjentatt registrering av samme kanal med samme tilstander har ingen virkning. | `bad_argument` ved ugyldig ID med navnerom, ingen tilstander eller en annen tilstand enn pålogging, konfigurering eller spill. `conflict` for en annen plugins kanal, samme kanal med andre tilstander, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` og `velocity:player_info`. `wrong_phase` etter innlasting. |
 | `custom_payload_channel()` | Les hele kanalnavnet til den innkommende meldingen. Tallet som angir målet og bytene er uendret. | `wrong_phase` utenfor nettverksmeldinger på pluginens egen kanal. |
-| `net_payload_kind()` | Skiller mellom start og svar på en oppgave, svar ved innlogging og meldinger under konfigurasjon eller spill uten å endre inndataene. | `wrong_phase` Utenfor en oppgave eller melding for dette programtillegget. |
+| `net_payload_kind()` | Skiller mellom start og svar på en oppgave, svar ved innlogging og meldinger under konfigurasjon eller spill uten å endre inndataene. | `wrong_phase` utenfor en oppgave eller melding for denne pluginen. |
 | `custom_payload_send(connection, channel, payload)` | Sender data på en av pluginens kanaler. I et nettverkskall sendes dataene når kallet returnerer. | `bad_argument` ved mer enn 1 MiB. `not_found` for en uregistrert kanal. `denied` for en annen plugins kanal. I et nettverkskall gir en kanal som er lukket i gjeldende tilstand, `wrong_phase` og en annen tilkobling gir `stale_handle`. |
 | `connection_player(connection)` | Spilleren på gjeldende tilkobling under spill, for eksempel den som sendte dataene. | `wrong_phase` utenfor spill. `stale_handle` for en annen tilkobling. |
 

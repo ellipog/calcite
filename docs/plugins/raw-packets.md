@@ -17,7 +17,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part}
 import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -253,7 +253,7 @@ In login, the server sends a payload as a query. A declined query gives `NetPayl
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registers a channel, at load. A name without a namespace gets `minecraft:`. Registering the same channel again with the same states does nothing. | `bad_argument` for a name that isn't a namespaced ID, no states, or a state other than login, configuration and play. `conflict` for another plugin's channel, the same channel with other states, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` and `velocity:player_info`. `wrong_phase` after load. |
 | `custom_payload_channel()` | Read the full channel name of the current incoming payload. Its numeric target and bytes stay unchanged. | `wrong_phase` outside a network message on this plugin's own channel. |
-| `net_payload_kind()` | Identify a task start, task reply, login outcome, configuration message or play message without changing the input. | `wrong_phase` Outside a task or message for the calling plugin. |
+| `net_payload_kind()` | Identify a task start, task reply, login outcome, configuration message or play message without changing the input. | `wrong_phase` outside a task or message for the calling plugin. |
 | `custom_payload_send(connection, channel, payload)` | Sends a payload on one of the plugin's channels. In a net call it goes out once the call returns. | `bad_argument` over 1 MiB. `not_found` for a channel no plugin registered. `denied` for another plugin's channel. In a net call, `wrong_phase` for a channel that isn't open in the connection's state, and `stale_handle` for another connection. |
 | `connection_player(connection)` | The player on the current connection, in play, such as the one who sent a payload. | `wrong_phase` outside play. `stale_handle` for another connection. |
 

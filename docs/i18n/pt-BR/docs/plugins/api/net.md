@@ -654,7 +654,7 @@ Identifica a entrada da chamada atual de `config_task` ou `message`. Mantém o d
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 496 | 1.118 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);

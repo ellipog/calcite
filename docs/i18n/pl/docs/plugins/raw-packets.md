@@ -17,7 +17,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part}
 import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -253,7 +253,7 @@ Przy logowaniu serwer wysyła dane jako zapytanie. Jeśli klient odmówi, otrzym
 | --- | --- | --- |
 | `channel_register(channel, states)` | Rejestruje kanał podczas ładowania. Nazwa bez przestrzeni nazw otrzymuje przedrostek `minecraft:`. Ponowna rejestracja tego samego kanału z tymi samymi stanami niczego nie zmienia. | `bad_argument`, jeśli nazwa nie jest prawidłowym identyfikatorem z przestrzenią nazw, nie podano stanów lub wskazano stan inny niż logowanie, konfiguracja lub gra. `conflict` dla kanału innej wtyczki, tego samego kanału z innymi stanami oraz kanałów `minecraft:register`, `minecraft:unregister`, `minecraft:brand` i `velocity:player_info`. `wrong_phase` po załadowaniu wtyczki. |
 | `custom_payload_channel()` | Odczytuje pełną nazwę kanału, którym nadeszły bieżące dane. Liczbowa wartość celu i bajty danych pozostają bez zmian. | `wrong_phase` poza obsługą wiadomości sieciowej na własnym kanale tej wtyczki. |
-| `net_payload_kind()` | Rozróżnia początek zadania, odpowiedź w zadaniu, wynik zapytania przy logowaniu i wiadomości podczas konfiguracji lub gry. Nie zmienia danych wejściowych. | `wrong_phase` Poza zadaniem lub wiadomością dla danej wtyczki. |
+| `net_payload_kind()` | Rozróżnia początek zadania, odpowiedź w zadaniu, wynik zapytania przy logowaniu i wiadomości podczas konfiguracji lub gry. Nie zmienia danych wejściowych. | `wrong_phase` poza zadaniem lub wiadomością dla danej wtyczki. |
 | `custom_payload_send(connection, channel, payload)` | Wysyła dane na jednym z kanałów wtyczki. W przypadku wywołania sieciowego dane trafiają do sieci po jego zakończeniu. | `bad_argument` powyżej 1 MiB. `not_found`, jeśli żadna wtyczka nie zarejestrowała kanału. `denied` dla kanału innej wtyczki. W wywołaniu sieciowym także `wrong_phase`, jeśli kanał nie jest otwarty w bieżącym stanie połączenia, oraz `stale_handle` dla innego połączenia. |
 | `connection_player(connection)` | W stanie gry zwraca gracza korzystającego z bieżącego połączenia, na przykład nadawcę danych. | `wrong_phase` poza stanem gry. `stale_handle` dla innego połączenia. |
 

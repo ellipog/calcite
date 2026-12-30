@@ -17,7 +17,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part}
 import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -253,7 +253,7 @@ Beim Anmelden sendet der Server Nutzdaten als Anfrage. Lehnt der Client ab, erh�
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registriert beim Laden einen Kanal. Namen ohne Namensraum erhalten das Präfix `minecraft:`. Eine erneute Registrierung mit denselben Zuständen bleibt wirkungslos. | `bad_argument` bei ungültiger ID mit Namensraum, fehlenden Zuständen oder anderen Zuständen als Login, Konfiguration und Spiel. `conflict` bei Kanälen anderer Plugins, abweichenden Zuständen desselben Kanals sowie bei `minecraft:register`, `minecraft:unregister`, `minecraft:brand` und `velocity:player_info`. `wrong_phase` nach dem Laden. |
 | `custom_payload_channel()` | Liest den vollständigen Kanalnamen der eingehenden Nutzdaten. Die numerische Zielkennung und die Bytes bleiben unverändert. | `wrong_phase` außerhalb einer Netzwerknachricht auf einem eigenen Kanal des Plugins. |
-| `net_payload_kind()` | Erkennt Aufgabenstart, Aufgabenantwort, Anmeldeantwort oder Nachricht in der Konfiguration oder im Spiel. Die Eingabe bleibt unverändert. | `wrong_phase` Außerhalb einer eigenen Aufgabe oder Nachricht. |
+| `net_payload_kind()` | Erkennt Aufgabenstart, Aufgabenantwort, Anmeldeantwort oder Nachricht in der Konfiguration oder im Spiel. Die Eingabe bleibt unverändert. | `wrong_phase` außerhalb einer eigenen Aufgabe oder Nachricht. |
 | `custom_payload_send(connection, channel, payload)` | Sendet Nutzdaten auf einem Kanal des Plugins. Im Netzwerk-Scope erfolgt der Versand nach Rückkehr aus dem Aufruf. | `bad_argument` bei mehr als 1 MiB. `not_found` bei nicht registriertem Kanal. `denied` bei einem Kanal eines anderen Plugins. Im Netzwerkaufruf außerdem `wrong_phase`, wenn der Kanal im aktuellen Zustand geschlossen ist, sowie `stale_handle` bei einer anderen Verbindung. |
 | `connection_player(connection)` | Liefert im Spiel den Spieler der aktuellen Verbindung, etwa den Absender von Nutzdaten. | `wrong_phase` außerhalb des Spiels. `stale_handle` bei einer anderen Verbindung. |
 

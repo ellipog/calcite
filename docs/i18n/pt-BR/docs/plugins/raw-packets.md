@@ -17,7 +17,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part}
 import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -253,7 +253,7 @@ No login, o servidor envia os dados como consulta. Se o cliente recusar, você r
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registra um canal, no carregamento. Um nome sem namespace recebe `minecraft:`. Registrar o mesmo canal de novo com os mesmos estados não faz nada. | `bad_argument` para um nome que não é um ID com namespace, nenhum estado, ou um estado que não seja login, configuração ou jogo. `conflict` para o canal de outro plugin, o mesmo canal com outros estados, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` e `velocity:player_info`. `wrong_phase` depois do carregamento. |
 | `custom_payload_channel()` | Lê o nome completo do canal da mensagem recebida. O destino numérico e os bytes continuam iguais. | `wrong_phase` fora de uma mensagem de rede do próprio canal do plugin. |
-| `net_payload_kind()` | Identifica início ou resposta de tarefa, resultado de consulta de login ou mensagem de configuração ou jogo sem alterar a entrada. | `wrong_phase` Fora de uma tarefa ou mensagem do próprio plugin. |
+| `net_payload_kind()` | Identifica início ou resposta de tarefa, resultado de consulta de login ou mensagem de configuração ou jogo sem alterar a entrada. | `wrong_phase` fora de uma tarefa ou mensagem do próprio plugin. |
 | `custom_payload_send(connection, channel, payload)` | Envia um payload em um dos canais do plugin. Em uma chamada net, ele sai quando a chamada retorna. | `bad_argument` acima de 1 MiB. `not_found` para um canal que nenhum plugin registrou. `denied` para o canal de outro plugin. Em uma chamada net, `wrong_phase` para um canal que não está aberto no estado da conexão, e `stale_handle` para outra conexão. |
 | `connection_player(connection)` | Retorna o jogador da conexão atual durante o jogo, como quem enviou um payload. | `wrong_phase` fora do jogo. `stale_handle` para outra conexão. |
 

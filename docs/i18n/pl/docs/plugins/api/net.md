@@ -654,7 +654,7 @@ Określa dane wejściowe bieżącego wywołania `config_task` lub `message`. Zac
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 496 | 1.118 | net | `modded_clients` | `modded_clients` | odporne na zmiany wersji |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);

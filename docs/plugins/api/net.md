@@ -654,7 +654,7 @@ Identifies the input of the current `config_task` or `message` callback. Leaves 
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 496 | 1.118 | net | `modded_clients` | `modded_clients` | version-resilient |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | version-resilient |
 
 ```c
 int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);

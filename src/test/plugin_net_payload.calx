@@ -19,7 +19,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part}
 import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "handshake", api: "1.118")
+@plugin(id: "handshake", api: "1.150")
 pub struct Handshake {
     check: Check
 }
@@ -47,6 +47,10 @@ impl Part for Check {
             },
         }
         if NetPayload.read(ctx)! != got { return some(-11) }
+        // The kind belongs to this call, and not to a plugin it asks for something.
+        let witness = ctx.service_lookup("witness", "kind", "1")!
+        if let err(e) = ctx.service_call(witness, 0, []) { return some(e.code) }
+        if NetPayload.read(ctx)! != got { return some(-16) }
         let con = current_connection()
         if kind == CALL_KIND_CONFIG_TASK {
             let err(no_channel) = ctx.custom_payload_channel() else return some(-12)
@@ -80,9 +84,35 @@ impl Part for Check {
                 assert(channel == "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" and bytes == [0u8, 255, 0])
                 6
             },
+            NetPayload.Other(_, _) => return some(-15),
         }
         ctx.custom_payload_send(con, "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", [answer])!
         return some(0)
+    }
+}
+"#
+
+const WITNESS: str = #"
+import calcite.{AbiError, CALL_KIND_SERVICE, GlobalCtx, NetCtx, STATUS_WRONG_PHASE}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "witness", api: "1.150")
+pub struct Witness {
+    kind: Kind
+}
+
+pub struct Kind {}
+
+impl Part for Kind {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.service_export("kind", "1")
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_SERVICE { return none }
+        let err(e) = NetCtx { token: token }.net_payload_kind() else return some(-20)
+        return some(if e.code == STATUS_WRONG_PHASE { 0 } else { -21 })
     }
 }
 "#
@@ -93,11 +123,11 @@ fn received(con: mut ConnHooks, wanted: u8) {
 }
 
 fn exercise(dir: String) {
-    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["handshake"] }
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["handshake", "witness"] }
     settings.budgets.tick_ms = 500
     if exists("{dir}/plugins/handshake.wasm") { settings.wasm = some(WasmConfig { allow_download: true }) }
     let host = PluginHost.start(settings, [])
-    assert(host.find("handshake") == some(0usize))
+    assert(host.find("handshake") == some(0usize) and host.find("witness") != none)
     var hooks = host.bindings.net_hooks()
     var driver = some(Driver { host: host })
     let channel = Identifier.parse("handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")!
@@ -155,12 +185,13 @@ pub fn main() {
     }
     let prebuilt = variable("CALCITE_NET_PAYLOAD_FIXTURES")
     let publish = "CALCITE_BUILD_NET_PAYLOAD_FIXTURES"
-    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["handshake"]) {
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["handshake", "witness"]) {
         let dir = temp_dir()!
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "handshake", String(HANDSHAKE), "\"modded_clients\"", runtime == "wasm", "1.118"))
+            assert(build_plugin(dir.copy(), "handshake", String(HANDSHAKE), "\"modded_clients\"", runtime == "wasm", "1.150"))
+            assert(build_plugin(dir.copy(), "witness", String(WITNESS), "\"modded_clients\"", runtime == "wasm", "1.150"))
         }
         if published(dir.copy(), publish, runtime) { continue }
         run_child("plugin_net_payload", "CALCITE_NET_PAYLOAD_DIR", dir)

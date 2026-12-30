@@ -4,7 +4,7 @@ module negotiation
 import calcite.{
     AbiError, Connection, HANDLE_CONNECTION, NET_PAYLOAD_KIND_CONFIG_PAYLOAD, NET_PAYLOAD_KIND_LOGIN_DECLINED,
     NET_PAYLOAD_KIND_LOGIN_REPLY, NET_PAYLOAD_KIND_PLAY_PAYLOAD, NET_PAYLOAD_KIND_TASK_REPLY, NET_PAYLOAD_KIND_TASK_START,
-    NetCtx, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_UNSUPPORTED,
+    NetCtx, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8,
 }
 
 /// The connection handling this net call. Only use it in this call.
@@ -14,6 +14,7 @@ pub fn current_connection() -> Connection {
 
 /// Task starts carry the channels the client announced. Replies carry the
 /// channel and its bytes. An empty login reply still answers the query.
+/// `Other` holds the kind and the bytes of an input that a newer server added.
 pub enum NetPayload {
     TaskStart(List<String>)
     TaskReply(String, List<u8>)
@@ -21,6 +22,7 @@ pub enum NetPayload {
     LoginReply(String, List<u8>)
     ConfigPayload(String, List<u8>)
     PlayPayload(String, List<u8>)
+    Other(u32, List<u8>)
 }
 
 impl NetPayload {
@@ -49,7 +51,7 @@ fn received(ctx: NetCtx, kind: u32, data: List<u8>) -> NetPayload ! AbiError {
 fn decode(kind: u32, data: List<u8>, channel: String? = none) -> NetPayload ! AbiError {
     if kind == NET_PAYLOAD_KIND_TASK_START { return NetPayload.TaskStart(try announced(data)) }
     if kind == NET_PAYLOAD_KIND_TASK_REPLY { return try reply(data) }
-    let name = channel else fail AbiError { code: STATUS_UNSUPPORTED }
+    let name = channel else return NetPayload.Other(kind, data.copy())
     return match kind {
         NET_PAYLOAD_KIND_LOGIN_DECLINED => {
             if not data.is_empty() { fail malformed() }
@@ -58,7 +60,7 @@ fn decode(kind: u32, data: List<u8>, channel: String? = none) -> NetPayload ! Ab
         NET_PAYLOAD_KIND_LOGIN_REPLY => NetPayload.LoginReply(name.copy(), data.copy()),
         NET_PAYLOAD_KIND_CONFIG_PAYLOAD => NetPayload.ConfigPayload(name.copy(), data.copy()),
         NET_PAYLOAD_KIND_PLAY_PAYLOAD => NetPayload.PlayPayload(name.copy(), data.copy()),
-        _ => fail AbiError { code: STATUS_UNSUPPORTED },
+        _ => NetPayload.Other(kind, data.copy()),
     }
 }
 
@@ -79,20 +81,15 @@ fn channel_name(bytes: own List<u8>) -> String ! AbiError {
     return name
 }
 
-const MAX_CHANNELS: usize = 256
-const MAX_ANNOUNCED_BYTES: usize = 128
-
+// The host limits how many names there are and how long they get. A later one may allow more.
 fn announced(data: List<u8>) -> List<String> ! AbiError {
     if data.is_empty() { return [] }
-    if data.len() > MAX_CHANNELS * (MAX_ANNOUNCED_BYTES + 1) - 1 { fail malformed() }
     var names = List<String>()
     var start = 0usize
     for i in 0..=data.len() {
         if i < data.len() and data[i] != 0 { continue }
-        if i == start or i - start > MAX_ANNOUNCED_BYTES or names.len() == MAX_CHANNELS { fail malformed() }
-        let name = try channel_name(data[start..i])
-        if not names.is_empty() and name <= names[names.len() - 1] { fail malformed() }
-        names.push(name)
+        if i == start { fail malformed() }
+        names.push(try channel_name(data[start..i]))
         start = i + 1
     }
     return names
@@ -145,13 +142,10 @@ fn a_login_reply_can_be_empty() {
 }
 
 @test
-fn only_announcements_have_the_short_name_limit() {
+fn long_names_and_many_channels_are_read_as_the_host_gives_them() {
     var name = String("a:")
-    name.push_str(String("x").repeat(126))
+    name.push_str(String("x").repeat(127))
     assert(announced(name.to_bytes())! == [name.copy()])
-    name.push_str("y")
-    let err(too_long) = announced(name.to_bytes()) else panic("accepted a long announcement")
-    assert(too_long.code == STATUS_BAD_LAYOUT)
     var bytes: List<u8> = [129, 1]
     bytes.extend(name.to_bytes())
     bytes.extend([255u8, 0, 128])
@@ -165,17 +159,15 @@ fn only_announcements_have_the_short_name_limit() {
     for i in 100..357 {
         if i > 100 { many.push_str("\u{0}") }
         many.push_str("demo:{i}")
-        if i == 355 { assert(announced(many.to_bytes())!.len() == 256) }
     }
-    let err(too_many) = announced(many.to_bytes()) else panic("accepted 257 announcements")
-    assert(too_many.code == STATUS_BAD_LAYOUT)
+    assert(announced(many.to_bytes())!.len() == 257)
 }
 
 @test
 fn malformed_task_framing_fails_before_returning_a_partial_value() {
     let invalid: List<String> = [
-        "\u{0}a:b", "a:b\u{0}", "a:b\u{0}\u{0}b:c", "a:b\u{0}a:b",
-        "b:c\u{0}a:b", "a:b\u{0}bad", "A:b", ":b", "..:b", "a:b:c",
+        "\u{0}a:b", "a:b\u{0}", "a:b\u{0}\u{0}b:c",
+        "a:b\u{0}bad", "A:b", ":b", "..:b", "a:b:c",
     ]
     for text in invalid {
         let err(e) = announced(text.to_bytes()) else panic("accepted bad announcements")
@@ -193,6 +185,10 @@ fn malformed_task_framing_fails_before_returning_a_partial_value() {
     assert(invalid_start.code == STATUS_BAD_UTF8)
     let err(utf) = reply([3, 97, 58, 255]) else panic("accepted invalid UTF-8")
     assert(utf.code == STATUS_BAD_UTF8)
-    let err(unknown) = decode(u32.MAX, []) else panic("guessed an unknown payload kind")
-    assert(unknown.code == STATUS_UNSUPPORTED)
+}
+
+@test
+fn an_input_of_a_newer_kind_keeps_its_bytes() {
+    assert(decode(u32.MAX, [1, 2])! == NetPayload.Other(u32.MAX, [1, 2]))
+    assert(decode(7, [], some(String("demo:version")))! == NetPayload.Other(7, []))
 }

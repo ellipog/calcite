@@ -347,12 +347,75 @@ import calcite.abi
 import calcite.plugins.{PluginList}
 import calcite.{CALL_KIND_RELOAD, CALL_KIND_SERVICE, EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED, GlobalCtx}
 import calcite.{CALL_KIND_EVENT, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE_BLOCK, LOG_LEVEL_INFO, PRIORITY_NORMAL}
+import calcite.{AbiError, EVENT_SERVICE_CHANGE, PRIORITY_OBSERVE, STATUS_DENIED, STATUS_MISSING_CAPABILITY, STATUS_NOT_FOUND}
+import calcite.kit.{Event, input_of}
+import calcite.services.{ServiceChange}
+
+fn announced(ctx: GlobalCtx, e: Event, observe: bool) ! AbiError {
+    let registration = try ServiceChange.read(e)
+    let owner = registration.plugin.copy()
+    let name = registration.name.copy()
+    let version = registration.version.copy()
+    let reason = registration.reason.copy()
+    let who = try ctx.plugin_id()
+    if observe {
+        if reason == "budget" { try ctx.log(LOG_LEVEL_INFO, "service {who} observed {owner} {name}") }
+        return
+    }
+    if who == owner or e.fields.len() != 4 or (try ctx.event_flags()) != 0 { fail AbiError { code: -1 } }
+    let err(cancel) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
+    let err(edit) = ctx.event_set_field("version", []) else fail AbiError { code: -1 }
+    if cancel.code != STATUS_DENIED or edit.code != STATUS_DENIED { fail AbiError { code: -1 } }
+    if registration.matches("vendor", "cash") {
+        if registration.added() { _ = try registration.lookup(ctx, "^1") }
+        // Even the removal callback sees the committed replacement.
+        if reason == "reload" { _ = try registration.lookup(ctx, "^1.3") }
+    }
+    if reason == "reload" and registration.matches("vendor", "quote") {
+        // The old plugin exported this service but its replacement doesn't.
+        let err(omitted) = registration.lookup(ctx, "2.0.0-rc.1") else fail AbiError { code: -1 }
+        if omitted.code != STATUS_NOT_FOUND { fail omitted }
+    }
+    if reason == "budget" or reason == "unload" {
+        let err(gone) = registration.lookup(ctx, "*") else fail AbiError { code: -1 }
+        if gone.code != STATUS_NOT_FOUND { fail gone }
+    }
+    try ctx.log(LOG_LEVEL_INFO, "service {who} {owner} {name} {version} {reason}")
+}
+
+fn service_setup(ctx: u64, id: String) -> i32 {
+    var handle = 0u64
+    if id == "reader" {
+        for priority in [PRIORITY_NORMAL, PRIORITY_OBSERVE] {
+            if abi.event_subscribe(ctx, EVENT_SERVICE_CHANGE, priority, mut handle) != STATUS_MISSING_CAPABILITY { return -1 }
+        }
+        return 0
+    }
+    if id == "vendor" {
+        // The later listener wasn't present at startup. A reload replaces
+        // one export and omits the other, which nobody looked up.
+        let replacing = abi.service_lookup(ctx, "tail", "cash", "*", mut handle) == 0
+        if replacing and abi.event_subscribe(ctx, EVENT_SERVICE_CHANGE, PRIORITY_NORMAL, mut handle) != 0 { return -1 }
+        let version = if replacing { "1.3" } else { "v1.2+local" }
+        if abi.service_export(ctx, "cash", String(version), mut handle) != 0 { return -1 }
+        if not replacing and abi.service_export(ctx, "quote", "2.0.0-rc.1", mut handle) != 0 { return -1 }
+        return abi.service_lookup(ctx, "probe", "probe.active", "^1.0", mut handle)
+    }
+    if id == "tail" and abi.service_export(ctx, "cash", "3", mut handle) != 0 { return -1 }
+    if id == "watch" and abi.event_subscribe(ctx, EVENT_SERVICE_CHANGE, PRIORITY_OBSERVE, mut handle) != 0 { return -1 }
+    return abi.event_subscribe(ctx, EVENT_SERVICE_CHANGE, PRIORITY_NORMAL, mut handle)
+}
 
 @export_c("calcite_v1_on_load")
 fn load(ctx: u64) -> i32 {
     var handle = 0u64
     let id = GlobalCtx { token: ctx }.plugin_id()!
-    if id == "refused" { return -1 }
+    if id == "watch" or id == "reader" or id == "vendor" or id == "tail" { return service_setup(ctx, id) }
+    if id == "refused" {
+        let status = abi.service_export(ctx, "abandoned", "1", mut handle)
+        if status != 0 { return status }
+        return -1
+    }
     if id == "probe" {
         let exported = abi.service_export(ctx, "probe.active", "1.0.0", mut handle)
         if exported != 0 { return exported }
@@ -397,6 +460,12 @@ fn members(ctx: u64, what: str) -> i32 {
 @export_c("calcite_v1_on_call")
 fn call(ctx: u64, kind: u32, target: u64, len: u32) -> i32 {
     if kind == CALL_KIND_RELOAD or kind == CALL_KIND_SERVICE { return 0 }
+    if kind == CALL_KIND_EVENT and u32.wrap(target) == EVENT_SERVICE_CHANGE {
+        let ok(event) = Event.read(EVENT_SERVICE_CHANGE, input_of(ctx)!) else return -1
+        let observe = target >> 32 == u64(PRIORITY_OBSERVE) + 1
+        if let err(e) = announced(GlobalCtx { token: ctx }, event, observe) { return e.code }
+        return 0
+    }
     if kind == CALL_KIND_EVENT {
         if target == u64(EVENT_PLUGIN_ENABLED) { return members(ctx, "up") }
         if target == u64(EVENT_PLUGIN_DISABLED) {
@@ -1493,6 +1562,8 @@ fn change_lines(host: mut PluginHost) -> List<String> {
             Notice.Log(id, _, text) => {
                 if id == "later" or text.starts_with("replacing ") or text.starts_with("early +") or text.starts_with("early -") or text.starts_with("observe +") or text.starts_with("observe -") {
                     changes.push(text.copy())
+                } else if text.starts_with("service ") {
+                    changes.push(text.copy())
                 }
             },
             Notice.Refused(id, problem) => {
@@ -1500,7 +1571,7 @@ fn change_lines(host: mut PluginHost) -> List<String> {
                 changes.push("refused")
             },
             Notice.NotReloaded(id, _, problem) => {
-                if id != "subject" or problem != Problem.OnLoad(STATUS_NOT_FOUND) { panic("{id}: {why(problem, Locale.En)}") }
+                if (id != "subject" and id != "vendor") or problem != Problem.OnLoad(STATUS_NOT_FOUND) { panic("{id}: {why(problem, Locale.En)}") }
                 changes.push("retained")
             },
             Notice.Reloaded(id, _, _, _, _) => changes.push("swapped {id}"),
@@ -1519,8 +1590,8 @@ fn expect_changes(host: mut PluginHost, expected: List<String>) {
     assert(actual == expected, "plugin changes: {actual}, wanted {expected}")
 }
 
-fn replace_subject(host: mut PluginHost, succeeds: bool) {
-    let ReloadAsked.Readying(_) = host.ask_reload(some([String("subject")]), false) else panic("no reload")
+fn replace_subject(host: mut PluginHost, succeeds: bool, id: str = "subject") {
+    let ReloadAsked.Readying(_) = host.ask_reload(some([String(id)]), false) else panic("no reload")
     let begin = unsafe { Instant.now() }
     var done = false
     while host.reloading() {
@@ -1544,6 +1615,82 @@ fn provider_clock_reason() {
         assert(not tape.next_call_over_budget())
         assert(tape.skip(1) and tape.unmatched() == (0u64, 0usize) and not tape.damaged())
     }
+}
+
+// No listener asks for plugin lifecycle events. Service notifications
+// must work on their own, including when a provider is disabled in a call.
+fn service_transitions(root: String) {
+    let dir = join(root.copy(), "services")
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    let ext = if is_file("{root}/plugins/alpha.wasm") { "wasm" } else { native_ext() }
+    let plain = read("{root}/plugins/alpha.{ext}")!
+    var ids: List<String> = ["watch", "probe", "reader", "vendor", "tail", "refused"]
+    for i in 0..ids.len() {
+        let id = ids[i].copy()
+        let caps = if id == "reader" { "\"events\"" } else { "\"events\", \"messaging\"" }
+        let after = if i == 0 { String() } else { "[dependencies]\n{ids[i - 1]} = \"*\"\n" }
+        write("{plugins}/{id}.{ext}", plain.copy())!
+        write_text("{plugins}/{id}.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [{caps}]\n{after}")!
+    }
+    var settings = Settings { dir: plugins, cache: "{dir}/cache", reports: "{dir}/reports", universe: dir, trusted: ids.copy(), fault_limit: 1, wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
+    settings.budgets.tick_ms = 500
+    var host = PluginHost.start(settings, [])
+    expect_changes(mut host, [
+        "service watch probe probe.active 1.0.0 export",
+        "service watch vendor cash 1.2.0 export",
+        "service watch vendor quote 2.0.0-rc.1 export",
+        "service watch tail cash 3.0.0 export",
+        "refused",
+    ])
+    _ = ids.pop()
+    assert(host.load_order == ids)
+    host.prepare_unload()
+    host.resume_services()
+    expect_changes(mut host, [])
+    replace_subject(mut host, true, "vendor")
+    expect_changes(mut host, [
+        "swapped vendor",
+        "service watch vendor cash 1.2.0 reload",
+        "service tail vendor cash 1.2.0 reload",
+        "service watch vendor quote 2.0.0-rc.1 reload",
+        "service tail vendor quote 2.0.0-rc.1 reload",
+        "service watch vendor cash 1.3.0 export",
+        "service tail vendor cash 1.3.0 export",
+    ])
+    host.new_tick()
+    let probe = host.find(String("probe"))!
+    host.force_clock(probe, some(Clocked { ms: 500, fault: CLOCK_OVER }))
+    _ = host.dispatch_event(EVENT_PLAYER_KICK, SCOPE_REGION, [10, 0])
+    expect_changes(mut host, ["trip probe over_budget"])
+    // No time for anyone, then just tail is still out of time. Both normal
+    // callbacks must run before watch observes the change, even on a retry.
+    host.new_tick(1)
+    expect_changes(mut host, [])
+    let tail = host.find(String("tail"))!
+    host.plugins[tail].guard.budgets.tick_ms = 0
+    host.new_tick()
+    expect_changes(mut host, [
+        "service watch probe probe.active 1.0.0 budget",
+        "service vendor probe probe.active 1.0.0 budget",
+        "service watch observed probe probe.active",
+    ])
+    host.plugins[tail].guard.budgets.tick_ms = 500
+    host.new_tick()
+    expect_changes(mut host, ["service tail probe probe.active 1.0.0 budget"])
+    host.new_tick()
+    expect_changes(mut host, [])
+    // Failure after exporting must leave the previous version and its services intact.
+    replace_subject(mut host, false, "vendor")
+    expect_changes(mut host, ["retained"])
+    host.shutdown()
+    expect_changes(mut host, [
+        "service watch tail cash 3.0.0 unload",
+        "service vendor tail cash 3.0.0 unload",
+        "service watch vendor cash 1.3.0 unload",
+    ])
+    host.shutdown()
+    expect_changes(mut host, [])
 }
 
 fn plugin_transitions(root: String, cascade: bool, handoff: bool = false) {
@@ -2336,6 +2483,8 @@ fn observe(ctx: RegionCtx, event: Event, kind: String, unloading: bool = false) 
             try ctx.scratch_free(persistent_nbt)
             let err(rejected) = ctx.block_set(world, BlockPos { x: x * 16, y: 0, z: z * 16 }, 0, 3) else panic("write accepted for departing chunk")
             assert(rejected.code == STATUS_NOT_FOUND)
+            let err(dry) = ctx.block_fluid_current(world, BlockPos { x: x * 16 + 8, y: 0, z: z * 16 + 8 }, 0) else panic("a current in a departing chunk")
+            assert(dry.code == STATUS_NOT_FOUND)
         } else {
             let record = to_bytes(parse_snbt("\{event:{i64.wrap(chunk.raw)}L,persistent:{i64.wrap(persistent.raw)}L\}")!)
             try ctx.data_write(DATA_OWNER_GLOBAL, 0, LIFETIME_SESSION, "chunk-handles", record)
@@ -5186,6 +5335,7 @@ pub fn run_events(part: EventSteps) {
         plugin_transitions(dir, false)
         plugin_transitions(dir.copy(), true)
         plugin_transitions(dir, false, true)
+        service_transitions(dir)
         return
     }
     if edge_child() { return }

@@ -654,7 +654,7 @@ Kennzeichnet die Eingabe des aktuellen Aufrufs `config_task` oder `message`. Zie
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 496 | 1.118 | net | `modded_clients` | `modded_clients` | versionsunabhängig |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);

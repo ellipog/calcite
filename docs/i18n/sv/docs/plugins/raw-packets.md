@@ -17,7 +17,7 @@ import calcite.attrs.{plugin}
 import calcite.kit.{Part}
 import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -253,7 +253,7 @@ Vid inloggning skickar servern data som en fråga. Om klienten avböjer får du 
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registrerar en kanal, vid laddningen. Ett namn utan namnrymd får `minecraft:`. Att registrera samma kanal igen med samma tillstånd gör ingenting. | `bad_argument` för ett namn som inte är ett id med namnrymd, inga tillstånd, eller ett annat tillstånd än inloggning, konfiguration och spel. `conflict` för en annan plugins kanal, samma kanal med andra tillstånd, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` och `velocity:player_info`. `wrong_phase` efter laddningen. |
 | `custom_payload_channel()` | Läs det fullständiga kanalnamnet för den aktuella inkommande payloaden. Dess numeriska mål och bytes förblir oförändrade. | `wrong_phase` utanför ett nätverksmeddelande på den här pluginens egen kanal. |
-| `net_payload_kind()` | Skiljer mellan start och svar för en uppgift, svar vid inloggning och meddelanden under konfiguration eller spel utan att ändra indata. | `wrong_phase` Utanför en uppgift eller ett meddelande för det egna tillägget. |
+| `net_payload_kind()` | Skiljer mellan start och svar för en uppgift, svar vid inloggning och meddelanden under konfiguration eller spel utan att ändra indata. | `wrong_phase` utanför en uppgift eller ett meddelande för den egna pluginen. |
 | `custom_payload_send(connection, channel, payload)` | Skickar en payload på en av pluginens kanaler. I ett nätanrop går den ut när anropet returnerar. | `bad_argument` över 1 MiB. `not_found` för en kanal som ingen plugin registrerat. `denied` för en annan plugins kanal. I ett nätanrop, `wrong_phase` för en kanal som inte är öppen i anslutningens tillstånd, och `stale_handle` för en annan anslutning. |
 | `connection_player(connection)` | Spelaren på den aktuella anslutningen, i spelet, som den som skickade en payload. | `wrong_phase` utanför spelet. `stale_handle` för en annan anslutning. |
 

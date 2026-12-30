@@ -47,6 +47,26 @@ Normal region events, player-following tasks and region commands can query local
 
 It fails with `stale_handle` for an entity it can't find, and `out_of_region` for one in another region.
 
+## Attack weapons
+
+Use `AttackWeapon.read(ctx, entity)` in a region or with `whole_world`. For a player, pass the result of `ctx.player_entity(player)`. A live instance uses `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). The read sees the current stack. Queued changes take effect after they commit.
+
+The `source` is a `WeaponSource`. For players the stabbing hand takes priority, followed by the active spin and then the main hand. A spin can be empty even with a full hand. Mobs and armor stands use the main hand. The optional `item` is a detached `ItemEdit`. Editing it leaves the entity alone.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+An arrow or spectral arrow keeps its launcher separately from the pickup item. `saved_launcher()` recognizes a bow or crossbow by the saved ID and preserves any other ID as `SavedLauncher.Other(id)`. A command can supply that stack, and hits can wear it out. The ID alone cannot tell you how the arrow was fired. Tridents, snowballs and ice balls use their own stack. The SDK preserves an unknown source as `WeaponSource.Other(name)`. Firework rockets have no weapon slot.
+
 ## Dropped items
 
 Use `calcite.dropped_items` with a `minecraft:item` in a region or with `whole_world`. The optional UUIDs have different roles. `owner` limits pickup to one player. `thrower` records who threw the item. `ready_for` checks the owner and delay only. Stack bindings, protection, events and inventory space still matter. Hoppers ignore both the owner and the delay, and mobs ignore the owner.
@@ -120,6 +140,7 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Reads the entity, as above. | `stale_handle`, `out_of_region`. |
+| `entity_weapon(entity)` | Reads the current source and optional stack. | `out_of_region`, `bad_argument` for other types, `unsupported` or `wrong_phase` when the call lacks the view, `budget_exceeded` above 1 MiB. Returns `conflict` if another worker owns the entity. |
 | `entities_in_box(world, box)` | Players in join order, then non-players in entity ID order. | `out_of_region` where any chunk of the box is outside the region. `bad_argument` for a box the wrong way round or over 1024 chunks. `stale_handle` for a world that isn't loaded. |
 | `entity_filter(spec)` | The filter for what `spec` asks for, an NBT compound with `types`, `type_tag` and `category`, each optional. The same `spec` always gives the same filter. [`@entity_filter`](events.md#entity-filters) calls it. | `bad_argument` for an unknown key or category or a value of the wrong type. `bad_layout` for bytes that aren't an NBT compound. `budget_exceeded` past 64 filters in one plugin. `not_found` after load for a filter the plugin never made. |
 | `entity_matches(entity, filter)` | Whether an entity, a player or not, passes a filter. | `bad_handle` or `stale_handle` for a filter that isn't the plugin's. `out_of_region`. |
@@ -130,6 +151,7 @@ Every call that takes an entity can also fail with `stale_handle` for one that's
 | `entity_swing(entity, hand, kind, duration, to_self)` | Queues a swing without resetting attack strength. The main hand is 0 and the off hand is 1. The kind is 0 for none, 1 for a whack or 2 for a stab. The duration is in ticks. Set `to_self` to include the player. The call succeeds without a swing during the first half of an earlier one, or if the item in the player's hand doesn't swing. A swing can't be ended early, so a long one hides the entity's other swings for half its length. | `bad_argument` for a nonliving entity, an unknown hand or kind, or a negative duration. `out_of_region`. |
 | `projectile_hit_entity(projectile, target, use_point, at)` | Asks a projectile to hit another entity. The server checks both entities, their chunks, the region and protection again before `projectile_hit`. Cancelling the hit lets the projectile pass that target. Nothing happens when the projectile couldn't hit the target in flight: an item or a marker, a player its owner may not hurt, an arrow stuck in a block, or a trident that has dealt its damage. A supplied point sets where the landing game event occurs. It does not move the projectile or advance its flight. | `bad_argument` for a non-projectile, a self-hit or an invalid point. `out_of_region` for different worlds or a point outside the region. |
 | `entity_damage(entity, amount, source, attacker)` | Deals damage under the server's damage rules, as `/damage` does. `source` is a damage type and `attacker` a mob in this region, or the null handle for none. No player is credited, though a mob a player hurt in the last 100 ticks still counts as their kill. | `bad_argument` for an amount that's negative or not finite, a `source` that isn't a damage type, or an attacker that's a player or a tame animal with an owner. `out_of_region`. |
+| `entity_damage_with(entity, amount, source, context)` | Queues a hit with a `DamageSource`. Set `damage_type` to a damage type's handle. Set `direct` for a dealer, `attacker` for its cause and flag 512 for a position. Other flags and `reserved` must be zero. Send a network NBT compound of at most 4096 bytes. The hit still lands if `direct` or `attacker` is gone by then, such as a snowball after its own hit. API 1.128. | `bad_argument` for an invalid source, amount or length. `bad_layout` for invalid NBT. `out_of_region`. Unavailable in a mob's own turn. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Queues a visible hit without damage or knockback. Choose one viewer per call or use `none` for all players tracking the entity. Players don't track themselves, so set `to_self` to show it to the hit player as well. `yaw` is where the hit comes from, clockwise from the front in degrees. It tilts the hit player's own camera, and everyone else sees the same animation at any angle. | `bad_argument` for a nonliving entity or a nonfinite angle. `stale_handle` for a viewer who left or is dead. `out_of_region` if the entity or viewer is outside the region. |
 | `entity_heal(entity, amount)` | Heals up to maximum health. | `bad_argument` for an amount that's negative or not finite. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Adds a mob effect. `duration` is ticks, or -1 for no end. `flags`: 1 ambient, 2 show particles, 4 show the icon. | `bad_argument` for a duration of 0 or below -1, an amplifier outside 0 to 255 or another flag. `out_of_region`. |
@@ -175,6 +197,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 It needs `events` and `world_write`. Near the edge of a region the box can reach past it, and `entities_in_box` then fails with `out_of_region`.
+
+## Entity templates
+
+`EntityTemplate.parse(ctx, text)` reads up to 64 KiB of SNBT with at most 64 levels of nesting. Use `EntityTemplate.from_nbt(ctx, tag)` for a compound you already have. Both resolve the string `id` as an entity type. `id()` gives the full name and `nbt()` returns a fresh copy. You can keep the template between calls.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Supply the position when spawning. Templates reject `Pos`, `leash` and `RaidId` at the root and reserve `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` and `RootVehicle` at every depth, even in custom data. Other references, such as an owner, a team or a brain's memories, are copied as they are.
+
+`spawn` resolves the name again and calls `entity_spawn` in a region, or on the server with `whole_world`. It needs `world_write`. An ID alone keeps the usual spawn defaults. Parsing doesn't check whether the type can be summoned. Each accepted request reserves a new handle. The world can still refuse the spawn after the call.
 
 ## Displays and interactions
 
@@ -239,6 +279,43 @@ The mob follows an order once, the next time it thinks. Its own goals or Brain k
 An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, or if its chunk doesn't tick entities. It waits while `/tick freeze` is on. What isn't a mob returns `unsupported`, as do an ender dragon and a mannequin. A mob in another region returns `out_of_region`. Which targets a mob takes and what `mob_attack` can hit is the same as in [mob AI](providers.md#mob-ai).
 
 ## Mob equipment
+
+`WornEquipment.read` reads a living entity other than a player, including an armor stand or mannequin. Use `live` on a live instance. Items are separate copies. `ItemEquipment.read` includes edits to the stack. Use `ItemEquipment.defaults(ctx, id)` for a new item. `preferred_slot()` falls back to the main hand. The example counts matching modifiers, including hidden ones. The count is not an armor value. The list also shows modifiers that will not take effect: a later one with the same attribute and ID replaces an earlier one, and a broken item applies none.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
+Use `ModifierEdits` to change several modifiers on a detached `ItemEdit`. This example removes an old armor bonus if present and adds one armor point in the feet slot. It fails if `trail:boots` already exists for `armor`. Write the item back separately to change an inventory.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+Each pair of attribute and modifier ID identifies one entry. Bare names and names starting with `:` use `minecraft`. An ID can appear on different attributes. `insert` appends new entries in order. `update` requires an existing pair and changes the amount, operation and slot in place, keeping the display. `ItemEdit.modifier` still adds or updates one entry.
+
+`remove` takes pairs. `remove_slots` removes each whole original entry that applies to a selected slot. `any` covers all slots, `hand` both hands and `armor` includes the body and excludes the saddle. Other entries keep their order. Targeted edits reject duplicate pairs, updates to entries removed by slot and unknown fields in a pending entry or its display. Use `replace` alone to supply an ordered list, resolve duplicates or clear all modifiers with `some([])`. Display options are `Default`, `Hidden` and `Override(Tag)` for custom text with optional styling.
+
+`apply` validates the entire edited item first. An error leaves the original edit intact. It returns true only if the effective list changes. Empty edits, removals that match nothing and equivalent lists return false without overriding inherited values or replacing a pending patch.
 
 `MobEquipment.read(ctx, mob)` takes a snapshot of a mob's saved equipment and base drop chances. Use a `RegionCtx` or a `ServerCtx` with `whole_world`. The entity data must fit in 1 MiB. Players, armor stands and mannequins have no such rolls. `occupied()` lists occupied slots in game order, hands first, then feet to head, body armor and saddle. `item(ctx, slot)` returns a detached item or `none`.
 

@@ -650,11 +650,11 @@ Returnerar 0 vid framgång.
 
 ## net_payload_kind
 
-Anger vad indata i det aktuella anropet till `config_task` eller `message` avser. Mål och indatabyte förblir oförändrade. Ger `wrong_phase` utanför anrop för tilläggets egna kanaler eller uppgifter.
+Anger vad indata i det aktuella anropet till `config_task` eller `message` avser. Mål och indatabyte förblir oförändrade. Ger `wrong_phase` utanför anrop för pluginens egna kanaler eller uppgifter.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 496 | 1.118 | net | `modded_clients` | `modded_clients` | versionstålig |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | versionstålig |
 
 ```c
 int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);

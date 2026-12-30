@@ -36,6 +36,14 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 
 `stages:` は、取得の対象をマスクで選びます：各 [`WorldgenStage`](../../../../../docs/plugins/api/types.md#worldgenstage) は `1 << stage`、スポーン位置は 128、構造物の検索は 256 です。`stages: 36` は `terrain` と `features` を対象にします。チャンクのステージをラップするには、`replace: true` を省きます。`stages:` を指定すると、`@override` は `provider_claim` の代わりに `worldgen_claim` で登録します。`worldgen_claim` は、空のマスク、不明なビット、`*` でも名前空間付き ID でもない対象では `bad_argument`、プラグインがその対象のステージのいずれかをすでに取得していれば `conflict`、読み込み後は `wrong_phase` で失敗します。
 
+**`complete` (1.132)**. プラグインが 1 つの `--render-generator` と `--check-generator` でのみ利用できます。サーバーでは利用できません。空気からバイオームと地物を含む独立したチャンクを生成します。高さマップは Calcite が計算します。ツールはバニラの初期スポーンを省略し、生成器が提供したエンティティを比較します。`complete` には `complete_worldgen`、置換モード、特定のディメンション、他のビットを含まないマスク 512 が必要です。ワイルドカードを含め、同じディメンションの他のチャンクステージの申請と、地物タイプの申請は `conflict` になります。スポーン位置（128）と構造物の検索（256）は、それぞれ別の申請で併用できます。
+
+`@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)`
+
+稼働中のサーバーではこの申請が `unsupported` で失敗し、プラグインは読み込まれません。ツール専用のプラグインで使ってください。公開するプラグインをプレビューするには、[いつ実行されるか](#when-it-runs) のように手動で登録し、`has_feature(FEATURE_COMPLETE_WORLDGEN)` が true のときは 512、それ以外では通常のステージを申請します。
+
+省略した空気のセクションには登録済みのバイオーム ID を 16 個、`4 * quart_z + quart_x` の順に並べ、`calcite.complete_chunk.biome_plane(columns)` を返します。書き込んだセクションは独自の ID 64 個を使います。失敗時や平面が不正な場合はすべての書き込みを破棄します。順序や再試行で結果が変わらないようにしてください。チャンクの境界を越えて書き込まないでください。チャンク全体で 1 ステージ分の時間予算（既定では 500 ms）を使います。
+
 ## 実行される条件 {#when-it-runs}
 
 ネイティブライブラリは、自分でビルドしたものでも、サーバーがビルドしたものでも地形を生成できます。ビルド済みのものに必要なのは、ほかのビルド済みネイティブライブラリと同じく、`require-trusted-plugins=true` のときに ID を `trusted-plugins` に登録することだけです。サーバーにソースからビルドさせるには、`compile-source-plugins=true` を設定し、ID を `trusted-source-plugins` に登録します。WASM プロバイダーには、これらの設定は必要ありません。Calcite 1.0 と 1.1 では、ビルド済みのネイティブライブラリで地形を生成できません。記録には確定した地形が保存され、リプレイはプロバイダーを呼び出さずにその結果を読み込みます。
@@ -51,6 +59,41 @@ pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiEr
 現在、スポーン位置の選択と構造物の検索は置き換えのみ対応しています。ラップ用のマスクにいずれかを含めると `bad_argument` が返ります。
 
 `structure_starts` の置き換えは、保存形式の構造物の開始データを NBT リストにして `invocation_output` で返します。無効な開始データが一つでもあれば、結果全体を破棄して警告を出します。明示的に要求された場合に限りバニラに委ねます。リプレイはプロバイダーを呼び出さず記録済みの出力を使い、保存したワールドから開始データを変更せずに読み込みます。
+
+配置前に一部の開始データを取り除くには、`stages: 1` でこの段階だけをラップします。この例では `Prune.call_next` で次の層から開始データを取得し、廃坑以外の構造物を残します。開始データはこのチャンクでの生成計画を表すもので、ブロックの配置が済んだことを示すものではありません。
+
+`/locate`、探検家の地図、エンダーアイ、イルカはこのフィルターを考慮しません。実際には生成されない構造物の開始位置を示すことがあります。
+
+```calx
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` は、名前空間付きの ID、現在のチャンクの座標、空でないピースのリストを含む単独の NBT を受け取ります。各ピースの `BB` 配列には 6 個の整数座標を正しい順序で指定します。形式が不正な項目や重複した項目、コンテナの入れ子が 64 段を超えるデータは拒否されます。エンコード後のサイズとサーバーが算出する NBT のサイズのどちらにも 2 MiB の上限があります。レジストリやテンプレートへの参照は引き続きサーバーが確認します。
+
+エンコード後のサイズか、サーバーが算出する NBT のサイズのどちらかが 2 MiB を超えると、SDK は `STATUS_BUDGET_EXCEEDED` を返します。コンテナの入れ子が 64 段を超えた場合も同じステータスが返ります。この例ではチャンク全体のフィルタリングを省略し、次の層から受け取ったバイト列をそのまま返します。これによりすべての開始データが保持され、生成が続きます。それ以外のエラーではプロバイダーの呼び出しが失敗します。
+
+`len` と `get` で、構造物の ID、チャンクの座標、参照数、各ピースの ID と両端を含む境界を読み取れます。`retain` は残す開始データの順序とバイト列を未知のフィールドも含めて維持します。すべて残すと元のバイト列が返り、すべて取り除くとエンコード済みの空リストが返ります。空のバイトバッファを返すと次の層の結果が再利用されます。
 
 呼び出しは複数のワーカースレッドで同時に実行されるため、プロバイダーは呼び出し間で状態を保持してはいけません。チャンクに必要なものはすべて、ステージ、シード、チャンク自身のセクションから得られます。失敗またはフォールトした呼び出しは、プラグインのフォールト上限に数えられます。そのチャンクは送信も保存もされず、サーバーがもう一度要求します。下位の呼び出しの失敗をラッパーが無視した場合も同じです。
 
@@ -131,7 +174,7 @@ pub fn pillar(ctx: WorldgenCtx, _op: u32, input: List<u8>) -> List<u8> ! AbiErro
 | `worldgen_config()` | 生成中のワールドに使うプラグインの設定。ワールドが保存している設定か、`worldgen_config_offer` で提示した設定です。 | なければ空です。 |
 | `worldgen_section_read(section_y)` | `ChunkSection`：インデックス `(y * 16 + z) * 16 + x` の 4096 個のブロックステート ID、64 個のバイオーム ID、空気以外のブロック数。`section_y` はセクションのインデックスで、ブロックの Y 座標を 16 で割った値です。 | ワールド外のセクションは `bad_argument`。 |
 | `worldgen_section_write(section_y, section)` | なし。ホストが `non_air` を数え直します。 | ワールド外のセクション、または不明なステート ID やバイオーム ID は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`initial_mobs` では `wrong_phase`。 |
-| `worldgen_heightmap_write(heightmap, heights)` | なし。 | 最初の空きブロックの高さを `z * 16 + x` 順に並べた、リトルエンディアンの `i32` 256 個です。範囲は `min_y` 以上 `min_y + height` 以下です。存在しない高さマップ、またはその範囲外の高さは `bad_argument`。`heights` が 1024 バイトでない場合は `bad_layout`。`initial_mobs` では `wrong_phase`。 |
+| `worldgen_heightmap_write(heightmap, heights)` | なし。 | 最初の空きブロックの高さを `z * 16 + x` 順に並べた、リトルエンディアンの `i32` 256 個です。範囲は `min_y` 以上 `min_y + height` 以下です。存在しない高さマップ、またはその範囲外の高さは `bad_argument`。`heights` が 1024 バイトでない場合は `bad_layout`。`initial_mobs`, `complete` では `wrong_phase`。 |
 | `worldgen_add_entity(kind, at, nbt)` | なし。 | 座標はチャンク内に限ります。追加 NBT は空か、乗客を含まない名前なしのコンパウンドです。種類と座標はホストが設定します。座標が有限でない場合やワールドの限界を超える場合、空でない NBT が 1 つのコンパウンドでない場合、または NBT に `Passengers` がある場合は `bad_argument`。座標がチャンク外、またはワールドの上や下なら `out_of_region`。ハンドルがエンティティタイプでない場合は `bad_handle`。NBT が壊れている場合は `bad_layout`。 |
 | `worldgen_add_block_entity(pos, nbt)` | なし。 | 既知のブロックエンティティの `id` を持つ名前なしのコンパウンドです。ホストは指定座標を使い、完成した地形のその座標に対応するブロックがある場合だけ保持します。NBT が壊れている場合は `bad_layout`。NBT が 1 つのコンパウンドでない場合、または `id` がない、識別子でない、既知のブロックエンティティを指さない場合は `bad_argument`。座標がチャンク外、またはワールドの上や下なら `out_of_region`。`initial_mobs` では `wrong_phase`。 |
 | `worldgen_density(function, x, y, z)` | ブロック位置での密度。 | ステージ内で `id_resolve` を使い、`REGISTRY_DENSITY_FUNCTION` から関数を解決します。サンプリングは生成中のディメンションのシードとデータパックを使い、ステージの乱数を消費しません。ハンドルが密度関数レジストリのエントリでない場合は `bad_handle`。ステージに密度ソースがない場合は `wrong_phase`。サンプリングに失敗した場合は `bad_argument`。 |
