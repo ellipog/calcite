@@ -20,7 +20,6 @@ const MAX_DEFLATE_BYTES: usize = 536870912
 const DYN_MIN: usize = 2048
 const BLOCK_MAX_BYTES: usize = 131072
 const SEQ_CAP: usize = 32768
-const STATELESS_STACK_MAX: usize = 16384
 const HASH_SLOTS: usize = 8192
 
 const REV8: [u8; 256] = [
@@ -703,6 +702,9 @@ unsafe fn build_code_lengths(freqs: *const u32, n_syms: usize, limit: u32, lens:
             return
         }
 
+        assert(max_f < (1u32 << 23), "build_code_lengths frequency overflow")
+
+        var buf_b: [u32; 288] = uninit()
         if m <= 32usize {
             // Insertion sort for small alphabets (covers all dfreq and clfreq calls)
             for i in 1usize..m {
@@ -728,7 +730,6 @@ unsafe fn build_code_lengths(freqs: *const u32, n_syms: usize, limit: u32, lens:
                 cnt[f] = sum
                 sum += c
             }
-            var buf_b: [u32; 288] = uninit()
             for i in 0usize..m {
                 let v = buf_a[i]
                 let f = usize(v >> 9)
@@ -739,7 +740,6 @@ unsafe fn build_code_lengths(freqs: *const u32, n_syms: usize, limit: u32, lens:
             _ = memcpy(buf_a.as_mut_ptr().cast<u8>(), buf_b.as_ptr().cast<u8>(), m * 4usize)
         } else {
             // Bottom-up merge sort buf_a[0..m] by ascending (freq, sym)
-            var buf_b: [u32; 288] = uninit()
             var src_is_a = true
             var width = 1usize
             while width < m {
@@ -835,7 +835,8 @@ unsafe fn build_code_lengths(freqs: *const u32, n_syms: usize, limit: u32, lens:
         for i in 0usize..m {
             let d = u32(depth[usize(parent[i])]) + 1u32
             if d > max_d { max_d = d }
-            lens.add(usize(buf_a[i] & 511u32)).write(u8.wrap(d))
+            let clamped = if d > limit { limit } else { d }
+            lens.add(usize(buf_a[i] & 511u32)).write(u8.wrap(clamped))
         }
 
         if max_d <= limit {
@@ -845,9 +846,7 @@ unsafe fn build_code_lengths(freqs: *const u32, n_syms: usize, limit: u32, lens:
         // Length-limited Kraft redistribution; buf_a[0..m] is already sorted by ascending (freq, sym)
         var bl_count: [u32; 16] = [0u32; 16]
         for i in 0usize..m {
-            let d = u32(lens.add(usize(buf_a[i] & 511u32)).read())
-            let clamped = if d > limit { usize(limit) } else { usize(d) }
-            bl_count[clamped] += 1u32
+            bl_count[usize(lens.add(usize(buf_a[i] & 511u32)).read())] += 1u32
         }
         let lim_u = usize(limit)
         let max_kraft = 1u32 << limit
@@ -1144,17 +1143,10 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, epoch_h
                                 break
                             }
                         }
-                        if pos > lit_start and nseq < seq_lim {
+                        if pos > lit_start {
                             seq_ptr.add(nseq).write(0x80000000u32 | u32.wrap(pos - lit_start))
                             nseq += 1usize
                             lit_start = pos
-                        } else if pos > lit_start {
-                            var ui = lit_start
-                            while ui < pos {
-                                let up = lfreq_p.add(usize(ip.add(ui).read()))
-                                up.write(up.read() - 1u32)
-                                ui += 1usize
-                            }
                         }
                     }
                     misses = 64u32
@@ -1450,7 +1442,7 @@ unsafe fn deflate_large_dynamic(ip: *const u8, n: usize, head_ptr: *u32, epoch_h
                 }
                 nbits += 7u32
             } else {
-                // Emit Dynamic block from sequences with pre-packed dyn_len[256], dyn_dist_small[512], and dtable[30]
+                // Emit Dynamic block from sequences with pre-packed dyn_len[256], dyn_dist_small[256], and dtable[30]
                 make_packed_codes(llen.as_ptr(), nl, 15usize, lcode.as_mut_ptr())
                 make_packed_codes(dlen.as_ptr(), nd, 15usize, dcode.as_mut_ptr())
                 make_packed_codes(cllen.as_ptr(), 19usize, 7usize, clcode.as_mut_ptr())
@@ -1733,6 +1725,13 @@ fn deflate_raw_bound(n: usize) -> usize {
     return n + ((n >> 14) + 2usize) * 5usize + 64usize
 }
 
+/// Small-payload stateless helper kept in its own frame so callers handling `n >= DYN_MIN`
+/// do not reserve 4 KiB of stack for `head` in debug builds.
+fn deflate_small_fixed_stateless(packet: List<u8>, out: mut List<u8>, deflate_start: usize) -> usize {
+    var head: [u32; 1024] = [0u32; 1024]
+    return unsafe { deflate_small_fixed(packet.as_ptr(), packet.len(), head.as_mut_ptr(), 1u32 << 22, out.as_mut_ptr(), deflate_start) }
+}
+
 /// Appends a raw RFC 1951 deflate stream for `packet` onto `out` using reusable `state`.
 fn deflate_raw_with_state(packet: List<u8>, out: mut List<u8>, state: mut DeflateScratch) {
     let n = packet.len()
@@ -1748,15 +1747,15 @@ fn deflate_raw_with_state(packet: List<u8>, out: mut List<u8>, state: mut Deflat
     }
     let ep = state.prepare_large_head()
     let want_seq = (n / 3usize) + 64usize
-    state.ensure_seqs(want_seq)
-    let cap = state.seqs.len()
+    let cap = if want_seq > SEQ_CAP { SEQ_CAP } else { want_seq }
+    state.ensure_seqs(cap)
     let end_off = unsafe { deflate_large_dynamic(packet.as_ptr(), n, state.head.as_mut_ptr(), ep, state.seqs.as_mut_ptr(), cap, out.as_mut_ptr(), start) }
     unsafe { out.set_len(end_off) }
 }
 
 /// Appends a raw RFC 1951 deflate stream for `packet` onto reusable scratch buffer `out`, placing
-/// the hash table and sequence workspace at the tail of `out` past `deflate_raw_bound(n)` so repeated
-/// calls perform zero heap allocations.
+/// an 8-byte-aligned hash table and sequence workspace at the tail of `out` past
+/// `deflate_raw_bound(n)` so repeated calls perform zero heap allocations.
 fn deflate_raw_in_scratch(packet: List<u8>, out: mut List<u8>, trailer_extra: usize) -> usize {
     let n = packet.len()
     assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
@@ -1764,18 +1763,18 @@ fn deflate_raw_in_scratch(packet: List<u8>, out: mut List<u8>, trailer_extra: us
     let raw_bound = deflate_raw_bound(n)
     if n < DYN_MIN {
         out.reserve(raw_bound + trailer_extra)
-        var head: [u32; 1024] = [0u32; 1024]
-        return unsafe { deflate_small_fixed(packet.as_ptr(), n, head.as_mut_ptr(), 1u32 << 22, out.as_mut_ptr(), start) }
+        return deflate_small_fixed_stateless(packet, mut out, start)
     }
     let want_seq = (n / 3usize) + 64usize
     let cap = if want_seq > SEQ_CAP { SEQ_CAP } else { want_seq }
-    let work_rel = (raw_bound + trailer_extra + 7usize) & ~7usize
+    // Align workspace offset relative to `out`'s 8/16-byte-aligned base pointer so `*u32` casts are strictly aligned.
+    let work_abs = (start + raw_bound + trailer_extra + 7usize) & ~7usize
     let head_bytes = HASH_SLOTS * 4usize
     let seq_bytes = cap * 4usize
-    out.reserve(work_rel + head_bytes + seq_bytes)
+    out.reserve((work_abs - start) + head_bytes + seq_bytes)
     unsafe {
         let base_ptr = out.as_mut_ptr()
-        let work_ptr = base_ptr.add(start + work_rel)
+        let work_ptr = base_ptr.add(work_abs)
         let head_ptr = work_ptr.cast<u32>()
         _ = memset(work_ptr, 0, head_bytes)
         let seq_ptr = work_ptr.add(head_bytes).cast<u32>()
@@ -1803,8 +1802,8 @@ pub fn deflate_zlib_into(packet: List<u8>, out: mut List<u8>, state: mut Deflate
     } else {
         let ep = state.prepare_large_head()
         let want_seq = (n / 3usize) + 64usize
-        state.ensure_seqs(want_seq)
-        let cap = state.seqs.len()
+        let cap = if want_seq > SEQ_CAP { SEQ_CAP } else { want_seq }
+        state.ensure_seqs(cap)
         end_off = unsafe { deflate_large_dynamic(packet.as_ptr(), n, state.head.as_mut_ptr(), ep, state.seqs.as_mut_ptr(), cap, out.as_mut_ptr(), deflate_start) }
     }
     let check = adler32(packet)
@@ -1884,6 +1883,7 @@ pub fn deflate_gzip_into_in_scratch(packet: List<u8>, out: mut List<u8>) {
 /// Appends a level-0 (uncompressed stored blocks) RFC 1950 zlib stream for `packet` onto `out`.
 pub fn deflate_stored_zlib_into(packet: List<u8>, out: mut List<u8>) {
     let n = packet.len()
+    assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
     let start = out.len()
     out.reserve(deflate_zlib_bound(n))
     unsafe {
@@ -1904,6 +1904,7 @@ pub fn deflate_stored_zlib_into(packet: List<u8>, out: mut List<u8>) {
 /// Appends a level-0 (uncompressed stored blocks) RFC 1952 gzip stream for `packet` onto `out`.
 pub fn deflate_stored_gzip_into(packet: List<u8>, out: mut List<u8>) {
     let n = packet.len()
+    assert(n <= MAX_DEFLATE_BYTES, "deflate input exceeds MAX_DEFLATE_BYTES")
     let start = out.len()
     out.reserve(10usize + deflate_raw_bound(n) + 8usize)
     unsafe {
@@ -1947,31 +1948,7 @@ pub fn deflate_zlib_into_stateless(packet: List<u8>, out: mut List<u8>) {
             op.add(start).write(0x78u8)
             op.add(start + 1usize).write(0x9Cu8)
         }
-        var head: [u32; 1024] = [0u32; 1024]
-        let end_off = unsafe { deflate_small_fixed(packet.as_ptr(), n, head.as_mut_ptr(), 1u32 << 22, out.as_mut_ptr(), start + 2usize) }
-        let check = adler32(packet)
-        unsafe {
-            let op = out.as_mut_ptr().add(end_off)
-            op.write(u8.wrap(check >> 24))
-            op.add(1usize).write(u8.wrap(check >> 16))
-            op.add(2usize).write(u8.wrap(check >> 8))
-            op.add(3usize).write(u8.wrap(check))
-            out.set_len(end_off + 4usize)
-        }
-        return
-    }
-    if n <= STATELESS_STACK_MAX {
-        let start = out.len()
-        out.reserve(deflate_zlib_bound(n))
-        unsafe {
-            let op = out.as_mut_ptr()
-            op.add(start).write(0x78u8)
-            op.add(start + 1usize).write(0x9Cu8)
-        }
-        var head: [u32; 8192] = [0u32; 8192]
-        var seqs: [u32; 5600] = unsafe { uninit() }
-        let want_seq = (n / 3usize) + 64usize
-        let end_off = unsafe { deflate_large_dynamic(packet.as_ptr(), n, head.as_mut_ptr(), 1u32 << 25, seqs.as_mut_ptr(), want_seq, out.as_mut_ptr(), start + 2usize) }
+        let end_off = deflate_small_fixed_stateless(packet, mut out, start + 2usize)
         let check = adler32(packet)
         unsafe {
             let op = out.as_mut_ptr().add(end_off)
@@ -1999,15 +1976,7 @@ pub fn deflate_tail(tail: List<u8>) -> DeflatedTail? {
     var raw = List<u8>()
     if n < DYN_MIN {
         raw.reserve(deflate_raw_bound(n))
-        var head: [u32; 1024] = [0u32; 1024]
-        let end_off = unsafe { deflate_small_fixed(tail.as_ptr(), n, head.as_mut_ptr(), 1u32 << 22, raw.as_mut_ptr(), 0usize) }
-        unsafe { raw.set_len(end_off) }
-    } else if n <= STATELESS_STACK_MAX {
-        raw.reserve(deflate_raw_bound(n))
-        var head: [u32; 8192] = [0u32; 8192]
-        var seqs: [u32; 5600] = unsafe { uninit() }
-        let want_seq = (n / 3usize) + 64usize
-        let end_off = unsafe { deflate_large_dynamic(tail.as_ptr(), n, head.as_mut_ptr(), 1u32 << 25, seqs.as_mut_ptr(), want_seq, raw.as_mut_ptr(), 0usize) }
+        let end_off = deflate_small_fixed_stateless(tail, mut raw, 0usize)
         unsafe { raw.set_len(end_off) }
     } else {
         var state = DeflateScratch.new()
@@ -2232,6 +2201,7 @@ pub fn decompress(body: own List<u8>, threshold: i32) -> List<u8> ! DecodeError 
 
 /// Non-owning variant of `decompress` over `body[from..to]`, avoiding an intermediate frame copy.
 pub fn decompress_borrowed_range(body: List<u8>, from: usize, to: usize, threshold: i32) -> List<u8> ! DecodeError {
+    assert(from <= to and to <= body.len(), "decompress_borrowed_range out of bounds")
     let total = to - from
     if total > 0usize and unsafe { body.as_ptr().add(from).read() } == 0u8 {
         let rest = total - 1usize

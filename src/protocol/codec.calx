@@ -23,7 +23,6 @@ extern "C" {
 pub struct Decoder {
     frames: FrameReader
     // The cipher is initialized lazily when encryption starts.
-    encrypted: bool
     decrypter: Cfb8?
     // The compression threshold, or -1 while compression is off.
     threshold: i32
@@ -33,34 +32,30 @@ pub struct Decoder {
 impl Decoder {
     /// A decoder with neither encryption nor compression, as a connection starts.
     pub fn new() -> Decoder {
-        return Decoder { frames: FrameReader.new(), encrypted: false, decrypter: none, threshold: -1, incoming: List<u8>() }
+        return Decoder { frames: FrameReader.new(), decrypter: none, threshold: -1, incoming: List<u8>() }
     }
 
     /// Takes the bytes that arrived on `c`, and says how many there were.
     pub fn read_from(mut self, net: Net, c: Conn) -> usize {
-        if not self.encrypted {
-            return self.frames.read_from(net, c)
-        }
-        self.incoming.clear()
-        let n = net.read(c, mut self.incoming)
         if let d = mut self.decrypter {
+            self.incoming.clear()
+            let n = net.read(c, mut self.incoming)
             d.decrypt(mut self.incoming)
+            self.frames.push(self.incoming)
+            return n
         }
-        self.frames.push(self.incoming)
-        return n
+        return self.frames.read_from(net, c)
     }
 
     /// Adds bytes as if they'd arrived.
     pub fn push(mut self, bytes: List<u8>) {
-        if not self.encrypted {
-            self.frames.push(bytes)
+        if let d = mut self.decrypter {
+            var copy = bytes.copy()
+            d.decrypt(mut copy)
+            self.frames.push(copy)
             return
         }
-        var copy = bytes.copy()
-        if let d = mut self.decrypter {
-            d.decrypt(mut copy)
-        }
-        self.frames.push(copy)
+        self.frames.push(bytes)
     }
 
     /// The bytes that arrived and aren't yet taken as frames, decrypted.
@@ -80,7 +75,7 @@ impl Decoder {
     }
 
     pub fn is_encrypted(self) -> bool {
-        return self.encrypted
+        return self.decrypter != none
     }
 
     pub fn is_compressed(self) -> bool {
@@ -88,10 +83,8 @@ impl Decoder {
     }
 
     pub fn push_recorded(mut self, bytes: mut List<u8>) {
-        if self.encrypted {
-            if let d = mut self.decrypter {
-                d.decrypt(mut bytes)
-            }
+        if let d = mut self.decrypter {
+            d.decrypt(mut bytes)
         }
         self.frames.push(bytes)
     }
@@ -121,7 +114,6 @@ impl Decoder {
             self.frames.push(rest)
         }
         self.decrypter = some(cipher)
-        self.encrypted = true
     }
 
     /// Where the stream is, for a new process to carry it on in a hot restart (CAL-909): whether
@@ -129,9 +121,9 @@ impl Decoder {
     /// arrived and aren't taken as frames yet, decrypted. It holds the key.
     pub fn handed(self) -> List<u8> {
         var w = Writer.new()
-        w.bool(self.encrypted)
+        w.bool(self.decrypter != none)
         let st = match self.decrypter {
-            some(d) => if self.encrypted { d.state() } else { List<u8>() },
+            some(d) => d.state(),
             none => List<u8>(),
         }
         w.byte_array(st)
@@ -153,7 +145,7 @@ impl Decoder {
 fn write_varint_into(out: mut List<u8>, v: i32) {
     let u = u32.wrap(v)
     let start = out.len()
-    if start + 5usize > out.capacity() {
+    if 5usize > out.capacity() - start {
         out.reserve(5usize)
     }
     unsafe {
@@ -194,7 +186,7 @@ fn append_framed_raw(out: mut List<u8>, body: List<u8>, zero_prefix: bool) {
     let hlen: usize = if u < 0x80u32 { 1usize } else if u < 0x4000u32 { 2usize } else { 3usize }
     let total_add = hlen + flen
     let start = out.len()
-    if start + total_add > out.capacity() {
+    if total_add > out.capacity() - start {
         out.reserve(total_add)
     }
     unsafe {
@@ -340,7 +332,6 @@ fn handed_decoder(r: mut Reader) -> Decoder ! DecodeError {
             fail DecodeError { message: "a cipher's state of {state.len()} bytes" }
         }
         d.decrypter = some(Cfb8.restore(state))
-        d.encrypted = true
     }
     d.threshold = threshold
     d.frames.push(waiting)
@@ -350,7 +341,6 @@ fn handed_decoder(r: mut Reader) -> Decoder ! DecodeError {
 /// What a connection sends: each packet compressed, framed and encrypted, as compression and
 /// encryption have been turned on.
 pub struct Encoder {
-    encrypted: bool
     encrypter: Cfb8?
     threshold: i32
 }
@@ -358,7 +348,7 @@ pub struct Encoder {
 impl Encoder {
     /// An encoder with neither encryption nor compression, as a connection starts.
     pub fn new() -> Encoder {
-        return Encoder { encrypted: false, encrypter: none, threshold: -1 }
+        return Encoder { encrypter: none, threshold: -1 }
     }
 
     /// The packet, its ID then its fields, as the bytes to send.
@@ -370,10 +360,8 @@ impl Encoder {
             }
             var out = List<u8>()
             append_framed_raw(mut out, packet, false)
-            if self.encrypted {
-                if let e = mut self.encrypter {
-                    e.encrypt(mut out)
-                }
+            if let e = mut self.encrypter {
+                e.encrypt(mut out)
             }
             return out
         }
@@ -387,10 +375,8 @@ impl Encoder {
             }
             var out = List<u8>()
             append_framed_raw(mut out, packet, true)
-            if self.encrypted {
-                if let e = mut self.encrypter {
-                    e.encrypt(mut out)
-                }
+            if let e = mut self.encrypter {
+                e.encrypt(mut out)
             }
             return out
         }
@@ -401,10 +387,8 @@ impl Encoder {
         write_varint_into(mut out, i32.wrap(plen))
         deflate_zlib_into_stateless(packet, mut out)
         try patch_frame_header(mut out, 0usize, guess)
-        if self.encrypted {
-            if let e = mut self.encrypter {
-                e.encrypt(mut out)
-            }
+        if let e = mut self.encrypter {
+            e.encrypt(mut out)
         }
         return out
     }
@@ -412,7 +396,7 @@ impl Encoder {
     /// Zero-allocation fast path: frames `packet` directly into `out` when unencrypted and either
     /// compression is off or `packet` is below `threshold`. Returns `true` if written directly.
     pub fn try_encode_into(self, packet: List<u8>, out: mut List<u8>) -> bool {
-        if self.encrypted {
+        if self.encrypter != none {
             return false
         }
         let plen = packet.len()
@@ -439,7 +423,7 @@ impl Encoder {
     }
 
     pub fn encrypt_bytes(mut self, bytes: mut List<u8>) {
-        if self.encrypted and not bytes.is_empty() {
+        if not bytes.is_empty() {
             if let e = mut self.encrypter {
                 e.encrypt(mut bytes)
             }
@@ -475,17 +459,15 @@ impl Encoder {
     /// A frame's body, as `body` makes it, framed and encrypted as the bytes to send.
     pub fn encode_body(mut self, body: own List<u8>) -> List<u8> ! String {
         var bytes = try frame(body)
-        if self.encrypted {
-            if let e = mut self.encrypter {
-                e.encrypt(mut bytes)
-            }
+        if let e = mut self.encrypter {
+            e.encrypt(mut bytes)
         }
         return bytes
     }
 
     /// Whether encryption is currently active on this encoder.
     pub fn is_encrypted(self) -> bool {
-        return self.encrypted
+        return self.encrypter != none
     }
 
     /// The threshold packets are compressed from, or -1 if they aren't.
@@ -506,16 +488,15 @@ impl Encoder {
     /// Encrypts everything from now on with AES-CFB8 keyed by `key` and `iv`.
     pub fn start_encryption(mut self, key: List<u8>, iv: List<u8>) {
         self.encrypter = some(Cfb8.new(key, iv))
-        self.encrypted = true
     }
 
     /// Where the stream is, for a new process to carry it on in a hot restart (CAL-909): whether
     /// it's encrypted and the cipher's state, and the threshold. It holds the key.
     pub fn handed(self) -> List<u8> {
         var w = Writer.new()
-        w.bool(self.encrypted)
+        w.bool(self.encrypter != none)
         let st = match self.encrypter {
-            some(e) => if self.encrypted { e.state() } else { List<u8>() },
+            some(e) => e.state(),
             none => List<u8>(),
         }
         w.byte_array(st)
@@ -544,7 +525,6 @@ impl Encoder {
                 return none
             }
             e.encrypter = some(Cfb8.restore(state))
-            e.encrypted = true
         }
         e.threshold = threshold
         return some(e)
@@ -610,7 +590,7 @@ impl Codec {
 
     /// Whether encryption is on.
     pub fn encrypting(self) -> bool {
-        return self.encoder.encrypted
+        return self.encoder.is_encrypted()
     }
 }
 
@@ -649,7 +629,8 @@ pub fn preframe_compressed(packet: List<u8>, threshold: i32) -> (List<u8>, List<
     if threshold < 0 or packet.len() < usize.wrap(threshold) or packet.len() > MAX_UNCOMPRESSED {
         return none
     }
-    let body = match compress(packet, threshold) {
+    var scratch = List<u8>()
+    let body = match compress_with_scratch(packet, threshold, mut scratch) {
         ok(b) => b,
         err(_) => return none,
     }
