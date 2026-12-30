@@ -39,10 +39,15 @@ function commandPattern(commands: string[]): string {
 }
 
 /** The full plugin name goes before names like Bedrock that may be part of it. */
-function kept(names: string | string[], commands: string[]): RegExp {
+function kept(names: string | string[], commands: string[], from: Locale): RegExp {
 	const labels = [...new Set((typeof names === 'string' ? [names] : names).filter(Boolean))].sort((a, b) => b.length - a.length).map(literal);
 	const plugin = labels.length ? String.raw`(?<![\p{Script=Latin}\p{N}_])(?:${labels.join('|')})(?![\p{Script=Latin}\p{N}_]|[.:]\w)|` : '';
-	return new RegExp(`${plugin}${commandPattern(commands)}|${KEPT}`, 'gu');
+	// Chinese and Japanese notes often list literal options like textshadow、seethrough、visible.
+	// Keep each identifier separately so the translator can localize the punctuation. Bare
+	// switch values are also common here, but "on" and "off" can be ordinary English prose.
+	const option = String.raw`[A-Za-z][\w-]*`;
+	const options = from === 'zh' || from === 'ja' ? String.raw`|\b(?:toggle|on|off)\b|\b${option}(?=[ \t]*、)|\b(?<=、[ \t]*)${option}` : '';
+	return new RegExp(`${plugin}${commandPattern(commands)}|${KEPT}${options}`, 'gu');
 }
 
 const LETTER = /\p{L}/u;
@@ -121,7 +126,7 @@ async function line(list: Inline[], from: Locale, keep: RegExp, translate: Trans
 
 /** A description's blocks translated. Code blocks stay as they are. */
 export async function translateBlocks(blocks: Block[], from: Locale, names: string | string[], translate: Translate, commands: string[] = []): Promise<Block[]> {
-	const keep = kept(names, commands);
+	const keep = kept(names, commands, from);
 	const text = (c: Inline[]) => line(c, from, keep, translate);
 	const all = (list: Block[]): Promise<Block[]> =>
 		Promise.all(
@@ -147,7 +152,7 @@ export async function translateBlocks(blocks: Block[], from: Locale, names: stri
 
 /** A plain text translated a line at a time. */
 export async function translateText(text: string, from: Locale, names: string | string[], translate: Translate, commands: string[] = []): Promise<string> {
-	const keep = kept(names, commands);
+	const keep = kept(names, commands, from);
 	const flat = (c: Inline[]): string => c.map((i) => ('v' in i ? i.v : flat(i.c))).join('');
 	return (await Promise.all(text.split('\n').map(async (v) => flat(await line([{ t: 'text', v }], from, keep, translate))))).join('\n');
 }
@@ -188,9 +193,10 @@ export async function translateProject(p: ProjectText, locale: Locale, translate
 export const summarySources = (projects: Project[]): Locale[] => [...new Set(projects.flatMap((p) => p.listing.from?.summary ?? []))].sort();
 
 /** The languages other than the reader's that a project's page has texts in. */
-export function pageSources(p: Project, locale: Locale): Locale[] {
-	const notes = p.releases.flatMap((r) => (r.notes && foreign(r.notes, locale)) || []);
-	return [...new Set([...Object.values(p.listing.from ?? {}), ...notes])].sort();
+export function pageSources(p: Project, locale: Locale) {
+	const notes = [...new Set(p.releases.flatMap((r) => (r.notes && foreign(r.notes, locale)) || []))].sort();
+	const all = [...new Set([...Object.values(p.listing.from ?? {}), ...notes])].sort();
+	return { all, notes };
 }
 
 interface Translator {
