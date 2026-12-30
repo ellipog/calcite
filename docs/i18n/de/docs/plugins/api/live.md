@@ -2874,3 +2874,26 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Ergebnis: `bytes`. Ein Verbund mit denselben Schlüsseln wie bei `live_environment`.
+
+## live_equipment_apply
+
+Ändert die Ausrüstung einer Kreatur oder eines Rüstungsständers in einem Schritt. Welt, UUID, Typ und alle betroffenen Plätze müssen noch übereinstimmen. Hat sich ein Platz geändert, ergibt das `conflict`. Gibt an, ob sich etwas geändert hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, keine Spielerentität. |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Die UUID. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Der Entitätstyp. |
+| `changes` | `bytes` | Eine NBT-Liste mit 1 bis 8 Verbundtags, insgesamt höchstens 1 MiB. Jeder Eintrag enthält einen eigenen `slot` (`LiveSlot` als Ganzzahl) und die gespeicherten Stapel `before` und `after`. Ein leerer Verbundtag steht für einen leeren Platz. |
+| `quiet` | `bool` | Unterdrückt die Geräusche dieser Änderung. |
+
+Gibt 1 für ja und 0 für nein zurück.

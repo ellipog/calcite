@@ -294,6 +294,27 @@ Używaj skończonych wartości nieujemnych. `set_drop_chance(slot)` przywraca wa
 
 Oba wywołania ponownie odczytują dane moba. Jeśli w którymkolwiek edytowanym miejscu zmienił się przedmiot, liczba sztuk lub komponenty, cała operacja kończy się błędem `STATUS_CONFLICT`. W regionie wyposażenie może się jeszcze zmienić między sprawdzeniem a wykonaniem operacji scalania z kolejki.
 
+`EquipmentEdit.live(ctx, entity)` zapisuje świat, UUID, typ i zachowane wyposażenie żywej istoty innej niż gracz. W tym przykładzie strażnik dostaje hełm i miecz w jednej operacji.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Użyj `set`, aby edytować dowolne z ośmiu miejsc. Przekaż `none`, aby je opróżnić. `replace_armor` przyjmuje `ArmorContents` i zastępuje zawartość czterech miejsc od stóp do głowy. `clear_armor()` opróżnia te cztery miejsca, a `clear()` wszystkie osiem.
+
+`apply` (`live_equipment_apply`) sprawdza, czy świat, UUID i typ nadal się zgadzają. Porównuje zapisane przedmioty tylko w edytowanych miejscach. Konflikt lub nieobsługiwany stos powoduje błąd. Metoda od razu wprowadza wszystkie zmiany albo pozostawia całe wyposażenie bez zmian. Zwraca `true`, jeśli coś się zmieniło, i `false`, jeśli wszystko już się zgadzało.
+
+Domyślna wartość `quiet` to `false`. Przekazanie `true` wycisza tylko dźwięki zakładania wyposażenia, które wywołałaby ta operacja. O tym, co pasuje do danego miejsca, decydują zwykłe reguły poleceń. Mob może nie używać przedmiotu. Szansa na jego upuszczenie pozostaje bez zmian.
+
 ## Stojaki na zbroję {#armor-stands}
 
 `ArmorStand.read(ctx, stand)` zwraca obroty sześciu części ciała, w tym niezerowe wartości domyślne dla rąk i nóg, oraz flagi `small`, `arms`, `base_plate`, `visible` i `marker`. Użyj `RegionCtx` lub `ServerCtx` z uprawnieniem `whole_world`. Zmiany wymagają `world_write`.

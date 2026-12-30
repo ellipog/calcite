@@ -294,6 +294,27 @@ Använd ändliga, icke-negativa värden. `set_drop_chance(slot)` återställer s
 
 Båda anropen läser varelsens uppgifter på nytt. Om föremålet, antalet eller komponenterna har ändrats på någon av de redigerade platserna avvisas hela ändringen med `STATUS_CONFLICT`. I en region kan utrustningen fortfarande ändras mellan kontrollen och den köade sammanslagningen.
 
+`EquipmentEdit.live(ctx, entity)` sparar värld, UUID, typ och lagrad utrustning för en levande entitet som inte är en spelare. Här får en vakt hjälm och svärd i samma steg.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Använd `set` för att ändra valfri plats av de åtta. Skicka `none` för att tömma den. `replace_armor` tar en `ArmorContents` och ersätter innehållet på de fyra platserna från fötterna till huvudet. `clear_armor()` tömmer de fyra och `clear()` tömmer alla åtta.
+
+`apply` (`live_equipment_apply`) kontrollerar att värld, UUID och typ fortfarande stämmer. Bara de sparade föremålen på de platser du redigerat jämförs. En konflikt eller en stapel som inte stöds ger ett fel. Antingen genomförs alla ändringar direkt och samtidigt eller så genomförs ingen. Du får `true` om något ändrades och `false` om allt redan stämde.
+
+`quiet` är `false` som standard. Med `true` tystar du bara de ljud som skulle uppstå när utrustningen tas på i den här ändringen. De vanliga kommandoreglerna avgör vad som passar på varje plats. Det är inte säkert att varelsen använder föremålet. Chansen att den släpper det är oförändrad.
+
 ## Rustningsställ {#armor-stands}
 
 `ArmorStand.read(ctx, stand)` ger de sex rotationerna, inklusive standardvärdena som skiljer sig från noll för armar och ben, och flaggorna `small`, `arms`, `base_plate`, `visible` och `marker`. Använd en `RegionCtx` eller en `ServerCtx` med `whole_world`. Ändringar kräver `world_write`.

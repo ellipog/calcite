@@ -2874,3 +2874,26 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z 座標。 |
 
 結果: `bytes`. `live_environment` が返すものと同じキーを持つコンパウンド。
+
+## live_equipment_apply
+
+モブや防具立ての装備を一度に変更する。ワールド、UUID、種類、対象の全スロットが一致している必要がある。スロットが変わっていれば `conflict` になる。変更があったかどうかを返す。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものは指定できません。 |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | エンティティの種類。 |
+| `changes` | `bytes` | 1 個から 8 個の複合タグを含む 1 MiB 以内の NBT リスト。各タグは重複しない `slot`（`LiveSlot` の整数値）と、保存形式のスタック `before` と `after` を持つ。空のスロットには空の複合タグを使う。 |
+| `quiet` | `bool` | この変更の音を鳴らさない。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

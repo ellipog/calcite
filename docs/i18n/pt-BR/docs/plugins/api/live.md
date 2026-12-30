@@ -2874,3 +2874,26 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `bytes`. Um composto com as mesmas chaves que `live_environment` retorna.
+
+## live_equipment_apply
+
+Troca de uma só vez o equipamento de uma criatura ou de um suporte de armaduras. O mundo, o UUID, o tipo e todos os espaços afetados devem continuar iguais. Se algum espaço mudou, retorna `conflict`. Indica se houve alteração.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, que não pode ser a de um jogador. |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | O tipo de entidade. |
+| `changes` | `bytes` | Lista NBT de 1 a 8 compostos, de até 1 MiB. Cada um tem um `slot` distinto (`LiveSlot` como inteiro) e as pilhas salvas `before` e `after`. Use um composto vazio para um espaço vazio. |
+| `quiet` | `bool` | Omite os sons desta troca. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

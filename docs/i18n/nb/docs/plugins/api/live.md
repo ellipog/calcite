@@ -2874,3 +2874,26 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z-koordinat. |
 
 Resultat: `bytes`. En sammensetning med de samme nøklene som `live_environment` gir.
+
+## live_equipment_apply
+
+Bytt utstyret til en skapning eller et rustningsstativ i én operasjon. Verden, UUID, type og alle berørte plasser må fortsatt stemme. En endret plass gir `conflict`. Returnerer om noe ble endret.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, ikke en spillers. |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Entitetstypen. |
+| `changes` | `bytes` | En NBT-liste med 1 til 8 sammensatte tagger på til sammen høyst 1 MiB. Hver har sin egen `slot` (`LiveSlot` som heltall) og de lagrede stablene `before` og `after`. Bruk en tom sammensatt tagg for en tom plass. |
+| `quiet` | `bool` | Utelat lydene fra denne endringen. |
+
+Returnerer 1 for ja og 0 for nei.

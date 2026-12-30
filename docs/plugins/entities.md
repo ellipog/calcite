@@ -294,6 +294,27 @@ Use finite, nonnegative chances. `set_drop_chance(slot)` restores the default of
 
 Both calls reread the mob. If the item, count or components in any edited slot have changed, the entire edit fails with `STATUS_CONFLICT`. In a region the equipment can still change between this check and the queued merge.
 
+`EquipmentEdit.live(ctx, entity)` records the world, UUID, type and saved equipment of a living entity other than a player. Here a guard gets a helmet and a sword in one edit.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Use `set` for any of the eight slots. Pass `none` to empty one. `replace_armor` takes an `ArmorContents` and replaces the four slots from feet to head. `clear_armor()` empties those four and `clear()` empties all eight.
+
+`apply` (`live_equipment_apply`) checks that the world, UUID and type still match. It compares saved items only in the slots you touched. A conflict or an unsupported stack is an error. It writes all changes immediately or leaves every slot as it was. You get `true` if anything changed and `false` if everything already matched.
+
+`quiet` defaults to `false`. Passing `true` suppresses only the equip sounds this edit would add. The usual command rules decide what fits each slot. The mob may leave an item unused. Drop chances stay the same.
+
 ## Armor stands
 
 `ArmorStand.read(ctx, stand)` gives the six rotations, including the nonzero defaults for arms and legs, and the flags `small`, `arms`, `base_plate`, `visible` and `marker`. Use a `RegionCtx` or a `ServerCtx` with `whole_world`. Changes need `world_write`.

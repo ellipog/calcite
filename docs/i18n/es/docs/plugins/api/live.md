@@ -2874,3 +2874,26 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `bytes`. Un compuesto con las mismas claves que da `live_environment`.
+
+## live_equipment_apply
+
+Cambia de una vez el equipo de una criatura o un soporte para armaduras. El mundo, el UUID, el tipo y todas las ranuras afectadas deben seguir coincidiendo. Si alguna ranura ha cambiado, da `conflict`. Devuelve si hubo cambios.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, que no puede ser la de un jugador. |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | El tipo de entidad. |
+| `changes` | `bytes` | Lista NBT de 1 a 8 compuestos, de hasta 1 MiB. Cada uno tiene un `slot` distinto (`LiveSlot` como entero) y las pilas guardadas `before` y `after`. Un compuesto vacío representa una ranura vacía. |
+| `quiet` | `bool` | Omite los sonidos de este cambio. |
+
+Devuelve 1 si se cumple la condición y 0 si no.

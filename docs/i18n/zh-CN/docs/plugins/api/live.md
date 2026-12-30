@@ -2874,3 +2874,26 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z 坐标。 |
 
 结果： `bytes`. 键与 `live_environment` 返回的相同的复合标签。
+
+## live_equipment_apply
+
+一次为生物或盔甲架更换装备。世界、UUID、类型及所有涉及的槽位必须仍然匹配。槽位已变化时返回 `conflict`。返回值表示是否做了改动。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实体，不能是玩家的实体。 |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 实体类型。 |
+| `changes` | `bytes` | 包含 1 到 8 个复合标签的 NBT 列表，最大 1 MiB。每个标签都有不重复的 `slot`（整数形式的 `LiveSlot`）以及保存的物品堆 `before` 和 `after`。空槽用空复合标签表示。 |
+| `quiet` | `bool` | 不播放此次更换装备的声音。 |
+
+是则返回 1，否则返回 0。

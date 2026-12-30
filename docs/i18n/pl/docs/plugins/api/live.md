@@ -2874,3 +2874,26 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Wynik: `bytes`. Złożony znacznik z tymi samymi kluczami, które daje `live_environment`.
+
+## live_equipment_apply
+
+Zmienia wyposażenie stworzenia lub stojaka na zbroję w jednym kroku. Świat, UUID, typ i wszystkie wskazane miejsca muszą się nadal zgadzać. Zmiana zawartości miejsca daje `conflict`. Zwraca informację, czy coś się zmieniło.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt inny niż gracz. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Identyfikator UUID. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Typ bytu. |
+| `changes` | `bytes` | Lista NBT złożona z 1 do 8 znaczników złożonych, łącznie do 1 MiB. Każdy zawiera unikalne pole `slot` (`LiveSlot` jako liczbę całkowitą) i zapisane stosy `before` oraz `after`. Pusty znacznik złożony oznacza puste miejsce. |
+| `quiet` | `bool` | Pomija dźwięki tej zmiany. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

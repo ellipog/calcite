@@ -68,6 +68,8 @@ import world.damage.{Aim, Damage, DamageTypes, NO_WOLF_RETALIATION, ShotAim}
 import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
 import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, TNT_STATE, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value}
 import plugin.filters.{KindSet}
+import plugin.equipment.{EquipmentChange}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_STALE_HANDLE}
 import plugin.abi_v1.{LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_MOVER_PISTON, LIVE_MOVER_SHULKER_BOX, LiveEntity}
 import plugin.abi_v1.{LIVE_FIELD_CLOSED, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_XXA, LIVE_FIELD_ZZA}
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_AIR_DRAG, LIVE_FIELD_BODY_YAW, LIVE_FIELD_DEFAULT_GRAVITY, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_GRAVITY, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
@@ -17391,7 +17393,7 @@ impl Entities {
         let i = self.at[id]
         let e_bx = self.take_live_row(i) else return false
         let e = unbox_entity(e_bx)
-        let checked = k == 2 or k == 3 or k == 4 or k == 6 or k == 7
+        let checked = checks_worn_slot(k)
         var took = false
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match e {
             Entity.Mob(__mb201) => {
@@ -40405,6 +40407,120 @@ pub enum LiveTouch {
     Top(List<String>, JavaHashMap<String, Tag>)
     /// The block it goes through, or none.
     Through((i32, i32, i32)?)
+}
+
+/// Only the sounds and game events produced by one equipment change.
+/// Each event follows the indicated number of sounds.
+pub struct EquipmentEffects {
+    pub sounds: List<EntitySound> = List<EntitySound>()
+    pub posted: List<(usize, (String, (f64, f64, f64), u32?, EventSource, bool))> = List<(usize, (String, (f64, f64, f64), u32?, EventSource, bool))>()
+}
+
+impl EquipmentEffects {
+    fn collect(mut self, living: mut Living, start: usize) {
+        var i = start
+        while i < living.shown.len() {
+            if let Shown.GameEvent(_) = living.shown[i] {
+                let Shown.GameEvent(event) = living.shown.remove(i) else panic("missing game event")
+                self.posted.push((living.shown_after.remove(i), event))
+            } else {
+                i += 1
+            }
+        }
+    }
+}
+
+// Compare the entire saved stack, including the count and inactive levels.
+fn same_saved_slot(a: Tag?, b: Tag?) -> bool {
+    let first = a else return b == none
+    let second = b else return false
+    return first.java_equals(second)
+}
+
+fn worn_change(living: Living, change: EquipmentChange) -> bool ! i32 {
+    if not living.alive() or living.dead_or_dying() { fail STATUS_STALE_HANDLE }
+    if not same_saved_slot(living.equipment[change.slot], change.before) { fail STATUS_CONFLICT }
+    return not same_saved_slot(living.equipment[change.slot], change.after)
+}
+
+// Hands and head accept any item in a command slot.
+fn checks_worn_slot(k: usize) -> bool {
+    return k == 2 or k == 3 or k == 4 or k == 6 or k == 7
+}
+
+fn worn_changes<W: Wearing>(e: Entity, items: W, changes: List<EquipmentChange>) -> u32 ! i32 {
+    var mask = 0u32
+    for (at, row) in changes.enumerate() {
+        let k = row.slot
+        if k >= 8 or (at > 0 and changes[at - 1].slot >= k) { fail STATUS_BAD_ARGUMENT }
+        match e {
+            Entity.Mob(held) => {
+                let m = held.value else fail STATUS_STALE_HANDLE
+                if m.is_frozen_cut() { fail STATUS_CONFLICT }
+                if not (try worn_change(m.living, row)) { continue }
+                if let stack = row.after {
+                    if checks_worn_slot(k) and mob_slot_for(m, items, stack) != k { fail STATUS_BAD_ARGUMENT }
+                }
+            },
+            Entity.Stand(held) => {
+                let a = held.value else fail STATUS_STALE_HANDLE
+                if not (try worn_change(a.living, row)) { continue }
+                if checks_worn_slot(k) and row.after != none and a.slot_of(items, row.after) != k { fail STATUS_BAD_ARGUMENT }
+            },
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+        mask |= 1u32 << u32.wrap(k)
+    }
+    return mask
+}
+
+impl Entities {
+    /// Only a settled, local row may be read and changed as one operation.
+    pub fn equipment_here(self, id: i32) -> bool {
+        let i = self.at.get(id) else return false
+        return not self.cut_active and self.running == none and not self.shown_by.contains(id) and
+            not self.nonlocal(i) and not self.reads_cut(i) and self.shot_cause != some(i)
+    }
+
+    /// Check the whole request before invalidating the row. The setters
+    /// keep hand use, skeleton goals and the next equipment diff in sync.
+    pub fn apply_equipment<W: Wearing>(mut self, id: i32, items: W, hard: bool, changes: List<EquipmentChange>, effects: mut EquipmentEffects) -> bool ! i32 {
+        if not self.equipment_here(id) { fail STATUS_CONFLICT }
+        let i = self.at[id]
+        var mask = 0u32
+        {
+            let holder = self.stores[self.home[i]].rows[self.offset[i]] else fail STATUS_STALE_HANDLE
+            mask = try worn_changes(holder.value!, items, changes)
+        }
+        if mask == 0 { return false }
+        self.invalidate_hot(i)
+        let row = mut self.stores[self.home[i]].rows[self.offset[i]] else fail STATUS_STALE_HANDLE
+        let e = mut row.value else fail STATUS_STALE_HANDLE
+        match mut e {
+            Entity.Mob(held) => {
+                let m = mut held.value else panic("empty mob")
+                let start = m.living.shown.len()
+                for change in changes {
+                    if mask & (1u32 << u32.wrap(change.slot)) != 0 {
+                        m.set_item_slot(items, change.slot, change.after, hard, mut effects.sounds)
+                    }
+                }
+                effects.collect(mut m.living, start)
+            },
+            Entity.Stand(held) => {
+                let a = mut held.value else panic("empty stand")
+                let start = a.living.shown.len()
+                for change in changes {
+                    if mask & (1u32 << u32.wrap(change.slot)) != 0 {
+                        a.put_on(items, change.slot, change.after, mut effects.sounds)
+                    }
+                }
+                effects.collect(mut a.living, start)
+            },
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+        return true
+    }
 }
 
 /// What `live_look` can't write itself of the entity it looked at: its type's name, a plugin's own
