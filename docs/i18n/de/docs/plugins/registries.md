@@ -567,6 +567,35 @@ Verwende `GridIngredient` und `IngredientPart` aus `calcite.ingredients` für ei
 
 Mit `Json` aus `std.json` verlangt `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` ein Buch mit dem Namen Notes. Weitere Prüfungen sind `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` und `PotionDurationScale`. Gib jede höchstens einmal an. Der wirksame Wert jeder genannten Komponente muss übereinstimmen, einschließlich der Standardwerte. Zusätzliche Komponenten sind erlaubt. `recipe_register` prüft das vollständige Rezept.
 
+`calcite.recipes` bietet vier optionale Hilfstypen. Bei jedem liefert `.json()` einen `Json`-Wert. Rufe `.register(ctx)` beim Laden auf, um das Rezept über `recipe_register` zu registrieren.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` verwendet einen `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` oder `Campfire`). Setze `ticks` auf 1 bis 32.767 und `experience` auf 0 bis 32.767. Beim Lagerfeuer muss der Erfahrungswert null sein.
+
+Verwende `CraftingRecipe` mit `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` oder `Transmute(input, material, count)`. Bei geformten und ungeformten Rezepten kann `GridIngredient` ein Gegenstands-Tag oder Komponenten prüfen.
+
+Verwende `StonecuttingRecipe` für die Steinsäge. `SmithingRecipe` nimmt `SmithingResult.Transform(RecipeResult)` oder `SmithingResult.Trim(pattern)` an. Für Rüstungsbesätze brauchst du alle drei Zutatengruppen, `template`, `base` und `addition`. Beim Garen, Steinsägen, Schmieden und Umwandeln muss jede Zutatenliste mindestens einen normalen Gegenstandsnamen aus Minecraft enthalten. Tags sind hier unzulässig.
+
+`RecipeResult` enthält `item`, `count` und optional `components` mit Werten vom Typ `IngredientPart`. Der Server prüft weiterhin Registereinträge, Eigentümerschaft, Stapelgrenzen, Muster und Größe des Rezepts.
+
 Ein gleichnamiges Datenpaketrezept hat Vorrang. Standardmäßig muss das Plugin beim Neuladen dieselben Rezepte anmelden.
 
 Mit `plugin-reload-registry-policy=reconfigure` gibst du in `on_load` die vollständige Liste an. Behalte den Namen bei, um ein Rezept zu ändern, wähle für ein neues Rezept einen neuen Namen oder lass ein Rezept weg, um es zu entfernen. Bei erfolgreichem Neuladen bleibt die Reihenfolge der Plugins erhalten. Der Server aktualisiert die Rezeptbücher und die Vorschau in geöffneten Herstellungsfenstern. Lehnt er das Neuladen ab, gelten die bisherigen Rezepte weiter.

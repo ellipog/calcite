@@ -567,6 +567,35 @@ Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verd
 
 Med `Json` fra `std.json` krever `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok som heter Notes. Du kan også sjekke `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` og `PotionDurationScale`. Oppgi hver høyst én gang. Den gjeldende verdien for hver oppgitt komponent må stemme, også når den kommer fra en standardverdi. Ekstra komponenter er tillatt. `recipe_register` sjekker hele oppskriften.
 
+`calcite.recipes` har fire valgfrie hjelpere. For hver av dem gir `.json()` en `Json`-verdi. Kall `.register(ctx)` under innlasting for å registrere oppskriften med `recipe_register`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` bruker en `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` eller `Campfire`). Sett `ticks` til 1–32 767 og `experience` til 0–32 767. For bål må erfaringsverdien være null.
+
+Bruk `CraftingRecipe` med `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` eller `Transmute(input, material, count)`. I oppskrifter med og uten fast form kan `GridIngredient` sjekke en gjenstandstagg eller komponenter.
+
+Bruk `StonecuttingRecipe` til steinkutteren. `SmithingRecipe` tar `SmithingResult.Transform(RecipeResult)` eller `SmithingResult.Trim(pattern)`. Rustningspynt krever alle tre ingrediensgruppene, `template`, `base` og `addition`. Ved tilberedning, steinkutting, smiing og omdanning må hver liste inneholde minst ett vanlig gjenstandsnavn fra Minecraft. Tagger kan ikke brukes her.
+
+`RecipeResult` inneholder `item`, `count` og eventuelt `components` med verdier av typen `IngredientPart`. Serveren sjekker fortsatt registeroppføringer, eierskap, stabelgrenser, mønstre og størrelsen på oppskriften.
+
 En oppskrift med samme navn i en datapack har forrang. Som standard må pluginen oppgi de samme oppskriftene når den lastes inn på nytt.
 
 Med `plugin-reload-registry-policy=reconfigure` oppgir du hele listen i `on_load`. Behold navnet for å endre en oppskrift, bruk et nytt navn for å legge til en oppskrift, eller utelat den for å fjerne den. Ved vellykket innlasting beholdes rekkefølgen på pluginene, og oppskriftsbøkene og forhåndsvisningene i åpne håndverksvinduer oppdateres. Hvis serveren avviser innlastingen, gjelder de gamle oppskriftene fortsatt.

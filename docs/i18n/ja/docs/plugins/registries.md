@@ -567,6 +567,35 @@ impl Part for Recipes {
 
 `std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
 
+`calcite.recipes` には必要に応じて使えるヘルパーが 4 種類あります。いずれも `.json()` で `Json` を返します。ロード時に `.register(ctx)` を呼ぶと `recipe_register` でレシピを登録します。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` の `Cooker` には `Furnace`、`BlastFurnace`、`Smoker`、`Campfire` のいずれかを指定します。`ticks` は 1～32767、`experience` は 0～32767 です。焚き火では経験値を 0 にします。
+
+`CraftingRecipe` には `CraftingGrid.Shaped(rows, keys)`、`Shapeless(ingredients)`、`Transmute(input, material, count)` のいずれかを使います。定形と不定形のレシピでは `GridIngredient` でアイテムタグやコンポーネントを照合できます。
+
+石切台には `StonecuttingRecipe` を使います。`SmithingRecipe` には `SmithingResult.Transform(RecipeResult)` または `SmithingResult.Trim(pattern)` を指定します。装飾には `template`、`base`、`addition` の 3 組の入力がすべて必要です。調理、石切り、鍛冶、変換の材料には、Minecraft 標準のアイテム名を 1 つ以上含むリストを使います。タグは使えません。
+
+`RecipeResult` には `item`、`count` と、省略可能な `components` を指定します。コンポーネントには `IngredientPart` の値を使います。サーバーは引き続きレジストリの項目、所有権、スタック上限、模様、レシピのサイズを確認します。
+
 同じ名前のデータパックのレシピがあれば、そちらが優先されます。既定では、プラグインのリロード時に同じレシピを宣言する必要があります。
 
 `plugin-reload-registry-policy=reconfigure` の場合は、`on_load` ですべてのレシピを宣言します。変更するレシピには同じ名前を使い、追加するレシピには新しい名前を付けます。削除するレシピは宣言から外します。リロードに成功すると、プラグインの順序は変わらず、レシピ本と開いているクラフト画面の出力プレビューが更新されます。サーバーがリロードを拒否した場合は、元のレシピが引き続き使われます。

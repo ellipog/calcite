@@ -567,6 +567,35 @@ Use `GridIngredient` and `IngredientPart` from `calcite.ingredients` for one sha
 
 With `Json` from `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` requires a book named Notes. Other checks are `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` and `PotionDurationScale`. Supply each at most once. Each listed component must match its effective value, including defaults. Extra components are allowed. `recipe_register` checks the complete recipe.
 
+`calcite.recipes` offers four optional helpers. Each has a `.json()` method that returns `Json`. Call `.register(ctx)` during load to pass the recipe to `recipe_register`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` takes a `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` or `Campfire`). Set `ticks` to 1–32767 and `experience` to 0–32767. Campfires require zero experience.
+
+Use `CraftingRecipe` with `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` or `Transmute(input, material, count)`. In shaped and shapeless recipes, `GridIngredient` can match an item tag or check components.
+
+Use `StonecuttingRecipe` for the stonecutter. `SmithingRecipe` takes `SmithingResult.Transform(RecipeResult)` or `SmithingResult.Trim(pattern)`. Trims require all three input sets, `template`, `base` and `addition`. For stations and transmuting, supply nonempty lists of ordinary Minecraft item names. Tags aren’t accepted there.
+
+`RecipeResult` holds `item`, `count` and optional `components` built from `IngredientPart` values. The server still checks registry entries, ownership, stack limits, patterns and recipe size.
+
 A data pack recipe with the same name wins. By default, a plugin reload must declare the same recipes.
 
 With `plugin-reload-registry-policy=reconfigure`, declare the full list in `on_load`. Keep a name to change its recipe, add a name to introduce one, or omit it to remove it. A successful reload preserves plugin order and updates recipe books and open crafting previews. If the server refuses the reload, the old recipes stay in effect.
