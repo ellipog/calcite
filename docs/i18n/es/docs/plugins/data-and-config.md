@@ -201,6 +201,25 @@ fn store_group(settings: mut Section, name: String, values: Section) -> String !
 
 `get_bools` lee un arreglo de booleanos y `get_numbers` uno de enteros o números de coma flotante. Basta un valor del tipo incorrecto para que falle la lectura. `fill_defaults` completa los valores predeterminados que faltan, incluso dentro de las tablas. Conserva intactos los arreglos existentes. Para combinar capas, llama a `set_defaults` con los valores que deben prevalecer y luego a `fill_defaults` con los siguientes. `get_defaults()` devuelve una copia independiente de los valores predeterminados, incluidos los que ocultan los ajustes actuales.
 
+Para un arreglo mixto, `array(path)` elige el arreglo completo del archivo, aunque esté vacío. Si falta la clave o el valor es de otro tipo, elige el arreglo predeterminado o devuelve `none` si no lo hay. `array_or(path, fallback)` usa la lista indicada en lugar de los valores predeterminados. Si la omites, usa `[]`. `is_array(path)` solo consulta los valores predeterminados si falta la clave en el archivo. Las rutas no válidas o que atraviesan un escalar siguen dando error.
+
+Este ejemplo conserva los tamaños de oleada de 1 a 64. Con `waves.sizes = [4, "8", false, 0, 4]` devuelve `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+Los métodos de `ConfigArray` omiten las entradas incompatibles, conservan el orden y los duplicados y no vuelven a consultar los valores predeterminados. `strings()` acepta cadenas, números y booleanos. `bools()` acepta booleanos y las cadenas exactas `"true"` y `"false"`. `sections()` solo toma tablas.
+
+`i8s()`, `i16s()`, `i32s()` e `i64s()` comprueban el rango del texto decimal, incluidos los dígitos del plano multilingüe básico (BMP). Al reducir el ancho de un entero se conservan los bits bajos. Para `i8s()`, 128 pasa a −128 y `"128"` se omite. Los números de coma flotante se truncan hacia cero y se limitan a los extremos del rango. NaN da cero. Para obtener 8 o 16 bits, se convierte primero el valor de coma flotante a `i32` y se toman los bits bajos. `f32s()` y `f64s()` aceptan texto numérico, NaN e infinitos. Comprueba que los valores sean finitos si lo necesitas.
+
+`utf16_units()` toma cadenas de una sola unidad UTF-16 y los 16 bits bajos de los números convertidos a `i32`. Devuelve valores `u16`. Edita la lista independiente `items` y guárdala en la instantánea con `settings.set(path, Toml.Array(values.items))`.
+
 Usa `get_rgb` para leer un color de 24 bits como entero. En una tabla con `x`, `y` y `z`, `get_block_pos` exige enteros de 32 bits con signo y `get_vector` acepta números finitos. `get_location` también exige un nombre de mundo en `world`. Los ángulos `yaw` y `pitch` se expresan en grados y valen cero por defecto. Los valores predeterminados pueden completar campos individuales. Si falta el ajuste, recibes `none`. Un ajuste incompleto o de tipo incorrecto produce un error.
 
 ```toml

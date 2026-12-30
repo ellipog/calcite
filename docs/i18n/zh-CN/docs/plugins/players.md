@@ -67,6 +67,52 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 对于已离线但服务器以前见过的玩家，其句柄只能用于 `player_name`、`player_uuid` 和 `player_online`。
 
+## 账户档案 {#account-profiles}
+
+从 API 1.160 起，`player_profile_by_name` 和 `player_profile_by_uuid` 只能在 `GlobalCtx` 或 `ServerCtx` 中将查询加入队列。后者需要 `whole_world`。请先申请 `events` 和 `net_http`，再订阅 `"player_profile_result"`。名称长度为 1 到 16 个字符，只能使用 ASCII 字母、数字和下划线。
+
+提供程序、服务处理函数、命令补全处理函数和 live 实例不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。如果命令返回错误，服务器会丢弃该命令加入队列的查询。
+
+每个获准入队的请求都会返回一个正 `i64` 值，与事件中的 `request` 对应。服务器每个游戏刻最多从队列中取出 4 个请求，并最多向账户服务发送 1 个。在结果送达之前，每个请求都会占用一个名额。每个插件最多 8 个，整个服务器最多 64 个。队列已满时，调用会返回 `budget_exceeded`。
+
+重载或禁用插件会停止投递结果。已发出的服务请求仍会占用名额，直到服务器收取响应。
+
+查询与 `/fetchprofile` 共用容量有限的档案缓存。按名称查询时，可以读取尚未过期的名称与 UUID 映射。查询不会创建离线身份，也不会更改已保存的用户或其最近使用顺序。设置 `cache_only: true` 即可避免网络请求。
+
+使用 `ProfileResult.read(e)` 读取事件。状态为 `ok` 时，`profile` 包含 UUID、名称、属性及可选签名。属性按事件中的顺序排列，可能与服务响应中的顺序不同。命中缓存中的未找到结果时，`cached` 也为真。`not_found` 表示没有匹配的账户，使用 `cache_only` 时表示缓存中没有记录。`io_error` 表示账户服务出错，不能说明账户是否存在。如果服务因请求过多而拒绝，服务器在 60 秒内不再向其发送查询。连续失败三次后则为 30 秒。在此期间，需要该服务的查询会立即得到 `io_error`。事件中的 `budget_exceeded` 表示档案过大，无法发送。
+
+此示例还需要 `commands`。执行命令的人会收到请求编号。服务器会记录属性数量或结果状态。
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## 读取玩家 {#reading-a-player}
 
 | 调用 | 返回 | 失败情况 |
@@ -100,6 +146,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 `next()` 的每个结果含世界、X 和 Z。`key()` 把 X 放在低 32 位，Z 放在高 32 位。用 `rewind()` 从头开始。玩家已离开，或死亡后不在任何世界时返回 `stale_handle`；玩家在其他区域时返回 `out_of_region`；客户端正在重新配置或玩家正在切换世界时返回 `wrong_phase`；录制或回放期间隐藏视图时返回 `not_found`；调用无法访问其连接时返回 `unsupported`。
 
+## 配方书 {#recipe-book}
+
+在能够读取玩家实体的区域、服务器或实时调用中，使用 `RecipeBook.read(ctx, player)`。此方法一次读取整个复合标签，受 `entity_nbt_read` 的 1 MiB 限制。如果已有该标签，可以直接使用 `RecipeBook.from_nbt(tag)`。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+缺少 `recipeBook` 时返回 `none`。空配方书包含两个空集合。`known` 包含玩家已学会的配方，`highlighted` 包含仍标记为待显示的配方。两个集合分别保留带命名空间的 ID 的保存顺序。重新加载后，两个集合都可能保留已移除配方的 ID。学会配方并不表示玩家当前可以合成对应的物品。
+
+对于 `crafting`、`furnace`、`blast_furnace` 和 `smoker`，`open` 表示对应标签页是否打开，`filtering` 表示玩家是否选择了仅显示可合成配方的筛选选项。
+
 ## 更改玩家 {#changing-a-player}
 
 | 调用 | 作用 | 失败情况 |
@@ -123,6 +187,7 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 | `player_set_abilities(player, abilities)` | 更改玩家能力并发送给客户端。需要 `player_admin`。 | flags 大于 15、不可飞行却在飞行，或速度不在 0 到 1 之间时返回 `bad_argument`。 |
 | `player_kick(player, reason)` | 像 `/kick` 一样，附带原因断开玩家。断开操作会排队：发出调用的处理器或回调返回后，`player_kick` 会像 `/kick` 一样触发，取消则会让玩家留在这里。调用方可以在自己的 `player_kick` 处理器中看到结果。需要 `player_admin`。 | 如果原因不是 NBT 文本组件，则为 `bad_argument` 或 `bad_layout`；在 `"player_kick"` 或 `"player_transfer"` 处理器中为 `denied`；玩家正在离开时为 `stale_handle`。 |
 | `player_transfer(player, server, port)` | 将玩家发送到另一台服务器，与 `/transfer` 相同。发送会排队：发起调用的处理器或回调返回后，`"player_transfer"` 会像 `/transfer` 时一样触发，被取消则不发送。调用方在自己的 `"player_transfer"` 处理器中看到结果。需要 `player_admin`。 | `server` 为空或超过 32767 字节，或端口不在 1 到 65535 之间时返回 `bad_argument`。在 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
+| `player_change_server(player, server)` | 按 `network.toml` 中的 ID，通过玩家现有的连接将其送往[群组服](../guide/network.md)中的另一台服务器。发送会排队：发起调用的处理器或回调返回后，会触发 `"player_change_server"`，被取消则不发送。在另一台服务器有位置之前，玩家继续在这里游戏。若没有位置，玩家会留下，并在聊天中得知原因。需要 `player_admin`。 | 服务器不在群组服中时返回 `not_found`。指定此服务器自身时返回 `bad_argument`。在 `"player_change_server"` 或 `"player_transfer"` 处理器中返回 `denied`。正在离开的玩家返回 `stale_handle`。 |
 | `player_connection(player)` | 玩家的连接，用于[自定义负载和原始数据包](raw-packets.md)。在 `player_login` 和 `configuration_start` 处理器中，也适用于事件所涉及的、尚未在线的玩家。 | 玩家不在线或正在离开时返回 `stale_handle`。 |
 | `connection_player(connection)` | 反向查找，在网络线程上使用：返回当前调用所针对的连接上的玩家，例如自定义负载的发送者。 | 在网络调用之外，或连接进入游戏之前返回 `wrong_phase`。 |
 
@@ -252,6 +317,26 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_food(player)` | 一个 `FoodStatus`：`food`（0 到 20）和 `saturation`（0 到 `food`），包含本次调用中此前所做的更改。 | `out_of_region`、`stale_handle`。 |
 | `player_set_food(player, food, saturation)` | 设置这两个值并通知客户端。消耗度保持不变。需要 `world_write`。 | 超出上述范围时返回 `bad_argument`。 |
 | `player_open_book(player, book)` | 在玩家的屏幕上打开一本成书，但不把书交给玩家。`book` 是一个 NBT 物品堆。客户端不会告知翻页或关闭书本，因此需要玩家确认时请使用[对话框](virtual-objects.md)。需要 `virtual`。 | 物品堆不是带有 `written_book_content` 的 `minecraft:written_book`，或超过 1 MiB 时返回 `bad_argument`。 |
+
+用 `calcite.books` 中的 `WritableBook` 和 `WrittenBook` 编辑独立的副本。这个例子用 `.signed` 生成一份签名副本。草稿仍只有一页，玩家看到的成书有两页。打开书需要 `virtual`。客户端不会通知服务器玩家何时翻页。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+两种类型都用 `.read(ctx, item)` 从 `ItemEdit` 复制书本数据。`.write(ctx, mut item)` 先验证书本，再修改编辑器。`.build(ctx)` 创建新的书本物品堆。要为玩家自己的书与笔签名，请对 `WrittenBook` 调用 `.sign(ctx, mut item)`。物品会变成成书，并保留名称、描述和其他数据。对书与笔调用 `.write` 会返回 `bad_argument`。`.set_page` 的页码从 1 开始。
+
+`BookText` 包含原始字符串 `raw` 和可选的过滤后字符串 `filtered`。`BookPage` 的这两个字段都使用 NBT 文本组件。未签名的书最多有 100 页，每页最多 1024 个 UTF-16 代码单元。成书标题最多 32 个代码单元，`generation` 的范围是 0 到 3。服务器会验证成书中带格式的书页。
 
 `player_post_effects` 按顺序读取客户端对世界应用的着色器列表。`player_set_post_effects` 接受一组 ID，`player_change_post_effect` 接受一个 ID 和一个标记。两者均返回列表是否改变。传入空列表可清除所有效果。客户端通常在刻末收到更改。`player_resend_post_effects` 会在调用成功后请求重新发包。更改或重发需要 `world_write`。
 

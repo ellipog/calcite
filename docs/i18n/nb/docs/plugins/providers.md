@@ -490,6 +490,8 @@ Den spør ikke om disse trekningene:
 - En tabell som er skrevet direkte på stedet, og itemet en vault viser fram.
 - Det en [live-instans](live-instance.md) trekker eller dreper i sine egne kall.
 
+Bruk [`loot_table_add`](registries.md#loot-tables) for å legge puljer til en tabell, også disse.
+
 Registrering av en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` gir feilen `unsupported`, bortsett fra vault-belønningene `minecraft:chests/trial_chambers/reward` og `minecraft:chests/trial_chambers/reward_ominous`. Serveren kan ikke vite hvor en datapack trekker fra sine egne tabeller, så en registrering for en av dem lastes inn selv om serveren aldri spør om den.
 
 ## Handel {#trades}
@@ -517,5 +519,52 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` gir uavhengige kopier i den rekkefølgen tilbudene ble trukket. Hver `TradeItem` har et antall fra 1 til 99. Komponentene som er oppgitt for betalingen, må stemme nøyaktig. Bare i resultatet kan du fjerne en komponent med en tom sammensatt tagg under en nøkkel som begynner med `!`. `write_offers` kontrollerer de lagrede tallene og begrenser både kodet størrelse og beregnet minnebruk til 1 MiB hver. Serveren kontrollerer navnene på gjenstander og komponenter og beregner prisen for kunden.
+
+Her betaler kunden fire smaragder for et kompass med eget navn og fortryllelsesglans.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+Betalingen må samsvare med hver komponent du har angitt uttrykkelig, selv om verdien er den samme som gjenstandens standardverdi. Bruk `reset` for å utelate komponenten fra prisen. Bruk `item.edit(ctx)` for å få betalingen eller resultatet tilbake som en `ItemEdit`. Det feiler for en kostnad med et antall over stabelgrensen. En kostnad kan ikke fjerne komponenter. Etter `remove_data` må du også kalle `reset("custom_data")`. Konverteringene avviser `calcite:inactive_enchantments` på rotnivå og ekstra felt i de lagrede dataene.
+
+`TradeCosts.new()` starter med en tom liste. `offer.costs()` henter kostnadene fra et tilbud. `add` legger til en kostnad til slutt, og `replace` erstatter listen. `items()` gir en kopi i samme rekkefølge. `remove(0)` tar ut den første kostnaden og gir den tilbake. `costs.offer(sell)` og `offer.with_costs(costs)` krever én eller to kostnader.
+
+`offer.adjust_item(ctx, item)` kopierer en gyldig stabel og endrer bare antallet ut fra de lagrede vilkårene i tilbudet og grensen for den stabelen. Lager og kundedata forblir uendret. Kallet bruker `trade_price` fra API 1.140.
+
+Bruk `offer.adjusted_buy(ctx)` for den første kostnaden med den lagrede justeringen eller `offer.villager_buy(ctx, 10, some(0))` for en kunde med omdømme 10 og Landsbyens helt I. Utelat siste argument uten effekt. Begge gir en kopi som tar hensyn til etterspørselen og stabelgrensen. De endrer ikke den andre kostnaden, sjekker ikke lageret og åpner ingen meny. Begge kaller `trade_price` med ett tilbud.
+
+Sett `offer.keep_special_price = true` for å beholde `special_price` ved kundebytte og påfyll. Omdømme og Landsbyens helt gir da verken rabatt eller tillegg. Etterspørselen kan fortsatt endre prisen. Sett multiplikatoren til null for å se bort fra den også.
+
+Før du stoler på `keep_special_price` eller `trade_price`, må du sjekke at `ctx.abi_version()` returnerer minst `0x1008c` (API `1.140`). Eldre servere godtar en `api_version` med samme hovedversjon. De forkaster flagget allerede når de trekker tilbudet, slik at neste kunde kan endre spesialprisen uten varsel. Vanilla ignorerer også flagget.
+
+For å beregne en pris i en region sender du `i64`-verdien fra `weighted()` direkte til `villager_buy`. Eksemplet forutsetter at kunden ikke har effekten Landsbyens helt. Hvis det mangler sladder eller en oppføring for kunden, blir omdømmet null. Lesefeil sendes videre.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Referanse: [leverandør](api/provider.md), [leverandører](api/providers.md).

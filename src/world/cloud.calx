@@ -22,17 +22,30 @@
 module world.cloud
 
 import nbt.tag.{Tag}
-import registry.builtin.{builtin_entries}
 import registry.components.{saved_potion_contents}
 import server.log.{Entry}
-import world.body.{Body, BodyFacts, EntitySound, bool_or, int_or}
+import world.body.{Body, BodyFacts, EntitySound}
 import world.loot.{nonliving_snapshot}
 import world.uuids.{uuid_of, uuid_tag}
 import world.collision.{CollisionBlocks}
-import world.effects.{ActiveEffect, contents_color, contents_effects, contents_empty}
+import world.effects.{ActiveEffect, BASE_POTION_COLOR, contents_effects}
 import world.entity_data.{AIR_SUPPLY, CLOUD_PARTICLE, CLOUD_RADIUS, CLOUD_WAITING, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, NO_GRAVITY, ON_FIRE_FLAG, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, cloud_data}
 import world.thrown.{Doser}
 import worldgen.facts.{Facts}
+
+// Verified indices in `builtin_entries(10)` (`minecraft:particle_type`).
+const ENTITY_EFFECT_PARTICLE: i32 = 28
+const DRAGON_BREATH_PARTICLE: i32 = 15
+
+// Verified effect colours in `builtin_entries(3)` (`minecraft:mob_effect`) order.
+const EFFECT_COLORS: [i32; 41] = [
+    3402751, 9154528, 14270531, 4866583, 16762624, 16262179, 11101546, 16646020,
+    5578058, 13458603, 9520880, 16750848, 10017472, 16185078, 2039587, 12779366,
+    5797459, 4738376, 8889187, 7561558, 16284963, 2445989, 16262179, 9740385,
+    13565951, 5882118, 12624973, 15978425, 1950417, 8954814, 745784, 4521796,
+    2696993, 1484454, 14565464, 12438015, 7891290, 10092451, 9214860, 65518,
+    10415854,
+]
 
 /// A living thing in a cloud's box as its level found it, `getEntitiesOfClass(LivingEntity)`: its
 /// ID, where it is across, whether it's a player, and whether the cloud may dose it, potions taking
@@ -89,6 +102,11 @@ pub struct EffectCloud {
     pub owner: (i64, i64)? = none
     // The ID of `entity_effect` in the `particle_type` registry.
     effect_particle: i32
+    // Shadow caches for hot-tick `EntityData` reads (`cloud_data` has no fast mask).
+    radius_cached: f32 = 3.0f32
+    waiting_cached: bool = false
+    fire_shown_cached: bool = false
+    has_effects_cached: bool = false
 }
 
 impl EffectCloud {
@@ -96,8 +114,7 @@ impl EffectCloud {
     fn made(id: i32, seed: i64, x: f64, y: f64, z: f64) -> EffectCloud {
         var body = Body.made(id, seed, x, y, z, 6.0f32, 0.5f32, 0.425f32, 0.0)
         body.no_physics = true
-        let particle = effect_particle()
-        return EffectCloud { body: body, data: cloud_data(particle), contents: Tag.Compound(JavaHashMap<String, Tag>()), effect_particle: particle }
+        return EffectCloud { body: body, data: cloud_data(ENTITY_EFFECT_PARTICLE), contents: Tag.Compound(JavaHashMap<String, Tag>()), effect_particle: ENTITY_EFFECT_PARTICLE }
     }
 
     /// The cloud a lingering potion leaves where it hit, `ThrownLingeringPotion.onHitAsPotion`
@@ -110,13 +127,13 @@ impl EffectCloud {
     pub fn lingered(id: i32, seed: i64, x: f64, y: f64, z: f64, owner: (i64, i64)?, contents: Tag?, scale: f32?, name: Tag?, custom: Tag?) -> EffectCloud {
         var c = EffectCloud.made(id, seed, x, y, z)
         c.owner = owner
-        c.set_radius(3.0f32)
+        // Radius starts at 3.0f32; `set_radius(3.0f32)` is a no-op on both data and body.width.
         c.radius_on_use = -0.5f32
         c.duration = 600
         c.wait_time = 10
-        c.radius_per_tick = -c.radius() / f32.nearest(c.duration)
+        c.radius_per_tick = -3.0f32 / 600.0f32
         if let t = contents {
-            c.set_contents(t.copy())
+            c.set_contents(t)
         }
         if let s = scale {
             c.duration_scale = s
@@ -144,12 +161,12 @@ impl EffectCloud {
     /// where Calcite's come as they were added.
     pub fn crept(id: i32, seed: i64, x: f64, y: f64, z: f64, effects: own List<Tag>) -> EffectCloud {
         var c = EffectCloud.made(id, seed, x, y, z)
-        c.set_radius(2.5f32)
+        c.set_radius_known(2.5f32, 3.0f32)
         c.radius_on_use = -0.5f32
         c.wait_time = 10
         c.duration = 300
         c.duration_scale = 0.25f32
-        c.radius_per_tick = -c.radius() / f32.nearest(c.duration)
+        c.radius_per_tick = -2.5f32 / 300.0f32
         var contents = JavaHashMap<String, Tag>()
         contents.insert(String("custom_effects"), Tag.List(effects))
         c.set_contents(Tag.Compound(contents))
@@ -165,21 +182,22 @@ impl EffectCloud {
     pub fn breathed(id: i32, seed: i64, x: f64, y: f64, z: f64, owner: (i64, i64)) -> EffectCloud {
         var c = EffectCloud.made(id, seed, x, y, z)
         c.owner = some(owner)
-        c.set_radius(5.0f32)
+        c.set_radius_known(5.0f32, 3.0f32)
         c.duration = 200
         var particle = JavaHashMap<String, Tag>()
         particle.insert(String("type"), Tag.Str(String("minecraft:dragon_breath")))
         particle.insert(String("power"), Tag.Float(1.0f32))
         c.custom_particle = some(Tag.Compound(particle))
-        c.own_particle = some((particle_id(String("dragon_breath")), 1.0f32))
-        c.update_particle()
+        c.own_particle = some((DRAGON_BREATH_PARTICLE, 1.0f32))
         c.duration_scale = 0.25f32
         var effect = JavaHashMap<String, Tag>()
         effect.insert(String("id"), Tag.Str(String("minecraft:instant_damage")))
         effect.insert(String("show_icon"), Tag.Byte(1i8))
         var contents = JavaHashMap<String, Tag>()
         contents.insert(String("custom_effects"), Tag.List([Tag.Compound(effect)]))
-        c.set_contents(Tag.Compound(contents))
+        c.contents = Tag.Compound(contents)
+        c.has_effects_cached = true
+        c.data.set(CLOUD_PARTICLE, Value.PowerParticle(DRAGON_BREATH_PARTICLE, 1.0f32))
         return c
     }
 
@@ -196,11 +214,9 @@ impl EffectCloud {
         particle.insert(String("type"), Tag.Str(String("minecraft:dragon_breath")))
         particle.insert(String("power"), Tag.Float(1.0f32))
         c.custom_particle = some(Tag.Compound(particle))
-        c.own_particle = some((particle_id(String("dragon_breath")), 1.0f32))
-        c.update_particle()
-        c.set_radius(3.0f32)
+        c.own_particle = some((DRAGON_BREATH_PARTICLE, 1.0f32))
         c.duration = 600
-        c.radius_per_tick = (7.0f32 - c.radius()) / f32.nearest(c.duration)
+        c.radius_per_tick = (7.0f32 - 3.0f32) / 600.0f32
         c.duration_scale = 0.25f32
         var effect = JavaHashMap<String, Tag>()
         effect.insert(String("id"), Tag.Str(String("minecraft:instant_damage")))
@@ -209,27 +225,34 @@ impl EffectCloud {
         effect.insert(String("show_icon"), Tag.Byte(1i8))
         var contents = JavaHashMap<String, Tag>()
         contents.insert(String("custom_effects"), Tag.List([Tag.Compound(effect)]))
-        c.set_contents(Tag.Compound(contents))
+        c.contents = Tag.Compound(contents)
+        c.has_effects_cached = true
+        c.data.set(CLOUD_PARTICLE, Value.PowerParticle(DRAGON_BREATH_PARTICLE, 1.0f32))
         return c
     }
 
     /// Its radius, `getRadius`.
     pub fn radius(self) -> f32 {
-        return self.data.float(CLOUD_RADIUS)
+        return self.radius_cached
     }
 
     /// Whether it's waiting, `isWaiting`.
     pub fn waiting(self) -> bool {
-        return self.data.flag(CLOUD_WAITING)
+        return self.waiting_cached
     }
 
     /// `setRadius`: its radius `radius`, kept from 0 to 32, `Mth.clamp`, and, where that changed
     /// it, twice that across, `refreshDimensions`, where it is still.
     pub fn set_radius(mut self, radius: f32) {
+        let was = self.radius_cached
+        self.set_radius_known(radius, was)
+    }
+
+    fn set_radius_known(mut self, radius: f32, was: f32) {
         let r = if radius < 0.0f32 { 0.0f32 } else if radius > 32.0f32 { 32.0f32 } else { radius }
-        let was = self.radius()
-        self.data.set(CLOUD_RADIUS, Value.Float(r))
         if r.to_bits() != was.to_bits() {
+            self.radius_cached = r
+            self.data.set(CLOUD_RADIUS, Value.Float(r))
             self.body.width = r * 2.0f32
         }
     }
@@ -237,7 +260,8 @@ impl EffectCloud {
     /// `setPotionContents`: its contents `contents`, as their codec reads them, then its particle,
     /// `updateParticle`.
     pub fn set_contents(mut self, contents: Tag) {
-        self.contents = saved_potion_contents(contents)
+        self.contents = saved_potion_contents_fast(contents)
+        self.has_effects_cached = contents_has_effects(self.contents)
         self.update_particle()
     }
 
@@ -262,8 +286,10 @@ impl EffectCloud {
     /// it has one.
     pub fn doser(self) -> Doser {
         var name: Tag? = none
-        if self.body.extras.contains("CustomName") {
-            name = some(self.body.extras["CustomName"].copy())
+        if not self.body.extras.is_empty() {
+            if let found = self.body.extras.find("CustomName") {
+                name = some(found.copy())
+            }
         }
         let snap = nonliving_snapshot(String("minecraft:area_effect_cloud"), self.body, self.saved(), none)
         return Doser { id: self.body.id, uuid: self.body.uuid, name: name, kind: String("minecraft:area_effect_cloud"), owner: self.owner, x: self.body.x, y: self.body.y, z: self.body.z, loot: some(snap) }
@@ -280,7 +306,9 @@ impl EffectCloud {
         self.body.xo = self.body.x
         self.body.yo = self.body.y
         self.body.zo = self.body.z
-        self.body.count_down_unhurt()
+        if not self.body.extras.is_empty() {
+            self.body.count_down_unhurt()
+        }
         self.body.tick_count += 1
         self.body.compute_speed()
         if self.body.portal_cooldown > 0 {
@@ -292,7 +320,10 @@ impl EffectCloud {
             self.body.removed = true
         }
         let shown = self.body.fire_shown()
-        self.data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, shown)
+        if shown != self.fire_shown_cached {
+            self.fire_shown_cached = shown
+            self.data.set_flag(SHARED_FLAGS, ON_FIRE_FLAG, shown)
+        }
         self.body.first_tick = false
         return self.server_tick()
     }
@@ -308,34 +339,44 @@ impl EffectCloud {
             return none
         }
         let should_wait = self.body.tick_count < self.wait_time
-        if self.waiting() != should_wait {
+        if self.waiting_cached != should_wait {
+            self.waiting_cached = should_wait
             self.data.set(CLOUD_WAITING, Value.Bool(should_wait))
         }
         if should_wait {
             return none
         }
-        var radius = self.radius()
+        var radius = self.radius_cached
         if self.radius_per_tick != 0.0f32 {
-            radius = radius + self.radius_per_tick
-            if radius < 0.5f32 {
+            let next = radius + self.radius_per_tick
+            if next < 0.5f32 {
                 self.body.removed = true
                 return none
             }
-            self.set_radius(radius)
+            self.set_radius_known(next, radius)
+            radius = next
         }
         if self.body.tick_count % 5 != 0 {
             return none
         }
-        let now = self.body.tick_count
-        var kept = List<(i32, i32)>()
-        for v in self.victims {
-            let (_, until) = v
-            if now < until {
-                kept.push(v)
+        let n = self.victims.len()
+        if n > 0 {
+            let now = self.body.tick_count
+            var write: usize = 0
+            for read in 0..n {
+                let v = self.victims[read]
+                if now < v.1 {
+                    if write != read {
+                        self.victims[write] = v
+                    }
+                    write += 1
+                }
+            }
+            if write < n {
+                self.victims.truncate(write)
             }
         }
-        self.victims = kept
-        if self.effects().is_empty() {
+        if not self.has_effects_cached {
             self.victims.clear()
             return none
         }
@@ -351,34 +392,72 @@ impl EffectCloud {
     /// Those it doses, by ID and whether each is a player, in order, the last the one it went at
     /// where it went.
     pub fn dose(mut self, radius: f32, near: List<Breather>) -> List<(i32, bool)> {
-        var r = radius
         var out = List<(i32, bool)>()
+        if near.is_empty() {
+            return out
+        }
+        var r = radius
+        var r2 = f64(r * r)
+        let bx = self.body.x
+        let bz = self.body.z
+        let until = self.body.tick_count + self.reapplication_delay
+        let rou = self.radius_on_use
+        let dou = self.duration_on_use
+        let want_set = self.victims.len() >= 16 and near.len() >= 4
+        var set_built = false
+        var victim_set = Set<i32>()
+        let committed_r = radius
         for b in near {
-            if self.is_victim(b.id) or not b.takes {
+            if not b.takes {
                 continue
             }
-            let xd = b.x - self.body.x
-            let zd = b.z - self.body.z
-            if not (xd * xd + zd * zd <= f64(r * r)) {
+            let xd = b.x - bx
+            let zd = b.z - bz
+            if not (xd * xd + zd * zd <= r2) {
                 continue
             }
-            self.victims.push((b.id, self.body.tick_count + self.reapplication_delay))
+            if want_set {
+                if not set_built {
+                    victim_set.reserve(self.victims.len() + near.len())
+                    for v in self.victims {
+                        victim_set.insert(v.0)
+                    }
+                    set_built = true
+                }
+                if victim_set.contains(b.id) {
+                    continue
+                }
+                victim_set.insert(b.id)
+            } else if self.is_victim(b.id) {
+                continue
+            }
+            self.victims.push((b.id, until))
             out.push((b.id, b.player))
-            if self.radius_on_use != 0.0f32 {
-                r = r + self.radius_on_use
-                if r < 0.5f32 {
+            if rou != 0.0f32 {
+                let next = r + rou
+                if next < 0.5f32 {
+                    if r.to_bits() != committed_r.to_bits() {
+                        self.set_radius_known(r, committed_r)
+                    }
                     self.body.removed = true
                     return out
                 }
-                self.set_radius(r)
+                r = next
+                r2 = f64(r * r)
             }
-            if self.duration_on_use != 0 and self.duration != -1 {
-                self.duration = self.duration + self.duration_on_use
+            if dou != 0 and self.duration != -1 {
+                self.duration = self.duration + dou
                 if self.duration <= 0 {
+                    if r.to_bits() != committed_r.to_bits() {
+                        self.set_radius_known(r, committed_r)
+                    }
                     self.body.removed = true
                     return out
                 }
             }
+        }
+        if r.to_bits() != committed_r.to_bits() {
+            self.set_radius_known(r, committed_r)
         }
         return out
     }
@@ -393,8 +472,7 @@ impl EffectCloud {
     // Whether it's dosed the entity `id` within its delay.
     fn is_victim(self, id: i32) -> bool {
         for v in self.victims {
-            let (victim, _) = v
-            if victim == id {
+            if v.0 == id {
                 return true
             }
         }
@@ -415,14 +493,14 @@ impl EffectCloud {
         t.insert(String("DurationOnUse"), Tag.Int(self.duration_on_use))
         t.insert(String("RadiusOnUse"), Tag.Float(self.radius_on_use))
         t.insert(String("RadiusPerTick"), Tag.Float(self.radius_per_tick))
-        t.insert(String("Radius"), Tag.Float(self.radius()))
+        t.insert(String("Radius"), Tag.Float(self.radius_cached))
         if let p = self.custom_particle {
             t.insert(String("custom_particle"), p.copy())
         }
         if let o = self.owner {
             t.insert(String("Owner"), uuid_tag(o))
         }
-        if not contents_empty(self.contents.copy()) {
+        if not contents_empty_ref(self.contents) {
             t.insert(String("potion_contents"), self.contents.copy())
         }
         if self.duration_scale != 1.0f32 {
@@ -439,7 +517,7 @@ impl EffectCloud {
     /// that isn't a number, logged in `lines` as `loadStaticEntity` logs it.
     pub fn loaded(id: i32, seed: i64, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> EffectCloud? {
         var c = EffectCloud.made(id, seed, 0.0, 0.0, 0.0)
-        if not c.load_onto(tag, mut lines) {
+        if not c.load_onto_inner(tag, mut lines, true) {
             return none
         }
         return some(c)
@@ -451,43 +529,120 @@ impl EffectCloud {
     /// logged in `lines`.
     /// Its age is its ticks, `Age`; its custom particle none where it hasn't one.
     pub fn load_onto(mut self, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>) -> bool {
+        return self.load_onto_inner(tag, mut lines, false)
+    }
+
+    fn load_onto_inner(mut self, tag: JavaHashMap<String, Tag>, lines: mut List<Entry>, fresh: bool) -> bool {
         if not self.body.load_from(tag, mut lines) {
             return false
         }
-        self.data.set(AIR_SUPPLY, Value.Number(self.body.air))
-        if self.body.extras.contains("CustomName") {
-            self.data.set(CUSTOM_NAME, Value.Name(self.body.extras["CustomName"].copy()))
+        var cnv = false
+        var silent = false
+        var glowing = false
+        var frozen = 0
+        var age = 0
+        var duration = -1
+        var wait_time = 20
+        var reap_delay = 20
+        var dur_on_use = 0
+        var rad_on_use = 0.0f32
+        var rad_per_tick = 0.0f32
+        var rad = 3.0f32
+        var dur_scale = 1.0f32
+        var has_owner = false
+        var owner_val: (i64, i64)? = none
+        var has_cp = false
+        var has_pc = false
+        for (k, v) in tag {
+            match k {
+                "CustomNameVisible" => cnv = (v.byte_value() ?? 0i8) != 0i8,
+                "Silent" => silent = (v.byte_value() ?? 0i8) != 0i8,
+                "Glowing" => glowing = (v.byte_value() ?? 0i8) != 0i8,
+                "TicksFrozen" => frozen = v.int_value() ?? 0,
+                "Age" => age = v.int_value() ?? 0,
+                "Duration" => duration = v.int_value() ?? -1,
+                "WaitTime" => wait_time = v.int_value() ?? 20,
+                "ReapplicationDelay" => reap_delay = v.int_value() ?? 20,
+                "DurationOnUse" => dur_on_use = v.int_value() ?? 0,
+                "RadiusOnUse" => rad_on_use = v.number_float() ?? 0.0f32,
+                "RadiusPerTick" => rad_per_tick = v.number_float() ?? 0.0f32,
+                "Radius" => rad = v.number_float() ?? 3.0f32,
+                "Owner" => {
+                    has_owner = true
+                    if let Tag.IntArray(arr) = v {
+                        if arr.len() == 4 {
+                            let msb = (i64(arr[0]) << 32) | (i64(arr[1]) & 0xFFFFFFFFi64)
+                            let lsb = (i64(arr[2]) << 32) | (i64(arr[3]) & 0xFFFFFFFFi64)
+                            owner_val = some((msb, lsb))
+                        }
+                    }
+                },
+                "custom_particle" => has_cp = true,
+                "potion_contents" => has_pc = true,
+                "potion_duration_scale" => dur_scale = v.number_float() ?? 1.0f32,
+                _ => {},
+            }
+        }
+        if not fresh or self.body.air != 300 {
+            self.data.set(AIR_SUPPLY, Value.Number(self.body.air))
+        }
+        let custom_name = if not self.body.extras.is_empty() {
+            if let cn = self.body.extras.find("CustomName") { some(cn.copy()) } else { none }
         } else {
+            none
+        }
+        if let cn = custom_name {
+            self.data.set(CUSTOM_NAME, Value.Name(cn))
+        } else if not fresh {
             self.data.set(CUSTOM_NAME, Value.Empty)
         }
-        self.data.set(CUSTOM_NAME_VISIBLE, Value.Bool(bool_or(tag, "CustomNameVisible")))
-        self.data.set(SILENT, Value.Bool(bool_or(tag, "Silent")))
-        self.data.set(NO_GRAVITY, Value.Bool(self.body.no_gravity))
-        self.data.set_flag(SHARED_FLAGS, GLOWING_FLAG, bool_or(tag, "Glowing"))
-        self.data.set(TICKS_FROZEN, Value.Number(int_or(tag, "TicksFrozen", 0)))
-        self.body.tick_count = int_or(tag, "Age", 0)
-        self.duration = int_or(tag, "Duration", -1)
-        self.wait_time = int_or(tag, "WaitTime", 20)
-        self.reapplication_delay = int_or(tag, "ReapplicationDelay", 20)
-        self.duration_on_use = int_or(tag, "DurationOnUse", 0)
-        self.radius_on_use = float_or(tag, "RadiusOnUse", 0.0f32)
-        self.radius_per_tick = float_or(tag, "RadiusPerTick", 0.0f32)
-        self.set_radius(float_or(tag, "Radius", 3.0f32))
-        self.owner = uuid_of(tag, "Owner")
+        if not fresh or cnv {
+            self.data.set(CUSTOM_NAME_VISIBLE, Value.Bool(cnv))
+        }
+        if not fresh or silent {
+            self.data.set(SILENT, Value.Bool(silent))
+        }
+        if not fresh or self.body.no_gravity {
+            self.data.set(NO_GRAVITY, Value.Bool(self.body.no_gravity))
+        }
+        if not fresh or glowing {
+            self.data.set_flag(SHARED_FLAGS, GLOWING_FLAG, glowing)
+        }
+        if not fresh or frozen != 0 {
+            self.data.set(TICKS_FROZEN, Value.Number(frozen))
+        }
+        self.body.tick_count = age
+        self.duration = duration
+        self.wait_time = wait_time
+        self.reapplication_delay = reap_delay
+        self.duration_on_use = dur_on_use
+        self.radius_on_use = rad_on_use
+        self.radius_per_tick = rad_per_tick
+        self.set_radius(rad)
+        self.owner = if not has_owner { none } else if owner_val != none { owner_val } else { uuid_of(tag, "Owner") }
         self.custom_particle = none
         self.own_particle = none
         self.raw_particle = none
-        if tag.contains("custom_particle") {
-            self.custom_particle = some(tag["custom_particle"].copy())
-            self.own_particle = own_particle_of(tag["custom_particle"].copy())
+        if has_cp {
+            if let cp = tag.find("custom_particle") {
+                self.own_particle = own_particle_of(cp)
+                self.custom_particle = some(cp.copy())
+            }
+        }
+        if has_pc {
+            if let pc = tag.find("potion_contents") {
+                self.contents = saved_potion_contents_fast(pc)
+                self.has_effects_cached = contents_has_effects(self.contents)
+            } else {
+                self.contents = Tag.Compound(JavaHashMap<String, Tag>())
+                self.has_effects_cached = false
+            }
+        } else {
+            self.contents = Tag.Compound(JavaHashMap<String, Tag>())
+            self.has_effects_cached = false
         }
         self.update_particle()
-        if tag.contains("potion_contents") {
-            self.set_contents(tag["potion_contents"].copy())
-        } else {
-            self.set_contents(Tag.Compound(JavaHashMap<String, Tag>()))
-        }
-        self.duration_scale = float_or(tag, "potion_duration_scale", 1.0f32)
+        self.duration_scale = dur_scale
         return true
     }
 
@@ -502,7 +657,7 @@ impl EffectCloud {
             self.data.set(CLOUD_PARTICLE, Value.RawParticle(kind, options))
             return
         }
-        let color = -16777216 | contents_color(self.contents.copy())
+        let color = -16777216 | contents_color_fast(self.contents)
         self.data.set(CLOUD_PARTICLE, Value.Particle(self.effect_particle, some(color)))
     }
 }
@@ -511,40 +666,441 @@ impl EffectCloud {
 // dragon's breath, its power 1 where it's left out; none for any other.
 fn own_particle_of(tag: Tag) -> (i32, f32)? {
     let Tag.Compound(m) = tag else return none
-    if not m.contains("type") {
-        return none
-    }
-    let Tag.Str(kind) = m["type"] else return none
+    let found_type = m.find("type") else return none
+    let Tag.Str(kind) = found_type else return none
     if kind != "minecraft:dragon_breath" and kind != "dragon_breath" {
         return none
     }
     var power = 1.0f32
-    if m.contains("power") {
-        power = m["power"].number_float() ?? 1.0f32
+    if let found_power = m.find("power") {
+        power = found_power.number_float() ?? 1.0f32
     }
-    return some((particle_id(String("dragon_breath")), power))
+    return some((DRAGON_BREATH_PARTICLE, power))
 }
 
-// The number saved as `key`, as `getFloatOr` reads it.
-fn float_or(tag: JavaHashMap<String, Tag>, key: str, fallback: f32) -> f32 {
-    if not tag.contains(key) {
-        return fallback
+// Zero-alloc check matching `world.effects.contents_empty`.
+fn contents_empty_ref(contents: Tag) -> bool {
+    match contents {
+        Tag.Str(_) => return false,
+        Tag.Compound(m) => {
+            if m.contains("potion") or m.contains("custom_color") or m.contains("custom_name") {
+                return false
+            }
+            if let found = m.find("custom_effects") {
+                if let Tag.List(items) = found {
+                    return items.is_empty()
+                }
+            }
+        },
+        _ => {},
     }
-    return tag[key].number_float() ?? fallback
+    return true
 }
 
-// The ID of `entity_effect` in the `particle_type` registry.
-fn effect_particle() -> i32 {
-    return particle_id(String("entity_effect"))
+// Zero-alloc `effect_id` lookup matching `builtin_entries(3)`.
+fn effect_id_fast(name: String) -> i32? {
+    return match name {
+        "minecraft:speed" | "speed" => some(0),
+        "minecraft:slowness" | "slowness" => some(1),
+        "minecraft:haste" | "haste" => some(2),
+        "minecraft:mining_fatigue" | "mining_fatigue" => some(3),
+        "minecraft:strength" | "strength" => some(4),
+        "minecraft:instant_health" | "instant_health" => some(5),
+        "minecraft:instant_damage" | "instant_damage" => some(6),
+        "minecraft:jump_boost" | "jump_boost" => some(7),
+        "minecraft:nausea" | "nausea" => some(8),
+        "minecraft:regeneration" | "regeneration" => some(9),
+        "minecraft:resistance" | "resistance" => some(10),
+        "minecraft:fire_resistance" | "fire_resistance" => some(11),
+        "minecraft:water_breathing" | "water_breathing" => some(12),
+        "minecraft:invisibility" | "invisibility" => some(13),
+        "minecraft:blindness" | "blindness" => some(14),
+        "minecraft:night_vision" | "night_vision" => some(15),
+        "minecraft:hunger" | "hunger" => some(16),
+        "minecraft:weakness" | "weakness" => some(17),
+        "minecraft:poison" | "poison" => some(18),
+        "minecraft:wither" | "wither" => some(19),
+        "minecraft:health_boost" | "health_boost" => some(20),
+        "minecraft:absorption" | "absorption" => some(21),
+        "minecraft:saturation" | "saturation" => some(22),
+        "minecraft:glowing" | "glowing" => some(23),
+        "minecraft:levitation" | "levitation" => some(24),
+        "minecraft:luck" | "luck" => some(25),
+        "minecraft:unluck" | "unluck" => some(26),
+        "minecraft:slow_falling" | "slow_falling" => some(27),
+        "minecraft:conduit_power" | "conduit_power" => some(28),
+        "minecraft:dolphins_grace" | "dolphins_grace" => some(29),
+        "minecraft:bad_omen" | "bad_omen" => some(30),
+        "minecraft:hero_of_the_village" | "hero_of_the_village" => some(31),
+        "minecraft:darkness" | "darkness" => some(32),
+        "minecraft:trial_omen" | "trial_omen" => some(33),
+        "minecraft:raid_omen" | "raid_omen" => some(34),
+        "minecraft:wind_charged" | "wind_charged" => some(35),
+        "minecraft:weaving" | "weaving" => some(36),
+        "minecraft:oozing" | "oozing" => some(37),
+        "minecraft:infested" | "infested" => some(38),
+        "minecraft:breath_of_the_nautilus" | "breath_of_the_nautilus" => some(39),
+        "minecraft:freezing" | "freezing" => some(40),
+        _ => none,
+    }
 }
 
-// The ID of the particle type `name` in the `particle_type` registry, -1 where there's none.
-fn particle_id(name: String) -> i32 {
-    let names = builtin_entries(10)
-    for i in 0..names.len() {
-        if names[i] == name {
-            return i32.wrap(i)
+// Whether `name` is a known vanilla potion ID in `minecraft:potion` with or without `minecraft:`.
+fn is_known_potion(name: String) -> bool {
+    if potion_has_effects(name) {
+        return true
+    }
+    return match name {
+        "minecraft:water" | "water" | "minecraft:mundane" | "mundane" => true,
+        "minecraft:thick" | "thick" | "minecraft:awkward" | "awkward" => true,
+        _ => false,
+    }
+}
+
+// Whether `potion_effects(name)` is non-empty, without allocating a `List<ActiveEffect>`.
+fn potion_has_effects(name: String) -> bool {
+    return match name {
+        "minecraft:night_vision" | "night_vision" | "minecraft:long_night_vision" | "long_night_vision" => true,
+        "minecraft:invisibility" | "invisibility" | "minecraft:long_invisibility" | "long_invisibility" => true,
+        "minecraft:leaping" | "leaping" | "minecraft:long_leaping" | "long_leaping" | "minecraft:strong_leaping" | "strong_leaping" => true,
+        "minecraft:fire_resistance" | "fire_resistance" | "minecraft:long_fire_resistance" | "long_fire_resistance" => true,
+        "minecraft:swiftness" | "swiftness" | "minecraft:long_swiftness" | "long_swiftness" | "minecraft:strong_swiftness" | "strong_swiftness" => true,
+        "minecraft:slowness" | "slowness" | "minecraft:long_slowness" | "long_slowness" | "minecraft:strong_slowness" | "strong_slowness" => true,
+        "minecraft:turtle_master" | "turtle_master" | "minecraft:long_turtle_master" | "long_turtle_master" | "minecraft:strong_turtle_master" | "strong_turtle_master" => true,
+        "minecraft:water_breathing" | "water_breathing" | "minecraft:long_water_breathing" | "long_water_breathing" => true,
+        "minecraft:healing" | "healing" | "minecraft:strong_healing" | "strong_healing" => true,
+        "minecraft:harming" | "harming" | "minecraft:strong_harming" | "strong_harming" => true,
+        "minecraft:poison" | "poison" | "minecraft:long_poison" | "long_poison" | "minecraft:strong_poison" | "strong_poison" => true,
+        "minecraft:regeneration" | "regeneration" | "minecraft:long_regeneration" | "long_regeneration" | "minecraft:strong_regeneration" | "strong_regeneration" => true,
+        "minecraft:strength" | "strength" | "minecraft:long_strength" | "long_strength" | "minecraft:strong_strength" | "strong_strength" => true,
+        "minecraft:weakness" | "weakness" | "minecraft:long_weakness" | "long_weakness" => true,
+        "minecraft:luck" | "luck" => true,
+        "minecraft:slow_falling" | "slow_falling" | "minecraft:long_slow_falling" | "long_slow_falling" => true,
+        "minecraft:wind_charged" | "wind_charged" | "minecraft:weaving" | "weaving" | "minecraft:oozing" | "oozing" | "minecraft:infested" | "infested" => true,
+        "minecraft:freezing" | "freezing" | "minecraft:long_freezing" | "long_freezing" => true,
+        _ => false,
+    }
+}
+
+// Zero-alloc check matching `not contents_effects(contents, scale).is_empty()`.
+fn contents_has_effects(contents: Tag) -> bool {
+    match contents {
+        Tag.Str(name) => return potion_has_effects(name),
+        Tag.Compound(m) => {
+            if let found = m.find("potion") {
+                if let Tag.Str(name) = found {
+                    if potion_has_effects(name) {
+                        return true
+                    }
+                }
+            }
+            if let found = m.find("custom_effects") {
+                if let Tag.List(items) = found {
+                    for item in items {
+                        if custom_effect_valid(item) {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        },
+        _ => return false,
+    }
+}
+
+// Exact check matching `ActiveEffect.read(item) != none`.
+fn custom_effect_valid(item: Tag) -> bool {
+    let Tag.Compound(m) = item else return false
+    var has_id = false
+    for (k, v) in m {
+        match k {
+            "id" => {
+                let Tag.Str(name) = v else return false
+                if effect_id_fast(name) == none { return false }
+                has_id = true
+            },
+            "hidden_effect" => return ActiveEffect.read(item.copy()) != none,
+            "amplifier" => if v.number_int() == none { return false },
+            "duration" => if v.number_int() == none { return false },
+            "ambient" => if v.number_bool() == none { return false },
+            "show_particles" => if v.number_bool() == none { return false },
+            "show_icon" => if v.number_bool() == none { return false },
+            _ => {},
         }
     }
-    return -1
+    return has_id
+}
+
+// Accumulates RGB*weight for a vanilla potion's built-in effects (all visible).
+fn accum_potion_color(name: String, red: mut i32, green: mut i32, blue: mut i32, weight: mut i32) {
+    match name {
+        "minecraft:turtle_master" | "turtle_master" | "minecraft:long_turtle_master" | "long_turtle_master" => {
+            accum_effect(1, 3, mut red, mut green, mut blue, mut weight)
+            accum_effect(10, 2, mut red, mut green, mut blue, mut weight)
+            return
+        },
+        "minecraft:strong_turtle_master" | "strong_turtle_master" => {
+            accum_effect(1, 5, mut red, mut green, mut blue, mut weight)
+            accum_effect(10, 3, mut red, mut green, mut blue, mut weight)
+            return
+        },
+        _ => {},
+    }
+    let (id, amp) = match name {
+        "minecraft:night_vision" | "night_vision" | "minecraft:long_night_vision" | "long_night_vision" => (15, 0),
+        "minecraft:invisibility" | "invisibility" | "minecraft:long_invisibility" | "long_invisibility" => (13, 0),
+        "minecraft:leaping" | "leaping" | "minecraft:long_leaping" | "long_leaping" => (7, 0),
+        "minecraft:strong_leaping" | "strong_leaping" => (7, 1),
+        "minecraft:fire_resistance" | "fire_resistance" | "minecraft:long_fire_resistance" | "long_fire_resistance" => (11, 0),
+        "minecraft:swiftness" | "swiftness" | "minecraft:long_swiftness" | "long_swiftness" => (0, 0),
+        "minecraft:strong_swiftness" | "strong_swiftness" => (0, 1),
+        "minecraft:slowness" | "slowness" | "minecraft:long_slowness" | "long_slowness" => (1, 0),
+        "minecraft:strong_slowness" | "strong_slowness" => (1, 3),
+        "minecraft:water_breathing" | "water_breathing" | "minecraft:long_water_breathing" | "long_water_breathing" => (12, 0),
+        "minecraft:healing" | "healing" => (5, 0),
+        "minecraft:strong_healing" | "strong_healing" => (5, 1),
+        "minecraft:harming" | "harming" => (6, 0),
+        "minecraft:strong_harming" | "strong_harming" => (6, 1),
+        "minecraft:poison" | "poison" | "minecraft:long_poison" | "long_poison" => (18, 0),
+        "minecraft:strong_poison" | "strong_poison" => (18, 1),
+        "minecraft:regeneration" | "regeneration" | "minecraft:long_regeneration" | "long_regeneration" => (9, 0),
+        "minecraft:strong_regeneration" | "strong_regeneration" => (9, 1),
+        "minecraft:strength" | "strength" | "minecraft:long_strength" | "long_strength" => (4, 0),
+        "minecraft:strong_strength" | "strong_strength" => (4, 1),
+        "minecraft:weakness" | "weakness" | "minecraft:long_weakness" | "long_weakness" => (17, 0),
+        "minecraft:luck" | "luck" => (25, 0),
+        "minecraft:slow_falling" | "slow_falling" | "minecraft:long_slow_falling" | "long_slow_falling" => (27, 0),
+        "minecraft:wind_charged" | "wind_charged" => (35, 0),
+        "minecraft:weaving" | "weaving" => (36, 0),
+        "minecraft:oozing" | "oozing" => (37, 0),
+        "minecraft:infested" | "infested" => (38, 0),
+        "minecraft:freezing" | "freezing" | "minecraft:long_freezing" | "long_freezing" => (40, 0),
+        _ => return,
+    }
+    accum_effect(id, amp, mut red, mut green, mut blue, mut weight)
+}
+
+fn accum_effect(id: i32, amplifier: i32, red: mut i32, green: mut i32, blue: mut i32, weight: mut i32) {
+    let c = EFFECT_COLORS[usize.wrap(id)]
+    let w = amplifier + 1
+    red += w * ((c >> 16) & 255)
+    green += w * ((c >> 8) & 255)
+    blue += w * (c & 255)
+    weight += w
+}
+
+// Zero-alloc `PotionContents.getColor` matching `world.effects.contents_color`.
+fn contents_color_fast(contents: Tag) -> i32 {
+    if let Tag.Compound(m) = contents {
+        if let found = m.find("custom_color") {
+            if let Tag.Int(c) = found {
+                return c
+            }
+        }
+    }
+    var red = 0
+    var green = 0
+    var blue = 0
+    var weight = 0
+    match contents {
+        Tag.Str(name) => accum_potion_color(name, mut red, mut green, mut blue, mut weight),
+        Tag.Compound(m) => {
+            if let found = m.find("potion") {
+                if let Tag.Str(name) = found {
+                    accum_potion_color(name, mut red, mut green, mut blue, mut weight)
+                }
+            }
+            if let found = m.find("custom_effects") {
+                if let Tag.List(items) = found {
+                    for item in items {
+                        let Tag.Compound(em) = item else continue
+                        var eid = -1
+                        var amp = 0
+                        var visible = true
+                        var invalid = false
+                        var has_hidden = false
+                        for (k, v) in em {
+                            match k {
+                                "id" => {
+                                    if let Tag.Str(name) = v {
+                                        if let id = effect_id_fast(name) {
+                                            eid = id
+                                        } else {
+                                            invalid = true
+                                            break
+                                        }
+                                    } else {
+                                        invalid = true
+                                        break
+                                    }
+                                },
+                                "hidden_effect" => {
+                                    has_hidden = true
+                                    break
+                                },
+                                "amplifier" => {
+                                    if let n = v.number_int() {
+                                        amp = i32(i8.wrap(n)) & 255
+                                    } else {
+                                        invalid = true
+                                        break
+                                    }
+                                },
+                                "duration" => if v.number_int() == none { invalid = true; break },
+                                "ambient" => if v.number_bool() == none { invalid = true; break },
+                                "show_particles" => {
+                                    if let b = v.number_bool() {
+                                        visible = b
+                                    } else {
+                                        invalid = true
+                                        break
+                                    }
+                                },
+                                "show_icon" => if v.number_bool() == none { invalid = true; break },
+                                _ => {},
+                            }
+                        }
+                        if has_hidden {
+                            if let eff = ActiveEffect.read(item.copy()) {
+                                if eff.now.visible {
+                                    accum_effect(eff.id, eff.amplifier(), mut red, mut green, mut blue, mut weight)
+                                }
+                            }
+                            continue
+                        }
+                        if invalid or eid < 0 {
+                            continue
+                        }
+                        if visible {
+                            accum_effect(eid, amp, mut red, mut green, mut blue, mut weight)
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    if weight == 0 {
+        return BASE_POTION_COLOR
+    }
+    return -16777216 | ((red / weight) << 16) | ((green / weight) << 8) | (blue / weight)
+}
+
+// Fast-path canonicalization of one `MobEffectInstance` compound matching `effect_instance` +
+// `icon_follows_particles` + `without_hidden` in `registry.components`. Returns `none` on any
+// error or `hidden_effect` so the caller falls back to `saved_potion_contents`.
+fn canonical_effect_tag(item: Tag) -> Tag? {
+    let Tag.Compound(em) = item else return none
+    var id_str: String? = none
+    var amp: i8 = 0i8
+    var dur: i32 = 0
+    var ambient = false
+    var show_particles = true
+    var has_show_icon = false
+    var show_icon = true
+    for (k, v) in em {
+        match k {
+            "id" => {
+                let Tag.Str(s) = v else return none
+                if effect_id_fast(s) == none {
+                    return none
+                }
+                id_str = some(if s.starts_with("minecraft:") { s.copy() } else { "minecraft:{s}" })
+            },
+            "amplifier" => {
+                let n = v.number_int() else return none
+                amp = i8.wrap(n)
+            },
+            "duration" => {
+                let d = v.number_int() else return none
+                dur = d
+            },
+            "ambient" => {
+                let b = v.number_bool() else return none
+                ambient = b
+            },
+            "show_particles" => {
+                let b = v.number_bool() else return none
+                show_particles = b
+            },
+            "show_icon" => {
+                let b = v.number_bool() else return none
+                has_show_icon = true
+                show_icon = b
+            },
+            "hidden_effect" => return none,
+            _ => {},
+        }
+    }
+    let full_id = id_str else return none
+    var out = JavaHashMap<String, Tag>()
+    out.insert(String("id"), Tag.Str(full_id))
+    if amp != 0i8 {
+        out.insert(String("amplifier"), Tag.Byte(amp))
+    }
+    if dur != 0 {
+        out.insert(String("duration"), Tag.Int(dur))
+    }
+    if ambient {
+        out.insert(String("ambient"), Tag.Byte(1i8))
+    }
+    if not show_particles {
+        out.insert(String("show_particles"), Tag.Byte(0i8))
+    }
+    let icon_val = if has_show_icon { show_icon } else { show_particles }
+    out.insert(String("show_icon"), Tag.Byte(if icon_val { 1i8 } else { 0i8 }))
+    return some(Tag.Compound(out))
+}
+
+// Fast path for valid `PotionContents` tags (including `custom_effects`), falling back to
+// `saved_potion_contents` for any invalid or `hidden_effect` structure.
+fn saved_potion_contents_fast(t: Tag) -> Tag {
+    match t {
+        Tag.Str(s) => {
+            if is_known_potion(s) {
+                var out = JavaHashMap<String, Tag>()
+                let full = if s.starts_with("minecraft:") { s.copy() } else { "minecraft:{s}" }
+                out.insert(String("potion"), Tag.Str(full))
+                return Tag.Compound(out)
+            }
+            return saved_potion_contents(t.copy())
+        },
+        Tag.Compound(m) => {
+            if m.is_empty() {
+                return Tag.Compound(JavaHashMap<String, Tag>())
+            }
+            var out = JavaHashMap<String, Tag>()
+            if let p = m.find("potion") {
+                let Tag.Str(ps) = p else return saved_potion_contents(t.copy())
+                if not is_known_potion(ps) {
+                    return saved_potion_contents(t.copy())
+                }
+                let full = if ps.starts_with("minecraft:") { ps.copy() } else { "minecraft:{ps}" }
+                out.insert(String("potion"), Tag.Str(full))
+            }
+            if let cc = m.find("custom_color") {
+                let v = cc.number_int() else return saved_potion_contents(t.copy())
+                out.insert(String("custom_color"), Tag.Int(v))
+            }
+            if let ce = m.find("custom_effects") {
+                let Tag.List(items) = ce else return saved_potion_contents(t.copy())
+                if not items.is_empty() {
+                    var norm = List<Tag>()
+                    norm.reserve(items.len())
+                    for item in items {
+                        let c = canonical_effect_tag(item) else return saved_potion_contents(t.copy())
+                        norm.push(c)
+                    }
+                    out.insert(String("custom_effects"), Tag.List(norm))
+                }
+            }
+            if let cn = m.find("custom_name") {
+                let Tag.Str(s) = cn else return saved_potion_contents(t.copy())
+                out.insert(String("custom_name"), Tag.Str(s.copy()))
+            }
+            return Tag.Compound(out)
+        },
+        _ => return saved_potion_contents(t.copy()),
+    }
 }

@@ -47,6 +47,80 @@ Vanlige regionhendelser, oppgaver som følger en spiller og regionkommandoer kan
 
 Kallet gir `stale_handle` hvis entiteten ikke finnes, og `out_of_region` hvis den er i en annen region.
 
+## Tilgang til chunker og søk etter entiteter {#chunk-access-and-entity-queries}
+
+Fra API 1.154 sjekker `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` alle chunkene mellom de to hjørnene, med begge hjørnene inkludert. Omvendte grenser, mer enn 1024 chunker eller en chunk utenfor `i32`-området for blokkkoordinater gir `bad_argument`. Et utdatert verdenshåndtak gir `stale_handle`.
+
+En region gir bare sann hvis den eier alle chunkene. Chunker lånt ut til dette kallet teller med. For et gyldig område gir serverkonteksten med `whole_world` sann. Global kontekst og live-kontekst gir usann. Resultatet sier ikke hvem som eier chunkene og garanterer verken at de er lastet inn, at du kan skrive eller at du har tilgang ved neste kall.
+
+I `calcite.regions` sjekker `owns_chunk`, `owns_block` og `owns_location` et kvadrat med radius fra 0 til 15 chunker. Standardverdien er 0. `owns_entity` gir usann ved `out_of_region` og sender andre feil videre.
+
+`ctx.entities_in_box_filtered(world, box, filter)` tar en `BlockBox` og et `Filter` som programtillegget registrerte da det sist ble lastet inn. Posisjonstesten, øyeblikksbildet og rekkefølgen er de samme som for `entities_in_box`. Filteret utvider ikke tilgangen.
+
+SDK-funksjonene `entities` og `nearest` tar et valgfritt filter. De tester nøyaktige posisjoner i en `Aabb` med nedre grenser inkludert og øvre grenser utelatt. `nearest` tar et punkt av typen `Vec3` og velger første treff ved lik avstand. Bruk positiv lengde langs hver akse og et punkt med endelige koordinater.
+
+`count_in_block` gir `none` utenfor regionen og `some(0)` for en tilgjengelig blokk uten treff.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
+## Våpen i angrep {#attack-weapons}
+
+Bruk `AttackWeapon.read(ctx, entity)` i en region eller med `whole_world`. For en spiller sender du inn resultatet fra `ctx.player_entity(player)`. I en live-instans bruker du `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). Kallet leser stabelen slik den er nå. Endringer i kø får virkning når de er gjennomført.
+
+Feltet `source` har typen `WeaponSource`. For spillere har hånden som utfører et støt førsteprioritet, deretter et aktivt spinnangrep og til slutt hovedhånden. Spinnangrepet kan være ubevæpnet selv om spilleren holder en gjenstand. Skapninger og rustningsstativer bruker hovedhånden. Det valgfrie feltet `item` er en frittstående `ItemEdit`. Endringer i kopien påvirker ikke enheten.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+Vanlige piler og spektralpiler lagrer våpenet og gjenstanden som kan plukkes opp, hver for seg. `saved_launcher()` kjenner igjen bue og armbrøst på den lagrede ID-en og beholder andre ID-er som `SavedLauncher.Other(id)`. En kommando kan angi stabelen, og treff kan slite ut våpenet. ID-en alene sier ikke hvordan pilen ble skutt. Treforker, snøballer og iskuler bruker sin egen stabel. SDK-et beholder ukjente kilder som `WeaponSource.Other(name)`. Fyrverkeriraketter har ingen våpenplass.
+
+## Gjenstand i bruk {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` leser gjenstanden en spiller, en levende skapning eller et rustningsstativ brukte ved siste oppdatering. `ActiveUse.player(ctx, player)` finner entiteten med `player_entity`. Begge bruker `entity_active_item` i `RegionCtx` eller `ServerCtx`. Tilbakekallet må ha tilgang til den lokale entiteten. Det kreves ingen ekstra tillatelse. I `LiveCtx` bruker `ActiveUse.live(ctx, entity)` kallet `live_entity_active_item` med tillatelsen `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+Lesingen endrer ingenting og ser bort fra ventende endringer i inventarplassene. Hvis ingen gjenstand er i bruk eller det mangler en brukbar stabel, er den navnløse NBT-sammensetningen tom og resultatet blir `none`. Ellers er `hand` en Int (`HAND_MAIN` = 0 eller `HAND_OFF` = 1) og `item` en Compound som leses som en egen `ItemEdit`. Bruk `item_id()` og `amount()` på stabelen.
+
+`duration`, `remaining` og det valgfrie feltet `block_delay` er antall tikk med fortegn av typen Int. Bare `remaining` kan være negativ. `elapsed()` trekker `remaining` fra `duration` i `i64`. Bare spillere kan ha en forsinkelse før blokkering. Den tar hensyn til standardverdier, overstyringer og fjerning. `blocking()` gir true hvis forsinkelsen finnes og har gått ut. Det sier ingenting om treff eller skade. For spillere er `duration` varigheten bruken startet med. For mobber regnes den ut fra stabelen de bruker nå.
+
+Lesingen mislykkes hvis handlet er utdatert, entiteten ikke er levende, bindingen mangler, regionen er feil eller svaret er større enn 1 MiB. I `entity_land` og `mob_item_damage` kan ikke hendelsens egen mob leses, og du får `wrong_phase`.
+
+## Styring av entiteter {#actor-controls}
+
+I en `LiveCtx` bruker `ActorControls.read(ctx, entity)` fra `calcite.actor_controls` kallet `live_actor_controls` med tillatelsen `live`. Du får alltid `horizontal_collision` og `vertical_collision`. Hvis det mangler data om terrenget eller blokkene, er `climbing` lik `none`. Kallet ber aldri om chunker.
+
+For spillere er `source` en `ControlSource.Player` med siste tastestatus i `PlayerKeys`. Bitene i `input_flags` svarer til `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) og `sprint()` (64). Venstre gir positiv verdi på `sideways_axis()` og framover på `forward_axis()`. Motsatte retninger opphever hverandre. Kallet anslår verken spillerens dreievinkel eller styresignal oppover.
+
+For mobber og rustningsstativer inneholder `ControlSource.Mob` en `MobControls` med `body_yaw`, `sideways`, `upward`, `forward` og `jumping`. Kallet måler ingen forflytning og forutsier ingen bevegelse. Det mislykkes hvis handlet er utdatert, entiteten er ekstern eller ikke er levende, eller svaret overstiger 1024 byte.
+
 ## Gjenstander på bakken {#dropped-items}
 
 Bruk `calcite.dropped_items` med et `minecraft:item` i en region eller med `whole_world`. De to valgfrie UUID-ene har ulike roller. `owner` begrenser hvem som kan plukke opp gjenstanden, til én spiller. `thrower` registrerer hvem som kastet den. `ready_for` sjekker bare eieren og ventetiden. Bindingen til stabelen, beskyttelse, hendelser og plass i inventaret spiller også inn. Trakter ser bort fra både eieren og ventetiden, og mobber ser bort fra eieren.
@@ -120,6 +194,7 @@ Alle kall som tar en entitet, kan også gi `stale_handle` for en entitet som er 
 | Kall | Hva det gjør | Mulige feil |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Leser entiteten som beskrevet ovenfor. | `stale_handle`, `out_of_region`. |
+| `entity_weapon(entity)` | Leser gjeldende kilde og den valgfrie stabelen. | `out_of_region`, `bad_argument` for andre typer, `unsupported` eller `wrong_phase` når kallet mangler innsyn, `budget_exceeded` over 1 MiB. Kallet gir `conflict` hvis en annen tråd har ansvaret for enheten. |
 | `entities_in_box(world, box)` | Gir spillere i innloggingsrekkefølge, deretter andre entiteter sortert etter entitets-ID. | `out_of_region` hvis en av chunkene i boksen ligger utenfor regionen. `bad_argument` for en boks der hjørnene er byttet om, eller som dekker over 1024 chunker. `stale_handle` hvis verdenen ikke er lastet inn. |
 | `entity_filter(spec)` | Filteret for det `spec` ber om, en sammensatt NBT-tagg med `types`, `type_tag` og `category`, alle valgfrie. Samme `spec` gir alltid samme filter. Kalles av [`@entity_filter`](events.md#entity-filters). | `bad_argument` for en ukjent nøkkel eller kategori eller en verdi av feil type. `bad_layout` for byte som ikke er en sammensatt NBT-tagg. `budget_exceeded` ved mer enn 64 filtre i én plugin. `not_found` etter innlasting for et filter pluginen aldri laget. |
 | `entity_matches(entity, filter)` | Om en entitet, spiller eller ikke, slipper gjennom et filter. | `bad_handle` eller `stale_handle` for et filter som ikke er pluginens. `out_of_region`. |
@@ -176,6 +251,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Den trenger `events` og `world_write`. Nær kanten av en region kan boksen stikke utenfor, og da gir `entities_in_box` feilen `out_of_region`.
+
+## Entitetsmaler {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` leser opptil 64 KiB SNBT med høyst 64 nivåer av nøsting. Bruk `EntityTemplate.from_nbt(ctx, tag)` hvis du allerede har en sammensatt tagg. Begge slår opp strengen `id` som en entitetstype. `id()` gir det fullstendige navnet, og `nbt()` gir en ny kopi. Du kan beholde malen mellom kall.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Oppgi posisjonen når du oppretter entiteten. Maler avviser `Pos`, `leash` og `RaidId` på rotnivå og reserverer `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` og `RootVehicle` på alle nivåer, også i egne data. Andre referanser, som en eier, et lag eller minnene i hjernen, kopieres som de er.
+
+`spawn` slår opp navnet på nytt og kaller `entity_spawn` i en region, eller på serveren med `whole_world`. Det krever `world_write`. Oppgir du bare en ID, brukes de vanlige standardverdiene. Innlesingen sjekker ikke om typen kan tilkalles. Hver forespørsel som godtas, reserverer et nytt håndtak. Verdenen kan fortsatt avvise opprettelsen etter kallet.
 
 ## Visnings- og interaksjonsentiteter {#displays-and-interactions}
 
@@ -240,6 +333,43 @@ Moben følger en ordre én gang, neste gang den tenker. Målene eller hjernen ti
 En ordre faller bort hvis moben ikke tenker når det blir dens tur, som med `NoAI`, eller hvis chunken ikke oppdaterer entiteter. Den venter mens `/tick freeze` er på. Det som ikke er en mob, gir `unsupported`. Det gjelder også en enderdrage og en mannequin. En mob i en annen region gir `out_of_region`. Hvilke angrepsmål en mob velger, og hva `mob_attack` kan treffe, er det samme som for [mob-AI](providers.md#mob-ai).
 
 ## Utstyr på skapninger {#mob-equipment}
+
+`WornEquipment.read` leser utstyret til en levende entitet som ikke er en spiller, også rustningsstativer og utstillingsdukker. Bruk `live` i en live-instans. Gjenstandene er egne kopier. `ItemEquipment.read` tar med endringer i stabelen. Bruk `ItemEquipment.defaults(ctx, id)` for en ny gjenstand. Uten en foretrukket plass velger `preferred_slot()` hovedhånden. Eksemplet teller modifikatorer som passer, også skjulte. Antallet angir ingen rustningsverdi. Listen viser også modifikatorer som ikke får virkning: en senere med samme attributt og ID erstatter en tidligere, og en ødelagt gjenstand gir ingen.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
+Bruk `ModifierEdits` for å endre flere modifikatorer i en frittstående `ItemEdit`. Eksemplet fjerner en gammel rustningsbonus hvis den finnes, og legger til ett rustningspoeng på plassen for føttene. Det mislykkes hvis `trail:boots` allerede finnes for `armor`. Skriv gjenstanden tilbake separat for å oppdatere inventaret.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+Hver oppføring kjennes igjen på paret av attributt og modifikator-ID. Navn uten navnerom og navn som starter med `:`, bruker `minecraft`. Samme ID kan brukes på ulike attributter. `insert` legger til nye oppføringer sist i angitt rekkefølge. `update` krever at paret finnes, og endrer mengde, operasjon og utstyrsplass uten å endre visningen eller plasseringen i lista. `ItemEdit.modifier` kan fortsatt legge til eller oppdatere én oppføring.
+
+`remove` tar imot par. `remove_slots` fjerner hele oppføringen hvis den gjelder minst én av de valgte plassene. `any` dekker alle plasser, `hand` begge hender, og `armor` omfatter kroppen og utelater salen. De andre oppføringene beholder rekkefølgen. Enkeltendringer avvises ved duplikate par, ved oppdatering av en oppføring som fjernes etter plass, eller hvis en ventende oppføring eller visningen av den har et ukjent felt. Bruk `replace` alene for å angi en ordnet liste, rydde opp i duplikater eller fjerne alle modifikatorer med `some([])`. Visningen kan være `Default`, `Hidden` eller `Override(Tag)` for egen tekst med valgfri formatering.
+
+`apply` sjekker hele den redigerte gjenstanden først. Ved feil forblir de opprinnelige endringene urørt. Du får true bare når den gjeldende lista endres. En tom endring, fjerning uten treff eller en likeverdig liste gir false og bevarer arvede verdier og ventende endringer.
 
 `MobEquipment.read(ctx, mob)` gir et øyeblikksbilde av skapningens lagrede utstyr og grunnsjansene for å slippe det. Bruk `RegionCtx` eller `ServerCtx` med `whole_world`. Enhetsdataene må få plass i 1 MiB. Denne trekningen gjelder ikke spillere, rustningsstativer eller utstillingsdukker. `occupied()` viser plassene som er i bruk, i spillets rekkefølge, først hendene, så rustning fra føtter til hode, kroppsrustning og sal. `item(ctx, slot)` gir en frittstående kopi av gjenstanden eller `none`.
 

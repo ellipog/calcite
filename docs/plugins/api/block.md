@@ -428,3 +428,40 @@ int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, siz
 | `state` | `u32` | The runtime block-state ID. |
 
 Result: `bytes`. An unnamed NBT compound with `type` (namespaced string), `max_tickets` (Int, the type's capacity) and `valid_range` (Int, how close a mob must be in blocks). Later versions can add keys, and types you don't know.
+
+## chunk_structure_starts
+
+Copies the indexed starts owned by a full chunk, in saved order. Skips starts without piece boxes and never follows references or loads chunks. Returns `not_found` if the chunk is no longer full and `budget_exceeded` above 65536 bytes, with no partial result.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | A chunk in this region, from `chunk_at` or the current `chunk_load` event. |
+
+Result: `bytes`. Little-endian chunk X and Z as `i32`, then starts to the end. Each start and each piece begins with its payload length as `u32`, excluding the length itself. A start has the UTF-8 ID length as `u32`, the reference count as `i32`, the piece count as `u32`, the ID and the pieces in saved order. Each piece has the UTF-8 kind length as `u32`, an inclusive `BlockBox` and the kind, empty if unknown. Skip any trailing bytes within a record.
+
+## block_conditions
+
+Reads a full chunk without loading or generating terrain. Returns `bad_argument` outside build height, `not_found` for missing blocks, biomes or climate data, `out_of_region` beyond the calling region and `conflict` for a pending block write visible to a server call. A permission vote or `mob_ai` call gets `wrong_phase`. Calls without access to levels get `unsupported`. An invalid world handle gives `stale_handle`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world to read. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The block position in that world. |
+
+Result: [`layout:BlockConditions`](types.md#blockconditions). The conditions at this block.

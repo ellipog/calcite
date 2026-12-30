@@ -161,7 +161,7 @@ Erbjudanden från bybor och vandrande handlare.
 
 | Åtgärd | ID | Gör | Indata | Utdata |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Genererar en omgång när handlaren behöver nya erbjudanden. Vid fel använder värden vanilla. | Åtgärdens id, sedan ett namnlöst binärt NBT-compound: strängarna `trader` och `profession` och en int `level`. | En namnlös binär NBT-lista med sparade erbjudanden. En tom lista utelämnar omgången. |
+| `offers` | 0 | Genererar en omgång när handlaren behöver nya erbjudanden. Vid fel använder värden vanilla. | Åtgärdens id, sedan ett namnlöst binärt NBT-compound: strängarna `trader` och `profession` och en int `level`. | En namnlös binär NBT-lista med sparade erbjudanden. En tom lista utelämnar omgången. Den valfria byten `calcite:keep_special_price` med värdet 1 bevarar `specialPrice` när bybon beräknar priset för en kund. Efterfrågan räknas fortfarande. |
 
 ## auth
 

@@ -201,6 +201,8 @@ Um jogador usou um item em um bloco ou clicou nele com a mão vazia.
 | `face` | [`enum:Face`](types.md#face) | não | A face do bloco em que se clicou. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
 | `item` | `item` | não | O item nessa mão. É omitido se a mão estiver vazia. Opcional. |
+| `use_block` | `bool` | sim | Permite que o bloco clicado responda, inclusive abrindo um menu. O padrão é `true`. Se o clique prosseguir, uma instância ativa ainda poderá tratá-lo e abrir o próprio menu. |
+| `use_item` | `bool` | sim | Permite que o bloco use o item na mão e que o item aja ou seja colocado. O padrão é `true`. |
 
 ## player_interact_entity
 
@@ -1147,6 +1149,10 @@ Ação já realizada pelo jogador. Não pode ser cancelada. Os dados opcionais d
 | `slot` | `str` | não | Espaço do item reparado. Opcional. |
 | `amount` | `i32` | não | Pontos de durabilidade restaurados. Opcional. |
 | `block` | `block_pos` | não | O bloco alvo, quando a ação tem um. Opcional. |
+| `mend_slot` | `i32` | não | Índice do item no inventário no momento do reparo, ou -1 fora do inventário. Apenas para `mending`. Opcional. |
+| `xp_spent` | `i32` | não | Experiência gasta nesta etapa de `mending`. Um reparo gratuito indica zero. Opcional. |
+| `xp_left` | `i32` | não | Experiência restante logo após esta etapa de `mending`, antes de outro reparo ou do evento de ganho de experiência. Opcional. |
+| `xp_source` | `str` | não | Origem da experiência de `mending`, que pode ser `orb` ou `mining`. Opcional. |
 
 ## block_placed
 
@@ -1836,3 +1842,109 @@ O bafo do dragão ou uma bola de fogo do dragão está prestes a formar uma nuve
 | `duration` | `i32` | não | Duração em ticks após a espera, a menos que a nuvem seja removida antes. |
 | `targets` | [`list:handle:entity`](README.md#handles) | não | Para uma bola de fogo, até 1024 candidatos ao centro, na ordem da busca. A lista pode estar vazia. Nem todos os candidatos serão necessariamente atingidos. Opcional. |
 | `more` | `bool` | não | Para uma bola de fogo, verdadeiro se algum candidato foi omitido. Opcional. |
+
+## player_change_server
+
+Um jogador vai ser enviado a outro servidor da rede por `player_change_server`. Cancelar faz com que ele fique aqui. Não é disparado quando a rede manda um jogador de volta para o servidor de entrada, por exemplo depois de uma expulsão.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `server` | `str` | sim | O ID do outro servidor. Se não for outro servidor da rede, mantém o valor anterior. |
+
+## mob_block_contact
+
+Um mob tocou um bloco que pode afetá-lo. Cancele para ignorar o efeito desse bloco nesta passagem. Os outros blocos e os fluidos continuam agindo. O filtro seleciona o mob.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | O mob. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco que o mob tocou. |
+| `state` | `u32` | não | O ID de execução do estado do bloco no momento do contato. |
+
+## structure_placed
+
+Um comando `/place structure` concluiu a colocação em todos os chunks sem erros. O evento ocorre uma vez na região da posição solicitada. A geração natural e outros comandos de colocação ficam de fora.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo do comando. |
+| `structure` | `str` | não | O ID da estrutura com o namespace. |
+| `pos` | `block_pos` | não | A posição de bloco solicitada. |
+| `min` | `block_pos` | não | As menores coordenadas das peças após a colocação, inclusive. |
+| `max` | `block_pos` | não | As maiores coordenadas das peças após a colocação, inclusive. |
+| `piece_count` | `i32` | não | A quantidade de peças no início de estrutura final. |
+
+## plugin_broadcast
+
+Uma mensagem do sistema de um plugin está pronta na barreira. Requer `broadcast_filter`. O cancelamento impede o envio aos jogadores e ao console.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `plugin` | `str` | não | ID do plugin que enviou o anúncio. O plugin também recebe os próprios anúncios. |
+| `message` | `text` | sim | O componente de texto a enviar. |
+| `permission` | `str` | não | O nó de permissão original ou uma string vazia para todos. |
+| `players` | [`list:handle:player`](README.md#handles) | não | Jogadores online com permissão, na ordem em que entraram. Nenhum manipulador pode adicionar jogadores. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | sim | Ignora esses jogadores. A nova lista substitui as exclusões anteriores. Identificadores desconhecidos ou repetidos não têm efeito. Opcional. |
+| `console` | `bool` | sim | Se o console recebe uma cópia. Começa como verdadeiro. |
+
+## service_change
+
+Outro plugin começou ou deixou de exportar um serviço. Requer `events` e `messaging`.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | não | `services` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `plugin` | `str` | não | O ID do plugin que exporta o serviço. |
+| `name` | `str` | não | O nome público do serviço, sem o prefixo `live:`. |
+| `version` | `str` | não | A versão exportada, sem metadados de compilação. |
+| `reason` | `str` | não | `export` adiciona um registro. Os avisos `reload`, `unload`, `faults` e `budget` removem um registro. |
+
+## terrain_result
+
+Envia os resultados à instância do plugin que os solicitou. Cada linha descreve uma verificação anterior. Verifique o chunk novamente antes de usá-lo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número positivo que `terrain_request_batch` retorna. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo solicitado. O identificador pode ter expirado. |
+| `chunks` | `nbt` | não | Na ordem do pedido, incluindo duplicatas. Cada composto contém as coordenadas de chunk `x` e `z`, o `tick` do servidor e um `status` de `ready`, `expired` ou `closed`. `tick` é o momento da verificação, como `server_tick` informa. Versões futuras podem adicionar mais estados. |
+
+## player_profile_result
+
+Resultado para a instância do plugin que fez a consulta. Requer `net_http`. Recarregar ou desativar o plugin interrompe a entrega. As chamadas em andamento ocupam suas vagas até o servidor recolher as respostas.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número positivo retornado pela consulta. Se um comando responder com erro, o servidor descartará as consultas que ele enfileirou. |
+| `cached` | `bool` | não | Resultado encontrado no cache de perfis compartilhado e de tamanho limitado, inclusive se a resposta salva for negativa. |
+| `status` | `i32` | não | `ok` se houver um perfil, `not_found` se nenhuma conta corresponder ou uma consulta só ao cache não encontrar nada, `io_error` se os serviços de contas falharam ou estão em pausa após falhas, `budget_exceeded` se o perfil for grande demais. |
+| `profile` | `nbt` | não | UUID, nome e propriedades com assinaturas opcionais. O servidor pode agrupar as propriedades por nome ao montar o evento. Opcional. |
