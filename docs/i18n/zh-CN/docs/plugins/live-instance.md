@@ -543,12 +543,43 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_portal_exit` | 下界传送门通向哪里。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
 | `live_score_triggerable`、`live_score_set_triggerable` | 检查或授予一次使用 `/trigger` 的权限。解锁时，如果分数不存在，就会创建一条值为 0 的记录。已有分数的值、显示名称和数字格式保持不变。命令执行成功后会再次锁定。 |
+| `live_team`、`live_team_of`、`live_team_entry` | 按队名或条目查找队伍，或获取实体的记分板条目。 |
+| `live_team_members`、`live_team_edit`、`live_team_move` | 列出成员、修改设置或批量移动条目。 |
 | `live_text_resolve` | 填入文本中的分数、选择器和 NBT。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地图的位置和比例，以及插件在上面的标记。 |
 
 从 API 1.97 起，使用 `live_particles` 可以让振动粒子跟随移动的实体。将 `destination` 设为 `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}`，代入实体的 UUID，并将 `arrival_in_ticks` 设为正整数。粒子默认飞向目标的脚底。可在 `destination` 中用 `y_offset` 指定从脚底算起的高度，例如站立玩家的眼睛高度为 1.62。目标必须位于当前世界。即使设置了 `far` 或 `only`，也只有正在跟踪目标的玩家和作为目标的玩家本人能看到粒子。
 
 `live_portal_exit` 可能需要加载区块，而这不能在调用期间进行。第一次会返回 `conflict`，从该刻结束起的 100 刻内，同样的调用会给出答案。因此请记住该请求，在下一刻再次查询。
+
+### 记分板队伍 {#scoreboard-teams}
+
+实时调用只能操作已有的队伍。修改后可以立即读到结果。创建、删除队伍、设置队伍格式或为玩家分配队伍的常规调用仍然排队执行。
+
+`LiveTeam.named` 按准确的队名查找。条目没有队伍时，`LiveTeam.of` 返回 `none`，底层调用 `live_team_of` 返回零字节。队伍的 `key` 由队名和正整数序列号组成。服务器重启或队伍重新创建后，要重新获取键。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` 读取完整成员列表。`key.edit` 保留未指定的设置，仅在值发生变化时返回 true。
+
+`move_members` 在移动前检查全部条目。每次提供 1 到 256 个不同的条目。传入 `none` 作为源队伍时，条目必须未加入任何队伍。将其作为目标队伍时，条目会退出原队伍。所属队伍或序列号不符时返回 `conflict`。
+
+按 UTF-8 编码计算，队名最多 128 字节，每个条目最多 1,024 字节。快照和修改数据各限 256 KiB。成员列表最多 4,096 项。每个列表最多 1 MiB。超出限制时返回 `budget_exceeded`。成员更多的队伍仍可修改设置，只要名称、设置和成员合计不超过 1 MiB，也能继续加入成员。
 
 ### 方块效果 {#block-effects}
 

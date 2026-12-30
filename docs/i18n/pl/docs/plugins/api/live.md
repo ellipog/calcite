@@ -2956,3 +2956,118 @@ int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const ui
 | `expected` | `i32` | Oczekiwany stan licznika lub -1, aby pominąć porównanie. |
 
 Zwraca liczbę elementów. Stan licznika po zmianie.
+
+## live_team
+
+Odczytuje istniejącą drużynę z tablicy wyników. Jeśli drużyna nie istnieje, zwraca `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `name` | `str` | Dokładna, niepusta nazwa drużyny. Przekroczenie 128 bajtów w UTF-8 powoduje błąd `budget_exceeded`. |
+
+Wynik: `bytes`. Jeden nienazwany złożony znacznik NBT o rozmiarze do 256 KiB. Zawiera tekst `name` i liczby całkowite `serial` (dodatnia) oraz `count` (liczba członków). Pola `title`, `prefix` i `suffix` to komponenty tekstowe. Liczba całkowita `color` ma wartość od 0 do 15 lub -1 dla braku koloru. Pola `friendly_fire` i `see_friendly_invisibles` to bajty o wartości 0 lub 1. Pola tekstowe `name_tag_visibility` i `death_message_visibility` mają wartość `always`, `never`, `hideForOtherTeams` lub `hideForOwnTeam`, a `collision_rule` wartość `always`, `never`, `pushOtherTeams` lub `pushOwnTeam`. Późniejsze wersje mogą dodać kolory i reguły.
+
+## live_team_of
+
+Wyszukuje drużynę wpisu na tablicy wyników.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `holder` | `str` | Dokładna, niepusta treść wpisu. Przekroczenie 1 024 bajtów w UTF-8 powoduje błąd `budget_exceeded`. |
+
+Wynik: `bytes`. Taki sam obraz stanu jak w `live_team` lub zero bajtów, jeśli wpis nie należy do drużyny.
+
+## live_team_entry
+
+Pobiera wpis bytu na tablicy wyników. Nieaktualny uchwyt powoduje błąd `stale_handle`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt, którym może być także gracz. |
+
+Wynik: `str`. Nazwa gracza lub UUID innego bytu w postaci tekstu. Część smoka Kresu daje UUID smoka.
+
+## live_team_members
+
+Odczytuje wszystkich członków w kolejności z gry. Brak drużyny powoduje błąd `not_found`, a niezgodny numer seryjny `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `name` | `str` | Dokładna, niepusta nazwa drużyny. Przekroczenie 128 bajtów w UTF-8 powoduje błąd `budget_exceeded`. |
+| `serial` | `i32` | Dodatni numer seryjny z odczytanego stanu, ważny tylko do ponownego uruchomienia serwera. |
+
+Wynik: `bytes`. Jedna nienazwana lista NBT zawierająca do 4 096 ciągów znaków i zajmująca do 1 MiB. Większa lista powoduje błąd `budget_exceeded`.
+
+## live_team_edit
+
+Natychmiast zmienia ustawienia istniejącej drużyny. Pominięte ustawienia zachowują wartości. Zwraca true tylko po zmianie wartości. Brak drużyny powoduje błąd `not_found`, a niezgodny numer seryjny `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `name` | `str` | Dokładna, niepusta nazwa drużyny. Przekroczenie 128 bajtów w UTF-8 powoduje błąd `budget_exceeded`. |
+| `serial` | `i32` | Dodatni numer seryjny z odczytanego stanu, ważny tylko do ponownego uruchomienia serwera. |
+| `changes` | `bytes` | Jeden nienazwany złożony znacznik NBT o rozmiarze do 256 KiB z co najmniej jednym ustawieniem z `live_team`. Pola `name`, `serial` i `count` są tylko do odczytu. Nieznane pola lub błędny format danych powodują błąd `bad_argument`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_team_move
+
+Przed przeniesieniem sprawdza obie drużyny i wszystkie wpisy, nawet gdy drużyna źródłowa i docelowa są takie same. Brak drużyny powoduje błąd `not_found`. Niezgodność numeru seryjnego lub przynależności wpisu do drużyny powoduje błąd `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.156 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `source` | `str` | Dokładna nazwa drużyny źródłowej. Pusty ciąg wymaga, aby wpisy nie należały do żadnej drużyny. |
+| `source_serial` | `i32` | Dodatni numer seryjny drużyny lub 0, jeśli nazwa jest pusta. |
+| `destination` | `str` | Dokładna nazwa drużyny docelowej lub pusty ciąg, aby opuścić drużynę. |
+| `destination_serial` | `i32` | Dodatni numer seryjny drużyny lub 0, jeśli nazwa jest pusta. |
+| `entries` | `bytes` | Jedna nienazwana lista NBT zawierająca od 1 do 256 różnych niepustych ciągów znaków, po maksymalnie 1 024 bajty w UTF-8 i do 1 MiB łącznie. Błędne dane powodują błąd `bad_argument`, a przekroczenie limitu `budget_exceeded`. Tak samo jest, gdy nazwa, ustawienia i członkowie drużyny docelowej zajęliby po przeniesieniu łącznie ponad 1 MiB. |
+
+Zwraca liczbę elementów. Liczba wpisów, których przynależność do drużyny się zmieniła.

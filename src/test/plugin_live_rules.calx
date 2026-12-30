@@ -3,7 +3,11 @@
 /// a chunk is sent, and what a definition's `absorbs`, `no_flow` and `plain_rail` say (CAL-2676).
 module test.plugin_live_rules
 
+import nbt.tag.{Tag}
 import plugin.abi_v1.{STATUS_OK, STATUS_WRONG_PHASE}
+import protocol.play.{ClientboundSetPlayerTeam, ClientboundWaypoint}
+import protocol.state.{State}
+import protocol.wire.{Reader}
 import std.env.{variable}
 import std.fs.{make_dir_all, write_text}
 import std.path.{join}
@@ -13,10 +17,11 @@ import test.support.plugin_fixture.{live_fixture, run_child, typed}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_PROJECTILE_HIT, LIVE_ENTITIES_LIVING, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_STEP_HEIGHT, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, STATISTIC_EDIT_DECREASE, STATISTIC_EDIT_INCREASE, STATISTIC_EDIT_SET, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED"
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_PROJECTILE_HIT, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_STEP_HEIGHT, LIVE_REMOVE_DISCARD, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, STATISTIC_EDIT_DECREASE, STATISTIC_EDIT_INCREASE, STATISTIC_EDIT_SET, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, Uuid"
 
 const CODE: str = #"
 import calcite.sent_chunks.{SentChunks}
+import calcite.teams.{LiveTeam, TeamCollision, TeamEdit, TeamKey, TeamVisibility, move_members}
 import calcite.statistics.{StatisticKind}
 import std.nbt.{Tag}
 import std.bytes.{u64_le}
@@ -27,6 +32,7 @@ import std.json.{Json, parse}
 struct Probe {
     // The first of the pipe's states, once it's looked.
     pipe: u32 = 0
+    blue_serial: i32 = 0
     played: i32 = 0
     other_player: u64 = 0
 }
@@ -224,6 +230,163 @@ fn check_statistics(ctx: LiveCtx, player: Player) ! AbiError {
     try check_stat_edits(ctx, player)
 }
 
+// Exercise the host's validation directly, before the SDK can reject an edit.
+fn refused_team_edits(ctx: LiveCtx, key: TeamKey) ! AbiError {
+    let bad = bad_entry()
+    let err(missing) = ctx.live_team("Blue") else fail bad
+    let err(empty) = ctx.live_team("") else fail bad
+    let err(long) = ctx.live_team_of("x".repeat(1025)) else fail bad
+    assert(missing.code == STATUS_NOT_FOUND and empty.code == STATUS_BAD_ARGUMENT and long.code == STATUS_BUDGET_EXCEEDED)
+    let err(wide) = ctx.live_team("x".repeat(129)) else fail bad
+    assert(wide.code == STATUS_BUDGET_EXCEEDED)
+    for spec in [
+        "\{\}", "\{unknown:1\}", "\{color:-2\}", "\{color:16\}", "\{name_tag_visibility:hideForAll\}", "\{collision_rule:1\}",
+        "\{death_message_visibility:pushOwnTeam\}", "\{collision_rule:hideForOwnTeam\}", "\{friendly_fire:2b\}",
+        "\{see_friendly_invisibles:1\}", "\{color:2,prefix:42\}", "\{title:\{unknown:'text'\}\}",
+    ] {
+        let err(e) = ctx.live_team_edit(key.name, key.serial, nbt(String(spec))) else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT, "{spec}: {e.name()}")
+    }
+    var extra = nbt("\{color:3\}")
+    extra.push(0)
+    let err(trailing) = ctx.live_team_edit(key.name, key.serial, extra) else fail bad
+    assert(trailing.code == STATUS_BAD_ARGUMENT)
+    for spec in ["[]", "[1]", "['']", "['Fox','Fox']"] {
+        let err(e) = ctx.live_team_move("", 0, key.name, key.serial, nbt(String(spec))) else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT, "{spec}: {e.name()}")
+    }
+    let err(pair) = ctx.live_team_move("", 1, key.name, key.serial, nbt("['Fox']")) else fail bad
+    assert(pair.code == STATUS_BAD_ARGUMENT)
+    var extra_list = nbt("['Fox']")
+    extra_list.push(0)
+    let err(extra_entry) = ctx.live_team_move("", 0, key.name, key.serial, extra_list) else fail bad
+    assert(extra_entry.code == STATUS_BAD_ARGUMENT)
+    var many = List<Tag>()
+    for i in 0..257 { many.push(Tag.String("entry-{i}")) }
+    var bytes = List<u8>()
+    encode_any(Tag.List(many), mut bytes)
+    let err(large) = ctx.live_team_move("", 0, key.name, key.serial, bytes) else fail bad
+    assert(large.code == STATUS_BUDGET_EXCEEDED)
+}
+
+// A player, an entity and a literal score holder move together. Each read sees
+// the preceding change in this same use of the block.
+fn check_teams(ctx: LiveCtx, player: Player) -> i32 ! AbiError {
+    let bad = bad_entry()
+    let red = try LiveTeam.named(ctx, "red")
+    let blue = try LiveTeam.named(ctx, "blue")
+    assert(red.key.name == "red" and red.key.serial > 0 and red.count == 0)
+    assert(blue.key.name == "blue" and blue.key.serial > 0 and blue.count == 1)
+    assert(blue.color == -1 and blue.friendly_fire and blue.see_friendly_invisibles)
+    assert((try blue.key.members(ctx)) == [String("Guard")])
+    try refused_team_edits(ctx, blue.key)
+    assert((try LiveTeam.named(ctx, "blue")) == blue and (try LiveTeam.of(ctx, "Fox")) == none)
+
+    let me = Entity { raw: (try ctx.live_player(player)).entity }
+    let name = try ctx.live_team_entry(me)
+    let pig = try ctx.live_entity_by_uuid(Uuid { most: 7, least: 9 })
+    let uuid = try ctx.live_team_entry(pig)
+    assert(name == "Steve" and name == (try ctx.player_name(player)))
+    assert(uuid == "00000000-0000-0007-0000-000000000009")
+    let holders: List<String> = [name.copy(), uuid.copy(), "@a"]
+    let from = some(red.key.copy())
+    let to = some(blue.key.copy())
+    assert((try move_members(ctx, holders, none, none)) == 0)
+    assert((try move_members(ctx, holders, none, from)) == 3)
+    let joined = try LiveTeam.named(ctx, "red")
+    let roster = try red.key.members(ctx)
+    assert(joined.count == 3 and roster.len() == 3)
+    for holder in holders {
+        assert(roster.contains(holder) and (try LiveTeam.of(ctx, holder)) == some(joined.copy()))
+    }
+    assert((try LiveTeam.of(ctx, "Alex")) == none)
+    // The last holder belongs to blue. Both rosters must stay as they were.
+    let err(conflict) = move_members(ctx, [name.copy(), uuid.copy(), "Guard"], from, to) else fail bad
+    assert(conflict.code == STATUS_CONFLICT)
+    assert((try red.key.members(ctx)) == roster and (try blue.key.members(ctx)) == [String("Guard")])
+    assert((try move_members(ctx, holders, from, from)) == 0)
+    assert((try move_members(ctx, holders, from, to)) == 3)
+    assert((try red.key.members(ctx)).is_empty() and (try LiveTeam.named(ctx, "red")).count == 0)
+    let full = try blue.key.members(ctx)
+    assert(full.len() == 4 and full.contains("Guard"))
+    for holder in holders { assert(full.contains(holder)) }
+
+    let options = TeamEdit {
+        title: some(Tag.String("Camp")), prefix: some(Tag.String("[")), suffix: some(Tag.String("]")), color: some(0),
+        friendly_fire: some(true), see_friendly_invisibles: some(false), name_tag_visibility: some(TeamVisibility.HideForOtherTeams),
+        death_message_visibility: some(TeamVisibility.Never), collision_rule: some(TeamCollision.PushOwnTeam),
+    }
+    assert(try blue.key.edit(ctx, options))
+    assert(not (try blue.key.edit(ctx, options)))
+    let black = try LiveTeam.of(ctx, uuid) else fail bad
+    assert(black.key == blue.key and black.color == 0 and black.friendly_fire and not black.see_friendly_invisibles)
+    assert(try blue.key.edit(ctx, TeamEdit { color: some(-1), friendly_fire: some(false) }))
+    let clear = try LiveTeam.of(ctx, name) else fail bad
+    assert(clear.key == blue.key and clear.count == 4 and clear.color == -1 and not clear.friendly_fire and not clear.see_friendly_invisibles)
+    assert(clear.title == Tag.String("Camp") and clear.prefix == Tag.String("[") and clear.suffix == Tag.String("]"))
+    assert(clear.name_tag_visibility == TeamVisibility.HideForOtherTeams and clear.death_message_visibility == TeamVisibility.Never)
+    assert(clear.collision_rule == TeamCollision.PushOwnTeam and (try blue.key.members(ctx)) == full)
+    assert((try move_members(ctx, holders, to, none)) == 3)
+    for holder in holders { assert((try LiveTeam.of(ctx, holder)) == none) }
+    assert((try blue.key.members(ctx)) == [String("Guard")])
+    try ctx.live_entity_remove(pig, LIVE_REMOVE_DISCARD)
+    let err(gone) = ctx.live_team_entry(pig) else fail bad
+    assert(gone.code == STATUS_STALE_HANDLE)
+    return blue.key.serial
+}
+
+// A team can have more members than one read lists. It still takes more, and
+// its settings still change.
+fn crowded_team(ctx: LiveCtx) ! AbiError {
+    let bad = bad_entry()
+    let crew = try LiveTeam.named(ctx, "crew")
+    let to = some(crew.key.copy())
+    for batch in 0..16 {
+        var names = List<String>()
+        for i in 0..256 { names.push("hand-{batch}-{i}") }
+        assert((try move_members(ctx, names, none, to)) == 256)
+    }
+    assert((try crew.key.members(ctx)).len() == 4096)
+    assert((try move_members(ctx, ["Steve"], none, to)) == 1)
+    let err(many) = crew.key.members(ctx) else fail bad
+    assert(many.code == STATUS_BUDGET_EXCEEDED and (try LiveTeam.named(ctx, "crew")).count == 4097)
+}
+
+fn recolored_team(ctx: LiveCtx, world: World) ! AbiError {
+    let bad = bad_entry()
+    let crew = try LiveTeam.named(ctx, "crew")
+    assert(crew.count == 4097 and crew.color == 4)
+    assert(try crew.key.edit(ctx, TeamEdit { color: some(9) }))
+    assert((try LiveTeam.named(ctx, "crew")).color == 9)
+    let err(later) = crew.key.edit(ctx, TeamEdit { collision_rule: some(TeamCollision.Other("pushEnemies")) }) else fail bad
+    assert(later.code == STATUS_BAD_ARGUMENT)
+
+    // A hit on an ender dragon names one of its parts.
+    let dragon = try ctx.live_entity_by_uuid(Uuid { most: 7, least: 11 })
+    var parts = 0
+    for e in try ctx.live_entities(world, Aabb { min_x: -80.0, min_y: -64.0, min_z: -80.0, max_x: 80.0, max_y: 60.0, max_z: 80.0 }, LIVE_ENTITIES_OTHERS) {
+        if e.vehicle != dragon.raw { continue }
+        parts += 1
+        assert((try ctx.live_team_entry(Entity { raw: e.entity })) == "00000000-0000-0007-0000-00000000000b")
+    }
+    assert(parts == 8)
+}
+
+fn replaced_team(ctx: LiveCtx, serial: i32) ! AbiError {
+    let bad = bad_entry()
+    let old = TeamKey { name: "blue", serial: serial }
+    let now = try LiveTeam.named(ctx, "blue")
+    assert(now.key.serial != serial and now.count == 1)
+    let err(remove) = move_members(ctx, ["Steve"], some(old.copy()), none) else fail bad
+    let err(add) = move_members(ctx, ["Fox"], none, some(old.copy())) else fail bad
+    let err(read) = old.members(ctx) else fail bad
+    let err(write) = old.edit(ctx, TeamEdit { color: some(5) }) else fail bad
+    assert(remove.code == STATUS_CONFLICT and add.code == STATUS_CONFLICT)
+    assert(read.code == STATUS_CONFLICT and write.code == STATUS_CONFLICT)
+    assert((try now.key.members(ctx)) == [String("Steve")] and (try LiveTeam.of(ctx, "Steve")) == some(now.copy()))
+    assert((try LiveTeam.of(ctx, "Fox")) == none)
+}
+
 impl Probe {
     fn other(self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
         if what == 0 {
@@ -359,6 +522,18 @@ impl Probe {
             assert((try StatisticKind.Used.named("stick").value(ctx, player)) == 7)
             assert((try crafted.value(ctx, player)) == 3)
             say(ctx, "gone")
+        } else if n == 13 {
+            self.blue_serial = try check_teams(ctx, player)
+            say(ctx, "moved")
+        } else if n == 14 {
+            try replaced_team(ctx, self.blue_serial)
+            say(ctx, "kept")
+        } else if n == 15 {
+            try crowded_team(ctx)
+            say(ctx, "crowded")
+        } else if n == 16 {
+            try recolored_team(ctx, world)
+            say(ctx, "recolored")
         } else if n == 20 {
             _ = try ctx.live_objective_add("choice", "trigger", [])
             say(ctx, "missing {try ctx.live_score_triggerable("choice", "Steve")}, dummy {try ctx.live_score_triggerable("turns", "Steve")}")
@@ -433,6 +608,86 @@ fn triggers(rig: mut Rig, steve: usize) {
     says(mut rig, steve, 23, ["Guest false -> true, changed true false"])
     score_packets(mut rig, steve, 1)
     rig.clients[steve].listening = false
+}
+
+// Decode the actual updates, including the order and contents of each group.
+// The server also keeps a death-message rule which isn't part of this packet.
+fn team_packets(rig: mut Rig, slot: usize, changed: bool) {
+    var got = List<ClientboundSetPlayerTeam>()
+    for (id, bytes) in rig.clients[slot].play_bytes.take()! {
+        if id != ClientboundSetPlayerTeam.id(State.Play) { continue }
+        var r = Reader.new(bytes.copy())
+        got.push(ClientboundSetPlayerTeam.read(mut r)!)
+        assert(r.left() == 0)
+    }
+    if not changed {
+        assert(got.is_empty(), "client {slot}: a refused move or edit sent {got.len()} team packets")
+        return
+    }
+    assert(got.len() == 6, "client {slot}: {got.len()} team packets")
+    let holders: List<String> = ["Steve", "00000000-0000-0007-0000-000000000009", "@a"]
+    for (i, name, method) in [(0usize, "red", 3i8), (1usize, "red", 4i8), (2usize, "blue", 3i8), (5usize, "blue", 4i8)] {
+        assert(got[i].name == name and got[i].body.method == method and got[i].body.players == holders, "client {slot}: team packet {i}")
+    }
+    for i in [3usize, 4usize] {
+        assert(got[i].name == "blue" and got[i].body.method == 2 and got[i].body.players.is_empty())
+        let p = got[i].body.params.copy()!
+        assert(p.display_name == Tag.Str("Camp") and p.prefix == Tag.Str("[") and p.suffix == Tag.Str("]"))
+        assert(p.name_tags == 2 and p.collision == 3)
+        if i == 3 {
+            assert(p.color == some(0) and p.options == 1)
+        } else {
+            assert(p.color == none and p.options == 0)
+        }
+    }
+}
+
+// The colors of the waypoints the client on the connection `slot` was told to
+// track since it began to keep its packets.
+fn tracked_colors(rig: mut Rig, slot: usize) -> List<(u8, u8, u8)> {
+    var out = List<(u8, u8, u8)>()
+    for (id, bytes) in rig.clients[slot].play_bytes.take()! {
+        if id != ClientboundWaypoint.id(State.Play) { continue }
+        var r = Reader.new(bytes.copy())
+        if r.varint()! != 0 { continue }
+        assert(r.bool()!, "a waypoint without a UUID")
+        _ = r.i64()!
+        _ = r.i64()!
+        _ = r.string(32767)!
+        if r.bool()! { out.push((r.u8()!, r.u8()!, r.u8()!)) }
+    }
+    return out
+}
+
+// The locator bar shows a player in their team's color, so whoever sees Steve
+// there is told again when a plugin moves them or recolors their team.
+fn crowded(rig: mut Rig, steve: usize, alex: usize) {
+    run(mut rig, ["execute in minecraft:overworld run tp Alex 6.5 -60 6.5", "team remove blue", "team add crew", "team modify crew color dark_red", "summon ender_dragon 40.5 -50 40.5 \{NoAI:1b,Silent:1b,UUID:[I;0,7,0,11]\}"], 1)
+    for _ in 0..40 {
+        rig.accept_pending(alex)
+        rig.tick()
+    }
+    for (n, word, color) in [(15, "crowded", (170u8, 0u8, 0u8)), (16, "recolored", (85u8, 85u8, 255u8))] {
+        rig.settle()
+        rig.clients[alex].play_bytes = some([])
+        says(mut rig, steve, n, [word])
+        rig.settle()
+        assert(tracked_colors(mut rig, alex) == [color], "{word}: Alex's locator bar")
+    }
+}
+
+fn teams(rig: mut Rig, steve: usize, alex: usize) {
+    run(mut rig, ["team add red", "team add blue", "team join blue Guard", "summon pig 5.5 -60 3.5 \{NoAI:1b,UUID:[I;0,7,0,9]\}"], 2)
+    for n in [13, 14] {
+        if n == 14 { run(mut rig, ["team remove blue", "team add blue", "team join blue Steve"], 2) }
+        rig.settle()
+        for slot in [steve, alex] { rig.clients[slot].play_bytes = some([]) }
+        says(mut rig, steve, n, [if n == 13 { "moved" } else { "kept" }])
+        rig.settle()
+        for slot in [steve, alex] { team_packets(mut rig, slot, n == 13) }
+    }
+    let kept = answer(mut rig, "execute if entity @a[name=Steve,team=blue]")
+    assert(kept.contains("Test passed"), "replacement team: {kept}")
 }
 
 pub fn main() {
@@ -517,6 +772,8 @@ pub fn main() {
     rig.tick_n(2)
     let score = answer(mut rig, "execute if score Steve crafts matches 3")
     assert(score.contains("Test passed"), "tracked crafts: {score}")
+    teams(mut rig, steve, alex)
+    crowded(mut rig, steve, alex)
     let uses = answer(mut rig, "execute if score Steve uses matches 3")
     assert(uses.contains("Test passed"), "tracked uses {uses}")
     let late = answer(mut rig, "execute if score Steve late matches 2")

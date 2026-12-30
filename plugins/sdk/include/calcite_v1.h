@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 155u
-#define CALCITE_V1_ABI_VERSION 0x1009bu
-#define CALCITE_V1_FN_COUNT 542u
+#define CALCITE_V1_ABI_MINOR 156u
+#define CALCITE_V1_ABI_VERSION 0x1009cu
+#define CALCITE_V1_FN_COUNT 548u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2711,6 +2711,12 @@ typedef struct CalciteHostV1 {
     int32_t (*entities_in_box_filtered)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
     int32_t (*plugin_description)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*server_build)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_team)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_team_of)(void* host, uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_team_entry)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_team_members)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_team_edit)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_team_move)(void* host, uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5420,6 +5426,26 @@ CALCITE_V1_IMPORT("plugin_description") int32_t calcite_v1_plugin_description(ui
  * compiled into it. A local build may have no stamps. (ID 541)
  */
 CALCITE_V1_IMPORT("server_build") int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Read an existing scoreboard team. A missing team gives `not_found`. (ID 542) */
+CALCITE_V1_IMPORT("live_team") int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Look up the team of a scoreboard entry. (ID 543) */
+CALCITE_V1_IMPORT("live_team_of") int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+/* Resolve an entity's scoreboard entry. A stale handle gives `stale_handle`. (ID 544) */
+CALCITE_V1_IMPORT("live_team_entry") int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Read all members in game order. A missing team gives `not_found` and a different serial gives
+ * `conflict`. (ID 545)
+ */
+CALCITE_V1_IMPORT("live_team_members") int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+/* Edit an existing team immediately. Omitted settings keep their values. Returns true only if a
+ * value changes. A missing team gives `not_found` and a different serial gives `conflict`. (ID
+ * 546)
+ */
+CALCITE_V1_IMPORT("live_team_edit") int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+/* Check both teams and every entry before moving anyone, even if both teams are the same. A
+ * missing team gives `not_found`. A different serial or unexpected membership gives `conflict`.
+ * (ID 547)
+ */
+CALCITE_V1_IMPORT("live_team_move") int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

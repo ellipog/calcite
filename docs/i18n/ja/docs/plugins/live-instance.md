@@ -543,12 +543,43 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_portal_exit` | ネザーポータルの行き先。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | スコアボードの目的。 |
 | `live_score_triggerable`、`live_score_set_triggerable` | `/trigger` を 1 回使えるか確認したり、使用を許可したりします。ロックを解除すると、スコアがなければ 0 で作成します。既存の値、表示名、数値の書式は変わりません。コマンドが成功すると再びロックされます。 |
+| `live_team`、`live_team_of`、`live_team_entry` | 名前やエントリーからチームを調べたり、エンティティのエントリーを取得したりします。 |
+| `live_team_members`、`live_team_edit`、`live_team_move` | メンバーの一覧の取得、設定の変更、エントリーの一括移動を行います。 |
 | `live_text_resolve` | テキストの中のスコア、セレクター、NBT を埋めます。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地図の場所と縮尺、そこにあるプラグインの印。 |
 
 API 1.97 以降、`live_particles` の振動パーティクルは移動中のエンティティを追跡できます。`destination` に対象の UUID を使った `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` を、`arrival_in_ticks` に正の整数を指定します。既定では対象の足元に向かいます。送信先の `y_offset` で足元からの高さを指定できます。立っているプレイヤーの目の高さなら 1.62 です。対象は同じワールドにいる必要があります。`far` や `only` を使っても、対象を追跡中のプレイヤーと対象のプレイヤー本人にしか見えません。
 
 `live_portal_exit` はチャンクを読み込む必要がある場合がありますが、呼び出しの間には読み込めません。最初は `conflict` を返し、そのティックの終わりから 100 ティックの間、同じ呼び出しが答えを返します。求めたことを覚えておき、次のティックでもう一度呼び出してください。
+
+### スコアボードのチーム {#scoreboard-teams}
+
+ライブ呼び出しでは既存のチームを扱い、変更をすぐに読み取れます。チームの作成、削除、書式設定やプレイヤーの割り当てを行う通常の呼び出しは引き続きキューに入ります。
+
+`LiveTeam.named` はチーム名の完全一致で検索します。所属先がない場合、`LiveTeam.of` は `none` を返し、`live_team_of` を直接呼ぶと 0 バイトが返ります。チームの `key` は名前と正のシリアル番号の組です。サーバーを再起動したりチームを作り直したりした後はキーを取り直してください。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` はメンバー全員を読み取ります。`key.edit` は省略した設定を維持し、値が変わったときだけ true を返します。
+
+`move_members` は重複のない 1 から 256 件のエントリーをすべて確認してから移動します。所属先がない場合は移動元に、チームから外す場合は移動先に `none` を渡します。所属先やシリアル番号が異なると `conflict` を返します。
+
+チーム名は UTF-8 で 128 バイト、各エントリーは 1,024 バイトまでです。スナップショットと変更データはそれぞれ 256 KiB までです。メンバー一覧は最大 4,096 件で、各リストは 1 MiB が上限です。上限を超えると `budget_exceeded` を返します。それより大きいチームも設定の変更はでき、名前、設定、メンバーの合計が 1 MiB 以内ならメンバーを追加できます。
 
 ### ブロックの演出 {#block-effects}
 

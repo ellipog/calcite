@@ -2956,3 +2956,118 @@ int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const ui
 | `expected` | `i32` | Der erwartete Zählerstand oder -1, um den Vergleich auszulassen. |
 
 Gibt die Anzahl zurück. Der neue Zählerstand.
+
+## live_team
+
+Liest ein bestehendes Scoreboard-Team. Fehlt das Team, ergibt der Aufruf `not_found`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Der genaue, nicht leere Teamname. Mehr als 128 UTF-8-Bytes ergeben `budget_exceeded`. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit höchstens 256 KiB. Es enthält die Zeichenkette `name` und die Ganzzahlen `serial` (positiv) und `count` (Mitgliederzahl). `title`, `prefix` und `suffix` sind Textkomponenten. Die Ganzzahl `color` reicht von 0 bis 15. -1 steht für keine Farbe. `friendly_fire` und `see_friendly_invisibles` sind Bytes mit dem Wert 0 oder 1. Die Zeichenketten `name_tag_visibility` und `death_message_visibility` sind `always`, `never`, `hideForOtherTeams` oder `hideForOwnTeam`, `collision_rule` ist `always`, `never`, `pushOtherTeams` oder `pushOwnTeam`. Spätere Versionen können Farben und Regeln ergänzen.
+
+## live_team_of
+
+Ermittelt das Team eines Scoreboard-Eintrags.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `holder` | `str` | Der genaue, nicht leere Eintrag. Mehr als 1.024 UTF-8-Bytes ergeben `budget_exceeded`. |
+
+Ergebnis: `bytes`. Die Momentaufnahme wie bei `live_team` oder null Bytes, wenn der Eintrag keinem Team angehört.
+
+## live_team_entry
+
+Ermittelt den Scoreboard-Eintrag einer Entität. Ein veraltetes Handle ergibt `stale_handle`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, auch ein Spieler. |
+
+Ergebnis: `str`. Der Spielername oder die UUID einer anderen Entität als Text. Ein Teil eines Enderdrachen ergibt die UUID des Drachen.
+
+## live_team_members
+
+Liest alle Mitglieder in der Reihenfolge des Spiels. Fehlt das Team, ergibt der Aufruf `not_found`, bei abweichender Seriennummer `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Der genaue, nicht leere Teamname. Mehr als 128 UTF-8-Bytes ergeben `budget_exceeded`. |
+| `serial` | `i32` | Die positive Seriennummer aus der Momentaufnahme. Sie gilt nur bis zum nächsten Serverstart. |
+
+Ergebnis: `bytes`. Eine unbenannte NBT-Liste mit höchstens 4.096 Zeichenketten und 1 MiB. Größere Listen ergeben `budget_exceeded`.
+
+## live_team_edit
+
+Ändert ein bestehendes Team sofort. Ausgelassene Einstellungen behalten ihren Wert. Gibt nur dann true zurück, wenn sich ein Wert ändert. Fehlt das Team, ergibt der Aufruf `not_found`, bei abweichender Seriennummer `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Der genaue, nicht leere Teamname. Mehr als 128 UTF-8-Bytes ergeben `budget_exceeded`. |
+| `serial` | `i32` | Die positive Seriennummer aus der Momentaufnahme. Sie gilt nur bis zum nächsten Serverstart. |
+| `changes` | `bytes` | Ein nicht leeres, unbenanntes NBT-Compound mit höchstens 256 KiB. Verwende die Einstellungen aus `live_team`. Die Felder `name`, `serial` und `count` lassen sich nur lesen. Unbekannte Felder oder fehlerhafte Daten ergeben `bad_argument`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_team_move
+
+Prüft vor dem Verschieben beide Teams und alle Einträge, auch bei gleichem Ausgangs- und Zielteam. Fehlt ein Team, ergibt der Aufruf `not_found`. Eine abweichende Seriennummer oder Teamzugehörigkeit ergibt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.156 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `source` | `str` | Der genaue Name des Ausgangsteams. Eine leere Zeichenkette setzt voraus, dass die Einträge keinem Team angehören. |
+| `source_serial` | `i32` | Die positive Seriennummer des Teams oder 0 bei leerem Namen. |
+| `destination` | `str` | Der genaue Name des Zielteams oder eine leere Zeichenkette zum Verlassen des Teams. |
+| `destination_serial` | `i32` | Die positive Seriennummer des Teams oder 0 bei leerem Namen. |
+| `entries` | `bytes` | Eine unbenannte NBT-Liste mit 1 bis 256 verschiedenen, nicht leeren Zeichenketten von je höchstens 1.024 UTF-8-Bytes und insgesamt höchstens 1 MiB. Ungültige Daten ergeben `bad_argument`, eine Überschreitung der Grenzen `budget_exceeded`. Das gilt auch, wenn Name, Einstellungen und Mitglieder des Zielteams danach zusammen mehr als 1 MiB belegen würden. |
+
+Gibt die Anzahl zurück. Die Zahl der Einträge, deren Teamzugehörigkeit sich geändert hat.

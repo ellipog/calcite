@@ -543,12 +543,43 @@ Os dois precisam de `modded_clients`. Ele sai quando a chamada termina. Se a cha
 | `live_portal_exit` | Aonde um portal do Nether leva. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Objetivos do placar. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Consulte ou permita um uso de `/trigger`. O desbloqueio cria a pontuação com valor zero se ela não existir. Uma pontuação existente mantém o valor, o nome de exibição e o formato numérico. Quando o comando é executado com sucesso, a pontuação volta a ser bloqueada. |
+| `live_team`, `live_team_of`, `live_team_entry` | Consulta uma equipe pelo nome ou por uma entrada, ou obtém a entrada de uma entidade. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | Lista os membros, altera as configurações ou move várias entradas de uma vez. |
 | `live_text_resolve` | Preenche as pontuações, os seletores e o NBT em um texto. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | O lugar e a escala de um mapa, e as marcas do plugin nele. |
 
 A partir da API 1.97, com `live_particles` uma vibração pode seguir uma entidade em movimento. Use `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` com o UUID dela em `destination` e um inteiro positivo em `arrival_in_ticks`. Ela vai até os pés do alvo. Use `y_offset` em `destination` para indicar uma altura a partir dos pés, como 1.62 para os olhos de um jogador em pé. O alvo precisa estar neste mundo. Mesmo com `far` ou `only`, só os jogadores que acompanham a entidade e o próprio jogador de destino podem ver a partícula.
 
 `live_portal_exit` pode precisar carregar chunks, o que não pode acontecer durante uma chamada. Na primeira vez ele dá `conflict`, e a mesma chamada dá a resposta a partir do fim daquele tick, por 100 ticks. Então guarde o pedido e pergunte de novo no tick seguinte.
+
+### Equipes do placar {#scoreboard-teams}
+
+As chamadas ao vivo atuam em equipes existentes. Você pode ler as mudanças na hora. As chamadas comuns para criar, remover ou formatar uma equipe ou atribuir um jogador continuam na fila.
+
+`LiveTeam.named` busca o nome exato. `LiveTeam.of` retorna `none` para uma entrada sem equipe. Nesse caso, a chamada direta `live_team_of` retorna zero bytes. A chave `key` reúne o nome e um número de série positivo. Obtenha outra chave depois de reiniciar o servidor ou recriar a equipe.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` lê a lista completa. `key.edit` preserva as configurações omitidas e só retorna true se algum valor mudar.
+
+`move_members` verifica todas as entradas antes de movê-las. Aceita de 1 a 256 entradas distintas. Passe `none` na origem para entradas sem equipe ou no destino para sair da equipe. Se a equipe atual ou o número de série não corresponder, a chamada retorna `conflict`.
+
+O nome aceita até 128 bytes em UTF-8 e cada entrada até 1.024. Um instantâneo ou uma alteração aceita até 256 KiB. A lista de membros aceita até 4.096 entradas. Cada lista tem limite de 1 MiB. Exceder um limite resulta em `budget_exceeded`. Uma equipe maior ainda pode ser alterada e receber membros enquanto o nome, as configurações e os membros somarem até 1 MiB.
 
 ### Efeitos de blocos {#block-effects}
 
