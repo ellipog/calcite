@@ -1887,3 +1887,101 @@ Un comando `/place structure` terminó de colocar la estructura en todos los chu
 | `min` | `block_pos` | no | Las coordenadas mínimas de las piezas tras la colocación, incluidas. |
 | `max` | `block_pos` | no | Las coordenadas máximas de las piezas tras la colocación, incluidas. |
 | `piece_count` | `i32` | no | La cantidad de piezas del inicio de estructura final. |
+
+## plugin_broadcast
+
+Un mensaje del sistema de un plugin está listo en la barrera. Requiere `broadcast_filter`. Cancelarlo impide el envío a los jugadores y a la consola.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | ID del plugin que envió el anuncio. Un plugin también recibe sus propios anuncios. |
+| `message` | `text` | sí | El componente de texto que se enviará. |
+| `permission` | `str` | no | El nodo de permiso original o una cadena vacía para todos. |
+| `players` | [`list:handle:player`](README.md#handles) | no | Jugadores conectados con permiso en orden de entrada. Ningún manejador puede añadir jugadores. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | sí | Omite a estos jugadores. La lista nueva sustituye las exclusiones anteriores. Los identificadores desconocidos o duplicados no tienen efecto. Opcional. |
+| `console` | `bool` | sí | Indica si la consola recibe una copia. El valor inicial es verdadero. |
+
+## service_change
+
+Otro plugin empezó o dejó de exportar un servicio. Requiere `events` y `messaging`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | no | `services` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | El ID del plugin que exporta el servicio. |
+| `name` | `str` | no | El nombre público del servicio, sin el prefijo `live:`. |
+| `version` | `str` | no | La versión exportada, sin metadatos de compilación. |
+| `reason` | `str` | no | `export` da de alta un registro. Los avisos `reload`, `unload`, `faults` y `budget` lo dan de baja. |
+
+## terrain_result
+
+Envía los resultados a la instancia del plugin que los pidió. Cada fila describe una comprobación anterior. Vuelve a comprobar el chunk antes de usarlo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número positivo que devuelve `terrain_request_batch`. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo solicitado. Su identificador puede haber caducado. |
+| `chunks` | `nbt` | no | En el orden de la solicitud, con duplicados. Cada compuesto incluye las coordenadas de chunk `x` y `z`, el `tick` del servidor y un `status` de `ready`, `expired` o `closed`. `tick` es el momento de la comprobación según `server_tick`. Las versiones posteriores pueden añadir más estados. |
+
+## player_profile_result
+
+Resultado para la instancia del plugin que hizo la consulta. Requiere `net_http`. Recargar o desactivar el plugin detiene la entrega. Las llamadas en curso conservan su plaza hasta que el servidor recoge las respuestas.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número positivo que devuelve la consulta. Si un comando responde con un error, el servidor descarta las consultas que ese comando encoló. |
+| `cached` | `bool` | no | Acierto en la caché de perfiles compartida y de tamaño limitado, incluso si la respuesta guardada era negativa. |
+| `status` | `i32` | no | `ok` si hay un perfil, `not_found` si ninguna cuenta coincide o si no está en la caché al consultar solo la caché, `io_error` si los servicios de cuentas fallaron o están en pausa tras varios fallos, `budget_exceeded` si el perfil es demasiado grande. |
+| `profile` | `nbt` | no | UUID, nombre y propiedades con firmas opcionales. El servidor puede agrupar las propiedades por nombre al preparar el evento. Opcional. |
+
+## portal_exit
+
+Se dispara una vez para la entidad que atraviesa el portal cuando ya se conocen el destino y la velocidad, tras `portal_use` y los cambios de `player_teleport`. El filtro selecciona esa entidad. El viaje aún puede fallar. Para fijar o borrar `velocity` hace falta `world_write`. El evento no se puede cancelar. Cancela `portal_use` para detener un viaje.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad que viaja, en el mundo de origen. Si no es un jugador, léela con `entity_snapshot`. Aquí no se puede leer su NBT y, de camino a otro mundo, las demás llamadas devuelven `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | no | El mundo del que sale. |
+| `to` | [`handle:world`](README.md#handles) | no | El mundo de destino tras los cambios. |
+| `portal` | `str` | no | La ruta original, `nether`, `end` o `gateway`. |
+| `destination` | `vec3` | no | Las coordenadas finales de llegada en `to`. |
+| `before` | `vec3` | no | El movimiento que se usa en el cálculo. Para un jugador es el último que conoce el servidor. Un vehículo puede usar el de quien lo conduce. Puede diferir de la velocidad guardada. |
+| `proposed` | `vec3` | no | La velocidad absoluta predeterminada tras el giro o el reinicio de la velocidad, en bloques por tick. Puede superar lo que admite `velocity`. |
+| `velocity` | `vec3` | sí | Velocidad absoluta para este viaje. Al principio se omite. Cada componente debe ser finito y estar entre -10 y 10 bloques por tick, ambos incluidos. Incluso si se fija el valor de `proposed`, la velocidad pasa a ser absoluta. Borra el campo para conservar los indicadores relativos habituales. Opcional. |
+
+## player_drop_result
+
+Resultado del lanzamiento solicitado. Requiere `world_write`. Solo lo recibe la instancia del plugin que lo solicitó, mientras sigan activos esa instancia y la sesión del jugador. Si el comando falla, se descarta la solicitud.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador que ejecutó el comando. |
+| `request` | `i64` | no | El número pasado en la llamada. |
+| `slot` | `i32` | no | La ranura de origen o -1 si el plugin proporcionó la pila. |
+| `removed` | `i32` | no | Cantidad retirada del inventario. Es cero si se rechazó el lanzamiento o si el plugin proporcionó la pila. |
+| `emitted` | `i32` | no | Cantidad que apareció en el mundo tras aplicar los cambios. Es cero si se rechazó el lanzamiento. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La nueva entidad de objeto, solo si el lanzamiento tuvo éxito. Opcional. |
+| `reason` | `str` | no | `dropped` si se lanzó el objeto, `denied` si se rechazó el lanzamiento o `changed` si ya no se cumplen las condiciones previas. |

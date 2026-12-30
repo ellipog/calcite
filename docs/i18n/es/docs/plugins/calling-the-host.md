@@ -63,10 +63,12 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Los ticks desde que se creó el mundo, el tiempo de juego de vanilla. | `unsupported` en los hilos de trabajo de worldgen. |
 | `server_now_millis` | Los milisegundos desde la época Unix, leídos una vez al inicio del tick y grabados, así que todos los que llaman durante el tick ven la misma hora. No disponible en worldgen. | |
 | `server_players` | Un `PlayerInfo` por cada jugador conectado al inicio del tick, en un orden fijo. No disponible en worldgen. | `wrong_phase` donde el host no tiene directorio de jugadores, como durante la carga. |
-| `server_broadcast` | Envía un mensaje del sistema a la consola y a todos los jugadores conectados, o solo a los que tengan un permiso. Solo en los ámbitos region y global. | `bad_argument` si los bytes no son un componente de texto, el mensaje supera 1 MiB o el permiso no es un nodo válido. `budget_exceeded` cuando la llamada agota sus bytes de efecto. |
+| `server_broadcast` | Pone en cola un mensaje del sistema para todos los jugadores conectados o solo para los que tengan un permiso. La consola recibe una copia por defecto. Disponible en los ámbitos region, global y server. | `bad_argument` si los bytes no son un componente de texto, el mensaje supera 1 MiB o el permiso no es un nodo válido. `budget_exceeded` cuando la llamada agota sus bytes de efecto. `denied` durante `plugin_broadcast`, incluso en los servicios que invocan sus manejadores. |
 | `server_protocol` | La versión del protocolo que habla el servidor. | |
 | `server_game_version` | La versión de Minecraft, como `26.4.1`. | |
+| `server_build` | Lee el canal, las versiones y los datos de publicación disponibles. | |
 | `server_plugins` | Los plugins activos en orden de carga, un par `id version` por línea, sin metadatos de compilación. Fuera de la generación del mundo. Requiere `messaging`. | `budget_exceeded` si supera 1 MiB. |
+| `plugin_description` | Lee la versión declarada de la API, el nombre visible y las dependencias con `messaging`. | Un ID no válido da `bad_argument`. Un complemento ausente o deshabilitado da `not_found`. |
 | `random_u64` | 64 bits del flujo propio del plugin en esta región, en la instancia global o en esta etapa de chunk. No disponible en el ámbito net. | |
 | `random_bytes` | `len` bytes del mismo flujo. No disponible en el ámbito net. | `bad_argument` por encima de 65.536 bytes. |
 
@@ -83,6 +85,25 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 ```
 
 `[soft-dependencies]` ordena los plugins compatibles que estén presentes. Un plugin de la lista puede no ofrecer ningún servicio. Consulta las versiones con `plugin_services`. Cuando vayas a usar un servicio, obtén su handle con `service_lookup`.
+
+`PluginDescription.lookup` devuelve una instantánea. `reloadable` es la opción del manifiesto. Una dependencia puede faltar, tener una versión incompatible o coincidir. Una coincidencia no proporciona un identificador de servicio. Vuelve a consultar la descripción tras un cambio. En `on_load`, un plugin ve todavía su descripción anterior, o ninguna en la primera carga. Las versiones posteriores pueden añadir estados de dependencia, que llegan como `DependencyState.Other`.
+
+`ServerBuild.read` no requiere permisos. `commit_time` y `base_time` indican las fechas del commit usado y del último commit de main incluido. `pins_match` comprueba la versión mayor de la API declarada y la versión de Minecraft si se especificó. Comprueba por separado los permisos y la disponibilidad de cada llamada. `channel` es `release`, `nightly`, `maintenance`, `custom` o `dev`, y las versiones posteriores pueden añadir más. Un servidor compilado desde el código fuente es `dev` y no tiene etiqueta, commit ni fechas.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{DependencyState, PluginDescription, ServerBuild}
+
+pub fn accepts_shop(ctx: GlobalCtx, id: String) -> bool ! AbiError {
+    let plugin = try PluginDescription.lookup(ctx, id)
+    let server = try ServerBuild.read(ctx)
+    if not plugin.pins_match(server) { return false }
+    let shop = plugin.dependency("shop") else return false
+    return shop.soft and shop.state == DependencyState.Matched
+}
+```
+
+Se permiten hasta 128 dependencias y 512 comparaciones de versiones. El texto examinado y el resultado tienen un límite de 64 KiB cada uno. Superarlo da `budget_exceeded` y mantiene disponible `server_plugins`.
 
 ## IDs y texto {#ids-and-text}
 
@@ -161,8 +182,31 @@ Una llamada ve sus propios cambios al momento: los jugadores y entidades donde l
 | `world_uuid` | El UUID propio de un mundo, el mismo tras un reinicio. Lo da el `uid.dat` de Bukkit en la carpeta del mundo, si existe. También en los ámbitos de región y global. | `wrong_phase` durante la carga. `stale_handle` |
 | `player_op_level` | El nivel de un operador por su UUID, conectado o no, y 0 para cualquier otro. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
 | `player_sound`, `world_sound` | Reproducen un sonido con el nombre que usa `/playsound`, en un control `SOUND_CATEGORY_*`. También en el ámbito de región. | `bad_argument` para un nombre que no es un ID o un control desconocido. |
+| `player_sound_with`, `world_sound_with` | Añaden `SoundOptions` al final de la llamada de sonido correspondiente. Disponibles en `RegionCtx`, `ServerCtx` y `LiveCtx`. | `bad_argument` si los indicadores, el alcance o los campos sin usar tienen valores no válidos. |
 | `permission_check_default` | `permission_check`, con el valor por defecto de quien llama para un nodo que ningún plugin registró. También en los ámbitos de región y global. | `bad_handle` para un handle que no es de un jugador. `stale_handle` para un jugador que el servidor no conoce. `bad_argument` para un valor predeterminado mayor que 6. `denied` dentro de la propia comprobación de un proveedor de permisos. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` y `level-name`. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
 | `network_servers` | Los servidores de la [red](../guide/network.md) a la que pertenece este, incluido él mismo, como una lista NBT. La lee `servers(ctx)` del SDK. Vacía para un servidor que no está en ninguna. También en los ámbitos de región y global. | `wrong_phase` durante la carga. |
+
+## Sonidos posicionales {#positional-sounds}
+
+Usa `calcite.sounds.SoundEvent` en `RegionCtx` o `ServerCtx`. `play_to` envía la prueba a un solo jugador en la posición `at` de su mundo, sin que el servidor compruebe la distancia. `play_at` envía la campanada a los jugadores de `world` que estén a menos de 24 bloques. El alcance decide quién recibe el sonido. Después, el cliente lo atenúa a lo largo de `16 × max(1, volume)` bloques, salvo que el paquete indique otra `attenuation_distance`. Por eso la campana tiene un volumen de 1,5: así se oye a esa distancia.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
+    }
+}
+```
+
+El radio de `SoundEvent.Named` y de los sonidos definidos directamente sin alcance fijo es de `16 × max(1, volume)` bloques. Un sonido que tu plugin registró con un alcance usa ese alcance. `SoundEvent.Inline` permite fijar el radio incluso para un sonido integrado. El volumen y el tono valen 1 por defecto. Una semilla `i64` explícita, incluido el cero, permite al cliente repetir una variante sin consumir números aleatorios del mundo. Si la omites, el servidor genera un número por sonido.
+
+En las llamadas directas, combina los bits de `SoundFlag` en `SoundOptions.flags` (`u32`). Activa `1` para indicar `seed`, `2` para un sonido definido directamente y `4` para fijar `range` en bloques (un `f32` finito y no negativo). El bit `4` requiere `2`. Deja a cero los campos y bits sin usar.
 
 Las firmas, los ámbitos y las disposiciones de datos están en la referencia (en inglés): [Núcleo](../../../../../docs/plugins/api/core.md), [Servidor, tiempo y aleatoriedad](../../../../../docs/plugins/api/server.md), [IDs con espacio de nombres](../../../../../docs/plugins/api/id.md) y [Texto](../../../../../docs/plugins/api/text.md).

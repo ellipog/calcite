@@ -48,7 +48,7 @@ Result: `bytes`. The item stack as NBT, empty for an empty slot.
 
 ## inventory_set
 
-Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` and `player_advancement_awarded`, including services and custom events they call.
+Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as `inventory_click`'s, and `conflict` for a player's inventory after `player_drop_slot`, `player_drop_stack`, `player_grant_items` or `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` and `player_advancement_awarded`, including services and custom events they call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -471,3 +471,46 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
 | `item` | [`handle:registry_entry`](README.md#handles) | The item type. |
 
 Result: `bytes`. A binary NBT compound keyed by full component ID.
+
+## player_drop_slot
+
+Stage one drop from the command sender's inventory. Returns `not_found` for an empty slot. A second drop, grant, item transaction or write to the sender's inventory in either order returns `conflict`. Returns `denied` for anyone but the command's sender and for a bound item, `wrong_phase` where the command runs inside another drop or inventory change, `stale_handle` for a player who is leaving, and `budget_exceeded` for a stack too large for the call. A successful command still needs both `item_drop` and `entity_spawn` to allow the drop. It's refused as `changed` if the sender moved, changed world, game mode or selected slot, or opened or closed a menu since the call, also by the command itself. See `player_drop_result`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player running this command. |
+| `request` | `i64` | A positive number chosen by the plugin to match the result. Reusing it does not prevent another drop. |
+| `slot` | `u32` | An inventory slot from 0 to 40, including armor and the other hand. |
+| `amount` | `i32` | How many to remove, at least one and capped at the amount available. Editing the offered item leaves this number alone. |
+| `scatter` | `bool` | True scatters the item in a random direction. False throws it where the player looks. |
+
+Returns 0 on success.
+
+## player_drop_stack
+
+Stage a new stack for the command sender to drop without taking it from their inventory. Shares the limit and checks of `player_drop_slot`. A successful call only queues the request.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player running this command. |
+| `request` | `i64` | A positive number chosen by the plugin to match the result. Reusing it does not prevent another drop. |
+| `stack` | `bytes` | One unnamed item compound, up to 262144 bytes. The stack must fit its own limit. |
+| `scatter` | `bool` | True scatters the item in a random direction. False throws it where the player looks. |
+
+Returns 0 on success.

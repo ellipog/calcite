@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Wywołania {#calls}
 
-Te wywołania działają tylko w instancji globalnej podczas ładowania wtyczki. Funkcję `recipe_register` opisano w [osobnej sekcji](#recipes).
+Te wywołania działają tylko w instancji globalnej podczas ładowania wtyczki. Funkcje `recipe_register` i `loot_table_add` opisano w osobnych sekcjach: [receptury](#recipes) i [tabele łupów](#loot-tables).
 
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
@@ -157,6 +157,10 @@ W przestrzeni nazw `camp` identyfikator to `camp:bell`. Aby czujniki słyszały 
 
 Starsze wersje API i definicje bez `notification` rezerwują tylko nazwę. Odczyt ustawień zwraca `unsupported`, a wysłanie zdarzenia zwraca `not_found`.
 
+## Efekty i mikstury {#effects-and-potions}
+
+`calcite.status_effects` działa w każdym zakresie. `EffectType.read(ctx, speed, 1)` (`effect_info`) zwraca kolor i kategorię efektu Szybkość II. Lista `modifiers` wskazuje, o ile zmienia się prędkość ruchu. `potion_effects(ctx, potion, 0.5f32)` zwraca `List<ItemEffect>` z czasem trwania skróconym o połowę i zaokrąglonym w dół do pełnych ticków, ale nie krótszym niż jeden tick. Użyj `effect(ctx, dose)`, aby odczytać definicję efektu o sile danej dawki. Wywołania używają uchwytów rejestru. Nie nakładają efektów i pomijają niestandardowe efekty w butelce.
+
 ## Pliki tagów {#tag-files}
 
 Użyj `calcite.tag_files`, aby zapisać tag w paczce danych. Zapisz JSON z `tools_file` pod zwróconą ścieżką `data/garden/tags/item/tools.json`. Podaj `TagEntry.id` bez początkowego znaku `#`. Ustaw `tag: true`, aby dołączyć inny tag z tego samego rejestru, lub `required: false`, aby pominąć odwołanie do nieistniejącego elementu.
@@ -229,7 +233,7 @@ Aby pokazać listę przez [`dialog_show`](virtual-objects.md#pause-screen-dialog
 | `REGISTRY_SOUND_EVENT` | `range` określa stały zasięg słyszalności dźwięku. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` oraz `fallback`, czyli zastępczy typ argumentu z podstawowej gry (domyślnie `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category` o wartości `beneficial`, `harmful` lub `neutral`, `color` w formacie `0xRRGGBB` oraz `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category` o wartości `beneficial`, `harmful` lub `neutral`, `color` w formacie `0xRRGGBB` oraz `instant`. `modifiers` to lista tego, co efekt zmienia, dopóki trwa, każda pozycja z `attribute`, atrybutem z gry podstawowej, który może wystąpić tylko raz, `amount`, czyli wartością na poziom, i `operation`: `add_value` (domyślnie), `add_multiplied_base` lub `add_multiplied_total`. Za wszystko inne odpowiada wtyczka. Gracze i moby zachowują go po zapisie, a `/effect` nadaje go po ID. Klient dowiaduje się o nim tylko wtedy, gdy zawiera go mapowanie. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` wskazuje grafikę w atlasie `map_decorations` klienta (domyślnie identyfikator samego wpisu). `show_on_item_frame` określa, czy znacznik jest widoczny na mapie w ramce (domyślnie nie). `track_count` określa, czy znacznik wlicza się do limitu 256 dekoracji, po przekroczeniu którego nie można już dodawać sztandarów do mapy (domyślnie nie). Aby umieścić taki znacznik na mapie, użyj [`live_map_mark`](live-instance.md#marks-on-maps). Klient, który nie zna tego typu, nie otrzymuje takich znaczników. |
 
 Jeśli we wpisie brakuje klucza, obowiązuje jego wartość domyślna. Host zachowuje też klucze, których nie rozpoznaje. Dla bloków i typów bytów możesz dodatkowo podać `callbacks`, czyli opisaną poniżej listę metod obsługiwanych przez wtyczkę. Biomy i typy obrażeń zachowują podaną definicję. Host sprawdza [zaklęcia](#enchantments) tym samym kodekiem co w paczkach danych.
@@ -641,11 +645,84 @@ Do przygotowania jednej wartości `key` w recepturze z ustalonym układem lub je
 
 Z użyciem `Json` z `std.json` wyrażenie `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` wymaga książki o nazwie Notes. Można też sprawdzać `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` i `PotionDurationScale`. Każdy warunek podaj najwyżej raz. Wartość każdego wskazanego komponentu musi się zgadzać, także gdy wynika z ustawień domyślnych. Dodatkowe komponenty są dozwolone. `recipe_register` sprawdza całą recepturę.
 
+`calcite.recipes` udostępnia cztery opcjonalne typy pomocnicze. W każdym z nich `.json()` zwraca wartość `Json`. Wywołaj `.register(ctx)` podczas wczytywania, aby zarejestrować recepturę przez `recipe_register`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` przyjmuje wartość typu `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` lub `Campfire`). Ustaw `ticks` na wartość od 1 do 32 767, a `experience` od 0 do 32 767. Dla ogniska liczba punktów doświadczenia musi wynosić zero.
+
+Użyj `CraftingRecipe` z `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` lub `Transmute(input, material, count)`. W recepturach z ustalonym lub dowolnym układem składników `GridIngredient` pozwala sprawdzić tag przedmiotów lub ich komponenty.
+
+Do przecinarki służy `StonecuttingRecipe`. `SmithingRecipe` przyjmuje `SmithingResult.Transform(RecipeResult)` lub `SmithingResult.Trim(pattern)`. Zdobienie zbroi wymaga wszystkich trzech zestawów składników, `template`, `base` i `addition`. Przy gotowaniu, cięciu kamienia, kowalstwie i transmutacji podaj niepuste listy nazw przedmiotów z podstawowej wersji Minecrafta. Te listy nie przyjmują tagów.
+
+`RecipeResult` zawiera `item`, `count` i opcjonalne pole `components` z wartościami typu `IngredientPart`. Serwer nadal sprawdza wpisy w rejestrze, właściciela, limity stosów, wzory i rozmiar receptury. W `Transmute` pole `count` to liczba miejsc na materiał, od 1 do 8. Wynik musi mieć liczbę 1 i nie może mieć komponentów, a wejście, materiał i wynik nie mogą mieć wspólnego przedmiotu. `SmithingResult.Transform` także wymaga liczby 1. Lista nie może zawierać tego samego przedmiotu dwa razy.
+
 Receptura z paczki danych o tej samej nazwie ma pierwszeństwo. Domyślnie podczas przeładowania wtyczka musi zadeklarować te same receptury.
 
 Przy ustawieniu `plugin-reload-registry-policy=reconfigure` zadeklaruj pełną listę w `on_load`. Zachowaj nazwę, aby zmienić recepturę, nadaj nową nazwę, aby dodać recepturę, lub pomiń recepturę, aby ją usunąć. Po udanym przeładowaniu kolejność wtyczek pozostaje bez zmian, a serwer aktualizuje książki receptur i podgląd wyników w otwartych oknach wytwarzania. Jeśli serwer odrzuci przeładowanie, nadal obowiązują dotychczasowe receptury.
 
 Wywołanie zwraca błąd `bad_argument`, jeśli nie da się odczytać definicji, jej rozmiar przekracza 8192 bajty albo nazwa ma więcej niż 256 bajtów lub należy do innej przestrzeni nazw. Zajęta nazwa powoduje błąd `conflict`. Przekroczenie limitu 256 receptur na wtyczkę lub 1024 na wszystkie wtyczki powoduje błąd `budget_exceeded`. Po załadowaniu wtyczki wywołanie zwraca `wrong_phase`.
+
+## Tabele łupów {#loot-tables}
+
+`loot_table_add(table, definition, flags)` dodaje pule do tabeli łupów podczas ładowania wtyczki. Tabela może pochodzić z vanilla, z paczki danych lub z samej wtyczki. Wywołanie wymaga `registries` i API 1.157.
+
+`definition` to tekst JSON zawierający tylko `pools`, zapisany tak jak w tabeli z paczki danych. Pule są losowane po pulach tabeli, w kolejności ładowania wtyczek. Serwer dodaje je, gdy wczytuje paczki danych, czyli przy starcie i przy każdym `/reload`, więc podczas losowania nie działa żaden kod wtyczki.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+Przy `flags` równym 0 tabela z paczki danych świata pozostaje taka, jak w tej paczce. Podaj `LOOT_ADD_DATA_PACKS`, aby dodać pule także tam.
+
+Serwer pomija dodatek, którego nie może użyć, i zapisuje w logu powód wraz z nazwą wtyczki: tabela nie istnieje, pul nie da się odczytać lub wskazują coś, czego nie ma. Jeśli pule wtyczki uniemożliwiłyby wczytanie paczek danych, na przykład przez tabelę zawierającą samą siebie, serwer pomija wszystkie dodatki tej wtyczki.
+
+Domyślnie przeładowana wtyczka musi zadeklarować te same dodatki w tej samej kolejności. Przy ustawieniu `plugin-reload-registry-policy=reconfigure` nowa lista zastępuje starą, a tabele zmieniają się przy następnym `/reload`.
+
+Serwer z dodatkami nie korzysta z pamięci podręcznej rozruchu, więc uruchamia się dłużej. Długi łańcuch tabel, z których każda kilka razy wymienia następną, może bardzo spowolnić wczytywanie. Pule, przez które tabela miałaby ponad 512 poziomów, są pomijane. Po następnym `/reload` pule wyłączonej wtyczki znikają.
+
+Wywołanie zwraca `bad_argument`, gdy tabela nie jest identyfikatorem lub przekracza 256 bajtów, gdy definicja przekracza 8192 bajty lub zawiera coś innego niż niepustą listę `pools`, oraz przy innych flagach. Zwraca `budget_exceeded` powyżej 256 dodatków na wtyczkę lub 1024 łącznie, a po załadowaniu `wrong_phase`.
 
 ## Instrumenty i utwory szafy grającej {#instruments-and-jukebox-songs}
 

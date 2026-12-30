@@ -50,7 +50,7 @@ El inventario de un jugador tiene 41 ranuras: de 0 a 8 la barra rápida, de 9 a 
 | `player_inventory(player)` | El inventario del jugador. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | El número de ranuras, 41. | `stale_handle` para un handle de otra llamada o de un jugador que se ha ido. `out_of_region`. |
 | `inventory_get(inventory, slot)` | El stack de una ranura como NBT, o bytes vacíos para una ranura vacía. | `bad_argument` para una ranura por encima de 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Pone un stack en una ranura, o la vacía con bytes vacíos. Requiere `world_write`. | `bad_argument` para una ranura por encima de 40, un stack sin un `id` de tipo cadena o componentes que no coinciden con sus codecs. `bad_layout` si `item` no es NBT. `conflict` después de `player_grant_items` o `player_item_transaction` en la misma llamada. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Pone un stack en una ranura, o la vacía con bytes vacíos. Requiere `world_write`. | `bad_argument` para una ranura por encima de 40, un stack sin un `id` de tipo cadena o componentes que no coinciden con sus codecs. `bad_layout` si `item` no es NBT. `conflict` después de `player_drop_slot`, `player_drop_stack`, `player_grant_items` o `player_item_transaction` en la misma llamada. `stale_handle`, `out_of_region`. |
 
 Estas llamadas también funcionan con otros inventarios: el que recibe un manejador de `"container_open"`, que se puede cambiar; los de solo lectura que dan `"inventory_click"`, `"virtual_menu"` y `"container_close"` (`denied` para `inventory_set`); y un [contenedor virtual](#virtual-containers) mientras se ejecuta la llamada que lo abrió. Tienen sus propios tamaños, así que consulta `inventory_size`. Las instantáneas de `reserved_loot` son de solo lectura.
 
@@ -128,6 +128,26 @@ Desde la API 1.142, `components(ctx)` ([`item_defaults`](api/inventory.md#item_d
 Vincula una pila con `edit.bind_to(ctx, owner)`, donde `owner` es el UUID del jugador. Consulta el vínculo con `edit.bound_to(ctx)` o quítalo con `edit.unbind(ctx)`. Guarda la pila modificada. El UUID es visible en `minecraft:custom_data` bajo `calcite:soulbound`. Los servidores anteriores sin esta función lo tratan como un dato normal.
 
 El dueño puede mover y equipar el objeto, pero no tirarlo ni guardarlo en un cofre. Un bloque vinculado no se puede colocar. Una barca, una vagoneta, un soporte para armaduras o un cuadro vinculados sí, y al romperlos dejan un objeto normal. Lo conserva al morir, incluso con la maldición de desaparición. La restricción se extiende a los sacos y cajas que lo contienen. Las tolvas no pueden moverlo. El objeto se puede gastar o consumir. Los operadores y los plugins con acceso de escritura pueden sustituirlo o eliminarlo.
+
+### Información emergente y datos del modelo {#tooltips-and-model-data}
+
+Este ejemplo oculta los encantamientos en la información emergente y deja `reward` como único valor de `strings`. Para que cambie el aspecto del objeto, el paquete de recursos debe usar ese valor. `mark_reward` devuelve una pila independiente sin modificar el inventario.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Llama a `item.current_tooltip(ctx)` y usa `.hides(name)` en el resultado para ver si un componente figura en la lista de ocultos, independientemente de `hide_tooltip`. No puedes incluir el mismo componente en `hide` y `show`, ni siquiera con nombres distintos como `enchantments` y `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` lee los datos efectivos del modelo. Solo se sustituyen las listas que indiques. Usa `[]` para vaciar un canal. Los demás conservan sus valores y su orden. Indica los colores nuevos en RGB de 24 bits. Si la edición no cambia ningún valor, los componentes ausentes, eliminados o heredados se mantienen como estaban.
 
 ### Descripción por jugador {#lore-per-viewer}
 
@@ -312,6 +332,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## El menú actual {#the-current-menu}
+
+En una llamada de región o servidor con acceso al inventario, `current_menu` lee las ranuras superiores confirmadas en `slots` y la pila del cursor en `carried`. Conserva los huecos vacíos. Sin contenedor abierto, `inventory` tiene el resultado de fabricación en 0 y los ingredientes del 1 al 4. Usa `item` para editar una copia independiente. Los cambios pendientes aparecen al confirmarse. El SDK llama a `player_menu_view` una vez por instantánea.
+
+`menu` contiene el ID del menú. El inventario de una montura usa `mount` y la cuadrícula de fabricación del jugador usa `inventory`. En un fabricador, `slots` incluye solo las nueve entradas y omite el resultado.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` enumera las recetas del cortapiedras o los diseños del telar en el orden de los botones. Si ninguna fila coincide, `choice` devuelve `none`. Al comerciar, `hint` es la fila solicitada y `active` es la oferta que cubre el pago, o -1. `Furnace` indica el tiempo de combustión restante y el tiempo de cocción transcurrido. `Brewing` indica el tiempo y el combustible restantes. Comprueba cada total antes de dividir.
+
+`MenuDetails.Plain` no aporta datos adicionales. Esto incluye los costes de la mesa de encantamientos y del yunque, la página del atril, los ajustes del faro y las ranuras deshabilitadas del fabricador. Las versiones posteriores pueden añadir más casos. `Brewing` devuelve `ticks_left`, `total_ticks`, `fuel` y `total_fuel`. Un comerciante puede tener hasta 4096 ofertas si la respuesta cabe en 1 MiB. Aquí no se aplican los límites más estrictos del proveedor de intercambios para los costes, los usos y la experiencia.
+
+El cliente puede reutilizar `window` y reiniciar el contador `state`. Usa `same_opening` durante una misma ejecución del servidor. Si cambia el menú, `refresh` falla con `conflict`. Solo la instancia propietaria del complemento recibe el ID de vista y la revisión de edición en `Tracked`. Las pantallas sin seguimiento y las de instancias en vivo no están disponibles.
+
+Si recibes `wrong_phase`, vuelve a intentarlo en una llamada de región posterior. Puede ocurrir durante el turno de una criatura, mientras se aplica un clic o una receta o cuando las entidades del menú no están disponibles. Las llamadas de servicio, proveedor o `mob_ai` no pueden consultar las pantallas con seguimiento, ni siquiera las propias. Si se añade una `LootTable` a un contenedor abierto, la lectura devuelve `conflict`.
 
 ## Contenedores virtuales {#virtual-containers}
 
@@ -513,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` indica cuánto falta para cada cobro, en orden, y omite las recompensas. `StorageQuote.Overflow` indica cuánto sobra de cada recompensa, en orden. Ambos conservan los ceros. `StorageQuote.Fits` incluye los cambios previos y contiene `none` si no hay cambios netos.
 
 La consulta deja el plan intacto y no reserva nada. Llama a `build` para comprobar el tamaño de la solicitud. Envíala para el mismo jugador y comprueba después `player_item_sequence`. El intercambio aún puede fallar si ha cambiado una ranura o una recompensa está vinculada a otra persona.
+
+## Soltar objetos desde un comando {#dropping-items-from-a-command}
+
+Con `world_write`, un comando normal de jugador puede poner en cola un lanzamiento solo para quien lo ejecuta. `drop_selected` usa `player_drop_slot` con la ranura seleccionada de la barra rápida (de 0 a 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Para otras ranuras, usa `drop_slot` o `drop_equipment`. Las ranuras de 9 a 35 corresponden al resto del inventario, de 36 a 39 a los pies, las piernas, el pecho y la cabeza, y la 40 a la mano secundaria. `drop_stack` usa `player_drop_stack` para lanzar una pila proporcionada por el plugin sin retirar nada del inventario. No se pueden lanzar objetos vinculados ni cajas que los contengan.
+
+Una llamada correcta solo pone el lanzamiento en cola. Si el comando falla, devuelve una respuesta de error o no se reconoce, se descarta la solicitud. Tanto `item_drop` como `entity_spawn` deben permitir el lanzamiento. Si alguno lo rechaza o cambia la ranura de origen, no se retira nada. Tampoco si, desde la llamada, quien ejecuta el comando se movió, cambió de mundo, de modo de juego o de ranura seleccionada, o abrió o cerró un menú, aunque lo hiciera el mismo comando. Cuando se rechaza el lanzamiento, esa persona ve que el comando falló y ninguna de sus respuestas, pero los demás cambios del comando se mantienen. Editar la cantidad que se va a lanzar solo cambia cuántos objetos aparecen en el mundo.
+
+Suscríbete a `player_drop_result` en la región con `events` y `world_write`. Usa `DropResult.read(e)` para consultar `.reason`, `.slot`, `.removed`, `.emitted` y `.entity`. Elige un número positivo para `request` y úsalo para identificar el resultado. Si se recarga el plugin o se pierde la sesión del jugador, el resultado puede no llegar. El servidor también puede omitir el aviso si se agota el presupuesto de los eventos. Reintentar con el mismo número puede provocar dos lanzamientos.
 
 ## Entregar un kit completo {#giving-a-whole-kit}
 

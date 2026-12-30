@@ -42,7 +42,7 @@ int32_t calcite_v1_web_url(uint64_t ctx, uint64_t connection, const uint8_t* pat
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | Spillerens tilkobling, eller håndtaket for den gjeldende. |
+| `connection` | [`handle:connection`](README.md#handles) | Spillerens tilkobling, eller handlet for den gjeldende. |
 | `path` | `str` | Stien til siden, som kan slutte med en spørring og et fragment, som `/at/1/2#key=abc`. |
 
 Resultat: `str`. Adressen.

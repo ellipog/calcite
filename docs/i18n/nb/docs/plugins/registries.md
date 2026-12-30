@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Kall {#calls}
 
-Disse kallene fungerer bare i den globale instansen mens pluginen lastes inn. `recipe_register` har [et eget avsnitt](#recipes).
+Disse kallene fungerer bare i den globale instansen mens pluginen lastes inn. `recipe_register` og `loot_table_add` har egne avsnitt: [oppskrifter](#recipes) og [loot-tabeller](#loot-tables).
 
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
@@ -104,7 +104,7 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 
 I en live-instans av en native plugin utvider `set.snapshot(ctx)` en tagg i pakkenes rekkefølge eller kontrollerer en eksplisitt liste i den rekkefølgen navnene ble lagt til. Resultatet er et `RegistrySnapshot` med hvert navn én gang. En tom tagg er gyldig. En manglende tagg gir `not_found`, og byttetabeller og dimensjoner gir `unsupported`. Et øyeblikksbilde av en tagg hopper over deaktiverte items og beholder rekkefølgen på resten av oppføringene. For eksplisitte lister virker `set.explicit_snapshot(ctx)` i alle omfang, også i WebAssembly.
 
-Hent antallet med `len()`, gå gjennom `names()` eller sjekk et lagret navn med `contains_name`. Bruk `contains(ctx, entry)` for å sjekke et håndtak fra gjeldende kall og `entries(ctx)` for å slå opp alle navnene på nytt. Hvis ett oppslag feiler, får du ingen delvis liste. Et øyeblikksbilde lagret i live-instansen beholder navnene sine etter `/reload`. Ta et nytt øyeblikksbilde av den opprinnelige mengden for å se endringene. `/plugin reload` erstatter live-instansen og forkaster øyeblikksbildene i den.
+Hent antallet med `len()`, gå gjennom `names()` eller sjekk et lagret navn med `contains_name`. Bruk `contains(ctx, entry)` for å sjekke et handle fra gjeldende kall og `entries(ctx)` for å slå opp alle navnene på nytt. Hvis ett oppslag feiler, får du ingen delvis liste. Et øyeblikksbilde lagret i live-instansen beholder navnene sine etter `/reload`. Ta et nytt øyeblikksbilde av den opprinnelige mengden for å se endringene. `/plugin reload` erstatter live-instansen og forkaster øyeblikksbildene i den.
 
 `intersection` og `difference` beholder rekkefølgen fra venstre side. `union` legger til nye navn i rekkefølgen de står i på høyre side. Blander du registre, får du `bad_argument` selv med tomme øyeblikksbilder.
 
@@ -141,7 +141,7 @@ Felt du utelater, beholder verdien. Et vellykket kall legger endringen i kø. Le
 
 ## Spillhendelser {#game-events}
 
-Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som helst virkefelt for å få håndtaket til et skritt. Send det til `ctx.game_event_info` for å lese rekkevidden (`range`) på 16 blokker og frekvensen (`frequency`) på 1. Dette krever ingen ekstra rettigheter. En live-plugin kan sende hendelsen med `live_game_event`.
+Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som helst virkefelt for å få handlet til et skritt. Send det til `ctx.game_event_info` for å lese rekkevidden (`range`) på 16 blokker og frekvensen (`frequency`) på 1. Dette krever ingen ekstra rettigheter. En live-plugin kan sende hendelsen med `live_game_event`.
 
 Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens.
 
@@ -156,6 +156,10 @@ I navnerommet `camp` blir ID-en `camp:bell`. Legg den til i `data/minecraft/tags
 En `radius` på 16 er nok for alle lyttere i spillet. En sculk-sensor hører opptil 8 blokker unna, og en kalibrert sensor, en warden eller en allay opptil 16. En større gir bare serveren flere chunk-seksjoner å lete i. Hos en plugin laget for et eldre API blir en slik `notification` liggende som rene data, og serveren logger en advarsel.
 
 Tidligere API-versjoner og definisjoner uten `notification` reserverer bare navnet. Lesing av innstillingene gir `unsupported` og sending av hendelsen gir `not_found`.
+
+## Effekter og drikker {#effects-and-potions}
+
+Bruk `calcite.status_effects` i alle virkeområder. `EffectType.read(ctx, speed, 1)` (`effect_info`) gir fargen og kategorien for Hurtighet II. Listen `modifiers` viser hvor mye bevegelsesfarten endres. `potion_effects(ctx, potion, 0.5f32)` gir en `List<ItemEffect>` med halvert varighet, rundet ned til hele ticks med ett tick som minimum. Bruk `effect(ctx, dose)` for å lese definisjonen med den styrken dosen har. Kallene bruker registerhandles. De legger ikke på effekter og tar ikke med egendefinerte effekter fra flasken.
 
 ## Taggfiler {#tag-files}
 
@@ -229,7 +233,7 @@ For å vise en liste med [`dialog_show`](virtual-objects.md#pause-screen-dialogs
 | `REGISTRY_SOUND_EVENT` | `range` angir den faste avstanden lyden høres på. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` og `fallback`, en vanilla-argumenttype (standard `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category` kan være `beneficial`, `harmful` eller `neutral`. Andre nøkler er `color` i formatet `0xRRGGBB` og `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category` kan være `beneficial`, `harmful` eller `neutral`. Andre nøkler er `color` i formatet `0xRRGGBB` og `instant`. `modifiers` er en liste over det den endrer så lenge den varer, hver med `attribute`, et vanilla-attributt som bare kan stå én gang, `amount` som mengde per nivå og `operation`: `add_value` (standard), `add_multiplied_base` eller `add_multiplied_total`. Alt annet den gjør, står pluginen for. Spillere og mobber beholder den når de lagres, og `/effect` gir den med ID-en. En klient får bare vite om den når en omnummerering har den med. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` er spriten i klientens `map_decorations`-atlas (standard er typens egen ID), `show_on_item_frame` avgjør om den tegnes på et kart i en ramme (standard false), og `track_count` avgjør om den teller med mot de 256 dekorasjonene et kart kan ha før det ikke tar imot flere bannere (standard false). Merker av typen settes på kart med [`live_map_mark`](live-instance.md#marks-on-maps). En klient uten typen får dem ikke tilsendt. |
 
 Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og entitetstyper godtar også `callbacks` med metodene pluginen håndterer for dem, som beskrevet nedenfor. Biomer og skadetyper beholder definisjonen uendret. Hosten sjekker [enchantments](#enchantments) med samme kodek som for en datapack.
@@ -641,11 +645,84 @@ Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verd
 
 Med `Json` fra `std.json` krever `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok som heter Notes. Du kan også sjekke `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` og `PotionDurationScale`. Oppgi hver høyst én gang. Den gjeldende verdien for hver oppgitt komponent må stemme, også når den kommer fra en standardverdi. Ekstra komponenter er tillatt. `recipe_register` sjekker hele oppskriften.
 
+`calcite.recipes` har fire valgfrie hjelpere. For hver av dem gir `.json()` en `Json`-verdi. Kall `.register(ctx)` under innlasting for å registrere oppskriften med `recipe_register`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` bruker en `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` eller `Campfire`). Sett `ticks` til 1–32 767 og `experience` til 0–32 767. For bål må erfaringsverdien være null.
+
+Bruk `CraftingRecipe` med `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` eller `Transmute(input, material, count)`. I oppskrifter med og uten fast form kan `GridIngredient` sjekke en gjenstandstagg eller komponenter.
+
+Bruk `StonecuttingRecipe` til steinkutteren. `SmithingRecipe` tar `SmithingResult.Transform(RecipeResult)` eller `SmithingResult.Trim(pattern)`. Rustningspynt krever alle tre ingrediensgruppene, `template`, `base` og `addition`. Ved tilberedning, steinkutting, smiing og omdanning må hver liste inneholde minst ett vanlig gjenstandsnavn fra Minecraft. Tagger kan ikke brukes her.
+
+`RecipeResult` inneholder `item`, `count` og eventuelt `components` med verdier av typen `IngredientPart`. Serveren sjekker fortsatt registeroppføringer, eierskap, stabelgrenser, mønstre og størrelsen på oppskriften. I `Transmute` er `count` antall materialruter, 1 til 8. Resultatet må ha antallet 1 og ingen komponenter, og inndata, materiale og resultat kan ikke dele en gjenstand. `SmithingResult.Transform` krever også antallet 1. En liste kan ikke nevne samme gjenstand to ganger.
+
 En oppskrift med samme navn i en datapack har forrang. Som standard må pluginen oppgi de samme oppskriftene når den lastes inn på nytt.
 
 Med `plugin-reload-registry-policy=reconfigure` oppgir du hele listen i `on_load`. Behold navnet for å endre en oppskrift, bruk et nytt navn for å legge til en oppskrift, eller utelat den for å fjerne den. Ved vellykket innlasting beholdes rekkefølgen på pluginene, og oppskriftsbøkene og forhåndsvisningene i åpne håndverksvinduer oppdateres. Hvis serveren avviser innlastingen, gjelder de gamle oppskriftene fortsatt.
 
 Kallet gir `bad_argument` for en definisjon som ikke kan leses eller er over 8 192 byte, og for et navn som er over 256 byte eller ligger i et annet navnerom. Det gir `conflict` for et navn som allerede er i bruk, `budget_exceeded` ved mer enn 256 oppskrifter for pluginen eller 1 024 for alle plugins til sammen, og `wrong_phase` etter innlasting.
+
+## Loot-tabeller {#loot-tables}
+
+`loot_table_add(table, definition, flags)` legger puljer til en loot-tabell mens pluginen lastes inn. Tabellen kan komme fra vanilla, en datapakke eller pluginen selv. Kallet krever `registries` og API 1.157.
+
+`definition` er JSON-tekst som bare inneholder `pools`, skrevet som i tabellen til en datapakke. Puljene trekkes etter tabellens egne, i rekkefølgen pluginene lastes inn. Serveren legger dem til når den laster datapakkene, ved oppstart og ved hver `/reload`. Dermed kjøres ingen pluginkode når tabellen trekkes.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+Med `flags` 0 forblir en tabell fra en av verdenens datapakker slik pakken har den. Bruk `LOOT_ADD_DATA_PACKS` for å legge til puljene også der.
+
+Serveren utelater et tillegg den ikke kan bruke, og logger årsaken med navnet på pluginen: Tabellen finnes ikke, puljene kan ikke leses, eller de viser til noe som mangler. Hvis puljene til en plugin ville hindret datapakkene i å lastes, for eksempel med en tabell som inneholder seg selv, utelates alle tilleggene fra den pluginen.
+
+Som standard må pluginen deklarere de samme tilleggene i samme rekkefølge når den lastes inn på nytt. Med `plugin-reload-registry-policy=reconfigure` erstatter den nye listen den gamle, og tabellene endres ved neste `/reload`.
+
+En server med tillegg bruker ikke oppstartscachen og bruker derfor lengre tid på å starte. En lang kjede av tabeller der hver nevner den neste flere ganger, kan gjøre lastingen svært treg. Puljer som ville gjort tabellen dypere enn 512 nivåer, blir utelatt. Etter neste `/reload` er puljene til en deaktivert plugin borte.
+
+Kallet gir `bad_argument` hvis tabellen ikke er en ID eller er over 256 byte, hvis definisjonen er over 8192 byte eller inneholder noe annet enn en ikke-tom liste `pools`, og ved andre flagg. Det gir `budget_exceeded` ved mer enn 256 tillegg for pluginen eller 1024 for alle, og `wrong_phase` etter innlasting.
 
 ## Instrumenter og jukebokssanger {#instruments-and-jukebox-songs}
 

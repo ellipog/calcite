@@ -122,3 +122,23 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | The file's bytes. |
 
 Returns 0 on success.
+
+## loot_table_add
+
+Adds pools to a loot table during load. They roll after the table's own, in the plugins' load order, and are put in again each time the data packs load. No plugin code runs when the table is rolled. The server logs an addition it can't use and loads the table without it. Changes require a restart by default. With `plugin-reload-registry-policy=reconfigure`, a reload replaces this plugin's whole list, and the tables follow at the next `/reload`. Limits are 256 additions per plugin and 1024 total.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, load phase only | `registries` | `custom_registries` | version-resilient |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `table` | `str` | The table's ID, such as `minecraft:chests/simple_dungeon` or `minecraft:blocks/stone`, up to 256 bytes. |
+| `definition` | `str` | Data pack JSON up to 8192 bytes: an object with only `pools`, a nonempty list of loot pools. |
+| `flags` | `u32` | `LootAdd` flags. 0 leaves a table alone when one of the world's data packs supplies it, and `data_packs` adds to it there as well. |
+
+Returns 0 on success.

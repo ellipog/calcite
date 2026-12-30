@@ -512,3 +512,96 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | Un compuesto NBT de red de hasta 4096 bytes. El decodificador dispone de 16384 bytes de cuota. Los bytes vacíos cuentan como un compuesto vacío. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## entity_weapon
+
+Lee la pila de objetos del ataque actual. Otros tipos de entidad devuelven `bad_argument`. Una vista restringida puede devolver `unsupported` o `wrong_phase`. Si la respuesta supera 1 MiB, devuelve `budget_exceeded`. Si otro hilo se encarga de la entidad, la llamada devuelve `conflict`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Una entidad de esta región o, con `whole_world`, cualquier entidad cargada. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre con la cadena `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` o `ice_ball`) y la pila opcional `item`. `AttackWeapon.read` valida la pila.
+
+## entities_in_box_filtered
+
+Lee las mismas posiciones en el mismo orden que `entities_in_box` y conserva solo las entidades que pasan un filtro registrado. El filtro se aplica a las propias instantáneas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Límites de bloques, ambos inclusive. |
+| `filter` | [`handle:filter`](README.md#handles) | Un filtro registrado por este plugin. |
+
+Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Instantáneas que coinciden, en el orden de la consulta.
+
+## entity_active_item
+
+Lee el objeto en uso en la última actualización. La función debe tener acceso a la entidad local. Los cambios de ranura pendientes no afectan a la lectura.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un jugador, una criatura viva o un soporte para armaduras. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Está vacío si no se usa ningún objeto o si no hay una pila utilizable. En los demás casos contiene `hand` (Int, 0 para la mano principal o 1 para la secundaria), `item` (Compound), `duration` y `remaining` (Int) y, a veces, `block_delay` (Int, solo para jugadores). Los tiempos son ticks con signo. `remaining` puede ser negativo.
+
+## entity_display_update
+
+Cambia los ajustes de una entidad de visualización existente sin volver a cargar su contenido. La interpolación solo se reinicia si se indica explícitamente el retardo de inicio. Sin él, cambiar la transformación, la orientación, el brillo, los ajustes de sombra o la duración de la interpolación hace que una animación en curso dé un salto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 571 | 1.166 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+| `nbt` | `bytes` | Los ajustes en un compuesto NBT. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## entity_display_delay
+
+Lee el retardo de inicio que mantiene la entidad de visualización.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 572 | 1.166 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, en esta región. |
+
+Resultado: `i32`. El retardo en ticks, con signo.

@@ -50,7 +50,7 @@ Das Spielerinventar hat 41 Slots. Die Schnellzugriffsleiste belegt die Slots 0 b
 | `player_inventory(player)` | Das Inventar des Spielers. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Die Anzahl der Slots (41). | `stale_handle` bei einem Handle aus einem anderen Aufruf oder wenn der Spieler den Server verlassen hat. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Der Stapel im Slot als NBT oder eine leere Bytefolge bei einem leeren Slot. | `bad_argument` bei einer Slotnummer über 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Legt einen Stapel in den Slot oder leert ihn bei einer leeren Bytefolge. Benötigt `world_write`. | `bad_argument` bei einer Slotnummer über 40, wenn dem Stapel eine Zeichenkette als `id` fehlt oder Komponenten nicht zu ihren Codecs passen. `bad_layout`, wenn `item` keine gültigen NBT-Daten enthält. `conflict` nach `player_grant_items` oder `player_item_transaction` im selben Aufruf. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Legt einen Stapel in den Slot oder leert ihn bei einer leeren Bytefolge. Benötigt `world_write`. | `bad_argument` bei einer Slotnummer über 40, wenn dem Stapel eine Zeichenkette als `id` fehlt oder Komponenten nicht zu ihren Codecs passen. `bad_layout`, wenn `item` keine gültigen NBT-Daten enthält. `conflict` nach `player_drop_slot`, `player_drop_stack`, `player_grant_items` oder `player_item_transaction` im selben Aufruf. `stale_handle`, `out_of_region`. |
 
 Diese Aufrufe funktionieren auch mit anderen Inventaren. Das Inventar aus einem `"container_open"`-Handler kannst du ändern. Die Inventare aus `"inventory_click"`, `"virtual_menu"` und `"container_close"` kannst du nur lesen (Fehler `denied` bei `inventory_set`). Auf einen [virtuellen Behälter](#virtual-containers) kannst du während des Aufrufs zugreifen, der ihn geöffnet hat. Frag die jeweilige Größe mit `inventory_size` ab. Die Momentaufnahmen für `reserved_loot` sind schreibgeschützt.
 
@@ -128,6 +128,26 @@ Ab API 1.142 liefert `components(ctx)` ([`item_defaults`](api/inventory.md#item_
 Binde einen einzelnen Stapel mit `edit.bind_to(ctx, owner)` an die UUID des Spielers. Lies die Bindung mit `edit.bound_to(ctx)` oder entferne sie mit `edit.unbind(ctx)`. Speichere den geänderten Stapel. Die UUID ist in `minecraft:custom_data` unter `calcite:soulbound` sichtbar. Ältere Server ohne diese Funktion behandeln sie als gewöhnliche Daten.
 
 Der Besitzer kann den Gegenstand verschieben und anlegen, aber weder wegwerfen noch in eine Truhe legen. Ein gebundener Block lässt sich nicht platzieren. Ein gebundenes Boot, eine Lore, ein Rüstungsständer oder ein Gemälde schon, und beim Abbauen wird daraus ein gewöhnlicher Gegenstand. Er bleibt beim Tod erhalten, auch mit dem Fluch des Verschwindens. Die Einschränkung gilt auch für Bündel und Kisten, die ihn enthalten. Trichter können ihn nicht bewegen. Verbrauch und Verschleiß bleiben möglich. Operatoren und Plugins mit Schreibzugriff können ihn weiterhin ersetzen oder entfernen.
+
+### Tooltips und Modelldaten {#tooltips-and-model-data}
+
+Dieses Beispiel blendet die Verzauberungen im Tooltip aus und ersetzt `strings` durch eine Liste, die nur `reward` enthält. Damit sich das Aussehen des Gegenstands ändert, muss das Ressourcenpaket diesen Wert verwenden. `mark_reward` gibt einen separaten Stapel zurück und lässt das Inventar unverändert.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Rufe `item.current_tooltip(ctx)` auf und prüfe mit `.hides(name)` am Ergebnis, ob eine Komponente in der Liste der ausgeblendeten Komponenten steht. Die Einstellung `hide_tooltip` spielt dabei keine Rolle. Dieselbe Komponente darf nicht zugleich in `hide` und `show` stehen, auch nicht unter verschiedenen Namen wie `enchantments` und `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` liest die wirksamen Modelldaten. Nur die angegebenen Listen werden ersetzt. Mit `[]` leerst du einen Kanal. In allen anderen Kanälen bleiben Werte und Reihenfolge erhalten. Gib neue Farben als 24-Bit-RGB-Werte an. Ändert sich kein Wert, bleiben fehlende, entfernte oder geerbte Komponenten in ihrem bisherigen Zustand.
 
 ### Individuelle Gegenstandsbeschreibungen {#lore-per-viewer}
 
@@ -312,6 +332,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## Das aktuelle Menü {#the-current-menu}
+
+Bei einem Regions- oder Serveraufruf mit Inventarzugriff liest `current_menu` die übernommenen oberen Plätze in `slots` und den Stapel am Mauszeiger in `carried`. Leere Plätze behalten ihre Position. Ist kein Behälter geöffnet, enthält `inventory` das Herstellungsergebnis auf Platz 0 und die Zutaten auf den Plätzen 1 bis 4. Mit `item` bearbeitest du eine unabhängige Kopie. Ausstehende Änderungen erscheinen nach der Übernahme. Das SDK ruft `player_menu_view` pro Momentaufnahme einmal auf.
+
+`menu` enthält die Menü-ID. Beim Inventar eines Reittiers ist es `mount`, beim eigenen Handwerksfeld des Spielers `inventory`. Beim Werker enthält `slots` nur die neun Eingabefelder. Das Ergebnis fehlt.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` listet die Rezepte der Steinsäge oder die Muster des Webstuhls in der Reihenfolge der Schaltflächen auf. Ohne passenden Eintrag liefert `choice` den Wert `none`. Beim Handel ist `hint` die angeforderte Zeile und `active` das zur Zahlung passende Angebot oder -1. `Furnace` gibt die verbleibende Brenndauer und die verstrichene Garzeit an. `Brewing` liefert Restzeit und Brennstoff. Prüfe vor dem Teilen den jeweiligen Gesamtwert.
+
+`MenuDetails.Plain` liefert keine zusätzlichen Daten. Das betrifft die Kosten am Zaubertisch und am Amboss, die Seite am Lesepult, die Einstellungen des Leuchtfeuers und die gesperrten Plätze im Werker. Spätere Versionen können weitere Fälle hinzufügen. `Brewing` liefert `ticks_left`, `total_ticks`, `fuel` und `total_fuel`. Ein Händler kann bis zu 4.096 Angebote haben, sofern die Antwort in 1 MiB passt. Die engeren Grenzen des Handelsanbieters für Kosten, Nutzungen und Erfahrung gelten hier nicht.
+
+Der Client kann `window` wiederverwenden und `state` kann überlaufen. Verwende `same_opening` innerhalb eines Serverlaufs. Wurde das Menü ersetzt, schlägt `refresh` mit `conflict` fehl. Nur die zuständige Plugin-Instanz erhält über `Tracked` die Ansichts-ID und die Bearbeitungsrevision. Nicht verfolgte Ansichten und Bildschirme aus Live-Instanzen sind nicht verfügbar.
+
+Versuche es bei `wrong_phase` in einem späteren Regionsaufruf erneut. Das kann während des Zugs einer Kreatur passieren, während der Server einen Klick oder ein Rezept verarbeitet oder solange die Entitäten des Menüs nicht verfügbar sind. Dienste, Anbieter und `mob_ai` können auch eigene verfolgte Ansichten nicht auslesen. Erhält ein geöffneter Behälter eine `LootTable`, liefert der Aufruf `conflict`.
 
 ## Virtuelle Behälter {#virtual-containers}
 
@@ -513,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` nennt die Fehlmengen in der Reihenfolge der Kosten und überspringt die Belohnungen. `StorageQuote.Overflow` nennt die Restmengen in der Reihenfolge der Belohnungen. Beide behalten Nullen bei. `StorageQuote.Fits` umfasst frühere Änderungen und enthält `none`, wenn sich insgesamt nichts ändert.
 
 Die Prüfung lässt den Plan unverändert und reserviert nichts. Prüfe die Größe der Anfrage mit `build`. Sende sie für denselben Spieler und kontrolliere später `player_item_sequence`. Der Tausch kann noch scheitern, wenn sich ein Platz geändert hat oder eine Belohnung an jemand anderen gebunden ist.
+
+## Gegenstände per Befehl werfen {#dropping-items-from-a-command}
+
+Mit `world_write` kann ein gewöhnlicher Spielerbefehl einen einzelnen Wurf für den Spieler vormerken, der ihn ausführt. `drop_selected` verwendet `player_drop_slot` für den ausgewählten Slot der Schnellzugriffsleiste (0 bis 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Für andere Slots gibt es `drop_slot` und `drop_equipment`. Die Slots 9 bis 35 bilden das übrige Inventar, 36 bis 39 stehen für Füße, Beine, Brust und Kopf und 40 für die Nebenhand. `drop_stack` wirft über `player_drop_stack` einen vom Plugin bereitgestellten Stapel, ohne etwas aus dem Inventar zu entnehmen. Gebundene Gegenstände und Kisten, die solche Gegenstände enthalten, lassen sich nicht werfen.
+
+Ein erfolgreicher Aufruf merkt den Wurf nur vor. Schlägt der Befehl fehl, antwortet er mit einer Fehlermeldung oder ist er unbekannt, verfällt die Anfrage. Sowohl `item_drop` als auch `entity_spawn` müssen den Wurf zulassen. Bei einer Ablehnung oder einer Änderung am Quellslot wird für den Wurf nichts entnommen. Das gilt auch, wenn sich seit dem Aufruf Position, Welt, Spielmodus oder ausgewählter Slot des Spielers geändert haben oder ein Menü geöffnet oder geschlossen wurde, selbst durch denselben Befehl. Wird der Wurf abgelehnt, sieht der Spieler, dass der Befehl fehlgeschlagen ist, und keine seiner Antworten. Die übrigen Änderungen des Befehls bleiben bestehen. Eine Änderung der vorgesehenen Anzahl wirkt sich nur darauf aus, wie viele Gegenstände in der Welt erscheinen.
+
+Abonniere `player_drop_result` in der Region mit `events` und `world_write`. Mit `DropResult.read(e)` liest du `.reason`, `.slot`, `.removed`, `.emitted` und `.entity`. Wähle für `request` eine positive Zahl, um das Ergebnis zuzuordnen. Wird das Plugin neu geladen oder endet die Sitzung des Spielers, kann das Ergebnis ausbleiben. Auch bei erschöpftem Ereignisbudget kann der Server die Meldung auslassen. Ein erneuter Versuch mit derselben Zahl kann einen zweiten Wurf auslösen.
 
 ## Ein komplettes Kit vergeben {#giving-a-whole-kit}
 

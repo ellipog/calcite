@@ -1372,7 +1372,7 @@ Utløses én gang per spillerprosjektil som verden godtar, også kastede trefork
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som brukes. |
 | `item` | `item` | nei | Hele stabelen i hånden før bruk, inkludert alle ladde prosjektiler. |
 | `ammo` | `item` | nei | Nøyaktig den pilen eller raketten som våpenet avfyrte. Utelates uten egen ammunisjon. Valgfritt. |
-| `projectile` | [`handle:entity`](README.md#handles) | nei | Det godtatte prosjektilet. Bruk dette håndtaket til å kjenne det igjen i `projectile_hit`. |
+| `projectile` | [`handle:entity`](README.md#handles) | nei | Det godtatte prosjektilet. Bruk dette handlet til å kjenne det igjen i `projectile_hit`. |
 | `shot` | `i64` | nei | Et positivt skuddnummer på denne forbindelsen til spilleren. Alle prosjektilene i én salve har samme nummer. |
 | `index` | `i32` | nei | Plassen i salven regnet fra 0, alltid 0 ved enkeltskudd. Det blir hull i rekken ved avbrutte, avviste eller utelatte prosjektiler. |
 
@@ -1887,3 +1887,101 @@ En `/place structure`-kommando fullførte plasseringen i alle chunkene uten feil
 | `min` | `block_pos` | nei | De minste koordinatene til delene etter plasseringen, grensene medregnet. |
 | `max` | `block_pos` | nei | De største koordinatene til delene etter plasseringen, grensene medregnet. |
 | `piece_count` | `i32` | nei | Antall deler i den endelige strukturstarten. |
+
+## plugin_broadcast
+
+En systemmelding fra et programtillegg er klar ved barrieren. Krever `broadcast_filter`. Ved avbrudd mottar verken spillerne eller konsollen meldingen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nei | ID-en til tillegget som sendte kunngjøringen. Tillegget mottar også sine egne kunngjøringer. |
+| `message` | `text` | ja | Tekstkomponenten som skal sendes. |
+| `permission` | `str` | nei | Den opprinnelige rettighetsnoden, eller en tom streng for alle. |
+| `players` | [`list:handle:player`](README.md#handles) | nei | Tilkoblede spillere med rettigheten, i rekkefølgen de ble med. Ingen behandler kan legge til spillere. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hopp over disse spillerne. Den nye listen erstatter tidligere unntak. Ukjente og gjentatte handles har ingen virkning. Valgfritt. |
+| `console` | `bool` | ja | Om konsollen skal få en kopi. Starter som sann. |
+
+## service_change
+
+En annen plugin begynte eller sluttet å eksportere en tjeneste. Krever `events` og `messaging`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nei | `services` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nei | ID-en til pluginen som eksporterer tjenesten. |
+| `name` | `str` | nei | Tjenestens offentlige navn uten prefikset `live:`. |
+| `version` | `str` | nei | Den eksporterte versjonen uten byggmetadata. |
+| `reason` | `str` | nei | `export` legger til en registrering. Varslene `reload`, `unload`, `faults` og `budget` fjerner en registrering. |
+
+## terrain_result
+
+Sender resultatene til plugininstansen som ba om dem. Hver rad beskriver en tidligere sjekk. Sjekk chunken på nytt før bruk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `request` | `i64` | nei | Det positive nummeret `terrain_request_batch` returnerer. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen det ble spurt om. Handlet kan ha utløpt. |
+| `chunks` | `nbt` | nei | I samme rekkefølge som i forespørselen, med duplikater. Hver sammensatte tagg inneholder chunkkoordinatene `x` og `z`, serverens `tick` og en `status` som er `ready`, `expired` eller `closed`. `tick` er tidspunktet for sjekken slik `server_tick` oppgir det. Senere versjoner kan legge til flere statuser. |
+
+## player_profile_result
+
+Resultat til instansen av pluginen som spurte. Krever `net_http`. Leveringen stopper når pluginen lastes på nytt eller deaktiveres. Pågående tjenestekall beholder plassen til serveren har hentet svarene.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `request` | `i64` | nei | Det positive nummeret som oppslaget ga tilbake. Hvis en kommando svarer med en feil, forkaster serveren oppslagene kommandoen la i kø. |
+| `cached` | `bool` | nei | Treff i det delte mellomlageret for profiler, som har begrenset plass. Lagrede negative svar teller også. |
+| `status` | `i32` | nei | `ok` ved treff, `not_found` hvis ingen konto passer eller et oppslag bare i mellomlageret ikke finner noe, `io_error` hvis kontotjenestene sviktet eller har pause etter feil, `budget_exceeded` hvis profilen er for stor. |
+| `profile` | `nbt` | nei | UUID, navn og egenskaper med eventuelle signaturer. Serveren kan gruppere egenskapene etter navn når den lager hendelsen. Valgfritt. |
+
+## portal_exit
+
+Utløses én gang for entiteten som går gjennom portalen når landingsstedet og hastigheten er kjent, etter `portal_use` og eventuelle endringer i `player_teleport`. Filteret velger denne entiteten. Reisen kan fortsatt mislykkes. Du trenger `world_write` for å angi eller fjerne `velocity`. Hendelsen kan ikke avbrytes. Avbryt `portal_use` for å stoppe en reise.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten som reiser, i verdenen den drar fra. Alt annet enn spillere leser du med `entity_snapshot`. NBT-en kan ikke leses her, og på vei til en annen verden gir de andre kallene `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
+| `to` | [`handle:world`](README.md#handles) | nei | Målverdenen etter eventuelle endringer. |
+| `portal` | `str` | nei | Den opprinnelige ruten, `nether`, `end` eller `gateway`. |
+| `destination` | `vec3` | nei | De endelige koordinatene for landingen i `to`. |
+| `before` | `vec3` | nei | Bevegelsen som brukes i beregningen. For en spiller er det den siste bevegelsen serveren kjenner til. Et kjøretøy kan bruke førerens bevegelse. Den kan avvike fra den lagrede hastigheten. |
+| `proposed` | `vec3` | nei | Den vanlige absolutte hastigheten etter en eventuell dreining eller nullstilling, i blokker per tick. Den kan være utenfor det `velocity` godtar. |
+| `velocity` | `vec3` | ja | Absolutt hastighet for denne reisen. Feltet mangler i utgangspunktet. Hver komponent må være endelig og ligge mellom -10 og 10 blokker per tick, med begge grensene inkludert. Selv verdien i `proposed` gir absolutt hastighet når du angir den. Fjern feltet for å beholde de vanlige relative flaggene. Valgfritt. |
+
+## player_drop_result
+
+Resultatet av kastet som ble lagt i kø. Krever `world_write`. Bare plugininstansen som ba om kastet, får resultatet, og bare mens både den og spillerens økt fortsatt er aktive. Mislykkes kommandoen, forkastes forespørselen.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som kjørte kommandoen. |
+| `request` | `i64` | nei | Tallet som ble sendt med kallet. |
+| `slot` | `i32` | nei | Plassen gjenstandene kom fra, eller -1 hvis pluginen oppga stabelen. |
+| `removed` | `i32` | nei | Antallet som ble tatt ut av inventaret. Null hvis kastet ble avvist eller pluginen oppga stabelen. |
+| `emitted` | `i32` | nei | Antallet som dukket opp i verden etter eventuelle endringer. Null hvis kastet ble avvist. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Den nye gjenstandsentiteten, bare hvis kastet lyktes. Valgfritt. |
+| `reason` | `str` | nei | `dropped` hvis kastet lyktes, `denied` hvis det ble avvist, eller `changed` hvis forutsetningene ikke lenger var oppfylt. |

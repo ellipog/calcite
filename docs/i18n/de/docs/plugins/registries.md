@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Aufrufe {#calls}
 
-Diese Aufrufe sind nur in der globalen Instanz während des Ladens verfügbar. Für `recipe_register` gibt es einen [eigenen Abschnitt](#recipes).
+Diese Aufrufe sind nur in der globalen Instanz während des Ladens verfügbar. Für `recipe_register` und `loot_table_add` gibt es eigene Abschnitte: [Rezepte](#recipes) und [Beutetabellen](#loot-tables).
 
 | Aufruf | Wirkung | Mögliche Fehler |
 | --- | --- | --- |
@@ -157,6 +157,10 @@ Ein `radius` von 16 reicht für jeden Empfänger im Spiel. Ein Sculk-Sensor hör
 
 Ältere API-Versionen und Definitionen ohne `notification` reservieren nur den Namen. Das Lesen der Einstellungen liefert `unsupported`, das Senden des Ereignisses `not_found`.
 
+## Effekte und Tränke {#effects-and-potions}
+
+`calcite.status_effects` ist in jedem Kontext verfügbar. `EffectType.read(ctx, speed, 1)` (`effect_info`) liefert die Farbe und die Kategorie von Schnelligkeit II. Die Liste `modifiers` zeigt, um wie viel sich die Bewegungsgeschwindigkeit ändert. `potion_effects(ctx, potion, 0.5f32)` liefert eine `List<ItemEffect>` mit halbierter Dauer, abgerundet auf ganze Ticks, mindestens einen. Mit `effect(ctx, dose)` erhältst du die Definition des Effekts in der Stärke dieser Dosis. Die Aufrufe verwenden Registry-Handles. Sie wenden keine Effekte an und lassen eigene Effekte der Flasche aus.
+
 ## Tag-Dateien {#tag-files}
 
 Mit `calcite.tag_files` schreibst du ein Tag in ein Datenpaket. Speichere die JSON-Daten aus `tools_file` unter dem zurückgegebenen Pfad `data/garden/tags/item/tools.json`. Gib `TagEntry.id` ohne vorangestelltes `#` an. Mit `tag: true` bindest du ein anderes Tag derselben Registry ein. Mit `required: false` werden fehlende Verweise übersprungen.
@@ -229,7 +233,7 @@ Um eine Liste mit [`dialog_show`](virtual-objects.md#pause-screen-dialogs) anzuz
 | `REGISTRY_SOUND_EVENT` | `range` ist die feste Hörweite. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` sowie `fallback` als Vanilla-Argumenttyp (Standardwert `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category` ist `beneficial`, `harmful` oder `neutral`. `color` verwendet das Format `0xRRGGBB`. Hinzu kommt `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category` ist `beneficial`, `harmful` oder `neutral`. `color` verwendet das Format `0xRRGGBB`. Hinzu kommt `instant`. `modifiers` listet auf, was er ändert, solange er anhält, jeweils mit `attribute`, einem Vanilla-Attribut, das nur einmal vorkommen darf, `amount` als Wert je Stufe und `operation`: `add_value` (Standard), `add_multiplied_base` oder `add_multiplied_total`. Alles andere, was er bewirkt, übernimmt das Plugin. Spieler und Mobs behalten ihn beim Speichern, und `/effect` vergibt ihn über seine ID. Ein Client erfährt nur davon, wenn eine Neuzuordnung ihn enthält. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` benennt die Grafik im Atlas `map_decorations` des Clients (standardmäßig die eigene ID). `show_on_item_frame` bestimmt die Sichtbarkeit auf Karten in Rahmen (standardmäßig aus). `track_count` bestimmt, ob die Markierung zum Limit von 256 Dekorationen zählt, ab dem die Karte keine weiteren Banner annimmt (standardmäßig aus). Mit [`live_map_mark`](live-instance.md#marks-on-maps) setzt du solche Markierungen auf Karten. Clients, die den Typ nicht kennen, erhalten sie nicht. |
 
 Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Biome und Schadensarten behalten die übergebene Definition bei. Der Host prüft [Verzauberungen](#enchantments) mit demselben Codec wie ein Datenpaket.
@@ -641,11 +645,84 @@ Verwende `GridIngredient` und `IngredientPart` aus `calcite.ingredients` für ei
 
 Mit `Json` aus `std.json` verlangt `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` ein Buch mit dem Namen Notes. Weitere Prüfungen sind `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` und `PotionDurationScale`. Gib jede höchstens einmal an. Der wirksame Wert jeder genannten Komponente muss übereinstimmen, einschließlich der Standardwerte. Zusätzliche Komponenten sind erlaubt. `recipe_register` prüft das vollständige Rezept.
 
+`calcite.recipes` bietet vier optionale Hilfstypen. Bei jedem liefert `.json()` einen `Json`-Wert. Rufe `.register(ctx)` beim Laden auf, um das Rezept über `recipe_register` zu registrieren.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` verwendet einen `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` oder `Campfire`). Setze `ticks` auf 1 bis 32.767 und `experience` auf 0 bis 32.767. Beim Lagerfeuer muss der Erfahrungswert null sein.
+
+Verwende `CraftingRecipe` mit `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` oder `Transmute(input, material, count)`. Bei geformten und ungeformten Rezepten kann `GridIngredient` ein Gegenstands-Tag oder Komponenten prüfen.
+
+Verwende `StonecuttingRecipe` für die Steinsäge. `SmithingRecipe` nimmt `SmithingResult.Transform(RecipeResult)` oder `SmithingResult.Trim(pattern)` an. Für Rüstungsbesätze brauchst du alle drei Zutatengruppen, `template`, `base` und `addition`. Beim Garen, Steinsägen, Schmieden und Umwandeln muss jede Zutatenliste mindestens einen normalen Gegenstandsnamen aus Minecraft enthalten. Tags sind hier unzulässig.
+
+`RecipeResult` enthält `item`, `count` und optional `components` mit Werten vom Typ `IngredientPart`. Der Server prüft weiterhin Registereinträge, Eigentümerschaft, Stapelgrenzen, Muster und Größe des Rezepts. Bei `Transmute` ist `count` die Anzahl der Materialfelder, 1 bis 8. Das Ergebnis braucht die Anzahl 1 und keine Komponenten, und Eingabe, Material und Ergebnis dürfen keinen Gegenstand gemeinsam haben. Auch `SmithingResult.Transform` braucht die Anzahl 1. Eine Liste darf denselben Gegenstand nicht zweimal nennen.
+
 Ein gleichnamiges Datenpaketrezept hat Vorrang. Standardmäßig muss das Plugin beim Neuladen dieselben Rezepte anmelden.
 
 Mit `plugin-reload-registry-policy=reconfigure` gibst du in `on_load` die vollständige Liste an. Behalte den Namen bei, um ein Rezept zu ändern, wähle für ein neues Rezept einen neuen Namen oder lass ein Rezept weg, um es zu entfernen. Bei erfolgreichem Neuladen bleibt die Reihenfolge der Plugins erhalten. Der Server aktualisiert die Rezeptbücher und die Vorschau in geöffneten Herstellungsfenstern. Lehnt er das Neuladen ab, gelten die bisherigen Rezepte weiter.
 
 Der Aufruf liefert `bad_argument` bei einer unlesbaren oder über 8.192 Byte großen Definition sowie bei einem Namen mit mehr als 256 Byte oder einem fremden Namensraum. Ein bereits vergebener Name führt zu `conflict`. Bei mehr als 256 Rezepten für ein Plugin oder insgesamt mehr als 1.024 Rezepten folgt `budget_exceeded`. Nach dem Laden erhältst du `wrong_phase`.
+
+## Beutetabellen {#loot-tables}
+
+`loot_table_add(table, definition, flags)` fügt einer Beutetabelle beim Laden des Plugins Pools hinzu. Die Tabelle kann aus Vanilla, einem Datenpaket oder dem Plugin selbst stammen. Der Aufruf benötigt `registries` und API 1.157.
+
+`definition` ist JSON-Text, der nur `pools` enthält, geschrieben wie in der Tabelle eines Datenpakets. Die Pools werden nach denen der Tabelle ausgewertet, in der Ladereihenfolge der Plugins. Der Server fügt sie beim Laden der Datenpakete ein, also beim Start und bei jedem `/reload`. Beim Auswerten der Tabelle läuft daher kein Plugin-Code.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+Mit `flags` 0 bleibt eine Tabelle aus einem Datenpaket der Welt so, wie das Paket sie vorgibt. Übergib `LOOT_ADD_DATA_PACKS`, um die Pools auch dort hinzuzufügen.
+
+Kann der Server eine Ergänzung nicht verwenden, lässt er sie weg und protokolliert den Grund mit dem Namen des Plugins: Die Tabelle fehlt, die Pools sind nicht lesbar oder sie verweisen auf etwas, das es nicht gibt. Würden die Pools eines Plugins das Laden der Datenpakete verhindern, etwa durch eine Tabelle, die sich selbst enthält, entfallen alle Ergänzungen dieses Plugins.
+
+Standardmäßig muss das Plugin beim Neuladen dieselben Ergänzungen in derselben Reihenfolge anmelden. Mit `plugin-reload-registry-policy=reconfigure` ersetzt die neue Liste die alte, und die Tabellen ändern sich beim nächsten `/reload`.
+
+Ein Server mit Ergänzungen nutzt den Startcache nicht und startet deshalb langsamer. Eine lange Kette von Tabellen, die jeweils die nächste mehrfach nennen, kann das Laden stark verlangsamen. Pools, mit denen die Tabelle über 512 Ebenen tief würde, werden ausgelassen. Nach dem nächsten `/reload` sind die Pools eines deaktivierten Plugins weg.
+
+Der Aufruf liefert `bad_argument`, wenn die Tabelle keine ID oder über 256 Byte lang ist, wenn die Definition über 8192 Byte groß ist oder etwas anderes als eine nicht leere Liste `pools` enthält, und bei anderen Flags. Bei mehr als 256 Ergänzungen für ein Plugin oder insgesamt mehr als 1024 folgt `budget_exceeded`. Nach dem Laden erhältst du `wrong_phase`.
 
 ## Instrumente und Jukebox-Titel {#instruments-and-jukebox-songs}
 

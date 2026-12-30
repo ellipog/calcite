@@ -445,7 +445,7 @@ Rutes nå: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, 
 
 Registrer `spawning` for en mobkategori med navnerom, som `minecraft:monster` for `natural`, eller for `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` for `special`. Begge operasjonene returnerer en binær NBT-liste (en tom liste hindrer spawning) eller byten `0` for vanilla. Bruk `provider_claim_ops` for å aktivere `caps` for en kategori og overstyre den globale, regionale eller lokale grensen. Registrer `minecraft:spawner` eller `minecraft:trial_spawner` for å delegere, hoppe over eller erstatte SpawnData for en syklus eller et forsøk som står for tur. Spawning under generering av chunker rutes ikke.
 
-Registrer `minecraft:spawner_minecart` separat for `spawner_minecart` (operasjon 6, API 1.126). Serveren spør én gang før de `SpawnCount` forsøkene i hver syklus som står for tur. Bruk `cart` til å skille vognene under kallet, selv når de står i samme blokk. Håndtaket gir ingen tilgang til entiteten. Ikke lagre det. `world` angir dimensjonen og `pos` blokken vognen er i. Returner byte `0` for å bruke `spawn_data`, byte `1` for å hoppe over alle forsøkene uten å starte ventetiden på nytt, eller en ny SpawnData-compound for denne syklusen. Ved ugyldig svar, ukjent entitetstype eller spillertype brukes de opprinnelige dataene.
+Registrer `minecraft:spawner_minecart` separat for `spawner_minecart` (operasjon 6, API 1.126). Serveren spør én gang før de `SpawnCount` forsøkene i hver syklus som står for tur. Bruk `cart` til å skille vognene under kallet, selv når de står i samme blokk. Handlet gir ingen tilgang til entiteten. Ikke lagre det. `world` angir dimensjonen og `pos` blokken vognen er i. Returner byte `0` for å bruke `spawn_data`, byte `1` for å hoppe over alle forsøkene uten å starte ventetiden på nytt, eller en ny SpawnData-compound for denne syklusen. Ved ugyldig svar, ukjent entitetstype eller spillertype brukes de opprinnelige dataene.
 
 Registrer `minecraft:raid` for `raid_wave`. Serveren kaller operasjonen én gang etter at den har valgt blokken for bølgen, men før den trekker hvilke mobs som blir med. Delegering returnerer markøren for vanilla uten å returnere mobene som trekkes. Hvis du hopper over bølgen, går telleren fram én bølge og den vanlige nedtellingen fortsetter. Serveren kontrollerer hele erstatningen mot grensene i vanilla for hver type, vanskelighetsgrad, bølge og bonusstatus. Kontrollen inkluderer de vanlige rytterne som serveren legger til og setter på ridedyr. Posisjonene holder seg innenfor den valgte blokken i samme høyde som i vanilla. Hosten styrer fortsatt tilstanden til raidet, bossbaren, varsler, kapteiner, sporing av angripere og telling av bølger.
 
@@ -490,6 +490,8 @@ Den spør ikke om disse trekningene:
 - En tabell som er skrevet direkte på stedet, og itemet en vault viser fram.
 - Det en [live-instans](live-instance.md) trekker eller dreper i sine egne kall.
 
+Bruk [`loot_table_add`](registries.md#loot-tables) for å legge puljer til en tabell, også disse.
+
 Registrering av en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` gir feilen `unsupported`, bortsett fra vault-belønningene `minecraft:chests/trial_chambers/reward` og `minecraft:chests/trial_chambers/reward_ominous`. Serveren kan ikke vite hvor en datapack trekker fra sine egne tabeller, så en registrering for en av dem lastes inn selv om serveren aldri spør om den.
 
 ## Handel {#trades}
@@ -517,6 +519,30 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` gir uavhengige kopier i den rekkefølgen tilbudene ble trukket. Hver `TradeItem` har et antall fra 1 til 99. Komponentene som er oppgitt for betalingen, må stemme nøyaktig. Bare i resultatet kan du fjerne en komponent med en tom sammensatt tagg under en nøkkel som begynner med `!`. `write_offers` kontrollerer de lagrede tallene og begrenser både kodet størrelse og beregnet minnebruk til 1 MiB hver. Serveren kontrollerer navnene på gjenstander og komponenter og beregner prisen for kunden.
+
+Her betaler kunden fire smaragder for et kompass med eget navn og fortryllelsesglans.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+Betalingen må samsvare med hver komponent du har angitt uttrykkelig, selv om verdien er den samme som gjenstandens standardverdi. Bruk `reset` for å utelate komponenten fra prisen. Bruk `item.edit(ctx)` for å få betalingen eller resultatet tilbake som en `ItemEdit`. Det feiler for en kostnad med et antall over stabelgrensen. En kostnad kan ikke fjerne komponenter. Etter `remove_data` må du også kalle `reset("custom_data")`. Konverteringene avviser `calcite:inactive_enchantments` på rotnivå og ekstra felt i de lagrede dataene.
+
+`TradeCosts.new()` starter med en tom liste. `offer.costs()` henter kostnadene fra et tilbud. `add` legger til en kostnad til slutt, og `replace` erstatter listen. `items()` gir en kopi i samme rekkefølge. `remove(0)` tar ut den første kostnaden og gir den tilbake. `costs.offer(sell)` og `offer.with_costs(costs)` krever én eller to kostnader.
+
+`offer.adjust_item(ctx, item)` kopierer en gyldig stabel og endrer bare antallet ut fra de lagrede vilkårene i tilbudet og grensen for den stabelen. Lager og kundedata forblir uendret. Kallet bruker `trade_price` fra API 1.140.
 
 Bruk `offer.adjusted_buy(ctx)` for den første kostnaden med den lagrede justeringen eller `offer.villager_buy(ctx, 10, some(0))` for en kunde med omdømme 10 og Landsbyens helt I. Utelat siste argument uten effekt. Begge gir en kopi som tar hensyn til etterspørselen og stabelgrensen. De endrer ikke den andre kostnaden, sjekker ikke lageret og åpner ingen meny. Begge kaller `trade_price` med ett tilbud.
 

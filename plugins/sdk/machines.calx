@@ -1,0 +1,268 @@
+/// Detached readings from a saved block entity. Reading never opens a menu.
+module machines
+
+import block_data.{BlockCtx}
+import calcite.{AbiError, BlockPos, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, World}
+import kit.{one_tag}
+import std.nbt.{Tag}
+
+pub enum FurnaceKind {
+    Furnace
+    BlastFurnace
+    Smoker
+}
+
+/// Fuel time remaining and cooking time spent, in ticks. A total can be zero.
+pub struct FurnaceProgress {
+    pub burn_left: i32
+    pub burn_total: i32
+    pub cook_elapsed: i32
+    pub cook_total: i32
+}
+
+pub struct FurnaceState {
+    pub kind: FurnaceKind
+    pub progress: FurnaceProgress
+    /// The speed of the current fuel. A new fuel can change it.
+    pub fuel_speed: f32
+    /// Counts by recipe ID. Taking the result can award the recipes and clear these.
+    pub recipes_used: LinkedMap<String, i32>
+}
+
+pub struct HopperState {
+    /// A positive value delays transfer. A new hopper can still have -1.
+    pub cooldown: i32
+}
+
+pub struct CrafterState {
+    /// How long the crafting animation has left, in ticks.
+    pub ticks_left: i32
+    pub triggered: bool
+    /// Nine saved switches in row order, starting at the top left.
+    pub disabled: [bool; 9]
+}
+
+pub struct JukeboxState {
+    /// The item ID of the record, even when the song has stopped.
+    pub record_id: String?
+    /// Saved ticks since the song started. Zero is distinct from no timer.
+    pub elapsed: i64?
+    /// The last saved playlist position, or -1 if absent.
+    pub playlist_position: i32
+}
+
+pub struct HiveOccupant {
+    pub entity_id: String
+    pub ticks: i32
+    /// Leaving also depends on the conditions outside the hive.
+    pub minimum_ticks: i32
+}
+
+pub struct HiveState {
+    /// All saved occupants of the hive or nest, in their stored order.
+    pub occupants: List<HiveOccupant>
+    pub flower: BlockPos?
+}
+
+/// Later versions may add more kinds of block entity.
+pub enum Machine {
+    Furnace(FurnaceState)
+    Hopper(HopperState)
+    Crafter(CrafterState)
+    Jukebox(JukeboxState)
+    Hive(HiveState)
+}
+
+impl Machine {
+    /// One read in this region, or on the server with whole_world.
+    pub fn read<C: BlockCtx>(ctx: C, world: World, pos: BlockPos) -> Machine ! AbiError {
+        return try Machine.decode(try ctx.blocks_ctx().block_entity_nbt_read(world, pos))
+    }
+
+    /// Decode one saved compound. Ignore unrelated fields and leave the world alone.
+    pub fn decode(bytes: List<u8>) -> Machine ! AbiError {
+        if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+        let Tag.Compound(data) = try one_tag(bytes) else fail malformed()
+        let Tag.String(id) = data.find("id") else fail malformed()
+        return match id {
+            "minecraft:furnace" => Machine.Furnace(try furnace(data, FurnaceKind.Furnace)),
+            "minecraft:blast_furnace" => Machine.Furnace(try furnace(data, FurnaceKind.BlastFurnace)),
+            "minecraft:smoker" => Machine.Furnace(try furnace(data, FurnaceKind.Smoker)),
+            "minecraft:hopper" => Machine.Hopper(HopperState { cooldown: try counter(data, "TransferCooldown", -1) }),
+            "minecraft:crafter" => Machine.Crafter(try crafter(data)),
+            "minecraft:jukebox" => Machine.Jukebox(try jukebox(data)),
+            "minecraft:beehive" => Machine.Hive(try hive(data)),
+            _ => fail AbiError { code: STATUS_BAD_ARGUMENT },
+        }
+    }
+}
+
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+// The timer codec rounds down. Recipe counts and the two hive counters
+// use number conversion instead, which truncates toward zero.
+fn integer(value: Tag, round_down: bool) -> i32 ! AbiError {
+    return match value {
+        Tag.Byte(n) => i32(n),
+        Tag.Short(n) => i32(n),
+        Tag.Int(n) => n,
+        Tag.Long(n) => i32.wrap(n),
+        Tag.Float(n) => i32.saturate(if round_down { f64(n).floor() } else { f64(n) }),
+        Tag.Double(n) => i32.saturate(if round_down { n.floor() } else { n }),
+        _ => fail malformed(),
+    }
+}
+
+fn counter(data: LinkedMap<String, Tag>, key: str, fallback: i32) -> i32 ! AbiError {
+    let value = data.find(String(key)) else return fallback
+    return try integer(value, true)
+}
+
+// A saved ID can name a recipe that is no longer in the world's packs.
+// Keep the name without resolving it against the current registry.
+fn saved_id(name: String) -> String ! AbiError {
+    let colon = name.find(":")
+    if name.starts_with("..:") { fail malformed() }
+    for i in 0..name.len() {
+        if some(i) == colon { continue }
+        let c = name.byte_at(i)
+        if (c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'_' or c == b'-' or c == b'.' { continue }
+        if c == b'/' and (colon == none or i > colon!) { continue }
+        fail malformed()
+    }
+    if let at = colon {
+        if at == 0 { return "minecraft{name}" }
+        return name.copy()
+    }
+    return "minecraft:{name}"
+}
+
+fn furnace(data: LinkedMap<String, Tag>, kind: FurnaceKind) -> FurnaceState ! AbiError {
+    let progress = FurnaceProgress {
+        burn_left: try counter(data, "lit_time_remaining", 0),
+        burn_total: try counter(data, "lit_total_time", 0),
+        cook_elapsed: try counter(data, "cooking_time_spent", 0),
+        cook_total: try counter(data, "cooking_total_time", 0),
+    }
+    var speed = 1.0f32
+    if let value = data.find("speed_multiplier") {
+        speed = match value {
+            Tag.Byte(n) => f32(n),
+            Tag.Short(n) => f32(n),
+            Tag.Int(n) => f32.nearest(n),
+            Tag.Long(n) => f32.nearest(n),
+            Tag.Float(n) => n,
+            Tag.Double(n) => f32.nearest(n),
+            _ => fail malformed(),
+        }
+        if not speed.is_finite() { fail malformed() }
+    }
+    var used = LinkedMap<String, i32>()
+    if let field = data.find("RecipesUsed") {
+        let Tag.Compound(entries) = field else fail malformed()
+        for (key, value) in entries {
+            let id = try saved_id(key)
+            if used.contains(id) { fail malformed() }
+            used.insert(id, try integer(value, false))
+        }
+    }
+    return FurnaceState { kind, progress, fuel_speed: speed, recipes_used: used }
+}
+
+fn crafter(data: LinkedMap<String, Tag>) -> CrafterState ! AbiError {
+    var disabled: [bool; 9] = [false; 9]
+    if let field = data.find("disabled_slots") {
+        let Tag.IntArray(indices) = field else fail malformed()
+        for index in indices {
+            if index >= 0 and index < 9 { disabled[usize.wrap(index)] = true }
+        }
+        // Like filled_slots, a missing Slot means zero and the slot number
+        // is an unsigned byte. A slot holding an item cannot be disabled.
+        if let Tag.List(items) = data.find("Items") {
+            for item in items {
+                let Tag.Compound(stack) = item else continue
+                var slot = 0
+                if let value = stack.find("Slot") {
+                    let ok(n) = integer(value, false) else continue
+                    slot = n & 255
+                }
+                if slot < 9 { disabled[usize.wrap(slot)] = false }
+            }
+        }
+    }
+    return CrafterState {
+        ticks_left: try counter(data, "crafting_ticks_remaining", 0),
+        triggered: (try counter(data, "triggered", 0)) == 1,
+        disabled,
+    }
+}
+
+fn jukebox(data: LinkedMap<String, Tag>) -> JukeboxState ! AbiError {
+    var record: String? = none
+    if let field = data.find("RecordItem") {
+        let Tag.Compound(item) = field else fail malformed()
+        let Tag.String(id) = item.find("id") else fail malformed()
+        if id.is_empty() or id.ends_with(":") { fail malformed() }
+        record = some(try saved_id(id))
+    }
+    var elapsed: i64? = none
+    if record != none {
+        if let value = data.find("ticks_since_song_started") {
+            elapsed = some(match value {
+                Tag.Byte(n) => i64(n),
+                Tag.Short(n) => i64(n),
+                Tag.Int(n) => i64(n),
+                Tag.Long(n) => n,
+                Tag.Float(n) => i64.saturate(f64(n).floor()),
+                Tag.Double(n) => i64.saturate(n.floor()),
+                _ => fail malformed(),
+            })
+        }
+    }
+    return JukeboxState { record_id: record, elapsed, playlist_position: try counter(data, "playlist_position", -1) }
+}
+
+fn hive(data: LinkedMap<String, Tag>) -> HiveState ! AbiError {
+    var flower: BlockPos? = none
+    if let field = data.find("flower_pos") {
+        // BlockPos accepts an array or a list of numbers.
+        let (x, y, z) = match field {
+            Tag.IntArray(a) => {
+                if a.len() < 3 { fail malformed() }
+                (a[0], a[1], a[2])
+            },
+            Tag.ByteArray(a) => {
+                if a.len() < 3 { fail malformed() }
+                (i32(a[0]), i32(a[1]), i32(a[2]))
+            },
+            Tag.LongArray(a) => {
+                if a.len() < 3 { fail malformed() }
+                (i32.wrap(a[0]), i32.wrap(a[1]), i32.wrap(a[2]))
+            },
+            Tag.List(a) => {
+                if a.len() < 3 { fail malformed() }
+                (try integer(a[0], false), try integer(a[1], false), try integer(a[2], false))
+            },
+            _ => fail malformed(),
+        }
+        flower = some(BlockPos { x, y, z })
+    }
+    var occupants = List<HiveOccupant>()
+    if let field = data.find("bees") {
+        let Tag.List(entries) = field else fail malformed()
+        for entry in entries {
+            let Tag.Compound(row) = entry else fail malformed()
+            let Tag.Compound(entity) = row.find("entity_data") else fail malformed()
+            let Tag.String(id) = entity.find("id") else fail malformed()
+            if id.is_empty() or id.ends_with(":") { fail malformed() }
+            let ticks = row.find("ticks_in_hive") else fail malformed()
+            let least = row.find("min_ticks_in_hive") else fail malformed()
+            occupants.push(HiveOccupant {
+                entity_id: try saved_id(id),
+                ticks: try integer(ticks, false),
+                minimum_ticks: try integer(least, false),
+            })
+        }
+    }
+    return HiveState { occupants, flower }
+}

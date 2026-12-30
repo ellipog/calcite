@@ -50,7 +50,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_inventory(player)` | 玩家的物品栏。 | `out_of_region`、`stale_handle`。 |
 | `inventory_size(inventory)` | 槽位数，即 41。 | 句柄来自其他调用或玩家已离开时返回 `stale_handle`。`out_of_region`。 |
 | `inventory_get(inventory, slot)` | 槽位中的堆叠，格式为 NBT；空槽位为空字节。 | 槽位超过 40 时返回 `bad_argument`。`stale_handle`、`out_of_region`。 |
-| `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。在同一调用中 `player_grant_items` 或 `player_item_transaction` 之后返回 `conflict`。`stale_handle`、`out_of_region`。 |
+| `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。在同一调用中 `player_drop_slot`、`player_drop_stack`、`player_grant_items` 或 `player_item_transaction` 之后返回 `conflict`。`stale_handle`、`out_of_region`。 |
 
 这些调用也适用于其他物品栏：`"container_open"` 处理函数得到的物品栏，可以更改；`"inventory_click"`、`"virtual_menu"` 和 `"container_close"` 给出的只读物品栏（`inventory_set` 返回 `denied`）；以及[虚拟容器](#virtual-containers)，仅在打开它的调用运行期间有效。它们的大小各不相同，请用 `inventory_size` 查询。`reserved_loot` 的快照为只读。
 
@@ -128,6 +128,26 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 使用 `edit.bind_to(ctx, owner)` 将单个物品堆绑定到玩家的 UUID。用 `edit.bound_to(ctx)` 查看绑定，用 `edit.unbind(ctx)` 解除绑定。记得保存编辑后的物品堆。UUID 在 `minecraft:custom_data` 的 `calcite:soulbound` 字段中可见。不支持此功能的旧版服务器只会把它当作普通数据。
 
 所有者可以移动和装备物品，但不能丢弃物品或将它放入箱子。绑定的方块无法放置。绑定的船、矿车、盔甲架和画可以放置，被破坏后会变成普通物品。即使有消失诅咒，死亡后也能保留该物品。装有它的收纳袋和盒子同样受限，漏斗也无法移动它。绑定不会阻止消耗或耐久损失。管理员和有写入权限的插件仍可替换或移除物品。
+
+### 物品提示和模型数据 {#tooltips-and-model-data}
+
+这个示例会隐藏物品提示中的附魔信息，并将 `strings` 替换为只含 `reward` 的列表。资源包需要使用这个值，物品的外观才会改变。`mark_reward` 返回一组独立的物品，不修改背包。
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+调用 `item.current_tooltip(ctx)` 后，用返回值的 `.hides(name)` 检查某个组件是否在隐藏列表中。结果不受 `hide_tooltip` 影响。同一组件不能同时出现在 `hide` 和 `show` 中，即使用 `enchantments` 和 `minecraft:enchantments` 这样的不同写法也不行。
+
+`item.current_model_data(ctx)` 读取实际生效的模型数据。只会替换你指定的列表。传入 `[]` 可清空对应的通道，其他通道的值和顺序保持不变。新颜色使用 24 位 RGB。若编辑没有改变任何值，原本不存在、已移除或从默认值继承的组件会保持原状。
 
 ### 按查看者显示说明 {#lore-per-viewer}
 
@@ -312,6 +332,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## 当前菜单 {#the-current-menu}
+
+在可访问物品栏的区域或服务器调用中，`current_menu` 读取已生效的上部槽位 `slots` 和光标上的物品 `carried`。空槽保留原位置。没有打开容器时，`inventory` 的槽位 0 是合成结果，1 到 4 是材料。用 `item` 编辑独立副本。排队的修改提交后才可见。SDK 每次读取快照时只调用一次 `player_menu_view`。
+
+`menu` 表示菜单 ID。坐骑的物品栏使用 `mount`，玩家自己的合成栏使用 `inventory`。合成器的 `slots` 只包含九个输入槽，不包含输出槽。
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` 按按钮顺序列出切石配方或织布机图案。没有对应选项时，`choice` 返回 `none`。村民交易中，`hint` 是请求的行，`active` 是付款能买到的交易，没有则为 -1。`Furnace` 给出剩余燃烧时间和已用烹饪时间，`Brewing` 给出剩余时间和燃料。计算比例前请先检查总量。
+
+`MenuDetails.Plain` 不提供额外数据，包括附魔台和铁砧的费用、讲台页码、信标设置及合成器中已禁用的槽位。后续版本可能会增加更多类型。`Brewing` 提供 `ticks_left`、`total_ticks`、`fuel` 和 `total_fuel`。只要响应不超过 1 MiB，商人就可以有至多 4096 项交易。交易提供程序对价格、使用次数和经验值的更严格限制不适用于这里。
+
+客户端会重复使用 `window`，`state` 也会回绕。仅在同一次服务器运行期间使用 `same_opening`。若菜单已被替换，`refresh` 会返回 `conflict`。只有所属插件实例能从 `Tracked` 获取视图 ID 和编辑版本。无法读取未跟踪的界面或实时实例界面。
+
+遇到 `wrong_phase` 时，请在之后的区域调用中重试。生物回合中、服务器处理点击或配方期间、菜单所需实体不可用时都可能返回此状态。服务、提供程序和 `mob_ai` 调用不能读取已跟踪的界面，即使界面属于调用方。如果给已打开的容器添加了 `LootTable`，读取会返回 `conflict`。
 
 ## 虚拟容器 {#virtual-containers}
 
@@ -513,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` 按费用顺序列出不足的数量，并跳过奖励。`StorageQuote.Overflow` 按奖励顺序列出放不下的数量。两者都保留零值。`StorageQuote.Fits` 包含之前计划的修改，如果没有净变化则返回 `none`。
 
 试算不会修改计划，也不会预留物品或空间。调用 `build` 检查请求大小。为同一名玩家提交后，稍后用 `player_item_sequence` 确认结果。如果槽位内容已变或奖励绑定了其他玩家，交易仍可能失败。
+
+## 通过命令丢出物品 {#dropping-items-from-a-command}
+
+有了 `world_write`，普通命令只能为执行该命令的玩家提交一次丢出请求。`drop_selected` 通过 `player_drop_slot` 丢出快捷栏当前选中槽位（0 到 8）中的物品。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+其他槽位可用 `drop_slot` 或 `drop_equipment`。9 到 35 是物品栏的其余槽位，36 到 39 依次对应脚、腿、胸和头，40 是副手。`drop_stack` 通过 `player_drop_stack` 丢出插件提供的物品堆，不扣除物品栏中的物品。绑定的物品和装有绑定物品的箱子都不能丢出。
+
+调用成功只表示请求已排队。命令执行失败、返回失败响应或未识别出命令时，请求会被丢弃。`item_drop` 和 `entity_spawn` 都必须允许丢出。任一事件否决或来源槽位发生变化时，本次操作不会扣除物品。调用之后，如果执行者移动了位置，更换了世界、游戏模式或选中的槽位，或者打开或关闭了菜单，即使是同一命令造成的，也不会扣除。丢出被拒绝时，执行者只会看到命令失败，看不到命令的任何回复，但命令的其他更改仍然有效。修改准备丢出的数量只会改变实际出现在世界中的数量。
+
+在区域内订阅 `player_drop_result`，需要 `events` 和 `world_write`。用 `DropResult.read(e)` 查看 `.reason`、`.slot`、`.removed`、`.emitted` 和 `.entity`。为 `request` 选择正数以匹配结果。插件重新加载或玩家会话结束后，可能收不到结果。事件预算耗尽时，服务器也可能跳过结果通知。使用同一编号重试可能导致重复丢出物品。
 
 ## 发放完整礼包 {#giving-a-whole-kit}
 

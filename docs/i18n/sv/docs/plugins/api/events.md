@@ -1887,3 +1887,101 @@ Ett `/place structure`-kommando slutförde placeringen i alla chunkar utan fel. 
 | `min` | `block_pos` | nej | Delarnas lägsta koordinater efter placeringen, inklusive gränserna. |
 | `max` | `block_pos` | nej | Delarnas högsta koordinater efter placeringen, inklusive gränserna. |
 | `piece_count` | `i32` | nej | Antalet delar i den slutliga strukturstarten. |
+
+## plugin_broadcast
+
+Ett tilläggs systemmeddelande är klart vid barriären. Kräver `broadcast_filter`. Om händelsen avbryts skickas meddelandet varken till spelarna eller konsolen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nej | ID för insticksprogrammet som skickade meddelandet. Ett insticksprogram tar även emot sina egna meddelanden. |
+| `message` | `text` | ja | Textkomponenten som ska skickas. |
+| `permission` | `str` | nej | Den ursprungliga behörighetsnoden eller en tom sträng för alla. |
+| `players` | [`list:handle:player`](README.md#handles) | nej | Anslutna spelare med behörighet i den ordning de anslöt. Ingen hanterare kan lägga till spelare. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hoppa över dessa spelare. Den nya listan ersätter tidigare undantag. Okända eller upprepade handtag har ingen effekt. Valfritt. |
+| `console` | `bool` | ja | Om konsolen ska få en kopia. Startvärdet är sant. |
+
+## service_change
+
+Ett annat plugin började eller slutade exportera en tjänst. Kräver `events` och `messaging`.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nej | `services` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nej | Id för det plugin som exporterar tjänsten. |
+| `name` | `str` | nej | Tjänstens publika namn utan prefixet `live:`. |
+| `version` | `str` | nej | Den exporterade versionen utan metadata om bygget. |
+| `reason` | `str` | nej | `export` lägger till en registrering. Aviseringarna `reload`, `unload`, `faults` och `budget` tar bort en registrering. |
+
+## terrain_result
+
+Skickar resultaten till den plugininstans som begärde dem. Varje rad beskriver en tidigare kontroll. Kontrollera chunken igen innan du använder den.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `request` | `i64` | nej | Det positiva nummer som `terrain_request_batch` returnerar. |
+| `world` | [`handle:world`](README.md#handles) | nej | Den begärda världen. Handtaget kan ha blivit ogiltigt. |
+| `chunks` | `nbt` | nej | I begärans ordning, inklusive dubbletter. Varje sammansatt tagg innehåller chunkkoordinaterna `x` och `z`, serverns `tick` och en `status` som är `ready`, `expired` eller `closed`. `tick` är tidpunkten för kontrollen så som `server_tick` anger den. Senare versioner kan lägga till fler statusar. |
+
+## player_profile_result
+
+Resultatet skickas till den instans av pluginen som frågade. Kräver `net_http`. Leveransen upphör när pluginen läses in på nytt eller inaktiveras. Pågående tjänsteanrop tar upp plats tills servern har hämtat svaren.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `request` | `i64` | nej | Det positiva nummer som uppslaget gav tillbaka. Om ett kommando svarar med ett fel kastar servern de uppslag som kommandot köade. |
+| `cached` | `bool` | nej | Träff i den delade profilcachen med begränsat utrymme. Även sparade negativa svar räknas. |
+| `status` | `i32` | nej | `ok` för en profil, `not_found` om inget konto stämmer eller ett uppslag enbart i cachen inte hittar något, `io_error` om kontotjänsterna misslyckades eller har paus efter fel, `budget_exceeded` om profilen är för stor. |
+| `profile` | `nbt` | nej | UUID, namn och egenskaper med eventuella signaturer. Servern kan gruppera egenskaperna efter namn när händelsen skapas. Valfritt. |
+
+## portal_exit
+
+Utlöses en gång för entiteten som går genom portalen när landningsplatsen och hastigheten är kända, efter `portal_use` och eventuella ändringar i `player_teleport`. Filtret väljer den entiteten. Resan kan fortfarande misslyckas. Det krävs `world_write` för att ange eller ta bort `velocity`. Händelsen kan inte avbrytas. Avbryt `portal_use` för att stoppa en resa.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten som reser, i världen den ger sig av från. Allt utom spelare läser du med `entity_snapshot`. Dess NBT kan inte läsas här, och på väg till en annan värld ger de andra anropen `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | nej | Världen den lämnar. |
+| `to` | [`handle:world`](README.md#handles) | nej | Målvärlden efter eventuella ändringar. |
+| `portal` | `str` | nej | Den ursprungliga vägen, `nether`, `end` eller `gateway`. |
+| `destination` | `vec3` | nej | De slutliga koordinaterna för landningen i `to`. |
+| `before` | `vec3` | nej | Rörelsen som används i beräkningen. För en spelare är det den senaste rörelse som servern känner till. Ett fordon kan använda förarens rörelse. Den kan skilja sig från den lagrade hastigheten. |
+| `proposed` | `vec3` | nej | Den vanliga absoluta hastigheten efter en eventuell vridning eller nollställning, i block per tick. Den kan ligga utanför det `velocity` godtar. |
+| `velocity` | `vec3` | ja | Absolut hastighet för den här resan. Fältet saknas från början. Varje komponent måste vara ett ändligt tal från och med -10 till och med 10 block per tick. Även värdet i `proposed` ger absolut hastighet när du anger det. Ta bort fältet för att behålla de vanliga relativa flaggorna. Valfritt. |
+
+## player_drop_result
+
+Resultatet av det köade kastet. Kräver `world_write`. Bara den plugininstans som begärde kastet får resultatet, och bara medan både den och spelarens session är aktiva. Om kommandot misslyckas förkastas begäran.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nej | Spelaren som körde kommandot. |
+| `request` | `i64` | nej | Talet som skickades med anropet. |
+| `slot` | `i32` | nej | Platsen föremålen kom från eller -1 om pluginen angav stapeln. |
+| `removed` | `i32` | nej | Antalet som togs ur inventariet. Noll om kastet nekades eller om pluginen angav stapeln. |
+| `emitted` | `i32` | nej | Antalet som dök upp i världen efter eventuella ändringar. Noll om kastet nekades. |
+| `entity` | [`handle:entity`](README.md#handles) | nej | Den nya föremålsentiteten, bara om kastet lyckades. Valfritt. |
+| `reason` | `str` | nej | `dropped` om kastet lyckades, `denied` om det nekades eller `changed` om villkoren inte längre var uppfyllda. |

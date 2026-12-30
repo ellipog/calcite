@@ -50,7 +50,7 @@ Ekwipunek gracza ma 41 slotów. Sloty od 0 do 8 tworzą pasek szybkiego dostępu
 | `player_inventory(player)` | Ekwipunek gracza. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Liczba slotów w ekwipunku gracza, czyli 41. | `stale_handle`, jeśli uchwyt pochodzi z innego wywołania lub gracz opuścił serwer. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Stos ze wskazanego slotu w formacie NBT lub pusty ciąg bajtów, jeśli slot jest pusty. | `bad_argument` dla numeru slotu powyżej 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Umieszcza stos w slocie lub opróżnia slot, jeśli przekażesz pusty ciąg bajtów. Wymaga `world_write`. | `bad_argument`, jeśli numer slotu przekracza 40, stos nie ma pola tekstowego `id` lub komponenty są niezgodne ze swoimi kodekami. `bad_layout`, jeśli `item` nie jest w formacie NBT. `conflict` po użyciu `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Umieszcza stos w slocie lub opróżnia slot, jeśli przekażesz pusty ciąg bajtów. Wymaga `world_write`. | `bad_argument`, jeśli numer slotu przekracza 40, stos nie ma pola tekstowego `id` lub komponenty są niezgodne ze swoimi kodekami. `bad_layout`, jeśli `item` nie jest w formacie NBT. `conflict` po użyciu `player_drop_slot`, `player_drop_stack`, `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. `stale_handle`, `out_of_region`. |
 
 Te funkcje działają też na innych ekwipunkach. Ekwipunek przekazany podczas obsługi `"container_open"` możesz zmieniać. Ekwipunki ze zdarzeń `"inventory_click"`, `"virtual_menu"` i `"container_close"` są tylko do odczytu (błąd `denied` przy próbie użycia `inventory_set`). Z [wirtualnego pojemnika](#virtual-containers) możesz korzystać do końca wywołania, w którym został otwarty. Każdy z tych ekwipunków może mieć inny rozmiar, więc sprawdź go za pomocą `inventory_size`. Migawki `reserved_loot` służą tylko do odczytu.
 
@@ -128,6 +128,26 @@ Funkcje `put_data` i `put_tag` zapisują dane `custom_data` w przestrzeni nazw w
 Przypisz stos do gracza za pomocą `edit.bind_to(ctx, owner)`, gdzie `owner` to UUID gracza. Odczytaj powiązanie przez `edit.bound_to(ctx)` lub usuń je przez `edit.unbind(ctx)`. Zapisz zmieniony stos. UUID jest widoczny w `minecraft:custom_data` pod kluczem `calcite:soulbound`. Starsze serwery bez tej funkcji traktują go jak zwykłe dane.
 
 Właściciel może przenosić i zakładać przedmiot, ale nie może go wyrzucić ani włożyć do skrzyni. Przypisanego bloku nie można postawić. Przypisaną łódkę, wagonik, stojak na zbroję lub obraz można, a po zniszczeniu zostaje z nich zwykły przedmiot. Zachowuje go po śmierci nawet z klątwą znikania. Ograniczenia obejmują też zawierające go sakwy i skrzynie. Leje nie mogą go przenosić. Przedmiot nadal się zużywa i można go spożyć. Operatorzy i wtyczki z prawem zapisu mogą go zastąpić lub usunąć.
+
+### Podpowiedzi i dane modelu {#tooltips-and-model-data}
+
+Ten przykład ukrywa zaklęcia w podpowiedzi i zastępuje `strings` listą, która zawiera tylko `reward`. Aby wygląd przedmiotu się zmienił, pakiet zasobów musi korzystać z tej wartości. Funkcja `mark_reward` zwraca osobny stos bez zmiany ekwipunku.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Wywołaj `item.current_tooltip(ctx)` i na wyniku użyj `.hides(name)`, aby sprawdzić, czy komponent jest na liście ukrytych komponentów. Wynik nie zależy od ustawienia `hide_tooltip`. Ten sam komponent nie może występować jednocześnie w `hide` i `show`, nawet pod różnymi nazwami, takimi jak `enchantments` i `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` odczytuje obowiązujące dane modelu. Zastępowane są tylko podane listy. Użyj `[]`, aby opróżnić jeden kanał. Pozostałe kanały zachowują wartości i ich kolejność. Nowe kolory podawaj w formacie 24-bitowego RGB. Jeśli żadna wartość się nie zmieni, brakujące, usunięte i odziedziczone komponenty zachowają dotychczasowy stan.
 
 ### Indywidualne opisy przedmiotów {#lore-per-viewer}
 
@@ -313,6 +333,29 @@ if let info = try potion_of(ctx, stack) {
 }
 ```
 
+## Bieżące menu {#the-current-menu}
+
+W wywołaniu regionu lub serwera z dostępem do ekwipunku funkcja `current_menu` odczytuje zatwierdzoną zawartość górnych pól w `slots` i stos na kursorze w `carried`. Puste pola zachowują pozycję. Gdy nie otwarto pojemnika, `inventory` zawiera wynik wytwarzania w polu 0 i składniki w polach od 1 do 4. Użyj `item` do edycji niezależnej kopii. Oczekujące zmiany są widoczne po zatwierdzeniu. SDK wywołuje `player_menu_view` raz na każdy odczyt stanu menu.
+
+`menu` zawiera identyfikator menu. Ekwipunek wierzchowca ma nazwę `mount`, a siatka wytwarzania gracza `inventory`. Dla wytwarzacza `slots` zawiera tylko dziewięć pól wejściowych bez pola wyniku.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` wylicza receptury przecinarki lub wzory krosna w kolejności przycisków. Jeśli żaden wiersz nie pasuje, `choice` zwraca `none`. Podczas handlu `hint` to żądany wiersz, a `active` to oferta odpowiadająca zapłacie lub -1. `Furnace` podaje pozostały czas spalania i dotychczasowy czas obróbki. `Brewing` podaje pozostały czas i paliwo. Przed dzieleniem sprawdź każdą wartość całkowitą.
+
+`MenuDetails.Plain` nie udostępnia dodatkowych danych. Dotyczy to kosztów zaklinania i kowadła, strony na pulpicie, ustawień magicznej latarni i wyłączonych pól wytwarzacza. W późniejszych wersjach mogą pojawić się nowe warianty. `Brewing` zwraca `ticks_left`, `total_ticks`, `fuel` i `total_fuel`. Handlarz może mieć do 4096 ofert, jeśli odpowiedź mieści się w 1 MiB. Surowsze ograniczenia kosztów, liczby użyć i doświadczenia dla dostawcy ofert nie mają tu zastosowania.
+
+Klient może ponownie użyć `window`, a licznik `state` może zacząć od początku. Używaj `same_opening` w ramach jednego uruchomienia serwera. Po zastąpieniu menu `refresh` zgłasza `conflict`. Tylko instancja wtyczki będąca właścicielem widoku uzyskuje jego identyfikator i numer wersji z `Tracked`. Widoki bez śledzenia i ekrany aktywnych instancji są niedostępne.
+
+Po otrzymaniu `wrong_phase` spróbuj ponownie przy kolejnym wywołaniu regionu. Ten błąd może wystąpić podczas tury moba, gdy serwer przetwarza kliknięcie lub recepturę albo gdy encje potrzebne do menu są niedostępne. Wywołania usług, dostawców oraz `mob_ai` nie mogą odczytywać śledzonych widoków, nawet własnych. Jeśli otwarty pojemnik otrzyma `LootTable`, odczyt zwróci `conflict`.
+
 ## Wirtualne pojemniki {#virtual-containers}
 
 Wtyczka może otworzyć ekran pojemnika niepowiązanego z żadnym blokiem i użyć go jako menu z przyciskami. Domyślnie przedmioty w takim menu służą tylko do wyświetlania. Kliknięcie nie przenosi niczego w menu ani w ekwipunku gracza, a zamknięcie menu przywraca poprzedni stan kursora. Wtyczka może jednak zezwolić na przenoszenie przedmiotów. Poniższe funkcje wymagają uprawnienia `virtual` i działają na graczu w regionie, w którym je wywołano.
@@ -492,7 +535,7 @@ Sam plan nie zmienia ekwipunku. Gdy nie ma zmian, `transaction()` zwraca `none`.
 
 ### Sprawdzanie wymiany {#checking-a-trade}
 
-Użyj `stock` w bieżącym planie. Dla trzech pasujących stosów po 5, 2 i 5 szmaragdów pole `slots` podaje numery slotów i liczby przedmiotów w kolejności wyboru. Jeśli próbka zawiera pięć szmaragdów, `exact` zawiera numery pierwszego i trzeciego slotu. Wartość `units` wynosi 12.
+Użyj `stock` w bieżącym planie. Dla trzech pasujących stosów po 5, 2 i 5 szmaragdów pole `slots` podaje numery slotów i liczby przedmiotów w kolejności wyboru. Jeśli wzorzec zawiera pięć szmaragdów, `exact` zawiera numery pierwszego i trzeciego slotu. Wartość `units` wynosi 12.
 
 Wymiana kosztuje siedem szmaragdów i jedno jabłko. `quote` sprawdza kolejno do 36 pozycji kosztów, a potem próbuje rozmieścić do 36 nagród. Każda para określa liczbę przedmiotów. Zero pomija pozycję.
 
@@ -513,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` zwraca braki w kolejności kosztów i pomija nagrody. `StorageQuote.Overflow` zwraca liczby przedmiotów, które się nie zmieściły, w kolejności nagród. Obie listy zachowują zera. `StorageQuote.Fits` uwzględnia wcześniejsze zmiany i zawiera `none`, jeśli plan nie wprowadza zmian netto.
 
 Sprawdzenie nie zmienia planu ani niczego nie rezerwuje. Wywołaj `build`, aby sprawdzić rozmiar żądania. Wyślij je dla tego samego gracza i później sprawdź `player_item_sequence`. Wymiana nadal może się nie udać, jeśli zawartość slotu się zmieniła lub nagroda jest przypisana do innego gracza.
+
+## Wyrzucanie przedmiotów za pomocą polecenia {#dropping-items-from-a-command}
+
+Z uprawnieniem `world_write` zwykłe polecenie gracza może zlecić jeden wyrzut wyłącznie dla gracza, który je wykonuje. `drop_selected` wywołuje `player_drop_slot` dla wybranego slotu na pasku szybkiego dostępu (od 0 do 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Do pozostałych slotów użyj `drop_slot` lub `drop_equipment`. Sloty od 9 do 35 mieszczą resztę ekwipunku, od 36 do 39 odpowiadają kolejno za buty, nogawice, napierśnik i hełm, a slot 40 za drugą rękę. `drop_stack` używa `player_drop_stack` do wyrzucenia stosu podanego przez wtyczkę bez pobierania przedmiotów z ekwipunku. Nie można wyrzucać przedmiotów przypisanych do gracza ani skrzynek, które je zawierają.
+
+Udane wywołanie jedynie dodaje wyrzut do kolejki. Jeśli polecenie się nie powiedzie, zwróci odpowiedź o błędzie lub jest nieznane, serwer odrzuci żądanie. Na wyrzut muszą zezwolić zarówno `item_drop`, jak i `entity_spawn`. W razie odmowy lub zmiany w slocie źródłowym serwer nie pobiera przedmiotów do wyrzucenia. Podobnie jest, gdy od wywołania gracz zmienił położenie, świat, tryb gry lub wybrany slot albo otworzył lub zamknął menu, także za sprawą tego samego polecenia. Gdy wyrzut zostanie odrzucony, gracz widzi, że polecenie się nie powiodło, i nie widzi żadnej z jego odpowiedzi, ale pozostałe zmiany polecenia pozostają. Zmiana liczby wyrzucanych przedmiotów wpływa jedynie na to, ile ich pojawi się w świecie.
+
+Subskrybuj `player_drop_result` w regionie z uprawnieniami `events` i `world_write`. Za pomocą `DropResult.read(e)` odczytaj `.reason`, `.slot`, `.removed`, `.emitted` i `.entity`. Podaj dodatnią liczbę w `request`, aby powiązać wynik z żądaniem. Po przeładowaniu wtyczki lub zakończeniu sesji gracza wynik może nie dotrzeć. Serwer może też pominąć powiadomienie po wyczerpaniu budżetu zdarzeń. Ponowienie próby z tym samym numerem może spowodować dwukrotny wyrzut.
 
 ## Przekazywanie całego zestawu {#giving-a-whole-kit}
 

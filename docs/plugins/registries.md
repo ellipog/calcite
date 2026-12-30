@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Calls
 
-These calls work only in the global instance while the plugin loads. `recipe_register` has a [section of its own](#recipes).
+These calls work only in the global instance while the plugin loads. `recipe_register` and `loot_table_add` have sections of their own: [recipes](#recipes) and [loot tables](#loot-tables).
 
 | Call | Does | Fails with |
 | --- | --- | --- |
@@ -157,6 +157,10 @@ A `radius` of 16 is enough for every listener in the game. A sculk sensor hears 
 
 Earlier API versions and definitions without `notification` keep a name only. Reading its settings returns `unsupported` and sending it returns `not_found`.
 
+## Effects and potions
+
+Use `calcite.status_effects` in any scope. `EffectType.read(ctx, speed, 1)` (`effect_info`) gives the color and category of Speed II. Its `modifiers` list tells you how much it changes movement speed. `potion_effects(ctx, potion, 0.5f32)` returns a `List<ItemEffect>` with durations halved and rounded down to at least one tick. Read a dose’s definition at its own strength with `effect(ctx, dose)`. These calls use registry handles. They do not apply effects or include a bottle’s custom doses.
+
 ## Tag files
 
 Use `calcite.tag_files` to write a tag in a data pack. Save the JSON from `tools_file` at the returned path, `data/garden/tags/item/tools.json`. Write `TagEntry.id` without a leading `#`. Set `tag: true` to include another tag from the same registry and `required: false` to skip a missing reference.
@@ -229,7 +233,7 @@ To show a list with [`dialog_show`](virtual-objects.md#pause-screen-dialogs) or 
 | `REGISTRY_SOUND_EVENT` | `range`, the fixed distance it's heard at. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, a vanilla argument type (default `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` or `neutral`; `color`, `0xRRGGBB`; `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` or `neutral`; `color`, `0xRRGGBB`; `instant`; `modifiers`, a list of what it changes while it lasts, each with `attribute`, one of vanilla's and in the list once, `amount`, how much for each level, and `operation`, `add_value` (default), `add_multiplied_base` or `add_multiplied_total`. Anything else it does is up to the plugin. Players and mobs keep it when they're saved, and `/effect` gives it by its ID. A client is only told of it where a remapping gives it. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, its sprite in the client's `map_decorations` atlas (default its own ID); `show_on_item_frame`, whether it's drawn on a map in a frame (default false); `track_count`, whether it counts toward the 256 decorations over which a map takes no more banners (default false). Marks of it are put on maps with [`live_map_mark`](live-instance.md#marks-on-maps). A client without it isn't sent them. |
 
 Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes and damage types keep the definition as given. The host checks [enchantments](#enchantments) with the same codec as a data pack.
@@ -641,11 +645,84 @@ Use `GridIngredient` and `IngredientPart` from `calcite.ingredients` for one sha
 
 With `Json` from `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` requires a book named Notes. Other checks are `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` and `PotionDurationScale`. Supply each at most once. Each listed component must match its effective value, including defaults. Extra components are allowed. `recipe_register` checks the complete recipe.
 
+`calcite.recipes` offers four optional helpers. Each has a `.json()` method that returns `Json`. Call `.register(ctx)` during load to pass the recipe to `recipe_register`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` takes a `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` or `Campfire`). Set `ticks` to 1–32767 and `experience` to 0–32767. Campfires require zero experience.
+
+Use `CraftingRecipe` with `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` or `Transmute(input, material, count)`. In shaped and shapeless recipes, `GridIngredient` can match an item tag or check components.
+
+Use `StonecuttingRecipe` for the stonecutter. `SmithingRecipe` takes `SmithingResult.Transform(RecipeResult)` or `SmithingResult.Trim(pattern)`. Trims require all three input sets, `template`, `base` and `addition`. For stations and transmuting, supply nonempty lists of ordinary Minecraft item names. Tags aren’t accepted there.
+
+`RecipeResult` holds `item`, `count` and optional `components` built from `IngredientPart` values. The server still checks registry entries, ownership, stack limits, patterns and recipe size. In `Transmute`, `count` is the number of material slots, 1 to 8. Its result needs a count of 1 and no components, and the input, material and result can’t share an item. `SmithingResult.Transform` also needs a count of 1. A list can’t name the same item twice.
+
 A data pack recipe with the same name wins. By default, a plugin reload must declare the same recipes.
 
 With `plugin-reload-registry-policy=reconfigure`, declare the full list in `on_load`. Keep a name to change its recipe, add a name to introduce one, or omit it to remove it. A successful reload preserves plugin order and updates recipe books and open crafting previews. If the server refuses the reload, the old recipes stay in effect.
 
 It fails with `bad_argument` for a definition that doesn't read or is over 8192 bytes, or a name over 256 bytes or in another namespace, `conflict` for a name already used, `budget_exceeded` past 256 recipes for the plugin or 1024 for all plugins, and `wrong_phase` after load.
+
+## Loot tables
+
+`loot_table_add(table, definition, flags)` adds pools to a loot table while the plugin loads. The table can be vanilla's, a data pack's or the plugin's own. It needs `registries` and API 1.157.
+
+`definition` is JSON text with only `pools`, written as in a data pack's table. The pools roll after the table's own, in plugin load order. The server adds them when it loads the data packs, at start and at each `/reload`, so no plugin code runs when the table rolls.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+With `flags` 0, a table supplied by one of the world's data packs stays as that pack has it. Pass `LOOT_ADD_DATA_PACKS` to add the pools there too.
+
+The server leaves out an addition it can't use and logs why, with the plugin's name: the table doesn't exist, the pools don't read or nest so deep that the table would pass 512 levels, or they name something that isn't there. If a plugin's pools would stop the data packs from loading, such as a table that contains itself, all of that plugin's additions are left out.
+
+By default, a plugin reload must declare the same additions in the same order. With `plugin-reload-registry-policy=reconfigure`, the new list replaces the old one and the tables change at the next `/reload`. A disabled plugin's pools are gone after the next `/reload`.
+
+A server with additions doesn't use the boot cache, so it takes longer to start. A long chain of tables that each name the next one more than once can make loading very slow.
+
+It fails with `bad_argument` for a table that isn't an ID or is over 256 bytes, for a definition over 8192 bytes or with anything but a nonempty list of `pools`, and for other flags. It fails with `budget_exceeded` past 256 additions for the plugin or 1024 for all plugins, and `wrong_phase` after load.
 
 ## Instruments and jukebox songs
 

@@ -50,7 +50,7 @@ A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39
 | `player_inventory(player)` | The player's inventory. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | The number of slots, 41. | `stale_handle` for a handle from another call or a player who left. `out_of_region`. |
 | `inventory_get(inventory, slot)` | The stack in a slot as NBT, or empty bytes for an empty slot. | `bad_argument` for a slot past 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_grant_items` or `player_item_transaction` in the same call. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_drop_slot`, `player_drop_stack`, `player_grant_items` or `player_item_transaction` in the same call. `stale_handle`, `out_of_region`. |
 
 These calls work on other inventories too: the one a `"container_open"` handler gets, which can be changed, the read-only ones `"inventory_click"`, `"virtual_menu"` and `"container_close"` give (`denied` for `inventory_set`), and a [virtual container](#virtual-containers) while the call that opened it runs. Those have their own sizes, so ask `inventory_size`. The snapshots for `reserved_loot` are read-only.
 
@@ -128,6 +128,26 @@ With API 1.142, `components(ctx)` ([`item_defaults`](api/inventory.md#item_defau
 Bind an individual stack with `edit.bind_to(ctx, owner)`, where `owner` is the player's UUID. Read it with `edit.bound_to(ctx)` or remove it with `edit.unbind(ctx)`. Save the edited stack. The UUID is visible in `minecraft:custom_data` under `calcite:soulbound`. Use a server with binding support. Older servers treat it as ordinary data.
 
 The owner can move and equip the item, but cannot drop it or store it in a chest. A bound block cannot be placed. A bound boat, minecart, armor stand or painting can, and becomes an ordinary item when broken. It stays on death, even with Curse of Vanishing. A bundle or box containing it is also restricted. Hoppers cannot move it. Binding does not prevent wear or consumption. Operators and plugins with write access can still replace or remove it.
+
+### Tooltips and model data
+
+This example hides enchantments in the tooltip and replaces `strings` with a list containing only `reward`. The resource pack must use that value to change how the item looks. `mark_reward` returns a separate stack and leaves the inventory untouched.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Call `item.current_tooltip(ctx)` and use `.hides(name)` on the result to check the list of hidden components, regardless of `hide_tooltip`. A component cannot appear in both `hide` and `show`, even under different names such as `enchantments` and `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` reads the effective model data. Only the lists you supply are replaced. Use `[]` to clear one channel. The other channels keep their values in order. New colors use 24-bit RGB. If an edit changes nothing, an absent, removed or inherited component stays that way.
 
 ### Lore per viewer
 
@@ -312,6 +332,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## The current menu
+
+In a region or server call with inventory access, `current_menu` reads the committed top `slots` and the `carried` stack. Empty slots keep their places. With no container open, `inventory` has the crafting result at 0 and the four inputs at 1 to 4. Use `item` to edit a detached copy. Queued edits appear after they commit. The SDK calls `player_menu_view` once per snapshot.
+
+Check `menu` for the menu ID. A mount's inventory uses `mount` and the player's own crafting grid uses `inventory`. A crafter's `slots` contain only its nine inputs. The result is separate from those slots and is omitted.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` lists stonecutting recipes or loom patterns in button order. `choice` returns `none` without a matching row. For a merchant, `hint` is the requested row and `active` is the offer the payment buys, or -1. `Furnace` gives burn time left and cooking time spent. `Brewing` gives time left and fuel. Check each total before dividing.
+
+`MenuDetails.Plain` has no extra data. This includes enchanting and anvil costs, lectern pages, beacon settings and a crafter's disabled slots. Later versions may add more cases. `Brewing` reports `ticks_left`, `total_ticks`, `fuel` and `total_fuel`. A merchant can have up to 4,096 offers within the 1 MiB reply limit. The trades provider's narrower limits on costs, uses and XP do not apply here.
+
+The client can reuse `window` and wrap `state`. Use `same_opening` within one server run. `refresh` fails with `conflict` if the menu changed. `Tracked` gives the view ID and edit revision only to the owning plugin instance. Untracked displays and live instance screens are unavailable.
+
+Try again in a later region call on `wrong_phase`. This can happen during a mob's turn, while a click or recipe is being applied, or while the menu's entities are unavailable. Service, provider and `mob_ai` calls cannot inspect tracked displays, even their own. If an open container gains a `LootTable`, the read returns `conflict`.
 
 ## Virtual containers
 
@@ -513,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` gives the unpaid amounts in cost order and skips rewards. `StorageQuote.Overflow` gives the leftovers in reward order. Both keep zeros. `StorageQuote.Fits` includes earlier edits, with `none` for no net change.
 
 The quote leaves the plan unchanged and reserves nothing. Call `build` to check the request size. Submit for the same player and confirm `player_item_sequence` later. A stale slot or a reward bound to someone else can still prevent the trade.
+
+## Dropping items from a command
+
+With `world_write`, an ordinary player command can queue one drop for the sender only. `drop_selected` uses `player_drop_slot` on the selected hotbar slot (0 to 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Use `drop_slot` or `drop_equipment` for other slots. Slots 9 to 35 hold the rest of the inventory, 36 to 39 cover feet, legs, chest and head, and 40 is the off hand. `drop_stack` uses `player_drop_stack` to throw a supplied stack without taking anything from the inventory. Soulbound items and boxes containing them cannot be dropped.
+
+A successful call only queues the drop. A failed command, a failure reply or an unknown command discards it. Both `item_drop` and `entity_spawn` must allow the drop. A veto or a change to the source prevents removal. So does a sender who has moved, changed world, game mode or selected slot, or opened or closed a menu since the call, also where the same command did it. The sender of a command whose drop is refused sees that it failed and none of its replies, but its other changes stand. Editing the offered count changes only how many items appear in the world.
+
+Subscribe to `player_drop_result` in the region with `events` and `world_write`. Use `DropResult.read(e)` to check `.reason`, `.slot`, `.removed`, `.emitted` and `.entity`. Choose a positive `request` number to match the result. A plugin reload or a lost player session can prevent delivery. The server can also skip the result when the event budget runs out. Retrying with the same number can drop items twice.
 
 ## Giving a whole kit
 

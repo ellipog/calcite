@@ -50,7 +50,7 @@ En spelares inventarium har 41 platser: 0 till 8 snabbfältet, 9 till 35 resten,
 | `player_inventory(player)` | Spelarens inventarium. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Antalet platser, 41. | `stale_handle` för ett handtag från ett annat anrop eller en spelare som har lämnat. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Stacken på en plats som NBT, eller tomma bytes för en tom plats. | `bad_argument` för en plats efter 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `conflict` efter `player_grant_items` eller `player_item_transaction` i samma anrop. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `conflict` efter `player_drop_slot`, `player_drop_stack`, `player_grant_items` eller `player_item_transaction` i samma anrop. `stale_handle`, `out_of_region`. |
 
 De här anropen fungerar också på andra inventarier: det som en `"container_open"`-hanterare får, som går att ändra, de skrivskyddade som `"inventory_click"`, `"virtual_menu"` och `"container_close"` ger (`denied` för `inventory_set`), och en [virtuell behållare](#virtual-containers) medan anropet som öppnade den körs. De har egna storlekar, så fråga `inventory_size`. Ögonblicksbilderna för `reserved_loot` är skrivskyddade.
 
@@ -128,6 +128,26 @@ Från API 1.142 ger `components(ctx)` ([`item_defaults`](api/inventory.md#item_d
 Bind en stapel med `edit.bind_to(ctx, owner)`, där `owner` är spelarens UUID. Läs bindningen med `edit.bound_to(ctx)` eller ta bort den med `edit.unbind(ctx)`. Spara den ändrade stapeln. UUID:t syns i `minecraft:custom_data` under `calcite:soulbound`. Äldre servrar utan stöd behandlar det som vanliga data.
 
 Ägaren kan flytta föremålet och bära det som utrustning men kan inte kasta det eller lägga det i en kista. Ett bundet block kan inte placeras. En bunden båt, gruvvagn, ett rustningsställ eller en tavla kan det, och blir ett vanligt föremål när det förstörs. Ägaren behåller det vid dödsfall även med försvinnandets förbannelse. Begränsningen gäller också påsar och lådor som innehåller föremålet. Trattar kan inte flytta det. Föremålet kan fortfarande slitas eller förbrukas. Operatörer och insticksprogram med skrivåtkomst kan ersätta eller ta bort det.
+
+### Verktygstips och modelldata {#tooltips-and-model-data}
+
+Exemplet döljer förtrollningarna i verktygstipset och ersätter `strings` med en lista som bara innehåller `reward`. Resurspaketet måste använda värdet för att föremålets utseende ska ändras. `mark_reward` returnerar en separat stack utan att ändra inventariet.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Anropa `item.current_tooltip(ctx)` och använd `.hides(name)` på resultatet för att se om en komponent finns i listan över dolda komponenter, oavsett hur `hide_tooltip` är inställt. Samma komponent får inte stå i både `hide` och `show`, även om du använder olika namn som `enchantments` och `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` läser de modelldata som gäller. Bara de listor du anger ersätts. Använd `[]` för att tömma en kanal. De övriga kanalerna behåller sina värden i samma ordning. Ange nya färger som 24-bitars RGB. Om inga värden ändras förblir saknade, borttagna och ärvda komponenter oförändrade.
 
 ### Beskrivning per betraktare {#lore-per-viewer}
 
@@ -313,6 +333,29 @@ if let info = try potion_of(ctx, stack) {
 }
 ```
 
+## Den aktuella menyn {#the-current-menu}
+
+I ett region- eller serveranrop med åtkomst till inventariet läser `current_menu` de bekräftade övre platserna i `slots` och stapeln på pekaren i `carried`. Tomma platser behåller sina positioner. När ingen behållare är öppen har `inventory` tillverkningsresultatet på plats 0 och ingredienserna på plats 1 till 4. Använd `item` för att redigera en fristående kopia. Väntande ändringar syns efter bekräftelse. SDK:t anropar `player_menu_view` en gång per ögonblicksbild.
+
+`menu` innehåller menyns ID. Ett riddjurs inventarium använder `mount` och spelarens eget tillverkningsrutnät använder `inventory`. För en tillverkare innehåller `slots` bara de nio inmatningsplatserna. Resultatplatsen utelämnas.
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` visar stenhuggarens recept eller vävstolens mönster i knappordning. Finns ingen motsvarande rad ger `choice` värdet `none`. Vid handel är `hint` den begärda raden och `active` erbjudandet som betalningen täcker, eller -1. `Furnace` visar återstående brinntid och förfluten tillagningstid. `Brewing` visar återstående tid och bränsle. Kontrollera varje total före division.
+
+`MenuDetails.Plain` saknar extra uppgifter. Det gäller kostnader vid förtrollningsbord och städ, sidan på läspulpeten, fyrens inställningar och spärrade platser i tillverkaren. Senare versioner kan lägga till fler varianter. `Brewing` ger `ticks_left`, `total_ticks`, `fuel` och `total_fuel`. En handlare kan ha upp till 4 096 erbjudanden om svaret ryms inom 1 MiB. Handelsleverantörens striktare gränser för kostnad, antal användningar och erfarenhet gäller inte här.
+
+Klienten kan återanvända `window` och räknaren `state` kan börja om. Använd `same_opening` under samma serverkörning. Om menyn har ersatts misslyckas `refresh` med `conflict`. Endast den ägande instansen av insticksmodulen får vyns ID och redigeringsrevision från `Tracked`. Vyer utan spårning och vyer från liveinstanser är inte tillgängliga.
+
+Vid `wrong_phase` kan du försöka igen i ett senare regionanrop. Det kan hända under en varelses tur, medan servern behandlar ett klick eller ett recept eller när menyns entiteter är otillgängliga. Anrop från tjänster, leverantörer och `mob_ai` kan inte läsa spårade vyer, inte ens sina egna. Om en öppen behållare får en `LootTable` ger läsningen `conflict`.
+
 ## Virtuella behållare {#virtual-containers}
 
 En plugin kan öppna en behållarskärm som inte har något block bakom sig, för en meny med knappar. Föremålen i den visas bara: ett klick flyttar aldrig något i menyn eller spelarens inventarium, och när den stängs återställs markören, om inte pluginen låter spelare flytta föremål i den. De här anropen kräver `virtual`, och en spelare i den anropande regionen.
@@ -492,7 +535,7 @@ Planen ändrar inget i inventariet. Utan ändringar returnerar `transaction()` v
 
 ### Kontrollera ett byte {#checking-a-trade}
 
-Använd `stock` på den aktuella planen. Om tre matchande staplar har 5, 2 och 5 smaragder listar `slots` platsnummer och antal i vald ordning. Med fem i exempelstapeln innehåller `exact` numren på den första och tredje platsen. `units` är 12.
+Använd `stock` på den aktuella planen. Om tre matchande staplar har 5, 2 och 5 smaragder listar `slots` platsnummer och antal i vald ordning. Med ett prov på fem innehåller `exact` numren på den första och tredje platsen. `units` är 12.
 
 Bytet kostar sju smaragder och ett äpple. `quote` provar upp till 36 kostnader i ordning innan den försöker placera upp till 36 belöningar. Varje par anger antalet. Noll hoppar över raden.
 
@@ -513,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` anger hur mycket som saknas för varje kostnad i ordning och hoppar över belöningarna. `StorageQuote.Overflow` anger hur mycket som inte fick plats i samma ordning som belöningarna. Båda behåller nollorna. `StorageQuote.Fits` inkluderar tidigare ändringar och innehåller `none` om ingen nettoändring återstår.
 
 Beräkningen lämnar planen oförändrad och reserverar ingenting. Anropa `build` för att kontrollera begärans storlek. Skicka den för samma spelare och kontrollera `player_item_sequence` senare. Bytet kan fortfarande misslyckas om innehållet på en plats har ändrats eller en belöning är bunden till någon annan.
+
+## Kasta föremål med ett kommando {#dropping-items-from-a-command}
+
+Med `world_write` kan ett vanligt spelarkommando köa ett enda kast åt den som kör kommandot. `drop_selected` använder `player_drop_slot` på den valda platsen i snabbfältet (0 till 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Använd `drop_slot` eller `drop_equipment` för andra platser. Platserna 9 till 35 är resten av inventariet, 36 till 39 är fötter, ben, bröst och huvud, och 40 är den andra handen. `drop_stack` använder `player_drop_stack` för att kasta en stapel som pluginen anger utan att ta något ur inventariet. Det går inte att kasta bundna föremål eller lådor som innehåller dem.
+
+Ett lyckat anrop lägger bara kastet i kö. Begäran förkastas om kommandot misslyckas, ger ett felsvar eller är okänt. Både `item_drop` och `entity_spawn` måste tillåta kastet. Om någon av dem nekar kastet eller om innehållet på källplatsen ändras tas inget ur inventariet. Detsamma gäller om spelaren har flyttat sig, bytt värld, spelläge eller vald plats, eller öppnat eller stängt en meny sedan anropet, även när samma kommando gjorde det. När kastet nekas ser spelaren att kommandot misslyckades och inget av dess svar, men kommandots andra ändringar står kvar. Ändrar du antalet som ska kastas påverkas bara hur många föremål som dyker upp i världen.
+
+Prenumerera på `player_drop_result` i regionen med `events` och `world_write`. Använd `DropResult.read(e)` för att läsa `.reason`, `.slot`, `.removed`, `.emitted` och `.entity`. Välj ett positivt tal för `request` så att du kan koppla resultatet till begäran. Om pluginen laddas om eller spelarens session avslutas kan resultatet utebli. Servern kan också hoppa över meddelandet när budgeten för händelser är slut. Ett nytt försök med samma tal kan leda till två kast.
 
 ## Ge ett helt paket {#giving-a-whole-kit}
 

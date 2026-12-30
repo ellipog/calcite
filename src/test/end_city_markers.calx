@@ -1,0 +1,117 @@
+/// An End city piece's `Sentry` and `Elytra` data markers only spawn their shulker or hang
+/// their elytra frame inside the world's spawnable bounds, as `EndCityPiece.handleDataMarker`
+/// asks `Level.isInSpawnableBounds`: at the edge of those bounds nothing is added.
+module test.end_city_markers
+
+import json.tree.{Json, get}
+import nbt.snbt.{parse}
+import nbt.tag.{Tag}
+import pack.data.{Data}
+import random.any.{AnyRandom}
+import test.support.refs_saved.{load_overworld}
+import worldgen.biome_manager.{SourceBiomes, Zoom}
+import worldgen.biome_source.{climate_of}
+import worldgen.density.{Functions, data_json}
+import worldgen.facts.{Facts, NORTH}
+import worldgen.generator.{GenSetup, source_of}
+import worldgen.pieces.{Piece, PieceData, TemplateKind, TemplatePiece}
+import worldgen.providers.{GenContext}
+import worldgen.region.{Region}
+import worldgen.structure_world.{StructureWorld}
+import worldgen.survive.{Env}
+import worldgen.template.{Bounds, EntityInfo, Template, Templates, template_from}
+import worldgen.temperature.{Temperatures}
+import worldgen.terrain.{Filled, air_filled, precompile_shape, read_shape}
+import worldgen.template_pieces.{template_piece}
+
+fn world(zip: Data, setup: GenSetup) -> StructureWorld {
+    let Json.Object(settings) = data_json(zip, setup.settings, "noise_settings")! else panic("no Overworld settings")
+    let Json.Object(router) = get(settings, "noise_router")! else panic("no noise router")
+    let Json.Bool(legacy) = get(settings, "legacy_random_source")! else panic("no random source")
+    var functions = Functions.new(legacy, setup.seed)
+    let climate = climate_of(mut functions, zip, router)!
+    let facts = setup.block_facts()!
+    var shape = read_shape(mut functions, zip, settings, facts.codec, facts.table)!
+    precompile_shape(mut functions, mut shape)
+    let source = source_of(zip, setup)!
+    let temps = Temperatures.read(zip, setup.biomes, source.possible())!
+    return StructureWorld {
+        functions: Shared(functions), shape: shape, facts: facts, biomes: SourceBiomes.new(source, climate, setup.seed),
+        templates: Templates.new(), temps: temps, level_min: setup.min_y, level_height: setup.height, seed: setup.seed,
+    }
+}
+
+// A template one block across holding only a `DATA` structure block with `label` as its
+// metadata: a Sentry or Elytra marker.
+fn marker_template(f: Facts, label: str) -> Template {
+    let sb = f.default_state(f.named_block(String("structure_block"))!)
+    let snbt = if label == "Sentry" {
+        parse(String(#"{mode:"DATA",metadata:"Sentry"}"#))!
+    } else {
+        parse(String(#"{mode:"DATA",metadata:"Elytra"}"#))!
+    }
+    let Tag.Compound(data) = snbt else panic("the marker's NBT isn't a compound")
+    return template_from(f, (1, 1, 1), [(0, 0, 0, sb, some(data))], List<EntityInfo>(), String("test"))
+}
+
+// The entities one End city marker places at the chunk `cx`, `cz`, whose corner is `x`, `z`.
+fn placed(w: mut StructureWorld, f: Facts, cx: i32, cz: i32, x: i32, z: i32, label: str) -> List<Tag> {
+    let idx = w.templates.list.len()
+    w.templates.list.push(Shared(marker_template(f, label)))
+    let tp = TemplatePiece {
+        name: String("marker"), template: idx, x: x, y: 0, z: z, rotation: 0, mirror: 0, pivot_x: 0, pivot_y: 0, pivot_z: 0,
+        kind: TemplateKind.EndCity(true),
+    }
+    var piece = Piece {
+        kind: String("minecraft:ecp"), bb: Bounds { min_x: x, min_y: 0, min_z: z, max_x: x, max_y: 0, max_z: z },
+        orientation: NORTH, gen_depth: 0, data: PieceData.Template(tp),
+    }
+    var area = Bounds { min_x: cx << 4, min_y: 0, min_z: cz << 4, max_x: (cx << 4) + 15, max_y: 15, max_z: (cz << 4) + 15 }
+    let ax = area.min_x
+    let az = area.min_z
+    let zoom = Zoom { chunk_x: cx, chunk_z: cz, min_y: 0, height: 16, seed: 0, chunks: [] }
+    var chunks = List<Filled>()
+    for _ in 0..9 {
+        chunks.push(air_filled(0, 16))
+    }
+    var r = Region.new(f, cx, cz, chunks, zoom, 0, 63, AnyRandom.of(true, 0))
+    let e = Env { facts: f.copy(), ctx: GenContext { min_y: 0, depth: 16, sea: 63 }, sky_light: true, gen_depth: 16 }
+    var random = AnyRandom.of(true, 0)
+    template_piece(e, w, mut r, mut random, mut piece, mut area, ax, 0, az)!
+    return r.chunks[4].entities.copy()
+}
+
+fn named(entities: List<Tag>, id: str) -> i32 {
+    var count = 0
+    for entity in entities {
+        let Tag.Compound(m) = entity else continue
+        if let Tag.Str(name) = m["id"] {
+            if name == String(id) {
+                count += 1
+            }
+        }
+    }
+    return count
+}
+
+pub fn main() {
+    let env = load_overworld()
+    var w = world(env.zip, env.setup)
+    let f = w.facts.copy()
+    // Just inside the world's x bound: 29,999,984, in chunk 1,874,999.
+    let inside = placed(mut w, f, 1874999, 0, 1874999 << 4, 0, "Sentry")
+    assert(named(inside, "minecraft:shulker") == 1, "a Sentry inside the x bound spawned no shulker")
+    let frame = placed(mut w, f, 1874999, 0, 1874999 << 4, 0, "Elytra")
+    assert(named(frame, "minecraft:item_frame") == 1, "an Elytra inside the x bound hung no frame")
+    // At x 30,000,000, one past the bound: neither marker does anything.
+    let out_x_shulker = placed(mut w, f, 1875000, 0, 1875000 << 4, 0, "Sentry")
+    assert(out_x_shulker.is_empty(), "a Sentry past the x bound spawned {out_x_shulker.len()} entities")
+    let out_x_frame = placed(mut w, f, 1875000, 0, 1875000 << 4, 0, "Elytra")
+    assert(out_x_frame.is_empty(), "an Elytra past the x bound hung {out_x_frame.len()} entities")
+    // The same at z 30,000,000.
+    let out_z_shulker = placed(mut w, f, 0, 1875000, 0, 1875000 << 4, "Sentry")
+    assert(out_z_shulker.is_empty(), "a Sentry past the z bound spawned {out_z_shulker.len()} entities")
+    let out_z_frame = placed(mut w, f, 0, 1875000, 0, 1875000 << 4, "Elytra")
+    assert(out_z_frame.is_empty(), "an Elytra past the z bound hung {out_z_frame.len()} entities")
+    println("ok")
+}

@@ -446,3 +446,22 @@ int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t*
 | `chunk` | [`handle:chunk`](README.md#handles) | 通过 `chunk_at` 或当前 `chunk_load` 事件取得的本区域区块。 |
 
 结果： `bytes`. 区块的 X 和 Z 坐标以小端序的 `i32` 存储，随后是结构起点记录，直至数据末尾。每个起点和每个部件都以 `u32` 类型的有效载荷长度开头，长度不含长度字段本身。每个起点依次包含 UTF-8 编码的 ID 长度（`u32`）、引用计数（`i32`）、部件数量（`u32`）、ID 和按保存顺序排列的部件。每个部件依次包含 UTF-8 编码的类型名称长度（`u32`）、包含边界的 `BlockBox` 和类型名称。类型未知时名称为空。跳过每条记录末尾的剩余字节。
+
+## block_conditions
+
+读取已完整加载的区块，不会加载或生成地形。超出建筑高度范围时返回 `bad_argument`，缺少方块、生物群系或气候数据时返回 `not_found`，超出调用方所在区域时返回 `out_of_region`。如果服务器调用能看到待生效的方块写入，则返回 `conflict`。权限判定和 `mob_ai` 调用会收到 `wrong_phase`，无法访问世界的调用会收到 `unsupported`。世界句柄无效时返回 `stale_handle`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 要读取的世界。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 方块在该世界中的位置。 |
+
+结果： [`layout:BlockConditions`](types.md#blockconditions). 此方块的状态与环境。

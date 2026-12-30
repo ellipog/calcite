@@ -122,3 +122,23 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | Os bytes do arquivo. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## loot_table_add
+
+Adiciona grupos a uma tabela de saque durante o carregamento. Eles são sorteados depois dos da tabela, na ordem de carregamento dos plugins, e adicionados de novo sempre que os pacotes de dados carregam. Nenhum código do plugin roda quando a tabela é sorteada. O servidor registra uma adição que não consegue usar e carrega a tabela sem ela. Por padrão, as alterações exigem reiniciar o servidor. Com `plugin-reload-registry-policy=reconfigure`, uma recarga substitui toda a lista deste plugin e as tabelas mudam no próximo `/reload`. O limite é de 256 adições por plugin e 1024 no total.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, somente durante o carregamento | `registries` | `custom_registries` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `table` | `str` | O ID da tabela, como `minecraft:chests/simple_dungeon` ou `minecraft:blocks/stone`, com até 256 bytes. |
+| `definition` | `str` | JSON de pacote de dados com até 8192 bytes: um objeto que contém só `pools`, uma lista não vazia de grupos de saque. |
+| `flags` | `u32` | Flags de `LootAdd`. Com 0, uma tabela que vem de um dos pacotes de dados do mundo não é alterada, e com `data_packs` os grupos são adicionados ali também. |
+
+Retorna 0 se a operação for bem-sucedida.

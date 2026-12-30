@@ -103,6 +103,43 @@ Für einen eigenen Argumenttyp implementierst du `Argument`. Mit `READS` legst d
 
 Die `arg_`-Funktionen geben `none` zurück, wenn ein Argument fehlt. Passt die Eingabe nicht zum Typ, liefern sie einen Fehler vom Typ `Text`.
 
+### Parser auswählen {#choosing-a-parser}
+
+Mit `parsers` in `@command` wählst du den Parser für einen Parameter anhand seines Namens. Trenne die Paare `name=parser` durch Kommas. Gib jeden Parameter höchstens einmal an und verwende den Typ aus der Tabelle. Die Aliasnamen nutzen dieselben Parser.
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{DoubleRange, IntRange, Text}
+
+@plugin(id: "surveyor")
+pub struct Surveyor {
+    measure: Measure
+}
+
+@command("measure", aliases: "sample", parsers: "delay=time, levels=int_range, size=float_range, anchor=entity_anchor")
+pub fn measure(_ctx: GlobalCtx, delay: i32, levels: IntRange, size: DoubleRange, anchor: String = "feet") -> Text {
+    return Text.plain("{delay} ticks {levels.contains(4)} {size.contains(1.125)} {anchor}")
+}
+```
+
+Auf `/measure 1.25s 2..4 1..2 eyes` erhältst du die Antwort `25 ticks true true eyes`. Beim Aufruf über den Alias `/sample 0 4 ..1.125` gilt der Standardwert `feet`.
+
+| Typ | Parser | Eingabe und Ergebnis |
+| --- | --- | --- |
+| `i32` | `time` | Ticks mit `t` oder ohne Einheit, Sekunden mit `s` (20 Ticks), Tage mit `d` (24000 Ticks). |
+| `IntRange` | `int_range` | Ganzzahlbereich mit eingeschlossenen Grenzen vom Typ `i32?`. |
+| `DoubleRange` | `float_range` | Dezimalbereich mit eingeschlossenen Grenzen vom Typ `f64?`. |
+| `String` | `entity_anchor` | `feet`, `eyes` |
+| `String` | `heightmap` | `world_surface`, `ocean_floor`, `motion_blocking`, `motion_blocking_no_leaves` |
+| `String` | `template_mirror` | `none`, `left_right`, `front_back` |
+| `String` | `template_rotation` | `none`, `clockwise_90`, `180`, `counterclockwise_90` |
+| `String` | `objective_criteria` | Ein Kriterium wie `dummy` oder eine gültige Statistik wie `minecraft.mined:minecraft.stone`. |
+| `i32` | `team_color` | Farbnamen nach ID von 0 bis 15 (`black`, `dark_blue`, `dark_green`, `dark_aqua`, `dark_red`, `dark_purple`, `gold`, `gray`, `dark_gray`, `blue`, `green`, `aqua`, `red`, `light_purple`, `yellow`, `white`) |
+| `i32` | `scoreboard_slot` | `list` ergibt 0, `sidebar` 1 und `below_name` 2. Bei `sidebar.team.<color>` addierst du 3 zur Farb-ID. `sidebar.team.gold` ergibt 9. |
+
+In `CommandInput.args` stehen `i32` und `String` als `Tag.Int` bzw. `Tag.String`. Ein Bereich ist ein `Tag.Compound` mit `min` und `max`. Beide haben bei ganzen Zahlen den Typ `Tag.Int` und bei Dezimalzahlen `Tag.Double`. Ein einzelner Wert setzt beide Grenzen. Bei `2..` entfällt die Obergrenze, bei `..4` die Untergrenze. Eine fehlende Grenze liest du als `none`. Fehlen beide Grenzen oder sind sie vertauscht, schlägt das Einlesen fehl.
+
 ### Befehlsspezifikation {#the-spec}
 
 Verwende einen NBT-Verbund für genauere Regeln für Argumente, etwa Zahlenbereiche.
@@ -119,11 +156,12 @@ Verwende einen NBT-Verbund für genauere Regeln für Argumente, etwa Zahlenberei
 
 Gibt ein Befehlsaufruf `COMMAND_ANSWER_UNKNOWN` zurück, gilt der Befehl für den Absender als unbekannt. Er erhält die übliche Servermeldung für unbekannte Befehle.
 
-Jedes Argument hat einen Namen (`name`) und einen Parser (`parser`). Optional kannst du `props` angeben und mit `suggest: "ask_server"` Vorschläge vom Plugin anfordern. Zur Auswahl stehen die Vanilla-Parser `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `float`, `game_profile`, `gamemode`, `greedy_string`, `hex_color`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `swizzle`, `team`, `uuid`, `vec2`, `vec3` und `word`.
+Jedes Argument hat einen Namen (`name`) und einen Parser (`parser`). Optional kannst du `props` angeben und mit `suggest: "ask_server"` Vorschläge vom Plugin anfordern. Zur Auswahl stehen die Vanilla-Parser `angle`, `block_pos`, `block_state`, `bool`, `column_pos`, `component`, `dimension`, `double`, `entity`, `entity_anchor`, `float`, `float_range`, `game_profile`, `gamemode`, `greedy_string`, `heightmap`, `hex_color`, `int_range`, `integer`, `item_stack`, `long`, `message`, `nbt_compound_tag`, `nbt_tag`, `objective`, `objective_criteria`, `pattern`, `quoted_string`, `resource`, `resource_location`, `rotation`, `scoreboard_slot`, `swizzle`, `team`, `team_color`, `template_mirror`, `template_rotation`, `time`, `uuid`, `vec2`, `vec3` und `word`.
 
 Welche Angaben du in `props` machen kannst, hängt vom Parser ab.
 
 - `integer`, `long`, `float` und `double` akzeptieren `min` und `max` im jeweiligen Zahlentyp. Beide Werte müssen endlich sein und `min` darf nicht größer als `max` sein. Zahlen außerhalb dieser Grenzen weist der Client schon vor dem Senden zurück.
+- `time` rechnet die Dauer in Ticks um und rundet auf die nächste ganze Zahl. Genau in der Mitte gilt die größere Zahl. Anschließend prüft der Parser die Grenzen `min` und `max` in `props`. Beide sind eingeschlossen und haben den vorzeichenbehafteten Typ `i32`. Sie müssen im Bereich `-2147483648..2147483647` liegen. Die Voreinstellung ist `0..2147483647`. Um −20 bis 200 Ticks zuzulassen, importiere `time_arg` aus `calcite.kit` und übergib `[time_arg("delay", -20, some(200))]` als `args` an `command_spec`.
 - `entity` akzeptiert die Byte-Werte `single` (nur ein Treffer) und `players` (nur Spieler).
 - Bei `resource` gibst du mit `registry` an, in welcher Registry die ID enthalten sein muss.
 - `pattern` prüft `props.pattern` auf Client und Server. Das optionale `props.error` enthält Text mit Formatierung bis zu 256 UTF-8-Bytes. Die SDK-Funktion `pattern_arg(name, pattern, error, ask_server)` nimmt einen `Text` oder `none` an und fordert standardmäßig keine Vorschläge an. Client und Server zeigen `props.error`, wenn am Anfang des Arguments nichts passt. Passt nur der erste Teil, etwa bei `vault:main!`, zeigen sie die Minecraft-Meldung über ein fehlendes Leerzeichen. Lies den Treffer mit `arg_text` oder wandle ihn mit `arg_parsed<T>` um. Beantworte Anfragen nach Vorschlägen, bevor du unvollständige Eingaben verarbeitest.

@@ -710,6 +710,198 @@ fn brightness_val(v: Tag) -> i32 {
     return (block << 4) | (sky << 20)
 }
 
+/// The settings shared by block, item and text displays. A missing field
+/// leaves the tracked value and its saved counterpart alone.
+pub struct DisplaySettings {
+    transform: Transformation? = none
+    start: i32? = none
+    duration: i32? = none
+    teleport: i32? = none
+    billboard: i8? = none
+    light: i32? = none
+    view: f32? = none
+    radius: f32? = none
+    strength: f32? = none
+    width: f32? = none
+    height: f32? = none
+    glow: i32? = none
+}
+
+impl DisplaySettings {
+    /// Check the whole edit before it enters the entity queue. The saved
+    /// data reader can use defaults for bad fields. Here that could turn a
+    /// bad setting into a request to clear a good one.
+    pub fn read(fields: JavaHashMap<String, Tag>) -> DisplaySettings? {
+        if fields.is_empty() { return none }
+        var edit = DisplaySettings {}
+        for (name, value) in fields {
+            match name {
+                "transformation" => {
+                    let t = checked_transform(value) else return none
+                    edit.transform = some(t)
+                },
+                "start_interpolation" => {
+                    let Tag.Int(n) = value else return none
+                    edit.start = some(n)
+                },
+                "interpolation_duration" => {
+                    let Tag.Int(n) = value else return none
+                    if n < 0 { return none }
+                    edit.duration = some(n)
+                },
+                "teleport_duration" => {
+                    let Tag.Int(n) = value else return none
+                    if n < 0 or n > 59 { return none }
+                    edit.teleport = some(n)
+                },
+                "billboard" => {
+                    let Tag.Str(s) = value else return none
+                    let mode = billboard_named(value)
+                    if s != billboard_name(mode) { return none }
+                    edit.billboard = some(i8.wrap(mode))
+                },
+                "brightness" => {
+                    if value == Tag.Byte(0i8) {
+                        edit.light = some(-1)
+                    } else {
+                        let Tag.Compound(light) = value else return none
+                        if light.len() != 2 { return none }
+                        let Tag.Int(_) = light.find("block") else return none
+                        let Tag.Int(_) = light.find("sky") else return none
+                        let packed = brightness_val(value)
+                        if packed < 0 { return none }
+                        edit.light = some(packed)
+                    }
+                },
+                "glow_color_override" => {
+                    let Tag.Int(n) = value else return none
+                    edit.glow = some(n)
+                },
+                _ => {
+                    let Tag.Float(f) = value else return none
+                    if not f.is_finite() or f < 0.0f32 { return none }
+                    match name {
+                        "view_range" => edit.view = some(f),
+                        "shadow_radius" => edit.radius = some(f),
+                        "shadow_strength" => edit.strength = some(f),
+                        "width" => edit.width = some(f),
+                        "height" => edit.height = some(f),
+                        _ => return none,
+                    }
+                },
+            }
+        }
+        return some(edit)
+    }
+}
+
+// Unlike the lenient saved-data format, an edit names exactly one
+// transformation. A matrix goes through the same decomposition as a spawn.
+fn checked_transform(value: Tag) -> Transformation? {
+    match value {
+        Tag.List(matrix) => {
+            if matrix.len() != 16 { return none }
+            for entry in matrix {
+                let Tag.Float(f) = entry else return none
+                if not f.is_finite() { return none }
+            }
+            let Tag.Float(divisor) = matrix[15] else return none
+            if divisor == 0.0f32 or not (1.0f32 / divisor).is_finite() { return none }
+        },
+        Tag.Compound(parts) => {
+            if parts.len() != 4 { return none }
+            for (name, part) in parts {
+                let Tag.List(values) = part else return none
+                let rotation = name == "left_rotation" or name == "right_rotation"
+                if values.len() != (if rotation { 4 } else { 3 }) { return none }
+                for entry in values {
+                    let Tag.Float(f) = entry else return none
+                    if not f.is_finite() { return none }
+                }
+            }
+        },
+        _ => return none,
+    }
+    let t = transformation_of(value) else return none
+    for f in [t.tx, t.ty, t.tz, t.sx, t.sy, t.sz] {
+        if not f.is_finite() { return none }
+    }
+    for q in [t.left, t.right] {
+        let norm = q.x * q.x + (q.y * q.y + (q.z * q.z + q.w * q.w))
+        if not norm.is_finite() or norm <= 0.0f32 { return none }
+    }
+    return some(t)
+}
+
+impl Prop {
+    /// The last delay sent or waiting to be sent. The delay isn't saved.
+    pub fn interpolation_delay(self) -> i32? {
+        return if self.display() { some(self.data.number(DISPLAY_INTERPOLATION_DELAY)) } else { none }
+    }
+
+    /// Setting the delay starts interpolation again even at the same value.
+    /// Every other field uses normal dirty tracking.
+    pub fn update_settings(mut self, edit: DisplaySettings) {
+        if not self.display() { return }
+        if let t = edit.transform {
+            // Reading a saved rotation makes it a unit long again, which can move its last bits. Sending
+            // that would make a running animation jump.
+            var next = t
+            if same_turn(self.transform.left, t.left) { next.left = self.transform.left }
+            if same_turn(self.transform.right, t.right) { next.right = self.transform.right }
+            self.set_transformation(next)
+        }
+        if let start = edit.start { self.data.force(DISPLAY_INTERPOLATION_DELAY, Value.Number(start)) }
+        if let duration = edit.duration {
+            self.interp_dur = duration
+            self.data.set(DISPLAY_INTERPOLATION_DURATION, Value.Number(duration))
+        }
+        if let ticks = edit.teleport {
+            self.teleport_dur = ticks
+            self.data.set(DISPLAY_TELEPORT_DURATION, Value.Number(ticks))
+        }
+        if let mode = edit.billboard {
+            self.billboard = mode
+            self.data.set(DISPLAY_BILLBOARD, Value.Byte(mode))
+        }
+        if let light = edit.light {
+            self.brightness = light
+            self.data.set(DISPLAY_BRIGHTNESS, Value.Number(light))
+        }
+        if let view = edit.view {
+            self.view_range = view
+            self.data.set(DISPLAY_VIEW_RANGE, Value.Float(view))
+        }
+        if let radius = edit.radius {
+            self.shadow_radius = radius
+            self.data.set(DISPLAY_SHADOW_RADIUS, Value.Float(radius))
+        }
+        if let strength = edit.strength {
+            self.shadow_strength = strength
+            self.data.set(DISPLAY_SHADOW_STRENGTH, Value.Float(strength))
+        }
+        if let width = edit.width {
+            self.disp_width = width
+            self.data.set(DISPLAY_WIDTH, Value.Float(width))
+        }
+        if let height = edit.height {
+            self.disp_height = height
+            self.data.set(DISPLAY_HEIGHT, Value.Float(height))
+        }
+        if let color = edit.glow {
+            self.glow_color = color
+            self.data.set(DISPLAY_GLOW_COLOR, Value.Number(color))
+        }
+    }
+}
+
+const ROUNDING: f32 = 0.0000005
+
+// Whether two unit rotations differ by no more than rounding.
+fn same_turn(a: Quatf, b: Quatf) -> bool {
+    return (a.x - b.x).abs() <= ROUNDING and (a.y - b.y).abs() <= ROUNDING and (a.z - b.z).abs() <= ROUNDING and (a.w - b.w).abs() <= ROUNDING
+}
+
 fn billboard_named(t: Tag) -> i32 {
     let Tag.Str(s) = t else return 0
     return match s {

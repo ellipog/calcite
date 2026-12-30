@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 命令、结构和物品会不经询问就把 NBT 写入方块实体。`block_entity_data` 会告知这一点，数据位于 24 字节的世界、位置和状态之后。它在 `place` 之后到来，但带 `strict` 的 `/setblock` 和 `/fill` 会省去 `place`，因此在这里也要接纳你不认识的方块实体。
 
+### 刷怪笼 {#spawners}
+
+从 API 1.158 起，用 `LiveSpawner.read`（`live_spawner`）读取已加载的刷怪笼，用 `read_cart`（`live_cart_spawner`）读取已加载的刷怪笼矿车。`player_in_range` 检查是否有符合条件的玩家。`spawner_blocks_work` 单独给出游戏规则的值。下面的例子把不足 200 刻的倒计时延长到 200 刻，保留待执行的重置。
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+对同一个目标调用 `edit`（`live_spawner_edit`）或 `edit_cart`（`live_cart_spawner_edit`）。两者都只发送改过的数值。没有变化时返回 false。如果改动了 `next_spawn` 或 `potentials`，`edit` 会以 `bad_argument` 失败。
+
+`LiveSpawner.reset`（`live_spawner_reset`）和 `reset_cart`（`live_cart_spawner_reset`）会立即设置延迟。只要有候选项的权重大于零，重置时就会抽取下次生成的内容。重置会发送事件 1，不会尝试生成生物。如果保护规则拒绝修改或重置，调用会返回 `conflict`。由其他区域处理的矿车也会返回 `conflict`，只读取时也一样。目标未加载或不是刷怪笼时返回 `not_found`。
+
+`LiveTrialSpawner.read`（`live_trial_spawner`）只读取试炼刷怪笼。`normal` 和 `ominous` 分别给出当前生效的规则 `rules`、来源 `source` 和已保存的键 `key`（如有）。`TrialSource.Missing` 表示方块已加载时，重新加载移除了该条目，因此采用后备规则。方块加载时不存在的名称显示为 `Default`。后续版本可能增加来源，读取为 `Other`。`can_spawn` 只检查难度和游戏规则。三种读取在数据超过 1 MiB 时都返回 `budget_exceeded`。
+
 ## 实体 {#entities}
 
 | 函数 | 作用 |
@@ -332,6 +355,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_by_uuid`、`live_entity_numbered` | 用 UUID 或客户端数据包中的网络 ID 查找实体。 |
 | `live_player_hook`, `live_hook_pull` | 查找玩家的浮漂并拉动钓线，但不收竿。未钩住实体时返回 false。 |
 | `live_hook_retrieve` | 用手 0 或 1 中的钓鱼竿收回本次抛出的浮漂。调用会处理渔获并返回耐久度消耗值。如需磨损，请自行扣除耐久度。此调用不会再次抛竿。此调用不会播放声音。 |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | 读取弹射物，直接修改箭，或检查候选目标。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
 | `live_entity_set` | 按 `LIVE_FIELD_*` 设置它的一个数值：以半颗心计的生命值、以刻计的着火时间、以方块计的下落距离等。 |
@@ -348,7 +372,37 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 它的碰撞箱、它穿过的方块，以及它所在的方块对它的影响。 |
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
 | `live_watchers` | 能看到它的玩家。 |
-| `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
+| `live_collide`、`live_clip`、`live_clip_hits` | 盒子能移动多远，以及一条线会碰到什么。 |
+
+`live_clip` 仍只返回一个 `LiveHit`。`live_clip_hits` 为每次命中返回一个 `LiveRayHit`，其中 `fluid` 为 0 表示方块，为 1 表示流体。同一格内可以返回两次命中，较近的在前。距离完全相等时方块在前。禁用流体后，方块命中与原来相同。线段端点保持不变，无法读取的格子会被跳过。
+
+`Ray.directed` 接受起点、非零方向和以方块为单位的有限距离。`Ray.first_block` 将每次方块或流体命中以 `LiveRayHit` 传给筛选函数，返回类型为 `LiveRayHit?`，取第一个符合条件的命中。示例 `first_water` 忽略所有方块，包括墙壁。
+
+`Ray.first` 还会检查 `live_entities` 按指定掩码返回的包围盒。两份列表都读完后才执行筛选。若起点位于实体包围盒内，命中点就是起点，没有命中面。零长度线段没有目标。将 `padding` 设为 0 到 4096，只扩大实体的包围盒。
+
+结果可以是 `RayTarget.Block(LiveRayHit)`、`RayTarget.Fluid(LiveRayHit)` 或 `RayTarget.Entity`。只有实体比已接受的方块或流体命中点更近，且距离差大于 `1e-7` 格时，才优先选择实体。若从玩家眼睛发射射线，请像 `aim` 那样排除该玩家本人。
+
+若从原线段起点前进全长的千分之一后落在形状内部，`inside` 为 1。返回的命中点保持不变。仅在比较距离时，如果起点位于命中的格内，`Ray.first` 才将这种命中的距离视为零。各轴的范围包含下限，不包含上限。
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
 
 `source` 指明使用 `SoundSource` 中的哪个音量控制项。僵尸在 `step` 中有自己的脚步声。若没有 `step`，请检查 `step_from_block`。玩家的值为 `true`，脚步声由脚下的方块决定。蜜蜂的值为 `false`，没有常规脚步声。仅生物有 `volume` 和 `ambient_interval`，间隔以游戏刻为单位。假人没有这两个字段。
 
@@ -375,6 +429,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 `entity_dismount` 让插件决定把骑乘者放在哪里：用 `Vec3` 应答，或不应答而使用服务器的位置。`entity_seen` 只对其 `live_entity_spawn_data` 用 `when_seen` 请求过的实体到来，用发给该玩家的负载应答。插件类型的实体只在其 `entity_load` 之后才发送给客户端，因此在那里设置的内容能及时到达客户端，用 `/summon` 添加的实体也是如此。
 
+### 弹射物 {#projectiles}
+
+在拥有 `live` 权限的原生实例中使用 `calcite.projectiles`。`ProjectileState.read` 返回类别、可选的所有者 UUID 和飞行标志。以后的服务器新增的类别会以带编号的 `Other` 返回。所有者 UUID 可以全为零。不适用的字段为 `none`。有符号计数器保留原值。箭和三叉戟的 `grounded_ticks` 用于计算何时消失，可以重置。
+
+如果当前可以命中目标，这个示例会将光灵箭的发光时长提高到 120 游戏刻。即使最终命中其他目标，修改依然有效。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` 会检查所有者、载具、队伍、接触记录和龙的身体部位。它不会造成命中、触发事件或授予权限。距离、保护和伤害另行判断。`projectile_hit_entity` 仍会将命中请求加入队列。
+
+`ArrowEdit` 适用于普通箭和光灵箭。至少设置一个字段。`pickup` 可取 0（禁止）、1（允许）或 2（仅创造模式）。`critical` 为布尔值，`pierce` 为 0 到 127，`base_damage` 必须为 0 到 2147483647 之间的有限数，包含两端。只有光灵箭可以设置 `glow_ticks`，最小值为 0。
+
+`apply` 会先验证全部修改，保留运动状态和接触记录。发生变化时返回 true，值相同时返回 false。插件随后出错也不会撤销修改。句柄无效时返回 `bad_handle`，实体已不存在时返回 `stale_handle`，实体在远端或其他世界时返回 `out_of_region`，类型错误或修改无效时返回 `bad_argument`，接触处理暂停时返回 `conflict`。
+
 ## 玩家 {#players}
 
 | 函数 | 作用 |
@@ -384,6 +465,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_player_cooldown`、`live_player_using` | 物品的冷却，以及按住使用。 |
 | `live_player_stack_cooldown` | 使用物品堆的 `use_cooldown` 组。没有组时使用物品 ID。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 授予进度的一个条件、增加统计数据、读取统计数据。 |
+| `live_player_stat_edit` | 修正统计值，不改变分数。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | 出生点保护、世界边界和其他插件的防护是否允许该玩家（或不在线的某人）更改方块，以及其游戏模式是否允许。 |
 | `live_guarded` | 其他插件的防护是否允许插件自己更改某位置的内容。 |
 
@@ -391,7 +473,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 移动东西的插件在一次调用中取走，在另一次调用中给出，而被拒绝的可能只有前一次：位于受保护区域边缘的机器会把那里的箱子连同其中的全部物品复制一份，或每个 tick 都复制一次掉落在那里的物品。因此，在取走或给出任何东西之前，请先用 `live_guarded` 询问每个位置，并把受保护的内容当作不存在。插件无法更改任何内容的位置返回 2，只有其他位置受保护时返回 1，世界中没有任何内容受保护时返回 0，此时询问一次就够了。
 
-在 live 调用期间，其他插件会收到 `"entity_damage"` 和 `"entity_heal"` 事件，其处理函数可以更改或取消这次调用对玩家或生物造成的伤害或治疗。攻击被取消时，`live_entity_hurt` 返回 false，也不会有推开、`entity_hit` 和掉落物。保护先于事件：被保护拒绝的攻击不会询问任何处理函数。插件自己的这两种处理函数不会在自己的 live 调用期间运行；这次调用正在使用其服务的插件，或正在处理这次调用所触发事件的插件，其处理函数也不会运行。插件类型的实体从不触发这两个事件，而是照常调用其 `hurt` 回调。处理函数的更改在 live 调用结束后应用，但给予受击玩家的物品除外。此时处理函数无法加载区块，也无法创建世界，其用时计入 live 调用。在 live 调用期间，只有 `live_explode_with_source` 会触发 `"explosion"`，其处理函数遵循同样的规则：插件自己的处理函数不会运行，其他处理函数的用时计入 live 调用。
+在 live 调用期间，其他插件会收到 `"entity_damage"` 和 `"entity_heal"` 事件，其处理函数可以更改或取消这次调用对玩家或生物造成的伤害或治疗。攻击被取消时，`live_entity_hurt` 返回 false，也不会有推开、`entity_hit` 和掉落物。保护先于事件：被保护拒绝的攻击不会询问任何处理函数。插件自己的这两种处理函数不会在自己的 live 调用期间运行；这次调用正在使用其服务的插件，或正在处理这次调用所触发事件的插件，其处理函数也不会运行。插件类型的实体从不触发这两个事件，而是照常调用其 `hurt` 回调。处理函数的更改在 live 调用结束后应用，但给予受击玩家的物品除外。此时处理函数无法加载区块，也无法创建世界，其用时计入 live 调用。`live_explode_with_source` 和 `live_explode_at` 会在 live 调用期间触发 `"explosion"`。发起调用的插件自身的处理函数不会运行，其他处理函数的用时计入这次 live 调用。
 
 点击调用在服务器处理点击之前到来。应答 1 表示已经处理：不会使用方块，不会放置物品，也不会询问其他插件的 live 实例。只对属于你的点击这样应答。
 
@@ -413,6 +495,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` 接受简短 ID 或带命名空间的 ID。内置计数器只能按名称选择，例如 `StatisticKind.Custom.named("jump")`。每次读取或增加数值时，服务器都会检查名称。未知名称会返回 `not_found`。已知统计项的初始值为零。
 
 `award` 默认加一。如果增量为零或负数，则返回 `bad_argument`。服务器将统计值限制在 `2147483647` 以内，并照常更新对应的记分板目标。
+
+使用 `set_count`、`increase` 或 `decrease` 修正计数。每次调用都返回新值。可选的预期值包括本刻已经获得的增量。值不符时返回 `conflict`。加减的数量必须为正。结果超出 0 到 2147483647 的范围时返回 `bad_argument`。两种错误都不会改变计数。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` 为内置统计数据创建记分板目标。传入 `none` 可使用默认标题。如果目标已存在，调用将保留原目标并返回 `false`。奖励和重置会影响分数，修正计数时分数保持不变。已有的目标可能统计的是另一项数据。新建的目标在插件移除后仍会保留，因此请在名称中加入插件的 ID。
 
 ## 容器和物品堆 {#containers-and-stacks}
 
@@ -451,6 +547,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 ```
 
 `amount` 是已到达的量。`unconfirmed` 是两端都没有确认的量：目标的插件失败时，它可能已经存入了资源，因此不会放回，否则资源可能翻倍。如果取出资源几乎用完了卡死看门狗留下的时间，资源就会丢失，因为这时两端都无法再被询问。这最可能发生在 `start` 中，或 `crash-hang-seconds` 较低时。任一端受其他插件保护时，会在移动任何内容之前返回 `conflict`。仅模拟不会检查保护，因此自行使用 `extract` 和 `insert` 时请先调用 `guarded`。`calcite.energy` 以 Team Reborn Energy 的形式为能量提供同样的功能。
+
+`slot(n)` 把存储限定为其中一个槽位或储罐，从 0 开始按 `views` 列出的顺序计数：`tank.slot(1).move_to(...)`。不使用 `calcite.transfer` 时，对应的是 `live_storage_slot_move`。为此，所有者还要应答 `storage_slot_move`；如果其存储没有可单独访问的槽位，则应答字节 0，结果就是 `unsupported`。模拟时所有者完全不应答，结果也是 `unsupported`。目标最终没有收下的部分会放回同一个槽位，因此如果该槽位不能放入资源，这部分就计入 `unconfirmed`。
 
 ## 菜单 {#menus}
 
@@ -493,17 +591,57 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 发给附近玩家的声音、粒子、世界事件和裂纹。 |
 | `live_game_event`、`live_explode` | 通知幽匿感测体、引发爆炸。 |
 | `live_minecart_explode` | 引爆 TNT 矿车。伤害归于 `igniter`，传入 `none` 则归于点燃矿车者。`speed` 以格每刻为单位，传入 `-1.0` 可使用矿车自身的水平速度。关闭 `tnt_explodes` 时调用返回 false，且只移除已点燃的矿车。伤害处理程序仍可运行，但不会触发嵌套的 `explosion` 事件。 |
-| `live_explode_with_source` | 与 `live_explode` 类似，但必须指定来源实体。在 `flags` 中设置 `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` 后，爆炸也能伤害和击退来源实体。无论该参数取何值，其他插件都可以在 `explosion` 事件中调整威力、保留部分方块或取消爆炸。如果爆炸能击中来源实体，事件的 `entities` 会列出它，但不会列出其他玩家。爆炸没有发生时返回 false，通常是因为被取消。`live_explode` 会排除来源实体，且在调用期间不会触发 `explosion`。 |
+| `live_explode_with_source` | 必须指定来源实体，且爆心所在的区块必须已加载。在 `flags` 中设置 `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` 后，爆炸也能伤害和击退来源实体。无论该参数取何值，其他插件都可以在 `explosion` 事件中调整威力、保留部分方块或取消爆炸。如果爆炸能击中来源实体，事件的 `entities` 会列出它，但不会列出其他玩家。爆炸没有发生时返回 false，通常是因为被取消。`live_explode` 会排除来源实体，且在调用期间不会触发 `explosion`。 |
+| `live_explode_at` | 引发一次没有来源实体的爆炸。爆心所在的区块必须已加载。`explosion` 事件的 `source` 为空字符串，且没有 `actor` 字段。其他插件可以调整威力、保留部分方块或取消爆炸。取消时返回 `false`。只要发生了爆炸，即使没有波及任何方块或实体，也返回 `true`。 |
 | `live_loot` | 抽取战利品表。 |
 | `live_portal_exit` | 下界传送门通向哪里。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
 | `live_score_triggerable`、`live_score_set_triggerable` | 检查或授予一次使用 `/trigger` 的权限。解锁时，如果分数不存在，就会创建一条值为 0 的记录。已有分数的值、显示名称和数字格式保持不变。命令执行成功后会再次锁定。 |
+| `live_team`、`live_team_of`、`live_team_entry` | 按队名或条目查找队伍，或获取实体的记分板条目。 |
+| `live_team_members`、`live_team_edit`、`live_team_move` | 列出成员、修改设置或批量移动条目。 |
+| `live_objective`、`live_objective_edit` | 读取或修改主记分板上的一个目标。 |
+| `live_score`、`live_score_edit`、`live_score_reset` | 读取、修改或移除一个条目的分数。 |
 | `live_text_resolve` | 填入文本中的分数、选择器和 NBT。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地图的位置和比例，以及插件在上面的标记。 |
+
+在 live 调用中，`calcite.explosions.explode(ctx, at, power, blocks)` 接受一个 `Location`、0 到 128 之间的威力（`f32`）和 `u32` 类型的 `LIVE_EXPLOSION_*` 模式，返回爆炸是否发生。其余参数的默认值依次为 `fire = false, source = none, include_source = false, damage = ""`。把 `source` 设为 `some(entity)` 可调用 `live_explode_with_source`。如果 `include_source` 为 `true`，却没有指定来源实体，就会得到 `bad_argument`。
+
+如果来源是点燃的 TNT、箭、投掷物或火球，可将 `require_owner: true` 作为最后一个参数传给 `explode`。当前所有者必须是同一世界中已加载且仍存活的玩家、生物或盔甲架。伤害归于所有者，直接来源不变。实体类型或世界不符时返回 `bad_argument`，找不到所有者时返回 `not_found`。两种情况下都不会引爆，也不会改用其他实体。`include_source` 单独控制爆炸能否波及来源实体。
+
+在 `explosion` 的区域处理函数中，向 `calcite.explosions.spare_blocks(ctx, mut event, spared)` 传入 `List<BlockPos>`。它从当前的 `blocks` 列表中移除匹配的位置，并以 `usize` 返回移除的数量。更改 `power` 会重新计算受影响的方块，并丢弃对列表的修改。其他插件可能在你的处理函数之前或之后这样做，因此返回的数量不保证这些方块会保留。必须保持完好的地方请使用 [`world_guards_set`](api/world.md#world_guards_set)。
 
 从 API 1.97 起，使用 `live_particles` 可以让振动粒子跟随移动的实体。将 `destination` 设为 `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}`，代入实体的 UUID，并将 `arrival_in_ticks` 设为正整数。粒子默认飞向目标的脚底。可在 `destination` 中用 `y_offset` 指定从脚底算起的高度，例如站立玩家的眼睛高度为 1.62。目标必须位于当前世界。即使设置了 `far` 或 `only`，也只有正在跟踪目标的玩家和作为目标的玩家本人能看到粒子。
 
 `live_portal_exit` 可能需要加载区块，而这不能在调用期间进行。第一次会返回 `conflict`，从该刻结束起的 100 刻内，同样的调用会给出答案。因此请记住该请求，在下一刻再次查询。
+
+### 记分板队伍 {#scoreboard-teams}
+
+实时调用只能操作已有的队伍。修改后可以立即读到结果。创建、删除队伍、设置队伍格式或为玩家分配队伍的常规调用仍然排队执行。
+
+`LiveTeam.named` 按准确的队名查找。条目没有队伍时，`LiveTeam.of` 返回 `none`，底层调用 `live_team_of` 返回零字节。队伍的 `key` 由队名和正整数序列号组成。服务器重启或队伍重新创建后，要重新获取键。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` 读取完整成员列表。`key.edit` 保留未指定的设置，仅在值发生变化时返回 true。
+
+`move_members` 在移动前检查全部条目。每次提供 1 到 256 个不同的条目。传入 `none` 作为源队伍时，条目必须未加入任何队伍。将其作为目标队伍时，条目会退出原队伍。所属队伍或序列号不符时返回 `conflict`。
+
+按 UTF-8 编码计算，队名最多 128 字节，每个条目最多 1,024 字节。快照和修改数据各限 256 KiB。成员列表最多 4,096 项。每个列表最多 1 MiB。超出限制时返回 `budget_exceeded`。成员更多的队伍仍可修改设置，只要名称、设置和成员合计不超过 1 MiB，也能继续加入成员。
 
 ### 方块效果 {#block-effects}
 
@@ -521,6 +659,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 同一世界内距离小于 64 格的玩家都能看到方块破坏粒子，`player` 除外。省略 `silent` 可同时播放声音。省略 `some(player)` 可让附近所有玩家看到效果。`BlockCue.brush_complete(state)` 和 `BlockCue.bone_meal()` 的发送方式相同。两者也会播放声音。骨粉的粒子取决于客户端在 `pos` 处的方块：必须是水或可以使用骨粉的方块。数据包中 `pos.y` 的取值范围是 -2048 到 2047。
+
+### 目标和分数 {#objectives-and-scores}
+
+在已获得 `live` 能力的原生 `LiveCtx` 中，用 `calcite.live_scores` 访问持久保存的主记分板。`LiveObjective.named` 返回快照，可用其中的 `key` 读取和修改目标及其分数。`score` 只读取一个条目，没有分数时返回 `none`。修改后请重新读取。正整数 `serial` 只在本次服务器运行期间有效。找不到目标时返回 `not_found`，目标被同名目标替换时返回 `conflict`。
+
+下面的示例隐藏可写目标 `points` 上的分数数字。`edit_score` 会先比较分数值，`create_score` 要求分数尚不存在。如果数字已留空，示例返回 false。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` 接受 `ObjectiveEdit`，`edit_score` 和 `create_score` 接受 `ScoreEdit`。它们都先验证所有修改，仅在发生变化时返回 true。修改立即生效，即使同一次回调稍后出错也会保留。省略的字段保留原值。每次修改正在跟踪的目标或分数最多发送一次更新。`reset` 移除一个分数，分数不存在时返回 false。`expected` 只与分数值比较。值不符或写入只读值时返回 `conflict`。只读分数可以移除，与 `/scoreboard players reset` 相同。新分数在你没有指定时没有标签。对于启用 `auto_update` 的目标，命令、触发器或准则改变分数时，标签会变为持有者的显示名称。已有分数的标签和数字格式仍可编辑。新分数初始为锁定状态。修改显示方式不会改变 `/trigger` 的锁定状态。
+
+底层调用使用未命名的 NBT 复合标签。分数不存在时返回零字节。`serial`、`value` 和 `expected` 的类型为 `Int`。`criterion` 是字符串。`slots` 按 ID 顺序列出显示槽名称。`hearts`、`auto_update`、`read_only` 和 `locked` 是值为 0 或 1 的 `Byte` 标志。`title` 和 `label` 使用存档中的文本组件格式。`format` 的 `type` 可为 `minecraft:blank`、在 `value` 中带有组件的 `minecraft:fixed`，或带有样式字段的 `minecraft:styled`。以后的版本可能新增字段、显示槽和格式。SDK 不认识的格式会放在 `other_format` 中。
+
+将 `clear_label` 或 `clear_format` 设为 `Byte` 1，并省略对应的设置字段。修改内容为空、键未知或重复、字段冲突或类型错误时返回 `bad_argument`。目标和条目名称均不能为空，每个名称最多包含 32,767 个 UTF-16 码元，且以修改版 UTF-8 编码时不得超过 65,535 字节。单次 NBT 回复或修改超过 256 KiB 或嵌套超过 64 层时返回 `budget_exceeded`。
 
 ### 地图上的标记 {#marks-on-maps}
 
@@ -586,11 +751,12 @@ pub fn pig_files() -> (Json, Json) ! AbiError {
 
 在 live 调用中，区域和全局作用域中不依赖区域的函数也可以使用：`log`、`id_resolve`、`player_send`、`data_read` 和 `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` 等。它们对任何位置的任何玩家都有效，所需能力与在别处相同。它们的更改在调用结束后发生，调用失败则完全不会发生。
 
-以下函数不可用，请改用 live 函数：
+在 live 回调中无法使用下列常规函数。
 
-| 代替 | 它返回 | 使用 |
+| 代替 | 它返回 | 替代方式 |
 | --- | --- | --- |
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
+| `block_conditions` | `out_of_region` | 在区域或服务器作用域中调用。 |
 | `entity_spawn` 以及对区域内实体的其他调用 | `wrong_phase` 或 `unsupported` | `live_entity_spawn` 及其他函数 |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -636,7 +802,7 @@ impl Notes {
 | 内存 | `plugin-heap-mb`，默认 256 MiB，或 `plugins/capabilities.toml` 中该插件自己的 `heap-mb`，最高 1024。实例运行期间保存的所有内容都在其中。 |
 | 日志 | 一次调用 128 行或 64 KiB。 |
 | `live_blocks_read` | 4,096 个方块。 |
-| `live_clip` | 每个轴 4,096 个方块。 |
+| `live_clip`、`live_clip_hits` | 每个轴 4,096 个方块。 |
 | `live_collide`、`live_entity_move`、`live_entity_box` | 盒子及其路径覆盖 33,554,432 个方块，且路径在每个轴上为 1,000。 |
 | `live_tick_schedule` | 72,000 刻。 |
 | 位置 | x 和 z 距中心 30,000,000 个方块，y 为 20,000,000。 |

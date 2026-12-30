@@ -381,6 +381,7 @@ Anlässe für Serveraufrufe an eine Live-Instanz zusätzlich zu den Aufrufen, di
 | `container_fits` | 60 | Sammelabfrage von `container_may` für alle Slots beim Einlegen eines Stapels. Welche von `container_read` gelieferten Slots nehmen den Stapel gemäß `canPlaceItem` und `canPlaceItemThroughFace` an? Eingabe wie bei `container_read`, gefolgt vom Stapel. Antworte mit dem Byte 1 und den Slotnummern als Little-Endian-`u32` in beliebiger Reihenfolge. Passt der Stapel nirgends hinein, entfallen die Nummern. Lass Slots ohne freien Platz aus. Ein Trichter fragt zuerst hier nach und liest den Container nur, wenn ein Slot infrage kommt. Ist der Block von dieser Seite kein Container, antworte nur mit dem Byte 1. Bei leerer Antwort oder 0 fragt der Server bis zum Neustart der Instanz stattdessen für jeden Slot einzeln `container_may` ab. Beantworte die Sammelabfrage daher für alle Container des Plugins oder für keinen. |
 | `storage_read` | 61 | Die Instanz eines anderen Plugins liest mit `live_storage_read` den Ressourcenspeicher eines Blocks dieses Plugins, dessen Definition `storage` hat. Die Eingabe enthält das Welt-Handle als `u64`, X, Y und Z als `i32`, den Blockzustand als `u32`, die Seite als `u32` (6 ohne Seitenangabe) und die Ressourcenart als `u32` (`StorageKind`), alle in Little-Endian-Reihenfolge. Antworte nichts, wenn der Block auf dieser Seite keinen Speicher dieser Art hat, sonst mit dem Byte 1 und danach jeder Ansicht mit vorangestellter Länge als `u32`: der Länge der Variante als `u32`, der Variante sowie Menge und Kapazität als `i64`. Eine Variante ist ohne Ressource leer, bei Energie immer. Sonst besteht sie aus der Laufzeit-ID der Ressource als `u32`, gefolgt von einem namenlosen binären NBT-Compound, falls sie Komponenten hat. |
 | `storage_move` | 62 | Die Instanz eines anderen Plugins legt mit `live_storage_move` eine Ressource in einen Block dieses Plugins, dessen Definition `storage` hat, oder entnimmt sie. Die Eingabe entspricht der von `storage_read`, danach folgen die Höchstmenge als `i64`, 1 zum Entnehmen oder 0 zum Einlegen als `u32`, 1 zum bloßen Simulieren oder 0 zum Bewegen als `u32` und die Variante, alle Zahlen in Little-Endian-Reihenfolge. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Antworte mit der bewegten Menge oder der Menge, die bewegt würde, als `i64`. Ändere beim Simulieren nichts. Prüfe zuerst und schreibe zuletzt: Schlägt dieser Aufruf fehl, erhält der Aufrufer `service_failed`, auch wenn die Ressource bereits bewegt wurde. Vergleiche Komponenten als NBT und nicht byteweise, denn ihre Schlüssel können in beliebiger Reihenfolge kommen. Ohne Komponenten folgt kein Compound, und ein leeres ist ungültig. Antworte mit 0, wenn nichts bewegt wird: Keine Antwort auf eine echte Bewegung gilt als Fehlschlag. |
+| `storage_slot_move` | 63 | Die Instanz eines anderen Plugins legt mit `live_storage_slot_move` eine Ressource in einen einzelnen Slot oder Tank eines Blocks dieses Plugins, dessen Definition `storage` hat, oder entnimmt sie daraus. Die Eingabe entspricht der von `storage_move`, mit dem Slot als `u32` in Little-Endian-Reihenfolge vor der Variante. Die Slots werden ab 0 gezählt, in der Reihenfolge der Ansichten, die das Plugin in `storage_read` für dieselbe Seite nennt. Führe deshalb auch leere auf: Ein Slot muss seine Nummer behalten. Antworte nur mit dem Byte 0 und bewege nichts, wenn der Speicher nicht nach Slots erreichbar ist, sonst mit dem Byte 1 und der bewegten Menge oder der Menge, die bewegt würde, als `i64` in Little-Endian-Reihenfolge: 0 für einen Slot, den es nicht gibt. Alles andere gilt wie bei `storage_move`. |
 
 ### LiveWatch
 
@@ -1164,6 +1165,7 @@ Woraus `flags` bei `live_explode_with_source` besteht. Spätere Versionen könne
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
 | `include_source` | 1 | Die Explosion kann auch den Verursacher verletzen und wegstoßen. Die üblichen Schutzregeln gelten. |
+| `require_owner` | 2 | Rechnet den Schaden von gezündetem TNT oder einem Geschoss dem in derselben Welt geladenen Besitzer zu. Fehlt der Besitzer, wird die Explosion abgelehnt. |
 
 ### PauseHold
 
@@ -1173,6 +1175,47 @@ Die zwei besonderen Werte für `ticks` bei `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Beendet die Anforderung dieses Plugins. |
 | `until_released` | 4294967295 | Gilt, bis das Plugin sie aufhebt. |
+
+### NetPayloadKind
+
+Anlass des Netzwerkaufrufs. In späteren Versionen können weitere Fälle hinzukommen, eine Eingabe mit einem dieser Fälle behält ihn aber.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `task_start` | 1 | Eine Konfigurationsaufgabe beginnt. Die Eingabe enthält die vom Client gemeldeten Kanäle, getrennt durch NUL-Bytes. |
+| `task_reply` | 2 | Eine Konfigurationsaufgabe erhält den Kanal als Protokollstring, gefolgt von den Nutzdaten. |
+| `login_declined` | 3 | Der Client hat eine Anmeldeanfrage abgelehnt. Die Eingabe ist leer. |
+| `login_reply` | 4 | Der Client hat eine Anmeldeanfrage beantwortet. Die Nutzdaten können leer sein. |
+| `config_payload` | 5 | Ein Kanal erhielt während der Konfiguration Nutzdaten außerhalb der laufenden Aufgabe seines Besitzers. |
+| `play_payload` | 6 | Ein Kanal erhielt im Spiel Nutzdaten. |
+
+### SoundFlag
+
+Woraus `flags` von `SoundOptions` besteht. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `seed` | 1 | `seed` verwenden, auch null. |
+| `inline` | 2 | Die vollständige Definition senden, auch wenn der Client den Sound unter einer ID kennt. |
+| `range` | 4 | `range` verwenden. Erfordert `inline`. |
+
+### StatisticEdit
+
+Direkte Änderung einer Spielerstatistik.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `set` | 1 | Den Zähler durch einen nichtnegativen Wert ersetzen. |
+| `increase` | 2 | Einen positiven Betrag addieren. |
+| `decrease` | 3 | Einen positiven Betrag abziehen. |
+
+### LootAdd
+
+Woraus `flags` von `loot_table_add` besteht. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `data_packs` | 1 | Fügt die Pools auch dort hinzu, wo ein Datenpaket der Welt die Tabelle liefert. |
 
 ## Layouts {#layouts}
 
@@ -1994,3 +2037,164 @@ Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausg
 | `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
 | `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
 | `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |
+
+### BlockConditions
+
+Blockzustand, Biom und Klima an einem geladenen Block. 24 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Handle des Registry-Eintrags für das an genau diesem Block ermittelte Biom. |
+| `temperature` | `f32` | 8 | Temperatur nach Anwendung des Biommodifikators und der Höhenkorrektur für den Meeresspiegel dieser Welt. |
+| `downfall` | `f32` | 12 | Niederschlagswert desselben Bioms, unabhängig vom aktuellen Wetter. |
+| `state` | `u32` | 16 | Die Laufzeit-ID des Blockzustands. |
+| `suffocating` | `u32` | 20 | 1, wenn der Block hier Ersticken verursacht, sonst 0. Bei einer Shulkerkiste muss der Deckel geschlossen sein. |
+
+### LiveRayHit
+
+Ein Treffer der Strecke auf einen Block oder eine Flüssigkeit. 48 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Die X-Koordinate des Treffers. |
+| `y` | `f64` | 8 | Die Y-Koordinate des Treffers. |
+| `z` | `f64` | 16 | Die Z-Koordinate des Treffers. |
+| `block_x` | `i32` | 24 | Die X-Koordinate der Zelle. |
+| `block_y` | `i32` | 28 | Die Y-Koordinate der Zelle. |
+| `block_z` | `i32` | 32 | Die Z-Koordinate der Zelle. |
+| `side` | `u32` | 36 | Die getroffene Seite (0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten). |
+| `fluid` | `u32` | 40 | 1 für eine Flüssigkeit, 0 für einen Block. |
+| `inside` | `u32` | 44 | 1, wenn der Punkt bei einem Tausendstel der ursprünglichen Strecke innerhalb der Form liegt, sonst 0. Bei 1 ist dieser Punkt der gemeldete Treffer. |
+
+### WorldVoid
+
+Schaden durch die Leere für Lebewesen in einer geladenen Welt. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Höhe relativ zur unteren Baugrenze. Negative Werte legen die Grenze für den Schaden darunter. Der Standardwert ist -64. Schaden entsteht erst unterhalb dieser Schwelle. |
+| `amount` | `f32` | 8 | Schaden pro Treffer vor den üblichen Schadensregeln. Bei null entfällt der Treffer. |
+| `enabled` | `u32` | 12 | 1 bei aktiver Regel, sonst 0. |
+
+### SoundOptions
+
+Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Mit Bit 1 diesen Startwert, auch null, verwenden, ohne eine Zufallszahl der Welt zu verbrauchen. |
+| `range` | `f32` | 8 | Mit Bit 4 ein endlicher, nicht negativer Radius in Blöcken. Erfordert Bit 2. |
+| `flags` | `u32` | 12 | Bits von `SoundFlag`: 1 für den Startwert, 2 für die vollständige Definition auch bei bekannter ID und 4 für eine feste Reichweite kombinieren. Andere Bits sind ungültig. |
+
+### LiveProjectile
+
+Aktueller Zustand des Projektils. Unbenutzte Felder sind null. Werte mit Vorzeichen werden wie gespeichert zurückgegeben, auch bei ungewöhnlichen Zählerständen. 48 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | Die oberen 64 Bit der Besitzer-UUID. `flags & 1` zeigt einen Besitzer auch bei einer UUID aus lauter Nullen an. |
+| `owner_least` | `u64` | 8 | Die unteren 64 Bit der Besitzer-UUID. |
+| `base_damage` | `f64` | 16 | Grundschaden von normalen Pfeilen und Spektralpfeilen. |
+| `grounded_ticks` | `i32` | 24 | Zähler für das Verschwinden feststeckender Pfeile und Dreizacke. Er kann zurückgesetzt werden und misst kein Alter. |
+| `glow_ticks` | `i32` | 28 | Dauer des Leuchtens in Ticks nach einem Treffer mit einem Spektralpfeil. |
+| `family` | `u32` | 32 | 1 Pfeil, 2 Spektralpfeil, 3 Dreizack, 4 Wurfgeschoss (auch Angelhaken und Raketen), 5 Feuerkugel (auch Shulker-Geschosse). Spätere Versionen können Familien hinzufügen. |
+| `flags` | `u32` | 36 | 1 Besitzer vorhanden, 2 Besitzer verlassen, 4 abgeschossen, 8 steckt fest (Pfeile und Dreizacke), 16 kritisch (nur Pfeile). |
+| `pickup` | `i32` | 40 | Aufheben von Pfeilen und Dreizacken. 0 nie, 1 erlaubt, 2 nur im Kreativmodus. |
+| `pierce` | `i32` | 44 | Durchschlagsstufe von normalen Pfeilen und Spektralpfeilen. |
+
+### LiveArrowEdit
+
+Ausgewählte Änderungen an einem normalen Pfeil oder Spektralpfeil. Nicht ausgewählte Werte werden ignoriert. 32 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Endlicher Wert von 0 bis einschließlich 2147483647. |
+| `fields` | `u32` | 8 | Kombiniere 1 Aufheben, 2 kritisch, 4 Durchschlag, 8 Grundschaden und 16 Leuchtdauer. Wähle mindestens ein Feld und setze keine weiteren Bits. |
+| `pickup` | `i32` | 12 | 0 nie, 1 erlaubt, 2 nur im Kreativmodus. |
+| `critical` | `u32` | 16 | 0 aus, 1 ein. |
+| `pierce` | `i32` | 20 | Durchschlagsstufe von 0 bis 127. |
+| `glow_ticks` | `i32` | 24 | Mindestens 0 Ticks, nur für Spektralpfeile. |
+| `reserved` | `u32` | 28 | Muss auch dann null sein, wenn andere Felder ignoriert werden. |
+
+### LiveConversion
+
+Ein Umwandlungsvorgang bei einer lebenden Kreatur. Auch bei einem laufenden Countdown können noch null Ticks übrig sein. 32 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Obere Hälfte der UUID des Spielers, dem die Heilung zugerechnet wird, oder null. |
+| `player_least` | `u64` | 8 | Untere Hälfte der UUID des Spielers, dem die Heilung zugerechnet wird, oder null. |
+| `elapsed` | `i32` | 16 | Anzahl der Ticks unter dem Einfluss von Wasser, Pulverschnee oder Zombifizierung. Bei Heilung null. Nach dem Zurücksetzen ist auch -1 möglich. |
+| `remaining` | `i32` | 20 | Verbleibende Ticks des Countdowns, bei Inaktivität oder Zombifizierung -1. |
+| `flags` | `u32` | 24 | Bits 1 aktiv, 2 immun gegen Zombifizierung, 4 KI deaktiviert, 8 Spieler für die Heilung eingetragen, 16 den auslösenden Bedingungen ausgesetzt. Bei der Zombifizierung bedeutet aktiv, dass die Kreatur hier gerade die Bedingungen erfüllt. |
+| `reserved` | `u32` | 28 | Null. |
+
+### LiveConversionEdit
+
+Ändert die ausgewählten Felder eines Umwandlungsvorgangs. Alle übrigen Felder müssen null sein. 24 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Obere Hälfte der UUID des Spielers, dem die Heilung zugerechnet wird. |
+| `player_least` | `u64` | 8 | Untere Hälfte der UUID des Spielers, dem die Heilung zugerechnet wird. |
+| `ticks` | `i32` | 16 | Ticks des Countdowns, -1 zum Anhalten und Zurücksetzen der Einwirkzeit oder 0 bis 300 verstrichene Ticks bei der Zombifizierung. |
+| `fields` | `u32` | 20 | Bits 1 Ticks setzen, 2 Spieler für die Heilung eintragen oder entfernen, 4 Spieler eingetragen, 8 Immunität setzen, 16 immun, 32 Heilung lautlos starten. Der Spieler bleibt nur bei laufendem Heilungs-Countdown eingetragen. |
+
+### LiveMobTimer
+
+Ein Timer einer Kreatur. Was die Ticks messen, hängt vom Timer ab. 8 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Verbleibende Lebenszeit eines Plagegeists, bisherige Lebenszeit einer Endermite oder Wartezeit bis zur nächsten Verdopplung eines Hilfsgeists, jeweils in Ticks. |
+| `flags` | `u32` | 4 | Bits 1 Timer vorhanden, 2 Persistenz erforderlich, 4 Hilfsgeist bereit zur Verdopplung, 8 KI deaktiviert. Ein Plagegeist ohne Zeitlimit meldet null Ticks und lässt Bit 1 frei. |
+
+### LiveCreeperFuse
+
+Zündstand eines Creepers vor dem nächsten Tick. 24 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Anzahl der Ticks, die der Creeper bereits anschwillt. Bei kurzer Zündzeit kann der Wert nach einem Sturz negativ sein. |
+| `duration` | `i32` | 4 | Anzahl der Ticks, bei der der Creeper explodiert. |
+| `radius` | `i32` | 8 | Grundradius der Explosion vor der Verdopplung durch Aufladung. |
+| `direction` | `i32` | 12 | Gibt an, ob der Creeper anschwillt oder abschwillt. |
+| `flags` | `u32` | 16 | Bits 1 gezündet, 2 aufgeladen, 4 KI deaktiviert. |
+| `reserved` | `u32` | 20 | Null. |
+
+### LiveCreeperEdit
+
+Ändert den Zündstand eines Creepers direkt. Ausgelassene Felder müssen null sein. 16 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Verstrichene Ticks von null bis einschließlich der neuen Zünddauer. |
+| `duration` | `i32` | 4 | Zünddauer von 1 bis 32767 Ticks. |
+| `radius` | `i32` | 8 | Grundradius von 0 bis 64. |
+| `fields` | `u32` | 12 | Bits 1 verstrichene Zeit setzen, 2 Dauer setzen, 4 Radius setzen, 8 Zündung setzen, 16 gezündet, 32 Ladung setzen, 64 aufgeladen. Beim Löschen der Zündung beginnt der Creeper abzuschwellen. |
+
+### LiveBeeTimers
+
+Zähler und Flags einer Biene vor dem nächsten Tick. 24 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks ohne Nektar seit der Bestäubung. |
+| `hive_delay` | `i32` | 4 | Ticks, bis die Biene in einen Bienenstock darf. |
+| `crops` | `i32` | 8 | Anzahl der Nutzpflanzen, die die Biene seit der Bestäubung wachsen ließ. |
+| `since_sting` | `i32` | 12 | Ticks seit dem Stich der Biene. |
+| `anger_ticks` | `i32` | 16 | Verbleibende Wut in Ticks, höchstens 2147483647. |
+| `flags` | `u32` | 20 | Bits 1 trägt Nektar, 2 hat gestochen, 4 rollt sich, 8 bestäubt, 16 KI deaktiviert. |
+
+### LiveBeeEdit
+
+Ändert Zähler und Flags einer Biene zusammen. Nicht ausgewählte Felder müssen null sein. 24 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Ticks ohne Nektar, mindestens null. Gib null an, wenn die Biene anschließend Nektar trägt. |
+| `hive_delay` | `i32` | 4 | Wartezeit vor dem Eintritt in einen Bienenstock, mindestens null. |
+| `crops` | `i32` | 8 | Anzahl der Nutzpflanzen, mindestens null. |
+| `since_sting` | `i32` | 12 | Ticks seit dem Stich, von 0 bis 1200. |
+| `anger_ticks` | `i32` | 16 | Dauer der Wut in Ticks, mindestens null. Null beendet die Wut, und eine Biene mit KI gibt ihr Ziel im nächsten Tick auf. |
+| `fields` | `u32` | 20 | Bits 1 Ticks ohne Nektar setzen, 2 Wartezeit am Stock setzen, 4 Anzahl der Nutzpflanzen setzen, 8 Ticks seit dem Stich setzen, 16 Wut setzen, 32 Nektarstatus setzen, 64 trägt Nektar, 128 Stichstatus setzen, 256 hat gestochen. |

@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråga. `block_entity_data` säger det, med datan efter 24 byte värld, position och tillstånd. Det kommer efter `place`, men `/setblock` och `/fill` med `strict` utelämnar `place`, så ta emot en blockentitet som du inte känner till där också.
 
+### Monstergeneratorer {#spawners}
+
+Från API 1.158 kan du läsa en inläst generator med `LiveSpawner.read` (`live_spawner`). Använd `read_cart` (`live_cart_spawner`) för en inläst gruvvagn med generator. `player_in_range` kontrollerar om någon spelare uppfyller villkoren. `spawner_blocks_work` visar spelregeln separat. Exemplet förlänger en kort nedräkning till 200 tick och låter en väntande återställning ligga kvar.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Använd `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`) på samma mål. Båda skickar bara de tal som ändrats och returnerar false om inget ändras. Om du har ändrat `next_spawn` eller `potentials` misslyckas `edit` med `bad_argument`.
+
+`LiveSpawner.reset` (`live_spawner_reset`) och `reset_cart` (`live_cart_spawner_reset`) ställer in väntetiden direkt. Om någon vikt är positiv lottas nästa varelse fram vid återställningen. Återställningen skickar händelse 1 utan att försöka skapa varelsen. Om ett skydd hindrar ändringen eller återställningen returneras `conflict`. En vagn som en annan region tickar ger också `conflict`, även när du bara läser den. Ett mål som inte är inläst eller inte är en generator ger `not_found`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) ger bara läsåtkomst till prövningsgeneratorn. Både `normal` och `ominous` anger gällande regler i `rules`, källan i `source` och en eventuell sparad nyckel i `key`. `TrialSource.Missing` betyder att en omladdning tog bort posten medan blocket var inläst, så reservreglerna gäller. Ett namn som inte fanns när blocket lästes in visas som `Default`. Senare versioner kan lägga till källor, som visas som `Other`. `can_spawn` kontrollerar bara svårighetsgrad och spelregler. Alla tre läsningarna ger `budget_exceeded` för mer än 1 MiB data.
+
 ## Entiteter {#entities}
 
 | Funktion | Gör |
@@ -332,6 +355,7 @@ Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråg
 | `live_entity_by_uuid`, `live_entity_numbered` | Hittar en efter UUID, eller efter nätverks-id:t som en klients paket anger. |
 | `live_player_hook`, `live_hook_pull` | Hitta spelarens krok och dra i linan utan att veva in. En tom krok ger false. |
 | `live_hook_retrieve` | Veva in kastet med spöet i hand 0 eller 1. Anropet hanterar fångsten och ger kostnaden i hållbarhet. Lägg till eventuellt slitage själv. Det kastar aldrig ut igen. Det spelar inget ljud. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Läs en projektil, ändra pilen direkt eller kontrollera ett möjligt mål. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Lägger till en, släpper en stack, tar bort en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Sätter den någonstans, flyttar den så långt som block låter den, sätter dess hastighet, tar den till en annan värld. |
 | `live_entity_set` | Sätter ett tal för den, efter en `LIVE_FIELD_*`: hälsa i halva hjärtan, eld i tickar, fallsträcka i block och så vidare. |
@@ -348,7 +372,37 @@ Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråg
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dess låda, ett block som den går igenom, och vad blocken som den är i gör med den. |
 | `live_entity_watch` | Ber om `entity_load`, `entity_unload` och `entity_tick` för vanillas entiteter av en typ, eller om `item_come`. |
 | `live_watchers` | Spelarna som ser den. |
-| `live_collide`, `live_clip` | Hur långt en låda kan flytta sig, och vad en linje möter. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Hur långt en låda kan flytta sig, och vad en linje möter. |
+
+`live_clip` ger fortfarande en enda `LiveHit`. `live_clip_hits` ger en `LiveRayHit` per träff med `fluid` satt till 0 för ett block eller 1 för en vätska. Samma cell kan ge båda träffarna, den närmaste först. Vid exakt samma avstånd kommer blocket först. När vätskor är avstängda är blockträffarna oförändrade. Ändpunkterna ligger kvar och otillgängliga celler hoppas över.
+
+`Ray.directed` tar en startpunkt, en riktning skild från noll och en ändlig räckvidd i block. `Ray.first_block` skickar varje träff på ett block eller en vätska till filtret som en `LiveRayHit` och returnerar den första godkända träffen som `LiveRayHit?`. Exemplet `first_water` bortser från block, även väggar.
+
+`Ray.first` testar även boxarna som `live_entities` ger för masken. Båda listorna läses innan filtren körs. Om linjen börjar i en entitetsbox får du startpunkten utan sida. En linje med längden noll saknar mål. Ange `padding` från 0 till 4096 för att enbart utöka entitetsboxarna.
+
+Resultatet kan vara `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` eller `RayTarget.Entity`. En entitet vinner bara om den är mer än `1e-7` block närmare än den godkända träffen på ett block eller en vätska. Utgå från spelarens ögon och uteslut spelaren själv som i `aim`.
+
+`inside` är 1 när formen innehåller punkten en tusendel längs den ursprungliga linjen. Resultatet behåller den punkten. Bara när avstånden jämförs räknar `Ray.first` avståndet till träffen som noll om startpunkten ligger i den träffade cellen. Cellen omfattar de nedre gränserna men utesluter de övre.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
 
 `source` anger vilket volymreglage i `SoundSource` som gäller. En zombie har ett eget stegljud i `step`. Om `step` saknas, kontrollera `step_from_block`. För en spelare är värdet `true` och blocket under fötterna avgör ljudet. För ett bi är värdet `false` och det finns inget vanligt stegljud. Bara mobbar har `volume` och `ambient_interval`. Intervallet mäts i tick. En skyltdocka har inget av fälten.
 
@@ -375,6 +429,33 @@ Handtag är giltiga så länge entiteten är i sin värld. En som går till en a
 
 `entity_dismount` låter pluginen sätta ner en ryttare: svara med en `Vec3`, eller ingenting för serverns plats. `entity_seen` kommer bara för entiteter vars `live_entity_spawn_data` bad om det med `when_seen`, och besvaras med payloaden för den spelaren. Klienter skickas en entitet av pluginens typer först efter dess `entity_load`, så det som sätts där når dem i tid, även för en som `/summon` lade till.
 
+### Projektiler {#projectiles}
+
+Använd `calcite.projectiles` i en native-instans med behörigheten `live`. `ProjectileState.read` ger familjen, ägarens UUID om det finns och flaggorna för flykten. En familj som en senare server lägger till kommer som `Other` med sitt nummer. Alla bitar i ägarens UUID kan vara noll. Fält som inte är tillämpliga ger `none`. Räknare med tecken behåller de lagrade värdena. För pilar och treuddar räknar `grounded_ticks` tiden tills de försvinner. Räknaren kan nollställas.
+
+Exemplet ökar glödtiden för en spektralpil till 120 tick om den kan träffa målet nu. Ändringen följer pilen även om den träffar ett annat mål.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` kontrollerar ägare, fordon, lag, tidigare kontakter och drakdelar. Anropet orsakar ingen träff, utlöser ingen händelse och ger ingen behörighet. Räckvidd, skydd och skada bedöms separat. `projectile_hit_entity` köar fortfarande en begäran om en träff.
+
+Använd `ArrowEdit` på vanliga pilar och spektralpilar. Ange minst ett fält. `pickup` tar 0 (aldrig), 1 (tillåten) eller 2 (bara i kreativt läge). `critical` är ett booleskt värde, `pierce` går från 0 till 127 och `base_damage` måste vara ett ändligt tal från och med 0 till och med 2147483647. Bara spektralpilar godtar `glow_ticks`, med minst 0 tick.
+
+`apply` validerar hela ändringen och bevarar rörelse och kontakthistorik. Metoden returnerar true vid ändring och false vid likvärdiga värden. Ett senare fel i pluginen ångrar inte ändringen. Ett ogiltigt handtag ger `bad_handle`, en försvunnen entitet ger `stale_handle` och en fjärrentitet eller en entitet i en annan värld ger `out_of_region`. Fel typ eller en ogiltig ändring ger `bad_argument` och en pausad kontakt ger `conflict`.
+
 ## Spelare {#players}
 
 | Funktion | Gör |
@@ -384,6 +465,7 @@ Handtag är giltiga så länge entiteten är i sin värld. En som går till en a
 | `live_player_cooldown`, `live_player_using` | Ett föremåls nedkylning, och att hålla inne användning. |
 | `live_player_stack_cooldown` | Gruppen i stapelns `use_cooldown` eller föremålets ID om gruppen saknas. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Ger ett framstegs kriterium, lägger till i en statistik, läser en. |
+| `live_player_stat_edit` | Rätta en statistikräknare utan att ändra poängen. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om skyddet runt spawn, världsgränsen och andra pluginers skydd låter dem, eller någon som inte är inloggad, ändra ett block, och om deras spelläge gör det. |
 | `live_guarded` | Om andra pluginers skydd låter pluginen själv ändra det som finns på en position. |
 
@@ -391,7 +473,7 @@ En spelare har två handtag: sitt eget, som `live_player` tar, och det för sin 
 
 En plugin som flyttar något tar det i ett anrop och ger det i ett annat, och det kan vara att bara det första nekas: En maskin vid kanten av ett skyddat område skulle kopiera en kista där med allt som den innehåller, eller ett föremål som ligger där, varje tick. Fråga därför `live_guarded` om varje position innan något tas eller ges, och behandla det som är skyddat som om det inte fanns där. Den ger 2 där pluginen inte får ändra något, 1 där bara andra positioner är skyddade, och 0 när inget i världen är det, och då räcker det att fråga en gång.
 
-Av andra pluginers händelser utlöses `"entity_damage"` och `"entity_heal"` under ett liveanrop, och deras hanterare kan ändra eller avbryta det som anropet gör med en spelare eller en mobb. Om de avbryter en träff ger `live_entity_hurt` false, och det blir ingen knuff, ingen `entity_hit` och inga drops. Skydden kommer först: En träff som de nekar frågas ingen om. Pluginens egna hanterare för de två händelserna körs inte under dess egna liveanrop, och det gör inte heller hanterarna i en plugin vars tjänst anropet använder eller som hanterar en händelse som anropet har utlöst. En entitet av en plugins typ utlöser dem aldrig, utan får sitt återanrop `hurt` som alltid. Det som hanterarna ändrar gäller efter liveanropet, utom det som de ger spelaren som träffas. De kan inte ladda chunkar eller skapa världar då, och deras tid räknas som liveanropets. `"explosion"` utlöses under ett liveanrop bara för `live_explode_with_source`, och detsamma gäller hanterarna där: pluginens egna körs inte, och deras tid räknas som liveanropets.
+Av andra pluginers händelser utlöses `"entity_damage"` och `"entity_heal"` under ett liveanrop, och deras hanterare kan ändra eller avbryta det som anropet gör med en spelare eller en mobb. Om de avbryter en träff ger `live_entity_hurt` false, och det blir ingen knuff, ingen `entity_hit` och inga drops. Skydden kommer först: En träff som de nekar frågas ingen om. Pluginens egna hanterare för de två händelserna körs inte under dess egna liveanrop, och det gör inte heller hanterarna i en plugin vars tjänst anropet använder eller som hanterar en händelse som anropet har utlöst. En entitet av en plugins typ utlöser dem aldrig, utan får sitt återanrop `hurt` som alltid. Det som hanterarna ändrar gäller efter liveanropet, utom det som de ger spelaren som träffas. De kan inte ladda chunkar eller skapa världar då, och deras tid räknas som liveanropets. `live_explode_with_source` och `live_explode_at` utlöser `"explosion"` under ett liveanrop. Hanterarna i den anropande pluginen körs inte. Tiden för de andra hanterarna räknas in i liveanropet.
 
 Klickanropen kommer innan servern har gjort något med klicket. Svaret 1 betyder att det är klart: inget block används, inget föremål placeras, och ingen annan plugins liveinstans tillfrågas. Svara det bara för klick som är dina.
 
@@ -413,6 +495,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` tar ett kort ID eller ett ID med namnrymd. Inbyggda räknare väljs bara med namn, som i `StatisticKind.Custom.named("jump")`. Servern kontrollerar namnet varje gång räknaren läses eller ökas. Ett okänt namn ger `not_found`. En känd statistik börjar på noll.
 
 `award` lägger till ett som standard. Noll eller ett negativt tal ger `bad_argument`. Servern begränsar räknaren till `2147483647` och uppdaterar motsvarande mål på poängtavlan som vanligt.
+
+`set_count`, `increase` och `decrease` rättar räknaren och ger det nya värdet. Det valfria förväntade värdet omfattar ökningar som redan tjänats in under denna tick. En avvikelse ger `conflict`. Använd ett positivt tal för att lägga till eller dra ifrån. Ett resultat utanför 0 till 2147483647 ger `bad_argument`. Båda felen lämnar värdet oförändrat.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` skapar ett mål på poängtavlan för en inbyggd statistikräknare. Ange `none` för standardrubriken. Ett befintligt mål lämnas orört och anropet ger `false`. Tilldelning och nollställning påverkar poängen. Rättelser lämnar dem orörda. Det kan följa en annan statistik. Ett nytt mål finns kvar när pluginen är borta, så ta med pluginens ID i namnet.
 
 ## Behållare och stackar {#containers-and-stacks}
 
@@ -451,6 +547,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 ```
 
 `amount` är det som kom fram. `unconfirmed` är det som ingen av ändarna svarar för: misslyckas målets plugin kan den ha lagrat resursen, så den läggs inte tillbaka, eftersom den då kunde dubbleras. Resursen går förlorad när uttaget förbrukade nästan all tid som hängvakten lämnar, för då kan ingen av ändarna tillfrågas igen. Det är troligast i `start` eller med ett lågt `crash-hang-seconds`. Den ger `conflict` när en annan plugin skyddar någon av ändarna, innan något flyttas. Enbart simulering kontrollerar inte skyddet, så fråga `guarded` om du använder `extract` och `insert` själv. `calcite.energy` gör samma sak för energi i samma form som Team Reborn Energy.
+
+`slot(n)` begränsar ett lager till en av dess platser eller tankar, räknade från 0 så som `views` listar dem: `tank.slot(1).move_to(...)`. Utan `calcite.transfer` är det `live_storage_slot_move`. Ägaren svarar då även på `storage_slot_move`, eller med byten 0 när lagret inte har platser som går att nå. Då blir resultatet `unsupported`, och det blir det även vid simulering när ägaren inte svarar alls. Det som målet ändå inte tar emot går tillbaka till samma plats, så om inget kan läggas in där blir det kvar i `unconfirmed`.
 
 ## Menyer {#menus}
 
@@ -493,17 +591,57 @@ Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet ta
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Ljud, partiklar, nivåhändelser och sprickor, för spelarna i närheten. |
 | `live_game_event`, `live_explode` | Säger till sculk-sensorer, utlöser en explosion. |
 | `live_minecart_explode` | Spränger en TNT-gruvvagn. Skadan tillskrivs `igniter`, eller med `none` den som tände stubinen. `speed` anges i block per tick, och `-1.0` använder vagnens egen horisontella hastighet. När `tnt_explodes` är avstängd ger anropet false och tar bara bort vagnar med tänd stubin. Skadehanterare kan köras men ingen nästlad `explosion`-händelse utlöses. |
-| `live_explode_with_source` | Som `live_explode`, men kräver en källa. Med `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` i `flags` kan explosionen också skada och knuffa undan källan. I båda fallen kan andra pluginer ändra styrkan, skona block eller avbryta explosionen i `explosion`. `entities` i händelsen har med källan om explosionen kan träffa den, men inga andra spelare. Anropet ger false om det inte blev någon explosion, oftast för att den avbröts. `live_explode` skonar källan och utlöser inte `explosion` under anropet. |
+| `live_explode_with_source` | Kräver en entitet som källa. Chunken i mitten måste vara inläst. Med `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` i `flags` kan explosionen också skada och knuffa undan källan. I båda fallen kan andra pluginer ändra styrkan, skona block eller avbryta explosionen i `explosion`. `entities` i händelsen har med källan om explosionen kan träffa den, men inga andra spelare. Anropet ger false om det inte blev någon explosion, oftast för att den avbröts. `live_explode` skonar källan och utlöser inte `explosion` under anropet. |
+| `live_explode_at` | Utlöser en explosion utan en entitet som källa. Chunken i mitten måste vara inläst. I `explosion` är `source` en tom sträng och `actor` saknas. Andra pluginer kan ändra styrkan, skona block eller avbryta explosionen. Ger `false` om explosionen avbryts och `true` om den gick av, även om den inte träffade något. |
 | `live_loot` | Slår en loot table. |
 | `live_portal_exit` | Vart en netherportal leder. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlan. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Kontrollera eller tillåt en användning av `/trigger`. Upplåsning skapar en poängpost med värdet 0 om den saknas. En befintlig post behåller värdet, visningsnamnet och talformatet. När kommandot lyckas låses posten igen. |
+| `live_team`, `live_team_of`, `live_team_entry` | Hämta ett lag utifrån namn eller post, eller hämta en entitets post. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | Lista medlemmar, ändra inställningar eller flytta flera poster samtidigt. |
+| `live_objective`, `live_objective_edit` | Läs eller ändra ett mål på huvudresultattavlan. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Läs, ändra eller ta bort poängen för en post. |
 | `live_text_resolve` | Fyller i poängen, väljarna och NBT i en text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | En kartas plats och skala, och pluginens märken på den. |
+
+I ett liveanrop tar `calcite.explosions.explode(ctx, at, power, blocks)` en `Location`, en styrka från 0 till 128 som `f32` och ett `LIVE_EXPLOSION_*`-läge som `u32`. Funktionen anger om explosionen gick av. Övriga argument har standardvärdena `fire = false, source = none, include_source = false, damage = ""`. Ange `some(entity)` som `source` för att använda `live_explode_with_source`. Om `include_source` är `true` och du utelämnar källan får du `bad_argument`.
+
+För antänd TNT, en pil, en kastad projektil eller ett eldklot kan du ange `require_owner: true` som sista argument till `explode`. Den nuvarande ägaren måste vara en spelare, en mob eller ett rustningsställ som fortfarande är vid liv och inläst i samma värld. Skadan tillskrivs ägaren och den direkta källan förblir densamma. Fel entitetstyp eller värld ger `bad_argument`. Om ägaren saknas får du `not_found`. I båda fallen nekas explosionen utan att någon annan ägare väljs. `include_source` styr separat om explosionen kan träffa källan.
+
+I en regionhanterare för `explosion` skickar du en `List<BlockPos>` till `calcite.explosions.spare_blocks(ctx, mut event, spared)`. Funktionen tar bort matchande positioner ur den aktuella listan i `blocks` och ger antalet borttagna positioner som `usize`. Om du ändrar `power` räknas de berörda blocken ut på nytt och ändringar i listan går förlorade. En annan plugin kan göra det före eller efter din hanterare, så antalet garanterar inte att blocken klarar sig. Använd [`world_guards_set`](api/world.md#world_guards_set) för en plats som måste förbli hel.
 
 Från och med API 1.97 kan en vibration från `live_particles` följa en entitet i rörelse. Ange `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` med dess UUID i `destination` och ett positivt heltal i `arrival_in_ticks`. Den går till fötterna. Ange `y_offset` i `destination` för en höjd över dem, till exempel 1.62 för ögonen på en stående spelare. Målet måste vara i den här världen. Även med `far` eller `only` kan bara spelare som spårar entiteten och målspelaren själv se partikeln.
 
 `live_portal_exit` kan behöva ladda chunkar, vilket inte kan ske under ett anrop. Första gången ger den `conflict`, och samma anrop ger svaret från slutet av den ticken, i 100 tickar. Behåll därför önskemålet och fråga igen nästa tick.
+
+### Lag på resultattavlan {#scoreboard-teams}
+
+Live-anropen gäller befintliga lag. Du kan läsa ändringarna direkt. Vanliga anrop för att skapa, ta bort eller formatera ett lag eller tilldela en spelare ett lag läggs fortfarande i kö.
+
+`LiveTeam.named` söker efter det exakta namnet. `LiveTeam.of` ger `none` för en post utan lag. Då ger ett direkt anrop till `live_team_of` noll byte. Nyckeln `key` består av namnet och ett positivt serienummer. Hämta en ny nyckel om servern startas om eller laget skapas på nytt.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` läser hela medlemslistan. `key.edit` lämnar utelämnade inställningar orörda och returnerar true bara när något ändras.
+
+`move_members` kontrollerar alla poster innan någon flyttas. Ange 1 till 256 olika poster. Använd `none` som källa för poster utan lag eller som mål för att lämna laget. Ändrad lagtillhörighet eller ändrat serienummer ger `conflict`.
+
+Lagnamn får ta högst 128 byte i UTF-8 och varje post högst 1 024. En ögonblicksbild eller ändring får ta högst 256 KiB. Medlemslistan får innehålla högst 4 096 poster. Varje lista får ta högst 1 MiB. En överskriden gräns ger `budget_exceeded`. Ett större lag kan fortfarande ändras och få fler medlemmar så länge namnet, inställningarna och medlemmarna tar högst 1 MiB tillsammans.
 
 ### Blockeffekter {#block-effects}
 
@@ -521,6 +659,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 Alla spelare i samma värld som är mindre än 64 block bort, utom `player`, ser partiklarna från ett block som går sönder. Utelämna `silent` för att även spela upp ljudet. Utelämna `some(player)` för att inkludera alla i närheten. Skicka `BlockCue.brush_complete(state)` och `BlockCue.bone_meal()` på samma sätt. Båda har också ljud. Benmjölets partiklar beror på blocket som klienten har vid `pos`: det måste vara vatten eller ett block som benmjöl fungerar på. Paketet kan ange värden från -2048 till 2047 för `pos.y`.
+
+### Mål och poäng {#objectives-and-scores}
+
+Använd `calcite.live_scores` från `LiveCtx` i en native plugin med behörigheten `live` för att arbeta med huvudresultattavlan som sparas på servern. `LiveObjective.named` ger en ögonblicksbild, och med dess `key` läser och ändrar du målet och poängen. `score` läser en enda post och ger `none` om poängen saknas. Läs igen för att se ändringar. Det positiva serienumret `serial` gäller bara under den här serverkörningen. Om målet saknas får du `not_found`. Om det har ersatts av ett annat med samma namn får du `conflict`.
+
+Exemplet döljer talet på det skrivbara målet `points`. `edit_score` jämför värdet först och `create_score` kräver att poängposten saknas. Om talet redan är dolt returnerar exemplet false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` tar en `ObjectiveEdit`. `edit_score` och `create_score` tar en `ScoreEdit`. Alla kontrollerar hela ändringen i förväg och returnerar true bara om något ändrades. Ändringarna gäller direkt och står kvar även om ett fel uppstår senare i samma återanrop. Utelämnade fält behåller sina värden. Varje ändring av ett mål eller en poängpost som följs skickar högst en uppdatering. `reset` tar bort en poängpost och returnerar false om den saknas. Bara värdet jämförs med `expected`. Ett annat värde eller ett försök att skriva ett skrivskyddat värde ger `conflict`. En skrivskyddad poängpost kan tas bort, som `/scoreboard players reset` gör. En ny poängpost har ingen etikett om du inte ger den en. På ett mål med `auto_update` blir etiketten visningsnamnet när ett kommando, en utlösare eller ett kriterium ändrar poängen. Du kan fortfarande ändra etikett och talformat för en befintlig poängpost. Nya poängposter är låsta från början. Visningsändringar påverkar inte låset för `/trigger`.
+
+De direkta anropen använder namnlösa NBT-sammansättningar. En saknad poängpost ger noll byte. `serial`, `value` och `expected` har typen `Int`. `criterion` är en sträng. `slots` listar visningsplatsernas namn i ID-ordning. `hearts`, `auto_update`, `read_only` och `locked` är `Byte`-flaggor med värdet 0 eller 1. `title` och `label` är textkomponenter i lagringsformatet. Fältet `type` i `format` kan vara `minecraft:blank`, `minecraft:fixed` med en komponent i `value` eller `minecraft:styled` med stilfält. Senare versioner kan lägga till fält, platser och format. SDK:n ger dig ett format den inte känner till i `other_format`.
+
+Sätt `clear_label` eller `clear_format` till `Byte` 1 och utelämna motsvarande fält. Tomma ändringar, okända eller upprepade nycklar, motstridiga fält och felaktiga typer ger `bad_argument`. Namnen på mål och poster måste ha innehåll. Varje namn får omfatta högst 32 767 UTF-16-kodenheter och 65 535 byte i modifierad UTF-8. NBT-svar och ändringar över 256 KiB eller med fler än 64 nivåer ger `budget_exceeded`.
 
 ### Märken på kartor {#marks-on-maps}
 
@@ -586,11 +751,12 @@ Lägg till `SpawnRule` i `spawn_conditions` för att djuren ska dyka upp naturli
 
 I ett liveanrop fungerar också funktioner i region- och det globala scopet som inte går efter en region: `log`, `id_resolve`, `player_send`, `data_read` och `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` och så vidare. De fungerar för vilken spelare som helst, var de än är, och kräver samma behörigheter som annars. Det som de ändrar händer när anropet är slut, och inte alls om det misslyckas.
 
-De här fungerar inte, och har en livefunktion i stället:
+De här vanliga funktionerna är inte tillgängliga i ett liveanrop.
 
-| I stället för | Som ger | Använd |
+| I stället för | Som ger | Alternativ |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Anropa funktionen i region- eller serveromfång. |
 | `entity_spawn` och andra anrop på en regions entiteter | `wrong_phase` eller `unsupported` | `live_entity_spawn` och de andra |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -636,7 +802,7 @@ impl Notes {
 | Minne | `plugin-heap-mb`, 256 MiB som standard, eller pluginens egen `heap-mb` i `plugins/capabilities.toml`, upp till 1024. Det rymmer allt som instansen håller, så länge den kör. |
 | Logg | 128 rader eller 64 KiB i ett anrop. |
 | `live_blocks_read` | 4 096 block. |
-| `live_clip` | 4 096 block längs varje axel. |
+| `live_clip`, `live_clip_hits` | 4 096 block längs varje axel. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33 554 432 block som lådan och dess väg går över, och en väg på 1 000 längs varje axel. |
 | `live_tick_schedule` | 72 000 tickar. |
 | Positioner | 30 000 000 block från mitten längs x och z, och 20 000 000 längs y. |

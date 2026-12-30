@@ -50,7 +50,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_inventory(player)` | プレイヤーのインベントリ。 | `out_of_region`、`stale_handle`。 |
 | `inventory_size(inventory)` | スロット数（41）。 | ほかの呼び出しのハンドル、または退出したプレイヤーのハンドルは `stale_handle`。`out_of_region`。 |
 | `inventory_get(inventory, slot)` | スロットのスタックの NBT。空のスロットでは空のバイト列。 | 40 を超えるスロットは `bad_argument`。`stale_handle`、`out_of_region`。 |
-| `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。同じ呼び出しで `player_grant_items` または `player_item_transaction` を呼んだ後は `conflict`。`stale_handle`、`out_of_region`。 |
+| `inventory_set(inventory, slot, item)` | スロットにスタックを入れます。空のバイト列ではスロットを空にします。`world_write` が必要です。 | 40 を超えるスロット、文字列の `id` がないスタック、コーデックに合わないコンポーネントは `bad_argument`。`item` が NBT でなければ `bad_layout`。同じ呼び出しで `player_drop_slot`、`player_drop_stack`、`player_grant_items` または `player_item_transaction` を呼んだ後は `conflict`。`stale_handle`、`out_of_region`。 |
 
 これらの呼び出しは、ほかのインベントリにも使えます：`"container_open"` のハンドラーが受け取る変更可能なインベントリ、`"inventory_click"`、`"virtual_menu"`、`"container_close"` が渡す読み取り専用のインベントリ（`inventory_set` は `denied`）、そして[仮想コンテナ](#virtual-containers)（それを開いた呼び出しの実行中）です。サイズはそれぞれ異なるので、`inventory_size` で調べてください。 `reserved_loot` のスナップショットは読み取り専用です。
 
@@ -128,6 +128,26 @@ API 1.142 以降では `components(ctx)` ([`item_defaults`](api/inventory.md#ite
 `edit.bind_to(ctx, owner)` で個別のスタックをプレイヤーの UUID に紐付けます。`edit.bound_to(ctx)` で確認し、`edit.unbind(ctx)` で解除できます。編集したスタックを保存してください。UUID は `minecraft:custom_data` の `calcite:soulbound` に表示されます。未対応の古いサーバーでは通常のデータとして扱われます。
 
 所有者はアイテムを移動したり装備したりできますが、捨てたりチェストに預けたりはできません。バインドしたブロックは設置できません。ボート、トロッコ、防具立て、絵画はバインドしていても設置でき、壊すと普通のアイテムになります。消滅の呪いがあっても死亡時に保持されます。中に入れたバンドルや箱にも制限がかかり、ホッパーでも移動できません。消費や耐久値の減少は防ぎません。管理者や書き込み権限のあるプラグインは交換や削除が可能です。
+
+### ツールチップとモデルデータ {#tooltips-and-model-data}
+
+この例ではツールチップのエンチャント表示を隠し、`strings` を `reward` だけのリストに置き換えます。アイテムの見た目を変えるには、リソースパック側でこの値を使う必要があります。`mark_reward` は別のスタックを返し、インベントリは変更しません。
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+`item.current_tooltip(ctx)` の戻り値で `.hides(name)` を呼ぶと、指定したコンポーネントが非表示の一覧にあるかを `hide_tooltip` の設定に関係なく確認できます。`enchantments` と `minecraft:enchantments` のように表記を変えても、同じコンポーネントを `hide` と `show` の両方には指定できません。
+
+`item.current_model_data(ctx)` は実際に適用されるモデルデータを読み取ります。指定したリストだけが置き換わります。`[]` を渡すとそのチャンネルが空になり、ほかのチャンネルの値と順序は変わりません。新しい色は 24 ビット RGB で指定します。値が変わらなければ、コンポーネントが未指定、削除済み、継承のいずれであっても、その状態を保ちます。
 
 ### プレイヤーごとの説明文 {#lore-per-viewer}
 
@@ -312,6 +332,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## 現在のメニュー {#the-current-menu}
+
+インベントリを参照できるリージョンまたはサーバーの呼び出しでは、`current_menu` で確定済みの上部スロット `slots` とカーソルのスタック `carried` を読み取れます。空きスロットの位置も保たれます。コンテナを開いていない場合、`inventory` の 0 はクラフト結果、1 から 4 は材料です。`item` で独立したコピーを編集できます。保留中の変更は確定後に反映されます。SDK はスナップショットごとに `player_menu_view` を一度だけ呼び出します。
+
+`menu` にはメニュー ID が入ります。騎乗できる動物のインベントリでは `mount`、プレイヤー自身のクラフト欄では `inventory` です。自動作業台の `slots` は 9 個の入力欄のみで、出力欄は含みません。
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` は石切台のレシピや機織り機の模様をボタン順に並べます。該当する行がなければ `choice` は `none` を返します。取引では `hint` が要求した行、`active` が支払いに合う取引で、該当しなければ -1 です。`Furnace` は残りの燃焼時間と経過した調理時間、`Brewing` は残り時間と燃料を示します。割合を求める前に合計値を確認してください。
+
+`MenuDetails.Plain` には追加情報がありません。エンチャントテーブルや金床のコスト、書見台のページ、ビーコンの設定、自動作業台の無効なスロットも取得できません。今後のバージョンで種類が増える場合があります。`Brewing` は `ticks_left`、`total_ticks`、`fuel`、`total_fuel` を返します。取引は応答が 1 MiB に収まる範囲で最大 4096 件です。取引プロバイダーのコスト、使用回数、経験値に関する厳しい制限はここでは適用されません。
+
+クライアントは `window` を再利用し、`state` は一周します。`same_opening` は同じサーバー起動中に使います。メニューが入れ替わると `refresh` は `conflict` で失敗します。`Tracked` のビュー ID と編集リビジョンを取得できるのは所有元のプラグインインスタンスだけです。未追跡の画面とライブインスタンスの画面は対象外です。
+
+`wrong_phase` が返ったら、後のリージョン呼び出しで再度試してください。モブのターン中、クリックやレシピの処理中、またはメニューに必要なエンティティを参照できない場合に発生します。サービス、プロバイダー、`mob_ai` の呼び出しでは、自分で所有する画面でも追跡中の画面は読み取れません。開いているコンテナに `LootTable` が追加されると `conflict` が返ります。
 
 ## 仮想コンテナ {#virtual-containers}
 
@@ -513,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` は支払い順に不足数を返し、報酬の確認を省きます。`StorageQuote.Overflow` は報酬順に入らない個数を返します。どちらも 0 を残します。`StorageQuote.Fits` には計画済みの変更も含まれ、差し引きで変更がなければ `none` になります。
 
 見積もりは計画を変えず、アイテムや空き枠も確保しません。`build` でリクエストのサイズを確認します。同じプレイヤーに対して送信し、後で `player_item_sequence` を確認してください。スロットの中身が変わった場合や報酬が別の人に紐付いている場合は、取引が失敗することがあります。
+
+## コマンドでアイテムを投げる {#dropping-items-from-a-command}
+
+`world_write` があれば、通常のプレイヤーコマンドで実行者本人に限り一度だけドロップを予約できます。`drop_selected` は `player_drop_slot` を使い、ホットバーで選択中のスロット（0 から 8）からアイテムを投げます。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+ほかのスロットには `drop_slot` または `drop_equipment` を使います。9 から 35 はインベントリの残り、36 から 39 は順に足、脚、胴、頭、40 はオフハンドです。`drop_stack` は `player_drop_stack` を使い、インベントリから何も取り出さずにプラグインが渡したスタックを投げます。プレイヤーに紐付いたアイテムや、それが入った箱は投げられません。
+
+呼び出しが成功しても、予約が済んだだけです。コマンドが失敗した場合、失敗を示す応答を返した場合、または不明なコマンドだった場合、予約は破棄されます。`item_drop` と `entity_spawn` の両方で許可される必要があります。どちらかが拒否したり、取り出し元のスロットが変わったりすると、アイテムは取り出されません。呼び出しの後に実行者が移動したり、ワールド、ゲームモード、選択中のスロットを変えたり、メニューを開閉したりした場合も、同じコマンドによる変更を含めて同様です。ドロップが拒否されると、実行者にはコマンドの失敗だけが表示され、コマンドの返信は表示されませんが、ほかの変更はそのまま残ります。投げる個数を編集しても、変わるのはワールドに出現する個数だけです。
+
+リージョンで `player_drop_result` を購読するには `events` と `world_write` が必要です。`DropResult.read(e)` で `.reason`、`.slot`、`.removed`、`.emitted`、`.entity` を確認します。結果との照合には `request` に正の数を指定します。プラグインの再読み込みやプレイヤーのセッション終了で結果が届かないことがあります。イベントの実行予算を使い切ると、サーバーが結果通知を省略することもあります。同じ番号で再試行すると、アイテムを二度投げるおそれがあります。
 
 ## キットをまとめて渡す {#giving-a-whole-kit}
 

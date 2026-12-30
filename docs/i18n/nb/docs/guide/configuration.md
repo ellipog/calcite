@@ -202,11 +202,11 @@ Fra RCON krever både `update` og `upgrade` at `restart-into-from-rcon=true` er 
 
 Plugins kan vise virtuelle HUD-elementer til utvalgte spillere uten å endre poengtavlen i verdenen.
 
-Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer og [kompatible endringer i items](../plugins/registries.md#items-on-vanilla-clients) uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og håndtak forblir uendret. En plugin kan også erstatte, deaktivere eller gjenopprette egne items som bygger på vanilla-items. Andre endringer i eksisterende oppføringer, med unntak av pluginens egne oppskrifter, og endringer i nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
+Med standardinnstillingen `plugin-reload-registry-policy=refuse` krever endringer i synkroniserte registre `/restart`. Velg `reconfigure` for å tillate nye oppføringer og [kompatible endringer i items](../plugins/registries.md#items-on-vanilla-clients) uten å koble fra spillere. Eksisterende ID-er, intervaller for blokktilstander og handles forblir uendret. En plugin kan også erstatte, deaktivere eller gjenopprette egne items som bygger på vanilla-items. Andre endringer i eksisterende oppføringer, med unntak av pluginens egne oppskrifter, og endringer i nettverkskroker krever fortsatt `/restart`. Serveren avviser bytter under opptak og avspilling.
 
 Med `reconfigure` kan en plugin legge til, endre eller fjerne egne [oppskrifter](../plugins/registries.md#recipes) ved `/plugin reload`. Hvis bare oppskriftene endres, kan spillerne fortsette uten at klienten konfigureres på nytt.
 
-Hvis pluginen tilbyr tjenester, sjekker serveren ved [ny innlasting mens serveren kjører](../plugins/reloading.md#services) også om den nye versjonen kan beholde håndtakene som andre plugins bruker.
+Hvis pluginen tilbyr tjenester, sjekker serveren ved [ny innlasting mens serveren kjører](../plugins/reloading.md#services) også om den nye versjonen kan beholde handlene som andre plugins bruker.
 
 `/plugin install <id>` installerer en plugin fra butikken: se [Installere plugins](installing-plugins.md). Vil du legge inn en selv, legger du den i `plugins/`, ved siden av `server.properties`:
 

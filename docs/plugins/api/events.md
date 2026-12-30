@@ -1887,3 +1887,101 @@ A `/place structure` command finished placing all chunks without errors. Fires o
 | `min` | `block_pos` | no | The lowest coordinates of the final piece bounds, inclusive. |
 | `max` | `block_pos` | no | The highest coordinates of the final piece bounds, inclusive. |
 | `piece_count` | `i32` | no | The number of pieces in the final start. |
+
+## plugin_broadcast
+
+A plugin's system message is ready at the barrier. Requires `broadcast_filter`. Cancelling stops delivery to players and the console.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | ID of the sending plugin. A plugin receives its own announcements too. |
+| `message` | `text` | yes | The text component to send. |
+| `permission` | `str` | no | The original permission node, or an empty string for everyone. |
+| `players` | [`list:handle:player`](README.md#handles) | no | Eligible online players, in join order. No handler can add a player. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | yes | Skip these players. Replacing the list replaces prior exclusions. Unknown and duplicate handles have no effect. Optional. |
+| `console` | `bool` | yes | Whether to send a copy to the console. Starts true. |
+
+## service_change
+
+Another plugin started or stopped exporting a service. Requires `events` and `messaging`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | no | `services` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | The exporting plugin's ID. |
+| `name` | `str` | no | The public service name, without the `live:` prefix. |
+| `version` | `str` | no | The exported version, without build metadata. |
+| `reason` | `str` | no | An `export` adds a registration. A `reload`, `unload`, `faults` or `budget` notice retires one. |
+
+## terrain_result
+
+Reports a batch to the plugin instance that requested it. Each row describes a past check, so check again before using the chunk.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The positive number returned by `terrain_request_batch`. |
+| `world` | [`handle:world`](README.md#handles) | no | The requested world. Its handle may have expired. |
+| `chunks` | `nbt` | no | In request order, including duplicates. Each compound has chunk `x` and `z`, the `tick` of the check as `server_tick` gives it and a `status` of `ready`, `expired` or `closed`. Later versions can add statuses. |
+
+## player_profile_result
+
+Result for the plugin instance that asked. Requires `net_http`. Reloading or disabling the plugin stops delivery. Pending service calls keep their slots until the server collects the replies.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The positive number returned by the lookup. If a command replies with an error, the server drops the lookups it queued. |
+| `cached` | `bool` | no | True for a hit in the shared, size-limited profile cache, including a cached miss. |
+| `status` | `i32` | no | `ok` for a profile, `not_found` if no account matches or a cache-only lookup found none, `io_error` if the account services failed or are paused after failures, `budget_exceeded` if the profile did not fit. |
+| `profile` | `nbt` | no | UUID, name and properties with optional signatures. The server may group properties by name when preparing the event. Optional. |
+
+## portal_exit
+
+Fires once for the root traveler after `portal_use` and any `player_teleport` edits. The landing and motion are known, but the trip can still fail. A filter selects the traveler. You need `world_write` to set or clear `velocity`. The event can't be cancelled. Cancel `portal_use` to stop a trip.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The traveler in the source world. For anything but a player, read it with `entity_snapshot`. Its NBT can't be read here, and on the way to another world the other calls return `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | no | The world the traveler leaves. |
+| `to` | [`handle:world`](README.md#handles) | no | The destination world after any edits. |
+| `portal` | `str` | no | The original route, `nether`, `end` or `gateway`. |
+| `destination` | `vec3` | no | The final landing coordinates in `to`. |
+| `before` | `vec3` | no | The movement used to calculate the exit. For a player this is the last movement known to the server. A vehicle can use its driver's movement. It can differ from the stored velocity. |
+| `proposed` | `vec3` | no | The default absolute velocity after the portal turns or resets the movement, in blocks per tick. It can be past what `velocity` accepts. |
+| `velocity` | `vec3` | yes | An absolute velocity for this trip, initially absent. Each component must be finite and between -10 and 10 blocks per tick, inclusive. Even a value equal to `proposed` makes the motion absolute. Clear it to keep the usual relative flags. Optional. |
+
+## player_drop_result
+
+The outcome of a staged drop. Requires `world_write`. Only the requesting plugin receives it, while that load and player session still exist. Failed commands discard the request.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who ran the command. |
+| `request` | `i64` | no | The number passed to the call. |
+| `slot` | `i32` | no | The source slot, or -1 for a supplied stack. |
+| `removed` | `i32` | no | How many left the inventory. Zero on refusal or for a supplied stack. |
+| `emitted` | `i32` | no | How many appeared in the world after any edits. Zero on refusal. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The new item entity, only on success. Optional. |
+| `reason` | `str` | no | `dropped` on success, `denied` for a refused drop or `changed` if its preconditions no longer hold. |

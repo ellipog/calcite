@@ -490,6 +490,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - 内联写出的表，以及宝库展示的物品。
 - [live 实例](live-instance.md)在自己的调用中进行的抽取，以及它在其中杀死的生物的掉落。
 
+要向战利品表（包括上述各表）添加随机池，请使用 [`loot_table_add`](registries.md#loot-tables)。
+
 声明 `blocks/`、`chests/`、`barrels/`、`dispensers/` 或 `pots/` 下的原版表会以 `unsupported` 失败，但宝库奖励 `minecraft:chests/trial_chambers/reward` 和 `minecraft:chests/trial_chambers/reward_ominous` 除外。服务器无法得知数据包在哪里抽取自己的表，因此即使从不询问，对这类表的声明也能加载。
 
 ## 交易 {#trades}
@@ -517,6 +519,30 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` 按抽取顺序返回独立的副本。每个 `TradeItem` 的数量为 1 到 99。用于支付的物品必须与指定的组件值完全匹配。只有交易结果支持删除组件，方法是在以 `!` 开头的键下放置一个空的复合标签。`write_offers` 会检查保存的数值，并将编码后的大小和解码时计入的内存用量分别限制在 1 MiB 以内。服务器会验证物品和组件的名称，并为每位顾客计算价格。
+
+这笔交易用四颗绿宝石换一个带有自定义名称和附魔光效的指南针。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+支付物品必须匹配每个显式设置的组件值，即使该值与物品的默认值相同。用 `reset` 可将该组件从支付条件中去掉。用 `item.edit(ctx)` 可将支付物品或交易结果转回 `ItemEdit`。支付物品的数量超过堆叠上限时会失败。支付物品不能移除组件。调用 `remove_data` 后，还要调用 `reset("custom_data")`。转换时不接受根标签中的 `calcite:inactive_enchantments` 或额外的存档字段。
+
+`TradeCosts.new()` 创建空列表。要从已有交易的费用开始，用 `offer.costs()`。`add` 追加一项费用，`replace` 替换整个列表。`items()` 返回保留原顺序的列表副本。`remove(0)` 移除并返回第一项。`costs.offer(sell)` 和 `offer.with_costs(costs)` 都需要一项或两项费用。
+
+`offer.adjust_item(ctx, item)` 复制一个有效的物品堆，按交易中保存的条件和该物品堆自身的堆叠上限调整数量。只改副本的数量，库存和顾客数据保持不变。它会调用 API 1.140 起提供的 `trade_price`。
 
 使用 `offer.adjusted_buy(ctx)` 按保存的调整值计算第一项费用。若顾客声望为 10 且拥有村庄英雄 I 效果，使用 `offer.villager_buy(ctx, 10, some(0))`。无效果时省略最后一个参数。两者都返回已考虑需求和堆叠上限的副本，不改变第二项费用，不检查库存，也不打开交易菜单。这两个方法都将一项交易传给 `trade_price`。
 

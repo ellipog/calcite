@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `block_entity_data` avisa isso, com os dados depois de 24 bytes de mundo, posição e estado. Ele vem depois de `place`, mas `/setblock` e `/fill` com `strict` deixam `place` de fora, então aceite ali também uma entidade de bloco que você não conhece.
 
+### Geradores de criaturas {#spawners}
+
+A partir da API 1.158, use `LiveSpawner.read` (`live_spawner`) para ler um gerador carregado ou `read_cart` (`live_cart_spawner`) para um carrinho com gerador carregado. `player_in_range` verifica se há um jogador que atende aos requisitos. `spawner_blocks_work` informa a regra de jogo separadamente. O exemplo prolonga uma contagem regressiva curta para 200 ticks e preserva uma reinicialização pendente.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Use `edit` (`live_spawner_edit`) ou `edit_cart` (`live_cart_spawner_edit`) no mesmo alvo. Ambos enviam apenas os números alterados e retornam false se nada mudar. Se você mudou `next_spawn` ou `potentials`, `edit` falha com `bad_argument`.
+
+`LiveSpawner.reset` (`live_spawner_reset`) e `reset_cart` (`live_cart_spawner_reset`) definem a espera na hora. Se algum peso for positivo, a reinicialização sorteia a próxima criatura. Ela envia o evento 1 sem tentar gerar a criatura. Se uma proteção impedir a edição ou a reinicialização, a chamada retorna `conflict`. Um carrinho que outra região processa também retorna `conflict`, mesmo só na leitura. Um alvo que não está carregado ou não é um gerador retorna `not_found`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) só permite ler o gerador de desafios. Tanto `normal` quanto `ominous` fornecem as regras em vigor em `rules`, a origem em `source` e a chave salva em `key`, se houver. `TrialSource.Missing` indica que um recarregamento removeu a entrada com o bloco carregado, então valem as regras alternativas. Um nome que não existia quando o bloco foi carregado aparece como `Default`. Versões futuras podem adicionar origens, que aparecem como `Other`. `can_spawn` verifica apenas a dificuldade e as regras de jogo. As três leituras retornam `budget_exceeded` com mais de 1 MiB de dados.
+
 ## Entidades {#entities}
 
 | Função | O que faz |
@@ -332,6 +355,7 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_by_uuid`, `live_entity_numbered` | Encontram uma pelo UUID, ou pelo ID de rede que o pacote de um cliente cita. |
 | `live_player_hook`, `live_hook_pull` | Encontre o anzol do jogador e puxe a linha sem recolhê-la. Sem captura, o resultado é false. |
 | `live_hook_retrieve` | Recolha a linha com a vara na mão 0 ou 1. A chamada processa a captura e retorna o custo de durabilidade. Aplique o desgaste se quiser. A chamada nunca lança outra linha. Ela não toca nenhum som. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Lê um projétil, altera a própria flecha ou verifica um possível alvo. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Adicionam uma, soltam uma pilha, removem uma. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Colocam-na em um lugar, movem-na até onde os blocos deixam, definem a velocidade dela, levam-na para outro mundo. |
 | `live_entity_set` | Define um número dela, por um `LIVE_FIELD_*`: vida em meios corações, fogo em ticks, distância de queda em blocos e assim por diante. |
@@ -348,7 +372,37 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | A caixa dela, um bloco que ela atravessa, e o que os blocos em que ela está fazem com ela. |
 | `live_entity_watch` | Pede `entity_load`, `entity_unload` e `entity_tick` das entidades do vanilla de um tipo, ou `item_come`. |
 | `live_watchers` | Os jogadores que a veem. |
-| `live_collide`, `live_clip` | Até onde uma caixa pode se mover, e o que uma linha encontra. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Até onde uma caixa pode se mover, e o que uma linha encontra. |
+
+`live_clip` continua retornando um único `LiveHit`. `live_clip_hits` retorna um `LiveRayHit` por contato, com `fluid` igual a 0 para um bloco ou 1 para um fluido. Uma célula pode ter os dois contatos, o mais próximo primeiro. Em caso de empate exato, o bloco vem primeiro. Com os fluidos desativados, os contatos com blocos continuam iguais. Os extremos permanecem fixos e as células indisponíveis são ignoradas.
+
+`Ray.directed` recebe o início, uma direção não nula e um alcance finito em blocos. `Ray.first_block` passa cada contato com um bloco ou fluido ao filtro como `LiveRayHit` e retorna o primeiro contato aceito como `LiveRayHit?`. O exemplo `first_water` ignora blocos, inclusive paredes.
+
+`Ray.first` também testa as caixas que `live_entities` retorna para a máscara indicada. Lê as duas listas antes de aplicar os filtros. Se a linha começar dentro de uma caixa de entidade, retorna o início sem face. Uma linha de comprimento zero não tem alvo. Use `padding` de 0 a 4096 para ampliar apenas as caixas das entidades.
+
+O resultado pode ser `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` ou `RayTarget.Entity`. A entidade só tem prioridade se estiver mais de `1e-7` blocos à frente do contato aceito com o bloco ou fluido. Se o raio partir dos olhos de um jogador, exclua esse jogador como em `aim`.
+
+`inside` vale 1 quando a forma contém o ponto a um milésimo do percurso original. O resultado mantém esse ponto. Apenas ao comparar distâncias, `Ray.first` considera a distância até esse contato como zero se o início estiver na célula atingida. A célula inclui os limites inferiores e exclui os superiores.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
 
 `source` indica qual controle de volume de `SoundSource` se aplica. Um zumbi tem seu próprio som de passos em `step`. Se faltar `step`, consulte `step_from_block`. Para um jogador, o valor é `true` e o bloco sob os pés determina o som. Para uma abelha, é `false` e não há som de passos habitual. Só os mobs têm `volume` e `ambient_interval`. O intervalo é medido em ticks. Um manequim não tem nenhum desses campos.
 
@@ -375,6 +429,33 @@ Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que v
 
 `entity_dismount` deixa o plugin escolher onde colocar quem desmonta: responda um `Vec3`, ou nada para o lugar do servidor. `entity_seen` só vem para entidades cujo `live_entity_spawn_data` pediu isso com `when_seen`, e é respondido com o payload para aquele jogador. Os clientes só recebem uma entidade dos tipos do plugin depois do `entity_load` dela, então o que é definido ali chega a eles a tempo, também para uma que `/summon` adicionou.
 
+### Projéteis {#projectiles}
+
+Use `calcite.projectiles` em uma instância nativa com a permissão `live`. `ProjectileState.read` retorna a família, o UUID opcional do dono e os indicadores de voo. Uma família que um servidor posterior adicionar vem como `Other` com o número dela. O UUID do dono pode ser todo zero. Campos que não se aplicam valem `none`. Contadores com sinal mantêm os valores armazenados. Em flechas e tridentes, `grounded_ticks` conta os ticks para o desaparecimento e pode ser reiniciado.
+
+Este exemplo aumenta para 120 ticks a duração do brilho de uma flecha espectral se ela puder atingir o alvo agora. A mudança continua valendo para a flecha mesmo que ela acabe atingindo outro alvo.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` verifica o dono, o veículo, a equipe, os contatos anteriores e as partes do dragão. Não causa impactos, dispara eventos nem concede permissões. Alcance, proteção e dano são verificados à parte. `projectile_hit_entity` continua colocando o pedido de impacto na fila.
+
+Use `ArrowEdit` em flechas comuns e espectrais. Defina pelo menos um campo. `pickup` aceita 0 (nunca), 1 (permitida) ou 2 (só no criativo). `critical` é um booleano, `pierce` vai de 0 a 127 e `base_damage` deve ser finito e estar entre 0 e 2147483647, inclusive. Só flechas espectrais aceitam `glow_ticks`, com valor mínimo de 0.
+
+`apply` valida todas as alterações e preserva o movimento e o histórico de contatos. Retorna true se algo mudar e false para valores equivalentes. Uma falha posterior do plugin não desfaz a alteração. Um identificador inválido gera `bad_handle`, uma entidade que não existe mais gera `stale_handle` e uma entidade remota ou de outro mundo gera `out_of_region`. Um tipo ou alteração inválida gera `bad_argument` e um contato em pausa gera `conflict`.
+
 ## Jogadores {#players}
 
 | Função | O que faz |
@@ -384,6 +465,7 @@ Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que v
 | `live_player_cooldown`, `live_player_using` | A espera de um item, e manter o uso pressionado. |
 | `live_player_stack_cooldown` | O grupo de `use_cooldown` da pilha ou, na falta de grupo, o ID do item. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dão um critério de um progresso, somam a uma estatística, leem uma. |
+| `live_player_stat_edit` | Corrige uma estatística sem alterar a pontuação. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Se a proteção do ponto de nascimento, a borda do mundo e as proteções de outros plugins deixam que ele, ou alguém que não está online, mude um bloco, e se o modo de jogo dele deixa. |
 | `live_guarded` | Se as proteções de outros plugins deixam que o próprio plugin mude o que há em uma posição. |
 
@@ -391,7 +473,7 @@ Um jogador tem dois handles: o próprio, que `live_player` recebe, e o da entida
 
 Um plugin que move algo tira em uma chamada e entrega em outra, e pode ser que só a primeira seja recusada: uma máquina na beira de um lugar protegido copiaria um baú dali com tudo o que contém, ou a cada tick um item que está ali no chão. Por isso, pergunte a `live_guarded` por cada posição antes de tirar ou entregar algo, e trate o que está protegido como se não estivesse ali. Ela dá 2 onde o plugin não pode mudar nada, 1 onde só outras posições estão protegidas, e 0 onde nada no mundo está, e então basta uma pergunta.
 
-Dos eventos de outros plugins, `"entity_damage"` e `"entity_heal"` são disparados durante uma chamada live, e os manipuladores deles podem alterar ou cancelar o que ela faz com um jogador ou uma criatura. Se cancelam um golpe, `live_entity_hurt` dá false, e não há empurrão, nem `entity_hit`, nem drops. As proteções vêm primeiro: um golpe que elas recusam não é perguntado a ninguém. Os manipuladores do próprio plugin para esses dois eventos não rodam durante as chamadas live dele, nem os de um plugin cujo serviço a chamada esteja usando ou cujo manipulador esteja tratando um evento que ela disparou. Uma entidade do tipo de um plugin nunca os dispara, e recebe o callback `hurt` como sempre. O que os manipuladores alteram vale depois da chamada live, exceto o que eles dão ao jogador atingido. Nesse momento eles não podem carregar chunks nem criar mundos, e o tempo deles conta como o da chamada live. `"explosion"` só é disparado durante uma chamada live com `live_explode_with_source`, e o mesmo vale para os manipuladores dele: os do próprio plugin não rodam, e o tempo deles conta como o da chamada live.
+Dos eventos de outros plugins, `"entity_damage"` e `"entity_heal"` são disparados durante uma chamada live, e os manipuladores deles podem alterar ou cancelar o que ela faz com um jogador ou uma criatura. Se cancelam um golpe, `live_entity_hurt` dá false, e não há empurrão, nem `entity_hit`, nem drops. As proteções vêm primeiro: um golpe que elas recusam não é perguntado a ninguém. Os manipuladores do próprio plugin para esses dois eventos não rodam durante as chamadas live dele, nem os de um plugin cujo serviço a chamada esteja usando ou cujo manipulador esteja tratando um evento que ela disparou. Uma entidade do tipo de um plugin nunca os dispara, e recebe o callback `hurt` como sempre. O que os manipuladores alteram vale depois da chamada live, exceto o que eles dão ao jogador atingido. Nesse momento eles não podem carregar chunks nem criar mundos, e o tempo deles conta como o da chamada live. `live_explode_with_source` e `live_explode_at` disparam `"explosion"` durante a chamada live. Os manipuladores do próprio plugin que fez a chamada não rodam. O tempo dos demais conta como parte da chamada live.
 
 As chamadas de clique vêm antes de o servidor ter feito qualquer coisa com o clique. Responder 1 significa que está feito: nenhum bloco é usado, nenhum item é colocado, e a instância live de nenhum outro plugin é consultada. Responda isso só para cliques que são seus.
 
@@ -413,6 +495,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` aceita um ID curto ou com espaço de nomes. Os contadores integrados só podem ser selecionados pelo nome, como em `StatisticKind.Custom.named("jump")`. O servidor verifica o nome a cada leitura ou incremento. Um nome desconhecido retorna `not_found`. Uma estatística conhecida começa em zero.
 
 Por padrão, `award` soma um. Se o valor for zero ou negativo, retorna `bad_argument`. O servidor limita a contagem a `2147483647` e atualiza os objetivos correspondentes do placar como de costume.
+
+`set_count`, `increase` e `decrease` corrigem a contagem e retornam o novo valor. A contagem esperada opcional inclui os ganhos deste tick. Uma diferença resulta em `conflict`. Para somar ou subtrair, use um valor positivo. Um resultado fora de 0 a 2147483647 gera `bad_argument`. Ambos os erros preservam a contagem.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` cria um objetivo no placar para uma estatística integrada. Use `none` para o título padrão. Um objetivo existente permanece intacto e a chamada retorna `false`. Conceder ou zerar afeta a pontuação. Correções preservam os pontos. Ele pode acompanhar outra estatística. Um objetivo novo continua existindo depois que o plugin é removido, então inclua o ID do plugin no nome.
 
 ## Contêineres e pilhas {#containers-and-stacks}
 
@@ -451,6 +547,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 ```
 
 `amount` é o que chegou. `unconfirmed` é o que nenhuma das pontas confirma: se o plugin do destino falha, ele pode ter guardado o recurso, então ele não é devolvido, pois poderia ser duplicado. O recurso se perde quando retirá-lo gastou quase todo o tempo que o watchdog de travamento deixa, pois então nenhuma das pontas pode ser consultada de novo. É mais provável em `start` ou com um `crash-hang-seconds` baixo. Dá `conflict` quando outro plugin protege uma das pontas, antes de mover qualquer coisa. A simulação sozinha não verifica as proteções, então consulte `guarded` se você usa `extract` e `insert` diretamente. `calcite.energy` faz o mesmo para energia, na forma do Team Reborn Energy.
+
+`slot(n)` restringe um armazenamento a um de seus slots ou tanques, contados a partir de 0 como `views` os lista: `tank.slot(1).move_to(...)`. Sem `calcite.transfer`, é `live_storage_slot_move`. Para isso, o dono também responde `storage_slot_move`, ou o byte 0 se o armazenamento dele não tiver slots para acessar. Nesse caso o resultado é `unsupported`, assim como ao simular quando o dono não responde nada. O que o destino acaba não aceitando volta para o mesmo slot, então, se nada puder ser colocado nele, fica em `unconfirmed`.
 
 ## Menus {#menus}
 
@@ -493,17 +591,57 @@ Os dois precisam de `modded_clients`. Ele sai quando a chamada termina. Se a cha
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sons, partículas, eventos de nível e rachaduras, para os jogadores próximos. |
 | `live_game_event`, `live_explode` | Avisam os sensores de sculk, causam uma explosão. |
 | `live_minecart_explode` | Detona um carrinho com TNT. O dano é atribuído a `igniter` ou, com `none`, a quem acendeu o pavio. `speed` é em blocos por tick, e `-1.0` usa a velocidade horizontal do próprio carrinho. Com `tnt_explodes` desativado, a chamada retorna false e só remove carrinhos com o pavio aceso. Os manipuladores de dano podem ser executados, mas não há evento `explosion` aninhado. |
-| `live_explode_with_source` | Como `live_explode`, mas exige uma entidade de origem. Com `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` em `flags`, a explosão também pode ferir e empurrar essa entidade. Nos dois casos, outros plugins podem mudar a potência, poupar blocos ou cancelar a explosão em `explosion`. `entities` no evento lista a origem se a explosão puder atingi-la, mas não outros jogadores. A chamada retorna false se não houve explosão, normalmente porque foi cancelada. `live_explode` poupa a origem e não dispara `explosion` durante a chamada. |
+| `live_explode_with_source` | Exige uma entidade de origem e o chunk do centro carregado. Com `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` em `flags`, a explosão também pode ferir e empurrar essa entidade. Nos dois casos, outros plugins podem mudar a potência, poupar blocos ou cancelar a explosão em `explosion`. `entities` no evento lista a origem se a explosão puder atingi-la, mas não outros jogadores. A chamada retorna false se não houve explosão, normalmente porque foi cancelada. `live_explode` poupa a origem e não dispara `explosion` durante a chamada. |
+| `live_explode_at` | Provoca uma explosão sem entidade de origem. O chunk do centro precisa estar carregado. Em `explosion`, `source` é uma string vazia e o campo `actor` está ausente. Outros plugins podem mudar a potência, poupar blocos ou cancelar a explosão. Retorna `false` se ela for cancelada e `true` se houve explosão, mesmo que não tenha atingido nada. |
 | `live_loot` | Sorteia uma tabela de saque. |
 | `live_portal_exit` | Aonde um portal do Nether leva. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Objetivos do placar. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Consulte ou permita um uso de `/trigger`. O desbloqueio cria a pontuação com valor zero se ela não existir. Uma pontuação existente mantém o valor, o nome de exibição e o formato numérico. Quando o comando é executado com sucesso, a pontuação volta a ser bloqueada. |
+| `live_team`, `live_team_of`, `live_team_entry` | Consulta uma equipe pelo nome ou por uma entrada, ou obtém a entrada de uma entidade. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | Lista os membros, altera as configurações ou move várias entradas de uma vez. |
+| `live_objective`, `live_objective_edit` | Lê ou edita um objetivo do placar principal. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Lê, edita ou remove a pontuação de uma entrada. |
 | `live_text_resolve` | Preenche as pontuações, os seletores e o NBT em um texto. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | O lugar e a escala de um mapa, e as marcas do plugin nele. |
+
+Em uma chamada live, `calcite.explosions.explode(ctx, at, power, blocks)` recebe uma `Location`, uma potência de 0 a 128 como `f32` e um modo `LIVE_EXPLOSION_*` como `u32`. Retorna se houve explosão. Os demais argumentos têm os valores padrão `fire = false, source = none, include_source = false, damage = ""`. Passe `some(entity)` em `source` para usar `live_explode_with_source`. Se `include_source` for `true` e você omitir a entidade de origem, receberá `bad_argument`.
+
+Se a origem for TNT ativada, uma flecha, um projétil arremessado ou uma bola de fogo, passe `require_owner: true` como último argumento de `explode`. O dono atual deve ser um jogador, mob ou suporte de armadura ainda vivo e carregado no mesmo mundo. O dano é atribuído ao dono e a origem direta é mantida. Se o tipo de entidade ou o mundo estiver incorreto, a chamada retorna `bad_argument`. Se faltar o dono, retorna `not_found`. Nos dois casos, a explosão é recusada sem recorrer a outro responsável. `include_source` controla separadamente se a explosão pode atingir a origem.
+
+Em um manipulador de região de `explosion`, passe uma `List<BlockPos>` para `calcite.explosions.spare_blocks(ctx, mut event, spared)`. A função remove da lista atual de `blocks` as posições correspondentes e retorna o número de posições removidas como `usize`. Mudar `power` recalcula os blocos atingidos e descarta as alterações na lista. Outro plugin pode fazer isso antes ou depois do seu manipulador, então o número não garante que os blocos sobrevivam. Para um lugar que precise ficar intacto, use [`world_guards_set`](api/world.md#world_guards_set).
 
 A partir da API 1.97, com `live_particles` uma vibração pode seguir uma entidade em movimento. Use `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` com o UUID dela em `destination` e um inteiro positivo em `arrival_in_ticks`. Ela vai até os pés do alvo. Use `y_offset` em `destination` para indicar uma altura a partir dos pés, como 1.62 para os olhos de um jogador em pé. O alvo precisa estar neste mundo. Mesmo com `far` ou `only`, só os jogadores que acompanham a entidade e o próprio jogador de destino podem ver a partícula.
 
 `live_portal_exit` pode precisar carregar chunks, o que não pode acontecer durante uma chamada. Na primeira vez ele dá `conflict`, e a mesma chamada dá a resposta a partir do fim daquele tick, por 100 ticks. Então guarde o pedido e pergunte de novo no tick seguinte.
+
+### Equipes do placar {#scoreboard-teams}
+
+As chamadas ao vivo atuam em equipes existentes. Você pode ler as mudanças na hora. As chamadas comuns para criar, remover ou formatar uma equipe ou atribuir um jogador continuam na fila.
+
+`LiveTeam.named` busca o nome exato. `LiveTeam.of` retorna `none` para uma entrada sem equipe. Nesse caso, a chamada direta `live_team_of` retorna zero bytes. A chave `key` reúne o nome e um número de série positivo. Obtenha outra chave depois de reiniciar o servidor ou recriar a equipe.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` lê a lista completa. `key.edit` preserva as configurações omitidas e só retorna true se algum valor mudar.
+
+`move_members` verifica todas as entradas antes de movê-las. Aceita de 1 a 256 entradas distintas. Passe `none` na origem para entradas sem equipe ou no destino para sair da equipe. Se a equipe atual ou o número de série não corresponder, a chamada retorna `conflict`.
+
+O nome aceita até 128 bytes em UTF-8 e cada entrada até 1.024. Um instantâneo ou uma alteração aceita até 256 KiB. A lista de membros aceita até 4.096 entradas. Cada lista tem limite de 1 MiB. Exceder um limite resulta em `budget_exceeded`. Uma equipe maior ainda pode ser alterada e receber membros enquanto o nome, as configurações e os membros somarem até 1 MiB.
 
 ### Efeitos de blocos {#block-effects}
 
@@ -521,6 +659,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 Os jogadores no mesmo mundo a menos de 64 blocos de distância veem as partículas de quebra, exceto `player`. Omita `silent` para reproduzir o som também. Omita `some(player)` para incluir todos os jogadores próximos. Envie `BlockCue.brush_complete(state)` e `BlockCue.bone_meal()` da mesma forma. Ambos também têm som. As partículas da farinha de osso dependem do bloco que o cliente tem em `pos`: precisa ser água ou um bloco em que a farinha de osso funcione. O pacote aceita valores de `pos.y` de -2048 a 2047.
+
+### Objetivos e pontuações {#objectives-and-scores}
+
+Use `calcite.live_scores` em um `LiveCtx` nativo com a capacidade `live` para acessar o placar principal persistente. `LiveObjective.named` retorna um instantâneo, cuja `key` lê e altera o objetivo e as pontuações dele. `score` lê uma única entrada e retorna `none` se a pontuação não existir. Leia de novo para ver as alterações. O número positivo `serial` só vale durante a execução atual do servidor. Um objetivo ausente gera `not_found`. Se outro objetivo de mesmo nome tomar o lugar dele, a chamada retorna `conflict`.
+
+Este exemplo oculta o número no objetivo `points`, que permite gravação. `edit_score` compara o valor antes e `create_score` exige que a pontuação ainda não exista. Se o número já estiver em branco, o exemplo retorna false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` recebe um `ObjectiveEdit`. `edit_score` e `create_score` recebem um `ScoreEdit`. Todos validam a edição inteira antes de aplicá-la e só retornam true se algo mudou. As alterações são imediatas e persistem mesmo que ocorra um erro mais adiante no mesmo callback. Campos omitidos mantêm seus valores. Cada edição de um objetivo ou pontuação em acompanhamento envia no máximo uma atualização. `reset` remove uma pontuação e retorna false se ela não existir. Só o valor é comparado com `expected`. Um valor diferente ou a tentativa de gravar um valor somente para leitura gera `conflict`. Uma pontuação somente para leitura pode ser removida, como faz `/scoreboard players reset`. Uma pontuação nova não tem rótulo se você não der um. Em um objetivo com `auto_update`, quando um comando, gatilho ou critério muda a pontuação, o rótulo passa a ser o nome de exibição do dono dela. Ainda é possível editar o rótulo e o formato numérico de uma pontuação existente. Novas pontuações começam bloqueadas. Alterações de exibição preservam o bloqueio de `/trigger`.
+
+As chamadas diretas usam compostos NBT sem nome. Uma pontuação ausente retorna zero bytes. `serial`, `value` e `expected` são campos `Int`. `criterion` é uma string. `slots` lista os nomes das posições de exibição em ordem de ID. `hearts`, `auto_update`, `read_only` e `locked` são indicadores `Byte` com valor 0 ou 1. `title` e `label` são componentes de texto no formato usado para salvá-los. O campo `type` de `format` aceita `minecraft:blank`, `minecraft:fixed` com um componente em `value` ou `minecraft:styled` com campos de estilo. Versões posteriores podem adicionar campos, posições e formatos. O SDK entrega em `other_format` um formato que não conhece.
+
+Defina `clear_label` ou `clear_format` como `Byte` 1 e omita o campo correspondente. Edições vazias, chaves desconhecidas ou repetidas, campos contraditórios e tipos incorretos geram `bad_argument`. Os nomes do objetivo e da entrada precisam ter conteúdo e respeitar os dois limites por nome, 32.767 unidades UTF-16 e 65.535 bytes em UTF-8 modificado. Uma resposta ou edição NBT acima de 256 KiB ou com mais de 64 níveis de aninhamento gera `budget_exceeded`.
 
 ### Marcas em mapas {#marks-on-maps}
 
@@ -586,11 +751,12 @@ Adicione entradas `SpawnRule` a `spawn_conditions` para o surgimento natural. Um
 
 Em uma chamada live, as funções dos escopos de região e global que não dependem de uma região também funcionam: `log`, `id_resolve`, `player_send`, `data_read` e `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` e assim por diante. Elas funcionam para qualquer jogador, onde quer que ele esteja, e precisam das mesmas capacidades que em outros lugares. O que elas mudam acontece quando a chamada termina, e não acontece se ela falha.
 
-Estas não funcionam, e têm uma função live no lugar:
+Estas funções comuns não estão disponíveis em uma chamada live.
 
-| Em vez de | Que dá | Use |
+| Em vez de | Que dá | Alternativa |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Chame a função no escopo de região ou de servidor. |
 | `entity_spawn` e outras chamadas sobre as entidades de uma região | `wrong_phase` ou `unsupported` | `live_entity_spawn` e as outras |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -636,7 +802,7 @@ Para isso, `part_call` precisa passar `CALL_KIND_ASYNC` adiante, e um plugin que
 | Memória | `plugin-heap-mb`, 256 MiB por padrão, ou o `heap-mb` do próprio plugin em `plugins/capabilities.toml`, até 1024. Ela contém tudo o que a instância guarda, enquanto ela roda. |
 | Log | 128 linhas ou 64 KiB em uma chamada. |
 | `live_blocks_read` | 4.096 blocos. |
-| `live_clip` | 4.096 blocos ao longo de cada eixo. |
+| `live_clip`, `live_clip_hits` | 4.096 blocos ao longo de cada eixo. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33.554.432 blocos por onde a caixa e o caminho dela passam, e um caminho de 1.000 ao longo de cada eixo. |
 | `live_tick_schedule` | 72.000 ticks. |
 | Posições | 30.000.000 de blocos do centro em x e z, e 20.000.000 em y. |
