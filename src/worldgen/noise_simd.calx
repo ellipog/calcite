@@ -4178,6 +4178,336 @@ pub unsafe fn stack_grid_16x16_2d(
     }
 }
 
+// Fast precomputed 2D shifted-noise evaluator (`y == 0.0`): uses Program-precomputed per-layer
+// `xy_pairs` (`[u16; 257]`), `gpairs` (`[u8; 256]`), and `y0_{ry,ry1,ay}`, eliminating per-call
+// 256-entry table rebuilds, STL stalls on `fxs`/`fzs`/`g0..g7`, and redundant low-freq cell lookups.
+@noinline
+pub unsafe fn stack_shifted_2d_pre(
+    n_layers: i32,
+    xy_pairs_all: *const u16, gpairs_all: *const u8,
+    lx_all: *const f64, lz_all: *const f64,
+    y0_ry_all: *const f32, y0_ry1_all: *const f32, y0_ay_all: *const f32,
+    freq_all: *const f64, amp_all: *const f32,
+    xs: *const f64, zs: *const f64, n: i32, out: *f32
+) {
+    unsafe {
+        let n_u = usize.wrap(n)
+        if n_layers <= 0 {
+            out.zero(n_u)
+            return
+        }
+        var max_freq: f64 = 0.0
+        for li in 0..n_layers {
+            let af = freq_all.read_at(usize.wrap(li)).abs()
+            if af > max_freq { max_freq = af }
+        }
+        var all_no_wrap = false
+        var fallback_max_abs: f64 = 0.0
+        var fallback_finite = true
+        if max_freq > 0.0 {
+            var bound = (HALF_ROUND_OFF - 1.0) / max_freq
+            if bound == bound and bound < 1.0e300 {
+                if bound * max_freq >= HALF_ROUND_OFF - 1.0 {
+                    bound *= 1.0 - 1.0e-12
+                }
+                let vbound = f64x4.splat(bound)
+                var nw_ok = true
+                var ci = 0usize
+                while ci + 4usize <= n_u {
+                    let vx = f64x4.load(xs.add(ci))
+                    let vz = f64x4.load(zs.add(ci))
+                    if not (vx.abs().lt(vbound) & vz.abs().lt(vbound)).all() {
+                        nw_ok = false
+                        break
+                    }
+                    ci += 4usize
+                }
+                if nw_ok {
+                    while ci < n_u {
+                        if not (xs.read_at(ci).abs() < bound and zs.read_at(ci).abs() < bound) {
+                            nw_ok = false
+                            break
+                        }
+                        ci += 1usize
+                    }
+                }
+                all_no_wrap = nw_ok
+            }
+        }
+        if not all_no_wrap {
+            for i in 0..n_u {
+                let ax = xs.read_at(i).abs()
+                let az = zs.read_at(i).abs()
+                let m = if ax > az { ax } else { az }
+                if m > fallback_max_abs { fallback_max_abs = m }
+                if not (m == m) { fallback_finite = false }
+            }
+        }
+        let vone = f32x8.splat(1.0f32)
+        let vzero = f32x8.zero()
+        let v_gx_nz = i32x8.splat(GX_NZ_REV)
+        let v_gx_neg = i32x8.splat(GX_NEG_REV)
+        let v_gz_nz = i32x8.splat(GZ_NZ_REV)
+        let v_gz_neg = i32x8.splat(GZ_NEG_REV)
+        let v_sign = i32x8.splat(F32_SIGNBIT)
+        let v_nmask = i32x8.splat(15)
+        let v_sh4 = i32x8.splat(4)
+        let v_gy_lo_base = f32x8.load_array([GRAD_Y[0], GRAD_Y[1], GRAD_Y[2], GRAD_Y[3], GRAD_Y[4], GRAD_Y[5], GRAD_Y[6], GRAD_Y[7]])
+        let v_gy_hi_base = f32x8.load_array([GRAD_Y[8], GRAD_Y[9], GRAD_Y[10], GRAD_Y[11], GRAD_Y[12], GRAD_Y[13], GRAD_Y[14], GRAD_Y[15]])
+        var rxs: [f32; 8] = uninit()
+        var rzs: [f32; 8] = uninit()
+        var fxs: [i32; 8] = uninit()
+        var fzs: [i32; 8] = uninit()
+        for li in 0..n_layers {
+            let li_u = usize.wrap(li)
+            let xy_pairs = xy_pairs_all.add(li_u * 257usize)
+            let gpairs = gpairs_all.add(li_u * 256usize)
+            let lx = lx_all.read_at(li_u)
+            let lz = lz_all.read_at(li_u)
+            let f = freq_all.read_at(li_u)
+            let amp = amp_all.read_at(li_u)
+            let vamp = f32x8.splat(amp)
+            let first = li == 0
+            let no_wrap = all_no_wrap or (fallback_finite and (fallback_max_abs * f.abs() < (HALF_ROUND_OFF - 1.0)))
+            let ry = y0_ry_all.read_at(li_u)
+            let ry1 = y0_ry1_all.read_at(li_u)
+            let ay = y0_ay_all.read_at(li_u)
+            let vry = f32x8.splat(ry)
+            let vry1 = f32x8.splat(ry1)
+            let vay = f32x8.splat(ay)
+            let gy_ry_lo = v_gy_lo_base * vry
+            let gy_ry_hi = v_gy_hi_base * vry
+            let gy_ry1_lo = v_gy_lo_base * vry1
+            let gy_ry1_hi = v_gy_hi_base * vry1
+            let vf_d = f64x4.splat(f)
+            let vlx_d = f64x4.splat(lx)
+            let vlz_d = f64x4.splat(lz)
+            var has_sc = false
+            var sc_fx = 0
+            var sc_fz = 0
+            var sc_h0 = 0usize
+            var sc_h1 = 0usize
+            var sc_h2 = 0usize
+            var sc_h3 = 0usize
+            var sc_h4 = 0usize
+            var sc_h5 = 0usize
+            var sc_h6 = 0usize
+            var sc_h7 = 0usize
+            var i: usize = 0usize
+            while i + 8usize <= n_u {
+                var vrx = f32x8.zero()
+                var vrz = f32x8.zero()
+                var vfx_all = i32x8.zero()
+                var vfz_all = i32x8.zero()
+                var fx0_c = 0
+                var fz0_c = 0
+                if no_wrap {
+                    let px0 = f64x4.load(xs.add(i)) * vf_d + vlx_d
+                    let px1 = f64x4.load(xs.add(i + 4usize)) * vf_d + vlx_d
+                    let pz0 = f64x4.load(zs.add(i)) * vf_d + vlz_d
+                    let pz1 = f64x4.load(zs.add(i + 4usize)) * vf_d + vlz_d
+                    let fx0 = px0.floor()
+                    let fx1 = px1.floor()
+                    let fz0 = pz0.floor()
+                    let fz1 = pz1.floor()
+                    let fx0i = fx0.trunc_i32x4()
+                    let fx1i = fx1.trunc_i32x4()
+                    let fz0i = fz0.trunc_i32x4()
+                    let fz1i = fz1.trunc_i32x4()
+                    fx0_c = fx0i[0]
+                    fz0_c = fz0i[0]
+                    vfx_all = i32x8.from_halves(fx0i, fx1i)
+                    vfz_all = i32x8.from_halves(fz0i, fz1i)
+                    vrx = f32x8.from_halves((px0 - fx0).to_f32x4(), (px1 - fx1).to_f32x4())
+                    vrz = f32x8.from_halves((pz0 - fz0).to_f32x4(), (pz1 - fz1).to_f32x4())
+                } else {
+                    for k in 0usize..8usize {
+                        let px = wrap_coord(xs.read_at(i + k) * f) + lx
+                        let pz = wrap_coord(zs.read_at(i + k) * f) + lz
+                        let fx = floor_i32(px)
+                        let fz = floor_i32(pz)
+                        fxs[k] = fx
+                        fzs[k] = fz
+                        rxs[k] = f32.nearest(px - f64(fx))
+                        rzs[k] = f32.nearest(pz - f64(fz))
+                    }
+                    fx0_c = fxs[0]
+                    fz0_c = fzs[0]
+                    vfx_all = i32x8.load(fxs.as_ptr())
+                    vfz_all = i32x8.load(fzs.as_ptr())
+                    vrx = f32x8.load(rxs.as_ptr())
+                    vrz = f32x8.load(rzs.as_ptr())
+                }
+                let vrx1 = vrx - vone
+                let vrz1 = vrz - vone
+                let vax = smoothstep8(vrx)
+                let vaz = smoothstep8(vrz)
+                let same_cell = (vfx_all.eq(i32x8.splat(fx0_c)) & vfz_all.eq(i32x8.splat(fz0_c))).all()
+                if same_cell {
+                    if not (has_sc and sc_fx == fx0_c and sc_fz == fz0_c) {
+                        let fx_m = usize.wrap(fx0_c & 255)
+                        let p0 = i32(xy_pairs.read_at(fx_m))
+                        let p1 = i32(xy_pairs.read_at(fx_m + 1usize))
+                        let xy00 = p0 & 255
+                        let xy01 = p0 >> 8
+                        let xy10 = p1 & 255
+                        let xy11 = p1 >> 8
+                        let b04 = u32(gpairs.read_at(usize.wrap((xy00 + fz0_c) & 255)))
+                        let b15 = u32(gpairs.read_at(usize.wrap((xy10 + fz0_c) & 255)))
+                        let b26 = u32(gpairs.read_at(usize.wrap((xy01 + fz0_c) & 255)))
+                        let b37 = u32(gpairs.read_at(usize.wrap((xy11 + fz0_c) & 255)))
+                        sc_h0 = usize(b04 & 15u32)
+                        sc_h4 = usize(b04 >> 4u32)
+                        sc_h1 = usize(b15 & 15u32)
+                        sc_h5 = usize(b15 >> 4u32)
+                        sc_h2 = usize(b26 & 15u32)
+                        sc_h6 = usize(b26 >> 4u32)
+                        sc_h3 = usize(b37 & 15u32)
+                        sc_h7 = usize(b37 >> 4u32)
+                        sc_fx = fx0_c
+                        sc_fz = fz0_c
+                        has_sc = true
+                    }
+                    let v = lerp3_8(
+                        vax, vay, vaz,
+                        (f32x8.splat(GRAD_X[sc_h0]) * vrx + f32x8.splat(GRAD_Y[sc_h0] * ry)) + f32x8.splat(GRAD_Z[sc_h0]) * vrz,
+                        (f32x8.splat(GRAD_X[sc_h1]) * vrx1 + f32x8.splat(GRAD_Y[sc_h1] * ry)) + f32x8.splat(GRAD_Z[sc_h1]) * vrz,
+                        (f32x8.splat(GRAD_X[sc_h2]) * vrx + f32x8.splat(GRAD_Y[sc_h2] * ry1)) + f32x8.splat(GRAD_Z[sc_h2]) * vrz,
+                        (f32x8.splat(GRAD_X[sc_h3]) * vrx1 + f32x8.splat(GRAD_Y[sc_h3] * ry1)) + f32x8.splat(GRAD_Z[sc_h3]) * vrz,
+                        (f32x8.splat(GRAD_X[sc_h4]) * vrx + f32x8.splat(GRAD_Y[sc_h4] * ry)) + f32x8.splat(GRAD_Z[sc_h4]) * vrz1,
+                        (f32x8.splat(GRAD_X[sc_h5]) * vrx1 + f32x8.splat(GRAD_Y[sc_h5] * ry)) + f32x8.splat(GRAD_Z[sc_h5]) * vrz1,
+                        (f32x8.splat(GRAD_X[sc_h6]) * vrx + f32x8.splat(GRAD_Y[sc_h6] * ry1)) + f32x8.splat(GRAD_Z[sc_h6]) * vrz1,
+                        (f32x8.splat(GRAD_X[sc_h7]) * vrx1 + f32x8.splat(GRAD_Y[sc_h7] * ry1)) + f32x8.splat(GRAD_Z[sc_h7]) * vrz1
+                    )
+                    let base = if first { vzero } else { f32x8.load(out.add(i)) }
+                    (base + vamp * v).store(out.add(i))
+                    i += 8usize
+                    continue
+                }
+                if no_wrap {
+                    vfx_all.store(fxs.as_mut_ptr())
+                    vfz_all.store(fzs.as_mut_ptr())
+                }
+                var p04 = 0u64
+                var p15 = 0u64
+                var p26 = 0u64
+                var p37 = 0u64
+                var prev_fx = 0
+                var prev_fz = 0
+                var xy00 = 0
+                var xy01 = 0
+                var xy10 = 0
+                var xy11 = 0
+                var b04 = 0u8
+                var b15 = 0u8
+                var b26 = 0u8
+                var b37 = 0u8
+                for k in 0usize..8usize {
+                    let fx = fxs[k]
+                    let fz = fzs[k]
+                    if k == 0usize or fx != prev_fx {
+                        let fx_m = usize.wrap(fx & 255)
+                        let p0 = i32(xy_pairs.read_at(fx_m))
+                        let p1 = i32(xy_pairs.read_at(fx_m + 1usize))
+                        xy00 = p0 & 255
+                        xy01 = p0 >> 8
+                        xy10 = p1 & 255
+                        xy11 = p1 >> 8
+                        b04 = gpairs.read_at(usize.wrap((xy00 + fz) & 255))
+                        b15 = gpairs.read_at(usize.wrap((xy10 + fz) & 255))
+                        b26 = gpairs.read_at(usize.wrap((xy01 + fz) & 255))
+                        b37 = gpairs.read_at(usize.wrap((xy11 + fz) & 255))
+                        prev_fx = fx
+                        prev_fz = fz
+                    } else if fz != prev_fz {
+                        b04 = gpairs.read_at(usize.wrap((xy00 + fz) & 255))
+                        b15 = gpairs.read_at(usize.wrap((xy10 + fz) & 255))
+                        b26 = gpairs.read_at(usize.wrap((xy01 + fz) & 255))
+                        b37 = gpairs.read_at(usize.wrap((xy11 + fz) & 255))
+                        prev_fz = fz
+                    }
+                    let sh = u64(k) * 8u64
+                    p04 |= u64(b04) << sh
+                    p15 |= u64(b15) << sh
+                    p26 |= u64(b26) << sh
+                    p37 |= u64(b37) << sh
+                }
+                let v04 = i32x8.from_u64_bytes(p04)
+                let v15 = i32x8.from_u64_bytes(p15)
+                let v26 = i32x8.from_u64_bytes(p26)
+                let v37 = i32x8.from_u64_bytes(p37)
+                let i0 = v04 & v_nmask
+                let i4 = v04 >> v_sh4
+                let i1 = v15 & v_nmask
+                let i5 = v15 >> v_sh4
+                let i2 = v26 & v_nmask
+                let i6 = v26 >> v_sh4
+                let i3 = v37 & v_nmask
+                let i7 = v37 >> v_sh4
+                let v = lerp3_8(
+                    vax, vay, vaz,
+                    (grad_mul_pos_8(i0, vrx, v_gx_nz, v_gx_neg, v_sign) + lut16_8(gy_ry_lo, gy_ry_hi, i0)) + grad_mul_pos_8(i0, vrz, v_gz_nz, v_gz_neg, v_sign),
+                    (grad_mul_neg_8(i1, vrx1, v_gx_nz, v_gx_neg, v_sign) + lut16_8(gy_ry_lo, gy_ry_hi, i1)) + grad_mul_pos_8(i1, vrz, v_gz_nz, v_gz_neg, v_sign),
+                    (grad_mul_pos_8(i2, vrx, v_gx_nz, v_gx_neg, v_sign) + lut16_8(gy_ry1_lo, gy_ry1_hi, i2)) + grad_mul_pos_8(i2, vrz, v_gz_nz, v_gz_neg, v_sign),
+                    (grad_mul_neg_8(i3, vrx1, v_gx_nz, v_gx_neg, v_sign) + lut16_8(gy_ry1_lo, gy_ry1_hi, i3)) + grad_mul_pos_8(i3, vrz, v_gz_nz, v_gz_neg, v_sign),
+                    (grad_mul_pos_8(i4, vrx, v_gx_nz, v_gx_neg, v_sign) + lut16_8(gy_ry_lo, gy_ry_hi, i4)) + grad_mul_neg_8(i4, vrz1, v_gz_nz, v_gz_neg, v_sign),
+                    (grad_mul_neg_8(i5, vrx1, v_gx_nz, v_gx_neg, v_sign) + lut16_8(gy_ry_lo, gy_ry_hi, i5)) + grad_mul_neg_8(i5, vrz1, v_gz_nz, v_gz_neg, v_sign),
+                    (grad_mul_pos_8(i6, vrx, v_gx_nz, v_gx_neg, v_sign) + lut16_8(gy_ry1_lo, gy_ry1_hi, i6)) + grad_mul_neg_8(i6, vrz1, v_gz_nz, v_gz_neg, v_sign),
+                    (grad_mul_neg_8(i7, vrx1, v_gx_nz, v_gx_neg, v_sign) + lut16_8(gy_ry1_lo, gy_ry1_hi, i7)) + grad_mul_neg_8(i7, vrz1, v_gz_nz, v_gz_neg, v_sign)
+                )
+                let base = if first { vzero } else { f32x8.load(out.add(i)) }
+                (base + vamp * v).store(out.add(i))
+                i += 8usize
+            }
+            while i < n_u {
+                let ox = xs.read_at(i) * f
+                let oz = zs.read_at(i) * f
+                let px = (if no_wrap { ox } else { wrap_coord(ox) }) + lx
+                let pz = (if no_wrap { oz } else { wrap_coord(oz) }) + lz
+                let fx = floor_i32(px)
+                let fz = floor_i32(pz)
+                let rx = f32.nearest(px - f64(fx))
+                let rx1 = rx - 1.0f32
+                let rz = f32.nearest(pz - f64(fz))
+                let rz1 = rz - 1.0f32
+                let fx_m = usize.wrap(fx & 255)
+                let p0 = i32(xy_pairs.read_at(fx_m))
+                let p1 = i32(xy_pairs.read_at(fx_m + 1usize))
+                let xy00 = p0 & 255
+                let xy01 = p0 >> 8
+                let xy10 = p1 & 255
+                let xy11 = p1 >> 8
+                let b04 = u32(gpairs.read_at(usize.wrap((xy00 + fz) & 255)))
+                let b15 = u32(gpairs.read_at(usize.wrap((xy10 + fz) & 255)))
+                let b26 = u32(gpairs.read_at(usize.wrap((xy01 + fz) & 255)))
+                let b37 = u32(gpairs.read_at(usize.wrap((xy11 + fz) & 255)))
+                let h0 = usize(b04 & 15u32)
+                let h4 = usize(b04 >> 4u32)
+                let h1 = usize(b15 & 15u32)
+                let h5 = usize(b15 >> 4u32)
+                let h2 = usize(b26 & 15u32)
+                let h6 = usize(b26 >> 4u32)
+                let h3 = usize(b37 & 15u32)
+                let h7 = usize(b37 >> 4u32)
+                let v = lerp3_f32(
+                    smoothstep_f32(rx), ay, smoothstep_f32(rz),
+                    (GRAD_X[h0] * rx + GRAD_Y[h0] * ry) + GRAD_Z[h0] * rz,
+                    (GRAD_X[h1] * rx1 + GRAD_Y[h1] * ry) + GRAD_Z[h1] * rz,
+                    (GRAD_X[h2] * rx + GRAD_Y[h2] * ry1) + GRAD_Z[h2] * rz,
+                    (GRAD_X[h3] * rx1 + GRAD_Y[h3] * ry1) + GRAD_Z[h3] * rz,
+                    (GRAD_X[h4] * rx + GRAD_Y[h4] * ry) + GRAD_Z[h4] * rz1,
+                    (GRAD_X[h5] * rx1 + GRAD_Y[h5] * ry) + GRAD_Z[h5] * rz1,
+                    (GRAD_X[h6] * rx + GRAD_Y[h6] * ry1) + GRAD_Z[h6] * rz1,
+                    (GRAD_X[h7] * rx1 + GRAD_Y[h7] * ry1) + GRAD_Z[h7] * rz1
+                )
+                let base = if first { 0.0f32 } else { out.read_at(i) }
+                out.write_at(i, base + amp * v)
+                i += 1usize
+            }
+        }
+    }
+}
+
 @noinline
 pub unsafe fn stack_shifted_2d(
     n_layers: i32, perms_all: *const u8,

@@ -3,7 +3,7 @@
 module worldgen.sampler_eval
 
 import std.memory.{uninit}
-import worldgen.noise_simd.{floor_i32, smoothstep_f32, stack_get, stack_get_y0, stack_get_smeared, stack_pts_3d, stack_shifted_2d}
+import worldgen.noise_simd.{floor_i32, smoothstep_f32, stack_get, stack_get_y0, stack_get_smeared, stack_pts_3d, stack_shifted_2d_pre}
 import worldgen.noise_vol.{stack_vol}
 import worldgen.sampler_ops.{
     choose_blend, choose_scan_layers, corner_bounds, eval_spline_vol, f32_add, f32_scan_gt,
@@ -142,6 +142,8 @@ pub struct ProgHandle {
     pub n_off: usize = 0usize
     pub n_len: usize = 0usize
     pub nl_perms: usize = 0usize
+    pub nl_y0_xy_pair: usize = 0usize
+    pub nl_gpairs: usize = 0usize
     pub nl_lx: usize = 0usize
     pub nl_ly: usize = 0usize
     pub nl_lz: usize = 0usize
@@ -194,6 +196,8 @@ struct ProgView {
     n_off: *const u32
     n_len: *const u32
     nl_perms: *const u8
+    nl_y0_xy_pair: *const u16
+    nl_gpairs: *const u8
     nl_lx: *const f64
     nl_ly: *const f64
     nl_lz: *const f64
@@ -250,6 +254,8 @@ unsafe fn prog_view(h: ProgHandle) -> ProgView {
             n_off: h.n_off.to_ptr<u32>(),
             n_len: h.n_len.to_ptr<u32>(),
             nl_perms: h.nl_perms.to_ptr<u8>(),
+            nl_y0_xy_pair: h.nl_y0_xy_pair.to_ptr<u16>(),
+            nl_gpairs: h.nl_gpairs.to_ptr<u8>(),
             nl_lx: h.nl_lx.to_ptr<f64>(),
             nl_ly: h.nl_ly.to_ptr<f64>(),
             nl_lz: h.nl_lz.to_ptr<f64>(),
@@ -374,7 +380,8 @@ pub unsafe fn pack_prog(
     s_rlo: *const f32, s_rhi: *const f32,
     sel_thr: *const f32, sel_fn: *const u32,
     n_kind: *const u8, n_off: *const u32, n_len: *const u32,
-    nl_perms: *const u8, nl_lx: *const f64, nl_ly: *const f64, nl_lz: *const f64,
+    nl_perms: *const u8, nl_y0_xy_pair: *const u16, nl_gpairs: *const u8,
+    nl_lx: *const f64, nl_ly: *const f64, nl_lz: *const f64,
     nl_freq: *const f64, nl_amp: *const f32, nl_fudge: *const f64,
     c_coord: *const i32, c_sampler: *const u32, c_off: *const u32, c_len: *const u32,
     c_locs: *const f32, c_derivs: *const f32, c_consts: *const f32, c_kids: *const u32,
@@ -467,7 +474,8 @@ pub unsafe fn pack_prog(
             s_rlo: s_rlo.addr(), s_rhi: s_rhi.addr(),
             sel_thr: sel_thr.addr(), sel_fn: sel_fn.addr(),
             n_kind: n_kind.addr(), n_off: n_off.addr(), n_len: n_len.addr(),
-            nl_perms: nl_perms.addr(), nl_lx: nl_lx.addr(), nl_ly: nl_ly.addr(), nl_lz: nl_lz.addr(),
+            nl_perms: nl_perms.addr(), nl_y0_xy_pair: nl_y0_xy_pair.addr(), nl_gpairs: nl_gpairs.addr(),
+            nl_lx: nl_lx.addr(), nl_ly: nl_ly.addr(), nl_lz: nl_lz.addr(),
             nl_freq: nl_freq.addr(), nl_amp: nl_amp.addr(), nl_fudge: nl_fudge.addr(),
             c_coord: c_coord.addr(), c_sampler: c_sampler.addr(), c_off: c_off.addr(), c_len: c_len.addr(),
             c_locs: c_locs.addr(), c_derivs: c_derivs.addr(), c_consts: c_consts.addr(), c_kids: c_kids.addr(),
@@ -2043,6 +2051,11 @@ unsafe fn eval_shifted_xz_3d_batch(
         let lz = p.nl_lz.add(off)
         let freq = p.nl_freq.add(off)
         let amp = p.nl_amp.add(off)
+        let xy_pairs = p.nl_y0_xy_pair.add(off * 257usize)
+        let gpairs = p.nl_gpairs.add(off * 256usize)
+        let y0_ry = p.nl_y0_ry.add(off)
+        let y0_ry1 = p.nl_y0_ry1.add(off)
+        let y0_ay = p.nl_y0_ay.add(off)
         var xbuf: [f64; 256] = uninit()
         var ybuf: [f64; 256] = uninit()
         var zbuf: [f64; 256] = uninit()
@@ -2062,14 +2075,14 @@ unsafe fn eval_shifted_xz_3d_batch(
                     if not has_mask or mask.read_at(idx) != 0u8 {
                         if bn == 0usize { bstart = idx }
                         xbuf[bn] = bx + f64(out.read_at(idx))
-                        ybuf[bn] = f64(vy0 + y * sy) * ys
+                        if ys != 0.0 { ybuf[bn] = f64(vy0 + y * sy) * ys }
                         zbuf[bn] = bz + f64(zs.read_at(idx))
                         if has_mask { idxs[bn] = idx }
                         bn += 1usize
                         if bn == 256usize {
                             if has_mask {
                                 if ys == 0.0 {
-                                    stack_shifted_2d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), 256, tmp_out.as_mut_ptr())
+                                    stack_shifted_2d_pre(n_layers, xy_pairs, gpairs, lx, lz, y0_ry, y0_ry1, y0_ay, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), 256, tmp_out.as_mut_ptr())
                                 } else {
                                     stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), 256usize, tmp_out.as_mut_ptr())
                                 }
@@ -2077,7 +2090,7 @@ unsafe fn eval_shifted_xz_3d_batch(
                                 while k < 256usize { out.write_at(idxs[k], tmp_out[k]); k += 1usize }
                             } else {
                                 if ys == 0.0 {
-                                    stack_shifted_2d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), 256, out.add(bstart))
+                                    stack_shifted_2d_pre(n_layers, xy_pairs, gpairs, lx, lz, y0_ry, y0_ry1, y0_ay, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), 256, out.add(bstart))
                                 } else {
                                     stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), 256usize, out.add(bstart))
                                 }
@@ -2095,7 +2108,7 @@ unsafe fn eval_shifted_xz_3d_batch(
         if bn > 0usize {
             if has_mask {
                 if ys == 0.0 {
-                    stack_shifted_2d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), i32.wrap(bn), tmp_out.as_mut_ptr())
+                    stack_shifted_2d_pre(n_layers, xy_pairs, gpairs, lx, lz, y0_ry, y0_ry1, y0_ay, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), i32.wrap(bn), tmp_out.as_mut_ptr())
                 } else {
                     stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), bn, tmp_out.as_mut_ptr())
                 }
@@ -2103,7 +2116,7 @@ unsafe fn eval_shifted_xz_3d_batch(
                 while k < bn { out.write_at(idxs[k], tmp_out[k]); k += 1usize }
             } else {
                 if ys == 0.0 {
-                    stack_shifted_2d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), i32.wrap(bn), out.add(bstart))
+                    stack_shifted_2d_pre(n_layers, xy_pairs, gpairs, lx, lz, y0_ry, y0_ry1, y0_ay, freq, amp, xbuf.as_ptr(), zbuf.as_ptr(), i32.wrap(bn), out.add(bstart))
                 } else {
                     stack_pts_3d(n_layers, perms, lx, ly, lz, freq, amp, xbuf.as_ptr(), ybuf.as_ptr(), zbuf.as_ptr(), bn, out.add(bstart))
                 }
@@ -3158,9 +3171,11 @@ unsafe fn eval_vol_body(
                         if not vc.bailed {
                             if p.n_kind.read_at(niu) == 1u8 and p.n_len.read_at(niu) > 0u32 {
                                 let off = usize(p.n_off.read_at(niu))
-                                stack_shifted_2d(
-                                    i32.wrap(p.n_len.read_at(niu)), p.nl_perms.add(off * 256usize),
-                                    p.nl_lx.add(off), p.nl_ly.add(off), p.nl_lz.add(off),
+                                stack_shifted_2d_pre(
+                                    i32.wrap(p.n_len.read_at(niu)),
+                                    p.nl_y0_xy_pair.add(off * 257usize), p.nl_gpairs.add(off * 256usize),
+                                    p.nl_lx.add(off), p.nl_lz.add(off),
+                                    p.nl_y0_ry.add(off), p.nl_y0_ry1.add(off), p.nl_y0_ay.add(off),
                                     p.nl_freq.add(off), p.nl_amp.add(off),
                                     nxb, nzb, i32.wrap(cols), out2
                                 )
