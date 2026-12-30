@@ -83,6 +83,7 @@ En spiller forlot spillet.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `message` | `text` | ja | Meldingen når spilleren forlater spillet. Utelat feltet for å hoppe over meldingen. Valgfritt. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | nei | Hvorfor økten ble avsluttet. Fra 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ En spiller skal teleporteres.
 | `to` | `vec3` | ja | Hvor spilleren skal. |
 | `to_world` | [`handle:world`](README.md#handles) | ja | Verdenen spilleren skal til. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | nei | Hvorfor spilleren teleporteres. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | nei | De opprinnelige flaggene for relative verdier. Koordinatene i `to` er alltid absolutte. |
 
 ## player_change_world
 
@@ -213,6 +215,7 @@ En spiller brukte et item på en entitet eller klikket på den med tom hånd.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden spilleren brukte. |
+| `drop_leads` | `bool` | ja | Om bånd som løsnes med dette klikket, faller som gjenstander. Standardverdien er `true`. Bruk `false` for å hindre at båndene faller uten å avbryte klikket. Fra 1.110. |
 
 ## block_break
 
@@ -272,6 +275,8 @@ En spiller er i ferd med å plukke opp en itementitet.
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Itementiteten. |
 | `item` | `item` | nei | Stabelen til entiteten. |
+| `remaining` | `i32` | nei | Hvor mange gjenstander som ville blitt liggende på bakken med inventaret slik det var før hendelsen ble behandlet. Fra 1.108. |
+| `show_pickup` | `bool` | ja | Om alle som følger gjenstanden skal få animasjonen når hele stabelen plukkes opp. Starter som true. Klienter spiller lyden av at den plukkes opp, sammen med animasjonen. Fra 1.108. |
 
 ## item_consumed
 
@@ -369,6 +374,7 @@ En entitet er på vei inn i en verden, uansett hva den kommer av. Avbryter du, k
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nei | Hvorfor entiteten spawner. |
 | `parent` | [`handle:entity`](README.md#handles) | nei | Satt når en shulker deler seg: den opprinnelige shulkeren, som allerede har teleportert seg. Hvis du avbryter, blir kopien borte og originalen blir på målstedet. Senere versjoner kan ta det med for andre entiteter også, så sjekk typen til entiteten. Valgfritt. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | nei | Hva som ga den nye erfaringskulen, hvis det er kjent. Fra 1.114. Senere versjoner kan sette det for andre kuler, så regn et manglende felt som ukjent. Valgfritt. |
 
 ## entity_remove
 
@@ -431,6 +437,7 @@ En spiller eller en mob er i ferd med å få tilbake helse.
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `amount` | `f32` | ja | Helsepoeng, endelig og minst 0. |
 | `reason` | `str` | nei | Årsaken: `eating`, `peaceful`, `regen`, `magic` eller `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | nei | Det som gir helse tilbake. Siden 1.111. Eldre verter oppgir årsaken bare i `reason`. Valgfritt. |
 
 ## effect_apply
 
@@ -516,6 +523,10 @@ En spiller eller en annen entitet er på vei gjennom en portal, før utgangen by
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `from` | [`handle:world`](README.md#handles) | nei | Verdenen den forlater. |
 | `to` | [`handle:world`](README.md#handles) | nei | Verdenen den skal til. |
+| `entry` | `block_pos` | nei | Portalblokken i `from` som startet reisen. For en tilskuer er det blokken de klikket på. Fra 1.115. |
+| `gateway_exact` | `bool` | nei | Bare for en End-port. Angir om porten bruker den nøyaktige blokken den er knyttet til. Valgfritt. |
+| `gateway_link` | `block_pos` | nei | Den lagrede utgangsblokken, hvis den finnes. Søket kan velge et annet landingssted. Valgfritt. |
+| `gateway_destination` | `vec3` | ja | Nøyaktig landingssted for denne reisen i samme verden. Krever `world_write`. Valgfritt. |
 
 ## chunk_load
 
@@ -804,11 +815,11 @@ En spiller døde. Hendelsen skjer etter at items med Curse of Vanishing er borte
 
 ## player_swing
 
-En klient ba om et slag. Hendelsen skjer før serveren behandler det. Pakken angir ingen hånd, så serveren bruker hovedhånden.
+Klienten ba om et sving med hovedhånden. Avbryter du det, ser ikke andre spillere svinget. Angrepsstyrken nullstilles likevel. Kan avbrytes fra 1.113.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nei | `core` |
+| 54 | 1.1 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1694,13 +1705,57 @@ En aktiv effekt er i ferd med å virke. Avbryter du, hopper serveren bare over d
 | `flags` | `u32` | nei | Legg til 1 for omgivelseseffekt, 2 for partikler og 4 for ikonet. |
 | `player` | [`handle:player`](README.md#handles) | nei | Finnes bare når den berørte entiteten er en spiller. Valgfritt. |
 
-## egg_hatch
+## fishing_hook_progress
 
-Et kastet egg har truffet noe. Avbryter du, klekkes ingenting fra egget.
+En fisk har nærmet seg, bitt på eller sluppet taket. Varselet kan ikke avbrytes.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
-| 107 | 1.96 | region | ja | `core` |
+| 107 | 1.109 | region | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nei | Fiskekroken. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen kroken er i. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nei | Det som nettopp skjedde ved kroken. |
+| `ticks` | `i32` | nei | Den nye telleren for tilnærmingen eller bittet, null hvis fisken slapp taket. Regn og tak påvirker hvor fort fisken nærmer seg. |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren som fisker, hvis spilleren fortsatt er i denne verdenen. Valgfritt. |
+
+## player_block_contact
+
+En spiller berører en av de innebygde blokkene som står i hendelsesguiden, for eksempel ild eller spindelvev. Senere versjoner kan legge til flere. Avbryt for å hoppe over bare denne blokkens reaksjon på denne kontakten. Samme blokk kan spørre igjen neste tikk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen. |
+| `pos` | `block_pos` | nei | Blokken spilleren berørte. |
+| `state` | `u32` | nei | Blokktilstandens ID under kjøring. |
+
+## player_spin_contact
+
+Før en spiller i spinn treffer en annen spiller, en skapning eller et rustningsstativ. Avbryt for å hoppe over dette målet. Spinnet kan treffe neste mål i samme tikk. Et tillatt treff avslutter spinnet og snur bevegelsen som vanlig. Klienten kan fortsatt forutsi et tilbakesprett.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | ja | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
+| `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
+
+## thrown_egg_hatch
+
+Et kastet egg har truffet noe. Avbryter du, klekkes ingenting fra egget. Egg som klekkes som blokker, som skilpaddeegg, er ikke med.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | ja | `core` |
 
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
@@ -1708,6 +1763,6 @@ Et kastet egg har truffet noe. Avbryter du, klekkes ingenting fra egget.
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen der egget traff noe. |
 | `item` | `item` | nei | Gjenstandsstabelen egget hadde med seg. |
 | `shooter` | [`handle:entity`](README.md#handles) | nei | Den levende entiteten som kastet egget, hvis den fortsatt er tilgjengelig i denne verdenen. Valgfritt. |
-| `would_hatch` | `bool` | nei | Om den opprinnelige trekningen ga et positivt tall. Endringer påvirker ikke flagget. |
-| `count` | `i32` | ja | Antall skapninger serveren forsøker å klekke, fra 0 til 4. Endringer krever `world_write`. |
-| `kind` | [`handle:registry_entry`](README.md#handles) | ja | Typen skapning som kan tilkalles, opprinnelig `minecraft:chicken`. Endringer krever `world_write`. |
+| `rolled` | `i32` | nei | Hvor mange kyllinger egget trakk, fra 0 til 4. Endres ikke når du endrer `count`. |
+| `count` | `i32` | ja | Antall mobs serveren forsøker å klekke, fra 0 til 4. Endringer krever `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | ja | Mobtypen som kan tilkalles, opprinnelig `minecraft:chicken`. Endringer krever `world_write`. |

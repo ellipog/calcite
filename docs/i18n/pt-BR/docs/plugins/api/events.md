@@ -83,6 +83,7 @@ Um jogador saiu.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `message` | `text` | sim | A mensagem de saída. Se omitida, nenhuma é enviada. Opcional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | não | Por que esta sessão terminou. Desde a versão 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ Um jogador está prestes a se teletransportar.
 | `to` | `vec3` | sim | A posição para a qual o jogador vai. |
 | `to_world` | [`handle:world`](README.md#handles) | sim | O mundo para o qual o jogador vai. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | não | Por que está sendo teletransportado. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | não | Os sinalizadores originais de valores relativos. As coordenadas em `to` são sempre absolutas. |
 
 ## player_change_world
 
@@ -213,6 +215,7 @@ Um jogador usou um item em uma entidade ou clicou nela com a mão vazia.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `drop_leads` | `bool` | sim | Indica se os laços soltos por este clique caem como itens. O padrão é `true`. Use `false` para evitar que caiam sem cancelar o clique. Desde a versão 1.110. |
 
 ## block_break
 
@@ -272,6 +275,8 @@ Um jogador está prestes a recolher uma entidade de item.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade de item. |
 | `item` | `item` | não | Sua pilha de itens. |
+| `remaining` | `i32` | não | Quantos itens ficariam no chão com o inventário que o jogador tinha antes da execução dos manipuladores. Desde a versão 1.108. |
+| `show_pickup` | `bool` | sim | Indica se os jogadores que acompanham o item recebem a animação de coleta quando a pilha inteira é recolhida. Começa em true. Os clientes tocam o som de coleta junto com ela. Desde a versão 1.108. |
 
 ## item_consumed
 
@@ -369,6 +374,7 @@ Uma entidade está prestes a chegar a um mundo, seja qual for a origem. Cancelar
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | não | O motivo pelo qual a entidade aparece. |
 | `parent` | [`handle:entity`](README.md#handles) | não | Presente quando um shulker se duplica: o shulker original, que já se teleportou. Cancelar impede a criação da cópia e mantém o original no destino. Versões futuras podem incluí-lo em outros surgimentos, então confira o tipo da entidade. Opcional. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | não | O que gerou este novo orbe de experiência, quando conhecido. Desde a versão 1.114. Versões futuras podem incluí-lo em outros orbes, então trate a ausência como origem desconhecida. Opcional. |
 
 ## entity_remove
 
@@ -431,6 +437,7 @@ Um jogador ou uma criatura está prestes a recuperar vida.
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `amount` | `f32` | sim | Pontos de vida, finitos e no mínimo 0. |
 | `reason` | `str` | não | O motivo: `eating`, `peaceful`, `regen`, `magic` ou `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | não | A ação que restaura a vida. Desde a versão 1.111. Servidores anteriores indicam a causa apenas em `reason`. Opcional. |
 
 ## effect_apply
 
@@ -516,6 +523,10 @@ Um jogador ou outra entidade vai atravessar um portal, antes de a saída ser con
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `from` | [`handle:world`](README.md#handles) | não | O mundo de onde a entidade sai. |
 | `to` | [`handle:world`](README.md#handles) | não | O mundo para o qual ele vai. |
+| `entry` | `block_pos` | não | O bloco do portal em `from` que iniciou a viagem. Para um espectador, é o bloco em que ele clicou. Desde a versão 1.115. |
+| `gateway_exact` | `bool` | não | Apenas nas passagens do End. Indica se a passagem usa o bloco exato do vínculo. Opcional. |
+| `gateway_link` | `block_pos` | não | O bloco de saída salvo, se houver. A busca pode escolher outro ponto de chegada. Opcional. |
+| `gateway_destination` | `vec3` | sim | Chegada exata no mesmo mundo para esta viagem. Requer `world_write`. Opcional. |
 
 ## chunk_load
 
@@ -804,11 +815,11 @@ Um jogador morreu, depois que os itens com Maldição do Desaparecimento sumiram
 
 ## player_swing
 
-O cliente pediu para balançar o braço, antes de o servidor processar o pedido. O pacote não indica a mão; o servidor usa a principal.
+O cliente pediu uma animação da mão principal. Ao cancelar, os outros jogadores não a veem. A força do ataque é reiniciada mesmo assim. Pode ser cancelado desde a versão 1.113.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | não | `core` |
+| 54 | 1.1 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1694,13 +1705,57 @@ Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A 
 | `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
 | `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |
 
-## egg_hatch
+## fishing_hook_progress
 
-Um ovo arremessado atingiu o alvo. O cancelamento impede que qualquer criatura nasça desse ovo.
+Um peixe começou a se aproximar, mordeu a isca ou escapou. Esse aviso não pode ser cancelado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 107 | 1.96 | region | sim | `core` |
+| 107 | 1.109 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está o anzol. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | não | O que acabou de acontecer no anzol. |
+| `ticks` | `i32` | não | O novo contador de aproximação ou de fisgada, ou zero se o peixe escapou. A chuva e a cobertura alteram a velocidade de aproximação. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |
+
+## player_block_contact
+
+Um jogador toca um dos blocos nativos listados no guia de eventos, como fogo ou uma teia. Versões posteriores podem adicionar outros. Cancelar ignora apenas a reação desse bloco a esse contato. O mesmo bloco pode perguntar de novo no próximo tick.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco tocado pelo jogador. |
+| `state` | `u32` | não | O ID de execução do estado do bloco. |
+
+## player_spin_contact
+
+Antes que um jogador em rotação atinja outro jogador, uma criatura ou um suporte de armaduras. Cancele para pular esse alvo. A rotação pode atingir o próximo no mesmo tick. Um golpe permitido encerra a rotação e inverte o movimento como de costume. O cliente ainda pode prever um rebote.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
+
+## thrown_egg_hatch
+
+Um ovo arremessado atingiu algo. O cancelamento impede que qualquer mob nasça desse ovo. Ovos que chocam como blocos, como os de tartaruga, não fazem parte.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1708,6 +1763,6 @@ Um ovo arremessado atingiu o alvo. O cancelamento impede que qualquer criatura n
 | `world` | [`handle:world`](README.md#handles) | não | O mundo onde ocorreu o impacto. |
 | `item` | `item` | não | A pilha de itens que o ovo carregava. |
 | `shooter` | [`handle:entity`](README.md#handles) | não | A entidade viva que o lançou, se ainda estiver disponível neste mundo. Opcional. |
-| `would_hatch` | `bool` | não | Indica se o sorteio original resultou em um número positivo. As edições não alteram esse valor. |
-| `count` | `i32` | sim | Quantidade de criaturas que o servidor tentará fazer nascer, de 0 a 4. Alterações exigem `world_write`. |
-| `kind` | [`handle:registry_entry`](README.md#handles) | sim | O tipo de criatura invocável, inicialmente `minecraft:chicken`. Alterações exigem `world_write`. |
+| `rolled` | `i32` | não | Quantas galinhas o ovo sorteou, de 0 a 4. Não muda quando `count` é alterado. |
+| `count` | `i32` | sim | Quantidade de mobs que o servidor tentará fazer nascer, de 0 a 4. Alterações exigem `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | sim | O tipo de mob que pode ser invocado, inicialmente `minecraft:chicken`. Alterações exigem `world_write`. |

@@ -296,6 +296,7 @@ fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! Abi
 | `live_signal`、`live_signal_set` | 读取红石信号，以及设置插件的方块发出的信号。 |
 | `live_tick_schedule`、`live_fluid_tick` | 为某处的方块或流体安排一个刻，方块最多提前 72,000 刻。 |
 | `live_block_entity_read`、`live_block_entity_write`、`live_block_entity_client` | 方块实体的保存数据，以及客户端收到的内容。 |
+| `live_sign_editor`、`live_sign_editor_set` | 查询、设置或解除已加载告示牌的编辑预留。预留不会打开界面，只保存在内存中。服务器仍会检查提交的文本。玩家点击告示牌，或插件用 `raw_packets` 发送数据包时，会打开编辑界面。 |
 | `live_chunk_state`、`live_chunk_watchers` | 区块加载到什么程度，以及谁能看到它。 |
 | `live_chunk_pause` | 让一个区块停住，或继续运行。 |
 | `live_drops`、`live_tree` | 方块会掉落什么，以及树苗会长成什么。 |
@@ -380,7 +381,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 移动东西的插件在一次调用中取走，在另一次调用中给出，而被拒绝的可能只有前一次：位于受保护区域边缘的机器会把那里的箱子连同其中的全部物品复制一份，或每个 tick 都复制一次掉落在那里的物品。因此，在取走或给出任何东西之前，请先用 `live_guarded` 询问每个位置，并把受保护的内容当作不存在。插件无法更改任何内容的位置返回 2，只有其他位置受保护时返回 1，世界中没有任何内容受保护时返回 0，此时询问一次就够了。
 
-在 live 调用期间，其他插件的事件中只有 `"entity_damage"` 和 `"entity_heal"` 会触发，其处理函数可以更改或取消这次调用对玩家或生物造成的伤害或治疗。攻击被取消时，`live_entity_hurt` 返回 false，也不会有推开、`entity_hit` 和掉落物。保护先于事件：被保护拒绝的攻击不会询问任何处理函数。插件自己的这两种处理函数不会在自己的 live 调用期间运行；这次调用正在使用其服务的插件，或正在处理这次调用所触发事件的插件，其处理函数也不会运行。插件类型的实体从不触发这两个事件，而是照常调用其 `hurt` 回调。处理函数的更改在 live 调用结束后应用，但给予受击玩家的物品除外。此时处理函数无法加载区块，也无法创建世界，其用时计入 live 调用。
+在 live 调用期间，其他插件会收到 `"entity_damage"` 和 `"entity_heal"` 事件，其处理函数可以更改或取消这次调用对玩家或生物造成的伤害或治疗。攻击被取消时，`live_entity_hurt` 返回 false，也不会有推开、`entity_hit` 和掉落物。保护先于事件：被保护拒绝的攻击不会询问任何处理函数。插件自己的这两种处理函数不会在自己的 live 调用期间运行；这次调用正在使用其服务的插件，或正在处理这次调用所触发事件的插件，其处理函数也不会运行。插件类型的实体从不触发这两个事件，而是照常调用其 `hurt` 回调。处理函数的更改在 live 调用结束后应用，但给予受击玩家的物品除外。此时处理函数无法加载区块，也无法创建世界，其用时计入 live 调用。在 live 调用期间，只有 `live_explode_with_source` 会触发 `"explosion"`，其处理函数遵循同样的规则：插件自己的处理函数不会运行，其他处理函数的用时计入 live 调用。
 
 点击调用在服务器处理点击之前到来。应答 1 表示已经处理：不会使用方块，不会放置物品，也不会询问其他插件的 live 实例。只对属于你的点击这样应答。
 
@@ -413,7 +414,8 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 | `live_container_side`、`live_container_may` | 某个侧面能访问的槽位，以及物品堆能否放入或取出。 |
 | `live_storage_read`、`live_storage_move` | 从某个面访问其他插件的资源存储，读取方式与 Fabric 的 Transfer API 的 `Storage<T>` 相同：物品、流体或能量的视图，放入或取出不超过指定数量的资源，或只查明会移动多少。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | 按数据包的写法写出物品堆，从数据包读取，或从配方的 JSON 读取。 |
-| `live_item`、`live_burn_time` | 物品的默认组件，以及它能燃烧多久。 |
+| `live_item`、`live_item_info`、`live_burn_time` | 物品的默认组件，它放置的方块和能否放入容器物品，以及它能燃烧多久。 |
+| `live_fluid_info` | 流体在某个世界中的特性，类型为 `calcite.fluids.FluidInfo`：翻译键、方块、桶、流动方式和物理行为。 |
 | `live_craft` | 合成格会产出什么。 |
 | `live_craft_preview` | 向 `calcite.crafting.preview(ctx, world, width, height, grid)` 传入按行排列的 live 物品堆，可获取 `recipe`、`result`、合成一次后的 `matrix` 和放不回原格的 `overflow`（每项带有其 `slot`）。不会移动物品或触发玩家事件。它模拟的是在玩家合成栏或工作台中的合成：合成器会弹出配方返还的所有物品，也从不制作标记为 `player_only` 的配方。 |
 | `live_act`、`live_dispense` | 在没有玩家的情况下像玩家一样使用物品堆，或像发射器一样使用。 |
@@ -484,11 +486,15 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 发给附近玩家的声音、粒子、世界事件和裂纹。 |
 | `live_game_event`、`live_explode` | 通知幽匿感测体、引发爆炸。 |
 | `live_minecart_explode` | 引爆 TNT 矿车。伤害归于 `igniter`，传入 `none` 则归于点燃矿车者。`speed` 以格每刻为单位，传入 `-1.0` 可使用矿车自身的水平速度。关闭 `tnt_explodes` 时调用返回 false，且只移除已点燃的矿车。伤害处理程序仍可运行，但不会触发嵌套的 `explosion` 事件。 |
+| `live_explode_with_source` | 与 `live_explode` 类似，但必须指定来源实体。在 `flags` 中设置 `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` 后，爆炸也能伤害和击退来源实体。无论该参数取何值，其他插件都可以在 `explosion` 事件中调整威力、保留部分方块或取消爆炸。如果爆炸能击中来源实体，事件的 `entities` 会列出它，但不会列出其他玩家。爆炸没有发生时返回 false，通常是因为被取消。`live_explode` 会排除来源实体，且在调用期间不会触发 `explosion`。 |
 | `live_loot` | 抽取战利品表。 |
 | `live_portal_exit` | 下界传送门通向哪里。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
+| `live_score_triggerable`、`live_score_set_triggerable` | 检查或授予一次使用 `/trigger` 的权限。解锁时，如果分数不存在，就会创建一条值为 0 的记录。已有分数的值、显示名称和数字格式保持不变。命令执行成功后会再次锁定。 |
 | `live_text_resolve` | 填入文本中的分数、选择器和 NBT。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地图的位置和比例，以及插件在上面的标记。 |
+
+从 API 1.97 起，使用 `live_particles` 可以让振动粒子跟随移动的实体。将 `destination` 设为 `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}`，代入实体的 UUID，并将 `arrival_in_ticks` 设为正整数。粒子默认飞向目标的脚底。可在 `destination` 中用 `y_offset` 指定从脚底算起的高度，例如站立玩家的眼睛高度为 1.62。目标必须位于当前世界。即使设置了 `far` 或 `only`，也只有正在跟踪目标的玩家和作为目标的玩家本人能看到粒子。
 
 `live_portal_exit` 可能需要加载区块，而这不能在调用期间进行。第一次会返回 `conflict`，从该刻结束起的 100 刻内，同样的调用会给出答案。因此请记住该请求，在下一刻再次查询。
 

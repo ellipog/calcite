@@ -83,6 +83,7 @@ A player left.
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `message` | `text` | yes | The quit message, left out to send none. Optional. |
+| `cause` | [`enum:QuitCause`](types.md#quitcause) | no | Why this session ended. Since 1.99. |
 
 ## player_kick
 
@@ -127,6 +128,7 @@ A player is about to teleport.
 | `to` | `vec3` | yes | Where they're going. |
 | `to_world` | [`handle:world`](README.md#handles) | yes | The world they're going to. |
 | `cause` | [`enum:TeleportCause`](types.md#teleportcause) | no | Why they're being teleported. |
+| `relatives` | [`enum:TeleportRelative`](types.md#teleportrelative) | no | The original relative flags. The coordinates in `to` are always absolute. |
 
 ## player_change_world
 
@@ -213,6 +215,7 @@ A player used an item on an entity, or clicked it with an empty hand.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `drop_leads` | `bool` | yes | Whether this click drops the leads it releases. Defaults to `true`. Set it to `false` to keep the leads from dropping without cancelling the click. Since 1.110. |
 
 ## block_break
 
@@ -272,6 +275,8 @@ A player is about to pick up an item entity.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The item entity. |
 | `item` | `item` | no | Its stack. |
+| `remaining` | `i32` | no | How many would stay on the ground with the inventory as it was before handlers ran. Since 1.108. |
+| `show_pickup` | `bool` | yes | Whether to send the collection animation to players tracking the item if the whole stack is taken. Starts true. Clients play the pickup sound with it. Since 1.108. |
 
 ## item_consumed
 
@@ -369,6 +374,7 @@ An entity is about to come into a world, whatever brings it. Cancelling keeps it
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | Why it spawns. |
 | `parent` | [`handle:entity`](README.md#handles) | no | Set for a shulker duplicate: the original shulker, which has already teleported. Cancelling keeps the duplicate out and leaves the parent where it went. Later versions may set it for other spawns, so check the entity's type. Optional. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | no | What awarded this new experience orb, when known. Since 1.114. Later versions may set it for other orbs, so treat a missing one as unknown. Optional. |
 
 ## entity_remove
 
@@ -431,6 +437,7 @@ A player or a mob is about to heal.
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `amount` | `f32` | yes | Health points, finite and at least 0. |
 | `reason` | `str` | no | Why: `eating`, `peaceful`, `regen`, `magic` or `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | no | The action that restores health. Since 1.111. Older hosts send only `reason` for the cause. Optional. |
 
 ## effect_apply
 
@@ -516,6 +523,10 @@ A player or another entity is about to go through a portal, before the way out i
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
 | `to` | [`handle:world`](README.md#handles) | no | The world it goes to. |
+| `entry` | `block_pos` | no | The portal block in `from` that started the trip. For a spectator, the block they clicked. Since 1.115. |
+| `gateway_exact` | `bool` | no | Only for an End gateway. Whether its link uses the exact block. Optional. |
+| `gateway_link` | `block_pos` | no | The block stored as the gateway's exit, if it has one. A search can land elsewhere. Optional. |
+| `gateway_destination` | `vec3` | yes | An exact landing for this trip in the same world. Requires `world_write`. Optional. |
 
 ## chunk_load
 
@@ -804,11 +815,11 @@ A player died, after Curse of Vanishing items are gone and before anything drops
 
 ## player_swing
 
-A client requested a swing, before the server handles it. The packet supplies no hand; the server uses the main hand.
+The client requested a main-hand swing. Cancelling hides it from other players. Attack strength still resets. Cancellable since 1.113.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | no | `core` |
+| 54 | 1.1 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1694,13 +1705,57 @@ An active effect is about to act. Cancelling skips just this action. Its timer s
 | `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
 | `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |
 
-## egg_hatch
+## fishing_hook_progress
 
-A thrown egg has landed. Cancelling stops all hatching from this egg.
+A fish has started approaching, bitten or escaped. This notice cannot be cancelled.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 107 | 1.96 | region | yes | `core` |
+| 107 | 1.109 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | The fishing hook. |
+| `world` | [`handle:world`](README.md#handles) | no | The hook's world. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | What just happened at the hook. |
+| `ticks` | `i32` | no | The new approach or bite counter, zero for a missed bite. Rain and cover affect how fast the approach counts down. |
+| `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |
+
+## player_block_contact
+
+A player touches one of the built-in blocks listed in the events guide, such as fire or a cobweb. Later versions may add more. Cancel to skip just this block's reaction for this contact. The same block can ask again next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block the player touched. |
+| `state` | `u32` | no | The block state's runtime ID. |
+
+## player_spin_contact
+
+Before a spinning player strikes a player, mob or armor stand. Cancel to skip that target. The spin can reach the next one in the same tick. An accepted hit ends the spin and reverses the player's motion as usual. A client can still predict a bounce.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
+
+## thrown_egg_hatch
+
+A thrown egg has landed. Cancelling stops all hatching from this egg. Eggs that hatch as blocks, such as turtle eggs, aren't part of it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1708,6 +1763,6 @@ A thrown egg has landed. Cancelling stops all hatching from this egg.
 | `world` | [`handle:world`](README.md#handles) | no | The world where it landed. |
 | `item` | `item` | no | The stack the egg carried. |
 | `shooter` | [`handle:entity`](README.md#handles) | no | The living shooter, if still available in this world. Optional. |
-| `would_hatch` | `bool` | no | Whether the original roll was positive. Edits never change this flag. |
+| `rolled` | `i32` | no | How many chickens the egg rolled, from 0 to 4. Changing `count` leaves it alone. |
 | `count` | `i32` | yes | How many mobs to try to hatch, from 0 to 4. Changes require `world_write`. |
 | `kind` | [`handle:registry_entry`](README.md#handles) | yes | The summonable mob type, initially `minecraft:chicken`. Changes require `world_write`. |

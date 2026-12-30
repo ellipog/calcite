@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-By default (`require-trusted-plugins=false`), Calcite grants the known capabilities in `plugin.toml` except [`ore_settings`](data-and-config.md#server-ore-settings) and those listed under `deny` in `plugins/capabilities.toml`. The owner must explicitly grant `ore_settings` even to a trusted plugin. For this capability `deny` wins over `grant`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
+By default (`require-trusted-plugins=false`), Calcite grants the known capabilities in `plugin.toml` except [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` and those listed under `deny` in `plugins/capabilities.toml`. The owner must explicitly grant `ore_settings` and `pause_hold` even to a trusted plugin. For both capabilities `deny` wins over `grant`. When a plugin is automatically granted elevated capabilities (outside the 9 basic ones and not already granted by the operator), Calcite logs them at startup.
 
-Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 35 capabilities are granted on request, and the other 26 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
+Set `require-trusted-plugins=true` in `calcite.properties` for strict mode. In strict mode, 9 of the 36 capabilities are granted on request, and the other 27 require the operator to grant them in `plugins/capabilities.toml`, where `deny` revokes a capability:
 
 ```toml
 [plugins.notes]
@@ -28,11 +28,28 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does.
+In strict mode, a plugin whose ID is in `trusted-plugins` is granted every capability it asks for except `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player`, and `protect_mining`, which still require explicit grants. Capability grants are not a sandbox for native code. The [reference](api/README.md#capabilities) lists which capabilities are granted on request. With `require-trusted-plugins=true`, a permissions provider's yes to one of Minecraft's commands only counts if the plugin also has `session_op`, and its no always does.
 
 A plugin that asks for a capability it isn't granted still loads. The console names what it wasn't granted, `has_capability` returns false for it, and each function that needs it returns `missing_capability`. A [reload](reloading.md) whose new version would be granted other capabilities is refused, so the change needs a restart.
 
 If a fault disables a plugin, its `reserved_loot` rules stay in force. A plugin that is missing, fails to load or lacks the grant leaves its containers unprotected.
+
+### Keeping an empty server ticking
+
+Request `pause_hold` and ask the owner to grant it in `plugins/capabilities.toml`. To keep a job running when everyone leaves, call `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` in `on_load`, a global command or a global task. Call `server_pause_hold(PAUSE_HOLD_RELEASE)` when the job finishes. Repeating a request takes no extra hold. If the server has already paused, world ticks resume on the next tick. The usual `pause-when-empty-seconds` countdown starts again when the last hold ends and nobody is playing.
+
+Instead of `PAUSE_HOLD_UNTIL_RELEASED` you can pass a number of server ticks. The hold then ends by itself. A plugin has only one hold, so each call replaces what is left of the last one. The server logs when a hold starts and ends. All of this needs API 1.123.
+
+A world with nobody in it still follows the game's own rule. After 300 ticks its entities and block entities stand still and it gets no `level_tick`. If your job needs them, keep a chunk of that world loaded with `/forceload`.
+
+`server_paused()` reports the last empty-server pause decision. Reading this flag leaves the countdown alone. A hold takes effect at the next decision. This flag is independent of `/tick freeze`.
+
+```toml
+[plugins.nightwatch]
+grant = ["pause_hold"]
+```
+
+A disabled plugin loses its hold. After a successful reload or a restart the plugin must ask again. A failed reload leaves the old version in place. Restart to change grants. A hold does not override `/tick freeze` or prevent shutdown. A held server doesn't go into [deep sleep](../hosting.md#deep-sleep).
 
 ## Budgets
 

@@ -1,0 +1,81 @@
+/// Times a player opening a chest whose loot isn't made yet, with 0, 100 and 1,000 loaded maps in the
+/// world. Run from the repository's root on the data read from the server jar at oracle/jars/.
+///
+/// calx --release src/rig/loot_chest_maps_bench.calx
+module rig.loot_chest_maps_bench
+
+import nbt.tag.{Tag}
+import std.crypto.{RsaKey}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.time.{Instant}
+import storage.level.{DataPacks, LevelData, VANILLA_FEATURES}
+import storage.players.{PlayerFiles}
+import storage.world.{gzipped}
+import test.support.hostile.{Vanilla, answer, load_vanilla_data, one_player, stopped, use_on}
+import world.maps.{MapData}
+import world.modes.{Difficulty, GameType}
+import world.pos.{BlockPos}
+
+fn run_case(base: Vanilla, count: i32) {
+    let dir = temp_dir()!
+    if count > 0 {
+        let maps_dir = join(dir.copy(), "data/minecraft/maps")
+        make_dir_all(maps_dir.copy())!
+        var colors = List<u8>()
+        for _ in 0..16384 { colors.push(4u8) }
+        let sample = MapData { dimension: String("minecraft:overworld"), center_x: 0, center_z: 0, scale: 0, colors: colors }
+        var root = JavaHashMap<String, Tag>()
+        root.insert(String("data"), sample.pack())
+        let bytes = gzipped(Tag.Compound(root))
+        for i in 0..count {
+            write(join(maps_dir.copy(), "{i}.dat"), bytes)!
+        }
+    }
+    let (made, _) = one_player(base.copy(), RsaKey.generate(1024), String("loot-chest-maps-bench"), String("P0"), true)
+    var rig = made
+    var data = LevelData.new_world(String("maps"), GameType.Creative, Difficulty.Normal, false, DataPacks { enabled: [String("vanilla")], disabled: [] }, VANILLA_FEATURES)
+    data.time = i64(rig.game_time())
+    rig.server.set_level(some(data), String("maps"), String("calcite"))
+    rig.server.open_saving(PlayerFiles { folder: join(dir.copy(), "players") }, dir.copy())
+    for c in ["gamerule spawn_mobs false", "forceload add -32 -32 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..10 { rig.tick() }
+    for i in 0..count {
+        let got = rig.server.map_colors_snapshot(i)
+        assert(got.len() == 16384, "map {i} didn't load")
+    }
+    rig.console("gamemode survival P0")
+    rig.console("tp P0 0.5 -60 2.5 180 40")
+    rig.accept_pending(0)
+    rig.tick_n(5)
+    let net = rig.net
+    var times = List<i64>()
+    for i in 0..41 {
+        rig.console("setblock 0 -60 0 air")
+        rig.console("setblock 0 -60 0 chest\{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:{i + 1}L\}")
+        rig.tick()
+        rig.clients[0].send(net, use_on(BlockPos { x: 0, y: -60, z: 0 }, i + 1))
+        rig.settle()
+        rig.now += 50000000
+        let began = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        let us = i64.wrap(unsafe { Instant.now() }.nanos_since(began)) / 1000
+        rig.settle()
+        if i > 0 { times.push(us) }
+        let left = answer(mut rig, "data get block 0 -60 0 LootTable")
+        assert(not left.contains("simple_dungeon"), "chest {i} wasn't opened: {left}")
+    }
+    times.sort()
+    println("bench loot_chest maps={count} opens=40 p50_us={times[20]} max_us={times[39]}")
+    stopped(mut rig)
+    match remove_dir_all(dir) { ok => {}, err(_) => {} }
+}
+
+pub fn main() {
+    let v = load_vanilla_data()
+    for count in [0, 100, 1000] {
+        run_case(v, count)
+    }
+}
