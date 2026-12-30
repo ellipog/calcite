@@ -120,6 +120,25 @@ Bruk stier som `craft/rank` med små ASCII-bokstaver, sifre, `_`, `-`, `.` eller
 
 `copy_to(mut target, false)` beholder eksisterende verdier. Send inn `true` for å overskrive verdier med samme nøkkel. `bytes()` koder én navnløs NBT-sammensetning med relative stier. `read_bytes(bytes)` erstatter innholdet, og `read_bytes(bytes, false)` slår sammen dataene og bruker de innleste verdiene ved konflikt. Grensen er 64 nøstede beholdere og 2 MiB for både kodede data og beregnet minnebruk. Hvis importen mislykkes, er innholdet uendret.
 
+### Data på en egen blokkenhet {#data-on-a-custom-block-entity}
+
+Bruk `BlockIdentity` med en type som pluginen din har registrert. Kall `initialize` med et nytt positivt serienummer når blokken plasseres. I et senere regionkall sjekker `load_data(ctx, serial)` typen, verdenen, posisjonen og serienummeret. Du får en tom `PersistentData` hvis det ikke er lagret noen post ennå.
+
+`save_data` krever `world_write` og erstatter hele posten når kallet har lyktes. Fram til da gir `load_data` den gamle, så last inn én gang, endre posten og lagre den. Den siste lagringen i et kall gjelder. Bruk `remove` eller `clear` for å fjerne nøkler. Hele blokkenheten må få plass i 1 MiB, ellers mislykkes lagringen med `budget_exceeded`. En blokk som tar plassen til denne, begynner med en tom post. En post som ikke kan leses, gir `bad_layout`, og du nullstiller den ved å lagre en tom `PersistentData`.
+
+Synkronisering er på som standard. Registrer typen med `sync:0b` for å holde posten utenfor vanlige klientoppdateringer. Kommandoer og sikkerhetskopier kan kopiere dataene. Oppbevar hemmeligheter og kontroller eierskap separat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Datakall {#data-calls}
 
 Disse virker i en region og i den globale instansen og krever `persistence`.
@@ -166,6 +185,49 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 ```
 
 `keys()` viser navnene i en del, og `paths()` viser stien til hver nøkkel på alle nivåer. `set_defaults` og `add_default` angir reserveverdier. `is_set` ser bort fra dem, og `has` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Under innlasting legger `write_defaults` til de verdiene i delen som mangler i `config.toml`, også reserveverdiene.
+
+`get_bools` leser en liste med boolske verdier og `get_numbers` en liste med heltall eller flyttall. Én verdi av feil type gjør at lesingen mislykkes. `fill_defaults` fyller inn manglende standardverdier, også i tabeller. Eksisterende lister beholdes som de er. For å legge standardverdier i lag kaller du `set_defaults` med dem som skal gjelde først, og så `fill_defaults` med de neste. `get_defaults()` gir en egen kopi av standardverdiene, også dem som innstillingene overstyrer.
+
+Bruk `get_rgb` for å lese en 24-biters farge som heltall. I en tabell med `x`, `y` og `z` krever `get_block_pos` 32-biters heltall med fortegn, mens `get_vector` godtar endelige tall. `get_location` krever også et verdensnavn i `world`. Vinklene `yaw` og `pitch` er i grader og har null som standard. Standardverdier kan fylle ut enkeltfelt. En manglende innstilling gir `none`. En ufullstendig innstilling eller feil type gir en feil.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Lagre hele dimensjons-ID-en i `world`. Oppslaget krever at navnet stemmer nøyaktig. For oververdenen bruker du `minecraft:overworld`. Kortformen `overworld` gir ingen treff. Bruk `NamedLocation.capture(ctx, at)` for å hente den og `resolve(ctx)` for å finne den innlastede verdenen når du trenger posisjonen. Oppslaget laster aldri inn en verden. I det samme øyeblikksbildet erstatter `set_rgb`, `set_block_pos`, `set_vector` og `set_location` hver sin innstilling i sin helhet i minnet.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+Når gjenstandsregistrene er tilgjengelige, leser `settings.get_item(ctx, "reward")` en hel stabel fra én SNBT-streng. `settings.set_item(ctx, "reward", item)` sjekker at stabelen er den samme etter skriving og ny lesing før øyeblikksbildet endres. Begge kallene bruker vertens gjenstandskontroller og begrenser SNBT-teksten til 2 MiB. Ingen av dem endrer inventaret.
+
+Mangler innstillingen for gjenstanden, gir lesingen `none`. Feil av typen `String` angir stien og hva som gikk galt under tolkingen eller valideringen. Grensen på 64 nivåer med nøstede beholdere gjelder hele stabelen, inkludert roten og komponentene.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Serverens innstillinger for å skjule malm {#server-ore-settings}
 

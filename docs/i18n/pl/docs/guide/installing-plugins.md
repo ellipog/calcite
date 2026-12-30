@@ -46,6 +46,8 @@ Serwer sam uruchamia się ponownie tylko przy cofaniu zmiany. W pozostałych prz
 
 Wszystkie wtyczki pochodzą z oficjalnego sklepu. Przed instalacją serwer sprawdza podpis sklepu i sumę kontrolną SHA-256 pliku. Tego kroku nie można pominąć. Jeśli korzystasz z własnego [katalogu wtyczek](configuration.md#the-plugin-directory), polecenie `/plugin` nie zainstaluje z niego wtyczek. Użyj w tym celu `/update --plugins`.
 
+Gdy pobieranie trwa dłużej, konsola co 10 sekund pokazuje postęp, a gracz, który użył polecenia, widzi go nad paskiem szybkiego dostępu. Jeśli w tym czasie użyjesz `/restart`, serwer poinformuje, że czeka na wtyczkę, i uruchomi się ponownie po zakończeniu zmiany.
+
 ## Usuwanie wtyczki {#removing-a-plugin}
 
 Jeśli od wtyczki, którą chcesz usunąć, zależy inna wtyczka, najpierw usuń tę drugą.

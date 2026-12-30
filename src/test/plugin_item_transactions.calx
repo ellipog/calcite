@@ -27,12 +27,14 @@ import world.pos.{BlockPos}
 const TICKETS: str = #"
 import calcite.{AbiError, GlobalCtx, REGISTRY_MENU, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_WRONG_PHASE, Uuid}
 import calcite.attrs.{Priority, command, on, plugin}
+import calcite.configuration.{Section}
 import calcite.item_transactions.{ItemTransaction}
 import calcite.item_types.{ItemType, register_private_component}
-import calcite.items.{edit_item, new_item}
+import calcite.items.{ItemEdit, edit_item, new_item}
 import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
-import calcite.storage_plan.{StoragePlan}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
 import std.nbt.{Tag, parse_snbt}
+import std.toml.{Toml}
 
 @plugin(id: "tickets", api: "1.58")
 pub struct Tickets {
@@ -65,6 +67,83 @@ fn ticket(ctx: RegionCtx, charges: i32, revision: i64) -> List<u8> {
     pass.set("tickets:charges", Tag.Int(charges))!
     pass.set("tickets:revision", Tag.Long(revision))!
     return pass.build(ctx)!
+}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+
+fn configured_items(ctx: RegionCtx) {
+    var defaults = Section.new()
+    let pass = edit_item(ctx, ticket(ctx, 2, 7))!
+    defaults.set_item(ctx, "rewards.key", pass)!
+    var cfg = Section.new()
+    cfg.set_defaults(defaults)
+    set_reward_count(ctx, mut cfg, "missing", 2)!
+    assert(cfg.get_item(ctx, "missing")! == none)
+    let key = cfg.get_item(ctx, "rewards.key")!!
+    assert(key.item_id() == "tickets:pass" and key.amount() == 1)
+    assert(key.component(ctx, "tickets:charges")! == some(Tag.Int(2)))
+    assert(key.component(ctx, "tickets:revision")! == some(Tag.Long(7)))
+    assert(not cfg.is_set("rewards.key")!)
+    var gem = new_item("emerald", 3)!
+    gem.set("custom_data", parse_snbt("\{path:'a.b',levels:[I;1,-2,3]\}")!)!
+    cfg.set_item(ctx, "rewards.key", gem)!
+    let saved = cfg.encode()!
+    let restored = Section.parse(saved)!.get_item(ctx, "rewards.key")!!
+    assert(restored.item_id() == "minecraft:emerald" and restored.amount() == 3)
+    assert(restored.component(ctx, "custom_data")! == gem.component(ctx, "custom_data")!)
+    let err(read_path) = cfg.get_item(ctx, "rewards.key.child") else panic("read through an item")
+    let err(write_path) = cfg.set_item(ctx, "rewards.key.child", pass) else panic("wrote through an item")
+    for reason in [read_path, write_path] {
+        assert(reason.contains("rewards.key.child") and reason.contains("table"), reason)
+    }
+
+    // The patch and custom_data use two containers. Saving the whole item adds a third.
+    for depth in [61usize, 62usize] {
+        let data = parse_snbt("\{nested:{"[".repeat(depth)}1{"]".repeat(depth)}\}")!
+        gem.set("custom_data", data)!
+        var edge = Section.new()
+        if depth == 61 {
+            edge.set_item(ctx, "reward", gem)!
+            assert(edge.get_item(ctx, "reward")!!.component(ctx, "custom_data")! == some(data.copy()))
+        } else {
+            let err(deep) = cfg.set_item(ctx, "rewards.key", gem) else panic("saved an unreadable stack")
+            assert(deep.contains("rewards.key") and deep.contains("depth"), deep)
+            edge.set("reward", Toml.Str(from_bytes(gem.build(ctx)!)!.to_snbt()))!
+            let err(limit) = edge.get_item(ctx, "reward") else panic("read an over-deep stack")
+            assert(limit.contains("reward") and limit.contains("depth"), limit)
+        }
+    }
+    assert(cfg.encode()! == saved)
+
+    // The double writes as a bare word, which the SNBT reader takes for a string.
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("reading", Tag.Double(f64.NAN))
+    gem.set("custom_data", Tag.Compound(fields))!
+    let err(loss) = cfg.set_item(ctx, "rewards.key", gem) else panic("changed a double into a string")
+    assert(loss.contains("rewards.key") and loss.contains("round-trip"), loss)
+    assert(cfg.encode()! == saved)
+    let err(count) = set_reward_count(ctx, mut cfg, "rewards.key", 0) else panic("saved an invalid count")
+    assert(count.contains("rewards.key") and count.contains("bad_argument"), count)
+    assert(cfg.encode()! == saved)
+    for value in ["\{", "[]", "\{id:'minecraft:stone',count:0\}", "\{id:'minecraft:stone',Slot:4b\}"] {
+        cfg.set("rewards.key", Toml.Str(String(value)))!
+        let err(reason) = cfg.get_item(ctx, "rewards.key") else panic("accepted a malformed stack or used its default")
+        assert(reason.contains("rewards.key"), reason)
+        if value == "\{" {
+            let err(parse) = parse_snbt(String(value)) else panic("parsed an unfinished compound")
+            assert(reason.contains("{parse}"), reason)
+        } else {
+            assert(reason.contains("bad_argument"), reason)
+        }
+    }
+    cfg.set("rewards.key", Toml.Int(1))!
+    let err(kind) = cfg.get_item(ctx, "rewards.key") else panic("read an integer as an item")
+    assert(kind.contains("rewards.key") and kind.contains("string"), kind)
+    assert(cfg.remove("rewards.key")! and cfg.get_item(ctx, "rewards.key")!!.item_id() == "tickets:pass")
 }
 
 fn plan_slots(ctx: RegionCtx) {
@@ -126,6 +205,7 @@ fn plan_slots(ctx: RegionCtx) {
     var blue = new_item("emerald")!
     blue.set("item_name", parse_snbt("\{text:'gem',color:'#5555FF'\}")!)!
     var named = StoragePlan.of([(35, red.build(ctx)!)])!
+    assert(named.stock(ctx, hex)!.exact == [35u32] and named.stock(ctx, blue)!.slots.is_empty())
     assert(named.insert(ctx, blue, 1)! == 0 and named.insert(ctx, hex, 1)! == 1 and named.remove(ctx, hex, 9)! == 2)
     // A few big stacks don't keep the others from being planned.
     var note = new_item("emerald")!
@@ -133,9 +213,79 @@ fn plan_slots(ctx: RegionCtx) {
     let big = note.build(ctx)!
     var heavy = StoragePlan.of([(1, big.copy()), (2, big.copy()), (3, big), (4, [])])!
     assert(heavy.insert(ctx, new_item("apple")!, 1)! == 1)
+    // Occupancy and the request byte limit are separate checks.
+    let StorageQuote.Fits(big_swap) = heavy.quote(ctx, [(note, 3)], [])! else panic("not enough items")
+    let err(too_big) = big_swap!.build() else panic("oversized transaction")
+    assert(too_big.code == STATUS_BAD_ARGUMENT and heavy.stock(ctx, new_item("apple")!)!.units == 1)
     let zero = to_bytes(parse_snbt("\{id:'minecraft:emerald',count:0\}")!)
     let err(count) = StoragePlan.of([(0, zero)]) else panic("invalid stack count")
     assert(count.code == STATUS_BAD_ARGUMENT)
+    quote_storage(ctx)
+}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+
+fn quote_storage(ctx: RegionCtx) {
+    let gems = new_item("emerald", 5)!
+    let five = gems.build(ctx)!
+    let two = made(ctx, "emerald", 2)
+    let apples = made(ctx, "apple", 2)
+    var marked = gems.copy()
+    marked.set("tickets:charges", Tag.Int(1))!
+    var bag = StoragePlan.of([(9, five.copy()), (4, marked.build(ctx)!), (0, two.copy()), (8, five.copy()), (1, apples.copy())], 5)!
+    let apple = new_item("apple")!
+    assert(bag.remove(ctx, apple, 1)! == 1)
+    let prior = bag.transaction()!!.build()!
+    let (stock, lunch_quote) = lunch(ctx, bag)!
+    assert(stock.slots == [(9u32, 5u32), (0, 2), (8, 5)])
+    assert(stock.exact == [9u32, 8] and stock.units == 12)
+    assert(bag.stock(ctx, marked)!.exact == [4u32] and bag.stock(ctx, apple)!.units == 1)
+    var loose = bag.stock(ctx, new_item("emerald", 0)!)!
+    assert(loose.units == 12 and loose.exact.is_empty())
+    loose.slots.clear()
+    assert(bag.stock(ctx, gems)!.slots == stock.slots)
+    let StorageQuote.Fits(meal) = lunch_quote else panic("lunch should fit")
+    // Spend in slot order, then pack the food in the two freed slots.
+    // The apple replacement includes the edit made before the quote.
+    var expected = ItemTransaction.new()
+    expected.replace(9, five, to_bytes(parse_snbt("\{id:'minecraft:bread',count:4\}")!))!
+    expected.replace(0, two, to_bytes(parse_snbt("\{id:'minecraft:carrot',count:2\}")!))!
+    expected.replace(1, apples, [])!
+    assert(from_bytes(meal!.build()!)! == from_bytes(expected.build()!)!)
+    assert(bag.transaction()!!.build()! == prior)
+
+    // No spending the same gems twice or borrowing from the rewards.
+    let costs: List<(ItemEdit, u32)> = [(gems.copy(), 7u32), (gems.copy(), u32.MAX), (gems.copy(), 1u32)]
+    let StorageQuote.Missing(short) = bag.quote(ctx, costs, [(gems.copy(), u32.MAX)])! else panic("paid twice")
+    assert(short == [0u32, u32.MAX - 5, 1])
+    let bread = new_item("bread")!
+    let rewards: List<(ItemEdit, u32)> = [(apple.copy(), 4u32), (bread.copy(), 6u32), (bread.copy(), u32.MAX)]
+    let StorageQuote.Overflow(left) = bag.quote(ctx, [(gems.copy(), 5)], rewards)! else panic("overfilled")
+    assert(left == [0u32, 1, u32.MAX])
+    var invalid = apple.copy()
+    invalid.set("damage", Tag.String("wrong type"))!
+    let err(_) = bag.quote(ctx, [(gems.copy(), 5)], [(bread, 1), (invalid, 1)]) else panic("accepted malformed reward")
+    assert(bag.transaction()!!.build()! == prior and bag.stock(ctx, gems)!.units == 12)
+    assert(gems.amount() == 5 and costs[0].1 == 7 and rewards[1].1 == 6)
+
+    let one = StoragePlan.of([(2, gems.build(ctx)!)])!
+    let StorageQuote.Fits(refund) = one.quote(ctx, [(gems.copy(), 5)], [(gems.copy(), 5)])! else panic("refund")
+    assert(refund == none)
+    var lines: List<(ItemEdit, u32)> = [(apple.copy(), 0u32)]
+    for _ in 0..35 { lines.push((apple.copy(), 0)) }
+    let blank = StoragePlan.of([])!
+    let StorageQuote.Fits(nothing) = blank.quote(ctx, lines, lines)! else panic("zero lines")
+    assert(nothing == none)
+    lines.push((apple.copy(), 0))
+    let err(a) = blank.quote(ctx, lines, []) else panic("37 costs")
+    let err(b) = blank.quote(ctx, [], lines) else panic("37 rewards")
+    assert(a.code == STATUS_BAD_ARGUMENT and b.code == STATUS_BAD_ARGUMENT)
 }
 
 @on("virtual_menu")
@@ -171,22 +321,28 @@ pub fn trade(ctx: RegionCtx, src: Source, op: String, number: i64) -> Text ! Tex
     }
     let bag = ctx.player_inventory(p)!
     if op == "storage" {
+        configured_items(ctx)
         plan_slots(ctx)
         let apple = new_item("apple")!
         // A valid first replacement must not survive a stale second slot.
         let stone = ctx.inventory_get(bag, 35)!
-        var stale = StoragePlan.of([(35, stone.copy()), (1, made(ctx, "apple", 3))])!
-        assert(stale.remove(ctx, new_item("stone")!, 1)! == 1)
-        assert(stale.insert(ctx, apple, 1)! == 1)
-        let old = stale.transaction()! else fail Text.plain("no changes")
+        let rock = new_item("stone")!
+        let stale = StoragePlan.of([(35, stone.copy()), (1, made(ctx, "apple", 3))])!
+        let StorageQuote.Fits(offer) = stale.quote(ctx, [(rock.copy(), 1)], [(apple.copy(), 1)])! else fail Text.plain("stale quote")
+        let old = offer else fail Text.plain("no changes")
         let err(conflict) = ctx.player_item_transaction(p, number, old.build()!) else fail Text.plain("accepted stale count")
         assert(conflict.code == STATUS_CONFLICT and ctx.player_item_sequence(p)! == last)
         assert(ctx.inventory_get(bag, 35)! == stone)
         let before = ctx.inventory_get(bag, 1)!
         var storage = StoragePlan.of([(1, before.copy()), (35, stone)])!
+        let StorageQuote.Overflow(left) = storage.quote(ctx, [], [(apple.copy(), 62)])! else fail Text.plain("overfilled")
+        assert(left == [2u32] and storage.transaction()! == none)
+        // Refund the stone in the same request. Only the net change to the apples remains.
+        let StorageQuote.Fits(full) = storage.quote(ctx, [(rock.copy(), 1), (apple.copy(), 1)], [(apple.copy(), 61), (rock, 1)])! else fail Text.plain("not enough room")
+        let changed = full else fail Text.plain("no purchase")
+        assert(storage.transaction()! == none and ctx.inventory_get(bag, 1)! == before)
         assert(storage.insert(ctx, apple, 62)! == 60)
-        assert(ctx.inventory_get(bag, 1)! == before)
-        let changed = storage.transaction()! else fail Text.plain("no room")
+        assert(storage.transaction()!!.build()! == changed.build()!)
         ctx.player_item_transaction(p, number, changed.build()!)!
         return Text.plain("two left over")
     }
@@ -201,7 +357,10 @@ pub fn trade(ctx: RegionCtx, src: Source, op: String, number: i64) -> Text ! Tex
         gift.reward(foreign.copy())!
         var edit = ItemTransaction.new()
         edit.replace(8, [], foreign.copy())!
-        for plan in [gift, edit] {
+        let slot = StoragePlan.of([(8, ctx.inventory_get(bag, 8)!)])!
+        let StorageQuote.Fits(foreign_offer) = slot.quote(ctx, [], [(key.copy(), 1)])! else fail Text.plain("slot full")
+        let quoted = foreign_offer else fail Text.plain("empty purchase")
+        for plan in [gift, edit, quoted] {
             let err(bad) = ctx.player_item_transaction(p, last + 1, plan.build()!) else fail Text.plain("foreign transaction")
             assert(bad.code == STATUS_BAD_ARGUMENT)
         }

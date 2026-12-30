@@ -198,6 +198,12 @@ pub struct Node {
     pub parser: i32
     pub properties: List<u8>
     pub suggestions: CustomSuggestion?
+    parent: usize = 0
+    indexed_valid: bool = true
+    indexed_len: usize = 0
+    lit_children: List<usize> = List<usize>()
+    arg_children: List<usize> = List<usize>()
+    lit_table: List<usize> = List<usize>()
 }
 
 impl Node {
@@ -319,6 +325,56 @@ pub struct ResourceNames {
     pub tags: List<Identifier> = List<Identifier>()
 }
 
+fn fnv_str(s: String) -> usize {
+    var h: u64 = 0xcbf29ce484222325u64
+    var i: usize = 0
+    let n = s.len()
+    while i < n {
+        h = (h ^ u64(s.byte_at(i))).wrapping_mul(0x100000001b3u64)
+        i += 1
+    }
+    return usize.wrap(h)
+}
+
+fn rebuild_lit_table(nodes: mut List<Node>, parent_idx: usize) {
+    let count = nodes[parent_idx].lit_children.len()
+    if count < 8 {
+        nodes[parent_idx].lit_table.clear()
+        return
+    }
+    var cap: usize = 16
+    while cap * 2 < count * 3 {
+        cap = cap * 2
+    }
+    var table = List<usize>()
+    table.reserve(cap)
+    for _ in 0usize..cap {
+        table.push(0usize)
+    }
+    let mask = cap - 1
+    for ci in 0..count {
+        let child = nodes[parent_idx].lit_children[ci]
+        var slot = fnv_str(nodes[child].name) & mask
+        while table[slot] != 0 {
+            if nodes[table[slot] - 1].name == nodes[child].name {
+                slot = cap
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+        if slot < cap {
+            table[slot] = child + 1
+        }
+    }
+    nodes[parent_idx].lit_table = table
+}
+
+enum Relevant {
+    Literal(usize)
+    Args
+    UnindexedArgs
+}
+
 impl Tree {
     /// Vanilla's tree, as a dedicated server registers it.
     pub fn vanilla() -> Tree {
@@ -342,6 +398,8 @@ impl Tree {
             }
             at += size
             var parser: i32 = -1
+            let is_lit = (f & 3) == 1
+            let is_arg = (f & 3) >= 2
             let kind = match f & 3 {
                 0 => Kind.Root,
                 1 => Kind.Literal,
@@ -367,9 +425,22 @@ impl Tree {
                 }
                 suggestions = some(CustomSuggestion { kind: kind_id, literals: literals })
             }
-            nodes.push(Node { kind: kind, name: String(name[i]), children: [], executable: f & 4 != 0, level: i32.wrap((f >> 3) & 7), redirect: none, parser: parser, properties: properties, suggestions: suggestions })
+            let node_name = String(name[i])
+            let par = if i > 0 { usize.wrap(parent[i]) } else { 0usize }
+            nodes.push(Node { kind: kind, name: node_name, children: [], executable: f & 4 != 0, level: i32.wrap((f >> 3) & 7), redirect: none, parser: parser, properties: properties, suggestions: suggestions, parent: par })
             if i > 0 {
-                nodes[usize.wrap(parent[i])].children.push(i)
+                nodes[par].children.push(i)
+                if is_lit {
+                    nodes[par].lit_children.push(i)
+                } else if is_arg {
+                    nodes[par].arg_children.push(i)
+                }
+            }
+        }
+        for i in 0..NODES {
+            nodes[i].indexed_len = nodes[i].children.len()
+            if nodes[i].lit_children.len() >= 8 {
+                rebuild_lit_table(mut nodes, i)
             }
         }
         let pairs = node_redirects()
@@ -381,16 +452,52 @@ impl Tree {
         return Tree { nodes: nodes }
     }
 
+    // Whether `node`'s pre-split literal/argument child index is still in sync with `children`.
+    // External callers may mutate `nodes[i].children` directly (`clear`, `pop`, `retain`, etc.);
+    // once out of sync, `relevant` and `literal_under` fall back to scanning `children` directly.
+    fn node_indexed(self, node: usize) -> bool {
+        return self.nodes[node].indexed_valid and self.nodes[node].indexed_len == self.nodes[node].children.len()
+    }
+
     /// `node`, added under `parent` after its other children, at its place in the tree.
     pub fn add(mut self, parent: usize, node: own Node) -> usize {
-        self.nodes.push(node)
+        var added = node
+        added.parent = parent
+        if not added.children.is_empty() {
+            added.indexed_valid = false
+        }
+        let is_lit = match added.kind { Kind.Literal => true, _ => false }
+        let is_arg = match added.kind { Kind.Argument(_) => true, _ => false }
+        self.nodes.push(added)
         let at = self.nodes.len() - 1
+        let synced = self.nodes[parent].indexed_valid and self.nodes[parent].indexed_len == self.nodes[parent].children.len()
         self.nodes[parent].children.push(at)
+        if synced {
+            self.nodes[parent].indexed_len += 1
+            if is_lit {
+                self.nodes[parent].lit_children.push(at)
+                if self.nodes[parent].lit_children.len() >= 8 {
+                    rebuild_lit_table(mut self.nodes, parent)
+                }
+            } else if is_arg {
+                self.nodes[parent].arg_children.push(at)
+            }
+        } else {
+            self.nodes[parent].indexed_valid = false
+        }
         return at
     }
 
     /// The literal named `name` among `node`'s children, if there is one.
     pub fn literal_under(self, node: usize, name: str) -> usize? {
+        if self.node_indexed(node) {
+            for c in self.nodes[node].lit_children {
+                if self.nodes[c].name == name {
+                    return some(c)
+                }
+            }
+            return none
+        }
         for c in self.nodes[node].children {
             if self.is_literal(c, name) {
                 return some(c)
@@ -402,6 +509,7 @@ impl Tree {
     /// Takes the literal named `name` out of `node`'s children. It stays in the list, where
     /// nothing reaches it.
     pub fn unlink(mut self, node: usize, name: str) {
+        let synced = self.nodes[node].indexed_valid and self.nodes[node].indexed_len == self.nodes[node].children.len()
         var kept = List<usize>()
         for c in self.nodes[node].children {
             if not self.is_literal(c, name) {
@@ -409,6 +517,19 @@ impl Tree {
             }
         }
         self.nodes[node].children = kept
+        if synced {
+            var kept_lits = List<usize>()
+            for c in self.nodes[node].lit_children {
+                if self.nodes[c].name != name {
+                    kept_lits.push(c)
+                }
+            }
+            self.nodes[node].lit_children = kept_lits
+            self.nodes[node].indexed_len = self.nodes[node].children.len()
+            rebuild_lit_table(mut self.nodes, node)
+        } else {
+            self.nodes[node].indexed_valid = false
+        }
     }
 
     // Whether node `at` is the literal `name`.
@@ -419,34 +540,76 @@ impl Tree {
         }
     }
 
-    /// `getRelevantNodes`: where `node` has literals, the one named by the word at the reader's
-    /// place, up to a space, if there is one; else its arguments.
-    fn relevant(self, node: usize, r: Reader) -> List<usize> {
-        var word_end = r.at
-        while word_end < r.units.value.len() and r.units.value[word_end] != ' ' {
-            word_end += 1
-        }
-        var has_literals = false
-        var arguments = List<usize>()
-        var word: String? = none
-        for c in self.nodes[node].children {
-            match self.nodes[c].kind {
-                Kind.Literal => {
-                    if not has_literals {
-                        has_literals = true
-                        word = some(from_units(r.units.value, r.at, word_end))
+    /// Zero-alloc `getRelevantNodes`: where `node` has literals, returns `Relevant.Literal(c)`
+    /// for the matched literal child without allocating a `String` or `List`, else `Relevant.Args`
+    /// (or `Relevant.UnindexedArgs` if `children` was mutated directly outside `Tree.add`/`unlink`).
+    fn relevant(self, node: usize, r: Reader) -> Relevant {
+        if not self.node_indexed(node) {
+            var has_lit = false
+            for c in self.nodes[node].children {
+                if let Kind.Literal = self.nodes[c].kind {
+                    has_lit = true
+                    break
+                }
+            }
+            if has_lit {
+                var word_end = r.at
+                let n = r.len()
+                if r.ascii {
+                    while word_end < n and r.text.value.byte_at(word_end) != 32u8 {
+                        word_end += 1
                     }
-                    if let w = word {
-                        if w == self.nodes[c].name {
-                            return [c]
+                } else {
+                    while word_end < n and r.unit_at(word_end) != ' ' {
+                        word_end += 1
+                    }
+                }
+                for c in self.nodes[node].children {
+                    if let Kind.Literal = self.nodes[c].kind {
+                        if r.eq_str(r.at, word_end, self.nodes[c].name) {
+                            return Relevant.Literal(c)
                         }
                     }
-                },
-                Kind.Argument(_) => arguments.push(c),
-                Kind.Root => {},
+                }
+            }
+            return Relevant.UnindexedArgs
+        }
+        if self.nodes[node].lit_children.is_empty() {
+            return Relevant.Args
+        }
+        var word_end = r.at
+        let n = r.len()
+        if r.ascii {
+            while word_end < n and r.text.value.byte_at(word_end) != 32u8 {
+                word_end += 1
+            }
+        } else {
+            while word_end < n and r.unit_at(word_end) != ' ' {
+                word_end += 1
             }
         }
-        return arguments
+        let cap = self.nodes[node].lit_table.len()
+        if cap > 0 {
+            let mask = cap - 1
+            var slot = r.hash_slice(r.at, word_end) & mask
+            loop {
+                let entry = self.nodes[node].lit_table[slot]
+                if entry == 0 {
+                    return Relevant.Args
+                }
+                let c = entry - 1
+                if r.eq_str(r.at, word_end, self.nodes[c].name) {
+                    return Relevant.Literal(c)
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+        for c in self.nodes[node].lit_children {
+            if r.eq_str(r.at, word_end, self.nodes[c].name) {
+                return Relevant.Literal(c)
+            }
+        }
+        return Relevant.Args
     }
 
     /// The names of the nodes from the root to `node`, such as `trigger objective` (CAL-165).
@@ -455,14 +618,17 @@ impl Tree {
         var at = node
         while at != 0 {
             names.push(self.nodes[at].name.copy())
-            var up: usize = 0
-            for i in 0..self.nodes.len() {
-                if self.nodes[i].children.contains(at) {
-                    up = i
-                    break
+            var next = self.nodes[at].parent
+            if not self.nodes[next].children.contains(at) {
+                next = 0
+                for i in 0..self.nodes.len() {
+                    if self.nodes[i].children.contains(at) {
+                        next = i
+                        break
+                    }
                 }
             }
-            at = up
+            at = next
         }
         var out = String()
         var i = names.len()
@@ -600,16 +766,22 @@ pub struct Context {
 }
 
 impl Context {
-    /// The last argument named `name`.
-    pub fn argument(self, name: str) -> Value? {
+    /// Index of the last argument named `name`, for zero-copy value inspection.
+    pub fn arg_index(self, name: str) -> usize? {
         var i = self.arguments.len()
         while i > 0 {
             i -= 1
-            if self.arguments[i].name == String(name) {
-                return some(self.arguments[i].value.copy())
+            if self.arguments[i].name == name {
+                return some(i)
             }
         }
         return none
+    }
+
+    /// The last argument named `name`.
+    pub fn argument(self, name: str) -> Value? {
+        let i = self.arg_index(name) else return none
+        return some(self.arguments[i].value.copy())
     }
 
     /// Where the last argument named `name` is, in the input.
@@ -617,7 +789,7 @@ impl Context {
         var i = self.arguments.len()
         while i > 0 {
             i -= 1
-            if self.arguments[i].name == String(name) {
+            if self.arguments[i].name == name {
                 return some((self.arguments[i].start, self.arguments[i].end))
             }
         }
@@ -722,28 +894,31 @@ fn whole(t: Tree, first: own Reader, begun: own Context, level: i32, types: Regi
     return Parse { contexts: found.contexts, reader: r, errors: found.errors }
 }
 
+/// Validates `p` as `finish` does without cloning its last `Context`.
+pub fn check_finished(p: Parse) ! SyntaxError {
+    if p.reader.can_read() {
+        if p.errors.len() == 1 {
+            let (_, e) = p.errors[0].copy()
+            fail e
+        }
+        if p.contexts[0].nodes.is_empty() {
+            fail p.reader.error_here("command.unknown.command", [])
+        }
+        fail p.reader.error_here("command.unknown.argument", [])
+    }
+    if p.contexts[p.contexts.len() - 1].command == none {
+        fail p.reader.error_here("command.unknown.command", [])
+    }
+}
+
 /// `Commands.finishParsing`: the context whose command runs, or why there's none.
 /// `getParseException`: where reading stopped short, the one node's failure there, or else an
 /// unknown command where nothing was read and an unknown argument where something was; then
 /// `ContextChain.tryFlatten`: a last context with no command is an unknown command, where
 /// reading stopped.
 pub fn finish(p: Parse) -> Context ! SyntaxError {
-    if p.reader.can_read() {
-        if p.errors.len() == 1 {
-            let (_, e) = p.errors[0].copy()
-            fail e
-        }
-        let first = p.contexts[0].copy()
-        if first.nodes.is_empty() {
-            fail p.reader.error_here("command.unknown.command", [])
-        }
-        fail p.reader.error_here("command.unknown.argument", [])
-    }
-    let last = p.last()
-    if last.command == none {
-        fail p.reader.error_here("command.unknown.command", [])
-    }
-    return last
+    try check_finished(p)
+    return p.last()
 }
 
 /// `SignableCommand.of`: the message arguments a parse read, each context's in order, by name,
@@ -753,14 +928,14 @@ pub fn finish(p: Parse) -> Context ! SyntaxError {
 /// the command goes out unsigned with it disguised (CAL-1090).
 pub fn signable(t: Tree, p: Parse) -> List<(String, String)> {
     var out = List<(String, String)>()
+    let root0 = p.contexts[0].root
     for i in 0..p.contexts.len() {
-        let c = p.contexts[i].copy()
-        if i > 0 and c.root == p.contexts[0].root {
+        if i > 0 and p.contexts[i].root == root0 {
             break
         }
-        for n in c.nodes {
+        for n in p.contexts[i].nodes {
             if is_message(t.nodes[n.node].kind) {
-                out.push((t.nodes[n.node].name.copy(), from_units(p.reader.units.value, n.start, n.end)))
+                out.push((t.nodes[n.node].name.copy(), p.reader.slice(n.start, n.end)))
             }
         }
     }
@@ -823,6 +998,13 @@ impl Builder {
         self.list.push(Suggestion { start: self.start, end: self.units.len(), text: text, tooltip: tooltip })
     }
 
+    fn suggest_with_rem(mut self, text: own String, tooltip: own Component?, rem: String) {
+        if text == rem {
+            return
+        }
+        self.list.push(Suggestion { start: self.start, end: self.units.len(), text: text, tooltip: tooltip })
+    }
+
     /// `SharedSuggestionProvider.suggestResource` (CAL-165): each identifier a part of whose text
     /// what was typed begins, `filterResources`: with a `:` typed, of its whole text; else of its
     /// namespace or of its path; each suggested whole.
@@ -834,10 +1016,11 @@ impl Builder {
     /// with `prefix` before it, all where nothing's typed, else those `filterResources` finds
     /// for what's typed past what it shares with `prefix`, where it shares any.
     pub fn suggest_resources_after(mut self, ids: List<Identifier>, prefix: str) {
-        let typed = units_of(self.remaining().to_lower_root())
+        let rem = self.remaining()
+        let typed = units_of(rem.to_lower_root())
         if typed.is_empty() {
             for id in ids {
-                self.suggest("{prefix}{id.to_string()}", none)
+                self.suggest_with_rem("{prefix}{id.to_string()}", none, rem)
             }
             return
         }
@@ -852,8 +1035,12 @@ impl Builder {
         let rest = from_units(typed, common, typed.len())
         let qualified = rest.contains(":")
         for id in ids {
-            if resource_fits(rest, qualified, id) {
-                self.suggest("{prefix}{id.to_string()}", none)
+            if qualified {
+                if matches_part_id(rest, id.namespace, id.path) {
+                    self.suggest_with_rem("{prefix}{id.to_string()}", none, rem)
+                }
+            } else if matches_part(rest, id.namespace) or matches_part(rest, id.path) {
+                self.suggest_with_rem("{prefix}{id.to_string()}", none, rem)
             }
         }
     }
@@ -862,11 +1049,17 @@ impl Builder {
     /// where that's `minecraft`, as `TestCommand.suggestTestInstanceIds` suggests them,
     /// `displayTestId` (CAL-498).
     pub fn suggest_resources_short(mut self, ids: List<Identifier>) {
-        let typed = self.remaining().to_lower_root()
+        let rem = self.remaining()
+        let typed = rem.to_lower_root()
         let qualified = typed.contains(":")
         for id in ids {
-            if resource_fits(typed, qualified, id) {
-                self.suggest(if id.namespace == "minecraft" { id.path.copy() } else { id.to_string() }, none)
+            if qualified {
+                if matches_part_id(typed, id.namespace, id.path) {
+                    let shown = if id.namespace == "minecraft" { id.path.copy() } else { id.to_string() }
+                    self.suggest_with_rem(shown, none, rem)
+                }
+            } else if matches_part(typed, id.namespace) or matches_part(typed, id.path) {
+                self.suggest_with_rem(if id.namespace == "minecraft" { id.path.copy() } else { id.to_string() }, none, rem)
             }
         }
     }
@@ -874,11 +1067,20 @@ impl Builder {
     /// `suggest_resources`, each with `suffix` after it, as `ItemParser.suggestComponent`
     /// suggests a type with `=` after it (CAL-165).
     pub fn suggest_resources_ending(mut self, ids: List<Identifier>, suffix: str) {
-        let typed = self.remaining().to_lower_root()
+        let rem = self.remaining()
+        let typed = rem.to_lower_root()
         let qualified = typed.contains(":")
+        let has_suffix = suffix.len() > 0
         for id in ids {
-            if resource_fits(typed, qualified, id) {
-                self.suggest("{id.to_string()}{suffix}", none)
+            if qualified {
+                if matches_part_id(typed, id.namespace, id.path) {
+                    let full = id.to_string()
+                    let out = if has_suffix { "{full}{suffix}" } else { full }
+                    self.suggest_with_rem(out, none, rem)
+                }
+            } else if matches_part(typed, id.namespace) or matches_part(typed, id.path) {
+                let out = if has_suffix { "{id.to_string()}{suffix}" } else { id.to_string() }
+                self.suggest_with_rem(out, none, rem)
             }
         }
     }
@@ -892,10 +1094,11 @@ impl Builder {
     /// `BlockStateParser.addSuggestions`: each value the property `p` may have, whatever was typed.
     fn suggest_values(mut self, states: StateCodec, p: Prop) {
         let low = states.int_start(p)
+        let rem = self.remaining()
         for i in 0..p.count {
             match low {
                 some(n) => self.suggest_int(n + i32.wrap(i)),
-                none => self.suggest(states.value_name(p, i), none),
+                none => self.suggest_with_rem(states.value_name(p, i), none, rem),
             }
         }
     }
@@ -903,11 +1106,16 @@ impl Builder {
     /// `suggestResource` with a tooltip: each of `values` as `suggest_resources` has it, with the
     /// text beside it.
     pub fn suggest_resources_named(mut self, values: List<(Identifier, Component)>) {
-        let typed = self.remaining().to_lower_root()
+        let rem = self.remaining()
+        let typed = rem.to_lower_root()
         let qualified = typed.contains(":")
         for (id, tooltip) in values {
-            if resource_fits(typed, qualified, id) {
-                self.suggest(id.to_string(), some(tooltip.copy()))
+            if qualified {
+                if matches_part_id(typed, id.namespace, id.path) {
+                    self.suggest_with_rem(id.to_string(), some(tooltip.copy()), rem)
+                }
+            } else if matches_part(typed, id.namespace) or matches_part(typed, id.path) {
+                self.suggest_with_rem(id.to_string(), some(tooltip.copy()), rem)
             }
         }
     }
@@ -915,10 +1123,11 @@ impl Builder {
     /// `SharedSuggestionProvider.suggest`: each of `values` that what was typed from `start`,
     /// in lower case, begins, or begins a part of after a `.`, `_` or `/`, `matchesSubStr`.
     pub fn suggest_matching(mut self, values: List<String>) {
-        let typed = self.remaining().to_lower_root()
+        let rem = self.remaining()
+        let typed = rem.to_lower_root()
         for v in values {
-            if matches_part(typed, v.to_lower_root()) {
-                self.suggest(v.copy(), none)
+            if matches_part_ci(typed, v) {
+                self.suggest_with_rem(v.copy(), none, rem)
             }
         }
     }
@@ -956,9 +1165,8 @@ pub struct Known {
 pub fn suggestion_context(p: Parse, cursor: usize) -> (usize, usize) {
     var k: usize = 0
     while k < p.contexts.len() {
-        let c = p.contexts[k].copy()
-        var end = c.start
-        for n in c.nodes {
+        var end = p.contexts[k].start
+        for n in p.contexts[k].nodes {
             if n.end > end {
                 end = n.end
             }
@@ -968,20 +1176,20 @@ pub fn suggestion_context(p: Parse, cursor: usize) -> (usize, usize) {
                 k += 1
                 continue
             }
-            if not c.nodes.is_empty() {
-                let last = c.nodes[c.nodes.len() - 1]
+            if not p.contexts[k].nodes.is_empty() {
+                let last = p.contexts[k].nodes[p.contexts[k].nodes.len() - 1]
                 return (last.node, last.end + 1)
             }
-            return (c.root, c.start)
+            return (p.contexts[k].root, p.contexts[k].start)
         }
-        var before = c.root
-        for n in c.nodes {
+        var before = p.contexts[k].root
+        for n in p.contexts[k].nodes {
             if n.start <= cursor and cursor <= n.end {
                 return (before, n.start)
             }
             before = n.node
         }
-        return (before, c.start)
+        return (before, p.contexts[k].start)
     }
     return (0, 0)
 }
@@ -1616,7 +1824,7 @@ fn item_suggestion(r: mut Reader, items: ItemCodecs) -> i32 {
             wants = ITEM_NOTHING
             r.skip_whitespace()
             let at = r.at
-            let (tag, end) = match tag_at(r.units, r.text.value, r.at) {
+            let (tag, end) = match tag_at(r.ensure_units(), r.text.value, r.at) {
                 ok(read) => read,
                 err(_) => return wants,
             }
@@ -1789,41 +1997,60 @@ pub fn create(input: String, all: List<Suggestion>) -> Suggestions {
     }
     var start = all[0].start
     var end = all[0].end
+    var uniform = true
     for s in all {
-        if s.start < start {
-            start = s.start
-        }
-        if s.end > end {
-            end = s.end
+        if s.start != start or s.end != end {
+            uniform = false
+            if s.start < start {
+                start = s.start
+            }
+            if s.end > end {
+                end = s.end
+            }
         }
     }
-    let units = units_of(input)
-    var wide = List<Suggestion>()
-    for s in all {
-        var text = String()
-        if start < s.start {
-            text.push_str(from_units(units, start, s.start))
+    let once = if uniform {
+        as_hash_set(all)
+    } else {
+        let units = units_of(input)
+        var wide = List<Suggestion>()
+        wide.reserve(all.len())
+        for s in all {
+            var text = String()
+            if start < s.start {
+                text.push_str(from_units(units, start, s.start))
+            }
+            text.push_str(s.text)
+            if end > s.end {
+                text.push_str(from_units(units, s.end, end))
+            }
+            // `expand` keeps an `IntegerSuggestion` only where the range is its own already.
+            let number = if start == s.start and end == s.end { s.number } else { none }
+            wide.push(Suggestion { start: start, end: end, text: text, tooltip: s.tooltip.copy(), number: number })
         }
-        text.push_str(s.text)
-        if end > s.end {
-            text.push_str(from_units(units, s.end, end))
-        }
-        // `expand` keeps an `IntegerSuggestion` only where the range is its own already.
-        let number = if start == s.start and end == s.end { s.number } else { none }
-        wide.push(Suggestion { start: start, end: end, text: text, tooltip: s.tooltip.copy(), number: number })
+        as_hash_set(wide)
     }
-    let once = as_hash_set(wide)
     // Sorted by where they are, as a request may find thousands: those that tie stay in order.
+    let n = once.len()
     var order = List<usize>()
+    order.reserve(n)
     var keys = List<String>()
-    for i in 0..once.len() {
+    keys.reserve(n)
+    var has_num = false
+    var has_text = false
+    for i in 0..n {
         order.push(i)
         keys.push(once[i].text.to_lower_root())
+        if once[i].number != none {
+            has_num = true
+        } else {
+            has_text = true
+        }
     }
-    if once.any(|s| s.number != none) and once.any(|s| s.number == none) {
+    if has_num and has_text {
         // Numbers and texts together have no one order, `2` before `10` before `15` before `2`, which
         // `sort_by` doesn't take: each is put before those it comes before, one step at a time.
-        for i in 1..order.len() {
+        for i in 1..n {
             var j = i
             while j > 0 and compare_shown(once[order[j]], keys[order[j]], once[order[j - 1]], keys[order[j - 1]]) == Ordering.Less {
                 let k = order[j]
@@ -1838,7 +2065,12 @@ pub fn create(input: String, all: List<Suggestion>) -> Suggestions {
             if by_text == Ordering.Equal { a.cmp(b) } else { by_text }
         })
     }
-    return Suggestions { start: start, end: end, list: order.map(|i| once[i].copy()) }
+    var list = List<Suggestion>()
+    list.reserve(n)
+    for i in order {
+        list.push(once[i].copy())
+    }
+    return Suggestions { start: start, end: end, list: list }
 }
 
 // Whether `a` and `b` are the same by `equals`: the same range, text and tooltip, and the same
@@ -1853,21 +2085,33 @@ fn same_suggestion(a: Suggestion, b: Suggestion) -> bool {
 // in a bucket, in the order they came, as a resize keeps it. A bucket of nine or more, which
 // would make the table grow or a tree, never comes of a command's suggestions.
 fn as_hash_set(all: List<Suggestion>) -> List<Suggestion> {
+    let n = all.len()
     // Each one's spread hash and where it is in `all`, those of a hash in the order they came.
     var hashed = List<(i32, usize)>()
-    for i in 0..all.len() {
+    hashed.reserve(n)
+    for i in 0..n {
         let h = suggestion_hash(all[i])
         hashed.push((h ^ i32.wrap(u32.wrap(h) >> 16), i))
     }
     hashed.sort()
     // Two that are the same have one hash, so only those with it are looked at.
     var once = List<(i32, usize)>()
+    once.reserve(n)
     var first: usize = 0
     for (h, i) in hashed {
         if first < once.len() and once[first].0 != h {
             first = once.len()
         }
-        if not once[first..].any(|o| same_suggestion(all[o.1], all[i])) {
+        var dup = false
+        var k = first
+        while k < once.len() {
+            if same_suggestion(all[once[k].1], all[i]) {
+                dup = true
+                break
+            }
+            k += 1
+        }
+        if not dup {
             once.push((h, i))
         }
     }
@@ -1876,17 +2120,29 @@ fn as_hash_set(all: List<Suggestion>) -> List<Suggestion> {
         size *= 2
     }
     let mask = i32.wrap(size - 1)
-    var order = once.map(|x| (x.0 & mask, x.1))
+    var order = List<(i32, usize)>()
+    order.reserve(once.len())
+    for x in once {
+        order.push((x.0 & mask, x.1))
+    }
     order.sort()
-    return order.map(|x| all[x.1].copy())
+    var out = List<Suggestion>()
+    out.reserve(order.len())
+    for x in order {
+        out.push(all[x.1].copy())
+    }
+    return out
 }
+
+// `Style.EMPTY.hashCode()`: 31^10 wrapping i32.
+const EMPTY_STYLE_HASH: i32 = -1796951359
 
 // `Suggestion.hashCode`, `Objects.hash(range, text, tooltip)`, the range's `Objects.hash(start,
 // end)`; an `IntegerSuggestion`'s `Objects.hash(super.hashCode(), value)` (CAL-1281).
 fn suggestion_hash(s: Suggestion) -> i32 {
     let range = (31 + i32.wrap(s.start)).wrapping_mul(31).wrapping_add(i32.wrap(s.end))
-    let text = string_hash(s.text.copy())
-    let base = ((31 + range).wrapping_mul(31).wrapping_add(text)).wrapping_mul(31).wrapping_add(tooltip_hash(s.tooltip.copy()))
+    let text = string_hash(s.text)
+    let base = ((31 + range).wrapping_mul(31).wrapping_add(text)).wrapping_mul(31).wrapping_add(tooltip_hash(s.tooltip))
     if let n = s.number {
         return (31 + base).wrapping_mul(31).wrapping_add(n)
     }
@@ -1900,16 +2156,11 @@ fn suggestion_hash(s: Suggestion) -> i32 {
 // `Style.EMPTY`'s `Objects.hash` of its ten fields, all null, 31 to the tenth; and no siblings', 1.
 fn tooltip_hash(t: Component?) -> i32 {
     let c = t else return 0
-    var key = String()
-    if let Contents.Translatable(tr) = c.contents {
-        key = tr.key.copy()
+    let contents = match c.contents {
+        Contents.Translatable(tr) => string_hash(tr.key).wrapping_mul(31).wrapping_mul(31).wrapping_add(1),
+        _ => 1,
     }
-    let contents = string_hash(key).wrapping_mul(31).wrapping_mul(31).wrapping_add(1)
-    var style: i32 = 1
-    for _ in 0..10 {
-        style = style.wrapping_mul(31)
-    }
-    return ((31 + contents).wrapping_mul(31).wrapping_add(style)).wrapping_mul(31).wrapping_add(1)
+    return ((31 + contents).wrapping_mul(31).wrapping_add(EMPTY_STYLE_HASH)).wrapping_mul(31).wrapping_add(1)
 }
 
 // `compareToIgnoreCase`: by number where both are numbers, as `IntegerSuggestion` compares, else
@@ -1923,31 +2174,144 @@ fn compare_shown(a: Suggestion, ka: String, b: Suggestion, kb: String) -> Orderi
     return ka.cmp(kb)
 }
 
-// `filterResources` of one identifier (CAL-165): with a `:` in `typed`, whether a part of its
-// whole text begins with it; else whether a part of its namespace or of its path does.
-fn resource_fits(typed: String, qualified: bool, id: Identifier) -> bool {
-    if qualified {
-        return matches_part(typed, id.to_string())
-    }
-    return matches_part(typed, id.namespace) or matches_part(typed, id.path)
-}
-
 // `matchesSubStr`: a prefix of the whole input or of a part after '.', '_' or '/'.
 // These ASCII bytes never occur inside a UTF-8 character, so each suffix starts at
 // a character boundary. No UTF-16 offsets are needed for a yes/no match.
 fn matches_part(pattern: String, input: String) -> bool {
+    let plen = pattern.len()
+    if plen == 0 {
+        return true
+    }
+    let ilen = input.len()
+    if plen > ilen {
+        return false
+    }
     if input.starts_with(pattern) {
         return true
     }
-    if pattern.len() >= input.len() {
+    if plen == ilen {
         return false
     }
     let first = pattern.byte_at(0)
-    for i in 0..input.len() - pattern.len() {
+    let limit = ilen - plen
+    var i: usize = 0
+    while i < limit {
         let c = input.byte_at(i)
-        if (c == 46 or c == 95 or c == 47) and input.byte_at(i + 1) == first and input[i + 1..].starts_with(pattern) {
-            return true
+        if (c == 46u8 or c == 95u8 or c == 47u8) and input.byte_at(i + 1) == first {
+            var j: usize = 1
+            while j < plen and input.byte_at(i + 1 + j) == pattern.byte_at(j) {
+                j += 1
+            }
+            if j == plen {
+                return true
+            }
         }
+        i += 1
+    }
+    return false
+}
+
+fn id_byte(ns: String, path: String, nlen: usize, idx: usize) -> u8 {
+    if idx < nlen {
+        return ns.byte_at(idx)
+    }
+    if idx == nlen {
+        return 58u8
+    }
+    return path.byte_at(idx - nlen - 1)
+}
+
+// Zero-alloc equivalent of `matches_part(pattern, "{ns}:{path}")`.
+fn matches_part_id(pattern: String, ns: String, path: String) -> bool {
+    let plen = pattern.len()
+    if plen == 0 {
+        return true
+    }
+    let nlen = ns.len()
+    let tlen = nlen + 1 + path.len()
+    if plen > tlen {
+        return false
+    }
+    var j: usize = 0
+    while j < plen and id_byte(ns, path, nlen, j) == pattern.byte_at(j) {
+        j += 1
+    }
+    if j == plen {
+        return true
+    }
+    if plen == tlen {
+        return false
+    }
+    let first = pattern.byte_at(0)
+    let limit = tlen - plen
+    var i: usize = 0
+    while i < limit {
+        let c = id_byte(ns, path, nlen, i)
+        if (c == 46u8 or c == 95u8 or c == 47u8) and id_byte(ns, path, nlen, i + 1) == first {
+            var k: usize = 1
+            while k < plen and id_byte(ns, path, nlen, i + 1 + k) == pattern.byte_at(k) {
+                k += 1
+            }
+            if k == plen {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 and b <= 90u8 {
+        return b + 32u8
+    }
+    return b
+}
+
+// Zero-alloc ASCII equivalent of `matches_part(pattern_lower, input.to_lower_root())`.
+fn matches_part_ci(pattern: String, input: String) -> bool {
+    let plen = pattern.len()
+    if plen == 0 {
+        return true
+    }
+    let ilen = input.len()
+    var k: usize = 0
+    var or_bits: u8 = 0u8
+    while k < ilen {
+        or_bits = or_bits | input.byte_at(k)
+        k += 1
+    }
+    if or_bits >= 128u8 {
+        return matches_part(pattern, input.to_lower_root())
+    }
+    if plen > ilen {
+        return false
+    }
+    var j: usize = 0
+    while j < plen and ascii_lower(input.byte_at(j)) == pattern.byte_at(j) {
+        j += 1
+    }
+    if j == plen {
+        return true
+    }
+    if plen == ilen {
+        return false
+    }
+    let first = pattern.byte_at(0)
+    let limit = ilen - plen
+    var i: usize = 0
+    while i < limit {
+        let c = input.byte_at(i)
+        if (c == 46u8 or c == 95u8 or c == 47u8) and ascii_lower(input.byte_at(i + 1)) == first {
+            var m: usize = 1
+            while m < plen and ascii_lower(input.byte_at(i + 1 + m)) == pattern.byte_at(m) {
+                m += 1
+            }
+            if m == plen {
+                return true
+            }
+        }
+        i += 1
     }
     return false
 }
@@ -1984,14 +2348,114 @@ fn parse_nodes(t: Tree, from: usize, r: mut Reader, begun: own Context, level: i
     var node = from
     var so_far = begun
     var before = List<Context>()
+    let r_len = r.len()
     loop {
         let place = r.at
+        let rel = t.relevant(node, r)
+        var single_child: usize? = none
+        var multi_count: usize = 0
+        var unindexed = false
+        match rel {
+            Relevant.Literal(c) => {
+                if t.nodes[c].level <= level {
+                    single_child = some(c)
+                }
+            },
+            Relevant.Args => {
+                for c in t.nodes[node].arg_children {
+                    if t.nodes[c].level <= level {
+                        if single_child == none {
+                            single_child = some(c)
+                        }
+                        multi_count += 1
+                    }
+                }
+            },
+            Relevant.UnindexedArgs => {
+                unindexed = true
+                for c in t.nodes[node].children {
+                    if let Kind.Argument(_) = t.nodes[c].kind {
+                        if t.nodes[c].level <= level {
+                            if single_child == none {
+                                single_child = some(c)
+                            }
+                            multi_count += 1
+                        }
+                    }
+                }
+            },
+        }
+        // Fast path: 0 usable children.
+        let first_usable = single_child else {
+            var found = Found { contexts: [so_far], at: place, errors: [] }
+            if not before.is_empty() {
+                before.extend(found.contexts)
+                found.contexts = before
+            }
+            return found
+        }
+        // Fast path (~95% of steps): exactly 1 usable child -> mutate `so_far` in place (zero copy).
+        if multi_count <= 1 {
+            let child = first_usable
+            let prev_nodes = so_far.nodes.len()
+            let prev_args = so_far.arguments.len()
+            let prev_cmd = so_far.command
+            r.at = place
+            let read_level = if literal_messages and is_message(t.nodes[child].kind) { 0 } else { level }
+            match read_node(t, child, mut r, mut so_far, read_level, types, mut checks) {
+                ok => {},
+                err(e) => {
+                    while so_far.nodes.len() > prev_nodes { _ = so_far.nodes.pop() }
+                    while so_far.arguments.len() > prev_args { _ = so_far.arguments.pop() }
+                    so_far.command = prev_cmd
+                    var found = Found { contexts: [so_far], at: place, errors: [(child, e)] }
+                    if not before.is_empty() {
+                        before.extend(found.contexts)
+                        found.contexts = before
+                    }
+                    return found
+                },
+            }
+            so_far.command = if t.nodes[child].executable { some(child) } else { none }
+            let redirect = t.nodes[child].redirect
+            let need: usize = if redirect == none { 2 } else { 1 }
+            if r.at + need <= r_len {
+                r.skip()
+                if let to = redirect {
+                    let inner = Context { root: to, start: r.at, nodes: [], arguments: [], command: none }
+                    before.push(so_far)
+                    node = to
+                    so_far = inner
+                    continue
+                }
+                node = child
+                continue
+            }
+            var found = Found { contexts: [so_far], at: r.at, errors: [] }
+            if not before.is_empty() {
+                before.extend(found.contexts)
+                found.contexts = before
+            }
+            return found
+        }
+        // Multi-candidate branch (>= 2 usable argument children).
         var errors = List<(usize, SyntaxError)>()
         var potentials = List<Found>()
         var usable = List<usize>()
-        for child in t.relevant(node, r) {
-            if t.nodes[child].level <= level {
-                usable.push(child)
+        usable.reserve(multi_count)
+        if unindexed {
+            for c in t.nodes[node].children {
+                if let Kind.Argument(_) = t.nodes[c].kind {
+                    if t.nodes[c].level <= level {
+                        usable.push(c)
+                    }
+                }
+            }
+        } else {
+            for c in t.nodes[node].arg_children {
+                if t.nodes[c].level <= level {
+                    usable.push(c)
+                }
             }
         }
         var onward: (usize, Context)? = none
@@ -2010,7 +2474,7 @@ fn parse_nodes(t: Tree, from: usize, r: mut Reader, begun: own Context, level: i
             context.command = if t.nodes[child].executable { some(child) } else { none }
             let redirect = t.nodes[child].redirect
             let need: usize = if redirect == none { 2 } else { 1 }
-            if r.at + need <= r.units.value.len() {
+            if r.at + need <= r_len {
                 r.skip()
                 if let to = redirect {
                     let inner = Context { root: to, start: r.at, nodes: [], arguments: [], command: none }
@@ -2035,9 +2499,12 @@ fn parse_nodes(t: Tree, from: usize, r: mut Reader, begun: own Context, level: i
         var found = Found { contexts: [so_far], at: place, errors: errors }
         if not potentials.is_empty() {
             var best: usize = 0
+            var best_rank = rank(potentials[0], r_len)
             for i in 1..potentials.len() {
-                if rank(potentials[i], r) < rank(potentials[best], r) {
+                let rk = rank(potentials[i], r_len)
+                if rk < best_rank {
                     best = i
+                    best_rank = rk
                 }
             }
             found = potentials.swap_remove(best)
@@ -2052,9 +2519,9 @@ fn parse_nodes(t: Tree, from: usize, r: mut Reader, begun: own Context, level: i
 
 // How brigadier sorts the potential parses: those read to the end first, then those with no
 // failures.
-fn rank(p: Found, r: Reader) -> i32 {
+fn rank(p: Found, r_len: usize) -> i32 {
     var score = 0
-    if p.at < r.units.value.len() {
+    if p.at < r_len {
         score += 2
     }
     if not p.errors.is_empty() {
@@ -2069,7 +2536,11 @@ fn read_node(t: Tree, at: usize, r: mut Reader, context: mut Context, level: i32
     match t.nodes[at].kind {
         Kind.Literal => {
             // `relevant` only gives a literal its own word, which reads.
-            r.at += units_of(t.nodes[at].name).len()
+            if r.ascii {
+                r.at += t.nodes[at].name.len()
+            } else {
+                r.at += t.nodes[at].name.utf16_len()
+            }
         },
         Kind.Argument(reads) => {
             let value = try read_argument(reads, mut r, level, types, t.resources, t.items, t.blocks, t.loot, t.features, t.validating)
@@ -2153,7 +2624,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         ArgType.Phrase => return Value.Text(try r.read_string()),
         ArgType.Greedy => {
             let rest = r.remaining()
-            r.at = r.units.value.len()
+            r.at = r.len()
             return Value.Text(rest)
         },
         ArgType.Entity(single, players) => {
@@ -2185,22 +2656,24 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         ArgType.Objective => return Value.Text(r.read_unquoted()),
         ArgType.Team => return Value.Text(r.read_unquoted()),
         ArgType.HexColor => {
-            // `HexColorArgument.parse`: a word of three hex digits, each doubled, or six, as an
-            // opaque ARGB, else why not after it. A part `Integer.parseInt` won't read throws, which
-            // brigadier gives as `command.exception` with what it says.
             let word = r.read_unquoted()
             if word.len() != 3 and word.len() != 6 {
                 fail r.error_here("argument.hexcolor.invalid", [Component.literal(word)])
             }
             let wide: usize = if word.len() == 3 { 1 } else { 2 }
-            var parts = List<i32>()
-            for k in 0usize..3 {
-                match java_hex(word, k * wide, (k + 1) * wide) {
-                    ok(v) => parts.push(if wide == 1 { v * 17 } else { v }),
-                    err(why) => fail r.error_here("command.exception", [Component.literal(why)]),
-                }
+            let p0 = match java_hex(word, 0, wide) {
+                ok(v) => if wide == 1 { v * 17 } else { v },
+                err(why) => fail r.error_here("command.exception", [Component.literal(why)]),
             }
-            return Value.Int(-16777216 | ((parts[0] & 255) << 16) | ((parts[1] & 255) << 8) | (parts[2] & 255))
+            let p1 = match java_hex(word, wide, 2 * wide) {
+                ok(v) => if wide == 1 { v * 17 } else { v },
+                err(why) => fail r.error_here("command.exception", [Component.literal(why)]),
+            }
+            let p2 = match java_hex(word, 2 * wide, 3 * wide) {
+                ok(v) => if wide == 1 { v * 17 } else { v },
+                err(why) => fail r.error_here("command.exception", [Component.literal(why)]),
+            }
+            return Value.Int(-16777216 | ((p0 & 255) << 16) | ((p1 & 255) << 8) | (p2 & 255))
         },
         ArgType.TeamColor => {
             // `TeamColorArgument.parse`: a word naming a team color, else why not after it.
@@ -2213,7 +2686,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         ArgType.TextComponent => {
             // `CommandArgumentParser.withCodec`: the tag, then the component it holds, as the
             // text codec reads it where the tree has its codecs, or why not where the tag starts.
-            let (tag, end) = try tag_at(r.units, r.text.value, r.at)
+            let (tag, end) = try tag_at(r.ensure_units(), r.text.value, r.at)
             if let codecs = items {
                 return match codecs.value.text_component(tag) {
                     ok(c) => {
@@ -2295,7 +2768,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
                 }
                 r.skip()
             }
-            let written = from_units(r.units.value, begun, r.at)
+            let written = r.slice(begun, r.at)
             let pattern = if written.contains(":") { written } else { "minecraft:{written}" }
             var out = List<Identifier>()
             for n in resources {
@@ -2320,7 +2793,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         ArgType.Compound => {
             // `TagParser.parseCompoundAsArgument`: a tag, which must be a compound, else
             // `argument.nbt.expected.compound` where it ends.
-            let (tag, end) = try compound_at(r.units, r.text.value, r.at)
+            let (tag, end) = try compound_at(r.ensure_units(), r.text.value, r.at)
             r.at = end
             return Value.Nbt(tag)
         },
@@ -2378,27 +2851,26 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             return Value.Holder(Holder.Named(to_space(mut r)))
         },
         ArgType.Operation => {
-            // `OperationArgument.parse`: up to a space, one of the operations, else
-            // `arguments.operation.invalid`, where the input ends, or with no place.
             if not r.can_read() {
                 fail r.error_here("arguments.operation.invalid", [])
             }
             let op = to_space(mut r)
-            if not operations().contains(op) {
+            let valid = match op {
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<" | ">" | "><" => true,
+                _ => false,
+            }
+            if not valid {
                 fail SyntaxError { message: Component.translatable("arguments.operation.invalid", []), input: String(), cursor: NOWHERE }
             }
             return Value.Text(op)
         },
         ArgType.Slot => {
-            // `ScoreboardSlotArgument.parse`: a word naming a display slot, else why not after it.
             let name = r.read_unquoted()
             let id = slot_of(name.copy()) else fail r.error_here("argument.scoreboardDisplaySlot.invalid", [Component.literal(name)])
             return Value.Int(i32.wrap(id))
         },
         ArgType.Style => {
-            // `CommandArgumentParser.withCodec` with `Style.Serializer.CODEC`: the tag, then the
-            // style it holds, as the codec writes it again, or why not where the tag starts.
-            let (tag, end) = try tag_at(r.units, r.text.value, r.at)
+            let (tag, end) = try tag_at(r.ensure_units(), r.text.value, r.at)
             let m = match tag {
                 Tag.Compound(c) => c.copy(),
                 other => fail r.error_here("argument.style.invalid", [Component.literal("Not a map: {other.to_snbt()}")]),
@@ -2414,10 +2886,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             }
         },
         ArgType.Path => {
-            // `NbtPathArgument.parse`, up to a space. Where it reads past the end, as at a `[`
-            // that ends the input, `peek` throws, and brigadier makes that `command.exception`
-            // with the exception's message, at the reader's place.
-            return match read_path_in(r.units, r.text, r.at) {
+            return match read_path_in(r.ensure_units(), r.text, r.at) {
                 ok((path, end)) => {
                     r.at = end
                     Value.Path(path)
@@ -2425,19 +2894,16 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
                 err(PathError.Syntax(e)) => fail e,
                 err(PathError.PastEnd(at)) => {
                     r.at = at
-                    fail r.error_here("command.exception", [Component.literal("Index {at} out of bounds for length {r.units.value.len()}")])
+                    fail r.error_here("command.exception", [Component.literal("Index {at} out of bounds for length {r.len()}")])
                 },
             }
         },
         ArgType.NbtTag => {
-            // `NbtTagArgument.parse`: one tag, as SNBT.
-            let (tag, end) = try tag_at(r.units, r.text.value, r.at)
+            let (tag, end) = try tag_at(r.ensure_units(), r.text.value, r.at)
             r.at = end
             return Value.Nbt(tag)
         },
         ArgType.Swizzle => {
-            // `SwizzleArgument.parse`: up to a space, each of `x`, `y` and `z` at most once, else
-            // `arguments.swizzle.invalid` just past the one that isn't.
             var axes: u8 = 0
             while r.can_read() and r.peek() != ' ' {
                 let c = r.peek()
@@ -2451,10 +2917,12 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             return Value.Axes(axes)
         },
         ArgType.Heightmap => {
-            // `StringRepresentableArgument.parse`: a word naming a heightmap kept after worldgen,
-            // in lower case, else `argument.enum.invalid` after it.
             let name = r.read_unquoted()
-            if heightmap_names().contains(name) {
+            let valid = match name {
+                "world_surface" | "ocean_floor" | "motion_blocking" | "motion_blocking_no_leaves" => true,
+                _ => false,
+            }
+            if valid {
                 return Value.Text(name)
             }
             fail r.error_here("argument.enum.invalid", [Component.literal(name)])
@@ -2464,8 +2932,6 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             return Value.BlockTest(try read_block_test(mut r, names.value))
         },
         ArgType.Function => {
-            // `FunctionArgument.parse`: `#` and a tag's ID, or a function's, which are found as
-            // the command runs.
             let tag = r.can_read() and r.peek() == '#'
             if tag {
                 r.skip()
@@ -2475,24 +2941,24 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         ArgType.Loot(registry, _) => return Value.Loot(try read_loot(registry, mut r, resources, loot, validating)),
         ArgType.Feature => return Value.Loot(try read_feature_arg(mut r, resources, features)),
         ArgType.TemplateRotation => {
-            // `StringRepresentableArgument.parse`: a word naming a rotation, else
-            // `argument.enum.invalid` after it.
             let name = r.read_unquoted()
-            if rotation_names().contains(name) {
+            let valid = match name {
+                "none" | "clockwise_90" | "180" | "counterclockwise_90" => true,
+                _ => false,
+            }
+            if valid {
                 return Value.Text(name)
             }
             fail r.error_here("argument.enum.invalid", [Component.literal(name)])
         },
         ArgType.Uuid => {
-            // `UuidArgument.parse`: the hex digits and dashes from here, as `UUID.fromString`
-            // reads them, else `argument.uuid.invalid` here.
-            let rest = r.remaining()
             var n: usize = 0
-            while r.at + n < r.units.value.len() and uuid_unit(r.units.value[r.at + n]) {
+            let r_len = r.len()
+            while r.at + n < r_len and uuid_unit(r.unit_at(r.at + n)) {
                 n += 1
             }
             if n > 0 {
-                if let u = Uuid.parse("{rest[..n]}") {
+                if let u = Uuid.parse(r.slice(r.at, r.at + n)) {
                     r.at += n
                     return Value.Id128(u)
                 }
@@ -2501,7 +2967,11 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
         },
         ArgType.TemplateMirror => {
             let name = r.read_unquoted()
-            if mirror_names().contains(name) {
+            let valid = match name {
+                "none" | "left_right" | "front_back" => true,
+                _ => false,
+            }
+            if valid {
                 return Value.Text(name)
             }
             fail r.error_here("argument.enum.invalid", [Component.literal(name)])
@@ -2522,45 +2992,45 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             fail r.error_here("argument.pattern.not_matched", [])
         },
         ArgType.ResourceOrTag(registry) => {
-            // `ResourceOrTagArgument.parse`: `#` and a tag's ID, or an entry's, which must be
-            // there, else why not after it (D601). A registry the tree wasn't given doesn't read.
-            var names: List<Identifier>? = none
-            var tags = List<Identifier>()
-            for n in resources {
-                if n.registry == registry {
-                    names = some(n.names.copy())
-                    tags = n.tags.copy()
+            var found_idx: usize? = none
+            var ri = resources.len()
+            while ri > 0 {
+                ri -= 1
+                if resources[ri].registry == registry {
+                    found_idx = some(ri)
+                    break
                 }
             }
-            let entries = names else fail SyntaxError { message: Component.literal("Calcite can't read {registry} resources yet"), input: r.text.value.copy(), cursor: r.at }
+            let ridx = found_idx else fail SyntaxError { message: Component.literal("Calcite can't read {registry} resources yet"), input: r.text.value.copy(), cursor: r.at }
             let tag = r.can_read() and r.peek() == '#'
             if tag {
                 r.skip()
             }
             let id = try r.read_identifier()
-            let known = if tag { tags } else { entries }
-            for n in known {
+            if tag {
+                for n in resources[ridx].tags {
+                    if n.namespace == id.namespace and n.path == id.path {
+                        return Value.Key(id, tag)
+                    }
+                }
+                if validating {
+                    return Value.Key(id, tag)
+                }
+                fail r.error_here("argument.resource_tag.not_found", [Component.literal(id.to_string()), Component.literal(registry)])
+            }
+            for n in resources[ridx].names {
                 if n.namespace == id.namespace and n.path == id.path {
                     return Value.Key(id, tag)
                 }
             }
-            if tag and validating {
-                return Value.Key(id, tag)
-            }
-            if tag {
-                fail r.error_here("argument.resource_tag.not_found", [Component.literal(id.to_string()), Component.literal(registry)])
-            }
             fail r.error_here("argument.resource.not_found", [Component.literal(id.to_string()), Component.literal(registry)])
         },
         ArgType.SlotSource(_) => {
-            // `SlotSourceArgument.parse`: up to a space, a name `SlotRanges` has, a range's slots,
-            // `RangeSlotSource.slotRange`; else, from where it began, a slot source as a loot
-            // argument reads one, named by its ID where it's one (D571).
             let from = r.at
             while r.can_read() and r.peek() != ' ' {
                 r.skip()
             }
-            let name = from_units(r.units.value, from, r.at)
+            let name = r.slice(from, r.at)
             if range_slots(name.copy()) != none {
                 var m = JavaHashMap<String, Tag>()
                 m.insert(String("slots"), Tag.Str(name.copy()))
@@ -2575,20 +3045,20 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             }
         },
         ArgType.Particle => {
-            // `ParticleArgument.readParticle`: the type's ID, which `particle_type` must have,
-            // else `particle.notFound` where it ends; then its options, the compound there where
-            // there's one, else an empty one, read by the type's codec, else
-            // `particle.invalidOptions`, which has no place.
             let id = try r.read_identifier()
             let name = id.to_string()
             var known = false
-            let names = builtin_names()
-            for n in 0..names.len() {
-                if names[n] == "particle_type" {
-                    for e in builtin_entries(n) {
-                        if "minecraft:{e}" == name {
-                            known = true
+            if id.namespace == "minecraft" {
+                let names = builtin_names()
+                for n in 0..names.len() {
+                    if names[n] == "particle_type" {
+                        for e in builtin_entries(n) {
+                            if e == id.path {
+                                known = true
+                                break
+                            }
                         }
+                        break
                     }
                 }
             }
@@ -2597,7 +3067,7 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             }
             var options = JavaHashMap<String, Tag>()
             if r.can_read() and r.peek() == '{' {
-                let (tag, end) = try compound_at(r.units, r.text.value, r.at)
+                let (tag, end) = try compound_at(r.ensure_units(), r.text.value, r.at)
                 r.at = end
                 if let Tag.Compound(m) = tag {
                     options = m.copy()
@@ -2610,13 +3080,11 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
             }
         },
         ArgType.ItemSlot => {
-            // `SlotArgument.parse`: up to a space, a name `SlotRanges` has, else `slot.unknown`,
-            // and of one slot, else `slot.only_single_allowed`, each where the name ends.
             let from = r.at
             while r.can_read() and r.peek() != ' ' {
                 r.skip()
             }
-            let name = from_units(r.units.value, from, r.at)
+            let name = r.slice(from, r.at)
             let ids = range_slots(name.copy()) else fail r.error_here("slot.unknown", [Component.literal(name)])
             if ids.len() != 1 {
                 fail r.error_here("slot.only_single_allowed", [Component.literal(name)])
@@ -2631,10 +3099,19 @@ fn read_argument(reads: ArgType, r: mut Reader, level: i32, types: Registry, res
 // name.
 fn to_space(r: mut Reader) -> String {
     let start = r.at
-    while r.can_read() and r.peek() != ' ' {
-        r.at += 1
+    let n = r.len()
+    var p = start
+    if r.ascii {
+        while p < n and r.text.value.byte_at(p) != 32u8 {
+            p += 1
+        }
+    } else {
+        while p < n and r.unit_at(p) != ' ' {
+            p += 1
+        }
     }
-    return from_units(r.units.value, start, r.at)
+    r.at = p
+    return r.slice(start, p)
 }
 
 /// The operations `scoreboard players operation` may do, `OperationArgument`'s, in the order it
@@ -2682,7 +3159,7 @@ fn read_item(r: mut Reader, items: ItemCodecs) -> ItemInput ! SyntaxError {
             try r.expect('=')
             r.skip_whitespace()
             let at = r.at
-            let (tag, end) = try tag_at(r.units, r.text.value, r.at)
+            let (tag, end) = try tag_at(r.ensure_units(), r.text.value, r.at)
             r.at = end
             match items.read_component(name.copy(), tag) {
                 ok(v) => patch.push((name.copy(), v)),
@@ -2731,9 +3208,12 @@ fn read_block_test(r: mut Reader, blocks: BlockNames) -> BlockTest ! SyntaxError
     r.skip()
     let id = try r.read_identifier()
     var members: List<i32>? = none
-    for t in blocks.tags {
-        if t.name.namespace == id.namespace and t.name.path == id.path {
-            members = some(t.blocks.copy())
+    var ti = blocks.tags.len()
+    while ti > 0 {
+        ti -= 1
+        if blocks.tags[ti].name.namespace == id.namespace and blocks.tags[ti].name.path == id.path {
+            members = some(blocks.tags[ti].blocks.copy())
+            break
         }
     }
     if members == none and blocks.every_tag {
@@ -2749,7 +3229,7 @@ fn read_block_test(r: mut Reader, blocks: BlockNames) -> BlockTest ! SyntaxError
     }
     var nbt: Tag? = none
     if r.can_read() and r.peek() == '{' {
-        let (tag, end) = try compound_at(r.units, r.text.value, r.at)
+        let (tag, end) = try compound_at(r.ensure_units(), r.text.value, r.at)
         r.at = end
         nbt = some(tag)
     }
@@ -2852,19 +3332,28 @@ fn number_error(r: Reader, key: str, bound: own Tag, found: own Tag) -> SyntaxEr
 // failure with no place; with the selectors in it where the source may use them, each `@`
 // that isn't one's start passed by.
 fn read_message(r: mut Reader, selectors: bool, types: Registry) -> Message ! SyntaxError {
-    let left = r.units.value.len() - r.at
+    let left = r.len() - r.at
     if left > MESSAGE_MOST {
         fail SyntaxError { message: Component.translatable_args(String("argument.message.too_long"), [TextArgument.Number(Tag.Int(i32.wrap(left))), TextArgument.Number(Tag.Int(i32.wrap(MESSAGE_MOST)))]), input: String(), cursor: NOWHERE }
     }
     let text = r.remaining()
     if not selectors {
-        r.at = r.units.value.len()
+        r.at = r.len()
         return Message { text: text, parts: [] }
     }
     let offset = r.at
     var parts = List<Part>()
     while r.can_read() {
         if r.peek() != '@' {
+            r.skip()
+            continue
+        }
+        let after = r.peek_at(1)
+        let is_sel = match after {
+            some('a') | some('e') | some('n') | some('p') | some('r') | some('s') => true,
+            _ => false,
+        }
+        if not is_sel {
             r.skip()
             continue
         }
@@ -3245,27 +3734,30 @@ fn read_loot(registry: String, r: mut Reader, resources: List<ResourceNames>, lo
         if let _ = loot_identifier(mut r) {
             fail r.error_here("command.exception", [Component.literal("Registry {registry} not found")])
         }
-        let (_, end) = try tag_at(r.units, r.text.value, r.at)
+        let (_, end) = try tag_at(r.ensure_units(), r.text.value, r.at)
         r.at = end
         fail r.error_here("command.exception", [Component.literal("Registry {registry} not found")])
     }
-    var known: List<Identifier>? = none
-    for n in resources {
-        if n.registry == registry {
-            known = some(n.names.copy())
+    var found_idx: usize? = none
+    var ri = resources.len()
+    while ri > 0 {
+        ri -= 1
+        if resources[ri].registry == registry {
+            found_idx = some(ri)
+            break
         }
     }
-    let names = known else fail SyntaxError { message: Component.literal("Calcite can't read {registry} entries yet"), input: r.text.value.copy(), cursor: r.at }
+    let ridx = found_idx else fail SyntaxError { message: Component.literal("Calcite can't read {registry} entries yet"), input: r.text.value.copy(), cursor: r.at }
     let codecs = loot else fail SyntaxError { message: Component.literal("Calcite can't read {registry} entries yet"), input: r.text.value.copy(), cursor: r.at }
     if let id = loot_identifier(mut r) {
-        for n in names {
+        for n in resources[ridx].names {
             if n.namespace == id.namespace and n.path == id.path {
                 return Tag.Str(id.to_string())
             }
         }
         fail r.error_here("argument.resource_or_id.no_such_element", [Component.literal(id.to_string()), Component.literal(registry)])
     }
-    let (tag, end) = try tag_at(r.units, r.text.value, r.at)
+    let (tag, end) = try tag_at(r.ensure_units(), r.text.value, r.at)
     r.at = end
     let v = match codecs.value.read(registry, tag) {
         ok(v) => v,
@@ -3311,7 +3803,7 @@ fn read_feature_arg(r: mut Reader, resources: List<ResourceNames>, features: Sha
         }
         fail r.error_here("argument.resource_or_id.no_such_element", [Component.literal(id.to_string()), Component.literal(registry)])
     }
-    let (tag, end) = try tag_at(r.units, r.text.value, r.at)
+    let (tag, end) = try tag_at(r.ensure_units(), r.text.value, r.at)
     r.at = end
     if let Tag.Compound(_) = tag {
         if let check = features {
@@ -3331,15 +3823,14 @@ fn loot_identifier(r: mut Reader) -> Identifier? {
     let start = r.at
     r.skip_whitespace()
     let from = r.at
-    while r.can_read() and is_identifier_unit(r.peek()) {
-        r.skip()
-    }
-    if r.at == from {
-        r.at = start
-        return none
-    }
-    match Identifier.parse(from_units(r.units.value, from, r.at)) {
-        ok(id) => return some(id),
+    match r.read_identifier() {
+        ok(id) => {
+            if r.at == from {
+                r.at = start
+                return none
+            }
+            return some(id)
+        },
         err(_) => {
             r.at = start
             return none
@@ -3403,8 +3894,45 @@ fn uuid_unit(c: char) -> bool {
 }
 
 // Whether `id` matches `pattern` as `FilenameUtils.wildcardMatch` matches them, by case: `*` any
-// run of characters, `?` any one.
+// run of characters, `?` any one. Fast ASCII byte path avoids two `List<char>` allocations.
 fn wildcard_match(id: String, pattern: String) -> bool {
+    var ascii = true
+    for i in 0..id.len() {
+        if id.byte_at(i) >= 128u8 { ascii = false; break }
+    }
+    if ascii {
+        for i in 0..pattern.len() {
+            if pattern.byte_at(i) >= 128u8 { ascii = false; break }
+        }
+    }
+    if ascii {
+        let slen = id.len()
+        let plen = pattern.len()
+        var si = 0usize
+        var pi = 0usize
+        var star: usize? = none
+        var mark = 0usize
+        while si < slen {
+            if pi < plen and (pattern.byte_at(pi) == 63u8 or pattern.byte_at(pi) == id.byte_at(si)) {
+                si += 1
+                pi += 1
+            } else if pi < plen and pattern.byte_at(pi) == 42u8 {
+                star = some(pi)
+                mark = si
+                pi += 1
+            } else if let at = star {
+                pi = at + 1
+                mark += 1
+                si = mark
+            } else {
+                return false
+            }
+        }
+        while pi < plen and pattern.byte_at(pi) == 42u8 {
+            pi += 1
+        }
+        return pi == plen
+    }
     var s = List<char>()
     for c in id.chars() {
         s.push(c)
