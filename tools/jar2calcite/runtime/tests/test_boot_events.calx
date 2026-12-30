@@ -5,7 +5,7 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.bootstrap
 import jrt.boot_events
 import jrt.brigadier
-import jrt.classes.{BOOT_CONTEXT, BOOT_HANDLERS, COMPOSE_EVENT, DAMAGE_SCALING, ENTRY_ADD_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LIFECYCLE_MANAGER, POST_FLATTEN_TAGS, PRE_FLATTEN_TAGS}
+import jrt.classes.{BOOT_CONTEXT, BOOT_HANDLERS, COMPOSE_EVENT, DAMAGE_SCALING, ENTRY_ADD_EVENT, ILLEGAL_ARGUMENT_EXCEPTION, ILLEGAL_STATE_EXCEPTION, LIFECYCLE_MANAGER, PLUGIN_DESCRIPTION_FILE, POST_FLATTEN_TAGS, PRE_FLATTEN_TAGS, URI}
 import jrt.enums_bukkit.{known}
 import jrt.equipment.{slot_group_ref}
 import jrt.game.{component, elements}
@@ -13,8 +13,12 @@ import jrt.object.{text_of}
 import jrt.registries.{registry_key_ref}
 import jrt.registry_entries as entries
 import jrt.registry_keys as keys
+import jrt.discovered_packs as packs
+import jrt.net
+import jrt.datapacks as packs_there
+import jrt.files.{new_path}
 import jrt.tag_registrars as tags
-import jrt.vm.{MESSAGE, Vm}
+import jrt.vm.{MESSAGE, PLUGIN_DESCRIPTION, Vm}
 import std.nbt.{parse_snbt}
 
 fn main() {
@@ -22,6 +26,7 @@ fn main() {
     builders()
     entries_there_are()
     after_it()
+    found_packs()
     println("boot events: all passed")
 }
 
@@ -44,6 +49,10 @@ fn machine() -> Vm {
 // A bootstrapper's own manager, which has a handler registered.
 fn wait(vm: mut Vm, kind: Ref, priority: i32 = 0) -> Ref {
     let context = vm.new_object(BOOT_CONTEXT)
+    let about = vm.new_object(PLUGIN_DESCRIPTION_FILE)
+    let called = vm.new_text("Packs")
+    vm.put_r(about, 0, called)
+    vm.put_r(context, PLUGIN_DESCRIPTION, about)
     let manager = vm.new_object(LIFECYCLE_MANAGER)
     vm.put_r(manager, 0, context)
     // It can keep one thing.
@@ -291,6 +300,56 @@ fn entries_there_are() {
     assert(vm.host.done == ["add minecraft:mending"], "{vm.host.done}")
 }
 
+// What the discovery's handler does: a pack in the plugin's jar, one in a folder, and one that's nowhere.
+fn finds(vm: mut Vm, _handler: Ref, event: Ref) ! Thrown {
+    let registrar = try tags.registrar_of(vm, event)
+    let server = vm.host.server_folder().trim_suffix("/").copy()
+    let address = vm.new_text("jar:file:{server}/plugins/Packs.jar!/my%20pack")
+    let uri = vm.new_object(URI)
+    try net.uri_init(mut vm, uri, address)
+    let id = vm.new_text("first")
+    let first = try packs.discover_uri(mut vm, registrar, uri, id)
+    let name = try packs_there.pack_part(vm, "0", first)
+    assert((try vm.text(name)) == "Packs/first", "a pack's name")
+    assert(try packs.has_pack(mut vm, registrar, name), "a pack that was found")
+    let about = try packs_there.pack_part(vm, "2", first)
+    let shown = try text_of(mut vm, about)
+    assert(shown.contains("One of two"), shown)
+    let place = new_path(mut vm, "plugins/Packs/other")
+    let second = vm.new_text("second")
+    _ = try packs.discover_path(mut vm, registrar, place, second)
+    // One without a pack.mcmeta is none, which the log says.
+    let bare = new_path(mut vm, "plugins/Packs/other/data")
+    let third = vm.new_text("third")
+    assert((try packs.discover_path(mut vm, registrar, bare, third)) == NULL, "a folder that's no pack")
+    let gone = vm.new_text("Packs/gone")
+    let why = if let err(e) = packs.get_pack(mut vm, registrar, gone) { words(mut vm, e) } else { "nothing" }
+    assert(why == "No pack with id Packs/gone was discovered", why)
+}
+
+/// What's in the packs is there for the events after it: an item's tag that both packs have and the game too.
+fn found_packs() {
+    var vm = machine()
+    vm.hooks.handle_lifecycle = finds
+    vm.resources.insert("plugin.yml", String("name: Packs\nversion: 1.0\nmain: a.Main\n").to_bytes())
+    vm.resources.insert("my pack/pack.mcmeta", String(##"{"pack":{"pack_format":1,"description":"One of two"}}"##).to_bytes())
+    vm.resources.insert("my pack/data/mine/tags/item/hot.json", String(##"{"values":["minecraft:blaze_rod"]}"##).to_bytes())
+    vm.resources.insert("my pack/data/mine/painting_variant/sea.json", String(##"{"asset_id":"mine:sea","width":2,"height":1}"##).to_bytes())
+    vm.resources.insert("my pack/data/mine/structure/hut.nbt", [10, 0, 0, 255])
+    vm.host.files.insert(String("plugins/Packs/other/pack.mcmeta"), String(##"{"pack":{"pack_format":1,"description":"Two of two"}}"##).to_bytes())
+    vm.host.files.insert(String("plugins/Packs/other/data/mine/tags/item/hot.json"), String(##"{"values":["minecraft:magma_block"]}"##).to_bytes())
+    for under in ["", "/Packs", "/Packs/other", "/Packs/other/data", "/Packs/other/data/mine", "/Packs/other/data/mine/tags", "/Packs/other/data/mine/tags/item"] { vm.host.folders.insert("plugins{under}", true) }
+    let kind = bootstrap.datapack_type(mut vm)
+    _ = wait(mut vm, kind)
+    let after = vm.after_boots!
+    after(mut vm)
+    let made = files(vm)
+    assert(made.contains(##"data/mine/tags/item/hot.json {"values":["minecraft:blaze_rod","minecraft:magma_block"]}"##), "{made} {vm.host.done}")
+    assert(made.contains(##"data/mine/painting_variant/sea.json {"asset_id":"mine:sea","width":2,"height":1}"##), "{made}")
+    assert(made.contains("data/mine/structure/hut.nbt of 4 bytes"), "{made}")
+    assert(vm.host.done.any(|l| l.contains("Missing metadata in pack Packs/third")), "{vm.host.done}")
+}
+
 fn after_it() {
     var vm = machine()
     let of_enchantments = bootstrap.enchantment_events(mut vm)
@@ -298,9 +357,9 @@ fn after_it() {
     let name = brigadier.type_name(mut vm, heard)!
     let shown = vm.text(name)!
     assert(shown == "RegistryKeyImpl[key=minecraft:enchantment] / compose", shown)
-    // One of a registry without a builder here is said in the log.
-    let paintings = bootstrap.painting_variant_events(mut vm)
-    let kind = bootstrap.compose(mut vm, paintings)!
+    // One of a registry that no data pack fills is said in the log.
+    let vibrations = bootstrap.game_event_events(mut vm)
+    let kind = bootstrap.compose(mut vm, vibrations)!
     _ = wait(mut vm, kind)
-    assert(vm.host.done.any(|l| l.contains("painting_variant/compose")), "{vm.host.done}")
+    assert(vm.host.done.any(|l| l.contains("game_event/compose")), "{vm.host.done}")
 }
