@@ -129,6 +129,26 @@ Binde einen einzelnen Stapel mit `edit.bind_to(ctx, owner)` an die UUID des Spie
 
 Der Besitzer kann den Gegenstand verschieben und anlegen, aber weder wegwerfen noch in eine Truhe legen. Ein gebundener Block lässt sich nicht platzieren. Ein gebundenes Boot, eine Lore, ein Rüstungsständer oder ein Gemälde schon, und beim Abbauen wird daraus ein gewöhnlicher Gegenstand. Er bleibt beim Tod erhalten, auch mit dem Fluch des Verschwindens. Die Einschränkung gilt auch für Bündel und Kisten, die ihn enthalten. Trichter können ihn nicht bewegen. Verbrauch und Verschleiß bleiben möglich. Operatoren und Plugins mit Schreibzugriff können ihn weiterhin ersetzen oder entfernen.
 
+### Tooltips und Modelldaten {#tooltips-and-model-data}
+
+Dieses Beispiel blendet die Verzauberungen im Tooltip aus und ersetzt `strings` durch eine Liste, die nur `reward` enthält. Damit sich das Aussehen des Gegenstands ändert, muss das Ressourcenpaket diesen Wert verwenden. `mark_reward` gibt einen separaten Stapel zurück und lässt das Inventar unverändert.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Rufe `item.current_tooltip(ctx)` auf und prüfe mit `.hides(name)` am Ergebnis, ob eine Komponente in der Liste der ausgeblendeten Komponenten steht. Die Einstellung `hide_tooltip` spielt dabei keine Rolle. Dieselbe Komponente darf nicht zugleich in `hide` und `show` stehen, auch nicht unter verschiedenen Namen wie `enchantments` und `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` liest die wirksamen Modelldaten. Nur die angegebenen Listen werden ersetzt. Mit `[]` leerst du einen Kanal. In allen anderen Kanälen bleiben Werte und Reihenfolge erhalten. Gib neue Farben als 24-Bit-RGB-Werte an. Ändert sich kein Wert, bleiben fehlende, entfernte oder geerbte Komponenten in ihrem bisherigen Zustand.
+
 ### Individuelle Gegenstandsbeschreibungen {#lore-per-viewer}
 
 Mit `player_item_lore(player, rows)` zeigst du einem Spieler andere Beschreibungen an, ohne die Gegenstände selbst zu ändern. Fülle im SDK ein `ViewerLore` mit `put(ctx, key, lines)` und sende es mit `send` aus der Region des Spielers. Jede Übertragung ersetzt alle Beschreibungen, die dein Plugin diesem Spieler bisher angezeigt hat. Eine leere Übertragung entfernt sie alle. Die Anzeige gilt, bis der Spieler die Verbindung trennt oder das Plugin neu geladen wird.

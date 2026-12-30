@@ -129,6 +129,26 @@ Bind en stapel med `edit.bind_to(ctx, owner)`, där `owner` är spelarens UUID. 
 
 Ägaren kan flytta föremålet och bära det som utrustning men kan inte kasta det eller lägga det i en kista. Ett bundet block kan inte placeras. En bunden båt, gruvvagn, ett rustningsställ eller en tavla kan det, och blir ett vanligt föremål när det förstörs. Ägaren behåller det vid dödsfall även med försvinnandets förbannelse. Begränsningen gäller också påsar och lådor som innehåller föremålet. Trattar kan inte flytta det. Föremålet kan fortfarande slitas eller förbrukas. Operatörer och insticksprogram med skrivåtkomst kan ersätta eller ta bort det.
 
+### Verktygstips och modelldata {#tooltips-and-model-data}
+
+Exemplet döljer förtrollningarna i verktygstipset och ersätter `strings` med en lista som bara innehåller `reward`. Resurspaketet måste använda värdet för att föremålets utseende ska ändras. `mark_reward` returnerar en separat stack utan att ändra inventariet.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Anropa `item.current_tooltip(ctx)` och använd `.hides(name)` på resultatet för att se om en komponent finns i listan över dolda komponenter, oavsett hur `hide_tooltip` är inställt. Samma komponent får inte stå i både `hide` och `show`, även om du använder olika namn som `enchantments` och `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` läser de modelldata som gäller. Bara de listor du anger ersätts. Använd `[]` för att tömma en kanal. De övriga kanalerna behåller sina värden i samma ordning. Ange nya färger som 24-bitars RGB. Om inga värden ändras förblir saknade, borttagna och ärvda komponenter oförändrade.
+
 ### Beskrivning per betraktare {#lore-per-viewer}
 
 `player_item_lore(player, rows)` visar en spelare en annan beskrivning (lore) på föremål, utan att ändra föremålen. I SDK:n fyller du en `ViewerLore` med `put(ctx, key, lines)` och skickar den med `send` från spelarens region. Varje sändning ersätter allt som pluginen visade den spelaren tidigare, och en tom tar bort alltihop. Den gäller tills spelaren kopplar från eller pluginen laddas om.

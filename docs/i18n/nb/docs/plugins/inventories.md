@@ -129,6 +129,26 @@ Bind en stabel med `edit.bind_to(ctx, owner)`, der `owner` er spillerens UUID. L
 
 Eieren kan flytte og utstyre seg med gjenstanden, men kan ikke kaste den eller legge den i en kiste. En bundet blokk kan ikke plasseres. En bundet båt, gruvevogn, et rustningsstativ eller maleri kan det, og blir en vanlig gjenstand når det ødelegges. Eieren beholder den ved død, selv med forsvinningsforbannelsen. Begrensningen gjelder også poser og bokser som inneholder den. Trakter kan ikke flytte den. Den kan fortsatt bli slitt eller brukt opp. Operatører og programtillegg med skrivetilgang kan erstatte eller fjerne den.
 
+### Verktøytips og modelldata {#tooltips-and-model-data}
+
+Eksempelet skjuler fortryllelsene i verktøytipset og erstatter `strings` med en liste som bare inneholder `reward`. Ressurspakken må bruke verdien for at itemet skal se annerledes ut. `mark_reward` returnerer en egen stabel uten å endre beholdningen.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Kall `item.current_tooltip(ctx)` og bruk `.hides(name)` på resultatet for å sjekke om en komponent står på listen over skjulte komponenter, uavhengig av `hide_tooltip`. Du kan ikke legge samme komponent i både `hide` og `show`, selv om du bruker ulike navn som `enchantments` og `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` leser modelldataene som gjelder. Bare listene du oppgir, blir erstattet. Bruk `[]` for å tømme én kanal. De andre kanalene beholder verdiene i samme rekkefølge. Oppgi nye farger som 24-biters RGB. Hvis ingen verdier endres, beholder manglende, fjernede og arvede komponenter sin opprinnelige tilstand.
+
 ### Lore per spiller {#lore-per-viewer}
 
 `player_item_lore(player, rows)` viser én spiller en annen lore på items uten å endre selve itemene. I SDK-et fyller du en `ViewerLore` med `put(ctx, key, lines)` og sender den med `send` fra spillerens region. Hver sending erstatter alt pluginen har vist spilleren fra før, og en tom sending fjerner alt. Loren vises til spilleren kobler fra eller pluginen lastes inn på nytt.
