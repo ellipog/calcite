@@ -1,6 +1,6 @@
 /// Who gets off a vehicle that goes, for a converted plugin on a live server (CAL-2839): where a plugin takes a minecart
 /// away or it's killed, or the pig somebody sits on dies, `VehicleExitEvent` and then `EntityDismountEvent` come for the
-/// rider, once each and with what the vehicle was, as recorded on Paper.
+/// rider, once each and with what the vehicle was, as recorded on Paper. A plugin in another file hears the same.
 module test.plugin_java_unseated
 
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
@@ -16,7 +16,21 @@ on VehicleExitEvent
 on EntityDismountEvent
   log "dismount", e.getEntity().getName(), e.getDismounted().getType()
 command takeaway
-  Bukkit.getPlayer("Ann").getVehicle().remove()
+  Entity ridden = Bukkit.getPlayer("Ann").getVehicle()
+  int before = ridden.getWorld().getEntities().size()
+  ridden.remove()
+  int after = ridden.getWorld().getEntities().size()
+  log "left", before, after, ridden.isValid(), Bukkit.getPlayer("Ann").isInsideVehicle()
+"#
+
+/// It hears of what the first one does only from the server.
+const BESIDE: str = #"
+on VehicleExitEvent
+  log "exit", e.getExited().getName(), e.getVehicle().getType()
+on EntityDismountEvent
+  log "dismount", e.getEntity().getName(), e.getDismounted().getType()
+on EntityRemoveEvent
+  log "gone", e.getEntity().getType()
 "#
 
 fn told(s: mut Server, lines: List<String>, ticks: i32) -> List<String> {
@@ -24,7 +38,13 @@ fn told(s: mut Server, lines: List<String>, ticks: i32) -> List<String> {
     for l in lines { s.rig.console(l) }
     s.rig.tick_n(ticks)
     s.listen()
-    return s.log.filter(|l| l.starts_with("[unseated] ")).map(|l| l.trim_prefix("[unseated] ").copy())
+    return heard(s, "unseated")
+}
+
+// What the plugin `name` has logged since `told`.
+fn heard(s: Server, name: str) -> List<String> {
+    let start = "[{name}] "
+    return s.log.filter(|l| l.starts_with(start)).map(|l| l.trim_prefix(start).copy())
 }
 
 pub fn main() {
@@ -36,11 +56,13 @@ pub fn main() {
     let dir = temp_dir()!
     let plugins = join(dir.copy(), "plugins")
     make_dir_all(plugins)!
-    let jar = join(dir.copy(), "Unseated.jar")
-    write(jar, plugin_jar("Unseated", PLUGIN))!
-    let made = convert(calx, [jar], join(plugins, "unseated.calcite"))
-    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
-    var s = Server.start(dir.copy())
+    for (name, lines) in [("Unseated", PLUGIN), ("Beside", BESIDE)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, lines))!
+        let made = convert(calx.copy(), [jar], join(plugins.copy(), "{name.to_lower_root()}.calcite"))
+        assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
     s.rig.console("gamerule minecraft:spawn_mobs false")
     let ann = s.join("Ann")
     s.rig.tick_n(5)
@@ -58,7 +80,14 @@ pub fn main() {
         let rides = answer_fast(mut s.rig, "execute as Ann on vehicle if entity @s[type=minecraft:{kind}]")
         s.want(rides.contains("passed"), "Ann sits on the {kind}: {rides}")
         let off = told(mut s, [String(how)], ticks)
-        s.want(off == ["exit Ann {shown}", "dismount Ann {shown}"], "{kind}, {how}: {off}")
+        // The plugin that takes it away sees it gone and Ann off it in the next line.
+        let rest: List<String> = if how == "takeaway" { ["left 2 1 false false"] } else { [] }
+        s.want(off.len() == 2 + rest.len() and off[..2] == ["exit Ann {shown}", "dismount Ann {shown}"] and off[2..] == rest, "{kind}, {how}: {off}")
+        // Where a plugin takes it away the other hears of that once the call is over, and in the same order.
+        let beside = heard(s, "beside")
+        let both = beside.filter(|l| not l.starts_with("gone"))
+        s.want(both == off[..off.len().min(2)], "{kind}, {how}, in the other file: {beside}")
+        if how == "takeaway" { s.want(beside.len() == 3 and beside[2] == "gone {shown}", "{kind}, in the other file it goes last: {beside}") }
         s.rig.accept_pending(ann)
     }
 
@@ -66,6 +95,8 @@ pub fn main() {
     _ = told(mut s, ["summon minecraft:minecart 4.5 -60 0.5", "ride Ann mount @e[type=minecraft:minecart,limit=1]"], 3)
     let left = told(mut s, ["ride Ann dismount"], 3)
     s.want(left == ["exit Ann MINECART", "dismount Ann MINECART"], "she gets off: {left}")
+    let beside = heard(s, "beside")
+    s.want(beside == left, "she gets off, in the other file: {beside}")
     s.stop()
     s.all_well()
     remove_dir_all(dir)!
