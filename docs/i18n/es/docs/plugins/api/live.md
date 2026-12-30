@@ -3071,3 +3071,143 @@ int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_
 | `entries` | `bytes` | Una lista NBT sin nombre de 1 a 256 cadenas distintas y no vacías, de hasta 1.024 bytes en UTF-8 cada una y 1 MiB en total. Los datos no válidos dan `bad_argument`. Superar un límite da `budget_exceeded`. También ocurre si, tras el movimiento, el nombre, los ajustes y los miembros del equipo de destino superaran 1 MiB en total. |
 
 Devuelve la cantidad. El número de entradas que cambiaron de equipo.
+
+## live_spawner
+
+Lee los valores actuales de un generador de criaturas normal. Devuelve `not_found` si el chunk no está cargado o no hay ahí un generador de ese tipo. Una respuesta de más de 1 MiB da `budget_exceeded`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.158 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Los siete contadores son enteros. Incluye `SpawnData` y `SpawnPotentials` si existen y los bytes `player_in_range` y `spawner_blocks_work`. La lectura no consume números aleatorios.
+
+## live_cart_spawner
+
+Lee los valores actuales de una vagoneta con generador. Devuelve `not_found` si no es una vagoneta con generador cargada y `conflict` mientras otra región la procesa. Una respuesta de más de 1 MiB da `budget_exceeded`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 550 | 1.158 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | La vagoneta con generador. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Los siete contadores son enteros. Incluye `SpawnData` y `SpawnPotentials` si existen y los bytes `player_in_range` y `spawner_blocks_work`. La lectura no consume números aleatorios.
+
+## live_spawner_edit
+
+Edita un generador de criaturas normal. Devuelve true si hay cambios. Un rechazo deja todos los campos intactos. Si una protección impide el cambio, devuelve `conflict`. `Delay` puede bajar hasta -1, `RequiredPlayerRange` puede ser negativo y los demás empiezan en 0. Cualquier otra cosa, o una demora mínima mayor que la máxima, da `bad_argument`. Más de 512 bytes dan `budget_exceeded`. Devuelve `not_found` si el chunk no está cargado o no hay ahí un generador de ese tipo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 551 | 1.158 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `changes` | `bytes` | Un compuesto NBT sin nombre de hasta 512 bytes. Indica uno o varios de `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` y `SpawnRange` como valores short. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_cart_spawner_edit
+
+Edita una vagoneta con generador. Devuelve true si hay cambios. Un rechazo deja todos los campos intactos. Si una protección impide el cambio, devuelve `conflict`. `Delay` puede bajar hasta -1, `RequiredPlayerRange` puede ser negativo y los demás empiezan en 0. Cualquier otra cosa, o una demora mínima mayor que la máxima, da `bad_argument`. Más de 512 bytes dan `budget_exceeded`. Devuelve `not_found` si no es una vagoneta con generador cargada y `conflict` mientras otra región la procesa.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 552 | 1.158 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | La vagoneta con generador. |
+| `changes` | `bytes` | Un compuesto NBT sin nombre de hasta 512 bytes. Indica uno o varios de `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` y `SpawnRange` como valores short. |
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_spawner_reset
+
+Reinicia de inmediato un generador de criaturas normal. Establece la demora, elige el siguiente intento al azar si hay candidatos y envía el evento 1. No intenta generar criaturas. Si una protección impide el cambio, devuelve `conflict`. Devuelve `bad_argument` si las demoras o los pesos son demasiado grandes para el sorteo. Devuelve `not_found` si el chunk no está cargado o no hay ahí un generador de ese tipo.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 553 | 1.158 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## live_cart_spawner_reset
+
+Reinicia de inmediato una vagoneta con generador. Establece la demora, elige el siguiente intento al azar si hay candidatos y envía el evento 1. No intenta generar criaturas. Si una protección impide el cambio, devuelve `conflict`. Devuelve `bad_argument` si las demoras o los pesos son demasiado grandes para el sorteo. Devuelve `not_found` si no es una vagoneta con generador cargada y `conflict` mientras otra región la procesa.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 554 | 1.158 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | La vagoneta con generador. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## live_trial_spawner
+
+Lee las dos configuraciones del generador de pruebas con los paquetes de datos actuales de este mundo. Devuelve `not_found` si el chunk no está cargado o no hay ahí un generador de ese tipo. Una respuesta de más de 1 MiB da `budget_exceeded`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 555 | 1.158 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Cada modo indica los ajustes efectivos, el origen y la clave guardada si existe. También incluye `target_cooldown_length`, `required_player_range` y `can_spawn`. El origen es `named`, `inline`, `default` o `missing`. Versiones posteriores pueden añadir otros.

@@ -3071,3 +3071,143 @@ int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_
 | `entries` | `bytes` | Jedna nienazwana lista NBT zawierająca od 1 do 256 różnych niepustych ciągów znaków, po maksymalnie 1 024 bajty w UTF-8 i do 1 MiB łącznie. Błędne dane powodują błąd `bad_argument`, a przekroczenie limitu `budget_exceeded`. Tak samo jest, gdy nazwa, ustawienia i członkowie drużyny docelowej zajęliby po przeniesieniu łącznie ponad 1 MiB. |
 
 Zwraca liczbę elementów. Liczba wpisów, których przynależność do drużyny się zmieniła.
+
+## live_spawner
+
+Odczytuje bieżące wartości zwykłego generatora mobów. Zwraca `not_found`, jeśli chunk nie jest wczytany lub nie ma tam takiego generatora. Odpowiedź powyżej 1 MiB daje `budget_exceeded`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.158 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `bytes`. Nienazwany związek NBT do 1 MiB. Siedem liczników ma typ int. Zawiera `SpawnData` i `SpawnPotentials`, gdy są obecne, oraz bajty `player_in_range` i `spawner_blocks_work`. Odczyt nie losuje liczb.
+
+## live_cart_spawner
+
+Odczytuje bieżące wartości wagonika z generatorem. Zwraca `not_found`, jeśli to nie jest wczytany wagonik z generatorem, oraz `conflict`, gdy obsługuje go inny region. Odpowiedź powyżej 1 MiB daje `budget_exceeded`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 550 | 1.158 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Wagonik z generatorem. |
+
+Wynik: `bytes`. Nienazwany związek NBT do 1 MiB. Siedem liczników ma typ int. Zawiera `SpawnData` i `SpawnPotentials`, gdy są obecne, oraz bajty `player_in_range` i `spawner_blocks_work`. Odczyt nie losuje liczb.
+
+## live_spawner_edit
+
+Edytuje zwykły generator mobów. Zwraca true po zmianie. Odrzucona edycja pozostawia wszystkie pola bez zmian. Chroniona zmiana daje `conflict`. `Delay` może wynosić co najmniej -1, `RequiredPlayerRange` może być ujemne, a pozostałe pola zaczynają się od 0. Wszystko inne lub minimalne opóźnienie większe od maksymalnego daje `bad_argument`. Ponad 512 bajtów daje `budget_exceeded`. Zwraca `not_found`, jeśli chunk nie jest wczytany lub nie ma tam takiego generatora.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 551 | 1.158 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `changes` | `bytes` | Nienazwany związek NBT do 512 bajtów. Podaj co najmniej jedno z pól `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` i `SpawnRange` jako short. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_cart_spawner_edit
+
+Edytuje wagonik z generatorem. Zwraca true po zmianie. Odrzucona edycja pozostawia wszystkie pola bez zmian. Chroniona zmiana daje `conflict`. `Delay` może wynosić co najmniej -1, `RequiredPlayerRange` może być ujemne, a pozostałe pola zaczynają się od 0. Wszystko inne lub minimalne opóźnienie większe od maksymalnego daje `bad_argument`. Ponad 512 bajtów daje `budget_exceeded`. Zwraca `not_found`, jeśli to nie jest wczytany wagonik z generatorem, oraz `conflict`, gdy obsługuje go inny region.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 552 | 1.158 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Wagonik z generatorem. |
+| `changes` | `bytes` | Nienazwany związek NBT do 512 bajtów. Podaj co najmniej jedno z pól `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` i `SpawnRange` jako short. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_spawner_reset
+
+Natychmiast resetuje zwykły generator mobów. Ustawia opóźnienie, losuje następnego moba, gdy są opcje, i wysyła zdarzenie 1. Nie próbuje tworzyć moba. Chroniona zmiana daje `conflict`. Zwraca `bad_argument`, jeśli opóźnienia lub wagi są za duże do losowania. Zwraca `not_found`, jeśli chunk nie jest wczytany lub nie ma tam takiego generatora.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 553 | 1.158 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+W razie powodzenia zwraca 0.
+
+## live_cart_spawner_reset
+
+Natychmiast resetuje wagonik z generatorem. Ustawia opóźnienie, losuje następnego moba, gdy są opcje, i wysyła zdarzenie 1. Nie próbuje tworzyć moba. Chroniona zmiana daje `conflict`. Zwraca `bad_argument`, jeśli opóźnienia lub wagi są za duże do losowania. Zwraca `not_found`, jeśli to nie jest wczytany wagonik z generatorem, oraz `conflict`, gdy obsługuje go inny region.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 554 | 1.158 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Wagonik z generatorem. |
+
+W razie powodzenia zwraca 0.
+
+## live_trial_spawner
+
+Odczytuje oba zestawy reguł generatora prób z bieżącymi pakietami danych tego świata. Zwraca `not_found`, jeśli chunk nie jest wczytany lub nie ma tam takiego generatora. Odpowiedź powyżej 1 MiB daje `budget_exceeded`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 555 | 1.158 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Wynik: `bytes`. Nienazwany związek NBT do 1 MiB. Każdy tryb podaje obowiązujące ustawienia, źródło i ewentualny zapisany klucz. Zawiera też `target_cooldown_length`, `required_player_range` i `can_spawn`. Źródło to `named`, `inline`, `default` lub `missing`. Późniejsze wersje mogą dodać inne.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 157u
-#define CALCITE_V1_ABI_VERSION 0x1009du
-#define CALCITE_V1_FN_COUNT 549u
+#define CALCITE_V1_ABI_MINOR 158u
+#define CALCITE_V1_ABI_VERSION 0x1009eu
+#define CALCITE_V1_FN_COUNT 556u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2719,6 +2719,13 @@ typedef struct CalciteHostV1 {
     int32_t (*live_team_edit)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
     int32_t (*live_team_move)(void* host, uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
     int32_t (*loot_table_add)(void* host, uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+    int32_t (*live_spawner)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_cart_spawner)(void* host, uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_spawner_edit)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_cart_spawner_edit)(void* host, uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_spawner_reset)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+    int32_t (*live_cart_spawner_reset)(void* host, uint64_t ctx, uint64_t cart);
+    int32_t (*live_trial_spawner)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5456,6 +5463,46 @@ CALCITE_V1_IMPORT("live_team_move") int32_t calcite_v1_live_team_move(uint64_t c
  * plugin and 1024 total. (ID 548)
  */
 CALCITE_V1_IMPORT("loot_table_add") int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+/* Read the current values of an ordinary mob spawner. Gives `not_found` if the chunk isn't loaded
+ * or there's no such spawner. A reply over 1 MiB gives `budget_exceeded`. (ID 549)
+ */
+CALCITE_V1_IMPORT("live_spawner") int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+/* Read the current values of a spawner minecart. Gives `not_found` if it isn't a loaded spawner
+ * minecart, and `conflict` while another region ticks it. A reply over 1 MiB gives
+ * `budget_exceeded`. (ID 550)
+ */
+CALCITE_V1_IMPORT("live_cart_spawner") int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+/* Edit an ordinary mob spawner. Return true for a change. A rejected edit leaves every field
+ * alone. A guarded change gives `conflict`. `Delay` goes down to -1, `RequiredPlayerRange` can be
+ * negative and the others start at 0. Anything else, or a minimum delay above the maximum, gives
+ * `bad_argument`. More than 512 bytes gives `budget_exceeded`. Gives `not_found` if the chunk
+ * isn't loaded or there's no such spawner. (ID 551)
+ */
+CALCITE_V1_IMPORT("live_spawner_edit") int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+/* Edit a spawner minecart. Return true for a change. A rejected edit leaves every field alone. A
+ * guarded change gives `conflict`. `Delay` goes down to -1, `RequiredPlayerRange` can be negative
+ * and the others start at 0. Anything else, or a minimum delay above the maximum, gives
+ * `bad_argument`. More than 512 bytes gives `budget_exceeded`. Gives `not_found` if it isn't a
+ * loaded spawner minecart, and `conflict` while another region ticks it. (ID 552)
+ */
+CALCITE_V1_IMPORT("live_cart_spawner_edit") int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+/* Reset an ordinary mob spawner now. Set the delay, draw the next spawn where there is a choice
+ * and send event 1. No spawn attempt. A guarded change gives `conflict`. Gives `bad_argument` if
+ * its delays or weights are too large to draw from. Gives `not_found` if the chunk isn't loaded or
+ * there's no such spawner. (ID 553)
+ */
+CALCITE_V1_IMPORT("live_spawner_reset") int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+/* Reset a spawner minecart now. Set the delay, draw the next spawn where there is a choice and
+ * send event 1. No spawn attempt. A guarded change gives `conflict`. Gives `bad_argument` if its
+ * delays or weights are too large to draw from. Gives `not_found` if it isn't a loaded spawner
+ * minecart, and `conflict` while another region ticks it. (ID 554)
+ */
+CALCITE_V1_IMPORT("live_cart_spawner_reset") int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+/* Read both sets of trial spawner rules with this world's current data packs. Gives `not_found` if
+ * the chunk isn't loaded or there's no such spawner. A reply over 1 MiB gives `budget_exceeded`.
+ * (ID 555)
+ */
+CALCITE_V1_IMPORT("live_trial_spawner") int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

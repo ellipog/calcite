@@ -4432,4 +4432,60 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
     return t->loot_table_add(t->host, ctx, table_ptr, table_len, definition_ptr, definition_len, flags);
 }
 
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 549u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_spawner) + sizeof(t->live_spawner) || t->live_spawner == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_spawner(t->host, ctx, world, x, y, z, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 550u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_cart_spawner) + sizeof(t->live_cart_spawner) || t->live_cart_spawner == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_cart_spawner(t->host, ctx, cart, out_ptr, out_cap);
+}
+
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 551u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_spawner_edit) + sizeof(t->live_spawner_edit) || t->live_spawner_edit == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_spawner_edit(t->host, ctx, world, x, y, z, changes_ptr, changes_len);
+}
+
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 552u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_cart_spawner_edit) + sizeof(t->live_cart_spawner_edit) || t->live_cart_spawner_edit == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_cart_spawner_edit(t->host, ctx, cart, changes_ptr, changes_len);
+}
+
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 553u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_spawner_reset) + sizeof(t->live_spawner_reset) || t->live_spawner_reset == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_spawner_reset(t->host, ctx, world, x, y, z);
+}
+
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 554u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_cart_spawner_reset) + sizeof(t->live_cart_spawner_reset) || t->live_cart_spawner_reset == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_cart_spawner_reset(t->host, ctx, cart);
+}
+
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 555u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_trial_spawner) + sizeof(t->live_trial_spawner) || t->live_trial_spawner == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_trial_spawner(t->host, ctx, world, x, y, z, out_ptr, out_cap);
+}
+
 #endif

@@ -3071,3 +3071,143 @@ int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_
 | `entries` | `bytes` | En navnløs NBT-liste med 1 til 256 forskjellige strenger som ikke er tomme. Hver kan være på opptil 1 024 byte i UTF-8 og listen på opptil 1 MiB. Ugyldige data gir `bad_argument`. Overskrides en grense, gir kallet `budget_exceeded`. Det samme gjelder hvis navnet, innstillingene og medlemmene til laget de flyttes til, ville tatt mer enn 1 MiB til sammen. |
 
 Returnerer antallet. Antall oppføringer som endret lagtilhørighet.
+
+## live_spawner
+
+Leser nåverdiene til en vanlig skapningsgenerator. Gir `not_found` hvis chunken ikke er lastet inn eller det ikke står en slik generator der. Et svar på over 1 MiB gir `budget_exceeded`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.158 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1 MiB. De sju tellerne er heltall. Inneholder `SpawnData` og `SpawnPotentials` når de finnes og bytene `player_in_range` og `spawner_blocks_work`. Lesing trekker ingen tilfeldige tall.
+
+## live_cart_spawner
+
+Leser nåverdiene til en gruvevogn med generator. Gir `not_found` hvis det ikke er en innlastet gruvevogn med generator, og `conflict` mens en annen region ticker den. Et svar på over 1 MiB gir `budget_exceeded`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 550 | 1.158 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Gruvevognen med generator. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1 MiB. De sju tellerne er heltall. Inneholder `SpawnData` og `SpawnPotentials` når de finnes og bytene `player_in_range` og `spawner_blocks_work`. Lesing trekker ingen tilfeldige tall.
+
+## live_spawner_edit
+
+Endrer en vanlig skapningsgenerator. Gir true ved endring. Et avslag lar alle feltene stå urørt. Beskyttede endringer gir `conflict`. `Delay` kan gå ned til -1, `RequiredPlayerRange` kan være negativ, og de andre begynner på 0. Alt annet, eller en minste ventetid over den største, gir `bad_argument`. Mer enn 512 byte gir `budget_exceeded`. Gir `not_found` hvis chunken ikke er lastet inn eller det ikke står en slik generator der.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 551 | 1.158 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+| `changes` | `bytes` | En navnløs NBT-sammensetning på opptil 512 byte. Oppgi én eller flere av `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` og `SpawnRange` som short-verdier. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_cart_spawner_edit
+
+Endrer en gruvevogn med generator. Gir true ved endring. Et avslag lar alle feltene stå urørt. Beskyttede endringer gir `conflict`. `Delay` kan gå ned til -1, `RequiredPlayerRange` kan være negativ, og de andre begynner på 0. Alt annet, eller en minste ventetid over den største, gir `bad_argument`. Mer enn 512 byte gir `budget_exceeded`. Gir `not_found` hvis det ikke er en innlastet gruvevogn med generator, og `conflict` mens en annen region ticker den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 552 | 1.158 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Gruvevognen med generator. |
+| `changes` | `bytes` | En navnløs NBT-sammensetning på opptil 512 byte. Oppgi én eller flere av `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` og `SpawnRange` som short-verdier. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_spawner_reset
+
+Nullstiller en vanlig skapningsgenerator nå. Setter ventetiden, trekker neste skapning når det finnes valg og sender hendelse 1. Prøver ikke å skape en skapning. Beskyttede endringer gir `conflict`. Gir `bad_argument` hvis ventetidene eller vektene er for store til å trekke fra. Gir `not_found` hvis chunken ikke er lastet inn eller det ikke står en slik generator der.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 553 | 1.158 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_cart_spawner_reset
+
+Nullstiller en gruvevogn med generator nå. Setter ventetiden, trekker neste skapning når det finnes valg og sender hendelse 1. Prøver ikke å skape en skapning. Beskyttede endringer gir `conflict`. Gir `bad_argument` hvis ventetidene eller vektene er for store til å trekke fra. Gir `not_found` hvis det ikke er en innlastet gruvevogn med generator, og `conflict` mens en annen region ticker den.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 554 | 1.158 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Gruvevognen med generator. |
+
+Returnerer 0 når kallet lykkes.
+
+## live_trial_spawner
+
+Leser begge regelsettene for en prøvegenerator med de gjeldende datapakkene i denne verdenen. Gir `not_found` hvis chunken ikke er lastet inn eller det ikke står en slik generator der. Et svar på over 1 MiB gir `budget_exceeded`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 555 | 1.158 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1 MiB. Hver modus oppgir gjeldende innstillinger, kilde og eventuell lagret nøkkel. Inneholder også `target_cooldown_length`, `required_player_range` og `can_spawn`. Kilden er `named`, `inline`, `default` eller `missing`. Senere versjoner kan legge til flere.

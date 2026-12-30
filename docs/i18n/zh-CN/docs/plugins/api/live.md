@@ -3071,3 +3071,143 @@ int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_
 | `entries` | `bytes` | 一个无名 NBT 列表，含 1 到 256 个互不相同的非空字符串。每项最多 1,024 个 UTF-8 字节，合计不超过 1 MiB。数据无效时返回 `bad_argument`，超出限制时返回 `budget_exceeded`。如果移动后目标队伍的名称、设置和成员合计超过 1 MiB，也返回 `budget_exceeded`。 |
 
 返回数量。 所属队伍发生变化的条目数。
+
+## live_spawner
+
+读取普通刷怪笼的当前值。如果区块未加载，或该处没有这种刷怪笼，则返回 `not_found`。响应超过 1 MiB 时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `bytes`. 最大 1 MiB 的未命名 NBT 复合标签。七个计数器均为 int。包含现有的 `SpawnData` 和 `SpawnPotentials`，以及字节 `player_in_range` 和 `spawner_blocks_work`。读取不消耗随机数。
+
+## live_cart_spawner
+
+读取刷怪笼矿车的当前值。如果它不是已加载的刷怪笼矿车，则返回 `not_found`。由其他区域处理时返回 `conflict`。响应超过 1 MiB 时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 550 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | 刷怪笼矿车。 |
+
+结果： `bytes`. 最大 1 MiB 的未命名 NBT 复合标签。七个计数器均为 int。包含现有的 `SpawnData` 和 `SpawnPotentials`，以及字节 `player_in_range` 和 `spawner_blocks_work`。读取不消耗随机数。
+
+## live_spawner_edit
+
+编辑普通刷怪笼。有变化时返回 true。编辑被拒绝时保留所有原值。受保护的更改返回 `conflict`。`Delay` 最低为 -1，`RequiredPlayerRange` 可以为负，其余从 0 开始。其他值，或最小延迟大于最大延迟时，返回 `bad_argument`。超过 512 字节时返回 `budget_exceeded`。如果区块未加载，或该处没有这种刷怪笼，则返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 551 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+| `changes` | `bytes` | 最大 512 字节的未命名 NBT 复合标签。以 short 类型提供 `Delay`、`MinSpawnDelay`、`MaxSpawnDelay`、`SpawnCount`、`MaxNearbyEntities`、`RequiredPlayerRange` 和 `SpawnRange` 中的一项或多项。 |
+
+是则返回 1，否则返回 0。
+
+## live_cart_spawner_edit
+
+编辑刷怪笼矿车。有变化时返回 true。编辑被拒绝时保留所有原值。受保护的更改返回 `conflict`。`Delay` 最低为 -1，`RequiredPlayerRange` 可以为负，其余从 0 开始。其他值，或最小延迟大于最大延迟时，返回 `bad_argument`。超过 512 字节时返回 `budget_exceeded`。如果它不是已加载的刷怪笼矿车，则返回 `not_found`。由其他区域处理时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 552 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | 刷怪笼矿车。 |
+| `changes` | `bytes` | 最大 512 字节的未命名 NBT 复合标签。以 short 类型提供 `Delay`、`MinSpawnDelay`、`MaxSpawnDelay`、`SpawnCount`、`MaxNearbyEntities`、`RequiredPlayerRange` 和 `SpawnRange` 中的一项或多项。 |
+
+是则返回 1，否则返回 0。
+
+## live_spawner_reset
+
+立即重置普通刷怪笼。设置延迟，有候选项时抽取下次生成内容，并发送事件 1。不会尝试生成。受保护的更改返回 `conflict`。如果延迟或权重过大而无法抽取，则返回 `bad_argument`。如果区块未加载，或该处没有这种刷怪笼，则返回 `not_found`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 553 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+成功时返回 0。
+
+## live_cart_spawner_reset
+
+立即重置刷怪笼矿车。设置延迟，有候选项时抽取下次生成内容，并发送事件 1。不会尝试生成。受保护的更改返回 `conflict`。如果延迟或权重过大而无法抽取，则返回 `bad_argument`。如果它不是已加载的刷怪笼矿车，则返回 `not_found`。由其他区域处理时返回 `conflict`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 554 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | 刷怪笼矿车。 |
+
+成功时返回 0。
+
+## live_trial_spawner
+
+按该世界当前的数据包读取试炼刷怪笼的两套规则。如果区块未加载，或该处没有这种刷怪笼，则返回 `not_found`。响应超过 1 MiB 时返回 `budget_exceeded`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 555 | 1.158 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `bytes`. 最大 1 MiB 的未命名 NBT 复合标签。每种模式给出有效设置、来源和已保存的键（如有）。还包括 `target_cooldown_length`、`required_player_range` 和 `can_spawn`。来源为 `named`、`inline`、`default` 或 `missing`，后续版本可能增加其他来源。

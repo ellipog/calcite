@@ -3071,3 +3071,143 @@ int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_
 | `entries` | `bytes` | Eine unbenannte NBT-Liste mit 1 bis 256 verschiedenen, nicht leeren Zeichenketten von je höchstens 1.024 UTF-8-Bytes und insgesamt höchstens 1 MiB. Ungültige Daten ergeben `bad_argument`, eine Überschreitung der Grenzen `budget_exceeded`. Das gilt auch, wenn Name, Einstellungen und Mitglieder des Zielteams danach zusammen mehr als 1 MiB belegen würden. |
 
 Gibt die Anzahl zurück. Die Zahl der Einträge, deren Teamzugehörigkeit sich geändert hat.
+
+## live_spawner
+
+Liest die aktuellen Werte eines gewöhnlichen Monsterspawners. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht. Eine Antwort über 1 MiB ergibt `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound bis 1 MiB. Die sieben Zähler sind Int-Werte. Enthält `SpawnData` und `SpawnPotentials`, falls vorhanden, sowie die Bytes `player_in_range` und `spawner_blocks_work`. Beim Lesen wird kein Zufallswert gezogen.
+
+## live_cart_spawner
+
+Liest die aktuellen Werte einer Lore mit Spawner. Ergibt `not_found`, wenn es keine geladene Lore mit Spawner ist, und `conflict`, solange eine andere Region sie tickt. Eine Antwort über 1 MiB ergibt `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 550 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Die Lore mit Spawner. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound bis 1 MiB. Die sieben Zähler sind Int-Werte. Enthält `SpawnData` und `SpawnPotentials`, falls vorhanden, sowie die Bytes `player_in_range` und `spawner_blocks_work`. Beim Lesen wird kein Zufallswert gezogen.
+
+## live_spawner_edit
+
+Ändert einen gewöhnlichen Monsterspawner. Liefert bei einer Änderung true. Bei Ablehnung bleiben alle Felder unverändert. Eine geschützte Änderung ergibt `conflict`. `Delay` reicht bis -1 hinunter, `RequiredPlayerRange` darf negativ sein und die übrigen Werte beginnen bei 0. Alles andere oder eine Mindestwartezeit über der Höchstwartezeit ergibt `bad_argument`. Mehr als 512 Byte ergeben `budget_exceeded`. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 551 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `changes` | `bytes` | Ein unbenanntes NBT-Compound bis 512 Byte. Mindestens einen der Werte `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` und `SpawnRange` als Short angeben. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_cart_spawner_edit
+
+Ändert eine Lore mit Spawner. Liefert bei einer Änderung true. Bei Ablehnung bleiben alle Felder unverändert. Eine geschützte Änderung ergibt `conflict`. `Delay` reicht bis -1 hinunter, `RequiredPlayerRange` darf negativ sein und die übrigen Werte beginnen bei 0. Alles andere oder eine Mindestwartezeit über der Höchstwartezeit ergibt `bad_argument`. Mehr als 512 Byte ergeben `budget_exceeded`. Ergibt `not_found`, wenn es keine geladene Lore mit Spawner ist, und `conflict`, solange eine andere Region sie tickt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 552 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Die Lore mit Spawner. |
+| `changes` | `bytes` | Ein unbenanntes NBT-Compound bis 512 Byte. Mindestens einen der Werte `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` und `SpawnRange` als Short angeben. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_spawner_reset
+
+Setzt einen gewöhnlichen Monsterspawner sofort zurück. Setzt die Wartezeit, zieht bei vorhandener Auswahl den nächsten Spawn und sendet Ereignis 1. Kein Spawnversuch. Eine geschützte Änderung ergibt `conflict`. Ergibt `bad_argument`, wenn die Wartezeiten oder Gewichte für eine Auslosung zu groß sind. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 553 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_cart_spawner_reset
+
+Setzt eine Lore mit Spawner sofort zurück. Setzt die Wartezeit, zieht bei vorhandener Auswahl den nächsten Spawn und sendet Ereignis 1. Kein Spawnversuch. Eine geschützte Änderung ergibt `conflict`. Ergibt `bad_argument`, wenn die Wartezeiten oder Gewichte für eine Auslosung zu groß sind. Ergibt `not_found`, wenn es keine geladene Lore mit Spawner ist, und `conflict`, solange eine andere Region sie tickt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 554 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Die Lore mit Spawner. |
+
+Gibt bei Erfolg 0 zurück.
+
+## live_trial_spawner
+
+Liest beide Regelsätze eines Prüfungsspawners mit den aktuellen Datenpaketen dieser Welt. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht. Eine Antwort über 1 MiB ergibt `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 555 | 1.158 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound bis 1 MiB. Jeder Modus liefert die wirksamen Einstellungen, die Quelle und gegebenenfalls den gespeicherten Schlüssel. Enthält auch `target_cooldown_length`, `required_player_range` und `can_spawn`. Die Quelle ist `named`, `inline`, `default` oder `missing`. Spätere Versionen können weitere hinzufügen.

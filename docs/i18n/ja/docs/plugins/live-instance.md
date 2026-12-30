@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 コマンド、構造物、アイテムは、確認なしにブロックエンティティに NBT を入れます。`block_entity_data` がそれを知らせ、ワールド、位置、ステートの 24 バイトの後にデータが続きます。これは `place` の後に届きますが、`strict` 付きの `/setblock` と `/fill` は `place` を省くので、知らないブロックエンティティはここでも受け入れてください。
 
+### スポナー {#spawners}
+
+API 1.158 から、読み込み済みのモンスタースポナーは `LiveSpawner.read`（`live_spawner`）、スポナー付きトロッコは `read_cart`（`live_cart_spawner`）で読み取れます。`player_in_range` は条件を満たすプレイヤーがいるかを調べます。ゲームルールの値は `spawner_blocks_work` で別に確認できます。この例では残り時間が 200 ティック未満なら 200 ティックまで延ばします。リセット待ちの状態は変えません。
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+同じ対象に `edit`（`live_spawner_edit`）または `edit_cart`（`live_cart_spawner_edit`）を使います。どちらも変更した数値だけを送り、変更がなければ false を返します。`next_spawn` または `potentials` を変更していると、`edit` は `bad_argument` で失敗します。
+
+`LiveSpawner.reset`（`live_spawner_reset`）と `reset_cart`（`live_cart_spawner_reset`）は待ち時間をすぐに設定します。重みが正の候補があれば次のスポーンを抽選します。リセットはイベント 1 を送り、スポーンは試みません。保護によって編集やリセットが拒否されると `conflict` を返します。別のリージョンが処理しているトロッコも、読み取りだけの場合を含めて `conflict` を返します。対象が読み込まれていないか、スポナーでなければ `not_found` を返します。
+
+`LiveTrialSpawner.read`（`live_trial_spawner`）はトライアルスポナーの読み取り専用です。`normal` と `ominous` はそれぞれ有効なルール `rules`、その取得元 `source`、保存されていればキー `key` を返します。`TrialSource.Missing` は、ブロックが読み込まれている間にリロードで項目がなくなったことを示し、代替のルールが適用されます。ブロックの読み込み時に存在しなかった名前は `Default` になります。今後のバージョンで増えた取得元は `Other` になります。`can_spawn` は難易度とゲームルールだけを調べます。3 つの読み取りはいずれも、データが 1 MiB を超えると `budget_exceeded` を返します。
+
 ## エンティティ {#entities}
 
 | 関数 | すること |

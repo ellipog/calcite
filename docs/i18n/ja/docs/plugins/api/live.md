@@ -3071,3 +3071,143 @@ int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_
 | `entries` | `bytes` | 重複のない空でない文字列を 1 から 256 件含む無名の NBT リスト。各文字列は UTF-8 で最大 1,024 バイト、合計 1 MiB までです。無効なデータには `bad_argument`、上限を超えた場合は `budget_exceeded` を返します。移動後に移動先チームの名前、設定、メンバーの合計が 1 MiB を超える場合も同様です。 |
 
 件数を返します。 所属先が変わったエントリーの数。
+
+## live_spawner
+
+通常のモンスタースポナーの現在値を読みます。チャンクが読み込まれていないか、そこに該当するスポナーがなければ `not_found` を返します。1 MiB を超える応答は `budget_exceeded` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `bytes`. 最大 1 MiB の名前のない NBT コンパウンド。7 つのカウンターは int です。存在する場合は `SpawnData` と `SpawnPotentials` を含み、さらにバイト値 `player_in_range` と `spawner_blocks_work` を含みます。読み取りでは乱数を消費しません。
+
+## live_cart_spawner
+
+スポナー付きトロッコの現在値を読みます。読み込み済みのスポナー付きトロッコでなければ `not_found`、別のリージョンが処理している間は `conflict` を返します。1 MiB を超える応答は `budget_exceeded` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 550 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | スポナー付きトロッコ。 |
+
+結果: `bytes`. 最大 1 MiB の名前のない NBT コンパウンド。7 つのカウンターは int です。存在する場合は `SpawnData` と `SpawnPotentials` を含み、さらにバイト値 `player_in_range` と `spawner_blocks_work` を含みます。読み取りでは乱数を消費しません。
+
+## live_spawner_edit
+
+通常のモンスタースポナーを編集します。変更時には true を返します。拒否された場合、すべてのフィールドは元のままです。保護により変更できない場合は `conflict` を返します。`Delay` は -1 まで、`RequiredPlayerRange` は負の値も指定でき、ほかは 0 以上です。それ以外の値や、最小遅延が最大遅延を超える場合は `bad_argument` を返します。512 バイトを超えると `budget_exceeded` を返します。チャンクが読み込まれていないか、そこに該当するスポナーがなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 551 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `changes` | `bytes` | 最大 512 バイトの名前のない NBT コンパウンド。`Delay`、`MinSpawnDelay`、`MaxSpawnDelay`、`SpawnCount`、`MaxNearbyEntities`、`RequiredPlayerRange`、`SpawnRange` のうち 1 つ以上を short で指定します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_cart_spawner_edit
+
+スポナー付きトロッコを編集します。変更時には true を返します。拒否された場合、すべてのフィールドは元のままです。保護により変更できない場合は `conflict` を返します。`Delay` は -1 まで、`RequiredPlayerRange` は負の値も指定でき、ほかは 0 以上です。それ以外の値や、最小遅延が最大遅延を超える場合は `bad_argument` を返します。512 バイトを超えると `budget_exceeded` を返します。読み込み済みのスポナー付きトロッコでなければ `not_found`、別のリージョンが処理している間は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 552 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | スポナー付きトロッコ。 |
+| `changes` | `bytes` | 最大 512 バイトの名前のない NBT コンパウンド。`Delay`、`MinSpawnDelay`、`MaxSpawnDelay`、`SpawnCount`、`MaxNearbyEntities`、`RequiredPlayerRange`、`SpawnRange` のうち 1 つ以上を short で指定します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_spawner_reset
+
+通常のモンスタースポナーをすぐにリセットします。遅延を設定し、候補があれば次のスポーンを抽選してイベント 1 を送ります。スポーンは試みません。保護により変更できない場合は `conflict` を返します。遅延や重みが大きすぎて抽選できない場合は `bad_argument` を返します。チャンクが読み込まれていないか、そこに該当するスポナーがなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 553 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+成功時は 0 を返します。
+
+## live_cart_spawner_reset
+
+スポナー付きトロッコをすぐにリセットします。遅延を設定し、候補があれば次のスポーンを抽選してイベント 1 を送ります。スポーンは試みません。保護により変更できない場合は `conflict` を返します。遅延や重みが大きすぎて抽選できない場合は `bad_argument` を返します。読み込み済みのスポナー付きトロッコでなければ `not_found`、別のリージョンが処理している間は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 554 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | スポナー付きトロッコ。 |
+
+成功時は 0 を返します。
+
+## live_trial_spawner
+
+このワールドの現在のデータパックに基づいてトライアルスポナーの両方のルールを読みます。チャンクが読み込まれていないか、そこに該当するスポナーがなければ `not_found` を返します。1 MiB を超える応答は `budget_exceeded` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 555 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `bytes`. 最大 1 MiB の名前のない NBT コンパウンド。各モードの有効な設定、出所、保存されたキーがあればその値を返します。`target_cooldown_length`、`required_player_range`、`can_spawn` も含みます。出所は `named`、`inline`、`default`、`missing` のいずれかで、今後のバージョンで増えることがあります。

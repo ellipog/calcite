@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine Blockentität schreiben. `block_entity_data` meldet das und liefert die Daten nach 24 Byte für Welt, Position und Zustand. Normalerweise folgt der Aufruf auf `place`. Bei `/setblock` und `/fill` mit `strict` entfällt jedoch `place`. Übernimm daher auch hier Blockentitäten, die du noch nicht kennst.
 
+### Spawner {#spawners}
+
+Ab API 1.158 liest du einen geladenen Monsterspawner mit `LiveSpawner.read` (`live_spawner`) und eine geladene Spawner-Lore mit `read_cart` (`live_cart_spawner`). `player_in_range` prüft, ob ein Spieler die Bedingungen erfüllt. `spawner_blocks_work` gibt die Spielregel getrennt an. Das Beispiel verlängert eine kurze Restzeit auf 200 Ticks. Ein ausstehender Reset bleibt erhalten.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Verwende `edit` (`live_spawner_edit`) oder `edit_cart` (`live_cart_spawner_edit`) für dasselbe Ziel. Beide senden nur geänderte Zahlenwerte und geben false zurück, wenn sich nichts ändert. Hast du `next_spawn` oder `potentials` geändert, schlägt `edit` mit `bad_argument` fehl.
+
+`LiveSpawner.reset` (`live_spawner_reset`) und `reset_cart` (`live_cart_spawner_reset`) setzen die Wartezeit sofort. Bei mindestens einem positiven Gewicht wird der nächste Spawn ausgelost. Der Reset sendet Ereignis 1 ohne Spawnversuch. Verhindert ein Schutz die Änderung oder den Reset, liefert der Aufruf `conflict`. Auch eine Lore, die eine andere Region tickt, liefert `conflict`, selbst beim Lesen. Ist das Ziel nicht geladen oder kein Spawner, kommt `not_found`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) gibt nur Lesezugriff auf den Prüfungsspawner. `normal` und `ominous` enthalten jeweils die geltenden Regeln in `rules`, ihre Herkunft in `source` und den gegebenenfalls gespeicherten Schlüssel in `key`. Bei `TrialSource.Missing` hat ein Neuladen den Eintrag entfernt, während der Block geladen war, und es gelten die Ersatzregeln. Ein Name, den es beim Laden des Blocks nicht gab, erscheint als `Default`. Spätere Versionen können weitere Quellen hinzufügen, die als `Other` erscheinen. `can_spawn` prüft nur Schwierigkeitsgrad und Spielregeln. Alle drei Lesezugriffe ergeben bei mehr als 1 MiB Daten `budget_exceeded`.
+
 ## Entitäten {#entities}
 
 | Funktion | Wirkung |

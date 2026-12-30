@@ -3071,3 +3071,143 @@ int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_
 | `entries` | `bytes` | Uma lista NBT sem nome com 1 a 256 strings distintas e não vazias, de até 1.024 bytes em UTF-8 cada e 1 MiB no total. Dados inválidos resultam em `bad_argument`. Exceder um limite resulta em `budget_exceeded`. O mesmo ocorre se, após a mudança, o nome, as configurações e os membros da equipe de destino passassem de 1 MiB no total. |
 
 Retorna a quantidade. O número de entradas que mudaram de equipe.
+
+## live_spawner
+
+Lê os valores atuais de um gerador de criaturas comum. Retorna `not_found` se o chunk não estiver carregado ou não houver um gerador desse tipo ali. Uma resposta com mais de 1 MiB retorna `budget_exceeded`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.158 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 1 MiB. Os sete contadores são inteiros. Inclui `SpawnData` e `SpawnPotentials` quando presentes e os bytes `player_in_range` e `spawner_blocks_work`. A leitura não consome números aleatórios.
+
+## live_cart_spawner
+
+Lê os valores atuais de um carrinho com gerador. Retorna `not_found` se não for um carrinho com gerador carregado e `conflict` enquanto outra região o processa. Uma resposta com mais de 1 MiB retorna `budget_exceeded`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 550 | 1.158 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | O carrinho com gerador. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 1 MiB. Os sete contadores são inteiros. Inclui `SpawnData` e `SpawnPotentials` quando presentes e os bytes `player_in_range` e `spawner_blocks_work`. A leitura não consome números aleatórios.
+
+## live_spawner_edit
+
+Edita um gerador de criaturas comum. Retorna true se algo mudou. Uma recusa mantém todos os campos intactos. Se uma proteção impedir a alteração, retorna `conflict`. `Delay` pode ir até -1, `RequiredPlayerRange` pode ser negativo e os demais começam em 0. Qualquer outra coisa, ou uma espera mínima maior que a máxima, retorna `bad_argument`. Mais de 512 bytes retornam `budget_exceeded`. Retorna `not_found` se o chunk não estiver carregado ou não houver um gerador desse tipo ali.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 551 | 1.158 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+| `changes` | `bytes` | Um composto NBT sem nome de até 512 bytes. Informe um ou mais de `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` e `SpawnRange` como valores short. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_cart_spawner_edit
+
+Edita um carrinho com gerador. Retorna true se algo mudou. Uma recusa mantém todos os campos intactos. Se uma proteção impedir a alteração, retorna `conflict`. `Delay` pode ir até -1, `RequiredPlayerRange` pode ser negativo e os demais começam em 0. Qualquer outra coisa, ou uma espera mínima maior que a máxima, retorna `bad_argument`. Mais de 512 bytes retornam `budget_exceeded`. Retorna `not_found` se não for um carrinho com gerador carregado e `conflict` enquanto outra região o processa.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 552 | 1.158 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | O carrinho com gerador. |
+| `changes` | `bytes` | Um composto NBT sem nome de até 512 bytes. Informe um ou mais de `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` e `SpawnRange` como valores short. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_spawner_reset
+
+Reinicia imediatamente um gerador de criaturas comum. Define a espera, sorteia a próxima criatura se houver opções e envia o evento 1. Não tenta gerar criaturas. Se uma proteção impedir a alteração, retorna `conflict`. Retorna `bad_argument` se as esperas ou os pesos forem grandes demais para o sorteio. Retorna `not_found` se o chunk não estiver carregado ou não houver um gerador desse tipo ali.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 553 | 1.158 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_cart_spawner_reset
+
+Reinicia imediatamente um carrinho com gerador. Define a espera, sorteia a próxima criatura se houver opções e envia o evento 1. Não tenta gerar criaturas. Se uma proteção impedir a alteração, retorna `conflict`. Retorna `bad_argument` se as esperas ou os pesos forem grandes demais para o sorteio. Retorna `not_found` se não for um carrinho com gerador carregado e `conflict` enquanto outra região o processa.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 554 | 1.158 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | O carrinho com gerador. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## live_trial_spawner
+
+Lê os dois conjuntos de regras do gerador de desafios com os pacotes de dados atuais deste mundo. Retorna `not_found` se o chunk não estiver carregado ou não houver um gerador desse tipo ali. Uma resposta com mais de 1 MiB retorna `budget_exceeded`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 555 | 1.158 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | Coordenada X. |
+| `y` | `i32` | Coordenada Y. |
+| `z` | `i32` | Coordenada Z. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 1 MiB. Cada modo indica as configurações efetivas, a origem e a chave salva, se houver. Também inclui `target_cooldown_length`, `required_player_range` e `can_spawn`. A origem é `named`, `inline`, `default` ou `missing`. Versões futuras podem adicionar outras.

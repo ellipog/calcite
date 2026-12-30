@@ -255,6 +255,7 @@ import server.play.{Dimension, DynamicDimensions, MobTypeSettings}
 import server.world_opens.{OpenRequest, OpenedWorld, PinnedOpens, WorldOpens}
 import server.functions.{Function, FunctionFiles, Unmade, exception_message, instantiate, needs_stamp, read_function, stamped}
 import server.gate.{GATE_GIVE_UP_NS, GATE_SYNC_ROUNDS, OBTAINED_EPOCH_MS, WorkGate, gate_ack, gate_expect, gated, is_marker, sync_marker, tick_marker}
+import server.live_spawners.{can_reset_spawner, running_spawner, spawner_changes, spawner_reply}
 import server.log.{Entry, Level as LogLevel, Log, Look}
 import server.post_effects.{PostEffects}
 import server.pool_use.{POOL_COUNT, POOL_LIGHT, POOL_PACKETS, POOL_RAYS, POOL_SAVE_WRITERS, TickWaits, WAIT_CHUNK, WAIT_REGION_SYNC, WAIT_SAVES, WaitTimes, wait_rows}
@@ -78666,25 +78667,30 @@ impl Network {
     // fields so, `trial_config`, and a number out of its range is its default (CAL-747).
     fn trial_configs(self, d: usize, saved: JavaHashMap<String, Tag>) -> TrialFull {
         let (cooldown, range) = full_numbers(saved)
-        var out = List<TrialConfig>()
-        for key in ["normal_config", "ominous_config"] {
-            var given: Tag? = none
-            if saved.contains(key) {
-                match saved[key] {
-                    Tag.Str(name) => {
-                        if let ok(i) = Identifier.parse(name.copy()) {
-                            if let loot = self.levels[d].world_loot() {
-                                given = loot.value.trial_spawner(i.to_string())
+        let (normal, _) = self.trial_setting(d, saved, "normal_config")
+        let (ominous, _) = self.trial_setting(d, saved, "ominous_config")
+        return TrialFull { normal: normal, ominous: ominous, cooldown: cooldown, range: range }
+    }
+
+    // Resolve a mode once, retaining where its values came from for live reads.
+    fn trial_setting(self, d: usize, saved: JavaHashMap<String, Tag>, key: str) -> (TrialConfig, str) {
+        if let field = saved.find(key) {
+            match field {
+                Tag.Str(name) => {
+                    if let ok(i) = Identifier.parse(name.copy()) {
+                        if let loot = self.levels[d].world_loot() {
+                            if let rules = loot.value.trial_spawner(i.to_string()) {
+                                return (TrialConfig.of(some(rules)), "named")
                             }
                         }
-                    },
-                    Tag.Compound(m) => given = trial_config_read(Tag.Compound(m.copy())),
-                    _ => {},
-                }
+                    }
+                    return (TrialConfig.of(none), "missing")
+                },
+                Tag.Compound(m) => return (TrialConfig.of(trial_config_read(Tag.Compound(m.copy()))), "inline"),
+                _ => {},
             }
-            out.push(TrialConfig.of(given))
         }
-        return TrialFull { normal: out[0].copy(), ominous: out[1].copy(), cooldown: cooldown, range: range }
+        return (TrialConfig.of(none), "default")
     }
 
     // `canSpawnInLevel` (CAL-458): the game rule `spawner_blocks_work` on, and mobs spawning, the
@@ -81098,6 +81104,10 @@ impl Network {
     // entry itself, where they weigh anything; then its block event 1, `broadcastEvent`.
     fn spawner_delay(mut self, d: usize, x: i32, y: i32, z: i32) {
         let data = self.spawner_ints(d, x, y, z) else return
+        self.spawner_delay_with(d, x, y, z, data)
+    }
+
+    fn spawner_delay_with(mut self, d: usize, x: i32, y: i32, z: i32, data: JavaHashMap<String, Tag>) {
         let least = spawner_number(data, "MinSpawnDelay", 200)
         let most = spawner_number(data, "MaxSpawnDelay", 800)
         let delay = if most <= least { least } else { least + self.levels[d].next_int_below(most - least) }
@@ -195269,6 +195279,55 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_spawner(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_spawner(SpawnerSite.Block(world.raw, BlockPos { x: x, y: y, z: z }), mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_cart_spawner(mut self, ctx: CtxToken, cart: AbiHandle, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_spawner(SpawnerSite.Cart(cart.raw), mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_spawner_edit(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, changes: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_spawner_edit(SpawnerSite.Block(world.raw, BlockPos { x: x, y: y, z: z }), changes)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_cart_spawner_edit(mut self, ctx: CtxToken, cart: AbiHandle, changes: List<u8>) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_spawner_edit(SpawnerSite.Cart(cart.raw), changes)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_spawner_reset(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_spawner_reset(SpawnerSite.Block(world.raw, BlockPos { x: x, y: y, z: z }))
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_cart_spawner_reset(mut self, ctx: CtxToken, cart: AbiHandle) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_spawner_reset(SpawnerSite.Cart(cart.raw))
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_trial_spawner(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_trial_spawner(world.raw, BlockPos { x: x, y: y, z: z }, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_block_entity_read(mut self, ctx: CtxToken, world: AbiHandle, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
         if off_world(x, y, z) { return STATUS_BAD_ARGUMENT }
         let n = unsafe { network_at(self.at) }
@@ -196379,6 +196438,18 @@ fn live_power(f: Facts, level: Level, x: i32, y: i32, z: i32, what: u32, d: i32)
     let state = level.read_block(x, y, z) else return 0
     if not f.has_analog_output(f.block(state)) { return 0 }
     return try analog_output(f, level, state, x, y, z, d)
+}
+
+enum SpawnerSite {
+    Block(u64, BlockPos)
+    Cart(u64)
+}
+
+struct RunningSpawner {
+    d: usize
+    pos: BlockPos
+    cart: i32?
+    data: JavaHashMap<String, Tag>
 }
 
 // What an entity handle names: a player, by their slot, or another entity, by its level and ID.
@@ -200782,6 +200853,132 @@ impl Network {
             if self.chunk_tracked(c, ChunkPos { x: chunk_x, z: chunk_z }) { put_u64_le(mut out, plugin_player(c)) }
         }
         return STATUS_OK
+    }
+
+    fn spawner_dimension(self, raw: u64, pos: BlockPos) -> usize ! i32 {
+        if off_world(pos.x, pos.y, pos.z) { fail STATUS_BAD_ARGUMENT }
+        let d = self.live_world(raw) else fail STATUS_STALE_HANDLE
+        if not self.levels[d].full(pos.chunk()) { fail STATUS_NOT_FOUND }
+        return d
+    }
+
+    // A cart's origin is the center of its block, just as in cart_spawner.
+    // Looking at either kind never lends the cart or rolls the next spawn.
+    fn live_spawner_at(self, site: SpawnerSite) -> RunningSpawner ! i32 {
+        match site {
+            SpawnerSite.Block(raw, pos) => {
+                let d = try self.spawner_dimension(raw, pos)
+                let data = self.levels[d].spawner_settings(pos.x, pos.y, pos.z) else fail STATUS_NOT_FOUND
+                return RunningSpawner { d: d, pos: pos, cart: none, data: data }
+            },
+            SpawnerSite.Cart(raw) => {
+                let found = self.live_find(raw) else fail STATUS_STALE_HANDLE
+                let LiveFound.Mob(d, id) = found else fail STATUS_NOT_FOUND
+                let held = self.entities[d] else fail STATUS_STALE_HANDLE
+                let es = held.value else fail STATUS_STALE_HANDLE
+                if es.list.remote_entity(id) { fail STATUS_CONFLICT }
+                let (x, y, z) = es.list.live_place(id) else fail STATUS_STALE_HANDLE
+                let pos = BlockPos { x: i32.saturate(x.floor()), y: i32.saturate(y.floor()), z: i32.saturate(z.floor()) }
+                if not self.levels[d].full(pos.chunk()) { fail STATUS_NOT_FOUND }
+                let data = es.list.cart_spawner(id) else fail STATUS_NOT_FOUND
+                return RunningSpawner { d: d, pos: pos, cart: some(id), data: data }
+            },
+        }
+    }
+
+    fn on_live_spawner(self, site: SpawnerSite, out: mut List<u8>) -> i32 {
+        let place = match self.live_spawner_at(site) {
+            ok(v) => v,
+            err(status) => return status,
+        }
+        let range = spawner_number(place.data, "RequiredPlayerRange", 16)
+        let near = spawner_has_player(self.connections, place.d, place.pos, range)
+        return running_spawner(place.data, near, self.world.game_rules.flag("spawner_blocks_work"), mut out)
+    }
+
+    fn writable_spawner(mut self, site: SpawnerSite) -> RunningSpawner ! i32 {
+        let place = try self.live_spawner_at(site)
+        if self.spawner_cart != none { fail STATUS_CONFLICT }
+        if let id = place.cart {
+            if self.live_kept(place.d, id) { fail STATUS_CONFLICT }
+        } else if self.live_kept_block(place.d, place.pos.x, place.pos.y, place.pos.z) {
+            fail STATUS_CONFLICT
+        }
+        self.give_env(place.d)
+        if not self.levels[place.d].has_env() { fail STATUS_WRONG_PHASE }
+        return place
+    }
+
+    fn on_live_spawner_edit(mut self, site: SpawnerSite, bytes: List<u8>) -> i32 {
+        let place = match self.writable_spawner(site) {
+            ok(v) => v,
+            err(status) => return status,
+        }
+        let changes = match spawner_changes(place.data, bytes) {
+            ok(v) => v,
+            err(status) => return status,
+        }
+        if changes.is_empty() { return 0 }
+        let d = place.d
+        if let id = place.cart {
+            var es = self.take_entities(d)
+            let changed = es.list.edit_cart_spawner(id, changes)
+            self.put_entities(d, es)
+            return if changed { 1 } else { STATUS_NOT_FOUND }
+        }
+        let BlockPos { x: x, y: y, z: z } = place.pos
+        let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: self.live_name.copy() })
+        let changed = self.levels[d].edit_spawner(x, y, z, changes)
+        if changed {
+            self.levels[d].set_changed(x, y, z)
+            self.levels[d].block_updated(x, y, z)
+        }
+        self.levels[d].end_cause(was)
+        return if changed { 1 } else { STATUS_NOT_FOUND }
+    }
+
+    fn on_live_spawner_reset(mut self, site: SpawnerSite) -> i32 {
+        let place = match self.writable_spawner(site) {
+            ok(v) => v,
+            err(status) => return status,
+        }
+        if not can_reset_spawner(place.data) { return STATUS_BAD_ARGUMENT }
+        let d = place.d
+        let BlockPos { x: x, y: y, z: z } = place.pos
+        let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: self.live_name.copy() })
+        self.spawner_cart = place.cart
+        self.spawner_delay_with(d, x, y, z, place.data)
+        self.spawner_cart = none
+        if place.cart == none { self.levels[d].set_changed(x, y, z) }
+        self.levels[d].end_cause(was)
+        return STATUS_OK
+    }
+
+    fn on_live_trial_spawner(self, raw: u64, pos: BlockPos, out: mut List<u8>) -> i32 {
+        let d = match self.spawner_dimension(raw, pos) {
+            ok(v) => v,
+            err(status) => return status,
+        }
+        let saved = self.levels[d].saved_block_entity(pos.x, pos.y, pos.z) else return STATUS_NOT_FOUND
+        let Tag.Compound(data) = saved else return STATUS_NOT_FOUND
+        let kind = data.find("id") else return STATUS_NOT_FOUND
+        let Tag.Str(id) = kind else return STATUS_NOT_FOUND
+        if id != "minecraft:trial_spawner" { return STATUS_NOT_FOUND }
+        let (cooldown, range) = full_numbers(data)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert("id", Tag.Str("minecraft:trial_spawner"))
+        fields.insert("target_cooldown_length", Tag.Int(cooldown))
+        fields.insert("required_player_range", Tag.Int(range))
+        fields.insert("can_spawn", Tag.Byte(if self.trial_can_spawn(d) { 1i8 } else { 0i8 }))
+        for (mode, key) in [("normal", "normal_config"), ("ominous", "ominous_config")] {
+            let (rules, source) = self.trial_setting(d, data, key)
+            if let held = data.find(key) {
+                if let Tag.Str(name) = held { fields.insert("{mode}_key", Tag.Str(name.copy())) }
+            }
+            fields.insert(String(key), rules.encoded())
+            fields.insert("{mode}_source", Tag.Str(String(source)))
+        }
+        return spawner_reply(fields, mut out)
     }
 
     fn on_live_minecart_explode(mut self, cart: AbiHandle, igniter: AbiHandle, speed: f64) -> i32 {
