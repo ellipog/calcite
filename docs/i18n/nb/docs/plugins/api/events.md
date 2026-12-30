@@ -3299,7 +3299,7 @@ En gryte er i ferd med å fylles eller tømmes. Avbrytes den, blir den som den e
 
 ## tnt_prime
 
-En TNT-blokk er i ferd med å tennes. Avbrytes den, blir blokken stående, eller bare TNT-en utent der blokken uansett er borte.
+En TNT-blokk er i ferd med å tennes. Avbrytes den, blir blokken stående. En ild ved siden av prøver igjen og utløser hendelsen hver gang. Har en eksplosjon tatt blokken, eller bryter en spiller den, er den borte uansett, og bare TNT-en forblir utent.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |

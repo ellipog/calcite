@@ -3299,7 +3299,7 @@ En kittel är på väg att fyllas eller tömmas. Avbryts den blir den som den ä
 
 ## tnt_prime
 
-Ett TNT-block är på väg att tändas. Avbryts den blir blocket kvar, eller bara TNT:n otänd där blocket ändå är borta.
+Ett TNT-block är på väg att tändas. Avbryts den blir blocket kvar. En eld bredvid försöker igen och utlöser händelsen varje gång. Har en explosion tagit blocket, eller bryter en spelare det, är det borta ändå, och bara TNT:n förblir otänd.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

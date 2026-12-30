@@ -3299,7 +3299,7 @@ Um caldeirão está prestes a encher ou esvaziar. Cancelar o deixa como está, e
 
 ## tnt_prime
 
-Um bloco de TNT está prestes a ser aceso. Cancelar deixa o bloco, ou só o TNT sem acender quando o bloco some de qualquer forma.
+Um bloco de TNT está prestes a ser aceso. Cancelar deixa o bloco. Um fogo ao lado tenta de novo e dispara o evento a cada vez. Se uma explosão levou o bloco ou um jogador o quebra, ele some de qualquer forma, e só o TNT fica sem acender.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

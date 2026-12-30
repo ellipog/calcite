@@ -3299,7 +3299,7 @@ A cauldron is about to fill or empty. Cancelling leaves it, and the item used on
 
 ## tnt_prime
 
-A block of TNT is about to be primed. Cancelling leaves the block, or only the TNT unprimed where the block is gone anyway.
+A block of TNT is about to be primed. Cancelling leaves the block. A fire beside it tries again, and fires this again each time. Where an explosion took the block or a player breaks it, it's gone all the same, and only stays unprimed.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
