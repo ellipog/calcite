@@ -15,20 +15,23 @@
 /// rewritten as an empty region. An external chunk's `.mcc` file is kept and its stub rewritten;
 /// an `.mcc` file of this region that no kept chunk uses is removed. Before a rewrite that drops
 /// a chunk or removes an external file, the original region file and removed `.mcc` files are
-/// copied to a dated folder under `repair-backups/`. Changed files are replaced in one step with
-/// `replace_file`, keeping their permission mode.
+/// copied to a dated folder under `repair-backups/` and synced before anything is replaced or
+/// removed. Changed files are replaced in one step with `replace_file`, keeping their permission
+/// mode.
 module storage.region_repair
 
 import nbt.tag.{Tag}
 import server.log.{Entry}
-import std.fs.{FsError, Kind, copy, exists, is_file, list, make_dir_all, metadata, open, read, remove_file, set_mode, walk}
+import std.env.{os}
+import std.fs.{FsError, Kind, copy, exists, is_file, list, make_dir_all, metadata, open, open_read, read, remove_file, set_mode, walk}
 import std.path
 import std.time.{Timestamp}
 import storage.check.{REPAIR_BACKUPS, RegionKind}
+import storage.filefix.{sync_dir}
 import storage.pin.{pin_path, pin_read}
-import storage.region.{External, SECTOR, Stored, show}
-import storage.regions.{unpack_root}
-import storage.world.{absolute, file_date, replace_file, take_lock}
+import storage.region.{External, SECTOR, Stored, show, unpack_cut}
+import storage.regions.{read_root_cut}
+import storage.world.{file_date, replace_file, take_lock}
 import world.pos.{ChunkPos}
 
 // A region file's header: where each chunk is, then when it was saved, 1,024 ints each.
@@ -101,6 +104,7 @@ struct EntryCheck {
     warn: String
     said: ChunkPos?
     raw: List<u8>
+    data: List<u8>
 }
 
 // What reading one chunk's NBT found.
@@ -110,10 +114,17 @@ struct Verdict {
     why: String
     warn: String
     said: ChunkPos?
+    data: List<u8>
 }
 
 /// Repairs every region, entity and POI file of the world in `folder`.
 pub fn repair_world(folder: String) -> RepairReport {
+    return repair_world_with(folder, || {})
+}
+
+/// As `repair_world`, calling `after_lock` once the world's lock is held, before the storage
+/// plugin check is made again, for tests to put a record in place during a conversion.
+pub fn repair_world_with<F: Fn()>(folder: String, after_lock: F) -> RepairReport {
     var out = RepairReport { files: 0, repaired: 0, compacted: 0, chunks_kept: 0, chunks_dropped: 0, sidecars_removed: 0, bytes_before: 0, bytes_after: 0, failures: 0, backup: String(), notes: [] }
     let level = path.join(folder.copy(), "level.dat")
     let old_level = path.join(folder.copy(), "level.dat_old")
@@ -122,25 +133,17 @@ pub fn repair_world(folder: String) -> RepairReport {
         out.notes.push("{folder}: no level.dat or level.dat_old; not a world folder")
         return out
     }
-    match pin_read(folder.copy()) {
-        ok(some(pin)) => {
-            out.failures += 1
-            out.notes.push("{folder}: kept by storage plugin {pin.provider}; nothing repaired")
-            return out
-        },
-        ok(none) => {},
-        err(_) => {
-            out.failures += 1
-            out.notes.push("{folder}: can't read its storage plugin record {pin_path(folder.copy())}")
-            return out
-        },
+    if let note = plugin_note(folder.copy()) {
+        out.failures += 1
+        out.notes.push(note)
+        return out
     }
     let lock_path = path.join(folder.copy(), "session.lock")
     let lock = match take_lock(lock_path.copy()) {
         ok(some(l)) => l,
         ok(none) => {
             out.failures += 1
-            out.notes.push("net.minecraft.util.DirectoryLock$LockException: {absolute(lock_path.copy())}: already locked (possibly by other Minecraft instance?)")
+            out.notes.push("{folder}: A server has this world open. Stop it first.")
             return out
         },
         err(e) => {
@@ -148,6 +151,16 @@ pub fn repair_world(folder: String) -> RepairReport {
             out.notes.push("{lock_path}: can't be locked: {e}")
             return out
         },
+    }
+    after_lock()
+    if let note = plugin_note(folder.copy()) {
+        out.failures += 1
+        out.notes.push(note)
+        match lock.release() {
+            ok => {},
+            err(_) => {},
+        }
+        return out
     }
     let entries = match walk(folder.copy()) {
         ok(e) => e,
@@ -161,10 +174,9 @@ pub fn repair_world(folder: String) -> RepairReport {
             return out
         },
     }
-    let backups = "{REPAIR_BACKUPS}/"
     for e in entries {
         let rel = relative(folder.copy(), e.path)
-        if rel.starts_with("datapacks/") or rel.starts_with(backups.copy()) or rel == "storage" or rel.starts_with("storage/") {
+        if skipped(rel.copy()) {
             continue
         }
         if e.kind == Kind.Link {
@@ -200,6 +212,44 @@ pub fn repair_world(folder: String) -> RepairReport {
     return out
 }
 
+// A note when a storage plugin keeps the world in `folder`, or its record can't be read.
+fn plugin_note(folder: String) -> String? {
+    return match pin_read(folder.copy()) {
+        ok(some(pin)) => some("{folder}: kept by storage plugin {pin.provider}; nothing repaired"),
+        ok(none) => none,
+        err(_) => some("{folder}: can't read its storage plugin record {pin_path(folder.copy())}"),
+    }
+}
+
+// Whether `rel` is a path the repair leaves alone: data packs, the world's and a dimension's
+// storage conversion folder, and its own backups. `dimensions/mypack/storage/region` can be a real
+// dimension, so only `storage/anvil/` inside a dimension is skipped.
+fn skipped(rel: String) -> bool {
+    if rel.starts_with("datapacks/") or rel == "storage" or rel.starts_with("storage/") {
+        return true
+    }
+    let backups = "{REPAIR_BACKUPS}/"
+    if rel.starts_with(backups.copy()) {
+        return true
+    }
+    if not rel.starts_with("dimensions/") {
+        return false
+    }
+    let parts = rel.split("/")
+    // At least dimensions/<ns>/<name>/storage/anvil/<file>.
+    if parts.len() < 6 {
+        return false
+    }
+    var i = 3usize
+    while i + 1 < parts.len() {
+        if parts[i] == "storage" and parts[i + 1] == "anvil" {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: mut RepairReport) {
     out.files += 1
     let bytes = match read(file.copy()) {
@@ -226,6 +276,7 @@ fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: 
         err(e) => {
             out.failures += 1
             out.notes.push("{rel}: can't read its file mode: {e}")
+            out.bytes_after += bytes.len()
             return
         },
     }
@@ -286,6 +337,7 @@ fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: 
         err(e) => {
             out.failures += 1
             out.notes.push("{rel}: can't list its folder for external files: {e}")
+            out.bytes_after += bytes.len()
             return
         },
     }
@@ -302,6 +354,7 @@ fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: 
         if checked.failed {
             out.failures += 1
             out.notes.push("{rel}: chunk {show(pos)}: {checked.why}")
+            out.bytes_after += bytes.len()
             return
         }
         checks[i] = checked
@@ -322,25 +375,31 @@ fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: 
             pending.push("{rel}: chunk {show(pos)}: dropped: {checked.why}")
             continue
         }
+        var warn = checked.warn.copy()
         if checked.wrong {
             var duplicate = false
+            var other_data = List<u8>()
             if let claimed = checked.said {
                 if (claimed.x >> 5) == rx and (claimed.z >> 5) == rz {
                     let index = usize.wrap((claimed.x - rx * 32) + (claimed.z - rz * 32) * 32)
                     let other = checks[index].copy()
                     if other.present and other.readable and not other.wrong {
                         duplicate = true
+                        other_data = other.data
                     }
                 }
             }
             if duplicate {
-                dropped += 1
-                pending.push("{rel}: chunk {show(pos)}: dropped: {checked.warn} and that chunk is in this file")
-                continue
+                if checked.data == other_data {
+                    dropped += 1
+                    pending.push("{rel}: chunk {show(pos)}: dropped: {checked.warn} and that chunk is in this file")
+                    continue
+                }
+                warn = "{checked.warn} and that chunk is in this file with other data"
             }
         }
-        if not checked.warn.is_empty() {
-            pending.push("{rel}: chunk {show(pos)}: kept with warning: {checked.warn}")
+        if not warn.is_empty() {
+            pending.push("{rel}: chunk {show(pos)}: kept with warning: {warn}")
         }
         if checked.external {
             kept_external.insert("c.{pos.x}.{pos.z}.mcc")
@@ -383,6 +442,7 @@ fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: 
             err(e) => {
                 out.failures += 1
                 out.notes.push("{rel}: can't read stale external file {name}: {e}")
+                out.bytes_after += bytes.len()
                 return
             },
         }
@@ -484,9 +544,9 @@ fn backup_file(world: String, file: String, rel: String, stale: List<String>, ou
             candidate = path.join(root.copy(), "{stamp}-{n}")
             n += 1
         }
-        if let err(e) = make_dir_all(candidate.copy()) {
+        if let why = make_dirs_synced(candidate.copy()) {
             out.failures += 1
-            out.notes.push("{rel}: can't make a backup folder: {e}")
+            out.notes.push("{rel}: can't make a backup folder: {why}")
             return false
         }
         out.backup = candidate.copy()
@@ -513,29 +573,85 @@ fn backup_file(world: String, file: String, rel: String, stale: List<String>, ou
 
 fn backup_copy(from: String, to: String) -> String? {
     let parent = path.parent_dir(to.copy()) ?? String(".")
-    if let err(e) = make_dir_all(parent.copy()) {
-        return some("{e}")
+    if let why = make_dirs_synced(parent.copy()) {
+        return some(why)
     }
     if let err(e) = copy(from.copy(), to.copy()) {
+        return some("{e}")
+    }
+    if let why = sync_file(to.copy()) {
+        return some(why)
+    }
+    if not sync_dir(parent.copy()) {
+        return some("{parent} may not be on the disk")
+    }
+    return none
+}
+
+// Makes `target` and its missing parents, syncing each new folder before it returns.
+fn make_dirs_synced(target: String) -> String? {
+    var missing = List<String>()
+    var at = target.copy()
+    while not exists(at.copy()) {
+        missing.push(at.copy())
+        let up = path.parent_dir(at.copy()) else break
+        if up == at {
+            break
+        }
+        at = up
+    }
+    if let err(e) = make_dir_all(target.copy()) {
+        return some("{e}")
+    }
+    for dir in missing {
+        if not sync_dir(dir.copy()) {
+            return some("{dir} may not be on the disk")
+        }
+    }
+    return none
+}
+
+// Syncs the file at `file_path` to the disk, as `server.moments` does.
+fn sync_file(file_path: String) -> String? {
+    let file = if os() == "windows" {
+        match open(file_path.copy()) {
+            ok(f) => f,
+            err(FsError.Denied) => return none,
+            err(e) => return some("{e}"),
+        }
+    } else {
+        match open_read(file_path.copy()) {
+            ok(f) => f,
+            err(e) => return some("{e}"),
+        }
+    }
+    if let err(e) = file.sync() {
+        match file.close() {
+            ok => {},
+            err(_) => {},
+        }
+        return some("{e}")
+    }
+    if let err(e) = file.close() {
         return some("{e}")
     }
     return none
 }
 
 fn empty_entry() -> EntryCheck {
-    return EntryCheck { present: false, readable: false, failed: false, external: false, wrong: false, why: String(), warn: String(), said: none, raw: List<u8>() }
+    return EntryCheck { present: false, readable: false, failed: false, external: false, wrong: false, why: String(), warn: String(), said: none, raw: List<u8>(), data: List<u8>() }
 }
 
 fn bad_entry(why: String) -> EntryCheck {
-    return EntryCheck { present: true, readable: false, failed: false, external: false, wrong: false, why: why.copy(), warn: String(), said: none, raw: List<u8>() }
+    return EntryCheck { present: true, readable: false, failed: false, external: false, wrong: false, why: why.copy(), warn: String(), said: none, raw: List<u8>(), data: List<u8>() }
 }
 
 fn failed_entry(why: String) -> EntryCheck {
-    return EntryCheck { present: true, readable: false, failed: true, external: false, wrong: false, why: why.copy(), warn: String(), said: none, raw: List<u8>() }
+    return EntryCheck { present: true, readable: false, failed: true, external: false, wrong: false, why: why.copy(), warn: String(), said: none, raw: List<u8>(), data: List<u8>() }
 }
 
 fn good_entry(external: bool, raw: List<u8>, verdict: Verdict) -> EntryCheck {
-    return EntryCheck { present: true, readable: true, failed: false, external: external, wrong: verdict.wrong, why: String(), warn: verdict.warn.copy(), said: verdict.said, raw: raw.copy() }
+    return EntryCheck { present: true, readable: true, failed: false, external: external, wrong: verdict.wrong, why: String(), warn: verdict.warn.copy(), said: verdict.said, raw: raw.copy(), data: verdict.data.copy() }
 }
 
 // Checks the chunk at `index` of `bytes`: its header place, its stream, its NBT and the position
@@ -609,26 +725,27 @@ fn check_entry(bytes: List<u8>, index: usize, pos: ChunkPos, kind: RegionKind, f
 }
 
 fn ready() -> Verdict {
-    return Verdict { drop: false, wrong: false, why: String(), warn: String(), said: none }
+    return Verdict { drop: false, wrong: false, why: String(), warn: String(), said: none, data: [] }
 }
 
 fn drop_verdict(why: String) -> Verdict {
-    return Verdict { drop: true, wrong: false, why: why.copy(), warn: String(), said: none }
+    return Verdict { drop: true, wrong: false, why: why.copy(), warn: String(), said: none, data: [] }
 }
 
 fn warned(warn: String) -> Verdict {
-    return Verdict { drop: false, wrong: false, why: String(), warn: warn.copy(), said: none }
+    return Verdict { drop: false, wrong: false, why: String(), warn: warn.copy(), said: none, data: [] }
 }
 
 fn wrong_at(where: ChunkPos) -> Verdict {
-    return Verdict { drop: false, wrong: true, why: String(), warn: "it says it's [{where.x}, {where.z}]", said: some(where) }
+    return Verdict { drop: false, wrong: true, why: String(), warn: "it says it's [{where.x}, {where.z}]", said: some(where), data: [] }
 }
 
 // Why the stored chunk at `pos` isn't a readable chunk of `kind`, or a warning to keep it with.
 fn chunk_problem(pos: ChunkPos, stored: Stored, kind: RegionKind) -> Verdict {
     var logs = List<Entry>()
-    let root = match unpack_root(pos, stored, mut logs) {
-        ok(r) => r,
+    let u = match unpack_cut(pos, stored.copy(), mut logs) {
+        ok(some(u)) => u,
+        ok(none) => return drop_verdict(String("isn't a readable chunk")),
         err(e) => {
             if e.too_large() {
                 return warned("too large to read: {e.message}")
@@ -639,12 +756,20 @@ fn chunk_problem(pos: ChunkPos, stored: Stored, kind: RegionKind) -> Verdict {
     if not logs.is_empty() {
         return drop_verdict(logs[0].message.copy())
     }
-    let tag = root else return drop_verdict(String("isn't a readable chunk"))
+    let tag = match read_root_cut(u.bytes.copy(), u.cut) {
+        ok(t) => t,
+        err(e) => {
+            if e.too_large() {
+                return warned("too large to read: {e.message}")
+            }
+            return drop_verdict("{e.exception}: {e.message}")
+        },
+    }
     let m = match tag {
         Tag.Compound(m) => m,
         _ => return drop_verdict(String("isn't a compound")),
     }
-    return match kind {
+    let verdict = match kind {
         RegionKind.Blocks => {
             match chunk_position(m.copy()) {
                 none => warned(String("has no xPos and zPos")),
@@ -659,24 +784,25 @@ fn chunk_problem(pos: ChunkPos, stored: Stored, kind: RegionKind) -> Verdict {
         },
         RegionKind.Entities => {
             if not m.contains("Position") {
-                return warned(String("has no Position"))
-            }
-            let said = m["Position"].int_stream()
-            match said {
-                some(a) => {
-                    if a.len() != 2 {
-                        warned("its Position has {a.len()} ints")
-                    } else if a[0] != pos.x or a[1] != pos.z {
-                        wrong_at(ChunkPos { x: a[0], z: a[1] })
-                    } else {
-                        ready()
-                    }
-                },
-                none => warned(String("its Position isn't readable")),
+                warned(String("has no Position"))
+            } else {
+                match m["Position"].int_stream() {
+                    some(a) => {
+                        if a.len() != 2 {
+                            warned("its Position has {a.len()} ints")
+                        } else if a[0] != pos.x or a[1] != pos.z {
+                            wrong_at(ChunkPos { x: a[0], z: a[1] })
+                        } else {
+                            ready()
+                        }
+                    },
+                    none => warned(String("its Position isn't readable")),
+                }
             }
         },
         RegionKind.Poi => ready(),
     }
+    return Verdict { drop: verdict.drop, wrong: verdict.wrong, why: verdict.why, warn: verdict.warn, said: verdict.said, data: u.bytes }
 }
 
 // The position a block chunk says it has, at the root or inside `Level` for chunks from before
@@ -724,6 +850,9 @@ fn region_coords_of(file: String) -> (i32, i32)? {
     }
     let x = i32.parse(parts[1].copy()) else return none
     let z = i32.parse(parts[2].copy()) else return none
+    if name != "r.{x}.{z}.mca" {
+        return none
+    }
     return some((x, z))
 }
 

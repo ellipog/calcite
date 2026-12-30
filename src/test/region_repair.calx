@@ -17,7 +17,7 @@ import std.path
 import storage.check.{check_world}
 import storage.pin.{pin_first}
 import storage.region.{Compression, RegionFile}
-import storage.region_repair.{RepairReport, repair_world}
+import storage.region_repair.{RepairReport, repair_world, repair_world_with}
 import storage.regions.{RegionStorage, encode_tag}
 import storage.world.{gzipped}
 import world.pos.{ChunkPos}
@@ -511,6 +511,93 @@ fn entities_and_bad_names(dir: String) {
     check_bool(kept_wrong.to_snbt() == entity_root(wrong, 2).to_snbt(), true, "wrong entity content kept")
 }
 
+fn zero_padded_name(dir: String) {
+    let w = "{dir}/zero-padded"
+    put_level(w.copy())
+    let folder = "{w}/dimensions/minecraft/overworld/region"
+    make_dir_all(folder.copy())!
+    let pos = ChunkPos { x: 7, z: 6 }
+    var longs: List<i64> = []
+    var x: i64 = 1
+    for _ in 0..140000 {
+        x = x * 6364136223846793005 + 1442695040888963407
+        longs.push(x)
+    }
+    let root = compound([("xPos", Tag.Int(7)), ("zPos", Tag.Int(6)), ("noise", Tag.LongArray(longs.copy()))])
+    let encoded = encode_tag(root.copy(), Compression.Deflate)
+    check_bool(encoded.len() >= 256 * 4096, true, "zero padded chunk is oversized: {encoded.len()}")
+    var lines: List<Entry> = []
+    var storage = RegionStorage.new(folder.copy(), true)
+    storage.write([(pos, some(encoded))], 2, mut lines)!
+    storage.close()!
+    let sidecar = "{folder}/c.7.6.mcc"
+    let sidecar_before = read(sidecar.copy())!
+    write_file("{folder}/r.00.0.mca", [1u8, 2u8, 3u8])
+
+    let rep = repair_world(w.copy())
+    check_i(i64.wrap(rep.files), 2, "zero padded files")
+    check_i(i64.wrap(rep.failures), 1, "zero padded failures")
+    check_i(i64.wrap(rep.chunks_kept), 1, "zero padded kept")
+    let notes = rep.lines()
+    assert(notes.any(|l| l.contains("r.00.0.mca: isn't named r.X.Z.mca")), "{notes}")
+    check_bool(exists(sidecar.copy()), true, "zero padded sidecar kept")
+    check_bool(read(sidecar.copy())! == sidecar_before, true, "zero padded sidecar unchanged")
+    let got = read_chunk(folder.copy(), pos, "zero padded chunk")
+    check_bool(got.to_snbt() == root.to_snbt(), true, "zero padded chunk content")
+}
+
+fn unreadable_stale(dir: String) {
+    if os() == "windows" {
+        return
+    }
+    let w = "{dir}/stale-denied"
+    put_level(w.copy())
+    let folder = "{w}/dimensions/minecraft/overworld/region"
+    make_dir_all(folder.copy())!
+    let p = ChunkPos { x: 0, z: 0 }
+    var bytes = raw_region(2)
+    put_at(mut bytes, 2 * 4096, encode_tag(block_root(p, 1), Compression.Deflate))
+    set_entry(mut bytes, 0, 2, 1)
+    let file = "{folder}/r.0.0.mca"
+    write_file(file.copy(), bytes.copy())
+    let stale = "{folder}/c.7.6.mcc"
+    write(stale.copy(), [7u8])!
+    set_mode(stale.copy(), 0o000)!
+    let rep = repair_world(w.copy())
+    set_mode(stale.copy(), 0o644)!
+    check_i(i64.wrap(rep.failures), 1, "unreadable stale failures")
+    check_bool(rep.ok(), false, "unreadable stale not ok")
+    check_i(i64.wrap(rep.bytes_after), i64.wrap(rep.bytes_before), "unreadable stale bytes after")
+    assert(has_note(rep, "can't read stale external file c.7.6.mcc"), "{rep.lines()}")
+    check_bool(read(file.copy())! == bytes, true, "unreadable stale region untouched")
+    check_bool(read(stale.copy())! == [7u8], true, "unreadable stale sidecar kept")
+}
+
+fn backup_failure(dir: String) {
+    let w = "{dir}/backup-fails"
+    put_level(w.copy())
+    let folder = "{w}/dimensions/minecraft/overworld/region"
+    make_dir_all(folder.copy())!
+    let p = ChunkPos { x: 0, z: 0 }
+    var bytes = raw_region(3)
+    put_at(mut bytes, 2 * 4096, encode_tag(block_root(p, 1), Compression.Deflate))
+    set_entry(mut bytes, 0, 2, 1)
+    set_entry(mut bytes, 1, 1, 1)
+    let file = "{folder}/r.0.0.mca"
+    write_file(file.copy(), bytes.copy())
+    let stale = "{folder}/c.7.6.mcc"
+    write(stale.copy(), [9u8])!
+    write_file("{w}/repair-backups", [1u8])
+    let rep = repair_world(w.copy())
+    check_i(i64.wrap(rep.failures), 1, "backup failure failures")
+    check_i(i64.wrap(rep.repaired), 0, "backup failure repaired")
+    check_i(i64.wrap(rep.sidecars_removed), 0, "backup failure sidecars")
+    check_i(i64.wrap(rep.bytes_after), i64.wrap(rep.bytes_before), "backup failure bytes after")
+    assert(has_note(rep, "can't make a backup folder"), "{rep.lines()}")
+    check_bool(read(file.copy())! == bytes, true, "backup failure region untouched")
+    check_bool(read(stale.copy())! == [9u8], true, "backup failure stale kept")
+}
+
 fn level_chunk(dir: String) {
     let w = "{dir}/level"
     put_level(w.copy())
@@ -551,34 +638,45 @@ fn wrong_positions(dir: String) {
     let p1 = ChunkPos { x: 1, z: 0 }
     let p2 = ChunkPos { x: 2, z: 0 }
     let p3 = ChunkPos { x: 3, z: 0 }
+    let p4 = ChunkPos { x: 4, z: 0 }
     let far = ChunkPos { x: 10, z: 10 }
 
-    var blocks = raw_region(3)
+    // Index 1 claims p0 with different data and is kept with a warning. Index 2 belongs to another
+    // region. Index 3 claims p0 with the same data and is dropped.
+    var blocks = raw_region(4)
     let b0 = encode_tag(block_root(p0, 1), Compression.Deflate)
     let b1 = encode_tag(block_root(p0, 2), Compression.Deflate)
     let b2 = encode_tag(block_root(far, 3), Compression.Deflate)
+    let b3 = encode_tag(block_root(p0, 1), Compression.Deflate)
     put_at(mut blocks, 2 * 4096, b0)
     put_at(mut blocks, 3 * 4096, b1)
     put_at(mut blocks, 4 * 4096, b2)
+    put_at(mut blocks, 5 * 4096, b3)
     set_entry(mut blocks, 0, 2, 1)
     set_entry(mut blocks, 1, 3, 1)
     set_entry(mut blocks, 2, 4, 1)
+    set_entry(mut blocks, 3, 5, 1)
     let blocks_before = blocks.copy()
     write_file("{region}/r.0.0.mca", blocks)
 
-    var ents = raw_region(4)
+    // Index 3 claims p0 with different data and is kept with a warning. Index 4 claims p0 with
+    // the same data and is dropped.
+    var ents = raw_region(5)
     let e0 = encode_tag(entity_root(p0, 1), Compression.Deflate)
     let e1 = encode_tag(entity_root(ChunkPos { x: 5, z: 5 }, 2), Compression.Deflate)
     let e2 = encode_tag(compound([("n", Tag.Int(3)), ("Entities", Tag.List([]))]), Compression.Deflate)
     let e3 = encode_tag(entity_root(p0, 4), Compression.Deflate)
+    let e4 = encode_tag(entity_root(p0, 1), Compression.Deflate)
     put_at(mut ents, 2 * 4096, e0)
     put_at(mut ents, 3 * 4096, e1)
     put_at(mut ents, 4 * 4096, e2)
     put_at(mut ents, 5 * 4096, e3)
+    put_at(mut ents, 6 * 4096, e4)
     set_entry(mut ents, 0, 2, 1)
     set_entry(mut ents, 1, 3, 1)
     set_entry(mut ents, 2, 4, 1)
     set_entry(mut ents, 3, 5, 1)
+    set_entry(mut ents, 4, 6, 1)
     let ents_before = ents.copy()
     write_file("{entities}/r.0.0.mca", ents)
 
@@ -586,31 +684,35 @@ fn wrong_positions(dir: String) {
     check_i(i64.wrap(rep.files), 2, "wrong files")
     check_i(i64.wrap(rep.repaired), 2, "wrong repaired")
     check_i(i64.wrap(rep.compacted), 0, "wrong compacted")
-    check_i(i64.wrap(rep.chunks_kept), 5, "wrong kept")
+    check_i(i64.wrap(rep.chunks_kept), 7, "wrong kept")
     check_i(i64.wrap(rep.chunks_dropped), 2, "wrong dropped")
     check_i(i64.wrap(rep.failures), 0, "wrong failures")
     let notes = rep.lines()
-    assert(notes.any(|l| l.contains("chunk [1, 0]: dropped: it says it's [0, 0] and that chunk is in this file")), "{notes}")
+    assert(notes.any(|l| l.contains("chunk [1, 0]: kept with warning: it says it's [0, 0] and that chunk is in this file with other data")), "{notes}")
     assert(notes.any(|l| l.contains("chunk [2, 0]: kept with warning: it says it's [10, 10]")), "{notes}")
+    assert(notes.any(|l| l.contains("chunk [3, 0]: dropped: it says it's [0, 0] and that chunk is in this file")), "{notes}")
     assert(notes.any(|l| l.contains("chunk [1, 0]: kept with warning: it says it's [5, 5]")), "{notes}")
     assert(notes.any(|l| l.contains("chunk [2, 0]: kept with warning: has no Position")), "{notes}")
-    assert(notes.any(|l| l.contains("chunk [3, 0]: dropped: it says it's [0, 0] and that chunk is in this file")), "{notes}")
+    assert(notes.any(|l| l.contains("chunk [3, 0]: kept with warning: it says it's [0, 0] and that chunk is in this file with other data")), "{notes}")
+    assert(notes.any(|l| l.contains("chunk [4, 0]: dropped: it says it's [0, 0] and that chunk is in this file")), "{notes}")
     check_bool(not rep.backup.is_empty(), true, "wrong backup")
     check_bool(read("{rep.backup}/dimensions/minecraft/overworld/region/r.0.0.mca")! == blocks_before, true, "wrong block backup")
     check_bool(read("{rep.backup}/dimensions/minecraft/overworld/entities/r.0.0.mca")! == ents_before, true, "wrong entity backup")
 
     check_chunk_n(region.copy(), p0, 1, "wrong block p0")
+    check_bool(read_chunk(region.copy(), p1, "wrong block p1 kept").to_snbt() == block_root(p0, 2).to_snbt(), true, "wrong block p1 content kept")
     check_bool(read_chunk(region.copy(), p2, "wrong block p2 kept").to_snbt() == block_root(far, 3).to_snbt(), true, "wrong block p2 content kept")
     var rlines: List<Entry> = []
     var rf = RegionFile.open("{region}/r.0.0.mca", region.copy(), mut rlines)!
-    check_bool(rf.does_chunk_exist(p1), false, "duplicate block dropped")
+    check_bool(rf.does_chunk_exist(p3), false, "identical duplicate block dropped")
     rf.close()!
     check_bool(read_chunk(entities.copy(), p0, "wrong entity p0").to_snbt() == entity_root(p0, 1).to_snbt(), true, "entity p0 content")
     check_bool(read_chunk(entities.copy(), p1, "wrong entity p1").to_snbt() == entity_root(ChunkPos { x: 5, z: 5 }, 2).to_snbt(), true, "entity p1 content kept")
     check_bool(read_chunk(entities.copy(), p2, "wrong entity p2").to_snbt() == compound([("n", Tag.Int(3)), ("Entities", Tag.List([]))]).to_snbt(), true, "entity p2 content kept")
+    check_bool(read_chunk(entities.copy(), p3, "wrong entity p3 kept").to_snbt() == entity_root(p0, 4).to_snbt(), true, "entity p3 content kept")
     var elines: List<Entry> = []
     var ef = RegionFile.open("{entities}/r.0.0.mca", entities.copy(), mut elines)!
-    check_bool(ef.does_chunk_exist(p3), false, "duplicate entity dropped")
+    check_bool(ef.does_chunk_exist(p4), false, "identical duplicate entity dropped")
     ef.close()!
 }
 
@@ -683,6 +785,7 @@ fn unreadable_sidecar(dir: String) {
     check_i(i64.wrap(rep.chunks_dropped), 0, "unreadable dropped")
     check_i(i64.wrap(rep.sidecars_removed), 0, "unreadable stale removed")
     check_bool(rep.backup.is_empty(), true, "unreadable no backup")
+    check_i(i64.wrap(rep.bytes_after), i64.wrap(rep.bytes_before), "unreadable bytes after")
     let notes = rep.lines()
     assert(notes.any(|l| l.contains("c.7.96.mcc") and l.contains("can't be read")), "{notes}")
     check_bool(read(file.copy())! == region_before, true, "unreadable region untouched")
@@ -792,15 +895,29 @@ fn folder_checks(dir: String) {
     check_i(i64.wrap(rep1.failures), 0, "old level failures")
     check_chunk_n(folder1.copy(), p, 1, "old level chunk")
 
-    // `storage/` is skipped.
+    // Top-level `storage/` and Anvil's folder under a dimension are skipped. A dimension whose
+    // path has `storage` in it is a real dimension and is repaired.
     let w2 = "{dir}/storage-skip"
     put_level(w2.copy())
-    let stored = "{w2}/storage/anvil/dimensions/minecraft/overworld/region/r.0.0.mca"
+    let top = "{w2}/storage/anvil/region/r.0.0.mca"
+    write_file(top.copy(), [1u8, 2u8, 3u8])
+    let stored = "{w2}/dimensions/minecraft/overworld/storage/anvil/region/r.0.0.mca"
     write_file(stored.copy(), [1u8, 2u8, 3u8])
+    let real_folder = "{w2}/dimensions/mypack/storage/region"
+    var real = raw_region(2)
+    let rp = ChunkPos { x: 0, z: 0 }
+    put_at(mut real, 3 * 4096, encode_tag(block_root(rp, 1), Compression.Deflate))
+    set_entry(mut real, 0, 3, 1)
+    write_file("{real_folder}/r.0.0.mca", real)
     let rep2 = repair_world(w2.copy())
-    check_i(i64.wrap(rep2.files), 0, "storage skip files")
+    check_i(i64.wrap(rep2.files), 1, "storage skip files")
+    check_i(i64.wrap(rep2.compacted), 1, "storage skip compacted")
+    check_i(i64.wrap(rep2.chunks_kept), 1, "storage skip kept")
     check_i(i64.wrap(rep2.failures), 0, "storage skip failures")
-    check_bool(read(stored.copy())! == [1u8, 2u8, 3u8], true, "storage file untouched")
+    check_bool(read(top.copy())! == [1u8, 2u8, 3u8], true, "top storage file untouched")
+    check_bool(read(stored.copy())! == [1u8, 2u8, 3u8], true, "dimension storage file untouched")
+    check_i(i64.wrap(read("{real_folder}/r.0.0.mca")!.len()), 12288, "real dimension compacted")
+    check_chunk_n(real_folder.copy(), rp, 1, "real dimension chunk")
 }
 
 fn lock_and_pin(dir: String) {
@@ -819,7 +936,8 @@ fn lock_and_pin(dir: String) {
     check_i(i64.wrap(rep.files), 0, "locked files")
     check_i(i64.wrap(rep.failures), 1, "locked failures")
     check_bool(rep.ok(), false, "locked not ok")
-    assert(has_note(rep, "session.lock") and has_note(rep, "already locked"), "{rep.lines()}")
+    assert(has_note(rep, "A server has this world open. Stop it first."), "{rep.lines()}")
+    assert(not has_note(rep, "Exception"), "{rep.lines()}")
     check_bool(read("{folder}/r.0.0.mca")! == bytes, true, "locked region untouched")
     held.release()!
 
@@ -839,6 +957,30 @@ fn lock_and_pin(dir: String) {
     check_i(i64.wrap(rep_pin.failures), 1, "pin failures")
     check_bool(rep_pin.ok(), false, "pin not ok")
     assert(has_note(rep_pin, "kept by storage plugin") and has_note(rep_pin, "lode-store"), "{rep_pin.lines()}")
+
+    // A plugin record written while the lock is held is seen by the check after the lock.
+    let late = "{dir}/late-pin"
+    put_level(late.copy())
+    let late_folder = "{late}/dimensions/minecraft/overworld/region"
+    make_dir_all(late_folder.copy())!
+    let lp = ChunkPos { x: 0, z: 0 }
+    var late_bytes = raw_region(1)
+    put_at(mut late_bytes, 2 * 4096, encode_tag(block_root(lp, 1), Compression.Deflate))
+    set_entry(mut late_bytes, 0, 2, 1)
+    let late_file = "{late_folder}/r.0.0.mca"
+    write_file(late_file.copy(), late_bytes.copy())
+    let rep_late = repair_world_with(late.copy(), || {
+        match pin_first(late.copy(), String("lode-store"), 1) {
+            ok(_) => {},
+            err(_) => panic("could not write the pin record during repair"),
+        }
+    })
+    check_i(i64.wrap(rep_late.files), 0, "late pin files")
+    check_i(i64.wrap(rep_late.failures), 1, "late pin failures")
+    assert(has_note(rep_late, "kept by storage plugin") and has_note(rep_late, "lode-store"), "{rep_late.lines()}")
+    check_bool(read(late_file.copy())! == late_bytes, true, "late pin region untouched")
+    let unlocked = try_lock("{late}/session.lock", [])!!
+    unlocked.release()!
 }
 
 fn links_and_mode(dir: String) {
@@ -906,9 +1048,12 @@ pub fn main() {
     truncated_files(dir.copy())
     entities_and_bad_names(dir.copy())
     level_chunk(dir.copy())
+    zero_padded_name(dir.copy())
     wrong_positions(dir.copy())
     too_large_chunk(dir.copy())
     unreadable_sidecar(dir.copy())
+    unreadable_stale(dir.copy())
+    backup_failure(dir.copy())
     large_inline_chunk(dir.copy())
     failed_rewrite(dir.copy())
     folder_checks(dir.copy())
