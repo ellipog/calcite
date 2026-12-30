@@ -568,3 +568,40 @@ int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | Um jogador, uma criatura viva ou um suporte de armaduras. |
 
 Resultado: `bytes`. Um composto NBT sem nome de até 1 MiB. Fica vazio se nenhum item estiver em uso ou se não houver uma pilha utilizável. Caso contrário, contém `hand` (Int, 0 para a mão principal ou 1 para a secundária), `item` (Compound), `duration` e `remaining` (Int) e, às vezes, `block_delay` (Int, só para jogadores). Os tempos são ticks com sinal. `remaining` pode ser negativo.
+
+## entity_display_update
+
+Altera as configurações de uma entidade de exibição existente sem recarregar o conteúdo. A interpolação só reinicia quando o atraso inicial é informado explicitamente. Sem ele, mudar a transformação, a orientação, o brilho, os ajustes de sombra ou a duração da interpolação faz uma animação em andamento dar um salto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 571 | 1.166 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, nesta região. |
+| `nbt` | `bytes` | As configurações em um composto NBT. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## entity_display_delay
+
+Lê o atraso inicial registrado pela entidade de exibição.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 572 | 1.166 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, nesta região. |
+
+Resultado: `i32`. O atraso em ticks, com sinal.

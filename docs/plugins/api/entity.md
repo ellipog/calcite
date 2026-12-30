@@ -568,3 +568,40 @@ int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | A player, living mob or armor stand. |
 
 Result: `bytes`. An unnamed NBT compound, at most 1 MiB. Empty when idle or without a usable stack. Otherwise it holds `hand` (Int, 0 main or 1 off), `item` (Compound), `duration` and `remaining` (Int), and optionally `block_delay` (Int, players only). Times are signed ticks. `remaining` can be negative.
+
+## entity_display_update
+
+Change settings on an existing display without reloading its content. Only an explicit start delay restarts interpolation. Without one, changing the transformation, billboard, brightness, shadow settings or interpolation duration makes a running animation jump.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 571 | 1.166 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+| `nbt` | `bytes` | The settings as an NBT compound. |
+
+Returns 0 on success.
+
+## entity_display_delay
+
+Read the start delay tracked by a display.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 572 | 1.166 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, in this region. |
+
+Result: `i32`. The signed delay in ticks.

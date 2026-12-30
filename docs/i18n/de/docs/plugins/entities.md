@@ -293,6 +293,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 Das letzte Argument von `DisplayEdit.apply` legt die Startverzögerung der Interpolation in Ticks neu fest. Der Server sendet sie an die Betrachter und speichert sie nicht. `teleport_duration` nimmt 0 bis 59 Ticks an. `Brightness` setzt Blocklicht und Himmelslicht auf jeweils 0 bis 15. `clear_brightness` entfernt die Vorgabe, dann gilt wieder das Licht der Welt. Der Editor lehnt negative Maße und Dauern, nicht endliche Transformationen und Drehquaternionen der Länge null ab.
 
+`DisplayEdit.update` stellt die Einstellungen für eine vorhandene Anzeigeentität über `entity_display_update` in die Warteschlange, ohne den Inhalt neu zu laden. Dafür brauchst du `world_write`. Das Beispiel gibt die bisherige Startverzögerung zurück und ersetzt die Transformation durch eine gleichmäßige Skalierung um den Faktor 2.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+Gib mindestens eine Einstellung an. Lass `text`, `block`, `style` und `item_display` weg. Für `matrix` übergibst du 16 `f32`-Werte zeilenweise und lässt `transformation` weg. Mit `clear_brightness` gilt wieder das Licht der Welt. Setze `glow_color_override` auf `some(-1)`, um die vorgegebene Leuchtfarbe zu entfernen.
+
+`interpolation_delay` liest über `entity_display_delay` die aktuelle Startverzögerung auf dem Server in Ticks mit Vorzeichen. Wie viel Zeit auf dem Client verbleibt, lässt sich daraus nicht ablesen. Ohne `start_interpolation` behält der Client den Startzeitpunkt. Änderungen an `width`, `height`, `view_range`, `glow_color_override` und `teleport_duration` stören eine laufende Animation dann nicht. Änderungen an der Transformation, an `billboard`, `brightness`, den Schatteneinstellungen oder `interpolation_duration` lassen sie springen. Um diese Werte mittendrin zu ändern, übergib `some(0)` als Verzögerung und setze `interpolation_duration` auf die verbleibenden Ticks. `DisplayEdit.update` funktioniert auch mit einer Anzeigeentität, die derselbe Aufruf erzeugt hat oder die ein Handler für `entity_spawn` erhält. Jede ausdrücklich gesetzte Verzögerung startet sie neu, selbst bei einer erneuten Null. Warte nach dem Setzen von `teleport_duration` eine Aktualisierung der Entitätsverfolgung ab, bevor du die Anzeigeentität bewegst.
+
+`entity_display_update` erwartet ein namenloses NBT-Compound mit höchstens 4096 Bytes. Verwende die Feldnamen der gespeicherten Daten und bei Bedarf das zusätzliche Int-Feld `start_interpolation`. `interpolation_duration`, `teleport_duration` und `glow_color_override` sind Int-Werte. `billboard` ist ein String. `view_range`, `shadow_radius`, `shadow_strength`, `width` und `height` sind endliche, nicht negative Float-Werte. Übergib für `brightness` ein Compound mit den Int-Feldern `block` und `sky` oder zum Zurücksetzen den Byte-Wert `0b`. `transformation` nimmt eine Liste mit 16 zeilenweise angeordneten Float-Werten oder ein Compound mit vier Float-Listen an. `translation` und `scale` haben je 3 Einträge, `left_rotation` und `right_rotation` je 4.
+
 Verwende `DisplayEdit.spawn` mit `DisplayKind.Item(some(stack))` für ein `ItemEdit`. Später lässt sich `item_display` ändern, während der Stapel erhalten bleibt. Das Zusammenführen von Gegenstandskomponenten kann einen Stapel nicht zuverlässig ersetzen. Für eine Blockanzeige gib ein aufgelöstes `BlockData` an.
 
 ## Anweisungen an Mobs {#mob-orders}

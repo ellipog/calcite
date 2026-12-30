@@ -568,3 +568,40 @@ int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | En spelare, en levande mobb eller ett rustningsställ. |
 
 Resultat: `bytes`. En namnlös NBT-tagg av typen Compound på högst 1 MiB. Den är tom om inget föremål används eller om det saknas en användbar stack. Annars innehåller den `hand` (Int, 0 för huvudhanden eller 1 för den andra handen), `item` (Compound), `duration` och `remaining` (Int) samt ibland `block_delay` (Int, endast för spelare). Tiderna är antal tick med tecken. `remaining` kan vara negativt.
+
+## entity_display_update
+
+Ändra inställningarna för en befintlig visningsentitet utan att läsa in innehållet igen. Interpoleringen startar bara om när du uttryckligen anger startfördröjningen. Utan den hoppar en pågående animation när du ändrar transformationen, billboard, ljusstyrkan, skugginställningarna eller interpoleringens längd.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 571 | 1.166 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+| `nbt` | `bytes` | Inställningarna i en sammansatt NBT-tagg. |
+
+Returnerar 0 vid framgång.
+
+## entity_display_delay
+
+Läs den startfördröjning som är registrerad för visningsentiteten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 572 | 1.166 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+
+Resultat: `i32`. Fördröjningen i tick, med tecken.

@@ -568,3 +568,40 @@ int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, ein lebender Mob oder ein Rüstungsständer. |
 
 Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit höchstens 1 MiB. Es ist leer, wenn gerade kein Gegenstand benutzt wird oder kein nutzbarer Stapel vorliegt. Sonst enthält es `hand` (Int, 0 für die Haupthand oder 1 für die Nebenhand), `item` (Compound), `duration` und `remaining` (Int) sowie optional `block_delay` (Int, nur bei Spielern). Alle Zeiten sind Tickzahlen mit Vorzeichen. `remaining` kann negativ sein.
+
+## entity_display_update
+
+Ändert die Einstellungen einer vorhandenen Anzeigeentität, ohne ihren Inhalt neu zu laden. Die Interpolation startet nur dann neu, wenn du die Startverzögerung ausdrücklich angibst. Ohne sie springt eine laufende Animation, wenn du die Transformation, die Ausrichtung, die Helligkeit, die Schatteneinstellungen oder die Dauer der Interpolation änderst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 571 | 1.166 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region. |
+| `nbt` | `bytes` | Die Einstellungen als NBT-Compound. |
+
+Gibt bei Erfolg 0 zurück.
+
+## entity_display_delay
+
+Liest die aktuelle Startverzögerung der Anzeigeentität.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 572 | 1.166 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region. |
+
+Ergebnis: `i32`. Die Verzögerung in Ticks mit Vorzeichen.

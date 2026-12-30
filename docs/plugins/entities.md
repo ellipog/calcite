@@ -293,6 +293,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 The last argument of `DisplayEdit.apply` starts interpolation with a fresh delay in ticks. The server sends this delay to viewers and leaves it out of the save. `teleport_duration` takes 0 to 59 ticks. `Brightness` sets block and sky light from 0 to 15 each. `clear_brightness` removes the override, so the world lights the display again. The editor rejects negative dimensions and durations, nonfinite transforms and zero-length rotation quaternions.
 
+`DisplayEdit.update` uses `entity_display_update` to queue settings for one existing display without reloading its content. It requires `world_write`. This example returns the previous start delay and replaces the transform with a uniform scale of 2.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+Supply at least one setting. Leave out `text`, `block`, `style` and `item_display`. For `matrix`, pass 16 `f32` values in row-major order and omit `transformation`. Use `clear_brightness` to restore world lighting and set `glow_color_override` to `some(-1)` to clear the color.
+
+`interpolation_delay` calls `entity_display_delay` to read the signed start delay the server tracks in ticks. The client’s remaining time is unknown. Without `start_interpolation` the client keeps its start time. Changes to `width`, `height`, `view_range`, `glow_color_override` and `teleport_duration` then leave a running animation alone. Changes to the transformation, `billboard`, `brightness`, the shadow settings or `interpolation_duration` make it jump. To change those part way through, pass `some(0)` as the delay and set `interpolation_duration` to the ticks that are left. `DisplayEdit.update` also takes a display the same call spawned, or one an `entity_spawn` handler is told about. Any explicit delay restarts it, even another zero. Allow one tracking update between setting `teleport_duration` and moving the display.
+
+`entity_display_update` takes an unnamed NBT compound up to 4096 bytes. Use the saved field names plus the optional int `start_interpolation`. `interpolation_duration`, `teleport_duration` and `glow_color_override` are ints. `billboard` is a string. `view_range`, `shadow_radius`, `shadow_strength`, `width` and `height` are finite, nonnegative floats. For `brightness`, send a compound with ints `block` and `sky` or the byte `0b` to clear it. `transformation` takes a list of 16 floats in row-major order or a compound with four float lists. `translation` and `scale` take 3 values each, and `left_rotation` and `right_rotation` take 4 each.
+
 Use `DisplayEdit.spawn` with `DisplayKind.Item(some(stack))` for an `ItemEdit`. Later edits can change `item_display` and keep the stack. Merging item components cannot reliably replace a whole stack. For a block display, supply a resolved `BlockData`.
 
 ## Mob orders

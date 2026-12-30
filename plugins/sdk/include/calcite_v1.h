@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 165u
-#define CALCITE_V1_ABI_VERSION 0x100a5u
-#define CALCITE_V1_FN_COUNT 571u
+#define CALCITE_V1_ABI_MINOR 166u
+#define CALCITE_V1_ABI_VERSION 0x100a6u
+#define CALCITE_V1_FN_COUNT 573u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2787,6 +2787,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_score_edit)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
     int32_t (*live_score_reset)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
     int32_t (*live_equipment_apply)(void* host, uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+    int32_t (*entity_display_update)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+    int32_t (*entity_display_delay)(void* host, uint64_t ctx, uint64_t entity, int32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5631,6 +5633,13 @@ CALCITE_V1_IMPORT("live_score_reset") int32_t calcite_v1_live_score_reset(uint64
  * or an item the slot doesn't take. Returns whether anything changed. (ID 570)
  */
 CALCITE_V1_IMPORT("live_equipment_apply") int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+/* Change settings on an existing display without reloading its content. Only an explicit start
+ * delay restarts interpolation. Without one, changing the transformation, billboard, brightness,
+ * shadow settings or interpolation duration makes a running animation jump. (ID 571)
+ */
+CALCITE_V1_IMPORT("entity_display_update") int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+/* Read the start delay tracked by a display. (ID 572) */
+CALCITE_V1_IMPORT("entity_display_delay") int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

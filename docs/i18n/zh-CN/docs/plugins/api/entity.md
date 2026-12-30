@@ -568,3 +568,40 @@ int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | 玩家、有生命的生物或盔甲架。 |
 
 结果： `bytes`. 无名 NBT 复合标签，最多 1 MiB。未使用物品或没有可用物品堆时为空。否则包含 `hand`（Int，0 为主手，1 为副手）、`item`（Compound）、`duration` 和 `remaining`（Int），还可能包含 `block_delay`（Int，仅玩家）。时间以有符号的游戏刻数表示。`remaining` 可以为负。
+
+## entity_display_update
+
+更改已有展示实体的设置，无需重新加载其内容。只有显式指定开始延迟时才会重新开始插值。未指定时，更改变换、朝向方式、亮度、阴影设置或插值时长会让正在播放的动画跳变。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 571 | 1.166 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+| `nbt` | `bytes` | 以 NBT 复合标签表示的设置。 |
+
+成功时返回 0。
+
+## entity_display_delay
+
+读取展示实体当前记录的开始延迟。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 572 | 1.166 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 本区域内的实体。 |
+
+结果： `i32`. 以游戏刻为单位的有符号延迟值。

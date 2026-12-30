@@ -135,6 +135,7 @@ import world.enchanting_table.{enchantable_value}
 import world.inventory.{Inventory}
 import world.menu.{Clicker, add_item, count_of, offer_price, same_held_components}
 import world.blocks.{STATE_COUNT}
+import world.display.{BLOCK_DISPLAY, DisplaySettings, ITEM_DISPLAY, TEXT_DISPLAY, prop_kind}
 import world.light_again.{LightAgain, add_light}
 import world.poi.{max_tickets, valid_range}
 import world.pos.{pack_chunk}
@@ -842,6 +843,8 @@ pub interface LentRegionEntities {
     fn entity_weapon(self, raw: u64, world: u64, out: mut List<u8>) -> i32 { return STATUS_UNSUPPORTED }
     fn entity(self, raw: u64, region_world: u64) -> EventEntity?
     fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead
+    /// The display's tracked delay, which the saved compound omits.
+    fn display_start(self, raw: u64, world: u64?) -> i32 ! i32 { fail STATUS_UNSUPPORTED }
     fn active_item(self, raw: u64, world: u64, out: mut List<u8>) -> i32 { return STATUS_UNSUPPORTED }
     fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>)
     /// The UUID of the entity `raw` names in any world, none for one that isn't there. A part of an
@@ -1721,6 +1724,7 @@ pub enum EntityAction {
     Teleport(Location)
     MergeNbt(Tag)
     RemoveNbt(String)
+    Display(DisplaySettings)
 }
 
 pub struct EntityOrder {
@@ -5787,6 +5791,46 @@ impl CoreHost {
         return self.queue_entity(entity, EntityAction.Modify(order), valid)
     }
 
+    fn display_start(self, entity: AbiHandle) -> i32 ! i32 {
+        let (world, _, player) = try self.region_entity(entity)
+        if player != 0 { fail STATUS_BAD_ARGUMENT }
+        let entities = try self.entity_reader()
+        // A server call can already have queued a transfer. The projected
+        // world is the destination, but the display is still in the source.
+        return try entities.display_start(entity.raw, if self.whole() { none } else { some(world) })
+    }
+
+    // Whether `entity` is a display: one that's there, one this call spawns, or one it hears of before it's
+    // there. What's queued on the last two waits for the entity.
+    fn takes_display(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {
+        var name = self.staged_kind(entity)
+        if name == none and self.coming_entity(entity) != none {
+            var row = EntitySnapshot {}
+            let status = self.entity_snapshot(ctx, entity, mut row)
+            if status != STATUS_OK { return status }
+            name = self.entry_name(AbiHandle { raw: row.kind }, REGISTRY_ENTITY_TYPE)
+        }
+        let id = name else {
+            if let err(status) = self.display_start(entity) { return status }
+            return STATUS_OK
+        }
+        let kind = prop_kind(id)
+        let shown = kind == some(BLOCK_DISPLAY) or kind == some(ITEM_DISPLAY) or kind == some(TEXT_DISPLAY)
+        return if shown { STATUS_OK } else { STATUS_BAD_ARGUMENT }
+    }
+
+    fn entity_reader(self) -> dyn LentRegionEntities ! i32 {
+        if not self.whole() {
+            let (entities, _, _) = try self.region_entities()
+            return entities
+        }
+        let s = unsafe { state_at(self.state) }
+        let lent = if let b = s.value.bindings { b.region_entities.copy() } else { none }
+        unsafe { _ = s.into_ptr() }
+        let found = lent else fail STATUS_WRONG_PHASE
+        return found
+    }
+
     fn queue_entity(self, entity: AbiHandle, action: own EntityAction, valid: bool, extra: usize = 0) -> i32 {
         let swinging = match action { EntityAction.Swing(_, _, _, _) => true, _ => false }
         let (world, region, player) = match self.region_entity(entity, living: swinging) { ok(v) => v, err(e) => return e }
@@ -9643,21 +9687,13 @@ impl HostV1 for CoreHost {
     }
 
     fn entity_nbt_read(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
-        let (_, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
+        let (world, _, player) = match self.region_entity(entity) { ok(v) => v, err(e) => return e }
         if player != 0 {
             let tag = self.lent_nbt(player) else return STATUS_UNSUPPORTED
             if let err(_) = tag.write_any(mut out) { return STATUS_INTERNAL }
         } else {
             let whole = self.whole()
-            let (entities, _, world) = if whole {
-                let s = unsafe { state_at(self.state) }
-                let lent = if let b = s.value.bindings { b.region_entities.copy() } else { none }
-                unsafe { _ = s.into_ptr() }
-                let found = lent else return STATUS_WRONG_PHASE
-                (found, 0u32, 0u64)
-            } else {
-                match self.region_entities() { ok(v) => v, err(e) => return e }
-            }
+            let entities = match self.entity_reader() { ok(v) => v, err(e) => return e }
             let tag = match if whole { entities.nbt_anywhere(entity.raw) } else { entities.entity_nbt(entity.raw, world) } {
                 EntityNbtRead.Missing => return STATUS_STALE_HANDLE,
                 EntityNbtRead.Empty => return STATUS_UNSUPPORTED,
@@ -9672,6 +9708,27 @@ impl HostV1 for CoreHost {
         if name.is_empty() or name.len() > 65535 { return STATUS_BAD_ARGUMENT }
         if name == "id" or name == "UUID" or name == "Pos" { return STATUS_DENIED }
         return self.queue_entity(entity, EntityAction.RemoveNbt(name.copy()), true, name.len())
+    }
+
+    fn entity_display_delay(mut self, ctx: CtxToken, entity: AbiHandle, out: mut i32) -> i32 {
+        out = match self.display_start(entity) {
+            ok(ticks) => ticks,
+            err(status) => return status,
+        }
+        return STATUS_OK
+    }
+
+    fn entity_display_update(mut self, ctx: CtxToken, entity: AbiHandle, nbt: List<u8>) -> i32 {
+        if nbt.len() > 4096 { return STATUS_BUDGET_EXCEEDED }
+        let fields = match generation_nbt(nbt) { ok(v) => v, err(code) => return code }
+        let settings = DisplaySettings.read(fields) else return STATUS_BAD_ARGUMENT
+        // Repeated keys would otherwise be folded into the last value.
+        var encoded = List<u8>()
+        if let err(_) = Tag.Compound(fields).write_any(mut encoded) { return STATUS_BAD_ARGUMENT }
+        if encoded.len() != nbt.len() { return STATUS_BAD_ARGUMENT }
+        let status = self.takes_display(ctx, entity)
+        if status != STATUS_OK { return status }
+        return self.queue_entity(entity, EntityAction.Display(settings), true, nbt.len())
     }
 
     fn entity_nbt_merge(mut self, ctx: CtxToken, entity: AbiHandle, nbt: List<u8>) -> i32 {
