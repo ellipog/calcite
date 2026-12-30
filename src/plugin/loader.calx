@@ -86,6 +86,7 @@ import plugin.abi_v1.{CAP_NET_HTTP, EVENT_PLAYER_PROFILE_RESULT, EVENT_TERRAIN_R
 import plugin.terrain_results.{TerrainReceipts, TerrainReply}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
+import plugin.abi_v1.{EVENT_BLOCK_BURN, EVENT_BLOCK_IGNITE, EVENT_BUCKET_USE, EVENT_ENTITY_CHANGE_BLOCK, EVENT_ENTITY_DAMAGE, EVENT_EXPLOSION, EVENT_FLUID_FLOW, EVENT_HANGING_BREAK, EVENT_OBJECT_DAMAGE, EVENT_PLAYER_ATTACK_ENTITY}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
 import plugin.commands.{CommandRegistry}
 import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
@@ -602,6 +603,9 @@ pub enum Notice {
     MoreFaults(String, u64)
     /// A protection handler was disabled. Its checks now refuse every break.
     MiningBlocked(String)
+    /// The plugin was stopped for its faults: whether it had refused something to protect it, which nobody does now, and whether a
+    /// reload can have it back (D3125).
+    Stopped(String, bool, bool)
     /// A plugin that checked who may play is off: what it's called, those that still do, and whether anybody can join
     /// under any name as it is, for nothing else checks names (CAL-2835).
     LoginsUnchecked(String, List<String>, bool)
@@ -702,6 +706,10 @@ pub struct Plugin {
     pub mining_radius: i32
     /// Whether it loaded and hasn't been disabled.
     pub enabled: bool
+    /// Whether it ran and was stopped for its faults. A reload has it load again (D3125).
+    pub stopped: bool = false
+    // Whether it has refused something that matters to whoever plays, as one that protects land does. Its new versions know it too.
+    refuses: bool = false
     pub reload_epoch: u64 = 0
     /// The microseconds it took to get ready and to load.
     pub ready_micros: u64
@@ -1946,6 +1954,17 @@ impl TerrainOwner {
 }
 
 impl Plugin {
+    /// Whether a fault left it no instance that can be called, as for one that has all it knows in there. Its `on_unload` can't run either.
+    pub fn is_broken(self) -> bool {
+        if let Backend.Wasm(w, _) = self.backend { return self.enabled and not w.healthy() }
+        return false
+    }
+
+    /// Whether a reload can put a version in its place: it runs, or did until it was stopped for its faults.
+    pub fn reloads(self) -> bool {
+        return self.enabled or self.stopped
+    }
+
     /// Whether it's a native library, which can do what the server can.
     pub fn is_native(self) -> bool {
         if let Backend.Native(_) = self.backend { return true }
@@ -4699,6 +4718,8 @@ pub struct PluginHost {
     pub brew_policy_epoch: u64 = 0
     /// Whether a plugin's been disabled since the server last made the open menus again.
     pub menus_stale: bool = false
+    // What to say of the plugins stopped for their faults, after those (D3125).
+    stops: List<Notice> = []
     pub permission_conflict: Notice? = none
     pub worldgen_conflicts: List<Notice> = []
     generation_policy: Selection = Selection()
@@ -5046,6 +5067,13 @@ fn steps_after(steps: List<Step>, h: EventHold) -> List<Step> {
 fn mining_guard(mask: u32) -> bool {
     return can_edit_event(mask & ~(mask >> SPARED_SHIFT))
 }
+
+/// What a plugin refuses to protect land, things or players. Nobody refuses it any more once that plugin is stopped.
+const GUARDED: [u32; 19] = [
+    EVENT_BLOCK_BREAK, EVENT_PLAYER_BREAK_CHECK, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_PLACE, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY,
+    EVENT_PLAYER_ATTACK_ENTITY, EVENT_ENTITY_DAMAGE, EVENT_OBJECT_DAMAGE, EVENT_EXPLOSION, EVENT_BUCKET_USE, EVENT_HANGING_BREAK, EVENT_CONTAINER_OPEN,
+    EVENT_PISTON_MOVE, EVENT_FLUID_FLOW, EVENT_BLOCK_IGNITE, EVENT_BLOCK_BURN, EVENT_ENTITY_CHANGE_BLOCK, EVENT_PLAYER_TELEPORT,
+]
 
 fn mining_check(event: u32) -> bool {
     return event == EVENT_PLAYER_BREAK_CHECK or event == EVENT_BLOCK_BREAK_CHECK
@@ -5635,21 +5663,10 @@ impl PluginHost {
         }
         if attached {
             if self.services == none { self.open_services(mut tape) }
+            self.enter_services(c.manifest, c.granted, p.guard.budgets, mut tape)
             if let s = mut self.services {
-                if let problem = s.value.add_with_inputs(id.copy(), join(self.settings.dir.copy(), id.copy()), c.granted, mut tape) {
-                    self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
-                }
-                if c.manifest.follows_paper { s.value.randoms.guard(id, tape.tape_pass(random_bytes(32))) }
-                if not c.manifest.data_folders.is_empty() { s.value.folders.open(id, c.manifest.data_folders, c.manifest.names_folders) }
-                s.value.folders.may_read_worlds(id, c.granted & (1u64 << CAP_WORLD_FILES) != 0)
-                if p.guard.budgets.holds { s.value.may_hold(id, p.guard.budgets.hold_wait_ms) }
                 s.value.io.set_listen(id, policy.listen(id.copy()))
                 s.value.io.set_certificates(id, policy.certificates(id.copy()))
-                if c.manifest.between_ticks {
-                    s.value.call_between(id)
-                    if let w = self.loop_waker { s.value.wake_on(w) }
-                    if self.between == none { self.between = some(Between {}) }
-                }
                 s.value.io.comes_from(id, some(c.artifact.copy()))
             }
         }
@@ -5849,6 +5866,26 @@ impl PluginHost {
             var packs = s.value.load_packs.take() ?? LoadPacks.new(reads.source)
             packs.after(before)
             s.value.load_packs = some(packs)
+        }
+    }
+
+    // Has the services know the plugin of `m`, as it starts with the server or is loaded again after it was stopped for its faults. The
+    // records it saved are in memory still in the second case, and stay as they are there.
+    fn enter_services<T: IoTape>(mut self, m: Manifest, granted: u64, budgets: Budgets, tape: mut T) {
+        let id = m.id.copy()
+        let folder = join(self.settings.dir.copy(), id.copy())
+        let s = mut self.services else return
+        if let problem = s.value.add_with_inputs(id.copy(), folder, granted, mut tape) {
+            self.notices.push(Notice.Log(id.copy(), LOG_LEVEL_WARN, problem))
+        }
+        if m.follows_paper { s.value.randoms.guard(id, tape.tape_pass(random_bytes(32))) }
+        if not m.data_folders.is_empty() { s.value.folders.open(id, m.data_folders, m.names_folders) }
+        s.value.folders.may_read_worlds(id, granted & (1u64 << CAP_WORLD_FILES) != 0)
+        if budgets.holds { s.value.may_hold(id, budgets.hold_wait_ms) }
+        if m.between_ticks {
+            s.value.call_between(id)
+            if let w = self.loop_waker { s.value.wake_on(w) }
+            if self.between == none { self.between = some(Between {}) }
         }
     }
 
@@ -8562,6 +8599,9 @@ impl PluginHost {
         let claims = self.worldgen_claim_count()
         self.plugins[i].guard.disable()
         self.disable_plugin(i)
+        // It never ran, so only a start loads it.
+        self.plugins[i].stopped = false
+        self.stops.retain(|n| if let Notice.Stopped(whose, _, _) = n { whose != id } else { true })
         self.resolve_after_disables(claims)
         self.notices.push(Notice.Refused(id.copy(), Problem.MadePack(why.copy())))
     }
@@ -8610,6 +8650,10 @@ impl PluginHost {
     fn disable_plugin(mut self, i: usize) {
         self.end_pause_hold(i)
         if self.plugins[i].enabled {
+            self.plugins[i].stopped = true
+            let (whose, opens) = (self.plugins[i].manifest.id.copy(), self.plugins[i].refuses)
+            let comes_back = self.plugins[i].manifest.reloadable and not self.plugins[i].worldgen and self.plugins[i].pool == none
+            if opens or comes_back { self.stops.push(Notice.Stopped(whose, opens, comes_back)) }
             let change = if self.plugins[i].guard.budget_trip { PluginChange.Budget } else { PluginChange.Faults }
             self.queue_change(i, change)
             for event in [EVENT_PLAYER_BREAK_CHECK, EVENT_BLOCK_BREAK_CHECK] {
@@ -9345,6 +9389,7 @@ impl PluginHost {
                     }
                 }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
+                if out.effects.cancelled == some(true) and GUARDED.contains(event) { self.plugins[plugin].refuses = true }
                 if event == EVENT_PLAYER_USE_ITEM and out.fault == none and out.status != none and out.code() >= 0 {
                     if let plan = out.effects.grant {
                         outcome.item_plan = some((plugin, Box(plan.copy())))
@@ -11926,6 +11971,9 @@ impl PluginHost {
         }
         self.notices.clear()
         self.echoed.clear()
+        // What a stop means comes after what it was stopped for.
+        out.extend(self.stops)
+        self.stops.clear()
         return out
     }
 
@@ -12926,7 +12974,7 @@ fn ready_one(s: Settings, id: String, found: List<Artifact>, policy: Policy, run
 
 impl PluginHost {
     /// Starts making the new versions of plugins `ids` ready off the tick, each one loaded and
-    /// running where none (`/plugin reload`, CAL-1734). With `cascade`, the plugins that
+    /// running, or stopped for its faults, where none (`/plugin reload`, CAL-1734). With `cascade`, the plugins that
     /// depend on them or looked up their services are made ready too, after them (CAL-2045).
     /// `finish_reloads` puts them in place at a barrier, in this order.
     pub fn ask_reload(mut self, ids: List<String>?, cascade: bool) -> ReloadAsked {
@@ -12938,7 +12986,7 @@ impl PluginHost {
             some(asked) => {
                 for id in asked {
                     let i = self.find(id.copy()) else return ReloadAsked.Unknown(id.copy())
-                    if not self.plugins[i].enabled {
+                    if not self.plugins[i].reloads() {
                         return ReloadAsked.Unknown(id.copy())
                     }
                     if not chosen.contains(id.copy()) {
@@ -12950,7 +12998,7 @@ impl PluginHost {
             none => {
                 for id in self.load_order {
                     if let i = self.find(id.copy()) {
-                        if self.plugins[i].enabled { chosen.push(id.copy()) }
+                        if self.plugins[i].reloads() { chosen.push(id.copy()) }
                     }
                 }
             },
@@ -13066,7 +13114,7 @@ impl PluginHost {
         while not rest.is_empty() {
             let r = rest.remove(0)
             if let i = self.find(r.id.copy()) {
-                let is_papers = self.plugins[i].enabled and self.plugins[i].manifest.follows_paper and self.plugins[i].whole()
+                let is_papers = self.plugins[i].enabled and self.plugins[i].manifest.follows_paper and self.plugins[i].whole() and not self.plugins[i].is_broken()
                 if is_papers and r.problem == none and self.reload_problem(i, r, rest) == none { out.push(i) }
             }
             seen.push(r)
@@ -13199,9 +13247,11 @@ impl PluginHost {
         let at = self.find(id.copy())
         var from = String()
         if let i = at {
-            if self.plugins[i].enabled { from = "{self.plugins[i].manifest.version}" }
+            if self.plugins[i].reloads() { from = "{self.plugins[i].manifest.version}" }
         }
         let i = at else return self.refused(r, from, Problem.NotRunning)
+        // One that was stopped has nothing left to unload, and starts as it would with the server (D3125).
+        let was_stopped = not self.plugins[i].enabled
         if from.is_empty() {
             return self.refused(r, from, Problem.NotRunning)
         }
@@ -13264,7 +13314,7 @@ impl PluginHost {
         // The old version's region writes land, it unloads, and what the host keeps of it is set
         // aside.
         if let s = mut self.services { s.value.commit_writes() }
-        self.unload_for_reload(i)
+        if self.plugins[i].is_broken() { self.tell_untold(i) } else if not was_stopped { self.unload_for_reload(i) }
         let aside = match mut self.services {
             some(s) => s.value.set_aside(id.copy()),
             none => none,
@@ -13300,6 +13350,7 @@ impl PluginHost {
             granted: r.granted,
             mining_radius: r.mining_radius,
             enabled: false,
+            refuses: old.refuses,
             ready_micros: r.micros,
             load_micros: 0,
             guard: guard,
@@ -13311,6 +13362,10 @@ impl PluginHost {
             cache_entry: r.cache_entry.copy(),
         })
         self.bindings.plugin = u32.wrap(i)
+        if was_stopped {
+            var live = LiveInputs {}
+            self.enter_services(m, r.granted, r.budgets, mut live)
+        }
         // What the operator's file says now counts for the old version too, should that run on.
         if let s = mut self.services {
             s.value.io.comes_from(id.copy(), some(a.copy()))
@@ -13431,7 +13486,8 @@ impl PluginHost {
             self.bindings.path_edits = path_edits
             if let s = mut self.services { s.value.put_back(id.copy(), held) }
             self.notices.push(Notice.NotReloaded(id.copy(), from, why))
-            if self.plugins[i].guard.disabled {
+            // One that was stopped stays so, and has none of what the new version got from the host.
+            if self.plugins[i].guard.disabled or was_stopped {
                 let claims = self.worldgen_claim_count()
                 self.disable_plugin(i)
                 self.resolve_after_disables(claims)
@@ -13571,7 +13627,8 @@ impl PluginHost {
         self.rebuild_hooks()
         // The swap has committed. Snapshot both sets of exports before let_go
         // releases the old registrations. Delivery waits until swap_in returns.
-        self.queue_change(i, PluginChange.Reload)
+        // One that was stopped for its faults left then (D3125).
+        if not was_stopped { self.queue_change(i, PluginChange.Reload) }
         self.queue_change(i, PluginChange.Enabled)
         if let s = mut self.services { s.value.let_go(id.copy(), held) }
         if was_provider and not claims_now { self.drop_permissions() }
@@ -13706,8 +13763,12 @@ impl PluginHost {
         if r.input != none and not r.mapped and self.mappings(id.copy()) >= MOST_NATIVE_RELOADS {
             return some(Problem.ReloadLimit(MOST_NATIVE_RELOADS))
         }
-        if let s = self.services {
-            if let problem = s.value.config_problem(id) { return some(Problem.ReloadConfig(problem)) }
+        // The services forgot one that was stopped. Its config is read as it's entered there again, and one that can't be read is told of as at
+        // a start.
+        if not self.plugins[i].stopped {
+            if let s = self.services {
+                if let problem = s.value.config_problem(id) { return some(Problem.ReloadConfig(problem)) }
+            }
         }
         return none
     }
@@ -13718,7 +13779,7 @@ impl PluginHost {
     // `own_problem` refuses it, as those refuse it whatever goes in before it.
     fn swapped_later(self, later: List<Readied>, id: String) -> Manifest? {
         let j = self.find(id.copy()) else return none
-        if not self.plugins[j].enabled {
+        if not self.plugins[j].reloads() {
             return none
         }
         for n in later {
