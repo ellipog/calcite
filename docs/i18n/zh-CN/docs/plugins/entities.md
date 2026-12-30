@@ -673,7 +673,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_sees` | 1；插件对玩家隐藏了它时为 0。 | `uuid`。 |
 | `get_client` | 服务器所知的玩家客户端信息，例如 `brand`、`address`、`input` 和 `idle_ms`。客户端已有周围的世界时，`loaded` 为 1。由插件创建、没有客户端的玩家带有值为 1 的 `made`。 | |
 | `get_respawn` | 玩家的床或重生锚会让其在哪里重生：`dimension`、`at`、`yaw` 和 `pitch`。 | |
-| `get_break` | 会阻止玩家破坏方块的原因，仅在成立时出现，值为 1：`refused` 表示创造模式下手持的物品（例如剑）无法破坏，`stays` 表示只有游戏管理员可以破坏，`barred` 表示受其当前游戏模式限制。 有 `xp` 时，还会给出方块会掉落多少经验 `xp`：仅当没有任何阻碍、方块可能给出经验且服务器没有处于某一步的中途时，通过试破坏得出。 有 `drops` 时，如果插件在 `"block_break"` 中让玩家破坏了其他方块，而玩家手持的物品已经改变（例如工具已耗尽），还会给出该事件的方块现在会掉落的物品 `drops`。 | `pos`，以及为 0 或 1 的 `xp` 和 `drops`。 |
+| `get_break` | 会阻止玩家破坏方块的原因，仅在成立时出现，值为 1：`refused` 表示创造模式下手持的物品（例如剑）无法破坏，`stays` 表示只有游戏管理员可以破坏，`barred` 表示受其当前游戏模式限制。 有 `xp` 时，还会给出方块会掉落多少经验 `xp`：仅当没有任何阻碍、方块可能给出经验且服务器没有处于某一步的中途时，通过试破坏得出。 有 `drops` 时，如果在 `"block_break"` 中玩家手持的物品已经改变（例如工具在该事件中破坏其他方块时已耗尽），还会给出该事件的方块现在会掉落的物品 `drops`。 | `pos`，以及为 0 或 1 的 `xp` 和 `drops`。 |
 | `get_stat`、`get_cooldown` | `count` 或 `ticks`。 | `kind` 和 `value`，或 `group`。 |
 
 对于世界，使用 `world_act`：

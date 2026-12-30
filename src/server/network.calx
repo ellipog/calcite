@@ -63027,44 +63027,43 @@ impl Network {
     // How much experience the block of `state` at `pos` gives as the player breaks it: what a trial of the very break gives, as a hit has it for its
     // event. None where that can't be tried out.
     fn tried_experience(mut self, con: Connection, d: usize, shared: Shared<Env>, pos: BlockPos, state: u32) -> i32? {
-        let target = self.target_by_hand(con, d, shared.value.facts, pos, state)
+        let target = self.target_by_hand(d, shared.value.facts, pos, state, con.player.inventory.selected(con.player.selected))
         let Projected { rewards: projected, staged: staged, .. } = self.dry_run(con, pos.x, pos.z, DryTask.Break(target, shared.copy()))
         self.end_mined(d, staged, false)
         let rewards = projected else return none
         return some(rewards.xp)
     }
 
-    // The block of `state` at `pos` as the player breaks it with what they hold now.
-    fn target_by_hand(self, con: Connection, d: usize, f: Facts, pos: BlockPos, state: u32) -> BreakTarget {
-        let held = con.player.inventory.selected(con.player.selected)
+    // The block of `state` at `pos` as a player breaks it with `held` in hand.
+    fn target_by_hand(self, d: usize, f: Facts, pos: BlockPos, state: u32, held: Tag?) -> BreakTarget {
         var correct = false
         if let items = self.items {
             let (dug, needs) = f.dug_as(f.block(self.levels[d].counted_at(f, state, pos.x, pos.y, pos.z)))
             correct = has_correct_tool(held, dug, items, needs)
         }
-        return BreakTarget { pos: pos, state: state, correct: correct, held: held }
+        return BreakTarget { pos: pos, state: state, correct: correct, held: held.copy() }
     }
 
-    // The break that `within` is about by what the player holds now, and what it gives then, drawn as its first trial drew it. None where nothing
-    // broke in its event, where they hold what they did then, however worn, or where it can't be tried out. On Paper too the first block drops by the
-    // hand that's left, as when the breaks in its event used the tool up (round 166).
-    fn tried_again(mut self, con: Connection, shared: Shared<Env>) -> (BreakTarget, BreakRewards)? {
+    // The break that `within` is about with `hand` in the player's hand, and what it gives then, drawn as its first trial drew it. None where that's
+    // what they held then, however worn, or where it can't be tried out. On Paper too the block drops by the hand its event leaves: with none where
+    // breaks within used the tool up (round 166), or by what a listener put there (round 169).
+    fn tried_again(mut self, con: Connection, shared: Shared<Env>, hand: Tag?) -> (BreakTarget, BreakRewards)? {
         var w = self.within.take() else return none
         var out: (BreakTarget, BreakRewards)? = none
         let d = con.player.dim
-        let hand = con.player.inventory.selected(con.player.selected)
-        let is_same = if let was = w.target.held { self.same_weapon(hand, was) } else { hand == none }
-        if w.has_begun and d == w.dim and not is_same {
+        let is_same = hand == w.target.held or (if let was = w.target.held { self.same_weapon(hand, was) } else { false })
+        if d == w.dim and not is_same {
             let Env { facts: f, .. } = shared.value
             let pos = w.target.pos
             if self.block_at(d, f, pos.x, pos.y, pos.z) == some(w.target.state) {
-                var target = self.target_by_hand(con, d, f, pos, w.target.state)
+                var target = self.target_by_hand(d, f, pos, w.target.state, hand)
                 target.operation = w.target.operation
                 target.origin = w.target.origin
-                self.turn_randoms(mut w)
+                // Till another breaks within, the level's randoms are as the first trial found them.
+                if w.has_begun { self.turn_randoms(mut w) }
                 let Projected { rewards: projected, staged: staged, .. } = self.dry_run(con, pos.x, pos.z, DryTask.Break(target.copy(), shared.copy()))
                 self.end_mined(d, staged, false)
-                self.turn_randoms(mut w)
+                if w.has_begun { self.turn_randoms(mut w) }
                 if let rewards = projected { out = some((target, rewards)) }
             }
         }
@@ -63072,10 +63071,27 @@ impl Network {
         return out
     }
 
+    // What the player `con` holds once what plugins put in their slots is there: `puts`, by the call that asks, or by those before it. The last one counts.
+    fn hand_after(self, con: Connection, puts: List<Tag>) -> Tag? {
+        let selected = u32.wrap(con.player.selected)
+        var hand = con.player.inventory.selected(con.player.selected)
+        if not self.follows_paper() { return hand }
+        let who = plugin_player(con)
+        if let d = self.driver.value {
+            for change in d.host.inventory_changes { if change.player == who and change.slot == selected { hand = change.stack.copy() } }
+        }
+        for put in puts {
+            let Tag.Compound(m) = put else continue
+            if int_or(m, "slot", -1) == con.player.selected { hand = m.find("stack")?.copy() }
+        }
+        return hand
+    }
+
     // What would keep the player in `slot` from breaking the block at `at`: what they hold in creative mode, `refused`, that only game masters may,
     // `stays`, or the mode they're in, `barred`. Where `tries` and nothing does, a trial says how much experience it gives, `xp`, if it can give any
-    // and no step of the server's is half done. Where it `drops` it says what the very break that's told of gives by now, `drops`, as `tried_again` has it.
-    fn break_look(mut self, slot: usize, at: (i32, i32, i32), tries: bool, drops: bool) -> LiveAnswer {
+    // and no step of the server's is half done. Where it `drops` it says what the very break that's told of gives by now, `drops`, as `tried_again` has
+    // it, by what's in the player's hand after `puts`, `hand_after`.
+    fn break_look(mut self, slot: usize, at: (i32, i32, i32), tries: bool, drops: bool, puts: List<Tag>) -> LiveAnswer {
         let can_try = not self.loading_for_plugin and self.dry == none and self.pass_allowed() and not self.connections.any(|c| if let bx = c { bx.value == none } else { false })
         let is_ready = tries and can_try and (not self.is_breaking or self.lets_break_within())
         let con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
@@ -63097,7 +63113,8 @@ impl Network {
                 }
                 let is_it = if let w = self.within { let its = w.target.pos; (its.x, its.y, its.z) == at } else { false }
                 if drops and can_try and is_it {
-                    if let (_, gives) = self.tried_again(con, shared) { out.insert(String("drops"), Tag.List(gives.items)) }
+                    let hand = self.hand_after(con, puts)
+                    if let (_, gives) = self.tried_again(con, shared, hand) { out.insert(String("drops"), Tag.List(gives.items)) }
                 }
             }
         }
@@ -64176,7 +64193,8 @@ impl Network {
             "get_break" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
                 let Tag.Compound(m) = with else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a compound")
-                return self.break_look(slot, block_field(m, "pos"), int_or(m, "xp", 0) != 0, int_or(m, "drops", 0) != 0)
+                let puts: List<Tag> = if let Tag.List(all) = m.find("puts") { all.copy() } else { [] }
+                return self.break_look(slot, block_field(m, "pos"), int_or(m, "xp", 0) != 0, int_or(m, "drops", 0) != 0, puts)
             },
             "get_client" | "get_respawn" => {
                 let Picked.Player(slot) = who else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "not a player")
@@ -146152,14 +146170,18 @@ impl Network {
                     if random != none and not staged and searches.is_empty() and attempt.origin == 0 { self.within = some(BreaksWithin { dim: d, target: target.copy(), random: random, sequences: sequences }) }
                     let result = self.ask_break(mut con, x, y, z, state, rewards, true, [])
                     var again: (BreakTarget, BreakRewards)? = none
-                    if if let w = self.within { w.has_begun } else { false } {
+                    let broke_others = if let w = self.within { w.has_begun } else { false }
+                    if broke_others {
                         // What they dropped falls before anything of this one does, and also where it's cancelled.
                         self.refresh_entity_place(d)
                         self.make_drops_for(mut con)
                         self.send_level_events_with(d, mut con)
-                        if not result.cancelled { again = self.tried_again(con, shared) }
-                        others = self.within.take()
-                    } else { self.within = none }
+                    }
+                    if not result.cancelled {
+                        again = self.tried_again(con, shared, con.player.inventory.selected(con.player.selected))
+                    }
+                    if broke_others { others = self.within.take() }
+                    self.within = none
                     if result.cancelled {
                         cancelled = true
                         self.end_mined(d, staged, false)
@@ -146181,7 +146203,7 @@ impl Network {
                     if now != state {
                         replaced = true
                         target.state = now
-                        if others != none { target.held = con.player.inventory.selected(con.player.selected) }
+                        target.held = con.player.inventory.selected(con.player.selected)
                         if let items = self.items { target.correct = has_correct_tool(target.held, i32.wrap(f.template(f.block(now))), items) }
                     }
                 }
