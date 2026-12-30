@@ -122,3 +122,23 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | Die Bytes der Datei. |
 
 Gibt bei Erfolg 0 zurück.
+
+## loot_table_add
+
+Fügt einer Beutetabelle beim Laden Pools hinzu. Sie werden nach denen der Tabelle ausgewertet, in der Ladereihenfolge der Plugins, und bei jedem Laden der Datenpakete erneut eingefügt. Beim Auswerten der Tabelle läuft kein Plugin-Code. Der Server protokolliert eine Ergänzung, die er nicht verwenden kann, und lädt die Tabelle ohne sie. Standardmäßig erfordern Änderungen einen Neustart. Mit `plugin-reload-registry-policy=reconfigure` ersetzt ein Neuladen die gesamte Liste dieses Plugins, und die Tabellen folgen beim nächsten `/reload`. Zulässig sind 256 Ergänzungen pro Plugin und 1024 insgesamt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | global, nur in der Ladephase | `registries` | `custom_registries` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `table` | `str` | Die ID der Tabelle, etwa `minecraft:chests/simple_dungeon` oder `minecraft:blocks/stone`, bis 256 Byte. |
+| `definition` | `str` | Datenpaket-JSON bis 8192 Byte: ein Objekt, das nur `pools` enthält, eine nicht leere Liste von Beutepools. |
+| `flags` | `u32` | 0, um eine Tabelle aus einem Datenpaket der Welt unverändert zu lassen, oder 1, um sie auch dort zu ergänzen. |
+
+Gibt bei Erfolg 0 zurück.

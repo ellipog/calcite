@@ -1,0 +1,163 @@
+/// The pools plugins add to loot tables. A plugin declares them while it loads, and
+/// `registry.loot_additions` puts them in the tables each time the data packs load, so nothing
+/// asks a plugin when loot is rolled.
+module plugin.loot_additions
+
+import json.strict.{parse_strict}
+import json.tree.{Json, get}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OK, STATUS_WRONG_PHASE}
+import resources.identifier.{Identifier}
+
+/// Adds the pools to a table that comes from one of the world's data packs too.
+pub const LOOT_ADD_DATA_PACKS: u32 = 1
+
+const MAX_DEFINITION: usize = 8192
+const PER_PLUGIN: usize = 256
+const IN_ALL: usize = 1024
+
+/// One `loot_table_add`: whose it is, the table, and the JSON of a table with the pools to add.
+pub struct LootAddition {
+    pub plugin: u32
+    pub owner: String
+    pub table: Identifier
+    pub definition: String
+    pub data_packs: bool
+}
+
+/// Every plugin's additions, in load order and then in the order each declared its own.
+pub struct LootAdditions {
+    pub entries: List<LootAddition> = List<LootAddition>()
+    // While a plugin reloads: how many of its additions it has declared again, or its new list
+    // where the reload may replace the old one.
+    seen: usize = 0
+    replacing: u32? = none
+    pending: List<LootAddition> = List<LootAddition>()
+}
+
+impl LootAdditions {
+    pub fn owns(self, plugin: u32) -> bool {
+        return self.entries.any(|a| a.plugin == plugin)
+    }
+
+    fn count(self, plugin: u32) -> usize {
+        var n: usize = 0
+        for a in self.entries {
+            if a.plugin == plugin { n += 1 }
+        }
+        return n
+    }
+
+    /// Whether `plugin`'s reload declared all it had, or may leave some out.
+    pub fn complete(self, plugin: u32) -> bool {
+        return self.replacing == some(plugin) or self.seen == self.count(plugin)
+    }
+
+    /// Lets `plugin`'s reload declare a new list.
+    pub fn replace(mut self, plugin: u32) {
+        self.replacing = some(plugin)
+    }
+
+    pub fn finish(mut self) {
+        self.seen = 0
+        let owner = self.replacing.take() else return
+        // Plugins are numbered in load order, which the new list keeps its place in.
+        var next = List<LootAddition>()
+        for a in self.entries {
+            if a.plugin < owner { next.push(a.copy()) }
+        }
+        next.extend(self.pending)
+        for a in self.entries {
+            if a.plugin > owner { next.push(a.copy()) }
+        }
+        self.pending.clear()
+        self.entries = next
+    }
+
+    pub fn add(mut self, plugin: u32, owner: String, table: String, definition: String, flags: u32, checking: bool) -> i32 {
+        if table.len() > 256 or definition.len() > MAX_DEFINITION or flags & ~LOOT_ADD_DATA_PACKS != 0 { return STATUS_BAD_ARGUMENT }
+        let ok(id) = Identifier.parse(table) else return STATUS_BAD_ARGUMENT
+        if id.path.is_empty() or not only_pools(definition) { return STATUS_BAD_ARGUMENT }
+        let made = LootAddition { plugin: plugin, owner: owner.copy(), table: id, definition: definition.copy(), data_packs: flags & LOOT_ADD_DATA_PACKS != 0 }
+        if self.replacing == some(plugin) {
+            let others = self.entries.len() - self.count(plugin)
+            if self.pending.len() >= PER_PLUGIN or others + self.pending.len() >= IN_ALL { return STATUS_BUDGET_EXCEEDED }
+            self.pending.push(made)
+            return STATUS_OK
+        }
+        if checking {
+            var at: usize = 0
+            for a in self.entries {
+                if a.plugin != plugin { continue }
+                if at == self.seen {
+                    if a != made { return STATUS_WRONG_PHASE }
+                    self.seen += 1
+                    return STATUS_OK
+                }
+                at += 1
+            }
+            return STATUS_WRONG_PHASE
+        }
+        if self.count(plugin) >= PER_PLUGIN or self.entries.len() >= IN_ALL { return STATUS_BUDGET_EXCEEDED }
+        self.entries.push(made)
+        return STATUS_OK
+    }
+}
+
+// Whether `definition` is a table with a nonempty list of pools and nothing else. What the pools
+// hold may name what only the data packs have, so it's read once they load.
+fn only_pools(definition: String) -> bool {
+    let ok(json) = parse_strict(definition.to_bytes()) else return false
+    let Json.Object(members) = json else return false
+    if members.len() != 1 { return false }
+    let Json.Array(pools) = get(members, "pools") ?? Json.Null else return false
+    if pools.is_empty() { return false }
+    for pool in pools {
+        let Json.Object(_) = pool else return false
+    }
+    return true
+}
+
+@test
+fn additions_are_checked_as_they_are_declared() {
+    var all = LootAdditions()
+    let good = String(#"{"pools":[{"rolls":1,"entries":[]}]}"#)
+    for bad in ["", "[]", "\{\}", #"{"pools":[]}"#, #"{"pools":[1]}"#, #"{"pools":[{}],"type":"minecraft:chest"}"#, #"{"pools":[{}]} x"#] {
+        assert(all.add(1, "a", "minecraft:chests/igloo_chest", String(bad), 0, false) == STATUS_BAD_ARGUMENT, bad)
+    }
+    assert(all.add(1, "a", "Not an ID", good, 0, false) == STATUS_BAD_ARGUMENT)
+    assert(all.add(1, "a", "minecraft:", good, 0, false) == STATUS_BAD_ARGUMENT)
+    assert(all.add(1, "a", "blocks/stone", good, 2, false) == STATUS_BAD_ARGUMENT)
+    assert(all.entries.is_empty() and not all.owns(1))
+    for _ in 0..PER_PLUGIN {
+        assert(all.add(1, "a", "blocks/stone", good, 0, false) == STATUS_OK)
+    }
+    assert(all.add(1, "a", "blocks/stone", good, 0, false) == STATUS_BUDGET_EXCEEDED)
+    assert(all.add(2, "b", "blocks/stone", good, LOOT_ADD_DATA_PACKS, false) == STATUS_OK)
+    assert(all.entries[0].table.to_string() == "minecraft:blocks/stone" and all.entries[256].data_packs)
+}
+
+@test
+fn a_reload_declares_the_same_additions_or_replaces_them() {
+    var all = LootAdditions()
+    let one = String(#"{"pools":[{"rolls":1,"entries":[]}]}"#)
+    let two = String(#"{"pools":[{"rolls":2,"entries":[]}]}"#)
+    for plugin in 0u32..3u32 {
+        assert(all.add(plugin, "p{plugin}", "blocks/stone", one, 0, false) == STATUS_OK)
+        assert(all.add(plugin, "p{plugin}", "blocks/dirt", one, 0, false) == STATUS_OK)
+    }
+    assert(all.add(1, "p1", "blocks/stone", one, 0, true) == STATUS_OK)
+    assert(not all.complete(1))
+    assert(all.add(1, "p1", "blocks/dirt", two, 0, true) == STATUS_WRONG_PHASE)
+    assert(all.add(1, "p1", "blocks/dirt", one, 0, true) == STATUS_OK)
+    assert(all.complete(1))
+    assert(all.add(1, "p1", "blocks/dirt", one, 0, true) == STATUS_WRONG_PHASE)
+    all.finish()
+    all.replace(1)
+    assert(all.add(1, "p1", "blocks/sand", two, 0, true) == STATUS_OK)
+    assert(all.entries.len() == 6 and all.complete(1))
+    all.finish()
+    assert(all.entries.map(|a| "{a.plugin}{a.table.path}").join(" ") == "0blocks/stone 0blocks/dirt 1blocks/sand 2blocks/stone 2blocks/dirt")
+    all.replace(1)
+    all.finish()
+    assert(not all.owns(1) and all.owns(2))
+}

@@ -122,3 +122,23 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | 文件的字节内容。 |
 
 成功时返回 0。
+
+## loot_table_add
+
+在加载时向战利品表添加随机池。它们在表自身的随机池之后抽取，顺序为插件的加载顺序，并在每次加载数据包时重新添加。抽取时不会运行插件代码。服务器会在日志中记录无法使用的添加项，并在略过它后加载该表。默认情况下，更改需要重启服务器。设置 `plugin-reload-registry-policy=reconfigure` 后，重载会替换此插件的整个列表，战利品表在下一次 `/reload` 时更新。每个插件最多 256 项，总共最多 1024 项。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | global, 仅加载阶段 | `registries` | `custom_registries` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `table` | `str` | 战利品表的 ID，例如 `minecraft:chests/simple_dungeon` 或 `minecraft:blocks/stone`，最多 256 字节。 |
+| `definition` | `str` | 最多 8192 字节的数据包 JSON：只包含 `pools` 的对象，其值为非空的随机池列表。 |
+| `flags` | `u32` | 0 表示不改动由世界的数据包提供的表，1 表示也向这些表添加。 |
+
+成功时返回 0。

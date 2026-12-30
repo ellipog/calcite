@@ -490,6 +490,8 @@ Den frågar inte om dessa slag:
 - En tabell som skrivs direkt på plats, och föremålet som ett valv visar upp.
 - Det som en [liveinstans](live-instance.md) slår fram eller dödar i sina egna anrop.
 
+Använd [`loot_table_add`](registries.md#loot-tables) för att lägga till pooler i en tabell, även i dessa.
+
 Ett anspråk på en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` misslyckas med `unsupported`, utom valvbelöningarna `minecraft:chests/trial_chambers/reward` och `minecraft:chests/trial_chambers/reward_ominous`. Servern kan inte veta var ett datapaket slår i sina egna tabeller, så ett anspråk på en av dem laddas även om servern aldrig frågar om den.
 
 ## Handel {#trades}

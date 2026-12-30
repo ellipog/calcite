@@ -122,3 +122,23 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | Filens byte. |
 
 Returnerar 0 vid framgång.
+
+## loot_table_add
+
+Lägger till pooler i en loot-tabell vid laddningen. De slås efter tabellens egna, i den ordning pluginerna laddas, och läggs till på nytt varje gång datapaketen laddas. Ingen pluginkod körs när tabellen slås. Servern loggar ett tillägg som den inte kan använda och laddar tabellen utan det. Som standard kräver ändringar en omstart. Med `plugin-reload-registry-policy=reconfigure` ersätter en omladdning hela listan för denna plugin, och tabellerna följer efter vid nästa `/reload`. Gränserna är 256 tillägg per plugin och 1024 totalt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | global, bara laddningsfasen | `registries` | `custom_registries` | versionstålig |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `table` | `str` | Tabellens id, till exempel `minecraft:chests/simple_dungeon` eller `minecraft:blocks/stone`, högst 256 byte. |
+| `definition` | `str` | Datapaket-JSON på högst 8192 byte: ett objekt som bara innehåller `pools`, en lista med loot-pooler som inte är tom. |
+| `flags` | `u32` | 0 för att lämna en tabell från ett av världens datapaket orörd, eller 1 för att lägga till poolerna även där. |
+
+Returnerar 0 vid framgång.

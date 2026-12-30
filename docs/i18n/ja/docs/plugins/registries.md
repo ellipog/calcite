@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## 呼び出し {#calls}
 
-これらの呼び出しは、プラグインの読み込み中にグローバルインスタンスでのみ使えます。`recipe_register` は[専用の節](#recipes)で説明しています。
+これらの呼び出しは、プラグインの読み込み中にグローバルインスタンスでのみ使えます。`recipe_register` と `loot_table_add` は、それぞれ専用の節で説明しています：[レシピ](#recipes)、[ルートテーブル](#loot-tables)。
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
@@ -572,6 +572,50 @@ impl Part for Recipes {
 `plugin-reload-registry-policy=reconfigure` の場合は、`on_load` ですべてのレシピを宣言します。変更するレシピには同じ名前を使い、追加するレシピには新しい名前を付けます。削除するレシピは宣言から外します。リロードに成功すると、プラグインの順序は変わらず、レシピ本と開いているクラフト画面の出力プレビューが更新されます。サーバーがリロードを拒否した場合は、元のレシピが引き続き使われます。
 
 読み取れない定義、8192 バイトを超える定義、256 バイトを超える名前、別の名前空間の名前は `bad_argument`、使用済みの名前は `conflict`、プラグインのレシピが 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
+
+## ルートテーブル {#loot-tables}
+
+`loot_table_add(table, definition, flags)` は、プラグインの読み込み中にルートテーブルへプールを追加します。対象はバニラ、データパック、プラグイン自身のどのテーブルでもかまいません。`registries` と API 1.136 が必要です。
+
+`definition` は `pools` だけを含む JSON テキストで、データパックのテーブルと同じ書き方をします。追加したプールは、テーブル自身のプールの後に、プラグインの読み込み順で抽選されます。サーバーは起動時と `/reload` のたびに、データパックを読み込むときに追加します。そのため、抽選時にプラグインのコードは実行されません。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+`flags` が 0 の場合、ワールドのデータパックが提供するテーブルはそのまま残ります。そこにも追加するには 1 を渡します。
+
+使えない追加は除外され、理由がプラグイン名とともにログに記録されます。テーブルが存在しない場合、プールを読み取れない場合、存在しないものを参照している場合です。自分自身を含むテーブルのように、プラグインのプールが原因でデータパックを読み込めなくなる場合は、そのプラグインの追加がすべて除外されます。
+
+既定では、プラグインのリロード時に同じ追加を同じ順序で宣言する必要があります。`plugin-reload-registry-policy=reconfigure` の場合は、新しい一覧が古い一覧を置き換え、テーブルは次の `/reload` で変わります。
+
+追加があるサーバーは起動キャッシュを使わないため、起動に時間がかかります。
+
+テーブルが ID でないか 256 バイトを超える場合、定義が 8192 バイトを超えるか空でない `pools` のリスト以外を含む場合、その他のフラグを渡した場合は `bad_argument` で失敗します。プラグインの追加が 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
 
 ## 楽器とジュークボックスの曲 {#instruments-and-jukebox-songs}
 

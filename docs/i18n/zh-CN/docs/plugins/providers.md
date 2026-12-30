@@ -490,6 +490,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - 内联写出的表，以及宝库展示的物品。
 - [live 实例](live-instance.md)在自己的调用中进行的抽取，以及它在其中杀死的生物的掉落。
 
+要向战利品表（包括上述各表）添加随机池，请使用 [`loot_table_add`](registries.md#loot-tables)。
+
 声明 `blocks/`、`chests/`、`barrels/`、`dispensers/` 或 `pots/` 下的原版表会以 `unsupported` 失败，但宝库奖励 `minecraft:chests/trial_chambers/reward` 和 `minecraft:chests/trial_chambers/reward_ominous` 除外。服务器无法得知数据包在哪里抽取自己的表，因此即使从不询问，对这类表的声明也能加载。
 
 ## 交易 {#trades}

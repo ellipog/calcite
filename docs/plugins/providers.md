@@ -490,6 +490,8 @@ It doesn't ask about these rolls:
 - A table written inline, and the item a vault shows.
 - What a [live instance](live-instance.md) rolls or kills in its own calls.
 
+To add pools to a table, including one of these, use [`loot_table_add`](registries.md#loot-tables).
+
 Claiming a vanilla table under `blocks/`, `chests/`, `barrels/`, `dispensers/` or `pots/` fails with `unsupported`, except the vault rewards `minecraft:chests/trial_chambers/reward` and `minecraft:chests/trial_chambers/reward_ominous`. The server can't tell where a data pack rolls its own tables, so a claim on one loads even if it's never asked about.
 
 ## Trades

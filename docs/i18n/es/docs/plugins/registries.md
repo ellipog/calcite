@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Llamadas {#calls}
 
-Estas llamadas solo funcionan en la instancia global mientras se carga el plugin. `recipe_register` tiene una [sección propia](#recipes).
+Estas llamadas solo funcionan en la instancia global mientras se carga el plugin. `recipe_register` y `loot_table_add` tienen secciones propias: [recetas](#recipes) y [tablas de botín](#loot-tables).
 
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
@@ -572,6 +572,50 @@ Si un paquete de datos tiene una receta con el mismo nombre, prevalece la suya. 
 Con `plugin-reload-registry-policy=reconfigure`, declara la lista completa en `on_load`. Conserva el nombre para cambiar una receta, usa un nombre nuevo para añadir otra u omítela para eliminarla. Si la recarga se completa, se conserva el orden de los plugins y se actualizan los libros de recetas y las vistas previas de fabricación abiertas. Si el servidor rechaza la recarga, se mantienen las recetas anteriores.
 
 Falla con `bad_argument` para una definición que no se puede leer o de más de 8192 bytes, o un nombre de más de 256 bytes o de otro espacio de nombres; con `conflict` para un nombre ya usado; con `budget_exceeded` al pasar de 256 recetas para el plugin o 1024 para todos los plugins, y con `wrong_phase` después de la carga.
+
+## Tablas de botín {#loot-tables}
+
+`loot_table_add(table, definition, flags)` añade grupos a una tabla de botín mientras se carga el plugin. La tabla puede ser de vanilla, de un paquete de datos o del propio plugin. Necesita `registries` y la API 1.136.
+
+`definition` es texto JSON que solo contiene `pools`, escrito como en la tabla de un paquete de datos. Los grupos se tiran después de los de la tabla, en el orden de carga de los plugins. El servidor los añade al cargar los paquetes de datos, al arrancar y en cada `/reload`, así que no se ejecuta código del plugin al tirar la tabla.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+Con `flags` 0, una tabla que viene de uno de los paquetes de datos del mundo queda como la define ese paquete. Pasa 1 para añadir los grupos también ahí.
+
+El servidor omite una adición que no puede usar y registra el motivo con el nombre del plugin: la tabla no existe, los grupos no se pueden leer o nombran algo que no está. Si los grupos de un plugin impidieran cargar los paquetes de datos, como una tabla que se contiene a sí misma, se omiten todas las adiciones de ese plugin.
+
+De forma predeterminada, al recargar un plugin hay que declarar las mismas adiciones en el mismo orden. Con `plugin-reload-registry-policy=reconfigure`, la lista nueva sustituye a la anterior y las tablas cambian en el siguiente `/reload`.
+
+Un servidor con adiciones no usa la caché de arranque, así que tarda más en iniciarse.
+
+Falla con `bad_argument` si la tabla no es un ID o supera los 256 bytes, si la definición supera los 8192 bytes o contiene algo que no sea una lista `pools` no vacía, y con otros valores de `flags`. Falla con `budget_exceeded` al pasar de 256 adiciones por plugin o 1024 entre todos, y con `wrong_phase` después de la carga.
 
 ## Instrumentos y canciones de la caja de música {#instruments-and-jukebox-songs}
 

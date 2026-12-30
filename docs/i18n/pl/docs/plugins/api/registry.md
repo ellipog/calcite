@@ -122,3 +122,23 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | Bajty pliku. |
 
 W razie powodzenia zwraca 0.
+
+## loot_table_add
+
+Dodaje pule do tabeli łupów podczas ładowania. Są losowane po pulach tabeli, w kolejności ładowania wtyczek, i dodawane ponownie przy każdym wczytaniu paczek danych. Podczas losowania nie działa żaden kod wtyczki. Serwer zapisuje w logu dodatek, którego nie może użyć, i wczytuje tabelę bez niego. Domyślnie zmiany wymagają ponownego uruchomienia serwera. Przy ustawieniu `plugin-reload-registry-policy=reconfigure` przeładowanie zastępuje całą listę tej wtyczki, a tabele zmieniają się przy następnym `/reload`. Limity wynoszą 256 dodatków na wtyczkę i 1024 łącznie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | global, tylko w fazie wczytywania | `registries` | `custom_registries` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `table` | `str` | Identyfikator tabeli, na przykład `minecraft:chests/simple_dungeon` lub `minecraft:blocks/stone`, do 256 bajtów. |
+| `definition` | `str` | JSON paczki danych do 8192 bajtów: obiekt zawierający tylko `pools`, niepustą listę pul łupów. |
+| `flags` | `u32` | 0, aby nie zmieniać tabeli z paczki danych świata, lub 1, aby dodać pule także tam. |
+
+W razie powodzenia zwraca 0.

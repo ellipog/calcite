@@ -4120,4 +4120,12 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
     return t->live_environment_at(t->host, ctx, world, x, y, z, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 510u || (size_t)t->struct_size < offsetof(CalciteHostV1, loot_table_add) + sizeof(t->loot_table_add) || t->loot_table_add == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->loot_table_add(t->host, ctx, table_ptr, table_len, definition_ptr, definition_len, flags);
+}
+
 #endif

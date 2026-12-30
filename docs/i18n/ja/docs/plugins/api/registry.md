@@ -122,3 +122,23 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | ファイルのバイト列です。 |
 
 成功時は 0 を返します。
+
+## loot_table_add
+
+読み込み時にルートテーブルへプールを追加します。テーブル自身のプールの後に、プラグインの読み込み順で抽選され、データパックを読み込むたびに追加し直されます。抽選時にプラグインのコードは実行されません。使えない追加はログに記録され、テーブルはそれを除いて読み込まれます。既定では変更に再起動が必要です。`plugin-reload-registry-policy=reconfigure` の場合、リロードするとこのプラグインの一覧が丸ごと置き換わり、テーブルは次の `/reload` で変わります。上限はプラグインごとに256件、全体で1024件です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | global, ロード時のみ | `registries` | `custom_registries` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `table` | `str` | テーブルの ID。`minecraft:chests/simple_dungeon` や `minecraft:blocks/stone` など、最大 256 バイト。 |
+| `definition` | `str` | 最大 8192 バイトのデータパックの JSON。`pools`（空でないルートプールのリスト）だけを含むオブジェクト。 |
+| `flags` | `u32` | ワールドのデータパックが提供するテーブルをそのままにする場合は 0、そこにも追加する場合は 1。 |
+
+成功時は 0 を返します。

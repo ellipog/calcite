@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Wywołania {#calls}
 
-Te wywołania działają tylko w instancji globalnej podczas ładowania wtyczki. Funkcję `recipe_register` opisano w [osobnej sekcji](#recipes).
+Te wywołania działają tylko w instancji globalnej podczas ładowania wtyczki. Funkcje `recipe_register` i `loot_table_add` opisano w osobnych sekcjach: [receptury](#recipes) i [tabele łupów](#loot-tables).
 
 | Wywołanie | Działanie | Możliwe błędy |
 | --- | --- | --- |
@@ -572,6 +572,50 @@ Receptura z paczki danych o tej samej nazwie ma pierwszeństwo. Domyślnie podcz
 Przy ustawieniu `plugin-reload-registry-policy=reconfigure` zadeklaruj pełną listę w `on_load`. Zachowaj nazwę, aby zmienić recepturę, nadaj nową nazwę, aby dodać recepturę, lub pomiń recepturę, aby ją usunąć. Po udanym przeładowaniu kolejność wtyczek pozostaje bez zmian, a serwer aktualizuje książki receptur i podgląd wyników w otwartych oknach wytwarzania. Jeśli serwer odrzuci przeładowanie, nadal obowiązują dotychczasowe receptury.
 
 Wywołanie zwraca błąd `bad_argument`, jeśli nie da się odczytać definicji, jej rozmiar przekracza 8192 bajty albo nazwa ma więcej niż 256 bajtów lub należy do innej przestrzeni nazw. Zajęta nazwa powoduje błąd `conflict`. Przekroczenie limitu 256 receptur na wtyczkę lub 1024 na wszystkie wtyczki powoduje błąd `budget_exceeded`. Po załadowaniu wtyczki wywołanie zwraca `wrong_phase`.
+
+## Tabele łupów {#loot-tables}
+
+`loot_table_add(table, definition, flags)` dodaje pule do tabeli łupów podczas ładowania wtyczki. Tabela może pochodzić z vanilla, z paczki danych lub z samej wtyczki. Wywołanie wymaga `registries` i API 1.136.
+
+`definition` to tekst JSON zawierający tylko `pools`, zapisany tak jak w tabeli z paczki danych. Pule są losowane po pulach tabeli, w kolejności ładowania wtyczek. Serwer dodaje je, gdy wczytuje paczki danych, czyli przy starcie i przy każdym `/reload`, więc podczas losowania nie działa żaden kod wtyczki.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+Przy `flags` równym 0 tabela z paczki danych świata pozostaje taka, jak w tej paczce. Podaj 1, aby dodać pule także tam.
+
+Serwer pomija dodatek, którego nie może użyć, i zapisuje w logu powód wraz z nazwą wtyczki: tabela nie istnieje, pul nie da się odczytać lub wskazują coś, czego nie ma. Jeśli pule wtyczki uniemożliwiłyby wczytanie paczek danych, na przykład przez tabelę zawierającą samą siebie, serwer pomija wszystkie dodatki tej wtyczki.
+
+Domyślnie przeładowana wtyczka musi zadeklarować te same dodatki w tej samej kolejności. Przy ustawieniu `plugin-reload-registry-policy=reconfigure` nowa lista zastępuje starą, a tabele zmieniają się przy następnym `/reload`.
+
+Serwer z dodatkami nie korzysta z pamięci podręcznej rozruchu, więc uruchamia się dłużej.
+
+Wywołanie zwraca `bad_argument`, gdy tabela nie jest identyfikatorem lub przekracza 256 bajtów, gdy definicja przekracza 8192 bajty lub zawiera coś innego niż niepustą listę `pools`, oraz przy innych flagach. Zwraca `budget_exceeded` powyżej 256 dodatków na wtyczkę lub 1024 łącznie, a po załadowaniu `wrong_phase`.
 
 ## Instrumenty i utwory szafy grającej {#instruments-and-jukebox-songs}
 
