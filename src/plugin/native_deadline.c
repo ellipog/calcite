@@ -353,6 +353,10 @@ static uint64_t switch_reasons(void) {
 // clock, if it could have run all along: whether that moved the clock (CAL-3090). Windows says why a
 // thread was off, not for how long each time, so with a sleep or a wait among the reasons nothing comes
 // off.
+void calcite_waits_hold_for_test(uint64_t ns) {
+    __atomic_store_n(&waits.held, waits.held + ns, __ATOMIC_RELAXED);
+}
+
 int calcite_waits_switches(void) {
 #ifdef _WIN32
     uint64_t wall, cpu, why = 0;
@@ -632,10 +636,6 @@ void calcite_deadline_hold_times(uint64_t adjusted_ns, uint64_t raw_ns) {
         __atomic_store_n(&d->interrupted, expired(d, cx_clock_ns()), __ATOMIC_RELAXED);
         unlock(d->watch);
     }
-}
-
-void calcite_deadline_hold(uint64_t ns) {
-    calcite_deadline_hold_times(ns, ns);
 }
 
 // Keeps the deadlines active now from expiring, or refusing a routed call, until resumed.
