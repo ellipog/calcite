@@ -204,10 +204,20 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"block_break_check"`、`"block_break_committed"`、`"item_pickup_committed"`、`"world_restore_result"` | `action_audit`，即使只是观察 |
 | `"player_break_check"`，`Observe` 优先级除外 | `protect_mining` |
 | `"player_mined"`、`"player_break_result"` | `mine_as_player` |
+| `"service_change"` | `messaging` |
 | `"virtual_menu"` | `virtual` |
 | `"player_teleport_result"` | `world_write` |
+| `"terrain_result"` | `world_write` |
+| `"plugin_broadcast"` | `broadcast_filter` |
+| `"player_profile_result"` | `net_http` |
 
-默认情况下，只要管理员没有拒绝，服务器就会授予插件为这些事件申请的能力。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
+默认情况下，只要管理员没有拒绝，服务器就会授予插件为这些事件申请的能力。设为 `require-trusted-plugins=true` 时，`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`broadcast_filter`、`mine_as_player` 和 `mine_from_origin` 各自都需要在 `plugins/capabilities.toml` 中用 `grant` 授予，`trusted-plugins` 中的插件也不例外。见[能力](capabilities-and-budgets.md#capabilities)。
+
+导入 `calcite.broadcasts.{Broadcast}`，在全局 `plugin_broadcast` 处理函数中使用 `var notice = try Broadcast.read(event)` 读取公告。服务器先检查权限，只有 `notice.players` 中的玩家可以收到消息。只读字段 `notice.plugin` 标明发送插件的 ID。插件也会收到自己发送的公告。
+
+用 `Broadcast.replace` 修改消息，用 `Broadcast.to_console` 控制是否向控制台发送副本。`try notice.exclude(ctx, players)` 会在先前过滤器的排除名单中追加玩家。用 `event_set_field` 直接写入 `excluded_recipients` 会替换整个名单。后续过滤器可以撤销取消操作。服务器会记录哪个插件做了哪些更改，这条日志不含消息正文或接收者名单。
+
+如果过滤器出错或超时，服务器会丢弃该过滤器的更改并继续处理。如果消息和接收者名单合计超出事件限制，服务器会记录警告，并向控制台和有权限的玩家发送原始消息。处理事件期间，即使通过服务调用 `server_broadcast` 也会返回 `denied`。定时任务或已排队的控制台命令仍可稍后发送公告。签名聊天、私信、`/say`、`/tellraw` 以及加入、离开、死亡和达成进度的通知都不经过此事件。
 
 ## 事件 {#events}
 
@@ -369,6 +379,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"item_pickup_committed"` | 否 | `player`、`record` |
 | `"world_restore_result"` | 否 | `request`、`world`、`record` |
 | `"player_teleport_result"` | 否 | `request`、`reason`、`world`?、`position`?、`yaw`?、`pitch`? |
+| `"player_profile_result"` | 否 | `request`、`cached`、`status`、`profile`? |
 | `"item_consumed"` | 是 | `player`、`item` |
 | `"inventory_click"` | 是 | `player`、`inventory`、`slot`、`button`、`action`、`carried`?、`reserved_view`?、`reserved_by`?、`loot_prepare`?、`loot_approve`*? |
 | `"recipe_book_place"` | 是 | `player`、`inventory`、`recipe`、`all` |
@@ -512,6 +523,8 @@ API 1.4 新增三个带操作记录的事件：`"block_break_check"`、`"block_b
 API 1.5 新增 `"world_restore_result"`，即 `world_restore` 调用的结果。它只在发起调用的插件的全局实例中触发，带有该调用的 `request` 编号、`world` 句柄和 NBT 复合标签 `record`。订阅它需要 `action_audit`。[恢复更改](worlds-and-blocks.md#restoring-changes)介绍了计划和记录。
 
 若要获知传送结果，请使用 `player_teleport_request`。用返回的编号匹配 `"player_teleport_result"` 中的 `request`。出现错误或命令失败时不会传送。服务器在常规交接后每刻最多处理 16 个请求。它通过地形队列请求缺少的区块，最多重试 100 次。重定向时区块必须已经就绪。结果通过后续的全局调用送达。重载或禁用插件后，旧实例将不再收到结果。即使传送到原地，`moved` 也表示服务器已设置位置，无需等待客户端确认。等待的请求超过 16 个时，每个请求的尝试频率会低于每刻一次。地形队列已满时的尝试不计入次数，最多 1200 次。请求可能会等待数秒，因此可能会把玩家从较新的传送目的地带走。每名玩家最多有 8 个请求等待，整个服务器最多 256 个，所有插件合计。玩家死亡或正在重生时也会返回 `unavailable`。服务器停止时，等待中的请求会直接结束，不会有结果。以后的版本可能会增加原因，因此请将未知的原因视为未传送。
+
+服务器会在稍后的全局调用中发送 `"player_profile_result"`，只有发起[档案查询](players.md#account-profiles)的插件实例能收到，即使命中缓存也是如此。将 `request` 与调用返回的正 `i64` 值对应起来。停用或重新加载插件后，该实例便不再接收结果。
 
 要在移除前保护方块，请使用 `"player_break_check"`。它也适用于插件请求的破坏。最初的敲击可能已经触发了方块效果。处理器可以查询、记录日志或取消。后续处理器不能撤销已有的否决。
 
@@ -830,7 +843,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 
 自 API 1.125 起，经过末地折跃门的行程多了三个字段。`gateway_exact` 表示折跃门是否直接通往已保存的出口方块，`gateway_link` 就是该方块（如有）。`gateway_exact` 为 false 时，落点可能在其附近。拥有 `world_write` 时，可以把 `gateway_destination` 设为同一世界中本次行程终点的精确坐标。服务器随后会跳过出口的搜索和建造，并保留原有链接。该位置必须与行程在同一区域，否则调用返回 `out_of_region`；所在区块还必须连同实体一起加载，否则返回 `not_found`。要去更远的地方，请取消行程并调用 `player_teleport` 或 `entity_teleport`。清除此字段即可使用常规落点。取消仍然优先，玩家随后照常触发 `player_teleport`。
 
-自 API 1.141 起，实体穿过下界传送门、末地传送门或末地折跃门时，`"portal_exit"` 对发起传送的实体触发一次。此时 `"portal_use"` 已结束，`"player_teleport"` 的修改已处理，服务器已确定落点和速度，尚未应用它们。传送仍可能失败。乘客、跟随者和正在旁观该实体的玩家不会单独触发此事件。命令传送和末影珍珠所有者随后发生的传送也不会触发它。
+自 API 1.164 起，实体穿过下界传送门、末地传送门或末地折跃门时，`"portal_exit"` 对发起传送的实体触发一次。此时 `"portal_use"` 已结束，`"player_teleport"` 的修改已处理，服务器已确定落点和速度，尚未应用它们。传送仍可能失败。乘客、跟随者和正在旁观该实体的玩家不会单独触发此事件。命令传送和末影珍珠所有者随后发生的传送也不会触发它。
 
 `entity` 是 `from` 世界中要传送的实体，过滤器筛选该实体。除玩家外，请用 `entity_snapshot` 读取。此时无法读取它的 NBT；前往其他世界时，其余调用会返回 `stale_handle`。要读取或修改实体本身，请使用 `portal_use`。骑乘它的实体此时仍在 `from` 中。`portal` 保留最初的传送途径（`nether`、`end` 或 `gateway`）。`to` 和 `destination` 给出最终世界和落点坐标。`before` 是计算所用的运动向量。服务器使用最后获知的玩家移动量，载具也可能使用驾驶者的移动量。该值可能与存储的速度不同。`proposed` 是正常转向或重置后的绝对速度，可能超出 `velocity` 允许的范围。
 
@@ -866,6 +879,8 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | --- | --- | --- |
 | `"chunk_load"` | 否 | `world`、`chunk`、`generated` |
 | `"chunk_unload"` | 否 | `world`、`chunk` |
+| `"terrain_result"` | 否 | `request`、`world`、`chunks` |
+| `"structure_placed"` | 否 | `world`、`structure`、`pos`、`min`、`max`、`piece_count` |
 | `"brew_start"` | 否 | `world`、`pos`、`ingredient`、`bottles`、`recipes`、`ticks`* |
 | `"brew"` | 是 | `world`、`pos`、`ingredient`、`bottles`、`recipes`、`results`*、`ticks` |
 | `"block_physics"` | 是 | `world`、`pos`、`state`、`source` |
@@ -874,6 +889,12 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"weather_change"` | 是 | `world`、`raining`*、`thundering`* |
 | `"world_state_change"` | 否 | `world`、`what`、`cause`、`before`、`after` |
 | `"game_rule_change"` | 否 | `rule`、`cause`、`before`、`after` |
+
+只有调用 [`terrain_request_batch`](worlds-and-blocks.md#looking-at-a-place-before-a-teleport) 的插件实例会在之后的全局调用中收到 `"terrain_result"`。使用 `calcite.terrain` 中的 `TerrainResult.read(e)` 读取结果，用 `request` 匹配保存的编号。`world` 句柄可能已经失效。`chunks` 中的每条 `TerrainReport` 都包含 `x`、`z`、检查时的服务器游戏刻 `tick` 和 `status`。各行按请求顺序排列，保留重复项。`tick` 与 `ctx.server_tick()` 是同一时间。
+
+`ready`（`TerrainStatus.Ready`）表示地形在检查时可用，`expired`（`TerrainStatus.Expired`）表示等待超时，`closed`（`TerrainStatus.Closed`）表示世界已关闭。即使每行都是 `ready`，各区块也可能在不同的时刻就绪。使用前请再次检查。收到报告不会让区块保持加载，也不保证区块归当前区域所有或实体已经就绪。以后的版本可能增加新的状态，读取时为 `TerrainStatus.Other`。
+
+`"structure_placed"` 在 `pos` 所属的区域触发一次，时机是 `/place structure` 完成所有区块的放置之后。使用 `calcite.structure_starts.StructurePlacement` 的 `StructurePlacement.read(e)` 读取结果。从 `min` 到 `max` 的范围包含边界，覆盖放置后的所有部件。范围内可能有空隙，部件外改动的方块也可能落在范围外。失败或未完成的放置、其他命令以及自然生成都不会触发此事件。该命令不会保存结构起点。
 
 `"brew_start"` 在酿造台消耗燃料开始新一批酿造时触发一次。`ticks` 的初始值考虑了燃料速度。设置 1 到 32767 的整数可同时更新酿造时间和进度条。载入已保存的进度后会继续酿造，无需重新开始。在 `"brew"` 触发前，酿造台会再次检查配方。
 
@@ -926,7 +947,9 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 | `"server_stopping"` | 否 | |
 | `"autosave"` | 否 | |
 | `"plugin_enabled"` | 否 | `plugin` |
+| `"plugin_broadcast"` | 是 | `plugin`, `message`*, `permission`, `players`, `excluded_recipients`*?, `console`* |
 | `"plugin_disabled"` | 否 | `plugin`、`reason` |
+| `"service_change"` | 否 | `plugin`、`name`、`version`、`reason` |
 
 这些事件在全局实例中运行。`"tick_end"` 也会在每个区域中运行：使用 `GlobalCtx` 的处理函数每刻收到一次调用，使用 `RegionCtx` 的在每个活跃区域各收到一次，使用 `u64` 的则全部收到。
 
@@ -949,4 +972,6 @@ API 1.23 新增了 `"world_state_change"` 和 `"game_rule_change"`，它们告�
 
 重新加载成功后，先发送 `reason` 为 `reload` 的 `"plugin_disabled"`，再发送 `"plugin_enabled"`。加载或替换被拒绝时，不会发送启用或重新加载通知。插件因故障停用时，超时或燃料耗尽对应 `budget`，发生 panic 或返回错误状态对应 `faults`。通知会在失败的调用返回后，于下一刻或重新加载、关服之前送达。监听器引发的故障通知会等到当前通知结束。最终关服时按加载的逆序卸载插件，只向仍在运行的监听器发送 `unload`。可撤销的交接不会发送卸载通知。
 
-当前已触发：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"dragon_cloud"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_construct"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_progress"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、`"mob_block_contact"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_block_contact"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_server"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_quit"`、`"player_respawn"`、`"player_sign_command"`、`"player_slot_change"`、`"player_spin_contact"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_transfer"`、`"player_use_item"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_exit"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"sulfur_cube_swallow"`、`"sulfur_launch"`、`"smithing_prepare"`、`"status_ping"`、`"tab_complete"`、`"thrown_egg_hatch"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。
+具有 `events` 和 `messaging` 的插件会在相应的插件通知后，按导出顺序为每项服务收到一次 `"service_change"`。只报告订阅后其他插件的变更。`export` 表示注册，其余原因表示注销。重新加载成功后，先以 `reload` 报告旧版本的导出，再以 `export` 报告新版本的导出，即使句柄不变也是如此。替换失败时不发送通知。如果监听器用完了本刻的时间，服务器会在下一刻先重试该监听器错过的优先级，再发送后续变更。服务器关闭时，监听器收到 `unload` 通知时服务就已经不可用了。
+
+当前已触发：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"dragon_cloud"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_construct"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"mob_block_contact"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_progress"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、`"mob_block_contact"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_block_contact"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_server"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_profile_result"`、`"player_quit"`、`"player_respawn"`、`"player_sign_command"`、`"player_slot_change"`、`"player_spin_contact"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_transfer"`、`"player_use_item"`、`"plugin_broadcast"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_exit"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"service_change"`、`"sulfur_cube_swallow"`、`"sulfur_launch"`、`"smithing_prepare"`、`"status_ping"`、`"structure_placed"`、`"tab_complete"`、`"terrain_result"`、`"thrown_egg_hatch"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。服务器尚未触发其他事件。

@@ -117,6 +117,10 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 `change` は変更内容、`component` は実際の値を返します。`unset` は既定値を無効化し、`reset` は既定値に戻し、`copy_component` は解決済みの値を一つコピーします。`set` にはコーデックが受け付ける永続コンポーネントを指定できます。`Tool` のルールは速度とドロップを個別に順番に判定します。`modifier` は属性と ID の組を一つ置き換え、`on_consume` は効果を追加します。
 
+API 1.142 以降では `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) で継承した既定値を含むすべての有効な値を取得できます。`item_defaults` はロードのコールバック内で呼び出すと `wrong_phase` を返します。初回ロード時もプラグインの再ロード時も `on_load` では同じです。`changed_keys()` は削除を含む編集済みの ID だけを列挙します。`overridden` は既定値との差を調べます。
+
+`with_changes` は選択した変更を新しいスタックにコピーし、結果全体を検証します。フィルターは完全な ID を受け取ります。`minecraft:enchantments` または `minecraft:stored_enchantments` を選ぶと、そのコンポーネントに対応する無効なエンチャントもコピーされます。`matches_without` は指定したコンポーネントを無視し、最後の引数が `true` なら個数も無視します。除外リストに未知のコンポーネントがある場合、`matches_without` は `not_found` を返します。アイテムの種類と無効なエンチャントは常に比較します。
+
 `parry` は通常の最大リーチを 4 ブロックに設定し、ガード中に条件を満たす攻撃のダメージを半減させます。`attack_range` のないアイテムはプレイヤーの `entity_interaction_range` を使います。`parry` のあとはコンポーネントの値に切り替わり、当たり判定の余白は 0.3、クリエイティブのリーチは 5 になります。`read` は継承した値も読み取り、コンポーネントがなければ `none` を返します。`set` が置き換えるのはそのコンポーネントだけです。`damage_reductions` では一致するすべてのルールが順番に適用されます。空のリストではダメージを軽減しません。`types` と `bypassed_by` には `REGISTRY_DAMAGE_TYPE` の `RegistrySet`、アイテムの消耗には `BlockingWear`、効果音には `SoundEvent` を使います。
 
 `put_data` と `put_tag` はクライアントから見える名前空間付きの `custom_data` を保存します。残り回数や所有者の判定には使わないでください。非公開コンポーネントはサーバー内に留まり、他のサーバープラグインからも読み取れます。
@@ -124,6 +128,26 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 `edit.bind_to(ctx, owner)` で個別のスタックをプレイヤーの UUID に紐付けます。`edit.bound_to(ctx)` で確認し、`edit.unbind(ctx)` で解除できます。編集したスタックを保存してください。UUID は `minecraft:custom_data` の `calcite:soulbound` に表示されます。未対応の古いサーバーでは通常のデータとして扱われます。
 
 所有者はアイテムを移動したり装備したりできますが、捨てたりチェストに預けたりはできません。バインドしたブロックは設置できません。ボート、トロッコ、防具立て、絵画はバインドしていても設置でき、壊すと普通のアイテムになります。消滅の呪いがあっても死亡時に保持されます。中に入れたバンドルや箱にも制限がかかり、ホッパーでも移動できません。消費や耐久値の減少は防ぎません。管理者や書き込み権限のあるプラグインは交換や削除が可能です。
+
+### ツールチップとモデルデータ {#tooltips-and-model-data}
+
+この例ではツールチップのエンチャント表示を隠し、`strings` を `reward` だけのリストに置き換えます。アイテムの見た目を変えるには、リソースパック側でこの値を使う必要があります。`mark_reward` は別のスタックを返し、インベントリは変更しません。
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+`item.current_tooltip(ctx)` の戻り値で `.hides(name)` を呼ぶと、指定したコンポーネントが非表示の一覧にあるかを `hide_tooltip` の設定に関係なく確認できます。`enchantments` と `minecraft:enchantments` のように表記を変えても、同じコンポーネントを `hide` と `show` の両方には指定できません。
+
+`item.current_model_data(ctx)` は実際に適用されるモデルデータを読み取ります。指定したリストだけが置き換わります。`[]` を渡すとそのチャンネルが空になり、ほかのチャンネルの値と順序は変わりません。新しい色は 24 ビット RGB で指定します。値が変わらなければ、コンポーネントが未指定、削除済み、継承のいずれであっても、その状態を保ちます。
 
 ### プレイヤーごとの説明文 {#lore-per-viewer}
 
@@ -255,6 +279,28 @@ pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? 
 
 花火の星は `FireworkExplosion` と `FireworkShape` で作ります。`colors` と `fade_colors` は符号付き整数の値、重複、順序を保持します。`has_trail` と `has_twinkle` は個別に設定できます。ロケット花火には最大 256 個の効果を設定できます。`flight_duration` の設定範囲は 0 から 255 です。通常のロケット花火は 1 を継承します。空の `Fireworks` コンポーネントでは 0 になります。
 
+## コンテナのスロットを保存する {#saving-container-slots}
+
+1 つのブロックエンティティの `Items` リストを `ItemSlots.read_items` に渡します。コーデックはスロット番号の数値を整数に変換します。`Slot` を省略すると 0 になります。下位 8 ビットだけを使うため、`-1b` はスロット 255 を表します。`minecraft:container` を `ItemSlots.read_container` で読み取るには、数値の `slot` と入れ子の `item` が必要です。末尾の空きスロットを残すには、毎回容量（0～256）を指定します。どちらも不正な行、スロットの重複、範囲外の番号を拒否します。リスト全体がアイテム NBT の 2 MiB 制限に収まる必要があります。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+`ItemSlots.empty(size)` か保存済みのリストから始めます。`get(slot)` はコピーまたは `none` を返します。どちらの方法でも、保存済みの数量が 1～99 個なら、そのアイテムの現在のスタック上限を超えていてもそのまま読み取ります。書き込む前に `build(ctx)` でスタックを検証してください。`set(ctx, slot, stack)` は置き換える前にスタックを検証します。空にするには `none` を渡します。`items(ctx)` と `container(ctx)` は各スタックを検証してから、中身のあるスロットだけを番号順に出力します。インベントリには書き込みません。
+
+`edit.with_type(ctx, "iron_pickaxe")` は個数、明示した値、削除指定を保った検証済みのコピーを作ります。他のコンポーネントは新しい種類の既定値を継承します。個数が新しい上限を超えて失敗しても、元のスタックは変わりません。
+
 ## SDK を使わずにスタックを作る {#building-stacks-without-the-sdk}
 
 | 呼び出し | 動作 | 失敗するステータス |
@@ -286,6 +332,29 @@ if let info = try potion_of(ctx, stack) {
     try contents.apply(mut edit)
 }
 ```
+
+## 現在のメニュー {#the-current-menu}
+
+インベントリを参照できるリージョンまたはサーバーの呼び出しでは、`current_menu` で確定済みの上部スロット `slots` とカーソルのスタック `carried` を読み取れます。空きスロットの位置も保たれます。コンテナを開いていない場合、`inventory` の 0 はクラフト結果、1 から 4 は材料です。`item` で独立したコピーを編集できます。保留中の変更は確定後に反映されます。SDK はスナップショットごとに `player_menu_view` を一度だけ呼び出します。
+
+`menu` にはメニュー ID が入ります。騎乗できる動物のインベントリでは `mount`、プレイヤー自身のクラフト欄では `inventory` です。自動作業台の `slots` は 9 個の入力欄のみで、出力欄は含みません。
+
+```calx
+import calcite.menu_view.{MenuDetails, current_menu}
+
+let screen = try current_menu(ctx, player)
+if let MenuDetails.Choices(rows) = screen.details {
+    if let id = rows.choice() { try ctx.log(LOG_LEVEL_INFO, id) }
+}
+```
+
+`Choices` は石切台のレシピや機織り機の模様をボタン順に並べます。該当する行がなければ `choice` は `none` を返します。取引では `hint` が要求した行、`active` が支払いに合う取引で、該当しなければ -1 です。`Furnace` は残りの燃焼時間と経過した調理時間、`Brewing` は残り時間と燃料を示します。割合を求める前に合計値を確認してください。
+
+`MenuDetails.Plain` には追加情報がありません。エンチャントテーブルや金床のコスト、書見台のページ、ビーコンの設定、自動作業台の無効なスロットも取得できません。今後のバージョンで種類が増える場合があります。`Brewing` は `ticks_left`、`total_ticks`、`fuel`、`total_fuel` を返します。取引は応答が 1 MiB に収まる範囲で最大 4096 件です。取引プロバイダーのコスト、使用回数、経験値に関する厳しい制限はここでは適用されません。
+
+クライアントは `window` を再利用し、`state` は一周します。`same_opening` は同じサーバー起動中に使います。メニューが入れ替わると `refresh` は `conflict` で失敗します。`Tracked` のビュー ID と編集リビジョンを取得できるのは所有元のプラグインインスタンスだけです。未追跡の画面とライブインスタンスの画面は対象外です。
+
+`wrong_phase` が返ったら、後のリージョン呼び出しで再度試してください。モブのターン中、クリックやレシピの処理中、またはメニューに必要なエンティティを参照できない場合に発生します。サービス、プロバイダー、`mob_ai` の呼び出しでは、自分で所有する画面でも追跡中の画面は読み取れません。開いているコンテナに `LootTable` が追加されると `conflict` が返ります。
 
 ## 仮想コンテナ {#virtual-containers}
 

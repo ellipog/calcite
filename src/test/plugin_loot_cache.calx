@@ -1,0 +1,117 @@
+/// Starts real servers with a plugin that only adds to a loot table. Its pools roll on every start, and
+/// the boot cache keeps the tables as the data packs have them, so a start without the plugin finds none
+/// of its pools. A plugin that's disabled for its faults has none after the next `/reload` either.
+module test.plugin_loot_cache
+
+import calcite.{main as server_main}
+import std.env.{variable}
+import std.fs.{is_dir, is_file, read, remove_dir_all, rename}
+import std.path.{join}
+import std.process.{Command, Stdio, current_exe, exit}
+import test.support.plugin_fixture.{fixture_dir, published}
+import test.support.server_console.{Console, give_settings, give_vanilla}
+
+const ID: str = "jars"
+
+const JARS: str = ##"
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Part, Text}
+
+@plugin(id: "jars", name: "Jars", version: "1.0.0", api: "1.157")
+pub struct Jars {
+    loot: Loot
+    fall: Fall
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.loot_table_add("minecraft:chests/igloo_chest", String(#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:barrier"}]}]}"#), 0)
+    }
+}
+
+@command("jarsfall")
+pub fn fall(ctx: GlobalCtx) -> Text {
+    let names: List<String> = []
+    return Text.plain("{names[0]} {ctx.world_by_name("minecraft:overworld")!.raw}")
+}
+"##
+
+fn check(held: bool, why: String) {
+    if not held { panic(why) }
+}
+
+fn server_at(startup: String) -> Console {
+    let exe = variable("CALCITE_TEST_SERVER") ?? current_exe()
+    let command = Command.new(exe).args(["--port", "0"]).dir(startup).env("CALCITE_CI_ROLE", "server")
+    var console = Console { server: command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()! }
+    console.hear(0, "Done (")
+    return console
+}
+
+// Whether the table gives the plugin's item, rolled into a new barrel at `x`.
+fn rolls(server: mut Console, x: i32) -> bool {
+    server.enter(String("forceload add 0 0"))
+    server.place("{x} 100 0")
+    server.enter("setblock {x} 100 0 minecraft:barrel")
+    server.enter("loot insert {x} 100 0 loot minecraft:chests/igloo_chest")
+    let from = server.lines.len()
+    server.enter("execute if items block {x} 100 0 container.* minecraft:barrier")
+    server.hear(from, "Test ")
+    return server.heard(from, "Test passed")
+}
+
+pub fn main() {
+    if variable("CALCITE_CI_ROLE") == some(String("server")) {
+        if let err(e) = server_main() {
+            eprintln(e)
+            exit(1)
+        }
+        return
+    }
+    let dir = fixture_dir("CALCITE_DEFINITIONS_FIXTURES", ID, JARS, "\"commands\", \"registries\"", api: "1.157")
+    if published(dir.copy(), "CALCITE_BUILD_DEFINITIONS_FIXTURES", ID) { return }
+    give_vanilla(dir.copy())
+    give_settings(dir.copy(), String("crash-guard=false\nlanguage=en\nplugin-fault-limit=1\n"))
+    let cache = join(dir.copy(), "cache/boot.bin")
+    let plugins = join(dir.copy(), "plugins")
+    let aside = join(dir.copy(), "aside")
+
+    // Without the plugin the first start leaves the cache.
+    rename(plugins.copy(), aside.copy())!
+    var bare = server_at(dir.copy())
+    check(not rolls(mut bare, 0), String("vanilla's table gives a barrier"))
+    bare.stop()
+    check(is_file(cache.copy()), String("the first start left no boot cache"))
+    let kept = read(cache.copy())!
+
+    // Beside a warm cache the plugin's pool is in the table each time.
+    if is_dir(plugins.copy()) { remove_dir_all(plugins.copy())! }
+    rename(aside.copy(), plugins.copy())!
+    for start in 1..3 {
+        var with = server_at(dir.copy())
+        check(rolls(mut with, start), "start {start} with the plugin lost its pool")
+        if start == 2 {
+            // A plugin that's disabled keeps its pool until the data packs load again.
+            let from = with.lines.len()
+            with.enter(String("jars:jarsfall"))
+            with.hear(from, "PLUGIN DISABLED")
+            check(rolls(mut with, 3), String("the table changed before /reload"))
+            with.enter(String("reload"))
+            check(not rolls(mut with, 4), String("a disabled plugin's pool came back with /reload"))
+        }
+        with.stop()
+        check(read(cache.copy())! == kept, "start {start} with the plugin changed the boot cache")
+    }
+
+    // Without the plugin again the same cache serves, and has nothing of its pool.
+    rename(plugins, aside)!
+    var last = server_at(dir.copy())
+    check(not rolls(mut last, 5), String("the plugin's pool stayed in the boot cache"))
+    last.stop()
+    check(read(cache)! == kept, String("the last start wrote the boot cache again"))
+    remove_dir_all(dir)!
+    println("ok")
+}

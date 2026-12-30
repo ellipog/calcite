@@ -1,0 +1,264 @@
+/// One live instance edits the main scoreboard. An absent score is distinct from
+/// zero, and neither a matching name nor a matching value revives an old objective.
+module test.plugin_live_scores
+
+import std.env.{variable}
+import std.fs.{read, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.live_probe.{hears, joined, lines, probe, recorded_server, replaying_server, says}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child_on, typed}
+
+const ID: str = "probe"
+const SEED: i64 = 17642
+const IMPORTS: str = "AbiError, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND"
+
+const CODE: str = #"
+import calcite.live_scores.{LiveObjective, LiveScore, ObjectiveEdit, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+import std.nbt.{Tag}
+
+struct Probe {
+    original: LiveObjective? = none
+}
+
+fn register(_ctx: GlobalCtx) ! AbiError {}
+
+fn row(ctx: LiveCtx, board: LiveObjective, holder: String) -> LiveScore ! AbiError {
+    let found = try board.key.score(ctx, holder) else fail AbiError { code: STATUS_NOT_FOUND }
+    return found
+}
+
+fn opened(ctx: LiveCtx) -> LiveObjective ! AbiError {
+    let bad = AbiError { code: -1 }
+    let err(missing) = ctx.live_objective("absent") else fail bad
+    assert(missing.code == STATUS_NOT_FOUND)
+    let board = try LiveObjective.named(ctx, "points")
+    assert(board.key.name == "points" and board.key.serial > 0 and board.criterion == "dummy")
+    assert(not board.hearts and not board.auto_update and not board.read_only and board.format == none)
+    assert(board.slots == [String("list"), String("sidebar")])
+    let look = ObjectiveEdit { title: some(Tag.String("Points")), hearts: some(true), auto_update: some(true), format: some(ScoreFormat.Blank) }
+    assert(try board.key.edit(ctx, look))
+    assert(not (try board.key.edit(ctx, look)))
+    let fresh_view = try LiveObjective.named(ctx, "points")
+    assert(fresh_view.title == Tag.String("Points") and fresh_view.format == some(ScoreFormat.Blank))
+    assert(fresh_view.hearts and fresh_view.auto_update and fresh_view.slots == board.slots and fresh_view.key.serial == board.key.serial)
+    assert(not board.hearts and board.format == none)
+
+    assert((try board.key.score(ctx, "Steve")) == none)
+    let zero = ScoreEdit { value: some(0), label: some(Tag.String("Runner")), format: some(ScoreFormat.Fixed(Tag.String("Start"))) }
+    let err(absent) = board.key.edit_score(ctx, "Steve", 0, zero) else fail bad
+    assert(absent.code == STATUS_CONFLICT and (try ctx.live_score("points", board.key.serial, "Steve")).is_empty())
+    let tag = ScoreEdit { label: zero.label.copy(), format: zero.format.copy() }
+    assert(try board.key.create_score(ctx, "Steve", 0, tag))
+    let err(exists) = board.key.create_score(ctx, "Steve", 0, ScoreEdit {}) else fail bad
+    assert(exists.code == STATUS_CONFLICT and not (try board.key.edit_score(ctx, "Steve", 0, zero)))
+    let score = try row(ctx, board, "Steve")
+    assert(score.value == 0 and score.locked and score.label == zero.label and score.format == zero.format)
+    return board
+}
+
+fn guarded(ctx: LiveCtx, board: LiveObjective) ! AbiError {
+    let bad = AbiError { code: -1 }
+    let old = try ctx.live_score("points", board.key.serial, "Steve")
+    for spec in [
+        "\{expected:0\}", "\{expected:0,value:8,locked:0b\}", "\{expected:0,value:8,clear_format:0b\}",
+        "\{expected:0,value:8,label:'lost',clear_label:1b\}", "\{expected:0,value:8,format:\{type:'minecraft:fixed'\}\}",
+    ] {
+        let err(e) = ctx.live_score_edit("points", board.key.serial, "Steve", nbt(String(spec))) else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT, "{spec}: {e.name()}")
+    }
+    assert((try ctx.live_score("points", board.key.serial, "Steve")) == old)
+    let err(no_value) = ctx.live_score_edit("points", board.key.serial, "Absent", nbt("\{label:'lost'\}")) else fail bad
+    assert(no_value.code == STATUS_BAD_ARGUMENT and (try board.key.score(ctx, "Absent")) == none)
+    let err(invalid) = ctx.live_objective_edit("points", board.key.serial, nbt("\{title:'lost',hearts:2b\}")) else fail bad
+    assert(invalid.code == STATUS_BAD_ARGUMENT and (try LiveObjective.named(ctx, "points")).title == Tag.String("Points"))
+
+    let next = nbt("\{expected:0,value:-4,format:\{type:'minecraft:styled',color:'red'\}\}")
+    assert(try ctx.live_score_edit("points", board.key.serial, "Steve", next))
+    let err(changed) = board.key.edit_score(ctx, "Steve", 0, ScoreEdit { value: some(9), clear_label: true }) else fail bad
+    let err(reset) = board.key.reset(ctx, "Steve", 0) else fail bad
+    assert(changed.code == STATUS_CONFLICT and reset.code == STATUS_CONFLICT)
+    let score = try row(ctx, board, "Steve")
+    assert(score.value == -4 and score.label == some(Tag.String("Runner")) and score.locked)
+    let ScoreFormat.Styled(style) = score.format else fail bad
+    assert(style["color"] == Tag.String("red"))
+    assert(not (try board.key.edit_score(ctx, "Steve", -4, ScoreEdit { format: score.format.copy() })))
+}
+
+// The display of an existing game-managed score can change without granting
+// the plugin the right to change its value. It can be removed, as by the command.
+fn managed(ctx: LiveCtx) ! AbiError {
+    let bad = AbiError { code: -1 }
+    let hp = try LiveObjective.named(ctx, "hp")
+    assert(hp.criterion == "health" and hp.read_only and hp.hearts)
+    let initial = try row(ctx, hp, "Marker")
+    assert(initial.value == 0 and initial.label == some(Tag.String("Check")))
+    let look = ScoreEdit { label: some(Tag.String("Health")), format: some(ScoreFormat.Blank) }
+    assert(try hp.key.edit_score(ctx, "Marker", 0, look))
+    let err(write) = hp.key.edit_score(ctx, "Marker", 0, ScoreEdit { value: some(1), clear_label: true }) else fail bad
+    let err(reset) = hp.key.reset(ctx, "Marker", 7) else fail bad
+    assert(write.code == STATUS_CONFLICT and reset.code == STATUS_CONFLICT)
+    let kept = try row(ctx, hp, "Marker")
+    assert(kept.value == 0 and kept.locked == initial.locked and kept.label == look.label and kept.format == look.format)
+    assert(not (try hp.key.reset(ctx, "Nobody", 0)) and (try hp.key.reset(ctx, "Marker", 0)))
+    assert((try hp.key.score(ctx, "Marker")) == none)
+}
+
+fn clear_and_prime(ctx: LiveCtx, points: LiveObjective) ! AbiError {
+    let clear = nbt("\{clear_format:1b,hearts:0b,auto_update:0b\}")
+    assert(try ctx.live_objective_edit("points", points.key.serial, clear))
+    assert(not (try ctx.live_objective_edit("points", points.key.serial, clear)))
+    let plain = try LiveObjective.named(ctx, "points")
+    assert(plain.title == Tag.String("Points") and not plain.hearts and not plain.auto_update and plain.format == none)
+    assert(plain.slots == points.slots)
+    let erase = ScoreEdit { clear_label: true, clear_format: true }
+    assert(try points.key.edit_score(ctx, "Steve", -4, erase))
+    assert(not (try points.key.edit_score(ctx, "Steve", -4, erase)))
+    let score = try row(ctx, points, "Steve")
+    assert(score.value == -4 and score.locked and score.label == none and score.format == none)
+
+    let choice = try LiveObjective.named(ctx, "choice")
+    assert(choice.criterion == "trigger" and not choice.read_only)
+    assert(try ctx.live_score_set_triggerable("choice", "Steve", true))
+    assert(not (try row(ctx, choice, "Steve")).locked)
+    assert(try choice.key.edit_score(ctx, "Steve", 0, ScoreEdit { label: some(Tag.String("Vote")), format: some(ScoreFormat.Blank) }))
+    assert(try ctx.live_score_triggerable("choice", "Steve"))
+}
+
+fn after_trigger(ctx: LiveCtx, points: LiveObjective) ! AbiError {
+    let choice = try LiveObjective.named(ctx, "choice")
+    let voted = try row(ctx, choice, "Steve")
+    assert(voted.locked and voted.value == 3 and voted.label == some(Tag.String("Vote")))
+    assert(try choice.key.edit_score(ctx, "Steve", 3, ScoreEdit { clear_format: true }))
+    let kept = try row(ctx, choice, "Steve")
+    assert(kept.locked and kept.value == 3 and kept.label == voted.label and kept.format == none)
+
+    assert(try points.key.reset(ctx, "Steve", -4))
+    assert(not (try ctx.live_score_reset("points", points.key.serial, "Steve", -4)))
+    assert((try points.key.score(ctx, "Steve")) == none)
+    assert((try row(ctx, points, "Alex")).value == 6)
+    assert((try row(ctx, choice, "Steve")).value == 3)
+}
+
+// The replacement has the same name, criterion and score. Only its serial
+// distinguishes it from the one the probe kept.
+fn replaced(ctx: LiveCtx, old: LiveObjective) ! AbiError {
+    let bad = AbiError { code: -1 }
+    let fresh = try LiveObjective.named(ctx, "points")
+    assert(fresh.key.serial > 0 and fresh.key.serial != old.key.serial and fresh.slots.is_empty())
+    let err(read) = old.key.score(ctx, "Steve") else fail bad
+    let err(edit) = old.key.edit(ctx, ObjectiveEdit { hearts: some(true) }) else fail bad
+    let err(write) = old.key.edit_score(ctx, "Steve", -4, ScoreEdit { value: some(20) }) else fail bad
+    let err(reset) = old.key.reset(ctx, "Steve", -4) else fail bad
+    assert(read.code == STATUS_CONFLICT and edit.code == STATUS_CONFLICT)
+    assert(write.code == STATUS_CONFLICT and reset.code == STATUS_CONFLICT)
+    assert(not (try LiveObjective.named(ctx, "points")).hearts)
+    assert((try row(ctx, fresh, "Steve")).value == -4)
+}
+
+impl Probe {
+    fn other(self, _ctx: LiveCtx, _what: u32, _input: List<u8>) -> bool ! AbiError {
+        _ = self
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, _world: World, _player: Player) ! AbiError {
+        if n == 0 {
+            self.original = some(try opened(ctx))
+            say(ctx, "created zero")
+            return
+        }
+        let points = self.original else fail AbiError { code: -1 }
+        if n == 1 {
+            try guarded(ctx, points)
+            say(ctx, "guarded")
+        } else if n == 2 {
+            try managed(ctx)
+            try clear_and_prime(ctx, points)
+            say(ctx, "ready")
+        } else if n == 3 {
+            try after_trigger(ctx, points)
+            say(ctx, "reset one")
+        } else if n == 4 {
+            try replaced(ctx, points)
+            say(ctx, "new objective")
+        }
+    }
+}
+"#
+
+// Only points is displayed. Showing it in two slots must not double a change.
+// Steve sees his own edits, including the one reset, once each.
+fn changes(rig: mut Rig, player: usize, objectives: usize, scores: usize, resets: usize) {
+    let heard = hears(mut rig, player)
+    assert(heard.filter(|p| p == "set_objective").len() == objectives, "expected {objectives} objective updates in {heard}")
+    assert(heard.filter(|p| p == "set_score").len() == scores, "expected {scores} score updates in {heard}")
+    assert(heard.filter(|p| p == "reset_score").len() == resets, "expected {resets} score resets in {heard}")
+}
+
+fn recorded(dir: String) {
+    var rig = recorded_server(dir.copy(), ID, [], SEED)
+    let steve = joined(mut rig, "Steve")
+    for command in [
+        "scoreboard objectives add points dummy",
+        "scoreboard players set Alex points 6",
+        "scoreboard objectives setdisplay sidebar points",
+        "scoreboard objectives setdisplay list points",
+        "scoreboard objectives add choice trigger",
+        "scoreboard objectives add hp health",
+        "scoreboard players display name Marker hp \"Check\"",
+    ] { rig.console(String(command)) }
+    rig.tick_n(2)
+    _ = lines(mut rig)
+    rig.clients[steve].listening = true
+    _ = hears(mut rig, steve)
+    says(mut rig, steve, 0, ["created zero"])
+    changes(mut rig, steve, 1, 1, 0)
+    let observed = answer(mut rig, "execute if score Steve points matches 0")
+    assert(observed.contains("Test passed"), observed)
+    says(mut rig, steve, 1, ["guarded"])
+    changes(mut rig, steve, 0, 1, 0)
+    says(mut rig, steve, 2, ["ready"])
+    changes(mut rig, steve, 1, 1, 1)
+
+    let command = String("trigger choice add 3")
+    let accepted = typed(mut rig, steve, command)
+    assert(accepted.contains("commands.trigger.add.success"), accepted)
+    let twice = typed(mut rig, steve, command)
+    assert(twice.contains("commands.trigger.failed.unprimed"), twice)
+    changes(mut rig, steve, 0, 0, 0)
+    says(mut rig, steve, 3, ["reset one"])
+    changes(mut rig, steve, 0, 0, 1)
+    rig.clients[steve].listening = false
+
+    rig.console("scoreboard objectives remove points")
+    rig.console("scoreboard objectives add points dummy")
+    rig.console("scoreboard players set Steve points -4")
+    rig.tick_n(2)
+    says(mut rig, steve, 4, ["new objective"])
+    stopped(mut rig)
+    _ = rig.server.take_logs()
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+pub fn main() {
+    set_workers(case_workers())
+    if let dir = variable("CALCITE_LIVE_SCORES_RECORD") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_SCORES_REPLAY") {
+        var replay = replaying_server(dir.copy(), ID, [], SEED, read(join(dir, "inputs"))!)
+        let report = replay.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let built = live_fixture("scores", ID, probe(IMPORTS, CODE), "\"live\"", api: "1.163") else return
+    run_child_on("plugin_live_scores", "CALCITE_LIVE_SCORES_RECORD", built, 1, true)
+    for workers in [1usize, 4usize] {
+        run_child_on("plugin_live_scores", "CALCITE_LIVE_SCORES_REPLAY", built, workers, workers == 1)
+    }
+    println("ok")
+}

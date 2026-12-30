@@ -202,6 +202,27 @@ Kallene som endrer dem, kjører i den globale instansen på en hvilken som helst
 | `world_set_time(world, ticks)` | Stiller standardklokken til verdenen. Fra da av har verdenen sin egen tid, som `/time` kjørt i den også flytter. | `bad_argument` for et negativt antall tick. `unsupported` for en verden uten klokke. |
 | `world_set_weather(world, weather, ticks)` | 0 for klart vær, 1 for regn eller 2 for torden, så lenge som `ticks` angir. Utløser `"weather_change"`. | `bad_argument` for et annet tall eller en varighet under 1. `unsupported` for en verden uten vær. |
 
+### Skade fra tomrommet {#void-damage}
+
+Fra API 1.148 kan du lese regelen med `world_void_damage(world)` og endre den med `world_set_void_damage(world, enabled, amount, offset)`. Bare den globale instansen eller instansen for hele verdenen med `world_write` kan endre regelen. Endringen gjelder fra tickgrensen til verdenen lastes ut.
+
+Skadeterskelen er laveste byggehøyde pluss `offset`. En negativ verdi legger terskelen under byggegrensen. Standardverdien er `-64`. Levende skapninger tar som standard 4 i skade når de er under terskelen. Et treff som gjør skade, ødelegger fortsatt et rustningsstativ. Bruk endelige verdier og en skade på minst null. Slår du av skaden, blir de andre verdiene stående. Regelen endrer ikke når gjenstander eller prosjektiler forsvinner.
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### Klokker og tidslinjer {#clocks-and-timelines}
 
 Bruk `calcite.clocks` for å lage filer til en datapakke. Lagre den første JSON-verdien som `data/market/world_clock/bell.json` og den andre som `data/market/timeline/day.json`. Klokkefilen inneholder et tomt objekt. Serveren holder styr på tiden som går. Det siste argumentet til `add_marker` gjør at `market:open` vises i kommandoforslagene.
@@ -222,6 +243,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` og `Timeline.live` leser filer fra de valgte pakkene. Bruk `Timeline.read` når du allerede har JSON. Hver markørnøkkel må være unik for klokken. Markører må ligge før slutten av perioden, mens det siste nøkkelbildet i et spor kan ligge helt på slutten. Sett `period_ticks` til `none` for markører som bare gjelder én gang. Gi `occurs_at` og `resolve_to` antall tikk fra klokken som styrer tidslinjen. Bruk `WorldState.time` bare for verdens standardklokke. Ved en gjentakende markør går `resolve_to` en hel periode frem.
 
+Når pakken er lastet inn, sender du den andre JSON-verdien fra `market_day()` som `file`. `Timeline.sample` leser `market:bell` i denne verdenen selv om en annen klokke er standard. Ved tikk 100 returnerer eksemplet 1300, det absolutte tikktallet for neste åpning. Pauser og endringer i hastigheten påvirker hvor lang tid det tar å komme dit.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+I `RegionCtx`, `ServerCtx`, `GlobalCtx` eller `LiveCtx` returnerer `default_clock(ctx, world)` (ABI `world_clock`) verdien `none` hvis verdenen mangler en standardklokke. `WorldClock.state` og `Timeline.sample` gir feilen `not_found` hvis den navngitte klokken mangler. `ClockState` inneholder navnet `name`, hele tikk (`ticks`) og brøkdelen av et tikk (`fraction`). `is_default` angir om klokken er standard, og `own_clocks` viser om verdenen har sitt eget sett med klokker. `rate` er den innstilte hastigheten. `shown_rate()` gir null når `paused` er sann eller `advance_time` er usann.
+
+Bruk `PlayerSky.read(ctx, player)` (ABI `player_sky`) i `RegionCtx` for en spiller i regionen, eller i `ServerCtx` eller `LiveCtx`. Resultatet inkluderer gjeldende overstyringer og endringene dette tilbakekallet allerede har lagt i kø. Bare standardklokken kan låses til et tidspunkt eller forskyves med `mode` og `ticks`. `clock` gir verdiene serveren ville ha sendt, eller `none` hvis standardklokken mangler. Klienten styrer visningen. `weather` angir spillerens væroverstyring (`-1` følger verdenen), og `has_weather` viser om verdenen støtter vær.
+
 ## Sjekk et sted før du teleporterer noen {#looking-at-a-place-before-a-teleport}
 
 `block_get` ser bare regionen som gjør kallet. Kallene nedenfor ser alle innlastede verdener, både fra en region og fra den globale instansen. Dermed kan en plugin finne et trygt sted før den teleporterer noen:
@@ -229,10 +268,26 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | Ber serveren laste inn chunken med blokken `x`, `z` når kallet har lyktes. Ingen flyttes. Det koster ingenting å be om samme chunk igjen. Krever `world_write`. | `budget_exceeded` når pluginene til sammen holder på `plugin-terrain-tickets` chunker (16 som standard). `wrong_phase` under innlasting eller i et tjenestekall. |
+| `terrain_request_batch(world, chunks)` | Ber om 1 til 16 chunker, medregnet gjentakelser. Serveren godtar hele forespørselen eller avviser den. Innlastingen kan generere terreng. | `bad_argument` ved ugyldig antall eller koordinat. `budget_exceeded` hvis de nye billettene eller forespørselen ville overskride grensen. |
 | `terrain_top_y(world, x, z, heightmap)` | Y-koordinaten over den høyeste blokken i kolonnen. | `pending` til chunken er helt innlastet. `bad_argument` for de to høydekartene som bare finnes mens en chunk genereres. |
 | `terrain_block_get(world, pos)` | Blokktilstanden der. | `pending` til chunken er helt innlastet. `bad_argument` over eller under verdenen. |
 
 Be om chunken i én tick og les den i en senere. Vent aldri inne i et kall. Serveren slipper chunken `plugin-terrain-ready-ticks` tick etter at den er lastet inn (100 som standard). Begge innstillingene står i `calcite.properties`. X og Z kan være fra og med −30 000 000 og opp til, men ikke lik, 30 000 000.
+
+Fra API 1.154 må du oppgi `world_write` og `events` og først abonnere på [`"terrain_result"`](events.md#world). Send forespørselen i et regionalt, globalt eller serveromfattende kall under en tick. Bruk **chunkkoordinater** fra og med `-1875000` til og med `1874999` på begge aksene. I `calcite.terrain` tar `request` en liste med koordinatpar av typen `TerrainChunk`. `request_area` tar med begge hjørnene og går gjennom hver rad i stigende X-rekkefølge før Z økes. Slik ber du om ni chunker rundt origo.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+Ta vare på det positive forespørselsnummeret. Billettene deler grense med `terrain_request`. For en ny billett sjekker serveren terrenget opptil 101 ganger. Når verdenen er satt på pause, kan flere kontroller få samme ticknummer. Ber du om samme chunk igjen, får du tiden som gjenstår på billetten. Opptil 8 samleforespørsler per plugin og 256 på hele serveren kan vente på levering av resultatet. En verden som fortsatt åpnes, gir `pending`. Mislyktes åpningen, gir kallet `io_error`. Billettgrensen gjelder hele serveren, så én plugin kan bruke den opp. Be om få chunker om gangen, og prøv igjen etter `budget_exceeded`. En klar chunk blir værende innlastet til resultatet er levert, og vanligvis i 20 tick etterpå. Lastes pluginen inn på nytt før det, kommer det ikke noe resultat. Be da om chunkene på nytt.
+
+Du får `wrong_phase` uten abonnement, under innlasting og avslutning og i livekall eller kall til leverandører, tjenester eller forslagsfunksjoner. Hvis en kommando melder at den mislyktes, forkastes hele forespørselen selv om du allerede har fått et nummer.
 
 ## Blokker {#blocks}
 
@@ -241,6 +296,7 @@ Ved skriving angir du [`BlockUpdate`](api/types.md#blockupdate)-flagg som for `s
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
 | `block_get(world, pos)` | Blokktilstanden på en posisjon slik verdenen er når kallet kjører. For `mob_ai` i `sense` er det før noen entitet har flyttet seg i denne ticken. I `act` er det ved starten av mobens tur, inkludert endringer fra tidligere turer. I et `combat`-kall er det ved treffet. Over og under verdenen er tilstanden `minecraft:void_air`. | `out_of_region` for en annen verden eller en posisjon utenfor regionen som gjør kallet. `not_found` hvis chunken ikke er helt innlastet. `stale_handle` hvis verdenen ikke er lastet inn. `wrong_phase` i kall fra en tillatelsesleverandør. |
+| `block_conditions(world, pos)` | Blokktilstand, biom, temperatur, nedbørsverdi og regel for kvelning på denne posisjonen. | `bad_argument`, `out_of_region`, `not_found`, `conflict`, `wrong_phase`, `stale_handle`, `unsupported`. |
 | `block_set(world, pos, state, flags)` | Setter blokktilstanden på en posisjon når kallet har lyktes, som `setBlock` i vanilla med `flags`. Se [Når blokker endres](#when-blocks-are-set). | `bad_argument` for en posisjon over eller under verdenen, en ugyldig tilstand eller et ukjent flagg. `out_of_region` for en annen verden eller en posisjon utenfor regionen som gjør kallet. `not_found` hvis chunken ikke er helt innlastet. `budget_exceeded` ved mer enn 32 768 blokker i ett kall, medregnet tjenestekallene. `stale_handle` hvis verdenen ikke er lastet inn. `wrong_phase` i kall til `mob_ai`, `combat` eller `block_rules` eller fra en tillatelsesleverandør. |
 | `block_decay_leaves(world, pos, state)` | Ber om en naturlig tick for løv med persistent=false og avstand 7. Samme sjekker, budsjett og rekkefølge som `block_set`. En vellykket forespørsel legges i kø. Endret tilstand, andre blokker, støttet eller permanent løv og beskyttede posisjoner hoppes over ved utføring. Vanlige tick-regler gjelder, og items droppes som vanlig. Blir det bedt om mens chunkene får de tilfeldige tickene sine, kjøres det etter dem. | Det samme som `block_set`. |
 | `blocks_read(world, box)` | Alle tilstandene i en `BlockBox`, inkludert begge hjørnene, som `u32`-verdier i little-endian-format. Rekkefølgen er Y, Z og så X, slik at X endres raskest. Høyst 4 096 blokker, for eksempel en kube på 16 × 16 × 16. Hver blokk leses som med `block_get`. | `bad_argument` ved mer enn 4 096 blokker eller en omvendt side. `out_of_region` for en annen verden eller en boks som når en chunk utenfor regionen som gjør kallet. `not_found` hvis en chunk i boksen ikke er helt innlastet. Da leses ingenting. `stale_handle` hvis verdenen ikke er lastet inn. `wrong_phase` i kall fra en tillatelsesleverandør. |
@@ -248,6 +304,21 @@ Ved skriving angir du [`BlockUpdate`](api/types.md#blockupdate)-flagg som for `s
 | `block_entity_nbt_read(world, pos)` | NBT-dataene til en blokkentitet, som vist av `/data get block`. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Fletter NBT-data inn i en blokkentitet som `/data merge block` og sender resultatet til klientene. | `out_of_region`. `not_found` når det ikke er noen blokkentitet der. `bad_layout` for byte som ikke er én NBT-tagg, og `bad_argument` for en tagg som ikke er en sammensetning. `denied` uten `console` for blokkene der vanilla bare lar operatører endre data: kommandoblokker, lesepulter, skilt, hengende skilt, spawnere og trial spawners. `budget_exceeded` ved mer enn 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Setter loot-tabellen og seed for en innlastet blokkbeholder i regionen før det trekkes loot, som `/data merge block`. Krever `world_write`. Sett kallet i kø etter `block_set` for å fylle en nyplassert beholder i samme kall. Null bruker den vanlige kilden til tilfeldige tall. | `bad_argument` ved ugyldig tabell-ID eller en blokk som ikke lagrer en loot-tabell. |
+
+### Biom, klima og kvelning ved en blokk {#biome-climate-and-suffocation-at-a-block}
+
+Fra API 1.144 kan `RegionCtx` og `ServerCtx` lese [`BlockConditions`](api/types.md#blockconditions) fra en helt innlastet chunk. `ChunkView.biome` leser hver fjerde blokk langs hver akse. `block_conditions` leser biomet som er fastsatt ved de nøyaktige koordinatene, med endringer fra `fillbiome`. Et regionkall ser den gjeldende blokken til de ventende endringene trer i kraft.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, RegistryEntry, World}
+
+fn biome_name(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let here = try ctx.block_conditions(world, pos)
+    return try ctx.id_name(RegistryEntry { raw: here.biome })
+}
+```
+
+`temperature` tar hensyn til havnivået i denne verdenen. `downfall` kan være null selv når lesingen lykkes. Manglende klimadata gir `not_found`. `suffocating` følger blokkens gjeldende regel, også for lokket på en shulkerboks. Om en entitet tar skade, avhenger også av posisjon og immunitet. Hvis et serverkall får `conflict` etter en skriving, les på nytt når endringen har trådt i kraft.
 
 ### Plasserte bannere {#placed-banners}
 
@@ -306,6 +377,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 ```
 
 `pulse_effects()` viser hvilke effekter en puls ville gitt. Funksjonen sier ingenting om strålen har fri vei eller hvem som fikk en effekt. Nivå null eller manglende hovedeffekt gir en tom liste. Bare på nivå fire teller det andre valget. Gjentas hovedeffekten, øker `amplifier` fra 0 til 1. En annen tilleggseffekt følger etter hovedeffekten. Hver effekt varer i `ticks` spilltikk. `Beacon.decode(bytes)` leser én lagret sammensatt NBT-tagg av typen `minecraft:beacon` på opptil 1 MiB. Manglende eller ukjente krefter gir `none`. Mangler `Levels`, brukes null. Et ugyldig nivå gir `bad_layout`.
+
+## Lagret maskintilstand {#saved-machine-state}
+
+`Machine.read` leser én lagret blokkentitet i denne regionen eller på serveren med `whole_world`. Menyen og inventaret forblir urørt.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` dekker ovner, masovner og røykovner. `progress` inneholder gjenværende brenntid, forløpt tilberedningstid og begge totaltidene i tikk. `fuel_speed` gjelder det nåværende brenselet. `recipes_used` teller bruk per oppskrifts-ID til resultatet tas ut. En lagret null skiller seg fra en manglende nøkkel.
+- `HopperState.cooldown` forsinker overføringer så lenge verdien er positiv. En ny trakt kan ha verdien −1. `Crafter` viser gjenværende animasjonstikk, utløserflagget og sperrestatus for de ni plassene rad for rad. Bare verdien 1 setter `triggered`. Gjentatte indekser og indekser utenfor området i `disabled_slots` har ingen virkning. Plasser med gjenstander forblir aktive.
+- `Jukebox` lagrer plate-ID og plass i spillelisten (−1 hvis den mangler). `elapsed` er antallet lagrede tikk. Null angir starten på sangen. Når avspillingen er stoppet, kan platen stå i uten tidsmåler. Uten plate ignoreres `ticks_since_song_started`.
+- `Hive` tar med alle lagrede beboere i en bikube eller et biebol, med entitets-ID-er og tidsverdier, samt blomstens posisjon hvis den finnes. Minstetiden alene sier ikke når en bie flyr ut. `flower_pos` tar en liste eller tabell med tall.
+
+`Machine.decode(bytes)` leser én lagret NBT-sammensetning på opptil 1 MiB. En blokkentitet som ikke støttes, gir `bad_argument`, ugyldige felt gir `bad_layout` og for store data gir `budget_exceeded`. Senere versjoner kan få flere varianter av `Machine`.
 
 ## Hvordan en blokk er {#what-a-block-is-like}
 
@@ -371,6 +463,25 @@ Siden API 1.119 gir `block_fluid_current(world, pos, state)` retningen en væske
 Bare utførte endringer hos naboene teller. I serveromfanget viser `block_get` en blokk kallet nettopp har satt, men strømmen er fortsatt den fra før.
 
 Funksjonen gir `bad_argument` for ugyldig tilstand eller høyde, `out_of_region` over en regiongrense, `not_found` hvis en nabochunk ikke er lastet eller er i ferd med å lastes ut, og `wrong_phase` i kallet til en leverandør eller i en tillatelsessjekk.
+
+## Lese skilt {#reading-signs}
+
+`Sign.read(ctx, world, pos)` leser et innlastet skilt eller hengeskilt i denne regionen. På servernivå kreves `whole_world`. `Sign.decode(ctx, bytes)` leser én lagret sammensatt tagg på opptil 1 MiB i enhver `Ctx`. Øyeblikksbildet inneholder `hanging`, `waxed` og `allow_op_features`. Både forsiden `front` og baksiden `back` har fargen `color`, glødestatusen `glowing`, fire linjer i `messages` og eventuelt `filtered_messages`. Hver linje beholder den opprinnelige komponenten `component` og ren tekst i `plain`.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+I `player_sign_command` leser `SignView.for_command` den valgte siden på nytt før hver kommando. En tidligere kommando kan ha endret skiltet. Har den fjernet skiltet, returnerer kallet `none` og resten av kommandoene kan fortsatt kjøres. Hendelsen oppgir ikke spillerens filterinnstilling. De lagrede flaggene gir ingen rettigheter. Det kreves fortsatt `console` for å endre kommandoen.
+
+`Sign.filtered_side(front)` gir samme visning fra et øyeblikksbilde. `filtered_lines` har alltid fire linjer. `has_filtered_copy` er bare sann når denne siden har en gyldig liste i `filtered_messages`. Hvis listen mangler eller har feil format, hentes alle fire linjene fra `messages` på samme side.
 
 ## Bål {#campfires}
 
@@ -653,7 +764,7 @@ Les sider med `read_changes`, og lagre hver side før du leser videre fra dens `
 
 Hver verden har sin egen endringslogg med egne numre, og den lagres ikke på disk. En ny begynner når serveren starter, også ved en hot restart, når verdenen lastes inn igjen, og når en plugin begynner å overvåke en verden ingen overvåket. En `next` fra en tidligere logg gir en side fra den eldste endringen som er lagret, med `missed` satt til `MISSED_UNKNOWN`, selv om pluginen hadde lest alt. En omlasting av en plugin begynner ikke en ny logg. `on_unload` kan ikke lese loggen, og `"server_stopping"` kan det bare for en plugin med `whole_world`. Hvis ingenting må gå tapt, leser du derfor til slutten i `"tick_end"` og lagrer med hver side om `waiting` var 0. Etter en omstart viser det om pluginen lå etter. Det som endret seg etter den siste lesingen, mens spillerne forlot serveren og den stoppet, beholdes ikke for noen plugin.
 
-`Edit` samler blokker for `queue`, som fordeler dem over ticks og laster chunkene som trengs. Sett hver blokk én gang, for delene av en stor redigering går side om side. `read_edit` gir framdriften og til slutt radene som angrer den. `queue_rows` bruker dem og lar blokker som er endret siden, stå. Hvis en redigering satte noen blokker to ganger og angringen tar mer enn én side, legger du hver side i kø når redigeringen for den forrige er ferdig, ellers blir noen av de blokkene stående som de er. En redigering overlever ikke at serveren stopper. Blokker som en annen plugins boks beskytter, telles som konflikter. Fra API 1.31 teller `refused` disse konfliktene bare med `stream: true` og er ellers null. `set_line` og `fill` tar like liten plass som én blokk for hver rad østover, `set_biome` setter biomer, og `add_entity` og `remove_entity` legger til og fjerner entiteter; alt dette kommer tilbake når du angrer. En redigering som lagrer angrerader, lar blokken stå og teller en feil i `failed` hvis den ikke kan skrive blokkentitetens NBT. Bare med `stream: true` hopper den også over en blokk eller entitet og teller en feil hvis angreraden og sidehodet på 64 byte til sammen ville overskride 1 MiB. Det som går i stykker ved siden av en redigering, er ikke med i angringen, som en fakkel på en vegg den tok bort, eller den andre halvdelen av en dør. Send med `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`, så blir de stående som de er.
+`Edit` samler blokker for `queue`, som fordeler dem over ticks og laster chunkene som trengs. Sett hver blokk én gang, for delene av en stor redigering går side om side. `read_edit` gir framdriften og til slutt radene som angrer den. `queue_rows` bruker dem og lar blokker som er endret siden, stå. Hvis en redigering satte noen blokker to ganger og angringen tar mer enn én side, legger du hver side i kø når redigeringen for den forrige er ferdig, ellers blir noen av de blokkene stående som de er. En redigering overlever ikke at serveren stopper. Blokker som en annen plugins boks beskytter, telles som konflikter. Fra API 1.31 teller `refused` disse konfliktene bare med `stream: true` og er ellers null. `set_line` og `fill` tar like liten plass som én blokk for hver rad østover, `set_biome` setter biomer, og `add_entity` og `remove_entity` legger til og fjerner entiteter; alt dette kommer tilbake når du angrer. En celle med flere biomer får bare tilbake biomet i det laveste hjørnet. En redigering som lagrer angrerader, lar blokken stå og teller en feil i `failed` hvis den ikke kan skrive blokkentitetens NBT. Bare med `stream: true` hopper den også over en blokk eller entitet og teller en feil hvis angreraden og sidehodet på 64 byte til sammen ville overskride 1 MiB. Det som går i stykker ved siden av en redigering, er ikke med i angringen, som en fakkel på en vegg den tok bort, eller den andre halvdelen av en dør. Send med `flags: BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE`, så blir de stående som de er.
 
 `copy_area` kopierer en boks på opptil 268 435 456 blokker, nær eller fjern, med blokkentitetsdataene og, om du ber om det, biomene og entitetene. Les radene med `read_edit` når den er ferdig, og lim inn hver side med `paste`, flyttet så langt du vil, eller gå via `rows_in` for å snu eller filtrere dem først. Mens en redigering eller kopiering pågår i en verden, faller ikke malerier og rammer der ned om veggen mangler, så de kan limes inn før den. En plugins kopier, redigeringer og angrerader tar høyst 64 MiB i en verden, og en som ikke finner mer plass, stopper der med `EDIT_STOPPED`. Med `stream: true` stopper kopien før en rad som sammen med sidehodet på 64 byte ville overskride 1 MiB. Å spørre boksene tar langt under et mikrosekund uansett hvor mange de er, overvåking legger litt til hver blokkendring, og ingenting loggføres i en verden ingen plugin overvåker.
 
@@ -1052,6 +1163,11 @@ Den ber om `commands`, `permissions`, `persistence` og `world_write`.
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | Erstatter en hel seksjon, beregner belysningen på nytt og sender den til klientene. Krever `world_write`. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727, en seksjon over eller under verdenen eller et nummer på en blokktilstand eller et biom som ikke finnes. `bad_layout` hvis `states` eller `biomes` har feil lengde eller `reserved` ikke er 0. `out_of_region`, `not_found`. |
 | `chunk_at(world, chunk_x, chunk_z)` | Chunken på de angitte chunkkoordinatene, for NBT-dataene, [postene](data-and-config.md#owners-and-lifetimes) og oppgavene til chunken. | `bad_argument` for en chunkkoordinat utenfor -134217728 til 134217727. `out_of_region`, `not_found`. `budget_exceeded` når serveren er tom for chunkhandles. |
 | `chunk_nbt_read(chunk)` | NBT-dataene til chunken slik Anvil lagrer dem, i en midlertidig buffer for `scratch_read`. | `out_of_region`, `not_found`. `stale_handle` for et chunkhandle som ikke lenger er gyldig. `budget_exceeded` ved for mange midlertidige buffere. |
+| `chunk_structure_starts(chunk)` | Indekserte strukturer som starter i denne chunken. | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` over 65536 byte. |
+
+Importer `ChunkStarts` fra `calcite.structure_starts`. Send håndtaket fra `chunk_at` eller den gjeldende hendelsen `"chunk_load"` til `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))`. Øyeblikksbildet inneholder chunkkoordinatene `chunk_x` og `chunk_z` og viser `starts` i lagret rekkefølge. Hver start har en ID i `structure`, antall referanser i `references`, yttergrensene medregnet i `bounds` og feltet `pieces` av typen `List<StartPiece>`. For hver del er `kind` tomt hvis typen mangler, og `bounds` er en `BlockBox` der yttergrensene er med. Kallet hopper over starter uten bokser, laster ingen chunker og følger ingen referanser. Delene kan strekke seg inn i andre chunker. Indeksen alene viser ikke hvilke blokker som ble plassert.
+
+Når du skriver en `ChunkSection`, får hver blokk sin egen verdi fra `states`. Hver av de 64 oppføringene i `biomes` leser biomet i hjørnet med lavest X, Y og Z i en celle på 4×4×4 blokker. `/fillbiome` kan endre én blokk slik at cellen får flere biomer. Når du skriver en seksjon eller en biomendring fra køen trer i kraft, fylles hele cellen bare hvis verdien i hjørnet endres. I uendrede eller beskyttede celler beholder hver blokk biomet sitt. Raden som angrer en endring fra køen lagrer bare den gamle hjørneverdien og kan ikke gjenopprette blandingen.
 
 Kall for blokkentitetsdata og chunkdata krever et vanlig regionkall og en helt innlastet chunk i regionen. Skriving trer først i kraft etter et vellykket kall. Lesing viser bekreftede data. Du kan beholde et handle fra `chunk_at` mellom kall. Et handle fra en chunkhendelse er bare gyldig under callbacken. Hver lesing kontrollerer at chunken fortsatt er helt innlastet i regionen som gjør kallet. Les ukomprimerte Anvil-NBT-data med `scratch_read` og frigjør dem med `scratch_free`.
 

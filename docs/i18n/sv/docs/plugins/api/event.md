@@ -11,7 +11,7 @@ Prenumerera på händelser, ändra och avbryta den aktuella, och händelser som 
 
 ## event_subscribe
 
-Prenumererar pluginen på en händelse. Värden skickar bara ut händelser som någon plugin prenumererar på, så en oanvänd händelse kostar ingenting. Vissa händelser kräver en behörighet utöver `events`, och returnerar `missing_capability` utan den: `action_audit` för `block_break_check`, `block_break_committed`, `item_pickup_committed` och `world_restore_result`, `protect_mining` för `player_break_check` med en prioritet under `observe`, `mine_as_player` för `player_mined` och `player_break_result`, och `virtual` för `virtual_menu`. `player_teleport_result` kräver även `world_write`.
+Prenumererar pluginen på en händelse. Värden skickar bara ut händelser som någon plugin prenumererar på, så en oanvänd händelse kostar ingenting. Vissa händelser kräver en behörighet utöver `events`, och returnerar `missing_capability` utan den: `action_audit` för `block_break_check`, `block_break_committed`, `item_pickup_committed` och `world_restore_result`, `protect_mining` för `player_break_check` med en prioritet under `observe`, `mine_as_player` för `player_mined` och `player_break_result`, och `virtual` för `virtual_menu`. `player_teleport_result` och `terrain_result` kräver även `world_write`. `plugin_broadcast` kräver `broadcast_filter`. En prenumeration på `service_change` kräver också `messaging`. `player_profile_result` behöver också `net_http`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

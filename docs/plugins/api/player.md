@@ -1575,3 +1575,101 @@ int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uin
 | `server` | `str` | The server's ID in `network.toml`. |
 
 Returns 0 on success.
+
+## player_menu_view
+
+Reads the committed menu during a region or server call with inventory access. Returns `wrong_phase` during a mob turn, while the server commits a click or places a recipe, or while the menu's entities are unavailable. Service, provider and `mob_ai` calls also get `wrong_phase` for tracked displays. Returns `denied` for an untracked display or one owned by another plugin, `conflict` for a lost container or one that now has a `LootTable`, `unsupported` for a live instance screen and `budget_exceeded` above 1 MiB.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An unnamed NBT compound. The optional `carried` stack accompanies `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). The sparse `contents` compound uses decimal indices. Extra fields depend on the menu. `MenuView.read` decodes it. Extra fields occur in one of these groups (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` is a menu ID, `mount` for a mount or `inventory` for the player's own crafting grid. A crafter has nine inputs here and no result slot. Later versions may add fields.
+
+## player_sound_with
+
+Like `player_sound` with optional playback settings. A fixed range travels in the packet. The server sends it to the target at any distance.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `sound` | `str` | The sound's ID, such as `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | The slider it plays under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Where in the player's world. |
+| `volume` | `f32` | Volume, 1 for normal. |
+| `pitch` | `f32` | Pitch, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. |
+
+Returns 0 on success.
+
+## player_sky
+
+Read the time and weather set for one player, including this call's pending edits. Only the default clock takes the player's time override. A player of another region gives `out_of_region`. Later versions may add values for `mode` and `weather`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An NBT compound with `mode` and `ticks` from `player_set_time`, `weather` from `player_set_weather` (integers) and `has_weather` (byte). If a default clock exists, `clock` contains `name`, `ticks`, `fraction` and `rate` as the server would send them.
+
+## player_profile_by_name
+
+Queues a profile lookup by account name. Subscribe to `player_profile_result` first. Providers, service handlers, command completion handlers and live instances cannot queue lookups. This also applies during `server_stopping` and unload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | One to sixteen ASCII letters, digits or underscores. A name lookup can read an unexpired UUID mapping. It creates no offline identities and leaves saved users and their last-use order unchanged. |
+| `cache_only` | `bool` | Only check the cache. Never start a network request. |
+
+Result: `i64`. The positive number returned by the lookup.
+
+## player_profile_by_uuid
+
+Queues a profile lookup by UUID. Subscribe to `player_profile_result` first. Providers, service handlers, command completion handlers and live instances cannot queue lookups. This also applies during `server_stopping` and unload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The account UUID. |
+| `cache_only` | `bool` | Only check the cache. Never start a network request. |
+
+Result: `i64`. The positive number returned by the lookup.
