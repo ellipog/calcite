@@ -524,6 +524,9 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `from` | [`handle:world`](README.md#handles) | 否 | 实体离开的世界。 |
 | `to` | [`handle:world`](README.md#handles) | 否 | 实体前往的世界。 |
 | `entry` | `block_pos` | 否 | 在 `from` 中触发传送的传送门方块。对旁观者来说，这是他们点击的方块。自 1.115 起可用。 |
+| `gateway_exact` | `bool` | 否 | 仅末地折跃门提供。表示是否直接使用链接指定的方块。 可选。 |
+| `gateway_link` | `block_pos` | 否 | 已保存的出口方块（如有）。实际搜索到的落点可能不同。 可选。 |
+| `gateway_destination` | `vec3` | 是 | 仅本次行程使用的同一世界内的精确落点。需要 `world_write`。 可选。 |
 
 ## chunk_load
 

@@ -718,7 +718,7 @@ Set `inventory_events_actor_only = true` in `plugin.toml` only if `container_ope
 | `"projectile_prepare"` | yes | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | yes | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | yes | `entity`, `target`*? |
-| `"portal_use"` | yes | `entity`, `from`, `to`, `entry` |
+| `"portal_use"` | yes | `entity`, `from`, `to`, `entry`, `gateway_exact`?, `gateway_link`?, `gateway_destination`*? |
 
 At the next plugin barrier, `"entity_target"` compares the target before the first change in a mob’s turn with its current target. No event fires if they match. Cancellation restores the old target if still available, otherwise clears it. It cannot undo an attack the mob already made.
 
@@ -792,6 +792,8 @@ The usual client budgets apply. If a budget runs out and a handler that could ca
 `"portal_use"` runs once when a player or another entity is about to go through a Nether portal, end portal or end gateway, or a player clicks one as a spectator. It fires before the way out is built, so cancelling leaves no new portal, End platform or gateway exit. A cancelled player who walked in has to step out of the portal and wait 10 ticks before trying again. Other entities have to stay out for 300 ticks, boats, minecarts and mobs a player rides for 10, and projectiles for 2. What rides an entity goes along without an event of its own, players too. To send the player elsewhere, cancel and call `player_teleport`, which ends the trip. For another entity, cancel and call `entity_teleport`. Use `"player_teleport"` with cause `portal` when you need the exact exit. The end credits and trips the `allow_entering_nether_using_portals` game rule blocks don't fire it.
 
 Since API 1.115, `entry` (a `BlockPos`) is the portal block in `from` that started the trip. For a spectator, the block they clicked.
+
+Since API 1.125, a trip through an End gateway has three more fields. `gateway_exact` tells you whether the gateway leads straight to its stored exit block, and `gateway_link` is that block if it has one. Without `gateway_exact` the traveler can land somewhere near it. With `world_write`, set `gateway_destination` to the exact coordinates in the same world where this trip should end. The server then skips finding or building an exit and leaves the link alone. The place has to be in the same region as the trip, or the call returns `out_of_region`, and in a chunk that's loaded with its entities, or it returns `not_found`. For a place further away, cancel and call `player_teleport` or `entity_teleport`. Clear the field to use the usual landing. Cancelling still wins, and a player's `player_teleport` follows as usual.
 
 Hits, hurts, heals and entities' trips fire on the server's thread, one at a time. Within a region they fire in the order its entities tick. Don't rely on the order between regions.
 

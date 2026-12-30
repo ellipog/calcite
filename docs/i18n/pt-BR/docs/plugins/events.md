@@ -718,7 +718,7 @@ Ative `inventory_events_actor_only = true` no `plugin.toml` somente se `containe
 | `"projectile_prepare"` | sim | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | sim | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | sim | `entity`, `target`*? |
-| `"portal_use"` | sim | `entity`, `from`, `to`, `entry` |
+| `"portal_use"` | sim | `entity`, `from`, `to`, `entry`, `gateway_exact`?, `gateway_link`?, `gateway_destination`*? |
 
 Na próxima barreira de plugins, `"entity_target"` compara o alvo anterior à primeira mudança no turno do mob com o alvo atual. Se forem iguais, o evento não dispara. Cancelar restaura o alvo anterior se ainda estiver disponível ou remove o alvo caso contrário. Isso não desfaz um ataque já realizado.
 
@@ -792,6 +792,8 @@ Valem os limites de tempo habituais por cliente. Se o tempo se esgotar e um mani
 `"portal_use"` é disparado uma vez quando um jogador ou outra entidade está prestes a atravessar um portal do Nether, um portal do End ou um portal de passagem do End, ou quando um jogador clica em um deles no modo espectador. Ele ocorre antes de a saída ser construída, então cancelar não deixa nenhum portal, plataforma do End nem saída nova. Depois de um cancelamento, um jogador que entrou andando precisa sair do portal e esperar 10 ticks para tentar de novo. As outras entidades precisam ficar fora por 300 ticks; barcos, carrinhos de mina e mobs montados por um jogador, por 10; e projéteis, por 2. O que monta uma entidade vai junto sem um evento próprio, inclusive jogadores. Para mandar o jogador a outro lugar, cancele e chame `player_teleport`, que encerra a viagem. Para outra entidade, cancele e chame `entity_teleport`. Use `"player_teleport"` com a causa `portal` quando precisar da saída exata. Os créditos finais e as viagens bloqueadas pela regra `allow_entering_nether_using_portals` não o disparam.
 
 Desde a API 1.115, `entry` (um `BlockPos`) é o bloco do portal em `from` que iniciou a viagem. Para um espectador, é o bloco em que ele clicou.
+
+Desde a API 1.125, uma viagem por uma passagem do End tem mais três campos. `gateway_exact` indica se a passagem leva direto ao bloco de saída salvo, e `gateway_link` é esse bloco, se houver. Sem `gateway_exact`, o viajante pode chegar a um ponto próximo. Com `world_write`, defina `gateway_destination` com as coordenadas exatas do mesmo mundo onde esta viagem deve terminar. O servidor então não procura nem constrói uma saída e mantém o vínculo. O lugar precisa estar na mesma região da viagem, senão a chamada retorna `out_of_region`, e em um chunk carregado com suas entidades, senão retorna `not_found`. Para um lugar mais distante, cancele e chame `player_teleport` ou `entity_teleport`. Limpe o campo para usar a chegada normal. O cancelamento continua tendo prioridade, e para jogadores `player_teleport` vem em seguida como de costume.
 
 Os impactos, os danos, as curas e as viagens de entidades disparam na thread do servidor, um de cada vez. Dentro de uma região, seguem a ordem dos ticks das entidades. Não dependa da ordem entre regiões.
 

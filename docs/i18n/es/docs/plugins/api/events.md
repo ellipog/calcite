@@ -524,6 +524,9 @@ Un jugador u otra entidad va a atravesar un portal, antes de que se construya la
 | `from` | [`handle:world`](README.md#handles) | no | El mundo del que sale la entidad. |
 | `to` | [`handle:world`](README.md#handles) | no | El mundo al que va. |
 | `entry` | `block_pos` | no | El bloque del portal en `from` que inició el viaje. Para un espectador es el bloque en el que hizo clic. Desde 1.115. |
+| `gateway_exact` | `bool` | no | Solo para una puerta del End. Indica si usa el bloque exacto del enlace. Opcional. |
+| `gateway_link` | `block_pos` | no | El bloque de salida guardado, si existe. La búsqueda puede elegir otro punto de llegada. Opcional. |
+| `gateway_destination` | `vec3` | sí | Llegada exacta en el mismo mundo para este viaje. Requiere `world_write`. Opcional. |
 
 ## chunk_load
 

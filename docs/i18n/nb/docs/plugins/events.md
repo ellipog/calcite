@@ -718,7 +718,7 @@ Sett `inventory_events_actor_only = true` i `plugin.toml` bare hvis `container_o
 | `"projectile_prepare"` | ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
-| `"portal_use"` | ja | `entity`, `from`, `to`, `entry` |
+| `"portal_use"` | ja | `entity`, `from`, `to`, `entry`, `gateway_exact`?, `gateway_link`?, `gateway_destination`*? |
 
 Ved neste pluginbarriere sammenligner `"entity_target"` målet før den første endringen i mobbens tur med det nåværende målet. Er de like, utløses ingen hendelse. Avbrudd gjenoppretter det gamle målet hvis det fortsatt er tilgjengelig, ellers fjernes målet. Et angrep som allerede har skjedd, kan ikke angres.
 
@@ -792,6 +792,8 @@ De vanlige tidsbudsjettene for klienter gjelder. Hvis et budsjett er brukt opp o
 `"portal_use"` utløses én gang når en spiller eller en annen entitet er i ferd med å gå gjennom en Nether-portal, en Ende-portal eller en Ende-port, eller når en spiller klikker på en i spectator. Det skjer før utgangen bygges, så avbryter du, blir det verken laget portal, plattform i Enden eller utgang fra porten. Avbrytes en spiller som gikk inn i portalen, må spilleren gå ut igjen og vente 10 tick før et nytt forsøk. Andre entiteter må holde seg utenfor i 300 tick, båter, gruvevogner og mobs som en spiller rir på, i 10, og prosjektiler i 2. Det som rir på en entitet, blir med uten en egen hendelse, også spillere. Vil du sende spilleren et annet sted, avbryter du og kaller `player_teleport`, som avslutter turen. For en annen entitet avbryter du og kaller `entity_teleport`. Bruk `"player_teleport"` med årsaken `portal` når du trenger den nøyaktige utgangen. Rulleteksten og turer som gamerulen `allow_entering_nether_using_portals` stopper, utløser den ikke.
 
 Fra API 1.115 er `entry` (en `BlockPos`) portalblokken i `from` som startet reisen. For en tilskuer er det blokken de klikket på.
+
+Fra API 1.125 har en reise gjennom en End-port tre felt til. `gateway_exact` sier om porten fører rett til den lagrede utgangsblokken, og `gateway_link` er den blokken, hvis den finnes. Uten `gateway_exact` kan den reisende lande i nærheten. Med `world_write` kan du sette `gateway_destination` til de nøyaktige koordinatene i samme verden der denne reisen skal ende. Serveren leter da ikke etter og bygger ingen utgang, og koblingen blir stående. Stedet må være i samme region som reisen, ellers gir kallet `out_of_region`, og i en chunk som er lastet med entitetene sine, ellers `not_found`. For et sted lenger unna avbryter du og kaller `player_teleport` eller `entity_teleport`. Fjern feltet for vanlig landing. Avbrudd har fortsatt forrang, og for spillere følger `player_teleport` som vanlig.
 
 Treff, skader, helbredelser og entiteters turer utløses på serverens tråd, én om gangen. Innenfor en region kommer de i den rekkefølgen entitetene tikker. Ikke stol på rekkefølgen mellom regioner.
 

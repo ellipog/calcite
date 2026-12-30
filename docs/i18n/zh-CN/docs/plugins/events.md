@@ -718,7 +718,7 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 | `"projectile_prepare"` | 是 | `player`、`hand`、`item`、`ammo`?、`phase`、`power`? |
 | `"explosion"` | 是 | `world`、`center`、`power`*、`blocks`*、`entities`、`cause`?、`source`?、`actor`? |
 | `"entity_target"` | 是 | `entity`、`target`*? |
-| `"portal_use"` | 是 | `entity`、`from`、`to`、`entry` |
+| `"portal_use"` | 是 | `entity`, `from`, `to`, `entry`, `gateway_exact`?, `gateway_link`?, `gateway_destination`*? |
 
 在下一个插件屏障处，`"entity_target"` 会比较生物在本回合首次更换目标前的目标与当前目标。两者相同则不触发事件。取消事件会恢复仍然有效的原目标，否则会清除目标。已经发起的攻击无法撤销。
 
@@ -792,6 +792,8 @@ reserved_loot = ["minecraft:chest=minecraft:chests/", "minecraft:barrel=minecraf
 `"portal_use"` 在玩家或其他实体即将穿过下界传送门、末地传送门或末地折跃门，或玩家以旁观者身份点击它们时触发一次。此时出口尚未建造，因此取消后不会留下新的传送门、末地平台或折跃门出口。走进传送门而被取消的玩家须先离开传送门并等待 10 刻，才能再次尝试。其他实体须离开传送门 300 刻，船、矿车和玩家骑乘的生物为 10 刻，弹射物为 2 刻。骑乘在实体上的一切会随之传送，不会单独触发事件，玩家也不例外。要把玩家送往别处，请取消事件并调用 `player_teleport`，这会结束本次传送。对于其他实体，请取消事件并调用 `entity_teleport`。需要确切出口时，请使用原因为 `portal` 的 `"player_teleport"`。终末之诗和被游戏规则 `allow_entering_nether_using_portals` 阻止的传送不会触发。
 
 自 API 1.115 起，`entry`（`BlockPos`）是在 `from` 中触发传送的传送门方块。对旁观者来说，这是他们点击的方块。
+
+自 API 1.125 起，经过末地折跃门的行程多了三个字段。`gateway_exact` 表示折跃门是否直接通往已保存的出口方块，`gateway_link` 就是该方块（如有）。`gateway_exact` 为 false 时，落点可能在其附近。拥有 `world_write` 时，可以把 `gateway_destination` 设为同一世界中本次行程终点的精确坐标。服务器随后会跳过出口的搜索和建造，并保留原有链接。该位置必须与行程在同一区域，否则调用返回 `out_of_region`；所在区块还必须连同实体一起加载，否则返回 `not_found`。要去更远的地方，请取消行程并调用 `player_teleport` 或 `entity_teleport`。清除此字段即可使用常规落点。取消仍然优先，玩家随后照常触发 `player_teleport`。
 
 命中、伤害、恢复和实体传送的事件在服务器线程上逐个触发。同一区域内按实体的刻顺序触发。不要依赖区域之间的顺序。
 

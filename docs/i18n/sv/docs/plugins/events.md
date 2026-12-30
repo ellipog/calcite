@@ -718,7 +718,7 @@ Ange `inventory_events_actor_only = true` i `plugin.toml` bara om `container_ope
 | `"projectile_prepare"` | ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | ja | `entity`, `target`*? |
-| `"portal_use"` | ja | `entity`, `from`, `to`, `entry` |
+| `"portal_use"` | ja | `entity`, `from`, `to`, `entry`, `gateway_exact`?, `gateway_link`?, `gateway_destination`*? |
 
 Vid nästa pluginbarriär jämför `"entity_target"` målet före den första ändringen under mobbens tur med det aktuella målet. Om de är lika utlöses ingen händelse. Ett avbrott återställer det tidigare målet om det finns kvar, annars rensas målet. En redan utförd attack kan inte göras ogjord.
 
@@ -792,6 +792,8 @@ De vanliga tidsbudgetarna för klienter gäller. Om en budget tar slut och en ha
 `"portal_use"` utlöses en gång när en spelare eller en annan entitet just ska gå genom en Netherportal, en Endportal eller en Endport, eller när en spelare klickar på en som åskådare. Det sker innan utgången byggs, så om du avbryter skapas varken portal, plattform i End eller utgång från porten. Om du avbryter för en spelare som gick in i portalen måste spelaren gå ut och vänta 10 tick före nästa försök. Andra entiteter måste hålla sig utanför i 300 tick, båtar, gruvvagnar och mobbar som en spelare rider på i 10 och projektiler i 2. Det som rider på en entitet följer med utan en egen händelse, även spelare. Vill du skicka spelaren någon annanstans avbryter du och anropar `player_teleport`, som avslutar resan. För en annan entitet avbryter du och anropar `entity_teleport`. Använd `"player_teleport"` med orsaken `portal` när du behöver den exakta utgången. Eftertexterna och resor som spelregeln `allow_entering_nether_using_portals` stoppar utlöser den inte.
 
 Från API 1.115 är `entry` (en `BlockPos`) portalblocket i `from` som startade resan. För en åskådare är det blocket som åskådaren klickade på.
+
+Från API 1.125 har en resa genom en End-port tre fält till. `gateway_exact` säger om porten leder rakt till det sparade utgångsblocket, och `gateway_link` är det blocket, om det finns. Utan `gateway_exact` kan den som reser landa i närheten. Med `world_write` kan du sätta `gateway_destination` till de exakta koordinaterna i samma värld där den här resan ska sluta. Servern letar då inte efter och bygger ingen utgång, och länken lämnas orörd. Platsen måste ligga i samma region som resan, annars ger anropet `out_of_region`, och i en chunk som är inläst med sina entiteter, annars `not_found`. För en plats längre bort avbryter du och anropar `player_teleport` eller `entity_teleport`. Ta bort fältet för vanlig landning. Ett avbrott har fortfarande företräde, och för spelare följer `player_teleport` som vanligt.
 
 Träffar, skador, läkningar och entiteters resor utlöses på serverns tråd, en i taget. Inom en region kommer de i den ordning entiteterna tickar. Förlita dig inte på ordningen mellan regioner.
 

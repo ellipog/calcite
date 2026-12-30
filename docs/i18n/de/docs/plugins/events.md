@@ -718,7 +718,7 @@ Setze `inventory_events_actor_only = true` in der `plugin.toml` nur, wenn `conta
 | `"projectile_prepare"` | Ja | `player`, `hand`, `item`, `ammo`?, `phase`, `power`? |
 | `"explosion"` | Ja | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | Ja | `entity`, `target`*? |
-| `"portal_use"` | Ja | `entity`, `from`, `to`, `entry` |
+| `"portal_use"` | Ja | `entity`, `from`, `to`, `entry`, `gateway_exact`?, `gateway_link`?, `gateway_destination`*? |
 
 An der nächsten Plugin-Barriere vergleicht `"entity_target"` das Ziel vor der ersten Änderung im Zug des Mobs mit seinem aktuellen Ziel. Sind beide gleich, wird kein Ereignis ausgelöst. Ein Abbruch stellt das alte Ziel wieder her, falls es noch verfügbar ist, und entfernt das Ziel andernfalls. Einen bereits ausgeführten Angriff macht er nicht rückgängig.
 
@@ -792,6 +792,8 @@ Es gelten die üblichen Client-Budgets. Ist ein Budget aufgebraucht und wird ein
 `"portal_use"` läuft einmal, bevor ein Spieler oder eine andere Entität ein Netherportal, Endportal oder Endtransitportal durchquert oder ein Zuschauer darauf klickt. Der Ausgang ist dann noch nicht gebaut. Bei einem Abbruch entstehen weder ein neues Portal noch eine Endplattform oder ein Ausgang für das Endtransitportal. Ein Spieler, der hineingelaufen ist, muss nach einem Abbruch das Portal verlassen und vor dem nächsten Versuch 10 Ticks warten. Andere Entitäten müssen 300 Ticks außerhalb bleiben. Für Boote, Loren und von Spielern gerittene Mobs gelten 10 Ticks, für Projektile 2. Passagiere reisen ohne eigenes Ereignis mit, auch Spieler. Um einen Spieler umzuleiten, brich das Ereignis ab und rufe `player_teleport` auf. Damit endet die Portalreise. Bei anderen Entitäten brichst du ab und rufst `entity_teleport` auf. Brauchst du den genauen Ausgang, verwende `"player_teleport"` mit der Ursache `portal`. Der Abspann und Reisen, die die Spielregel `allow_entering_nether_using_portals` verhindert, lösen das Ereignis nicht aus.
 
 Seit API 1.115 ist `entry` (eine `BlockPos`) der Portalblock in `from`, der die Reise ausgelöst hat. Bei Zuschauern ist es der angeklickte Block.
+
+Seit API 1.125 hat eine Reise durch ein Endtransitportal drei weitere Felder. `gateway_exact` sagt, ob das Portal direkt zum gespeicherten Zielblock führt, und `gateway_link` ist dieser Block, falls es einen gibt. Ohne `gateway_exact` kann der Reisende auch in dessen Nähe landen. Mit `world_write` kannst du `gateway_destination` auf die genauen Koordinaten in derselben Welt setzen, an denen diese Reise enden soll. Der Server sucht oder baut dann keinen Ausgang und lässt die Verknüpfung unverändert. Der Ort muss in derselben Region wie die Reise liegen, sonst gibt der Aufruf `out_of_region` zurück, und in einem mit seinen Entitäten geladenen Chunk, sonst `not_found`. Für einen weiter entfernten Ort brich ab und rufe `player_teleport` oder `entity_teleport` auf. Lösche das Feld für den üblichen Landeplatz. Ein Abbruch hat weiterhin Vorrang, und für Spieler folgt wie gewohnt `player_teleport`.
 
 Treffer, Schaden, Heilung und Reisen von Entitäten verarbeitet der Serverthread nacheinander. Innerhalb einer Region gilt die Tickreihenfolge der Entitäten. Verlass dich zwischen Regionen auf keine feste Reihenfolge.
 

@@ -524,6 +524,9 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `from` | [`handle:world`](README.md#handles) | いいえ | エンティティの移動元のワールド。 |
 | `to` | [`handle:world`](README.md#handles) | いいえ | 移動先のワールド。 |
 | `entry` | `block_pos` | いいえ | 移動のきっかけになった `from` のポータルブロック。スペクテイターの場合はクリックしたブロック。1.115 以降。 |
+| `gateway_exact` | `bool` | いいえ | エンドゲートウェイでのみ指定され、リンク先のブロックをそのまま使うかどうかを示します。 省略できます。 |
+| `gateway_link` | `block_pos` | いいえ | 出口として保存されたブロックがあればその位置。探索により別の着地点が選ばれることがあります。 省略できます。 |
+| `gateway_destination` | `vec3` | はい | 今回の移動だけに使う同じワールド内の正確な着地点。`world_write` が必要です。 省略できます。 |
 
 ## chunk_load
 

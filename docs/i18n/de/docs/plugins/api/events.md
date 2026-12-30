@@ -524,6 +524,9 @@ Ein Spieler oder eine andere Entität steht kurz vor dem Durchqueren eines Porta
 | `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die sie verlässt. |
 | `to` | [`handle:world`](README.md#handles) | nein | Die Zielwelt der Entität. |
 | `entry` | `block_pos` | nein | Der Portalblock in `from`, der die Reise ausgelöst hat. Bei Zuschauern ist es der angeklickte Block. Seit 1.115. |
+| `gateway_exact` | `bool` | nein | Nur bei einem Endtransitportal. Gibt an, ob das Portal genau den verknüpften Block verwendet. Optional. |
+| `gateway_link` | `block_pos` | nein | Der gespeicherte Zielblock, falls vorhanden. Die Suche kann einen anderen Landeplatz ergeben. Optional. |
+| `gateway_destination` | `vec3` | ja | Genauer Landeplatz für diese Reise in derselben Welt. Erfordert `world_write`. Optional. |
 
 ## chunk_load
 
