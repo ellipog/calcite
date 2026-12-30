@@ -80,10 +80,10 @@ import server.pregen.{Holds}
 import server.sending.{ChunkReveal, Compressed, Hiding, PendingChunk, SectionReveal, compact_sky, encode_chunk_packet, section_reveal, side_sky}
 import server.entity_io.{EntityDone, EntityFlush, EntityGate, EntityJobs}
 import server.holding.{PASSED}
-import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_stubs, packed_block_entity_at}
+import storage.chunk.{Blending, ChunkData, ChunkRest, HeldStart, PackedRest, RestStore, Retrogen, SavedTick, StructureIndex, Upgrade, held_start, packed_block_entities, packed_block_entity_stubs, packed_block_entity_at, piece_box}
 import storage.level.{VANILLA_FEATURES}
 import storage.world.{read_gzipped}
-import std.bytes.{put_u32_le}
+import std.bytes.{put_i32_le, put_u32_le}
 import std.crypto.{random_bytes}
 import std.env.{variable}
 import std.fs.{is_file, read as read_file}
@@ -103,7 +103,7 @@ import world.block_flags.{FLUID_RANDOMLY_TICKING, RANDOMLY_TICKING}
 import world.blocks.{STATE_COUNT}
 import world.callbacks.{BLOCK_DATA, BLOCK_FIT, HolderAsk, HolderUse, ITEM_DISPENSED}
 import world.callbacks.{BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_NEIGHBOR, BLOCK_OPEN, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, BLOCK_TICK, BlockAsk, DropAsk, NO_ORIENTATION}
-import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE}
+import plugin.abi_v1.{REGISTRY_BLOCK_ENTITY_TYPE, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND}
 import plugin.mining_views.{CAUSE_BLAST as SHOWN_BLAST, CAUSE_PISTON as SHOWN_PISTON, PresentationCause, PresentationEdits, Presentation, VIEW_CONCEALED, VIEW_FAKE, VIEW_REAL}
 import plugin.filters.{KindSet}
 import plugin.registries.{Def as PluginDef, PluginRegistries}
@@ -6131,6 +6131,30 @@ pub fn parse_check_terrain(raw: String?) -> bool {
 
 fn terrain_check_env() -> bool {
     return parse_check_terrain(variable("CALCITE_CHECK_TERRAIN"))
+}
+
+// Read kinds on demand so every loaded chunk doesn't have to hold a second
+// list of strings. Match the index's choice and order of children with boxes.
+fn plugin_piece_names(saved: Tag?, id: String, room: usize) -> (List<String>, usize) ! i32 {
+    var names = List<String>()
+    var size = 0usize
+    let data = saved else return (names, size)
+    let Tag.Compound(root) = data else return (names, size)
+    let Tag.Compound(starts) = root.find("starts") else return (names, size)
+    let Tag.Compound(start) = starts.find(id) else return (names, size)
+    let Tag.List(children) = start.find("Children") else return (names, size)
+    for child in children {
+        let Tag.Compound(fields) = child else continue
+        if piece_box(fields) == none { continue }
+        if let Tag.Str(kind) = fields.find("id") {
+            if kind.len() > room - size { fail STATUS_BUDGET_EXCEEDED }
+            size += kind.len()
+            names.push(kind.copy())
+        } else {
+            names.push(String())
+        }
+    }
+    return (names, size)
 }
 
 impl Level {
@@ -32805,6 +32829,42 @@ impl Level {
         return self.saved_snapshot(k)
     }
 
+    /// The valid starts owned by this full chunk, in the order of its index. Never follow
+    /// References here. Looking up those other starts can ticket chunks and wait for generation.
+    pub fn plugin_structure_starts(self, pos: ChunkPos) -> List<u8> ! i32 {
+        if not self.full(pos) { fail STATUS_NOT_FOUND }
+        var out = List<u8>()
+        put_i32_le(mut out, pos.x)
+        put_i32_le(mut out, pos.z)
+        let index = self.columns.rests.index.find(pos.pack()) else return out
+        if index.starts.is_empty() { return out }
+        let saved = self.columns.rests.structures(pos.pack())
+        for start in index.starts {
+            let count = start.pieces.value.len() / 6
+            if start.whole == none or count == 0 { continue }
+            let room = 65536usize - out.len()
+            let size = start.structure.len()
+            if room < 16 or size > room - 16 or count > (room - 16 - size) / 32 {
+                fail STATUS_BUDGET_EXCEEDED
+            }
+            let fixed = 16 + size + count * 32
+            let (kinds, total) = try plugin_piece_names(saved, start.structure, room - fixed)
+            put_u32_le(mut out, u32.wrap(fixed - 4 + total))
+            put_u32_le(mut out, u32.wrap(size))
+            put_i32_le(mut out, start.references)
+            put_u32_le(mut out, u32.wrap(count))
+            out.extend(start.structure.to_bytes())
+            for i in 0..count {
+                let bytes = if i < kinds.len() { kinds[i].len() } else { 0usize }
+                put_u32_le(mut out, u32.wrap(28 + bytes))
+                put_u32_le(mut out, u32.wrap(bytes))
+                for j in 0usize..6usize { put_i32_le(mut out, start.pieces.value[i * 6 + j]) }
+                if bytes > 0 { out.extend(kinds[i].to_bytes()) }
+            }
+        }
+        return out
+    }
+
     pub fn plugin_chunk_nbt(self, pos: ChunkPos, unloading: bool = false) -> List<u8>? {
         if not unloading and not self.full(pos) { return none }
         let context = self.context.copy() else return none
@@ -36335,13 +36395,73 @@ fn override_test_rest(refs: own JavaHashMap<String, Tag>, starts: own JavaHashMa
 }
 
 // A saved start of one piece in the box `bb`.
-fn override_test_start(bb: List<i32>) -> Tag {
+fn override_test_start(bb: List<i32>, kind: str = "") -> Tag {
     var piece = JavaHashMap<String, Tag>()
+    if kind != "" { piece.insert("id", Tag.Str(String(kind))) }
     piece.insert("BB", Tag.IntArray(bb.copy()))
     var start = JavaHashMap<String, Tag>()
     start.insert("references", Tag.Int(0))
     start.insert("Children", Tag.List([Tag.Compound(piece)]))
     return Tag.Compound(start)
+}
+
+@test
+fn plugin_starts_read_only_the_full_chunks_own_index() {
+    let pos = ChunkPos { x: -1, z: 2 }
+    let far = ChunkPos { x: 87, z: 98 }
+    var level = held_spawn_lookup_level(pos.pack())
+    let before = level.asked_chunks.slots()
+    let pending = level.reads_waiting()
+    var expected = List<u8>()
+    put_i32_le(mut expected, pos.x)
+    put_i32_le(mut expected, pos.z)
+    assert(level.plugin_structure_starts(pos)! == expected)
+    let id = String("minecraft:swamp_hut")
+    var refs = JavaHashMap<String, Tag>()
+    refs.insert(id.copy(), Tag.LongArray([far.pack()]))
+    var starts = JavaHashMap<String, Tag>()
+    starts.insert("missing:pieces", Tag.Compound(JavaHashMap<String, Tag>()))
+    let kind = String("minecraft:teh")
+    starts.insert(id.copy(), override_test_start([-1, 67, 41, -20, 60, 28], "minecraft:teh"))
+    level.columns.rests.put(pos.pack(), PackedRest.of(override_test_rest(refs, starts)))
+    put_u32_le(mut expected, u32.wrap(44 + id.len() + kind.len()))
+    put_u32_le(mut expected, u32.wrap(id.len()))
+    put_i32_le(mut expected, 0)
+    put_u32_le(mut expected, 1)
+    expected.extend(id.to_bytes())
+    put_u32_le(mut expected, u32.wrap(28 + kind.len()))
+    put_u32_le(mut expected, u32.wrap(kind.len()))
+    for n in [-20, 60, 28, -1, 67, 41] { put_i32_le(mut expected, n) }
+    expected.extend(kind.to_bytes())
+    assert(level.plugin_structure_starts(pos)! == expected)
+    assert(level.plugin_structure_starts(pos)! == expected)
+    let err(missing) = level.plugin_structure_starts(far) else panic("read a missing chunk")
+    assert(missing == STATUS_NOT_FOUND)
+    assert(not level.has_structure_reads() and level.pending_structure_reads.is_empty())
+    assert(level.fetched_starts_read.is_empty() and level.loading_starts.is_empty())
+    assert(level.reads_waiting() == pending and not level.full(far))
+    assert(level.asks.is_empty() and not level.waiting_terrain() and not level.terrain_pending())
+    for i in 0usize..12usize { assert(level.asked_chunks.slots()[i] == before[i]) }
+}
+
+@test
+fn plugin_starts_fit_exactly_or_fail_as_a_whole() {
+    let pos = ChunkPos { x: 0, z: 0 }
+    var level = held_spawn_lookup_level(pos.pack())
+    // Two coordinates, a 16-byte header, an 8-byte ID and 2047 unnamed pieces.
+    var pieces = List<i32>()
+    for _ in 0..2047 { pieces.extend([0, 0, 0, 1, 1, 1]) }
+    var start = HeldStart { structure: String("test:abc"), references: 7, pieces: Shared(pieces), whole: some([0, 0, 0, 1, 1, 1]) }
+    level.columns.rests.index.insert(pos.pack(), StructureIndex { starts: [start.copy()] })
+    assert(level.plugin_structure_starts(pos)!.len() == 65536)
+    start.structure.push_str("6")
+    level.columns.rests.index.insert(pos.pack(), StructureIndex { starts: [start.copy()] })
+    let err(large) = level.plugin_structure_starts(pos) else panic("truncated an oversized start")
+    assert(large == STATUS_BUDGET_EXCEEDED)
+    let small = held_start(String("test:small"), override_test_start([0, 0, 0, 1, 1, 1]))
+    level.columns.rests.index.insert(pos.pack(), StructureIndex { starts: [small, start] })
+    let err(partial) = level.plugin_structure_starts(pos) else panic("returned only the first start")
+    assert(partial == STATUS_BUDGET_EXCEEDED)
 }
 
 @test

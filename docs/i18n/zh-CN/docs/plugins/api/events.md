@@ -1870,3 +1870,20 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
 | `pos` | `block_pos` | 否 | 生物接触的方块。 |
 | `state` | `u32` | 否 | 接触时方块状态的运行时 ID。 |
+
+## structure_placed
+
+`/place structure` 命令在所有区块中成功完成放置后，在指定位置所属的区域触发一次。不包括自然生成和其他放置命令。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 执行命令的世界。 |
+| `structure` | `str` | 否 | 带命名空间的结构 ID。 |
+| `pos` | `block_pos` | 否 | 指定的方块位置。 |
+| `min` | `block_pos` | 否 | 放置后所有部件的最小坐标，包含边界。 |
+| `max` | `block_pos` | 否 | 放置后所有部件的最大坐标，包含边界。 |
+| `piece_count` | `i32` | 否 | 最终结构起点中的部件数。 |

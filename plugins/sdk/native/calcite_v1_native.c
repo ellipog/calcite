@@ -4168,4 +4168,12 @@ int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t of
     return t->trade_price(t->host, ctx, offer_ptr, offer_len, villager, reputation, hero, out);
 }
 
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 516u || (size_t)t->struct_size < offsetof(CalciteHostV1, chunk_structure_starts) + sizeof(t->chunk_structure_starts) || t->chunk_structure_starts == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->chunk_structure_starts(t->host, ctx, chunk, out_ptr, out_cap);
+}
+
 #endif

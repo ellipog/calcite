@@ -1870,3 +1870,20 @@ Un mob ha tocado un bloque que puede afectarle. Cancela para omitir el efecto de
 | `world` | [`handle:world`](README.md#handles) | no | El mundo. |
 | `pos` | `block_pos` | no | El bloque que ha tocado el mob. |
 | `state` | `u32` | no | El identificador de ejecución del estado del bloque en el momento del contacto. |
+
+## structure_placed
+
+Un comando `/place structure` terminó de colocar la estructura en todos los chunks sin errores. Se emite una vez en la región de la posición solicitada. Se excluyen la generación natural y otros comandos de colocación.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo del comando. |
+| `structure` | `str` | no | El ID de la estructura con su espacio de nombres. |
+| `pos` | `block_pos` | no | La posición de bloque solicitada. |
+| `min` | `block_pos` | no | Las coordenadas mínimas de las piezas tras la colocación, incluidas. |
+| `max` | `block_pos` | no | Las coordenadas máximas de las piezas tras la colocación, incluidas. |
+| `piece_count` | `i32` | no | La cantidad de piezas del inicio de estructura final. |

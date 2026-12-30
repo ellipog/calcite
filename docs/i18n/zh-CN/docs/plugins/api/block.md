@@ -428,3 +428,21 @@ int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, siz
 | `state` | `u32` | 运行时方块状态 ID。 |
 
 结果： `bytes`. 未命名的 NBT 复合标签，包含 `type`（带命名空间的字符串）、`max_tickets`（Int，该类型的容量）和 `valid_range`（Int，生物到达该点所需接近的距离，单位为方块）。以后的版本可能会增加键，以及你不认识的类型。
+
+## chunk_structure_starts
+
+按保存顺序复制完全加载的区块自身索引中的结构起点。跳过没有部件包围盒的起点，不沿引用查找，也不加载区块。区块不再完全加载时返回 `not_found`，超过 65536 字节时返回 `budget_exceeded`，不返回部分结果。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | 通过 `chunk_at` 或当前 `chunk_load` 事件取得的本区域区块。 |
+
+结果： `bytes`. 区块的 X 和 Z 坐标以小端序的 `i32` 存储，随后是结构起点记录，直至数据末尾。每个起点和每个部件都以 `u32` 类型的有效载荷长度开头，长度不含长度字段本身。每个起点依次包含 UTF-8 编码的 ID 长度（`u32`）、引用计数（`i32`）、部件数量（`u32`）、ID 和按保存顺序排列的部件。每个部件依次包含 UTF-8 编码的类型名称长度（`u32`）、包含边界的 `BlockBox` 和类型名称。类型未知时名称为空。跳过每条记录末尾的剩余字节。

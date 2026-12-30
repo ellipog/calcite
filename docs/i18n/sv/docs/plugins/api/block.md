@@ -428,3 +428,21 @@ int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, siz
 | `state` | `u32` | Blocktillståndets id vid körning. |
 
 Resultat: `bytes`. En namnlös NBT-sammansättning med `type` (sträng med namnrymd), `max_tickets` (Int, typens kapacitet) och `valid_range` (Int, hur nära en mob måste komma i block). Senare versioner kan lägga till nycklar, och typer du inte känner till.
+
+## chunk_structure_starts
+
+Kopierar de indexerade strukturstarter som hör till en fullständigt inläst chunk i sparad ordning. Hoppar över starter utan avgränsningslådor för delarna, följer inga referenser och läser inte in några chunkar. Ger `not_found` om chunken inte längre är helt inläst och `budget_exceeded` över 65536 byte, utan delresultat.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | En chunk i den här regionen från `chunk_at` eller den aktuella händelsen `chunk_load`. |
+
+Resultat: `bytes`. Chunkens X och Z som `i32` i little-endian, sedan starter fram till slutet. Varje start och varje del börjar med nyttolastens längd som `u32`, utan att räkna med själva längdfältet. En start innehåller id-längden i UTF-8 som `u32`, antalet referenser som `i32`, antalet delar som `u32`, id och delarna i sparad ordning. Varje del innehåller typens längd i UTF-8 som `u32`, en `BlockBox` där gränserna ingår och typen, som är tom om den är okänd. Hoppa över eventuella återstående byte i slutet av varje post.

@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 140u
-#define CALCITE_V1_ABI_VERSION 0x1008cu
-#define CALCITE_V1_FN_COUNT 516u
+#define CALCITE_V1_ABI_MINOR 141u
+#define CALCITE_V1_ABI_VERSION 0x1008du
+#define CALCITE_V1_FN_COUNT 517u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -868,6 +868,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_DRAGON_CLOUD 114u
 #define CALCITE_V1_EVENT_PLAYER_CHANGE_SERVER 115u
 #define CALCITE_V1_EVENT_MOB_BLOCK_CONTACT 116u
+#define CALCITE_V1_EVENT_STRUCTURE_PLACED 117u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2606,6 +2607,7 @@ typedef struct CalciteHostV1 {
     int32_t (*dialog_show)(void* host, uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
     int32_t (*event_mend_plan)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*trade_price)(void* host, uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+    int32_t (*chunk_structure_starts)(void* host, uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5186,6 +5188,11 @@ CALCITE_V1_IMPORT("event_mend_plan") int32_t calcite_v1_event_mend_plan(uint64_t
  * `bad_argument` for an invalid offer or customer. (ID 515)
  */
 CALCITE_V1_IMPORT("trade_price") int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+/* Copies the indexed starts owned by a full chunk, in saved order. Skips starts without piece
+ * boxes and never follows references or loads chunks. Returns `not_found` if the chunk is no
+ * longer full and `budget_exceeded` above 65536 bytes, with no partial result. (ID 516)
+ */
+CALCITE_V1_IMPORT("chunk_structure_starts") int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

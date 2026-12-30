@@ -1870,3 +1870,20 @@ Ein Mob hat einen Block berührt, der ihn beeinflussen kann. Brich das Ereignis 
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
 | `pos` | `block_pos` | nein | Der Block, den der Mob berührt hat. |
 | `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands bei der Berührung. |
+
+## structure_placed
+
+Ein Befehl `/place structure` hat alle Chunks fehlerfrei bearbeitet. Das Ereignis tritt einmal in der Region der angegebenen Position auf. Natürliche Generierung und andere Platzierungsbefehle sind ausgeschlossen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Befehls. |
+| `structure` | `str` | nein | Die ID der Struktur mit Namensraum. |
+| `pos` | `block_pos` | nein | Die angegebene Blockposition. |
+| `min` | `block_pos` | nein | Die kleinsten Koordinaten aller Teile nach der Platzierung, jeweils einschließlich. |
+| `max` | `block_pos` | nein | Die größten Koordinaten aller Teile nach der Platzierung, jeweils einschließlich. |
+| `piece_count` | `i32` | nein | Die Anzahl der Teile im fertigen Strukturstart. |
