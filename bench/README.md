@@ -404,6 +404,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`registry_load_bench.calx`](../src/rig/registry_load_bench.calx) | Loading the registries |
 | [`entity_tick_bench.calx`](../src/rig/entity_tick_bench.calx) | Server ticks with one kind of entity, including orbs, displays and mobs with waypoints (1,000 by default) |
 | [`entity_updates_bench.calx`](../src/rig/entity_updates_bench.calx) | Time to tick a server when falling items send their positions to 48 players |
+| [`autosave_players_bench.calx`](../src/rig/autosave_players_bench.calx) | Time a save of 20 and 100 players takes on the server thread, by how many statistics and advancements they have |
 | [`vehicle_move_bench.calx`](../src/rig/vehicle_move_bench.calx) | Server ticks with 10 and 50 players standing, and riding horses and boats, with and without enchanted equipment |
 | [`entity_scenes_bench.calx`](../src/rig/entity_scenes_bench.calx) | Compare tick times, saved entities and packets in crowds of vehicles, mobs, items and orbs |
 
