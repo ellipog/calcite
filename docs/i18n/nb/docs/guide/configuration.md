@@ -300,6 +300,7 @@ En plugin laget av en Java-plugin for Paper har `follows = "paper"` i sin `plugi
 | Ruten på hurtiglinjen en spiller har valgt etter å ha dødd og kommet tilbake | Den første | Den de hadde valgt |
 | Hvor langt en spiller har gått siden forrige fottrinn, etter å ha dødd og kommet tilbake | Telles fra null | Telles videre |
 | Det spillerens klient får sammen med inventaret når spilleren kommer tilbake eller bytter verden | Ingen attributter | Spillerens attributter også |
+| Det en spiller beholdt da de døde, med `keepInventory`, for fremskritt om ting i inventaret | Regnes som nytt når spilleren kommer tilbake | Regnes ikke som nytt |
 | Selektorer, poeng og data i en bok når den åpnes eller legges på en lesepult | De byttes ut med verdiene sine, og boken merkes som ferdig | Boken forblir som den er |
 | Det `/time` og søvn endrer i en verden som en plugin har gitt en egen tid | Tiden i den verdenen og den som alle de andre verdenene deler | Bare tiden i den verdenen |
 | Å ri på en spiller | Ingenting kan det | En plugin kan la en spiller eller en entitet gjøre det |

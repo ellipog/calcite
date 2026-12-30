@@ -300,6 +300,7 @@ Wtyczka powstała z wtyczki Javy dla Paper ma w `plugin.toml` wpis `follows = "p
 | Slot paska szybkiego dostępu trzymany przez gracza po śmierci i odrodzeniu | Pierwszy | Ten, który trzymał |
 | Droga gracza od ostatniego odgłosu kroku, po śmierci i odrodzeniu | Liczona od zera | Liczona dalej |
 | Co klient gracza otrzymuje wraz z ekwipunkiem po odrodzeniu lub zmianie świata | Bez atrybutów | Także atrybuty gracza |
+| Przedmioty zachowane przez gracza po śmierci dzięki `keepInventory`, przy postępach dotyczących zawartości ekwipunku | Po odrodzeniu liczą się jako nowe | Nie liczą się jako nowe |
 | Selektory, wyniki i dane w książce, gdy jest otwierana lub kładziona na pulpicie | Zostają uzupełnione, a książka jest oznaczana jako gotowa | Książka pozostaje bez zmian |
 | Co zmieniają `/time` i sen w świecie, któremu wtyczka nadała własny czas | Czas tego świata i ten wspólny dla wszystkich pozostałych światów | Tylko czas tego świata |
 | Jazda na graczu | Nic nie może tego robić | Wtyczka może posadzić na nim gracza lub byt |
