@@ -1174,6 +1174,47 @@ De to spesielle verdiene for `ticks` i `server_pause_hold`.
 | `release` | 0 | Trekker tilbake denne pluginens forespørsel. |
 | `until_released` | 4294967295 | Gjelder til pluginen trekker den tilbake. |
 
+### NetPayloadKind
+
+Årsaken til nettverkskallet. Senere versjoner kan legge til flere tilfeller, men inndata som allerede har et av dem, beholder det.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `task_start` | 1 | En konfigurasjonsoppgave starter. Inndataene viser kanalene klienten har meldt fra om, skilt med NUL-byte. |
+| `task_reply` | 2 | En konfigurasjonsoppgave mottar kanalen som en protokollstreng etterfulgt av nyttelasten. |
+| `login_declined` | 3 | Klienten avslo en forespørsel ved innlogging. Inndataene er tomme. |
+| `login_reply` | 4 | Klienten svarte på en forespørsel ved innlogging. Nyttelasten kan være tom. |
+| `config_payload` | 5 | En kanal mottok data under konfigurasjon utenfor eierens pågående oppgave. |
+| `play_payload` | 6 | En kanal mottok data under spill. |
+
+### SoundFlag
+
+Det `flags` i `SoundOptions` består av. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `seed` | 1 | Bruk `seed`, også null. |
+| `inline` | 2 | Send hele definisjonen, også for en lyd klienten kjenner med en ID. |
+| `range` | 4 | Bruk `range`. Krever `inline`. |
+
+### StatisticEdit
+
+En direkte endring av en spillers statistikk.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `set` | 1 | Sett telleren til en verdi som ikke er negativ. |
+| `increase` | 2 | Legg til en positiv verdi. |
+| `decrease` | 3 | Trekk fra en positiv verdi. |
+
+### LootAdd
+
+Det `flags` i `loot_table_add` består av. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `data_packs` | 1 | Legg til puljene også der en av verdenens datapakker leverer tabellen. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
@@ -1994,3 +2035,81 @@ En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
 | `leader` | `u32` | 20 | 1 hvis angriperen leder denne bølgen. En patruljeleder trenger ikke lede en bølge. |
 | `active` | `u32` | 24 | 1 hvis raidet er i gang. Verdien er 1 en stund etter at raidet er over, og 0 mens sentrum av raidet ikke er lastet inn. |
 | `can_join` | `u32` | 28 | 1 hvis skapningen kan rekrutteres. Helse, tid uten aktivitet og posisjon spiller også inn. |
+
+### BlockConditions
+
+Tilstand, biom og klima for én innlastet blokk. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Håndtaket til registeroppføringen for biomet som er fastsatt akkurat ved denne blokken. |
+| `temperature` | `f32` | 8 | Temperaturen etter biomets justering og høydejusteringen ut fra havnivået i denne verdenen. |
+| `downfall` | `f32` | 12 | Nedbørsverdien for samme biom, uavhengig av været nå. |
+| `state` | `u32` | 16 | Blokktilstandens ID ved kjøring. |
+| `suffocating` | `u32` | 20 | 1 hvis blokken fører til kvelning her, ellers 0. En shulkerboks må ha lukket lokk. |
+
+### LiveRayHit
+
+Ett treff på en blokk eller en væske langs linjen. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | X-koordinaten til treffpunktet. |
+| `y` | `f64` | 8 | Y-koordinaten til treffpunktet. |
+| `z` | `f64` | 16 | Z-koordinaten til treffpunktet. |
+| `block_x` | `i32` | 24 | X-koordinaten til cellen. |
+| `block_y` | `i32` | 28 | Y-koordinaten til cellen. |
+| `block_z` | `i32` | 32 | Z-koordinaten til cellen. |
+| `side` | `u32` | 36 | Siden den møtte (0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst). |
+| `fluid` | `u32` | 40 | 1 for en væske, 0 for en blokk. |
+| `inside` | `u32` | 44 | 1 hvis punktet en tusendel langs den opprinnelige linjen ligger inne i formen, ellers 0. Ved 1 er dette punktet treffpunktet som returneres. |
+
+### WorldVoid
+
+Skade fra tomrommet for levende skapninger i en innlastet verden. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Høyde i forhold til nedre byggegrense. Negative verdier legger skadeterskelen under denne grensen. Standardverdien er -64. Skaden gjelder bare under terskelen. |
+| `amount` | `f32` | 8 | Skade per treff før vanlige skaderegler. Null hopper over treffet. |
+| `enabled` | `u32` | 12 | 1 hvis regelen er på, ellers 0. |
+
+### SoundOptions
+
+Valgfrie innstillinger for lydvariant, koding og rekkevidde. Sett ubrukte felt til null. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Med bit 1 brukes dette frøet, også null, uten å trekke et tilfeldig tall fra verdenen. |
+| `range` | `f32` | 8 | Med bit 4 en endelig, ikke-negativ radius i blokker. Krever bit 2. |
+| `flags` | `u32` | 12 | Biter fra `SoundFlag`: 1 for frø, 2 for å sende hele definisjonen selv for en kjent ID og 4 for fast rekkevidde. Andre biter er ugyldige. |
+
+### LiveProjectile
+
+Prosjektilets nåværende tilstand. Ubrukte felt er null. Verdier med fortegn leses slik de er lagret, også uvanlige tellerverdier. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | De øverste 64 bitene i eierens UUID. `flags & 1` viser at det finnes en eier selv om alle bitene i UUID-en er null. |
+| `owner_least` | `u64` | 8 | De nederste 64 bitene i eierens UUID. |
+| `base_damage` | `f64` | 16 | Grunnskade for vanlige piler og spektralpiler. |
+| `grounded_ticks` | `i32` | 24 | Teller for når fastsittende piler og treforker forsvinner. Den kan nullstilles og måler ikke alderen. |
+| `glow_ticks` | `i32` | 28 | Hvor mange ticks en spektralpil får målet til å gløde. |
+| `family` | `u32` | 32 | 1 pil, 2 spektralpil, 3 trefork, 4 kastet gjenstand (også fiskekroker og raketter), 5 ildkule (også prosjektiler fra shulkere). Senere versjoner kan legge til familier. |
+| `flags` | `u32` | 36 | 1 har eier, 2 har forlatt eieren, 4 avfyrt, 8 sitter fast (piler og treforker), 16 kritisk (bare piler). |
+| `pickup` | `i32` | 40 | Opphenting av piler og treforker. 0 aldri, 1 tillatt, 2 bare i kreativ modus. |
+| `pierce` | `i32` | 44 | Gjennomtrengningsnivå for vanlige piler og spektralpiler. |
+
+### LiveArrowEdit
+
+Valgte endringer på en vanlig pil eller spektralpil. Verdier som ikke er valgt, ignoreres. 32 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Endelig verdi fra og med 0 til og med 2147483647. |
+| `fields` | `u32` | 8 | Kombiner 1 opphenting, 2 kritisk, 4 gjennomtrengning, 8 grunnskade og 16 glødetid. Velg minst ett felt og ingen andre biter. |
+| `pickup` | `i32` | 12 | 0 aldri, 1 tillatt, 2 bare i kreativ modus. |
+| `critical` | `u32` | 16 | 0 av, 1 på. |
+| `pierce` | `i32` | 20 | Gjennomtrengningsnivå fra 0 til 127. |
+| `glow_ticks` | `i32` | 24 | Varighet på minst 0 ticks, bare for spektralpiler. |
+| `reserved` | `u32` | 28 | Må være null selv når andre felt ignoreres. |

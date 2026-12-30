@@ -393,3 +393,81 @@ int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t of
 | `hero` | `i32` | 村の英雄の増幅度は 0 から 255、効果がなければ -1 です。保存価格の場合は -1 を指定します。 |
 
 結果: `i32`. 最初の支払い個数。1 からスタック上限までです。
+
+## enchantment_conflicts
+
+同じエンチャントか、一方が他方を排除するかを調べます。ロード中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | 1 つ目のエンチャント。 |
+| `second` | [`handle:registry_entry`](README.md#handles) | 2 つ目のエンチャント。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## enchantment_supports
+
+現在のルールでこの種類のアイテムに付与できるかを調べます。ロード中は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | 調べるエンチャント。 |
+| `item` | [`handle:registry_entry`](README.md#handles) | アイテムの種類。 |
+| `primary` | `bool` | レベルに応じた抽選で優先対象になるアイテムであることも求めます。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## item_enchantment_preview
+
+エンチャントを抽選します。結果は適用せず、プレイヤーのシードも使いません。既存のレベルは無視します。ロード中は `wrong_phase`、タグが存在しない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `stack` | `bytes` | `enchantable` の変更を含む、空でないアイテムスタックの NBT。 |
+| `cost` | `i32` | ランダムな調整を加える前のコスト。1 ～ 238609311 レベルです。 |
+| `seed` | `i64` | 新しい従来方式の乱数生成器に渡すシード。 |
+| `tag` | `str` | `#` を除いたエンチャントタグ。空文字列ならすべてのエンチャントが対象です。 |
+
+結果: `bytes`. 選択順に並んだ NBT リスト。各コンパウンドには文字列の `id` と Int 型の `level` が入ります。該当するものがなければリストは空です。
+
+## item_defaults
+
+スタックによる上書きや削除を適用する前の、アイテムの種類ごとに登録された既定値。エラー `wrong_phase` は、プラグインの再ロード時も含め、`on_load` 内で呼び出すと返されます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | アイテムの種類。 |
+
+結果: `bytes`. 完全なコンポーネント ID をキーとするバイナリ NBT の複合タグ。

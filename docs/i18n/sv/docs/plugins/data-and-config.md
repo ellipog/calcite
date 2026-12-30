@@ -201,6 +201,25 @@ fn store_group(settings: mut Section, name: String, values: Section) -> String !
 
 `get_bools` läser en lista med booleska värden och `get_numbers` en lista med heltal eller flyttal. Ett enda värde av fel typ gör att läsningen misslyckas. `fill_defaults` fyller i standardvärden som saknas, även i tabeller. Befintliga listor lämnas orörda. För att lägga standardvärden i lager anropar du `set_defaults` med dem som ska gälla först och sedan `fill_defaults` med nästa. `get_defaults()` ger en separat kopia av standardvärdena, även de som inställningarna åsidosätter.
 
+För en blandad lista väljer `array(path)` hela listan i filen, även om den är tom. Om nyckeln saknas eller värdet har fel typ används standardlistan, eller `none` om det inte finns någon. `array_or(path, fallback)` använder den angivna listan i stället för konfigurationens standardvärden. Utelämnar du den används `[]`. `is_array(path)` kontrollerar bara standardvärdena när nyckeln saknas i filen. Ogiltiga sökvägar och sökvägar genom skalärer ger fortfarande fel.
+
+Exemplet behåller vågstorlekar från 1 till 64. Med `waves.sizes = [4, "8", false, 0, 4]` får du `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+Metoderna i `ConfigArray` hoppar över värden som inte passar, behåller ordning och dubbletter och försöker inte med standardvärdena igen. `strings()` tar med strängar, tal och booleska värden. `bools()` godtar booleska värden och exakt strängarna `"true"` och `"false"`. `sections()` tar bara med tabeller.
+
+`i8s()`, `i16s()`, `i32s()` och `i64s()` kontrollerar intervallet för decimaltal i text, även med siffror från Unicode-planet BMP. När ett heltal får färre bitar behålls de lägsta. I `i8s()` blir 128 till −128 och `"128"` hoppas över. Flyttal trunkeras mot noll och begränsas till intervallets ändpunkter. NaN ger noll. För 8 och 16 bitar omvandlas flyttal först till `i32` och sedan behålls de lägsta bitarna. `f32s()` och `f64s()` godtar tal i text, NaN och oändliga värden. Kontrollera att talen är ändliga vid behov.
+
+`utf16_units()` tar med strängar med exakt en UTF-16-kodenhet och de 16 lägsta bitarna av tal som konverterats till `i32`. Resultatet har värden av typen `u16`. Redigera den fristående listan `items` och skriv tillbaka den till ögonblicksbilden med `settings.set(path, Toml.Array(values.items))`.
+
 Använd `get_rgb` för att läsa en 24-bitarsfärg som ett heltal. I en tabell med `x`, `y` och `z` kräver `get_block_pos` 32-bitars heltal med tecken och `get_vector` godtar ändliga tal. `get_location` kräver också ett världsnamn i `world`. Vinklarna `yaw` och `pitch` anges i grader och är som standard noll. Standardvärden kan fylla i enskilda fält. Om inställningen saknas får du `none`. En ofullständig inställning eller fel typ ger ett fel.
 
 ```toml

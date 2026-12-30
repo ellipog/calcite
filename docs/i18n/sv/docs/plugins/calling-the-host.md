@@ -63,10 +63,12 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Tickar sedan världen skapades, vanillas speltid. | `unsupported` på världsgenereringens arbetare. |
 | `server_now_millis` | Millisekunder sedan Unix-epoken, läst en gång i början av ticken och inspelad, så att varje anropare i ticken ser samma tid. Inte i världsgenereringen. | |
 | `server_players` | En `PlayerInfo` för varje inloggad spelare som vid tickens start, i en fast ordning. Inte i världsgenereringen. | `wrong_phase` där värden inte har någon spelarkatalog, som under laddningen. |
-| `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | `bad_argument` om bytena inte är en textkomponent, meddelandet är över 1 MiB eller behörigheten inte är en giltig nod. `budget_exceeded` när anropet använder upp effektbytena. |
+| `server_broadcast` | Köar ett systemmeddelande till alla inloggade spelare eller bara dem med en viss behörighet. Konsolen får normalt en kopia. Kan användas i omfången region, global och server. | `bad_argument` om bytena inte är en textkomponent, meddelandet är över 1 MiB eller behörigheten inte är en giltig nod. `budget_exceeded` när anropet använder upp effektbytena. `denied` under `plugin_broadcast`, även i tjänster som hanteraren anropar. |
 | `server_protocol` | Protokollversionen som servern talar. | |
 | `server_game_version` | Minecraft-versionen, som `26.4.1`. | |
+| `server_build` | Läs serverns utgivningskanal, versioner och eventuella bygguppgifter. | |
 | `server_plugins` | Aktiva pluginer i inläsningsordning, ett par `id version` per rad utan byggmetadata. Utanför världsgenereringen. Kräver `messaging`. | `budget_exceeded` över 1 MiB. |
+| `plugin_description` | Läs angiven API-version, visningsnamn och beroenden med `messaging`. | Ett ogiltigt ID ger `bad_argument`. Ett tillägg som saknas eller är inaktiverat ger `not_found`. |
 | `random_u64` | 64 bitar från pluginens egen ström i den här regionen, den globala instansen eller det här chunksteget. Inte i nätomfånget. | |
 | `random_bytes` | `len` byte från samma ström. Inte i nätomfånget. | `bad_argument` över 65 536 byte. |
 
@@ -83,6 +85,25 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 ```
 
 `[soft-dependencies]` bestämmer ordningen för kompatibla pluginer som finns på plats. En plugin på listan behöver inte erbjuda en tjänst. Läs versionerna med `plugin_services`. Hämta ett handtag med `service_lookup` när du vill använda en tjänst.
+
+`PluginDescription.lookup` ger en ögonblicksbild. `reloadable` är inställningen i manifestet. Ett beroende kan saknas, ha en inkompatibel version eller stämma. En matchning ger inget tjänstehandtag. Läs beskrivningen igen efter en ändring. I `on_load` ser en plugin fortfarande sin gamla beskrivning, eller ingen vid första inläsningen. Senare versioner kan lägga till tillstånd för beroenden. De kommer som `DependencyState.Other`.
+
+`ServerBuild.read` kräver inget tillstånd. `commit_time` och `base_time` anger tidpunkterna för den ändring som bygget utgår från och den senaste ändringen från main som ingår. `pins_match` kontrollerar angiven huvudversion av API:t och eventuell låst Minecraft-version. Kontrollera behörigheter och stöd för enskilda anrop separat. `channel` är `release`, `nightly`, `maintenance`, `custom` eller `dev`, och senare versioner kan lägga till fler. En server som byggts från källkoden är `dev` och har varken tagg, commit eller datum.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{DependencyState, PluginDescription, ServerBuild}
+
+pub fn accepts_shop(ctx: GlobalCtx, id: String) -> bool ! AbiError {
+    let plugin = try PluginDescription.lookup(ctx, id)
+    let server = try ServerBuild.read(ctx)
+    if not plugin.pins_match(server) { return false }
+    let shop = plugin.dependency("shop") else return false
+    return shop.soft and shop.state == DependencyState.Matched
+}
+```
+
+Beskrivningen tillåter upp till 128 beroenden och 512 versionsjämförelser. Granskad text och resultat har var sin gräns på 64 KiB. Om en gräns överskrids returneras `budget_exceeded`. `server_plugins` är fortfarande tillgänglig.
 
 ## Id:n och text {#ids-and-text}
 
@@ -161,8 +182,31 @@ Ett anrop ser sina egna ändringar direkt: spelare och entiteter där det flytta
 | `world_uuid` | En världs eget UUID, detsamma efter en omstart. Det kommer från Bukkits `uid.dat` i världens mapp när filen finns. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. `stale_handle` |
 | `player_op_level` | En operatörs nivå efter UUID, online eller inte, och 0 för alla andra. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
 | `player_sound`, `world_sound` | Spelar ett ljud med samma namn som i `/playsound`, under ett `SOUND_CATEGORY_*`-reglage. Finns även i regionomfånget. | `bad_argument` för ett namn som inte är ett ID eller ett okänt reglage. |
+| `player_sound_with`, `world_sound_with` | Lägger till `SoundOptions` sist i motsvarande ljudanrop. Tillgängliga i `RegionCtx`, `ServerCtx` och `LiveCtx`. | `bad_argument` för ogiltiga flaggor, ogiltig räckvidd eller fel värden i oanvända fält. |
 | `permission_check_default` | `permission_check`, med anroparens standard för en nod som inget plugin har registrerat. Finns även i region- och global-omfånget. | `bad_handle` för ett handtag som inte är en spelares. `stale_handle` för en spelare som servern inte känner till. `bad_argument` för ett standardvärde över 6. `denied` inne i en behörighetsleverantörs egen kontroll. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` och `level-name`. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
 | `network_servers` | Servrarna i [nätverket](../guide/network.md) som den här ingår i, den själv inräknad, som en NBT-lista. SDK:ns `servers(ctx)` läser den. Tom för en server utan nätverk. Finns även i region- och global-omfånget. | `wrong_phase` under laddningen. |
+
+## Positionsbundna ljud {#positional-sounds}
+
+Använd `calcite.sounds.SoundEvent` i `RegionCtx` eller `ServerCtx`. `play_to` låter en spelare förhandslyssna utan att servern kontrollerar avståndet. Positionen `at` avser spelarens värld. `play_at` skickar klockljudet till spelare i `world` som är mindre än 24 block bort. Räckvidden avgör vilka som får ljudet. Klienten tonar sedan ut det över `16 × max(1, volume)` block, om inte paketet anger en annan `attenuation_distance`. Därför har klockan volymen 1,5, så att den hörs så långt bort.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
+    }
+}
+```
+
+Standardradien för `SoundEvent.Named` och direktdefinierade ljud utan fast räckvidd är `16 × max(1, volume)` block. Ett ljud som pluginen har registrerat med en räckvidd använder den. Med `SoundEvent.Inline` kan du ange en fast radie även för ett inbyggt ljud. Volym och tonhöjd har standardvärdet 1. Ett angivet slumpfrö av typen `i64`, även noll, låter klienten upprepa en variant utan att förbruka slumptal från världen. Om du utelämnar fröet drar servern ett slumptal per ljud.
+
+Vid direkta anrop kombinerar du bitarna från `SoundFlag` i `SoundOptions.flags` (`u32`). Ange `1` för ett uttryckligt `seed`, `2` för ett direktdefinierat ljud och `4` för en fast räckvidd `range` i block (ett ändligt, icke-negativt `f32`-värde). Bit `4` kräver `2`. Låt oanvända fält och bitar vara noll.
 
 Signaturer, omfång och layouter finns i referensen: [Kärna](api/core.md), [Server, tid och slump](api/server.md), [Id:n med namnrymd](api/id.md) och [Text](api/text.md).

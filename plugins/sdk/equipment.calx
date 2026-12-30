@@ -2,11 +2,12 @@
 module equipment
 
 import block_data.{BlockCtx}
-import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, Entity, Inventory, LiveCtx, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE}
-import item_nbt.{item_bytes, item_size, same_item_tag}
+import calcite.{AbiError, EVENT_PLAYER_EQUIPMENT_CHANGED, Entity, Inventory, LiveCtx, LiveEntity, Player, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_STALE_HANDLE, Uuid, World}
+import item_nbt.{item_bytes, item_size, item_size_with_limit, same_item_tag}
 import item_transactions.{ItemTransaction}
-import items.{ItemEdit, Modifier, edit_item, new_item}
+import items.{Change, ItemEdit, Modifier, edit_item, new_item}
 import kit.{Ctx, Event, one_tag, to_bytes}
+import pack_entries.{resource_key, tag_component}
 import std.nbt.{Tag, parse_snbt}
 
 pub enum Slot {
@@ -244,6 +245,88 @@ impl WornEquipment {
             head: try self.item(ctx, Slot.Head),
         }
     }
+}
+
+/// Stage a change to a mob, mannequin or armor stand. Keep the original
+/// saved stacks so even an item that no longer fits can be taken off.
+pub struct EquipmentEdit {
+    who: LiveEntity
+    before: WornEquipment
+    changes: LinkedMap<String, ItemEdit?> = LinkedMap<String, ItemEdit?>()
+}
+
+impl EquipmentEdit {
+    pub fn live(ctx: LiveCtx, entity: Entity) -> EquipmentEdit ! AbiError {
+        let who = try ctx.live_entity(entity)
+        try check_living(who.flags)
+        let before = try WornEquipment.decode(try ctx.live_entity_read(entity))
+        return EquipmentEdit { who, before }
+    }
+
+    /// Stage a copy, or none to empty this slot.
+    pub fn set(mut self, slot: Slot, item: ItemEdit?) {
+        self.changes.insert(key(slot), item.copy())
+    }
+
+    /// Replace the four armor slots. Empty fields clear their slots.
+    pub fn replace_armor(mut self, armor: ArmorContents) {
+        self.set(Slot.Feet, armor.feet)
+        self.set(Slot.Legs, armor.legs)
+        self.set(Slot.Chest, armor.chest)
+        self.set(Slot.Head, armor.head)
+    }
+
+    pub fn clear_armor(mut self) { self.replace_armor(ArmorContents {}) }
+
+    /// Clear both hands, armor, body and saddle.
+    pub fn clear(mut self) {
+        for slot in mob_slots() { self.set(slot, none) }
+    }
+
+    /// Check all touched slots and apply the change immediately. A conflict
+    /// writes nothing. Quiet skips these sounds only. A second edit needs
+    /// a fresh snapshot after a successful change.
+    pub fn apply(self, ctx: LiveCtx, quiet: bool = false) -> bool ! AbiError {
+        if self.changes.is_empty() { return false }
+        var rows = List<Tag>()
+        // The order of LiveSlot differs from the declaration order of Slot.
+        let slots = mob_slots()
+        for i in 0..slots.len() {
+            let name = key(slots[i])
+            if not self.changes.contains(name) { continue }
+            var row = LinkedMap<String, Tag>()
+            row.insert("slot", Tag.Int(i32.wrap(i)))
+            let empty = Tag.Compound(LinkedMap<String, Tag>())
+            row.insert("before", if let stack = self.before.stacks.find(name) { stack.copy() } else { empty.copy() })
+            if let item = self.changes[name] {
+                let bytes = try item.build(ctx)
+                if bytes.len() > 1048576 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+                row.insert("after", try one_tag(bytes))
+            } else {
+                row.insert("after", empty)
+            }
+            rows.push(Tag.Compound(row))
+        }
+        let request = Tag.List(rows)
+        _ = try item_size_with_limit(request, 1048576)
+        let uuid = Uuid { most: self.who.uuid_most, least: self.who.uuid_least }
+        return try ctx.live_equipment_apply(Entity { raw: self.who.entity }, World { raw: self.who.world }, uuid, RegistryEntry { raw: self.who.kind }, to_bytes(request), quiet)
+    }
+}
+
+@test
+fn plan_equipment_by_slot() {
+    var edit = EquipmentEdit { who: LiveEntity {}, before: WornEquipment { stacks: LinkedMap<String, Tag>() } }
+    var held = new_item("stick", 4)!
+    edit.set(Slot.MainHand, some(held.copy()))
+    held.set_amount(1)
+    edit.replace_armor(ArmorContents { feet: some(new_item("iron_boots")!) })
+    assert(edit.changes.len() == 5 and edit.changes["feet"] != none)
+    edit.clear_armor()
+    assert(edit.changes["feet"] == none and edit.changes["mainhand"]!.amount() == 4)
+    edit.clear()
+    assert(edit.changes.len() == 8)
+    for slot in mob_slots() { assert(edit.changes[key(slot)] == none) }
 }
 
 fn player_slots(selected: u32) -> List<(Slot, u32)> ! AbiError {
@@ -646,6 +729,239 @@ impl ItemEquipment {
         let full = if name.contains(":") { name } else { "minecraft:{name}" }
         return self.matching(some(full), slot)
     }
+}
+
+/// A checked change to a detached item's attribute modifiers. A pair of
+/// attribute and modifier ID identifies one entry, across all slot groups.
+/// Use replace on its own to set the whole list in order, including an
+/// empty list to clear the inherited modifiers.
+pub struct ModifierEdits {
+    /// Append entries that aren't already there, in order.
+    pub insert: List<EquipmentModifier> = []
+    /// Change amount, operation and slot on existing entries. Keep their display.
+    pub update: List<Modifier> = []
+    /// Remove these (attribute, modifier ID) pairs, where present.
+    pub remove: List<(String, String)> = []
+    /// Remove whole entries that apply in any of these slots, including groups.
+    pub remove_slots: List<Slot> = []
+    pub replace: List<EquipmentModifier>? = none
+}
+
+fn bad_modifier() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+fn modifier_key(attribute: String, id: String) -> (String, String) ! AbiError {
+    return (try resource_key(attribute), try resource_key(id))
+}
+
+fn set_terms(fields: mut LinkedMap<String, Tag>, m: Modifier) ! AbiError {
+    if not m.amount.is_finite() { fail bad_modifier() }
+    if m.operation != "add_value" and m.operation != "add_multiplied_base" and m.operation != "add_multiplied_total" { fail bad_modifier() }
+    if m.slot != "hand" and m.slot != "armor" and m.slot != "any" {
+        if let err(_) = declared_slot(m.slot) { fail bad_modifier() }
+    }
+    fields.insert("amount", Tag.Double(m.amount))
+    fields.insert("operation", Tag.String(m.operation.copy()))
+    if m.slot == "any" {
+        _ = fields.remove("slot")
+    } else {
+        fields.insert("slot", Tag.String(m.slot.copy()))
+    }
+}
+
+fn append_modifiers(rows: mut List<Tag>, entries: List<EquipmentModifier>, used: mut Set<(String, String)>) ! AbiError {
+    for entry in entries {
+        let pair = try modifier_key(entry.modifier.attribute, entry.modifier.id)
+        if used.contains(pair) { fail bad_modifier() }
+        used.insert(pair.copy())
+        var fields = LinkedMap<String, Tag>()
+        fields.insert("type", Tag.String(pair.0))
+        fields.insert("id", Tag.String(pair.1))
+        try set_terms(mut fields, entry.modifier)
+        var display = LinkedMap<String, Tag>()
+        match entry.display {
+            ModifierDisplay.Default => {},
+            ModifierDisplay.Hidden => display.insert("type", Tag.String("hidden")),
+            ModifierDisplay.Override(label) => {
+                _ = try item_size(label)
+                display.insert("type", Tag.String("override"))
+                display.insert("value", try tag_component(label))
+            },
+        }
+        if not display.is_empty() { fields.insert("display", Tag.Compound(display)) }
+        rows.push(Tag.Compound(fields))
+    }
+}
+
+// A raw component set on an edit may carry fields the host codec would
+// ignore. Don't discard them when changing a different modifier.
+fn checked_rows(raw: Tag, count: usize) -> List<Tag> ! AbiError {
+    let Tag.List(rows) = raw else fail bad_modifier()
+    if rows.len() != count { fail bad_modifier() }
+    for value in rows {
+        let Tag.Compound(fields) = value else fail bad_modifier()
+        for (name, _) in fields {
+            if name != "type" and name != "id" and name != "slot" and name != "amount" and name != "operation" and name != "display" { fail bad_modifier() }
+        }
+        if let shown = fields.find("display") {
+            let Tag.Compound(data) = shown else fail bad_modifier()
+            let Tag.String(kind) = data.find("type") else fail bad_modifier()
+            if kind == "override" {
+                if data.len() != 2 or not data.contains("value") { fail bad_modifier() }
+            } else if data.len() != 1 { fail bad_modifier() }
+        }
+    }
+    return rows.copy()
+}
+
+impl ModifierEdits {
+    fn targets(self) -> bool {
+        return not self.insert.is_empty() or not self.update.is_empty() or not self.remove.is_empty() or not self.remove_slots.is_empty()
+    }
+
+    // Index the changes. Walk the old list once, testing slots before any
+    // changes to them, and leave new entries out of that selection.
+    fn edited(self, original: List<Tag>, raw: List<Tag>) -> List<Tag> ! AbiError {
+        var out = List<Tag>()
+        var used = Set<(String, String)>()
+        if let entries = self.replace {
+            if self.targets() { fail bad_modifier() }
+            try append_modifiers(mut out, entries, mut used)
+            return out
+        }
+        var remove = Set<(String, String)>()
+        for (attribute, id) in self.remove {
+            let pair = try modifier_key(attribute, id)
+            if remove.contains(pair) { fail bad_modifier() }
+            remove.insert(pair)
+        }
+        var updates = Map<(String, String), usize>()
+        for (i, m) in self.update.enumerate() {
+            let pair = try modifier_key(m.attribute, m.id)
+            if updates.contains(pair) or remove.contains(pair) { fail bad_modifier() }
+            updates.insert(pair, i)
+        }
+        var slots = List<Slot>()
+        for slot in self.remove_slots {
+            if not slots.contains(slot) { slots.push(slot) }
+        }
+        var matched = 0usize
+        for (i, value) in original.enumerate() {
+            let m = (try declared_modifier(value)).modifier
+            let group = m.slot
+            let pair = (m.attribute, m.id)
+            if used.contains(pair) { fail bad_modifier() }
+            used.insert(pair.copy())
+            let deleted = remove.contains(pair) or slots.any(|slot| includes_slot(group, slot))
+            if let at = updates.find(pair) {
+                if deleted { fail bad_modifier() }
+                let Tag.Compound(before) = raw[i] else fail bad_modifier()
+                var changed = before.copy()
+                try set_terms(mut changed, self.update[at])
+                out.push(Tag.Compound(changed))
+                matched += 1
+            } else if not deleted {
+                out.push(raw[i].copy())
+            }
+        }
+        if matched != self.update.len() { fail bad_modifier() }
+        for pair in remove { used.insert(pair.copy()) }
+        try append_modifiers(mut out, self.insert, mut used)
+        return out
+    }
+
+    /// Check the complete candidate with the host before changing the item.
+    /// Return false when the effective list would stay the same. In particular
+    /// that leaves a default inherited. No inventory slot is written.
+    pub fn apply<C: Ctx>(self, ctx: C, item: mut ItemEdit) -> bool ! AbiError {
+        if self.replace == none and not self.targets() { return false }
+        let name = String("attribute_modifiers")
+        let before = try item.component(ctx, name) ?? Tag.List([])
+        let Tag.List(original) = before else fail bad_modifier()
+        let rows = if self.replace == none {
+            match try item.change(name) {
+                Change.Value(value) => try checked_rows(value, original.len()),
+                _ => original.copy(),
+            }
+        } else { List<Tag>() }
+        let next = Tag.List(try self.edited(original, rows))
+        if same_item_tag(before, next) { return false }
+        var candidate = item.copy()
+        try candidate.set(name, next)
+        let effective = try candidate.component(ctx, name) else fail bad_modifier()
+        if same_item_tag(before, effective) { return false }
+        try item.set(name, next)
+        return true
+    }
+}
+
+@test
+fn remove_slots_uses_the_same_groups_as_previews() {
+    let groups = ["any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor", "body", "saddle"]
+    var entries = List<EquipmentModifier>()
+    for group in groups {
+        let m = Modifier { attribute: "luck", id: "gear:{group}", amount: 1.0, slot: String(group) }
+        entries.push(EquipmentModifier { modifier: m, display: ModifierDisplay.Hidden })
+    }
+    let replace = ModifierEdits { replace: some(entries) }
+    let rows = replace.edited([], [])!
+    let preview = ItemEquipment.from_components(none, some(Tag.List(rows.copy())))!
+    for slot in mob_slots() {
+        let remove = ModifierEdits { remove_slots: [slot, slot] }
+        let kept = remove.edited(rows, rows)!
+        let dropped = preview.for_slot(slot)
+        assert(kept.len() + dropped.len() == rows.len())
+        let after = ItemEquipment.from_components(none, some(Tag.List(kept)))!
+        assert(after.for_slot(slot).is_empty())
+        for entry in after.modifiers {
+            assert(entry.display == ModifierDisplay.Hidden and not dropped.contains(entry))
+        }
+    }
+}
+
+@test
+fn modifier_edits_reject_aliases_and_invalid_terms() {
+    let m = Modifier { attribute: "armor", id: "gear:test", amount: 1.0 }
+    let base = EquipmentModifier { modifier: m.copy(), display: ModifierDisplay.Default }
+    let rows = (ModifierEdits { insert: [base.copy()] }).edited([], [])!
+    let rejected = |edits: ModifierEdits| match edits.edited([], []) { ok(_) => false, err(e) => e.code == STATUS_BAD_ARGUMENT }
+    var alias = base.copy()
+    alias.modifier.attribute = ":armor"
+    assert(rejected(ModifierEdits { replace: some([base.copy(), alias.copy()]) }))
+    assert(rejected(ModifierEdits { insert: [base.copy()], remove: [(String("minecraft:armor"), String("gear:test"))] }))
+    assert(rejected(ModifierEdits { replace: some([]), remove_slots: [Slot.Feet] }))
+    for mode in 0..5 {
+        var bad = base.copy()
+        match mode {
+            0 => bad.modifier.operation = "add",
+            1 => bad.modifier.amount = f64.from_bits(0x7ff8_0000_0000_0000),
+            2 => bad.modifier.id = "not a key",
+            3 => bad.modifier.slot = "back",
+            _ => bad.display = ModifierDisplay.Override(Tag.Int(2)),
+        }
+        let batch = ModifierEdits { insert: [bad] }
+        assert(rejected(batch))
+    }
+    var shift = m.copy()
+    shift.slot = "offhand"
+    let request = ModifierEdits { update: [shift], remove_slots: [Slot.Head] }
+    if let ok(_) = request.edited(rows, rows) { panic("moved out of a slot selected for removal") }
+}
+
+@test
+fn update_keeps_the_original_display_and_insertion_order() {
+    let old = parse_snbt(#"{type:'minecraft:armor',id:'set:one',amount:1d,operation:add_value,display:{type:override,value:{text:First,italic:1b}}}"#)!
+    let second = parse_snbt(#"{type:'minecraft:armor',id:'set:two',amount:1d,operation:add_value}"#)!
+    let rows: List<Tag> = [old.copy(), second.copy()]
+    let change = Modifier { attribute: "armor", id: "set:one", amount: 0.25, operation: "add_multiplied_total", slot: "hand" }
+    let third = Modifier { attribute: "luck", id: "set:one", amount: -1.5 }
+    let request = ModifierEdits { update: [change], insert: [EquipmentModifier { modifier: third, display: ModifierDisplay.Hidden }] }
+    let updated = request.edited(rows, rows)!
+    assert(updated.len() == 3 and updated[1] == second)
+    assert(updated[0].get("display") == old.get("display"))
+    let first = declared_modifier(updated[0])!
+    assert(first.modifier.slot == "hand" and first.modifier.operation == "add_multiplied_total")
+    assert(first.modifier.amount == 0.25 and declared_modifier(updated[2])!.modifier.attribute == "minecraft:luck")
+    assert(rows[0] == old)
 }
 
 @test
