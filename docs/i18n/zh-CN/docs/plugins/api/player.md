@@ -1593,3 +1593,27 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
 | `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
 
 结果： `bytes`. 无名 NBT 复合标签。除可选的光标物品 `carried` 外，还包含 `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int)。稀疏复合标签 `contents` 使用十进制索引。其他字段取决于菜单类型。用 `MenuView.read` 解码。 可选字段按以下方式分组 (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).`menu` 为菜单 ID，坐骑的物品栏用 `mount`，玩家自己的合成栏用 `inventory`。合成器只包含九个输入槽，不含输出槽。后续版本可能会添加字段。
+
+## player_sound_with
+
+在 `player_sound` 的基础上指定播放选项。固定范围随数据包发送。无论距离多远，服务器都会将数据包发送给目标玩家。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `sound` | `str` | 声音的 ID，例如 `minecraft:entity.enderman.teleport`。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 播放时使用的滑块。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 在玩家所在世界中的位置。 |
+| `volume` | `f32` | 音量，1 为正常。 |
+| `pitch` | `f32` | 音高，1 为正常。 |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | 可选的声音变体、编码和可听距离设置。未使用的字段设为零。 |
+
+成功时返回 0。

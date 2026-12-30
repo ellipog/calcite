@@ -815,3 +815,27 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `offset` | `f64` | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
 
 Returnerar 0 vid framgång.
+
+## world_sound_with
+
+Som `world_sound` med valfria inställningar. En fast räckvidd, eller den som en plugin registrerade ljudet med, ersätter den volymbaserade radien. Bara spelare med ett avstånd mindre än radien får ljudet, och klienten tonar fortfarande ut det efter volymen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen, den här regionens. |
+| `sound` | `str` | Ljudets ID. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Reglaget det spelas under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Var. |
+| `volume` | `f32` | Volym, 1 för normal. Över 1 hörs det längre bort. |
+| `pitch` | `f32` | Tonhöjd, 1 för normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända fält till noll. |
+
+Returnerar 0 vid framgång.

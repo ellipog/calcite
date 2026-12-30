@@ -161,8 +161,31 @@ Ein Aufruf sieht seine eigenen Änderungen sofort. Das gilt für verschobene Spi
 | `world_uuid` | Die UUID der Welt bleibt bei einem Neustart erhalten. Ist Bukkits `uid.dat` im Weltordner vorhanden, stammt die UUID aus dieser Datei. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. `stale_handle` |
 | `player_op_level` | Die Operatorstufe zur angegebenen UUID, auch für abgemeldete Spieler. Für Spieler ohne Operatorrechte ist der Wert 0. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
 | `player_sound`, `world_sound` | Spielt einen Sound mit einem Namen wie bei `/playsound` ab. Die Lautstärke richtet sich nach dem Regler für die jeweilige Kategorie `SOUND_CATEGORY_*`. Auch im regionalen Scope verfügbar. | `bad_argument` bei einer ungültigen Sound-ID oder einem unbekannten Regler. |
+| `player_sound_with`, `world_sound_with` | Ergänze den jeweiligen Soundaufruf um `SoundOptions`. Verfügbar in `RegionCtx`, `ServerCtx` und `LiveCtx`. | `bad_argument` bei ungültigen Flags, ungültiger Reichweite oder falsch belegten ungenutzten Feldern. |
 | `permission_check_default` | Wie `permission_check`, verwendet aber für Knoten, die kein Plugin registriert hat, den vom Aufrufer vorgegebenen Standardwert. Auch im regionalen und globalen Scope verfügbar. | `bad_handle`, wenn das Handle nicht zu einem Spieler gehört. `stale_handle`, wenn der Server den Spieler nicht kennt. `bad_argument` bei einem Standardwert über 6. `denied` innerhalb der eigenen Prüfung eines Berechtigungsanbieters. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` und `level-name`. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
 | `network_servers` | Die Server des [Netzwerks](../guide/network.md), zu dem dieser gehört, er selbst eingeschlossen, als NBT-Liste. `servers(ctx)` aus dem SDK liest sie. Leer für einen Server ohne Netzwerk. Auch im regionalen und globalen Scope verfügbar. | `wrong_phase` beim Laden. |
+
+## Positionsabhängige Sounds {#positional-sounds}
+
+Verwende `calcite.sounds.SoundEvent` in `RegionCtx` oder `ServerCtx`. `play_to` sendet die Vorschau ohne serverseitige Entfernungsprüfung an einen Spieler. Die Position `at` liegt in seiner Welt. `play_at` sendet den Glockenton an Spieler in `world`, die weniger als 24 Blöcke entfernt sind. Die Reichweite bestimmt, wer den Sound erhält. Der Client blendet ihn dann über `16 × max(1, volume)` Blöcke aus, sofern das Paket keine andere `attenuation_distance` angibt. Deshalb hat die Glocke eine Lautstärke von 1,5, damit sie so weit zu hören ist.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
+    }
+}
+```
+
+Der Standardradius für `SoundEvent.Named` und Inline-Sounds ohne feste Reichweite beträgt `16 × max(1, volume)` Blöcke. Für einen Sound, den dein Plugin mit einer Reichweite registriert hat, gilt diese Reichweite. Mit `SoundEvent.Inline` kannst du den Radius auch für einen eingebauten Sound festlegen. Lautstärke und Tonhöhe sind standardmäßig 1. Mit einem expliziten `i64`-Seed, auch null, kann der Client dieselbe Variante wählen, ohne dass der Server eine Zufallszahl aus der Welt zieht. Ohne Seed zieht er eine Zahl pro Sound.
+
+Kombiniere bei direkten Aufrufen die Bits von `SoundFlag` in `SoundOptions.flags` (`u32`). Setze `1` für einen vorgegebenen `seed`, `2` für einen Inline-Sound und `4` für eine feste Reichweite `range` in Blöcken (endlicher, nicht negativer `f32`-Wert). Bit `4` erfordert `2`. Lasse ungenutzte Felder und Bits auf null.
 
 Signaturen, Geltungsbereiche und Datenlayouts findest du in der Referenz unter [Grundfunktionen](api/core.md), [Server, Zeit und Zufallswerte](api/server.md), [IDs mit Namensraum](api/id.md) und [Text](api/text.md).

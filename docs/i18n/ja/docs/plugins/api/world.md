@@ -815,3 +815,27 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `offset` | `f64` | 建築できる最低高度からの差です。負の値でその高度より下に境界を設定します。既定値は -64 です。境界を下回ったときだけダメージを受けます。 |
 
 成功時は 0 を返します。
+
+## world_sound_with
+
+`world_sound` に再生オプションを追加します。固定距離、またはプラグインが音の登録時に指定した範囲が、音量に基づく半径の代わりになります。距離がその半径未満のプレイヤーにだけ送信します。クライアントは引き続き音量に応じて音を小さくします。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | このリージョンのワールド。 |
+| `sound` | `str` | 音の ID。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 鳴らすときのスライダー。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 位置。 |
+| `volume` | `f32` | 音量。通常は 1。1 より大きいと遠くまで届きます。 |
+| `pitch` | `f32` | 音の高さ。通常は 1。 |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | サウンドの種類、エンコード、可聴距離を指定するオプション。未使用のフィールドは 0 にします。 |
+
+成功時は 0 を返します。

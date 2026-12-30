@@ -113,8 +113,8 @@ import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_L
 import plugin.host.{ConnSnapshot, MAX_EGG_HATCH, NetCall, NetSubject, Post, parse_login_profile, waits_for}
 import plugin.host.{BanAction, BanFrame, WorldChange, WorldRow}
 import plugin.abi_v1.{WorldBorderState}
-import plugin.host.{CONTAINER_ANSWERS_MINOR, Fare, PacketFx, gateway_position}
-import plugin.abi_v1.{Vec3 as AbiVec3}
+import plugin.abi_v1.{SOUND_FLAG_INLINE, SOUND_FLAG_RANGE, SOUND_FLAG_SEED, SoundOptions, Vec3 as AbiVec3}
+import plugin.host.{CONTAINER_ANSWERS_MINOR, Fare, PacketFx, SOUND_REGISTERED, gateway_position}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, damaged_item_receipts, item_sequence, player_slot_id}
 import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentDirectory, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockConditions, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS, REGISTRY_BIOME}
@@ -33232,6 +33232,19 @@ impl Network {
         }
     }
 
+    // The ID and the range of the sound event `name` that a plugin registered.
+    fn registered_sound(self, name: String) -> (i32, f32?)? {
+        let id = if let dr = self.driver.value {
+            dr.host.bindings.custom.value.resolve(REGISTRY_SOUND_EVENT, name)
+        } else if let custom = self.live_custom {
+            custom.value.resolve(REGISTRY_SOUND_EVENT, name)
+        } else { none }
+        let known = id else return none
+        let entry = self.custom_entry(REGISTRY_SOUND_EVENT, known) else return none
+        let PluginDef.Sound(def) = entry.def else return none
+        return some((i32.wrap(known), def.range))
+    }
+
     // The `sound_event` registry's ID of the sound `name`, as `block.piston.extend`, the table
     // made the first time; -1 for one it hasn't.
     fn sound_id(mut self, given: String) -> i32 {
@@ -51470,16 +51483,29 @@ impl Network {
             some(i)
         } else { none }
         let (packet, range, centered) = match effect {
-            PacketFx.Sound(name, category, volume, pitch) => {
-                // One the server doesn't know, such as a resource pack's, goes by its name, as
-                // `/playsound` sends it.
-                let id = self.sound_id(name)
-                let holder = if id < 0 { SoundHolder { id: 0, name: name.copy() } } else { SoundHolder { id: id + 1 } }
-                var random = self.levels[dim].lend_level_random()
-                let seed = random.next_long()
-                self.levels[dim].give_back_level_random(random)
+            PacketFx.Sound(name, category, volume, pitch, options) => {
+                // An inline definition keeps its range even if the name is in the registry.
+                var fixed = if options.flags & SOUND_FLAG_RANGE != 0 { some(options.range) } else { none }
+                var id = if options.flags & SOUND_FLAG_INLINE != 0 { -1 } else { self.sound_id(name) }
+                if id < 0 and options.flags & SOUND_REGISTERED != 0 {
+                    // A sound a plugin registered goes by its own ID and range, as `on_live_sound` sends it.
+                    if let (own_id, reach) = self.registered_sound(name) {
+                        id = own_id
+                        fixed = reach
+                    }
+                }
+                let holder = if id < 0 { SoundHolder { id: 0, name: name.copy(), range: fixed } } else { SoundHolder { id: id + 1 } }
+                let seed = if options.flags & SOUND_FLAG_SEED != 0 {
+                    options.seed
+                } else {
+                    var random = self.levels[dim].lend_level_random()
+                    let drawn = random.next_long()
+                    self.levels[dim].give_back_level_random(random)
+                    drawn
+                }
                 let p = ClientboundSound { sound: holder, source: i32.wrap(category), x: i32.saturate(at.x * 8.0), y: i32.saturate(at.y * 8.0), z: i32.saturate(at.z * 8.0), volume: volume, pitch: pitch, seed: seed }
-                (encode_play(p), 16.0 * f64(volume.max(1.0f32)), false)
+                let range = if let r = fixed { f64(r) } else { 16.0 * f64(volume.max(1.0f32)) }
+                (encode_play(p), range, false)
             },
             PacketFx.Particles(name, options, spread, count, speed, forced) => {
                 let id = self.particle_id(name)
@@ -189402,6 +189428,33 @@ fn spawner_scan_ends_at_each_yield() {
         assert(third.near(server.connections, at, range) == want)
         if want { assert(third.slots.is_empty()) }
     }
+    end_server(server)
+}
+
+@test
+fn plugin_sound_seed_and_level_random() {
+    var server = network_for_test(Link.live(Net.new()!))
+    let world = server.plugin_world_handle(0)
+    let at = AbiVec3 { x: -2.125, y: -60.0, z: 4.0 }
+    var expected = server.levels[0].lend_level_random()
+    server.levels[0].give_back_level_random(expected.copy())
+
+    // No listeners. A world sound still draws once unless it supplies a seed.
+    // A stale target or world drops the sound before drawing.
+    let plain = PacketFx.Sound("pack:bell", 0, 1.0f32, 1.0f32, SoundOptions {})
+    server.plugin_fx(some(0u64), world, at, plain)
+    server.plugin_fx(none, 0, at, plain)
+    for options in [SoundOptions { flags: 1 }, SoundOptions { flags: 7, range: 1.5f32, seed: -1 }] {
+        server.plugin_fx(none, world, at, PacketFx.Sound("pack:bell", 0, 1.0f32, 1.0f32, options))
+    }
+    let before = server.levels[0].lend_level_random()
+    assert(before.raw_seed_if_untaped() != none and before.raw_seed_if_untaped() == expected.raw_seed_if_untaped())
+    server.levels[0].give_back_level_random(before)
+    server.plugin_fx(none, world, at, plain)
+    _ = expected.next_long()
+    let after = server.levels[0].lend_level_random()
+    assert(after.raw_seed_if_untaped() == expected.raw_seed_if_untaped())
+    server.levels[0].give_back_level_random(after)
     end_server(server)
 }
 

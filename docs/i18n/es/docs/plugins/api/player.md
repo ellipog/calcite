@@ -1593,3 +1593,27 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
 | `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
 
 Resultado: `bytes`. Un compuesto NBT sin nombre. La pila opcional `carried` acompaña a `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). El compuesto `contents` usa índices decimales y omite los huecos vacíos. Los campos adicionales dependen del menú. Se lee con `MenuView.read`. Los campos adicionales forman uno de estos grupos (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` contiene el ID del menú, `mount` para una montura o `inventory` para la cuadrícula de fabricación del jugador. El fabricador incluye las nueve entradas y excluye la ranura del resultado. Las versiones posteriores pueden añadir campos.
+
+## player_sound_with
+
+Como `player_sound` con ajustes opcionales. El paquete incluye el alcance fijo. El servidor lo envía al destinatario a cualquier distancia.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `sound` | `str` | El ID del sonido, como `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | El control de volumen con el que suena. |
+| `at` | [`layout:Vec3`](types.md#vec3) | En qué punto del mundo del jugador. |
+| `volume` | `f32` | Volumen, 1 para el normal. |
+| `pitch` | `f32` | Tono, 1 para el normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Ajustes opcionales de variante, codificación y alcance del sonido. Deja en cero los campos que no uses. |
+
+Devuelve 0 si la operación se completa correctamente.

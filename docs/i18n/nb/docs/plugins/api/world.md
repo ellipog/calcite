@@ -815,3 +815,27 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `offset` | `f64` | Høyde i forhold til nedre byggegrense. Negative verdier legger skadeterskelen under denne grensen. Standardverdien er -64. Skaden gjelder bare under terskelen. |
 
 Returnerer 0 når kallet lykkes.
+
+## world_sound_with
+
+Som `world_sound` med valgfrie innstillinger. En fast rekkevidde, eller den en plugin registrerte lyden med, erstatter radiusen basert på volum. Bare spillere med avstand mindre enn radiusen får lyden, og klienten demper den fortsatt etter volumet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen til denne regionen. |
+| `sound` | `str` | ID-en til lyden. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Glidebryteren den spilles under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Hvor. |
+| `volume` | `f32` | Volum, 1 for normalt. Over 1 høres den lenger unna. |
+| `pitch` | `f32` | Tonehøyde, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valgfrie innstillinger for lydvariant, koding og rekkevidde. Sett ubrukte felt til null. |
+
+Returnerer 0 når kallet lykkes.

@@ -1187,6 +1187,16 @@ Anlass des Netzwerkaufrufs. In späteren Versionen können weitere Fälle hinzuk
 | `config_payload` | 5 | Ein Kanal erhielt während der Konfiguration Nutzdaten außerhalb der laufenden Aufgabe seines Besitzers. |
 | `play_payload` | 6 | Ein Kanal erhielt im Spiel Nutzdaten. |
 
+### SoundFlag
+
+Woraus `flags` von `SoundOptions` besteht. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `seed` | 1 | `seed` verwenden, auch null. |
+| `inline` | 2 | Die vollständige Definition senden, auch wenn der Client den Sound unter einer ID kennt. |
+| `range` | 4 | `range` verwenden. Erfordert `inline`. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.
@@ -2045,3 +2055,13 @@ Schaden durch die Leere für Lebewesen in einer geladenen Welt. 16 Byte, ausgeri
 | `offset` | `f64` | 0 | Höhe relativ zur unteren Baugrenze. Negative Werte legen die Grenze für den Schaden darunter. Der Standardwert ist -64. Schaden entsteht erst unterhalb dieser Schwelle. |
 | `amount` | `f32` | 8 | Schaden pro Treffer vor den üblichen Schadensregeln. Bei null entfällt der Treffer. |
 | `enabled` | `u32` | 12 | 1 bei aktiver Regel, sonst 0. |
+
+### SoundOptions
+
+Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Mit Bit 1 diesen Startwert, auch null, verwenden, ohne eine Zufallszahl der Welt zu verbrauchen. |
+| `range` | `f32` | 8 | Mit Bit 4 ein endlicher, nicht negativer Radius in Blöcken. Erfordert Bit 2. |
+| `flags` | `u32` | 12 | Bits von `SoundFlag`: 1 für den Startwert, 2 für die vollständige Definition auch bei bekannter ID und 4 für eine feste Reichweite kombinieren. Andere Bits sind ungültig. |

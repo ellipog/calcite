@@ -1593,3 +1593,27 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
 | `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
 
 結果: `bytes`. 名前のない NBT コンパウンドです。カーソルのスタック `carried` は任意で、常に `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int) を含みます。空きスロットを省いた `contents` のキーは 10 進の番号です。追加のフィールドはメニューによって異なります。`MenuView.read` でデコードします。 追加フィールドの組み合わせは次のいずれかです (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).`menu` はメニュー ID で、騎乗中の動物のインベントリでは `mount`、プレイヤー自身のクラフト欄では `inventory` です。自動作業台では 9 個の入力スロットのみを含み、出力スロットは含みません。今後のバージョンでフィールドが増える場合があります。
+
+## player_sound_with
+
+`player_sound` に再生オプションを追加します。固定距離はパケットに含まれます。サーバーは距離にかかわらず対象プレイヤーに送信します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `sound` | `str` | `minecraft:entity.enderman.teleport` などの音の ID。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 鳴らすときのスライダー。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | プレイヤーのワールド内の位置。 |
+| `volume` | `f32` | 音量。通常は 1。 |
+| `pitch` | `f32` | 音の高さ。通常は 1。 |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | サウンドの種類、エンコード、可聴距離を指定するオプション。未使用のフィールドは 0 にします。 |
+
+成功時は 0 を返します。

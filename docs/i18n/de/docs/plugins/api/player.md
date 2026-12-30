@@ -1593,3 +1593,27 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
 | `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
 
 Ergebnis: `bytes`. Ein unbenannter NBT-Verbund. Neben dem optionalen Stapel `carried` enthält er `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Der Verbund `contents` verwendet Dezimalindizes und lässt leere Plätze aus. Die weiteren Felder hängen vom Menü ab. Zum Lesen dient `MenuView.read`. Zusätzliche Felder bilden eine der folgenden Gruppen (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` enthält eine Menü-ID, bei einem Reittier `mount` und für das eigene Handwerksfeld des Spielers `inventory`. Beim Werker sind die neun Eingabefelder enthalten, das Ergebnis fehlt. Spätere Versionen können weitere Felder hinzufügen.
+
+## player_sound_with
+
+Wie `player_sound` mit optionalen Einstellungen. Das Paket enthält die feste Reichweite. Der Server sendet es unabhängig von der Entfernung an den Zielspieler.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `sound` | `str` | Die Sound-ID, etwa `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Der zugehörige Lautstärkeregler. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Die Position in der Welt des Spielers. |
+| `volume` | `f32` | Lautstärke, 1 für normale Lautstärke. |
+| `pitch` | `f32` | Tonhöhe, 1 für die normale Tonhöhe. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. |
+
+Gibt bei Erfolg 0 zurück.

@@ -815,3 +815,27 @@ int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t 
 | `offset` | `f64` | 相对于世界最低建筑高度的偏移量。负值表示伤害阈值位于最低建筑高度下方。默认值为 -64。只有低于阈值才会受伤。 |
 
 成功时返回 0。
+
+## world_sound_with
+
+在 `world_sound` 的基础上指定播放选项。固定范围或插件注册该声音时指定的范围，会取代根据音量计算的半径。只有距离小于该半径的玩家才会收到声音，客户端仍会按音量逐渐减弱声音。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界，即此区域所在的世界。 |
+| `sound` | `str` | 声音的 ID。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 播放时使用的滑块。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 位置。 |
+| `volume` | `f32` | 音量，1 为正常。大于 1 时传得更远。 |
+| `pitch` | `f32` | 音高，1 为正常。 |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | 可选的声音变体、编码和可听距离设置。未使用的字段设为零。 |
+
+成功时返回 0。

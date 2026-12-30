@@ -1187,6 +1187,16 @@ Motivo de la llamada de red. Las versiones posteriores pueden añadir más casos
 | `config_payload` | 5 | Un canal recibió datos durante la configuración fuera de la tarea en curso de su propietario. |
 | `play_payload` | 6 | Un canal recibió datos durante el juego. |
 
+### SoundFlag
+
+De qué se compone `flags` de `SoundOptions`. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `seed` | 1 | Usa `seed`, incluido el cero. |
+| `inline` | 2 | Envía la definición completa, incluso si el cliente conoce el sonido por un ID. |
+| `range` | 4 | Usa `range`. Requiere `inline`. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.
@@ -2045,3 +2055,13 @@ Daño del vacío a los seres vivos de un mundo cargado. 16 bytes, con alineació
 | `offset` | `f64` | 0 | Altura relativa al límite inferior de construcción. Los valores negativos sitúan el umbral por debajo de ese límite. El valor predeterminado es -64. Solo se recibe daño por debajo del umbral. |
 | `amount` | `f32` | 8 | Daño por golpe antes de aplicar las reglas habituales. Con cero se omite el golpe. |
 | `enabled` | `u32` | 12 | 1 si la regla está activa, 0 en caso contrario. |
+
+### SoundOptions
+
+Ajustes opcionales de variante, codificación y alcance del sonido. Deja en cero los campos que no uses. 16 bytes, con alineación de 8.
+
+| Campo | Tipo | Desplazamiento | Significado |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Con el bit 1, usa esta semilla, incluso si vale cero, sin consumir la secuencia aleatoria del mundo. |
+| `range` | `f32` | 8 | Con el bit 4, radio finito y no negativo en bloques. Requiere el bit 2. |
+| `flags` | `u32` | 12 | Bits de `SoundFlag`: 1 para la semilla, 2 para enviar la definición completa incluso con un ID conocido y 4 para un alcance fijo. Los demás bits no son válidos. |

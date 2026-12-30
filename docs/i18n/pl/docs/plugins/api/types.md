@@ -1187,6 +1187,16 @@ Powód wywołania sieciowego. Kolejne wersje mogą dodać więcej przypadków, a
 | `config_payload` | 5 | Kanał otrzymał dane w trakcie konfiguracji poza trwającym zadaniem właściciela. |
 | `play_payload` | 6 | Kanał otrzymał dane w trakcie gry. |
 
+### SoundFlag
+
+Z czego składa się `flags` w `SoundOptions`. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `seed` | 1 | Użyj `seed`, także zera. |
+| `inline` | 2 | Wyślij pełną definicję, nawet jeśli klient zna dźwięk pod identyfikatorem. |
+| `range` | 4 | Użyj `range`. Wymaga `inline`. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.
@@ -2045,3 +2055,13 @@ Obrażenia od pustki dla żywych istot we wczytanym świecie. Rozmiar 16 B, wyr�
 | `offset` | `f64` | 0 | Wysokość względem dolnej granicy budowania. Wartości ujemne ustawiają próg obrażeń poniżej tej granicy. Wartość domyślna to -64. Obrażenia dotyczą tylko bytów poniżej progu. |
 | `amount` | `f32` | 8 | Obrażenia na uderzenie przed zastosowaniem zwykłych zasad. Zero pomija uderzenie. |
 | `enabled` | `u32` | 12 | 1 dla włączonej zasady, 0 dla wyłączonej. |
+
+### SoundOptions
+
+Opcjonalne ustawienia wariantu, kodowania i zasięgu dźwięku. Nieużywane pola ustaw na zero. Rozmiar 16 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Z bitem 1 użyj tego ziarna, także zera, bez pobierania liczby losowej ze świata. |
+| `range` | `f32` | 8 | Z bitem 4 skończony, nieujemny promień w blokach. Wymaga bitu 2. |
+| `flags` | `u32` | 12 | Bity `SoundFlag`: 1 dla ziarna, 2 dla pełnej definicji nawet przy znanym identyfikatorze i 4 dla stałego zasięgu. Inne bity są nieprawidłowe. |

@@ -4296,4 +4296,20 @@ int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out) {
     return t->net_payload_kind(t->host, ctx, out);
 }
 
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 532u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_sound_with) + sizeof(t->player_sound_with) || t->player_sound_with == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_sound_with(t->host, ctx, player, sound_ptr, sound_len, category, at_ptr, at_len, volume, pitch, options_ptr, options_len);
+}
+
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 533u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_sound_with) + sizeof(t->world_sound_with) || t->world_sound_with == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_sound_with(t->host, ctx, world, sound_ptr, sound_len, category, at_ptr, at_len, volume, pitch, options_ptr, options_len);
+}
+
 #endif

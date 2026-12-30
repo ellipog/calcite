@@ -14,13 +14,13 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 150
+pub const ABI_MINOR: u32 = 151
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x10096
+pub const ABI_VERSION: u32 = 0x10097
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 532
+pub const FN_COUNT: u32 = 534
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 120
 /// How many providers the ABI defines.
@@ -1836,6 +1836,12 @@ pub const NET_PAYLOAD_KIND_LOGIN_REPLY: u32 = 4
 pub const NET_PAYLOAD_KIND_CONFIG_PAYLOAD: u32 = 5
 /// `NetPayloadKind.play_payload`: A channel received a payload in play.
 pub const NET_PAYLOAD_KIND_PLAY_PAYLOAD: u32 = 6
+/// `SoundFlag.seed`: Use `seed`, including zero.
+pub const SOUND_FLAG_SEED: u32 = 1
+/// `SoundFlag.inline`: Send the full definition, even for a sound the client knows by an ID.
+pub const SOUND_FLAG_INLINE: u32 = 2
+/// `SoundFlag.range`: Use `range`. Needs `inline`.
+pub const SOUND_FLAG_RANGE: u32 = 4
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply.
 pub const EVENT_STATUS_PING: u32 = 0
@@ -7524,6 +7530,75 @@ impl WorldVoid {
     }
 }
 
+/// The size of a `SoundOptions` record, in bytes.
+pub const SOUND_OPTIONS_SIZE: usize = 16
+
+/// Optional control over the sound variant, encoding and hearing distance. Set unused fields to
+/// zero.
+pub struct SoundOptions {
+    /// With bit 1, use this seed, including zero, without drawing from the level’s random
+    /// sequence.
+    pub seed: i64 = 0
+    /// With bit 4, a finite nonnegative radius in blocks. Requires bit 2.
+    pub range: f32 = 0.0f32
+    /// Bits of `SoundFlag`: 1 for a seed, 2 to send the full definition even for a known ID, and 4
+    /// for a fixed range. Other bits are invalid.
+    pub flags: u32 = 0
+}
+
+impl SoundOptions {
+    /// The record as its little-endian bytes.
+    pub fn encode(self) -> List<u8> {
+        var out: List<u8> = []
+        self.put(mut out)
+        return out
+    }
+
+    /// Adds the record's bytes to the end of `out`.
+    pub fn put(self, out: mut List<u8>) {
+        bytes.put_i64_le(mut out, self.seed)
+        bytes.put_f32_le(mut out, self.range)
+        bytes.put_u32_le(mut out, self.flags)
+    }
+
+    /// The record at byte `at` of `b`, which must hold all 16 of its bytes.
+    pub fn read(b: List<u8>, at: usize) -> SoundOptions {
+        return SoundOptions { seed: bytes.i64_le(b, at + 0), range: bytes.f32_le(b, at + 8), flags: bytes.u32_le(b, at + 12) }
+    }
+
+    /// The record `b` holds, or none if `b` isn't exactly one record long.
+    pub fn decode(b: List<u8>) -> SoundOptions? {
+        if b.len() != SOUND_OPTIONS_SIZE {
+            return none
+        }
+        return some(SoundOptions.read(b, 0))
+    }
+
+    /// Every record `b` holds, or none if its length isn't a whole number of records.
+    pub fn decode_all(b: List<u8>) -> List<SoundOptions>? {
+        if b.len() % SOUND_OPTIONS_SIZE != 0 {
+            return none
+        }
+        var out: List<SoundOptions> = []
+        var at: usize = 0
+        while at < b.len() {
+            out.push(SoundOptions.read(b, at))
+            at += SOUND_OPTIONS_SIZE
+        }
+        return some(out)
+    }
+
+    /// The records as their bytes, one after another.
+    pub fn encode_all(records: List<SoundOptions>) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(records.len() * SOUND_OPTIONS_SIZE)
+        for r in records {
+            r.put(mut out)
+        }
+        return out
+    }
+}
+
 /// A context in the `region` scope. A region's tick: events, player commands, tasks on players,
 /// entities and chunks, and messages to a position. Views of anything in the region are valid until
 /// the handler returns (D16, D50).
@@ -12055,6 +12130,20 @@ fn do_net_payload_kind(token: u64) -> u32 ! AbiError {
     return out
 }
 
+fn do_player_sound_with(token: u64, player: Player, sound: String, category: u32, at: Vec3, volume: f32, pitch: f32, options: SoundOptions) ! AbiError {
+    let status = abi.player_sound_with(token, player.raw, sound, category, at.encode(), volume, pitch, options.encode())
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
+fn do_world_sound_with(token: u64, world: World, sound: String, category: u32, at: Vec3, volume: f32, pitch: f32, options: SoundOptions) ! AbiError {
+    let status = abi.world_sound_with(token, world.raw, sound, category, at.encode(), volume, pitch, options.encode())
+    if status < 0 {
+        fail AbiError { code: status }
+    }
+}
+
 impl RegionCtx {
     /// The host's ABI version. A plugin built against a later minor version checks features before
     /// using functions added since.
@@ -14062,6 +14151,19 @@ impl RegionCtx {
     /// Returns `conflict` if another worker owns the entity.
     pub fn entity_weapon(self, entity: Entity) -> List<u8> ! AbiError {
         return try do_entity_weapon(self.token, entity)
+    }
+
+    /// Like `player_sound` with optional playback settings. A fixed range travels in the packet.
+    /// The server sends it to the target at any distance.
+    pub fn player_sound_with(self, player: Player, sound: String, category: u32, at: Vec3, volume: f32, pitch: f32, options: SoundOptions) ! AbiError {
+        try do_player_sound_with(self.token, player, sound, category, at, volume, pitch, options)
+    }
+
+    /// Like `world_sound` with optional playback settings. A fixed range, or the one a plugin
+    /// registered the sound with, replaces the volume-based radius. Only players strictly inside it
+    /// are sent the sound, and the client still fades it out by its volume.
+    pub fn world_sound_with(self, world: World, sound: String, category: u32, at: Vec3, volume: f32, pitch: f32, options: SoundOptions) ! AbiError {
+        try do_world_sound_with(self.token, world, sound, category, at, volume, pitch, options)
     }
 }
 
@@ -19288,6 +19390,19 @@ impl ServerCtx {
     pub fn entity_weapon(self, entity: Entity) -> List<u8> ! AbiError {
         return try do_entity_weapon(self.token, entity)
     }
+
+    /// Like `player_sound` with optional playback settings. A fixed range travels in the packet.
+    /// The server sends it to the target at any distance.
+    pub fn player_sound_with(self, player: Player, sound: String, category: u32, at: Vec3, volume: f32, pitch: f32, options: SoundOptions) ! AbiError {
+        try do_player_sound_with(self.token, player, sound, category, at, volume, pitch, options)
+    }
+
+    /// Like `world_sound` with optional playback settings. A fixed range, or the one a plugin
+    /// registered the sound with, replaces the volume-based radius. Only players strictly inside it
+    /// are sent the sound, and the client still fades it out by its volume.
+    pub fn world_sound_with(self, world: World, sound: String, category: u32, at: Vec3, volume: f32, pitch: f32, options: SoundOptions) ! AbiError {
+        try do_world_sound_with(self.token, world, sound, category, at, volume, pitch, options)
+    }
 }
 
 impl LiveCtx {
@@ -22507,5 +22622,18 @@ impl LiveCtx {
     /// Returns `conflict` if another worker owns the entity.
     pub fn live_entity_weapon(self, entity: Entity) -> List<u8> ! AbiError {
         return try do_live_entity_weapon(self.token, entity)
+    }
+
+    /// Like `player_sound` with optional playback settings. A fixed range travels in the packet.
+    /// The server sends it to the target at any distance.
+    pub fn player_sound_with(self, player: Player, sound: String, category: u32, at: Vec3, volume: f32, pitch: f32, options: SoundOptions) ! AbiError {
+        try do_player_sound_with(self.token, player, sound, category, at, volume, pitch, options)
+    }
+
+    /// Like `world_sound` with optional playback settings. A fixed range, or the one a plugin
+    /// registered the sound with, replaces the volume-based radius. Only players strictly inside it
+    /// are sent the sound, and the client still fades it out by its volume.
+    pub fn world_sound_with(self, world: World, sound: String, category: u32, at: Vec3, volume: f32, pitch: f32, options: SoundOptions) ! AbiError {
+        try do_world_sound_with(self.token, world, sound, category, at, volume, pitch, options)
     }
 }

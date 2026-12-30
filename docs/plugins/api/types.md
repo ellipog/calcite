@@ -1187,6 +1187,16 @@ What started a network callback. Later versions can add more cases, but an input
 | `config_payload` | 5 | A channel received a payload in configuration outside its owner's running task. |
 | `play_payload` | 6 | A channel received a payload in play. |
 
+### SoundFlag
+
+What `flags` of `SoundOptions` is made of. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `seed` | 1 | Use `seed`, including zero. |
+| `inline` | 2 | Send the full definition, even for a sound the client knows by an ID. |
+| `range` | 4 | Use `range`. Needs `inline`. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -2045,3 +2055,13 @@ Void damage for living entities in one loaded world. 16 bytes, aligned to 8.
 | `offset` | `f64` | 0 | Height relative to the build floor. Negative values put the line below the floor. The default is -64. Damage applies strictly below the line. |
 | `amount` | `f32` | 8 | Damage per hit before ordinary damage rules. Zero skips the hit. |
 | `enabled` | `u32` | 12 | 1 when the rule is enabled, 0 when disabled. |
+
+### SoundOptions
+
+Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. 16 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | With bit 1, use this seed, including zero, without drawing from the level’s random sequence. |
+| `range` | `f32` | 8 | With bit 4, a finite nonnegative radius in blocks. Requires bit 2. |
+| `flags` | `u32` | 12 | Bits of `SoundFlag`: 1 for a seed, 2 to send the full definition even for a known ID, and 4 for a fixed range. Other bits are invalid. |

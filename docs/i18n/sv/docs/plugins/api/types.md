@@ -1187,6 +1187,16 @@ Orsaken till nätverksanropet. Senare versioner kan lägga till fler fall, men i
 | `config_payload` | 5 | En kanal tog emot data under konfigurationen utanför ägarens pågående uppgift. |
 | `play_payload` | 6 | En kanal tog emot data under spel. |
 
+### SoundFlag
+
+Det som `flags` i `SoundOptions` består av. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `seed` | 1 | Använd `seed`, även noll. |
+| `inline` | 2 | Skicka hela definitionen, även för ett ljud som klienten känner till med ett ID. |
+| `range` | 4 | Använd `range`. Kräver `inline`. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.
@@ -2045,3 +2055,13 @@ Skada från tomrummet för levande varelser i en inläst värld. 16 byte, juster
 | `offset` | `f64` | 0 | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
 | `amount` | `f32` | 8 | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
 | `enabled` | `u32` | 12 | 1 om regeln är aktiv, annars 0. |
+
+### SoundOptions
+
+Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända fält till noll. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Med bit 1 används detta frö, även noll, utan att förbruka ett slumptal från världen. |
+| `range` | `f32` | 8 | Med bit 4 en ändlig, icke-negativ radie i block. Kräver bit 2. |
+| `flags` | `u32` | 12 | Bitar från `SoundFlag`: 1 för frö, 2 för att skicka hela definitionen även för ett känt ID och 4 för fast räckvidd. Övriga bitar är ogiltiga. |

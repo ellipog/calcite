@@ -1187,6 +1187,16 @@ Origem da chamada de rede. Versões futuras podem incluir mais casos, mas uma en
 | `config_payload` | 5 | Um canal recebeu dados na configuração fora da tarefa em andamento do seu proprietário. |
 | `play_payload` | 6 | Um canal recebeu dados durante o jogo. |
 
+### SoundFlag
+
+Do que `flags` de `SoundOptions` é feito. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `seed` | 1 | Usa `seed`, inclusive zero. |
+| `inline` | 2 | Envia a definição completa, mesmo que o cliente conheça o som por um ID. |
+| `range` | 4 | Usa `range`. Exige `inline`. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.
@@ -2045,3 +2055,13 @@ Dano do vazio a seres vivos em um mundo carregado. 16 bytes, com alinhamento de 
 | `offset` | `f64` | 0 | Altura relativa ao limite inferior de construção. Valores negativos colocam o limiar de dano abaixo desse limite. O valor padrão é -64. Só há dano abaixo do limiar. |
 | `amount` | `f32` | 8 | Dano por golpe antes das regras normais. Zero evita o golpe. |
 | `enabled` | `u32` | 12 | 1 com a regra ativa, 0 com ela desativada. |
+
+### SoundOptions
+
+Opções de variante, codificação e alcance do som. Deixe os campos não utilizados em zero. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Com o bit 1, use esta semente, inclusive zero, sem consumir a sequência aleatória do mundo. |
+| `range` | `f32` | 8 | Com o bit 4, raio finito e não negativo em blocos. Requer o bit 2. |
+| `flags` | `u32` | 12 | Bits de `SoundFlag`: 1 para a semente, 2 para enviar a definição completa mesmo com um ID conhecido e 4 para um alcance fixo. Os demais bits são inválidos. |

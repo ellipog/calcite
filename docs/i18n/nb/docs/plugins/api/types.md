@@ -1187,6 +1187,16 @@ De to spesielle verdiene for `ticks` i `server_pause_hold`.
 | `config_payload` | 5 | En kanal mottok data under konfigurasjon utenfor eierens pågående oppgave. |
 | `play_payload` | 6 | En kanal mottok data under spill. |
 
+### SoundFlag
+
+Det `flags` i `SoundOptions` består av. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `seed` | 1 | Bruk `seed`, også null. |
+| `inline` | 2 | Send hele definisjonen, også for en lyd klienten kjenner med en ID. |
+| `range` | 4 | Bruk `range`. Krever `inline`. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.
@@ -2045,3 +2055,13 @@ Skade fra tomrommet for levende skapninger i en innlastet verden. 16 byte, juste
 | `offset` | `f64` | 0 | Høyde i forhold til nedre byggegrense. Negative verdier legger skadeterskelen under denne grensen. Standardverdien er -64. Skaden gjelder bare under terskelen. |
 | `amount` | `f32` | 8 | Skade per treff før vanlige skaderegler. Null hopper over treffet. |
 | `enabled` | `u32` | 12 | 1 hvis regelen er på, ellers 0. |
+
+### SoundOptions
+
+Valgfrie innstillinger for lydvariant, koding og rekkevidde. Sett ubrukte felt til null. 16 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Med bit 1 brukes dette frøet, også null, uten å trekke et tilfeldig tall fra verdenen. |
+| `range` | `f32` | 8 | Med bit 4 en endelig, ikke-negativ radius i blokker. Krever bit 2. |
+| `flags` | `u32` | 12 | Biter fra `SoundFlag`: 1 for frø, 2 for å sende hele definisjonen selv for en kjent ID og 4 for fast rekkevidde. Andre biter er ugyldige. |

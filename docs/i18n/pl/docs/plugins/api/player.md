@@ -1593,3 +1593,27 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
 | `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
 
 Wynik: `bytes`. Bezimienny złożony znacznik NBT. Oprócz opcjonalnego stosu `carried` zawiera `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Znacznik `contents` używa indeksów dziesiętnych i pomija puste miejsca. Dodatkowe pola zależą od menu. Odczytuje go `MenuView.read`. Dodatkowe pola tworzą jedną z tych grup (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` zawiera identyfikator menu, `mount` dla wierzchowca lub `inventory` dla siatki wytwarzania gracza. Wytwarzacz ma tu dziewięć pól wejściowych bez pola wyniku. W późniejszych wersjach mogą pojawić się dodatkowe pola.
+
+## player_sound_with
+
+Jak `player_sound` z opcjami odtwarzania. Pakiet zawiera stały zasięg. Serwer wysyła go do odbiorcy niezależnie od odległości.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `sound` | `str` | Identyfikator dźwięku, np. `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Suwak regulujący głośność tego dźwięku. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja w świecie gracza. |
+| `volume` | `f32` | Głośność. Wartość 1 oznacza normalną głośność. |
+| `pitch` | `f32` | Wysokość dźwięku. Wartość 1 oznacza normalną wysokość. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Opcjonalne ustawienia wariantu, kodowania i zasięgu dźwięku. Nieużywane pola ustaw na zero. |
+
+W razie powodzenia zwraca 0.

@@ -1593,3 +1593,27 @@ int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_
 | `player` | [`handle:player`](README.md#handles) | Spilleren i dette området. |
 
 Resultat: `bytes`. En navnløs NBT-forbindelse. Den valgfrie stabelen `carried` følger med `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Feltet `contents` bruker desimale indekser og utelater tomme plasser. Ekstrafeltene avhenger av menyen. Les den med `MenuView.read`. Ekstrafeltene danner én av disse gruppene (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` er en meny-ID, `mount` for et ridedyr eller `inventory` for spillerens eget håndverksfelt. En automatisk arbeidsbenk har ni inndataplasser her og ingen resultatplass. Senere versjoner kan legge til felt.
+
+## player_sound_with
+
+Som `player_sound` med valgfrie innstillinger. Pakken inneholder den faste rekkevidden. Serveren sender den til spilleren uansett avstand.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `sound` | `str` | ID-en til lyden, for eksempel `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Glidebryteren den spilles under. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Hvor i verdenen til spilleren. |
+| `volume` | `f32` | Volum, 1 for normalt. |
+| `pitch` | `f32` | Tonehøyde, 1 for normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valgfrie innstillinger for lydvariant, koding og rekkevidde. Sett ubrukte felt til null. |
+
+Returnerer 0 når kallet lykkes.
