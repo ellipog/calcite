@@ -287,7 +287,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。带 `told` 时，先用 `"entity_mount"` 询问其他插件；若用 `next` 指明随后要骑乘的东西，也会一并询问。玩家下来时再带上 `leaves`。如果 `leaves` 是所骑乘之物的句柄，而同一次调用又移除了它，那么要等其他插件得知之后它才会消失。带 `quiet` 时，没有插件会得知。带 `free` 时，只有没骑乘任何东西的才会骑上去。`goes` 用于下来后马上被传送的玩家。 |
 | `state` | 更改它正在做的事。 | `sneaking`、`sprinting`、`gliding`、`swimming`、`jumping`、`glowing`、`invisible` 和闪电的 `visual_only`，取 0 或 1；`no_physics` 让它穿过方块，对玩家只持续到其下一刻；`no_damage_ticks`、`last_damage`、`attack_ticks`、`arrows` 和 `stingers`；`velocity`，以三个数的列表表示的运动，在受击事件中设置时，这次受击的推力会加在它上面；以及[状态词](#states)中的词。 |
 | `swing` | 挥动一只手。 | `hand`，以及与 `entity_swing` 相同的 `kind` 和 `duration`。 |
-| `raid` | 让袭击者加入一场袭击，或退出它所在的袭击。当前无法进行时返回 `conflict`。 | `raid`，袭击的编号。没有它时袭击者会退出。 |
+| `raid` | 将袭击者标记为属于一场袭击，或不属于任何袭击。它不会加入任何一波，因此袭击的进度条和袭击者列表保持不变。处于某一波中的袭击者会先退出。当前无法退出时返回 `conflict`。 | `raid`，袭击的编号。没有它时，袭击者不属于任何袭击。 |
 | `sight_range` | 让它在这么远的地方也能被看到，但不超出玩家的视野，直到所在区块卸载。没有 `blocks` 时恢复为该类型的距离。 | `blocks`。 |
 | `event`、`animate`、`hurt_look` | 向看得到它的人显示实体事件、动画或受伤时的红色晃动。 | `event`、`action` 或 `yaw`。 |
 | `by_default` | 在没有插件对玩家显示或隐藏它时，玩家能否看到它，这会随它一起保存。给出 `changed`，即因此开始或不再看到它的玩家的 UUID，按加入顺序排列。 | `on`，0 或 1。 |

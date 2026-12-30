@@ -4,20 +4,19 @@ import jrt.base.{NULL, Ref, Thrown}
 import jrt.bodies.{tag_uuid}
 import jrt.classes.{CRAFT_RAID, ILLEGAL_ARGUMENT_EXCEPTION, RAID_STATUS}
 import jrt.data.{Data}
-import jrt.entities.{info, uuid_of}
+import jrt.entities.{info, uuid_of, value}
 import jrt.entity_host.{raid_moves}
 import jrt.enums_bukkit.{known}
-import jrt.game.{need}
+import jrt.game.{RAIDS, name_in, named_in, need, table_in}
 import jrt.game_bars.{game_bar}
 import jrt.stack.{Stack}
 import jrt.locations.{block_spot, new_location}
 import jrt.persistence.{new_container}
-import jrt.outside.{Uuid}
-import jrt.players.{entity_ref, get_health}
+import jrt.players.{entity_ref}
 import jrt.sets.{fixed_set}
 import jrt.vm.{Vm}
 import jrt.world_state.{change, says}
-import jrt.worlds.{new_uuid, world_ref}
+import jrt.worlds.{id_of, new_uuid, world_ref}
 import std.nbt.{Tag}
 
 // Raids on villages. A plugin's object for one has its number and what the server last said of it, which is
@@ -51,12 +50,20 @@ fn whole(fields: LinkedMap<String, Tag>, name: str) -> i64 {
     return if let v = fields.find(name) { v.as_int() ?? 0 } else { 0 }
 }
 
-/// A raid as the server has just told of it.
+/// A raid as the server has just told of it. Each has one object for as long as the plugin runs, whose data stays with it.
 pub fn raid_ref(vm: mut Vm, world: Ref, fields: own LinkedMap<String, Tag>) -> Ref {
     let number = i32.wrap(whole(fields, "raid"))
+    let all = table_in(mut vm, RAIDS)
+    let id = if let ok(name) = id_of(vm, world) { "{name} {number}" } else { "{number}" }
+    let had = named_in(vm, all, id)
+    if had != NULL {
+        vm.objects[had.page()].value[had.slot()].data = Data.Item(Shared(Stack { parts: fields }))
+        return had
+    }
     let o = vm.new_with(CRAFT_RAID, Data.Item(Shared(Stack { parts: fields })))
     vm.put_r(o, AT, world)
     vm.put_i(o, NUMBER, number)
+    name_in(mut vm, all, id, o)
     return o
 }
 
@@ -196,41 +203,10 @@ pub fn get_status(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return known(mut vm, RAID_STATUS, name)
 }
 
-// Who the server says is in a raid, and then as this call had raiders join and leave, which it may only do once that is over.
-fn raiders_in(vm: Vm, there: Tag, number: i64) -> List<Uuid> {
-    var out: List<Uuid> = []
-    if let LongArray(all) = there {
-        for raw in all {
-            if let who = vm.host.uuid_of_entity(u64.wrap(raw)) {
-                out.push(who)
-            }
-        }
-    }
-    for (who, raid) in raid_moves(vm.host) {
-        out.retain(|other| other != who)
-        if let its = raid {
-            if i64(its) == number {
-                out.push(who)
-            }
-        }
-    }
-    return out
-}
-
 /// The health of all raiders that are still there.
 //@ org/bukkit/Raid.getTotalHealth()F
 pub fn total_health(vm: mut Vm, this: Ref) -> f32 ! Thrown {
-    if raid_moves(vm.host).is_empty() {
-        return f32.nearest((try fact(mut vm, this, "health")).as_float() ?? 0.0)
-    }
-    let there = try fact(mut vm, this, "raiders")
-    let number = i64(vm.peek_i(this, NUMBER))
-    var sum = 0.0
-    for who in raiders_in(vm, there, number) {
-        let one = entity_ref(mut vm, who)
-        sum += try get_health(mut vm, one)
-    }
-    return f32.nearest(sum)
+    return f32.nearest((try fact(mut vm, this, "health")).as_float() ?? 0.0)
 }
 
 /// The UUIDs of those who fought off the raid.
@@ -247,26 +223,35 @@ pub fn get_heroes(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     return try fixed_set(mut vm, out, true)
 }
 
+// Those of its waves. One that `Raider.setRaid` marked for it isn't among them, on Paper neither.
 //@ org/bukkit/Raid.getRaiders()Ljava/util/List;
 pub fn get_raiders(vm: mut Vm, this: Ref) -> Ref ! Thrown {
-    let there = try fact(mut vm, this, "raiders")
-    let number = i64(vm.peek_i(this, NUMBER))
     var out: List<Ref> = []
-    for who in raiders_in(vm, there, number) {
-        out.push(entity_ref(mut vm, who))
+    if let LongArray(all) = try fact(mut vm, this, "raiders") {
+        for raw in all {
+            if let who = vm.host.uuid_of_entity(u64.wrap(raw)) {
+                out.push(entity_ref(mut vm, who))
+            }
+        }
     }
     return vm.new_list(out)
 }
 
-/// The raid it's one of the raiders of now, or null.
+/// The raid it's marked for, or null. In an event the server only marks it after the handler, and this is right at once.
 //@ org/bukkit/entity/Raider.getRaid()Lorg/bukkit/Raid;
 pub fn raid_of(vm: mut Vm, this: Ref) -> Ref ! Thrown {
     let who = try uuid_of(vm, this)
+    var number = (try value(mut vm, this, "RaidId")) ?? Tag.End
+    for (moved, raid) in raid_moves(vm.host) {
+        if moved == who {
+            number = if let its = raid { Tag.Int(its) } else { Tag.End }
+        }
+    }
+    let wanted = number.as_int() else return NULL
     let there = (try info(mut vm, this)) else return NULL
     let world = world_ref(mut vm, there.place.world)
     for fields in try told(mut vm, world) {
-        let number = whole(fields, "raid")
-        if raiders_in(vm, part(fields, "raiders"), number).contains(who) {
+        if whole(fields, "raid") == wanted {
             return raid_ref(mut vm, world, fields.copy())
         }
     }
