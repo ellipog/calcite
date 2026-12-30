@@ -404,6 +404,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `attacker` | [`handle:entity`](README.md#handles) | いいえ | 攻撃元のエンティティ（存在する場合）。 省略できます。 |
 | `amount` | `f32` | はい | 盾と防具で軽減される前のダメージ。ダメージクールダウン中は、前回の攻撃を超えた分だけです。0 以上の有限の値。 |
 | `knockback` | `f64` | はい | ダメージに伴う押し出しの強さ。0 以上の有限の値。 |
+| `context_owner` | `str` | いいえ | コンテキストを指定したプラグインの ID。 省略できます。 |
+| `context` | `nbt` | いいえ | そのプラグインがこの攻撃に与えた複合タグ。 省略できます。 |
 
 ## entity_death
 

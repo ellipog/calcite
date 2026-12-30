@@ -404,6 +404,8 @@ En spelare eller en mobb ska just skadas. Om du avbryter är det som om träffen
 | `attacker` | [`handle:entity`](README.md#handles) | nej | Den anfallande entiteten, om någon. Valfritt. |
 | `amount` | `f32` | ja | Skadan före sköld och rustning, och under skadenedkylningen bara det som går utöver den förra träffen. Ett ändligt tal, minst 0. |
 | `knockback` | `f64` | ja | Styrkan hos knuffen som följer med skadan. Ett ändligt tal, minst 0. |
+| `context_owner` | `str` | nej | ID för insticksprogrammet som angav sammanhanget. Valfritt. |
+| `context` | `nbt` | nej | Den sammansatta tagg som programmet angav för träffen. Valfritt. |
 
 ## entity_death
 

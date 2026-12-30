@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 127u
-#define CALCITE_V1_ABI_VERSION 0x1007fu
-#define CALCITE_V1_FN_COUNT 504u
+#define CALCITE_V1_ABI_MINOR 128u
+#define CALCITE_V1_ABI_VERSION 0x10080u
+#define CALCITE_V1_FN_COUNT 505u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2579,6 +2579,7 @@ typedef struct CalciteHostV1 {
     int32_t (*server_paused)(void* host, uint64_t ctx);
     int32_t (*live_score_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
     int32_t (*live_score_set_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+    int32_t (*entity_damage_with)(void* host, uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5087,6 +5088,11 @@ CALCITE_V1_IMPORT("live_score_triggerable") int32_t calcite_v1_live_score_trigge
  * too long to send or save. (ID 503)
  */
 CALCITE_V1_IMPORT("live_score_set_triggerable") int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+/* Queues one hit with a source and a plugin's data. The server determines the damage rules. The
+ * hit still lands if `direct` or `attacker` is gone by then, such as a snowball after its own hit.
+ * (ID 504)
+ */
+CALCITE_V1_IMPORT("entity_damage_with") int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

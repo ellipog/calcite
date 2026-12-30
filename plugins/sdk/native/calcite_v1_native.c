@@ -4072,4 +4072,12 @@ int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objec
     return t->live_score_set_triggerable(t->host, ctx, objective_ptr, objective_len, holder_ptr, holder_len, triggerable);
 }
 
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 504u || (size_t)t->struct_size < offsetof(CalciteHostV1, entity_damage_with) + sizeof(t->entity_damage_with) || t->entity_damage_with == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entity_damage_with(t->host, ctx, entity, amount, source_ptr, source_len, context_ptr, context_len);
+}
+
 #endif

@@ -404,6 +404,8 @@ En spiller eller en mob er i ferd med å bli skadet. Avbryter du, er det som om 
 | `attacker` | [`handle:entity`](README.md#handles) | nei | Entiteten som angriper, hvis det er en. Valgfritt. |
 | `amount` | `f32` | ja | Skaden før skjold og rustning. I ventetiden mellom skader er det bare det som overstiger forrige treff. Et endelig tall på minst 0. |
 | `knockback` | `f64` | ja | Styrken på skyvet som følger med skaden. Et endelig tall på minst 0. |
+| `context_owner` | `str` | nei | ID-en til pluginen som ga konteksten. Valgfritt. |
+| `context` | `nbt` | nei | Den sammensatte taggen pluginen ga for dette treffet. Valgfritt. |
 
 ## entity_death
 

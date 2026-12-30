@@ -404,6 +404,8 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `attacker` | [`handle:entity`](README.md#handles) | no | The attacking entity, if any. Optional. |
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
+| `context_owner` | `str` | no | ID of the plugin that supplied the context. Optional. |
+| `context` | `nbt` | no | The compound that plugin supplied for this hit. Optional. |
 
 ## entity_death
 

@@ -404,6 +404,8 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `attacker` | [`handle:entity`](README.md#handles) | 否 | 攻击实体（如有）。 可选。 |
 | `amount` | `f32` | 是 | 盾牌和护甲减免前的伤害。在伤害冷却期间，只是超出上次攻击的部分。须为不小于 0 的有限值。 |
 | `knockback` | `f64` | 是 | 伤害自带的推开力度。须为不小于 0 的有限值。 |
+| `context_owner` | `str` | 否 | 提供上下文的插件 ID。 可选。 |
+| `context` | `nbt` | 否 | 该插件为此次命中提供的复合标签。 可选。 |
 
 ## entity_death
 
