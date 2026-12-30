@@ -273,6 +273,29 @@ pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
 }
 ```
 
+Usa `ModifierEdits` para cambiar varios modificadores en una copia independiente de tipo `ItemEdit`. Este ejemplo elimina una bonificación de armadura anterior si existe y añade un punto de armadura en la ranura de los pies. Falla si `trail:boots` ya existe para `armor`. Para cambiar el inventario, guarda el objeto por separado.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+El atributo y el ID del modificador forman la clave de cada entrada. Los nombres sin espacio de nombres o que empiezan por `:` usan `minecraft`. Un mismo ID puede aparecer en atributos distintos. `insert` añade las entradas al final en el orden indicado. `update` exige que el par exista y cambia la cantidad, la operación y la ranura, conservando la presentación y la posición. `ItemEdit.modifier` sigue sirviendo para añadir o actualizar una entrada.
+
+`remove` recibe pares. `remove_slots` elimina por completo cada entrada que se aplique a alguna ranura seleccionada. `any` abarca todas las ranuras, `hand` ambas manos y `armor` incluye el cuerpo y excluye la silla de montar. Las demás entradas conservan su orden. Las ediciones individuales fallan si hay pares duplicados, si se actualiza una entrada eliminada por ranura o si una entrada pendiente o su presentación contiene un campo desconocido. Usa `replace` por sí solo para sustituir la lista en el orden indicado, resolver duplicados o quitar todos los modificadores con `some([])`. Las opciones de presentación son `Default`, `Hidden` y `Override(Tag)` para texto personalizado con estilo opcional.
+
+`apply` valida primero el objeto editado completo. Un error deja intacta la edición original. Solo devuelve true si cambia la lista efectiva. Una edición vacía, una eliminación sin coincidencias o una lista equivalente devuelven false y conservan los valores heredados y los cambios pendientes.
+
 `MobEquipment.read(ctx, mob)` obtiene una instantánea del equipo guardado de una criatura y las probabilidades base de que lo suelte. Usa `RegionCtx` o `ServerCtx` con `whole_world`. Los datos de la entidad no pueden superar 1 MiB. Esta tirada no se aplica a jugadores, soportes para armaduras ni maniquíes. `occupied()` enumera las ranuras ocupadas en el orden del juego, primero las manos, luego la armadura de los pies a la cabeza, la protección corporal y la montura. `item(ctx, slot)` devuelve una copia independiente del objeto o `none`.
 
 ```calx
