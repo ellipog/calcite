@@ -489,7 +489,7 @@ import worldgen.state_providers.{get_state}
 import world.sculk_spread.{add_cursors}
 import world.event_source.{EventSource, Landing}
 import world.warden_tracker.{MOST_WARNINGS, WardenTracker, try_warn}
-import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlace, CANCEL_USE_ITEM, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, can_destroy, destroy_progress, durability_change, entity_in_reach, finish_break_block, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, kept_for, may_use_at, projectile_kept, wants_mark, will_destroy_body, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, item_damage_applied, mends_in, value_effect}
+import world.digging.{ABORT_DESTROY_BLOCK, ACTIONS, AdventureKept, AdventurePlace, CANCEL_USE_ITEM, CAN_PLACE_ON, CAN_BREAK, CHANGE_DESTROY_DIRECTION, DESTROY_PROGRESS, DESTROY_PROGRESS_SOUND, DROP_ALL_ITEMS, DROP_ITEM, Digging, RELEASE_USE_ITEM, STAB, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, SWAP_ITEM_WITH_OFFHAND, attack, can_destroy, destroy_progress, durability_change, entity_in_reach, finish_break_block, game_master, has_correct_tool, in_reach, java_int, within_range, kept_id, kept_for, may_use_at, projectile_kept, wants_mark, will_destroy_body, mining_damage, player_destroy, shrunk, emptied, with_damage, enchanted_value, is_damaged, item_damage_applied, mend_damage, mend_plan, mends_in, value_effect}
 import world.blocks.{STATE_COUNT}
 import world.block_level.{BLOCK_BROKEN, BLOCK_BROKEN_PARTICLES, BeaconPulse, Breaker, DispenseSuccess, PistonPush, Released, SOUND_BLOCKS, brush_stage, destroy_block as level_destroy_block, remove_block, update_output_signal}
 import world.block_entity_ticks.{BEEHIVE_TICKER, HeartState, heart_signal, EMERGENCY, empty_hive, occupants_staying, trigger_cooldown, CREAKING_HEART_TICKER, SPAWNER_TICKER, TRIAL_SPAWNER_TICKER, VAULT_TICKER, BELL_TICKER, CONDUIT_TICKER, POTENT_SULFUR_TICKER, jukebox_playlist_pos}
@@ -2213,6 +2213,15 @@ struct EquipmentView {
     available: bool
 }
 
+struct RepairNotice {
+    equipment: usize
+    target: i32
+    amount: i32
+    spent: i32
+    left: i32
+    mining: bool
+}
+
 // Each action is recorded on its owning player, including actions from a
 // split tick. Handlers run only when all those players are back together.
 struct PlayerActionNotice {
@@ -2225,7 +2234,7 @@ struct PlayerActionNotice {
     target: i32
     item: String
     weapon: String
-    repair: (usize, i32)?
+    repair: RepairNotice?
     at: (i32, i32, i32)?
 }
 
@@ -2245,9 +2254,13 @@ fn observe_actions(host: mut PluginHost, player: OnlinePlayer, c: mut Connection
             if a.target != -1 { fields.insert(String("target"), Tag.Int(a.target)) }
             if not a.item.is_empty() { fields.insert(String("item"), Tag.Str(a.item.copy())) }
             if not a.weapon.is_empty() { fields.insert(String("weapon"), Tag.Str(a.weapon.copy())) }
-            if let (slot, amount) = a.repair {
-                if slot < equipment_names().len() { fields.insert(String("slot"), Tag.Str(equipment_names()[slot].copy())) }
-                fields.insert(String("amount"), Tag.Int(amount))
+            if let repair = a.repair {
+                if repair.equipment < equipment_names().len() { fields.insert(String("slot"), Tag.Str(equipment_names()[repair.equipment].copy())) }
+                fields.insert(String("amount"), Tag.Int(repair.amount))
+                fields.insert(String("mend_slot"), Tag.Int(repair.target))
+                fields.insert(String("xp_spent"), Tag.Int(repair.spent))
+                fields.insert(String("xp_left"), Tag.Int(repair.left))
+                fields.insert(String("xp_source"), Tag.Str(String(if repair.mining { "mining" } else { "orb" })))
             }
             if let (x, y, z) = a.at { fields.insert(String("block"), Tag.IntArray([x, y, z])) }
             let ok(input) = frame_event(fields) else continue
@@ -10662,6 +10675,13 @@ enum ScheduledPacket {
     ChunkAck(f32)
     PlayerInput(u8)
     Other(Box<Inbound>)
+}
+
+// The two permissions belong to this one packet, even if a plugin uses a
+// block of its own while answering it.
+struct ClickParts {
+    block: bool = true
+    item: bool = true
 }
 
 // A click of a client with `connection_use_once` one of whose uses was taken, or failed: the
@@ -47979,7 +47999,7 @@ impl Network {
     // Capture only actual changes. Never invoke a guest while a region owns
     // this player or while a vehicle or inventory is borrowed. A flooded
     // player cannot allocate more than 64 notices between barriers.
-    fn record_player_action(self, con: mut Connection, action: str, target: i32 = -1, item: String = "", weapon: String = "", repair: (usize, i32)? = none, at: (i32, i32, i32)? = none) {
+    fn record_player_action(self, con: mut Connection, action: str, target: i32 = -1, item: String = "", weapon: String = "", repair: RepairNotice? = none, at: (i32, i32, i32)? = none) {
         if not self.hooks.has(EVENT_PLAYER_ACTION) or con.player.pending_actions.len() >= 64 or con.phase != Phase.Play or con.closing or con.gone or not in_world(con) { return }
         let notice = PlayerActionNotice {
             tick: i64(self.ticks), world: self.plugin_world_handle(con.player.dim),
@@ -110504,9 +110524,7 @@ impl Network {
         con.player.random = some(random)
         let missing = durability_component(items, stack, "minecraft:damage")
         var slot = mending_slot(con, picked)
-        var repair = if to_repair < missing { to_repair } else { missing }
-        // Preserve the game's integer cost when handlers leave the repair alone.
-        var left = if repair > 0 { (amount - repair.wrapping_mul(amount) / to_repair).max(0) } else { 0 }
+        var (repair, left) = mend_plan(amount, to_repair, missing)
         self.items = some(items)
         let asked = repair > 0 and self.dry == none and self.plugins_listen(EVENT_ITEM_MEND)
         var same = true
@@ -110553,7 +110571,12 @@ impl Network {
         }
         if repair > 0 {
             if self.hooks.has(EVENT_PLAYER_ACTION) {
-                self.record_player_action(mut con, "mending", item: stack_item(some(stack.copy())), repair: some((at, repair)))
+                // Record this step before its remainder can pay for another item.
+                let paid = RepairNotice {
+                    equipment: at, target: mend_index(slot), amount: repair,
+                    spent: amount - left, left: left, mining: orb < 0,
+                }
+                self.record_player_action(mut con, "mending", item: stack_item(some(stack.copy())), repair: some(paid))
             }
             // A plugin can waive the cost or repeatedly request a single point of repair.
             // Bound its chain and stop at the first free edit. Vanilla rounding can give a
@@ -110572,8 +110595,7 @@ impl Network {
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(con.player.dim))))
         fields.insert(String("equipment"), Tag.Str(equipment_names()[at].copy()))
-        // Body and saddle have no plugin inventory index.
-        let original = if mend.slot <= 45 { i32.wrap(inventory_index(i32.wrap(mend.slot))) } else { -1 }
+        let original = mend_index(mend.slot)
         fields.insert(String("slot"), Tag.Int(original))
         fields.insert(String("target"), Tag.Int(original))
         if orb >= 0 { fields.insert(String("orb"), Tag.Long(i64.wrap(mob_handle(orb)))) }
@@ -110584,29 +110606,18 @@ impl Network {
         let outcome = self.slot_event(con.conn.slot(), EVENT_ITEM_MEND, fields)
         self.take_lent(mut con, true)
         if outcome.cancelled or con.closing or con.gone or not in_world(con) or not player_alive(con) { return none }
-        var out = mend
+        var slot = mend.slot
         if outcome.changed("target") {
-            if let Tag.Int(place) = outcome.field("target") ?? Tag.End { out.slot = menu_of(usize.wrap(place)) }
+            if let Tag.Int(place) = outcome.field("target") { slot = menu_of(usize.wrap(place)) }
         }
-        let now = mending_stack(con, out.slot) else return none
-        var missing = 0
-        if let items = self.items {
-            if is_damaged(now, items) { missing = durability_component(items, now, "minecraft:damage") }
-        }
+        let now = mending_stack(con, slot) else return none
+        let items = self.items else return none
+        let missing = mend_damage(now, items)
         if missing <= 0 { return none }
-        if outcome.changed("amount") {
-            if let Tag.Int(wanted) = outcome.field("amount") ?? Tag.End { out.repair = wanted }
-        } else if out.slot != mend.slot or not same_stack(some(now), some(stack.copy())) {
-            out.repair = worth
-        }
-        out.repair = out.repair.min(missing).max(0)
-        let touched = outcome.changed("amount") or out.repair != mend.repair
-        if let Tag.Int(kept) = outcome.field("left") ?? Tag.End {
-            out.left = kept
-        } else if touched {
-            out.left = if out.repair == 0 { amount } else { mend_left(amount, worth, out.repair) }
-        }
-        return some(out)
+        let offered = if let Tag.Int(wanted) = outcome.field("amount") { wanted } else { mend.repair }
+        let kept = if let Tag.Int(left) = outcome.field("left") { some(left) } else { none }
+        let (repair, left) = mend_plan(amount, worth, missing, some(offered), outcome.changed("amount"), kept)
+        return some(Mended { slot: slot, repair: repair, left: left })
     }
 
     // `points` the player earned, `reason` how, first offered to the plugins'
@@ -115092,18 +115103,25 @@ impl Network {
         return outcome.cancelled
     }
 
-    fn block_interact_cancelled(mut self, con: mut Connection, hand: i32, face: i32, x: i32, y: i32, z: i32) -> bool {
+    fn block_interaction(mut self, con: mut Connection, hand: i32, face: i32, x: i32, y: i32, z: i32) -> ClickParts {
         let lent = self.lend_player(con)
-        if not lent { return false }
+        if not lent { return ClickParts {} }
         var fields = JavaHashMap<String, Tag>()
         fields.insert(String("player"), Tag.Long(i64.wrap(plugin_player(con))))
         fields.insert(String("pos"), Tag.IntArray([x, y, z]))
         fields.insert(String("face"), Tag.Int(face))
         fields.insert(String("hand"), Tag.Int(hand))
         if let item = held_in(con, hand) { fields.insert(String("item"), item) }
+        fields.insert(String("use_block"), Tag.Byte(1))
+        fields.insert(String("use_item"), Tag.Byte(1))
         let outcome = self.slot_event(con.conn.slot(), EVENT_PLAYER_INTERACT_BLOCK, fields, true)
         self.take_lent(mut con, lent)
-        return outcome.cancelled
+        if outcome.cancelled { return ClickParts { block: false, item: false } }
+        let edited = outcome.fields else return ClickParts {}
+        return ClickParts {
+            block: if let Tag.Byte(on) = edited.find("use_block") { on == 1 } else { true },
+            item: if let Tag.Byte(on) = edited.find("use_item") { on == 1 } else { true },
+        }
     }
 
     // `handleUseItemOn` (CAL-139): the player using what one hand holds on the block they clicked.
@@ -115181,11 +115199,13 @@ impl Network {
                 self.resync_use_on(mut con, d, face, x, y, z)
                 return true
             }
+            var parts = ClickParts {}
             if self.plugins_listen(EVENT_PLAYER_INTERACT_BLOCK) {
-                let cancelled = self.block_interact_cancelled(mut con, hand, face, x, y, z)
-                if cancelled or con.player.awaiting or con.player.dim != d or not in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z) {
-                    let virtual_menu = if let open = con.player.container { open.virtual_slots != none } else { false }
-                    if virtual_menu { self.send_unlisted_hand(mut con, hand) } else { self.send_inventory(mut con) }
+                parts = self.block_interaction(mut con, hand, face, x, y, z)
+                let valid = not con.player.awaiting and con.player.dim == d and in_reach(con.player.attributes, con.player.entity_data.number(POSE_ID), con.player.scale, con.player.x, con.player.y, con.player.z, x, y, z)
+                if valid and not parts.block { self.restore_door(mut con, d, face, x, y, z) }
+                if not valid or (not parts.block and not parts.item) {
+                    self.restore_click_hand(mut con, hand)
                     if con.player.dim == d { self.resync_use_on(mut con, d, face, x, y, z) }
                     return true
                 }
@@ -115211,7 +115231,7 @@ impl Network {
                 } else {
                     self.live_sneak_uses = answer == 2
                     self.live_new_hand = stack_item(before_hand) != stack_item(held_in(con, hand))
-                    consumed = self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside)
+                    consumed = self.use_on_block(mut con, hand, x, y, z, face, at_x, at_y, at_z, u.inside, parts)
                     self.live_sneak_uses = false
                     self.live_new_hand = false
                 }
@@ -115244,7 +115264,11 @@ impl Network {
             self.server_swing = false
             let predicted = consumed and not swing and not self.quiet_use
             self.quiet_use = false
-            let attempt = self.placement_attempt(con, hand)
+            // A client may already have spent a stack on a block the server skipped.
+            if not parts.item or (not parts.block and not consumed) {
+                self.restore_click_hand(mut con, hand)
+            }
+            let attempt = parts.item and self.placement_attempt(con, hand)
             if face == UP and not consumed and y >= max_y and attempt {
                 self.build_limit(mut con, true, max_y)
             } else if swing or predicted {
@@ -115306,6 +115330,22 @@ impl Network {
             let slot = if hand == 1 { 40 } else { con.player.selected }
             self.send(mut con, ClientboundSetPlayerInventory { slot: slot, stack: shown }, State.Play)
         }
+    }
+
+    fn restore_click_hand(mut self, con: mut Connection, hand: i32) {
+        let virtual_menu = if let open = con.player.container { open.virtual_slots != none } else { false }
+        if virtual_menu { self.send_unlisted_hand(mut con, hand) } else { self.send_inventory(mut con) }
+    }
+
+    // The client may have swung both halves of a door. A side click only
+    // gets the one it hit and the block beside it in the usual correction.
+    fn restore_door(mut self, con: mut Connection, d: usize, face: i32, x: i32, y: i32, z: i32) {
+        let shared = self.levels[d].shared_env() else return
+        let Env { facts: f, .. } = shared.value
+        let state = self.block_at(d, f, x, y, z) else return
+        if not f.is_a(f.block(state), "DoorBlock") or self.hidden_from(con, d, x, y, z) != none { return }
+        let (_, other, _) = paired_half(f, state, x, y, z, false) else return
+        if other != y + step_y(face) { self.send_block_in(mut con, d, f, x, other, z) }
     }
 
     fn resync_use_on(mut self, con: mut Connection, d: usize, face: i32, x: i32, y: i32, z: i32) {
@@ -115477,7 +115517,7 @@ impl Network {
     // unless they sneak holding something, the block's used with what's held, then, where that
     // tries an empty hand, as itself for the main hand, `world.block_use`; and then what's held,
     // unless nothing is, as `useOn`, a player with infinite materials keeping its count.
-    fn use_on_block(mut self, con: mut Connection, hand: i32, x: i32, y: i32, z: i32, face: i32, at_x: f64, at_y: f64, at_z: f64, inside: bool) -> bool {
+    fn use_on_block(mut self, con: mut Connection, hand: i32, x: i32, y: i32, z: i32, face: i32, at_x: f64, at_y: f64, at_z: f64, inside: bool, parts: ClickParts = ClickParts {}) -> bool {
         if not self.place_ready() {
             return false
         }
@@ -115487,6 +115527,7 @@ impl Network {
         let state = self.block_at(d, f, x, y, z) else return false
         let p = self.placing.copy() else return false
         if con.player.mode == GameType.Spectator {
+            if not parts.block { return false }
             let block = f.block(state)
             // `getMenuProvider`: a container's menu, which a spectator opens without counting
             // (CAL-144).
@@ -115524,7 +115565,7 @@ impl Network {
         let main = con.player.inventory.selected(con.player.selected)
         let off = con.player.inventory.menu_slot(45)
         let held = if hand == 0 { main.copy() } else { off.copy() }
-        let suppressed = self.live_stack_only or (not self.live_block_only and not self.live_sneak_uses and con.player.shift and (main != none or off != none))
+        let suppressed = not parts.block or self.live_stack_only or (not self.live_block_only and not self.live_sneak_uses and con.player.shift and (main != none or off != none))
         // A lectern's book is anyone's to read, and only its taking or putting there kept from them.
         let reads = f.is_a(f.block(state), String("LecternBlock")) and f.get_bool(state, "has_book")
         let item = stack_item(held)
@@ -115543,7 +115584,7 @@ impl Network {
         var placement = self.placement_for(con, x, y, z, face, at_x, at_y, at_z, inside, held, item_id)
         let block_item = p.block_of(item_id) != none
         var can_place = false
-        if block_item {
+        if parts.item and block_item {
             can_place = match self.can_place(shared.value, p, d, mut placement) {
                 ok(c) => c,
                 err(thrown) => {
@@ -115558,7 +115599,7 @@ impl Network {
         // permission, so `@s` finds no one (CAL-642), `resolved_book`, the player among the others
         // meanwhile (CAL-495); the lectern's use marks it resolved where it isn't.
         var placing = held_marked(con, hand)
-        if p.use_item_class(f.block(state)) == "LecternBlock" and not f.get_bool(state, "has_book") {
+        if parts.block and parts.item and p.use_item_class(f.block(state)) == "LecternBlock" and not f.get_bool(state, "has_book") {
             if let s = held.copy() {
                 if let Tag.Compound(content) = self.stack_component(s.copy(), String("minecraft:written_book_content")) ?? Tag.End {
                     let done = content.contains("resolved") and (content["resolved"].number_int() ?? 0) != 0
@@ -115612,7 +115653,7 @@ impl Network {
         var handed = List<Handed>()
         var block_took = 0
         if not suppressed {
-            let took = self.block_used(mut con, d, f, p, state, x, y, z, who, mut handed) else {
+            let took = self.block_used(mut con, d, f, p, state, x, y, z, who, parts.item, mut handed) else {
                 // Their client may have moved the stack the block refused.
                 self.send_inventory(mut con)
                 self.resync_use_on(mut con, d, face, x, y, z)
@@ -115639,7 +115680,7 @@ impl Network {
             self.location_trigger(mut con, "minecraft:default_block_use", x, y, z, false, none)
             return true
         }
-        if self.live_block_only or self.live_new_hand { return false }
+        if not parts.item or self.live_block_only or self.live_new_hand { return false }
         let before = held else return false
         // Not where it's on cooldown, `isOnCooldown` (D579).
         if self.held_cooling(con, before.copy()) {
@@ -115718,18 +115759,21 @@ impl Network {
     // 1 for the use with what's held, 2 for the one without, 0 for neither, none to refuse
     // the click without falling through to the held item; what it does to the
     // player put in `handed`. What it'd do that Calcite doesn't yet is told of.
-    fn block_used(mut self, con: mut Connection, d: usize, f: Facts, p: PlaceFacts, state: u32, x: i32, y: i32, z: i32, who: User, handed: mut List<Handed>) -> i32? {
+    fn block_used(mut self, con: mut Connection, d: usize, f: Facts, p: PlaceFacts, state: u32, x: i32, y: i32, z: i32, who: User, use_item: bool, handed: mut List<Handed>) -> i32? {
         // A custom block's `use` that its plugin handled is the block's own use, and its
         // template's doesn't run (CAL-2160, D2371). Nor does anything else of the click where the
         // plugin changed what they hold, as `who` and what's used after it have that from before.
         let before = held_in(con, who.hand)
         if self.block_use_callback(mut con, d, state, x, y, z, who) { return some(2) }
         if held_in(con, who.hand) != before { return none }
-        let items = self.items.take() else return some(0)
+        // A disabled item still decides whether the main hand reaches the block's
+        // default action. Treating the hand as empty could detonate an anchor.
+        if not use_item and who.hand != 0 { return some(0) }
         var missing = List<String>()
+        let items = self.items.take() else return some(0)
         let lent_maps = self.maps_acquire(d)
         let navigation = self.begin_block_navigation(d)
-        let used = match use_item_on(f, p, items, mut self.levels[d], state, x, y, z, who, mut handed, mut missing, mut self.adventure_kept) {
+        let used = match use_item_on(f, p, items, mut self.levels[d], state, x, y, z, who, mut handed, mut missing, mut self.adventure_kept, use_item) {
             ok(u) => u,
             err(thrown) => {
                 missing.push(thrown.message)
@@ -180749,10 +180793,9 @@ struct Mended {
     left: i32
 }
 
-// What's left of `amount` of experience, all of which repairs `worth`, once `repair` is repaired.
-fn mend_left(amount: i32, worth: i32, repair: i32) -> i32 {
-    if repair <= 0 or worth <= 0 { return 0 }
-    return i32.wrap((i64(amount) - i64(repair) * i64(amount) / i64(worth)).max(0))
+// Body and saddle have no plugin inventory index.
+fn mend_index(slot: usize) -> i32 {
+    return if slot <= 45 { i32.wrap(inventory_index(i32.wrap(slot))) } else { -1 }
 }
 
 // The number `stack` has as its component `name`, 0 without it.

@@ -255,7 +255,7 @@ A tick fires at most 16 `"status_ping"` and 16 `"pre_auth"` events, so a peer th
 | `"player_chat"` | yes | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | yes | `player`?, `command`* |
 | `"player_sign_command"` | yes | `player`, `world`, `pos`, `front`, `command`* |
-| `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `item`? |
+| `"player_interact_block"` | yes | `player`, `pos`, `face`, `hand`, `item`?, `use_block`*, `use_item`* |
 | `"player_interact_entity"` | yes | `player`, `entity`, `hand`, `drop_leads`* |
 | `"player_attack_block"` | yes | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | yes | `player`, `entity` |
@@ -432,6 +432,10 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 
 `send_to` changes the target, but `Mend.amount()` still reports the original item’s repair until you set an amount. By default the server uses the full `worth` on the new item, up to its damage. An explicit `amount` can repair more than the experience pays for. The cost rounds down, so a repair costing less than one point is free.
 
+During `item_mend`, `Mend.proposal(ctx)` calls `event_mend_plan` and reads the current `target`, capped `amount`, `spent`, `left` and `cancelled` after all edits so far. If 7 `points` have a `worth` of 21, repairing 11 costs 3 and leaves 4. An explicit remainder takes precedence on a valid target. Cancellation or an unusable target leaves all the points. A later handler can change the proposal.
+
+For a committed `mending` action, `MendSettlement.read(e)` reads `mend_slot`, `xp_spent`, `xp_left` and `xp_source` from `player_action`. The slot is the inventory index at repair time or -1 outside the inventory. The source is `orb` or `mining`. The remainder is measured before the next repair or `player_experience_gain`. Only a positive repair produces a notice. Older hosts and other actions return `none`.
+
 This plugin refunds half the cost, rounded down, on a stack marked with `tinker:discount` set to the integer 1.
 
 ```calx
@@ -441,7 +445,7 @@ import calcite.durability.{Mend}
 import calcite.kit.{Event}
 import std.nbt.{Tag}
 
-@plugin(id: "tinker", api: "1.60")
+@plugin(id: "tinker", api: "1.137")
 pub struct Tinker {
     save: Save
 }
@@ -451,9 +455,8 @@ pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
     var mend = try Mend.read(e)
     let item = try mend.item(ctx)
     if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
-        let left = mend.left()
-        let refund = (mend.experience - left) / 2
-        try mend.set_left(ctx, left + refund)
+        let plan = try Mend.proposal(ctx)
+        if plan.spent > 1 { try mend.set_left(ctx, plan.left + plan.spent / 2) }
     }
 }
 ```
@@ -714,7 +717,7 @@ Set `inventory_events_actor_only = true` in `plugin.toml` only if `container_ope
 | `"entity_effect_tick"` | yes | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | yes | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | no | `player`, `effect`, `active_again` |
-| `"player_action"` | no | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"player_action"` | no | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`?, `mend_slot`?, `xp_spent`?, `xp_left`?, `xp_source`? |
 | `"block_placed"` | no | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | no | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | no | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |

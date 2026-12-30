@@ -4152,4 +4152,12 @@ int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dia
     return t->dialog_show(t->host, ctx, player, dialog_ptr, dialog_len);
 }
 
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 514u || (size_t)t->struct_size < offsetof(CalciteHostV1, event_mend_plan) + sizeof(t->event_mend_plan) || t->event_mend_plan == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->event_mend_plan(t->host, ctx, out_ptr, out_cap);
+}
+
 #endif

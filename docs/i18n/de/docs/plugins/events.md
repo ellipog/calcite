@@ -255,7 +255,7 @@ Pro Tick löst der Server höchstens 16 Mal `"status_ping"` und 16 Mal `"pre_aut
 | `"player_chat"` | Ja | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | Ja | `player`?, `command`* |
 | `"player_sign_command"` | Ja | `player`, `world`, `pos`, `front`, `command`* |
-| `"player_interact_block"` | Ja | `player`, `pos`, `face`, `hand`, `item`? |
+| `"player_interact_block"` | Ja | `player`, `pos`, `face`, `hand`, `item`?, `use_block`*, `use_item`* |
 | `"player_interact_entity"` | Ja | `player`, `entity`, `hand`, `drop_leads`* |
 | `"player_attack_block"` | Ja | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | Ja | `player`, `entity` |
@@ -432,6 +432,10 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 
 `send_to` ändert das Ziel. Bis du einen Betrag angibst, zeigt `Mend.amount()` weiter die Reparatur des ursprünglichen Gegenstands an. Der Server verwendet für das neue Ziel normalerweise den gesamten `worth`, höchstens aber dessen Schaden. Ein festgelegter Wert für `amount` kann mehr reparieren, als die Erfahrung bezahlt. Die Kosten werden abgerundet. Unter einem Punkt ist die Reparatur kostenlos.
 
+Während `item_mend` ruft `Mend.proposal(ctx)` die Funktion `event_mend_plan` auf und liest nach allen bisherigen Änderungen das Ziel `target`, die auf den Schaden begrenzte Menge `amount`, den Verbrauch `spent`, den Rest `left` und den Abbruchstatus `cancelled`. Bei 7 `points` und einem `worth` von 21 kostet eine Reparatur um 11 Punkte 3 und lässt 4 übrig. Bei einem gültigen Ziel hat ein ausdrücklich gesetzter Rest Vorrang. Bei einem Abbruch oder einem ungeeigneten Ziel bleiben alle Punkte übrig. Spätere Handler können den Vorschlag ändern.
+
+Bei einer abgeschlossenen Aktion `mending` liest `MendSettlement.read(e)` die Felder `mend_slot`, `xp_spent`, `xp_left` und `xp_source` aus `player_action`. Der Slot ist der Inventarindex zum Zeitpunkt der Reparatur oder -1 außerhalb des Inventars. Die Quelle ist `orb` oder `mining`. Der Rest wird vor der nächsten Reparatur oder vor `player_experience_gain` erfasst. Nur eine tatsächliche Erhöhung der Haltbarkeit löst eine Meldung aus. Bei älteren Hosts und anderen Aktionen ist das Ergebnis `none`.
+
 Dieses Plugin erstattet die Hälfte der Kosten, abgerundet, wenn `tinker:discount` im Stapel den ganzzahligen Wert 1 hat.
 
 ```calx
@@ -441,7 +445,7 @@ import calcite.durability.{Mend}
 import calcite.kit.{Event}
 import std.nbt.{Tag}
 
-@plugin(id: "tinker", api: "1.60")
+@plugin(id: "tinker", api: "1.137")
 pub struct Tinker {
     save: Save
 }
@@ -451,9 +455,8 @@ pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
     var mend = try Mend.read(e)
     let item = try mend.item(ctx)
     if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
-        let left = mend.left()
-        let refund = (mend.experience - left) / 2
-        try mend.set_left(ctx, left + refund)
+        let plan = try Mend.proposal(ctx)
+        if plan.spent > 1 { try mend.set_left(ctx, plan.left + plan.spent / 2) }
     }
 }
 ```
@@ -714,7 +717,7 @@ Setze `inventory_events_actor_only = true` in der `plugin.toml` nur, wenn `conta
 | `"entity_effect_tick"` | Ja | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | Ja | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | Nein | `player`, `effect`, `active_again` |
-| `"player_action"` | Nein | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"player_action"` | Nein | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`?, `mend_slot`?, `xp_spent`?, `xp_left`?, `xp_source`? |
 | `"block_placed"` | Nein | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | Nein | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | Nein | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |

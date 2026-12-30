@@ -255,7 +255,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"player_chat"` | はい | `player`, `message`, `filter_mask`*?, `excluded_recipients`*? |
 | `"command_preprocess"` | はい | `player`?, `command`* |
 | `"player_sign_command"` | はい | `player`, `world`, `pos`, `front`, `command`* |
-| `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `item`? |
+| `"player_interact_block"` | はい | `player`, `pos`, `face`, `hand`, `item`?, `use_block`*, `use_item`* |
 | `"player_interact_entity"` | はい | `player`, `entity`, `hand`, `drop_leads`* |
 | `"player_attack_block"` | はい | `player`, `world`, `pos`, `face`, `state`, `item`? |
 | `"player_attack_entity"` | はい | `player`, `entity` |
@@ -432,6 +432,10 @@ pub fn spare(ctx: RegionCtx, e: Event) ! AbiError {
 
 `send_to` で対象を変えても、修繕量を指定するまで `Mend.amount()` は元のアイテムの修繕量を返します。通常、サーバーは新しい対象の損傷量を上限に `worth` の全量を使います。`amount` を指定すれば、経験値で賄える量を超えて修繕できます。消費量の端数は切り捨てるので、1 ポイント未満なら経験値を消費しません。
 
+`item_mend` の処理中に `Mend.proposal(ctx)` が `event_mend_plan` を呼び出し、それまでの変更を反映した対象 `target`、損傷量を上限とした修繕量 `amount`、消費経験値 `spent`、残りの経験値 `left`、キャンセル状態 `cancelled` を取得します。`points` が 7、`worth` が 21 なら、11 の修繕に 3 を使い 4 が残ります。有効な対象では明示した残量が優先されます。キャンセル時や対象が無効な場合は全量が残ります。後続のハンドラーがこの案を変更できます。
+
+確定した `mending` アクションでは、`MendSettlement.read(e)` が `player_action` から `mend_slot`、`xp_spent`、`xp_left`、`xp_source` を取得します。スロットは修繕時のインベントリ番号で、インベントリ外では -1 です。入手元は `orb` または `mining` です。残量は次の修繕や `player_experience_gain` より前に記録されます。耐久値が実際に回復した場合にのみ通知されます。古いホストや別のアクションでは `none` を返します。
+
 このプラグインはスタックの `tinker:discount` が整数の 1 のとき、消費量の半分を小数点以下切り捨てで返します。
 
 ```calx
@@ -441,7 +445,7 @@ import calcite.durability.{Mend}
 import calcite.kit.{Event}
 import std.nbt.{Tag}
 
-@plugin(id: "tinker", api: "1.60")
+@plugin(id: "tinker", api: "1.137")
 pub struct Tinker {
     save: Save
 }
@@ -451,9 +455,8 @@ pub fn save(ctx: RegionCtx, e: Event) ! AbiError {
     var mend = try Mend.read(e)
     let item = try mend.item(ctx)
     if let Tag.Int(1) = (try item.data_tag(ctx, "discount")) ?? Tag.End {
-        let left = mend.left()
-        let refund = (mend.experience - left) / 2
-        try mend.set_left(ctx, left + refund)
+        let plan = try Mend.proposal(ctx)
+        if plan.spent > 1 { try mend.set_left(ctx, plan.left + plan.spent / 2) }
     }
 }
 ```
@@ -714,7 +717,7 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 | `"entity_effect_tick"` | はい | `entity`, `effect`, `duration`, `amplifier`, `flags`, `player`? |
 | `"effect_apply"` | はい | `entity`, `effect`, `duration`*, `amplifier`*, `cause`, `instant`, `player`?, `potion`?, `source_uuid`?, `flags`*, `current_duration`?, `current_amplifier`?, `current_flags`?, `cloud_uuid`? |
 | `"player_effect_removed"` | いいえ | `player`, `effect`, `active_again` |
-| `"player_action"` | いいえ | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`? |
+| `"player_action"` | いいえ | `player`, `world`, `tick`, `x`, `y`, `z`, `action`, `target`?, `item`?, `weapon`?, `slot`?, `amount`?, `block`?, `mend_slot`?, `xp_spent`?, `xp_left`?, `xp_source`? |
 | `"block_placed"` | いいえ | `player`, `world`, `tick`, `pos`, `against`, `state`, `hand`, `item` |
 | `"piston_committed"` | いいえ | `world`, `pos`, `extending`, `blocks`, `destinations`, `states`, `destroyed` |
 | `"player_equipment_changed"` | いいえ | `player`, `revision`, `initial`, `before`, `after`, `unavailable`? |

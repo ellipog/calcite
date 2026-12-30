@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 136u
-#define CALCITE_V1_ABI_VERSION 0x10088u
-#define CALCITE_V1_FN_COUNT 514u
+#define CALCITE_V1_ABI_MINOR 137u
+#define CALCITE_V1_ABI_VERSION 0x10089u
+#define CALCITE_V1_FN_COUNT 515u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2599,6 +2599,7 @@ typedef struct CalciteHostV1 {
     int32_t (*player_change_server)(void* host, uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
     int32_t (*pause_dialog_set)(void* host, uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
     int32_t (*dialog_show)(void* host, uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+    int32_t (*event_mend_plan)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5163,6 +5164,11 @@ CALCITE_V1_IMPORT("pause_dialog_set") int32_t calcite_v1_pause_dialog_set(uint64
  * vanilla can't read. (ID 513)
  */
 CALCITE_V1_IMPORT("dialog_show") int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
+/* During `item_mend`, preview this step after all edits so far, including changes to the target,
+ * amount and remainder. A cancellation or unusable target spends nothing. Returns `wrong_phase`
+ * outside this event. (ID 514)
+ */
+CALCITE_V1_IMPORT("event_mend_plan") int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

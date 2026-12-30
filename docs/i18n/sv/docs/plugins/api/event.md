@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | Om brytningar nekas utan hanteraren. |
 
 Returnerar 0 vid framgång.
+
+## event_mend_plan
+
+Under `item_mend` kan du se förslaget för det här steget med alla ändringar hittills av mål, mängd och kvarvarande erfarenhet. Om reparationen avbryts eller målet är ogiltigt förbrukas ingen erfarenhet. Utanför händelsen returneras `wrong_phase`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En namnlös NBT-sammansättning med Int-fälten `target`, `amount`, `spent` och `left` samt Byte-fältet `cancelled`. Mängden begränsas av skadan på målet. Senare hanterare kan ändra förslaget.

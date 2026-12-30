@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | 没有该处理程序时是否拒绝破坏。 |
 
 成功时返回 0。
+
+## event_mend_plan
+
+在 `item_mend` 中预览本次修补，计入目前对目标、修补量和剩余经验的所有修改。取消修补或目标无效时不消耗经验。在此事件之外返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 未命名的 NBT 复合标签，包含 Int 类型的 `target`、`amount`、`spent` 和 `left`，以及 Byte 类型的 `cancelled`。修补量以目标的损伤值为上限。后续处理器仍可修改此方案。

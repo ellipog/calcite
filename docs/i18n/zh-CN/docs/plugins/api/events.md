@@ -201,6 +201,8 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `face` | [`enum:Face`](types.md#face) | 否 | 被点击的方块面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | 使用的手。 |
 | `item` | `item` | 否 | 该手持有的物品；空手时省略。 可选。 |
+| `use_block` | `bool` | 是 | 允许被点击的方块响应，例如打开菜单。默认为 `true`。如果点击继续，实时实例仍可处理它并打开自己的菜单。 |
+| `use_item` | `bool` | 是 | 允许方块使用手中的物品，也允许物品生效或被放置。默认为 `true`。 |
 
 ## player_interact_entity
 
@@ -1147,6 +1149,10 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `slot` | `str` | 否 | 修复物品所在的装备栏位。 可选。 |
 | `amount` | `i32` | 否 | 本次修复恢复的耐久点数。 可选。 |
 | `block` | `block_pos` | 否 | 目标方块（如有）。 可选。 |
+| `mend_slot` | `i32` | 否 | 修补时物品所在的物品栏索引，若在物品栏之外则为 -1。仅用于 `mending`。 可选。 |
+| `xp_spent` | `i32` | 否 | 本次 `mending` 消耗的经验。免费修补时为零。 可选。 |
+| `xp_left` | `i32` | 否 | 本次 `mending` 完成后、下次修补或获得经验事件之前剩余的经验。 可选。 |
+| `xp_source` | `str` | 否 | 用于 `mending` 的经验来源，为 `orb` 或 `mining`。 可选。 |
 
 ## block_placed
 

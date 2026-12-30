@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | Se as quebras são negadas sem o manipulador. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## event_mend_plan
+
+Durante `item_mend`, consulte a proposta atual com as alterações de alvo, quantidade e experiência restante. Se houver cancelamento ou o alvo for inválido, não há gasto de experiência. Fora desse evento retorna `wrong_phase`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT sem nome com os campos Int `target`, `amount`, `spent` e `left`, e o Byte `cancelled`. O reparo é limitado ao dano do alvo. Os próximos manipuladores ainda podem alterar a proposta.

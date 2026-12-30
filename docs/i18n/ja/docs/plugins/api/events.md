@@ -201,6 +201,8 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `face` | [`enum:Face`](types.md#face) | いいえ | クリックしたブロックの面。 |
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | 使った手。 |
 | `item` | `item` | いいえ | その手に持っているアイテム。素手の場合は省略されます。 省略できます。 |
+| `use_block` | `bool` | はい | クリックしたブロックがメニューを開くなどの反応をすることを許可します。既定値は `true` です。クリックが続く場合、ライブインスタンスは引き続き処理を行い、独自のメニューを開けます。 |
+| `use_item` | `bool` | はい | ブロックが手持ちのアイテムを使うことと、アイテム自体の使用や設置を許可します。既定値は `true` です。 |
 
 ## player_interact_entity
 
@@ -1147,6 +1149,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `slot` | `str` | いいえ | 修理した装備のスロット。 省略できます。 |
 | `amount` | `i32` | いいえ | 今回回復した耐久値。 省略できます。 |
 | `block` | `block_pos` | いいえ | 対象ブロック（ある場合）。 省略できます。 |
+| `mend_slot` | `i32` | いいえ | 修繕した時点のアイテムのインベントリ番号。インベントリ外では -1。`mending` のみです。 省略できます。 |
+| `xp_spent` | `i32` | いいえ | 今回の `mending` で消費した経験値。無料の修繕ではゼロです。 省略できます。 |
+| `xp_left` | `i32` | いいえ | 今回の `mending` の直後、次の修繕や経験値獲得イベントよりも前に残っていた経験値。 省略できます。 |
+| `xp_source` | `str` | いいえ | `mending` に使った経験値の入手元。`orb` または `mining` です。 省略できます。 |
 
 ## block_placed
 

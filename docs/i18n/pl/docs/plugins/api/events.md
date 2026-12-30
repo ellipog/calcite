@@ -201,6 +201,8 @@ Gracz użył przedmiotu na bloku lub kliknął blok pustą ręką.
 | `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
 | `item` | `item` | nie | Przedmiot w tej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
+| `use_block` | `bool` | tak | Pozwala klikniętemu blokowi zareagować, w tym otworzyć menu. Domyślnie `true`. Jeśli obsługa kliknięcia trwa dalej, aktywna instancja nadal może je obsłużyć i otworzyć własne menu. |
+| `use_item` | `bool` | tak | Pozwala blokowi użyć trzymanego przedmiotu, a przedmiotowi zadziałać lub dać się postawić. Domyślnie `true`. |
 
 ## player_interact_entity
 
@@ -1147,6 +1149,10 @@ Zatwierdzona akcja w grze. To zdarzenie służy do obserwacji i nie pozwala anul
 | `slot` | `str` | nie | Slot wyposażenia z naprawionym przedmiotem. Opcjonalne. |
 | `amount` | `i32` | nie | Liczba punktów wytrzymałości odzyskanych podczas tej naprawy. Opcjonalne. |
 | `block` | `block_pos` | nie | Blok docelowy, jeśli akcja go dotyczy. Opcjonalne. |
+| `mend_slot` | `i32` | nie | Indeks przedmiotu w ekwipunku w chwili naprawy lub -1 poza ekwipunkiem. Tylko przy `mending`. Opcjonalne. |
+| `xp_spent` | `i32` | nie | Doświadczenie zużyte w tym kroku `mending`. Przy darmowej naprawie wynosi zero. Opcjonalne. |
+| `xp_left` | `i32` | nie | Doświadczenie pozostałe tuż po tym kroku `mending`, przed następną naprawą lub zdarzeniem uzyskania doświadczenia. Opcjonalne. |
+| `xp_source` | `str` | nie | Źródło doświadczenia dla `mending`, czyli `orb` lub `mining`. Opcjonalne. |
 
 ## block_placed
 

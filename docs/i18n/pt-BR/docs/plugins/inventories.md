@@ -137,6 +137,14 @@ A chamada falha com `denied` para uma chave em outro namespace, e com `bad_argum
 
 `calcite.item_abilities` transforma um clique com um item em uma única ação. Inscreva-se com `@on` nos eventos que iniciam a habilidade: `"player_use_item"` (um clique com o botão direito), `"player_interact_block"`, `"player_interact_entity"` ou `"player_swing"`. `ability_input(ctx, e)` lê o evento, e retorna `none` para uma mão vazia ou um clique que outro handler já tratou. `claim(ctx, rule)` verifica o item, a mão e se o jogador está agachado, confere o slot de novo e marca o clique como tratado, então chame-o antes de fazer qualquer coisa.
 
+Em `player_interact_block`, use `BlockClick.read(e)` de `calcite.item_abilities`. Chame `set_block(ctx, false)` para pular a ação do bloco e deixar o item agir, por exemplo para colocar um bloco encostado num barril. Com `set_item(ctx, false)`, a ação normal da mão principal, como abrir o barril, continua disponível sem que o bloco receba o item ou que ele seja colocado.
+
+Com o item desativado, o bloco só executa a ação padrão da mão principal se a pilha original normalmente resultaria em `TRY_WITH_EMPTY_HAND`. Uma segunda flor deixa o vaso cheio como está. Um graveto não detona uma âncora de renascimento carregada se houver pedra luminosa na outra mão. Quando seria possível colocar uma vela em um bolo, o jogador não coloca a vela nem come o bolo.
+
+Mesmo com o bloco desativado, a instância ativa recebe o clique e pode abrir o próprio menu. Em servidores anteriores, `BlockClick.read` usa `true` para cada opção ausente.
+
+As duas opções começam em `true` para cada mão. Um manipulador posterior pode mudar qualquer uma delas. As verificações de agachamento, permissão e tempo de recarga continuam valendo. Cancelar interrompe ambas as ações. Um pedido separado de `player_use_item` tem sua própria decisão.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}

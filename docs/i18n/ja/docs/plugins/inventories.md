@@ -137,6 +137,14 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 `calcite.item_abilities` は、アイテムを使ったクリックを 1 つのアクションに変えます。アビリティのきっかけになるイベントを `@on` で購読します：`"player_use_item"`（右クリック）、`"player_interact_block"`、`"player_interact_entity"`、`"player_swing"` です。`ability_input(ctx, e)` はイベントを読み取り、手が空の場合や、ほかのハンドラーがすでに処理したクリックの場合は `none` を返します。`claim(ctx, rule)` はアイテム、手、スニークを確かめ、スロットをもう一度調べてから、クリックを処理済みにします。そのため、何かをする前に呼び出してください。
 
+`player_interact_block` では `calcite.item_abilities` の `BlockClick.read(e)` でクリックを読み取ります。`set_block(ctx, false)` を呼ぶとブロックの操作を飛ばし、樽に接する位置にブロックを置くなど、アイテムの使用を試みます。`set_item(ctx, false)` を呼ぶと、樽を開くなどのメインハンドの通常操作は残しつつ、ブロックへのアイテムの受け渡しと設置を防ぎます。
+
+アイテムを無効にした場合、元のスタックで通常 `TRY_WITH_EMPTY_HAND` が返るときだけ、ブロックのメインハンドの既定動作に進みます。花が入った植木鉢を別の花でクリックしてもそのままです。オフハンドにグロウストーンを持っていれば、棒でチャージ済みのリスポーンアンカーをクリックしても爆発しません。ケーキにろうそくを置ける場合は、設置も食べる動作も行いません。
+
+ブロックを無効にしてもライブインスタンスはクリックを受け取り、独自のメニューを開けます。古いサーバーで `BlockClick.read` は省略された各設定を `true` として扱います。
+
+両方の初期値は手ごとに `true` で、後続のハンドラーが個別に変更できます。スニーク、権限、クールダウンは通常どおり判定します。キャンセルすると両方の操作が止まります。別の `player_use_item` リクエストは個別に判定します。
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}
