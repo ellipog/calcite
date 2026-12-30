@@ -1,0 +1,180 @@
+# Runs the plugin template's tests, and those of the package they use (plugins/test), as a plugin's
+# author does: with the newest Calx and the newest Calcite nightly, on each system. rig.yml runs the
+# same tests with a pull request's own server.
+name: plugin-tests
+
+on:
+  pull_request:
+    paths:
+      - plugins/test/**
+      - plugins/samples/template/**
+      - plugins/sdk/**
+      - .github/workflows/plugin-tests.yml
+  # nightly.yml starts it with the tag of each nightly from main, as it starts docker.yml.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Nightly to test (defaults to the newest)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  release:
+    name: Pick the nightly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.picked.outputs.tag }}
+      sha: ${{ steps.picked.outputs.sha }}
+    steps:
+      - name: Pick the nightly
+        id: picked
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          tag=$(jq -r --arg tag "$TAG" '
+            [ .[] | select((.draft | not) and (.tag_name | test("^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}(\\.[0-9]+)?$"))
+                and ($tag == "" or .tag_name == $tag)
+                and ((.assets | map(.name)) as $names
+                  | ["calcite-linux-x64.tar.gz", "calcite-macos-arm64.tar.gz", "calcite-windows-x64.zip", "SHA256SUMS"]
+                  | all(. as $want | $names | index($want) != null)))
+            ] | sort_by(.published_at) | last // {} | .tag_name // ""' releases.json)
+          [ -n "$tag" ] || { echo "::error::no such Calcite nightly has all three archives"; exit 1; }
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          echo "$tag, from $sha"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: Plugin tests (${{ matrix.name }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-24.04, archive: calcite-linux-x64.tar.gz }
+          - { name: macOS, os: macos-15, archive: calcite-macos-arm64.tar.gz }
+          - { name: Windows, os: windows-2025, archive: calcite-windows-x64.zip }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Calx
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 https://calxlang.com/install.sh -o "$RUNNER_TEMP/install-calx.sh"
+          sh "$RUNNER_TEMP/install-calx.sh"
+          echo "$HOME/.calx/bin" >> "$GITHUB_PATH"
+
+      - name: Install Calx (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://calxlang.com/install.ps1 -OutFile "$env:RUNNER_TEMP\install-calx.ps1" -MaximumRetryCount 5 -RetryIntervalSec 5
+          & "$env:RUNNER_TEMP\install-calx.ps1"
+          Add-Content -Path $env:GITHUB_PATH -Value "$HOME\.calx\bin"
+
+      # wasm-ld, which Calx links the WASM build with. The Windows image has it on the PATH.
+      - name: Install lld
+        if: runner.os != 'Windows'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install lld
+            echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          else
+            for try in 1 2 3; do
+              if sudo timeout 120 apt-get update && sudo timeout 120 apt-get install -y --no-install-recommends lld; then break; fi
+              sleep 15
+            done
+          fi
+
+      - name: Download Calcite
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/calcite"
+          cd "$RUNNER_TEMP/calcite"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$ARCHIVE" -p SHA256SUMS
+          grep -E " [*]?$ARCHIVE\$" SHA256SUMS > sum.txt
+          if [ "$RUNNER_OS" = "macOS" ]; then shasum -a 256 -c sum.txt; else sha256sum -c sum.txt; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then 7z x -y "$ARCHIVE" > /dev/null; else tar -xzf "$ARCHIVE"; fi
+          name=calcite
+          if [ "$RUNNER_OS" = "Windows" ]; then name=calcite.exe; fi
+          server=$(find "$PWD" -type f -name "$name" | head -n 1)
+          [ -n "$server" ] || { echo "::error::$ARCHIVE has no $name"; exit 1; }
+          if [ "$RUNNER_OS" = "Windows" ]; then server=$(cygpath -w "$server"); fi
+          echo "CALCITE=$server" >> "$GITHUB_ENV"
+          calx --version
+          wasm-ld --version
+
+      # Each step ends before the job does, as GitHub can lose the log of a job that ran too long.
+      - name: The template's tests
+        timeout-minutes: 8
+        working-directory: plugins/samples/template
+        run: calx tests/welcome.calx --accept-eula --limit 240
+
+      - name: The package's tests
+        if: success() || failure()
+        timeout-minutes: 8
+        working-directory: plugins/test/tests
+        run: |
+          set -euo pipefail
+          calx functions.calx --accept-eula --limit 240
+          calx failures.calx --accept-eula
+
+  # The nightly's workflow starts these runs, so nobody gets a mail about one that failed. An issue says so,
+  # as for the other checks of main. Not where a job was cancelled: about one macOS machine in eight stops
+  # answering during its first build, which says nothing about main, and the job ends at its time limit. Tests
+  # that hang end before that, and fail.
+  report:
+    name: Report
+    needs: [release, tests]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.tag != '' && needs.release.result == 'success' && needs.tests.result != 'cancelled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Calx
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 https://calxlang.com/install.sh -o "$RUNNER_TEMP/install-calx.sh"
+          sh "$RUNNER_TEMP/install-calx.sh"
+          echo "$HOME/.calx/bin" >> "$GITHUB_PATH"
+
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ needs.tests.result == 'success' && 'success' || 'failure' }}
+          SHA: ${{ needs.release.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: calx tools/ci_red_main.calx --family plugin-tests --outcome "$OUTCOME" --repo "$GITHUB_REPOSITORY" --sha "$SHA" --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL"

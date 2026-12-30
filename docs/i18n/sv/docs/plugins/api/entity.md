@@ -512,3 +512,96 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | En sammansatt NBT-tagg i nätverksformat på högst 4096 byte. Avkodaren har en kvot på 16384 byte. Tomma byte räknas som en tom sammansatt tagg. |
 
 Returnerar 0 vid framgång.
+
+## entity_weapon
+
+Läser föremålsstapeln för den aktuella attacken. Andra entitetstyper ger `bad_argument`. En begränsad vy kan ge `unsupported` eller `wrong_phase`. Svar över 1 MiB ger `budget_exceeded`. Anropet ger `conflict` om en annan tråd har hand om entiteten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En entitet i regionen eller, med `whole_world`, valfri inläst entitet. |
+
+Resultat: `bytes`. En namnlös sammansatt NBT-tagg med strängen `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` eller `ice_ball`) och den valfria stapeln `item`. `AttackWeapon.read` kontrollerar stapeln.
+
+## entities_in_box_filtered
+
+Läser samma positioner i samma ordning som `entities_in_box` och behåller bara entiteter som matchar ett registrerat filter. Filtret använder själva ögonblicksbilderna.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Blockgränserna, båda inräknade. |
+| `filter` | [`handle:filter`](README.md#handles) | Ett filter som detta insticksprogram har registrerat. |
+
+Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Matchande ögonblicksbilder i frågans ordning.
+
+## entity_active_item
+
+Läser föremålet som användes vid den senaste uppdateringen. Återanropet måste ha tillgång till den lokala entiteten. Väntande ändringar av platser påverkar inte avläsningen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spelare, en levande mobb eller ett rustningsställ. |
+
+Resultat: `bytes`. En namnlös NBT-tagg av typen Compound på högst 1 MiB. Den är tom om inget föremål används eller om det saknas en användbar stack. Annars innehåller den `hand` (Int, 0 för huvudhanden eller 1 för den andra handen), `item` (Compound), `duration` och `remaining` (Int) samt ibland `block_delay` (Int, endast för spelare). Tiderna är antal tick med tecken. `remaining` kan vara negativt.
+
+## entity_display_update
+
+Ändra inställningarna för en befintlig visningsentitet utan att läsa in innehållet igen. Interpoleringen startar bara om när du uttryckligen anger startfördröjningen. Utan den hoppar en pågående animation när du ändrar transformationen, billboard, ljusstyrkan, skugginställningarna eller interpoleringens längd.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 571 | 1.166 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_display_update(uint64_t ctx, uint64_t entity, const uint8_t* nbt_ptr, size_t nbt_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+| `nbt` | `bytes` | Inställningarna i en sammansatt NBT-tagg. |
+
+Returnerar 0 vid framgång.
+
+## entity_display_delay
+
+Läs den startfördröjning som är registrerad för visningsentiteten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 572 | 1.166 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_display_delay(uint64_t ctx, uint64_t entity, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, i den här regionen. |
+
+Resultat: `i32`. Fördröjningen i tick, med tecken.

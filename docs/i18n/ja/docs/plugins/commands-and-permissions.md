@@ -61,6 +61,8 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 - 次の省略可能な `src: Source` は、誰が実行したかを表します：`Source.Player(p)`、`Source.Console`、`Source.Rcon`。プレイヤーが実行した場合、`src.player()` でそのプレイヤーが得られます。
 - 残りのパラメーターはコマンドの引数で、順番どおりです。型が省略可能（`Player?`）な引数や既定値を持つ引数は省略でき、その後に続く引数もすべて省略可能でなければなりません。
 - `requires: "node"` は必要なパーミッションノードを指定し、`aliases: "a, b"` は同じコマンドを別の名前でも登録します。
+- 名前や別名には最大 8 語を使えます。`@command("trip show", aliases: "journey show, routes", help: "Show a trip.")` は 3 つのパスを登録します。どのパスでも同じハンドラー、引数、補完、権限が使われます。`/help trip show` が説明を表示するのは、送信者がそのコマンドを実行できる場合だけです。
+- ビルド時に `@command` が、コマンドの登録時にホストがヘルプの内容を検査します。
 
 関数は何も返さないか、`Text` を返します。`Text` は送信者に応答として表示されます。関数は `Text` で失敗でき、送信者にはそれが赤字で表示されます。関数内でホストの呼び出しが失敗し、`try` でそのまま返された場合は、ステータス名とともに「the server refused it」と表示されます。
 
@@ -97,13 +99,50 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `need(value, name)` | 値。必須の引数がない場合は「missing argument」という失敗。 |
 | `reply(ctx, text, failure)` | 送信者に `text` を送ります。`failure` が true の場合は赤字です。 |
 | `suggest(ctx, options)` | 補完要求に応答します。先頭の 256 個の候補が送られ、引数全体を置き換えます。`greedy` の引数の後ろの単語を補完するには、`options` と、その単語より前の UTF-16 単位の数 `from` を持つコンパウンドを出力に設定します。 |
-| `command_spec(path, args, optional_from, permission, scope, replace)` | `command_register` が受け取る仕様を組み立てます。`replace` は省略可能で、true にすると下の仕様キーと同様にバニラの `/<name>` を取ります。各引数は `arg_spec` で組み立てます。 |
+| `command_spec(path, args, optional_from, permission, scope, replace, help)` | `command_register` が受け取る仕様を組み立てます。`replace` は省略可能で、true にすると下の仕様キーと同様にバニラの `/<name>` を取ります。各引数は `arg_spec` で組み立てます。 |
 
 `arg_` で始まるヘルパーは、指定されなかった引数には `none` を返し、その型として読み取れない引数には `Text` で失敗します。
 
+### パーサーの指定 {#choosing-a-parser}
+
+`@command` の `parsers` で、引数名ごとにパーサーを指定できます。`name=parser` の組をカンマで区切ります。各引数の指定は 1 回までで、型は下の表に合わせます。コマンドの別名でも同じパーサーを使います。
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{DoubleRange, IntRange, Text}
+
+@plugin(id: "surveyor")
+pub struct Surveyor {
+    measure: Measure
+}
+
+@command("measure", aliases: "sample", parsers: "delay=time, levels=int_range, size=float_range, anchor=entity_anchor")
+pub fn measure(_ctx: GlobalCtx, delay: i32, levels: IntRange, size: DoubleRange, anchor: String = "feet") -> Text {
+    return Text.plain("{delay} ticks {levels.contains(4)} {size.contains(1.125)} {anchor}")
+}
+```
+
+`/measure 1.25s 2..4 1..2 eyes` を実行すると `25 ticks true true eyes` と返ります。別名で `/sample 0 4 ..1.125` と入力すると、最後の引数には既定値の `feet` が使われます。
+
+| 型 | パーサー | 入力と結果 |
+| --- | --- | --- |
+| `i32` | `time` | `t` または単位なしでティック、`s` で秒（20 ティック）、`d` で日（24000 ティック）を指定します。 |
+| `IntRange` | `int_range` | 両端を含む整数の範囲です。各端点の型は `i32?` です。 |
+| `DoubleRange` | `float_range` | 両端を含む小数の範囲です。各端点の型は `f64?` です。 |
+| `String` | `entity_anchor` | `feet`、`eyes` |
+| `String` | `heightmap` | `world_surface`、`ocean_floor`、`motion_blocking`、`motion_blocking_no_leaves` |
+| `String` | `template_mirror` | `none`、`left_right`、`front_back` |
+| `String` | `template_rotation` | `none`、`clockwise_90`、`180`、`counterclockwise_90` |
+| `String` | `objective_criteria` | `dummy` などの判定基準や `minecraft.mined:minecraft.stone` などの有効な統計項目を指定します。 |
+| `i32` | `team_color` | 色名を ID 0 から 15 の順に示します（`black`、`dark_blue`、`dark_green`、`dark_aqua`、`dark_red`、`dark_purple`、`gold`、`gray`、`dark_gray`、`blue`、`green`、`aqua`、`red`、`light_purple`、`yellow`、`white`） |
+| `i32` | `scoreboard_slot` | `list` は 0、`sidebar` は 1、`below_name` は 2 です。`sidebar.team.<color>` では色の ID に 3 を足します。`sidebar.team.gold` は 9 です。 |
+
+`CommandInput.args` では `i32` と `String` はそれぞれ `Tag.Int` と `Tag.String` です。範囲は `Tag.Compound` で、`min` と `max` の型は整数なら `Tag.Int`、小数なら `Tag.Double` です。値を 1 つだけ指定すると両端がその値になります。`2..` は上限、`..4` は下限を省略します。省略した端点は `none` になります。両端を省略した範囲や上下限が逆の範囲は使えません。
+
 ### 仕様 {#the-spec}
 
-仕様を使うと、複数の語からなるパスや範囲のある数値など、`@command` ではできないこともコマンドに持たせられます。仕様は NBT コンパウンドです：
+数値の範囲など、引数の条件を細かく指定するには NBT コンパウンドを使います。
 
 | キー | 内容 |
 | --- | --- |
@@ -113,14 +152,16 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 | `permission` | 必要なノード、または空の文字列。 |
 | `scope` | プレイヤーだけがそのリージョンで実行するなら `"region"`、グローバルインスタンスで実行し、コンソールと RCON も実行できるようにするなら `"global"`、同じことをプラグインの [live インスタンス](live-instance.md#the-calls-it-gets)で行うなら `"live"`。 |
 | `replace` | `whole_world` を持つプラグイン用の bool。Bukkit プラグインのコマンドと同じく、バニラにその名前があっても `/<name>` を使います。そのときバニラのコマンドは `/minecraft:<name>` になり、関数からは以前のまま使えます。Calcite 自身の名前は使えません。 |
+| `help` | `/help` に表示する任意のプレーンテキスト。最大 8 行、UTF-8 で 2048 バイトまでです。C0 と C1 の制御文字のうち、使えるのは改行文字 LF だけです。タブ、DEL、色コードの先頭に使うセクション記号（`U+00A7`）は使えません。 |
 
 コマンドの呼び出しが `COMMAND_ANSWER_UNKNOWN` を返すと、送信者にはそのコマンドがないことになり、未知のコマンドに対するサーバー自身の返答が届きます。
 
-各引数には `name` と `parser`、省略可能な `props` があり、`suggest: "ask_server"` を付けるとプラグインが補完候補を提示します。パーサーはバニラのものです：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`pattern`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3`、`word`。
+各引数には `name` と `parser`、省略可能な `props` があり、`suggest: "ask_server"` を付けるとプラグインが補完候補を提示します。パーサーはバニラのものです：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`entity_anchor`、`float`、`float_range`、`game_profile`、`gamemode`、`greedy_string`、`heightmap`、`hex_color`、`int_range`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`objective_criteria`、`pattern`、`quoted_string`、`resource`、`resource_location`、`rotation`、`scoreboard_slot`、`swizzle`、`team`、`team_color`、`template_mirror`、`template_rotation`、`time`、`uuid`、`vec2`、`vec3`、`word`。
 
 `props` はパーサーによって異なります：
 
 - `integer`、`long`、`float`、`double` は、パーサー自身の型の `min` と `max` を受け取ります。どちらも有限で、`min` は `max` 以下でなければなりません。範囲外の数値は、送信前にクライアントが拒否します。
+- `time` はティックに換算して最も近い整数に丸め、ちょうど中間なら大きい方を選びます。その後、`props` の符号付き `i32` の下限 `min` と上限 `max` を両端を含めてチェックします。どちらも `-2147483648..2147483647` に収めます。既定の範囲は `0..2147483647` です。−20 から 200 ティックまで受け付けるには、`calcite.kit` から `time_arg` をインポートし、`[time_arg("delay", -20, some(200))]` を `command_spec` の `args` に渡します。
 - `entity` は、バイトの `single`（一致は 1 つだけ）と `players`（プレイヤーのみ）を受け取ります。
 - `resource` は、ID が属していなければならないレジストリ `registry` を受け取ります。
 - `pattern` はクライアントとサーバーで `props.pattern` を検証します。省略可能な `props.error` には UTF-8 で最大 256 バイトのマークアップ付きテキストを指定できます。SDK の `pattern_arg(name, pattern, error, ask_server)` は `Text` または `none` を受け取り、既定では補完候補を要求しません。クライアントとサーバーが `props.error` を表示するのは、引数の先頭で何も一致しないときです。`vault:main!` のように最初の部分だけが一致した場合は、空白がないことを示す Minecraft 自体のメッセージを表示します。一致した文字列は `arg_text` で読み取り、`arg_parsed<T>` で変換できます。入力途中の文字列を解析する前に、補完要求に応答してください。

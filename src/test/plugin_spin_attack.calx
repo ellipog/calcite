@@ -2,13 +2,18 @@
 /// trident is released. Even an item one hit from breaking leaves both hands intact.
 module test.plugin_spin_attack
 
+import nbt.tag.{Tag}
 import plugin.abi_v1.{
-    AbiHandle, CAP_WORLD_WRITE, CtxToken, FEATURES_ALL, FN_PLAYER_SPIN_ATTACK, HANDLE_ENTITY,
-    HANDLE_PLAYER, HANDLE_WORLD, Invocation, PlayerInfo, SCOPE_REGION, SCOPE_SERVER, STATUS_MISSING_CAPABILITY,
-    STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, check_call,
+    AbiHandle, BlockBox, CAP_WORLD_WRITE, CtxToken, EntitySnapshot, FEATURES_ALL, FN_ENTITY_WEAPON, FN_LIVE_ENTITY_WEAPON,
+    FN_PLAYER_SPIN_ATTACK, HANDLE_ENTITY, HANDLE_PLAYER, HANDLE_WORLD, Invocation, PlayerInfo, SCOPE_LIVE, SCOPE_REGION,
+    SCOPE_SERVER, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE,
+    STATUS_WRONG_SCOPE, check_call,
 }
-import plugin.host.{Bindings, HostBox, OnlinePlayer, PlayerChange, collect_effects}
-import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundSetCarriedItem}
+import plugin.host.{
+    Bindings, EntityNbtRead, EventEntity, HostBox, LentRegionEntities, OnlinePlayer, PlayerChange, collect_effects, mob_handle,
+}
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundSetCarriedItem, ServerboundUseItem}
 import protocol.state.{State}
 import server.regions.{Owners}
 import std.env.{variable}
@@ -18,6 +23,66 @@ import std.pool.{set_workers}
 import test.support.hostile.{Rig, answer, packet, stopped}
 import test.support.plugin_fixture.{
     build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
+}
+
+struct Actors {
+    home: u64
+    away: u64
+}
+
+impl LentRegionEntities for Actors {
+    fn entity(self, raw: u64, region_world: u64) -> EventEntity? {
+        return self.anywhere(raw)
+    }
+
+    fn anywhere(self, raw: u64) -> EventEntity? {
+        if raw != mob_handle(1) and raw != mob_handle(2) and raw != mob_handle(3) { return none }
+        let world = if raw == mob_handle(2) { self.away } else { self.home }
+        let region = if raw == mob_handle(3) { 5u32 } else { 4u32 }
+        return some(EventEntity { world: world, region: region, snapshot: EntitySnapshot { entity: raw } })
+    }
+
+    fn entity_weapon(self, raw: u64, world: u64, out: mut List<u8>) -> i32 {
+        assert(world == self.anywhere(raw)!.world)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("source"), Tag.Str(String("main_hand")))
+        Tag.Compound(fields).write_any(mut out)!
+        return STATUS_OK
+    }
+
+    fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead { return EntityNbtRead.Missing }
+
+    fn in_box(self, dim: usize, region: u32, region_world: u64, box: BlockBox, out: mut List<EntitySnapshot>) {}
+}
+
+fn weapon_scope(scope: u32) {
+    let token = CtxToken.make(scope, false, 1, 1)
+    let call = Invocation { token: token, granted: 0, features: FEATURES_ALL }
+    assert(check_call(FN_ENTITY_WEAPON, token, call) == STATUS_OK)
+    assert(check_call(FN_LIVE_ENTITY_WEAPON, token, call) == STATUS_WRONG_SCOPE)
+    let live = CtxToken.make(SCOPE_LIVE, false, 1, 1)
+    let ungranted = Invocation { token: live, granted: 0, features: FEATURES_ALL }
+    assert(check_call(FN_LIVE_ENTITY_WEAPON, live, ungranted) == STATUS_MISSING_CAPABILITY)
+    let home = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    let away = AbiHandle.make(HANDLE_WORLD, 1, 1).raw
+    var b = Bindings.empty(none)
+    b.whole = scope == SCOPE_SERVER
+    b.region_world = home
+    b.region = 4
+    b.region_entities = some(Actors { home: home, away: away })
+    var host = HostBox.new(String("weapons"), 0, FEATURES_ALL)
+    let state = host.attach(b)
+    let ctx = host.begin(scope, false, [])
+    var calls = host.wasm_host()
+    // The second actor has the same region number in a different world.
+    for id in [1, 2, 3, 4] {
+        var out = List<u8>()
+        let status = calls.entity_weapon(ctx, AbiHandle { raw: mob_handle(id) }, mut out)
+        let expected = if id == 4 { STATUS_STALE_HANDLE } else if id == 1 or scope == SCOPE_SERVER { STATUS_OK } else { STATUS_OUT_OF_REGION }
+        assert(status == expected and out.is_empty() == (status != STATUS_OK))
+    }
+    _ = collect_effects(state, false)
+    host.end()
 }
 
 fn scope_check(scope: u32, keep: bool, dead: bool) {
@@ -57,13 +122,26 @@ fn scope_check(scope: u32, keep: bool, dead: bool) {
 }
 
 const CODE: str = #"
-import calcite.{RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_DENIED}
-import calcite.attrs.{command, plugin}
-import calcite.kit.{Source, Text}
+import calcite.{AbiError, Entity, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_DENIED}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Source, Text}
+import calcite.weapons.{AttackWeapon, WeaponSource}
+import std.nbt.{Tag}
 
-@plugin(id: "spin", api: "1.85")
+@plugin(id: "spin", api: "1.148")
 pub struct Spin {
     start: Start
+    stabbed: Stabbed
+}
+
+@on("entity_damage")
+pub fn stabbed(ctx: RegionCtx, e: Event) ! AbiError {
+    let damage = RegistryEntry { raw: e.get<u64>("source")! }
+    if (try ctx.id_name(damage)) != "minecraft:spear" { return }
+    let actor = Entity { raw: e.get<u64>("attacker")! }
+    let now = try AttackWeapon.read(ctx, actor)
+    assert(now.source == WeaponSource.OffHand and now.item!.item_id() == "minecraft:wooden_spear")
+    try ctx.log(LOG_LEVEL_INFO, "offhand spear")
 }
 
 @command("start")
@@ -79,7 +157,29 @@ pub fn start(ctx: RegionCtx, src: Source, kind: String) -> Text ! Text {
     } else if kind == "copy" {
         let item = ctx.inventory_get(ctx.player_inventory(player)!, 0)!
         assert(not item.is_empty())
+        let actor = try ctx.player_entity(player)
+        let err(wrong) = AttackWeapon.read(ctx, Entity { raw: player.raw }) else fail Text.plain("accepted a player handle")
+        assert(wrong.code == STATUS_BAD_HANDLE)
+        let now = try AttackWeapon.read(ctx, actor)
+        assert(now.source == WeaponSource.MainHand and now.item!.item_id() == "minecraft:trident")
+        assert(now.saved_launcher() == none)
         try ctx.player_spin_attack(player, 20, 7.0f32, item)
+        // The queued spin starts only after this handler commits.
+        assert((try AttackWeapon.read(ctx, actor)).source == WeaponSource.MainHand)
+    } else if kind == "spinning" {
+        let now = try AttackWeapon.read(ctx, try ctx.player_entity(player))
+        assert(now.source == WeaponSource.Spin and now.item!.item_id() == "minecraft:trident")
+        let Tag.Int(wear) = try now.item!.component(ctx, "damage") else fail Text.plain("missing wear")
+        assert(wear == 249)
+    } else if kind == "unarmed" {
+        let now = try AttackWeapon.read(ctx, try ctx.player_entity(player))
+        assert(now.source == WeaponSource.Spin and now.item == none)
+    } else if kind == "switched" {
+        let now = try AttackWeapon.read(ctx, try ctx.player_entity(player))
+        assert(now.source == WeaponSource.MainHand and now.item!.item_id() == "minecraft:stick")
+    } else if kind == "bare" {
+        let now = try AttackWeapon.read(ctx, try ctx.player_entity(player))
+        assert(now.source == WeaponSource.MainHand and now.item == none)
     } else if kind == "denied" {
         let err(e) = ctx.player_spin_attack(player, 20, 4.0f32, []) else fail Text.plain("accepted a spin")
         assert(e.code == STATUS_DENIED)
@@ -168,6 +268,8 @@ fn trial(rig: mut Rig, alex: usize, kind: str, hit: bool) {
         rig.send(alex, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
     }
     rig.tick_n(2)
+    if kind == "copy" { run(mut rig, alex, "spinning") }
+    if kind == "empty" { run(mut rig, alex, "unarmed") }
     move(mut rig, alex, 2.0)
     rig.tick()
     let after = health(mut rig)
@@ -180,6 +282,31 @@ fn trial(rig: mut Rig, alex: usize, kind: str, hit: bool) {
     rig.tick_n(22)
 }
 
+// The off hand only wins during the stab. Read it from inside the hit.
+fn offhand(rig: mut Rig, alex: usize) {
+    rig.console("tp Alex 4.5 -60 3.5 -90 0")
+    rig.accept_pending(alex)
+    rig.tick_n(3)
+    let reach = "\{min_reach:0f,max_reach:5f,mob_factor:1f\}"
+    let kinetic = "\{damage_conditions:\{max_duration_ticks:400\},knockback_conditions:\{max_duration_ticks:400\},damage_multiplier:0f\}"
+    rig.console("item replace entity Alex weapon.mainhand with minecraft:stick")
+    rig.console("item replace entity Alex weapon.offhand with minecraft:wooden_spear[minecraft:kinetic_weapon={kinetic},minecraft:attack_range={reach}]")
+    rig.console("summon pig 6.5 -59 3.5 \{NoAI:1b,NoGravity:1b,Silent:1b\}")
+    rig.tick_n(2)
+    rig.send(alex, packet(ServerboundUseItem { hand: 1, sequence: 1, y_rot: -90.0f32, x_rot: 0.0f32 }, State.Play))
+    for _ in 0..40 {
+        rig.tick()
+        let driver = mut rig.server.driver.value else panic("missing plugin driver")
+        for notice in driver.host.take_notices() {
+            if let Notice.Faulted(f) = notice { panic("{f.handler}: {f.message}") }
+            if let Notice.Log(_, _, text) = notice {
+                if text == "offhand spear" { return }
+            }
+        }
+    }
+    panic("the offhand spear never hit")
+}
+
 fn scene(rig: mut Rig) {
     rig.console("gamerule spawn_mobs false")
     let alex = rig.join("Alex")
@@ -190,9 +317,13 @@ fn scene(rig: mut Rig) {
     trial(mut rig, alex, "check", false)
     trial(mut rig, alex, "short", false)
     trial(mut rig, alex, "copy", true)
+    run(mut rig, alex, "switched")
     trial(mut rig, alex, "empty", true)
     trial(mut rig, alex, "long", true)
     ended(mut rig, alex)
+    rig.console("clear Alex")
+    run(mut rig, alex, "bare")
+    offhand(mut rig, alex)
 }
 
 pub fn main() {
@@ -214,6 +345,8 @@ pub fn main() {
         assert(report.same() and report.compared > 0, report.to_string())
         return
     }
+    weapon_scope(SCOPE_REGION)
+    weapon_scope(SCOPE_SERVER)
     scope_check(SCOPE_REGION, true, false)
     scope_check(SCOPE_SERVER, true, true)
     scope_check(SCOPE_SERVER, false, false)
@@ -225,7 +358,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "spin", String(CODE), "\"commands\", \"world_write\"", runtime == "wasm", "1.85"))
+            assert(build_plugin(dir.copy(), "spin", String(CODE), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.148"))
         }
         if published(dir.copy(), publish, runtime) { continue }
         run_child_on("plugin_spin_attack", "CALCITE_SPIN_RECORD", dir.copy(), 1, true)

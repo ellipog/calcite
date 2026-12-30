@@ -48,7 +48,7 @@ Resultat: `bytes`. Föremålsstacken som NBT, tom för en tom plats.
 
 ## inventory_set
 
-Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_grant_items` eller `player_item_transaction` i samma anrop. Ger också `conflict` för spelarens inventarium i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` och `player_advancement_awarded`, även i tjänster och anpassade händelser som de anropar.
+Lägger en föremålsstack på en plats. Returnerar `denied` för en skrivskyddad ögonblicksbild, som den i `inventory_click`, och `conflict` för en spelares inventarium efter `player_drop_slot`, `player_drop_stack`, `player_grant_items` eller `player_item_transaction` i samma anrop. Ger också `conflict` för spelarens inventarium i `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` och `player_advancement_awarded`, även i tjänster och anpassade händelser som de anropar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -393,3 +393,124 @@ int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t of
 | `hero` | `i32` | Förstärkare för Byns hjälte från 0 till 255 eller -1 utan effekt. Ange -1 för sparat pris. |
 
 Resultat: `i32`. Antal föremål för den första kostnaden från 1 till stapelgränsen.
+
+## enchantment_conflicts
+
+Om förtrollningarna är likadana eller om den ena utesluter den andra. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Den första förtrollningen. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Den andra förtrollningen. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## enchantment_supports
+
+Om förtrollningen kan användas på den här föremålstypen enligt nuvarande regler. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Förtrollningen. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Föremålstypen. |
+| `primary` | `bool` | Kräv också att föremålet är ett av de primära vid nivåbaserat urval. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## item_enchantment_preview
+
+Väljer förtrollningar utan att lägga till dem på föremålet eller använda spelarens frö. Bortser från befintliga nivåer. Returnerar `wrong_phase` under inläsning och `not_found` om taggen saknas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | En icke-tom föremålsstapel som NBT med eventuella ändringar i `enchantable`. |
+| `cost` | `i32` | Kostnaden i nivåer före slumpmässig justering, från 1 till 238609311. |
+| `seed` | `i64` | Fröet till en ny slumptalsgenerator av den äldre typen. |
+| `tag` | `str` | En förtrollningstagg utan `#` eller en tom sträng för alla förtrollningar. |
+
+Resultat: `bytes`. En NBT-lista i den ordning förtrollningarna valdes. Varje sammansättning innehåller strängen `id` och fältet `level` av typen Int. Listan är tom om ingen förtrollning uppfyller kraven.
+
+## item_defaults
+
+Föremålstypens registrerade standardvärden innan stacken ersätter eller tar bort värden. Returnerar `wrong_phase` i `on_load`, även när pluginen läses in på nytt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Föremålstypen. |
+
+Resultat: `bytes`. En binär NBT-tagg av typen compound med fullständiga komponent-ID:n som nycklar.
+
+## player_drop_slot
+
+Köar ett kast från kommandosändarens inventarium. En tom plats ger `not_found`. Ett andra kast, en tilldelning, en föremålstransaktion eller en skrivning till avsändarens inventarium i samma anrop ger `conflict` oavsett ordning. Ger `denied` för alla utom kommandosändaren och för ett bundet föremål, `wrong_phase` när kommandot körs inuti ett annat kast eller en inventarieändring, `stale_handle` för en spelare som är på väg ut och `budget_exceeded` för en stapel som är för stor för anropet. Även om kommandot lyckas måste både `item_drop` och `entity_spawn` tillåta kastet. Det nekas med `changed` om avsändaren har flyttat sig, bytt värld, spelläge eller vald plats, eller öppnat eller stängt en meny sedan anropet, även när kommandot självt gjorde det. Se `player_drop_result`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som kör det här kommandot. |
+| `request` | `i64` | Ett positivt tal som pluginen väljer för att koppla begäran till resultatet. Att återanvända talet hindrar inte ett nytt kast. |
+| `slot` | `u32` | En plats i inventariet från 0 till 40, inklusive platserna för rustning och den andra handen. |
+| `amount` | `i32` | Antalet som ska tas ut. Ange minst ett. Högst så många som finns tillgängliga tas ut. Antalet påverkas inte av ändringar i föremålet som ska kastas. |
+| `scatter` | `bool` | Med true kastas föremålet i en slumpmässig riktning. Med false kastas det åt det håll spelaren tittar. |
+
+Returnerar 0 vid framgång.
+
+## player_drop_stack
+
+Köar ett kast där kommandosändaren kastar en ny stapel utan att något tas ur inventariet. Delar gräns och kontroller med `player_drop_slot`. Ett lyckat anrop lägger bara begäran i kö.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren som kör det här kommandot. |
+| `request` | `i64` | Ett positivt tal som pluginen väljer för att koppla begäran till resultatet. Att återanvända talet hindrar inte ett nytt kast. |
+| `stack` | `bytes` | En namnlös sammansatt tagg för ett föremål på högst 262144 byte. Antalet måste rymmas inom stapelns gräns. |
+| `scatter` | `bool` | Med true kastas föremålet i en slumpmässig riktning. Med false kastas det åt det håll spelaren tittar. |
+
+Returnerar 0 vid framgång.

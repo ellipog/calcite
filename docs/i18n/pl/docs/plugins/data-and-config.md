@@ -199,7 +199,59 @@ fn store_group(settings: mut Section, name: String, values: Section) -> String !
 }
 ```
 
+`SectionPath` działa też bezpośrednio na twoich ustawieniach. `section(settings, path)` znajduje sekcję poniżej, a gdy jej nie ma, zwraca `none`. `create` tworzy sekcję z kopią wartości innej albo pustą, gdy podasz `Section.new()`. `set` i `remove` zmieniają w niej ustawienie, a `at` zwraca pełną ścieżkę ustawienia dla pozostałych metod `settings`, np. `get_int`, `set_typed` lub `add_default`. Sekcja nadrzędna i wszystkie inne ścieżki od razu widzą zmianę. Każde z tych wywołań zgłasza błąd, jeśli ścieżka nie prowadzi już do sekcji. Gdy `create` zastąpi sekcję, starsze ścieżki prowadzą do nowej.
+
+```calx
+import calcite.configuration.{SavedLocation, Section, SectionPath, quote}
+import std.toml.{Toml}
+
+fn add_arena(settings: mut Section, name: String, exit: SavedLocation) -> SectionPath ! String {
+    let arena = try SectionPath.root().create(mut settings, "arenas.{quote(name)}", try Section.parse("players = 8"))
+    try arena.set(mut settings, "open", Toml.Bool(true))
+    let key = try arena.at(settings, "exit")
+    try settings.set_typed(key, exit)
+    return arena
+}
+```
+
+W ścieżkach z innym separatorem, np. `groups/north.east` z polecenia, `SectionPath.split(text, '/')` bierze każdą nazwę tak, jak jest zapisana. `join('/')` łączy je z powrotem i zgłasza błąd, jeśli nazwa zawiera `/`.
+
 `get_bools` odczytuje tablicę wartości logicznych, a `get_numbers` tablicę liczb całkowitych lub zmiennoprzecinkowych. Jedna wartość niewłaściwego typu przerywa odczyt. `fill_defaults` uzupełnia brakujące wartości domyślne również wewnątrz tabel. Istniejące tablice pozostają bez zmian. Aby nałożyć kilka warstw, wywołaj `set_defaults` z wartościami, które mają pierwszeństwo, a potem `fill_defaults` z następnymi. `get_defaults()` zwraca osobną kopię wartości domyślnych, również tych przesłoniętych przez bieżące ustawienia.
+
+Jedna błędna wartość nie musi przekreślać pozostałych. Ustaw wartości domyślne, a potem wywołaj `drop_mistyped()`. Funkcja usuwa każde ustawienie, którego typ różni się od typu wartości domyślnej, dzięki czemu obowiązuje wartość domyślna, i zwraca komunikat o każdym z nich. Liczba całkowita pasuje tam, gdzie wartość domyślna jest zmiennoprzecinkowa, a tablica musi zawierać elementy tego samego typu co tablica domyślna. `set_vector` i `set_location` zapisują liczby zmiennoprzecinkowe, więc podawaj ich wartości domyślne z kropką dziesiętną, na przykład `y = 64.0`. [Ustawienia z typem](#typed-settings) nie są sprawdzane. Ustawienia bez wartości domyślnej pozostają, a plik się nie zmienia. Wartość może mieć właściwy typ, a mimo to powodować błąd, na przykład liczba spoza zakresu. Usuń ją wtedy przez `remove` i odczytaj ustawienie ponownie, aby otrzymać wartość domyślną.
+
+```calx
+import calcite.{AbiError, LOG_LEVEL_WARN, RegionCtx}
+import calcite.configuration.{Section}
+
+fn checked_settings(ctx: RegionCtx, defaults: Section) -> Section ! AbiError {
+    var settings = try Section.read(ctx)
+    settings.set_defaults(defaults)
+    for problem in settings.drop_mistyped() {
+        try ctx.log(LOG_LEVEL_WARN, "config.toml: {problem}")
+    }
+    return settings
+}
+```
+
+Dla tablicy mieszanej `array(path)` wybiera całą tablicę z pliku, nawet gdy jest pusta. Jeśli brakuje klucza lub wartość ma inny typ, wybiera tablicę domyślną albo zwraca `none`, gdy takiej tablicy nie ma. `array_or(path, fallback)` używa podanej listy zamiast wartości domyślnych z konfiguracji. Pominięcie listy oznacza `[]`. `is_array(path)` sprawdza wartości domyślne tylko wtedy, gdy w pliku nie ma klucza. Nieprawidłowe ścieżki i ścieżki przechodzące przez skalar nadal powodują błąd.
+
+Ten przykład zachowuje rozmiary fal od 1 do 64. Dla `waves.sizes = [4, "8", false, 0, 4]` zwraca `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+Metody `ConfigArray` pomijają niepasujące elementy, zachowują kolejność i powtórzenia oraz nie sięgają ponownie po wartości domyślne. `strings()` przyjmuje napisy, liczby i wartości logiczne. `bools()` przyjmuje wartości logiczne i dokładnie takie napisy jak `"true"` i `"false"`. `sections()` wybiera tylko tabele.
+
+`i8s()`, `i16s()`, `i32s()` i `i64s()` sprawdzają zakres liczb dziesiętnych zapisanych jako tekst, także z cyframi z podstawowej płaszczyzny wielojęzycznej Unicode (BMP). Przy zwężaniu liczby całkowitej pozostają najmłodsze bity. W `i8s()` liczba 128 daje −128, a napis `"128"` jest pomijany. Liczby zmiennoprzecinkowe są obcinane w kierunku zera i ograniczane do granic zakresu. NaN daje zero. Dla 8 i 16 bitów najpierw następuje zamiana liczby zmiennoprzecinkowej na `i32`, a potem wybór najmłodszych bitów. `f32s()` i `f64s()` przyjmują tekst liczbowy, NaN i nieskończoności. W razie potrzeby sprawdź, czy wartości są skończone.
+
+`utf16_units()` przyjmuje napisy zawierające dokładnie jedną jednostkę kodową UTF-16 i 16 najmłodszych bitów liczb po konwersji na `i32`. Wyniki mają typ `u16`. Zmień niezależną listę `items` i zapisz ją z powrotem w migawce za pomocą `settings.set(path, Toml.Array(values.items))`.
 
 Użyj `get_rgb`, aby odczytać 24-bitowy kolor jako liczbę całkowitą. W tabeli z polami `x`, `y` i `z` funkcja `get_block_pos` wymaga 32-bitowych liczb całkowitych ze znakiem, a `get_vector` przyjmuje liczby skończone. Funkcja `get_location` wymaga też nazwy świata w polu `world`. Kąty `yaw` i `pitch` są w stopniach i domyślnie wynoszą zero. Wartości domyślne mogą uzupełniać poszczególne pola. Brak ustawienia daje `none`. Niepełne ustawienie lub zły typ powoduje błąd.
 
@@ -227,6 +279,8 @@ fn destination(settings: Section, name: String) -> NamedLocation? ! String {
 }
 ```
 
+`get_argb` odczytuje kolor z kryciem na początku, więc `0x80ff0000` to półprzezroczysta czerwień. `get_uuid` odczytuje UUID z łącznikami lub bez nich. `get_timestamp` odczytuje datę i godzinę z przesunięciem względem UTC, np. `2027-01-05T18:00:00Z`, i tak jak `now_millis` w `calcite.kit` zwraca liczbę milisekund od 1970 roku. Brak przesunięcia powoduje błąd. Do zapisu służą `set_argb`, `set_uuid` i `set_timestamp`.
+
 Gdy rejestry przedmiotów są dostępne, `settings.get_item(ctx, "reward")` odczytuje cały stos z jednego ciągu SNBT. Przed zmianą migawki `settings.set_item(ctx, "reward", item)` sprawdza, czy zapisanie i ponowne odczytanie stosu zachowuje jego zawartość. Oba wywołania używają mechanizmów sprawdzania przedmiotów hosta i ograniczają tekst SNBT do 2 MiB. Nie zmieniają ekwipunku.
 
 Jeśli brak ustawienia przedmiotu, odczyt zwraca `none`. Błędy typu `String` wskazują ścieżkę i przyczynę niepowodzenia podczas analizy lub weryfikacji. Limit 64 poziomów zagnieżdżenia kontenerów dotyczy całego stosu, w tym korzenia i komponentów.
@@ -239,6 +293,113 @@ fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: 
     var item = try settings.get_item(ctx, path) else return
     item.set_amount(count)
     try settings.set_item(ctx, path, item)
+}
+```
+
+`get_text` odczytuje komponent tekstowy z jednego ciągu SNBT, zapisanego tak jak dla `/tellraw`. `set_text` zapisuje komponent w całości, razem z akcjami po kliknięciu i najechaniu kursorem. W obu przypadkach host sprawdza, czy to komponent, a limity są takie same jak dla stosu. Wynikiem jest NBT dla wywołań takich jak `player_send`. Zwykły tekst wymaga własnych cudzysłowów, co pokazuje `goodbye`. W przypadku [tekstu ze znacznikami](calling-the-host.md#ids-and-text), np. `<gold>Hello`, odczytaj napis i przekaż go do `Text.parse`.
+
+```toml
+welcome = '{text:"Welcome back",color:"gold",hover_event:{action:"show_text",value:"Type /help"}}'
+goodbye = '"See you soon"'
+starter = ['{id:"minecraft:bread",count:16}', '{id:"minecraft:stone_pickaxe"}']
+```
+
+`get_items` i `get_texts` odczytują tablicę takich ciągów, a `set_items` i `set_texts` ją zapisują. Jeden błędny element przerywa całe wywołanie. Błąd wskazuje ten element, np. `starter[1]` oznacza drugi. `sections(path)` zwraca każdą tabelę z tablicy tabel jako sekcję, a `set_sections` zapisuje je z powrotem bez wartości domyślnych.
+
+`copy_to(mut target, replace)` kopiuje wartości sekcji do innej, tabela po tabeli. Przy `false` sekcja docelowa zachowuje swoje wartości, a przy `true` pierwszeństwo mają kopiowane. Ustawienie z typem jest zawsze zachowywane lub zastępowane w całości. Wartości domyślne nie są kopiowane. Aby ustawić je jawnie, skopiuj sekcję zwróconą przez `get_defaults()`.
+
+Dla zapisanego rekordu lub wiadomości `snapshot()` zwraca `SectionSnapshot` z ustawionymi wartościami. Zgłasza błąd, jeśli jakaś wartość nie zachowałaby się w TOML, np. 30 lutego, a rekord pozostaje bez zmian. `section()` zwraca te wartości do odczytu i edycji, bez wartości domyślnych. W tym przykładzie własne wybory gracza mają pierwszeństwo przed ustawieniami z pliku.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.attrs.{Owner, save}
+import calcite.configuration.{Section, SectionSnapshot}
+
+@save(per: Owner.Player)
+pub struct Preferences {
+    pub chosen: SectionSnapshot = SectionSnapshot {}
+}
+
+fn preferences(ctx: RegionCtx, player: Player) -> Section ! AbiError {
+    let saved = try Preferences.of(ctx, player)
+    var settings = saved.chosen.section()
+    settings.set_defaults(try Section.read(ctx))
+    return settings
+}
+
+fn choose(ctx: RegionCtx, player: Player, settings: Section) ! AbiError {
+    let ok(chosen) = settings.snapshot() else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    try Preferences { chosen: chosen }.put(ctx, player)
+}
+```
+
+## Ustawienia z typem {#typed-settings}
+
+Gdy jedno ustawienie może zawierać różne rzeczy, zapisz razem z nim typ. `set_typed` zapisuje tabelę z nazwą typu, a `typed` odczytuje wartość tylko jako ten typ. Jeśli w pliku jest inny typ albo nie ma nic, otrzymasz wartość domyślną, o ile ma właściwy typ, a w przeciwnym razie `none`. `typed_or(path, fallback)` używa podanej wartości zamiast domyślnej z konfiguracji. Wartość jest zawsze brana w całości, więc wartości domyślne nie uzupełniają pojedynczych pól. Robi to natomiast `write_defaults`, które dodaje każdy klucz brakujący w pliku. Właściwy `type` z nieprawidłowym polem powoduje błąd.
+
+| Typ | `type` w pliku | Pola |
+| --- | --- | --- |
+| `SavedLocation` | `location` | `x`, `y` i `z`, a w razie potrzeby `world`, `yaw` i `pitch` |
+| `Direction` | `direction` | `yaw` i `pitch` |
+| `Vec3` | `vector` | `x`, `y` i `z` |
+| `Color` | `color` | `argb` |
+| `PlayerRef` | `player` | `uuid` |
+| `SavedItem` | `item` | `snbt` |
+
+```toml
+[arena.exit]
+type = "location"
+world = ""
+x = 0.5
+y = 64
+z = -8.5
+yaw = 90
+
+[arena.owner]
+type = "player"
+uuid = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+```
+
+`capture(ctx, value)` tworzy `SavedLocation`, `PlayerRef` lub `SavedItem`, a `resolve(ctx)` odnajduje oryginał: wczytany świat, gracza, którego serwer już widział, albo przedmiot z rejestrów. Jeśli go nie ma, `resolve` zgłasza błąd. `Direction.toward(vector)` i `vector()` zamieniają wektory na kierunki i odwrotnie. Puste pole `world` oznacza brak świata, więc położenie powyżej otrzymuje świat 0. Zostaw ten wiersz, bo `write_defaults` uzupełnia brakujące pole `world` z wartości domyślnej. Przykład umieszcza położenie w świecie areny.
+
+```calx
+import calcite.{AbiError, Location, RegionCtx, STATUS_BAD_ARGUMENT}
+import calcite.configuration.{SavedLocation, Section}
+
+fn arena_exit(ctx: RegionCtx, settings: Section, arena: Location) -> Location ! AbiError {
+    let ok(saved) = settings.typed<SavedLocation>("arena.exit") else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let place = saved else return arena
+    var at = try place.resolve(ctx)
+    if at.world == 0 { at.world = arena.world }
+    return at
+}
+```
+
+Dla własnego typu zaimplementuj `Setting` z nazwą zaczynającą się od identyfikatora wtyczki. Konwersję pisze `@toml` z `std.toml`. `set_typed` ponownie odczytuje tabelę i zgłasza błąd, jeśli coś zostało utracone.
+
+```calx
+import calcite.configuration.{Setting}
+import std.toml.{Toml, toml}
+
+@toml
+pub struct Kit {
+    pub cooldown: i64 = 300
+    pub items: List<String> = []
+}
+
+impl Setting for Kit {
+    const TYPE = "kits:kit"
+
+    fn to_setting(self) -> Toml ! String {
+        return self.to_toml()
+    }
+
+    fn from_setting(value: Toml, path: String) -> Kit ! String {
+        return match Kit.from_toml_at(value, path) {
+            ok(kit) => kit,
+            err(e) => fail e.message,
+        }
+    }
 }
 ```
 

@@ -47,6 +47,80 @@ Vanliga regionhändelser, uppgifter som följer en spelare och regionkommandon k
 
 Den misslyckas med `stale_handle` för en entitet den inte hittar, och `out_of_region` för en i en annan region.
 
+## Åtkomst till chunkar och sökning efter entiteter {#chunk-access-and-entity-queries}
+
+Från API 1.154 kontrollerar `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` alla chunkar mellan de två hörnen, inklusive båda hörnen. Omvända gränser, fler än 1024 chunkar eller en chunk utanför intervallet för blockkoordinater av typen `i32` ger `bad_argument`. Ett inaktuellt världshandtag ger `stale_handle`.
+
+En region ger bara sant om den äger alla chunkar. Chunkar som lånats ut för det här anropet räknas också. För ett giltigt område ger serverkontexten med `whole_world` sant. Global kontext och livekontext ger falskt. Resultatet visar ingen ägare och garanterar varken att chunkarna är inlästa, att du får skriva eller att du har åtkomst vid nästa anrop.
+
+I `calcite.regions` kontrollerar `owns_chunk`, `owns_block` och `owns_location` en kvadrat med en radie på 0 till 15 chunkar. Standardvärdet är 0. `owns_entity` ger falskt vid `out_of_region` och skickar andra fel vidare.
+
+`ctx.entities_in_box_filtered(world, box, filter)` tar en `BlockBox` och ett `Filter` som tillägget registrerade när det senast lästes in. Positionstestet, ögonblicksbilden och ordningen är desamma som för `entities_in_box`. Filtret ger ingen utökad åtkomst.
+
+SDK-funktionerna `entities` och `nearest` tar ett valfritt filter. De testar exakta positioner i en `Aabb` där de nedre gränserna ingår och de övre är uteslutna. `nearest` tar en punkt av typen `Vec3` och väljer den första träffen vid lika avstånd. Använd positiv längd längs varje axel och en punkt med ändliga koordinater.
+
+`count_in_block` ger `none` utanför regionen och `some(0)` för ett åtkomligt block utan träffar.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
+## Vapen vid attacker {#attack-weapons}
+
+Använd `AttackWeapon.read(ctx, entity)` i en region eller med `whole_world`. För en spelare skickar du in resultatet från `ctx.player_entity(player)`. I en live-instans använder du `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). Anropet läser den aktuella stapeln. Köade ändringar träder i kraft när de har bekräftats.
+
+Fältet `source` är av typen `WeaponSource`. För spelare prioriteras handen som utför en stöt, sedan en pågående snurrattack och sist huvudhanden. En snurrattack kan vara obeväpnad även när spelaren håller ett föremål. Varelser och rustningsställ använder huvudhanden. Det valfria fältet `item` är en fristående `ItemEdit`. Redigering av kopian påverkar inte entiteten.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+Vanliga pilar och spektralpilar sparar vapnet separat från föremålet som kan plockas upp. `saved_launcher()` känner igen båge och armborst på sparat ID och bevarar andra ID:n som `SavedLauncher.Other(id)`. Ett kommando kan ange stapeln och träffar kan slita ut vapnet. Enbart ID:t visar inte hur pilen avfyrades. Treuddar, snöbollar och isklot använder sin egen stapel. SDK:t bevarar en okänd källa som `WeaponSource.Other(name)`. Fyrverkeriraketer saknar vapenplats.
+
+## Föremål som används {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` läser föremålet som en spelare, levande varelse eller ett rustningsställ använde vid den senaste uppdateringen. `ActiveUse.player(ctx, player)` hämtar entiteten med `player_entity`. Båda använder `entity_active_item` i `RegionCtx` eller `ServerCtx`. Återanropet måste ha tillgång till den lokala entiteten. Ingen extra behörighet behövs. I `LiveCtx` använder `ActiveUse.live(ctx, entity)` anropet `live_entity_active_item` med behörigheten `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+Avläsningen ändrar ingenting och bortser från väntande ändringar av inventarieplatser. Om inget föremål används eller det saknas en användbar stack är den namnlösa NBT-taggen av typen Compound tom och resultatet blir `none`. Annars är `hand` en Int (`HAND_MAIN` = 0 eller `HAND_OFF` = 1) och `item` en Compound som läses som en separat `ItemEdit`. Använd `item_id()` och `amount()` på stacken.
+
+`duration`, `remaining` och det valfria fältet `block_delay` är värden av typen Int som anger antal tick med tecken. Bara `remaining` kan vara negativt. `elapsed()` drar av `remaining` från `duration` i `i64`. Bara spelare kan ha en fördröjning före blockering. Beräkningen tar hänsyn till standardvärden, åsidosättningar och borttagningar. `blocking()` ger true om fördröjningen finns och har löpt ut. Det förutsäger varken träff eller skada. För spelare är `duration` den tid som användningen började med. För mobbar räknas den ut från stapeln de använder nu.
+
+Avläsningen misslyckas om handtaget är inaktuellt, entiteten inte är levande, bindningen saknas, regionen är fel eller svaret överstiger 1 MiB. I `entity_land` och `mob_item_damage` kan händelsens egen mob inte läsas och ger `wrong_phase`.
+
+## Styrning av entiteter {#actor-controls}
+
+I en `LiveCtx` använder `ActorControls.read(ctx, entity)` från `calcite.actor_controls` anropet `live_actor_controls` med behörigheten `live`. Du får alltid `horizontal_collision` och `vertical_collision`. Om det saknas uppgifter om terrängen eller blocken är `climbing` lika med `none`. Anropet begär aldrig chunkar.
+
+För spelare är `source` en `ControlSource.Player` med den senaste tangentstatusen i `PlayerKeys`. Bitarna i `input_flags` motsvarar `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) och `sprint()` (64). Vänster ger ett positivt värde på `sideways_axis()` och framåt på `forward_axis()`. Motsatta riktningar tar ut varandra. Anropet uppskattar varken spelarens vridvinkel eller styrsignal uppåt.
+
+För mobbar och rustningsställ innehåller `ControlSource.Mob` en `MobControls` med `body_yaw`, `sideways`, `upward`, `forward` och `jumping`. Anropet mäter ingen förflyttning och förutser ingen rörelse. Det misslyckas om handtaget är inaktuellt, entiteten är en fjärrentitet eller inte är levande, eller svaret överstiger 1024 byte.
+
 ## Tappade föremål {#dropped-items}
 
 Använd `calcite.dropped_items` för ett `minecraft:item` i en region eller med `whole_world`. De två valfria UUID:na har olika roller. `owner` gör att bara en viss spelare kan plocka upp föremålet. `thrower` anger vem som kastade det. `ready_for` kontrollerar bara ägaren och väntetiden. Stapelns bindning, skydd, händelser och plats i förrådet spelar också roll. Trattar bryr sig varken om ägaren eller väntetiden, och mobbar bryr sig inte om ägaren.
@@ -68,6 +142,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 `health` sätter det tappade föremålets återstående hälsa till mellan 1 och 32767. Stapelns hållbarhet ändras inte.
 
 `age` kan vara mellan -32768 och 32767. Föremålet försvinner efter 6000 tick. `FROZEN_AGE` stoppar åldrandet. `pickup_delay` kan vara mellan 0 och 32767 tick. Vissa mobbar kontrollerar också väntetiden. `NEVER_PICKUP` stoppar nedräkningen. Båda specialvärdena hindrar sammanslagning. Sätt motsvarande fält till 0 för att starta om livslängden eller avsluta väntetiden. En liveinstans kan ändra tiderna direkt med `live_set_age` och `live_set_pickup_delay`.
+
+Använd `DropEdit.spawn` för en exakt position med `Vec3` eller `DropEdit.scatter` för en slumpvis vald punkt i blocket som `BlockPos` anger. Det senare anropet hämtar tre värden från pluginens slumptalsström med `random_float`, väljer en punkt i den mittersta halvan av varje axel och sänker Y med 0.125 block, halva föremålets höjd.
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+Ange `owner` och `thrower` vid behov. Du kan inte använda `clear_owner` eller `clear_thrower` när föremålet skapas. Som standard kan det plockas upp efter 10 tick.
+
+Båda anropen kräver `world_write`. Innan ett ID reserveras kontrollerar `world_drop_item` att stapeln kan sparas och att varken den eller innehållet är bundet. Reglerna för skydd och avbrott i `entity_spawn` gäller fortfarande, så handtaget du får tillbaka är preliminärt. Inga föremål dras från någon spelare och inget kvitto utfärdas. Varken `item_drop` eller `player_drop_result` utlöses.
 
 ## Moln med områdeseffekt {#area-effect-clouds}
 
@@ -113,6 +205,62 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 Varje `Reputation` innehåller de ursprungliga poängen. `weighted()` viktar `major_negative` med −5, `minor_negative` med −1, `minor_positive` med 1, `major_positive` med 5 och `trading` med 1. Summan har typen `i64`. Priserna påverkas även av erbjudandet och andra effekter.
 
+## Omvandling av varelser {#mob-conversions}
+
+Använd `calcite.conversions` i en native plugin med `live`. Målet måste vara en levande, lokal varelse från grundspelet i en helt inläst chunk. `live_conversion_state` läser en typ av omvandling utan att flytta räknaren eller dra slumptal. `live_conversion_edit` tillämpar ändringen direkt och returnerar `true` bara om något ändrades. Skydd kan hindra ändringen. Ett upptaget mål ger `conflict`. När servern behandlar entiteter på flera trådar är alla mål upptagna under `LIVE_CALL_ENTITY_TICK`. Använd då `LIVE_CALL_TICK_END`.
+
+Exemplet begränsar tiden som återstår för att bota en bybo till 100 tick och behåller spelarens UUID.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+Vid inaktiv nedräkning och zombifiering är `remaining` lika med `none`. Ange bara noll eller fler tick i SDK-anropen. När nedräkningen är på noll försöker spelet genomföra omvandlingen vid nästa tick som uppfyller villkoren. De vanliga reglerna för att skapa varelser gäller fortfarande.
+
+`water` kontrollerar om `zombie`, `husk` eller `frostbite` har ögonen under vatten. `powder_snow` kontrollerar om `skeleton`, `zombie`, `husk` eller `drowned` befinner sig i pudersnö utan utrustning som hindrar frysning. Ange `none` för att stoppa nedräkningen och nollställa exponeringen. När AI är avstängd pausas båda. När exponeringen upphör nollställs förloppet vid nästa AI-tick. Det gäller också en omvandling som du startar på en mob som inte är exponerad.
+
+`cure` börjar bota en `zombie_villager` eller justerar tiden som återstår. Botandet fortsätter även med avstängd AI. Bara starten tar bort Svaghet och ger Styrka. Använd `quiet` för att stänga av startljudet. Styrka har en egen varaktighet. Om varelsen läses in igen under kuren får den starteffekterna på nytt och Styrka kan vara längre.
+
+`credit` ändrar vilken spelare som får äran för ett pågående botande. För både `cure` och `credit` tar `none` bort kopplingen till spelaren. Ett UUID med bara nollor räknas som angivet. `retime_cure` behåller spelaren eller börjar bota utan att ange någon. `stop_cure` avbryter botandet och tar också bort kopplingen.
+
+För `piglin`, `piglin_brute` och `hoglin` kan `zombification` ange hur många tick som gått (0 till 300), immunitet eller båda. `running` beror på biomen vid varelsens fötter, AI och immunitet. Vid 300 utlöses omvandlingen vid nästa tick som uppfyller villkoren. En säker biom eller immunitet nollställer räknaren vid nästa AI-tick.
+
+## Tidtagare för varelser {#mob-timers}
+
+`calcite.mob_timers` följer samma regler för `live`-åtkomst och skydd som omvandlingar. Alla valda fält uppdateras direkt i en enda ändring. Anropet returnerar bara `true` om något ändras. Exemplet släcker en stubin som tänts för hand och nollställer tiden som gått.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+Om du bara stänger av `ignited` börjar creepern krympa. AI kan få den att svälla igen. Stubinen brinner även med AI avstängd. Explosionen utlöses vid ett vanligt tick. `elapsed` får inte överstiga det nya värdet på `duration` (1 till 32767 tick). Varken förloppet eller riktningen sparas. Klienterna får inte veta förloppet eller längden, så svällningen de visar kan skilja sig från en ändrad stubin. En laddning fördubblar grundradien (0 till 64).
+
+Ange `none` i `MobTimer.limit_vex` för att ta bort livstidsgränsen. `age_endermite` anger hur många tick en endermite har levt. Bara beständighet pausar räknaren. Vid 2400 tas varelsen bort vid nästa tick även om den är beständig eller har AI avstängd. I `cooldown_allay` hindrar -1 kopiering och 0 tillåter det. `reset_allay` ställer in väntetiden på 6000 tick.
+
+Använd `BeeTimers.read` och `BeeEdit` för bin. Om du sätter `nectar` till `true` nollställs `without_nectar`. Värdet får inte vara positivt om biet har nektar. När du nollställer `anger_ticks` upphör ilskan, och ett bi med AI släpper sitt mål vid nästa tick. AI kan göra biet argt igen. `since_sting` sparas inte. Med AI avstängd pausas räknarna för tid sedan sticket och tid utan nektar. Väntetiden vid kupan fortsätter att minska. Om ilskan varar mer än noll tick måste även sluttiden i spelet vara positiv och få plats i en `i64`.
+
+| SDK-typ | Läs | Ändra |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
 ## Anrop {#calls}
 
 Varje anrop som tar en entitet kan också misslyckas med `stale_handle` för en som är borta och `bad_handle` för ett handtag som inte är en entitets. Anropen som ändrar något kräver `world_write`, och en entitet som ett anrop spawnar kan ändras senare i samma anrop.
@@ -120,6 +268,7 @@ Varje anrop som tar en entitet kan också misslyckas med `stale_handle` för en 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Läser entiteten, som ovan. | `stale_handle`, `out_of_region`. |
+| `entity_weapon(entity)` | Läser aktuell källa och valfri stapel. | `out_of_region`, `bad_argument` för andra typer, `unsupported` eller `wrong_phase` när anropet saknar åtkomst till vyn, `budget_exceeded` över 1 MiB. Anropet ger `conflict` om en annan tråd har hand om entiteten. |
 | `entities_in_box(world, box)` | Spelare i anslutningsordning, sedan icke-spelare i ordning efter entitets-id. | `out_of_region` där någon av lådans chunkar ligger utanför regionen. `bad_argument` för en låda som är vänd åt fel håll eller över 1024 chunkar. `stale_handle` för en värld som inte är inläst. |
 | `entity_filter(spec)` | Filtret för det som `spec` ber om, ett NBT-compound med `types`, `type_tag` och `category`, alla valfria. Samma `spec` ger alltid samma filter. [`@entity_filter`](events.md#entity-filters) anropar det. | `bad_argument` för en okänd nyckel eller kategori eller ett värde av fel typ. `bad_layout` för byte som inte är ett NBT-compound. `budget_exceeded` vid fler än 64 filter i en plugin. `not_found` efter laddningen för ett filter som pluginen aldrig skapade. |
 | `entity_matches(entity, filter)` | Om en entitet, spelare eller inte, går igenom ett filter. | `bad_handle` eller `stale_handle` för ett filter som inte är pluginens. `out_of_region`. |
@@ -218,6 +367,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 Det sista argumentet till `DisplayEdit.apply` anger en ny fördröjning i tick innan interpoleringen börjar. Servern skickar den till alla som ser entiteten men sparar den inte. `teleport_duration` tar 0 till 59 tick. `Brightness` anger blockljus och himmelsljus från 0 till 15 vardera. `clear_brightness` tar bort inställningen, så att världen lyser upp entiteten igen. Redigeraren avvisar negativa mått och varaktigheter, transformationer med icke-ändliga värden och rotationskvaternioner med längden noll.
 
+`DisplayEdit.update` använder `entity_display_update` för att köa inställningar för en befintlig visningsentitet utan att läsa in innehållet igen. Det kräver `world_write`. Exemplet returnerar den tidigare startfördröjningen och ersätter transformationen med skalfaktorn 2 längs alla axlar.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+Ange minst en inställning. Utelämna `text`, `block`, `style` och `item_display`. Om du använder `matrix` anger du 16 `f32`-värden rad för rad och utelämnar `transformation`. Använd `clear_brightness` för att återgå till världens ljus och sätt `glow_color_override` till `some(-1)` för att ta bort den valda glödfärgen.
+
+`interpolation_delay` anropar `entity_display_delay` för att läsa den startfördröjning servern registrerat, i tick med tecken. Den visar inte hur mycket tid som återstår på klienten. Om du utelämnar `start_interpolation` behåller klienten starttiden. Då påverkar ändringar av `width`, `height`, `view_range`, `glow_color_override` och `teleport_duration` inte en pågående animation. Ändrar du transformationen, `billboard`, `brightness`, skugginställningarna eller `interpolation_duration` hoppar animationen. Om du vill ändra dem under animationen anger du `some(0)` som fördröjning och sätter `interpolation_duration` till antalet tick som återstår. `DisplayEdit.update` fungerar också på en visningsentitet som samma anrop har skapat, eller en som en `entity_spawn`-hanterare får veta om. Anger du en fördröjning startar interpoleringen om även om du anger noll igen. När du har angett `teleport_duration` väntar du på nästa spårningsuppdatering innan du flyttar visningsentiteten.
+
+`entity_display_update` tar en namnlös sammansatt NBT-tagg på högst 4096 byte. Använd fältnamnen från sparade data och vid behov heltalet `start_interpolation`. `interpolation_duration`, `teleport_duration` och `glow_color_override` är heltal. `billboard` är en sträng. `view_range`, `shadow_radius`, `shadow_strength`, `width` och `height` är ändliga, icke-negativa värden av typen float. För `brightness` skickar du en sammansatt tagg med heltalen `block` och `sky` eller bytevärdet `0b` för att ta bort inställningen. `transformation` tar en lista med 16 float-värden rad för rad eller en sammansatt tagg med fyra listor med float-värden. `translation` och `scale` har 3 värden var, `left_rotation` och `right_rotation` har 4 var.
+
 Använd `DisplayEdit.spawn` med `DisplayKind.Item(some(stack))` för en `ItemEdit`. Senare ändringar kan byta `item_display` och behålla stapeln. Att slå samman föremålskomponenter ersätter inte säkert hela stapeln. För en blockvisning anger du ett uppslaget `BlockData`.
 
 ## Order till mobbar {#mob-orders}
@@ -259,6 +434,43 @@ En order släpps om mobben inte tänker under sin nästa tur, som med `NoAI`, el
 
 ## Utrustning på varelser {#mob-equipment}
 
+`WornEquipment.read` läser utrustningen för en levande entitet som inte är en spelare, även rustningsställ och skyltdockor. Använd `live` i en liveinstans. Föremålen är separata kopior. `ItemEquipment.read` tar med ändringar i stapeln. Använd `ItemEquipment.defaults(ctx, id)` för ett nytt föremål. Om ingen plats anges väljer `preferred_slot()` huvudhanden. Exemplet räknar matchande modifierare, även dolda. Antalet anger inget rustningsvärde. Listan visar även modifierare som inte får effekt: en senare med samma attribut och ID ersätter en tidigare, och ett trasigt föremål ger inga.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
+Använd `ModifierEdits` för att ändra flera modifierare i en fristående `ItemEdit`. Exemplet tar bort en tidigare rustningsbonus om den finns och lägger till en rustningspoäng på platsen för fötterna. Det misslyckas om `trail:boots` redan finns för `armor`. Skriv tillbaka föremålet separat för att ändra inventariet.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+Attributet och modifierarens ID bildar ett par som identifierar en post. Namn utan namnrymd och namn som börjar med `:` använder `minecraft`. Samma ID kan förekomma på olika attribut. `insert` lägger till nya poster sist i angiven ordning. `update` kräver att paret finns och ändrar mängd, operation och utrustningsplats. Visningen och positionen i listan behålls. `ItemEdit.modifier` kan fortfarande lägga till eller uppdatera en post.
+
+`remove` tar emot par. `remove_slots` tar bort hela posten om den gäller någon av de valda platserna. `any` omfattar alla platser, `hand` båda händerna och `armor` omfattar kroppen men lämnar sadeln utanför. Övriga poster behåller sin ordning. Enskilda ändringar avvisas om det finns dubbla par, om en post som tas bort via utrustningsplats också uppdateras eller om en väntande post eller dess visning har ett okänt fält. Använd `replace` ensamt för att ange en ordnad lista, ta bort dubbletter eller rensa alla modifierare med `some([])`. Välj `Default`, `Hidden` eller `Override(Tag)` för egen text med valfri formatering.
+
+`apply` kontrollerar först hela det redigerade föremålet. Vid fel lämnas de ursprungliga ändringarna orörda. Du får true bara när den gällande listan ändras. En tom ändring, borttagning utan träff eller en likvärdig lista ger false och bevarar ärvda värden och väntande ändringar.
+
 `MobEquipment.read(ctx, mob)` ger en ögonblicksbild av varelsens sparade utrustning och grundchanserna att släppa den. Använd `RegionCtx` eller `ServerCtx` med `whole_world`. Entitetens data måste rymmas inom 1 MiB. Den här lottningen gäller inte spelare, rustningsställ eller skyltdockor. `occupied()` listar upptagna platser i spelets ordning, först händerna, sedan rustning från fötter till huvud, kroppsrustning och sadel. `item(ctx, slot)` ger en fristående kopia av föremålet eller `none`.
 
 ```calx
@@ -279,6 +491,27 @@ En grundchans på `0` hoppar över den vanliga lottningen av utrustning. Till oc
 Använd ändliga, icke-negativa värden. `set_drop_chance(slot)` återställer standardvärdet `0.085`. Den sista ändringen per plats gäller. `apply(ctx)` köar en enda sammanslagning med `world_write` som bara innehåller ändrade chanser. Läs igen i ett senare återanrop för att se resultatet. En liveinstans använder `MobEquipment.live(ctx, mob)` och `apply_live(ctx)` för att göra ändringen direkt.
 
 Båda anropen läser varelsens uppgifter på nytt. Om föremålet, antalet eller komponenterna har ändrats på någon av de redigerade platserna avvisas hela ändringen med `STATUS_CONFLICT`. I en region kan utrustningen fortfarande ändras mellan kontrollen och den köade sammanslagningen.
+
+`EquipmentEdit.live(ctx, entity)` sparar värld, UUID, typ och lagrad utrustning för en levande entitet som inte är en spelare. Här får en vakt hjälm och svärd i samma steg.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Använd `set` för att ändra valfri plats av de åtta. Skicka `none` för att tömma den. `replace_armor` tar en `ArmorContents` och ersätter innehållet på de fyra platserna från fötterna till huvudet. `clear_armor()` tömmer de fyra och `clear()` tömmer alla åtta.
+
+`apply` (`live_equipment_apply`) kontrollerar att värld, UUID och typ fortfarande stämmer. Bara de sparade föremålen på de platser du redigerat jämförs. En konflikt eller en stapel som inte stöds ger ett fel. Antingen genomförs alla ändringar direkt och samtidigt eller så genomförs ingen. Du får `true` om något ändrades och `false` om allt redan stämde.
+
+`quiet` är `false` som standard. Med `true` tystar du bara de ljud som skulle uppstå när utrustningen tas på i den här ändringen. De vanliga kommandoreglerna avgör vad som passar på varje plats. Det är inte säkert att varelsen använder föremålet. Chansen att den släpper det är oförändrad.
 
 ## Rustningsställ {#armor-stands}
 

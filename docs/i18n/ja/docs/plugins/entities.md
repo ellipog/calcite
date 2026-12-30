@@ -47,6 +47,80 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 見つからないエンティティに対しては `stale_handle`、ほかのリージョンのエンティティに対しては `out_of_region` で失敗します。
 
+## チャンクへのアクセスとエンティティの検索 {#chunk-access-and-entity-queries}
+
+API 1.154 以降では、`ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` で二つの角で囲まれた範囲の全チャンクを両端も含めて調べます。上下限が逆の場合、1024 チャンクを超える場合、ブロック座標が `i32` の範囲を外れるチャンクがある場合は `bad_argument`、ワールドのハンドルが古い場合は `stale_handle` になります。
+
+リージョンスコープでは、リージョンがすべてのチャンクを所有している場合に限り真になります。このコールバックに一時的に貸し出されたチャンクも対象です。有効な範囲なら、`whole_world` を持つサーバースコープでは真、グローバルスコープとライブスコープでは偽になります。所有者は分かりません。チャンクの読み込み、書き込み権限、次回のアクセスも保証されません。
+
+`calcite.regions` の `owns_chunk`、`owns_block`、`owns_location` は半径 0～15 チャンクの正方形を調べます。既定値は 0 です。`owns_entity` は `out_of_region` なら偽を返し、他のエラーはそのまま返します。
+
+`ctx.entities_in_box_filtered(world, box, filter)` には `BlockBox` と、このプラグインが今回のロード時に登録した `Filter` を渡します。位置の判定、スナップショット、順序は `entities_in_box` と同じで、アクセス範囲は広がりません。
+
+SDK の `entities` と `nearest` ではフィルターを省略できます。`Aabb` の下限を含み上限を含まない範囲で、正確な位置を判定します。`nearest` は `Vec3` の点を受け取り、同じ距離なら最初に一致したエンティティを選びます。各軸の幅は正にし、点の座標には有限の値を使います。
+
+`count_in_block` はリージョン外では `none`、アクセスできるブロックに該当するエンティティがいなければ `some(0)` を返します。
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
+## 攻撃に使う武器 {#attack-weapons}
+
+リージョン内または `whole_world` がある場合は `AttackWeapon.read(ctx, entity)` を使います。プレイヤーの場合は `ctx.player_entity(player)` の結果を渡します。ライブインスタンスでは `AttackWeapon.live(ctx, entity)`（`live_entity_weapon`） を使います。取得できるのは現在のスタックです。待機中の変更はコミット後に反映されます。
+
+`source` の型は `WeaponSource` です。プレイヤーでは突きに使っている手、回転攻撃、メインハンドの順に優先されます。手にアイテムがあっても回転攻撃は素手の場合があります。モブと防具立てではメインハンドを使います。省略可能な `item` は独立した `ItemEdit` で、編集してもエンティティには影響しません。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+矢と光の矢は発射に使う武器と拾えるアイテムを別々に保持します。`saved_launcher()` は保存された ID で弓とクロスボウを識別し、その他の ID は `SavedLauncher.Other(id)` として保持します。コマンドでスタックを指定でき、命中で武器が壊れることもあります。ID だけでは実際の発射方法はわかりません。トライデント、雪玉、氷玉はそれぞれ自身のスタックを使います。SDK は未知の取得元を `WeaponSource.Other(name)` として保持します。ロケット花火には武器スロットがありません。
+
+## 使用中のアイテム {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` は、プレイヤー、モブ、防具立てが前回の更新時に使っていたアイテムを読み取ります。`ActiveUse.player(ctx, player)` は `player_entity` でエンティティを取得します。どちらも `RegionCtx` または `ServerCtx` で `entity_active_item` を呼び出します。コールバックからローカルの対象エンティティにアクセスできれば、追加の権限は不要です。`LiveCtx` では `ActiveUse.live(ctx, entity)` が `live` 権限で `live_entity_active_item` を呼び出します。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+読み取りは状態を変更せず、保留中のスロット変更も反映しません。アイテムを使っていない場合や使用できるスタックがない場合は、空の無名 NBT 複合タグを `none` として返します。それ以外では `hand` は Int（`HAND_MAIN` = 0、`HAND_OFF` = 1）です。`item` は Compound で、独立した `ItemEdit` として読み取れます。スタックの ID と個数は `item_id()` と `amount()` で取得します。
+
+`duration`、`remaining`、省略可能な `block_delay` は符号付き Int のティック数です。負の値を取れるのは `remaining` だけです。`elapsed()` は `i64` で `duration` から `remaining` を引きます。防御開始までの遅延はプレイヤーだけにあり、既定値、上書き、削除を反映します。遅延の値があり、その時間が経過すると `blocking()` が true になります。命中やダメージの予測はできません。プレイヤーの `duration` は使用を始めたときの長さです。モブの場合は、いま使っているスタックから計算されます。
+
+ハンドルが古い場合、生物以外のエンティティを指定した場合、必要なバインドがない場合、リージョンが違う場合、または応答が 1 MiB を超える場合は読み取りに失敗します。`entity_land` と `mob_item_damage` では、イベントの対象になっているモブ自身は読み取れず、`wrong_phase` になります。
+
+## エンティティの操作入力 {#actor-controls}
+
+`LiveCtx` では、`calcite.actor_controls` の `ActorControls.read(ctx, entity)` が `live` 権限で `live_actor_controls` を呼び出します。`horizontal_collision` と `vertical_collision` は常に取得できます。地形やブロックの情報が足りない場合、`climbing` は `none` です。チャンクは要求しません。
+
+プレイヤーの `source` は 最後に報告された `PlayerKeys` を持つ `ControlSource.Player` です。`input_flags` の各ビットは `forward()`（1）、`backward()`（2）、`left()`（4）、`right()`（8）、`jump()`（16）、`sneak()`（32）、`sprint()`（64）に対応します。`sideways_axis()` は左、`forward_axis()` は前が正です。逆方向のキーは互いに打ち消し合います。プレイヤーのヨー角や上方向の入力は推定しません。
+
+モブと防具立てでは、`ControlSource.Mob` の `MobControls` に `body_yaw`、`sideways`、`upward`、`forward`、`jumping` が入ります。移動量や移動予測は含まれません。ハンドルが古い場合、対象がリモートまたは生物以外のエンティティの場合、応答が 1024 バイトを超える場合は読み取りに失敗します。
+
 ## ドロップしたアイテム {#dropped-items}
 
 リージョン内の `minecraft:item` に対して、または `whole_world` を使って `calcite.dropped_items` を呼び出します。省略可能な 2 つの UUID は役割が異なります。`owner` は拾えるプレイヤーを 1 人に限定し、`thrower` は投げた人を記録します。`ready_for` が確認するのは所有者と待ち時間だけです。スタックの紐付け、保護、イベント、インベントリの空きも影響します。ホッパーは所有者も待ち時間も無視し、モブは所有者を無視します。
@@ -68,6 +142,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 `health` はドロップしたアイテムの残り体力を 1 から 32767 の範囲で設定します。スタックの耐久値は変わりません。
 
 `age` の範囲は -32768 ～ 32767 です。6000 ティックでアイテムが消えます。`FROZEN_AGE` で経過時間の加算が止まります。`pickup_delay` の範囲は 0 ～ 32767 ティックです。一部のモブもこの待ち時間を確認します。`NEVER_PICKUP` では待ち時間が減りません。どちらの特殊値でもスタックはまとめられません。該当フィールドを 0 にすると、寿命を最初から数え直すか、待ち時間を終了できます。ライブインスタンスでは `live_set_age` と `live_set_pickup_delay` で即座に変更できます。
+
+正確な位置を `Vec3` で指定するには `DropEdit.spawn` を、`BlockPos` が示すブロック内にランダムに出現させるには `DropEdit.scatter` を使います。後者は `random_float` でプラグインの乱数列から値を三つ取り、各軸の中央半分の範囲で位置を選びます。そこからアイテムの高さの半分にあたる 0.125 ブロック分だけ Y 座標を下げます。
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+必要に応じて `owner` や `thrower` を指定します。出現時には `clear_owner` と `clear_thrower` は使えません。拾えるまでの待ち時間は既定で 10 ティックです。
+
+どちらの呼び出しにも `world_write` が必要です。`world_drop_item` は ID を予約する前に、渡したスタックを保存できることと、スタックにもその中身にも紐付けがないことを確認します。`entity_spawn` の保護とキャンセルの規則が適用されるため、返されるハンドルは仮のものです。プレイヤーのアイテムは減らず、受領証も発行されません。`item_drop` と `player_drop_result` は発生しません。
 
 ## 範囲効果の雲 {#area-effect-clouds}
 
@@ -113,6 +205,62 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 
 `Reputation` は元の点数を保持します。`weighted()` は `major_negative` を −5 倍、`minor_negative` を −1 倍、`minor_positive` を 1 倍、`major_positive` を 5 倍、`trading` を 1 倍して合計し、`i64` で返します。取引価格は取引の内容やほかの効果にも左右されます。
 
+## モブの変化 {#mob-conversions}
+
+`calcite.conversions` は `live` を許可されたネイティブプラグインで使えます。対象は完全にロードされたチャンクにいる、生きているローカルのバニラモブです。`live_conversion_state` は指定した種類の変化を読み取ります。時間を進めたり乱数を引いたりしません。`live_conversion_edit` はその場で変更を適用し、状態が変わったときだけ `true` を返します。保護設定によって変更が拒否されることがあります。対象が処理中なら `conflict` になります。サーバーが複数のスレッドでエンティティを処理する場合、`LIVE_CALL_ENTITY_TICK` の間はすべての対象が処理中です。その場合は `LIVE_CALL_TICK_END` を使ってください。
+
+この例では治療中の残り時間を最大 100 ティックに短縮し、プレイヤーの UUID を保持します。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.conversions.{Conversion, ConversionTrack}
+
+pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let cure = try Conversion.read(ctx, entity, ConversionTrack.Cure)
+    let left = cure.remaining else return false
+    if left <= 100 { return false }
+    return try Conversion.retime_cure(ctx, entity, 100)
+}
+```
+
+停止中とゾンビ化では `remaining` が `none` になります。SDK に負のティック数は渡せません。残りがゼロなら、次に条件を満たすティックで変化を試みます。通常のスポーン判定も行われます。
+
+`water` は目が水中にある `zombie`、`husk`、`frostbite` が対象です。`powder_snow` は凍結を防ぐ装備がなく、粉雪の中にいる `skeleton`、`zombie`、`husk`、`drowned` が対象です。`none` を渡すと停止し、さらされた時間もリセットします。AI を無効にするとどちらも一時停止します。条件から外れると、次の AI ティックでその種類の進行状況がリセットされます。条件を満たしていないモブで開始した場合も同じです。
+
+`cure` は `zombie_villager` の治療を始めるか、残り時間を変更します。AI が無効でも治療は進みます。弱体化を解除して攻撃力上昇を付けるのは開始時だけです。`quiet` で開始音を抑えられます。攻撃力上昇には独自の持続時間があります。治療中のモブを読み込み直すと開始時の効果が再び適用され、攻撃力上昇の持続時間が延びることがあります。
+
+`credit` で治療中に記録するプレイヤーを変更できます。`cure` と `credit` に `none` を渡すと記録を消します。すべてゼロの UUID でも指定したことになります。`retime_cure` は記録を保持し、治療前ならプレイヤーを指定せずに開始します。`stop_cure` は治療を止め、記録も消します。
+
+`piglin`、`piglin_brute`、`hoglin` には `zombification` で経過ティック数（0 ～ 300）と耐性の片方または両方を設定できます。`running` は足元のバイオーム、AI、耐性で決まります。300 に達すると、次に条件を満たすティックで変化します。安全なバイオームにいるか耐性があれば、次の AI ティックでカウントがリセットされます。
+
+## モブのタイマー {#mob-timers}
+
+`calcite.mob_timers` にはモブの変化と同じ `live` 権限と保護ルールが適用されます。選択したフィールドはその場で一括更新され、変更があったときだけ `true` が返ります。次の例では手動で点火した導火線の火を消し、経過時間をリセットします。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.mob_timers.{CreeperFuse, FuseEdit}
+
+pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+    let fuse = try CreeperFuse.read(ctx, entity)
+    if not fuse.ignited { return false }
+    let edit = FuseEdit { elapsed: some(0), ignited: some(false) }
+    return try edit.apply(ctx, entity)
+}
+```
+
+`ignited` だけを解除するとクリーパーがしぼみ始めます。AI によって再び膨らむこともあります。AI が無効でも導火線の時間は進み、爆発は通常のティックで判定されます。`elapsed` は変更後の `duration`（1 ～ 32767 ティック）以下にしてください。経過時間と膨らむ方向は保存されません。経過時間と `duration` はクライアントに送られないため、変更した導火線と画面上の膨らみ方が合わないことがあります。帯電すると基本半径（0 ～ 64）が倍になります。
+
+`MobTimer.limit_vex` に `none` を渡すとヴェックスの寿命制限がなくなります。`age_endermite` はエンダーマイトの生存ティック数を設定します。加算が止まるのは永続化した場合だけです。2400 に達すると、永続化の有無や AI の設定にかかわらず次のティックで消えます。`cooldown_allay` に -1 を指定するとアレイの複製を停止し、0 で複製できるようになります。`reset_allay` は待ち時間を 6000 ティックに設定します。
+
+ミツバチには `BeeTimers.read` と `BeeEdit` を使います。`nectar` を `true` にすると `without_nectar` がゼロに戻ります。蜜を持つ場合に正の値は指定できません。`anger_ticks` をゼロにすると怒りが収まり、AI が有効なミツバチは次のティックでターゲットを失います。AI によって再び怒ることがあります。`since_sting` は保存されません。AI が無効でも巣に入るまでの待ち時間は減ります。刺してからの時間と蜜を持たない時間の計測は止まります。怒りの持続時間を正の値にする場合、終了時のゲーム時刻も正の値で、`i64` の範囲内である必要があります。
+
+| SDK の型 | 読み取り | 変更 |
+| --- | --- | --- |
+| `CreeperFuse` | `live_creeper_fuse` | `live_creeper_fuse_edit` |
+| `MobTimer` | `live_mob_timer` | `live_mob_timer_set` |
+| `BeeTimers` | `live_bee_timers` | `live_bee_timers_edit` |
+
 ## 呼び出し {#calls}
 
 エンティティを受け取る呼び出しはどれも、なくなったエンティティに対しては `stale_handle` で、エンティティのものでないハンドルに対しては `bad_handle` で失敗することがあります。何かを変更する呼び出しには `world_write` が必要です。呼び出し内でスポーンさせたエンティティは、同じ呼び出しの中でその後に変更できます。
@@ -120,6 +268,7 @@ pub fn reputation(ctx: RegionCtx, villager: Entity, subject: Uuid) -> i64 ! AbiE
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | 上記のとおりエンティティを読み取ります。 | `stale_handle`、`out_of_region`。 |
+| `entity_weapon(entity)` | 現在の取得元と任意のスタックを読み取ります。 | `out_of_region`、対象外の種類は `bad_argument`、参照できないときは `unsupported` または `wrong_phase`、1 MiB を超えると `budget_exceeded`。別のスレッドがそのエンティティを処理中の場合は `conflict` を返します。 |
 | `entities_in_box(world, box)` | 参加順のプレイヤーに続き、ID 順のその他のエンティティ。 | 範囲のチャンクが 1 つでもリージョンの外にあれば `out_of_region`。最小と最大が逆の範囲、または 1024 チャンクを超える範囲は `bad_argument`。読み込まれていないワールドは `stale_handle`。 |
 | `entity_filter(spec)` | `spec` が求めるもののフィルター。`spec` は `types`、`type_tag`、`category` を持つ NBT コンパウンドで、どれも省略できます。同じ `spec` からは常に同じフィルターが返ります。[`@entity_filter`](events.md#entity-filters) がこれを呼び出します。 | 知らないキーやカテゴリー、型の違う値は `bad_argument`。NBT コンパウンドでないバイト列は `bad_layout`。1 つのプラグインで 64 個を超えると `budget_exceeded`。読み込み後、プラグインが作っていないフィルターは `not_found`。 |
 | `entity_matches(entity, filter)` | プレイヤーを含むエンティティがフィルターを通るかどうか。 | プラグインのものでないフィルターは `bad_handle` または `stale_handle`。`out_of_region`。 |
@@ -218,6 +367,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 `DisplayEdit.apply` の最後の引数で、補間を開始するまでの遅延をティック単位で毎回指定します。サーバーはこの値を表示先に送りますが、保存はしません。`teleport_duration` は 0～59 ティックです。`Brightness` にはブロック光と天空光をそれぞれ 0～15 で指定します。`clear_brightness` を使うとこの設定を解除し、ワールドの明るさに戻せます。エディターは負の寸法や継続時間、有限値でない変換、長さがゼロの回転クォータニオンを拒否します。
 
+`DisplayEdit.update` は `entity_display_update` を使い、既存の表示エンティティ 1 体の設定変更をキューに入れます。内容の再読み込みはありません。`world_write` が必要です。この例では、変更前の開始遅延を返し、変換を全軸一律 2 倍の拡大に置き換えます。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+設定を 1 つ以上指定します。`text`、`block`、`style`、`item_display` は指定できません。`matrix` を使うときは 16 個の `f32` 値を行ごとに並べ、`transformation` を省きます。`clear_brightness` でワールドの明るさに戻し、`glow_color_override` に `some(-1)` を指定すると発光色の指定を解除できます。
+
+`interpolation_delay` は `entity_display_delay` を呼び、サーバーが保持する符号付きの開始遅延をティック単位で読み取ります。クライアント側の残り時間はわかりません。`start_interpolation` を省くと、クライアントは開始時刻をそのまま使います。このとき `width`、`height`、`view_range`、`glow_color_override`、`teleport_duration` を変えても、再生中のアニメーションには影響しません。変形、`billboard`、`brightness`、影の設定、`interpolation_duration` を変えると、アニメーションが途中で飛びます。これらを途中で変えるときは、遅延に `some(0)` を渡し、`interpolation_duration` を残りのティック数にしてください。`DisplayEdit.update` は、同じ呼び出しでスポーンさせた表示エンティティや、`entity_spawn` ハンドラーに渡された表示エンティティにも使えます。遅延を明示すると、もう一度ゼロを指定した場合でも補間が最初から始まります。`teleport_duration` を設定したら、追跡情報が 1 回更新されてから表示エンティティを動かしてください。
+
+`entity_display_update` には 4096 バイト以内の無名の NBT コンパウンドを渡します。保存時のフィールド名に加え、必要に応じて int 型の `start_interpolation` を指定できます。`interpolation_duration`、`teleport_duration`、`glow_color_override` は int 型、`billboard` は文字列です。`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height` は 0 以上の有限な float 値です。`brightness` には int 型の `block` と `sky` を含むコンパウンドを渡し、解除するときはバイト値 `0b` を渡します。`transformation` には 16 個の float 値を行順に並べたリストか、4 つの float リストを持つコンパウンドを指定します。`translation` と `scale` は各 3 要素、`left_rotation` と `right_rotation` は各 4 要素です。
+
 `ItemEdit` を使うには `DisplayEdit.spawn` に `DisplayKind.Item(some(stack))` を渡します。後からスタックを保持したまま `item_display` を変更できます。アイテムのコンポーネントをマージしてもスタック全体を確実に置き換えることはできません。ブロックを表示するには解決済みの `BlockData` を渡します。
 
 ## モブへの命令 {#mob-orders}
@@ -259,6 +434,43 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## モブの装備 {#mob-equipment}
 
+`WornEquipment.read` は防具立てやマネキンを含む、プレイヤー以外の生物の装備を読み取ります。ライブインスタンスでは `live` を使います。各アイテムは独立したコピーです。`ItemEquipment.read` はスタックの編集内容を含めます。新品の既定値には `ItemEquipment.defaults(ctx, id)` を使います。指定がなければ `preferred_slot()` は利き手を返します。例では非表示のものも含めて一致する修飾子の数を数えます。防御力の値とは異なります。一覧には効果のない修飾子も含まれます。属性と ID が同じものは後のものが前のものを置き換え、壊れたアイテムの修飾子はどれも適用されません。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
+独立した `ItemEdit` の複数の修飾子をまとめて変えるには `ModifierEdits` を使います。この例では古い防御力ボーナスがあれば取り除き、足のスロットで防御力を 1 増やします。属性 `armor` にすでに `trail:boots` があれば失敗します。インベントリを変更するには別途アイテムを書き戻してください。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+属性と修飾子 ID の組で一つの項目を識別します。名前空間を省略した名前と `:` で始まる名前には `minecraft` を使います。異なる属性で同じ ID を使えます。`insert` は指定順に項目を末尾に追加します。`update` は既存の組を指定し、表示と位置を保ったまま量、演算、スロットを変更します。`ItemEdit.modifier` では引き続き一つの項目を追加または更新できます。
+
+`remove` には組を指定します。`remove_slots` は選んだスロットのいずれかに適用される項目を丸ごと削除します。`any` は全スロット、`hand` は両手、`armor` は胴体を含み鞍を除く防具スロットです。他の項目の順序は変わりません。組が重複する場合、スロット指定で削除する項目を同時に更新する場合、保留中の項目やその表示設定に未知のフィールドがある場合は、個別の編集に失敗します。`replace` を単独で使うと、指定順のリストに置き換えて重複を解消したり、`some([])` で修飾子をすべて消したりできます。表示方法は `Default`、`Hidden`、スタイル付きのテキストも指定できる `Override(Tag)` です。
+
+`apply` は適用前に編集後のアイテム全体を検証します。エラー時は保留中の編集をそのまま残します。有効なリストが変わった場合だけ true を返します。編集が空、削除対象がない、またはリストが同等の場合は false を返し、継承値と保留中の編集を維持します。
+
 `MobEquipment.read(ctx, mob)` でモブに保存された装備と基本ドロップ率のスナップショットを取得します。`RegionCtx` または `ServerCtx` を使います。後者には `whole_world` が必要です。エンティティのデータは 1 MiB 以内に収めます。プレイヤー、防具立て、マネキンにはこの抽選がありません。`occupied()` は空でないスロットを両手、足から頭までの防具、胴体用の防具、鞍の順に返します。`item(ctx, slot)` はアイテムの独立したコピーか `none` を返します。
 
 ```calx
@@ -279,6 +491,27 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
 ドロップ率には有限の非負値を指定します。`set_drop_chance(slot)` は既定値の `0.085` に戻します。同じスロットでは最後の編集が有効です。`apply(ctx)` は編集した確率だけを一度の `world_write` マージとしてキューに入れます。結果は後のコールバックで読み直します。ライブインスタンスでは `MobEquipment.live(ctx, mob)` と `apply_live(ctx)` で即時に変更できます。
 
 どちらの呼び出しもモブの状態を読み直します。編集対象のスロットでアイテムの種類、個数、コンポーネントのいずれかが変わっていれば、編集全体が `STATUS_CONFLICT` で失敗します。リージョンでは、この確認からキュー内のマージが実行されるまでに装備が変わることがあります。
+
+`EquipmentEdit.live(ctx, entity)` は、プレイヤー以外の生物のワールド、UUID、種類、保存済みの装備を記録します。この例では、衛兵にヘルメットと剣を一度に装備させます。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+`set` で 8 つのスロットのどれでも編集できます。空にするには `none` を渡します。`replace_armor` は `ArmorContents` を受け取り、足から頭までの 4 スロットを入れ替えます。`clear_armor()` はその 4 つを、`clear()` は 8 つすべてを空にします。
+
+`apply`（`live_equipment_apply`）はワールド、UUID、種類が変わっていないことを確認します。保存済みのアイテムは編集対象のスロットだけ照合します。競合や未対応のスタックがあるとエラーになります。変更はすべて即座にまとめて反映されるか、まったく反映されません。変更があれば `true`、すでに指定どおりなら `false` を返します。
+
+`quiet` の既定値は `false` です。`true` を渡すと、この編集で新たに発生する装備音だけを抑えます。各スロットに入るアイテムは通常のコマンドと同じ規則で決まります。モブがそのアイテムを使うとは限りません。ドロップ率は変わりません。
 
 ## 防具立て {#armor-stands}
 

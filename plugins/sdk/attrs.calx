@@ -875,6 +875,40 @@ pub fn entity_filter(decl: StructDecl, types: String = "", type_tag: String = ""
 
 // --- @command ------------------------------------------------------------------------------------
 
+// An explicit choice lets the same i32 take ticks or a display slot, without changing
+// how an unannotated argument or a plugin's own Argument type is registered.
+fn command_parsers(decl: FnDecl, text: String) -> List<String> ! String {
+    var names = List<String>()
+    for _ in 0..decl.params.len() { names.push(String()) }
+    if text.is_empty() { return names }
+    for pair in text.split(",") {
+        let parts = pair.split("=")
+        if parts.len() != 2 { fail "`@command` parsers on `{decl.name}` need argument=parser pairs" }
+        let name = parts[0].trim()
+        let parser = parts[1].trim()
+        let want = match parser {
+            "time" | "team_color" | "scoreboard_slot" => "i32",
+            "entity_anchor" | "heightmap" | "objective_criteria" | "template_mirror" | "template_rotation" => "String",
+            "int_range" => "IntRange",
+            "float_range" => "DoubleRange",
+            _ => fail "`@command` on `{decl.name}` has no parser named `{parser}` for an explicit argument",
+        }
+        var found = false
+        for i in 1..decl.params.len() {
+            let p = decl.params[i].copy()
+            if p.name != name { continue }
+            if not names[i].is_empty() { fail "`@command` on `{decl.name}` names two parsers for `{name}`" }
+            let base = if p.ty.kind == TypeKind.Optional { p.ty.args[0].copy() } else { p.ty.copy() }
+            if type_name(base) != want { fail "`{parser}` on `{decl.name}` needs `{name}` to have type `{want}`" }
+            names[i] = parser.copy()
+            found = true
+            break
+        }
+        if not found { fail "`@command` on `{decl.name}` has no argument named `{name}`" }
+    }
+    return names
+}
+
 /// A command, `name`, run by the function: its first parameter the context, `ctx: RegionCtx` for a
 /// command players run in their region, `ctx: GlobalCtx` for one the console and RCON run too, or
 /// `ctx: ServerCtx` for one all of them run in a plugin granted `whole_world`,
@@ -883,15 +917,26 @@ pub fn entity_filter(decl: StructDecl, types: String = "", type_tag: String = ""
 /// `BlockPos`, `Vec3`, `Uuid`, or a type of the plugin's own with `Argument`, which reads it and
 /// suggests. Arguments with defaults are optional. A failure with `Text` is shown to the sender
 /// in red, and a `Text` returned in white. `requires` names the permission node it needs, and `aliases`
-/// other names, between commas.
+/// other paths, between commas. Each path has one to eight literal words. `help` is the
+/// plain text a sender sees under `/help` for any of those paths.
+/// `parsers` selects command parsers by parameter, as in `delay=time, levels=int_range`.
 @attribute
-pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: String = "") -> Generated ! String {
+pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: String = "", help: String = "", parsers: String = "") -> Generated ! String {
     let scope = try scope_of(decl, "@command")
+    let chosen = try command_parsers(decl, parsers)
+    if not help.is_empty() {
+        if help.len() > 2048 or help.split("\n").len() > 8 {
+            fail "`@command` help on `{decl.name}` exceeds eight lines or 2048 bytes"
+        }
+        for r in help.runes() {
+            let c = u32(r)
+            if (c < 32 and c != 10) or (c >= 127 and c < 160) or c == 0xa7 {
+                fail "`@command` help on `{decl.name}` contains a control character or section sign"
+            }
+        }
+    }
     if scope != "RegionCtx" and scope != "GlobalCtx" and scope != "ServerCtx" {
         fail "`@command` on `{decl.name}` runs in a region (`ctx: RegionCtx`), the global phase (`ctx: GlobalCtx`) or, with `whole_world`, the server scope (`ctx: ServerCtx`)"
-    }
-    if name.is_empty() or name.contains(" ") {
-        fail "`@command` needs a name without spaces"
     }
     if decl.can_fail and type_name(decl.error) != "Text" {
         fail "`@command` on `{decl.name}` fails with `Text`, the message the sender sees, not `{decl.error.text}`"
@@ -928,7 +973,19 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
         let bt = type_name(base)
         let key = quote(p.name)
         var read = String()
-        if bt == "String" {
+        if not chosen[i].is_empty() {
+            if bt == "String" {
+                g.use_kit("arg_text")
+                read = "(try arg_text(cmd, {key}))"
+            } else {
+                g.use_kit("arg_value")
+                read = "(try arg_value<{base.text}>(cmd, {key}))"
+            }
+            specs.push_str(#"
+                    args.push(arg_spec(#{key}, String(#{quote(chosen[i])}), LinkedMap<String, Tag>(), false))
+            "#)
+            specs.push('\n')
+        } else if bt == "String" {
             g.use_kit("arg_text")
             read = "(try arg_text(cmd, {key}))"
             specs.push_str(#"
@@ -1017,11 +1074,29 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
     var registers = String()
     var matches = List<String>()
     for p in paths {
+        let words = p.split(" ")
+        if words.is_empty() or words.len() > 8 {
+            fail "`@command` needs one to eight words in each path"
+        }
+        var literals = List<String>()
+        var checks: List<String> = ["cmd.path.len() == {words.len()}"]
+        for i in 0..words.len() {
+            let word = words[i].copy()
+            let key = if i == 0 { word.trim_prefix("/") } else { word.copy() }
+            if key.is_empty() or key.len() > 64 { fail "`@command` needs 1 to 64 characters per word in `{p}`" }
+            for c in key.chars() {
+                if not ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.') {
+                    fail "`@command` cannot use `{word}` in `{p}`"
+                }
+            }
+            literals.push("String({quote(word)})")
+            checks.push("cmd.path[{i}] == {quote(word)}")
+        }
         registers.push_str(#"
-                _ = try ctx.command_register(command_spec([String(#{quote(p)})], args.copy(), #{first_optional}, String(#{quote(requires)}), "#{if scope == "RegionCtx" { "region" } else { "global" }}"))
+                _ = try ctx.command_register(command_spec([#{literals.join(", ")}], args.copy(), #{first_optional}, String(#{quote(requires)}), "#{if scope == "RegionCtx" { "region" } else { "global" }}", help: String(#{quote(help)})))
             "#)
         registers.push('\n')
-        matches.push("cmd.command == {quote(p)}")
+        matches.push("({checks.join(" and ")})")
     }
     // A suggestion request for an argument the plugin doesn't read itself gets none.
     let suggests = if asks.is_empty() {
@@ -3844,5 +3919,5 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
 }
 
 fn filtered_events() -> List<str> {
-    return ["entity_death", "entity_land", "mob_block_contact", "player_attack_entity", "player_spin_contact", "player_interact_entity", "effect_apply", "entity_effect_tick", "sulfur_launch", "projectile_hit", "projectile_enter_liquid", "portal_use"]
+    return ["entity_death", "entity_land", "mob_block_contact", "player_attack_entity", "player_spin_contact", "player_interact_entity", "effect_apply", "entity_effect_tick", "sulfur_launch", "projectile_hit", "projectile_enter_liquid", "portal_use", "portal_exit"]
 }

@@ -77,7 +77,7 @@ int32_t calcite_v1_resource_pack_url(uint64_t ctx, uint64_t connection, const ui
 
 | Parameter | Type | Beskrivelse |
 | --- | --- | --- |
-| `connection` | [`handle:connection`](README.md#handles) | Spillerens tilkobling, eller håndtaket for den gjeldende. |
+| `connection` | [`handle:connection`](README.md#handles) | Spillerens tilkobling, eller handlet for den gjeldende. |
 | `name` | `str` | Navnet på pakken. |
 
 Resultat: `str`. Adressen.

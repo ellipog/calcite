@@ -22,7 +22,7 @@ import calcite.{
     FILE_OP_WRITE, Filter, GlobalCtx, LIFETIME_SESSION, LiveCtx as InstanceCtx, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
     NetCtx, PACK_SOURCE_BUNDLE, PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, Player, RegionCtx, ServerCtx, SOCKET_KIND_TCP, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
     STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_UNSUPPORTED, VirtualObject,
-    TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
+    StorageCtx, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
 import std.bytes.{i32_be, put_u32_le, u16_be}
 import std.nbt.{Tag, decode_any, decode_named, encode_any}
@@ -382,6 +382,12 @@ impl Ctx for NetCtx {
 }
 
 impl Ctx for InstanceCtx {
+    fn token_of(self) -> u64 {
+        return self.token
+    }
+}
+
+impl Ctx for StorageCtx {
     fn token_of(self) -> u64 {
         return self.token
     }
@@ -1583,6 +1589,93 @@ pub fn arg_spec(name: str, parser: String, props: LinkedMap<String, Tag>, ask_se
     return Tag.Compound(m)
 }
 
+/// Inclusive bounds from an `int_range` argument. A single integer sets both ends.
+pub struct IntRange {
+    pub min: i32? = none
+    pub max: i32? = none
+}
+
+impl IntRange {
+    pub fn contains(self, value: i32) -> bool {
+        if let lo = self.min { if value < lo { return false } }
+        if let hi = self.max { if value > hi { return false } }
+        return true
+    }
+}
+
+impl Nbt for IntRange {
+    fn to_nbt(self) -> Tag {
+        var m = LinkedMap<String, Tag>()
+        if let lo = self.min { m.insert(String("min"), Tag.Int(lo)) }
+        if let hi = self.max { m.insert(String("max"), Tag.Int(hi)) }
+        return Tag.Compound(m)
+    }
+
+    fn from_nbt(tag: Tag) -> IntRange ! String {
+        let Tag.Compound(m) = tag else fail wrong(tag, "an integer range")
+        let min = try field<i32>(m, ["min"])
+        let max = try field<i32>(m, ["max"])
+        if min == none and max == none { fail String("a range needs at least one bound") }
+        if let lo = min {
+            if let hi = max {
+                if lo > hi { fail String("range lower bound exceeds the upper bound") }
+            }
+        }
+        return IntRange { min, max }
+    }
+}
+
+/// An inclusive `float_range`. The command parser keeps both bounds as doubles.
+pub struct DoubleRange {
+    pub min: f64? = none
+    pub max: f64? = none
+}
+
+impl DoubleRange {
+    pub fn contains(self, value: f64) -> bool {
+        if let lo = self.min { if value < lo { return false } }
+        if let hi = self.max { if value > hi { return false } }
+        return not value.is_nan()
+    }
+}
+
+impl Nbt for DoubleRange {
+    fn to_nbt(self) -> Tag {
+        var m = LinkedMap<String, Tag>()
+        if let lo = self.min { m.insert(String("min"), Tag.Double(lo)) }
+        if let hi = self.max { m.insert(String("max"), Tag.Double(hi)) }
+        return Tag.Compound(m)
+    }
+
+    fn from_nbt(tag: Tag) -> DoubleRange ! String {
+        let Tag.Compound(m) = tag else fail wrong(tag, "a decimal range")
+        let min = try field<f64>(m, ["min"])
+        let max = try field<f64>(m, ["max"])
+        if min == none and max == none { fail String("a range needs at least one bound") }
+        if let hi = max {
+            if hi.is_nan() { fail String("range upper bound is NaN") }
+        }
+        if let lo = min {
+            if lo.is_nan() { fail String("range lower bound is NaN") }
+            if let hi = max {
+                // Match the parser's order for signed zero.
+                if lo > hi or (lo == 0.0 and hi == 0.0 and lo.to_bits() == 0 and hi.to_bits() != 0) {
+                    fail String("range lower bound exceeds the upper bound")
+                }
+            }
+        }
+        return DoubleRange { min, max }
+    }
+}
+
+/// A duration with inclusive limits in ticks. The sender can use ticks, seconds or days.
+pub fn time_arg(name: str, min: i32 = 0, max: i32? = none, ask_server: bool = false) -> Tag {
+    var props = LinkedMap<String, Tag>()
+    props.insert(String("min"), Tag.Int(min))
+    if let hi = max { props.insert(String("max"), Tag.Int(hi)) }
+    return arg_spec(name, String("time"), props, ask_server)
+}
+
 /// A bounded pattern for a plugin command, checked by the client and server. The optional
 /// error uses text markup. Read the matched text with `arg_text` or convert it with `arg_parsed`.
 pub fn pattern_arg(name: str, pattern: str, error: Text?, ask_server: bool = false) -> Tag {
@@ -1635,8 +1728,9 @@ pub fn string_parser(reads: str) -> String {
 /// the first that's optional, the permission node, and the scope it runs in, `region` for
 /// players, `global` for the console, RCON and players alike, or `live` for the same in the
 /// plugin's live instance. With `replace`, for a plugin granted `whole_world`, it takes a name
-/// vanilla has, and vanilla's is `minecraft:<name>` then.
-pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, permission: String, scope: str, replace: bool = false) -> List<u8> {
+/// vanilla has, and vanilla's is `minecraft:<name>` then. Optional `help` is plain text for
+/// `/help`, up to eight lines and 2048 bytes.
+pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, permission: String, scope: str, replace: bool = false, help: String = "") -> List<u8> {
     var m = LinkedMap<String, Tag>()
     var p = List<Tag>()
     for w in path {
@@ -1651,6 +1745,7 @@ pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, pe
     m.insert(String("scope"), Tag.String(String(scope)))
     m.insert(String("console"), Tag.Byte(if scope == "region" { 0 } else { 1 }))
     if replace { m.insert(String("replace"), Tag.Byte(1)) }
+    if not help.is_empty() { m.insert(String("help"), Tag.String(help.copy())) }
     return to_bytes(Tag.Compound(m))
 }
 
@@ -1972,6 +2067,16 @@ pub fn schedule<C: TickCtx>(c: C, on: TaskOn, delay: u32, period: u32, callback:
     let (owner, key) = on.owner()
     var out: u64 = 0
     _ = try checked(abi.task_schedule(c.tick_token(), owner, key, delay, period, callback, captures, mut out))
+    return Task { raw: out }
+}
+
+/// Follow a player, entity or chunk. If it leaves while this task is still
+/// pending, the same handle runs on_leave once in global scope with the
+/// original captures. A cancellation also stops that last call.
+pub fn schedule_until_leave<C: TickCtx>(c: C, on: TaskOn, delay: u32, period: u32, callback: u32, on_leave: u32, captures: List<u8>) -> Task ! AbiError {
+    let (owner, key) = on.owner()
+    var out: u64 = 0
+    _ = try checked(abi.task_schedule_until_leave(c.tick_token(), owner, key, delay, period, callback, on_leave, captures, mut out))
     return Task { raw: out }
 }
 
@@ -2465,4 +2570,42 @@ pub fn result<C: TickCtx>(c: C, op: AsyncOp) -> IoResult ! AbiError {
 /// Cancels an operation, or closes a socket.
 pub fn cancel_io<C: TickCtx>(c: C, op: AsyncOp) ! AbiError {
     _ = try checked(abi.async_cancel(c.tick_token(), op.raw))
+}
+
+@test
+fn command_range_bounds() {
+    let all = IntRange { min: some(i32.MIN), max: some(i32.MAX) }
+    let ints = IntRange.from_nbt(all.to_nbt())!
+    assert(ints == all and ints.contains(i32.MIN) and ints.contains(i32.MAX))
+    let below = IntRange.from_nbt(IntRange { max: some(-5) }.to_nbt())!
+    assert(below.min == none and below.contains(-5) and not below.contains(-4))
+    let above = DoubleRange.from_nbt(DoubleRange { min: some(1.0000000000000002) }.to_nbt())!
+    assert(above.max == none and not above.contains(1.0) and above.contains(1.0000000000000002))
+    let exact = DoubleRange { min: some(-0.0), max: some(0.0) }
+    let zeros = DoubleRange.from_nbt(exact.to_nbt())!
+    assert(zeros.min!.to_bits() == (-0.0).to_bits() and zeros.contains(0.0) and not zeros.contains(0.1))
+    let nan = f64.from_bits(0x7ff8_0000_0000_0000)
+    assert(not above.contains(nan))
+    for bad in [IntRange {}.to_nbt(), IntRange { min: some(4), max: some(3) }.to_nbt(), above.to_nbt(), Tag.Int(4)] {
+        if let ok(_) = IntRange.from_nbt(bad) { panic("bad integer range") }
+    }
+    for bad in [
+        DoubleRange {}.to_nbt(), DoubleRange { min: some(1.0), max: some(0.0) }.to_nbt(),
+        DoubleRange { min: some(0.0), max: some(-0.0) }.to_nbt(),
+        DoubleRange { min: some(nan) }.to_nbt(), DoubleRange { max: some(nan) }.to_nbt(), Tag.Double(4.0),
+    ] {
+        if let ok(_) = DoubleRange.from_nbt(bad) { panic("bad decimal range") }
+    }
+}
+
+@test
+fn command_time_bounds() {
+    let delay = time_arg("wait")
+    assert(delay.get("parser")! == Tag.String("time") and delay.get("suggest") == none)
+    let props = delay.get("props")!
+    assert(props.get("min")! == Tag.Int(0) and props.get("max") == none)
+    let shift = time_arg("shift", -2, some(42), true)
+    assert(shift.get("name")! == Tag.String("shift") and shift.get("suggest")! == Tag.String("ask_server"))
+    let both = shift.get("props")!
+    assert(both.get("min")! == Tag.Int(-2) and both.get("max")! == Tag.Int(42))
 }

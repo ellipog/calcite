@@ -10,6 +10,7 @@ import server.log.{Entry}
 import std.env.{os}
 import std.fs.{exists, is_dir, is_file, make_dir_all, make_link, read, remove_dir, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.path.{join}
+import storage.chunk.{join_chunk_sections, split_chunk_sections}
 import storage.convert.{ConvertOut, Converted, convert}
 import storage.pin.{Pin, pin_read}
 import storage.region.{Compression, encode, unpack}
@@ -24,6 +25,8 @@ import calcite.abi
 import calcite.{CALL_KIND_PROVIDER, STATUS_NOT_FOUND}
 import std.bytes.{i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
 
+const SECTIONED: bool = false
+
 fn read_file(ctx: u64, store: u64, name: String) -> List<u8>? {
     var out = List<u8>()
     let status = abi.storage_file_read(ctx, store, name, mut out)
@@ -37,9 +40,40 @@ fn turned(bytes: List<u8>) -> List<u8> {
     return out
 }
 
+fn put_u64_at(buf: mut List<u8>, at: usize, value: u64) {
+    buf[at] = u8.wrap(value)
+    buf[at + 1] = u8.wrap(value >> 8)
+    buf[at + 2] = u8.wrap(value >> 16)
+    buf[at + 3] = u8.wrap(value >> 24)
+    buf[at + 4] = u8.wrap(value >> 32)
+    buf[at + 5] = u8.wrap(value >> 40)
+    buf[at + 6] = u8.wrap(value >> 48)
+    buf[at + 7] = u8.wrap(value >> 56)
+}
+
 // The records at 7, 7 and 9, 9 are planned again each time their job is finished.
 fn put_off(ctx: u64, store: u64, x: i32, z: i32) -> bool {
     return x == z and (x == 7 or x == 9 or read_file(ctx, store, "stuck") == some([1u8]))
+}
+
+// Changes 0.0 into -0.0 in the saved chunk's metadata, a change that NBT equality hides.
+fn alter_small(snap: mut List<u8>) {
+    let mark: List<u8> = [6, 0, 1, 118, 0, 0, 0, 0, 0, 0, 0, 0]
+    var i = 0usize
+    while i + mark.len() <= snap.len() {
+        var same = true
+        for j in 0..mark.len() {
+            if snap[i + j] != mark[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            snap[i + 4] = 128u8
+            return
+        }
+        i += 1
+    }
 }
 
 fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
@@ -55,8 +89,56 @@ fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
     }
     var store = 0u64
     if abi.storage_current_handle(ctx, mut store) != 0 { return none }
-    if op == 0 { put_u32_le(mut out, 4) }
+    if op == 0 { put_u32_le(mut out, if SECTIONED { 1 } else { 4 }) }
     if op == 5 { out.extend(input[8..16].copy()) }
+    if op == 8 and SECTIONED {
+        let x = i32_le(input, 9)
+        let z = i32_le(input, 13)
+        let record = read_file(ctx, store, "c.{x}.{z}") else return none
+        if record.is_empty() { return some([1]) }
+        if record.len() < 20 { return some([2, 9, 0, 0, 0, 98, 97, 100, 45, 99, 97, 110, 111]) }
+        let slen = usize(u32_le(record, 16))
+        if record.len() < 20 + slen { return some([2, 9, 0, 0, 0, 98, 97, 100, 45, 99, 97, 110, 111]) }
+        out.extend(record[..20 + slen].copy())
+        return some(out)
+    }
+    if op == 9 and SECTIONED {
+        let x = i32_le(input, 9)
+        let z = i32_le(input, 13)
+        let has_base = input[25] != 0
+        let at: usize = if has_base { 42 } else { 26 }
+        let next = input[at..at + 16].copy()
+        let mode = input[at + 16]
+        let plen = usize(u32_le(input, at + 17))
+        if mode != 1 or plen < 20 or input.len() < at + 21 + plen { return some([3, 1, 2, 0, 0, 0, 110, 111]) }
+        var snap = input[at + 21..at + 21 + plen].copy()
+        if x == 12 and z == 12 { alter_small(mut snap) }
+        put_u64_at(mut snap, 0, 0u64)
+        put_u64_at(mut snap, 8, u64_le(next, 0))
+        if x == 5 and z == 5 { snap[snap.len() - 1] ^= 1 }
+        if x == 6 and z == 6 {
+            // Flip a byte inside the first section's payload.
+            if snap.len() > 41 and u32_le(snap, 16) > 0u32 and u32_le(snap, 24) > 13u32 { snap[41] ^= 1 }
+        }
+        var record = next.copy()
+        put_u32_le(mut record, u32.wrap(snap.len()))
+        record.extend(snap)
+        if abi.storage_file_replace(ctx, store, "c.{x}.{z}", record) != 0 { return none }
+        let bits_name = "bits0.{x >> 5}.{z >> 5}"
+        var bits = read_file(ctx, store, bits_name.copy()) else return none
+        if bits.is_empty() {
+            bits = [0u8; 128][..].copy()
+            var list = read_file(ctx, store, "regions0") else return none
+            put_u32_le(mut list, u32.wrap(x >> 5))
+            put_u32_le(mut list, u32.wrap(z >> 5))
+            if abi.storage_file_replace(ctx, store, "regions0", list) != 0 { return none }
+        }
+        let i = usize.wrap((x & 31) + (z & 31) * 32)
+        bits[i / 8] |= u8.wrap(1u32 << u32.wrap(i % 8))
+        if abi.storage_file_replace(ctx, store, bits_name, bits) != 0 { return none }
+        out.extend(next)
+        return some(out)
+    }
     if op == 7 or op == 9 {
         if input[8] == 0 {
             let off = read_file(ctx, store, "unlisted") else return none
@@ -111,7 +193,7 @@ fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
         let reply = read_file(ctx, store, "reply") else return none
         if not reply.is_empty() { return some(reply) }
         var body = old[16..].copy()
-        if kind == 0 {
+        if kind == 0 and not SECTIONED {
             let job = read_file(ctx, store, "job") else return none
             if job.len() == 8 and i32_le(job, 0) == x and i32_le(job, 4) == z { return some([5, 7, 0, 0, 0, 0, 0, 0, 0]) }
             let done = read_file(ctx, store, "done.{x}.{z}") else return none
@@ -132,7 +214,7 @@ fn answer(ctx: u64, input: List<u8>) -> List<u8>? {
     var body = input[at + 20..].copy()
     // A record it keeps wrongly, for the check to find.
     if x == 5 and z == 5 { body[body.len() - 2] ^= 1 }
-    record.extend(if kind == 0 { turned(body) } else { body })
+    record.extend(if kind == 0 and not SECTIONED { turned(body) } else { body })
     if abi.storage_file_replace(ctx, store, name, record) != 0 { return none }
     let bits_name = "bits{kind}.{x >> 5}.{z >> 5}"
     var bits = read_file(ctx, store, bits_name.copy()) else return none
@@ -187,6 +269,279 @@ fn nbt(kind: RecordKind, pos: ChunkPos) -> List<u8> {
     for i in 0..2048 { out.push(u8.wrap(pos.x * 31 + pos.z * 17 + i32.wrap(kind.folder().len()) + i * i)) }
     out.push(0)
     return out
+}
+
+const EXTRA: ChunkPos = ChunkPos { x: 4, z: 4 }
+
+fn put_i32_be(out: mut List<u8>, v: i32) {
+    let u = u32.wrap(v)
+    out.push(u8.wrap(u >> 24))
+    out.push(u8.wrap(u >> 16))
+    out.push(u8.wrap(u >> 8))
+    out.push(u8.wrap(u))
+}
+
+fn put_xpos_field(out: mut List<u8>, pos: ChunkPos) {
+    out.extend([3, 0, 4, 120, 80, 111, 115])
+    put_i32_be(mut out, pos.x)
+}
+
+fn put_status_field(out: mut List<u8>) {
+    out.extend([8, 0, 6, 115, 116, 97, 116, 117, 115, 0, 14, 109, 105, 110, 101, 99, 114, 97, 102, 116, 58, 102, 117, 108, 108])
+}
+
+fn put_b_field(out: mut List<u8>, pos: ChunkPos) {
+    out.extend([7, 0, 1, 98])
+    put_i32_be(mut out, 256)
+    for i in 0..256 { out.push(u8.wrap(pos.x * 3 + pos.z * 5 + i * i)) }
+}
+
+fn put_v_field(out: mut List<u8>) {
+    out.extend([6, 0, 1, 118, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+fn layout_entry(value: u8) -> List<u8> {
+    var out: List<u8> = [1, 0, 14]
+    out.extend([99, 97, 108, 99, 105, 116, 101, 58, 108, 97, 121, 111, 117, 116, value])
+    return out
+}
+
+fn with_root_field(chunk: List<u8>, field: List<u8>) -> List<u8> {
+    var out = chunk.copy()
+    _ = out.pop()
+    out.extend(field)
+    out.push(0)
+    return out
+}
+
+fn put_section_element(out: mut List<u8>, pos: ChunkPos, slot: usize) {
+    out.extend([1, 0, 1, 89, u8.wrap(u32.wrap(slot))])
+    out.extend([7, 0, 1, 98])
+    put_i32_be(mut out, 64)
+    for i in 0..64 { out.push(u8.wrap(pos.x * 13 + pos.z * 7 + i32.wrap(slot) * 3 + i)) }
+    out.push(0)
+}
+
+fn put_sections_field(out: mut List<u8>, pos: ChunkPos) {
+    out.extend([9, 0, 8, 115, 101, 99, 116, 105, 111, 110, 115, 10])
+    put_i32_be(mut out, 2)
+    put_section_element(mut out, pos, 0)
+    put_section_element(mut out, pos, 1)
+}
+
+// A chunk's NBT in the canonical order `join_chunk_sections` writes.
+fn section_nbt(pos: ChunkPos) -> List<u8> {
+    var out: List<u8> = [10, 0, 0]
+    put_xpos_field(mut out, pos)
+    put_sections_field(mut out, pos)
+    put_status_field(mut out)
+    put_b_field(mut out, pos)
+    put_v_field(mut out)
+    out.push(0)
+    return out
+}
+
+// The same fields in another order, as an Anvil chunk from elsewhere can have them.
+fn scrambled_section_nbt(pos: ChunkPos) -> List<u8> {
+    var out: List<u8> = [10, 0, 0]
+    put_v_field(mut out)
+    put_status_field(mut out)
+    put_b_field(mut out, pos)
+    put_sections_field(mut out, pos)
+    put_xpos_field(mut out, pos)
+    out.push(0)
+    return out
+}
+
+const LEVEL: ChunkPos = ChunkPos { x: 30, z: 30 }
+
+// A pre-1.18 chunk: no root `sections` list, with the chunk data inside `Level`.
+fn level_nbt(pos: ChunkPos) -> List<u8> {
+    var out: List<u8> = [10, 0, 0]
+    out.extend([10, 0, 5, 76, 101, 118, 101, 108])
+    out.extend([3, 0, 4, 120, 80, 111, 115])
+    put_i32_be(mut out, pos.x)
+    out.extend([3, 0, 4, 122, 80, 111, 115])
+    put_i32_be(mut out, pos.z)
+    out.extend([9, 0, 8, 83, 101, 99, 116, 105, 111, 110, 115, 10])
+    put_i32_be(mut out, 1)
+    put_section_element(mut out, pos, 0)
+    out.push(0)
+    out.push(0)
+    return out
+}
+
+const SMALL: ChunkPos = ChunkPos { x: 12, z: 12 }
+const BIG: ChunkPos = ChunkPos { x: 13, z: 13 }
+const BAD_EXTRA: ChunkPos = ChunkPos { x: 20, z: 20 }
+const BAD_EMPTY: ChunkPos = ChunkPos { x: 21, z: 20 }
+const BAD_UTF8: ChunkPos = ChunkPos { x: 22, z: 20 }
+const BAD_TWO: ChunkPos = ChunkPos { x: 23, z: 20 }
+const BAD_LIST: ChunkPos = ChunkPos { x: 24, z: 20 }
+const BAD_DUP: ChunkPos = ChunkPos { x: 25, z: 20 }
+
+fn malformed_positions() -> List<ChunkPos> {
+    return [BAD_EXTRA, BAD_EMPTY, BAD_UTF8, BAD_TWO, BAD_LIST, BAD_DUP]
+}
+
+// Chunks `split_chunk_sections` refuses, each an oddity listed in the review.
+fn malformed_nbt(pos: ChunkPos) -> List<u8> {
+    if pos.x == BAD_EXTRA.x {
+        var out = section_nbt(pos)
+        out.push(0)
+        return out
+    }
+    if pos.x == BAD_EMPTY.x { return [10, 0, 0, 1, 0, 0, 0, 0] }
+    if pos.x == BAD_UTF8.x { return [10, 0, 0, 1, 0, 1, 255, 0, 0] }
+    if pos.x == BAD_TWO.x {
+        var out: List<u8> = [10, 0, 0]
+        put_sections_field(mut out, pos)
+        put_sections_field(mut out, pos)
+        out.push(0)
+        return out
+    }
+    if pos.x == BAD_LIST.x {
+        return [10, 0, 0, 9, 0, 8, 115, 101, 99, 116, 105, 111, 110, 115, 1, 0, 0, 0, 0, 0]
+    }
+    return [10, 0, 0, 1, 0, 1, 120, 0, 1, 0, 1, 120, 0, 0]
+}
+
+// A healthy chunk whose metadata alone is too large for a section snapshot.
+fn big_section_nbt(pos: ChunkPos) -> List<u8> {
+    var out: List<u8> = [10, 0, 0]
+    put_xpos_field(mut out, pos)
+    put_sections_field(mut out, pos)
+    put_status_field(mut out)
+    put_b_field(mut out, pos)
+    put_v_field(mut out)
+    out.extend([7, 0, 3, 112, 97, 100])
+    put_i32_be(mut out, 16777000)
+    out.extend("\u{0}".repeat(16777000).to_bytes())
+    out.push(0)
+    return out
+}
+
+fn fill_sections(dimension: String, name: str, at: List<ChunkPos>) {
+    var owners = StoreOwners.new()
+    var stores = owners.open_anvil(StoreId { world: dimension.copy(), dimension: String(name) }, dimension.copy(), false)!
+    for kind in kinds() {
+        var store = stores.take(kind)!
+        var records = List<(ChunkPos, List<u8>?)>()
+        for pos in at {
+            let bytes = if kind == RecordKind.Chunk {
+                if pos.x == EXTRA.x and pos.z == EXTRA.z {
+                    scrambled_section_nbt(pos)
+                } else if pos.x == LEVEL.x and pos.z == LEVEL.z {
+                    level_nbt(pos)
+                } else if pos.x == BIG.x and pos.z == BIG.z {
+                    big_section_nbt(pos)
+                } else {
+                    section_nbt(pos)
+                }
+            } else {
+                nbt(kind, pos)
+            }
+            records.push((pos, some(encode(bytes, Compression.Deflate))))
+        }
+        if kind == RecordKind.Chunk and at.len() > 1 {
+            records.push((BAD, some(encode(section_nbt(BAD), Compression.Deflate))))
+            for bad in malformed_positions() { records.push((bad, some(encode(malformed_nbt(bad), Compression.Deflate)))) }
+        }
+        var lines = List<Entry>()
+        assert(store.write_owned(records, 0, mut lines).all_written(), "the world couldn't be made: {lines}")
+        assert(store.close() == none)
+    }
+}
+
+fn whole_sections(dimension: String, name: str, at: List<ChunkPos>) {
+    var owners = StoreOwners.new()
+    var stores = owners.open_anvil(StoreId { world: dimension.copy(), dimension: String(name) }, dimension.copy(), false)!
+    for kind in kinds() {
+        var store = stores.take(kind)!
+        for pos in at {
+            var lines = List<Entry>()
+            let ChunkRead.Stored(stored) = store.read_chunk(pos, mut lines) else panic("{name} {kind.folder()} {pos.x}, {pos.z} is gone: {lines}")
+            let want = if kind == RecordKind.Chunk {
+                if pos.x == LEVEL.x and pos.z == LEVEL.z {
+                    level_nbt(pos)
+                } else if pos.x == BIG.x and pos.z == BIG.z {
+                    big_section_nbt(pos)
+                } else {
+                    section_nbt(pos)
+                }
+            } else {
+                nbt(kind, pos)
+            }
+            assert(unpack(pos, stored, mut lines)! == some(want), "{name} {kind.folder()} {pos.x}, {pos.z} changed")
+        }
+        assert(store.close() == none)
+    }
+}
+
+fn without_extra(at: List<ChunkPos>) -> List<ChunkPos> {
+    var out = List<ChunkPos>()
+    for pos in at {
+        if pos.x != EXTRA.x or pos.z != EXTRA.z { out.push(pos) }
+    }
+    return out
+}
+
+fn split_round() {
+    let raw = scrambled_section_nbt(EXTRA)
+    let state = match split_chunk_sections(raw.copy()) {
+        ok(state) => state,
+        err(why) => panic("split_chunk_sections: {why}"),
+    }
+    assert(state.sections.len() == 2 and state.metadata.len() == 4, "split lost fields: {state.sections.len()} sections, {state.metadata.len()} metadata")
+    assert(not state.metadata.contains(String("calcite:layout")), "a non-empty sections list got a layout marker")
+    assert(join_chunk_sections(state) == section_nbt(EXTRA), "split and join didn't give the canonical chunk back")
+    let old = level_nbt(LEVEL)
+    let old_state = match split_chunk_sections(old.copy()) {
+        ok(found) => found,
+        err(why) => panic("split_chunk_sections on Level: {why}"),
+    }
+    if let marker = old_state.metadata.find(String("calcite:layout")) {
+        assert(marker == layout_entry(0), "a Level chunk's marker isn't the complete byte field for 0")
+    } else {
+        panic("a Level chunk has no layout marker")
+    }
+    assert(join_chunk_sections(old_state) == old, "a Level chunk got a root sections list")
+    for bad in malformed_positions() {
+        assert(match split_chunk_sections(malformed_nbt(bad)) { ok(_) => false, err(_) => true }, "split accepted malformed chunk at {bad.x}, {bad.z}")
+    }
+    var empty = List<u8>()
+    empty.extend([10, 0, 0, 9, 0, 8, 115, 101, 99, 116, 105, 111, 110, 115, 10, 0, 0, 0, 0, 0])
+    let empty_state = split_chunk_sections(empty.copy())!
+    if let marker = empty_state.metadata.find(String("calcite:layout")) {
+        assert(marker == layout_entry(11), "an empty compound sections list's marker isn't the byte field for 11")
+    } else {
+        panic("an empty compound sections list has no layout marker")
+    }
+    assert(join_chunk_sections(empty_state) == empty, "an empty sections list lost its element type")
+    var empty0 = List<u8>()
+    empty0.extend([10, 0, 0, 9, 0, 8, 115, 101, 99, 116, 105, 111, 110, 115, 0, 0, 0, 0, 0, 0])
+    let empty0_state = split_chunk_sections(empty0.copy())!
+    if let marker = empty0_state.metadata.find(String("calcite:layout")) {
+        assert(marker == layout_entry(1), "an empty list of type 0's marker isn't the byte field for 1")
+    } else {
+        panic("an empty list of type 0 has no layout marker")
+    }
+    assert(join_chunk_sections(empty0_state) == empty0, "an empty sections list lost its element type")
+    // An older server that doesn't know the marker appends it as a field. It's a complete byte
+    // entry, so the chunk still reads and keeps its layout and data.
+    let appended_level = with_root_field(level_nbt(LEVEL), layout_entry(0))
+    let appended_level_state = match split_chunk_sections(appended_level.copy()) {
+        ok(found) => found,
+        err(why) => panic("split_chunk_sections on an older server's Level chunk: {why}"),
+    }
+    assert(join_chunk_sections(appended_level_state) == level_nbt(LEVEL), "a marker field appended to a Level chunk broke it")
+    let appended_section = with_root_field(section_nbt(EXTRA), layout_entry(1))
+    let appended_section_state = split_chunk_sections(appended_section.copy())!
+    assert(join_chunk_sections(appended_section_state) == section_nbt(EXTRA), "a marker field appended to a section chunk broke it")
+    // Marker 0 is trusted only for an empty sections list.
+    var mixed = split_chunk_sections(section_nbt(EXTRA).copy())!
+    mixed.metadata.insert(String("calcite:layout"), layout_entry(0))
+    assert(join_chunk_sections(mixed) == section_nbt(EXTRA), "marker 0 dropped sections that exist")
 }
 
 fn fill(dimension: String, name: str, at: List<ChunkPos>) {
@@ -323,8 +678,10 @@ fn own_file_gone(dir: String, factory: StorageFactory) {
 fn exercise() {
     let dir = temp_dir()!
     assert(build_plugin(dir.copy(), "box", String(BOX), "\"providers\", \"dynamic_worlds\"", api: "1.27"), "the fixture needs calx")
-    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["box"] }
-    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.box]\ngrant = [\"providers\", \"dynamic_worlds\"]\n")!
+    let section_code = String(BOX).replace("const SECTIONED: bool = false", "const SECTIONED: bool = true")
+    assert(build_plugin(dir.copy(), "boxsections", section_code, "\"providers\", \"dynamic_worlds\"", api: "1.52"), "the section fixture needs calx")
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["box", "boxsections"] }
+    write_text(join(dir.copy(), "plugins/capabilities.toml"), "[plugins.box]\ngrant = [\"providers\", \"dynamic_worlds\"]\n[plugins.boxsections]\ngrant = [\"providers\", \"dynamic_worlds\"]\n")!
     settings.features |= (1u64 << FEATURE_DYNAMIC_WORLDS) | (1u64 << FEATURE_STORAGE_JOBS)
     var host = PluginHost.before_packs(settings)
     let factory = match host.new_storage_factory("box") {
@@ -471,13 +828,85 @@ fn exercise() {
     assert(wrong.contains("5, 5: the copy isn't the same"), wrong)
     assert(pin_read(other)! == none)
     whole(one, "minecraft:overworld", [ChunkPos { x: 5, z: 5 }])
+
+    // A plugin that keeps chunks by section takes them as canonical snapshots and gives them back whole.
+    let section_factory = match host.new_storage_factory("boxsections") {
+        ok(offered) => offered,
+        err(problem) => panic("boxsections: {problem}: {host.take_notices()}"),
+    }
+    var section_at = places()
+    section_at.push(EXTRA)
+    section_at.push(LEVEL)
+    let section_host = join(dir.copy(), "sections")
+    let section_dim = join(section_host.copy(), "dimensions/minecraft/overworld")
+    make_dir_all(section_dim.copy())!
+    fill_sections(section_dim.copy(), "minecraft:overworld", section_at)
+    let section_bad = join(section_dim.copy(), "region/r.3.3.mca")
+    var section_bytes = read(section_bad.copy())!
+    for i in 8200usize..8232 { section_bytes[i] = 0xee }
+    write(section_bad, section_bytes)!
+    var section_told = Told { lines: [] }
+    let section_made = match move_world(section_host.copy(), none, some(section_factory.copy()), mut section_told) {
+        ok(done) => done,
+        err(problem) => panic("section conversion: {problem}: {section_told.lines}"),
+    }
+    let wrong_count = 1 + malformed_positions().len()
+    assert(section_made.records == u64(section_at.len() * 3) and section_made.unreadable == u64(wrong_count), "{section_made.records} records, {section_made.unreadable} unreadable")
+    for bad in [BAD, BAD_EXTRA, BAD_EMPTY, BAD_UTF8, BAD_TWO, BAD_LIST, BAD_DUP] {
+        assert(section_told.lines.filter(|line| line.contains("of chunk {bad.x}, {bad.z} in minecraft:overworld")).len() == 1, "bad chunk {bad.x}, {bad.z} wasn't told of once: {section_told.lines}")
+    }
+    let section_pin: Pin = pin_read(section_host.copy())! ?? panic("no section pin record")
+    assert(section_pin.provider == "boxsections" and section_made.pin == some(section_pin.copy()))
+    assert(exists(join(section_dim.copy(), "storage/boxsections/c.{section_at[0].x}.{section_at[0].z}")), "no section record was copied")
+    whole_sections(join(section_dim.copy(), "storage/anvil"), "minecraft:overworld", without_extra(section_at.copy()))
+    let section_back = move_world(section_host.copy(), some(section_factory.copy()), none, mut section_told)!
+    assert(section_back.pin == none and pin_read(section_host.copy())! == none)
+    whole_sections(section_dim.copy(), "minecraft:overworld", section_at.copy())
+
+    // A section copy that isn't the same leaves the world where it is.
+    let section_fail = join(dir.copy(), "sectionsfail")
+    let fail_dim = join(section_fail.copy(), "dimensions/minecraft/overworld")
+    make_dir_all(fail_dim.copy())!
+    fill_sections(fail_dim.copy(), "minecraft:overworld", [ChunkPos { x: 5, z: 5 }])
+    let err(section_wrong) = move_world(section_fail.copy(), none, some(section_factory.copy()), mut section_told) else panic("a section copy that isn't the same was taken")
+    assert(section_wrong.contains("5, 5: the copy isn't the same"), section_wrong)
+    assert(pin_read(section_fail.copy())! == none and not exists(join(fail_dim.copy(), "storage/boxsections")) and not exists(join(section_fail.copy(), "storage/converting.txt")))
+    whole_sections(fail_dim.copy(), "minecraft:overworld", [ChunkPos { x: 5, z: 5 }])
+    // A plugin that makes a tiny change NBT equality hides (-0.0 for 0.0) is caught too.
+    let small_fail = join(dir.copy(), "smallfail")
+    let small_dim = join(small_fail.copy(), "dimensions/minecraft/overworld")
+    make_dir_all(small_dim.copy())!
+    fill_sections(small_dim.copy(), "minecraft:overworld", [SMALL])
+    let err(small_wrong) = move_world(small_fail.copy(), none, some(section_factory.copy()), mut section_told) else panic("a small change was taken for the same chunk")
+    assert(small_wrong.contains("12, 12: the copy isn't the same"), small_wrong)
+    assert(pin_read(small_fail.copy())! == none and not exists(join(small_dim.copy(), "storage/boxsections")))
+    whole_sections(small_dim.copy(), "minecraft:overworld", [SMALL])
+    // Flipping a byte inside a section payload is caught too.
+    let section_byte = join(dir.copy(), "sectionbyte")
+    let byte_dim = join(section_byte.copy(), "dimensions/minecraft/overworld")
+    make_dir_all(byte_dim.copy())!
+    fill_sections(byte_dim.copy(), "minecraft:overworld", [ChunkPos { x: 6, z: 6 }])
+    let err(byte_wrong) = move_world(section_byte.copy(), none, some(section_factory.copy()), mut section_told) else panic("a changed section byte was taken for the same chunk")
+    assert(byte_wrong.contains("6, 6: the copy isn't the same"), byte_wrong)
+    assert(pin_read(section_byte.copy())! == none and not exists(join(byte_dim.copy(), "storage/boxsections")))
+    whole_sections(byte_dim.copy(), "minecraft:overworld", [ChunkPos { x: 6, z: 6 }])
+    // A healthy chunk too large for a section snapshot stops the conversion.
+    let big_fail = join(dir.copy(), "bigfail")
+    let big_dim = join(big_fail.copy(), "dimensions/minecraft/overworld")
+    make_dir_all(big_dim.copy())!
+    fill_sections(big_dim.copy(), "minecraft:overworld", [BIG])
+    let err(big_wrong) = move_world(big_fail.copy(), none, some(section_factory.copy()), mut section_told) else panic("a chunk too large for a section snapshot was converted")
+    assert(big_wrong.contains("13, 13: section snapshot is too large"), big_wrong)
+    assert(pin_read(big_fail.copy())! == none and not exists(join(big_dim.copy(), "storage/boxsections")) and not exists(join(big_fail.copy(), "storage/converting.txt")))
+    whole_sections(big_dim.copy(), "minecraft:overworld", [BIG])
     host.shutdown()
     // Nothing of a world is still open, which Windows wouldn't remove. It keeps the plugin's own file.
-    for name in ["retry", "own", "world", "away", "stuck7", "stuck9", "other"] { remove_dir_all(join(dir.copy(), name))! }
+    for name in ["retry", "own", "world", "away", "stuck7", "stuck9", "other", "sections", "sectionsfail", "smallfail", "sectionbyte", "bigfail"] { remove_dir_all(join(dir.copy(), name))! }
     if let err(e) = remove_dir_all(dir) { assert(os() == "windows", "{e}") }
 }
 
 pub fn main() {
+    split_round()
     exercise()
     print("ok")
 }

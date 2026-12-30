@@ -1,0 +1,97 @@
+/// The chunks a call owns and the entities whose positions fall inside a box.
+module regions
+
+import block_data.{BlockCtx}
+import calcite.{
+    Aabb, AbiError, BlockBox, BlockPos, Entity, EntitySnapshot, Filter, Location, RegionCtx,
+    STATUS_BAD_ARGUMENT, STATUS_OUT_OF_REGION, Vec3, World,
+}
+import geometry.{block_at, contains, distance, finite, position}
+import kit.{TickCtx}
+
+/// Check a square of chunks around (x, z), including the center. Ownership says
+/// nothing about which chunks are loaded. The square may span at most 1,024 chunks.
+pub fn owns_chunk<C: TickCtx>(ctx: C, world: World, x: i32, z: i32, radius: i32 = 0) -> bool ! AbiError {
+    // A radius of 16 already spans 33 by 33 chunks. Check the center before
+    // expanding so all the blocks of both outer chunks still fit in i32.
+    if radius < 0 or radius > 15 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    let low = -134217728 + radius
+    let high = 134217727 - radius
+    if x < low or x > high or z < low or z > high { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    let call = RegionCtx { token: ctx.tick_token() }
+    return try call.region_owns_chunks(world, x - radius, z - radius, x + radius, z + radius)
+}
+
+/// Check the block's chunk and a radius in chunks around it.
+pub fn owns_block<C: TickCtx>(ctx: C, world: World, at: BlockPos, radius: i32 = 0) -> bool ! AbiError {
+    return try owns_chunk(ctx, world, at.x >> 4, at.z >> 4, radius)
+}
+
+/// Check the chunk containing the location and a radius in chunks around it.
+pub fn owns_location<C: TickCtx>(ctx: C, at: Location, radius: i32 = 0) -> bool ! AbiError {
+    let block = block_at(position(at)) else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    return try owns_block(ctx, World { raw: at.world }, block, radius)
+}
+
+/// Ask the host for the entity's world. Only an out-of-region answer means false.
+/// A stale entity or a call that cannot read entities still gives an error.
+pub fn owns_entity<C: BlockCtx>(ctx: C, entity: Entity) -> bool ! AbiError {
+    let err(e) = ctx.blocks_ctx().entity_world(entity) else return true
+    if e.code == STATUS_OUT_OF_REGION { return false }
+    fail e
+}
+
+// The inclusive block coordinates touched by [lo, hi). Subtract before narrowing
+// so the last block still counts when the upper face is at 2^31.
+fn span(lo: f64, hi: f64) -> (i32, i32) ! AbiError {
+    if not (lo >= -2147483648.0 and lo < hi and hi <= 2147483648.0) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    return (i32.saturate(lo.floor()), i32.saturate(hi.ceil() - 1.0))
+}
+
+fn at_entity(e: EntitySnapshot) -> Vec3 {
+    return Vec3 { x: e.x, y: e.y, z: e.z }
+}
+
+/// Select positions in host order, including the lower faces and excluding the upper
+/// ones. Each axis needs a positive span. The host checks the entire covering box.
+pub fn entities<C: BlockCtx>(ctx: C, world: World, box: Aabb, filter: Filter? = none) -> List<EntitySnapshot> ! AbiError {
+    let (x0, x1) = try span(box.min_x, box.max_x)
+    let (y0, y1) = try span(box.min_y, box.max_y)
+    let (z0, z1) = try span(box.min_z, box.max_z)
+    let blocks = BlockBox { min_x: x0, min_y: y0, min_z: z0, max_x: x1, max_y: y1, max_z: z1 }
+    let call = ctx.blocks_ctx()
+    var found = if let f = filter {
+        try call.entities_in_box_filtered(world, blocks, f)
+    } else {
+        try call.entities_in_box(world, blocks)
+    }
+    found.retain(|e| contains(box, at_entity(e)))
+    return found
+}
+
+/// The selected entity closest to the point, or none for an empty selection.
+/// Equal distances keep the first entity in host order.
+pub fn nearest<C: BlockCtx>(ctx: C, world: World, box: Aabb, point: Vec3, filter: Filter? = none) -> EntitySnapshot? ! AbiError {
+    if not finite(point) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    var best: EntitySnapshot? = none
+    var closest = 0.0
+    for e in try entities(ctx, world, box, filter) {
+        let d = distance(point, at_entity(e))
+        if best == none or d < closest {
+            best = some(e)
+            closest = d
+        }
+    }
+    return best
+}
+
+@test
+fn block_edges() {
+    assert(span(2147483647.5, 2147483648.0)! == (2147483647, 2147483647))
+    assert(span(-2147483648.0, -2147483647.5)! == (-2147483648, -2147483648))
+    assert(span(-1.25, 0.0)! == (-2, -1))
+    for (lo, hi) in [(2.0, 2.0), (-2147483649.0, 0.0), (0.0, 2147483648.5)] {
+        let err(e) = span(lo, hi) else panic("accepted {lo}..{hi}")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}

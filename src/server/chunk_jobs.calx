@@ -87,7 +87,7 @@ import worldgen.carried.{Carried}
 import worldgen.blending.{OldChunk, chunk_biomes, old_chunk_of}
 import worldgen.jigsaw.{ElementChecks}
 import worldgen.pieces.{LateStarts, Start, StartPatch, read_structures, starts_twice, with_late_pieces}
-import worldgen.generator.{BLOCK_SHIFT, DecorateJob, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, late_data, named_entities, parked_data, setup_shared_data, started_data}
+import worldgen.generator.{BLOCK_SHIFT, IdleTrees, DecorateJob, GenSetup, GenTime, Job, JobKind, Made, Parked, PlaceBack, PlaceJob, RegistryGenTables, Worker, biomes_data, decorated_chunk, decorated_chunk_with_lut, late_data, named_entities, parked_data, setup_shared_data, started_data}
 import worldgen.density.{DensitySource}
 import worldgen.custom_features.{FeatureHook}
 import worldgen.generator.{StartOutput, StartsResult, TerrainHook, TerrainProvider, TerrainRegistries, TerrainResult}
@@ -8392,6 +8392,9 @@ struct GenState {
     // made for the first, and let go of once the thread has had no work for a while or the
     // generator's made.
     saved_starts: SavedStarts? = none
+    trees: IdleTrees? = none
+    tree_source_ok: bool = false
+    tree_index: usize? = none
     collisions: CollisionStates? = none
     // The chunks asked for and not handed back, by `chunk_key`, and each finished, as it was
     // handed back, until it's written, to hand back again if it's asked for again. Those
@@ -9292,9 +9295,50 @@ impl GenState {
         return none
     }
 
+    // The generator must have read vanilla's archive, and the same
+    // archive must still be there when a tree needs it.
+    fn keep_trees(mut self) {
+        if not self.tree_source_ok { return }
+        let made = self.made.copy() else return
+        let trees = made.value.trees() else return
+        // A stronghold search may have checked the same archive already.
+        // Leave any pending check for that search in place.
+        if not self.keep_rings { return }
+        if let path = self.check_ring_file {
+            if not data_kept(path) { return }
+        }
+        self.trees = some(trees)
+    }
+
+    // A named tree can use the last generator's recipe while the worker is
+    // gone. Validate the archive before the first placement of each burst.
+    fn wake_tree(mut self, job: PlaceJob) -> usize? {
+        let trees = mut self.trees else return none
+        let fi = trees.index(job) else return none
+        if not trees.awake() {
+            let setup = self.saved_setup else return none
+            if let path = trees.file {
+                if not data_kept(path) { return none }
+            }
+            if not trees.wake(setup.value) { return none }
+        }
+        return some(fi)
+    }
+
+    fn trees_awake(self) -> bool {
+        if let t = self.trees { return t.awake() }
+        return false
+    }
+
     // Whether `m` has the generator made first, where it isn't. A saved chunk's structures don't,
     // where they can be loaded without it (CAL-1778); where they can't, making it logs why.
     fn makes_generator(mut self, m: GenIn) -> bool {
+        if let GenIn.Place(ask) = m {
+            if self.made == none and self.registry_fence == none and self.trees != none {
+                self.tree_index = self.wake_tree(ask.job)
+                if self.tree_index != none { return false }
+            }
+        }
         if not self.init_pending or not gen_in_needs_init(m) {
             return false
         }
@@ -9434,6 +9478,7 @@ impl Task for GenThread {
                     if let (refreshed, installed) = fence.worker.fenced() {
                         if let prepared = next_setup {
                             s.forget_rings()
+                            s.trees = none
                             s.saved_setup = some(prepared.copy())
                             release_saved_starts(mut s)
                             saved_setup = prepared
@@ -9530,13 +9575,14 @@ impl Task for GenThread {
                         release_thread_mem()
                     }
                 }
-                if next == none and s.saved_starts != none {
+                if next == none and (s.saved_starts != none or s.trees_awake()) {
                     let quiet = unsafe { Instant.now() }.nanos_since(s.began) - s.busy_at
                     if quiet < SETTLE_NANOS {
                         next = unsafe { inbox.wait_for(SETTLE_NANOS - quiet) }
                     }
                     if next == none {
                         release_saved_starts(mut s)
+                        if let t = mut s.trees { t.release() }
                         s.to_io.send(Ask.Trim)
                         release_thread_mem()
                     }
@@ -9657,7 +9703,9 @@ impl GenOut {
             GenIn.Written(_, _) | GenIn.Superseded(_, _, _) | GenIn.Time(_) | GenIn.PeekLines(_) | GenIn.AskDone(_) | GenIn.Diag(_) | GenIn.ChunkWait(_) | GenIn.ForwardChunks(_) | GenIn.Made(_, _, _) | GenIn.MadeBatch(_, _) | GenIn.Finished(_, _, _, _, _, _) | GenIn.FinishedBatch(_, _) | GenIn.Free | GenIn.Failed(_, _) | GenIn.Origin(_, _, _) | GenIn.Terrain(_, _, _) | GenIn.ProviderStage(_, _, _) | GenIn.Peeked(_, _, _, _, _, _, _, _) | GenIn.Whole(_, _, _, _) | GenIn.ProviderLookFailed(_, _, _) | GenIn.Presence(_, _) | GenIn.TouchRegion(_) | GenIn.SaverCount(_) => false,
             _ => true,
         }
-        if asked {
+        // A tree placed without the scheduler needs no new starts or
+        // biomes around the chunks it kept (CAL-1751).
+        if asked and s.tree_index == none {
             s.idle_renewed = false
         }
         match m {
@@ -9862,6 +9910,14 @@ impl GenOut {
             },
             // A worker places it as soon as one's free; where nothing generates, nothing's placed.
             GenIn.Place(ask) => {
+                if let i = s.tree_index.take() {
+                    if let trees = s.trees {
+                        let PlaceAsk { job: job, reply: back } = ask
+                        var reply = back
+                        reply.send(trees.place(i, job))
+                        return
+                    }
+                }
                 ensure_gen_workers(mut s, 1usize)
                 if let t = s.to_tasks.take() {
                     var tasks = t
@@ -10310,6 +10366,7 @@ impl GenOut {
             // The service told first, so a worker that asks for it after it takes the task in is
             // given it; then the tasks handed out from now carry it (CAL-833).
             GenIn.Saved(id, t) => {
+                s.trees = none
                 if let held = s.to_templates.take() {
                     var templates = held
                     templates.send(TemplateAsk.Saved(id.copy(), t.copy()))
@@ -10324,6 +10381,7 @@ impl GenOut {
             // template held (CAL-826). The service is told how many reloads that makes, as every
             // level's generator tells the server's one of each (CAL-1000).
             GenIn.Reload(data) => {
+                s.trees = none
                 s.forget_rings()
                 let reloads = s.changes.value.reloads + 1
                 if let held = s.to_templates.take() {
@@ -10339,6 +10397,7 @@ impl GenOut {
             // after the reload is handed out, as vanilla's chunks read the tags bound once
             // `/reload` is done.
             GenIn.Retag(registries, mob_facts) => {
+                s.trees = none
                 s.forget_rings()
                 if s.changes.value.base == none and s.made == none {
                     ensure_made(mut s)
@@ -11980,13 +12039,16 @@ fn init_gen_state(s: mut GenState, setup: own Shared<GenSetup>, shared_templates
     s.saved_starts = none
     s.record_terrain = s.record_looks and setup.value.terrain_hook != none
     let center_trace = setup.value.center_trace.copy()
+    s.trees = none
     match setup_shared_data(setup.value, mut s.lines) {
         ok(zip) => {
             s.check_ring_source(zip.value, setup.value)
             match Worker.new_sharing(zip, setup) {
                 ok(first) => {
                     var made = first
-                    for e in made.take_compile_lines() {
+                    let notes = made.take_compile_lines()
+                    s.tree_source_ok = notes.is_empty()
+                    for e in notes {
                         s.lines.push(e.copy().on(gen_thread()))
                     }
                     s.mobs = made.mob_generation
@@ -12073,13 +12135,16 @@ fn ensure_made(s: mut GenState) {
         return
     }
     let setup = s.saved_setup.copy() else return
+    s.trees = none
     match setup_shared_data(setup.value, mut s.lines) {
         ok(zip) => {
             s.check_ring_source(zip.value, setup.value)
             match Worker.new_sharing(zip, setup) {
                 ok(first) => {
                     var made = first
-                    for e in made.take_compile_lines() {
+                    let notes = made.take_compile_lines()
+                    s.tree_source_ok = notes.is_empty()
+                    for e in notes {
                         s.lines.push(e.copy().on(gen_thread()))
                     }
                     if s.to_templates == none {
@@ -12196,6 +12261,7 @@ fn release_made(s: mut GenState) {
         to.send(TemplateAsk.Forget)
     }
     s.to_io.send(Ask.Trim)
+    s.keep_trees()
     s.made = none
     stop_gen_workers(mut s)
     s.light_states = none
@@ -12232,6 +12298,7 @@ fn release_gen_state(s: mut GenState) {
     }
     s.to_io.send(Ask.Trim)
     s.sched = none
+    s.keep_trees()
     s.made = none
     stop_gen_workers(mut s)
     s.to_templates = none

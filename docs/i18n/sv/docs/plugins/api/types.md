@@ -381,6 +381,7 @@ Det som servern anropar en liveinstans för, utöver anropen som alla pluginer f
 | `container_fits` | 60 | `container_may` för en stack som ska läggas in, frågat en gång för alla platser: vilka av dem som `container_read` ger får stacken läggas i, enligt `canPlaceItem` och `canPlaceItemThroughFace`. Indata är som för `container_read`, sedan stacken. Svara med byten 1 och sedan numren på de platserna som little-endian `u32` i valfri ordning, inga om den inte får läggas någonstans. Utelämna en plats som inte har rum för den nu, eftersom ingenting skulle hamna där ändå. En hopper frågar det här först och läser bara behållaren när det finns en plats. Där blocket inte är en behållare på den sidan svarar du bara med byten 1. En plugin som svarar med ingenting eller 0 får från och med då frågan `container_may` för varje plats i stället, tills instansen startar om. Svara därför för alla pluginens behållare eller för inga. |
 | `storage_read` | 61 | En annan plugins instans läser resurslagret i ett av pluginens block vars definition har `storage`, med `live_storage_read`. Indata: världens handtag som `u64`, X, Y och Z som `i32`, blocktillståndet som `u32`, sidan som `u32` (6 när ingen anges) och resurstypen som `u32` (`StorageKind`), alla little-endian. Svara ingenting när blocket inte har ett lager av den typen på den sidan, annars byten 1 och sedan varje vy med sin längd före som `u32`: variantens längd som `u32`, varianten, och mängden och kapaciteten som `i64`. En variant är tom när det inte finns någon resurs, och alltid för energi. Annars är den resursens körtids-ID som `u32`, följt av en namnlös binär NBT-compound om den har komponenter. |
 | `storage_move` | 62 | En annan plugins instans lägger in en resurs i, eller tar ut den ur, ett av pluginens block vars definition har `storage`, med `live_storage_move`. Indata som för `storage_read`, sedan det mesta som ska flyttas som `i64`, 1 för att ta ut eller 0 för att lägga in som `u32`, 1 för att bara simulera eller 0 för att flytta som `u32`, och varianten, alla tal little-endian. Bara samma resurs med samma komponenter flyttas. Svara med mängden som flyttades, eller skulle flyttas, som `i64`. Ändra ingenting vid simulering. Kontrollera först och skriv sist: anroparen får `service_failed` när anropet misslyckas, även om resursen redan har flyttats. Jämför komponenter som NBT och inte byte för byte, eftersom nycklarna kan komma i vilken ordning som helst. Utan komponenter finns ingen compound, och en tom compound är ogiltig. Svara 0 när inget flyttas: uteblivet svar på en verklig flytt räknas som ett misslyckande. |
+| `storage_slot_move` | 63 | En annan plugins instans lägger in en resurs i, eller tar ut den ur, en enda plats eller tank i ett av pluginens block vars definition har `storage`, med `live_storage_slot_move`. Indata som för `storage_move`, med platsen som `u32` i little-endian före varianten. Platserna räknas från 0 i den ordning som pluginen listar sina vyer i `storage_read` för samma sida, så ta med tomma också: en plats måste behålla sitt nummer. Svara bara byten 0, och flytta ingenting, när lagret inte går att nå plats för plats, annars byten 1 och mängden som flyttades, eller skulle flyttas, som `i64` i little-endian: 0 för en plats som inte finns. Resten är som för `storage_move`. |
 
 ### LiveWatch
 
@@ -1164,6 +1165,7 @@ Det som `flags` i `live_explode_with_source` består av. Senare versioner kan l�
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
 | `include_source` | 1 | Explosionen kan också skada och knuffa undan källan. Vanliga skyddsregler gäller. |
+| `require_owner` | 2 | Skadan från antänd TNT eller en projektil tillskrivs ägaren som är inläst i samma värld. Om ägaren saknas nekas explosionen. |
 
 ### PauseHold
 
@@ -1173,6 +1175,47 @@ De två särskilda värdena för `ticks` i `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Återkallar den här pluginens begäran. |
 | `until_released` | 4294967295 | Gäller tills pluginen återkallar den. |
+
+### NetPayloadKind
+
+Orsaken till nätverksanropet. Senare versioner kan lägga till fler fall, men indata som redan har ett av dem behåller det.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `task_start` | 1 | En konfigurationsuppgift börjar. Indata listar de kanaler som klienten har anmält, åtskilda av NUL-byte. |
+| `task_reply` | 2 | En konfigurationsuppgift tar emot kanalen som en protokollsträng följd av nyttolasten. |
+| `login_declined` | 3 | Klienten avböjde en fråga vid inloggning. Indata är tomma. |
+| `login_reply` | 4 | Klienten besvarade en fråga vid inloggning. Nyttolasten kan vara tom. |
+| `config_payload` | 5 | En kanal tog emot data under konfigurationen utanför ägarens pågående uppgift. |
+| `play_payload` | 6 | En kanal tog emot data under spel. |
+
+### SoundFlag
+
+Det som `flags` i `SoundOptions` består av. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `seed` | 1 | Använd `seed`, även noll. |
+| `inline` | 2 | Skicka hela definitionen, även för ett ljud som klienten känner till med ett ID. |
+| `range` | 4 | Använd `range`. Kräver `inline`. |
+
+### StatisticEdit
+
+En direkt ändring av en spelares statistik.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `set` | 1 | Ersätt räknarens värde med ett icke-negativt tal. |
+| `increase` | 2 | Lägg till ett positivt belopp. |
+| `decrease` | 3 | Dra av ett positivt belopp. |
+
+### LootAdd
+
+Vad `flags` i `loot_table_add` består av. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `data_packs` | 1 | Lägg till poolerna även där ett av världens datapaket har tabellen. |
 
 ## Layouter {#layouts}
 
@@ -1994,3 +2037,164 @@ En angripares deltagande i räder i dess värld. 32 byte, justerat till 8.
 | `leader` | `u32` | 20 | 1 om angriparen leder den här vågen. En patrulledare behöver inte leda en våg. |
 | `active` | `u32` | 24 | 1 om räden är i gång. Värdet är 1 en stund efter att räden är över, och 0 medan rädens mitt inte är inläst. |
 | `can_join` | `u32` | 28 | 1 om varelsen får rekryteras. Hälsa, inaktiv tid och position spelar också roll. |
+
+### BlockConditions
+
+Tillstånd, biom och klimat för ett inläst block. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Handtaget till registerposten för det biom som har fastställts vid just det här blocket. |
+| `temperature` | `f32` | 8 | Temperaturen efter biomets justering och höjdjusteringen utifrån havsnivån i den här världen. |
+| `downfall` | `f32` | 12 | Nederbördsvärdet för samma biom, oberoende av det aktuella vädret. |
+| `state` | `u32` | 16 | Blocktillståndets ID vid körning. |
+| `suffocating` | `u32` | 20 | 1 om blocket orsakar kvävning här, annars 0. En shulkerlåda måste ha stängt lock. |
+
+### LiveRayHit
+
+En träff på ett block eller en vätska längs linjen. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Träffpunktens X-koordinat. |
+| `y` | `f64` | 8 | Träffpunktens Y-koordinat. |
+| `z` | `f64` | 16 | Träffpunktens Z-koordinat. |
+| `block_x` | `i32` | 24 | Cellens X-koordinat. |
+| `block_y` | `i32` | 28 | Cellens Y-koordinat. |
+| `block_z` | `i32` | 32 | Cellens Z-koordinat. |
+| `side` | `u32` | 36 | Sidan den mötte (0 ned, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster). |
+| `fluid` | `u32` | 40 | 1 för en vätska, 0 för ett block. |
+| `inside` | `u32` | 44 | 1 om punkten en tusendel längs den ursprungliga linjen ligger i formen, annars 0. Vid 1 är det den punkten som returneras som träffpunkt. |
+
+### WorldVoid
+
+Skada från tomrummet för levande varelser i en inläst värld. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
+| `amount` | `f32` | 8 | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
+| `enabled` | `u32` | 12 | 1 om regeln är aktiv, annars 0. |
+
+### SoundOptions
+
+Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända fält till noll. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Med bit 1 används detta frö, även noll, utan att förbruka ett slumptal från världen. |
+| `range` | `f32` | 8 | Med bit 4 en ändlig, icke-negativ radie i block. Kräver bit 2. |
+| `flags` | `u32` | 12 | Bitar från `SoundFlag`: 1 för frö, 2 för att skicka hela definitionen även för ett känt ID och 4 för fast räckvidd. Övriga bitar är ogiltiga. |
+
+### LiveProjectile
+
+Projektilens aktuella tillstånd. Oanvända fält är noll. Värden med tecken läses som de är lagrade, även ovanliga räknarvärden. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | De högsta 64 bitarna i ägarens UUID. `flags & 1` anger att ägaren finns även om alla bitar i UUID-värdet är noll. |
+| `owner_least` | `u64` | 8 | De lägsta 64 bitarna i ägarens UUID. |
+| `base_damage` | `f64` | 16 | Grundskada för vanliga pilar och spektralpilar. |
+| `grounded_ticks` | `i32` | 24 | Räknare för när fastsittande pilar och treuddar försvinner. Den kan nollställas och mäter inte åldern. |
+| `glow_ticks` | `i32` | 28 | Hur många tick en spektralpil får målet att glöda. |
+| `family` | `u32` | 32 | 1 pil, 2 spektralpil, 3 treudd, 4 kastat föremål (även fiskekrokar och raketer), 5 eldklot (även shulkerkulor). Senare versioner kan lägga till familjer. |
+| `flags` | `u32` | 36 | 1 har ägare, 2 har lämnat ägaren, 4 avfyrad, 8 sitter fast (pilar och treuddar), 16 kritisk (bara pilar). |
+| `pickup` | `i32` | 40 | Upplockning av pilar och treuddar. 0 aldrig, 1 tillåten, 2 bara i kreativt läge. |
+| `pierce` | `i32` | 44 | Genomträngningsnivå för vanliga pilar och spektralpilar. |
+
+### LiveArrowEdit
+
+Valda ändringar av en vanlig pil eller spektralpil. Värden som inte valts ignoreras. 32 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Ändligt värde från och med 0 till och med 2147483647. |
+| `fields` | `u32` | 8 | Kombinera 1 upplockning, 2 kritisk, 4 genomträngning, 8 grundskada och 16 glödtid. Välj minst ett fält och inga andra bitar. |
+| `pickup` | `i32` | 12 | 0 aldrig, 1 tillåten, 2 bara i kreativt läge. |
+| `critical` | `u32` | 16 | 0 av, 1 på. |
+| `pierce` | `i32` | 20 | Genomträngningsnivå från 0 till 127. |
+| `glow_ticks` | `i32` | 24 | Minst 0 tick, bara för spektralpilar. |
+| `reserved` | `u32` | 28 | Måste vara noll även när andra fält ignoreras. |
+
+### LiveConversion
+
+En typ av omvandling hos en levande varelse. En aktiv nedräkning kan ha noll tick kvar. 32 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Övre halvan av UUID:t för spelaren som botar bybon, eller noll. |
+| `player_least` | `u64` | 8 | Nedre halvan av UUID:t för spelaren som botar bybon, eller noll. |
+| `elapsed` | `i32` | 16 | Antal tick av exponering för vatten, pudersnö eller zombifiering. När en bybo botas är värdet noll. Efter återställning kan det vara -1. |
+| `remaining` | `i32` | 20 | Antal tick kvar av nedräkningen, eller -1 vid inaktiv nedräkning eller zombifiering. |
+| `flags` | `u32` | 24 | Bitarna 1 pågår, 2 immun mot zombifiering, 4 AI avstängd, 8 spelare angiven för botandet, 16 exponerad. Vid zombifiering betyder pågår att varelsen uppfyller villkoren här och nu. |
+| `reserved` | `u32` | 28 | Noll. |
+
+### LiveConversionEdit
+
+Ändrar valda fält för en typ av omvandling. Övriga fält måste vara noll. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `player_most` | `u64` | 0 | Övre halvan av UUID:t för spelaren som botar bybon. |
+| `player_least` | `u64` | 8 | Nedre halvan av UUID:t för spelaren som botar bybon. |
+| `ticks` | `i32` | 16 | Antal tick i nedräkningen, -1 för att stoppa den och nollställa exponeringen, eller 0 till 300 förflutna tick vid zombifiering. |
+| `fields` | `u32` | 20 | Bitarna 1 ange tick, 2 ange eller ta bort spelaren som botar bybon, 4 spelare angiven, 8 ange immunitet, 16 immun, 32 börja bota utan ljud. Spelaren kan bara vara angiven medan nedräkningen för botandet är aktiv. |
+
+### LiveMobTimer
+
+En tidtagare för en varelse. Vad tickvärdet mäter beror på typen av tidtagare. 8 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `ticks` | `i32` | 0 | Återstående livstid för en vex, antalet tick en endermite har levt eller väntetiden tills en allay kan skapa en kopia av sig själv. |
+| `flags` | `u32` | 4 | Bitarna 1 tidtagare finns, 2 beständighet krävs, 4 allay redo att skapa en kopia, 8 AI avstängd. En vex utan tidsgräns anger noll tick och har bit 1 av. |
+
+### LiveCreeperFuse
+
+Stubinen på en creeper före nästa tick. 24 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Antal tick som creepern har svällt. Ett fall kan ge ett negativt värde om stubinen är kort. |
+| `duration` | `i32` | 4 | Antal tick som utlöser explosionen. |
+| `radius` | `i32` | 8 | Explosionens grundradie innan laddningen fördubblar den. |
+| `direction` | `i32` | 12 | Om creepern sväller eller krymper. |
+| `flags` | `u32` | 16 | Bitarna 1 tänd, 2 laddad, 4 AI avstängd. |
+| `reserved` | `u32` | 20 | Noll. |
+
+### LiveCreeperEdit
+
+Ändrar stubinen på en creeper direkt. Utelämnade fält måste vara noll. 16 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `elapsed` | `i32` | 0 | Förflutna tick från noll till och med den nya brinntiden. |
+| `duration` | `i32` | 4 | Brinntid från 1 till 32767 tick. |
+| `radius` | `i32` | 8 | Grundradie från 0 till 64. |
+| `fields` | `u32` | 12 | Bitarna 1 ange förfluten tid, 2 ange brinntid, 4 ange radie, 8 ange tändning, 16 tänd, 32 ange laddning, 64 laddad. När du släcker stubinen börjar creepern krympa. |
+
+### LiveBeeTimers
+
+Räknare och flaggor för ett bi före nästa tick. 24 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Tick utan nektar sedan pollineringen. |
+| `hive_delay` | `i32` | 4 | Tick tills biet får gå in i en kupa. |
+| `crops` | `i32` | 8 | Antal grödor som biet har fått att växa sedan pollineringen. |
+| `since_sting` | `i32` | 12 | Tick sedan biet stack. |
+| `anger_ticks` | `i32` | 16 | Återstående ilska i tick, högst 2147483647. |
+| `flags` | `u32` | 20 | Bitarna 1 har nektar, 2 har stuckit, 4 rullar, 8 pollinerar, 16 AI avstängd. |
+
+### LiveBeeEdit
+
+Ändrar biets räknare och flaggor samtidigt. Fält som inte valts måste vara noll. 24 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `without_nectar` | `i32` | 0 | Tick utan nektar, minst noll. Använd noll om biet ska ha nektar. |
+| `hive_delay` | `i32` | 4 | Väntetid innan biet får gå in i en kupa, minst noll. |
+| `crops` | `i32` | 8 | Antal grödor, minst noll. |
+| `since_sting` | `i32` | 12 | Tick sedan sticket, från 0 till 1200. |
+| `anger_ticks` | `i32` | 16 | Tick av ilska, minst noll. Noll avslutar ilskan, och ett bi med AI släpper sitt mål vid nästa tick. |
+| `fields` | `u32` | 20 | Bitarna 1 ange tick utan nektar, 2 ange väntetid vid kupan, 4 ange antal grödor, 8 ange tick sedan sticket, 16 ange ilska, 32 ange nektar, 64 har nektar, 128 ange om biet har stuckit, 256 har stuckit. |
