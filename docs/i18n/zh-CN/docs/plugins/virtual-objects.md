@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### 暂停界面中的对话框 {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` 在玩家的 Esc 界面上放置一个按钮，用于打开你的插件的对话框；`dialog_show(player, dialog)` 立即向一名玩家显示对话框。两者都接受与数据包中形式相同的对话框（NBT），并需要 `virtual`。按钮所写的操作由客户端自行执行，例如以玩家身份运行命令，因此不会调用 `@on_dialog` 处理函数。
+
+- `pause_dialog_set` 对此后加入的玩家生效。请在 `"server_started"` 中调用，此时还没有人能加入；实时重载会移除对话框，因此还要在 `@on_reload` 中调用。传入空值也会将其移除。
+- 按钮的文字是对话框的 `external_title`。它的 `title` 显示在对话框上方。
+- 对于原版无法读取的对话框，两者都返回 `bad_argument`。服务器启动期间，`pause_dialog_set` 返回 `wrong_phase`。
+
+[Servers 示例](../../plugins/samples/README.md#servers)同时使用了两者。
+
 ## 相机和边界 {#camera-and-border}
 
 相机接受 `world`、`pos`（三个 double）和可选的 `rotation`（偏航和俯仰，两个 float）。它必须和玩家处于同一世界，位于玩家已加载的区块且在范围内。边界接受 `center`（两个 double）、`size`（double）、`warning_blocks` 和 `warning_time`（非负整数，时间以秒计），未指定时使用原版默认值。使用句柄最大的对象；隐藏后恢复下一层视图或游戏原有视图。真实边界不变。
@@ -133,15 +143,68 @@ form.checkbox("gift", "Wrap it")
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` 为必填项；`progress` 是 0 到 1 的浮点数（默认 1）。整数 `color`、`overlay`、`flags` 默认为 0，范围分别为 0 到 6、0 到 4、0 到 7。
 - `VIRTUAL_KIND_SCOREBOARD`: `mode: sidebar`（默认）接受 `title` 和最多 15 行 `lines`。`mode: team` 接受 `title`、可选的 `prefix`、`suffix`、整数 `color`（-1 表示无颜色，或 0 到 15）及 `members` 中最多 64 个不重复的名称（每个最多 40 字节）。 `mode: list` 和 `mode: below_name` 接受 `title` 以及 `scores` 复合标签，其中最多包含 64 个名称（每个最多 40 字节）及其对应的 NBT 整数分数。每个显示位置单独选择最大句柄。移除后恢复下一个叠加层或当前世界的计分项。
-- `VIRTUAL_KIND_TAB_LIST`: `label` 为必填项。整数 `latency`（毫秒）和 `order` 均为非负数，默认为 0。 `mode: header_footer` 接受 `header` 和 `footer`。最大句柄优先，移除后恢复下一个叠加层或清空两项。
+- 用 `VIRTUAL_KIND_TAB_LIST` 创建条目（`mode: entry`）时，`label` 为必填项。整数 `latency`（毫秒）和 `order` 均为非负数，默认为 0。 `order` 较大的条目排在前面。`mode: header_footer` 接受 `header` 和 `footer`。最大句柄优先，移除后恢复下一个叠加层或清空两项。
 
 `mode: sidebar` 也可用最多 15 个 `entries` 代替 `lines`。每个复合标签包含文本 `label`、NBT 整数 `score`（可以为负数）和可选的 `number_format`：`{mode:"blank"}` 隐藏数字，`{mode:"styled",style:{bold:1b}}` 为数字设置样式，`{mode:"fixed",text:"Points"}` 则用文本替代数字。省略格式时直接显示整数。更新时设置 `entries` 会替换 `lines`，反之亦然。
 
 `mode: team` 也接受 `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`），以及 NBT 字节布尔值 `friendly_fire` 和 `see_friendly_invisibles`（`0b` 或 `1b`）。两项规则默认为 `always`，两个标志默认为 `0b`。这些设置只发送给观看者，不改变服务器上的碰撞或战斗规则。
 
+获得 `virtual` 权限后，可以用 `calcite.boss_bars` 向指定玩家显示 Boss 栏。用 `BossBar.named` 指定标题，或将 `title` 设为文本组件。默认的 Boss 栏为粉色，进度全满，没有分段，所有效果均已关闭。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+更新时，省略的字段会保留原值。`progress` 必须是 0 到 1 之间的有限数，包含两端。指定 `flags` 会同时替换 `darken_screen`、`play_music` 和 `create_fog`。要关闭全部三种效果，请使用 `some(BarFlags {})`。`virtual_hide` 对一名玩家隐藏 Boss 栏，`virtual_destroy` 则为所有玩家移除该 Boss 栏。
+
 使用 `calcite.scoreboards` 构建记分板。显示简单文本行时使用 `Sidebar.plain`，需要逐行指定分数和数字格式时使用 `SidebarRows.Entries`。要在玩家名称旁显示分数，请在 `ScoreView` 中选择 `ScoreSlot.PlayerList` 或 `ScoreSlot.BelowName`。
 
 创建队伍时，先用 `var team = TeamView.named("Blue")` 定义队伍，再用 `team.members = some(["Alex"])` 设置成员。将 `VIRTUAL_KIND_SCOREBOARD` 和 `try team.spec()` 传给 `virtual_create`。使用 `virtual_show` 向玩家显示队伍。要隐藏名称标签，请定义 `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }`，然后将句柄和 `try patch.spec()` 传给 `virtual_update`。省略 `members` 时，Alex 会留在队伍中。设置 `members: some(List<String>())` 会移除虚拟队伍的所有成员。
+
+获得 `virtual` 权限后，可用 `calcite.tab_list` 自定义某位玩家看到的玩家列表。使用 `VIRTUAL_KIND_TAB_LIST` 和 `.spec()` 为每种模式分别创建对象。用 `TabEntry` 添加条目，用 `TabHeader` 设置页眉和页脚，用 `HiddenPlayers` 指定要隐藏的玩家。更新对象时不能更改模式。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+向 `clear_tab_footer` 传入 `TabHeader` 对象的句柄。省略 `header` 会保留原有页眉。要清空某个字段，将其设为 `some(Tag.String(""))`。向 `set_hidden_players` 传入 `HiddenPlayers` 对象的句柄和最多 64 个互不重复的 `calcite.Uuid` 值（`most` 和 `least`）。每次更新都会替换整个列表。传入空列表后，仅被此对象隐藏的玩家会重新显示。 `hidden.spec()` 会将每个 UUID 编码为字符串。
 
 `mode: hidden_players` 的 `players` 是一个列表，最多包含 64 个不重复的玩家 UUID 字符串。只要还有一个显示中的对象隐藏某个 UUID，该玩家就不会出现在此观看者的列表中，即使重新加入也一样。这不会移除玩家资料，也不会影响实体或皮肤。隐藏或销毁最后一个相关对象，或重载其插件后，条目会恢复。热重启会保留已加载插件的隐藏设置，并恢复仅由未加载插件隐藏的条目。
 

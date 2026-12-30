@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Dialoger på pausskärmen {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` lägger en knapp på spelarnas Esc-skärm som öppnar en dialog från din plugin, och `dialog_show(player, dialog)` visar en spelare en dialog direkt. Båda tar dialogen så som den står i ett datapaket, som NBT, och kräver `virtual`. Klienten gör själv det som knapparna säger, som att köra ett kommando som spelaren, så ingen `@on_dialog`-hanterare anropas.
+
+- `pause_dialog_set` gäller spelare som ansluter från och med då. Anropa den i `"server_started"`, innan någon kan ansluta, och i `@on_reload`, eftersom en direkt omladdning tar bort dialogen. Ett tomt värde tar också bort den.
+- Knappens text är dialogens `external_title`. Dess `title` står ovanför dialogen.
+- Båda returnerar `bad_argument` för en dialog som vanilla inte kan läsa. `pause_dialog_set` returnerar `wrong_phase` medan servern startar.
+
+[Exemplet Servers](../../plugins/samples/README.md#servers) använder båda.
+
 ## Kamera och gräns {#camera-and-border}
 
 Kameran tar `world`, `pos` (tre double) och valfri `rotation` (yaw och pitch, två float). Den fungerar i åskådarens värld, inom räckhåll och i en chunk som redan skickats till åskådaren. Gränsen tar valfria `center` (två double), `size` (double), `warning_blocks` och `warning_time` (icke-negativa heltal, tid i sekunder). Utelämnade fält använder vanillas standardvärden. Det högsta handtaget vinner; att dölja det återställer nästa vy eller spelets egen. Den verkliga gränsen ändras inte.
@@ -133,15 +143,68 @@ Textfält tar strängar eller textkomponenter. Uppdateringar kan utelämna oför
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` är obligatorisk. `progress` är en float från 0 till 1 (standard 1). Heltalen `color`, `overlay` och `flags` har standardvärdet 0 och godtar 0 till 6, 0 till 4 respektive 0 till 7.
 - `VIRTUAL_KIND_SCOREBOARD`: Standardläget `mode: sidebar` tar `title` och upp till 15 text-`lines`. `mode: team` tar `title`, valfria `prefix` och `suffix`, heltalet `color` (-1 för ingen, eller 0 till 15), och upp till 64 olika namn på poänginnehavare i `members` (40 byte vardera). `mode: list` och `mode: below_name` tar `title` och ett `scores`-compound med upp till 64 namn på poänginnehavare (upp till 40 byte vardera) mappade till NBT-int. Det högsta handtaget vinner oberoende per visningsplats. Att ta bort det återställer nästa överlägg eller den aktuella världens mål.
-- `VIRTUAL_KIND_TAB_LIST`: `label` är obligatorisk. Heltalen `latency` (millisekunder) och `order` är icke-negativa och har standardvärdet 0. `mode: header_footer` tar `header` och `footer`. Det högsta handtaget vinner. Att ta bort det återställer nästa överlägg eller rensar båda fälten.
+- När du skapar en post (`mode: entry`) med `VIRTUAL_KIND_TAB_LIST` krävs `label`. Heltalen `latency` (millisekunder) och `order` är icke-negativa och har standardvärdet 0. Poster med högre `order` kommer först. `mode: header_footer` tar `header` och `footer`. Det högsta handtaget vinner. Att ta bort det återställer nästa överlägg eller rensar båda fälten.
 
 `mode: sidebar` godtar också upp till 15 `entries` i stället för `lines`. Varje compound har en text-`label`, en NBT-int `score` (negativa värden tillåtna) och ett valfritt `number_format`: `{mode:"blank"}` döljer talet, `{mode:"styled",style:{bold:1b}}` stilsätter det, och `{mode:"fixed",text:"Points"}` ersätter det med text. Utan format visas talet som ett vanligt heltal. En uppdatering som sätter `entries` ersätter `lines`, och tvärtom.
 
 `mode: team` godtar också `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`), och NBT-bytebooleanerna `friendly_fire` och `see_friendly_invisibles` (`0b` eller `1b`). Standardvärdena är `always`, `always` och `0b` för båda flaggorna. De här inställningarna skickas bara till åskådaren och ändrar inte kollisioner eller strid på serversidan.
 
+Med behörigheten `virtual` kan du använda `calcite.boss_bars` för att visa en bossmätare för utvalda spelare. Ange titeln med `BossBar.named` eller sätt `title` till en textkomponent. Som standard är mätaren full, rosa och utan indelning. Alla effekter är avstängda.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Fält som du utelämnar vid en uppdatering behåller sina värden. `progress` måste vara ett ändligt tal från och med 0 till och med 1. Om du anger `flags` ersätts `darken_screen`, `play_music` och `create_fog` samtidigt. Använd `some(BarFlags {})` för att stänga av alla tre. `virtual_hide` döljer mätaren för en spelare och `virtual_destroy` tar bort den för alla.
+
 Bygg en resultattavla med `calcite.scoreboards`. Använd `Sidebar.plain` för enkla rader eller `SidebarRows.Entries` för att ange poäng och talformat för varje rad. Använd `ScoreView` med `ScoreSlot.PlayerList` eller `ScoreSlot.BelowName` för att visa poäng vid spelarnas namn.
 
 Börja med `var team = TeamView.named("Blue")` för att skapa ett lag och ange `team.members = some(["Alex"])`. Skicka `VIRTUAL_KIND_SCOREBOARD` och `try team.spec()` till `virtual_create`. Visa laget för en spelare med `virtual_show`. Dölj namnskyltarna genom att definiera `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` och skicka handtaget och `try patch.spec()` till `virtual_update`. Om du utelämnar `members` är Alex kvar i laget. Med `members: some(List<String>())` tar du bort alla medlemmar ur det virtuella laget.
+
+Med behörigheten `virtual` kan du använda `calcite.tab_list` för att anpassa spelarlistan som en viss spelare ser. Skapa ett separat objekt för varje läge med `VIRTUAL_KIND_TAB_LIST` och `.spec()`. Använd `TabEntry` för en post, `TabHeader` för sidhuvud och sidfot och `HiddenPlayers` för de spelare du vill dölja. Du kan inte byta läge när du uppdaterar objektet.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+Skicka handtaget för ett `TabHeader`-objekt till `clear_tab_footer`. Utelämna `header` för att behålla sidhuvudet. Ange `some(Tag.String(""))` för det fält du vill tömma. Till `set_hidden_players` skickar du handtaget för ett `HiddenPlayers`-objekt och högst 64 olika `calcite.Uuid`-värden (`most` och `least`). Varje uppdatering ersätter hela listan. Med en tom lista visas åter alla spelare som bara det här objektet dolde. `hidden.spec()` skriver varje UUID som en sträng.
 
 `mode: hidden_players` tar `players`, en lista med upp till 64 olika spelar-UUID som strängar. Varje UUID förblir olistat för den här åskådaren medan något visat objekt döljer det, även när den spelaren återansluter. Att dölja en post i tab-listan tar inte bort profilen och påverkar inte entiteten eller dess skin. Att dölja eller förstöra det sista sådana objektet, eller ladda om dess plugin, återställer posten. En hot restart behåller döljandena från inlästa pluginer och återställer poster som bara dolts av pluginer som inte laddades.
 

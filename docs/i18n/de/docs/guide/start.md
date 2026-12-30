@@ -178,15 +178,15 @@ Bei allen anderen Startarten legt Calcite beim ersten Start `server.properties` 
 - Es legt die leeren Dateien `banned-players.json`, `banned-ips.json`, `ops.json` und `whitelist.json` an.
 - Es erstellt die Welt anhand von `level-seed` und `level-type` im Ordner `world/` oder in dem Ordner, den du mit `level-name` festgelegt hast.
 
-Sobald der Server bereit ist, zeigt das Terminal eine Übersicht an. So sieht sie bei einem späteren Start auf Englisch aus:
+Sobald der Server bereit ist, zeigt das Terminal eine Übersicht an. Auf Deutsch sieht sie bei einem späteren Start so aus:
 
 ```text
-   calcite   Minecraft 26.4.1 · ready in 4.8 ms
+   calcite   Minecraft 26.4.1 · bereit in 4.8 ms
 
-  ›  Address    localhost:25565
-  ›  Accounts   checked with Mojang
-  ›  World      Default, 10 chunks in view, 10 simulated
-  ›  Players    up to 20
+  ›  Adresse    localhost:25565
+  ›  Konten     von Mojang geprüft
+  ›  Welt       Default, 10 Chunks Sichtweite, 10 Chunks Simulation
+  ›  Spieler    bis zu 20
 ```
 
 Wenn die Ausgabe in eine Datei oder eine Pipe geht, wie bei Hosting-Panels üblich, schreibt Calcite genau dieselben Zeilen wie Vanilla ([Die Konsole](console.md)). Beim ersten Start erstellt Calcite den Startcache `cache/boot.bin`. Das dauert etwa eine Zehntelsekunde zusätzlich, mit Download etwa eine halbe Sekunde. Bei späteren Starts liest Calcite den Cache und nimmt innerhalb einer Zehntelsekunde Verbindungen an.

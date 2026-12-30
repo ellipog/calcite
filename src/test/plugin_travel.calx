@@ -6,7 +6,7 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundBlockEvent, ClientboundContainerClose, ClientboundSetExperience, ClientboundSystemChat, PERFORM_RESPAWN, ServerboundClientCommand}
+import protocol.play.{ClientboundBlockEvent, ClientboundContainerClose, ClientboundPlayerPosition, ClientboundSetExperience, ClientboundSystemChat, PERFORM_RESPAWN, ServerboundAcceptTeleportation, ServerboundClientCommand, ServerboundMovePlayerPos}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import server.i18n.{Locale}
@@ -22,23 +22,50 @@ import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes
 import world.pos.{BlockPos}
 
 const TRAVEL: str = #"
-import calcite.{AbiError, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, TELEPORT_CAUSE_PLUGIN, Vec3}
-import calcite.attrs.{command, on, plugin}
+import calcite.{AbiError, EVENT_FLAG_WRITABLE, LOG_LEVEL_INFO, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, TELEPORT_CAUSE_COMMAND, TELEPORT_CAUSE_PLUGIN, TELEPORT_RELATIVE_X, TELEPORT_RELATIVE_Y, TELEPORT_RELATIVE_Z, TELEPORT_RELATIVE_YAW, TELEPORT_RELATIVE_PITCH, TELEPORT_RELATIVE_VELOCITY_X, TELEPORT_RELATIVE_VELOCITY_Y, TELEPORT_RELATIVE_VELOCITY_Z, TELEPORT_RELATIVE_ROTATE_VELOCITY, Vec3}
+import calcite.attrs.{Priority, command, entity_filter, on, plugin}
 import calcite.kit.{Event, Source, Text, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "travel", api: "1.6")
+@plugin(id: "travel", api: "1.164")
 pub struct Travel {
     journey: Journey
     reroute: Reroute
+    observed: Observed
     on_death: OnDeath
     previous: Previous
+    riders: Riders
+    launch: Launch
+}
+
+@entity_filter(types: "player")
+pub struct Riders {}
+
+@on("portal_exit", filter: "Riders")
+pub fn launch(ctx: RegionCtx, e: Event) ! AbiError {
+    let dest = e.get<Vec3>("destination")!
+    assert((try ctx.event_flags()) == EVENT_FLAG_WRITABLE)
+    assert(dest.y == -60.0 and dest.z == 0.5)
+    assert(e.get<u64>("from") == e.get<u64>("to"))
+    var edit = e.copy()
+    let proposed = e.get<Vec3>("proposed")!
+    assert(e.get<Vec3>("before") == some(proposed))
+    let choice = if dest.x == 47.5 { proposed } else { Vec3 { x: 0.25, y: 0.5, z: -0.125 } }
+    try edit.set(ctx, "velocity", choice)
+    let err(kept) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
+    assert(kept.code == STATUS_DENIED)
+    if dest.x == 46.5 { try edit.unset(ctx, "velocity") }
+    try ctx.log(LOG_LEVEL_INFO, "launch")
 }
 
 @command("journey")
 pub fn journey(ctx: RegionCtx, src: Source, route: String) -> Text ! Text {
     let p = src.player() else fail Text.plain("players only")
     if route == "handle" { return Text.plain("handle {p.raw}.") }
+    if route == "step" {
+        ctx.player_move_by(p, Vec3 { x: 1.0, y: 0.0, z: 0.0 })!
+        return Text.plain("queued step")
+    }
     let xp = ctx.player_experience(p)!
     let here = ctx.player_location(p)!
     if route == "fresh" {
@@ -110,9 +137,42 @@ pub fn journey(ctx: RegionCtx, src: Source, route: String) -> Text ! Text {
 @on("player_teleport")
 pub fn reroute(ctx: RegionCtx, e: Event) ! AbiError {
     let cause: i32? = e.get("cause")
-    if cause != some(i32.wrap(TELEPORT_CAUSE_PLUGIN)) { return }
     let to: Vec3? = e.get("to")
     let at = to else fail AbiError { code: -1 }
+    if at.x >= 20.5 and at.x <= 31.5 {
+        let flags = e.get<u32>("relatives") else fail AbiError { code: -1 }
+        let turn = TELEPORT_RELATIVE_YAW | TELEPORT_RELATIVE_PITCH
+        let motion = TELEPORT_RELATIVE_VELOCITY_X | TELEPORT_RELATIVE_VELOCITY_Y | TELEPORT_RELATIVE_VELOCITY_Z
+        let step = turn | motion | TELEPORT_RELATIVE_X | TELEPORT_RELATIVE_Y | TELEPORT_RELATIVE_Z
+        var want = step
+        if at.x == 20.5 {
+            want = 0
+        } else if at.x == 22.5 {
+            want = TELEPORT_RELATIVE_X | TELEPORT_RELATIVE_Z | TELEPORT_RELATIVE_VELOCITY_X | TELEPORT_RELATIVE_VELOCITY_Z | TELEPORT_RELATIVE_YAW
+        } else if at.x == 23.5 {
+            want = turn
+        } else if at.x == 27.5 {
+            want |= TELEPORT_RELATIVE_ROTATE_VELOCITY
+        } else if at.x == 31.5 {
+            want = turn | motion
+        }
+        assert(flags == want, "at {at.x} expected {want}, got {flags}")
+        assert(cause == some(i32.wrap(if at.x == 27.5 { TELEPORT_CAUSE_PLUGIN } else { TELEPORT_CAUSE_COMMAND })))
+        let err(fixed) = ctx.event_set_field("relatives", to_bytes(Tag.Int(-1))) else fail AbiError { code: -1 }
+        assert(fixed.code == STATUS_DENIED)
+        if at.x == 24.5 {
+            try Event.cancel(ctx, true)
+        } else if at.x == 25.5 {
+            try ctx.event_set_field("to", to_bytes(Tag.List([Tag.Double(26.5), Tag.Double(at.y), Tag.Double(at.z)])))
+        } else if at.x == 28.5 {
+            let nether = try ctx.world_by_name("minecraft:the_nether")
+            try ctx.event_set_field("to_world", to_bytes(Tag.Long(i64.wrap(nether.raw))))
+            try ctx.event_set_field("to", to_bytes(Tag.List([Tag.Double(at.x), Tag.Double(129.0), Tag.Double(at.z)])))
+        }
+        return
+    }
+    if cause != some(i32.wrap(TELEPORT_CAUSE_PLUGIN)) { return }
+    assert(e.get<u32>("relatives") == some(0u32), "absolute plugin request carried relative flags")
     if at.x == 5.5 {
         try Event.cancel(ctx, true)
     } else if at.x == 6.5 {
@@ -126,6 +186,19 @@ pub fn reroute(ctx: RegionCtx, e: Event) ! AbiError {
         let player = e.player("player") else fail AbiError { code: -1 }
         try ctx.player_give_experience(player, -10)
     }
+}
+
+@on("player_teleport", priority: Priority.Observe)
+pub fn observed(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = e.get<Vec3>("to") else fail AbiError { code: -1 }
+    if at.x < 20.5 or at.x > 31.5 { return }
+    let flags = e.get<u32>("relatives") else fail AbiError { code: -1 }
+    let world = e.get<u64>("to_world") else fail AbiError { code: -1 }
+    let nether = try ctx.world_by_name("minecraft:the_nether")
+    assert((world == nether.raw) == (at.x == 28.5))
+    assert(at.y == (if at.x == 28.5 { 129.0 } else { -60.0 }))
+    assert(at.x != 25.5 and (try ctx.event_cancelled()) == (at.x == 24.5))
+    try ctx.log(LOG_LEVEL_INFO, "relative {flags}")
 }
 
 @on("player_death")
@@ -156,13 +229,28 @@ pub fn previous(ctx: RegionCtx, src: Source, value: String) -> Text {
 "#
 
 const INSPECTOR: str = #"
-import calcite.{RegionCtx, STATUS_MISSING_CAPABILITY}
-import calcite.attrs.{command, plugin}
-import calcite.kit.{Source, Text}
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_MISSING_CAPABILITY, Vec3}
+import calcite.attrs.{Priority, command, on, plugin}
+import calcite.kit.{Event, Source, Text}
 
-@plugin(id: "reader", api: "1.6")
+@plugin(id: "reader", api: "1.164")
 pub struct Reader {
     inspect: Inspect
+    watch: Watch
+}
+
+// Has events and commands but no world_write, so it can neither set the
+// choice nor take another plugin's choice away.
+@on("portal_exit", priority: Priority.Late)
+pub fn watch(ctx: RegionCtx, e: Event) ! AbiError {
+    let x = e.get<Vec3>("destination")!.x
+    assert((try ctx.event_flags()) == 0u32)
+    assert(e.fields.contains("velocity") == (x != 46.5))
+    var edit = e.copy()
+    let err(set) = edit.set(ctx, "velocity", Vec3 {}) else fail AbiError { code: -1 }
+    let err(clear) = edit.unset(ctx, "velocity") else fail AbiError { code: -1 }
+    assert(set.code == STATUS_MISSING_CAPABILITY and clear.code == set.code)
+    try ctx.log(LOG_LEVEL_INFO, "read exit")
 }
 
 @command("inspect")
@@ -415,6 +503,154 @@ fn lids(rig: mut Rig, steve: usize, alex: usize) {
     rig.clients[alex].play_bytes = none
 }
 
+// Compare the request seen by both handlers with what the client actually receives.
+fn relative_moves(rig: mut Rig, steve: usize) {
+    var pos = rig.clients[steve].at
+    var yaw = 0.0f32
+    var pitch = 0.0f32
+    for (cmd, request, sent, dest) in [
+        ("tp Steve 20.5 -60 0.5 0 0", 0, 0, (20.5, -60.0, 0.5)),
+        ("execute as Steve at @s run tp @s ~2 -60 ~1 ~15 -5", 173, 173, (22.5, -60.0, 1.5)),
+        ("tp Steve 23.5 -60 1.5", 24, 24, (23.5, -60.0, 1.5)),
+        ("execute as Steve at @s run tp @s ~1 ~ ~", 255, -1, (23.5, -60.0, 1.5)),
+        ("execute as Steve at @s run tp @s ~2 ~ ~", 255, 255, (26.5, -60.0, 1.5)),
+        ("step", 511, 511, (27.5, -60.0, 1.5)),
+        ("execute as Steve at @s run tp @s ~1 ~ ~", 255, 248, (28.5, 129.0, 1.5)),
+        ("execute in minecraft:overworld positioned 30.5 -60 1.5 run tp Steve ~1 ~ ~", 248, 248, (31.5, -60.0, 1.5)),
+    ] {
+        assert(not rig.clients[steve].pending)
+        rig.clients[steve].play_bytes = some([])
+        if cmd == "step" {
+            expect(mut rig, steve, "travel:journey step", "queued step")
+        } else {
+            rig.console(String(cmd))
+            rig.tick()
+        }
+        for _ in 0..400 {
+            if sent < 0 or rig.clients[steve].pending { break }
+            rig.wait_step()
+        }
+        var seen = List<String>()
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                match n {
+                    Notice.Log(_, _, text) => if text.starts_with("relative ") { seen.push(text.copy()) },
+                    Notice.Faulted(f) => panic("unexpected plugin fault in {f.handler}: {f.message}"),
+                    _ => {},
+                }
+            }
+        }
+        assert(seen == ["relative {request}"], "{cmd}: saw {seen}")
+        assert(rig.server.player_x("Steve") == some(dest.0), "{cmd}: server position")
+        var move: ClientboundPlayerPosition? = none
+        for (id, body) in rig.clients[steve].play_bytes.take()! {
+            if id != ClientboundPlayerPosition.id(State.Play) { continue }
+            assert(move == none, "{cmd}: extra teleport")
+            var r = Reader.new(body.copy())
+            move = some(ClientboundPlayerPosition.read(mut r)!)
+        }
+        if sent < 0 {
+            assert(pos == dest and move == none and not rig.clients[steve].pending)
+            assert(rig.server.player_awaiting_teleport("Steve") == none)
+            continue
+        }
+        let p = move else panic("no teleport for {cmd}")
+        assert(p.relatives == sent, "{cmd}: expected {sent}, sent {p.relatives}")
+        assert((p.delta_x, p.delta_y, p.delta_z) == (0.0, 0.0, 0.0))
+        // Acknowledge the reconstructed position and turn, since the packet can carry deltas.
+        let x = if sent & 1 != 0 { pos.0 + p.x } else { p.x }
+        let y = if sent & 2 != 0 { pos.1 + p.y } else { p.y }
+        let z = if sent & 4 != 0 { pos.2 + p.z } else { p.z }
+        yaw = if sent & 8 != 0 { yaw + p.y_rot } else { p.y_rot }
+        pitch = if sent & 16 != 0 { pitch + p.x_rot } else { p.x_rot }
+        pos = (x, y, z)
+        assert(pos == dest, "{cmd}: arrived at {pos}, expected {dest}")
+        assert((yaw, pitch) == (if sent == 0 { (0.0f32, 0.0f32) } else { (15.0f32, -5.0f32) }))
+        rig.clients[steve].at = pos
+        rig.clients[steve].pending = false
+        rig.clients[steve].accepted_teleport = some(p.teleport_id)
+        rig.send(steve, packet(ServerboundAcceptTeleportation { teleport_id: p.teleport_id, x: x, y: y, z: z, y_rot: yaw, x_rot: pitch }, State.Play))
+        rig.tick()
+    }
+}
+
+// A gateway preserves rotation and rotates the movement by zero. An
+// explicit choice wins even if the server would have computed that value.
+fn gateway_motion(rig: mut Rig, steve: usize) {
+    for (x, flags, delta) in [
+        (44, 24, (0.25, 0.5, -0.125)),
+        (46, 504, (0.0, 0.0, 0.0)),
+        (47, 24, (0.0, 0.0, 0.0)),
+    ] {
+        let at = x - 10
+        rig.console("setblock {at} -60 0 minecraft:end_gateway\{exit_portal:[I;{x},-60,0],ExactTeleport:1b,Age:1000L\}")
+        rig.tick_n(12)
+        rig.console("tp Steve {at}.5 -60 0.5")
+        rig.accept_pending(steve)
+        rig.clients[steve].play_bytes = some([])
+        rig.tick_n(3)
+        for _ in 0..400 {
+            if rig.clients[steve].pending { break }
+            rig.wait_step()
+        }
+        var moves = List<ClientboundPlayerPosition>()
+        for (id, body) in rig.clients[steve].play_bytes.take()! {
+            if id != ClientboundPlayerPosition.id(State.Play) { continue }
+            var r = Reader.new(body.copy())
+            moves.push(ClientboundPlayerPosition.read(mut r)!)
+        }
+        var seen = List<String>()
+        if let d = mut rig.server.driver.value {
+            for n in d.host.take_notices() {
+                match n {
+                    Notice.Log(_, _, text) => seen.push(text.copy()),
+                    Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                    _ => {},
+                }
+            }
+        }
+        assert(seen == ["launch", "read exit"], "gateway {x}: {seen}")
+        assert(moves.len() == 1, "gateway {x}: {moves}")
+        let p = moves[0]
+        assert(p.x == f64(x) + 0.5 and p.y == -60.0 and p.z == 0.5 and p.relatives == flags, "{p}")
+        assert((p.delta_x, p.delta_y, p.delta_z) == delta, "{p}")
+        assert(rig.server.player_x("Steve") == some(p.x))
+        assert(rig.server.player_awaiting_teleport("Steve") == some(p.teleport_id))
+        if x == 44 {
+            // Miss the first acknowledgement. The correction must not
+            // launch the player or call the exit handlers a second time.
+            rig.clients[steve].play_bytes = some([])
+            rig.tick_n(22)
+            rig.send(steve, packet(ServerboundMovePlayerPos { x: p.x, y: p.y, z: p.z, flags: 0u8 }, State.Play))
+            rig.tick_n(2)
+            rig.accept_pending(steve)
+            var corrections = 0
+            for (id, body) in rig.clients[steve].play_bytes.take()! {
+                if id != ClientboundPlayerPosition.id(State.Play) { continue }
+                var r = Reader.new(body.copy())
+                let q = ClientboundPlayerPosition.read(mut r)!
+                assert(q.teleport_id != p.teleport_id and (q.x, q.y, q.z) == (p.x, p.y, p.z), "{q}")
+                assert(q.relatives == 0 and (q.delta_x, q.delta_y, q.delta_z) == (0.0, 0.0, 0.0), "{q}")
+                corrections += 1
+            }
+            assert(corrections == 1)
+            if let d = mut rig.server.driver.value {
+                for n in d.host.take_notices() {
+                    match n {
+                        Notice.Log(_, _, text) => panic("unexpected second event: {text}"),
+                        Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+                        _ => {},
+                    }
+                }
+            }
+        } else {
+            rig.accept_pending(steve)
+        }
+        rig.tick()
+        assert(rig.server.player_awaiting_teleport("Steve") == none)
+    }
+}
+
 fn exercise(dir: String, runtime: String) {
     var rig = started(dir, runtime)
     let steve = rig.join("Steve")
@@ -433,6 +669,8 @@ fn exercise(dir: String, runtime: String) {
     expect(mut rig, back, "travel:previous {old}", "old session rejected")
     journeys(mut rig, back, alex)
     lids(mut rig, back, alex)
+    relative_moves(mut rig, back)
+    gateway_motion(mut rig, back)
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
@@ -454,8 +692,8 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            assert(build_plugin(dir.copy(), "travel", String(TRAVEL), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.6"), "building travel needs calx")
-            assert(build_plugin(dir.copy(), "reader", String(INSPECTOR), "\"commands\"", runtime == "wasm", "1.6"), "building reader needs calx")
+            assert(build_plugin(dir.copy(), "travel", String(TRAVEL), "\"commands\", \"events\", \"world_write\"", runtime == "wasm", "1.164"), "building travel needs calx")
+            assert(build_plugin(dir.copy(), "reader", String(INSPECTOR), "\"commands\", \"events\"", runtime == "wasm", "1.164"), "building reader needs calx")
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

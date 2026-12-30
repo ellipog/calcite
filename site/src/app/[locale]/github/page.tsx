@@ -6,7 +6,7 @@ import { ModelShare } from '@/components/site/model-share';
 import { Band, PageHead, SectionHead, Stats } from '@/components/site/parts';
 import { SpeedChart } from '@/components/site/speed-chart';
 import { cn } from '@/lib/cn';
-import { modelBands, modelName, type GithubNumbers } from '@/lib/github';
+import type { GithubNumbers } from '@/lib/github';
 import { githubNumbers } from '@/lib/github-live';
 import { t as tpl } from '@/lib/i18n/client-en';
 import { INTL_LOCALE, isLocale, type Locale } from '@/lib/i18n/config';
@@ -27,7 +27,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 	return meta({ full: g.full, description: g.description, path: GITHUB, locale });
 }
 
-const MOST_MODELS = 5, MODEL_DAYS = 90;
+const MODEL_DAYS = 90;
 // any week from a Monday, for the weekdays' names
 const WEEK = ['2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11', '2026-12-12', '2026-12-13'];
 
@@ -63,9 +63,6 @@ function Numbers({ numbers, locale }: { numbers: GithubNumbers; locale: Locale }
 	const percent = (v: number) => v.toLocaleString(intl, { style: 'percent', maximumFractionDigits: 0 });
 
 	const modelDays = numbers.models.slice(-MODEL_DAYS);
-	const { bands, shares } = modelBands(modelDays, MOST_MODELS);
-	const names = bands.map((m) => (m === null ? g.models.other : m === 'none' ? g.models.none : modelName(m)));
-	const percents = shares.map((s) => s.map((v) => (v > 0 && v < 0.01 ? `<${percent(0.01)}` : percent(v))));
 	const most = Math.max(...numbers.days.map((d) => d.merged), 1);
 	const { ci } = numbers;
 	const runs = ci.passed + ci.failed;
@@ -86,12 +83,7 @@ function Numbers({ numbers, locale }: { numbers: GithubNumbers; locale: Locale }
 
 			<section id="models" className="wrap scroll-mt-16 pt-10 md:pt-14">
 				<SectionHead split title={g.models.title} lead={<p>{g.models.lead}</p>} />
-				<ModelShare
-					names={names}
-					days={modelDays.map((d, i) => ({ label: dayName(d.day), shares: shares[i] }))}
-					percent={percents}
-					label={`${g.models.title}, ${date(intl, modelDays[modelDays.length - 1].day)}: ${names.map((n, k) => `${n} ${percents[percents.length - 1][k]}`).join(', ')}`}
-				/>
+				<ModelShare days={modelDays.map((d) => ({ ...d, label: dayName(d.day) }))} counts={numbers.named} texts={g.models} away={g.away} />
 			</section>
 
 			<Band id="days">

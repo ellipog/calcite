@@ -2,9 +2,10 @@
 /// distinct from inline definitions, even when they have the same sound ID.
 module sounds
 
-import calcite.{AbiError, GlobalCtx, LiveCtx, REGISTRY_SOUND_EVENT, RegistryEntry}
+import block_data.{BlockCtx}
+import calcite.{AbiError, Entity, GlobalCtx, LiveCtx, Player, REGISTRY_SOUND_EVENT, RegistryEntry, SOUND_FLAG_INLINE, SOUND_FLAG_RANGE, SOUND_FLAG_SEED, STATUS_BAD_LAYOUT, SoundOptions, Vec3, World}
 import items.{ItemEdit}
-import kit.{Ctx, to_bytes}
+import kit.{Ctx, one_tag, to_bytes}
 import pack_entries.{bad_entry, json_component, json_field, json_optional, json_whole, pack_value, resource_key, tag_component, tag_field}
 import std.json.{Json}
 import std.nbt.{Tag}
@@ -24,12 +25,115 @@ pub fn register_sound(ctx: GlobalCtx, name: String, range: f32? = none) -> Regis
     return try ctx.registry_register(REGISTRY_SOUND_EVENT, name, to_bytes(Tag.Compound(m)))
 }
 
+/// Named sounds on this entity. A name can belong to a resource pack.
+pub struct EntitySounds {
+    pub source: u32
+    pub swim: String
+    pub splash: String
+    pub fast_splash: String
+    pub small_fall: String? = none
+    pub big_fall: String? = none
+    pub hurt: String? = none
+    pub death: String? = none
+    /// True when the usual footstep comes from the block underfoot.
+    pub step_from_block: bool
+    pub step: String? = none
+    pub ambient: String? = none
+    pub celebrate: String? = none
+    pub bucket: String? = none
+    pub volume: f32? = none
+    /// Ticks before this mob tries its ambient call again.
+    pub ambient_interval: i32? = none
+}
+
+fn sound_name(fields: LinkedMap<String, Tag>, key: str) -> String? ! AbiError {
+    let field = fields.find(key) else return none
+    let Tag.String(name) = field else fail AbiError { code: STATUS_BAD_LAYOUT }
+    return some(name.copy())
+}
+
+impl EntitySounds {
+    /// Inspect the configured sounds even on a silent entity. The damage
+    /// type selects the player's hurt sound and tests a wolf's current armor.
+    pub fn read(ctx: LiveCtx, who: Entity, damage: String = "generic") -> EntitySounds ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(values) = try one_tag(try ctx.live_entity_sounds(who, damage)) else fail bad
+        let Tag.Int(source) = values.find("source") else fail bad
+        let Tag.Byte(block) = values.find("step_from_block") else fail bad
+        if source < 0 or source > 10 or (block != 0 and block != 1) { fail bad }
+        let swim = try sound_name(values, "swim") else fail bad
+        let splash = try sound_name(values, "splash") else fail bad
+        let fast = try sound_name(values, "fast_splash") else fail bad
+        var result = EntitySounds {
+            source: u32.wrap(source), swim, splash, fast_splash: fast,
+            small_fall: try sound_name(values, "small_fall"),
+            big_fall: try sound_name(values, "big_fall"),
+            hurt: try sound_name(values, "hurt"),
+            death: try sound_name(values, "death"),
+            step_from_block: block == 1,
+            step: try sound_name(values, "step"),
+            ambient: try sound_name(values, "ambient"),
+            celebrate: try sound_name(values, "celebrate"),
+            bucket: try sound_name(values, "bucket"),
+        }
+        if let field = values.find("volume") {
+            let Tag.Float(amount) = field else fail bad
+            result.volume = some(amount)
+        }
+        if let field = values.find("ambient_interval") {
+            let Tag.Int(ticks) = field else fail bad
+            result.ambient_interval = some(ticks)
+        }
+        return result
+    }
+
+    /// A living entity takes the larger fall sound above four points of damage.
+    pub fn fall(self, damage: i32) -> String? {
+        return if damage > 4 { self.big_fall.copy() } else { self.small_fall.copy() }
+    }
+}
+
 pub enum SoundEvent {
     Named(String)
     Inline(String, f32?)
 }
 
 impl SoundEvent {
+    fn playback(self, seed: i64?) -> (String, SoundOptions) ! AbiError {
+        var options = SoundOptions {}
+        if let n = seed {
+            options.flags = SOUND_FLAG_SEED
+            options.seed = n
+        }
+        match self {
+            SoundEvent.Named(id) => return (try resource_key(id), options),
+            SoundEvent.Inline(id, distance) => {
+                options.flags |= SOUND_FLAG_INLINE
+                try check_range(distance)
+                if let r = distance {
+                    options.flags |= SOUND_FLAG_RANGE
+                    options.range = r
+                }
+                return (try resource_key(id), options)
+            },
+        }
+    }
+
+    /// Send one player a positional sound. Supplying a seed, including zero,
+    /// leaves the level's random sequence alone.
+    pub fn play_to<C: BlockCtx>(self, ctx: C, player: Player, category: u32, at: Vec3, volume: f32 = 1.0f32, pitch: f32 = 1.0f32, seed: i64? = none) ! AbiError {
+        let (key, options) = try self.playback(seed)
+        try ctx.blocks_ctx().player_sound_with(player, key, category, at, volume, pitch, options)
+    }
+
+    /// Send the same sound to nearby players. A fixed range on an inline event, or
+    /// the range your plugin registered the sound with, replaces the distance derived
+    /// from volume. The client still fades the sound out by its volume.
+    pub fn play_at<C: BlockCtx>(self, ctx: C, world: World, category: u32, at: Vec3, volume: f32 = 1.0f32, pitch: f32 = 1.0f32, seed: i64? = none) ! AbiError {
+        let (key, options) = try self.playback(seed)
+        try ctx.blocks_ctx().world_sound_with(world, key, category, at, volume, pitch, options)
+    }
+
     pub fn json(self) -> Json ! AbiError {
         match self {
             SoundEvent.Named(id) => return Json.Str(try resource_key(id)),
@@ -231,4 +335,80 @@ pub fn song_of<C: Ctx>(ctx: C, item: ItemEdit) -> String? ! AbiError {
     let value = try item.component(ctx, "jukebox_playable") else return none
     let id = value.as_str() else fail bad_entry()
     return some(try resource_key(id))
+}
+
+/// One data pack entry in block_sound_set. Each sound can be left out.
+pub struct BlockSoundSet {
+    pub volume: f32 = 1.0f32
+    pub pitch: f32 = 1.0f32
+    pub break_sound: SoundEvent? = none
+    pub step_sound: SoundEvent? = none
+    pub place_sound: SoundEvent? = none
+    pub hit_sound: SoundEvent? = none
+    pub fall_sound: SoundEvent? = none
+}
+
+fn block_sound(value: Json, field: String) -> SoundEvent? ! AbiError {
+    let sound = json_optional(value, field) else return none
+    return some(try SoundEvent.read(sound))
+}
+
+impl BlockSoundSet {
+    fn check(self) ! AbiError {
+        if not self.volume.is_finite() or self.volume < 0.00001f32 or self.volume > 10.0f32 { fail bad_entry() }
+        if not self.pitch.is_finite() or self.pitch < 0.00001f32 or self.pitch > 2.0f32 { fail bad_entry() }
+    }
+
+    /// The contents of data/<namespace>/block_sound_set/<path>.json.
+    pub fn json(self) -> Json ! AbiError {
+        try self.check()
+        var m = LinkedMap<String, Json>()
+        if self.volume != 1.0f32 { m.insert("volume", Json.Float(f64(self.volume))) }
+        if self.pitch != 1.0f32 { m.insert("pitch", Json.Float(f64(self.pitch))) }
+        if let event = self.break_sound { m.insert("break_sound", try event.json()) }
+        if let event = self.step_sound { m.insert("step_sound", try event.json()) }
+        if let event = self.place_sound { m.insert("place_sound", try event.json()) }
+        if let event = self.hit_sound { m.insert("hit_sound", try event.json()) }
+        if let event = self.fall_sound { m.insert("fall_sound", try event.json()) }
+        return Json.Object(m)
+    }
+
+    pub fn read(value: Json) -> BlockSoundSet ! AbiError {
+        let Json.Object(_) = value else fail bad_entry()
+        let out = BlockSoundSet {
+            volume: if let v = json_optional(value, "volume") { try number(v.as_f64()) } else { 1.0f32 },
+            pitch: if let v = json_optional(value, "pitch") { try number(v.as_f64()) } else { 1.0f32 },
+            break_sound: try block_sound(value, "break_sound"),
+            step_sound: try block_sound(value, "step_sound"),
+            place_sound: try block_sound(value, "place_sound"),
+            hit_sound: try block_sound(value, "hit_sound"),
+            fall_sound: try block_sound(value, "fall_sound"),
+        }
+        try out.check()
+        return out
+    }
+
+    /// Read the selected pack file by its key. This does not resolve a block state.
+    pub fn live(ctx: LiveCtx, name: String) -> BlockSoundSet ! AbiError {
+        return try BlockSoundSet.read(try pack_value(ctx, "block_sound_set", name))
+    }
+}
+
+@test
+fn playback_keeps_zero_and_omitted_values_distinct() {
+    let name = String("minecraft:block.bell.use")
+    let seeds: List<i64?> = [none, some(0i64), some(i64.MIN), some(i64.MAX)]
+    for seed in seeds {
+        let flag = if seed == none { 0u32 } else { 1u32 }
+        let (key, named) = SoundEvent.Named("block.bell.use").playback(seed)!
+        assert(key == name and named.flags == flag and named.seed == (seed ?? 0i64))
+        let (_, direct) = SoundEvent.Inline(name.copy(), none).playback(seed)!
+        assert(direct.flags == (flag | 2) and direct.range == 0.0f32)
+        for radius in [0.0f32, 16.5f32, f32.MAX] {
+            let (_, fixed) = SoundEvent.Inline(name.copy(), some(radius)).playback(seed)!
+            assert(fixed.flags == (flag | 6) and fixed.seed == named.seed and fixed.range == radius)
+        }
+    }
+    let err(_) = SoundEvent.Inline(name, some(-1.0f32)).playback(none) else panic("negative range")
+    let err(_) = SoundEvent.Named("no space").playback(some(0i64)) else panic("bad key")
 }

@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Dialoge im Pausenmenü {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` fügt dem Esc-Menü der Spieler eine Schaltfläche hinzu, die einen Dialog deines Plugins öffnet, und `dialog_show(player, dialog)` zeigt einem Spieler sofort einen. Beide nehmen den Dialog so, wie er in einem Datenpaket steht, als NBT, und brauchen `virtual`. Der Client führt selbst aus, was die Schaltflächen sagen, etwa einen Befehl als der Spieler. Deshalb wird kein `@on_dialog`-Handler aufgerufen.
+
+- `pause_dialog_set` gilt für Spieler, die ab dann beitreten. Rufe es in `"server_started"` auf, bevor jemand beitreten kann, und in `@on_reload`, da ein Live-Reload den Dialog entfernt. Ein leerer Wert entfernt ihn ebenfalls.
+- Der Text der Schaltfläche ist der `external_title` des Dialogs. Sein `title` steht über dem Dialog.
+- Beide geben `bad_argument` für einen Dialog zurück, den Vanilla nicht lesen kann. `pause_dialog_set` gibt `wrong_phase` zurück, während der Server startet.
+
+Das [Beispiel Servers](../../plugins/samples/README.md#servers) verwendet beide.
+
 ## Kamera und Weltgrenze {#camera-and-border}
 
 Für die Kamera gibst du `world`, `pos` (drei Double-Werte) und optional `rotation` (Drehung und Neigung als zwei Float-Werte) an. Die Kamera muss sich in der Welt und in Reichweite des Spielers befinden, und der Client muss den Chunk bereits erhalten haben. Für die Weltgrenze sind alle Angaben optional. Dazu gehören `center` (zwei Double-Werte), `size` (Double), `warning_blocks` und `warning_time` (nicht negative Ganzzahlen, Zeit in Sekunden). Für ausgelassene Felder gelten die Vanilla-Standardwerte. Das Objekt mit dem höchsten Handle hat Vorrang. Blendest du es aus, erscheint wieder die nächste Ansicht oder die des Spiels. Die tatsächliche Weltgrenze bleibt unverändert.
@@ -133,15 +143,68 @@ Textfelder akzeptieren Zeichenketten oder Textkomponenten. Bei einer Aktualisier
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` ist erforderlich. `progress` ist ein Float zwischen 0 und 1 (Standardwert 1). Die Ganzzahlen `color`, `overlay` und `flags` haben den Standardwert 0. Ihre zulässigen Bereiche sind in dieser Reihenfolge 0 bis 6, 0 bis 4 und 0 bis 7.
 - `VIRTUAL_KIND_SCOREBOARD`: Im Standardmodus `mode: sidebar` gibst du `title` und unter `lines` bis zu 15 Textzeilen an. Für `mode: team` gibst du `title`, optional `prefix` und `suffix`, die Ganzzahl `color` (−1 für keine Farbe oder 0 bis 15) und unter `members` bis zu 64 verschiedene Namen von Punkteträgern (je 40 Byte) an. Für `mode: list` und `mode: below_name` brauchst du `title` und ein Compound `scores`, das bis zu 64 Namen von Punkteträgern (je höchstens 40 Byte) NBT-Ganzzahlen zuordnet. Für jeden Anzeigeplatz hat das jeweils höchste Handle Vorrang. Entfernst du das Objekt, erscheint wieder die nächste Einblendung oder das aktuelle Anzeigetafelziel der Welt.
-- `VIRTUAL_KIND_TAB_LIST`: `label` ist erforderlich. Die Ganzzahlen `latency` (Millisekunden) und `order` dürfen nicht negativ sein und haben den Standardwert 0. Für `mode: header_footer` gibst du `header` und `footer` an. Das Objekt mit dem höchsten Handle hat Vorrang. Entfernst du es, erscheint wieder die nächste Einblendung. Gibt es keine weitere, werden beide Felder geleert.
+- Für `VIRTUAL_KIND_TAB_LIST` ist `label` beim Erstellen eines Eintrags (`mode: entry`) erforderlich. Die Ganzzahlen `latency` (Millisekunden) und `order` dürfen nicht negativ sein und haben den Standardwert 0. Einträge mit höherem `order` stehen weiter oben. Für `mode: header_footer` gibst du `header` und `footer` an. Das Objekt mit dem höchsten Handle hat Vorrang. Entfernst du es, erscheint wieder die nächste Einblendung. Gibt es keine weitere, werden beide Felder geleert.
 
 Im Modus `mode: sidebar` kannst du auch bis zu 15 `entries` anstelle von `lines` angeben. Jedes Compound enthält die Beschriftung `label`, den Punktestand `score` als NBT-Ganzzahl (auch negative Werte sind zulässig) und optional `number_format`. Mit `{mode:"blank"}` blendest du die Zahl aus, mit `{mode:"styled",style:{bold:1b}}` formatierst du sie und mit `{mode:"fixed",text:"Points"}` ersetzt du sie durch Text. Ohne Format erscheint die Zahl als einfache Ganzzahl. Setzt du bei einer Aktualisierung `entries`, ersetzt du damit `lines` und umgekehrt.
 
 Im Modus `mode: team` kannst du außerdem `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) und die beiden Wahrheitswerte `friendly_fire` und `see_friendly_invisibles` als NBT-Bytes (`0b` oder `1b`) angeben. Die ersten beiden Einstellungen haben die Standardwerte `always` und `always`, beide Wahrheitswerte den Standardwert `0b`. Nur der jeweilige Spieler erhält diese Einstellungen. Sie wirken sich weder auf Kollisionen noch auf Kämpfe auf dem Server aus.
 
+Mit der Berechtigung `virtual` kannst du über `calcite.boss_bars` ausgewählten Spielern eine Bossleiste anzeigen. Gib den Titel mit `BossBar.named` an oder setze `title` auf eine Textkomponente. Standardmäßig ist die Leiste voll, rosa und ohne Unterteilungen. Alle Effekte sind aus.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Bei einer Aktualisierung bleiben ausgelassene Felder erhalten. `progress` muss eine endliche Zahl zwischen 0 und 1 einschließlich sein. Mit `flags` ersetzt du `darken_screen`, `play_music` und `create_fog` zusammen. `some(BarFlags {})` schaltet alle drei aus. Mit `virtual_hide` blendest du die Leiste für einen Spieler aus, mit `virtual_destroy` entfernst du sie für alle.
+
 Mit `calcite.scoreboards` kannst du eine Anzeigetafel erstellen. Verwende `Sidebar.plain` für einfache Zeilen oder `SidebarRows.Entries` für einzelne Punktestände und Zahlenformate. Für Punktestände neben den Spielernamen verwende `ScoreView` mit `ScoreSlot.PlayerList` oder `ScoreSlot.BelowName`.
 
 Für ein Team beginnst du mit `var team = TeamView.named("Blue")` und setzt `team.members = some(["Alex"])`. Übergib `VIRTUAL_KIND_SCOREBOARD` und `try team.spec()` an `virtual_create`. Zeige das Team einem Spieler mit `virtual_show`. Um die Namensschilder auszublenden, definiere `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` und übergib das Handle und `try patch.spec()` an `virtual_update`. Lässt du `members` weg, bleibt Alex im Team. Mit `members: some(List<String>())` entfernst du alle Mitglieder aus dem virtuellen Team.
+
+Mit der Berechtigung `virtual` kannst du über `calcite.tab_list` die Spielerliste für einen Betrachter anpassen. Erstelle für jeden Modus ein eigenes Objekt mit `VIRTUAL_KIND_TAB_LIST` und `.spec()`. Verwende `TabEntry` für einen Eintrag, `TabHeader` für Kopf- und Fußzeile und `HiddenPlayers` für die auszublendenden Spieler. Beim Aktualisieren muss der Modus gleich bleiben.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+Übergib `clear_tab_footer` das Handle eines `TabHeader`-Objekts. Lässt du `header` weg, bleibt die Kopfzeile erhalten. Mit `some(Tag.String(""))` leerst du das jeweilige Feld. Übergib `set_hidden_players` das Handle eines `HiddenPlayers`-Objekts und bis zu 64 verschiedene `calcite.Uuid`-Werte (`most` und `least`). Jede Aktualisierung ersetzt die Liste. Eine leere Liste blendet alle Spieler wieder ein, die nur dieses Objekt ausgeblendet hat. `hidden.spec()` schreibt jede UUID als Zeichenkette.
 
 Im Modus `mode: hidden_players` gibst du unter `players` bis zu 64 verschiedene Spieler-UUIDs als Zeichenketten an. Solange mindestens ein eingeblendetes Objekt eine UUID ausblendet, bleibt der zugehörige Eintrag für den Betrachter verborgen, auch wenn der betreffende Spieler dem Server erneut beitritt. Profil, Entität und Skin bleiben erhalten. Blendest du das letzte solche Objekt aus, löschst du es oder lädst du sein Plugin neu, erscheint der Eintrag wieder. Nach einem Hot-Restart bleiben die von geladenen Plugins ausgeblendeten Einträge verborgen. Einträge, die ausschließlich von nicht geladenen Plugins ausgeblendet wurden, erscheinen wieder.
 

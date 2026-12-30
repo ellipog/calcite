@@ -1,0 +1,411 @@
+/// Enabled plugins, their manifest descriptions and the services they export.
+/// These readers skip fields added in later versions.
+module plugins
+
+import abi
+import calcite.{AbiError, STATUS_BAD_LAYOUT}
+import kit.{Ctx, LiveCtx, checked, one_tag, str_field, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+/// A plugin's manifest ID and its version, without build metadata.
+pub struct PluginInfo {
+    pub id: String
+    pub version: String
+}
+
+/// What `server_plugins` gave, in load order. Read it again after a plugin starts, stops or reloads.
+pub struct PluginList {
+    pub entries: List<PluginInfo>
+}
+
+impl PluginList {
+    /// Read `try PluginList.decode(try ctx.server_plugins())` once for several questions.
+    pub fn decode(rows: String) -> PluginList ! AbiError {
+        var entries = List<PluginInfo>()
+        for (id, version) in try pairs(rows) { entries.push(PluginInfo { id: id.copy(), version: version.copy() }) }
+        return PluginList { entries: entries }
+    }
+
+    /// Whether the list has this exact plugin ID.
+    pub fn enabled(self, id: String) -> bool {
+        return self.entries.any(|p| p.id == id)
+    }
+
+    /// The version of `id`, or `none` if the plugin isn't enabled.
+    pub fn version(self, id: String) -> String? {
+        for p in self.entries {
+            if p.id == id { return some(p.version.copy()) }
+        }
+        return none
+    }
+}
+
+/// How the enabled provider's version compares with a declared dependency.
+/// A match alone says nothing about the services the provider exports.
+pub enum DependencyState {
+    /// No plugin with that ID is enabled.
+    Absent
+    /// A plugin with that ID is enabled at an incompatible version.
+    Mismatch
+    /// The enabled version meets the requirement.
+    Matched
+    /// A state a later server added.
+    Other(String)
+}
+
+pub struct PluginDependency {
+    pub id: String
+    pub soft: bool
+    pub state: DependencyState
+}
+
+/// One enabled plugin at the time of the lookup. Read it again after a load, stop or reload.
+pub struct PluginDescription {
+    pub id: String
+    /// The plugin's own display text, or its ID if the manifest omits the name. Treat it as plain text.
+    pub name: String
+    /// The normalized version without build metadata.
+    pub version: String
+    /// The API version declared by the plugin. Ask the host for its own ABI version separately.
+    pub api_major: u32
+    pub api_minor: u32
+    /// The Minecraft version requested by the plugin, if any.
+    pub mc_version: String?
+    /// Whether the manifest permits a reload. The runtime can still refuse one.
+    pub reloadable: bool
+    /// All declared dependencies in order by ID.
+    pub dependencies: List<PluginDependency>
+}
+
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn manifest_id(fields: LinkedMap<String, Tag>) -> String ! AbiError {
+    let Tag.String(id) = fields.find("id") else fail malformed()
+    if id.is_empty() or id.len() > 64 or id.byte_at(0) < b'a' or id.byte_at(0) > b'z' { fail malformed() }
+    for b in id.to_bytes() {
+        if (b >= b'a' and b <= b'z') or (b >= b'0' and b <= b'9') or b == b'_' or b == b'-' { continue }
+        fail malformed()
+    }
+    return id.copy()
+}
+
+// Only the normalized wire spelling can appear here. The host compares versions.
+fn normalized(version: String) -> bool {
+    let end = version.find("-") ?? version.len()
+    // Three u64 decimal fields and two dots.
+    if end > 62 { return false }
+    let core = version[..end].split(".")
+    if core.len() != 3 { return false }
+    for part in core {
+        let n = u64.parse(part.copy()) else return false
+        if "{n}" != part { return false }
+    }
+    if end == version.len() { return true }
+    if end + 1 == version.len() or version.ends_with(".") { return false }
+    for part in version[end + 1..].split(".") {
+        if part.is_empty() { return false }
+        var numeric = true
+        for b in part.to_bytes() {
+            if b >= b'0' and b <= b'9' { continue }
+            if (b < b'a' or b > b'z') and (b < b'A' or b > b'Z') and b != b'-' { return false }
+            numeric = false
+        }
+        if numeric and part.len() > 1 and part.starts_with("0") { return false }
+    }
+    return true
+}
+
+fn flag(fields: LinkedMap<String, Tag>, key: str) -> bool ! AbiError {
+    let Tag.Byte(value) = fields.find(String(key)) else fail malformed()
+    if value != 0 and value != 1 { fail malformed() }
+    return value == 1
+}
+
+fn api_part(fields: LinkedMap<String, Tag>, key: str) -> u32 ! AbiError {
+    let Tag.Long(value) = fields.find(String(key)) else fail malformed()
+    if value < 0 or value > i64(u32.MAX) { fail malformed() }
+    return u32.wrap(value)
+}
+
+/// The running server, including the release stamps it was built with.
+/// A local build normally has only the channel and version numbers.
+pub struct ServerBuild {
+    /// The release channel: `release`, `nightly`, `maintenance`, `custom` or `dev`. Later versions can add more.
+    pub channel: String
+    pub game_version: String
+    pub protocol: i32
+    pub api_major: u32
+    pub api_minor: u32
+    pub tag: String?
+    /// The full revision compiled into the binary.
+    pub commit: String?
+    /// The commit's timestamp, independent of when the binary was compiled.
+    pub commit_time: String?
+    /// The timestamp of the latest commit from main included in the build.
+    pub base_time: String?
+}
+
+impl ServerBuild {
+    /// Read the public identity of this build. No plugin directory grant is needed.
+    pub fn read<C: Ctx>(ctx: C) -> ServerBuild ! AbiError {
+        var bytes = List<u8>()
+        _ = try checked(abi.server_build(ctx.token_of(), mut bytes))
+        return try ServerBuild.decode(bytes)
+    }
+
+    /// Decode a server_build reply. Additional fields are ignored.
+    pub fn decode(bytes: List<u8>) -> ServerBuild ! AbiError {
+        let Tag.Compound(fields) = try one_tag(bytes) else fail malformed()
+        let Tag.String(channel) = fields.find("channel") else fail malformed()
+        let Tag.String(game) = fields.find("game_version") else fail malformed()
+        let Tag.Int(protocol) = fields.find("protocol") else fail malformed()
+        let major = try api_part(fields, "api_major")
+        let minor = try api_part(fields, "api_minor")
+        if channel.is_empty() or game.is_empty() { fail malformed() }
+        let ok(tag) = str_field(fields, ["tag"]) else fail malformed()
+        let ok(commit) = str_field(fields, ["commit"]) else fail malformed()
+        let ok(time) = str_field(fields, ["commit_time"]) else fail malformed()
+        let ok(base) = str_field(fields, ["base_time"]) else fail malformed()
+        return ServerBuild { channel: channel.copy(), game_version: game.copy(), protocol: protocol, api_major: major, api_minor: minor, tag: tag, commit: commit, commit_time: time, base_time: base }
+    }
+}
+
+impl PluginDescription {
+    /// Compare the declared API major and optional game version. The
+    /// minor version, permissions and individual calls are separate checks.
+    pub fn pins_match(self, server: ServerBuild) -> bool {
+        if self.api_major != server.api_major { return false }
+        if let game = self.mc_version { return game == server.game_version }
+        return true
+    }
+}
+
+impl PluginDescription {
+    /// Look up an enabled plugin by exact ID with the `messaging` grant. A malformed ID fails with
+    /// `bad_argument` and a plugin that isn't enabled with `not_found`.
+    pub fn lookup<C: LiveCtx>(ctx: C, plugin: String) -> PluginDescription ! AbiError {
+        var bytes = List<u8>()
+        _ = try checked(abi.plugin_description(ctx.live_token(), plugin, mut bytes))
+        let result = try PluginDescription.decode(bytes)
+        if result.id != plugin { fail malformed() }
+        return result
+    }
+
+    /// Read one compound from `plugin_description`. Malformed replies fail with `bad_layout`.
+    pub fn decode(bytes: List<u8>) -> PluginDescription ! AbiError {
+        let Tag.Compound(fields) = try one_tag(bytes) else fail malformed()
+        let id = try manifest_id(fields)
+        let Tag.String(name) = fields.find("name") else fail malformed()
+        let Tag.String(version) = fields.find("version") else fail malformed()
+        if not normalized(version) { fail malformed() }
+        let ok(mc_version) = str_field(fields, ["mc_version"]) else fail malformed()
+        let Tag.List(rows) = fields.find("dependencies") else fail malformed()
+        var dependencies = List<PluginDependency>()
+        for row in rows {
+            let Tag.Compound(data) = row else fail malformed()
+            let dep = try manifest_id(data)
+            if dep == id { fail malformed() }
+            if not dependencies.is_empty() and dep <= dependencies[dependencies.len() - 1].id { fail malformed() }
+            let Tag.String(status) = data.find("state") else fail malformed()
+            let state = match status {
+                "absent" => DependencyState.Absent,
+                "mismatch" => DependencyState.Mismatch,
+                "matched" => DependencyState.Matched,
+                _ => DependencyState.Other(status.copy()),
+            }
+            dependencies.push(PluginDependency { id: dep, soft: try flag(data, "soft"), state: state })
+        }
+        return PluginDescription {
+            id: id,
+            name: name.copy(),
+            version: version.copy(),
+            api_major: try api_part(fields, "api_major"),
+            api_minor: try api_part(fields, "api_minor"),
+            mc_version: mc_version,
+            reloadable: try flag(fields, "reloadable"),
+            dependencies: dependencies,
+        }
+    }
+
+    /// An undeclared ID gives `none`. A declared ID with no enabled provider gives a row in state `Absent`.
+    pub fn dependency(self, id: String) -> PluginDependency? {
+        for row in self.dependencies {
+            if row.id == id { return some(row.copy()) }
+        }
+        return none
+    }
+}
+
+/// A service's name and its version, without build metadata.
+pub struct ServiceInfo {
+    pub name: String
+    pub version: String
+}
+
+/// What `plugin_services` gave, in the order the plugin exports them.
+pub struct ServiceList {
+    pub entries: List<ServiceInfo>
+}
+
+impl ServiceList {
+    /// Read `try ServiceList.decode(try ctx.plugin_services(id))` without taking a handle.
+    pub fn decode(rows: String) -> ServiceList ! AbiError {
+        var entries = List<ServiceInfo>()
+        for (name, version) in try pairs(rows) { entries.push(ServiceInfo { name: name.copy(), version: version.copy() }) }
+        return ServiceList { entries: entries }
+    }
+
+    /// The version of the service `name`, or `none` if the plugin doesn't export it.
+    pub fn version(self, name: String) -> String? {
+        for s in self.entries {
+            if s.name == name { return some(s.version.copy()) }
+        }
+        return none
+    }
+}
+
+// The first two fields of each row.
+fn pairs(rows: String) -> List<(String, String)> ! AbiError {
+    var out = List<(String, String)>()
+    if rows.is_empty() { return out }
+    for line in rows.split("\n") {
+        let parts = line.split(" ")
+        if parts.len() < 2 or parts[0].is_empty() or parts[1].is_empty() { fail AbiError { code: STATUS_BAD_LAYOUT } }
+        out.push((parts[0].copy(), parts[1].copy()))
+    }
+    return out
+}
+
+fn sample_description() -> LinkedMap<String, Tag> {
+    let text = "\{id:shop,name:'',version:'1.2.3-rc.1',api_major:0L,api_minor:4294967295L,reloadable:1b,dependencies:[]\}"
+    let Tag.Compound(fields) = parse_snbt(String(text))! else panic("expected a compound")
+    return fields
+}
+
+fn rejected(bytes: List<u8>) -> bool {
+    return match PluginDescription.decode(bytes) { ok(_) => false, err(e) => e.code == STATUS_BAD_LAYOUT }
+}
+
+@test
+fn description_reads_declared_versions_and_dependency_states() {
+    var fields = sample_description()
+    let plain = PluginDescription.decode(to_bytes(Tag.Compound(fields.copy())))!
+    assert(plain.id == "shop" and plain.name.is_empty() and plain.version == "1.2.3-rc.1")
+    assert(plain.api_major == 0 and plain.api_minor == u32.MAX and plain.mc_version == none)
+    assert(plain.reloadable and plain.dependencies.is_empty())
+    fields.insert("api_major", Tag.Long(4294967295))
+    fields.insert("version", Tag.String("18446744073709551615.0.0"))
+    fields.insert("name", Tag.String("Café\nMarket"))
+    fields.insert("mc_version", Tag.String("26.4.1"))
+    fields.insert("extra", Tag.Int(3))
+    fields.insert("reloadable", Tag.Byte(0))
+    fields.insert("dependencies", Tag.List([
+        parse_snbt("\{id:bank,soft:1b,state:absent,extra:1\}")!,
+        parse_snbt("\{id:chat_2,soft:1b,state:mismatch\}")!,
+        parse_snbt("\{id:vault-x,soft:0b,state:matched\}")!,
+    ]))
+    let shop = PluginDescription.decode(to_bytes(Tag.Compound(fields)))!
+    assert(shop.version == "18446744073709551615.0.0")
+    assert(shop.api_major == u32.MAX and shop.mc_version == some(String("26.4.1")))
+    assert(shop.name == "Café\nMarket" and not shop.reloadable and shop.dependencies.len() == 3)
+    assert(shop.dependencies[0].soft and shop.dependencies[0].state == DependencyState.Absent)
+    assert(not shop.dependencies[2].soft and shop.dependencies[2].state == DependencyState.Matched)
+    let chat = shop.dependency("chat_2") else panic("missing chat")
+    assert(chat.soft and chat.state == DependencyState.Mismatch)
+    assert(shop.dependency("Chat_2") == none and shop.dependency("undeclared") == none)
+}
+
+@test
+fn description_rejects_invalid_fields_and_framing() {
+    let bytes = to_bytes(Tag.Compound(sample_description()))
+    assert(rejected([]) and rejected(to_bytes(Tag.Int(1))) and rejected(bytes[..bytes.len() - 1].copy()))
+    var extra = bytes.copy()
+    extra.push(0)
+    assert(rejected(extra))
+    for key in ["id", "name", "version", "api_major", "api_minor", "reloadable", "dependencies"] {
+        var fields = sample_description()
+        _ = fields.remove(String(key))
+        assert(rejected(to_bytes(Tag.Compound(fields))))
+    }
+    for (key, value) in [
+        ("id", Tag.String("")), ("id", Tag.String("2shop")), ("id", Tag.String("bad.id")),
+        ("id", Tag.String("a".repeat(65))), ("name", Tag.Int(1)), ("version", Tag.String("")),
+        ("version", Tag.String("1.0.0+build")), ("version", Tag.String("01.2.3")), ("version", Tag.String("1.2")),
+        ("version", Tag.String("1.2.3-01")), ("version", Tag.String("1.2.3-")), ("version", Tag.String("1.2.3-rc.!")),
+        ("version", Tag.String("18446744073709551616.0.0")), ("version", Tag.Int(1)), ("id", Tag.Int(1)),
+        ("api_major", Tag.Long(-1)), ("api_minor", Tag.Long(4294967296)), ("dependencies", Tag.Int(1)),
+        ("api_minor", Tag.Int(1)), ("mc_version", Tag.Int(1)), ("reloadable", Tag.Byte(2)),
+        ("reloadable", Tag.Int(1)), ("dependencies", Tag.List([Tag.Int(1)])),
+    ] {
+        var fields = sample_description()
+        fields.insert(String(key), value.copy())
+        assert(rejected(to_bytes(Tag.Compound(fields))))
+    }
+}
+
+@test
+fn description_rejects_bad_dependencies() {
+    for rows in [
+        "[\{id:bank,soft:0b,state:matched\},\{id:bank,soft:1b,state:matched\}]",
+        "[\{id:chat,soft:1b,state:absent\},\{id:bank,soft:1b,state:absent\}]",
+        "[\{id:shop,soft:1b,state:absent\}]",
+        "[\{id:Bank,soft:1b,state:absent\}]",
+        "[\{id:bank,soft:-1b,state:absent\}]",
+        "[\{id:bank,soft:1b,state:1b\}]",
+        "[\{id:bank,soft:1,state:matched\}]",
+        "[\{id:bank,soft:1b\}]",
+        "[\{id:bank,state:absent\}]",
+        "[\{soft:1b,state:absent\}]",
+    ] {
+        var fields = sample_description()
+        fields.insert("dependencies", parse_snbt(String(rows))!)
+        assert(rejected(to_bytes(Tag.Compound(fields))))
+    }
+}
+
+// The host sets the limits, and a later one can raise them or add a state.
+@test
+fn description_reads_what_a_later_server_allows() {
+    var fields = sample_description()
+    var rows = List<Tag>()
+    for i in 0..300 { rows.push(parse_snbt("\{id:dep{1000 + i},soft:1b,state:pending\}")!) }
+    fields.insert("dependencies", Tag.List(rows))
+    fields.insert("name", Tag.String("x".repeat(65000)))
+    let bytes = to_bytes(Tag.Compound(fields))
+    assert(bytes.len() > 65536)
+    let large = PluginDescription.decode(bytes)!
+    assert(large.dependencies.len() == 300 and large.name.len() == 65000)
+    assert(large.dependencies[299].state == DependencyState.Other(String("pending")))
+}
+
+@test
+fn server_build_reads_the_stamp_and_checks_only_the_declared_pins() {
+    let local = parse_snbt(#"{channel:dev,game_version:'26.4.1',protocol:779,api_major:1L,api_minor:123L,extra:'ignored'}"#)!
+    let server = ServerBuild.decode(to_bytes(local))!
+    assert(server.channel == "dev" and server.game_version == "26.4.1" and server.protocol == 779)
+    assert(server.api_major == 1 and server.api_minor == 123)
+    assert(server.tag == none and server.commit == none and server.commit_time == none and server.base_time == none)
+    let stamped = parse_snbt(#"{channel:nightly,game_version:'26.4.1',protocol:779,api_major:1L,api_minor:124L,tag:'nightly-2026-12-25',commit:'abc123',commit_time:'2026-12-25T00:00:00Z',base_time:'2026-12-24T00:00:00Z'}"#)!
+    let nightly = ServerBuild.decode(to_bytes(stamped))!
+    assert(nightly.tag == some(String("nightly-2026-12-25")) and nightly.commit == some(String("abc123")))
+    assert(nightly.commit_time == some(String("2026-12-25T00:00:00Z")) and nightly.base_time == some(String("2026-12-24T00:00:00Z")))
+    var plugin = PluginDescription.decode(to_bytes(Tag.Compound(sample_description())))!
+    assert(not plugin.pins_match(server))
+    plugin.api_major = 1
+    assert(plugin.api_minor == u32.MAX and plugin.pins_match(server))
+    plugin.mc_version = some(String("26.4.1"))
+    assert(plugin.pins_match(nightly))
+    plugin.mc_version = some(String("26.4"))
+    assert(not plugin.pins_match(nightly))
+}
+
+@test
+fn server_build_rejects_malformed_replies() {
+    let Tag.Compound(fields) = parse_snbt(#"{channel:dev,game_version:'26.4.1',protocol:779,api_major:1L,api_minor:0L}"#)! else panic("fixture")
+    for (key, value) in [("tag", Tag.Int(1)), ("channel", Tag.String("")), ("protocol", Tag.Long(779)), ("api_major", Tag.Long(-1)), ("api_minor", Tag.Int(4))] {
+        var changed = fields.copy()
+        changed.insert(String(key), value.copy())
+        let err(e) = ServerBuild.decode(to_bytes(Tag.Compound(changed))) else panic("bad field {key}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+}

@@ -420,7 +420,7 @@ int32_t calcite_v1_player_clear_op_level(uint64_t ctx, uint64_t player);
 
 ## player_entity
 
-このリージョンのプレイヤーのエンティティを `entity_snapshot` 用に返します。リスポーン、ワールドの移動、切断でハンドルは無効になります。他のエンティティ呼び出しにも使えますが、`entity_remove` と `entity_nbt_merge` はプレイヤーに対して `denied` を返します。
+このリージョンのプレイヤーのエンティティを `entity_snapshot` 用に返します。リスポーン、ワールドの移動、切断でハンドルは無効になります。他のエンティティ呼び出しにも使えますが、`entity_remove`、`entity_nbt_merge`、`entity_nbt_remove` はプレイヤーに対して `denied` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1480,3 +1480,196 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | 絶対座標で指定した目的地。 |
 
 結果: `i64`. 正のリクエスト番号。到着はまだ確定していません。
+
+## player_reconfigure
+
+プレイ中のプレイヤーに再度コンフィグレーションを要求します。`modded_clients` も必要です。次のティックの同期点では、各プレイヤーへの最初の要求だけが処理されます。レジストリの同期後に実行されるのは、このプラグインが選んだタスクだけです。そのネットワークコールバックで `config_task_finish` を呼び、プレイを再開させるか、接続を拒否します。成功は要求がキューに入ったことを示します。手を離せないプレイヤーには `conflict`、プロトコル変換中またはゲート経由のクライアントと記録中は `unsupported`、別のプラグインのタスクには `denied`、死亡中または設定中のプレイヤーには `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `task` | [`handle:config_task`](README.md#handles) | このプラグインが登録したコンフィグレーションタスク。 |
+
+成功時は 0 を返します。
+
+## player_ally_rules
+
+このプラグインがプレイヤーに設定した一時的な同盟ルールを、この呼び出し中の変更も含めて読み取ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. ネットワーク形式の NBT コンパウンド。ルールのキーごとに `team` を持つコンパウンドが入ります。今後のバージョンでフィールドが増えることがあります。
+
+## player_set_ally_rule
+
+プレイヤーのルールを追加または置換します。指定したチームが存在する間、そのチームのモブと防具立てを味方と判定します。所属チームと PvP は変わりません。全プラグインで 5 個目のキーを追加すると `budget_exceeded` を返します。今後のバージョンで上限が増えることがあります。切断、プラグインの無効化や再読み込み、サーバーの再起動で失効します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `key` | `str` | このプラグインの名前空間に属する 128 バイト以内のキー。 |
+| `team` | `str` | 128 バイト以内のチーム名。`/team add` と同じく、ASCII の英字、数字、ドット、アンダースコア、ハイフン、プラス記号を使えます。 |
+
+成功時は 0 を返します。
+
+## player_remove_ally_rule
+
+プレイヤーに対してこのプラグインが設定したルールを 1 件削除します。存在しないキーは無視します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+| `key` | `str` | このプラグインの名前空間に属する 128 バイト以内のキー。 |
+
+成功時は 0 を返します。
+
+## player_change_server
+
+プレイヤーを今の接続のまま、ネットワーク内の別のサーバーに送ります。移動はキューに入ります。呼び出したハンドラーまたはコールバックが戻ると `player_change_server` が発火し、キャンセルされると移動を破棄します。移動先に空きができるまで、プレイヤーはここで遊び続けます。空きがなければここに残り、理由がチャットで伝えられます。ネットワークにないサーバーには `not_found`、このサーバー自身には `bad_argument`、`player_transfer` または `player_change_server` のハンドラー内では `denied` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンにいるプレイヤー。 |
+| `server` | `str` | `network.toml` でのサーバーの ID。 |
+
+成功時は 0 を返します。
+
+## player_menu_view
+
+インベントリを参照できるリージョンまたはサーバーの呼び出しで、確定済みのメニューを読みます。モブのターン中、クリックやレシピの処理でメニューを取り出している間、必要なエンティティを参照できない間、またはサービス、プロバイダー、`mob_ai` から追跡中の画面を読むと `wrong_phase` を返します。未追跡の画面や他のプラグインの画面には `denied`、無効になったコンテナや後から `LootTable` が設定されたコンテナには `conflict`、ライブインスタンスの画面には `unsupported`、1 MiB を超える場合は `budget_exceeded` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. 名前のない NBT コンパウンドです。カーソルのスタック `carried` は任意で、常に `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int) を含みます。空きスロットを省いた `contents` のキーは 10 進の番号です。追加のフィールドはメニューによって異なります。`MenuView.read` でデコードします。 追加フィールドの組み合わせは次のいずれかです (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)).`menu` はメニュー ID で、騎乗中の動物のインベントリでは `mount`、プレイヤー自身のクラフト欄では `inventory` です。自動作業台では 9 個の入力スロットのみを含み、出力スロットは含みません。今後のバージョンでフィールドが増える場合があります。
+
+## player_sound_with
+
+`player_sound` に再生オプションを追加します。固定距離はパケットに含まれます。サーバーは距離にかかわらず対象プレイヤーに送信します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `sound` | `str` | `minecraft:entity.enderman.teleport` などの音の ID。 |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | 鳴らすときのスライダー。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | プレイヤーのワールド内の位置。 |
+| `volume` | `f32` | 音量。通常は 1。 |
+| `pitch` | `f32` | 音の高さ。通常は 1。 |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | サウンドの種類、エンコード、可聴距離を指定するオプション。未使用のフィールドは 0 にします。 |
+
+成功時は 0 を返します。
+
+## player_sky
+
+プレイヤー個別の時刻と天候の設定を、この呼び出しで予約した変更も含めて読み取ります。個別の時刻は既定の時計にのみ適用されます。別のリージョンのプレイヤーでは `out_of_region` を返します。今後のバージョンで `mode` と `weather` の値が増えることがあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. `player_set_time` の `mode` と `ticks`、`player_set_weather` の `weather`（整数）、`has_weather`（byte）を含む NBT コンパウンド。既定の時計がある場合、`clock` にはサーバーが送信する際の `name`、`ticks`、`fraction`、`rate` が入ります。
+
+## player_profile_by_name
+
+アカウント名でプロフィールの照会を予約します。先に `player_profile_result` を購読してください。プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、ライブインスタンス、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | ASCII の英数字とアンダースコアで 1～16 文字です。名前による照会では、有効期限内の UUID との対応を読み取れます。オフライン用のユーザーは作成せず、保存済みのユーザーや最終使用順も変更しません。 |
+| `cache_only` | `bool` | キャッシュだけを調べ、ネットワークへの要求を開始しません。 |
+
+結果: `i64`. 照会時に返された正の番号です。
+
+## player_profile_by_uuid
+
+UUID でプロフィールの照会を予約します。先に `player_profile_result` を購読してください。プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、ライブインスタンス、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | アカウントの UUID です。 |
+| `cache_only` | `bool` | キャッシュだけを調べ、ネットワークへの要求を開始しません。 |
+
+結果: `i64`. 照会時に返された正の番号です。

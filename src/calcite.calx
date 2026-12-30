@@ -59,7 +59,7 @@ import nbt.tag.{Accounter, Tag}
 import pack.data.{Data}
 import pack.repository.{Repository, Setup, discover, discover_for_boot, ensure_datapacks, fingerprint, is_owned_pack, pack_list, selected_found, try_vanilla_fingerprint, world_datapacks_empty}
 import pack.resources.{Resources}
-import plugin.datapacks.{find_packs, prewarm_packs}
+import plugin.datapacks.{prewarm_packs, use_packs}
 import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, FEATURE_STORAGE_JOBS}
 import pack.vanilla.{data_path, vanilla_data, vanilla_data_both, vanilla_data_disk}
 import protocol.ids.{game_version}
@@ -101,7 +101,7 @@ import server.sleep.{EmptyClock}
 import plugin.carry.{Carried}
 import server.moments.{GoingBack, STORE, Step, settle_at_start}
 import server.i18n.{log_moment_before_lost, log_moment_stuck, moment_not_back}
-import server.i18n.{log_restart_start_failed, log_restart_starts_again, updater_restart_busy}
+import server.i18n.{RestartWait, log_restart_start_failed, log_restart_starts_again, restart_waits, updater_restart_busy}
 import server.i18n.{log_anti_seed_cracker, log_generators_quarantined, log_generators_refused, log_generators_unusable, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
 import plugin.manifest.{id_problem}
@@ -309,6 +309,19 @@ fn tell_lines(out: mut Log, network: mut Network, lines: List<StoreLine>, client
     }
 }
 
+// Says once what a restart asked for waits for, `held`, to the console and the player who asked, and
+// keeps it for those who ask for another (CAL-3914).
+pub fn tell_restart_waits(held: RestartWait?, out: mut Log, network: mut Network) {
+    let wait = held else return
+    if network.note_restart_wait(wait.copy()) {
+        let by = network.restart_asker()
+        let theirs = restart_waits(network.asker_locale(by), wait)
+        network.tell_asker(by, theirs)
+        let ours = restart_waits(out.locale(), wait)
+        say(mut out, Level.Info, ours, Look.Plain)
+    }
+}
+
 // Reloads those of the plugins `ids` that run, whose new versions `/plugin update` put in, as
 // `/plugin reload` does, and says so, or that they start at a restart (D2520). The loader's own
 // notices say how the reload went.
@@ -344,10 +357,10 @@ fn updater_busy(updater: mut Updater?) -> bool {
 }
 
 // `msg` sent to the updater, which tells the player `by` is, where one asked from chat, what comes
-// of it.
-fn ask_updater(up: mut Updater, by: u64, msg: own UpdateMsg) {
+// of it. `theirs` is their language.
+fn ask_updater(up: mut Updater, by: u64, theirs: Locale, msg: own UpdateMsg) {
     if by != 0 {
-        up.send(UpdateMsg.ReplyTo(by))
+        up.send(UpdateMsg.ReplyTo(by, theirs))
     }
     up.send(msg)
 }
@@ -1011,10 +1024,10 @@ impl BuildCheck {
 // checked them there, so that nothing reads them a second time (CAL-1818).
 fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut Log) -> (Boot, LoadedPacks)? {
     _ = cleanup_stale_boot_parts(cache_path())
-    // Neither plugin codecs, synchronized holder lookups nor tags with plugins' entries are part of
-    // the boot cache.
+    // Neither plugin codecs, synchronized holder lookups, tags with plugins' entries nor what
+    // plugins add to loot tables are part of the boot cache.
     let custom = plugins.bindings.custom.copy()
-    let cacheable = not custom.value.has_items() and not custom.value.has_synced() and not custom.value.has_tagged()
+    let cacheable = not custom.value.has_items() and not custom.value.has_synced() and not custom.value.has_tagged() and custom.value.loot.entries.is_empty()
     var before_key: String? = none
     if cacheable {
         if let vanilla_fp = try_vanilla_fingerprint(setup) {
@@ -1129,7 +1142,7 @@ fn load_data(setup: Setup, plugins: PluginHost, allow: mut AllowList, out: mut L
     let available = pack_list(repository.packs)
     let shown = pack_list(selected_found(repository, selection))
     var resources = repository.open(selection, mut made)
-    let loaded = load_with_plugins(mut resources, some(language.copy()), mut made, some(plugins.bindings.custom.copy()))
+    let loaded = load_with_plugins(mut resources, some(language.copy()), mut made, some(plugins.bindings.custom.copy()), out.locale())
     for e in made {
         main_log(mut out, e)
     }
@@ -3244,11 +3257,11 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
             pinned_factory = offered_store
         }
     }
-    let plugin_packs = find_packs(plugins)
-    for issue in plugin_packs.problems {
+    let (plugin_packs, pack_problems) = use_packs(mut plugins)
+    for issue in pack_problems {
         out.log("ServerMain", Level.Warn, issue.copy())
     }
-    let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags, plugins: plugin_packs.packs }
+    let setup = Setup { datapacks: join(world_path, String("datapacks")), make: replaying == none, safe: safe, init: init, config: picks, features: flags, plugins: plugin_packs }
     // The generator's settings level.dat held as the boot read it, which a pre-warmed hot restart's
     // new process checks are the same once the old server's frozen (CAL-909).
     let booted_gen = older_gen.copy()
@@ -4789,7 +4802,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
     var traced = String()
     var events = List<Event>()
     let start_now = unsafe { Instant.now() }.nanos_since(start)
-    var next = start_now + network.tick_nanos()
+    var next = start_now + restarter.first_tick_delay(network.tick_nanos())
     var overload = OverloadTracker.new(next)
     var running_report = RunningReport.asked(start_now)
     var deadline: u64 = 0
@@ -5016,30 +5029,32 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                 let update_loc = out.locale()
                 while let ask = network.take_update() {
                     let by = network.update_asker()
+                    let theirs = network.asker_locale(by)
                     match ask {
-                        UpdateAsk.Check => ask_updater(mut up, by, UpdateMsg.CheckUpdate),
-                        UpdateAsk.Channel(to) => ask_updater(mut up, by, UpdateMsg.Follow(to)),
+                        UpdateAsk.Check => ask_updater(mut up, by, theirs, UpdateMsg.CheckUpdate),
+                        UpdateAsk.Channel(to) => ask_updater(mut up, by, theirs, UpdateMsg.Follow(to)),
                         UpdateAsk.Plugin(p) => {
                             if restart_busy and p.changes() { answer(mut out, mut network, by, Level.Warn, updater_restart_busy(update_loc)) }
-                            else { ask_updater(mut up, by, UpdateMsg.Plugins(p, network.host_plugins(), network.asker_locale(by))) }
+                            else { ask_updater(mut up, by, theirs, UpdateMsg.Plugins(p, network.host_plugins(), theirs)) }
                         },
                         UpdateAsk.Rollback => {
                             if restart_busy { answer(mut out, mut network, by, Level.Warn, updater_restart_busy(update_loc)) }
-                            else { ask_updater(mut up, by, UpdateMsg.Rollback) }
+                            else { ask_updater(mut up, by, theirs, UpdateMsg.Rollback) }
                         },
                         UpdateAsk.Apply(tag, include_plugins, force) => {
                             if restart_busy { answer(mut out, mut network, by, Level.Warn, updater_restart_busy(update_loc)) }
-                            else { ask_updater(mut up, by, UpdateMsg.ApplyUpdate { tag: tag, include_plugins: include_plugins, force: force }) }
+                            else { ask_updater(mut up, by, theirs, UpdateMsg.ApplyUpdate { tag: tag, include_plugins: include_plugins, force: force }) }
                         },
                     }
                 }
                 while let ask = network.take_upgrade() {
                     let by = network.upgrade_asker()
+                    let theirs = network.asker_locale(by)
                     match ask {
-                        UpgradeAsk.Check => ask_updater(mut up, by, UpdateMsg.CheckUpgrade),
+                        UpgradeAsk.Check => ask_updater(mut up, by, theirs, UpdateMsg.CheckUpgrade),
                         UpgradeAsk.Apply(ver, backup, include_plugins, force) => {
                             if restart_busy { answer(mut out, mut network, by, Level.Warn, updater_restart_busy(update_loc)) }
-                            else { ask_updater(mut up, by, UpdateMsg.ApplyUpgrade { target_version: ver, backup: backup, include_plugins: include_plugins, force: force }) }
+                            else { ask_updater(mut up, by, theirs, UpdateMsg.ApplyUpgrade { target_version: ver, backup: backup, include_plugins: include_plugins, force: force }) }
                         },
                     }
                 }
@@ -5049,6 +5064,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
                         UpdateEvent.PluginLog(level, msg, client) => answer(mut out, mut network, client, level, msg),
                         UpdateEvent.PluginLines { lines, client, logged } => tell_lines(mut out, mut network, lines, client, logged),
+                        UpdateEvent.PluginBar(text, client) => network.tell_asker_bar(client, text),
                         UpdateEvent.PluginNames(names) => network.give_plugin_names(names),
                         UpdateEvent.PluginsUpdated { ids, client } => reload_updated(mut out, mut network, ids, client),
                         UpdateEvent.ReadyHotRestart { tag, commit, auto, client } => {
@@ -5170,7 +5186,10 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
             // server, as it'd be left behind otherwise (CAL-1756).
             var begin_restart = not network.stopping() and restarter.can_restart() and not network.stop_queued() and network.restart_due()
             if begin_restart {
-                if let up = mut updater { begin_restart = up.begin_restart() }
+                if let up = mut updater {
+                    begin_restart = up.begin_restart()
+                    if not begin_restart { tell_restart_waits(up.restart_wait(), mut out, mut network) }
+                }
             }
             if begin_restart {
                 let ask = network.take_restart()!
@@ -5366,6 +5385,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                     next_details = now + 1000000000
                 }
                 network.tick(now, some((start, next)))
+                network.answer_leaves()
                 network.sweep(now)
                 network.lap(STEP_SWEEP)
                 plugin_notices(mut network, mut out)
@@ -5681,7 +5701,7 @@ fn pinned_plugin_settings(config: CalciteConfig, dev: bool, held: List<String>, 
             s.wasm_only.push(id.copy())
         }
     }
-    s.budgets = Budgets { tick_ms: config.plugin_tick_budget_ms, worldgen_ms: config.plugin_worldgen_budget_ms, heap_mb: config.plugin_heap_mb }
+    s.budgets = Budgets { tick_ms: config.plugin_tick_budget_ms, wait_ms: config.plugin_call_wait_ms, worldgen_ms: config.plugin_worldgen_budget_ms, heap_mb: config.plugin_heap_mb }
     s.terrain_ticket_limit = usize.wrap(config.plugin_terrain_tickets)
     s.terrain_ready_ticks = u64.wrap(config.plugin_terrain_ready_ticks)
     let limit = hang_limit(config.crash_hang_seconds, max_tick_ms)

@@ -36,6 +36,14 @@ Registreringen fungerer som beskrevet i [Leverandører](providers.md). Du trenge
 
 Med `stages:` velger du hva registreringen dekker. Verdien er en maske med `1 << stage` for hvert [`WorldgenStage`](api/types.md#worldgenstage), 128 for spawnposisjonen og 256 for strukturoppslag. `stages: 36` dekker `terrain` og `features`. Utelat `replace: true` for å legge et lag rundt chunktrinnene. Med `stages:` registrerer `@override` med `worldgen_claim` i stedet for `provider_claim`. `worldgen_claim` gir `bad_argument` for en tom maske, en ukjent bit eller et mål som verken er `*` eller en ID med navnerom, `conflict` når pluginen allerede har registrert ett av trinnene for målet, og `wrong_phase` etter innlasting.
 
+**`complete` (1.132)**. Bare `--render-generator` og `--check-generator` med én plugin tilbyr dette steget. Det er ikke tilgjengelig på serveren. Lager en uavhengig chunk fra luft, med biomer og terrengdetaljer. Calcite beregner høydekart. Verktøyene hopper over den første spawningen i vanilla og sammenligner entitetene fra generatoren. `complete` krever `complete_worldgen`, erstatningsmodus, en bestemt dimensjon og masken 512 uten andre biter. Krav på andre chunktrinn i dimensjonen, også med jokertegn, og på terrengdetaljtyper gir `conflict`. Spawnpunktet (128) og strukturoppslag (256) kan registreres ved siden av, hvert med sitt eget krav.
+
+`@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)`
+
+På en vanlig server feiler dette kravet med `unsupported`, og pluginen lastes ikke. Bruk det derfor i en plugin laget for verktøyene. Vil du forhåndsvise pluginen du gir ut, registrerer du den for hånd som under [Når den kjører](#when-it-runs): krev 512 når `has_feature(FEATURE_COMPLETE_WORLDGEN)` er sann, og ellers de vanlige trinnene dine.
+
+Returner `calcite.complete_chunk.biome_plane(columns)` med 16 registrerte biom-ID-er i rekkefølgen `4 * quart_z + quart_x` for utelatte luftseksjoner. Skrevne seksjoner har 64 egne ID-er. Ved feil eller ugyldig plan forkastes alle endringer. Rekkefølge og nye forsøk skal ikke påvirke resultatet. Skriv aldri over chunkgrenser. Hele chunken har tidsbudsjettet til ett trinn, som standard 500 ms.
+
 ## Når leverandøren kjører {#when-it-runs}
 
 Native biblioteker kan generere terreng, enten du bygger dem selv eller serveren gjør det. Et ferdigbygd bibliotek trenger det samme som alle andre ferdigbygde: med `require-trusted-plugins=true` må ID-en stå i `trusted-plugins`. Serveren bygger et fra kildekode med `compile-source-plugins=true` og ID-en i `trusted-source-plugins`. En WASM-leverandør trenger ingen av disse innstillingene. På Calcite 1.0 og 1.1 kan ikke et ferdigbygd native bibliotek generere terreng. Opptak lagrer terrengresultatene som ble tatt i bruk. Ved avspilling leses disse uten å kalle leverandøren.
@@ -51,6 +59,41 @@ Superflate verdener og feilsøkingsverdener kjører også disse trinnene. Der f�
 Foreløpig kan du bare erstatte operasjonene for spawnposisjon og strukturoppslag. En maske som legger et lag rundt en av dem, gir `bad_argument`.
 
 For `structure_starts` returnerer en erstatning en NBT-liste med strukturstarter i lagringsformat via `invocation_output`. Er én start ugyldig, avvises hele resultatet med en advarsel. Vanilla brukes bare på uttrykkelig forespørsel. Avspilling bruker resultatet fra opptaket uten å kalle leverandøren. Når verdenen lastes inn igjen, leses startene uendret.
+
+For å fjerne utvalgte starter før plassering kan du legge en funksjon rundt bare dette trinnet med `stages: 1`. Eksemplet ber neste lag om startene med `Prune.call_next` og beholder alle strukturer unntatt gruveganger. En start beskriver planen for denne chunken. Den bekrefter ikke at noen blokker er plassert.
+
+`/locate`, utforskerkart, enderøyne og delfiner ignorerer dette filteret. De kan peke på en strukturstart som aldri blir generert.
+
+```calx
+import calcite.{AbiError, STATUS_BUDGET_EXCEEDED, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.structure_filter.{StructureFilter}
+
+@plugin(id: "cutstarts", api: "1.98")
+pub struct Cutstarts {
+    prune: Prune
+}
+
+@override("worldgen", target: "minecraft:overworld", stages: 1)
+pub fn prune(ctx: WorldgenCtx, op: u32, input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    let data = try Prune.call_next(ctx, op, input)
+    let starts = match StructureFilter.read(stage, data.copy()) {
+        ok(value) => value,
+        err(e) => {
+            if e.code == STATUS_BUDGET_EXCEEDED { return data }
+            fail e
+        },
+    }
+    return starts.retain(|start| start.structure != "minecraft:mineshaft")
+}
+```
+
+`StructureFilter.read` forventer frittstående NBT med ID-er som har navnerom, koordinatene til gjeldende chunk og en liste med minst én del. Hver del må ha seks heltallskoordinater i riktig rekkefølge i `BB`-tabellen. Filteret avviser feilformede og dupliserte oppføringer, mer enn 64 nivåer av nøstede beholdere og data som overstiger 2 MiB enten i kodet form eller etter serverens størrelsesberegning for NBT. Serveren kontrollerer fortsatt referanser til registre og maler.
+
+Hvis den kodede størrelsen eller størrelsen serveren beregner for NBT, overstiger 2 MiB, returnerer SDK-et `STATUS_BUDGET_EXCEEDED`. Samme status gjelder når flere enn 64 beholdere er nøstet i hverandre. Eksempelet hopper da over filtreringen av hele chunken og returnerer bytene fra neste lag uendret. Alle startene beholdes, og genereringen fortsetter. Andre feil gjør fortsatt at kallet til leverandøren mislykkes.
+
+Med `len` og `get` kan du lese strukturens ID, chunkkoordinatene, antall referanser og delene med ID-er og grenser som inkluderer begge endepunkter. `retain` beholder rekkefølgen og hver eneste byte i startene du beholder, også ukjente felt. Beholder du alt, får du de opprinnelige bytene. Fjerner du alt, får du en kodet tom liste. En tom bytebuffer ville ha brukt resultatet fra neste lag på nytt.
 
 Flere arbeidstråder kjører kall samtidig, så leverandøren må ikke beholde tilstand mellom kall. Alt en chunk trenger, kommer fra trinnet, seedet og chunkens egne seksjoner. Mislykkede kall og kjørefeil teller mot pluginens feilgrense. Chunken blir verken sendt eller lagret, og serveren ber om den på nytt. Det gjelder også når en wrapper ser bort fra et mislykket kall under seg.
 
@@ -131,10 +174,10 @@ Bare `WorldgenCtx` har disse kallene. Kaller du dem via ABI-et fra et annet virk
 | `worldgen_config()` | Pluginens konfigurasjon for verdenen som genereres: den verdenen beholder, eller den fra `worldgen_config_offer`. | Tom hvis det ikke finnes noen. |
 | `worldgen_section_read(section_y)` | En `ChunkSection` med 4 096 blokktilstands-ID-er på indeks `(y * 16 + z) * 16 + x`, 64 biom-ID-er og antall blokker som ikke er luft. `section_y` er seksjonsindeksen, altså blokkens Y-koordinat delt på 16. | `bad_argument` for en seksjon utenfor verdenen. |
 | `worldgen_section_write(section_y, section)` | Ingenting. Hosten teller `non_air` på nytt. | `bad_argument` for en seksjon utenfor verdenen eller en ukjent tilstands- eller biom-ID. `bad_layout` hvis `states` eller `biomes` har feil lengde eller `reserved` ikke er 0. `wrong_phase` i `initial_mobs`. |
-| `worldgen_heightmap_write(heightmap, heights)` | Ingenting. | 256 `i32`-verdier i little-endian for første ledige høyde i rekkefølgen `z * 16 + x`, fra og med `min_y` til og med `min_y + height`. `bad_argument` for et høydekart som ikke finnes, eller en høyde utenfor dette området. `bad_layout` hvis `heights` ikke er 1024 byte. `wrong_phase` i `initial_mobs`. |
+| `worldgen_heightmap_write(heightmap, heights)` | Ingenting. | 256 `i32`-verdier i little-endian for første ledige høyde i rekkefølgen `z * 16 + x`, fra og med `min_y` til og med `min_y + height`. `bad_argument` for et høydekart som ikke finnes, eller en høyde utenfor dette området. `bad_layout` hvis `heights` ikke er 1024 byte. `wrong_phase` i `initial_mobs`, `complete`. |
 | `worldgen_add_entity(kind, at, nbt)` | Ingenting. | Posisjonen må være i chunken. Ekstra NBT må være tom eller én navnløs compound uten passasjerer. Hosten setter type og posisjon. `bad_argument` hvis en koordinat ikke er endelig eller er utenfor verdenens grenser, NBT-en som ikke er tom ikke er én compound, eller NBT-en har `Passengers`; `out_of_region` utenfor chunken, eller over eller under verdenen; `bad_handle` for et handle som ikke er en entitetstype; `bad_layout` ved ugyldig NBT. |
 | `worldgen_add_block_entity(pos, nbt)` | Ingenting. | Én navnløs compound med en kjent `id` for blokkentiteten. Hosten bruker den oppgitte posisjonen og beholder bare resultatet hvis det ferdige terrenget har en passende blokk der. `bad_layout` ved ugyldig NBT; `bad_argument` hvis NBT-en ikke er én compound, eller `id` mangler, ikke er en identifikator eller ikke navngir noen blokkentitet; `out_of_region` utenfor chunken, eller over eller under verdenen; `wrong_phase` i `initial_mobs`. |
-| `worldgen_density(function, x, y, z)` | Tettheten ved en blokk. | Slå opp funksjonen i `REGISTRY_DENSITY_FUNCTION` med `id_resolve` under trinnet. Beregningen bruker dimensjonens seed og datapacks uten å bruke av trinnets tilfeldige tall. `bad_handle` for et håndtak som ikke er en oppføring i tetthetsfunksjonsregisteret. `wrong_phase` når trinnet ikke har noen tetthetskilde. `bad_argument` hvis beregningen mislykkes. |
+| `worldgen_density(function, x, y, z)` | Tettheten ved en blokk. | Slå opp funksjonen i `REGISTRY_DENSITY_FUNCTION` med `id_resolve` under trinnet. Beregningen bruker dimensjonens seed og datapacks uten å bruke av trinnets tilfeldige tall. `bad_handle` for et handle som ikke er en oppføring i tetthetsfunksjonsregisteret. `wrong_phase` når trinnet ikke har noen tetthetskilde. `bad_argument` hvis beregningen mislykkes. |
 
 Les eller skriv hele trinnet med `worldgen_sections_read()` og `worldgen_sections_write(bytes)`. Bufferen inneholder nøyaktig `height / 16` sammenhengende `ChunkSection`-poster i little-endian med den nederste først. Bruk `ChunkSection.decode_all` og `ChunkSection.encode_all` for å konvertere den. Lesinger får med ventende endringer. En avvist masseskriving erstatter ingen ventende seksjoner. `bad_layout` hvis `bytes` ikke er `height / 16` poster eller en post har `reserved` som ikke er 0; `bad_argument` for en ukjent tilstands- eller biom-ID; `wrong_phase` i `initial_mobs`.
 

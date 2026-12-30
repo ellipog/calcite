@@ -178,6 +178,26 @@ Uma chamada a um serviço exportado chega como uma chamada `service`: seu alvo �
 
 ## Chamar um serviço {#calling}
 
+Procure o serviço ao carregar o plugin. Para acompanhar as alterações, use `@on("service_change")` com `GlobalCtx`, `events` e `messaging`. Confira `plugin` e `name`. A notificação descreve um registro e não fornece um identificador de serviço. Chame `service_lookup` com o requisito de versão para encontrar o serviço atual.
+
+Use `ServiceChange.read(e)` de `calcite.services` para obter o provedor, o nome, a versão e o motivo. Confira `matches` antes de chamar `lookup`. Na recarga, `lookup` consulta o novo registro mesmo ao receber o aviso de remoção do antigo. Se o provedor não oferecer mais esse nome ou a versão não atender ao requisito, a chamada retorna `not_found`. Trate esse caso para que o servidor não o conte como uma falha.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
+
 `service_lookup` encontra o serviço e `service_call` chama uma das funções dele, como uma chamada tipada faz por baixo. Esta loja deposita 5 moedas no banco acima quando um jogador executa `/sell`:
 
 ```calx
@@ -282,6 +302,7 @@ Um panic, uma parada por orçamento, uma chamada pulada ou um resultado que não
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `service_export(name, version)` | Exporta um serviço e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome ou versão inválidos, `conflict` quando o plugin já exporta esse nome. `denied` ao exportar um serviço ao vivo durante a gravação ou reprodução. `budget_exceeded` ao atingir o limite de serviços ou handles. |
+| `plugin_services(plugin)` | Lista os serviços de um plugin ativo na ordem de exportação. A leitura não obtém um handle nem registra requisitos de versão. Durante a recarga, os serviços antigos aparecem até a nova versão assumir. Um par `name version` por linha, sem metadados de compilação. Vazio se o plugin não exportar serviços. `ServiceList` de `calcite.plugins` o lê. Região, instância global e thread de rede. | `bad_argument` para ID inválido, `not_found` se o plugin não estiver ativo. |
 | `service_lookup(plugin, name, version)` | Encontra um serviço de outro plugin cuja versão atende a um requisito, como `^1.2`, e retorna seu handle. Região, instância global e thread de rede. | `not_found` quando o plugin não está carregado ou não exporta esse serviço, `bad_argument` para um ID, nome ou requisito malformado. |
 | `service_call(service, function, input)` | Chama uma função de um serviço, pelo índice, no escopo de quem chama, e retorna seu resultado. O serviço define o que `input` e o resultado contêm. Região, instância global e thread de rede. | Os status abaixo. |
 | `rpc_register(name, description)` | Registra um método RPC de gerenciamento, `plugin:<id>/<name>`, e retorna seu handle. Instância global, enquanto o plugin carrega. | `bad_argument` para um nome que não tenha de 1 a 64 caracteres de `a-z`, `0-9`, `_`, `-`, `.` e `/`, ou que comece ou termine com `/`, ou para uma descrição com mais de 256 bytes; `conflict` quando o plugin já registrou esse nome; `missing_capability` sem `management_rpc`. |

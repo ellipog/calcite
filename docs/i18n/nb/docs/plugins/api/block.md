@@ -390,3 +390,78 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 | `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
 
 Resultat: `bytes`. 48 byte per boks: X, Y og Z for det minste hjørnet og så for det største, som `f64` i little-endian-format, i blokker fra blokkens minste hjørne. Ingenting for en tom form. En boks kan gå utenfor blokken, slik kollisjonen til et gjerde gjør.
+
+## block_fluid_current
+
+Beregner hvilken vei væsken i en tilstand strømmer på et sted, ut fra de utførte blokkene i de fire nabosøylene. En blokk satt tidligere i samme kall teller ikke. Resultatet er en retning og sier ingenting om hvor hardt væsken skyver. Gir `bad_argument` for ugyldig tilstand eller høyde, `out_of_region` over en regiongrense, `not_found` hvis en nabochunk ikke er lastet eller er i ferd med å lastes ut, og `wrong_phase` i kallet til en leverandør eller i en tillatelsessjekk.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Midtblokken og de fire naboene må ligge i innlastede chunker i denne regionen. |
+| `state` | `u32` | Tilstands-ID-en som skal prøves i midten. |
+
+Resultat: [`layout:Vec3`](types.md#vec3). En enhetsvektor eller null for en tørr blokk eller stillestående væske.
+
+## block_poi
+
+Interessepunktet for denne blokktilstanden. Kallet er tilgjengelig på samme vilkår som `block_info` og leser ingen chunk. Det gir `not_found` for en gyldig tilstand uten interessepunkt, `bad_argument` for en ugyldig tilstand og `wrong_phase` under innlasting eller når registrene mangler.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning med `type` (streng med navnerom), `max_tickets` (Int, kapasiteten til typen) og `valid_range` (Int, hvor nær en mob må komme i blokker). Senere versjoner kan legge til nøkler, og typer du ikke kjenner.
+
+## chunk_structure_starts
+
+Kopierer de indekserte strukturstartene som hører til en fullt innlastet chunk, i lagret rekkefølge. Hopper over starter uten avgrensningsbokser for delene, følger ingen referanser og laster ingen chunker. Gir `not_found` hvis chunken ikke lenger er fullt innlastet og `budget_exceeded` over 65536 byte, uten delresultater.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | En chunk i denne regionen fra `chunk_at` eller den gjeldende `chunk_load`-hendelsen. |
+
+Resultat: `bytes`. Chunkens X og Z som `i32` i little-endian, deretter starter fram til slutten. Hver start og hver del begynner med lengden på nyttelasten som `u32`, uten å regne med selve lengdefeltet. En start inneholder lengden på ID-en i UTF-8 som `u32`, antall referanser som `i32`, antall deler som `u32`, ID-en og delene i lagret rekkefølge. Hver del inneholder lengden på typen i UTF-8 som `u32`, en `BlockBox` der yttergrensene er med, og typen, som er tom hvis den er ukjent. Hopp over eventuelle gjenværende byte på slutten av hver post.
+
+## block_conditions
+
+Leser en helt innlastet chunk uten å laste inn eller generere terreng. Gir `bad_argument` utenfor byggehøyden, `not_found` når blokk-, biom- eller klimadata mangler, `out_of_region` utenfor regionen som kaller, og `conflict` når serverkallet ser en ventende blokkendring. En tilgangssjekk eller et `mob_ai`-kall får `wrong_phase`. Kall uten tilgang til verdener får `unsupported`. Et ugyldig verdenshandle gir `stale_handle`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen som skal leses. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blokkens posisjon i denne verdenen. |
+
+Resultat: [`layout:BlockConditions`](types.md#blockconditions). Forholdene ved denne blokken.

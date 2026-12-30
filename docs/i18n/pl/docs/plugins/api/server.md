@@ -53,7 +53,7 @@ Wynik: [`layouts:PlayerInfo`](types.md#playerinfo). Jeden rekord na każdego gra
 
 ## server_broadcast
 
-Wysyła wiadomość systemową do wszystkich graczy online lub tylko do tych, którzy mają wskazane uprawnienie. Wiadomość jest rozsyłana przy barierze synchronizacji w tym samym ticku.
+Wysyła wiadomość systemową do wszystkich graczy online lub tylko do tych, którzy mają wskazane uprawnienie. Wiadomość jest rozsyłana przy barierze synchronizacji w tym samym ticku. Zwraca `denied` podczas `plugin_broadcast`, również w usługach wywołanych przez procedurę obsługi.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -185,3 +185,109 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Wynik: `str`. Nazwa, np. `world`.
+
+## server_plugins
+
+Wyświetla włączone wtyczki w kolejności ładowania. Nowa wersja pojawia się dopiero po przejęciu działania. Gdy lista przekracza 1 MiB, zwraca `budget_exceeded`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `str`. Jedna para `id version` w każdym wierszu, bez metadanych kompilacji. Pomiń wszystko, co wiersz zawiera dalej, bo późniejsze wersje mogą dodać więcej. Pusty wynik, jeśli nie ma włączonych wtyczek.
+
+## server_ticking_worlds
+
+Czy to wywołanie trwa, gdy serwer jest w trakcie ticku świata, bez względu na to, którego. Zamrożony tick też się liczy. Zagnieżdżone wywołania widzą tę samą fazę. Zarówno `tick_start`, jak i `tick_end` odbywają się poza nią.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## server_pause_hold
+
+Określa, czy ta wtyczka zapobiega wstrzymaniu pustego serwera. Działa w `on_load`, poleceniu globalnym lub zadaniu globalnym. W pozostałych przypadkach zwraca `wrong_phase`, także w poleceniu wtyczki `live`, która może zamiast tego zaplanować zadanie globalne. Liczy się tylko ostatnie żądanie udanego wywołania. Nieznane polecenie lub polecenie zgłaszające błąd niczego nie zmienia. Wyłączenie lub zastąpienie wtyczki usuwa jej żądanie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `ticks` | `u32` | Przez ile ticków serwera ma działać, albo wartość z `PauseHold`. Zastępuje to, co zostało z poprzedniego żądania tej wtyczki, i nie wpływa na żądania innych. |
+
+W razie powodzenia zwraca 0.
+
+## server_paused
+
+Zwraca ostatnią decyzję o wstrzymaniu pustego serwera. Odczyt nie wpływa na odliczanie. Żądanie działa od następnej decyzji. Ta wartość jest niezależna od `/tick freeze`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## network_servers
+
+Serwery sieci, do której należy ten serwer, łącznie z nim samym, w kolejności z `network.toml`. Puste dla serwera, który nie należy do sieci.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Nienazwana lista NBT złożona z compoundów, po jednym na serwer: ciągi `id` i `name` oraz bajty `entry` i `here`, równe 1 dla serwera, na który trafiają nowi gracze, i dla tego serwera.
+
+## plugin_description
+
+Odczytuje opis aktywnej wtyczki i sprawdza jej zależności względem aktywnych wersji. Podczas przeładowania dotychczasowy opis pozostaje widoczny do chwili przejęcia pracy przez nową wersję. Nieprawidłowy identyfikator daje `bad_argument`. Brak wtyczki lub jej wyłączenie daje `not_found`. Opis może obejmować do 128 zależności i 512 porównań wersji. Sprawdzany tekst i wynik mają osobne limity po 64 KiB. Przekroczenie limitu daje `budget_exceeded` i pozostawia dostęp do `server_plugins`. W `on_load` wtyczka nie może jeszcze odczytać własnego nowego opisu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `plugin` | `str` | Dokładny identyfikator wtyczki. |
+
+Wynik: `bytes`. Jeden nienazwany związek NBT. Napisy `id`, `name`, `version`. Dwie liczby typu long `api_major`, `api_minor`. Opcjonalny napis `mc_version`. Flaga bajtowa `reloadable`. Lista związków według identyfikatora `dependencies` (`id`, `soft`, `state`). `state` (jedna z wartości `absent`, `mismatch`, `matched`). Późniejsze wersje mogą dodać kolejne stany.
+
+## server_build
+
+Odczytaj wersje gry, protokołu i API działającego serwera oraz publiczne dane wydania zapisane przy kompilacji. Lokalna kompilacja może nie zawierać tych danych.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Jeden nienazwany znacznik złożony NBT. Napisy `channel` i `game_version`, liczba int `protocol`, liczby long `api_major` i `api_minor` oraz opcjonalne napisy `tag`, `commit`, `commit_time` i `base_time`. `channel` to `release`, `nightly`, `maintenance`, `custom` lub `dev`, a późniejsze wersje mogą dodać kolejne. `tag` to tag wydania, na przykład `v1.1.0`, `commit` to pełny hash rewizji, a czas podano w UTC, na przykład `2026-12-25T03:27:28Z`.

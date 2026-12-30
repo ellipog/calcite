@@ -178,6 +178,26 @@ pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! Ab
 
 ## サービスの呼び出し {#calling}
 
+プラグインの読み込み時にサービスを検索します。以降の変更は `@on("service_change")` と `GlobalCtx` で受け取れます。`events` と `messaging` が必要です。`plugin` と `name` の両方を照合してください。通知には登録情報が含まれ、ハンドルは含まれません。現在のサービスを取得するには `service_lookup` にバージョン条件を渡します。
+
+`calcite.services` の `ServiceChange.read(e)` で提供元、名前、バージョン、理由を取得します。`lookup` を呼ぶ前に `matches` で確認します。再読み込みで古い登録の削除が通知された時点でも、`lookup` は新しい登録を検索します。同じ名前のサービスがなくなった場合やバージョンが条件に合わない場合は `not_found` が返ります。サーバーが障害として数えないように、この場合を処理してください。
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
+
 `service_lookup` がサービスを見つけ、`service_call` がその関数の 1 つを呼び出します。型付きの呼び出しも内部ではこれを使います。次のショップは、プレイヤーが `/sell` を実行すると上の銀行にコインを 5 枚預けます：
 
 ```calx
@@ -282,6 +302,7 @@ panic、予算による停止、スキップされた呼び出し、JSON でな�
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `service_export(name, version)` | サービスをエクスポートし、そのハンドルを返します。グローバルインスタンスで、プラグインの読み込み中。 | 名前やバージョンが無効なら `bad_argument`、プラグインがその名前をすでにエクスポートしていれば `conflict`。記録中やリプレイ中のライブサービスのエクスポートは `denied`、サービス数またはハンドル数の上限に達すると `budget_exceeded`。 |
+| `plugin_services(plugin)` | 有効なプラグインのサービスをエクスポート順に列挙します。参照してもハンドルの取得やバージョン要件の登録は行いません。再読み込み中は、新しいバージョンに切り替わるまで以前のサービスを表示します。1 行に 1 組の `name version`。ビルドメタデータは省略します。サービスがなければ空です。`calcite.plugins` の `ServiceList` で読み取ります。リージョン、グローバルインスタンス、ネットワークスレッド。 | ID が不正なら `bad_argument`、プラグインが有効でなければ `not_found`。 |
 | `service_lookup(plugin, name, version)` | バージョンが `^1.2` などの要件を満たす、ほかのプラグインのサービスを検索し、そのハンドルを返します。リージョン、グローバルインスタンス、ネットワークスレッド。 | プラグインが読み込まれていないかそのサービスをエクスポートしていなければ `not_found`、ID、名前、要件の形式が誤っていれば `bad_argument`。 |
 | `service_call(service, function, input)` | サービスの関数をインデックスで、呼び出し元のスコープで呼び出し、その結果を返します。`input` と結果の内容はサービスが定めます。リージョン、グローバルインスタンス、ネットワークスレッド。 | 下のステータス。 |
 | `rpc_register(name, description)` | 管理 RPC メソッド `plugin:<id>/<name>` を登録し、そのハンドルを返します。グローバルインスタンスで、プラグインの読み込み中。 | 名前が `a-z`、`0-9`、`_`、`-`、`.`、`/` からなる 1 から 64 文字でない、`/` で始まるか終わる、または説明が 256 バイトを超えるなら `bad_argument`、プラグインがその名前をすでに登録していれば `conflict`、`management_rpc` がなければ `missing_capability`。 |

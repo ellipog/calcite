@@ -1,0 +1,187 @@
+/// Player statistics for a live instance. A selector keeps names, never a
+/// player's handle, a registry slot or a cached count.
+module statistics
+
+import calcite.{AbiError, LiveCtx, Player, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegistryEntry, STATISTIC_EDIT_DECREASE, STATISTIC_EDIT_INCREASE, STATISTIC_EDIT_SET, STATUS_BAD_ARGUMENT, STATUS_UNSUPPORTED}
+import item_nbt.{item_size}
+import kit.{Ctx, to_bytes}
+import pack_entries.{bad_entry, resource_key, tag_component}
+import registry_sets.{checked_name}
+import std.nbt.{Tag}
+
+pub enum StatisticKind {
+    Mined
+    Crafted
+    Used
+    Broken
+    PickedUp
+    Dropped
+    Killed
+    KilledBy
+    Custom
+}
+
+impl StatisticKind {
+    fn id(self) -> str {
+        return match self {
+            StatisticKind.Mined => "minecraft:mined",
+            StatisticKind.Crafted => "minecraft:crafted",
+            StatisticKind.Used => "minecraft:used",
+            StatisticKind.Broken => "minecraft:broken",
+            StatisticKind.PickedUp => "minecraft:picked_up",
+            StatisticKind.Dropped => "minecraft:dropped",
+            StatisticKind.Killed => "minecraft:killed",
+            StatisticKind.KilledBy => "minecraft:killed_by",
+            StatisticKind.Custom => "minecraft:custom",
+        }
+    }
+
+    /// The registry this kind counts. Custom counters such as jump have names only.
+    pub fn registry(self) -> u32? {
+        return match self {
+            StatisticKind.Mined => some(REGISTRY_BLOCK),
+            StatisticKind.Crafted | StatisticKind.Used | StatisticKind.Broken | StatisticKind.PickedUp | StatisticKind.Dropped => some(REGISTRY_ITEM),
+            StatisticKind.Killed | StatisticKind.KilledBy => some(REGISTRY_ENTITY_TYPE),
+            StatisticKind.Custom => none,
+        }
+    }
+
+    /// A short or namespaced ID. The server checks it on each read or award.
+    pub fn named(self, name: own String) -> Statistic {
+        return Statistic { kind: String(self.id()), name: name }
+    }
+
+    /// Checks the entry against the kind's registry and keeps its full name.
+    /// Custom counters have no registry handles. Use named for those.
+    pub fn from_entry<C: Ctx>(self, ctx: C, entry: RegistryEntry) -> Statistic ! AbiError {
+        let registry = self.registry() else fail AbiError { code: STATUS_UNSUPPORTED }
+        return self.named(try checked_name(ctx, registry, entry))
+    }
+}
+
+pub struct Statistic {
+    kind: String
+    name: String
+}
+
+impl Statistic {
+    // The host checks that the criterion exists when it creates the objective.
+    fn criterion(self) -> String ! AbiError {
+        let kind = try score_id(self.kind)
+        let value = try score_id(self.name)
+        return "{kind}:{value}"
+    }
+
+    /// Adds an objective for awards and resets. An existing objective
+    /// keeps its criterion, title and scores and gives false, also when it
+    /// follows another statistic. A new one stays after the plugin is gone, so
+    /// put the plugin's ID in its name. Without a title
+    /// the server uses the objective's name. Only built-in entries have
+    /// scoreboard criteria. Creating one for an unknown or plugin-only
+    /// entry gives not_found.
+    /// An empty or dotted namespace gives bad_argument.
+    pub fn add_objective(self, ctx: LiveCtx, name: String, title: Tag?) -> bool ! AbiError {
+        let criterion = try self.criterion()
+        return try ctx.live_objective_add(name, criterion, try objective_title(title))
+    }
+
+    fn edit(self, ctx: LiveCtx, player: Player, operation: u32, amount: i32, expected: i32?) -> i32 ! AbiError {
+        if let before = expected {
+            if before < 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        }
+        return try ctx.live_player_stat_edit(player, self.kind, self.name, operation, amount, expected ?? -1)
+    }
+
+    /// Replace the count without resetting any objective. An expected count that
+    /// no longer matches gives conflict. Each edit returns the resulting count.
+    pub fn set_count(self, ctx: LiveCtx, player: Player, count: i32, expected: i32? = none) -> i32 ! AbiError {
+        return try self.edit(ctx, player, STATISTIC_EDIT_SET, count, expected)
+    }
+
+    /// Add a positive amount without awarding points. Overflow gives bad_argument.
+    pub fn increase(self, ctx: LiveCtx, player: Player, amount: i32 = 1, expected: i32? = none) -> i32 ! AbiError {
+        return try self.edit(ctx, player, STATISTIC_EDIT_INCREASE, amount, expected)
+    }
+
+    /// Subtract a positive amount. A negative result gives bad_argument.
+    pub fn decrease(self, ctx: LiveCtx, player: Player, amount: i32 = 1, expected: i32? = none) -> i32 ! AbiError {
+        return try self.edit(ctx, player, STATISTIC_EDIT_DECREASE, amount, expected)
+    }
+
+    /// The current count, zero for a known statistic the player hasn't earned.
+    /// An unknown name gives not_found.
+    pub fn value(self, ctx: LiveCtx, player: Player) -> i32 ! AbiError {
+        return try ctx.live_player_stat_value(player, self.kind, self.name)
+    }
+
+    /// Adds once through the server, which caps the count at the largest i32.
+    /// Zero and negative increments give bad_argument before any host call.
+    pub fn award(self, ctx: LiveCtx, player: Player, amount: i32 = 1) ! AbiError {
+        if amount <= 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        try ctx.live_player_stat_add(player, self.kind, self.name, amount)
+    }
+}
+
+// The scoreboard reads the first dot as the separator. Always write the
+// namespace, even for a short path containing a dot. An explicit empty
+// namespace would give a different key when the server awards the statistic.
+fn score_id(name: String) -> String ! AbiError {
+    if name.starts_with(":") { fail bad_entry() }
+    let id = try resource_key(name)
+    let (namespace, path) = id.split_once(":") else fail bad_entry()
+    if namespace.contains(".") { fail bad_entry() }
+    return "{namespace}.{path}"
+}
+
+fn objective_title(title: Tag?) -> List<u8> ! AbiError {
+    let shown = title else return []
+    _ = try item_size(shown)
+    return to_bytes(try tag_component(shown))
+}
+
+@test
+fn statistics_name_their_scoreboard_criteria() {
+    for (kind, id, name) in [
+        (StatisticKind.Mined, "mined", "stone"),
+        (StatisticKind.Crafted, "crafted", "stick"),
+        (StatisticKind.Used, "used", "stick"),
+        (StatisticKind.Broken, "broken", "wooden_pickaxe"),
+        (StatisticKind.PickedUp, "picked_up", "diamond"),
+        (StatisticKind.Dropped, "dropped", "potato"),
+        (StatisticKind.Killed, "killed", "pig"),
+        (StatisticKind.KilledBy, "killed_by", "cow"),
+        (StatisticKind.Custom, "custom", "jump"),
+    ] {
+        let criterion = "minecraft.{id}:minecraft.{name}"
+        assert(kind.named(String(name)).criterion()! == criterion)
+        assert(kind.named("minecraft:{name}").criterion()! == criterion)
+    }
+}
+
+@test
+fn a_dotted_path_cannot_change_the_namespace() {
+    let killed = StatisticKind.Killed
+    assert(killed.named("pack:boss.one").criterion()! == "minecraft.killed:pack.boss.one")
+    assert(killed.named("boss.one").criterion()! == "minecraft.killed:minecraft.boss.one")
+    assert(killed.named("minecraft.pig").criterion()! == "minecraft.killed:minecraft.minecraft.pig")
+    for name in ["pack.boss:one", ":pig", "", "minecraft:", "a:b:c", "Pig", "pig cow"] {
+        let err(e) = killed.named(String(name)).criterion() else panic("accepted {name}")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn objective_titles_keep_styled_text_and_distinguish_empty_from_omitted() {
+    assert(objective_title(none)!.is_empty())
+    assert(objective_title(some(Tag.String("")))! == [8u8, 0, 0])
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("text", Tag.String("Jumps"))
+    fields.insert("bold", Tag.Byte(1))
+    let title = Tag.Compound(fields)
+    assert(objective_title(some(title.copy()))! == to_bytes(title))
+    let err(e) = objective_title(some(Tag.Int(1))) else panic("accepted a number as a title")
+    assert(e.code == STATUS_BAD_ARGUMENT)
+    let oversized = Tag.String(String("x").repeat(65536))
+    let err(large) = objective_title(some(oversized)) else panic("accepted an oversized title")
+    assert(large.code == STATUS_BAD_ARGUMENT)
+}

@@ -7,7 +7,7 @@
 /// restart, isn't faulted by a slow disk, and is replayed from a recording with the disk untouched.
 module test.plugin_data_folder
 
-import plugin.abi_v1.{CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, LOG_LEVEL_INFO, LOG_LEVEL_WARN, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
+import plugin.abi_v1.{AbiHandle, CAP_DATA_FOLDER, DATA_FOLDER_KIND_FILE, DATA_FOLDER_KIND_FOLDER, HANDLE_WORLD, LOG_LEVEL_INFO, LOG_LEVEL_WARN, SCOPE_GLOBAL, SCOPE_NET, SCOPE_REGION, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_UNSUPPORTED}
 import plugin.bundle.{native_ext, target}
 import plugin.data_folder.{Answer, Ask, DataFolders, LOAD_CALLS, MAX_FILE, MAX_HELD, TICK_BYTES, TICK_CALLS}
 import plugin.datapacks.{find_packs}
@@ -545,9 +545,9 @@ fn taped(dir: String) {
 // answers with a line for each: its status, then what it read or why it failed. `on_load` counts
 // its loads in `loads`, and fails where the folder holds `refuse`.
 const GUEST: str = #"
-import calcite.{AbiError, DataFolderStat, GlobalCtx, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_WRONG_PHASE}
+import calcite.{AbiError, BlockPos, DataFolderStat, GlobalCtx, LOG_LEVEL_WARN, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_WRONG_PHASE, Vec3}
 import calcite.abi
-import calcite.configuration.{Section, quote}
+import calcite.configuration.{NamedLocation, Section, SectionPath, quote}
 import std.toml.{Moment, Toml}
 
 fn last(ctx: u64) -> String {
@@ -568,12 +568,231 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
     }
 }
 
+// A dimension ID is safe to keep in the file. Resolve it at the point of use.
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+
+fn check_game_settings(ctx: GlobalCtx) {
+    let defaults = Section.parse("tint = 0x34abde\n[gates.'north.east']\nworld = 'minecraft:overworld'\nx = -2\ny = 80\nz = 0.5\nyaw = 90\n")!
+    var cfg = Section.parse("[gates.'north.east']\ny = 64.25\n")!
+    cfg.set_defaults(defaults)
+    assert(cfg.get_rgb("tint")! == some(0x34abdeu32))
+    assert(cfg.get_vector("missing")! == none and cfg.get_block_pos("missing")! == none)
+    assert(cfg.get_rgb("missing")! == none and destination(cfg, "absent")! == none)
+    let gate = destination(cfg, "north.east")!!
+    assert(gate.position == Vec3 { x: -2.0, y: 64.25, z: 0.5 })
+    assert(gate.yaw == 90.0f32 and gate.pitch == 0.0f32)
+    assert(not cfg.is_set("gates.'north.east'.world")!)
+    let at = gate.resolve(ctx)!
+    assert(at.world == ctx.world_by_name("minecraft:overworld")!.raw)
+    assert(NamedLocation.capture(ctx, at)! == gate)
+    var other = gate.copy()
+    other.world = "example:offline"
+    other.pitch = -30.5f32
+    cfg.set_location("return_to", other)!
+    let err(offline) = cfg.get_location("return_to")!!.resolve(ctx) else panic("loaded a world")
+    assert(offline.code == STATUS_NOT_FOUND)
+    let offset = Vec3 { x: -0.0, y: 0.125, z: -4.5 }
+    let block = BlockPos { x: i32.MIN, y: -8, z: i32.MAX }
+    cfg.set_vector("offset", offset)!
+    cfg.set_block_pos("origin", block)!
+    cfg.set_rgb("tint", 0xffffff)!
+    let saved = cfg.encode()!
+    let round = Section.parse(saved)!
+    assert(round.get_rgb("tint")! == some(0xffffffu32))
+    assert(round.get_location("return_to")!! == other)
+    assert(round.get_block_pos("origin")!! == block)
+    assert(round.get_vector("offset")!! == offset)
+    assert(round.get_vector("offset")!!.x.to_bits() == (-0.0).to_bits())
+    assert(not round.has("gates.'north.east'.world")!)
+    if let ok = cfg.set_rgb("tint", 0x1000000) { panic("wrote a fourth channel") }
+    if let ok = cfg.set_vector("offset", Vec3 { y: f64.NAN }) { panic("wrote a NaN") }
+    other.pitch = f32.INFINITY
+    if let ok = cfg.set_location("return_to", other) { panic("wrote infinite pitch") }
+    if let ok = cfg.set_block_pos("tint.child", block) { panic("changed a scalar into a table") }
+    assert(cfg.encode()! == saved)
+    assert(cfg.remove("tint")! and cfg.get_rgb("tint")! == some(0x34abdeu32))
+    let bad = Section.parse("low = -1\nhigh = 16777216\nwide = \{ x = 2147483648, y = 0, z = 0 \}\npart = \{ x = 1, y = 2 \}\n")!
+    if let ok(_) = bad.get_rgb("low") { panic("negative RGB") }
+    if let ok(_) = bad.get_rgb("high") { panic("oversized RGB") }
+    if let ok(_) = bad.get_block_pos("wide") { panic("wrapped an integer") }
+    if let ok(_) = bad.get_vector("part") { panic("ignored a missing coordinate") }
+    if let ok(_) = round.get_block_pos("offset") { panic("rounded a block coordinate") }
+    if let ok(_) = round.get_location("offset") { panic("ignored a missing world") }
+    if let ok(_) = round.get_vector("tint") { panic("read a color as a vector") }
+    for field in ["world = '  '", "world = 1", "pitch = 1e100", "yaw = nan", "x = inf", "z = '4'"] {
+        var invalid = Section.parse("[gates.'north.east']\n{field}\n")!
+        invalid.set_defaults(defaults)
+        if let ok(_) = destination(invalid, "north.east") { panic("accepted {field}") }
+    }
+}
+
+fn check_section_paths(names: List<String>) {
+    let root = SectionPath.root()
+    let group = SectionPath.parse("groups.'a.b'")!
+    let groups = group.parent()!
+    assert(root.path().is_empty() and root.name() == none and root.parent() == none)
+    assert(group.name() == some(String("a.b")) and groups.path() == "groups" and groups.parent()!.path().is_empty())
+    assert(group.path() == "groups.\"a.b\"" and SectionPath.parse("groups . \"a\\u002eb\"")!.path() == group.path())
+    assert(group.relative_to(groups)!.path() == "\"a.b\"" and group.relative_to(group)!.path().is_empty())
+    assert(group.relative_to(groups.child("other")!) == none and group.relative_to(root.child("group")!) == none)
+    for name in names {
+        let child = groups.child(name)!
+        let again = SectionPath.parse(child.path())!
+        assert(again.name() == some(name.copy()) and again.relative_to(groups)!.path() == quote(name))
+    }
+
+    var cfg = Section.parse("mask = 1\nlist = []\n[groups.first]\n[groups.'a.b']\nold = 2\n[groups.last]\n")!
+    assert(root.defaults(cfg)!!.keys().is_empty())
+    cfg.set_defaults(Section.parse("number = 3\narray = [1]\n[mask.inner]\nx = 4\n[groups.'a.b']\nx = 5\n[groups.guest]\nx = 6\n")!)
+    let before = cfg.encode()!
+    let guest = groups.child("guest")!.read(cfg)!!
+    assert(not guest.is_set("x")! and guest.get_int("x")! == some(6i64) and not cfg.is_set("groups.guest")!)
+    assert(groups.child("absent")!.read(cfg)! == none)
+    var hidden = SectionPath.parse("mask.inner")!.defaults(cfg)!!
+    assert(hidden.remove("x")! and root.defaults(cfg)!!.get_int("mask.inner.x")! == some(4i64))
+    var saved = root.read(cfg)!!
+    assert(saved.get_int("groups.guest.x")! == some(6i64))
+    assert(saved.remove(group.path())! and group.read(cfg)!!.get_int("old")! == some(2i64))
+    let order = groups.read(cfg)!!.keys()
+    assert(order == [String("first"), String("a.b"), String("last")] and cfg.encode()! == before)
+
+    for name in ["mask", "list", "number", "array"] {
+        let blocked = root.child(String(name))!
+        if let ok(_) = blocked.read(cfg) { panic("read {name} as a table") }
+        let child = blocked.child("inner")!
+        if let ok(_) = child.read(cfg) { panic("read through {name}") }
+        if let ok = child.install(mut cfg, Section.new()) { panic("wrote through {name}") }
+        assert(cfg.encode()! == before)
+    }
+    if let ok = root.install(mut cfg, Section.new()) { panic("installed over the root") }
+    assert(cfg.encode()! == before)
+    if let ok(_) = cfg.remove("") { panic("removed the root") }
+    assert(cfg.encode()! == before)
+
+    var initial = Section.parse("keep = true\n['one.two']\nn = 7\n")!
+    initial.add_default("extra", Toml.Int(8))!
+    group.install(mut cfg, initial)!
+    initial.set("'one.two'.n", Toml.Int(9))!
+    var copy = group.read(cfg)!!
+    assert(not copy.has("old")! and not copy.has("extra")! and copy.get_int("x")! == some(5i64))
+    assert(copy.get_int("'one.two'.n")! == some(7i64) and groups.read(cfg)!!.keys() == order)
+    let leaf = group.child("one.two")!.child("n")!
+    assert(copy.remove("'one.two'.n")! and cfg.get_int(leaf.path())! == some(7i64))
+    cfg.set(leaf.path(), Toml.Int(10))!
+    let empty = root.child("")!
+    empty.install(mut cfg, Section.new())!
+    let round = Section.parse(cfg.encode()!)!
+    assert(empty.read(round)!!.keys().is_empty() and round.get_int(leaf.path())! == some(10i64))
+    assert(group.read(round)!!.get_bool("keep")! == some(true))
+    assert(not group.read(round)!!.has("x")! and group.read(cfg)!!.get_int("x")! == some(5i64))
+    var other = Section.parse("[groups.'a.b']\nold = 11\n")!
+    assert(group.read(other)!!.get_int("old")! == some(11i64))
+    assert(other.remove(group.path())! and group.read(other)! == none)
+    other.set(group.path(), Toml.Int(12))!
+    if let ok(_) = group.read(other) { panic("kept a stale table") }
+}
+
+fn check_arrays() {
+    var cfg = Section.parse("[kits]\n'a.b' = [2, '2', 2.0, false, 'true', 'TRUE', 'false', [99], 2026-01-02, \{ name = 'a', steps = [1, 2] \}, \{ name = 'b' \}]\nempty = []\ninvalid = ['no']\nmask = 7\n")!
+    cfg.set_defaults(Section.parse("[kits]\n'a.b' = [9]\nempty = [4]\ninvalid = [5]\nmask = [8]\nbonus = [3]\n")!)
+    let before = cfg.encode()!
+    let path = String("kits.'a.b'")
+    var values = cfg.array(path)!!
+    assert(values.items.len() == 11 and values.items[8].as_moment()!.year == 2026)
+    let words: List<String> = ["2", "2", "2.0", "false", "true", "TRUE", "false"]
+    assert(values.strings() == words)
+    assert(values.bools() == [false, true, false] and values.i32s() == [2, 2, 2])
+    if let ok(_) = cfg.get_strings(path) { panic("skipped a non-string") }
+    if let ok(_) = cfg.sections(path) { panic("skipped a non-table") }
+
+    // Editing a projected table or the raw list leaves the settings alone.
+    var rows = values.sections()
+    assert(rows.len() == 2 and rows[0].get_string("name")!! == "a" and rows[1].get_string("name")!! == "b")
+    rows[0].set("steps", Toml.Array([]))!
+    assert(values.sections()[0].get_ints("steps")!! == [1i64, 2])
+    values.items[0] = Toml.Int(6)
+    assert(cfg.array(path)!!.i32s() == [2, 2, 2])
+
+    // Pick one array before filtering. An explicit fallback ignores the defaults.
+    assert(cfg.array("kits.missing")! == none and not cfg.is_array("kits.missing")!)
+    let fallback: List<Toml> = [Toml.Int(10)]
+    var chosen = cfg.array_or("kits.missing", fallback)!
+    assert(chosen.i32s() == [10] and cfg.array_or(path, fallback)!.i32s() == [2, 2, 2])
+    chosen.items[0] = Toml.Int(13)
+    assert(chosen.i32s() == [13] and fallback[0].as_i64()! == 10)
+    assert(cfg.is_array("kits.bonus")! and not cfg.is_set("kits.bonus")!)
+    var bonus = cfg.array("kits.bonus")!!
+    bonus.items[0] = Toml.Int(12)
+    assert(bonus.i64s() == [12i64] and cfg.array("kits.bonus")!!.i64s() == [3i64])
+    assert(cfg.get_defaults().get_ints("kits.bonus")!! == [3i64])
+    assert(not cfg.is_array("kits.mask")! and cfg.array("kits.mask")!!.i32s() == [8])
+    assert(cfg.array_or("kits.bonus")!.items.is_empty())
+    assert(cfg.array_or("kits.mask", fallback)!.i32s() == [10])
+    assert(cfg.array("kits.empty")!!.items.is_empty() and cfg.array_or("kits.empty", fallback)!.items.is_empty())
+    assert(cfg.array("kits.invalid")!!.i32s().is_empty() and cfg.array_or("kits.invalid", fallback)!.i32s().is_empty())
+    for bad in ["kits..key", "kits.mask.child"] {
+        if let ok(_) = cfg.array(String(bad)) { panic("accepted {bad}") }
+        if let ok(_) = cfg.array_or(String(bad), [Toml.Int(1)]) { panic("hid {bad} behind a fallback") }
+        if let ok(_) = cfg.is_array(String(bad)) { panic("tested {bad}") }
+    }
+    assert(cfg.encode()! == before)
+    cfg.set(path, Toml.Array(values.items))!
+    let saved = Section.parse(cfg.encode()!)!
+    let edited = saved.array(path)!!
+    assert(edited.i32s() == [6, 2, 2] and edited.items[8].as_moment()!.day == 2)
+    assert(edited.sections()[0].get_ints("steps")!! == [1i64, 2] and not saved.has("kits.bonus")!)
+
+    let numbers = Section.parse("counts = [128, '128', -3.5, '+１２']\nweights = [1, '1.25', -0.5, 'skip']\nkeys = ['7', 7, 'é', '🎯', -1]\n")!
+    let counts = numbers.array("counts")!!
+    assert(counts.i8s() == [-128i8, -3i8, 12i8] and counts.i16s() == [128i16, 128i16, -3i16, 12i16])
+    let weights = numbers.array("weights")!!
+    assert(weights.f32s() == [1.0f32, 1.25f32, -0.5f32] and weights.f64s() == [1.0, 1.25, -0.5])
+    assert(numbers.array("keys")!!.utf16_units() == [55u16, 7u16, 233u16, 65535u16])
+}
+
+fn check_layers() {
+    var cfg = Section.parse("[zone]\nweights = [5, -0.25, 5]\nflags = []\n")!
+    assert(cfg.get_bools("missing")! == none and cfg.get_numbers("missing")! == none)
+    var first = Section.parse("limit = 1\n[zone]\nweights = [2]\nflags = [true, false]\n")!
+    first.add_default("zone.freeze", Toml.Bool(false))!
+    cfg.set_defaults(first)
+    var more = Section.parse("limit = 2\n[zone]\nflags = [false]\nfreeze = true\nnight = [false, true]\n")!
+    more.add_default("zone.'a.b'", Toml.Array([Toml.Float(0.75)]))!
+    cfg.fill_defaults(more)
+    assert(more.remove("zone.night")!)
+    let zone = cfg.section("zone")!!
+    assert(zone.get_numbers("weights")!! == [5.0, -0.25, 5.0])
+    assert(zone.get_bools("flags")!!.is_empty())
+    assert(zone.get_bools("night")!! == [false, true])
+    assert(zone.get_numbers("'a.b'")!! == [0.75])
+    assert(zone.get_bool("freeze")! == some(false) and cfg.get_int("limit")! == some(1i64))
+    assert(not cfg.is_set("zone.night")! and not Section.parse(cfg.encode()!)!.has("limit")!)
+    var hidden = zone.get_defaults()
+    assert(hidden.get_bools("flags")!! == [true, false])
+    assert(hidden.get_numbers("weights")!! == [2.0])
+    assert(hidden.remove("weights")! and cfg.remove("zone.weights")!)
+    assert(cfg.get_numbers("zone.weights")!! == [2.0])
+    assert(Section.parse(cfg.encode(true)!)!.get_bools("zone.night")!! == [false, true])
+    cfg.set("wrong", Toml.Array([Toml.Bool(true), Toml.Int(0)]))!
+    if let ok(_) = cfg.get_bools("wrong") { panic("skipped a non-boolean") }
+    cfg.set("wrong", Toml.Array([Toml.Int(1), Toml.Str(String("2"))]))!
+    if let ok(_) = cfg.get_numbers("wrong") { panic("converted a string") }
+    if let ok(_) = cfg.get_numbers("limit") { panic("accepted a scalar") }
+    if let ok(_) = cfg.get_bools("zone") { panic("accepted a table") }
+}
+
 fn check_sections(token: u64) -> String {
+    check_layers()
+    check_arrays()
     let ctx = GlobalCtx { token: token }
+    check_game_settings(ctx)
     var cfg = Section.read(ctx)!
     assert(cfg.get_int("limits.homes", 1, 10)! == some(7i64))
     assert(cfg.get_bool("limits.enabled")! == some(true))
     assert(cfg.get_strings("worlds")!! == [String("main"), String("end")])
+    assert(cfg.array("worlds")!!.strings() == [String("main"), String("end")])
     let err(e) = cfg.write_defaults(ctx) else panic("wrote defaults after load")
     assert(e.code == STATUS_WRONG_PHASE)
 
@@ -616,6 +835,8 @@ fn check_sections(token: u64) -> String {
     let before = tree.encode()!
     for key in ["", ".start", "end.", "a..b", "bad = true #", "x\ny", "a.'open", "groups.'a.b'.scores.child"] {
         if let ok = tree.set(String(key), Toml.Int(0)) { panic("accepted {key}") }
+        if key == "groups.'a.b'.scores.child" { continue } // A valid path through an array.
+        if let ok(_) = SectionPath.parse(String(key)) { panic("parsed {key}") }
     }
     if let ok = tree.set("bad_offset", Toml.OffsetDateTime(Moment { offset: i32.MIN })) { panic("invalid time offset") }
     assert(tree.encode()! == before)
@@ -632,6 +853,7 @@ fn check_sections(token: u64) -> String {
     // Names from outside stay one part of a path, whatever is in them.
     var names = Section.new()
     let odd: List<String> = ["plain", "it's", "none'.'x", "a.b", "say \"hi\"", "back\\slash", "two\nlines", "", " ", "x = 1 #", "æ雪"]
+    check_section_paths(odd)
     for (i, name) in odd.enumerate() { names.set("worlds.{quote(name)}.homes", Toml.Int(i64.wrap(i)))! }
     assert(names.section("worlds")!!.keys() == odd and quote("plain") == "plain")
     for (i, name) in odd.enumerate() { assert(names.get_int("worlds.{quote(name)}.homes")! == some(i64.wrap(i)), name.copy()) }
@@ -642,7 +864,22 @@ fn check_sections(token: u64) -> String {
     let dots = "''.".repeat(1364)
     for path in ["{dots}''", "{"''.".repeat(100_000)}''", "{"a.".repeat(2000)}a"] {
         if let ok(_) = names.has(path) { panic("looked up a path of {path.len()} bytes") }
+        if let ok(_) = SectionPath.parse(path) { panic("parsed a path of {path.len()} bytes") }
     }
+    let root = SectionPath.root()
+    let edge = SectionPath.parse("{"a.".repeat(511)}a")!
+    if let ok(_) = edge.child("b") { panic("appended a 513th name") }
+    if let ok(_) = SectionPath.parse("{"a.".repeat(512)}a") { panic("parsed 513 names") }
+    let before_deep = names.encode()!
+    if let ok = edge.install(mut names, Section.parse("x = 1\n")!) { panic("installed a value too deep") }
+    assert(names.encode()! == before_deep)
+    let exact = "a".repeat(4096)
+    assert(root.child(exact)!.path() == exact and SectionPath.parse(exact)!.name() == some(exact.copy()))
+    if let ok(_) = SectionPath.parse("{exact}a") { panic("parsed 4097 bytes") }
+    if let ok(_) = root.child("{exact}a") { panic("appended 4097 bytes") }
+    let slashes = "\\".repeat(2048)
+    if let ok(_) = root.child(slashes) { panic("appended an oversized quoted name") }
+    if let ok(_) = SectionPath.parse("'{slashes}'") { panic("rendered an oversized path") }
     let header = "''.".repeat(3000)
     if let ok(_) = Section.parse("[{header}'']\n") { panic("read a table 3,001 deep") }
     return String("sections checked")}
@@ -791,7 +1028,9 @@ fn moves_in(dir: String, builds: Builds, library: String, wasm: bool) {
     let started = host.take_notices()
     check(started.contains(Notice.Log("converted", LOG_LEVEL_INFO, "loaded 1 0")), "on_load wrote and read back: {started}")
     host.new_tick()
+    host.bindings.worlds = some(Shared([(AbiHandle.make(HANDLE_WORLD, 0, 1).raw, String("minecraft:overworld"))]))
     answers(mut host, "converted", "config", "sections checked")
+    host.bindings.worlds = none
     answers(mut host, "converted", "region config", "7 true", SCOPE_REGION)
     let said = host.take_notices()
     check(said.contains(Notice.Log("converted", LOG_LEVEL_WARN, "config.toml: `worlds` should be a table")), "the example logs what is wrong: {said}")

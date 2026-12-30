@@ -46,6 +46,8 @@ Bara en återställning startar om servern av sig själv. Annars använder du `/
 
 Allt kommer från den officiella butiken. Servern kontrollerar butikens signatur och filens SHA-256 innan den lägger in en plugin, och det går inte att hoppa över. Om du har angett en egen [pluginkatalog](configuration.md#the-plugin-directory) installerar `/plugin` inte från den. Använd `/update --plugins` i stället.
 
+Om nedladdningen tar tid visar konsolen var tionde sekund hur långt den har kommit, och spelaren som körde kommandot ser det ovanför snabbfältet. Om du använder `/restart` under tiden säger servern att den väntar på pluginen och startar om när ändringen är klar.
+
 ## Ta bort en plugin {#removing-a-plugin}
 
 En plugin som en annan behöver kan inte tas bort förrän den andra är borttagen.

@@ -63,7 +63,7 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `name` | `str` | Recipe ID in this plugin's namespace, up to 256 bytes. |
-| `definition` | `str` | Data pack JSON up to 8192 bytes. Outputs and grid ingredients can use built-in items or vanilla-backed items this plugin already registered. In the grid, `{item, components}` matches each listed component in full, including item defaults. These recipes stay out of the recipe book. Outputs and grid checks support names, lore, item models, custom model data, `minecraft:potion_contents` and `minecraft:potion_duration_scale` (float 0–64). A potion can combine a built-in base and up to 32 custom effects (1–1000000 ticks, amplifier 0–255). Station inputs use vanilla IDs or nonempty lists of IDs. Cooking and stonecutting take one `ingredient`. Cooking requires `cookingtime` (1–32767 ticks). Optional `experience` ranges from 0 to 32767 and must be 0 for campfires. Brewing takes `input` and `reagent` objects with `item` and an optional `potion_contents.potions` filter for base potions. Each matching bottle yields one `output` item. Smithing requires `base`, accepts optional `template` and `addition`, and produces one `result` item. Transmutation takes separate vanilla IDs or lists for `input` and `material`. It copies the input component patch to one distinct vanilla `result` without overrides. `material_count` is a fixed 1 to 8 slots (default 1). Brewing can also filter `potion_contents.effects` with `contains`, `count` and `size`. Each test maps effect IDs to optional `duration` and `amplifier` ranges, plus `ambient` and `visible` booleans. Each list and test accepts 1 to 32 entries. `potions` and `effects` must both match if supplied. |
+| `definition` | `str` | Data pack JSON up to 8192 bytes. Outputs and grid ingredients can use built-in items or vanilla-backed items this plugin already registered. Since 1.107, a grid slot can also be one item tag, such as `#minecraft:planks`. In the grid, `{item, components}` matches each listed component in full, including item defaults. These recipes stay out of the recipe book. Outputs and grid checks support names, lore, item models, custom model data, `minecraft:potion_contents` and `minecraft:potion_duration_scale` (float 0–64). A potion can combine a built-in base and up to 32 custom effects (1–1000000 ticks, amplifier 0–255). Station inputs use vanilla IDs or nonempty lists of IDs. Cooking and stonecutting take one `ingredient`. Cooking requires `cookingtime` (1–32767 ticks). Optional `experience` ranges from 0 to 32767 and must be 0 for campfires. Brewing takes `input` and `reagent` objects with `item` and an optional `potion_contents.potions` filter for base potions. Each matching bottle yields one `output` item. Smithing requires `base`, accepts optional `template` and `addition`, and produces one `result` item. Transmutation takes separate vanilla IDs or lists for `input` and `material`. It copies the input component patch to one distinct vanilla `result` without overrides. `material_count` is a fixed 1 to 8 slots (default 1). Brewing can also filter `potion_contents.effects` with `contains`, `count` and `size`. Each test maps effect IDs to optional `duration` and `amplifier` ranges, plus `ambient` and `visible` booleans. Each list and test accepts 1 to 32 entries. `potions` and `effects` must both match if supplied. |
 
 Returns 0 on success.
 
@@ -103,3 +103,42 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | First byte to read. Each call returns up to 1 MiB. Advance by the returned length until empty, keeping the other arguments the same. Read it all in one callback, as recipes can change in between. |
 
 Result: `bytes`. A VarInt count of recipe types followed by their VarInt registry IDs, then a VarInt count of recipe holders followed by each holder's identifier, VarInt serializer registry ID, and vanilla stream codec body.
+
+## data_pack_file
+
+Adds a file to this plugin's own data pack, `plugin/<id>`, as if the plugin had shipped it. Use it for files that depend on the plugin's config. It wins over a file the plugin ships at the same path, and a second call for a path replaces the first. The files are for this start only, so add them each time the plugin loads. Only for a plugin running native, as with a bundle's `data/`. A WASM plugin gets `unsupported`. With `require-trusted-plugins=true` they're left out unless the plugin is trusted. A plugin that adds files can't be reloaded live.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, load phase only | `registries` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `path` | `str` | The file's path in the pack, `data/<namespace>/` and more, such as `data/kettle/recipe/infusion.json`, up to 200 bytes. Each part has only lowercase letters, digits, `_`, `-` and `.`, up to 100 of them, doesn't start or end with `.` and isn't a name Windows opens as a device, such as `con`. Anything else returns `bad_argument`, and so does a file where another added one needs a folder. |
+| `contents` | `bytes` | The file's bytes. |
+
+Returns 0 on success.
+
+## loot_table_add
+
+Adds pools to a loot table during load. They roll after the table's own, in the plugins' load order, and are put in again each time the data packs load. No plugin code runs when the table is rolled. The server logs an addition it can't use and loads the table without it. Changes require a restart by default. With `plugin-reload-registry-policy=reconfigure`, a reload replaces this plugin's whole list, and the tables follow at the next `/reload`. Limits are 256 additions per plugin and 1024 total.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, load phase only | `registries` | `custom_registries` | version-resilient |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `table` | `str` | The table's ID, such as `minecraft:chests/simple_dungeon` or `minecraft:blocks/stone`, up to 256 bytes. |
+| `definition` | `str` | Data pack JSON up to 8192 bytes: an object with only `pools`, a nonempty list of loot pools. |
+| `flags` | `u32` | `LootAdd` flags. 0 leaves a table alone when one of the world's data packs supplies it, and `data_packs` adds to it there as well. |
+
+Returns 0 on success.

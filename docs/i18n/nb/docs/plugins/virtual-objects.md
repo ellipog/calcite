@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Dialoger på pauseskjermen {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` legger en knapp på Esc-skjermen til spillerne som åpner en dialog fra pluginen din, og `dialog_show(player, dialog)` viser en spiller en dialog med en gang. Begge tar dialogen slik den står i en datapakke, som NBT, og krever `virtual`. Klienten gjør selv det knappene sier, som å kjøre en kommando som spilleren, så ingen `@on_dialog`-håndterer blir kalt.
+
+- `pause_dialog_set` gjelder spillere som blir med fra da av. Kall den i `"server_started"`, før noen kan bli med, og i `@on_reload`, siden en direkte omlasting fjerner dialogen. En tom verdi fjerner den også.
+- Teksten på knappen er dialogens `external_title`. `title` står over dialogen.
+- Begge returnerer `bad_argument` for en dialog vanilla ikke kan lese. `pause_dialog_set` returnerer `wrong_phase` mens serveren starter.
+
+[Eksempelet Servers](../../plugins/samples/README.md#servers) bruker begge.
+
 ## Kamera og grense {#camera-and-border}
 
 Kameraet tar `world`, `pos` (tre double-verdier) og valgfritt `rotation` (horisontal og vertikal vinkel som to float-verdier). Det fungerer i spillerens verden innenfor rekkevidde og i en chunk som allerede er sendt til spilleren. Grensen har de valgfrie feltene `center` (to double-verdier), `size` (double), `warning_blocks` og `warning_time` (ikke-negative heltall, tid i sekunder). Utelatte felt får standardverdiene fra vanilla. Det høyeste handlet har forrang. Når objektet skjules, gjenopprettes neste visning eller spillets egen. Den faktiske grensen endres ikke.
@@ -133,15 +143,68 @@ Tekstfelt godtar strenger eller tekstkomponenter. Ved oppdateringer kan uendrede
 
 - `VIRTUAL_KIND_BOSS_BAR` krever `title`. `progress` er et flyttall fra 0 til 1 (standard 1). Heltallene `color`, `overlay` og `flags` har standardverdi 0 og godtar henholdsvis 0–6, 0–4 og 0–7.
 - `VIRTUAL_KIND_SCOREBOARD` bruker som standard `mode: sidebar` med `title` og opptil 15 tekstlinjer i `lines`. `mode: team` tar `title`, valgfrie `prefix` og `suffix`, heltallet `color` (−1 for ingen eller 0–15) og opptil 64 unike navn på poenginnehavere i `members` (40 byte hver). `mode: list` og `mode: below_name` tar `title` og en sammensatt verdi `scores` som knytter opptil 64 navn på poenginnehavere (høyst 40 byte hver) til NBT-heltall. Høyeste handle har forrang for hver enkelt visningsplass. Når objektet fjernes, gjenopprettes neste visning eller verdenens gjeldende mål.
-- `VIRTUAL_KIND_TAB_LIST` krever `label`. Heltallene `latency` (millisekunder) og `order` er ikke-negative med standardverdi 0. `mode: header_footer` tar `header` og `footer`. Høyeste handle har forrang. Når objektet fjernes, gjenopprettes neste visning eller begge feltene tømmes.
+- For `VIRTUAL_KIND_TAB_LIST` kreves `label` når du oppretter en oppføring (`mode: entry`). Heltallene `latency` (millisekunder) og `order` er ikke-negative med standardverdi 0. Oppføringer med høyere `order` kommer først. `mode: header_footer` tar `header` og `footer`. Høyeste handle har forrang. Når objektet fjernes, gjenopprettes neste visning eller begge feltene tømmes.
 
 `mode: sidebar` godtar også opptil 15 oppføringer i `entries` i stedet for `lines`. Hver sammensatte verdi har tekstfeltet `label`, NBT-heltallet `score` (kan være negativt) og valgfritt `number_format`. `{mode:"blank"}` skjuler tallet, `{mode:"styled",style:{bold:1b}}` formaterer det og `{mode:"fixed",text:"Points"}` erstatter det med tekst. Uten formatering vises tallet som et vanlig heltall. En oppdatering som angir `entries`, erstatter `lines` og omvendt.
 
 `mode: team` godtar også `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) og de boolske NBT-byteverdiene `friendly_fire` og `see_friendly_invisibles` (`0b` eller `1b`). Standardverdiene er `always`, `always` og `0b` for begge flaggene. Innstillingene sendes bare til spilleren som ser objektet, og endrer ikke kollisjoner eller kamp på serveren.
 
+Med tillatelsen `virtual` kan du bruke `calcite.boss_bars` til å vise en bosslinje for utvalgte spillere. Angi tittelen med `BossBar.named` eller sett `title` til en tekstkomponent. Som standard er linjen full, rosa og uten inndelinger. Alle effektene er slått av.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Felter du utelater ved en oppdatering, beholder verdiene sine. `progress` må være et endelig tall fra og med 0 til og med 1. Når du angir `flags`, erstatter du `darken_screen`, `play_music` og `create_fog` samtidig. Bruk `some(BarFlags {})` for å slå av alle tre. `virtual_hide` skjuler linjen for én spiller, og `virtual_destroy` fjerner den for alle.
+
 Bygg en resultattavle med `calcite.scoreboards`. Bruk `Sidebar.plain` for enkle linjer eller `SidebarRows.Entries` for å angi poeng og tallformat for hver linje. Bruk `ScoreView` med `ScoreSlot.PlayerList` eller `ScoreSlot.BelowName` for å vise poeng ved spillernavnene.
 
-For å opprette et lag starter du med `var team = TeamView.named("Blue")` og setter `team.members = some(["Alex"])`. Send `VIRTUAL_KIND_SCOREBOARD` og `try team.spec()` til `virtual_create`. Vis laget til en spiller med `virtual_show`. For å skjule navneskiltene definerer du `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` og sender håndtaket og `try patch.spec()` til `virtual_update`. Hvis du utelater `members`, blir Alex værende på laget. Med `members: some(List<String>())` fjerner du alle medlemmene fra det virtuelle laget.
+For å opprette et lag starter du med `var team = TeamView.named("Blue")` og setter `team.members = some(["Alex"])`. Send `VIRTUAL_KIND_SCOREBOARD` og `try team.spec()` til `virtual_create`. Vis laget til en spiller med `virtual_show`. For å skjule navneskiltene definerer du `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` og sender handlet og `try patch.spec()` til `virtual_update`. Hvis du utelater `members`, blir Alex værende på laget. Med `members: some(List<String>())` fjerner du alle medlemmene fra det virtuelle laget.
+
+Med tillatelsen `virtual` kan du bruke `calcite.tab_list` til å tilpasse spillerlisten som én spiller ser. Opprett et eget objekt for hver modus med `VIRTUAL_KIND_TAB_LIST` og `.spec()`. Bruk `TabEntry` for en oppføring, `TabHeader` for topp- og bunnteksten og `HiddenPlayers` for spillerne du vil skjule. Du må beholde modusen når du oppdaterer objektet.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+Send et handle for et `TabHeader`-objekt til `clear_tab_footer`. Utelater du `header`, beholdes toppteksten. Sett feltet du vil tømme, til `some(Tag.String(""))`. Til `set_hidden_players` sender du et handle for et `HiddenPlayers`-objekt og opptil 64 ulike `calcite.Uuid`-verdier (`most` og `least`). Hver oppdatering erstatter hele listen. En tom liste viser igjen alle spillere som bare dette objektet skjulte. `hidden.spec()` skriver hver UUID som en streng.
 
 `mode: hidden_players` tar `players`, en liste med opptil 64 unike spiller-UUID-er som strenger. Hver UUID holdes utenfor spillerlisten til mottakeren så lenge minst ett synlig objekt skjuler den, også når spilleren kommer tilbake. Å skjule en oppføring fjerner ikke profilen og påvirker verken entiteten eller utseendet. Når det siste slike objektet skjules eller fjernes, eller pluginen lastes inn på nytt, kommer oppføringen tilbake. Ved hot restart beholdes skjulingen for plugins som lastes inn. Oppføringer som bare var skjult av plugins som ikke ble lastet inn, gjenopprettes.
 

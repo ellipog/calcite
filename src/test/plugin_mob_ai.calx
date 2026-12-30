@@ -412,6 +412,53 @@ fn call(ctx: u64, kind: u32, claim: u64, _len: u32) -> i32 {
 }
 "#
 
+// The same two zombies in both calls, with the pig between them left out.
+// Pass the actual bytes from sense to act, where looking up this mob by
+// handle would give its live snapshot instead of the box's earlier one.
+const PROVIDER_BOX: str = #"
+import calcite.abi
+import calcite.{BlockBox, CALL_KIND_PROVIDER, ENTITY_SNAPSHOT_SIZE, EntitySnapshot, GlobalCtx, LOG_LEVEL_INFO, PROVIDER_MOB_AI, PROVIDER_MOB_AI_OP_ACT, PROVIDER_MOB_AI_OP_SENSE, PROVIDER_MODE_REPLACE, STATUS_OK}
+import calcite.kit.{entity_filter}
+import std.bytes.{u32_le}
+import std.registration
+
+@export_c("calcite_v1_on_load")
+fn load(ctx: u64) -> i32 {
+    let held = match entity_filter(GlobalCtx { token: ctx }, [String("minecraft:zombie")]) {
+        ok(f) => f.raw,
+        err(e) => return e.code,
+    }
+    if not registration.set(1, i64.wrap(held)) { return -1 }
+    var h = 0u64
+    return abi.provider_claim(ctx, PROVIDER_MOB_AI, String("minecraft:zombie"), PROVIDER_MODE_REPLACE, 0, mut h)
+}
+
+@export_c("calcite_v1_on_call")
+fn call(ctx: u64, kind: u32, _target: u64, _len: u32) -> i32 {
+    let at = 4 + ENTITY_SNAPSHOT_SIZE
+    var input = List<u8>()
+    if kind != CALL_KIND_PROVIDER or abi.invocation_input(ctx, mut input) < 0 or input.len() < at { return -2 }
+    let me = EntitySnapshot.read(input, 4)
+    var world = 0u64
+    if abi.world_by_name(ctx, String("minecraft:overworld"), mut world) != STATUS_OK { return -3 }
+    let box = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: -55, max_z: 15 }.encode()
+    var rows = List<u8>()
+    if abi.entities_in_box(ctx, world, box, mut rows) < 0 { return -4 }
+    let all = EntitySnapshot.decode_all(rows) else return -5
+    if all.len() != 3 or all[0].kind != me.kind or all[1].kind == me.kind or all[2].kind != me.kind or all[2].entity != me.entity { return -6 }
+    let held = registration.get(1) else return -7
+    var found = List<u8>()
+    if abi.entities_in_box_filtered(ctx, world, box, u64.wrap(held), mut found) < 0 { return -8 }
+    var expected = rows[..ENTITY_SNAPSHOT_SIZE].copy()
+    expected.extend(rows[2 * ENTITY_SNAPSHOT_SIZE..])
+    if found != expected { return -9 }
+    let op = u32_le(input, 0)
+    if op == PROVIDER_MOB_AI_OP_SENSE { return abi.invocation_output(ctx, found) }
+    if op != PROVIDER_MOB_AI_OP_ACT or input[at..] != found { return -10 }
+    return abi.log(ctx, LOG_LEVEL_INFO, String("both boxes matched"))
+}
+"#
+
 // Claims the zombie's AI. Its `sense` checks that a handle naming no mob is stale and gives a
 // state of 4096 or, about half the time, 4097 bytes; its `act` logs the state it got, orders the
 // zombie to 9.5, 2.5 and fails.
@@ -1245,6 +1292,9 @@ fn manifest(id: String, events: bool) -> String {
 }
 
 fn build_core(dir: String, calx: String, plugins: String, wasm: bool) {
+    let boxes = join(plugins.copy(), "provider-box")
+    build(dir.copy(), calx.copy(), "provider-box", "provider_box", String(PROVIDER_BOX), boxes.copy(), wasm: wasm)
+    write_text(join(boxes, "provider_box.toml"), "id = \"provider_box\"\nversion = \"1.0.0\"\napi_version = \"1.154\"\ncapabilities = [\"providers\"]\n")!
     build(dir.copy(), calx.copy(), "brain-orders", "brain_orders", String(BRAIN_ORDERS), join(plugins.copy(), "brain-orders"), wasm: wasm)
     let herd = source(HERD, [("@DRAWS@", "16")])
     build(dir.copy(), calx.copy(), "herd", "herd", herd, join(plugins.copy(), "herd"), wasm: wasm)
@@ -1566,7 +1616,7 @@ pub fn mob_host(dir: String, plugins: String, name: String, tick_ms: i32, fault_
     let folder = join(dir.copy(), "plugins-{name}")
     assert(not is_dir(folder.copy()), "two hosts named {name}")
     copy_dir_all(plugins, folder.copy())!
-    var trusted: List<String> = ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler", "reacher", "pets", "keeper", "reader", "goals", "remover", "hunter", "paths", "tufts", "states", "fallback", "brain_orders"]
+    var trusted: List<String> = ["herd", "idle", "rival", "faulty", "limits", "mortal", "brawler", "reacher", "pets", "keeper", "reader", "goals", "remover", "hunter", "paths", "tufts", "states", "fallback", "brain_orders", "provider_box"]
     // An untrusted herd, built in the sandbox or prebuilt, claims mobs only where the operator
     // grants it `providers`.
     if sandboxed != none or untrusted {
@@ -1587,6 +1637,7 @@ pub fn mob_host(dir: String, plugins: String, name: String, tick_ms: i32, fault_
         trusted: trusted, fault_limit: fault_limit, terrain_inputs: inputs, replays: replays,
     }
     settings.budgets.tick_ms = tick_ms
+    settings.budgets.wait_ms = 50
     if wasm { settings.wasm = some(WasmConfig { allow_download: true }) }
     if let calx = sandboxed {
         settings.compile_source = true
@@ -3718,11 +3769,38 @@ fn nautilus_orders(v: Vanilla, dir: String, plugins: String, wasm: bool, clear: 
     stopped(mut rig)
 }
 
+// One pair of calls, away from the herd's measured turns. The first
+// zombie is visible to the provider but does not ask it for orders.
+fn provider_box(v: Vanilla, dir: String, plugins: String, wasm: bool) {
+    let net = Net.new()!
+    var server = mob_server(v, Link.live(net), join(dir.copy(), "world-provider-box"))
+    var host = mob_host(dir, join(plugins, "provider-box"), "provider-box", 5000, 1000, false, false, wasm)
+    host.bind_registries(v.registries.copy())
+    server.install_plugins(host)
+    var rig = Rig { net: net, server: server, port: 0u16, clients: [], now: 0, loud: false }
+    for c in ["gamerule spawn_mobs false", "gamerule advance_time false", "time set 18000", "forceload add -16 -16 31 31"] {
+        rig.console(String(c))
+    }
+    for _ in 0..20 { rig.tick() }
+    rig.console(String(#"summon zombie 2.5 -60 2.5 {NoAI:1b}"#))
+    rig.console(String(#"summon pig 6.5 -60 2.5 {NoAI:1b}"#))
+    rig.console(String(#"summon zombie 10.5 -60 2.5 {PersistenceRequired:1b}"#))
+    rig.tick()
+    if let d = mut rig.server.driver.value {
+        let notices = d.host.take_notices()
+        assert(faults_of(notices, "provider_box").is_empty() and logs_of(notices, "provider_box") == [String("both boxes matched")], said(notices))
+    } else {
+        panic("no plugins")
+    }
+    stopped(mut rig)
+}
+
 fn core(v: Vanilla, dir: String, plugins: String, wasm: bool) {
     make_dir_all(dir.copy())!
     nautilus_orders(v, dir.copy(), plugins.copy(), wasm, false)
     nautilus_orders(v, dir.copy(), plugins.copy(), wasm, true)
     brain_orders(v, dir.copy(), plugins.copy(), wasm)
+    provider_box(v, dir.copy(), plugins.copy(), wasm)
     conflicts(dir.copy(), plugins.copy(), wasm)
     randoms(v, dir.copy(), plugins.copy(), wasm)
     crowded(v, dir.copy(), plugins.copy(), wasm)
@@ -3809,7 +3887,7 @@ fn suite_in(dir: String) -> bool {
         copy_dir_all(root, plugins.copy())!
         let wasm = join(plugins.copy(), "reader-wasm/reader.wasm")
         assert(is_file(wasm.copy()) and metadata(wasm)!.size > 0, "the published fixtures have no reader for Wasmtime")
-        for file in ["herd/herd", "calm/herd", "idle/idle", "rivals/herd", "rivals/rival", "faulty/herd", "faulty/faulty", "limits/limits", "hoarder/herd", "poisoner-burn/herd", "poisoner-trap/herd", "wanderer/herd"] {
+        for file in ["herd/herd", "calm/herd", "idle/idle", "rivals/herd", "rivals/rival", "faulty/herd", "faulty/faulty", "limits/limits", "provider-box/provider_box", "hoarder/herd", "poisoner-burn/herd", "poisoner-trap/herd", "wanderer/herd"] {
             let path = join(plugins.copy(), "core-wasm/{file}.wasm")
             assert(is_file(path.copy()) and metadata(path)!.size > 0, "missing or empty fixture: {path}")
         }

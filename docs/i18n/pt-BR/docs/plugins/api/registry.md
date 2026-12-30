@@ -63,7 +63,7 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | Parâmetro | Tipo | Descrição |
 | --- | --- | --- |
 | `name` | `str` | ID da receita no espaço de nomes deste plugin, com até 256 bytes. |
-| `definition` | `str` | JSON de pacote de dados com até 8192 bytes. Resultados e ingredientes da grade aceitam itens do jogo ou itens baseados neles que o plugin já registrou. Na grade, `{item, components}` exige correspondência exata de cada componente indicado, incluindo os valores padrão do item. Essas receitas ficam fora do livro de receitas. Resultados e verificações na grade aceitam nomes, descrição, modelo de item, dados de modelo personalizados, `minecraft:potion_contents` e `minecraft:potion_duration_scale` (ponto flutuante de 0 a 64). Uma poção pode combinar uma base do jogo com até 32 efeitos personalizados (1–1000000 ticks, amplificador de 0 a 255). As estações aceitam como entrada IDs do jogo ou listas não vazias de IDs. O cozimento e o cortador de pedras usam um único `ingredient`. O cozimento exige `cookingtime` (1–32767 ticks). O campo opcional `experience` aceita de 0 a 32767 e deve ser 0 em fogueiras. Na fabricação de poções, `input` e `reagent` são objetos com `item` e o filtro opcional `potion_contents.potions` para poções base. `output` gera um item por frasco compatível. A ferraria exige `base`, aceita `template` e `addition` opcionais e gera um único item em `result`. A transmutação recebe IDs do jogo ou listas sem sobreposição para `input` e `material`. Copia as alterações de componentes da entrada para um único `result` distinto do jogo, sem sobrescrever componentes. `material_count` fixa de 1 a 8 espaços, com padrão 1. Na fermentação, filtre `potion_contents.effects` com `contains`, `count` e `size`. Cada teste associa IDs de efeitos a intervalos opcionais de `duration` e `amplifier` e aos booleanos `ambient` e `visible`. Cada lista e teste aceita de 1 a 32 entradas. Se indicar `potions` e `effects`, ambos devem corresponder. |
+| `definition` | `str` | JSON de pacote de dados com até 8192 bytes. Resultados e ingredientes da grade aceitam itens do jogo ou itens baseados neles que o plugin já registrou. Desde a 1.107, um espaço da grade também pode ser uma única tag de itens, como `#minecraft:planks`. Na grade, `{item, components}` exige correspondência exata de cada componente indicado, incluindo os valores padrão do item. Essas receitas ficam fora do livro de receitas. Resultados e verificações na grade aceitam nomes, descrição, modelo de item, dados de modelo personalizados, `minecraft:potion_contents` e `minecraft:potion_duration_scale` (ponto flutuante de 0 a 64). Uma poção pode combinar uma base do jogo com até 32 efeitos personalizados (1–1000000 ticks, amplificador de 0 a 255). As estações aceitam como entrada IDs do jogo ou listas não vazias de IDs. O cozimento e o cortador de pedras usam um único `ingredient`. O cozimento exige `cookingtime` (1–32767 ticks). O campo opcional `experience` aceita de 0 a 32767 e deve ser 0 em fogueiras. Na fabricação de poções, `input` e `reagent` são objetos com `item` e o filtro opcional `potion_contents.potions` para poções base. `output` gera um item por frasco compatível. A ferraria exige `base`, aceita `template` e `addition` opcionais e gera um único item em `result`. A transmutação recebe IDs do jogo ou listas sem sobreposição para `input` e `material`. Copia as alterações de componentes da entrada para um único `result` distinto do jogo, sem sobrescrever componentes. `material_count` fixa de 1 a 8 espaços, com padrão 1. Na fermentação, filtre `potion_contents.effects` com `contains`, `count` e `size`. Cada teste associa IDs de efeitos a intervalos opcionais de `duration` e `amplifier` e aos booleanos `ambient` e `visible`. Cada lista e teste aceita de 1 a 32 entradas. Se indicar `potions` e `effects`, ambos devem corresponder. |
 
 Retorna 0 se a operação for bem-sucedida.
 
@@ -103,3 +103,42 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | Primeiro byte a ler. Cada chamada retorna até 1 MiB. Avance pelo número de bytes recebidos até o resultado ficar vazio, mantendo os demais argumentos. Leia tudo em um único callback, pois as receitas podem mudar entre um e outro. |
 
 Resultado: `bytes`. Quantidade de tipos e seus IDs de registro em VarInt, seguidos da quantidade de receitas em VarInt. Cada receita contém seu identificador, o ID do serializador em VarInt e o corpo do codec de rede vanilla.
+
+## data_pack_file
+
+Adiciona um arquivo ao data pack deste plugin, `plugin/<id>`, como se o plugin o trouxesse. Use para arquivos que dependem da configuração do plugin. Ele vence um arquivo que o plugin traga no mesmo caminho, e uma segunda chamada para um caminho substitui a primeira. Os arquivos valem só para esta inicialização, então adicione-os toda vez que o plugin carregar. Só para um plugin que roda de forma nativa, como o `data/` de um pacote. Um plugin WASM recebe `unsupported`. Com `require-trusted-plugins=true` eles são deixados de fora, a menos que o plugin seja confiável. Um plugin que adiciona arquivos não pode ser recarregado com o servidor no ar.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, somente durante o carregamento | `registries` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `path` | `str` | O caminho do arquivo no pacote, `data/<namespace>/` e mais, como `data/kettle/recipe/infusion.json`, com até 200 bytes. Cada parte tem só letras minúsculas, dígitos, `_`, `-` e `.`, no máximo 100, não começa nem termina com `.` e não é um nome que o Windows abre como dispositivo, como `con`. Qualquer outra coisa retorna `bad_argument`, assim como um arquivo onde outro adicionado precisa de uma pasta. |
+| `contents` | `bytes` | Os bytes do arquivo. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## loot_table_add
+
+Adiciona grupos a uma tabela de saque durante o carregamento. Eles são sorteados depois dos da tabela, na ordem de carregamento dos plugins, e adicionados de novo sempre que os pacotes de dados carregam. Nenhum código do plugin roda quando a tabela é sorteada. O servidor registra uma adição que não consegue usar e carrega a tabela sem ela. Por padrão, as alterações exigem reiniciar o servidor. Com `plugin-reload-registry-policy=reconfigure`, uma recarga substitui toda a lista deste plugin e as tabelas mudam no próximo `/reload`. O limite é de 256 adições por plugin e 1024 no total.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, somente durante o carregamento | `registries` | `custom_registries` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `table` | `str` | O ID da tabela, como `minecraft:chests/simple_dungeon` ou `minecraft:blocks/stone`, com até 256 bytes. |
+| `definition` | `str` | JSON de pacote de dados com até 8192 bytes: um objeto que contém só `pools`, uma lista não vazia de grupos de saque. |
+| `flags` | `u32` | Flags de `LootAdd`. Com 0, uma tabela que vem de um dos pacotes de dados do mundo não é alterada, e com `data_packs` os grupos são adicionados ali também. |
+
+Retorna 0 se a operação for bem-sucedida.

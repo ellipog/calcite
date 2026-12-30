@@ -178,6 +178,26 @@ pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! Ab
 
 ## Wywoływanie usług {#calling}
 
+Wyszukaj usługę podczas ładowania wtyczki. Do śledzenia dalszych zmian użyj `@on("service_change")` z `GlobalCtx`, `events` i `messaging`. Sprawdź zarówno `plugin`, jak i `name`. Powiadomienie opisuje rejestrację i nie przekazuje uchwytu. Aby znaleźć aktualną usługę, wywołaj `service_lookup` z wymaganiami dotyczącymi wersji.
+
+Użyj `ServiceChange.read(e)` z `calcite.services`, aby pobrać dostawcę, nazwę, wersję i przyczynę. Przed wywołaniem `lookup` sprawdź zgodność przez `matches`. Przy przeładowaniu `lookup` sprawdza już nową rejestrację, nawet gdy otrzymujesz powiadomienie o usunięciu starej. Jeśli dostawca nie udostępnia już usługi o tej nazwie lub wersja nie spełnia wymagań, wywołanie zwraca `not_found`. Obsłuż ten przypadek, by serwer nie zaliczył go jako błędu.
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
+
 Funkcja `service_lookup` wyszukuje usługę, a `service_call` wywołuje jedną z jej funkcji. Z tych samych operacji korzystają wewnętrznie wywołania typowane. Gdy gracz wpisze `/sell`, sklep z poniższego przykładu wpłaci 5 monet do banku z poprzedniego przykładu.
 
 ```calx
@@ -282,6 +302,7 @@ Metoda `calcite:plugins` wyświetla metody każdej wtyczki wraz z opisami. Metod
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
 | `service_export(name, version)` | Eksportuje usługę i zwraca jej uchwyt. Dostępne w instancji globalnej podczas ładowania wtyczki. | `bad_argument` przy nieprawidłowej nazwie lub wersji, `conflict` gdy wtyczka już eksportuje usługę o tej nazwie. `denied` przy eksporcie usługi korzystającej z nienagrywanych danych podczas nagrywania lub odtwarzania. `budget_exceeded` po osiągnięciu limitu usług lub uchwytów. |
+| `plugin_services(plugin)` | Wyświetla usługi aktywnej wtyczki w kolejności eksportu. Odczyt nie pobiera uchwytu ani nie zapisuje wymagań dotyczących wersji. Podczas przeładowania widać poprzednie usługi, dopóki nowa wersja nie przejmie działania. Jedna para `name version` w wierszu, bez metadanych kompilacji. Pusty wynik, gdy wtyczka nie eksportuje usług. Odczytuje ją `ServiceList` z `calcite.plugins`. Dostępne w regionie, instancji globalnej i wątku sieciowym. | `bad_argument` przy błędnym identyfikatorze, `not_found` przy nieaktywnej wtyczce. |
 | `service_lookup(plugin, name, version)` | Wyszukuje usługę innej wtyczki w wersji spełniającej podane wymagania, np. `^1.2`, i zwraca jej uchwyt. Dostępne w regionie, instancji globalnej i wątku sieciowym. | `not_found` gdy wtyczka nie jest załadowana lub nie eksportuje takiej usługi, `bad_argument` przy błędnym formacie identyfikatora, nazwy lub wymagań dotyczących wersji. |
 | `service_call(service, function, input)` | Wywołuje funkcję usługi według indeksu w zakresie wtyczki wywołującej i zwraca jej wynik. Usługa określa zawartość `input` i wyniku. Dostępne w regionie, instancji globalnej i wątku sieciowym. | Kody opisane w tabeli poniżej. |
 | `rpc_register(name, description)` | Rejestruje metodę RPC serwera zarządzania o nazwie `plugin:<id>/<name>` i zwraca jej uchwyt. Dostępne w instancji globalnej podczas ładowania wtyczki. | `bad_argument` gdy nazwa nie ma od 1 do 64 znaków ze zbioru `a-z`, `0-9`, `_`, `-`, `.` i `/`, zaczyna się lub kończy znakiem `/` albo opis przekracza 256 bajtów. `conflict` gdy wtyczka już zarejestrowała tę nazwę. `missing_capability` przy braku uprawnienia `management_rpc`. |

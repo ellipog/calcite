@@ -83,6 +83,7 @@ export interface ClientDict {
 		language: string;
 		chooseLanguage: string;
 		suggestedLanguage: string;
+		darkTheme: string;
 	};
 	code: {
 		copy: string;
@@ -476,6 +477,7 @@ export const CLIENT_EN: ClientDict = {
 		language: 'Language',
 		chooseLanguage: 'Choose language',
 		suggestedLanguage: 'Suggested',
+		darkTheme: 'Dark theme',
 	},
 	code: {
 		copy: 'copy',

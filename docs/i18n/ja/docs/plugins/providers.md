@@ -426,7 +426,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | チャンク全体を扱う古いストレージ操作。取得はできません。プラグインがワールドのストレージを提供するには、代わりに `storage_claim` を使います。そのストア内のファイルには `storage_file_read_at`、`storage_file_write_at`、`storage_file_size` を使えます。`storage_current_handle` は、どのストレージ呼び出しでもストアハンドルを返します。[チャンクストレージ](../../../../../docs/plugins/STORAGE.md)を参照してください。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。プラグインが追加するゴールも含みます。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
-| `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然スポーンと特殊スポーン。 |
+| `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | 自然スポーンと特殊スポーン。 |
 | `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback`, 4 `shield`、5 `sweep` | ダメージ、防具、エンチャント、ノックバック、なぎ払い攻撃、盾、ダメージクールダウン。[戦闘](#combat)を参照してください。 |
 | `"physics"` | `providers` | 0 `move` | プロバイダーがクレームしたサーバー制御の Mob の、衝突判定前の移動。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | カスタムブロックとバニラのブロックの挙動。[ブロックのルール](#block-rules)を参照してください。 |
@@ -443,7 +443,9 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"feature"`、`"fluid_rules"`、`"loot"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。これらのプロバイダーの操作はすべて呼び出されます。`stages:` なしで行った `"worldgen"` の取得は、`terrain` ステージだけを対象にします。
 
-`natural` は `minecraft:monster` などのモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。`provider_claim_ops` で `caps` を有効にすると、分類ごとの全体、リージョン、ローカルの上限を上書きできます。`minecraft:spawner` または `minecraft:trial_spawner` を対象に、周期や試行を委譲、スキップ、または SpawnData を置換できます。トロッコとチャンク生成時のスポーンは対象外です。
+`natural` は `minecraft:monster` などのモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。`provider_claim_ops` で `caps` を有効にすると、分類ごとの全体、リージョン、ローカルの上限を上書きできます。`minecraft:spawner` または `minecraft:trial_spawner` を対象に、周期や試行を委譲、スキップ、または SpawnData を置換できます。チャンク生成時のスポーンは対象外です。
+
+`spawner_minecart`（操作 6、API 1.126）を使うには `minecraft:spawner_minecart` を個別に登録します。サーバーは周期が来ると `SpawnCount` 回の試行を始める前に一度だけ問い合わせます。`cart` は同じブロック内のトロッコも区別できる、この呼び出し用のハンドルです。エンティティへのアクセス権は付与されません。保存しないでください。`world` はディメンション、`pos` はトロッコがあるブロックを示します。バイト `0` は `spawn_data` を使い、`1` は待ち時間をリセットせず全試行をスキップします。SpawnData 複合タグを返すとその周期だけ置き換えます。応答が不正な場合や種類が不明またはプレイヤーの場合は元のデータを使います。
 
 `raid_wave` は `minecraft:raid` を対象にします。選んだブロックで構成を抽選する前に一度呼ばれます。委譲はモブではなくバニラのマーカーを返します。スキップは一ウェーブとして数え、通常のカウントダウンを維持します。追加して騎乗させる騎手も含め、種類、難易度、ウェーブ、ボーナスごとの上限でリスト全体を検証します。選んだブロック内で高さはバニラのままです。襲撃状態、ボスバー、不吉な予感、隊長、襲撃者とウェーブの管理はサーバーに残ります。
 
@@ -488,6 +490,8 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 - 直接書かれたテーブルと、宝物庫が表示するアイテム。
 - [live インスタンス](live-instance.md)が自分の呼び出しの中で行う抽選と、その中で倒したもののドロップ。
 
+これらも含め、テーブルにプールを追加するには、[`loot_table_add`](registries.md#loot-tables) を使います。
+
 `blocks/`、`chests/`、`barrels/`、`dispensers/`、`pots/` にあるバニラのテーブルの取得は `unsupported` で失敗します。ただし、宝物庫の報酬 `minecraft:chests/trial_chambers/reward` と `minecraft:chests/trial_chambers/reward_ominous` は取得できます。データパック独自のテーブルがどこで抽選されるかはサーバーには分からないため、問い合わせのないテーブルでも取得は読み込まれます。
 
 ## 取引 {#trades}
@@ -495,5 +499,72 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 プロバイダー 10 の操作 0 (`offers`) は、新しい取引を生成するときだけ呼ばれます。対象は `minecraft:villager` または `minecraft:wandering_trader` です。ラッパーは優先度の降順、同順位なら読み込み順に実行され、その後に選ばれた置換が実行されます。元の入力で一度だけ委譲できます。`provider_call_next` は次の層かバニラへ進み、`provider_call_vanilla` は再抽選せず同じバニラの取引一覧を返します。
 
 リトルエンディアンの `u32` 操作 ID の後に、文字列 `trader` と `profession`、整数 `level` を含む名前なし NBT コンパウンドが続きます。行商人は `minecraft:none` でレベル 1 です。結果は保存形式の取引 (`buy`、`sell`、任意の `buyB`、価格・在庫・経験値) を並べた名前なし NBT リストです。空のリストはその回の取引を省き、失敗または無効なリストではバニラに戻ります。在庫補充、価格、支払い、経験値はサーバーが処理します。
+
+`@override` では `op` と `input` を `TradeDraw.read` に渡します。呼び出しデータを直接扱う場合は、操作 ID を付けたまま `TradeDraw.from_input` に渡します。この例では `call_next` の応答を受け取り、レベル 2 の司書の取引一覧の末尾に本を追加します。
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` は抽選順に独立したコピーを返します。各 `TradeItem` の個数は 1～99 です。支払いに指定したコンポーネントは完全に一致する必要があります。コンポーネントを削除できるのは取引結果のみです。`!` で始まるキーに空の複合タグを指定します。`write_offers` は保存する数値を検証し、エンコード後のサイズとデコード時の計上サイズをそれぞれ 1 MiB に制限します。サーバーがアイテムとコンポーネントの名前を検証し、購入者ごとの価格を計算します。
+
+この取引では、エメラルド 4 個で名前とエンチャントの輝きを付けたコンパスを買えます。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+支払いでは、明示的に設定したコンポーネントは、アイテムの既定値と同じ値を指定した場合もすべて照合されます。支払いの条件からそのコンポーネントを外すには `reset` を使います。支払いのアイテムも取引結果も `item.edit(ctx)` で `ItemEdit` に戻せます。支払いの個数がスタックの上限を超える場合は失敗します。支払いにはコンポーネントの削除を指定できません。`remove_data` の後は `reset("custom_data")` も呼んでください。ルートに `calcite:inactive_enchantments` がある場合や、保存データに余分なフィールドがある場合は変換できません。
+
+`TradeCosts.new()` は空のリストから、`offer.costs()` は既存の取引の支払いから始めます。`add` は 1 件を追加し、`replace` はリスト全体を置き換えます。`items()` は順序を保ったコピーを返します。`remove(0)` は先頭の項目を取り除いて返します。`costs.offer(sell)` と `offer.with_costs(costs)` には支払いが 1 件か 2 件必要です。
+
+`offer.adjust_item(ctx, item)` は有効なスタックをコピーし、取引に保存された条件とそのスタックの上限に従って個数だけを変えます。在庫や顧客のデータは変わりません。内部で API 1.140 以降の `trade_price` を呼びます。
+
+保存された補正で最初の支払いを求めるには `offer.adjusted_buy(ctx)` を使います。評判が 10 で村の英雄 I の効果を持つ顧客なら `offer.villager_buy(ctx, 10, some(0))` を使います。効果がなければ最後の引数を省略します。どちらも需要とスタック上限を反映したコピーを返します。2 番目の支払いは変えず、在庫の確認や取引画面の表示も行いません。どちらも取引 1 件を `trade_price` に渡します。
+
+`offer.keep_special_price = true` にすると、顧客が変わったり在庫を補充したりしても `special_price` が維持されます。評判や村の英雄による値引きと割増を無視します。需要によって価格は変動します。需要も無視するには倍率を 0 にします。
+
+`keep_special_price` や `trade_price` を使う前に、`ctx.abi_version()` の戻り値が `0x1008c`（API `1.140`）以上であることを確認してください。古いサーバーでもメジャーバージョンが同じ `api_version` を受け入れますが、取引を抽選する時点でフラグを破棄します。そのため、次の顧客に切り替わると警告なしに特別価格が変わることがあります。バニラでもこのフラグは無視されます。
+
+リージョン内で価格を調べるには、`weighted()` が返す `i64` をそのまま `villager_buy` に渡します。この例では「村の英雄」の効果がないものとします。噂がない場合やその顧客の記録がない場合は、評判を 0 とします。読み取りエラーは呼び出し元に伝わります。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 リファレンス（英語）：[プロバイダー](../../../../../docs/plugins/api/provider.md)、[プロバイダー一覧](../../../../../docs/plugins/api/providers.md)。

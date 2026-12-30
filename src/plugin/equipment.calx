@@ -1,0 +1,207 @@
+/// The saved stacks in one live equipment change, checked before a slot is touched.
+module plugin.equipment
+
+import nbt.snbt.{parse as parse_snbt}
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED}
+import plugin.item_stacks.{checked_stack}
+import registry.components.{ItemCodecs}
+import registry.pending_enchantments.{INACTIVE}
+import resources.identifier.{Identifier}
+import std.bytes.{i32_be}
+
+const LIMIT: usize = 1048576
+
+pub struct EquipmentChange {
+    pub slot: usize
+    pub before: Tag?
+    pub after: Tag?
+}
+
+fn request(bytes: List<u8>) -> List<Tag> ! i32 {
+    if bytes.len() > LIMIT { fail STATUS_BUDGET_EXCEEDED }
+    if bytes.len() < 6 or bytes[0] != 9 { fail STATUS_BAD_LAYOUT }
+    let count = i32_be(bytes, 2)
+    if count < 1 or count > 8 or bytes[1] != 10 { fail STATUS_BAD_ARGUMENT }
+    var at = 0usize
+    var quota = Accounter.new(i64.wrap(LIMIT), 64)
+    let tag = match read_any(bytes, mut at, mut quota) {
+        ok(t) => t,
+        err(e) => {
+            if e.exception == "NbtAccounterException" { fail STATUS_BUDGET_EXCEEDED }
+            fail STATUS_BAD_LAYOUT
+        },
+    }
+    if at != bytes.len() { fail STATUS_BAD_LAYOUT }
+    let Tag.List(rows) = tag else fail STATUS_BAD_LAYOUT
+    return rows
+}
+
+fn saved_slot(tag: Tag) -> Tag? ! i32 {
+    let Tag.Compound(fields) = tag else fail STATUS_BAD_ARGUMENT
+    if fields.is_empty() { return none }
+    let Tag.Str(id) = fields.find("id") else fail STATUS_BAD_ARGUMENT
+    if id.is_empty() { fail STATUS_BAD_ARGUMENT }
+    return some(tag.copy())
+}
+
+fn changes(bytes: List<u8>) -> List<EquipmentChange> ! i32 {
+    var out = List<EquipmentChange>()
+    var seen = 0u32
+    for entry in try request(bytes) {
+        let Tag.Compound(row) = entry else fail STATUS_BAD_ARGUMENT
+        if row.len() != 3 { fail STATUS_BAD_ARGUMENT }
+        let Tag.Int(slot) = row.find("slot") else fail STATUS_BAD_ARGUMENT
+        if slot < 0 or slot >= 8 { fail STATUS_BAD_ARGUMENT }
+        let bit = 1u32 << u32.wrap(slot)
+        if seen & bit != 0 { fail STATUS_BAD_ARGUMENT }
+        seen |= bit
+        let first = row.find("before") else fail STATUS_BAD_ARGUMENT
+        let last = row.find("after") else fail STATUS_BAD_ARGUMENT
+        out.push(EquipmentChange { slot: usize.wrap(slot), before: try saved_slot(first), after: try saved_slot(last) })
+    }
+    // The NBT reader keeps the last occurrence of a repeated key. A
+    // duplicate shortens the record when written back, in any key order.
+    if (try encoded(out)).len() != bytes.len() { fail STATUS_BAD_LAYOUT }
+    out.sort_by(|a, b| a.slot.cmp(b.slot))
+    return out
+}
+
+fn encoded(edits: List<EquipmentChange>) -> List<u8> ! i32 {
+    var rows = List<Tag>()
+    for change in edits {
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert("slot", Tag.Int(i32.wrap(change.slot)))
+        fields.insert("before", change.before.copy() ?? Tag.Compound(JavaHashMap<String, Tag>()))
+        fields.insert("after", change.after.copy() ?? Tag.Compound(JavaHashMap<String, Tag>()))
+        rows.push(Tag.Compound(fields))
+    }
+    var bytes = List<u8>()
+    if let err(_) = Tag.List(rows).write_any(mut bytes) { fail STATUS_BAD_ARGUMENT }
+    return bytes
+}
+
+// Keep an unchanged stack as saved, even if its item now stacks to less.
+// Only a new stack has to pass today's codecs and limits.
+fn replacement(change: EquipmentChange) -> Tag? ! i32 {
+    let raw = change.after else return none
+    if let old = change.before {
+        if old.java_equals(raw) { return none }
+    }
+    let Tag.Compound(fields) = raw else fail STATUS_BAD_ARGUMENT
+    for (name, value) in fields {
+        if name == "count" {
+            let Tag.Int(n) = value else fail STATUS_BAD_ARGUMENT
+            if n < 1 { fail STATUS_BAD_ARGUMENT }
+        } else if name == "components" {
+            let Tag.Compound(parts) = value else fail STATUS_BAD_ARGUMENT
+            // A patch may mention a component once, including via an alias or a removal.
+            var seen = Set<String>()
+            for (key, _) in parts {
+                let ok(id) = Identifier.parse(key.trim_prefix("!")) else fail STATUS_BAD_ARGUMENT
+                let full = id.to_string()
+                if seen.contains(full) { fail STATUS_BAD_ARGUMENT }
+                seen.insert(full)
+            }
+        } else if name == INACTIVE {
+            let Tag.Compound(_) = value else fail STATUS_BAD_ARGUMENT
+        } else if name != "id" { fail STATUS_BAD_ARGUMENT }
+    }
+    return some(raw.copy())
+}
+
+/// The distinct changes in equipment slot order. Recheck the combined
+/// request if a stack's codec expanded or otherwise changed it.
+pub fn equipment_changes(bytes: List<u8>, items: ItemCodecs) -> List<EquipmentChange> ! i32 {
+    var rows = try changes(bytes)
+    var normalized = false
+    for i in 0..rows.len() {
+        let raw = try replacement(rows[i]) else continue
+        let checked = try checked_stack(raw, items)
+        if not raw.java_equals(checked) { normalized = true }
+        rows[i].after = some(checked)
+    }
+    if normalized { _ = try request(try encoded(rows)) }
+    return rows
+}
+
+fn packet(text: str) -> List<u8> {
+    var bytes = List<u8>()
+    parse_snbt(String(text))!.write_any(mut bytes)!
+    return bytes
+}
+
+fn refused(bytes: List<u8>, expected: i32) {
+    let err(code) = changes(bytes) else panic("accepted a bad equipment request")
+    assert(code == expected, "expected {expected}, got {code}")
+}
+
+@test
+fn equipment_changes_keep_exact_guards_in_slot_order() {
+    let old = parse_snbt(#"{id:'gone:helmet',count:100,legacy:1b}"#)!
+    var edits = List<EquipmentChange>()
+    for slot in [7usize, 4, 3, 2, 0, 1, 5, 6] {
+        edits.push(EquipmentChange { slot, before: some(old.copy()), after: if slot == 7 { some(old.copy()) } else { none } })
+    }
+    let rows = changes(encoded(edits)!)!
+    assert(rows.len() == 8)
+    for (slot, row) in rows.enumerate() {
+        assert(row.slot == slot and row.before!.java_equals(old))
+        assert((row.after == none) == (slot != 7) and replacement(row)! == none)
+    }
+    let extra = edits[0].copy()
+    edits.push(extra)
+    refused(encoded(edits)!, STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn equipment_changes_require_distinct_slots_and_whole_records() {
+    for text in [
+        #"[]"#, #"[{slot:0,before:{},after:{}},{slot:0,before:{},after:{}}]"#,
+        #"[{slot:-1,before:{},after:{}}]"#, #"[{slot:8,before:{},after:{}}]"#, #"[{slot:1b,before:{},after:{}}]"#,
+        #"[{slot:1,before:{}}]"#, #"[{slot:1,before:{},after:{},other:3}]"#,
+        #"[{slot:1,before:{count:1},after:{}}]"#, #"[{slot:1,before:{},after:{id:1}}]"#, #"[{slot:1,before:[],after:{}}]"#,
+    ] { refused(packet(text), STATUS_BAD_ARGUMENT) }
+    var good = packet(#"[{slot:0,before:{},after:{id:'minecraft:stone',count:2}}]"#)
+    let row = changes(good)![0].copy()
+    assert(row.before == none and replacement(row)! != none)
+    var duplicate = good[0..6].copy()
+    duplicate.extend([3u8, 0, 4, b's', b'l', b'o', b't', 0, 0, 0, 2])
+    duplicate.extend(good[6..].copy())
+    refused(duplicate, STATUS_BAD_LAYOUT)
+    refused(good[0..good.len() - 1].copy(), STATUS_BAD_LAYOUT)
+    good.push(0)
+    refused(good, STATUS_BAD_LAYOUT)
+    for stack in [
+        #"{id:stone,count:1b}"#, #"{id:stone,count:0}"#, #"{id:stone,components:[]}"#, #"{id:stone,Slot:1b}"#,
+        #"{id:stone,components:{damage:2,'!minecraft:damage':{}}}"#,
+        #"{id:stone,components:{damage:2,':damage':3}}"#,
+    ] {
+        let bad = EquipmentChange { slot: 0, before: none, after: some(parse_snbt(String(stack))!) }
+        let err(code) = replacement(bad) else panic("accepted {stack}")
+        assert(code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+fn guard(value: own Tag) -> EquipmentChange {
+    var old = JavaHashMap<String, Tag>()
+    old.insert("id", Tag.Str(String("test:old")))
+    old.insert("data", value)
+    return EquipmentChange { slot: 0, before: some(Tag.Compound(old)), after: none }
+}
+
+@test
+fn equipment_changes_bound_the_whole_request() {
+    refused([0u8; LIMIT + 1], STATUS_BUDGET_EXCEEDED)
+    let first = guard(Tag.ByteArray([0i8; LIMIT / 2 - 128]))
+    var second = first.copy()
+    second.slot = 7
+    let both = encoded([first, second])!
+    assert(both.len() < LIMIT)
+    refused(both, STATUS_BUDGET_EXCEEDED)
+    // The request, row and saved stack already take three levels.
+    var nested = Tag.Int(1)
+    for _ in 0..61 { nested = Tag.List([nested]) }
+    assert(changes(encoded([guard(nested.copy())])!)!.len() == 1)
+    refused(encoded([guard(Tag.List([nested]))])!, STATUS_BUDGET_EXCEEDED)
+}

@@ -120,6 +120,25 @@ Use caminhos como `craft/rank` com letras ASCII minúsculas, dígitos, `_`, `-`,
 
 `copy_to(mut target, false)` mantém os valores existentes. Passe `true` para sobrescrever as chaves em comum. `bytes()` codifica um único composto NBT sem nome com caminhos relativos. `read_bytes(bytes)` substitui o conteúdo e `read_bytes(bytes, false)` mescla os dados, dando preferência aos valores recebidos em caso de conflito. O limite é de 64 contêineres aninhados e 2 MiB tanto para os dados codificados quanto para a memória contabilizada. Se a importação falhar, o conteúdo ficará intacto.
 
+### Dados de uma entidade de bloco personalizada {#data-on-a-custom-block-entity}
+
+Use `BlockIdentity` com um tipo registrado pelo seu plugin. Ao colocar o bloco, chame `initialize` com um novo número de série positivo. Em uma chamada de região posterior, `load_data(ctx, serial)` verifica o tipo, o mundo, a posição e o número de série. Se ainda não houver registro, retorna um `PersistentData` vazio.
+
+`save_data` exige `world_write` e substitui o registro inteiro quando a chamada termina com sucesso. Até lá, `load_data` retorna o antigo, então carregue uma vez, altere o registro e salve. Se você salvar várias vezes em uma chamada, vale a última. Use `remove` ou `clear` para tirar chaves. A entidade de bloco inteira deve caber em 1 MiB; caso contrário, a gravação falha com `budget_exceeded`. Um bloco que ocupe o lugar deste começa com um registro vazio. Um que não pode ser lido falha com `bad_layout`, e salvar um `PersistentData` vazio o redefine.
+
+A sincronização vem ativada por padrão. Registre o tipo com `sync:0b` para excluir o registro das atualizações normais enviadas ao cliente. Comandos e backups podem copiar os dados. Guarde segredos e verifique a propriedade separadamente.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Chamadas de dados {#data-calls}
 
 Estas funcionam em uma região e na instância global, e exigem `persistence`.
@@ -166,6 +185,81 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 ```
 
 `keys()` lista os nomes de uma seção, e `paths()`, o caminho de cada chave em todos os níveis. `set_defaults` e `add_default` fornecem valores alternativos. `is_set` os ignora e `has` os inclui. `section` retorna uma cópia independente. `set` e `remove` editam a cópia na memória. `encode()` gera TOML validado sem comentários nem valores alternativos. Durante o carregamento, `write_defaults` acrescenta ao `config.toml` os valores da seção que faltam no arquivo, inclusive os alternativos.
+
+Guarde um `SectionPath` entre recargas e passe as configurações atuais a `read` ou `defaults`. Comece com `SectionPath.root()` ou analise um caminho TOML. `child` acrescenta uma chave literal. Assim, `north.east` identifica um único grupo no exemplo. Use `parent` para subir um nível ou `relative_to` para obter o caminho a partir de uma seção superior. `install` coloca no caminho uma tabela com uma cópia dos valores explícitos e substitui qualquer valor local que esteja ali, mesmo que não seja uma tabela. Os padrões do destino e o arquivo permanecem intactos.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
+`get_bools` lê um vetor de booleanos e `get_numbers` um de inteiros ou números de ponto flutuante. Um único valor do tipo errado faz a leitura falhar. `fill_defaults` completa os valores padrão que faltam, inclusive dentro das tabelas. Os vetores existentes ficam intactos. Para combinar camadas, chame `set_defaults` com os valores que devem prevalecer e depois `fill_defaults` com os seguintes. `get_defaults()` devolve uma cópia independente dos valores padrão, inclusive os ocultos pelas configurações em uso.
+
+Em um vetor misto, `array(path)` escolhe o vetor inteiro do arquivo, mesmo que esteja vazio. Se a chave não existir ou o valor for de outro tipo, usa o vetor padrão ou retorna `none` se não houver um. `array_or(path, fallback)` usa a lista indicada no lugar dos padrões da configuração. Se você omitir a lista, usa `[]`. `is_array(path)` só consulta os padrões se a chave não existir no arquivo. Caminhos inválidos ou que passam por um escalar continuam gerando erro.
+
+Este exemplo mantém os tamanhos de onda de 1 a 64. Com `waves.sizes = [4, "8", false, 0, 4]`, retorna `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+Os métodos de `ConfigArray` pulam entradas incompatíveis, mantêm a ordem e as repetições e não tentam usar os padrões de novo. `strings()` aceita strings, números e booleanos. `bools()` aceita booleanos e as strings exatas `"true"` e `"false"`. `sections()` seleciona apenas tabelas.
+
+`i8s()`, `i16s()`, `i32s()` e `i64s()` verificam o intervalo do texto decimal, inclusive com dígitos do plano multilíngue básico (BMP). Reduzir a largura de um inteiro preserva os bits menos significativos. Em `i8s()`, 128 vira −128 e `"128"` é ignorado. Números de ponto flutuante são truncados em direção a zero e limitados aos extremos do intervalo. NaN vira zero. Para obter 8 ou 16 bits, a conversão de ponto flutuante passa por `i32` e mantém os bits menos significativos. `f32s()` e `f64s()` aceitam texto numérico, NaN e infinitos. Verifique se os valores são finitos quando necessário.
+
+`utf16_units()` aceita strings de uma única unidade UTF-16 e extrai os 16 bits menos significativos dos números convertidos para `i32`. O resultado contém valores `u16`. Edite a lista independente `items` e grave-a no instantâneo com `settings.set(path, Toml.Array(values.items))`.
+
+Use `get_rgb` para ler uma cor de 24 bits como inteiro. Em uma tabela com `x`, `y` e `z`, `get_block_pos` exige inteiros de 32 bits com sinal e `get_vector` aceita números finitos. `get_location` também exige o nome do mundo em `world`. Os ângulos `yaw` e `pitch` são dados em graus e valem zero por padrão. Os valores padrão podem preencher campos individuais. Um ajuste ausente retorna `none`. Um ajuste incompleto ou de tipo incorreto gera um erro.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Guarde o ID completo da dimensão em `world`. A busca exige uma correspondência exata. Para o mundo normal, use `minecraft:overworld`. O nome abreviado `overworld` não será reconhecido. Use `NamedLocation.capture(ctx, at)` para obtê-lo e `resolve(ctx)` para encontrar o mundo carregado quando precisar da localização. A busca nunca carrega um mundo. Na mesma captura, `set_rgb`, `set_block_pos`, `set_vector` e `set_location` substituem por inteiro o ajuste correspondente na memória.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+Quando os registros de itens estiverem disponíveis, `settings.get_item(ctx, "reward")` lê uma pilha completa de uma string SNBT. Antes de alterar a captura, `settings.set_item(ctx, "reward", item)` verifica se a pilha é preservada ao gravá-la e lê-la novamente. As duas chamadas usam as verificações de itens do servidor e limitam o texto SNBT a 2 MiB. Nenhuma altera o inventário.
+
+Se o item não estiver configurado, a leitura retorna `none`. Os erros do tipo `String` indicam o caminho e o problema de análise ou validação. O limite de 64 níveis de aninhamento de contêineres vale para a pilha inteira, incluindo a raiz e os componentes.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Configurações de minérios do servidor {#server-ore-settings}
 

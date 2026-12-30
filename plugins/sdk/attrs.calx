@@ -7,7 +7,7 @@
 // - `@plugin` on a struct whose fields' types are the plugin's parts writes the plugin's exports:
 //   `calcite_v1_on_load` registers each part, and `calcite_v1_on_call` hands each call to the part
 //   it's for.
-// - `@config`, `@save`, `@session`, `@nbt`, `@message`, `@event`, `@item`, `@entity`, `@block`,
+// - `@config`, `@save`, `@session`, `@nbt`, `@message`, `@event`, `@item`, `@entity`, `@block`, `@fluid`,
 //   `@permission`, `@entity_filter` and `@service_fn` go on structs; `@command`, `@on`, `@override`, `@goal`,
 //   `@every`, `@task`, `@io`, `@export_fn`, `@rpc_method` and `@migrate` on functions; and
 //   `@export_service` on either. Each attributed declaration but a `@service_fn` is a part, and a
@@ -883,15 +883,24 @@ pub fn entity_filter(decl: StructDecl, types: String = "", type_tag: String = ""
 /// `BlockPos`, `Vec3`, `Uuid`, or a type of the plugin's own with `Argument`, which reads it and
 /// suggests. Arguments with defaults are optional. A failure with `Text` is shown to the sender
 /// in red, and a `Text` returned in white. `requires` names the permission node it needs, and `aliases`
-/// other names, between commas.
+/// other paths, between commas. Each path has one to eight literal words. `help` is the
+/// plain text a sender sees under `/help` for any of those paths.
 @attribute
-pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: String = "") -> Generated ! String {
+pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: String = "", help: String = "") -> Generated ! String {
     let scope = try scope_of(decl, "@command")
+    if not help.is_empty() {
+        if help.len() > 2048 or help.split("\n").len() > 8 {
+            fail "`@command` help on `{decl.name}` exceeds eight lines or 2048 bytes"
+        }
+        for r in help.runes() {
+            let c = u32(r)
+            if (c < 32 and c != 10) or (c >= 127 and c < 160) or c == 0xa7 {
+                fail "`@command` help on `{decl.name}` contains a control character or section sign"
+            }
+        }
+    }
     if scope != "RegionCtx" and scope != "GlobalCtx" and scope != "ServerCtx" {
         fail "`@command` on `{decl.name}` runs in a region (`ctx: RegionCtx`), the global phase (`ctx: GlobalCtx`) or, with `whole_world`, the server scope (`ctx: ServerCtx`)"
-    }
-    if name.is_empty() or name.contains(" ") {
-        fail "`@command` needs a name without spaces"
     }
     if decl.can_fail and type_name(decl.error) != "Text" {
         fail "`@command` on `{decl.name}` fails with `Text`, the message the sender sees, not `{decl.error.text}`"
@@ -1017,11 +1026,29 @@ pub fn command(decl: FnDecl, name: String, requires: String = "", aliases: Strin
     var registers = String()
     var matches = List<String>()
     for p in paths {
+        let words = p.split(" ")
+        if words.is_empty() or words.len() > 8 {
+            fail "`@command` needs one to eight words in each path"
+        }
+        var literals = List<String>()
+        var checks: List<String> = ["cmd.path.len() == {words.len()}"]
+        for i in 0..words.len() {
+            let word = words[i].copy()
+            let key = if i == 0 { word.trim_prefix("/") } else { word.copy() }
+            if key.is_empty() or key.len() > 64 { fail "`@command` needs 1 to 64 characters per word in `{p}`" }
+            for c in key.chars() {
+                if not ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.') {
+                    fail "`@command` cannot use `{word}` in `{p}`"
+                }
+            }
+            literals.push("String({quote(word)})")
+            checks.push("cmd.path[{i}] == {quote(word)}")
+        }
         registers.push_str(#"
-                _ = try ctx.command_register(command_spec([String(#{quote(p)})], args.copy(), #{first_optional}, String(#{quote(requires)}), "#{if scope == "RegionCtx" { "region" } else { "global" }}"))
+                _ = try ctx.command_register(command_spec([#{literals.join(", ")}], args.copy(), #{first_optional}, String(#{quote(requires)}), "#{if scope == "RegionCtx" { "region" } else { "global" }}", help: String(#{quote(help)})))
             "#)
         registers.push('\n')
-        matches.push("cmd.command == {quote(p)}")
+        matches.push("({checks.join(" and ")})")
     }
     // A suggestion request for an argument the plugin doesn't read itself gets none.
     let suggests = if asks.is_empty() {
@@ -1625,7 +1652,8 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
     if ops != -1 {
         // The last op of each kind the host's `CLAIM_OPS` has, but `worldgen`, which has `stages`.
         let last = match provider {
-            "combat" | "spawning" => 5,
+            "spawning" => 6,
+            "combat" => 5,
             "block_rules" => 2,
             "fluid_rules" | "pathfinding" => 1,
             "loot" | "trades" => 0,
@@ -1641,7 +1669,11 @@ pub fn override(decl: FnDecl, provider: String, target: String = "*", replace: b
     if stages != -1 and provider != "worldgen" {
         fail "`stages` in `@override` limits a `worldgen` claim, not a `{provider}` one"
     }
-    if stages != -1 and (stages <= 0 or stages & ~495 != 0) {
+    if stages == 512 {
+        if not replace or target == "*" or target.is_empty() {
+            fail "a complete worldgen claim needs `replace: true` and a named dimension"
+        }
+    } else if stages != -1 and (stages <= 0 or stages & ~495 != 0) {
         fail "`stages` in `@override` must name at least one worldgen stage or operation, not {stages}"
     }
     let part = camel(decl.name)
@@ -2522,6 +2554,7 @@ fn item_keys() -> List<(str, str, str)> {
         ("creative", "bool", ""),
         ("use_duration", "i32", ""),
         ("crafting_remainder", "String", ""),
+        ("can_fit_inside_container", "bool", ""),
         ("swings", "bool", ""),
         ("breaks_blocks", "bool", ""),
         ("callbacks", "List<String>", ""),
@@ -2557,6 +2590,23 @@ fn entity_keys() -> List<(str, str, str)> {
         ("callbacks", "List<String>", ""),
         ("display", "String", ""),
         ("mob", "String", "compound"),
+    ]
+}
+
+// The keys the host reads in a fluid's definition, as `item_keys` gives an item's. One per line:
+// test.plugin_sdk_content checks them against `plugin.registries.FLUID_KEYS`.
+fn fluid_keys() -> List<(str, str, str)> {
+    return [
+        ("block", "String", ""),
+        ("bucket", "String", ""),
+        ("tick_rate", "i32", ""),
+        ("spread", "i32", ""),
+        ("slope_distance", "i32", ""),
+        ("source_conversion", "bool", ""),
+        ("turns_lava", "List<String>", ""),
+        ("physics", "String", ""),
+        ("fall_distance", "f32", ""),
+        ("translation_key", "String", ""),
     ]
 }
 
@@ -2924,10 +2974,38 @@ fn check_values(decl: StructDecl, what: str) ! String {
             if not (v >= 0.0f32 and v.is_finite()) {
                 fail "`{f.name}` in `{what}` is 0 or more and finite, not {d}"
             }
-        } else if f.name == "block" or f.name == "base" or f.name == "crafting_remainder" {
+        } else if f.name == "block" or f.name == "bucket" or f.name == "base" or f.name == "crafting_remainder" {
             let named = try string_text(d.copy(), "`{f.name}` in `{what}`")
             if not valid_id(named) {
                 fail "`{f.name}` in `{what}` is an ID such as `minecraft:stone`, `[a-z0-9_.-]` before the `:` and `[a-z0-9/._-]` after it, not {d}"
+            }
+        } else if what == "@fluid" and f.name == "physics" {
+            let named = try string_text(d.copy(), "`physics` in `{what}`")
+            if named != "none" and named != "water" and named != "lava" {
+                fail "`physics` in `{what}` is `none`, `water` or `lava`, not {d}"
+            }
+        } else if what == "@fluid" and f.name == "fall_distance" {
+            let v = float_literal(d.copy()) else fail "`fall_distance`'s default is a float literal such as `0.5`, not `{d}`"
+            if not (v >= 0.0f32 and v <= 1.0f32) {
+                fail "`fall_distance` in `{what}` is from 0 to 1, not {d}"
+            }
+        } else if what == "@fluid" and (f.name == "tick_rate" or f.name == "spread" or f.name == "slope_distance") {
+            let v = i64.wrap(try int_bits(d.copy(), whole, "`{f.name}`'s default"))
+            if f.name == "tick_rate" and v < 1 {
+                fail "`tick_rate` in `{what}` is at least 1, not {d}"
+            } else if f.name != "tick_rate" and (v < 1 or v > 8) {
+                fail "`{f.name}` in `{what}` is from 1 to 8, not {d}"
+            }
+        } else if what == "@fluid" and f.name == "translation_key" {
+            let named = try string_text(d.copy(), "`translation_key` in `{what}`")
+            if named.is_empty() {
+                fail "`translation_key` in `{what}` is not empty"
+            }
+        } else if f.name == "turns_lava" {
+            let list = if d.starts_with("[") and d.ends_with("]") { d[1..d.len() - 1].copy() } else { String() }
+            // Block states have commas of their own, in quotes: only the quotes count.
+            if d != "[]" and list.split("\"").len() != 5 {
+                fail "`turns_lava` in `{what}` is two block states, what a source of lava becomes and what flowing lava does, not {d}"
             }
         } else if f.name == "callbacks" {
             if not d.starts_with("[") or not d.ends_with("]") {
@@ -3481,9 +3559,12 @@ fn callback_call(g: mut Gen, key: String, handlers: List<(CallbackKind, String)>
 /// `String` literal, the ID of the block it places; `base`, a `String` literal, the vanilla item
 /// a vanilla client is shown in its place; `creative`, a `bool`, whether a creative player can
 /// make it; `use_duration`, an `i32` literal of at least 1, how many ticks a use of it lasts;
-/// `crafting_remainder`, a `String` literal, the item one of it leaves as it's used up; `swings`
-/// and `breaks_blocks`, each a `bool`, whether the arm that holds it swings and whether blocks break
-/// with it in hand; and `callbacks`, a `List<String>` literal of `use_tick`, `finish`, `release`,
+/// `crafting_remainder`, a `String` literal, the item one of it leaves as it's used up;
+/// `can_fit_inside_container`, whether putting it inside a container item such as a shulker box
+/// is allowed, by default false where the block it places is a shulker box and true otherwise;
+/// `swings` and `breaks_blocks`, each a `bool`, whether the arm that holds it swings and whether
+/// blocks break with it in hand; and `callbacks`, a `List<String>` literal of `use_tick`, `finish`,
+/// `release`,
 /// `stacked_on`, `stacked_on_me` and `dispense`. Each may be optional. `base` can be the attribute's argument instead of a field. A
 /// field with another name or type, a `max_stack` outside 1 to 99, a `block` or `base` that isn't
 /// an ID, or SNBT that doesn't parse to a compound, is refused. The struct's own `to_nbt` keeps
@@ -3495,6 +3576,16 @@ fn callback_call(g: mut Gen, key: String, handlers: List<(CallbackKind, String)>
 @attribute("was")
 pub fn item(decl: StructDecl, id: String, base: String = "") -> Generated ! String {
     return try content(decl, "@item", "REGISTRY_ITEM", id, base, item_keys())
+}
+
+/// A custom fluid whose definition keys are its fields at their defaults: `block` and `bucket`
+/// (`String`, IDs), `tick_rate`, `spread` and `slope_distance` (`i32`), `source_conversion`
+/// (`bool`), `turns_lava` (`List<String>`), `physics` (`String`, `none`, `water` or `lava`),
+/// `fall_distance` (`f32`, 0 to 1) and `translation_key` (`String`, the key a client translates for
+/// its name, by default its block's).
+@attribute("was")
+pub fn fluid(decl: StructDecl, id: String) -> Generated ! String {
+    return try content(decl, "@fluid", "REGISTRY_FLUID", id, "", fluid_keys())
 }
 
 /// A custom entity type, `id`, registered with the struct's fields at their defaults as its
@@ -3780,5 +3871,5 @@ pub fn plugin(decl: StructDecl, id: String, name: String = "", version: String =
 }
 
 fn filtered_events() -> List<str> {
-    return ["entity_death", "entity_land", "player_attack_entity", "player_interact_entity", "effect_apply", "projectile_hit", "projectile_enter_liquid", "portal_use"]
+    return ["entity_death", "entity_land", "mob_block_contact", "player_attack_entity", "player_spin_contact", "player_interact_entity", "effect_apply", "entity_effect_tick", "sulfur_launch", "projectile_hit", "projectile_enter_liquid", "portal_use", "portal_exit"]
 }

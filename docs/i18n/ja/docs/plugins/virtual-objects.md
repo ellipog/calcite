@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### ポーズ画面のダイアログ {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` は、プラグインのダイアログを開くボタンをプレイヤーの Esc の画面に付けます。`dialog_show(player, dialog)` は、ダイアログをその場でプレイヤーに表示します。どちらもデータパックと同じ形のダイアログを NBT で受け取り、`virtual` が必要です。プレイヤーとしてコマンドを実行するなど、ボタンの動作はクライアントが自分で行うため、`@on_dialog` ハンドラーは呼ばれません。
+
+- `pause_dialog_set` は、それ以降に参加するプレイヤーに効きます。誰も参加できないうちに `"server_started"` で呼び出し、ライブリロードで取り消されるため `@on_reload` でも呼び出してください。空を渡しても取り消されます。
+- ボタンの文字はダイアログの `external_title` です。`title` はダイアログの上に表示されます。
+- バニラが読めないダイアログには、どちらも `bad_argument` を返します。サーバーの起動中は、`pause_dialog_set` は `wrong_phase` を返します。
+
+[Servers サンプル](../../plugins/samples/README.md#servers)は両方を使っています。
+
 ## カメラとボーダー {#camera-and-border}
 
 カメラには `world`、`pos`（double 3 個）、任意の `rotation`（ヨーとピッチ、float 2 個）を指定します。同じワールドの送信済みチャンクで、範囲内の場合に有効です。ボーダーには `center`（double 2 個）、`size`（double）、`warning_blocks`、`warning_time`（非負整数、時間は秒）を指定でき、省略時はバニラの既定値を使います。ハンドルが最大のものが優先され、非表示にすると次の表示かゲーム本来の表示に戻ります。実際のボーダーは変わりません。
@@ -133,15 +143,68 @@ form.checkbox("gift", "Wrap it")
 
 - `VIRTUAL_KIND_BOSS_BAR`: `title` は必須です。`progress` は 0 から 1 の浮動小数点数（既定値 1）です。整数の `color`、`overlay`、`flags` は既定値 0 で、範囲はそれぞれ 0～6、0～4、0～7 です。
 - `VIRTUAL_KIND_SCOREBOARD`: 既定の `mode: sidebar` は `title` と最大 15 行の `lines` を受け取ります。`mode: team` は `title`、省略可能な `prefix` と `suffix`、整数の `color`（色なしは -1、または 0～15）、および `members` に最大 64 個の重複しない名前（各 40 バイトまで）を受け取ります。 `mode: list` と `mode: below_name` は `title` と、最大 64 個の名前（各 40 バイトまで）を NBT 整数に対応づける複合タグ `scores` を受け取ります。表示枠ごとに最大のハンドルが優先されます。削除すると次のオーバーレイか現在のワールドの目標に戻ります。
-- `VIRTUAL_KIND_TAB_LIST`: `label` は必須です。`latency`（ミリ秒）と `order` は既定値 0 の非負整数です。 `mode: header_footer` は `header` と `footer` を受け取ります。最大のハンドルが優先され、削除すると次のオーバーレイに戻るか両方が消えます。
+- `VIRTUAL_KIND_TAB_LIST` で項目（`mode: entry`）を作成するときは `label` が必須です。`latency`（ミリ秒）と `order` は既定値 0 の非負整数です。 `order` が大きい項目ほど先に並びます。`mode: header_footer` は `header` と `footer` を受け取ります。最大のハンドルが優先され、削除すると次のオーバーレイに戻るか両方が消えます。
 
 `mode: sidebar` では `lines` の代わりに最大15個の `entries` を指定できます。各コンパウンドにはテキストの `label`、NBT int の `score`（負の値も可）、省略可能な `number_format` を指定します。`{mode:"blank"}` は数値を隠し、`{mode:"styled",style:{bold:1b}}` は数値にスタイルを適用し、`{mode:"fixed",text:"Points"}` は数値をテキストに置き換えます。書式を省略すると整数をそのまま表示します。更新で `entries` を指定すると既存の `lines` が置き換わり、逆も同様です。
 
 `mode: team` には `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`）、NBT byte の真偽値 `friendly_fire` と `see_friendly_invisibles`（`0b` または `1b`）も指定できます。既定値は両ルールが `always`、両フラグが `0b` です。設定はその閲覧者だけに送られ、サーバー上の衝突や戦闘には影響しません。
 
+`virtual` 権限があれば、`calcite.boss_bars` で指定したプレイヤーにボスバーを表示できます。タイトルは `BossBar.named` で指定するか、`title` にテキストコンポーネントを設定します。既定ではピンク色で満タンのバーが表示され、目盛りはなく、すべての効果がオフです。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+更新時に省略したフィールドは元の値を保ちます。`progress` には 0 以上 1 以下の有限値を指定してください。`flags` を指定すると `darken_screen`、`play_music`、`create_fog` がまとめて置き換わります。3 つともオフにするには `some(BarFlags {})` を使います。`virtual_hide` は特定のプレイヤーに対してバーを非表示にし、`virtual_destroy` は全員のバーを削除します。
+
 `calcite.scoreboards` でスコアボードを作成できます。単純な行には `Sidebar.plain`、行ごとにスコアと数値の書式を指定する場合は `SidebarRows.Entries` を使います。プレイヤー名のそばにスコアを表示するには `ScoreView` で `ScoreSlot.PlayerList` または `ScoreSlot.BelowName` を指定します。
 
 チームを作成するには、`var team = TeamView.named("Blue")` でチームを定義し、`team.members = some(["Alex"])` でメンバーを設定します。`VIRTUAL_KIND_SCOREBOARD` と `try team.spec()` を `virtual_create` に渡します。`virtual_show` でプレイヤーにチームを表示します。ネームタグを非表示にするには、`let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` を定義し、ハンドルと `try patch.spec()` を `virtual_update` に渡します。`members` を省略すると Alex はチームに残ります。`members: some(List<String>())` を指定すると仮想チームのメンバーが全員外れます。
+
+`virtual` 権限があれば、`calcite.tab_list` で閲覧者ごとにプレイヤー一覧を設定できます。`VIRTUAL_KIND_TAB_LIST` と `.spec()` を使い、モードごとに別のオブジェクトを作成します。一覧の項目には `TabEntry`、ヘッダーとフッターには `TabHeader`、非表示にするプレイヤーの指定には `HiddenPlayers` を使います。更新時にモードは変更できません。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+`clear_tab_footer` には `TabHeader` オブジェクトのハンドルを渡します。`header` を省略するとヘッダーは変わりません。消したいフィールドには `some(Tag.String(""))` を指定します。`set_hidden_players` には `HiddenPlayers` オブジェクトのハンドルと、重複のない `calcite.Uuid` 値（`most` と `least`）を最大 64 個渡します。更新のたびにリスト全体が置き換わります。空のリストを渡すと、このオブジェクトだけが非表示にしていたプレイヤーが再び表示されます。 `hidden.spec()` は各 UUID を文字列に変換します。
 
 `mode: hidden_players` の `players` は、重複しないプレイヤー UUID 文字列を最大64個含むリストです。表示中のいずれかのオブジェクトが UUID を非表示にしている間は、対象プレイヤーが再接続しても、その閲覧者の一覧には表示されません。プロフィール、エンティティ、スキンには影響しません。最後の該当オブジェクトを非表示または破棄するか、プラグインを再読み込みすると一覧に戻ります。ホットリスタート後も読み込まれたプラグインによる非表示は維持され、読み込まれなかったプラグインだけが隠していた項目は一覧に戻ります。
 

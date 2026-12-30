@@ -178,6 +178,26 @@ pub fn deposit(ctx: GlobalCtx, caller: String, input: List<u8>) -> List<u8> ! Ab
 
 ## 调用服务 {#calling}
 
+在插件加载时查找服务。要跟踪之后的变更，请使用 `@on("service_change")`、`GlobalCtx`、`events` 和 `messaging`。同时匹配 `plugin` 和 `name`。通知说明注册情况，不提供句柄。请按所需的版本条件调用 `service_lookup` 查找当前服务。
+
+使用 `calcite.services` 中的 `ServiceChange.read(e)` 获取提供方、名称、版本和原因。调用 `lookup` 前先用 `matches` 检查。重新加载时，即使收到的是旧服务的移除通知，`lookup` 查找的也是新注册的服务。如果提供方不再导出同名服务，或新版本不符合要求，调用会返回 `not_found`。请处理这种情况，避免服务器将其记为一次故障。
+
+```calx
+import calcite.{AbiError, GlobalCtx, Service, STATUS_NOT_FOUND}
+import calcite.services.{ServiceChange}
+
+fn bank_service(ctx: GlobalCtx, change: ServiceChange) -> Service? ! AbiError {
+    if not change.matches("bank", "bank.deposit") { return none }
+    return match change.lookup(ctx, "^1.1") {
+        ok(bank) => some(bank),
+        err(problem) => {
+            if problem.code != STATUS_NOT_FOUND { fail problem }
+            none
+        },
+    }
+}
+```
+
 `service_lookup` 查找服务，`service_call` 调用其中一个函数，类型化调用在底层也是这样做的。下面的商店在玩家运行 `/sell` 时向上面的银行存入 5 枚金币：
 
 ```calx
@@ -282,6 +302,7 @@ panic、预算停止、被跳过的调用或不是 JSON 的结果返回 -32603�
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `service_export(name, version)` | 导出一个服务并返回其句柄。全局实例，仅在插件加载期间。 | 名称或版本无效时返回 `bad_argument`，插件已导出该名称时返回 `conflict`。录制或回放时导出实时服务会返回 `denied`，达到服务或句柄数量上限时返回 `budget_exceeded`。 |
+| `plugin_services(plugin)` | 按导出顺序列出已启用插件的服务。读取列表不会获取句柄，也不会登记版本要求。重新加载期间，在新版本接管之前仍显示原有服务。每行一组 `name version`，省略构建元数据。插件未导出服务时为空。用 `calcite.plugins` 中的 `ServiceList` 读取。区域、全局实例和网络线程。 | ID 格式有误时返回 `bad_argument`，插件未启用时返回 `not_found`。 |
 | `service_lookup(plugin, name, version)` | 查找另一个插件中版本满足某个要求（如 `^1.2`）的服务，并返回其句柄。区域、全局实例和网络线程。 | 插件未加载或没有导出这样的服务时返回 `not_found`，ID、名称或要求格式错误时返回 `bad_argument`。 |
 | `service_call(service, function, input)` | 按索引调用服务的某个函数，在调用方的作用域中运行，并返回其结果。`input` 和结果的内容由服务定义。区域、全局实例和网络线程。 | 见下表中的状态码。 |
 | `rpc_register(name, description)` | 注册一个管理 RPC 方法 `plugin:<id>/<name>` 并返回其句柄。全局实例，仅在插件加载期间。 | 名称不是由 `a-z`、`0-9`、`_`、`-`、`.` 和 `/` 组成的 1 到 64 个字符，或以 `/` 开头或结尾，或描述超过 256 字节时返回 `bad_argument`；插件已注册该名称时返回 `conflict`；没有 `management_rpc` 时返回 `missing_capability`。 |

@@ -53,7 +53,7 @@ Ergebnis: [`layouts:PlayerInfo`](types.md#playerinfo). Ein Datensatz pro angemel
 
 ## server_broadcast
 
-Sendet eine Systemnachricht an alle angemeldeten Spieler oder nur an Spieler mit einer bestimmten Berechtigung. Die Verteilung erfolgt noch im selben Tick an der Tick-Barriere.
+Sendet eine Systemnachricht an alle angemeldeten Spieler oder nur an Spieler mit einer bestimmten Berechtigung. Die Verteilung erfolgt noch im selben Tick an der Tick-Barriere. Während `plugin_broadcast` lautet das Ergebnis `denied`, auch in Diensten, die ein Handler aufruft.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -185,3 +185,109 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Ergebnis: `str`. Der Name, wie `world`.
+
+## server_plugins
+
+Listet die aktivierten Plugins in Ladereihenfolge auf. Beim Laden erscheint eine neue Version erst, wenn sie übernimmt. Bei mehr als 1 MiB liefert der Aufruf `budget_exceeded`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `str`. Pro Zeile ein Paar `id version` ohne Build-Metadaten. Überspringe, was eine Zeile danach enthält, da spätere Versionen mehr ergänzen können. Leer, wenn kein Plugin aktiviert ist.
+
+## server_ticking_worlds
+
+Gibt an, ob dieser Aufruf läuft, während der Server mitten im Tick einer Welt ist, egal welcher. Auch ein eingefrorener Tick zählt. Verschachtelte Aufrufe sehen dieselbe Phase. `tick_start` und `tick_end` liegen beide außerhalb dieser Phase.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## server_pause_hold
+
+Legt fest, ob dieses Plugin die Pause bei leerem Server verhindert. Zulässig in `on_load`, in einem globalen Befehl oder einer globalen Aufgabe. Sonst lautet das Ergebnis `wrong_phase`, auch im Befehl eines `live`-Plugins, das stattdessen eine globale Aufgabe planen kann. Nur die letzte Anforderung eines erfolgreichen Aufrufs gilt. Ein unbekannter Befehl oder eine Fehlermeldung des Befehls ändert nichts. Bei Deaktivierung oder Austausch des Plugins entfällt die Anforderung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `ticks` | `u32` | Für wie viele Server-Ticks die Anforderung gilt, oder ein Wert aus `PauseHold`. Ersetzt den Rest der vorigen Anforderung dieses Plugins und lässt die anderer Plugins unberührt. |
+
+Gibt bei Erfolg 0 zurück.
+
+## server_paused
+
+Liest die letzte Entscheidung zur Pause bei leerem Server. Die Abfrage lässt den Countdown unverändert. Eine Anforderung wirkt bei der nächsten Entscheidung. `/tick freeze` ist davon unabhängig.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## network_servers
+
+Die Server des Netzwerks, zu dem dieser Server gehört, er selbst eingeschlossen, in der Reihenfolge aus `network.toml`. Leer für einen Server, der zu keinem Netzwerk gehört.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `bytes`. Eine unbenannte NBT-Liste von Compounds, eines je Server: die Strings `id` und `name` sowie die Bytes `entry` und `here`, die 1 sind für den Server, auf den neue Spieler kommen, und für diesen.
+
+## plugin_description
+
+Liest die Beschreibung eines aktiven Plugins und prüft seine Abhängigkeiten anhand der aktiven Versionen. Beim Neuladen bleibt die bisherige Beschreibung sichtbar, bis die neue Version übernimmt. Eine ungültige ID ergibt `bad_argument`. Bei einem fehlenden oder deaktivierten Plugin ergibt sich `not_found`. Die Beschreibung erlaubt bis zu 128 Abhängigkeiten und 512 Versionsvergleiche. Für den geprüften Text und das Ergebnis gelten je 64 KiB. Eine Überschreitung ergibt `budget_exceeded`. `server_plugins` bleibt verfügbar. Ein Plugin kann in `on_load` seine eigene neue Beschreibung noch nicht lesen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `plugin` | `str` | Die genaue ID des Plugins. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound. Zeichenketten `id`, `name`, `version`. Zwei Long-Werte `api_major`, `api_minor`. Optionale Zeichenkette `mc_version`. Flag als Byte `reloadable`. Liste von Compounds nach ID `dependencies` (`id`, `soft`, `state`). `state` (einer der Werte `absent`, `mismatch`, `matched`). Spätere Versionen können weitere Zustände ergänzen.
+
+## server_build
+
+Lies die Spiel-, Protokoll- und API-Version des laufenden Servers und die beim Kompilieren eingebetteten öffentlichen Versionsangaben. Bei lokalen Builds können diese Angaben fehlen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound. Zeichenketten `channel` und `game_version`, der Int `protocol`, Long-Werte `api_major` und `api_minor` und optionale Zeichenketten `tag`, `commit`, `commit_time` und `base_time`. `channel` ist `release`, `nightly`, `maintenance`, `custom` oder `dev`. Spätere Versionen können weitere ergänzen. `tag` ist ein Release-Tag wie `v1.1.0`, `commit` ein vollständiger Commit-Hash. Die Zeiten sind in UTC, etwa `2026-12-25T03:27:28Z`.
