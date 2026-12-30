@@ -161,7 +161,7 @@ Ofertas de aldeões e comerciantes ambulantes.
 
 | Operação | ID | Descrição | Entrada | Saída |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Gera um lote quando o comerciante precisa de novas ofertas. Em caso de falha, usa as ofertas vanilla. | O ID da operação seguido de um composto NBT sem campo de nome: `trader` e `profession` são textos e `level` é um inteiro. | Uma lista NBT sem campo de nome de ofertas salvas. Uma lista vazia omite o lote. |
+| `offers` | 0 | Gera um lote quando o comerciante precisa de novas ofertas. Em caso de falha, usa as ofertas vanilla. | O ID da operação seguido de um composto NBT sem campo de nome: `trader` e `profession` são textos e `level` é um inteiro. | Uma lista NBT sem campo de nome de ofertas salvas. Uma lista vazia omite o lote. O byte opcional `calcite:keep_special_price` com valor 1 mantém `specialPrice` quando o aldeão calcula o preço para um cliente. A demanda ainda conta. |
 
 ## auth
 

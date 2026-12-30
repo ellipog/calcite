@@ -372,3 +372,24 @@ int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t st
 | `stack` | `bytes` | Stabelen som NBT. |
 
 Resultat: `bytes`. En sammensatt NBT-verdi med lagret `contents`, listen `base_effects` og 32-bits heltallet `color`. Hver effekt har en `id`. Mangler `duration`, i ticks og med -1 for uten slutt, eller `amplifier`, er verdien 0. Mangler `ambient`, er den false, `show_particles` er true, og `show_icon` er lik `show_particles`. `amplifier` er en byte som leses uten fortegn, fra 0 til 255. Tom bytefølge når komponenten mangler eller stabelen er tom.
+
+## trade_price
+
+Beregner den første kostnaden etter samme regler som handelsmenyen. Endrer verken tilbudet, lageret eller spilleren. Gir `wrong_phase` under lasting eller før gjenstandsregistrene er klare og `bad_argument` ved ugyldig tilbud eller kunde.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `offer` | `bytes` | En navnløs NBT-liste fra en handelsleverandør med nøyaktig ett tilbud, opptil 1 MiB. |
+| `villager` | `bool` | Beregn spesialprisen for kunden til en landsbyboer på nytt. Med false brukes den lagrede verdien. |
+| `reputation` | `i32` | Omdømme hos denne landsbyboeren. Bruk 0 for lagret pris. |
+| `hero` | `i32` | Forsterker for Landsbyens helt fra 0 til 255 eller -1 uten effekt. Bruk -1 for lagret pris. |
+
+Resultat: `i32`. Antall gjenstander i den første kostnaden fra 1 til stabelgrensen.

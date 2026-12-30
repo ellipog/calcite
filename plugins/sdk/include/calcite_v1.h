@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 139u
-#define CALCITE_V1_ABI_VERSION 0x1008bu
-#define CALCITE_V1_FN_COUNT 515u
+#define CALCITE_V1_ABI_MINOR 140u
+#define CALCITE_V1_ABI_VERSION 0x1008cu
+#define CALCITE_V1_FN_COUNT 516u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2605,6 +2605,7 @@ typedef struct CalciteHostV1 {
     int32_t (*pause_dialog_set)(void* host, uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
     int32_t (*dialog_show)(void* host, uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
     int32_t (*event_mend_plan)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*trade_price)(void* host, uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5180,6 +5181,11 @@ CALCITE_V1_IMPORT("dialog_show") int32_t calcite_v1_dialog_show(uint64_t ctx, ui
  * outside this event. (ID 514)
  */
 CALCITE_V1_IMPORT("event_mend_plan") int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+/* Quotes the first cost using the same item and price rules as a trading menu. Changes no offer,
+ * stock or player. Returns `wrong_phase` during load or before the item registries are ready, and
+ * `bad_argument` for an invalid offer or customer. (ID 515)
+ */
+CALCITE_V1_IMPORT("trade_price") int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

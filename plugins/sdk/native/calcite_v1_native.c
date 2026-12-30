@@ -4160,4 +4160,12 @@ int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
     return t->event_mend_plan(t->host, ctx, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 515u || (size_t)t->struct_size < offsetof(CalciteHostV1, trade_price) + sizeof(t->trade_price) || t->trade_price == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->trade_price(t->host, ctx, offer_ptr, offer_len, villager, reputation, hero, out);
+}
+
 #endif
