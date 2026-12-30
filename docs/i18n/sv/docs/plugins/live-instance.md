@@ -493,6 +493,8 @@ Båda kräver `modded_clients`. Den går ut när anropet är slut. Om anropet ta
 | `live_portal_exit` | Vart en netherportal leder. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlan. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Kontrollera eller tillåt en användning av `/trigger`. Upplåsning skapar en poängpost med värdet 0 om den saknas. En befintlig post behåller värdet, visningsnamnet och talformatet. När kommandot lyckas låses posten igen. |
+| `live_objective`, `live_objective_edit` | Läs eller ändra ett mål på huvudresultattavlan. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Läs, ändra eller ta bort poängen för en post. |
 | `live_text_resolve` | Fyller i poängen, väljarna och NBT i en text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | En kartas plats och skala, och pluginens märken på den. |
 
@@ -516,6 +518,35 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 Alla spelare i samma värld som är mindre än 64 block bort, utom `player`, ser partiklarna från ett block som går sönder. Utelämna `silent` för att även spela upp ljudet. Utelämna `some(player)` för att inkludera alla i närheten. Skicka `BlockCue.brush_complete(state)` och `BlockCue.bone_meal()` på samma sätt. Båda har också ljud. Benmjölets partiklar beror på blocket som klienten har vid `pos`: det måste vara vatten eller ett block som benmjöl fungerar på. Paketet kan ange värden från -2048 till 2047 för `pos.y`.
+
+### Mål och poäng {#objectives-and-scores}
+
+Använd `calcite.live_scores` från `LiveCtx` i en native plugin med behörigheten `live` för att arbeta med huvudresultattavlan som sparas på servern. `LiveObjective.read` ger en ögonblicksbild. `score` läser en enda post och ger `none` om poängen saknas. Läs igen för att se ändringar. Det positiva serienumret `serial` gäller bara under den här serverkörningen. Om målet saknas får du `not_found`. Om det har ersatts av ett annat med samma namn får du `conflict`.
+
+Exemplet döljer talet på det skrivbara målet `points`. `some(0)` matchar ett befintligt nollvärde. `none` kräver att poängposten saknas och använder `value` för att skapa den. Om talet redan är dolt returnerar exemplet false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let objective = try LiveObjective.read(ctx, "points")
+    let score = try objective.score(ctx, holder)
+    var edit = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = score {
+        return try objective.edit_score(ctx, holder, some(current.value), edit)
+    }
+    edit.value = some(0)
+    return try objective.edit_score(ctx, holder, none, edit)
+}
+```
+
+`edit` tar en `ObjectiveEdit` och `edit_score` en `ScoreEdit`. Båda kontrollerar hela ändringen i förväg och returnerar true bara om något ändrades. Ändringarna gäller direkt och står kvar även om ett fel uppstår senare i samma återanrop. Utelämnade fält behåller sina värden. Varje ändring av ett mål eller en poängpost som följs skickar högst en uppdatering. `reset` tar bort en poängpost och returnerar false om den saknas. Bara värdet jämförs med `expected`. Ett annat värde eller ett försök att skriva eller ta bort ett skrivskyddat värde ger `conflict`. Du kan fortfarande ändra etikett och talformat för en befintlig poängpost. Nya poängposter är låsta från början. Visningsändringar påverkar inte låset för `/trigger`.
+
+De direkta anropen använder namnlösa NBT-sammansättningar. En saknad poängpost ger noll byte. `serial`, `value` och `expected` har typen `Int`. `criterion` är en sträng. `slots` listar visningsplatsernas namn i ID-ordning. `hearts`, `auto_update`, `read_only` och `locked` är `Byte`-flaggor med värdet 0 eller 1. `title` och `label` är textkomponenter i lagringsformatet. Fältet `type` i `format` kan vara `minecraft:blank`, `minecraft:fixed` med en komponent i `value` eller `minecraft:styled` med stilfält.
+
+Sätt `clear_label` eller `clear_format` till `Byte` 1 och utelämna motsvarande fält. Tomma ändringar, okända eller upprepade nycklar, motstridiga fält och felaktiga typer ger `bad_argument`. Namnen på mål och poster måste ha innehåll. Varje namn får omfatta högst 32 767 UTF-16-kodenheter och 65 535 byte i modifierad UTF-8. NBT-svar och ändringar över 256 KiB ger `budget_exceeded`.
 
 ### Märken på kartor {#marks-on-maps}
 

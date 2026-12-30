@@ -493,6 +493,8 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | `live_portal_exit` | Wskazuje, dokąd prowadzi portal do Netheru. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Obsługa celów tablicy wyników. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Sprawdź lub zezwól na jednorazowe użycie `/trigger`. Odblokowanie tworzy brakujący wynik o wartości 0. Istniejący wynik zachowuje wartość, wyświetlaną nazwę i format liczby. Po pomyślnym wykonaniu polecenia wynik znów jest zablokowany. |
+| `live_objective`, `live_objective_edit` | Odczytuje lub zmienia jeden cel na głównej tablicy wyników. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Odczytuje, zmienia lub usuwa wynik jednego wpisu. |
 | `live_text_resolve` | Wstawia do tekstu wyniki, wartości selektorów i dane NBT. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Dostęp do położenia i skali mapy oraz znaczników umieszczonych na niej przez wtyczkę. |
 
@@ -516,6 +518,35 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 Cząsteczki niszczonego bloku zobaczą wszyscy gracze w tym samym świecie oddaleni o mniej niż 64 bloki, z wyjątkiem `player`. Pomiń `silent`, aby odtworzyć również dźwięk. Pomiń `some(player)`, aby uwzględnić wszystkich w pobliżu. W ten sam sposób wyślesz `BlockCue.brush_complete(state)` i `BlockCue.bone_meal()`. Oba efekty mają też dźwięk. Cząsteczki mączki kostnej zależą od bloku, który klient ma w `pos`: musi to być woda albo blok, na który działa mączka kostna. Pakiet obsługuje wartości `pos.y` od -2048 do 2047.
+
+### Cele i wyniki {#objectives-and-scores}
+
+We wtyczce natywnej z uprawnieniem `live` użyj `calcite.live_scores` w kontekście `LiveCtx`, aby pracować z główną tablicą wyników zapisywaną na serwerze. `LiveObjective.read` zwraca migawkę. `score` odczytuje tylko jeden wpis i zwraca `none`, gdy wyniku nie ma. Aby zobaczyć zmiany, odczytaj dane ponownie. Dodatni numer seryjny `serial` obowiązuje tylko podczas bieżącego uruchomienia serwera. Brak celu powoduje błąd `not_found`, a zastąpienie go innym celem o tej samej nazwie powoduje błąd `conflict`.
+
+Ten przykład ukrywa liczbę dla celu `points`, w którym można zapisywać wyniki. `some(0)` pasuje do istniejącego zera. `none` wymaga, by wynik jeszcze nie istniał, i tworzy go z wartością `value`. Jeśli liczba jest już ukryta, przykład zwraca false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let objective = try LiveObjective.read(ctx, "points")
+    let score = try objective.score(ctx, holder)
+    var edit = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = score {
+        return try objective.edit_score(ctx, holder, some(current.value), edit)
+    }
+    edit.value = some(0)
+    return try objective.edit_score(ctx, holder, none, edit)
+}
+```
+
+`edit` przyjmuje `ObjectiveEdit`, a `edit_score` przyjmuje `ScoreEdit`. Obie metody najpierw sprawdzają całą zmianę i zwracają true tylko wtedy, gdy coś się zmieniło. Zmiany obowiązują od razu i pozostają w mocy po późniejszym błędzie w tym samym wywołaniu zwrotnym. Pominięte pola zachowują swoje wartości. Każda zmiana śledzonego celu lub wyniku wysyła najwyżej jedną aktualizację. `reset` usuwa jeden wynik i zwraca false, gdy go nie ma. Z `expected` porównywana jest tylko wartość. Niezgodność lub próba zapisu albo usunięcia wartości tylko do odczytu powoduje błąd `conflict`. Nadal można zmieniać etykietę i format liczby dla istniejącego wyniku. Nowe wyniki są początkowo zablokowane. Zmiany wyglądu zachowują stan blokady `/trigger`.
+
+Bezpośrednie wywołania używają bezimiennych znaczników złożonych NBT. Brak wyniku oznacza zero bajtów. Pola `serial`, `value` i `expected` mają typ `Int`. `criterion` jest napisem. `slots` zawiera nazwy miejsc wyświetlania w kolejności identyfikatorów. `hearts`, `auto_update`, `read_only` i `locked` to flagi typu `Byte` o wartości 0 lub 1. `title` i `label` są komponentami tekstowymi w formacie zapisu. Pole `type` w `format` przyjmuje `minecraft:blank`, `minecraft:fixed` z komponentem w `value` albo `minecraft:styled` z polami stylu.
+
+Ustaw `clear_label` lub `clear_format` na 1 typu `Byte` i pomiń odpowiadające mu pole. Puste zmiany, nieznane lub powtórzone klucze, sprzeczne pola i błędne typy powodują błąd `bad_argument`. Nazwy celu i wpisu muszą być niepuste. Każda może zajmować najwyżej 32 767 jednostek kodowych UTF-16 i 65 535 bajtów w zmodyfikowanym UTF-8. Odpowiedź lub zmiana NBT większa niż 256 KiB powoduje błąd `budget_exceeded`.
 
 ### Znaczniki na mapach {#marks-on-maps}
 

@@ -2874,3 +2874,103 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Resultat: `bytes`. En struktur med samma nycklar som `live_environment` ger.
+
+## live_objective
+
+Läser ett mål på huvudresultattavlan utan att lista några poäng. Om målet saknas returneras `not_found`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning med `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` och eventuellt `format`.
+
+## live_objective_edit
+
+Ändrar titel, visning, automatisk uppdatering eller talformat för ett mål. Returnerar true om något ändrades.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `serial` | `i32` | Serienumret som `live_objective` returnerade under den här serverkörningen. Om målet har ersatts returneras `conflict`. |
+| `changes` | `bytes` | En namnlös NBT-sammansättning med valfri kombination av `title`, `hearts`, `auto_update`, `format` och `clear_format`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_score
+
+Läser poängen för en post. En poängpost som saknas skapas inte.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.141 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `serial` | `i32` | Serienumret från `live_objective`. |
+| `holder` | `str` | Postens exakta namn. |
+
+Resultat: `bytes`. Noll byte om poängen saknas. Annars en namnlös NBT-sammansättning med `value`, `locked` och eventuellt `label` och `format`.
+
+## live_score_edit
+
+Ändrar poängen om värdet fortfarande stämmer. Returnerar true vid en ändring. Ett annat värde eller ett försök att skriva till ett skrivskyddat värde ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.141 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `serial` | `i32` | Serienumret från `live_objective`. |
+| `holder` | `str` | Postens exakta namn. |
+| `changes` | `bytes` | En namnlös NBT-sammansättning med det aktuella värdet i `expected` och valfri kombination av `value`, `label`, `clear_label`, `format` och `clear_format`. Utelämna `expected` och ange `value` för att skapa en poängpost som saknas. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_score_reset
+
+Tar bort en skrivbar poängpost om värdet fortfarande stämmer. Returnerar false om posten saknas och ger `conflict` om värdet är ett annat eller är skrivskyddat.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.141 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `serial` | `i32` | Serienumret från `live_objective`. |
+| `holder` | `str` | Postens exakta namn. |
+| `expected` | `i32` | Poängvärdet som måste stämma. Lås, etikett och talformat ingår inte i jämförelsen. |
+
+Returnerar 1 för ja och 0 för nej.

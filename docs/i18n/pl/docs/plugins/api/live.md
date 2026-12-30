@@ -2874,3 +2874,103 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Wynik: `bytes`. Złożony znacznik z tymi samymi kluczami, które daje `live_environment`.
+
+## live_objective
+
+Odczytuje jeden cel na głównej tablicy wyników bez wyliczania wyników. Brak celu powoduje błąd `not_found`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+
+Wynik: `bytes`. Bezimienny znacznik złożony NBT z polami `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` i opcjonalnym polem `format`.
+
+## live_objective_edit
+
+Zmienia tytuł, sposób wyświetlania, automatyczne aktualizacje lub format liczb dla jednego celu. Zwraca true, jeśli coś się zmieniło.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `serial` | `i32` | Numer seryjny zwrócony przez `live_objective` podczas bieżącego uruchomienia serwera. Zastąpienie celu powoduje błąd `conflict`. |
+| `changes` | `bytes` | Bezimienny znacznik złożony NBT z dowolną kombinacją pól `title`, `hearts`, `auto_update`, `format` i `clear_format`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_score
+
+Odczytuje wynik jednego wpisu. Brakujący wynik nie jest tworzony.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.141 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `serial` | `i32` | Numer seryjny z `live_objective`. |
+| `holder` | `str` | Dokładna nazwa wpisu. |
+
+Wynik: `bytes`. Zero bajtów, jeśli wynik nie istnieje. W przeciwnym razie bezimienny znacznik złożony NBT z polami `value`, `locked` oraz opcjonalnymi polami `label` i `format`.
+
+## live_score_edit
+
+Zmienia wynik, jeśli jego wartość nadal się zgadza. Zwraca true, jeśli coś się zmieniło. Inna wartość lub próba zapisu wartości tylko do odczytu powoduje błąd `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.141 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `serial` | `i32` | Numer seryjny z `live_objective`. |
+| `holder` | `str` | Dokładna nazwa wpisu. |
+| `changes` | `bytes` | Bezimienny znacznik złożony NBT z bieżącą wartością w `expected` i dowolną kombinacją pól `value`, `label`, `clear_label`, `format` i `clear_format`. Aby utworzyć brakujący wynik, pomiń `expected` i podaj `value`. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_score_reset
+
+Usuwa jeden wynik, który można zapisywać, jeśli jego wartość nadal się zgadza. Zwraca false, gdy wyniku nie ma. Inna wartość lub wartość tylko do odczytu powoduje błąd `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.141 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `serial` | `i32` | Numer seryjny z `live_objective`. |
+| `holder` | `str` | Dokładna nazwa wpisu. |
+| `expected` | `i32` | Wartość wyniku do sprawdzenia. Porównanie pomija blokadę, etykietę i format liczb. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

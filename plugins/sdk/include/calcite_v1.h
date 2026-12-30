@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 140u
-#define CALCITE_V1_ABI_VERSION 0x1008cu
-#define CALCITE_V1_FN_COUNT 516u
+#define CALCITE_V1_ABI_MINOR 141u
+#define CALCITE_V1_ABI_VERSION 0x1008du
+#define CALCITE_V1_FN_COUNT 521u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2606,6 +2606,11 @@ typedef struct CalciteHostV1 {
     int32_t (*dialog_show)(void* host, uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
     int32_t (*event_mend_plan)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
     int32_t (*trade_price)(void* host, uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+    int32_t (*live_objective)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_objective_edit)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_score)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_score_edit)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+    int32_t (*live_score_reset)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5186,6 +5191,24 @@ CALCITE_V1_IMPORT("event_mend_plan") int32_t calcite_v1_event_mend_plan(uint64_t
  * `bad_argument` for an invalid offer or customer. (ID 515)
  */
 CALCITE_V1_IMPORT("trade_price") int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+/* Read one objective on the main scoreboard, without listing any scores. A missing objective gives
+ * `not_found`. (ID 516)
+ */
+CALCITE_V1_IMPORT("live_objective") int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+/* Edit the title, rendering, automatic updates or number format of one objective. Returns true if
+ * it changed. (ID 517)
+ */
+CALCITE_V1_IMPORT("live_objective_edit") int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+/* Read one holder's score. A missing score stays missing. (ID 518) */
+CALCITE_V1_IMPORT("live_score") int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+/* Edit one score if its value still matches. Returns true for a change. A different value or
+ * writing a read-only value gives `conflict`. (ID 519)
+ */
+CALCITE_V1_IMPORT("live_score_edit") int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+/* Remove one writable score if its value still matches. Returns false for a missing score and
+ * gives `conflict` for a different or read-only value. (ID 520)
+ */
+CALCITE_V1_IMPORT("live_score_reset") int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

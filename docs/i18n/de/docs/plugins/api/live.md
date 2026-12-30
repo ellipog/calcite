@@ -2874,3 +2874,103 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Ergebnis: `bytes`. Ein Verbund mit denselben Schlüsseln wie bei `live_environment`.
+
+## live_objective
+
+Liest ein Ziel der Hauptanzeigetafel, ohne Punktestände aufzulisten. Fehlt das Ziel, gibt der Aufruf `not_found` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+
+Ergebnis: `bytes`. Ein namenloser NBT-Verbund mit `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` und optional `format`.
+
+## live_objective_edit
+
+Ändert Titel, Darstellung, automatische Aktualisierung oder Zahlenformat eines Ziels. Gibt bei einer Änderung true zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `serial` | `i32` | Die seit dem letzten Serverstart von `live_objective` zurückgegebene Seriennummer. Wurde das Ziel ersetzt, ergibt der Aufruf `conflict`. |
+| `changes` | `bytes` | Ein namenloser NBT-Verbund mit einer beliebigen Kombination aus `title`, `hearts`, `auto_update`, `format` und `clear_format`. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_score
+
+Liest den Punktestand eines Eintrags. Ein fehlender Punktestand wird dabei nicht angelegt.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.141 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `serial` | `i32` | Die Seriennummer aus `live_objective`. |
+| `holder` | `str` | Der genaue Name des Eintrags. |
+
+Ergebnis: `bytes`. Bei fehlendem Punktestand null Byte. Sonst ein namenloser NBT-Verbund mit `value`, `locked` und den optionalen Feldern `label` und `format`.
+
+## live_score_edit
+
+Ändert einen Punktestand, wenn der Wert noch übereinstimmt. Gibt bei einer Änderung true zurück. Ein abweichender Wert oder ein Schreibversuch auf einen schreibgeschützten Wert ergibt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.141 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `serial` | `i32` | Die Seriennummer aus `live_objective`. |
+| `holder` | `str` | Der genaue Name des Eintrags. |
+| `changes` | `bytes` | Ein namenloser NBT-Verbund mit dem aktuellen Wert in `expected` und einer beliebigen Kombination aus `value`, `label`, `clear_label`, `format` und `clear_format`. Um einen fehlenden Punktestand anzulegen, lass `expected` weg und gib `value` an. |
+
+Gibt 1 für ja und 0 für nein zurück.
+
+## live_score_reset
+
+Entfernt einen beschreibbaren Punktestand, wenn der Wert noch übereinstimmt. Gibt bei fehlendem Punktestand false zurück. Ein abweichender oder schreibgeschützter Wert ergibt `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.141 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `objective` | `str` | Der Name des Ziels. |
+| `serial` | `i32` | Die Seriennummer aus `live_objective`. |
+| `holder` | `str` | Der genaue Name des Eintrags. |
+| `expected` | `i32` | Der abzugleichende Punktestand. Sperre, Beschriftung und Zahlenformat bleiben beim Vergleich außer Betracht. |
+
+Gibt 1 für ja und 0 für nein zurück.

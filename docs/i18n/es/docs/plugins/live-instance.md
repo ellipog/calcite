@@ -493,6 +493,8 @@ Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la ll
 | `live_portal_exit` | Adónde lleva un portal del Nether. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Objetivos del marcador. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Consulta o permite un uso de `/trigger`. Desbloquear crea la puntuación a cero si falta. Si ya existe, conserva su valor, nombre visible y formato numérico. Al ejecutar el comando con éxito, vuelve a bloquearse. |
+| `live_objective`, `live_objective_edit` | Lee o edita un objetivo del marcador principal. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Lee, edita o elimina la puntuación de una entrada. |
 | `live_text_resolve` | Rellena las puntuaciones, los selectores y el NBT de un texto. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | El lugar y la escala de un mapa, y las marcas del plugin en él. |
 
@@ -516,6 +518,35 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 Los jugadores del mismo mundo a menos de 64 bloques de distancia ven las partículas de rotura, salvo `player`. Omite `silent` para incluir el sonido. Omite `some(player)` para incluir a todos los jugadores cercanos. Envía `BlockCue.brush_complete(state)` y `BlockCue.bone_meal()` de la misma forma. Ambos incluyen también un sonido. Las partículas del polvo de hueso dependen del bloque que el cliente tiene en `pos`: debe ser agua o un bloque en el que funcione el polvo de hueso. El paquete admite valores de `pos.y` de -2048 a 2047.
+
+### Objetivos y puntuaciones {#objectives-and-scores}
+
+Usa `calcite.live_scores` desde un `LiveCtx` nativo con la capacidad `live` para acceder al marcador principal persistente. `LiveObjective.read` devuelve una instantánea. `score` lee una sola entrada y devuelve `none` si falta la puntuación. Vuelve a leerla para ver los cambios. El número positivo `serial` solo es válido durante la ejecución actual del servidor. Si falta el objetivo, se obtiene `not_found`. Si se sustituyó por otro con el mismo nombre, se obtiene `conflict`.
+
+Este ejemplo oculta el número en el objetivo modificable `points`. `some(0)` coincide con un cero existente. `none` exige que falte la puntuación y usa `value` para crearla. Si el número ya está en blanco, el ejemplo devuelve false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let objective = try LiveObjective.read(ctx, "points")
+    let score = try objective.score(ctx, holder)
+    var edit = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = score {
+        return try objective.edit_score(ctx, holder, some(current.value), edit)
+    }
+    edit.value = some(0)
+    return try objective.edit_score(ctx, holder, none, edit)
+}
+```
+
+`edit` recibe un `ObjectiveEdit` y `edit_score` un `ScoreEdit`. Ambos validan la edición completa antes de aplicarla y solo devuelven true si hubo cambios. Los cambios son inmediatos y se conservan aunque falle una operación posterior de la misma función de respuesta. Los campos omitidos conservan su valor. Cada edición de un objetivo o puntuación en seguimiento envía a lo sumo una actualización. `reset` elimina una puntuación y devuelve false si falta. Solo se compara el valor con `expected`. Si difiere o se intenta escribir o eliminar un valor de solo lectura, se obtiene `conflict`. Aún puedes editar la etiqueta y el formato numérico de una puntuación existente. Las puntuaciones nuevas nacen bloqueadas. Los cambios de presentación conservan el bloqueo de `/trigger`.
+
+Las llamadas directas usan compuestos NBT sin nombre. Si falta la puntuación, se reciben cero bytes. `serial`, `value` y `expected` son campos `Int`. `criterion` es una cadena. `slots` enumera los nombres de las posiciones de visualización por ID. `hearts`, `auto_update`, `read_only` y `locked` son indicadores `Byte` de valor 0 o 1. `title` y `label` son componentes de texto en su formato guardado. El campo `type` de `format` admite `minecraft:blank`, `minecraft:fixed` con un componente en `value` o `minecraft:styled` con campos de estilo.
+
+Asigna el valor `Byte` 1 a `clear_label` o `clear_format` y omite el campo correspondiente. Las ediciones vacías, las claves desconocidas o repetidas, los campos contradictorios y los tipos incorrectos dan `bad_argument`. Los nombres del objetivo y de la entrada deben tener contenido y respetar ambos límites por nombre, 32.767 unidades UTF-16 y 65.535 bytes en UTF-8 modificado. Una respuesta o edición NBT de más de 256 KiB da `budget_exceeded`.
 
 ### Marcas en los mapas {#marks-on-maps}
 

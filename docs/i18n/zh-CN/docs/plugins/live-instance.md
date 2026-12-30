@@ -493,6 +493,8 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_portal_exit` | 下界传送门通向哪里。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
 | `live_score_triggerable`、`live_score_set_triggerable` | 检查或授予一次使用 `/trigger` 的权限。解锁时，如果分数不存在，就会创建一条值为 0 的记录。已有分数的值、显示名称和数字格式保持不变。命令执行成功后会再次锁定。 |
+| `live_objective`、`live_objective_edit` | 读取或修改主记分板上的一个目标。 |
+| `live_score`、`live_score_edit`、`live_score_reset` | 读取、修改或移除一个条目的分数。 |
 | `live_text_resolve` | 填入文本中的分数、选择器和 NBT。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地图的位置和比例，以及插件在上面的标记。 |
 
@@ -516,6 +518,35 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 同一世界内距离小于 64 格的玩家都能看到方块破坏粒子，`player` 除外。省略 `silent` 可同时播放声音。省略 `some(player)` 可让附近所有玩家看到效果。`BlockCue.brush_complete(state)` 和 `BlockCue.bone_meal()` 的发送方式相同。两者也会播放声音。骨粉的粒子取决于客户端在 `pos` 处的方块：必须是水或可以使用骨粉的方块。数据包中 `pos.y` 的取值范围是 -2048 到 2047。
+
+### 目标和分数 {#objectives-and-scores}
+
+在已获得 `live` 能力的原生 `LiveCtx` 中，用 `calcite.live_scores` 访问持久保存的主记分板。`LiveObjective.read` 返回快照。`score` 只读取一个条目，没有分数时返回 `none`。修改后请重新读取。正整数 `serial` 只在本次服务器运行期间有效。找不到目标时返回 `not_found`，目标被同名目标替换时返回 `conflict`。
+
+下面的示例隐藏可写目标 `points` 上的分数数字。`some(0)` 匹配已有的零分。`none` 要求分数尚不存在，并用 `value` 创建分数。如果数字已留空，示例返回 false。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let objective = try LiveObjective.read(ctx, "points")
+    let score = try objective.score(ctx, holder)
+    var edit = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = score {
+        return try objective.edit_score(ctx, holder, some(current.value), edit)
+    }
+    edit.value = some(0)
+    return try objective.edit_score(ctx, holder, none, edit)
+}
+```
+
+`edit` 接受 `ObjectiveEdit`，`edit_score` 接受 `ScoreEdit`。两者都先验证所有修改，仅在发生变化时返回 true。修改立即生效，即使同一次回调稍后出错也会保留。省略的字段保留原值。每次修改正在跟踪的目标或分数最多发送一次更新。`reset` 移除一个分数，分数不存在时返回 false。`expected` 只与分数值比较。值不符、写入只读值或移除只读分数时返回 `conflict`。已有分数的标签和数字格式仍可编辑。新分数初始为锁定状态。修改显示方式不会改变 `/trigger` 的锁定状态。
+
+底层调用使用未命名的 NBT 复合标签。分数不存在时返回零字节。`serial`、`value` 和 `expected` 的类型为 `Int`。`criterion` 是字符串。`slots` 按 ID 顺序列出显示槽名称。`hearts`、`auto_update`、`read_only` 和 `locked` 是值为 0 或 1 的 `Byte` 标志。`title` 和 `label` 使用存档中的文本组件格式。`format` 的 `type` 可为 `minecraft:blank`、在 `value` 中带有组件的 `minecraft:fixed`，或带有样式字段的 `minecraft:styled`。
+
+将 `clear_label` 或 `clear_format` 设为 `Byte` 1，并省略对应的设置字段。修改内容为空、键未知或重复、字段冲突或类型错误时返回 `bad_argument`。目标和条目名称均不能为空，每个名称最多包含 32,767 个 UTF-16 码元，且以修改版 UTF-8 编码时不得超过 65,535 字节。单次 NBT 回复或修改超过 256 KiB 时返回 `budget_exceeded`。
 
 ### 地图上的标记 {#marks-on-maps}
 

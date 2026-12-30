@@ -2874,3 +2874,103 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Result: `bytes`. A compound with the keys `live_environment` gives.
+
+## live_objective
+
+Read one objective on the main scoreboard, without listing any scores. A missing objective gives `not_found`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+
+Result: `bytes`. An unnamed NBT compound with `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` and optional `format`.
+
+## live_objective_edit
+
+Edit the title, rendering, automatic updates or number format of one objective. Returns true if it changed.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.141 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `serial` | `i32` | The serial returned by `live_objective` in this server run. A replacement gives `conflict`. |
+| `changes` | `bytes` | An unnamed NBT compound with any of `title`, `hearts`, `auto_update`, `format` and `clear_format`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_score
+
+Read one holder's score. A missing score stays missing.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.141 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `serial` | `i32` | The serial from `live_objective`. |
+| `holder` | `str` | The exact holder name. |
+
+Result: `bytes`. No bytes for a missing score. Otherwise an unnamed NBT compound with `value`, `locked` and optional `label` and `format`.
+
+## live_score_edit
+
+Edit one score if its value still matches. Returns true for a change. A different value or writing a read-only value gives `conflict`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.141 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `serial` | `i32` | The serial from `live_objective`. |
+| `holder` | `str` | The exact holder name. |
+| `changes` | `bytes` | An unnamed NBT compound with the current `expected` value and any of `value`, `label`, `clear_label`, `format` and `clear_format`. Omit `expected` to create a missing score with `value`. |
+
+Returns 1 for yes and 0 for no.
+
+## live_score_reset
+
+Remove one writable score if its value still matches. Returns false for a missing score and gives `conflict` for a different or read-only value.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.141 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `objective` | `str` | The objective's name. |
+| `serial` | `i32` | The serial from `live_objective`. |
+| `holder` | `str` | The exact holder name. |
+| `expected` | `i32` | The score to match. The lock, label and number format are not compared. |
+
+Returns 1 for yes and 0 for no.
