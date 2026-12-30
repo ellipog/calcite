@@ -5,7 +5,7 @@ description: Przetestuj wtyczkę na prawdziwym serwerze z graczami albo na samym
 
 # Testowanie wtyczki
 
-`plugins/test` w repozytorium Calcite to pakiet do pisania testów, a `plugins/template` to mała wtyczka, która z niego korzysta. Jedno polecenie kompiluje wtyczkę w wersji natywnej i WASM. Potem każdy test działa na osobnym serwerze z własnym światem i graczami.
+`plugins/test` w repozytorium Calcite to pakiet do pisania testów, a `plugins/samples/template` to mała wtyczka, która z niego korzysta. Jedno polecenie kompiluje wtyczkę w wersji natywnej i WASM. Potem każdy test działa na osobnym serwerze z własnym światem i graczami.
 
 ## Testowanie na prawdziwym serwerze {#test-on-a-real-server}
 
@@ -18,7 +18,7 @@ Potrzebujesz:
 Uruchom testy szablonu:
 
 ```sh
-cd plugins/template
+cd plugins/samples/template
 calx tests/welcome.calx --server /path/to/calcite --accept-eula
 ```
 
@@ -35,7 +35,7 @@ Jeśli któryś test się nie powiedzie, polecenie kończy się ze statusem 1, w
 
 ### Pisanie testu {#write-a-test}
 
-Skopiuj `plugins/template`, aby zacząć własną wtyczkę. W pliku `calx.toml` ustaw `calcite` na `plugins/sdk` w lokalnej kopii repozytorium, a w `tests/calx.toml` ustaw `calcite_test` na `plugins/test`.
+Skopiuj `plugins/samples/template`, aby zacząć własną wtyczkę. W pliku `calx.toml` ustaw `calcite` na `plugins/sdk` w lokalnej kopii repozytorium, a w `tests/calx.toml` ustaw `calcite_test` na `plugins/test`.
 
 Test to funkcja, która dostaje `Game`:
 

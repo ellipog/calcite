@@ -5,7 +5,7 @@ description: プレイヤーのいる実際のサーバー、またはホスト�
 
 # プラグインのテスト
 
-Calcite リポジトリの `plugins/test` はテスト用のパッケージで、`plugins/template` はそれを使う小さなプラグインです。1 つのコマンドでプラグインをネイティブ版と WASM 版の両方にビルドし、テストごとに専用のサーバーとワールドを用意して、プレイヤーを参加させて実行します。
+Calcite リポジトリの `plugins/test` はテスト用のパッケージで、`plugins/samples/template` はそれを使う小さなプラグインです。1 つのコマンドでプラグインをネイティブ版と WASM 版の両方にビルドし、テストごとに専用のサーバーとワールドを用意して、プレイヤーを参加させて実行します。
 
 ## 実際のサーバーでテストする {#test-on-a-real-server}
 
@@ -18,7 +18,7 @@ Calcite リポジトリの `plugins/test` はテスト用のパッケージで�
 テンプレートのテストを実行します。
 
 ```sh
-cd plugins/template
+cd plugins/samples/template
 calx tests/welcome.calx --server /path/to/calcite --accept-eula
 ```
 
@@ -35,7 +35,7 @@ calx tests/welcome.calx --server /path/to/calcite --accept-eula
 
 ### テストを書く {#write-a-test}
 
-自分のプラグインを始めるには `plugins/template` をコピーします。`calx.toml` の `calcite` はチェックアウトの `plugins/sdk` を、`tests/calx.toml` の `calcite_test` は `plugins/test` を指すようにします。
+自分のプラグインを始めるには `plugins/samples/template` をコピーします。`calx.toml` の `calcite` はチェックアウトの `plugins/sdk` を、`tests/calx.toml` の `calcite_test` は `plugins/test` を指すようにします。
 
 テストは `Game` を受け取る関数です。
 

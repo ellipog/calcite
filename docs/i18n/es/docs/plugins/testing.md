@@ -5,7 +5,7 @@ description: Prueba un plugin en un servidor real con jugadores, o solo con el h
 
 # Probar un plugin
 
-`plugins/test`, en el repositorio de Calcite, es un paquete para pruebas, y `plugins/template` es un plugin pequeño que lo usa. Un solo comando compila el plugin en versión nativa y WASM. Después, cada prueba se ejecuta en un servidor propio, con su propio mundo y con jugadores.
+`plugins/test`, en el repositorio de Calcite, es un paquete para pruebas, y `plugins/samples/template` es un plugin pequeño que lo usa. Un solo comando compila el plugin en versión nativa y WASM. Después, cada prueba se ejecuta en un servidor propio, con su propio mundo y con jugadores.
 
 ## Probar en un servidor real {#test-on-a-real-server}
 
@@ -18,7 +18,7 @@ Necesitas:
 Ejecuta las pruebas de la plantilla:
 
 ```sh
-cd plugins/template
+cd plugins/samples/template
 calx tests/welcome.calx --server /path/to/calcite --accept-eula
 ```
 
@@ -35,7 +35,7 @@ El comando termina con estado 1 si falla una prueba, así que sirve tal cual en 
 
 ### Escribir una prueba {#write-a-test}
 
-Copia `plugins/template` para empezar tu propio plugin. En `calx.toml`, haz que `calcite` apunte a `plugins/sdk` en tu copia del repositorio, y en `tests/calx.toml`, que `calcite_test` apunte a `plugins/test`.
+Copia `plugins/samples/template` para empezar tu propio plugin. En `calx.toml`, haz que `calcite` apunte a `plugins/sdk` en tu copia del repositorio, y en `tests/calx.toml`, que `calcite_test` apunte a `plugins/test`.
 
 Una prueba es una función que recibe un `Game`:
 

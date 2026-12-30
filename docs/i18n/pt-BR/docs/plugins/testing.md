@@ -5,7 +5,7 @@ description: Teste um plugin em um servidor de verdade com jogadores, ou só no 
 
 # Testar um plugin
 
-`plugins/test`, no repositório do Calcite, é um pacote para testes, e `plugins/template` é um plugin pequeno que o usa. Um único comando compila o plugin nas versões nativa e WASM. Depois, cada teste roda em um servidor próprio, com seu próprio mundo e com jogadores.
+`plugins/test`, no repositório do Calcite, é um pacote para testes, e `plugins/samples/template` é um plugin pequeno que o usa. Um único comando compila o plugin nas versões nativa e WASM. Depois, cada teste roda em um servidor próprio, com seu próprio mundo e com jogadores.
 
 ## Testar em um servidor de verdade {#test-on-a-real-server}
 
@@ -18,7 +18,7 @@ Você precisa de:
 Rode os testes do modelo:
 
 ```sh
-cd plugins/template
+cd plugins/samples/template
 calx tests/welcome.calx --server /path/to/calcite --accept-eula
 ```
 
@@ -35,7 +35,7 @@ O comando termina com status 1 se um teste falhar, então funciona em CI do jeit
 
 ### Escrever um teste {#write-a-test}
 
-Copie `plugins/template` para começar seu próprio plugin. Em `calx.toml`, aponte `calcite` para `plugins/sdk` na sua cópia do repositório e, em `tests/calx.toml`, aponte `calcite_test` para `plugins/test`.
+Copie `plugins/samples/template` para começar seu próprio plugin. Em `calx.toml`, aponte `calcite` para `plugins/sdk` na sua cópia do repositório e, em `tests/calx.toml`, aponte `calcite_test` para `plugins/test`.
 
 Um teste é uma função que recebe um `Game`:
 

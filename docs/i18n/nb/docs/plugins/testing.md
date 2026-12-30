@@ -5,7 +5,7 @@ description: Test en plugin på en ekte server med spillere, eller bare hosten, 
 
 # Test en plugin
 
-`plugins/test` i Calcite-repoet er en pakke for tester, og `plugins/template` er en liten plugin som bruker den. Én kommando bygger pluginen som native og WASM. Deretter kjøres hver test på en egen server med en egen verden og spillere på.
+`plugins/test` i Calcite-repoet er en pakke for tester, og `plugins/samples/template` er en liten plugin som bruker den. Én kommando bygger pluginen som native og WASM. Deretter kjøres hver test på en egen server med en egen verden og spillere på.
 
 ## Test på en ekte server {#test-on-a-real-server}
 
@@ -18,7 +18,7 @@ Du trenger:
 Kjør testene til malen:
 
 ```sh
-cd plugins/template
+cd plugins/samples/template
 calx tests/welcome.calx --server /path/to/calcite --accept-eula
 ```
 
@@ -35,7 +35,7 @@ Kommandoen avslutter med status 1 hvis en test feiler, så den kan brukes direkt
 
 ### Skriv en test {#write-a-test}
 
-Kopier `plugins/template` for å begynne på din egen plugin. La `calcite` i `calx.toml` peke på `plugins/sdk` i den utsjekkede kopien, og la `calcite_test` i `tests/calx.toml` peke på `plugins/test`.
+Kopier `plugins/samples/template` for å begynne på din egen plugin. La `calcite` i `calx.toml` peke på `plugins/sdk` i den utsjekkede kopien, og la `calcite_test` i `tests/calx.toml` peke på `plugins/test`.
 
 En test er en funksjon som får et `Game`:
 

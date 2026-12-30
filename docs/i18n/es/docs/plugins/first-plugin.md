@@ -105,4 +105,4 @@ hello: Hello from Calx!
 Loaded hello 0.1.0
 ```
 
-Para probar un plugin en un servidor real, parte de `plugins/template` y sigue [Probar un plugin](testing.md).
+Para probar un plugin en un servidor real, parte de `plugins/samples/template` y sigue [Probar un plugin](testing.md).

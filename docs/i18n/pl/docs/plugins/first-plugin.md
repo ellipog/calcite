@@ -105,4 +105,4 @@ hello: Hello from Calx!
 Loaded hello 0.1.0
 ```
 
-Aby przetestować wtyczkę na prawdziwym serwerze, zacznij od `plugins/template` i poradnika [Testowanie wtyczki](testing.md).
+Aby przetestować wtyczkę na prawdziwym serwerze, zacznij od `plugins/samples/template` i poradnika [Testowanie wtyczki](testing.md).

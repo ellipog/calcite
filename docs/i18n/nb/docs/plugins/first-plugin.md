@@ -105,4 +105,4 @@ hello: Hello from Calx!
 Loaded hello 0.1.0
 ```
 
-Vil du teste en plugin på en ekte server, kan du begynne med `plugins/template` og følge [Test en plugin](testing.md).
+Vil du teste en plugin på en ekte server, kan du begynne med `plugins/samples/template` og følge [Test en plugin](testing.md).

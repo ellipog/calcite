@@ -5,7 +5,7 @@ description: 在有玩家的真实服务器上，或仅用宿主，在两种运�
 
 # 测试插件
 
-Calcite 仓库中的 `plugins/test` 是用于测试的包，`plugins/template` 是使用它的小插件。一条命令就能构建插件的原生版和 WASM 版，然后为每个测试启动单独的服务器和世界，并让玩家加入。
+Calcite 仓库中的 `plugins/test` 是用于测试的包，`plugins/samples/template` 是使用它的小插件。一条命令就能构建插件的原生版和 WASM 版，然后为每个测试启动单独的服务器和世界，并让玩家加入。
 
 ## 在真实服务器上测试 {#test-on-a-real-server}
 
@@ -18,7 +18,7 @@ Calcite 仓库中的 `plugins/test` 是用于测试的包，`plugins/template` �
 运行模板的测试：
 
 ```sh
-cd plugins/template
+cd plugins/samples/template
 calx tests/welcome.calx --server /path/to/calcite --accept-eula
 ```
 
@@ -35,7 +35,7 @@ calx tests/welcome.calx --server /path/to/calcite --accept-eula
 
 ### 编写测试 {#write-a-test}
 
-复制 `plugins/template` 来开始编写自己的插件。在 `calx.toml` 中让 `calcite` 指向本地副本的 `plugins/sdk`，在 `tests/calx.toml` 中让 `calcite_test` 指向 `plugins/test`。
+复制 `plugins/samples/template` 来开始编写自己的插件。在 `calx.toml` 中让 `calcite` 指向本地副本的 `plugins/sdk`，在 `tests/calx.toml` 中让 `calcite_test` 指向 `plugins/test`。
 
 测试是一个接收 `Game` 的函数：
 
