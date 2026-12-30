@@ -2874,3 +2874,85 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Result: `bytes`. A compound with the keys `live_environment` gives.
+
+## live_entity_sounds
+
+Read the sounds even for a silent entity. This plays nothing, changes no state and draws no random numbers. `ambient` follows the current state and gives the usual call when the choice would be random.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A live entity. |
+| `damage` | `str` | A damage type for the player’s hurt sound and the wolf’s armor check. An unknown type gives `not_found`. |
+
+Result: `bytes`. An NBT compound. Required fields are `source` (Int, a `SoundSource` value), `step_from_block` (Byte, 0 or 1) and the sound IDs `swim`, `splash`, `fast_splash` (String). The optional String IDs are `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Unavailable or disabled sounds are omitted. Without `step`, 1 means the block underfoot supplies the sound and 0 means no usual footstep. Only mobs have `volume` (Float) and `ambient_interval` (Int, ticks). A mannequin has neither. Ignore unknown keys added later.
+
+## live_clip_hits
+
+Visit cells in `live_clip` order with the original endpoints, up to 4,096 blocks per axis. If the line hits both a block and a fluid in one cell, return both, nearer first. An exact tie puts the block first.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Where it starts. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Where it ends. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Which shape of each block counts. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Which fluids count. |
+
+Result: [`layouts:LiveRayHit`](types.md#liverayhit). One `LiveRayHit` per contact. With fluids disabled, only block hits remain. A miss or a zero-length line gives an empty list.
+
+## live_entity_weapon
+
+Reads the current attack stack at the time of the live call, including earlier live changes. Returns `conflict` if another worker owns the entity.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | An entity in any loaded world. |
+
+Result: `bytes`. The same compound and size limit as `entity_weapon`. Read it with `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Change a statistic immediately without awarding points or resetting an objective. Checks the count including pending changes. Returns `conflict` for a different count or an ambiguous key, `not_found` for an unknown statistic and `bad_argument` for an invalid change or a result outside 0 through 2147483647.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `kind` | `str` | The statistic's type, `minecraft:custom` or `minecraft:used` for example. |
+| `name` | `str` | What it counts. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | The change to apply. |
+| `amount` | `i32` | The new count or the amount to add or subtract. |
+| `expected` | `i32` | The count to match, or -1 to skip the comparison. |
+
+Returns the count. The resulting count.

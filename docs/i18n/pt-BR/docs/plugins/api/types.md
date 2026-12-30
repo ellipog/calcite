@@ -1174,6 +1174,39 @@ Os dois valores especiais de `ticks` em `server_pause_hold`.
 | `release` | 0 | Retira o pedido deste plugin. |
 | `until_released` | 4294967295 | Vale até o plugin retirar o pedido. |
 
+### NetPayloadKind
+
+Origem da chamada de rede. Versões futuras podem incluir mais casos, mas uma entrada que já tem um deles o mantém.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `task_start` | 1 | Uma tarefa de configuração começa. A entrada lista os canais anunciados pelo cliente, separados por bytes NUL. |
+| `task_reply` | 2 | Uma tarefa de configuração recebe o canal como uma string do protocolo seguida pelos dados. |
+| `login_declined` | 3 | O cliente recusou uma consulta de login. A entrada está vazia. |
+| `login_reply` | 4 | O cliente respondeu a uma consulta de login. A resposta pode estar vazia. |
+| `config_payload` | 5 | Um canal recebeu dados na configuração fora da tarefa em andamento do seu proprietário. |
+| `play_payload` | 6 | Um canal recebeu dados durante o jogo. |
+
+### SoundFlag
+
+Do que `flags` de `SoundOptions` é feito. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `seed` | 1 | Usa `seed`, inclusive zero. |
+| `inline` | 2 | Envia a definição completa, mesmo que o cliente conheça o som por um ID. |
+| `range` | 4 | Usa `range`. Exige `inline`. |
+
+### StatisticEdit
+
+Alteração direta de uma estatística do jogador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `set` | 1 | Substitui a contagem por um valor não negativo. |
+| `increase` | 2 | Soma um valor positivo. |
+| `decrease` | 3 | Subtrai um valor positivo. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.
@@ -1994,3 +2027,51 @@ Participação de um invasor nas invasões do mundo dele. 32 bytes, com alinhame
 | `leader` | `u32` | 20 | 1 se liderar esta onda. Um líder de patrulha nem sempre lidera uma onda. |
 | `active` | `u32` | 24 | 1 se a invasão estiver em andamento. Continua 1 por um tempo depois que ela termina e é 0 enquanto o centro da invasão não está carregado. |
 | `can_join` | `u32` | 28 | 1 se a criatura permitir o recrutamento. A vida, o tempo de inatividade e a posição também contam. |
+
+### BlockConditions
+
+Estado, bioma e clima de um bloco carregado. 24 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Identificador da entrada no registro do bioma determinado para este bloco exato. |
+| `temperature` | `f32` | 8 | Temperatura após aplicar o modificador do bioma e o ajuste de altura em relação ao nível do mar deste mundo. |
+| `downfall` | `f32` | 12 | Índice de precipitação do mesmo bioma, independentemente do tempo atual. |
+| `state` | `u32` | 16 | ID do estado do bloco em tempo de execução. |
+| `suffocating` | `u32` | 20 | 1 se o bloco causa sufocamento aqui, 0 caso contrário. Uma caixa de shulker precisa estar com a tampa fechada. |
+
+### LiveRayHit
+
+Um contato do segmento com um bloco ou fluido. 48 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Coordenada X do contato. |
+| `y` | `f64` | 8 | Coordenada Y do contato. |
+| `z` | `f64` | 16 | Coordenada Z do contato. |
+| `block_x` | `i32` | 24 | Coordenada X da célula. |
+| `block_y` | `i32` | 28 | Coordenada Y da célula. |
+| `block_z` | `i32` | 32 | Coordenada Z da célula. |
+| `side` | `u32` | 36 | O lado que encontrou (0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste). |
+| `fluid` | `u32` | 40 | 1 para um fluido, 0 para um bloco. |
+| `inside` | `u32` | 44 | 1 se o ponto a um milésimo do percurso original estiver dentro da forma, ou 0 caso contrário. Com 1, esse ponto é o contato retornado. |
+
+### WorldVoid
+
+Dano do vazio a seres vivos em um mundo carregado. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Altura relativa ao limite inferior de construção. Valores negativos colocam o limiar de dano abaixo desse limite. O valor padrão é -64. Só há dano abaixo do limiar. |
+| `amount` | `f32` | 8 | Dano por golpe antes das regras normais. Zero evita o golpe. |
+| `enabled` | `u32` | 12 | 1 com a regra ativa, 0 com ela desativada. |
+
+### SoundOptions
+
+Opções de variante, codificação e alcance do som. Deixe os campos não utilizados em zero. 16 bytes, com alinhamento de 8.
+
+| Campo | Tipo | Deslocamento | Significado |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Com o bit 1, use esta semente, inclusive zero, sem consumir a sequência aleatória do mundo. |
+| `range` | `f32` | 8 | Com o bit 4, raio finito e não negativo em blocos. Requer o bit 2. |
+| `flags` | `u32` | 12 | Bits de `SoundFlag`: 1 para a semente, 2 para enviar a definição completa mesmo com um ID conhecido e 4 para um alcance fixo. Os demais bits são inválidos. |

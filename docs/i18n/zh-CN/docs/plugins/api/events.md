@@ -1870,3 +1870,66 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `world` | [`handle:world`](README.md#handles) | 否 | 所在世界。 |
 | `pos` | `block_pos` | 否 | 生物接触的方块。 |
 | `state` | `u32` | 否 | 接触时方块状态的运行时 ID。 |
+
+## structure_placed
+
+`/place structure` 命令在所有区块中成功完成放置后，在指定位置所属的区域触发一次。不包括自然生成和其他放置命令。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 否 | 执行命令的世界。 |
+| `structure` | `str` | 否 | 带命名空间的结构 ID。 |
+| `pos` | `block_pos` | 否 | 指定的方块位置。 |
+| `min` | `block_pos` | 否 | 放置后所有部件的最小坐标，包含边界。 |
+| `max` | `block_pos` | 否 | 放置后所有部件的最大坐标，包含边界。 |
+| `piece_count` | `i32` | 否 | 最终结构起点中的部件数。 |
+
+## plugin_broadcast
+
+插件的系统消息即将在屏障处发送。需要 `broadcast_filter`。取消后，玩家和控制台都不会收到消息。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | 是 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | 否 | 发送公告的插件 ID。插件也会收到自己发送的公告。 |
+| `message` | `text` | 是 | 要发送的文本组件。 |
+| `permission` | `str` | 否 | 原始权限节点，空字符串表示所有人。 |
+| `players` | [`list:handle:player`](README.md#handles) | 否 | 按加入顺序排列的有权接收消息的在线玩家。处理器不能添加玩家。 |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | 是 | 跳过这些玩家。新列表会替换此前的排除列表。未知或重复的句柄无效。 可选。 |
+| `console` | `bool` | 是 | 是否向控制台发送副本。初始值为 true。 |
+
+## service_change
+
+另一个插件开始或停止导出某项服务。需要 `events` 和 `messaging`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | 否 | `services` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | 否 | 导出服务的插件 ID。 |
+| `name` | `str` | 否 | 服务的公开名称，不含 `live:` 前缀。 |
+| `version` | `str` | 否 | 导出的版本号，不含构建元数据。 |
+| `reason` | `str` | 否 | `export` 表示注册服务。`reload`、`unload`、`faults` 或 `budget` 表示注销服务。 |
+
+## terrain_result
+
+只向发出请求的插件实例发送结果。每一行记录的是检查时的状态，使用区块前请再次检查。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | `terrain_request_batch` 返回的正数编号。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 请求的世界。其句柄可能已失效。 |
+| `chunks` | `nbt` | 否 | 按请求顺序排列，保留重复项。每个复合标签包含区块坐标 `x` 和 `z`、服务器 `tick` 和 `status`。状态值为 `ready`、`expired` 或 `closed`。`tick` 是检查的时刻，与 `server_tick` 的值一致。以后的版本可能增加新的状态。 |

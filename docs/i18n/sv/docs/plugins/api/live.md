@@ -2874,3 +2874,85 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Resultat: `bytes`. En struktur med samma nycklar som `live_environment` ger.
+
+## live_entity_sounds
+
+Läser ljuden även om entiteten är tyst. Uppslaget spelar inte upp något, ändrar inget tillstånd och förbrukar inga slumptal. `ambient` följer det aktuella tillståndet och ger det vanliga ljudet när valet annars skulle vara slumpmässigt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En aktiv entitet. |
+| `damage` | `str` | Skadetypen för spelarens skadeljud och kontrollen av vargens rustning. En okänd typ ger `not_found`. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg innehåller alltid `source` (Int, ett värde från `SoundSource`), `step_from_block` (Byte, 0 eller 1) och ljud-ID:na `swim`, `splash`, `fast_splash` (String). Valfria ID:n av typen String är `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Otillgängliga eller avstängda ljud utelämnas. När `step` saknas betyder 1 att blocket under fötterna avgör ljudet och 0 att det inte finns något vanligt stegljud. Bara mobbar har `volume` (Float) och `ambient_interval` (Int, i tick). En skyltdocka har inget av fälten. Ignorera okända nycklar som läggs till senare.
+
+## live_clip_hits
+
+Går igenom cellerna i samma ordning som `live_clip` med de ursprungliga ändpunkterna, högst 4096 block per axel. Om linjen träffar både ett block och en vätska i samma cell returneras båda träffarna med den närmaste först. Vid exakt samma avstånd kommer blocket först.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Var den börjar. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Var den slutar. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Vilken form av varje block som räknas. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Vilka vätskor som räknas. |
+
+Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). En `LiveRayHit` per träff. När vätskor är avstängda återstår bara blockträffar. Inga träffar eller en linje av längden noll ger en tom lista.
+
+## live_entity_weapon
+
+Läser attackens föremålsstapel vid live-anropet, inklusive ändringar från tidigare live-anrop. Anropet ger `conflict` om en annan tråd har hand om entiteten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En entitet i valfri inläst värld. |
+
+Resultat: `bytes`. Samma sammansatta tagg och storleksgräns som för `entity_weapon`. Läs med `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Ändrar en statistikuppgift direkt utan att ge poäng eller nollställa ett mål. Tar hänsyn till väntande ändringar. Ger `conflict` vid avvikelse eller en tvetydig nyckel, `not_found` vid okänd statistik och `bad_argument` vid en ogiltig ändring eller ett resultat utanför intervallet 0 till 2147483647.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `kind` | `str` | Statistikens typ, till exempel `minecraft:custom` eller `minecraft:used`. |
+| `name` | `str` | Vad den räknar. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | Ändringen som ska göras. |
+| `amount` | `i32` | Det nya värdet eller beloppet som ska läggas till eller dras av. |
+| `expected` | `i32` | Det förväntade värdet eller -1 för att hoppa över jämförelsen. |
+
+Returnerar antalet. Värdet efter ändringen.

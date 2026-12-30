@@ -202,6 +202,9 @@ struct ProviderInstance {
     batch_mutations: bool = false
     zstd_sections: bool = false
     batch_item_cap: usize = BATCH_CALL_MAX_ITEMS
+    // The most records a batch may have, whatever their time says: half of the last batch an instance
+    // of the store faulted in. A plugin's fuel can run out long before its time does (CAL-3443).
+    batch_most: usize = BATCH_CALL_MAX_ITEMS
     callback_fault: String? = none
     // What the last load read of its record's revision.
     read: Known? = none
@@ -374,7 +377,7 @@ impl ProviderInstance {
         match self.call_save_batch(wire, expected, encoded_idx.len() > 1) {
             ok(StorageReply.BatchResults(replies)) => {
                 let took = unsafe { Instant.now() }.nanos_since(began)
-                self.batch_item_cap = batch_cap_for_budget(took / u64(encoded_idx.len()), self.call_budget_ns())
+                self.batch_item_cap = batch_cap_for_budget(took / u64(encoded_idx.len()), self.call_budget_ns()).min(self.batch_most)
                 var max_seq = self.sequence
                 for j in 0..encoded_idx.len() {
                     let idx = encoded_idx[j]
@@ -399,6 +402,7 @@ impl ProviderInstance {
                 for idx in encoded_idx { out[idx] = RevisionWrite.Failed(why.copy()) }
             },
             err(e) => {
+                if self.callback_fault != none and encoded_idx.len() > 1 { self.batch_most = encoded_idx.len() / 2 }
                 for idx in encoded_idx { out[idx] = RevisionWrite.Failed(e.copy()) }
             },
         }
@@ -668,7 +672,7 @@ impl StorageInstance for ProviderInstance {
         self.sections = false
         self.batch_mutations = false
         self.zstd_sections = false
-        self.batch_item_cap = BATCH_CALL_MAX_ITEMS
+        self.batch_item_cap = self.batch_most
         self.callback_fault = none
         let request = StorageRequest.Open(revision, id.dimension.copy(), self.factory.format, handle)
         let why = match self.call(request) {
@@ -928,6 +932,10 @@ impl StorageInstance for ProviderInstance {
         if self.adrift { fail "a storage call that never came back had the store's files" }
         return self.left.take()
     }
+
+    fn batch_limit(self) -> usize? { return some(self.batch_most) }
+
+    fn limit_batch(mut self, most: usize) { self.batch_most = most }
 
     fn carry(mut self, left: own Unsynced) {
         self.left = left

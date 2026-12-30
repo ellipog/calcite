@@ -166,6 +166,7 @@ export const STORE_ES: StoreDict = {
 		web: 'Publica en la dirección del servidor páginas web de un programa de esta máquina',
 		live: 'Lee y cambia al instante el mundo, sus entidades y los jugadores, con memoria propia',
 		ore_settings: 'Cambia cómo se ocultan los minerales en el servidor a partir del próximo inicio',
+		broadcast_filter: 'Lee y filtra los anuncios de plugins y sus destinatarios',
 		pause_hold: 'Mantiene los ticks del servidor cuando no hay jugadores',
 	},
 	targets: {

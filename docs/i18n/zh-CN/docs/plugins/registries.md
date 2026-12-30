@@ -102,6 +102,24 @@ fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
 }
 ```
 
+在原生插件的 live 实例中，`set.snapshot(ctx)` 按数据包顺序展开标签，或按添加顺序检查显式列表。得到的 `RegistrySnapshot` 只保留每个名称第一次出现的位置。空标签可以正常读取，缺少标签时返回 `not_found`，战利品表和维度则返回 `unsupported`。标签快照会跳过已停用的物品，并保留其余条目的顺序。对于显式列表，`set.explicit_snapshot(ctx)` 可在任何作用域中使用，也支持 WebAssembly。
+
+用 `len()` 获取数量，遍历 `names()`，或用 `contains_name` 检查已保存的名称。用 `contains(ctx, entry)` 检查当前句柄，用 `entries(ctx)` 重新解析所有名称。只要有一个名称解析失败，就不会返回部分列表。执行 `/reload` 后，保存在 live 实例中的快照仍保留原来的名称。要查看变化，请重新对原集合取快照。`/plugin reload` 会替换 live 实例并丢弃其中的快照。
+
+`intersection` 和 `difference` 保留左侧的顺序。`union` 按新名称在右侧出现的顺序追加它们。混用不同注册表会返回 `bad_argument`，即使快照为空也是如此。
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
+}
+```
+
 ## 选择动物变种 {#choosing-animal-variants}
 
 插件加载后，如果条目已生效，`ctx.synced_entry_name("cat_variant", "black")` 会返回 `minecraft:black`。查询使用当前调用绑定的同步注册表。仅在磁盘上存在文件并不会使条目生效。名称不存在或注册表不在此范围内时返回 `not_found`。
@@ -139,6 +157,10 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 
 使用旧版 API 或省略 `notification` 的定义只保留名称。读取设置返回 `unsupported`，发送事件返回 `not_found`。
 
+## 效果和药水 {#effects-and-potions}
+
+可在任意作用域使用 `calcite.status_effects`。`EffectType.read(ctx, speed, 1)` (`effect_info`) 返回速度 II 的颜色和类别。`modifiers` 列表给出移动速度的变化量。`potion_effects(ctx, potion, 0.5f32)` 返回持续时间减半的 `List<ItemEffect>`，时长向下取整，最短为 1 刻。用 `effect(ctx, dose)` 可以读取对应强度下的效果定义。这些调用使用注册表句柄，不会施加效果，也不包括瓶中的自定义效果。
+
 ## 标签文件 {#tag-files}
 
 使用 `calcite.tag_files` 在数据包中编写标签。将 `tools_file` 返回的 JSON 保存到它返回的路径 `data/garden/tags/item/tools.json`。填写 `TagEntry.id` 时省略开头的 `#`。要引用同一注册表中的其他标签，请设置 `tag: true`。要在引用的目标不存在时跳过该项，请设置 `required: false`。
@@ -163,6 +185,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` 和 `TagFile.json` 会保留单个文件中的顺序和重复引用。省略命名空间时使用 `minecraft`。服务器会依次合并数据包，展开嵌套标签，并且只保留每个条目第一次出现的位置。设置 `replace: true` 可丢弃先前数据包提供的条目。使用 `live_tag` 可读取当前成员。
 
+## 对话框列表 {#dialog-lists}
+
+用 `calcite.dialog_lists` 编写数据包菜单。将返回的 JSON 保存在 `data/garden/dialog/guide.json`，并在 `data/garden/tags/dialog/trails.json` 中定义标签。若要让插件接收玩家的回答，请参阅[虚拟对话框](virtual-objects.md#dialogs)。
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` 接受整个列表的标签 ID，无需加 `#`。`Dialogs.Entries` 保留具名对话框和内联对话框的顺序及重复项。`DialogList.read` 也接受空列表或单个目标。只有一个目标时，`json` 会直接写出该目标。名称和标签省略命名空间时使用 `minecraft`。
+
+`columns` 默认为 2，必须为正数。`button_width` 默认为 150，取值范围为 1 到 1024。把 `after_action` 设为 `none` 时，必须将 `pause` 设为 false。`DialogList.live` 按 ID 读取选中的数据包文件。服务器加载数据包时会解析 ID 和标签，并检查富文本、操作、正文元素和输入控件。
+
+`/reload` 会重新读取标签，仍沿用服务器启动时加载的对话框定义。修改对话框文件后，`DialogList.live` 可以读取新版本，但玩家在服务器重启之前收到的仍是旧版本。
+
+要用 [`dialog_show`](virtual-objects.md#pause-screen-dialogs) 显示列表，或从 Esc 界面打开它，请用 `to_bytes(parse_snbt("{json}")!)` 把 JSON 转换为 NBT。`to_bytes` 在 `calcite.kit` 中，`parse_snbt` 在 `std.nbt` 中。这两个调用最多接受 64 层嵌套，数据包文件可以更深。
+
 ## 可以注册的内容 {#what-can-be-registered}
 
 | 注册表 | 定义键 |
@@ -179,7 +233,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_SOUND_EVENT` | `range`，能听到它的固定距离。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`；`fallback`，一个原版参数类型（默认 `brigadier:string`）。 |
-| `REGISTRY_MOB_EFFECT` | `category`，`beneficial`、`harmful` 或 `neutral`；`color`，`0xRRGGBB`；`instant`。 |
+| `REGISTRY_MOB_EFFECT` | `category`，`beneficial`、`harmful` 或 `neutral`；`color`，`0xRRGGBB`；`instant`。`modifiers` 列出效果持续期间的改动，每项的 `attribute` 是原版属性，同一属性只能出现一次，`amount` 是每级的数值，`operation` 为 `add_value`（默认）、`add_multiplied_base` 或 `add_multiplied_total`。其他作用由插件自行实现。玩家和生物保存后仍保留该效果，`/effect` 可按 ID 给予。只有重映射包含它时，客户端才会得知。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`，它在客户端 `map_decorations` 图集中的精灵图（默认是它自己的 ID）；`show_on_item_frame`，是否绘制在物品展示框里的地图上（默认 false）；`track_count`，是否计入 256 个标记的上限，超过后地图不再接受旗帜（默认 false）。用 [`live_map_mark`](live-instance.md#marks-on-maps) 把它的标记放到地图上。没有它的客户端不会收到这些标记。 |
 
 条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。生物群系和伤害类型的定义会原样保留。宿主使用与数据包相同的编解码器检查[魔咒](#enchantments)。
@@ -251,6 +305,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 手持剑试试 `/enchant @s runes:edge 2`。`level_on` 读取生效的等级，`stored_in` 读取存储的等级，`book` 创建附魔书。`Levels.of` 为 `ItemEdit` 选择对应组件。`Levels.set` 以 0 移除魔咒，以 1 至 255 直接设置等级，忽略通常的上限和冲突。构建物品堆叠前调用 `Levels.put`。
+
+加载完成后，用 `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) 检查物品类型。此函数位于 `calcite.enchantments` 模块中。加上 `primary: true` 可检查物品是否属于首选。按等级选择附魔时，普通书（`minecraft:book`）会跳过这项检查。`conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) 检查双方的排斥关系，相同的附魔也算冲突。用 `levels.conflicts(ctx, id)` 检查生效或存储的等级。即使已发现冲突，遇到不存在的名称仍会报错。
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) 返回独立的 `List`，其中按选取顺序列出花费 20 级、种子为 42 时选中的每一对（完整附魔 ID、等级）。它使用物品堆叠的 `enchantable` 值和 `minecraft:in_enchanting_table`。传入 `tag: ""` 可从所有附魔中选择。标签不存在时会报错。如果没有符合条件的附魔，列表为空。对于普通书，选中的等级是可供存储的候选等级。合并前请另行检查现有等级。预览不会改变物品、物品栏、经验或玩家的种子。预览显示的是附魔台执行最后几步之前的结果。如果为普通书选中了多个附魔，附魔台会随机移除其中一个。如果还有附魔，就会抽取一条提示。
 
 原版客户端在配置时收到条目。要在附魔台提供此魔咒，请用数据包将其 ID 加入 `#minecraft:in_enchanting_table`。重启后请沿用原 ID。如果数据包中的 ID 与之重复，加载就会停止。重载时也不能移除魔咒。
 
@@ -503,6 +561,26 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 实时调用会从已选数据包中优先级最高的包读取文件。如果找不到文件，则返回 `not_found`。盔甲纹饰的描述、画作标题和作者名会保留文本样式。省略 `decal` 时，其值为 false。
 
 在 `ItemEdit` 中，`ArmorTrim.set` 和 `ArmorTrim.read` 支持按名称引用条目，也支持内联定义。`set_banner_layers` 和 `banner_layers` 同样支持这两种方式。内联纹饰描述使用 `Tag`。使用 `TrimMaterialRef.set` 设置锻造材料。`set_painting` 和 `set_pottery_pattern` 接受注册表键。调用 `build` 可检查引用。
+
+### 已放置的旗帜和饰纹陶罐 {#placed-banners-and-decorated-pots}
+
+可以读取所在区域内已加载的方块，也可以在服务器作用域中使用 `whole_world`。请先读取，再将同一方块的更改加入队列。`PlacedBanner.read` 从方块状态获取底色，保留名称的文本样式和图案层的顺序。`DecoratedPot.read` 无需打开陶罐即可获取快照。两者都可以通过 `decode(ctx, state, bytes)` 读取已保存的数据。
+
+`back`、`left`、`right` 和 `front` 以陶罐的朝向为准。每一面都可以有一个 `ItemEdit` 模板。未指定的面与明确指定砖的面有区别。使用 `pot_decorations(ctx, item)` 可以从物品读取相同的四个面。装饰会保留未激活的附魔。各面的模板和陶罐内的物品堆都会保留 1 到 99 之间的已存数量，即使当前堆叠上限更低。写入前，请用 `build(ctx)` 验证每个物品堆。
+
+`PotContents.Empty`、`PotContents.Item` 和 `PotContents.Loot` 分别表示空罐、已存放的物品堆和待生成战利品的战利品表及其种子。读取器会将 `LootTableSeed` 的数值向下取整，缺省时使用 0。没有 `LootTable` 时会忽略种子。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
 
 ## 配方 {#recipes}
 

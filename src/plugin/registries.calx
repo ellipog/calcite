@@ -45,12 +45,12 @@ import registry.registry.{Registry}
 import resources.identifier.{Identifier}
 import server.log.{Entry as LogEntry}
 import std.bytes.{put_u32_le}
-import world.attributes.{Attributes, attribute_id, attribute_id_str}
+import world.attributes.{Attributes, attribute_id, attribute_id_str, operation_id_str}
 import world.biome_palette.{BIOME_MAX_BITS, ceil_log2}
 import world.callbacks.{BLOCK_CALLBACK_NAMES, BLOCK_CONTAINER, BLOCK_DROPS, BLOCK_HOLDS, BLOCK_SHARED, BLOCK_STORAGE, BLOCK_NEIGHBOR, BLOCK_PLACE, BLOCK_RANDOM_TICK, BLOCK_REMOVE, BLOCK_SHAPE, ENTITY_INTERACT, ITEM_DISPENSE, BLOCK_USE, ITEM_CALLBACK_NAMES}
 import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, OCEAN_FLOOR}
-import world.effects.{SPEED, effect_id}
+import world.effects.{EffectFacts, SPEED, effect_facts, effect_id}
 import world.entity_facts.{FIRE_IMMUNE, TypeFacts, attribute_max, attribute_min, category_names, entity_template as vanilla_entity_template, types as vanilla_types}
 import world.mob.{CHICKEN, COW, CREEPER, DOLPHIN, GHAST, GLOW_SQUID, GUARDIAN, PHANTOM, PIG, SHEEP, SQUID, VEX, WOLF, species_named}
 import world.goals.{TEMPT_CHICKEN, TEMPT_COW, TEMPT_PIG, TEMPT_SHEEP, TEMPT_WOLF_FOOD, tempt_tags}
@@ -422,11 +422,13 @@ pub struct ArgumentDef {
 }
 
 /// A custom mob effect: `category`, `beneficial`, `harmful` or `neutral`; `color`, its particles'
-/// color as `0xRRGGBB`; and `instant`.
+/// color as `0xRRGGBB`; `instant`; and `modifiers`, what it changes while it lasts, each an attribute's
+/// ID, the amount for its first level and the operation.
 pub struct EffectDef {
     pub category: String = "neutral"
     pub color: i32 = 0
     pub instant: bool = false
+    pub modifiers: List<(u32, f64, i32)> = []
 }
 
 /// A custom map decoration type, `MapDecorationType`: `asset_id`, its sprite on the client, its
@@ -830,6 +832,8 @@ pub struct PluginRegistries {
     // Vanilla's block states, which custom blocks' go on from, and how many there are now.
     vanilla_states: u32
     states: u32
+    // Built-in mob effects stay in registry order. Copies of the plugin registries share them.
+    pub builtin_effects: Shared<List<EffectFacts>>? = none
     pub crafting: DeclaredRecipes = DeclaredRecipes()
     frozen: bool = false
     /// The IDs every connection's client is sent, `remap` for all.
@@ -1243,7 +1247,16 @@ impl PluginRegistries {
             entries.push(List<Entry>())
             by_name.push(Map<String, u32>())
         }
-        return PluginRegistries { bases: b, entries: entries, by_name: by_name, vanilla_states: states, states: states }
+        var out = PluginRegistries { bases: b, entries: entries, by_name: by_name, vanilla_states: states, states: states }
+        out.prepare_effects()
+        return out
+    }
+
+    // A host started without registries gets them later, when the packs are bound.
+    fn prepare_effects(mut self) {
+        if self.builtin_effects == none and self.base(REGISTRY_MOB_EFFECT) > 0 {
+            self.builtin_effects = some(Shared(effect_facts()))
+        }
     }
 
     /// Registries over the server's `registries`, each `Registry` value's vanilla size the size
@@ -1268,6 +1281,7 @@ impl PluginRegistries {
                 }
             }
         }
+        self.prepare_effects()
     }
 
     /// Whether any plugin added an entry.
@@ -1792,6 +1806,16 @@ impl PluginRegistries {
         let key = if name.find(":") == none { "minecraft:{name}" } else { name.copy() }
         let index = self.by_name[usize(registry)].get(key) else return none
         return some(self.bases[usize(registry)] + index)
+    }
+
+    /// Only the fields of a registered effect. Its original definition may contain unrelated data.
+    pub fn declared_effect(self, id: u32) -> (String, EffectDef)? {
+        let base = self.base(REGISTRY_MOB_EFFECT)
+        if id < base { return none }
+        let at = usize(id - base)
+        if at >= self.entries[usize(REGISTRY_MOB_EFFECT)].len() { return none }
+        let Def.Effect(value) = self.entries[usize(REGISTRY_MOB_EFFECT)][at].def else return none
+        return some((self.entries[usize(REGISTRY_MOB_EFFECT)][at].name.copy(), value.copy()))
     }
 
     /// The custom entry with the runtime ID `id` in the registry, or none for a vanilla ID or
@@ -2957,6 +2981,21 @@ fn read_def(registry: u32, tag: Tag, modded: bool, game_event_profiles: bool) ->
         }
         ef.color = try int_or(m, "color", ef.color)
         ef.instant = try bool_or(m, "instant", ef.instant)
+        if m.contains("modifiers") {
+            let Tag.List(rows) = m["modifiers"] else fail "modifiers isn't a list"
+            for row in rows {
+                let Tag.Compound(change) = row else fail "a modifier isn't a compound"
+                let named = try str_or(change, "attribute", String())
+                let changed = attribute_id(named.copy()) else fail "there's no attribute {named}"
+                if ef.modifiers.any(|had| had.0 == changed) { fail "two modifiers change {named}" }
+                let amount = if change.contains("amount") { change["amount"].number_double() } else { none }
+                let by = amount else fail "amount isn't a number"
+                if not by.is_finite() { fail "amount isn't finite" }
+                let operation = operation_id_str(try str_or(change, "operation", String("add_value")))
+                if operation < 0 { fail "operation isn't add_value, add_multiplied_base or add_multiplied_total" }
+                ef.modifiers.push((changed, by, operation))
+            }
+        }
         return Def.Effect(ef)
     } else if registry == REGISTRY_MAP_DECORATION_TYPE {
         var d = DecorationDef()

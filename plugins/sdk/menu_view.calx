@@ -1,0 +1,190 @@
+/// One committed menu of a player in this region. The stacks are detached.
+module menu_view
+
+import abi
+import brewing_stands.{BrewingStand}
+import calcite.{AbiError, Player, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT}
+import items.{ItemEdit, edit_item}
+import kit.{Ctx, checked, one_tag, to_bytes}
+import machines.{FurnaceProgress}
+import std.nbt.{Tag, parse_snbt}
+import trade_offers.{TradeOffer}
+
+/// Stonecutting recipe IDs or loom pattern IDs in button order.
+pub struct MenuChoices {
+    pub selected: i32
+    pub ids: List<String>
+}
+
+impl MenuChoices {
+    /// The raw index may still be zero in an empty menu.
+    pub fn choice(self) -> String? {
+        if self.selected < 0 or usize.wrap(self.selected) >= self.ids.len() { return none }
+        return some(self.ids[usize.wrap(self.selected)].copy())
+    }
+}
+
+/// The requested row and the offer the current payment buys (-1 for none).
+/// A hint of zero allows a match against any row.
+pub struct MerchantRows {
+    pub hint: i32
+    pub active: i32
+    pub offers: List<TradeOffer>
+}
+
+/// Tracked carries the owner's view ID and edit revision. Plain has no
+/// extra details yet. Later versions may add more cases.
+pub enum MenuDetails {
+    Plain
+    Tracked(i64, u64)
+    Furnace(FurnaceProgress)
+    Brewing(BrewingStand)
+    Choices(MenuChoices)
+    Merchant(MerchantRows)
+}
+
+pub struct MenuView {
+    pub viewer: Player
+    pub serial: u64
+    pub window: i32
+    pub state: i32
+    /// A menu ID, "mount" for a mount or "inventory" for the player's own grid.
+    pub menu: String
+    /// The top slots. A crafter has nine inputs here, without its result.
+    pub slots: List<Tag?>
+    pub carried: Tag?
+    pub details: MenuDetails
+}
+
+fn bad() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn details(fields: LinkedMap<String, Tag>) -> MenuDetails ! AbiError {
+    var kinds = 0
+    for key in ["view", "furnace", "brewing", "choices", "offers"] {
+        if fields.contains(key) { kinds += 1 }
+    }
+    if kinds > 1 or fields.contains("view") != fields.contains("revision") or fields.contains("choices") != fields.contains("selected") or
+        fields.contains("offers") != fields.contains("hint") or fields.contains("offers") != fields.contains("active") { fail bad() }
+    if let value = fields.find("view") {
+        let Tag.Long(view) = value else fail bad()
+        let Tag.Long(revision) = fields.find("revision") else fail bad()
+        if view <= 0 { fail bad() }
+        return MenuDetails.Tracked(view, u64.wrap(revision))
+    }
+    if let value = fields.find("furnace") {
+        let Tag.IntArray(a) = value else fail bad()
+        if a.len() != 4 { fail bad() }
+        return MenuDetails.Furnace(FurnaceProgress { burn_left: a[0], burn_total: a[1], cook_elapsed: a[2], cook_total: a[3] })
+    }
+    if let value = fields.find("brewing") {
+        let Tag.IntArray(a) = value else fail bad()
+        if a.len() != 4 { fail bad() }
+        return MenuDetails.Brewing(BrewingStand { ticks_left: a[0], total_ticks: a[2], fuel: a[1], total_fuel: a[3] })
+    }
+    if let value = fields.find("choices") {
+        let Tag.Int(selected) = fields.find("selected") else fail bad()
+        let Tag.List(values) = value else fail bad()
+        if values.len() > 4096 { fail bad() }
+        var ids = List<String>()
+        for entry in values {
+            let Tag.String(id) = entry else fail bad()
+            if id.is_empty() { fail bad() }
+            ids.push(id.copy())
+        }
+        return MenuDetails.Choices(MenuChoices { selected, ids })
+    }
+    if let value = fields.find("offers") {
+        let Tag.Int(hint) = fields.find("hint") else fail bad()
+        let Tag.Int(active) = fields.find("active") else fail bad()
+        let Tag.List(offers) = value else fail bad()
+        if offers.len() > 4096 { fail bad() }
+        var rows = List<TradeOffer>()
+        rows.reserve(offers.len())
+        for entry in offers { rows.push(try TradeOffer.from_menu(entry)) }
+        return MenuDetails.Merchant(MerchantRows { hint, active, offers: rows })
+    }
+    return MenuDetails.Plain
+}
+
+impl MenuView {
+    /// Read exactly one player_menu_view reply. Sparse stack keys must be
+    /// canonical zero-based slot numbers within the declared size.
+    pub fn read(bytes: List<u8>) -> MenuView ! AbiError {
+        if bytes.len() > 1048576 { fail bad() }
+        let Tag.Compound(fields) = try one_tag(bytes) else fail bad()
+        let Tag.Long(player) = fields.find("viewer") else fail bad()
+        let Tag.Long(serial) = fields.find("serial") else fail bad()
+        let Tag.Int(window) = fields.find("window") else fail bad()
+        let Tag.Int(state) = fields.find("state") else fail bad()
+        let Tag.String(menu) = fields.find("menu") else fail bad()
+        let Tag.Int(size) = fields.find("size") else fail bad()
+        let Tag.Compound(contents) = fields.find("contents") else fail bad()
+        if player == 0 or window < 0 or menu.is_empty() or size < 1 or size > 256 { fail bad() }
+        if window == 0 and (menu != "inventory" or size != 5) { fail bad() }
+        var slots = List<Tag?>()
+        var found = 0usize
+        for i in 0..size {
+            if let stack = contents.find("{i}") {
+                let Tag.Compound(_) = stack else fail bad()
+                slots.push(some(stack.copy()))
+                found += 1
+            } else {
+                slots.push(none)
+            }
+        }
+        if found != contents.len() { fail bad() }
+        var carried: Tag? = none
+        if let stack = fields.find("carried") {
+            let Tag.Compound(_) = stack else fail bad()
+            carried = some(stack.copy())
+        }
+        return MenuView {
+            viewer: Player { raw: u64.wrap(player) }, serial: u64.wrap(serial), window, state, menu: menu.copy(),
+            slots, carried, details: try details(fields),
+        }
+    }
+
+    /// Window and state numbers can wrap. Compare openings within this server run.
+    pub fn same_opening(self, other: MenuView) -> bool {
+        return self.viewer.raw == other.viewer.raw and self.serial == other.serial and self.window == other.window
+    }
+
+    /// Read the same opening again, failing with conflict if it has been replaced.
+    pub fn refresh<C: Ctx>(self, ctx: C) -> MenuView ! AbiError {
+        let current = try current_menu(ctx, self.viewer)
+        if not self.same_opening(current) { fail AbiError { code: STATUS_CONFLICT } }
+        return current
+    }
+
+    /// Open a detached editor for one nonempty top slot.
+    pub fn item<C: Ctx>(self, ctx: C, slot: usize) -> ItemEdit? ! AbiError {
+        if slot >= self.slots.len() { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        let stack = self.slots[slot] else return none
+        return some(try edit_item(ctx, to_bytes(stack)))
+    }
+}
+
+/// The current container, or the player's crafting result and four inputs.
+/// Read it from a region or server call with inventory access.
+pub fn current_menu<C: Ctx>(ctx: C, player: Player) -> MenuView ! AbiError {
+    var out = List<u8>()
+    _ = try checked(abi.player_menu_view(ctx.token_of(), player.raw, mut out))
+    return try MenuView.read(out)
+}
+
+@test
+fn merchant_menu_row_limit() {
+    let Tag.Compound(raw) = parse_snbt(String("\{viewer:1L,serial:1L,window:1,state:0,menu:'minecraft:merchant',size:3,contents:\{\},hint:0,active:-1\}"))! else panic("missing menu")
+    var fields = raw.copy()
+    let offer = parse_snbt(String("\{buy:\{id:'minecraft:wheat',count:100\},sell:\{id:'minecraft:emerald'\},maxUses:2147483647\}"))!
+    var entries = List<Tag>()
+    for _ in 0..4096 { entries.push(offer.copy()) }
+    fields.insert("offers", Tag.List(entries.copy()))
+    let view = MenuView.read(to_bytes(Tag.Compound(fields.copy())))!
+    let MenuDetails.Merchant(rows) = view.details else panic("missing offers")
+    assert(rows.offers.len() == 4096 and rows.offers[4095].max_uses == 2147483647 and rows.offers[4095].buy.count == 100)
+    entries.push(offer)
+    fields.insert("offers", Tag.List(entries))
+    let err(e) = MenuView.read(to_bytes(Tag.Compound(fields))) else panic("accepted too many offers")
+    assert(e.code == STATUS_BAD_LAYOUT)
+}

@@ -53,7 +53,7 @@ Resultat: [`layouts:PlayerInfo`](types.md#playerinfo). Én post per pålogget sp
 
 ## server_broadcast
 
-Sender en systemmelding til alle påloggede spillere eller alle med en bestemt tillatelse. Den distribueres ved barrieren i samme tick.
+Sender en systemmelding til alle påloggede spillere eller alle med en bestemt tillatelse. Den distribueres ved barrieren i samme tick. Returnerer `denied` under `plugin_broadcast`, også i tjenester som en behandler kaller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

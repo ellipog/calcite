@@ -19,7 +19,7 @@ import plugin.loader.{Notice, PluginHost, Problem, ReloadAsked, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.common.{ClientboundResourcePackPop, ClientboundResourcePackPush}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundContainerClose, ClientboundSetExperience, ServerboundAttack, ServerboundClientTickEnd, ServerboundContainerButtonClick, ServerboundInteract, ServerboundPlaceRecipe, ServerboundPlayerAction, ServerboundSelectBundleItem, ServerboundSetCarriedItem, ServerboundUseItemOn}
+import protocol.play.{ClientboundContainerClose, ClientboundSetExperience, ServerboundAttack, ServerboundClientTickEnd, ServerboundContainerButtonClick, ServerboundInteract, ServerboundPlaceRecipe, ServerboundPlayerAction, ServerboundSelectBundleItem, ServerboundSelectTrade, ServerboundSetCarriedItem, ServerboundUseItemOn}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader, Writer}
 import registry.codec.{Codecs}
@@ -67,17 +67,18 @@ import world.states.{StateCodec}
 import world.pos.{BlockPos, ChunkPos}
 
 const GEMS: str = ###"
-import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
+import calcite.{AbiError, DATA_OWNER_PLAYER, Entity, GlobalCtx, Inventory, LIFETIME_SESSION, LOG_LEVEL_INFO, Player, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_MENU, RegionCtx, RegistryEntry, STATUS_BAD_LAYOUT, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_DENIED, STATUS_STALE_HANDLE, TELEPORT_CAUSE_CHORUS_FRUIT, TELEPORT_CAUSE_ENDER_PEARL, Vec3, World}
 import calcite.attrs.{Priority, command, on, plugin}
 import calcite.ingredients.{GridIngredient, IngredientPart}
 import calcite.kit.{Event, Part, Source, Text, from_bytes, to_bytes}
+import calcite.menu_view.{MenuDetails, MenuView, current_menu}
 import calcite.registry_sets.{RegistrySet}
 import calcite.books.{BookPage, BookText, WritableBook, WrittenBook}
 import calcite.items.{edit_item, new_item}
 import std.json.{Json}
 import std.nbt.{Tag, encode_any, parse_snbt}
 
-@plugin(id: "gems", api: "1.10")
+@plugin(id: "gems", api: "1.147")
 pub struct Gems {
     content: Content
     join: Join
@@ -94,6 +95,7 @@ pub struct Gems {
     respawn: Respawn
     changed_world: ChangedWorld
     merchant: Merchant
+    view: GemsView
     command: CommandPreprocess
     teleport: Teleport
     hud: Hud
@@ -951,6 +953,89 @@ pub fn player_died(ctx: RegionCtx, e: Event) ! AbiError {
     try ctx.log(LOG_LEVEL_INFO, "death {name} {stacks.len()} {xp} {pos.len()}")
 }
 
+fn menu_report(ctx: RegionCtx, player: Player) -> String ! AbiError {
+    let bytes = try ctx.player_menu_view(player)
+    var view = try MenuView.read(bytes)
+    if view.viewer.raw != player.raw { fail AbiError { code: -1 } }
+    let previous = try ctx.data_read(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "PreviousMenu")
+    var relation = String("first")
+    if not previous.is_empty() {
+        let old = try MenuView.read(previous)
+        match old.refresh(ctx) {
+            ok(current) => {
+                if not view.same_opening(current) or old.serial != view.serial { fail AbiError { code: -1 } }
+                relation = "same"
+            },
+            err(e) => {
+                if e.code != STATUS_CONFLICT or old.same_opening(view) { fail e }
+                relation = "changed"
+            },
+        }
+    } else {
+        let err(stale) = current_menu(ctx, Player { raw: player.raw ^ (1u64 << 32) }) else fail AbiError { code: -1 }
+        if stale.code != STATUS_STALE_HANDLE { fail stale }
+        var trailing = bytes.copy()
+        trailing.push(0u8)
+        let err(extra) = MenuView.read(trailing) else fail AbiError { code: -1 }
+        if extra.code != STATUS_BAD_LAYOUT { fail extra }
+        for contents in ["contents:\{'5':\{\}\}", "contents:\{\},furnace:[I;1,2]", "contents:\{\},hint:1", "contents:\{\},view:22L", "contents:\{\},selected:0,choices:[1]"] {
+            let raw = nbt("\{viewer:1L,serial:0L,window:2,state:0,menu:'minecraft:hopper',size:5,{contents}\}")
+            let err(bad) = MenuView.read(raw) else fail AbiError { code: -1 }
+            if bad.code != STATUS_BAD_LAYOUT { fail bad }
+        }
+    }
+    let err(past) = view.item(ctx, view.slots.len()) else fail AbiError { code: -1 }
+    if past.code != STATUS_BAD_ARGUMENT { fail past }
+    try ctx.data_write(DATA_OWNER_PLAYER, player.raw, LIFETIME_SESSION, "PreviousMenu", bytes)
+    var report = "{relation} {view.menu} {view.slots.len()}"
+    for i in 0..view.slots.len() {
+        if let item = try view.item(ctx, i) {
+            report.push_str(" {i}={item.item_id()}*{item.amount()}")
+        }
+    }
+    if let Tag.Compound(c) = view.carried {
+        let Tag.String(id) = c.find("id") else fail AbiError { code: -1 }
+        report.push_str(" cursor={id}")
+    }
+    match view.details {
+        MenuDetails.Furnace(f) => {
+            report.push_str(" burning={f.burn_left > 0 and f.burn_left <= 150}/{f.burn_total} cooking={f.cook_elapsed >= 10 and f.cook_elapsed < 200}/{f.cook_total}")
+        },
+        MenuDetails.Brewing(b) => {
+            report.push_str(" brewing={b.ticks_left > 0 and b.ticks_left <= 170}/{b.total_ticks} fuel={b.fuel}/{b.total_fuel}")
+        },
+        MenuDetails.Choices(rows) => {
+            let id = rows.choice() ?? String("-")
+            report.push_str(" selected={rows.selected}/{rows.ids.len()} {id}")
+        },
+        MenuDetails.Merchant(rows) => {
+            report.push_str(" trades={rows.hint}/{rows.active}")
+            for offer in rows.offers {
+                report.push_str(" {offer.buy.id}*{offer.buy.count}>{offer.sell.id}*{offer.sell.count}")
+                report.push_str(" {offer.uses}/{offer.max_uses} xp={offer.xp}")
+            }
+        },
+        MenuDetails.Plain => {},
+        _ => fail AbiError { code: -1 },
+    }
+    // Editing a detached result cannot change the next read.
+    let first = view.slots[0].copy()
+    view.slots[0] = none
+    let after = try view.refresh(ctx)
+    if after.slots[0] != first or after.state != view.state { fail AbiError { code: -1 } }
+    return "{view.window} {view.state} {report}"
+}
+
+@command("gemsview")
+pub fn gems_view(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Player required")
+    let result = match menu_report(ctx, player) {
+        ok(value) => value,
+        err(e) => "menu error {e.code}",
+    }
+    if let err(_) = ctx.log(LOG_LEVEL_INFO, result) { fail Text.plain("Log failed") }
+}
+
 // The merchant whose menu the player running it has open, logged, and its offers drawn again.
 @command("gemsmerchant")
 pub fn merchant(ctx: RegionCtx, src: Source) ! Text {
@@ -1800,6 +1885,100 @@ fn close_crafter(rig: mut Rig, at: usize, runtime: String) {
     assert(not rig.server.entity_turns(0).any(|row| row.0.kind == "minecraft:item"), "{runtime}: closing dropped an item")
 }
 
+// Compare the host's current opening and state with the client's packets.
+// Closing a container can leave the client's last packet in a different window.
+fn check_menu_view(rig: mut Rig, at: usize, window: i32, expected: String) {
+    let heard = gems_command(mut rig, at, "gemsview")
+    assert(heard.len() == 1, "missing menu report: {heard}")
+    let parts = heard[0].split(" ")
+    assert(parts.len() >= 3 and parts[0] == "{window}", "wrong menu: {heard}")
+    let state = i32.parse(parts[1]) ?? panic("bad menu state: {heard}")
+    if window > 0 {
+        assert(rig.clients[at].container == window and rig.clients[at].state_id == state, "menu packet disagrees with {heard}")
+    }
+    assert(heard[0] == "{window} {state} {expected}", "wanted {expected}, got {heard}")
+}
+
+fn current_menus(rig: mut Rig, at: usize) {
+    rig.console("op Steve")
+    rig.console("effect clear Steve")
+    rig.console("clear Steve")
+    rig.console("tp Steve 4.25 -60 1.5")
+    rig.tick()
+    rig.accept_pending(at)
+    _ = lines(mut rig)
+    check_menu_view(mut rig, at, 0, "first inventory 5")
+    rig.console("item replace entity Steve player.crafting.3 with minecraft:birch_log 2")
+    rig.tick()
+    check_menu_view(mut rig, at, 0, "same inventory 5 0=minecraft:birch_planks*4 4=minecraft:birch_log*2")
+    send_close(mut rig, at, 0)
+    rig.console("clear Steve")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:stick 4")
+    rig.console(#"summon villager 3.5 -60 1.5 {Tags:["snapshot"],NoAI:1b,VillagerData:{type:"minecraft:plains",profession:"minecraft:farmer",level:1},Offers:{Recipes:[{buy:{id:"minecraft:wheat",count:20},sell:{id:"minecraft:emerald",count:1},uses:-1,maxUses:2147483647,xp:1000001},{buy:{id:"minecraft:stick",count:2},sell:{id:"minecraft:diamond",count:1}}]}}"#)
+    rig.tick()
+    let trader = tagged_entity(rig, String("snapshot")).id
+    rig.send(at, packet(ServerboundInteract { entity_id: trader, hand: 0, rest: [0u8, 0u8] }, State.Play))
+    rig.tick()
+    let trade = rig.clients[at].container
+    assert(trade > 0)
+    let choices_text = "minecraft:wheat*20>minecraft:emerald*1 -1/2147483647 xp=1000001 minecraft:stick*2>minecraft:diamond*1 0/4 xp=1"
+    check_menu_view(mut rig, at, trade, "changed minecraft:merchant 3 trades=0/-1 {choices_text}")
+    drop_click(mut rig, at, trade, 30i16, 0i8, 0)
+    rig.tick()
+    check_menu_view(mut rig, at, trade, "same minecraft:merchant 3 cursor=minecraft:stick trades=0/-1 {choices_text}")
+    drop_click(mut rig, at, trade, 0i16, 0i8, 0)
+    rig.tick()
+    // The default hint still buys the second row. Selecting it explicitly
+    // changes the hint without buying the diamond or consuming the sticks.
+    let paid = "same minecraft:merchant 3 0=minecraft:stick*4 2=minecraft:diamond*1"
+    check_menu_view(mut rig, at, trade, "{paid} trades=0/1 {choices_text}")
+    rig.send(at, packet(ServerboundSelectTrade { item: 1 }, State.Play))
+    rig.tick()
+    check_menu_view(mut rig, at, trade, "{paid} trades=1/1 {choices_text}")
+    send_close(mut rig, at, trade)
+    check_menu_view(mut rig, at, 0, "changed inventory 5")
+    let funds = answer(mut rig, "data get entity Steve Inventory")
+    assert(funds.contains("minecraft:stick") and funds.contains("count: 4") and not funds.contains("minecraft:diamond"), "a read traded: {funds}")
+
+    let pos = BlockPos { x: 4, y: -60, z: 2 }
+    rig.console(#"setblock 4 -60 2 furnace[lit=true]{lit_time_remaining:150,lit_total_time:180,cooking_time_spent:10,cooking_total_time:200,Items:[{Slot:0b,id:"minecraft:raw_iron",count:1}]}"#)
+    rig.tick()
+    rig.send(at, use_on(pos, 101))
+    rig.tick()
+    let furnace = rig.clients[at].container
+    assert(furnace > 0)
+    check_menu_view(mut rig, at, furnace, "changed minecraft:furnace 3 0=minecraft:raw_iron*1 burning=true/180 cooking=true/200")
+    send_close(mut rig, at, furnace)
+    rig.console(#"setblock 4 -60 2 brewing_stand{BrewTime:170,total_brew_time:300,Fuel:8,total_fuel:15,Items:[{Slot:0b,id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:water"}}},{Slot:3b,id:"minecraft:nether_wart",count:1}]}"#)
+    rig.tick()
+    rig.send(at, use_on(pos, 102))
+    rig.tick()
+    let brewing = rig.clients[at].container
+    assert(brewing > 0)
+    check_menu_view(mut rig, at, brewing, "changed minecraft:brewing_stand 5 0=minecraft:potion*1 3=minecraft:nether_wart*1 brewing=true/300 fuel=8/15")
+    send_close(mut rig, at, brewing)
+
+    rig.console("setblock 4 -60 2 loom")
+    rig.console("item replace entity Steve hotbar.0 with minecraft:white_banner")
+    rig.console("item replace entity Steve hotbar.1 with minecraft:red_dye")
+    rig.console("item replace entity Steve hotbar.2 with minecraft:creeper_banner_pattern")
+    rig.tick()
+    rig.send(at, use_on(pos, 103))
+    rig.tick()
+    let loom = rig.clients[at].container
+    assert(loom > 0)
+    for slot in [31i16, 32i16] {
+        drop_click(mut rig, at, loom, slot, 0i8, 1)
+        rig.tick()
+    }
+    let inputs = "minecraft:loom 4 0=minecraft:white_banner*1 1=minecraft:red_dye*1"
+    check_menu_view(mut rig, at, loom, "changed {inputs} selected=-1/32 -")
+    drop_click(mut rig, at, loom, 33i16, 0i8, 1)
+    rig.tick()
+    check_menu_view(mut rig, at, loom, "same {inputs} 2=minecraft:creeper_banner_pattern*1 3=minecraft:white_banner*1 selected=0/1 minecraft:creeper")
+    send_close(mut rig, at, loom)
+}
+
 fn exercise_containers(dir: String, runtime: String) {
     let scene = join(dir.copy(), "container-scene")
     copy_dir_all(join(dir, "plugins"), join(scene.copy(), "plugins"))!
@@ -1813,6 +1992,7 @@ fn exercise_containers(dir: String, runtime: String) {
     rig.tick()
     close_crafter(mut rig, at, runtime)
     open_containers(mut rig, at, runtime)
+    current_menus(mut rig, at)
     stopped(mut rig)
 }
 
@@ -3569,6 +3749,7 @@ fn station_menus(rig: mut Rig, client: mut Vanilla, at: usize, facet: String, re
         }
         let preview = if smith { seen(mut client, rig, at, since, "smithing", window) } else { choose_cut(mut rig, mut client, at, window) }
         let want = if smith { "minecraft:diamond_sword" } else { "minecraft:prismarine_shard" }
+        if not smith { check_menu_view(mut rig, at, window, "first minecraft:stonecutter 2 0=minecraft:flint*1 1=minecraft:prismarine_shard*2 selected=0/1 gems:facet") }
         assert(preview.slots.contains(result), "no station result: {preview.slots}")
         let first = preview.slots[result].copy() else panic("missing {want}: {preview.slots}")
         assert(field(first, "id") == some(Tag.Str(String(want))), "station result: {first}")
@@ -3584,6 +3765,7 @@ fn station_menus(rig: mut Rig, client: mut Vanilla, at: usize, facet: String, re
             assert(field(swapped.slots[result]!, "id") == some(Tag.Str(String("minecraft:golden_sword"))))
         } else {
             assert(swapped.slots[result] == none, "old stonecutter selection carried over")
+            check_menu_view(mut rig, at, window, "same minecraft:stonecutter 2 0=minecraft:flint*1 selected=-1/1 -")
         }
         let stale = kept_count(rig, at)
         rig.send(at, click_slot(window, preview.state_id!, i16.wrap(result), 0i8, 2))
@@ -4207,9 +4389,12 @@ import calcite.attrs.{Priority, command, on, plugin}
 import calcite.kit.{Event, Source, Text, from_bytes, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "panel", api: "1.6")
+import calcite.menu_view.{MenuDetails, current_menu}
+
+@plugin(id: "panel", api: "1.147")
 pub struct Panel {
     show: ShowPanel
+    read: PanelRead
     stale: OldPanel
     changed: MenuChanged
     followup: CheckPending
@@ -4258,6 +4443,21 @@ fn present(ctx: RegionCtx, player: Player, which: i32) ! AbiError {
 pub fn show_panel(ctx: RegionCtx, src: Source, which: i32) ! Text {
     let player = src.player() else fail Text.plain("Player required")
     if let err(e) = present(ctx, player, which) { fail Text.plain("Open failed {e.code}") }
+}
+
+@command("panelread")
+pub fn panel_read(ctx: RegionCtx, src: Source) ! Text {
+    let player = src.player() else fail Text.plain("Player required")
+    let value = match current_menu(ctx, player) {
+        ok(snapshot) => {
+            let MenuDetails.Tracked(view, revision) = snapshot.details else fail Text.plain("Not a tracked menu")
+            let Tag.Compound(button) = snapshot.slots[13] else fail Text.plain("No button")
+            let Tag.String(icon_id) = button.find("id") else fail Text.plain("No icon")
+            "panel {view} {revision} {snapshot.window} {snapshot.state} {icon_id}"
+        },
+        err(e) => "read {e.name()}",
+    }
+    if let err(_) = ctx.log(LOG_LEVEL_INFO, value) { fail Text.plain("Log failed") }
 }
 
 @command("oldpanel")
@@ -4313,6 +4513,11 @@ pub fn menu_changed(ctx: RegionCtx, event: Event) ! AbiError {
     let Tag.Int(button) = event.fields["button"] else fail AbiError { code: -1 }
     let Tag.Int(action) = event.fields["action"] else fail AbiError { code: -1 }
     let Tag.Compound(cursor) = event.fields["carried"] else fail AbiError { code: -1 }
+    let screen = try current_menu(ctx, player)
+    let MenuDetails.Tracked(current, revision) = screen.details else fail AbiError { code: -1 }
+    if current != view or screen.slots.len() != usize.wrap(size) or screen.carried != some(Tag.Compound(cursor.copy())) {
+        fail AbiError { code: -1 }
+    }
     let expected_count = if (try ctx.player_name(player)) == "Alex" { 3 } else { 4 }
     if cursor["id"] != Tag.String(String("minecraft:stone")) or cursor["count"] != Tag.Int(expected_count) {
         fail AbiError { code: -1 }
@@ -4335,6 +4540,9 @@ pub fn menu_changed(ctx: RegionCtx, event: Event) ! AbiError {
         }
         let on_now = before == "minecraft:lever"
         try ctx.inventory_set(top, 13, icon(on_now))
+        let again = try screen.refresh(ctx)
+        let MenuDetails.Tracked(same, committed) = again.details else fail AbiError { code: -1 }
+        if same != view or committed != revision or screen.slots[13] != again.slots[13] { fail AbiError { code: -1 } }
         let updated = if on_now { "minecraft:redstone_torch" } else { "minecraft:lever" }
         if (try stack_id(ctx, top, 13)) != updated or (try stack_id(ctx, snapshot, 13)) != before {
             fail AbiError { code: -1 }
@@ -4415,7 +4623,9 @@ import calcite.attrs.{Owner, command, on, plugin, session}
 import calcite.kit.{Event, Source, Text, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "turnstile", api: "1.6")
+import calcite.menu_view.{current_menu}
+
+@plugin(id: "turnstile", api: "1.147")
 pub struct Turnstile {
     opening: CheckOpen
     clicking: CheckClick
@@ -4500,6 +4710,8 @@ pub fn other_menu(ctx: RegionCtx, event: Event) ! AbiError {
 pub fn panel_probe(ctx: RegionCtx, src: Source, token: String) ! Text {
     let player = src.player() else fail Text.plain("Player required")
     let view = i64.parse(token) else fail Text.plain("Missing view")
+    let err(read) = current_menu(ctx, player) else fail Text.plain("Read another plugin's view")
+    if read.code != STATUS_DENIED { fail Text.plain("Unexpected read status {read.code}") }
     let err(edit) = ctx.inventory_edit_virtual(player, view) else fail Text.plain("Edited another plugin's view")
     let err(close) = ctx.inventory_close_virtual(player, view) else fail Text.plain("Closed another plugin's view")
     if edit.code != STATUS_DENIED or close.code != STATUS_DENIED {
@@ -4514,8 +4726,8 @@ pub fn panel_probe(ctx: RegionCtx, src: Source, token: String) ! Text {
 fn build_panels(dir: String, wasm: bool) {
     let fixture = temp_dir()!
     let caps = "\"commands\", \"events\", \"world_write\", \"virtual\""
-    assert(build_plugin(fixture.copy(), "panel", String(PANEL), caps, wasm, "1.6"))
-    assert(build_plugin(fixture.copy(), "turnstile", String(TURNSTILE), "\"commands\", \"events\", \"world_write\", \"virtual\", \"persistence\"", wasm, "1.6"))
+    assert(build_plugin(fixture.copy(), "panel", String(PANEL), caps, wasm, "1.147"))
+    assert(build_plugin(fixture.copy(), "turnstile", String(TURNSTILE), "\"commands\", \"events\", \"world_write\", \"virtual\", \"persistence\"", wasm, "1.147"))
     copy_dir_all(join(fixture.copy(), "plugins"), join(dir.copy(), "plugins/tracked-fixture/plugins"))!
     remove_dir_all(fixture)!
     let vault = temp_dir()!
@@ -4813,6 +5025,7 @@ fn panel_cursor_revision(rig: mut Rig, at: usize, c: mut Vanilla, trace: mut Lis
     panel_contents(mut c, rig, at, opening_from, false, before_clear: true)
     let id = rig.clients[at].container
     let prior = rig.clients[at].state_id
+    assert(panel_command(mut rig, at, "panelread", mut trace) == ["panel {view} 0 {id} {prior} minecraft:lever"])
     let old = click_slot(id, prior, 13i16, 0i8, 0)
     let change = kept_count(rig, at)
     rig.console("clear Steve minecraft:stone 1")
@@ -4833,6 +5046,8 @@ fn panel_cursor_revision(rig: mut Rig, at: usize, c: mut Vanilla, trace: mut Lis
     // The same input at the fresh revision acts once, with four stone.
     let fresh = panel_input(mut rig, at, view, 0, 13i16, 0i8, 0, mut trace, solo, true)
     panel_contents(mut c, rig, at, fresh, true)
+    let edited = rig.clients[at].state_id
+    assert(panel_command(mut rig, at, "panelread", mut trace) == ["panel {view} 1 {id} {edited} minecraft:redstone_torch"])
     send_close(mut rig, at, id)
     let closed = lines(mut rig)
     assert(closed == [panel_phase(2, view, 0, 27, true)], "cursor check close: {closed}")
@@ -4924,6 +5139,7 @@ fn panel_play(rig: mut Rig, solo: bool) -> (List<String>, usize) {
         rig.tick()
         let old = panel_command(mut rig, at, "board 4", mut trace)
         assert(old == ["opening 27"], "untracked opening: {old}")
+        assert(panel_command(mut rig, at, "panelread", mut trace) == ["read denied"])
         let id = rig.clients[at].container
         let prior = rig.clients[at].state_id
         for _ in 0..99 {
@@ -6467,7 +6683,7 @@ fn exercise(dir: String, runtime: String) {
 }
 
 fn build(dir: String, wasm: bool) {
-    assert(build_plugin(dir, "gems", String(GEMS), "\"commands\", \"events\", \"world_write\", \"registries\", \"persistence\", \"console\", \"virtual\"", wasm, api: "1.10"), "gems: building the fixture needs calx")
+    assert(build_plugin(dir, "gems", String(GEMS), "\"commands\", \"events\", \"world_write\", \"registries\", \"persistence\", \"console\", \"virtual\"", wasm, api: "1.147"), "gems: building the fixture needs calx")
 }
 
 const ASSET_PLUGIN: str = #"

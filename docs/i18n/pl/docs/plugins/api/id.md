@@ -137,3 +137,41 @@ int32_t calcite_v1_synced_entry_name(uint64_t ctx, const uint8_t* registry_ptr, 
 | `name` | `str` | Szukany wpis, na przykład `black`. |
 
 Wynik: `str`. Pełny identyfikator, na przykład `minecraft:black`.
+
+## effect_info
+
+Odczytuje definicję efektu i modyfikatory atrybutów dla podanej siły. Nieznany wpis zwraca `bad_handle`. Wzmocnienie spoza zakresu od 0 do 255 zwraca `bad_argument`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 524 | 1.145 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `effect` | [`handle:registry_entry`](README.md#handles) | Wbudowany wpis `mob_effect` lub wpis zarejestrowany przez wtyczkę. |
+| `amplifier` | `i32` | Wzmocnienie od 0 do 255. Pierwszy poziom ma wartość 0. |
+
+Wynik: `bytes`. Złożony znacznik NBT z polami `id` i `category` (ciągi znaków), `color` (int), `instant` (byte) i listą `modifiers`. Każdy modyfikator jest złożonym znacznikiem z polami `id`, `attribute` i `operation` (ciągi znaków) oraz `amount` (double). Gdy nie ma modyfikatorów, lista jest pusta. Efekt może też mieć `particle` (ciąg znaków) z `tinted` (byte) oraz `sound` (ciąg znaków). W późniejszych wersjach mogą pojawić się nowe klucze.
+
+## potion_effects
+
+Odczytuje kolejne efekty bazowej mikstury. Nieznany wpis zwraca `bad_handle`. Zarejestrowana nazwa bez wbudowanej definicji zwraca `unsupported`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 525 | 1.145 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `potion` | [`handle:registry_entry`](README.md#handles) | Wpis `potion`. |
+| `scale` | `f32` | Mnożnik czasu trwania. Wartość 1 zachowuje pierwotny czas trwania. Wartość ujemna, NaN lub nieskończoność zwraca `bad_argument`. Przy wartości 0 każdy dodatni czas trwania skraca się do jednego ticka. |
+
+Wynik: `bytes`. Złożony znacznik NBT z listą `effects`, która dla wody jest pusta. Każdy efekt ma `id`. Brak `duration`, podanego w tickach, gdzie -1 oznacza brak końca, lub `amplifier` oznacza 0. Brak `ambient` oznacza false, brak `show_particles` true, a brak `show_icon` tę samą wartość co `show_particles`. `amplifier` to bajt odczytywany bez znaku, od 0 do 255. W późniejszych wersjach mogą pojawić się nowe klucze.
