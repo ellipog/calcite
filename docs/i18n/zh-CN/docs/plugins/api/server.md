@@ -53,7 +53,7 @@ int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 
 ## server_broadcast
 
-向所有在线玩家或拥有指定权限的在线玩家发送系统消息。消息在同一刻的屏障处分发。
+向所有在线玩家或拥有指定权限的在线玩家发送系统消息。消息在同一刻的屏障处分发。处理 `plugin_broadcast` 时返回 `denied`，包括处理器调用的服务。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -246,13 +246,27 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 
 是则返回 1，否则返回 0。
 
-## plugin_description
+## network_servers
 
-读取已启用插件的说明，并根据当前启用的版本检查依赖项。重载时，旧说明会一直保留到新版本接管为止。 ID 无效时返回 `bad_argument`，插件不存在或未启用时返回 `not_found`。 最多支持 128 个依赖项和 512 次版本比较。检查的文本和结果各有 64 KiB 的上限。超出限制时返回 `budget_exceeded`，`server_plugins` 仍然可用。
+此服务器所在群组服的各台服务器，包括其自身，按 `network.toml` 中的顺序排列。不属于群组服的服务器返回空列表。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.130 | region, global, net, server, live | `messaging` | `core` | 不绑定协议版本 |
+| 510 | 1.136 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个无名 NBT 列表，每台服务器对应一个复合标签：字符串 `id` 和 `name`，以及字节 `entry` 和 `here`，新玩家进入的服务器和此服务器分别为 1。
+
+## plugin_description
+
+读取已启用插件的说明，并根据当前启用的版本检查依赖项。重载时，旧说明会一直保留到新版本接管为止。 ID 无效时返回 `bad_argument`，插件不存在或未启用时返回 `not_found`。 最多支持 128 个依赖项和 512 次版本比较。检查的文本和结果各有 64 KiB 的上限。超出限制时返回 `budget_exceeded`，`server_plugins` 仍然可用。插件在 `on_load` 中还不能读取自己的新说明。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
@@ -262,7 +276,7 @@ int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, s
 | --- | --- | --- |
 | `plugin` | `str` | 插件的精确 ID。 |
 
-结果： `bytes`. 单个未命名的 NBT 复合标签。字符串 `id`, `name`, `version`。两个长整型值 `api_major`, `api_minor`。可选字符串 `mc_version`。字节标志 `reloadable`。按 ID 排序的复合标签列表 `dependencies` (`id`, `soft`, `state`)。`state` (取值为以下之一 `absent`, `mismatch`, `matched`)。
+结果： `bytes`. 单个未命名的 NBT 复合标签。字符串 `id`, `name`, `version`。两个长整型值 `api_major`, `api_minor`。可选字符串 `mc_version`。字节标志 `reloadable`。按 ID 排序的复合标签列表 `dependencies` (`id`, `soft`, `state`)。`state` (取值为以下之一 `absent`, `mismatch`, `matched`)。以后的版本可能增加新的状态。
 
 ## server_build
 
@@ -270,10 +284,10 @@ int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, s
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.130 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-结果： `bytes`. 一个未命名的 NBT 复合标签。字符串 `channel`, `game_version`，整数 `protocol`, `api_major`, `api_minor`，可选字符串 `tag`, `commit`, `commit_time`, `base_time`。
+结果： `bytes`. 一个未命名的 NBT 复合标签。字符串 `channel` 和 `game_version`，int 值 `protocol`，long 值 `api_major` 和 `api_minor`，以及可选字符串 `tag`、`commit`、`commit_time` 和 `base_time`。`channel` 为 `release`、`nightly`、`maintenance`、`custom` 或 `dev`，以后的版本可能增加新的值。`tag` 是 `v1.1.0` 这样的发布标签，`commit` 是完整的提交哈希，时间为 UTC，例如 `2026-12-25T03:27:28Z`。

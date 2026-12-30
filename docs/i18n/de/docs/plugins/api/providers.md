@@ -19,7 +19,7 @@ Generiert Chunks einer Dimension vollständig oder phasenweise auf Chunk-Arbeits
 
 | Operation | ID | Funktion | Eingabe | Ausgabe |
 | --- | --- | --- | --- | --- |
-| `stage` | 0 | Führt eine `WorldgenStage` für einen Chunk aus. | Die Operations-ID. Lies den Chunk mit `worldgen_stage` und seine Abschnitte mit `worldgen_section_read`. | Gib für `structure_starts` mit `invocation_output` eine NBT-Liste der Compounds für Strukturstartpunkte im Speicherformat zurück. Ein ungültiger Startpunkt macht das gesamte Ergebnis ungültig. Die übrigen Phasen liefern keine Ausgabe. Schreibe Abschnitte, Höhenkarten, Entitäten und Blockentitäten mit den Funktionen zur Weltgenerierung. |
+| `stage` | 0 | Führt eine `WorldgenStage` für einen Chunk aus. | Die Operations-ID. Lies den Chunk mit `worldgen_stage` und seine Abschnitte mit `worldgen_section_read`. | Gib für `structure_starts` mit `invocation_output` eine NBT-Liste der Compounds für Strukturstartpunkte im Speicherformat zurück. Ein ungültiger Startpunkt macht das gesamte Ergebnis ungültig. Gib für `complete` 16 Biom-IDs (u32, Little Endian, X läuft vor Z) für ausgelassene Luftabschnitte zurück. Geschriebene Abschnitte haben 64 eigene IDs (X, dann Z, dann Y), je eine pro Würfel von 4 × 4 × 4 Blöcken. Die übrigen Phasen liefern keine Ausgabe. Schreibe Abschnitte, Höhenkarten, Entitäten und Blockentitäten mit den Funktionen zur Weltgenerierung. |
 | `spawn_position` | 1 | Legt den Spawnpunkt der Welt fest. | Die Operations-ID, dann das Handle der Welt als `u64` in Little-Endian-Reihenfolge. | Eine `BlockPos`. |
 | `locate_structure` | 2 | Findet die nächste Struktur für `/locate`. | Die Operations-ID, dann ein NBT-Compound mit `structure` und der Blockposition `from`. | Eine `BlockPos` oder keine Ausgabe, wenn keine Struktur in Reichweite ist. |
 | `init` | 3 | Aktiviere die Operation mit `provider_claim_ops`. Sie läuft, wenn eine Plugin-Kopie auf einem Arbeitsthread für die Weltgenerierung die Übernahme erstmals nutzt. Bei aktivierter Operation folgen in den Eingabedaten jeder Phase die Cache-Bytes direkt auf die Operations-ID. | Die Operations-ID, dann der unveränderte Welt-Seed als `i64`, die niedrigste Y-Koordinate und die Höhe jeweils als `i32`, alles in Little-Endian-Reihenfolge. Danach folgt die Welt-ID in UTF-8. | Bis zu 64 KiB unveränderliche Cache-Daten über `invocation_output`. |
@@ -161,7 +161,7 @@ Angebote von Dorfbewohnern und fahrenden Händlern.
 
 | Operation | ID | Funktion | Eingabe | Ausgabe |
 | --- | --- | --- | --- | --- |
-| `offers` | 0 | Erzeugt eine Gruppe neuer Angebote, sobald der Händler sie benötigt. Bei einem Fehler verwendet der Host die Vanilla-Angebote. | Die Operations-ID, dann ein unbenanntes binäres NBT-Compound mit `trader` und `profession` als String und `level` als Int. | Eine unbenannte binäre NBT-Liste mit Angeboten im Speicherformat. Bei einer leeren Liste entfällt diese Angebotsgruppe. |
+| `offers` | 0 | Erzeugt eine Gruppe neuer Angebote, sobald der Händler sie benötigt. Bei einem Fehler verwendet der Host die Vanilla-Angebote. | Die Operations-ID, dann ein unbenanntes binäres NBT-Compound mit `trader` und `profession` als String und `level` als Int. | Eine unbenannte binäre NBT-Liste mit Angeboten im Speicherformat. Bei einer leeren Liste entfällt diese Angebotsgruppe. Das optionale Byte `calcite:keep_special_price` mit dem Wert 1 erhält `specialPrice`, wenn der Dorfbewohner den Preis für einen Kunden berechnet. Die Nachfrage zählt weiterhin. |
 
 ## auth
 

@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Antall tick siden verdenen ble opprettet, altså spilltiden i vanilla. | `unsupported` på arbeidstråder for verdensgenerering. |
 | `server_now_millis` | Millisekunder siden Unix-epoken. Tiden leses og registreres én gang ved starten av hver tick, så alle kall i samme tick får samme tid. Ikke tilgjengelig under verdensgenerering. | |
 | `server_players` | Én `PlayerInfo` for hver spiller som var pålogget ved starten av ticken, i fast rekkefølge. Ikke tilgjengelig under verdensgenerering. | `wrong_phase` når hosten mangler spilleroversikt, for eksempel ved innlasting. |
-| `server_broadcast` | Sender en systemmelding til konsollen og alle påloggede spillere, eller bare til spillere med en bestemt tillatelse. Bare i regionale og globale virkeområder. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent, meldingen er over 1 MiB, eller tillatelsen ikke er en gyldig node. `budget_exceeded` når kallet bruker opp effektbyttene. |
+| `server_broadcast` | Legger en systemmelding i kø til alle påloggede spillere, eventuelt bare dem med en bestemt rettighet. Konsollen får som standard en kopi. Kan brukes i virkeområdene region, global og server. | `bad_argument` hvis bytene ikke utgjør en tekstkomponent, meldingen er over 1 MiB, eller tillatelsen ikke er en gyldig node. `budget_exceeded` når kallet bruker opp effektbyttene. `denied` under `plugin_broadcast`, også i tjenester som behandleren kaller. |
 | `server_protocol` | Protokollversjonen serveren bruker. | |
 | `server_game_version` | Minecraft-versjonen, for eksempel `26.4.1`. | |
 | `server_build` | Les serverens utgivelseskanal, versjoner og eventuelle utgivelsesdata. | |
@@ -86,9 +86,9 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 
 `[soft-dependencies]` ordner kompatible plugins når de finnes. En plugin på listen trenger ikke å tilby noen tjeneste. Les versjonene med `plugin_services`. Hent et handle med `service_lookup` når du skal bruke en tjeneste.
 
-`PluginDescription.lookup` gir et øyeblikksbilde. `reloadable` er innstillingen i manifestet. En avhengighet kan mangle, ha en inkompatibel versjon eller passe. En versjon som passer gir ikke noe tjenestehåndtak. Les beskrivelsen på nytt etter en endring.
+`PluginDescription.lookup` gir et øyeblikksbilde. `reloadable` er innstillingen i manifestet. En avhengighet kan mangle, ha en inkompatibel versjon eller passe. En versjon som passer gir ikke noe tjenestehåndtak. Les beskrivelsen på nytt etter en endring. I `on_load` ser en plugin fortsatt den gamle beskrivelsen sin, eller ingen ved første innlasting. Senere versjoner kan legge til tilstander for avhengigheter. De kommer som `DependencyState.Other`.
 
-`ServerBuild.read` krever ingen tillatelse. `commit_time` og `base_time` er tidspunktene for endringen bygget kommer fra og den nyeste endringen på main som er med. `pins_match` sjekker oppgitt hovedversjon av API-et og eventuell fastsatt Minecraft-versjon. Sjekk tillatelser og støtte for hvert kall separat.
+`ServerBuild.read` krever ingen tillatelse. `commit_time` og `base_time` er tidspunktene for endringen bygget kommer fra og den nyeste endringen på main som er med. `pins_match` sjekker oppgitt hovedversjon av API-et og eventuell fastsatt Minecraft-versjon. Sjekk tillatelser og støtte for hvert kall separat. `channel` er `release`, `nightly`, `maintenance`, `custom` eller `dev`, og senere versjoner kan legge til flere. En server bygget fra kildekoden er `dev` og har verken tag, commit eller datoer.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -182,7 +182,31 @@ Et kall ser sine egne endringer med en gang: spillere og entiteter der det flytt
 | `world_uuid` | UUID-en til en verden, den samme etter en omstart. Den kommer fra Bukkits `uid.dat` i verdensmappen når filen finnes. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. `stale_handle` |
 | `player_op_level` | Nivået til en operatør etter UUID, pålogget eller ikke, og 0 for alle andre. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
 | `player_sound`, `world_sound` | Spiller en lyd med samme navn som i `/playsound`, under en `SOUND_CATEGORY_*`-glidebryter. Finnes også i regionkonteksten. | `bad_argument` for et navn som ikke er en ID, eller en ukjent glidebryter. |
+| `player_sound_with`, `world_sound_with` | Legger til `SoundOptions` sist i det tilsvarende lydkallet. Tilgjengelig i `RegionCtx`, `ServerCtx` og `LiveCtx`. | `bad_argument` ved ugyldige flagg, ugyldig rekkevidde eller feil verdier i ubrukte felt. |
 | `permission_check_default` | `permission_check`, med kallerens standard for en node ingen plugin har registrert. Finnes også i region- og global-konteksten. | `bad_handle` når handlet ikke tilhører en spiller. `stale_handle` for en spiller serveren ikke kjenner. `bad_argument` for en standardverdi over 6. `denied` i tillatelsesleverandørens egen sjekk. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | `online-mode`, `max-players` og `level-name`. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
+| `network_servers` | Serverne i [nettverket](../guide/network.md) denne er med i, den selv medregnet, som en NBT-liste. `servers(ctx)` i SDK-en leser den. Tom for en server uten nettverk. Finnes også i region- og global-konteksten. | `wrong_phase` under innlasting. |
+
+## Lyder fra en bestemt posisjon {#positional-sounds}
+
+Bruk `calcite.sounds.SoundEvent` i `RegionCtx` eller `ServerCtx`. `play_to` lar én spiller forhåndslytte uten at serveren sjekker avstanden. Posisjonen `at` gjelder i spillerens verden. `play_at` sender klokkelyden til spillere i `world` som er mindre enn 24 blokker unna. Rekkevidden avgjør hvem som får lyden. Klienten demper den så over `16 × max(1, volume)` blokker, med mindre pakken angir en annen `attenuation_distance`. Derfor har klokken volum 1,5, slik at den høres så langt unna.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
+    }
+}
+```
+
+Standardradien for `SoundEvent.Named` og direkte definerte lyder uten fast rekkevidde er `16 × max(1, volume)` blokker. En lyd som pluginen har registrert med en rekkevidde, bruker den. Med `SoundEvent.Inline` kan du angi en fast radius også for innebygde lyder. Volum og tonehøyde har standardverdien 1. Med en eksplisitt startverdi av typen `i64`, også null, kan klienten gjenta en variant uten å trekke fra verdens tilfeldige tallrekke. Utelater du den, trekker serveren ett tall per lyd.
+
+Ved direkte kall kombinerer du bitene fra `SoundFlag` i `SoundOptions.flags` (`u32`). Sett `1` for en angitt `seed`, `2` for en lyd som er definert direkte, og `4` for fast `range` i blokker (en endelig, ikke-negativ `f32`). Bit `4` krever `2`. La ubrukte felt og biter stå på null.
 
 Du finner signaturer, virkeområder og dataoppsett i referansen for [kjernen](api/core.md), [serveren, tid og tilfeldige tall](api/server.md), [ID-er med navnerom](api/id.md) og [tekst](api/text.md).

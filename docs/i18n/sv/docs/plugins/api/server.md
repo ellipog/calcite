@@ -53,7 +53,7 @@ Resultat: [`layouts:PlayerInfo`](types.md#playerinfo). En post per inloggad spel
 
 ## server_broadcast
 
-Skickar ett systemmeddelande till varje inloggad spelare, eller varje spelare med en behörighet. Det sprids vid barriären, i samma tick.
+Skickar ett systemmeddelande till varje inloggad spelare, eller varje spelare med en behörighet. Det sprids vid barriären, i samma tick. Returnerar `denied` under `plugin_broadcast`, även i tjänster som en hanterare anropar.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -246,13 +246,27 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 
 Returnerar 1 för ja och 0 för nej.
 
-## plugin_description
+## network_servers
 
-Läser beskrivningen av ett aktivt tillägg och kontrollerar beroenden mot aktiva versioner. Vid omladdning visas den gamla beskrivningen tills ersättaren tar över. Ett ogiltigt ID ger `bad_argument`. Ett tillägg som saknas eller är inaktiverat ger `not_found`. Beskrivningen tillåter upp till 128 beroenden och 512 versionsjämförelser. Granskad text och resultat har var sin gräns på 64 KiB. Om en gräns överskrids returneras `budget_exceeded`. `server_plugins` är fortfarande tillgänglig.
+Servrarna i nätverket som den här servern ingår i, den själv inräknad, i samma ordning som i `network.toml`. Tom för en server som inte ingår i ett nätverk.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 506 | 1.130 | region, global, net, server, live | `messaging` | `core` | versionstålig |
+| 510 | 1.136 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En namnlös NBT-lista med compounds, en för varje server: strängarna `id` och `name` samt byten `entry` och `here`, som är 1 för servern som nya spelare kommer till och för den här.
+
+## plugin_description
+
+Läser beskrivningen av en aktiv plugin och kontrollerar beroenden mot aktiva versioner. Vid omladdning visas den gamla beskrivningen tills ersättaren tar över. Ett ogiltigt ID ger `bad_argument`. En plugin som saknas eller är inaktiverad ger `not_found`. Beskrivningen tillåter upp till 128 beroenden och 512 versionsjämförelser. Granskad text och resultat har var sin gräns på 64 KiB. Om en gräns överskrids returneras `budget_exceeded`. `server_plugins` är fortfarande tillgänglig. En plugin kan ännu inte läsa sin egen nya beskrivning i `on_load`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
@@ -262,7 +276,7 @@ int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, s
 | --- | --- | --- |
 | `plugin` | `str` | Tilläggets exakta ID. |
 
-Resultat: `bytes`. En namnlös NBT-sammansättning. Strängar `id`, `name`, `version`. Två long-värden `api_major`, `api_minor`. Valfri sträng `mc_version`. Flaggbyte `reloadable`. Lista över sammansättningar i ID-ordning `dependencies` (`id`, `soft`, `state`). `state` (ett av `absent`, `mismatch`, `matched`).
+Resultat: `bytes`. En namnlös NBT-sammansättning. Strängar `id`, `name`, `version`. Två long-värden `api_major`, `api_minor`. Valfri sträng `mc_version`. Flaggbyte `reloadable`. Lista över sammansättningar i ID-ordning `dependencies` (`id`, `soft`, `state`). `state` (ett av `absent`, `mismatch`, `matched`). Senare versioner kan lägga till fler tillstånd.
 
 ## server_build
 
@@ -270,10 +284,10 @@ Läs spelversionen, protokollet och API-versionen för servern som körs samt of
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 507 | 1.130 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 ```
 
-Resultat: `bytes`. En namnlös NBT-sammansättning. Strängar `channel`, `game_version`, heltal av typen Int `protocol`, `api_major`, `api_minor` och valfria strängar `tag`, `commit`, `commit_time`, `base_time`.
+Resultat: `bytes`. En namnlös NBT-sammansättning. Strängarna `channel` och `game_version`, int-värdet `protocol`, long-värdena `api_major` och `api_minor` och de valfria strängarna `tag`, `commit`, `commit_time` och `base_time`. `channel` är `release`, `nightly`, `maintenance`, `custom` eller `dev`, och senare versioner kan lägga till fler. `tag` är en utgåvetagg som `v1.1.0`, `commit` en fullständig commit-hash och tiderna är i UTC, till exempel `2026-12-25T03:27:28Z`.

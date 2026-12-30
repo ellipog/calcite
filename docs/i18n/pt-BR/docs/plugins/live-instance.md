@@ -335,10 +335,11 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Adicionam uma, soltam uma pilha, removem uma. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Colocam-na em um lugar, movem-na até onde os blocos deixam, definem a velocidade dela, levam-na para outro mundo. |
 | `live_entity_set` | Define um número dela, por um `LIVE_FIELD_*`: vida em meios corações, fogo em ticks, distância de queda em blocos e assim por diante. |
-| `live_entity_get` | Lê um número dela, por um `LIVE_FIELD_*`. Por enquanto só `LIVE_FIELD_FISHING_MAX_DISTANCE`, o quanto um anzol pode ficar longe de seu dono. `live_entity` e `live_entity_read` dão a maioria dos outros. |
+| `live_entity_get` | Lê `LIVE_FIELD_FISHING_MAX_DISTANCE` de um anzol ou um dos campos de movimento abaixo. Para outros valores, consulte `live_entity` e `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Os dados salvos dela, lidos e mesclados como `/data` faz. Mais lentas que as outras. |
 | `live_entity_kept`, `live_entity_keep` | Os dados do próprio plugin em uma entidade, qualquer uma, salvos com ela. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Machucam-na, fazem o que segue um ataque, dão ou tiram um efeito, enviam o evento dela aos clientes, balançam o braço dela. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` em `calcite.sounds` lê a configuração mesmo se a entidade estiver silenciada. Passe o tipo de dano como último argumento para consultar o som de dano. `fall(5)` escolhe o som de queda forte. |
 | `live_entity_hurt_animation` | Mostra o impacto imediatamente sem causar dano. Recebe os mesmos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quem monta, onde quem monta se senta. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Confira `raid_status` antes de usar o ID da invasão. Saia da invasão atual antes de entrar em outra. Passe false para `live_raider_leave` para que uma invasão próxima não pegue o invasor de volta. Uma regra de proteção na posição do invasor ou no centro da invasão pode impedir a mudança. |
@@ -347,7 +348,45 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | A caixa dela, um bloco que ela atravessa, e o que os blocos em que ela está fazem com ela. |
 | `live_entity_watch` | Pede `entity_load`, `entity_unload` e `entity_tick` das entidades do vanilla de um tipo, ou `item_come`. |
 | `live_watchers` | Os jogadores que a veem. |
-| `live_collide`, `live_clip` | Até onde uma caixa pode se mover, e o que uma linha encontra. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Até onde uma caixa pode se mover, e o que uma linha encontra. |
+
+`live_clip` continua retornando um único `LiveHit`. `live_clip_hits` retorna um `LiveRayHit` por contato, com `fluid` igual a 0 para um bloco ou 1 para um fluido. Uma célula pode ter os dois contatos, o mais próximo primeiro. Em caso de empate exato, o bloco vem primeiro. Com os fluidos desativados, os contatos com blocos continuam iguais. Os extremos permanecem fixos e as células indisponíveis são ignoradas.
+
+`Ray.directed` recebe o início, uma direção não nula e um alcance finito em blocos. `Ray.first_block` passa cada contato com um bloco ou fluido ao filtro como `LiveRayHit` e retorna o primeiro contato aceito como `LiveRayHit?`. O exemplo `first_water` ignora blocos, inclusive paredes.
+
+`Ray.first` também testa as caixas que `live_entities` retorna para a máscara indicada. Lê as duas listas antes de aplicar os filtros. Se a linha começar dentro de uma caixa de entidade, retorna o início sem face. Uma linha de comprimento zero não tem alvo. Use `padding` de 0 a 4096 para ampliar apenas as caixas das entidades.
+
+O resultado pode ser `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` ou `RayTarget.Entity`. A entidade só tem prioridade se estiver mais de `1e-7` blocos à frente do contato aceito com o bloco ou fluido. Se o raio partir dos olhos de um jogador, exclua esse jogador como em `aim`.
+
+`inside` vale 1 quando a forma contém o ponto a um milésimo do percurso original. O resultado mantém esse ponto. Apenas ao comparar distâncias, `Ray.first` considera a distância até esse contato como zero se o início estiver na célula atingida. A célula inclui os limites inferiores e exclui os superiores.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
+
+`source` indica qual controle de volume de `SoundSource` se aplica. Um zumbi tem seu próprio som de passos em `step`. Se faltar `step`, consulte `step_from_block`. Para um jogador, o valor é `true` e o bloco sob os pés determina o som. Para uma abelha, é `false` e não há som de passos habitual. Só os mobs têm `volume` e `ambient_interval`. O intervalo é medido em ticks. Um manequim não tem nenhum desses campos.
+
+`ambient` acompanha o estado atual da entidade. Um afogado na água retorna `minecraft:entity.drowned.ambient_water`. Se o jogo fosse escolher o som ao acaso, a consulta retornaria o som habitual. Ela não altera o estado nem consome números aleatórios. Um cavalo-esqueleto retorna `minecraft:entity.skeleton_horse.swim` em `swim`. Uma parte válida do dragão tem os sons básicos de nado e respingo, sem os rugidos do dragão.
+
+Desde a API 1.130, `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` informa a fração da velocidade vertical mantida no ar. `LIVE_FIELD_DEFAULT_GRAVITY` é medido em blocos por tick ao quadrado e inclui os modificadores atuais dos atributos. Um carrinho tem 0,04, ou 0,005 na água, e as lulas têm sempre 0,08. `LIVE_FIELD_GRAVITY` é o mesmo número, ou 0 enquanto a gravidade está desativada. Esses valores somente leitura vêm antes de efeitos como queda lenta e não bastam para prever a próxima velocidade.
+
+Os três campos valem para mobs, suportes de armadura, itens soltos, orbes de experiência, TNT ativada, blocos em queda, barcos, carrinhos, flechas, tridentes e projéteis arremessados comuns, incluindo cuspe de lhama. Outras entidades, como jogadores, bolas de fogo, foguetes, anzóis e tipos personalizados, retornam `unsupported`. Após a remoção, verifique se recebeu `stale_handle`.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` recebe os mesmos argumentos de `entity_swing` e age na hora. A primeira metade do movimento impede outro. O item na mão do jogador também pode impedi-lo. `live_entity_swing` continua a usar um golpe de seis ticks.
 
@@ -362,7 +401,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que vai para outro mundo é outra entidade com outro handle lá, que `live_entity_level` dá. Os jogadores mantêm o deles. Quando uma entidade some, as funções dão `not_found` para ela. Isso não é um erro, só algo a verificar toda vez.
+Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que vai para outro mundo é outra entidade com outro handle lá, que `live_entity_level` dá. Os jogadores mantêm o deles. Quando uma entidade some, `live_entity` retorna `not_found` e `live_entity_get` retorna `stale_handle`. Isso não é um erro, só algo a verificar toda vez.
 
 `entity_dismount` deixa o plugin escolher onde colocar quem desmonta: responda um `Vec3`, ou nada para o lugar do servidor. `entity_seen` só vem para entidades cujo `live_entity_spawn_data` pediu isso com `when_seen`, e é respondido com o payload para aquele jogador. Os clientes só recebem uma entidade dos tipos do plugin depois do `entity_load` dela, então o que é definido ali chega a eles a tempo, também para uma que `/summon` adicionou.
 
@@ -375,6 +414,7 @@ Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que v
 | `live_player_cooldown`, `live_player_using` | A espera de um item, e manter o uso pressionado. |
 | `live_player_stack_cooldown` | O grupo de `use_cooldown` da pilha ou, na falta de grupo, o ID do item. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dão um critério de um progresso, somam a uma estatística, leem uma. |
+| `live_player_stat_edit` | Corrige uma estatística sem alterar a pontuação. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Se a proteção do ponto de nascimento, a borda do mundo e as proteções de outros plugins deixam que ele, ou alguém que não está online, mude um bloco, e se o modo de jogo dele deixa. |
 | `live_guarded` | Se as proteções de outros plugins deixam que o próprio plugin mude o que há em uma posição. |
 
@@ -405,6 +445,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 
 Por padrão, `award` soma um. Se o valor for zero ou negativo, retorna `bad_argument`. O servidor limita a contagem a `2147483647` e atualiza os objetivos correspondentes do placar como de costume.
 
+`set_count`, `increase` e `decrease` corrigem a contagem e retornam o novo valor. A contagem esperada opcional inclui os ganhos deste tick. Uma diferença resulta em `conflict`. Para somar ou subtrair, use um valor positivo. Um resultado fora de 0 a 2147483647 gera `bad_argument`. Ambos os erros preservam a contagem.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` cria um objetivo no placar para uma estatística integrada. Use `none` para o título padrão. Um objetivo existente permanece intacto e a chamada retorna `false`. Conceder ou zerar afeta a pontuação. Correções preservam os pontos. Ele pode acompanhar outra estatística. Um objetivo novo continua existindo depois que o plugin é removido, então inclua o ID do plugin no nome.
+
 ## Contêineres e pilhas {#containers-and-stacks}
 
 Uma pilha é o ID de execução do item como `u32` little-endian, a quantidade como `i32` little-endian, e depois os componentes como NBT sem nome, se houver. Nenhum byte é uma pilha vazia. O ID de execução de um item são os 32 bits baixos do handle que `id_resolve(REGISTRY_ITEM, ...)` dá.
@@ -423,29 +477,25 @@ Uma pilha é o ID de execução do item como `u32` little-endian, a quantidade c
 
 Para que funis, liberadores e fabricadores acessem um bloco do próprio plugin, a definição dele tem `container: 1b` e a instância responde a três chamadas: `container_read` com o byte 1 e os slots que o lado alcança, `container_may` com se uma pilha pode entrar ou sair, e `container_set` recebe a nova pilha do slot. Responda também a `container_fits`, com o byte 1 e cada slot em que uma pilha pode entrar e que tem espaço para ela: é uma chamada para todos os slots no lugar de um `container_may` para cada um, e a única que um funil sobre um contêiner cheio faz. A instância live de outro plugin também só o alcança se a definição tiver `container_shared: 1b`; sem essa chave, as chamadas dela dão `not_found` e a instância não é consultada, enquanto os funis continuam funcionando.
 
-As instâncias de outros plugins também acessam o bloco com as funções `live_container`. As chamadas delas chegam como as de um funil, com 6 como lado quando não perguntam por nenhum. Enquanto responde, a instância não pode olhar os contêineres de um terceiro plugin: isso dá `not_found`, assim como um contêiner do próprio plugin. Donos devem verificar primeiro e escrever por último: quem chama não pode tomar `not_found` de `live_container_set` como prova de que a pilha não foi guardada, porque um proprietário pode guardá-la e falhar depois. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.64; um servidor mais antigo dá `not_found` ali, então quem chama e oferece suporte a servidores mais antigos deve verificar antes se `ctx.abi_version()` é pelo menos `0x10040` (1.64). Um `not_found` também pode significar que o tempo permitido neste tick para contêineres de outros plugins acabou, então tente de novo em um tick posterior.
+As instâncias de outros plugins também acessam o bloco com as funções `live_container`. As chamadas delas chegam como as de um funil, com 6 como lado quando não perguntam por nenhum. Enquanto responde, a instância não pode olhar os contêineres de um terceiro plugin: isso dá `not_found`, assim como um contêiner do próprio plugin. `budget_exceeded` significa que o tempo do tick para outros plugins acabou e o dono não foi consultado, então tente de novo em um tick posterior. `service_failed` significa que ele foi consultado e falhou. Um plugin com `api_version` abaixo de 1.138 recebe `not_found` nos dois casos. Donos devem verificar primeiro e escrever por último: depois de um `service_failed` de `live_container_set`, a pilha pode ter sido guardada mesmo assim. A permissão para colocar algo depois que o tempo do tick acabou vale só para armazenamentos, não para contêineres. Alcançar contêineres de outro plugin está disponível a partir da API de plugin 1.64; um servidor mais antigo dá `not_found` ali, então quem chama e oferece suporte a servidores mais antigos deve verificar antes se `ctx.abi_version()` é pelo menos `0x10040` (1.64).
 
 Para que a instância de outro plugin acesse o armazenamento de recursos do plugin, a definição do bloco tem `storage: 1b` e a instância responde duas chamadas, `storage_read` e `storage_move`, como a Transfer API do Fabric lê um `Storage<T>` e insere ou extrai. O tipo é um `StorageKind`: item, fluido ou energia. Uma variante fica vazia quando não há recurso, e sempre para energia; nos outros casos é o ID em tempo de execução do recurso como `u32` little-endian seguido, se houver componentes, de um composto NBT binário sem nome. Uma visão é o tamanho da variante como `u32` little-endian, a variante, e a quantidade e a capacidade como `i64` little-endian. As quantidades são unidades de itens, droplets de fluido (81000 por balde) ou unidades de energia. `storage_read` não responde nada se o bloco não tiver armazenamento desse tipo nesse lado; se tiver, responde o byte 1 e cada visão que o lado alcança, precedida do seu tamanho como `u32` little-endian. `storage_move` recebe o tipo, a quantidade máxima, `take`, `simulate` e a variante, e responde a quantidade movida, ou que seria movida, como `i64` little-endian; com `simulate` nada muda. Um bloco sem `storage` dá `not_found` e não é consultado. Compare os componentes como NBT, não byte a byte, porque as chaves podem vir em qualquer ordem. Sem componentes não há composto, e um composto vazio é inválido.
 
-As instâncias de outros plugins acessam o armazenamento com `live_storage_read` e `live_storage_move`, com 6 como lado quando não indicam nenhum e com um `StorageKind`. Um movimento real (`simulate` falso) em um bloco protegido dá `conflict` antes de o dono ser consultado; leituras e simulações não. Enquanto responde, a instância não pode olhar o armazenamento de um terceiro plugin: isso dá `not_found`, assim como um armazenamento do próprio plugin. `not_found` também pode significar que o tempo do tick para armazenamentos de outros plugins acabou, então tente de novo em um tick posterior. Donos devem verificar primeiro e escrever por último: quem chama não pode tomar um `not_found` de `live_storage_move` como prova de que nada foi movido, porque um dono pode mover e falhar depois, e não há transação para desfazer isso. O acesso ao armazenamento de outro plugin existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045` (1.69).
+As instâncias de outros plugins acessam o armazenamento com `live_storage_read` e `live_storage_move`, com 6 como lado quando não indicam nenhum e com um `StorageKind`. Um movimento real (`simulate` falso) em um bloco protegido dá `conflict` antes de o dono ser consultado; leituras e simulações não. Enquanto responde, a instância não pode olhar o armazenamento de um terceiro plugin: isso dá `not_found`, assim como um armazenamento do próprio plugin. `budget_exceeded` significa que o tempo do tick para outros plugins acabou e o dono não foi consultado, então tente de novo em um tick posterior. `service_failed` significa que ele foi consultado e falhou. Donos devem verificar primeiro e escrever por último: depois de um `service_failed` de um movimento real com `live_storage_move`, o recurso pode ter sido movido mesmo assim, e não há transação para desfazer isso. O acesso ao armazenamento de outro plugin existe a partir da API de plugins 1.69; quem dá suporte a servidores mais antigos deve verificar antes se `abi_version()` é pelo menos `0x10045` (1.69).
 
-Um plugin que acessa o armazenamento de outro pode usar `calcite.transfer` em vez dos bytes. `ItemStorage`, `FluidStorage` e `EnergyStorage` indicam um bloco e um lado, e `views`, `insert` e `extract` trabalham com valores tipados. Compare as variantes com `same`, pois os componentes vêm em qualquer ordem. Para mover um fluido de um tanque para outro, simule primeiro as duas pontas:
+Um plugin que acessa o armazenamento de outro pode usar `calcite.transfer` em vez dos bytes. `ItemStorage`, `FluidStorage` e `EnergyStorage` indicam um bloco e um lado, e `views`, `insert` e `extract` trabalham com valores tipados. Compare as variantes com `same`, pois os componentes vêm em qualquer ordem. Para mover algo de um armazenamento para outro, `move_to` testa primeiro as duas pontas e devolve o que a outra não aceita:
 
 ```calx
 import calcite.{AbiError, LiveCtx}
 import calcite.transfer.{FluidStorage, FluidVariant}
 
 fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
-    let ready = try tank.extract(ctx, fluid, most, true)
-    let fits = try into.insert(ctx, fluid, ready, true)
-    if fits == 0 { return 0 }
-    if try into.guarded(ctx) { return 0 }
-    let taken = try tank.extract(ctx, fluid, fits, false)
-    return try into.insert(ctx, fluid, taken, false)
+    let moved = try tank.move_to(ctx, into, fluid, most)
+    return moved.amount
 }
 ```
 
-A simulação não verifica as proteções de outros plugins, então consulte `guarded` antes de retirar algo. Se o último `insert` colocar menos do que foi retirado, ou falhar, cabe ao plugin devolver o resto ou guardá-lo. Para energia, `calcite.energy` já faz isso: `move(ctx, from, to, most)` retorna o `amount` que chegou e quanto ficou `unconfirmed`, o que nenhuma das pontas confirma. Ele só devolve energia à origem quando é certo que o destino não a guardou.
+`amount` é o que chegou. `unconfirmed` é o que nenhuma das pontas confirma: se o plugin do destino falha, ele pode ter guardado o recurso, então ele não é devolvido, pois poderia ser duplicado. O recurso se perde quando retirá-lo gastou quase todo o tempo que o watchdog de travamento deixa, pois então nenhuma das pontas pode ser consultada de novo. É mais provável em `start` ou com um `crash-hang-seconds` baixo. Dá `conflict` quando outro plugin protege uma das pontas, antes de mover qualquer coisa. A simulação sozinha não verifica as proteções, então consulte `guarded` se você usa `extract` e `insert` diretamente. `calcite.energy` faz o mesmo para energia, na forma do Team Reborn Energy.
 
 ## Menus {#menus}
 
@@ -484,6 +534,7 @@ Os dois precisam de `modded_clients`. Ele sai quando a chamada termina. Se a cha
 | --- | --- |
 | `live_worlds`, `live_world` | Os mundos abertos, e a hora, o clima, a altura, a dificuldade e as flags de um. |
 | `live_light`, `live_biome` | Luz e bioma em uma posição. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Leia as regras da dimensão ou inclua o bioma de um bloco. Para camas, use a cabeceira. Dormir e definir o renascimento podem ter condições diferentes. A consulta não consome números aleatórios nem carrega chunks. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sons, partículas, eventos de nível e rachaduras, para os jogadores próximos. |
 | `live_game_event`, `live_explode` | Avisam os sensores de sculk, causam uma explosão. |
 | `live_minecart_explode` | Detona um carrinho com TNT. O dano é atribuído a `igniter` ou, com `none`, a quem acendeu o pavio. `speed` é em blocos por tick, e `-1.0` usa a velocidade horizontal do próprio carrinho. Com `tnt_explodes` desativado, a chamada retorna false e só remove carrinhos com o pavio aceso. Os manipuladores de dano podem ser executados, mas não há evento `explosion` aninhado. |
@@ -580,11 +631,12 @@ Adicione entradas `SpawnRule` a `spawn_conditions` para o surgimento natural. Um
 
 Em uma chamada live, as funções dos escopos de região e global que não dependem de uma região também funcionam: `log`, `id_resolve`, `player_send`, `data_read` e `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` e assim por diante. Elas funcionam para qualquer jogador, onde quer que ele esteja, e precisam das mesmas capacidades que em outros lugares. O que elas mudam acontece quando a chamada termina, e não acontece se ela falha.
 
-Estas não funcionam, e têm uma função live no lugar:
+Estas funções comuns não estão disponíveis em uma chamada live.
 
-| Em vez de | Que dá | Use |
+| Em vez de | Que dá | Alternativa |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Chame a função no escopo de região ou de servidor. |
 | `entity_spawn` e outras chamadas sobre as entidades de uma região | `wrong_phase` ou `unsupported` | `live_entity_spawn` e as outras |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -630,7 +682,7 @@ Para isso, `part_call` precisa passar `CALL_KIND_ASYNC` adiante, e um plugin que
 | Memória | `plugin-heap-mb`, 256 MiB por padrão, ou o `heap-mb` do próprio plugin em `plugins/capabilities.toml`, até 1024. Ela contém tudo o que a instância guarda, enquanto ela roda. |
 | Log | 128 linhas ou 64 KiB em uma chamada. |
 | `live_blocks_read` | 4.096 blocos. |
-| `live_clip` | 4.096 blocos ao longo de cada eixo. |
+| `live_clip`, `live_clip_hits` | 4.096 blocos ao longo de cada eixo. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33.554.432 blocos por onde a caixa e o caminho dela passam, e um caminho de 1.000 ao longo de cada eixo. |
 | `live_tick_schedule` | 72.000 ticks. |
 | Posições | 30.000.000 de blocos do centro em x e z, e 20.000.000 em y. |

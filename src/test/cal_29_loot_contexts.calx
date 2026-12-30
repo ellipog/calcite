@@ -23,12 +23,13 @@ import registry.registries.{Registries}
 import registry.registry.{Registry, Tag as RegistryTag}
 import resources.identifier.{Identifier}
 import rig.registries.{load_vanilla}
-import server.chunk_jobs.{ChunkContext, ChunkJobs, Loaded}
+import server.chunk_jobs.{ChunkContext, ChunkJobs, Done, Loaded}
 import server.level.{Level}
 import server.link.{Link}
 import server.log.{Entry}
 import std.fs.{is_dir, make_dir_all, remove_dir_all}
 import std.net.{Event, Net}
+import std.time.{Instant}
 import storage.chunk.{ChunkFormat}
 import storage.region.{Compression, External, Stored}
 import storage.regions.{ChunkRead, RegionStorage, encode_tag}
@@ -138,7 +139,8 @@ fn test_location_structures_unheld_and_replay(f: Facts, given: Registries) {
     let ctx = ChunkContext { format: fmt, table: states.copy(), min_section: -4, sections: 24, sky_light: true }
 
     let net = Net.new()!
-    let jobs = ChunkJobs.new(region_dir.copy(), ctx.copy(), none, net.waker()!, 1, false)
+    var jobs = ChunkJobs.new(region_dir.copy(), ctx.copy(), none, net.waker()!, 1, false)
+    jobs.close_permanently_on_stop()
     var rec_level = Level.new(4, 4)
     rec_level.ground(flat_chunk(f, states.copy()))
     rec_level.open(some(jobs), ctx.copy(), none)
@@ -188,7 +190,24 @@ fn test_location_structures_unheld_and_replay(f: Facts, given: Registries) {
     expect(f, view, loot, outside, #"{type:"minecraft:location_check",predicate:{structures:"minecraft:fortress"}}"#, false)
     expect(f, view, loot, inside, #"{type:"minecraft:location_check",offsetX:4096,predicate:{block:{blocks:"minecraft:air"}}}"#, false)
     check(not rec_level.mining_reads(mut view, mut keys) and rec_level.take_fetched_starts_read().is_empty(), "mining loaded an absent column or reread starts")
+    // The chunk worker can still be writing the region files when close_chunks returns.
     rec_level.close_chunks(true)
+    let start = unsafe { Instant.now() }
+    while rec_level.chunks_closing() != 0 {
+        check(unsafe { Instant.now() }.nanos_since(start) < 30000000000, "timed out closing the region files")
+        var pending = rec_level.take_done()
+        while let done = pending.pop_first() {
+            match done {
+                Done.Drained => rec_level.drained(),
+                Done.Closed(_, flushed) => check(flushed, "the last flush failed"),
+                _ => {},
+            }
+        }
+        if rec_level.chunks_closing() != 0 {
+            events.clear()
+            net.poll(50, mut events)
+        }
+    }
     remove_dir_all(dir)!
 
     // Replay side: answers come from `give_fetched_starts_answers` with no disk or generator work.

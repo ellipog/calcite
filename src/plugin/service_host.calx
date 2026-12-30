@@ -36,6 +36,7 @@ import plugin.permissions.{Answer, PermissionProvider, Permissions, RegionCache,
 import plugin.rpc_methods.{RpcMethod, RpcMethods}
 import plugin.services.{Clock, Delivery, Finder, Firing, Follows, Message, Place, Post, Randoms, Scheduler, Target, TaskBatch}
 import plugin.storage.{DataFiles, DiskFiles, Owner, Pending, RegionalWrites, SetAside, Store}
+import plugin.pause_dialogs.{PauseDialogs}
 import plugin.text.{checked_wire, component_bytes, component_tag, markup as parse_markup, read_component}
 import plugin.virtual.{Draft, Step, VirtualTable, object_handle, object_id, read_spec_given, read_spec_with, read_step}
 import plugin.web.{Asked, Route, RouteTable, valid_page}
@@ -323,6 +324,17 @@ pub struct ServerFacts {
     /// The operators and their levels, online or not.
     pub ops: List<(Uuid, i32)> = []
     pub worlds: List<OwnWorld> = []
+    /// The servers of the network it's in, itself among them, or none (D2760).
+    pub network: List<NetworkServer> = []
+}
+
+/// A server of a network, as `network_servers` gives it (D2760).
+pub struct NetworkServer {
+    pub id: String
+    pub name: String
+    /// Whether it's the one new players go to, and whether it's this one.
+    pub entry: bool = false
+    pub here: bool = false
 }
 
 /// A world as `world_uuid` needs it (CAL-2839).
@@ -566,6 +578,14 @@ struct Caller {
     exact: bool = false
 }
 
+fn export_names(services: List<Service>) -> List<(String, String)> {
+    var out = List<(String, String)>()
+    for service in services {
+        if service.pending == none { out.push((service.name.copy(), "{service.version}")) }
+    }
+    return out
+}
+
 impl Caller {
     // Whether a version `to` of the service, found at `from`, meets what this caller asked.
     fn takes(self, from: Version, to: Version) -> bool {
@@ -656,6 +676,7 @@ pub struct ServiceUndo {
 }
 
 pub struct Broadcast {
+    pub plugin: String
     pub text: List<u8>
     pub permission: String
 }
@@ -855,6 +876,8 @@ pub struct Aside {
     rpc: List<RpcMethod> = []
     // The web pages it had routes for (CAL-2732).
     routes: List<Route> = []
+    // The dialog it had in the pause screen (D2761).
+    dialog: Tag? = none
 }
 
 /// The services, behind `HostV1`.
@@ -874,6 +897,8 @@ pub struct ServiceHost {
     pub io: AsyncIo
     /// The plugins' web pages (CAL-2732).
     pub web: RouteTable = RouteTable {}
+    /// The dialogs plugins have in the pause screen (D2761).
+    pub dialogs: PauseDialogs = PauseDialogs {}
     /// Lines plugins logged: the plugin, the level and the line.
     pub logs: List<(String, u32, String)>
     /// The permissions providers whose yes to a command didn't count, each with that command's node, and those
@@ -883,6 +908,8 @@ pub struct ServiceHost {
     /// Commands plugins asked to run as the console, run at the barrier.
     pub console: List<String>
     pub broadcasts: List<Broadcast> = []
+    /// Covers the whole dispatch, including services called by a handler.
+    pub filtering_broadcast: bool = false
     pub player_files: PlayerFileTape = PlayerFileTape {}
     /// The folder of the players' saved data, once the server knows it, and the players known to
     /// have some: those it was asked of, and those who have been here since it started, whose save
@@ -994,11 +1021,13 @@ impl ServiceHost {
         return STATUS_OK
     }
 
-    pub fn stage_broadcast(mut self, token: CtxToken, text: List<u8>, permission: String) {
+    pub fn stage_broadcast(mut self, token: CtxToken, text: List<u8>, permission: String) -> i32 {
+        if self.filtering_broadcast { return STATUS_DENIED }
         if let c = mut self.calls[usize(token.slot())] {
-            c.broadcasts.push(Broadcast { text: text.copy(), permission: permission.copy() })
+            c.broadcasts.push(Broadcast { plugin: c.plugin.copy(), text: text.copy(), permission: permission.copy() })
             c.dirty = true
         }
+        return STATUS_OK
     }
 
     /// Stages call `ctx`'s new packet-only object of `kind`, read from `bytes` with `states`
@@ -1285,6 +1314,7 @@ impl ServiceHost {
         self.io.drop_plugin(id)
         self.folders.drop_plugin(id)
         _ = self.web.take(id)
+        _ = self.dialogs.take(id)
         self.randoms.forget(id)
         self.drop_events(id)
         self.virtuals.drop_plugin(id)
@@ -1362,6 +1392,11 @@ impl ServiceHost {
         return config.reread()
     }
 
+    /// Has the calling plugin's dialog in the pause screen be `dialog`, which is checked, or none.
+    pub fn set_pause_dialog(mut self, ctx: CtxToken, dialog: Tag?) {
+        self.dialogs.set(self.plugin_of(ctx), dialog)
+    }
+
     /// Sets plugin `id`'s registrations aside as a live reload swaps its versions, the old one's
     /// `on_unload` done (CAL-1734): its commands, RPC methods, permission nodes and tasks go, its
     /// configuration is read again, and what the new version starts of async I/O is held. Its
@@ -1386,6 +1421,7 @@ impl ServiceHost {
         aside.looked = self.take_lookups(id)
         aside.rpc = self.rpc.of(id)
         aside.routes = self.web.take(id)
+        aside.dialog = self.dialogs.take(id)
         // Its events stay found by their IDs, but the new version defines them again.
         for k in 0..self.events.len() {
             if self.events[k].owner == id and self.events[k].live {
@@ -1431,6 +1467,7 @@ impl ServiceHost {
         self.store.put_back(id, aside.store)
         self.virtuals.put_back(id)
         self.web.put_back(id, aside.routes)
+        self.dialogs.set(id, aside.dialog)
         let old = self.swapping.remove(id.copy()) ?? List<Service>()
         if let p = mut self.plugins.find(id) {
             if let c = aside.config { p.config = c.copy() }
@@ -1806,6 +1843,26 @@ impl ServiceHost {
     /// Ends a failed invocation without publishing its load result or exports.
     pub fn abort(mut self, token: CtxToken) {
         _ = self.finish(token, false)
+    }
+
+    /// The public names and versions this plugin committed, in export order. While a
+    /// replacement commits, its predecessor's services still live in the swap table.
+    pub fn service_exports(self, id: String, previous: bool) -> List<(String, String)> {
+        if previous {
+            let old = self.swapping.find(id) else return []
+            return export_names(old)
+        }
+        let p = self.plugins.find(id) else return []
+        return export_names(p.services)
+    }
+
+    /// On final shutdown, retire the names and handles before listeners run.
+    /// The plugin's other resources stay alive until shutdown finishes.
+    pub fn retire_exports(mut self, id: String) {
+        let p = mut self.plugins.find(id) else return
+        for service in p.services { _ = self.service_owners.remove(service.handle.raw) }
+        p.services.clear()
+        self.exporting = not self.service_owners.is_empty()
     }
 
     /// The plugin that exports `service` now, if one does (CAL-1760).

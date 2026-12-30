@@ -63,7 +63,7 @@ Funkcja `random_u64` odczytuje wartości ze strumienia, dla którego host wyznac
 | `server_tick` | Liczba ticków od utworzenia świata, czyli czas gry w podstawowej wersji Minecrafta. | `unsupported` w wątkach roboczych generujących świat. |
 | `server_now_millis` | Liczba milisekund od początku epoki Uniksa. Serwer odczytuje ją i zapisuje raz, na początku ticka, więc każde wywołanie w tym ticku zwraca ten sam czas. Funkcja niedostępna podczas generowania świata. | |
 | `server_players` | Rekord `PlayerInfo` dla każdego gracza obecnego na serwerze na początku ticka. Rekordy mają stałą kolejność. Funkcja niedostępna podczas generowania świata. | `wrong_phase`, gdy host nie ma jeszcze listy graczy, np. podczas wczytywania wtyczki. |
-| `server_broadcast` | Wysyła wiadomość systemową do konsoli i wszystkich graczy na serwerze albo tylko do graczy z określonym uprawnieniem. Funkcja dostępna wyłącznie w zakresie regionalnym i globalnym. | `bad_argument`, jeśli bajty nie reprezentują komponentu tekstowego, wiadomość przekracza 1 MiB lub podano nieprawidłowy węzeł uprawnień. `budget_exceeded`, gdy wywołanie wyczerpie bajty efektów. |
+| `server_broadcast` | Dodaje do kolejki wiadomość systemową do wszystkich graczy online lub tylko tych ze wskazanym uprawnieniem. Konsola domyślnie otrzymuje kopię. Dostępne w zakresach region, global i server. | `bad_argument`, jeśli bajty nie reprezentują komponentu tekstowego, wiadomość przekracza 1 MiB lub podano nieprawidłowy węzeł uprawnień. `budget_exceeded`, gdy wywołanie wyczerpie bajty efektów. `denied` podczas obsługi `plugin_broadcast`, również w wywołanych wtedy usługach. |
 | `server_protocol` | Wersja protokołu używanego przez serwer. | |
 | `server_game_version` | Wersja Minecrafta, np. `26.4.1`. | |
 | `server_build` | Odczytaj kanał wydania serwera, wersje i dostępne dane kompilacji. | |
@@ -86,9 +86,9 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 
 `[soft-dependencies]` ustala kolejność ładowania obecnych i zgodnych wtyczek. Wtyczka na liście nie musi udostępniać usługi. Sprawdź wersje za pomocą `plugin_services`. Gdy chcesz użyć usługi, pobierz jej uchwyt przez `service_lookup`.
 
-`PluginDescription.lookup` zwraca migawkę. `reloadable` pochodzi z manifestu. Zależność może być nieobecna, mieć niezgodną wersję lub pasować. Zgodność nie daje uchwytu do usługi. Po zmianie wtyczki odczytaj opis ponownie.
+`PluginDescription.lookup` zwraca migawkę. `reloadable` pochodzi z manifestu. Zależność może być nieobecna, mieć niezgodną wersję lub pasować. Zgodność nie daje uchwytu do usługi. Po zmianie wtyczki odczytaj opis ponownie. W `on_load` wtyczka widzi jeszcze swój poprzedni opis, a przy pierwszym wczytaniu żadnego. Późniejsze wersje mogą dodać stany zależności, które przychodzą jako `DependencyState.Other`.
 
-`ServerBuild.read` nie wymaga uprawnień. `commit_time` i `base_time` podają datę rewizji użytej do kompilacji i ostatniej uwzględnionej rewizji z gałęzi main. `pins_match` sprawdza zadeklarowaną główną wersję API i wersję Minecrafta, jeśli ją wskazano. Osobno sprawdź uprawnienia i dostępność każdego wywołania.
+`ServerBuild.read` nie wymaga uprawnień. `commit_time` i `base_time` podają datę rewizji użytej do kompilacji i ostatniej uwzględnionej rewizji z gałęzi main. `pins_match` sprawdza zadeklarowaną główną wersję API i wersję Minecrafta, jeśli ją wskazano. Osobno sprawdź uprawnienia i dostępność każdego wywołania. `channel` to `release`, `nightly`, `maintenance`, `custom` lub `dev`, a późniejsze wersje mogą dodać kolejne. Serwer skompilowany ze źródeł ma kanał `dev` i nie ma tagu, rewizji ani dat.
 
 ```calx
 import calcite.{AbiError, GlobalCtx}
@@ -182,7 +182,31 @@ Już w trakcie wywołania widać wprowadzone w nim zmiany. Dotyczy to nowych poz
 | `world_uuid` | UUID świata, który pozostaje taki sam po ponownym uruchomieniu serwera. Jeśli w katalogu świata istnieje plik `uid.dat` z serwera Bukkit, to z niego pochodzi UUID. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. `stale_handle` |
 | `player_op_level` | Poziom operatora o podanym UUID, nawet jeśli nie ma go teraz na serwerze. Dla pozostałych graczy zwraca 0. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
 | `player_sound`, `world_sound` | Odtwarzają dźwięk o nazwie podanej jak w poleceniu `/playsound`. Jego głośność reguluje suwak wskazany przez `SOUND_CATEGORY_*`. Funkcje dostępne także w zakresie regionalnym. | `bad_argument`, jeśli nazwa nie jest identyfikatorem lub wskazano nieznany suwak. |
+| `player_sound_with`, `world_sound_with` | Przyjmują `SoundOptions` jako ostatni argument odpowiedniego wywołania. Dostępne w `RegionCtx`, `ServerCtx` i `LiveCtx`. | `bad_argument` przy błędnych flagach, zasięgu lub wartościach nieużywanych pól. |
 | `permission_check_default` | Działa jak `permission_check`, ale jeśli żadna wtyczka nie zarejestrowała węzła, stosuje wartość domyślną podaną przez wywołującego. Funkcja dostępna także w zakresie regionalnym i globalnym. | `bad_handle`, jeśli uchwyt nie należy do gracza. `stale_handle`, jeśli serwer nie zna gracza. `bad_argument`, jeśli wartość domyślna przekracza 6. `denied` przy wywołaniu w trakcie sprawdzania uprawnień przez samego dostawcę. |
 | `server_online_mode`, `server_max_players`, `server_level_name` | Wartości ustawień `online-mode`, `max-players` i `level-name`. Funkcje dostępne także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
+| `network_servers` | Serwery [sieci](../guide/network.md), do której należy ten serwer, łącznie z nim samym, jako lista NBT. Odczytuje ją `servers(ctx)` z SDK. Pusta dla serwera spoza sieci. Funkcja dostępna także w zakresie regionalnym i globalnym. | `wrong_phase` podczas wczytywania wtyczki. |
+
+## Dźwięki pozycyjne {#positional-sounds}
+
+Użyj `calcite.sounds.SoundEvent` w `RegionCtx` lub `ServerCtx`. `play_to` wysyła odsłuch jednemu graczowi bez sprawdzania odległości przez serwer. Pozycja `at` odnosi się do świata tego gracza. `play_at` wysyła dźwięk dzwonu do graczy w `world` oddalonych od źródła o mniej niż 24 bloki. Zasięg decyduje o tym, kto otrzyma dźwięk. Klient ścisza go potem na odcinku `16 × max(1, volume)` bloków, chyba że paczka podaje inne `attenuation_distance`. Dlatego dzwon ma głośność 1,5: dzięki temu słychać go z tej odległości.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
+    }
+}
+```
+
+Promień dla `SoundEvent.Named` i dźwięków zdefiniowanych bezpośrednio bez stałego zasięgu wynosi `16 × max(1, volume)` bloków. Dźwięk zarejestrowany przez twoją wtyczkę z zasięgiem używa tego zasięgu. `SoundEvent.Inline` pozwala ustalić stały promień również dla wbudowanego dźwięku. Domyślna głośność i wysokość dźwięku wynoszą 1. Jawne ziarno typu `i64`, także zero, pozwala klientowi powtórzyć wariant bez pobierania liczby z generatora świata. Jeśli je pominiesz, serwer losuje jedną liczbę na dźwięk.
+
+W bezpośrednich wywołaniach połącz bity `SoundFlag` w `SoundOptions.flags` (`u32`). Ustaw `1` dla jawnego `seed`, `2` dla dźwięku zdefiniowanego bezpośrednio i `4` dla stałego zasięgu `range` w blokach (skończona, nieujemna wartość `f32`). Bit `4` wymaga `2`. Pozostaw zera w nieużywanych polach i bitach.
 
 Sygnatury funkcji, zakresy i układy danych znajdziesz w dokumentacji API w rozdziałach [Podstawy](api/core.md), [Serwer, czas i losowość](api/server.md), [Identyfikatory z przestrzenią nazw](api/id.md) oraz [Tekst](api/text.md).

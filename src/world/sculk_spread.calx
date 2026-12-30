@@ -9,16 +9,20 @@ import java.object_set.{array_size, max_fill, mix}
 import nbt.tag.{Tag}
 import random.source.{RandomSource}
 import std.java.math.{log1p}
+import world.block_flags.{OFFSET}
 import world.block_level.{BlockLevel}
 import world.collision.{Aabb}
+import world.collision_shapes.{BOX_FLOOR, BOX_UNIT}
 import world.level_writer.{UPDATE_LIMIT}
-import world.movement.{AXIS_X, AXIS_Y, AXIS_Z, MovementStates, Mover}
+import world.movement.{AXIS_X, AXIS_Y, AXIS_Z}
+import world.movement_shapes.{grid_lines, grid_starts}
 import world.push_ups.{PushUps}
+import world.state_shapes.{ShapeTable}
 import worldgen.access.{BlockAccess, FeatureAccess}
 import worldgen.facts.{DOWN, EAST, EMPTY_FLUID, FULL, Facts, NORTH, SOUTH, UP, WATER_FLUID, WEST, opposite, step_x, step_y, step_z}
 import worldgen.interval.{Thrown}
-import worldgen.multiface.{all_shuffled, shuffle, spread_all}
-import worldgen.survive.{attaches_at, direction_property, sturdy_there}
+import worldgen.multiface.{all_shuffled_arr, spread_all}
+import worldgen.survive.{attaches_at, sturdy_there}
 
 /// `createLevelSpreader`'s numbers: `growthSpawnCost`, `noGrowthRadius`, `chargeDecayRate` and
 /// `additionalDecayRate`.
@@ -29,6 +33,22 @@ const ADDITIONAL_DECAY_RATE: i32 = 5
 /// `SculkSpreader.MAX_CURSORS` and `MAX_CHARGE`.
 const MAX_CURSORS: usize = 32
 const MAX_CHARGE: i32 = 1000
+
+const DIR_NAMES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+
+// `ChargeCursor.NON_CORNER_NEIGHBOURS`: offsets within one, x fastest, then y, then z,
+// excluding corners and center.
+const NON_CORNER: [(i32, i32, i32); 18] = [
+    (0, -1, -1), (-1, 0, -1), (0, 0, -1), (1, 0, -1), (0, 1, -1),
+    (-1, -1, 0), (0, -1, 0), (1, -1, 0), (-1, 0, 0), (1, 0, 0), (-1, 1, 0), (0, 1, 0), (1, 1, 0),
+    (0, -1, 1), (-1, 0, 1), (0, 0, 1), (1, 0, 1), (0, 1, 1),
+]
+
+struct PushCache {
+    table: ShapeTable
+    g_starts: List<u16>
+    g_lines: List<u8>
+}
 
 // `SculkSpreader.ChargeCursor`. The facings are a mask of directions, -1 for none known.
 struct Cursor {
@@ -107,58 +127,34 @@ pub fn update_cursors_with<L: BlockAccess + FeatureAccess + BlockLevel + PushUps
         return
     }
     var processed = List<Cursor>()
-    // `mergeableCursors`, by place, as the index in `processed` of the one kept there.
-    var places = List<(i32, i32, i32)>()
-    var at = List<usize>()
+    processed.reserve(cursors.len())
     var charges = ChargeMap.new()
+    var push_cache: PushCache? = none
     for c in cursors {
         var cursor = c
         let far = (cursor.x - x).abs().max((cursor.y - y).abs()).max((cursor.z - z).abs()) > 1024
         if far {
             continue
         }
-        try update(f, mut level, mut cursor, x, y, z, can_place_shriekers)
+        try update(f, mut level, mut cursor, x, y, z, can_place_shriekers, mut push_cache)
         if cursor.charge <= 0 {
             level.level_event(3006, cursor.x, cursor.y, cursor.z, 0)
             continue
         }
-        let pos = (cursor.x, cursor.y, cursor.z)
-        charges.add(pos, cursor.charge)
-        var found: usize? = none
-        for i in 0..places.len() {
-            if places[i] == pos {
-                found = some(i)
-            }
-        }
-        if let i = found {
-            let k = at[i]
-            if cursor.charge + processed[k].charge <= MAX_CHARGE {
-                // `mergeWith`: the charge the kept one's, its delay the sooner.
-                processed[k].charge += cursor.charge
-                processed[k].update_delay = processed[k].update_delay.min(cursor.update_delay)
-            } else {
-                processed.push(cursor)
-                if cursor.charge < processed[k].charge {
-                    at[i] = processed.len() - 1
-                }
-            }
-        } else {
-            places.push(pos)
-            at.push(processed.len())
-            processed.push(cursor)
-        }
+        charges.add_or_merge((cursor.x, cursor.y, cursor.z), cursor, mut processed)
     }
-    for (pos, charge) in charges.entries() {
-        var faces = -1
-        for i in 0..places.len() {
-            if places[i] == pos {
-                faces = processed[at[i]].facings
+    var i = charges.n
+    while i > 0 {
+        i -= 1
+        let idx = usize.wrap(i)
+        if charges.used[idx] {
+            let charge = charges.values[idx]
+            let faces = processed[charges.merge_idx[idx]].facings
+            if charge > 0 and faces >= 0 {
+                let souls = i32.saturate(log1p(f64(charge)) / f64(2.3f32)) + 1
+                let (px, py, pz) = charges.keys[idx]
+                level.level_event(3006, px, py, pz, (souls << 6) + faces)
             }
-        }
-        if charge > 0 and faces >= 0 {
-            let souls = i32.saturate(log1p(f64(charge)) / f64(2.3f32)) + 1
-            let (px, py, pz) = pos
-            level.level_event(3006, px, py, pz, (souls << 6) + faces)
         }
     }
     level.keep_block_entity_value(x, y, z, "cursors", cursors_tag(processed))
@@ -173,39 +169,37 @@ fn read_cursors<L: BlockAccess>(level: L, x: i32, y: i32, z: i32) -> List<Cursor
     var out = List<Cursor>()
     let saved = level.block_entity_tag(x, y, z) else return out
     let Tag.Compound(tags) = saved else return out
-    if not tags.contains("cursors") {
-        return out
-    }
-    let Tag.List(items) = tags["cursors"].copy() else return out
+    let Tag.List(items) = tags.find("cursors") else return out
+    out.reserve(items.len().min(MAX_CURSORS))
     for item in items {
         if out.len() >= MAX_CURSORS {
             break
         }
         let Tag.Compound(c) = item else continue
-        if not c.contains("pos") {
-            continue
-        }
+        let pos_tag = c.find("pos") else continue
         var error: String? = none
-        let pos = c["pos"].fixed_ints(3, mut error) else continue
+        let pos = pos_tag.fixed_ints(3, mut error) else continue
         var facings = -1
-        if c.contains("facings") {
-            if let Tag.List(names) = c["facings"].copy() {
-                facings = 0
-                for name in names {
-                    var known = false
-                    if let Tag.Str(s) = name {
-                        for d in 0..6 {
-                            if direction_property(d) == s {
-                                facings |= 1 << d
-                                known = true
-                            }
-                        }
-                    }
-                    if not known {
-                        facings = -1
-                        break
-                    }
+        if let Tag.List(names) = c.find("facings") {
+            facings = 0
+            for name in names {
+                let bit = match name {
+                    Tag.Str(s) => match s {
+                        "down" => 1 << 0,
+                        "up" => 1 << 1,
+                        "north" => 1 << 2,
+                        "south" => 1 << 3,
+                        "west" => 1 << 4,
+                        "east" => 1 << 5,
+                        _ => 0,
+                    },
+                    _ => 0,
                 }
+                if bit == 0 {
+                    facings = -1
+                    break
+                }
+                facings |= bit
             }
         }
         out.push(Cursor { x: pos[0], y: pos[1], z: pos[2], charge: ranged(c, "charge", 0, 1000, 0), update_delay: ranged(c, "update_delay", 0, 2147483647, 0), decay_delay: ranged(c, "decay_delay", 0, 1, 1), facings: facings })
@@ -216,10 +210,8 @@ fn read_cursors<L: BlockAccess>(level: L, x: i32, y: i32, z: i32) -> List<Cursor
 // The number saved as `key`, any number as `Codec.INT` reads it, where it's from `least` to
 // `most`, `Codec.intRange`; else `otherwise`, as the optional field's partial value has it.
 fn ranged(c: JavaHashMap<String, Tag>, key: str, least: i32, most: i32, otherwise: i32) -> i32 {
-    if not c.contains(key) {
-        return otherwise
-    }
-    let n = c[key].number_int() else return otherwise
+    let val = c.find(key) else return otherwise
+    let n = val.number_int() else return otherwise
     return if n >= least and n <= most { n } else { otherwise }
 }
 
@@ -227,6 +219,7 @@ fn ranged(c: JavaHashMap<String, Tag>, key: str, least: i32, most: i32, otherwis
 // default, the facings as their directions' names in order, where they're known.
 fn cursors_tag(cursors: List<Cursor>) -> Tag {
     var list = List<Tag>()
+    list.reserve(cursors.len())
     for c in cursors {
         var m = JavaHashMap<String, Tag>()
         m.insert(String("pos"), Tag.IntArray([c.x, c.y, c.z]))
@@ -241,9 +234,9 @@ fn cursors_tag(cursors: List<Cursor>) -> Tag {
         }
         if c.facings >= 0 {
             var names = List<Tag>()
-            for d in 0..6 {
-                if c.facings & (1 << d) != 0 {
-                    names.push(Tag.Str(direction_property(d)))
+            for d in 0usize..6 {
+                if c.facings & (1 << i32.wrap(d)) != 0 {
+                    names.push(Tag.Str(String(DIR_NAMES[d])))
                 }
             }
             m.insert(String("facings"), Tag.List(names))
@@ -257,7 +250,7 @@ fn cursors_tag(cursors: List<Cursor>) -> Tag {
 // spreading: where its delay's over, veins spread where it is, with the sculk spread sound, then
 // its charge used; spent, it's discharged, else it moves where it can, discharged where it was,
 // or stays.
-fn update<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, c: mut Cursor, ox: i32, oy: i32, oz: i32, can_place_shriekers: bool) ! Thrown {
+fn update<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, c: mut Cursor, ox: i32, oy: i32, oz: i32, can_place_shriekers: bool, push_cache: mut PushCache?) ! Thrown {
     if c.charge <= 0 {
         return
     }
@@ -275,7 +268,7 @@ fn update<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(
         }
         level.play_sound(c.x, c.y, c.z, String("block.sculk.spread"), 1.0f32, 1.0f32)
     }
-    c.charge = try use_charge(f, mut level, kind, c, ox, oy, oz, can_place_shriekers)
+    c.charge = try use_charge(f, mut level, kind, c, ox, oy, oz, can_place_shriekers, mut push_cache)
     if c.charge <= 0 {
         try on_discharged(f, mut level, kind, state, c.x, c.y, c.z)
         return
@@ -288,25 +281,11 @@ fn update<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(
         state = try level.state(f, tx, ty, tz)
     }
     if behaviour(f, state) != DEFAULT {
-        c.facings = available_faces(f, state)
+        c.facings = f.multiface_available_faces(state)
     }
     // `updateDecayDelay`: counting down for the default, else 1.
     c.decay_delay = if kind == DEFAULT { (c.decay_delay - 1).max(0) } else { 1 }
     c.update_delay = 1
-}
-
-// `MultifaceBlock.availableFaces`: the faces a multiface state has, none for another block.
-fn available_faces(f: Facts, state: u32) -> i32 {
-    if not f.is_a(f.block(state), "MultifaceBlock") {
-        return 0
-    }
-    var mask = 0
-    for d in 0..6 {
-        if f.get_bool(state, direction_property(d)) {
-            mask |= 1 << d
-        }
-    }
-    return mask
 }
 
 // `SculkBehaviour.attemptSpreadVein`, not after-processed as world generation is.
@@ -314,8 +293,7 @@ fn attempt_spread_vein<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + R
     let vein = f.ids.sculk_vein
     if kind == DEFAULT {
         if facings < 0 {
-            let here = try level.state(f, x, y, z)
-            return try spread_all(f, mut level, vein, here, x, y, z, true, false) > 0
+            return try spread_all(f, mut level, vein, state, x, y, z, true, false) > 0
         }
         if facings != 0 {
             if not f.is_air(state) and not f.is_source_of(state, WATER_FLUID) {
@@ -335,7 +313,7 @@ fn regrow<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(
         if faces & (1 << d) != 0 {
             let (nx, ny, nz) = (x + step_x(d), y + step_y(d), z + step_z(d))
             if attaches_at(f, level, try level.state(f, nx, ny, nz), nx, ny, nz, d) {
-                s = try f.with_bool(s, direction_property(d), true)
+                s = f.multiface_set_dir(s, d, true)
                 any = true
             }
         }
@@ -344,20 +322,20 @@ fn regrow<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(
         return false
     }
     if f.fluid(existing) != EMPTY_FLUID {
-        s = try f.with_bool(s, "waterlogged", true)
+        s = f.multiface_set_wl(s, true)
     }
     _ = level.set_block_limited(x, y, z, s, 3, UPDATE_LIMIT)
     return true
 }
 
 // `SculkBehaviour.attemptUseCharge` of the level's spreader, which draws from the level's random.
-fn use_charge<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, kind: i32, c: Cursor, ox: i32, oy: i32, oz: i32, can_place_shriekers: bool) -> i32 ! Thrown {
+fn use_charge<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, kind: i32, c: Cursor, ox: i32, oy: i32, oz: i32, can_place_shriekers: bool, push_cache: mut PushCache?) -> i32 ! Thrown {
     let charge = c.charge
     if kind == DEFAULT {
         return if c.decay_delay > 0 { charge } else { 0 }
     }
     if kind == VEIN {
-        if try place_sculk(f, mut level, c.x, c.y, c.z) {
+        if try place_sculk(f, mut level, c.x, c.y, c.z, mut push_cache) {
             return charge - 1
         }
         if level.next_int_below(CHARGE_DECAY_RATE) == 0 {
@@ -378,7 +356,7 @@ fn use_charge<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSour
     if not close and try can_place_growth(f, level, c.x, c.y, c.z) {
         if level.next_int_below(GROWTH_SPAWN_COST) < charge {
             let shrieker = can_place_shriekers and level.next_int_below(11) == 0
-            var growth = f.default_state(try f.named_block(if shrieker { "sculk_shrieker" } else { "sculk_sensor" }))
+            var growth = f.default_state(if shrieker { f.ids.sculk_shrieker } else { f.ids.sculk_sensor })
             if f.has(growth, "waterlogged") and f.fluid(try level.state(f, c.x, c.y + 1, c.z)) != EMPTY_FLUID {
                 growth = try f.with_bool(growth, "waterlogged", true)
             }
@@ -406,12 +384,11 @@ fn can_place_growth<L: BlockAccess>(f: Facts, level: L, x: i32, y: i32, z: i32) 
     if not f.is_air(above) and not (f.is(above, f.ids.water) and f.is_source_of(above, WATER_FLUID)) {
         return false
     }
-    let inhibitors = f.tag("minecraft:sculk_growth_inhibitors")
     var count = 0
     for bz in z - 4..z + 5 {
         for by in y..y + 3 {
             for bx in x - 4..x + 5 {
-                if f.in_set(try level.state(f, bx, by, bz), inhibitors) {
+                if f.in_sculk_growth_inhibitors(try level.state(f, bx, by, bz)) {
                     count += 1
                     if count > 2 {
                         return false
@@ -426,19 +403,18 @@ fn can_place_growth<L: BlockAccess>(f: Facts, level: L, x: i32, y: i32, z: i32) 
 // `SculkVeinBlock.attemptPlaceSculk`: through the vein's faces in shuffled order, the first
 // block behind one that sculk replaces turned to sculk, what's on it pushed up, the spread sound
 // there, veins spread from it, and the veins beside it discharged.
-fn place_sculk<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32) -> bool ! Thrown {
+fn place_sculk<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32, push_cache: mut PushCache?) -> bool ! Thrown {
     let state = try level.state(f, x, y, z)
-    let replaceable = f.tag("minecraft:sculk_replaceable")
-    for support in all_shuffled(mut level) {
-        if f.get_bool(state, direction_property(support)) {
+    for support in all_shuffled_arr(mut level) {
+        if f.multiface_get_dir(state, support) {
             let sx = x + step_x(support)
             let sy = y + step_y(support)
             let sz = z + step_z(support)
             let old = try level.state(f, sx, sy, sz)
-            if f.in_set(old, replaceable) {
+            if f.in_sculk_replaceable(old) {
                 let sculk = f.default_state(f.ids.sculk)
                 _ = level.set_block_limited(sx, sy, sz, sculk, 3, UPDATE_LIMIT)
-                try push_up(f, mut level, old, sx, sy, sz)
+                push_up(f, mut level, old, sx, sy, sz, mut push_cache)
                 level.play_sound(sx, sy, sz, String("block.sculk.spread"), 1.0f32, 1.0f32)
                 _ = try spread_all(f, mut level, f.ids.sculk_vein, sculk, sx, sy, sz, false, false)
                 let skip = opposite(support)
@@ -464,20 +440,53 @@ fn place_sculk<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSou
 // what's in the part of the block its collision shape left, `ONLY_SECOND`, pushed onto it: the
 // whole block where it has no collision, else each cell of the two shapes' grid, merged as
 // `IndirectMerger` merges them, that the old shape doesn't fill (CAL-626, CAL-736).
-fn push_up<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, old: u32, x: i32, y: i32, z: i32) ! Thrown {
-    if f.collision_full_block(old) {
+fn push_up<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, old: u32, x: i32, y: i32, z: i32, push_cache: mut PushCache?) {
+    if f.collision_full_block(old) or f.lidded(old) {
         return
     }
-    let m = MovementStates.new(f)
-    let boxes = m.state_boxes(f, old, x, y, z, Mover.empty())
+    let block = f.block(old)
+    if f.collision_empty(old) or block == f.ids.moving_piston or block == f.ids.powder_snow or block == f.ids.lava {
+        level.add_push_up(Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 })
+        return
+    }
+    if push_cache == none {
+        push_cache = some(PushCache { table: f.movement_shapes(), g_starts: grid_starts(), g_lines: grid_lines() })
+    }
+    let cache = push_cache else return
+    let shape = usize(cache.table.shapes[usize(old)])
+    if shape == 0 {
+        level.add_push_up(Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 })
+        return
+    }
+    let is_plain_or_moved = not f.scaffolds(old) and block != f.ids.scaffolding and f.shapes_for(old) == none
+    let is_moved = is_plain_or_moved and (f.flags(old) & OFFSET) != 0
+    if is_plain_or_moved and not is_moved and shape == 1 {
+        return
+    }
+    let (ox, oy, oz) = if is_moved { f.offset(old, x, z) } else { (0.0, 0.0, 0.0) }
+    var boxes = List<Aabb>()
+    let start = usize(cache.table.starts[shape])
+    let end = usize(cache.table.starts[shape + 1])
+    boxes.reserve(end - start)
+    for i in start..end {
+        let at = i * 6
+        boxes.push(Aabb {
+            min_x: cache.table.boxes[at] + ox,
+            min_y: cache.table.boxes[at + 1] + oy,
+            min_z: cache.table.boxes[at + 2] + oz,
+            max_x: cache.table.boxes[at + 3] + ox,
+            max_y: cache.table.boxes[at + 4] + oy,
+            max_z: cache.table.boxes[at + 5] + oz,
+        })
+    }
     if boxes.is_empty() {
         level.add_push_up(Aabb { min_x: f64(x), min_y: f64(y), min_z: f64(z), max_x: f64(x) + 1.0, max_y: f64(y) + 1.0, max_z: f64(z) + 1.0 })
         return
     }
-    let xs = block_lines(m.state_grid(f, old, x, y, z, AXIS_X))
-    let ys = block_lines(m.state_grid(f, old, x, y, z, AXIS_Y))
-    let zs = block_lines(m.state_grid(f, old, x, y, z, AXIS_Z))
-    var shape = List<Aabb>()
+    let xs = axis_block_lines(cache, is_plain_or_moved, shape, boxes, ox, AXIS_X)
+    let ys = axis_block_lines(cache, is_plain_or_moved, shape, boxes, oy, AXIS_Y)
+    let zs = axis_block_lines(cache, is_plain_or_moved, shape, boxes, oz, AXIS_Z)
+    var shape_out = List<Aabb>()
     for i in 1..xs.len() {
         for j in 1..ys.len() {
             for k in 1..zs.len() {
@@ -490,31 +499,37 @@ fn push_up<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>
                     }
                 }
                 if not filled {
-                    shape.push(Aabb { min_x: f64(x) + xs[i - 1], min_y: f64(y) + ys[j - 1], min_z: f64(z) + zs[k - 1], max_x: f64(x) + xs[i], max_y: f64(y) + ys[j], max_z: f64(z) + zs[k] })
+                    shape_out.push(Aabb { min_x: f64(x) + xs[i - 1], min_y: f64(y) + ys[j - 1], min_z: f64(z) + zs[k - 1], max_x: f64(x) + xs[i], max_y: f64(y) + ys[j], max_z: f64(z) + zs[k] })
                 }
             }
         }
     }
-    if not shape.is_empty() {
-        level.add_push_shape(shape)
+    if not shape_out.is_empty() {
+        level.add_push_shape(shape_out)
     }
 }
 
-// The lines of a grid merged with a whole block's, 0 and 1, as `Shapes.joinUnoptimized` merges
-// them for `ONLY_SECOND`, `IndirectMerger`: in order, one of two within 1.0E-7 of each other
-// kept, and the first shape's lines before the block's first or after its last left out, as only
-// the second shape matters there. `DiscreteCubeMerger`'s lines for two cube shapes are the same.
-fn block_lines(grid: List<f64>) -> List<f64> {
+fn axis_block_lines(cache: PushCache, is_plain_or_moved: bool, shape: usize, boxes: List<Aabb>, offset: f64, axis: i32) -> List<f64> {
     var first = List<f64>()
-    for line in grid {
-        var at = first.len()
-        while at > 0 and first[at - 1] > line {
-            at -= 1
+    let at = shape * 3 + usize.wrap(axis)
+    if is_plain_or_moved and at + 1 < cache.g_starts.len() {
+        let start = usize(cache.g_starts[at])
+        let end = usize(cache.g_starts[at + 1])
+        first.reserve(end - start)
+        for i in start..end {
+            insert_sorted(mut first, f64(i32(cache.g_lines[i]) + BOX_FLOOR) / f64(BOX_UNIT) + offset)
         }
-        first.insert(at, line)
+    } else {
+        first.reserve(boxes.len() * 2)
+        for b in boxes {
+            let (lo, hi) = if axis == AXIS_X { (b.min_x, b.max_x) } else if axis == AXIS_Y { (b.min_y, b.max_y) } else { (b.min_z, b.max_z) }
+            insert_sorted(mut first, lo)
+            insert_sorted(mut first, hi)
+        }
     }
     let second = [0.0, 1.0]
     var out = List<f64>()
+    out.reserve(first.len() + 2)
     var a = 0usize
     var b = 0usize
     while a < first.len() or b < second.len() {
@@ -539,6 +554,14 @@ fn block_lines(grid: List<f64>) -> List<f64> {
     return out
 }
 
+fn insert_sorted(xs: mut List<f64>, line: f64) {
+    var at = xs.len()
+    while at > 0 and xs[at - 1] > line {
+        at -= 1
+    }
+    xs.insert(at, line)
+}
+
 // `SculkBehaviour.onDischarged`: a vein loses the faces on sculk, and goes if none are left.
 fn on_discharged<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, kind: i32, state: u32, x: i32, y: i32, z: i32) ! Thrown {
     if kind != VEIN or not f.is(state, f.ids.sculk_vein) {
@@ -546,59 +569,37 @@ fn on_discharged<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomS
     }
     var s = state
     for d in 0..6 {
-        let name = direction_property(d)
-        if f.get_bool(s, name) and f.is(try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d)), f.ids.sculk) {
-            s = try f.with_bool(s, name, false)
+        if f.multiface_get_dir(s, d) and f.is(try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d)), f.ids.sculk) {
+            s = f.multiface_set_dir(s, d, false)
         }
     }
-    var any = false
-    for d in 0..6 {
-        if f.get_bool(s, direction_property(d)) {
-            any = true
-        }
-    }
-    if not any {
+    if f.multiface_available_faces(s) == 0 {
         s = if f.fluid(try level.state(f, x, y, z)) == EMPTY_FLUID { f.ids.air_state } else { f.ids.water_state }
     }
     _ = level.set_block_limited(x, y, z, s, 3, UPDATE_LIMIT)
-}
-
-// `ChargeCursor.NON_CORNER_NEIGHBOURS`: the offsets within one, x fastest, then y, then z, but
-// the corners and the center.
-fn non_corner() -> List<i32> {
-    var out = List<i32>()
-    for dz in -1..2 {
-        for dy in -1..2 {
-            for dx in -1..2 {
-                if (dx == 0 or dy == 0 or dz == 0) and not (dx == 0 and dy == 0 and dz == 0) {
-                    out.push(dx)
-                    out.push(dy)
-                    out.push(dz)
-                }
-            }
-        }
-    }
-    return out
 }
 
 // `getValidMovementPos`, anywhere out of world generation: the neighbours in shuffled order; the
 // last sculk or vein the cursor can reach unobstructed, or the first vein with sculk-replaceable
 // blocks behind it.
 fn movement_pos<L: BlockAccess + FeatureAccess + BlockLevel + PushUps + RandomSource>(f: Facts, level: mut L, x: i32, y: i32, z: i32) -> (i32, i32, i32)? ! Thrown {
-    let offsets = non_corner()
-    var order = List<i32>()
-    for i in 0..18 {
-        order.push(i)
+    var order: [usize; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    var k: usize = 18
+    while k > 1 {
+        let j = usize.wrap(level.next_int_below(i32.wrap(k)))
+        let tmp = order[k - 1]
+        order[k - 1] = order[j]
+        order[j] = tmp
+        k -= 1
     }
-    shuffle(mut order, mut level)
     var px = x
     var py = y
     var pz = z
-    for i in order {
-        let k = usize.wrap(i * 3)
-        let nx = x + offsets[k]
-        let ny = y + offsets[k + 1]
-        let nz = z + offsets[k + 2]
+    for idx in order {
+        let (dx, dy, dz) = NON_CORNER[idx]
+        let nx = x + dx
+        let ny = y + dy
+        let nz = z + dz
         let there = try level.state(f, nx, ny, nz)
         if behaviour(f, there) != DEFAULT and try unobstructed(f, level, x, y, z, nx, ny, nz) {
             px = nx
@@ -645,9 +646,8 @@ fn substrate_access<L: BlockAccess>(f: Facts, level: L, state: u32, x: i32, y: i
     if not f.is(state, f.ids.sculk_vein) {
         return false
     }
-    let replaceable = f.tag("minecraft:sculk_replaceable")
     for d in 0..6 {
-        if f.get_bool(state, direction_property(d)) and f.in_set(try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d)), replaceable) {
+        if f.multiface_get_dir(state, d) and f.in_sculk_replaceable(try level.state(f, x + step_x(d), y + step_y(d), z + step_z(d))) {
             return true
         }
     }
@@ -656,14 +656,17 @@ fn substrate_access<L: BlockAccess>(f: Facts, level: L, state: u32, x: i32, y: i
 
 // `updateCursors`'s `Object2IntOpenHashMap` of places, made with its defaults, room for 16 at a
 // load factor of 0.75, kept as fastutil keeps it, for the order its entries come out in: by open
-// addressing on each place's mixed `Vec3i.hashCode`, down the table.
+// addressing on each place's mixed `Vec3i.hashCode`, down the table. Since `MAX_CURSORS == 32`,
+// `n` starts at 32 and grows at most once to 64 (65 slots with fastutil's sentinel slot).
 struct ChargeMap {
-    keys: List<(i32, i32, i32)?>
-    values: List<i32>
+    used: [bool; 65] = [false; 65]
+    keys: [(i32, i32, i32); 65] = [(0, 0, 0); 65]
+    values: [i32; 65] = [0; 65]
+    merge_idx: [usize; 65] = [0; 65]
     n: i32
     mask: i32
     max_fill: i32
-    size: i32
+    size: i32 = 0
 }
 
 // `Vec3i.hashCode`.
@@ -675,37 +678,37 @@ fn pos_hash(p: (i32, i32, i32)) -> i32 {
 impl ChargeMap {
     fn new() -> ChargeMap {
         let n = array_size(16, 0.75f32)
-        return ChargeMap { keys: ChargeMap.empty_keys(n), values: ChargeMap.empty_values(n), n: n, mask: n - 1, max_fill: max_fill(n, 0.75f32), size: 0 }
+        return ChargeMap { n: n, mask: n - 1, max_fill: max_fill(n, 0.75f32) }
     }
 
-    fn empty_keys(n: i32) -> List<(i32, i32, i32)?> {
-        var keys = List<(i32, i32, i32)?>()
-        for _ in 0..n + 1 {
-            keys.push(none)
-        }
-        return keys
-    }
-
-    fn empty_values(n: i32) -> List<i32> {
-        var values = List<i32>()
-        for _ in 0..n + 1 {
-            values.push(0)
-        }
-        return values
-    }
-
-    // `computeInt` of `charge` more at `p`.
-    fn add(mut self, p: (i32, i32, i32), charge: i32) {
+    // `computeInt` of `cursor.charge` more at `p`, combined with `mergeableCursors` lookup.
+    fn add_or_merge(mut self, p: (i32, i32, i32), cursor: Cursor, processed: mut List<Cursor>) {
         var pos = mix(pos_hash(p)) & self.mask
-        while let curr = self.keys[usize.wrap(pos)] {
-            if curr == p {
-                self.values[usize.wrap(pos)] += charge
+        while self.used[usize.wrap(pos)] {
+            let idx = usize.wrap(pos)
+            if self.keys[idx] == p {
+                self.values[idx] += cursor.charge
+                let k = self.merge_idx[idx]
+                if cursor.charge + processed[k].charge <= MAX_CHARGE {
+                    // `mergeWith`: the charge the kept one's, its delay the sooner.
+                    processed[k].charge += cursor.charge
+                    processed[k].update_delay = processed[k].update_delay.min(cursor.update_delay)
+                } else {
+                    processed.push(cursor)
+                    if cursor.charge < processed[k].charge {
+                        self.merge_idx[idx] = processed.len() - 1
+                    }
+                }
                 return
             }
             pos = (pos + 1) & self.mask
         }
-        self.keys[usize.wrap(pos)] = some(p)
-        self.values[usize.wrap(pos)] = charge
+        let idx = usize.wrap(pos)
+        self.used[idx] = true
+        self.keys[idx] = p
+        self.values[idx] = cursor.charge
+        self.merge_idx[idx] = processed.len()
+        processed.push(cursor)
         let before = self.size
         self.size += 1
         if before >= self.max_fill {
@@ -717,39 +720,34 @@ impl ChargeMap {
     // `rehash`: every entry, from the top of the table down, put in a table `n` long.
     fn rehash(mut self, n: i32) {
         let mask = n - 1
-        var keys = ChargeMap.empty_keys(n)
-        var values = ChargeMap.empty_values(n)
+        var used: [bool; 65] = [false; 65]
+        var keys: [(i32, i32, i32); 65] = [(0, 0, 0); 65]
+        var values: [i32; 65] = [0; 65]
+        var merge_idx: [usize; 65] = [0; 65]
         var i = self.n
         for _ in 0..self.size {
             i -= 1
-            while self.keys[usize.wrap(i)] == none {
+            while not self.used[usize.wrap(i)] {
                 i -= 1
             }
-            let k = self.keys[usize.wrap(i)] ?? (0, 0, 0)
+            let src = usize.wrap(i)
+            let k = self.keys[src]
             var pos = mix(pos_hash(k)) & mask
-            while keys[usize.wrap(pos)] != none {
+            while used[usize.wrap(pos)] {
                 pos = (pos + 1) & mask
             }
-            keys[usize.wrap(pos)] = some(k)
-            values[usize.wrap(pos)] = self.values[usize.wrap(i)]
+            let dst = usize.wrap(pos)
+            used[dst] = true
+            keys[dst] = k
+            values[dst] = self.values[src]
+            merge_idx[dst] = self.merge_idx[src]
         }
         self.n = n
         self.mask = mask
         self.max_fill = max_fill(n, 0.75f32)
+        self.used = used
         self.keys = keys
         self.values = values
-    }
-
-    // The entries in the iterator's order, down the table.
-    fn entries(self) -> List<((i32, i32, i32), i32)> {
-        var out = List<((i32, i32, i32), i32)>()
-        var i = self.n
-        while i > 0 {
-            i -= 1
-            if let k = self.keys[usize.wrap(i)] {
-                out.push((k, self.values[usize.wrap(i)]))
-            }
-        }
-        return out
+        self.merge_idx = merge_idx
     }
 }

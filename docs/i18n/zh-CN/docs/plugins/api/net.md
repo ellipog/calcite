@@ -647,3 +647,17 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 | `highest_section` | `i32` | 最高区段的 Y 坐标。世界正上方的区段也有光照，更高的部分会被略去。 |
 
 成功时返回 0。
+
+## net_payload_kind
+
+标识当前 `config_task` 或 `message` 回调的输入类型。目标和输入字节保持不变。在本插件自己的载荷或任务回调之外返回 `wrong_phase`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+结果： [`enum:NetPayloadKind`](types.md#netpayloadkind). 本次调用的输入类型。

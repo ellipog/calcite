@@ -163,6 +163,12 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 [仮想境界](virtual-objects.md#camera-and-border)とは異なり、実際の境界はプレイヤーを止め、ダメージを与えます。
 
+## ゲームの機能 {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+読み込んだワールドで有効なゲームの機能を列挙します。 `minecraft:minecart_improvements` などの実験的な機能は `calcite.worlds.game_features(ctx, world)` で確認します。`has_feature` はホストの機能を確認します。 呼び出せるスコープとエラーは `world_state` と同じです。
+
 ## ルール、時刻、天候 {#rules-time-and-weather}
 
 次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを読み取れます。ケイパビリティは不要で、API 1.23 で加わりました。
@@ -196,6 +202,27 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_time(world, ticks)` | ワールドの既定の時計を設定します。以後そのワールドは独自の時刻を持ち、そこで実行した `/time` もその時刻を動かします。 | 負のティック数は `bad_argument`。時計のないワールドは `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 は晴れ、1 は雨、2 は雷雨で、指定した時間だけ続きます。`"weather_change"` を発火します。 | ほかの数値と、1 未満の時間は `bad_argument`。天候のないワールドは `unsupported`。 |
 
+### 奈落のダメージ {#void-damage}
+
+API 1.148 では `world_void_damage(world)` で読み取り、`world_set_void_damage(world, enabled, amount, offset)` で変更します。変更には `world_write` を持つグローバルまたはワールド全体のインスタンスが必要です。ティック境界で適用され、ワールドのアンロードまで有効です。
+
+建築できる最低高度に `offset` を加えた高さがダメージの境界です。負の値を指定すると最低高度より下になります。既定値は `-64` です。生物が境界を下回ると、既定では 4 ダメージを受けます。正のダメージを受けた防具立ては従来どおり壊れます。高度の差とダメージには有限の値を使い、ダメージは 0 以上にします。無効にしても他の値は残ります。アイテムや飛び道具が消える条件は変わりません。
+
+```calx
+import calcite.{AbiError, GlobalCtx, World, WorldInfo}
+import calcite.worlds.{void_damage_at}
+
+fn suspend_void(ctx: GlobalCtx, world: World) ! AbiError {
+    let rule = try ctx.world_void_damage(world)
+    try ctx.world_set_void_damage(world, false, rule.amount, rule.offset)
+}
+
+fn base_damage(ctx: GlobalCtx, info: WorldInfo, y: f64) -> f32 ! AbiError {
+    let rule = try ctx.world_void_damage(World { raw: info.world })
+    return void_damage_at(rule, info, y)
+}
+```
+
 ### 時計とタイムライン {#clocks-and-timelines}
 
 `calcite.clocks` でデータパックのファイルを作れます。最初の JSON 値を `data/market/world_clock/bell.json` に、もう一つを `data/market/timeline/day.json` に保存します。時計のファイルは空のオブジェクトです。経過時間はサーバーが管理します。`add_marker` の最後の引数で `market:open` がコマンドの候補に表示されます。
@@ -216,6 +243,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` と `Timeline.live` は選択中のパックのファイルを読み込みます。手元の JSON には `Timeline.read` を使います。マーカーのキーは時計ごとに一意にします。マーカーは周期の終点より前に置きますが、トラックの最後のキーフレームは終点にも置けます。繰り返さない場合は `period_ticks` を `none` にします。`occurs_at` と `resolve_to` には対応する時計のティック数を渡します。`WorldState.time` はワールドの既定の時計にのみ使用します。繰り返しマーカーの時刻にいる場合、`resolve_to` は 1 周期先の時刻を返します。
 
+データパックを読み込んだら、`market_day()` が返す二つ目の JSON 値を `file` に渡します。`Timeline.sample` は別の時計が既定でも、このワールドの `market:bell` を読み取ります。時計が 100 ティックを指すとき、次の開店時刻を表す絶対ティック数 1300 が返ります。一時停止や速度の変更によって、開店までの実時間は変わります。
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+`RegionCtx`、`ServerCtx`、`GlobalCtx`、`LiveCtx` で `default_clock(ctx, world)`（ABI `world_clock`） を呼ぶと、既定の時計がないワールドでは `none` が返ります。指定した名前の時計がない場合、`WorldClock.state` と `Timeline.sample` は `not_found` エラーを返します。`ClockState` には名前 `name`、ティック数の整数部 `ticks` と小数部 `fraction` が入ります。`is_default` は既定の時計かどうか、`own_clocks` はワールド独自の時計セットを使うかどうかを示します。`rate` は設定上の速度です。`paused` が真または `advance_time` が偽なら、`shown_rate()` はゼロを返します。
+
+`PlayerSky.read(ctx, player)`（ABI `player_sky`） は `RegionCtx` では同じリージョンのプレイヤーに使用でき、`ServerCtx` と `LiveCtx` でも呼び出せます。確定済みの個別設定と、このコールバックで既にキューに入れた変更が反映されます。`mode` と `ticks` による時刻の固定や補正は既定の時計にのみ適用されます。`clock` はサーバーが送信する値で、既定の時計がなければ `none` です。描画はクライアントが行います。`weather` は個別の天候設定（`-1` でワールドに従う）、`has_weather` はワールドが天候に対応しているかどうかを示します。
+
 ## テレポートの前に場所を調べる {#looking-at-a-place-before-a-teleport}
 
 `block_get` が読めるのは呼び出し元のリージョンだけです。次の呼び出しは、リージョンからもグローバルインスタンスからも、読み込まれている任意のワールドを調べられます。そのため、プラグインは誰かをテレポートさせる前に安全な場所を探せます：
@@ -223,10 +268,26 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | 呼び出しが成功した後、ブロック `x`、`z` のあるチャンクの読み込みをサーバーに要求します。誰も移動しません。同じチャンクをもう一度要求しても、追加の負担はありません。`world_write` が必要です。 | プラグイン全体で `plugin-terrain-tickets` 個（既定値 16）のチャンクを保持していると `budget_exceeded`。読み込み中とサービスの呼び出しの中では `wrong_phase`。 |
+| `terrain_request_batch(world, chunks)` | 重複を含めて 1～16 個のチャンクをまとめて要求します。サーバーは全件を受け付けるか、全件を拒否します。読み込み時に地形を生成することがあります。 | 個数や座標が不正なら `bad_argument`。新しいチケットやバッチが上限を超えると `budget_exceeded`。 |
 | `terrain_top_y(world, x, z, heightmap)` | 列内で最も高いブロックの 1 つ上の Y。 | チャンクが完全に読み込まれるまでは `pending`。生成中のチャンクだけが持つ 2 つのハイトマップは `bad_argument`。 |
 | `terrain_block_get(world, pos)` | その位置のブロックステート。 | チャンクが完全に読み込まれるまでは `pending`。ワールドの上下は `bad_argument`。 |
 
 あるティックで要求し、後のティックで読み取ってください。呼び出しの中で待ってはいけません。サーバーは、チャンクの読み込みから `plugin-terrain-ready-ticks` ティック（既定値 100）後にチャンクを手放します。どちらの設定も `calcite.properties` にあります。X と Z の範囲は -30,000,000 以上 30,000,000 未満です。
+
+API 1.154 以降では、`world_write` と `events` を宣言し、先に [`"terrain_result"`](events.md#world) を購読してください。ティック中にリージョン、グローバル、サーバーのいずれかのスコープから要求します。両軸とも `-1875000` 以上 `1874999` 以下の**チャンク座標**を使います。`calcite.terrain` の `request` には座標の組を表す `TerrainChunk` のリストを渡します。`request_area` は両端のチャンクを含み、各行を X の昇順にたどってから Z を 1 つ進めます。次の例では原点を中心に 9 個のチャンクを要求します。
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+返された正の要求番号を保存してください。チケットの上限は `terrain_request` と共通です。新しいチケットでは、サーバーが最大 101 回地形を確認します。ワールドの一時停止中は、続けて確認してもティック番号が同じことがあります。同じチャンクを再度要求しても、既存のチケットの残り時間だけが使われます。結果の配信待ちにできるバッチはプラグインごとに 8 件、サーバー全体で 256 件までです。ワールドを開いている間は `pending`、開けなかった場合は `io_error` が返ります。チケットの上限はサーバー全体のものなので、1 つのプラグインが使い切ることもあります。一度に要求するチャンクは少なめにし、`budget_exceeded` が返ったら後でもう一度試してください。準備ができたチャンクは、結果が届くまでと、通常はその後 20 ティックの間、読み込まれたままです。結果が届く前にプラグインを再読み込みすると結果は届かないので、もう一度要求してください。
+
+未購読の場合、読み込み中や終了処理中、ライブ、プロバイダー、サービス、入力候補の呼び出しでは `wrong_phase` が返ります。要求番号を受け取った後でも、コマンドが失敗を報告するとバッチは破棄されます。
 
 ## ブロック {#blocks}
 
@@ -235,6 +296,7 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `block_get(world, pos)` | 位置にあるブロックステート。呼び出しが実行されている間のワールドから読み取ります。`mob_ai` の `sense` ではこのティックでどのエンティティも動く前の状態、`act` ではモブの番が始まった時点の状態で、それまでの番による変更を含みます。`combat` の呼び出しでは攻撃の時点の状態です。ワールドの上下は `minecraft:void_air` です。 | 別のワールドや呼び出し元のリージョン外の位置には `out_of_region`。チャンクが完全に読み込まれていなければ `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
+| `block_conditions(world, pos)` | この位置のブロック状態、バイオーム、気温、降水量、窒息判定。 | `bad_argument`, `out_of_region`, `not_found`, `conflict`, `wrong_phase`, `stale_handle`, `unsupported`. |
 | `block_set(world, pos, state, flags)` | 呼び出しが成功した後、バニラの `setBlock` が `flags` で行うのと同じように、位置のブロックステートを設定します。[ブロックが設定されるタイミング](#when-blocks-are-set)を参照してください。 | ワールドの上下の位置、存在しないステート、不明なフラグには `bad_argument`。別のワールドや呼び出し元のリージョン外の位置には `out_of_region`。チャンクが完全に読み込まれていなければ `not_found`。1 回の呼び出しで、そのサービスの分も含めて 32,768 ブロックを超えると `budget_exceeded`。読み込まれていないワールドには `stale_handle`。`mob_ai`、`combat`、`block_rules` の呼び出し、権限プロバイダーの呼び出しでは `wrong_phase`。 |
 | `block_decay_leaves(world, pos, state)` | 距離 7 の永続化されていない葉に自然なティックを予約します。検査、上限、順序は `block_set` と同じです。成功は予約のみを示します。実行時に状態が変わっていた場合、他のブロック、支えのある葉、永続化された葉、保護された位置は対象外です。通常のティックとドロップの規則に従います。チャンクのランダムティック中に要求した場合は、それが終わった後に実行されます。 | `block_set` と同じです。 |
 | `blocks_read(world, box)` | `BlockBox` 内（両端の角を含む）のすべてのステート。Y、次に Z、次に X の順に並んだリトルエンディアンの `u32`。X が最も速く変わります。最大 4,096 ブロックで、たとえば 16×16×16 の立方体です。各ブロックを `block_get` と同じように読み取ります。 | 4,096 ブロックを超える場合や、辺の向きが逆の場合は `bad_argument`。別のワールドや、呼び出し元のリージョン外のチャンクにかかるボックスには `out_of_region`。ボックス内のチャンクが完全に読み込まれていなければ、何も読まずに `not_found`。読み込まれていないワールドには `stale_handle`。権限プロバイダーの呼び出しでは `wrong_phase`。 |
@@ -242,6 +304,21 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | `block_entity_nbt_read(world, pos)` | `/data get block` で表示されるブロックエンティティの NBT。 | `out_of_region`、`not_found`。 |
 | `block_entity_nbt_merge(world, pos, nbt)` | `/data merge block` と同じように NBT をブロックエンティティにマージし、クライアントに送信します。 | `out_of_region`。ブロックエンティティがなければ `not_found`。1 つの NBT タグでないバイト列は `bad_layout`、コンパウンドでないタグは `bad_argument`。バニラがオペレーターにだけデータの設定を許すブロック（コマンドブロック、書見台、看板、吊り看板、スポナー、トライアルスポナー）は、`console` がなければ `denied`。1 MiB を超えると `budget_exceeded`。 |
 | `container_set_loot_table(world, pos, table, seed)` | `/data merge block` と同様に、このリージョンに読み込まれたコンテナブロックの未生成の戦利品テーブルとシードを設定する。`world_write` が必要。同じ呼び出しの `block_set` の後で使うと、設置したばかりのコンテナに設定できる。シードが 0 なら通常の乱数を使う。 | 無効な ID、または戦利品テーブルを持てないブロックでは `bad_argument`。 |
+
+### ブロックのバイオーム、気候、窒息判定 {#biome-climate-and-suffocation-at-a-block}
+
+API 1.144 以降では、`RegionCtx` と `ServerCtx` から読み込み済みのチャンクの [`BlockConditions`](api/types.md#blockconditions) を取得できます。`ChunkView.biome` は各軸で 4 ブロックおきに値を取得します。`block_conditions` は指定した座標で確定したバイオームを読み取り、`fillbiome` による変更も反映します。リージョン側の呼び出しでは、保留中の書き込みが反映されるまで現在のブロックが見えます。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, RegistryEntry, World}
+
+fn biome_name(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let here = try ctx.block_conditions(world, pos)
+    return try ctx.id_name(RegistryEntry { raw: here.biome })
+}
+```
+
+`temperature` はこのワールドの海面を基準にします。取得に成功しても `downfall` は 0 の場合があります。気候データがない場合は `not_found` です。`suffocating` はシュルカーボックスのふたの開閉を含め、現在のブロックの窒息判定に従います。実際にダメージを受けるかはエンティティの位置や耐性にもよります。書き込み後にサーバー側の呼び出しが `conflict` を返したら、変更の反映後にもう一度読み取ってください。
 
 ### 設置済みの旗 {#placed-banners}
 
@@ -300,6 +377,27 @@ pub fn beacon_label(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! Abi
 ```
 
 `pulse_effects()` はパルスが発生した場合の効果を示します。光線が通っているか、誰が効果を受けたかは分かりません。段数が 0 の場合や主効果がない場合は空のリストを返します。2 つ目の選択が有効なのは 4 段のときだけです。主効果を重ねて選ぶと `amplifier` が 0 から 1 になります。別の副効果があれば主効果の後に続きます。各効果の持続時間は `ticks` ゲームティックです。`Beacon.decode(bytes)` は保存済みの `minecraft:beacon` 複合タグ 1 個を最大 1 MiB まで読み取ります。指定がない効果や未対応の効果は `none` です。`Levels` がなければ 0 とし、段数が不正な場合は `bad_layout` を返します。
+
+## 保存された機械の状態 {#saved-machine-state}
+
+`Machine.read` は現在のリージョンで、または `whole_world` を使ってサーバー上で、保存されたブロックエンティティを 1 回読み取ります。メニューやインベントリは変更しません。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.machines.{FurnaceProgress, Machine}
+
+pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceProgress? ! AbiError {
+    let Machine.Furnace(furnace) = try Machine.read(ctx, world, pos) else return none
+    return some(furnace.progress)
+}
+```
+
+- `Furnace` はかまど、溶鉱炉、燻製器に対応します。`progress` には燃料の残り時間、調理の経過時間とそれぞれの合計時間がティック単位で入ります。`fuel_speed` は現在の燃料の値です。`recipes_used` は結果を取り出すまでレシピ ID ごとの使用回数を保持します。保存された 0 とキーの欠落は区別できます。
+- `HopperState.cooldown` が正の間はアイテムの移動が遅れます。新しいホッパーでは −1 の場合があります。`Crafter` はアニメーションの残りティック数、作動フラグ、行順に並べた 9 スロットの無効化状態を返します。`triggered` は値が 1 の場合だけ有効です。`disabled_slots` の重複や範囲外の番号は無視され、アイテムがあるスロットは有効なままです。
+- `Jukebox` にはレコード ID とプレイリストの位置（未保存なら −1）が入ります。`elapsed` は保存された経過ティック数です。0 は曲の開始時点を示します。再生を停止するとレコードが残っていてもタイマーがない場合があります。レコードがなければ `ticks_since_song_started` は無視されます。
+- `Hive` には養蜂箱やミツバチの巣に保存された全個体のエンティティ ID と滞在時間、および保存されていれば花の位置が入ります。最低滞在時間だけではハチが出る時刻は決まりません。`flower_pos` には数値のリストまたは配列を指定できます。
+
+`Machine.decode(bytes)` は 1 MiB 以下の保存済み NBT コンパウンドを 1 つ読み取ります。未対応のブロックエンティティは `bad_argument`、不正なフィールドは `bad_layout`、サイズ超過は `budget_exceeded` になります。今後のバージョンで `Machine` の種類が増える場合があります。
 
 ## ブロックの性質 {#what-a-block-is-like}
 
@@ -366,6 +464,25 @@ API 1.119 以降、`block_fluid_current(world, pos, state)` は、ある場所�
 
 状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
 
+## 看板を読み取る {#reading-signs}
+
+`Sign.read(ctx, world, pos)` は現在のリージョンに読み込まれた看板や吊り看板を読み取ります。サーバースコープで使うには `whole_world` が必要です。`Sign.decode(ctx, bytes)` は任意の `Ctx` で保存済みの複合タグを 1 つ、最大 1 MiB まで読み取ります。スナップショットには `hanging`、`waxed`、`allow_op_features` が含まれます。表面 `front` と裏面 `back` ごとに、染料の色 `color`、発光状態 `glowing`、4 行の `messages`、任意の `filtered_messages` があり、各行は元のコンポーネント `component` とプレーンテキスト `plain` を保持します。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.kit.{Event}
+import calcite.signs.{SignView}
+
+pub fn filtered_first_line(ctx: RegionCtx, e: Event) -> String? ! AbiError {
+    let side = (try SignView.for_command(ctx, e)) else return none
+    return some(side.filtered_lines[0].copy())
+}
+```
+
+`player_sign_command` で `SignView.for_command` を呼ぶと、各コマンドの実行前にクリックされた面を読み直します。先に実行されたコマンドで看板が変わっている場合があります。看板が取り除かれていると `none` が返りますが、残りのコマンドは引き続き実行できます。このイベントにプレイヤーのフィルター設定は含まれません。保存済みのフラグで権限は付与されず、コマンドの変更には引き続き `console` が必要です。
+
+`Sign.filtered_side(front)` でスナップショットからも同じ表示内容を取得できます。`filtered_lines` は常に 4 行です。`has_filtered_copy` が真になるのは、対象の面に有効な `filtered_messages` リストがある場合だけです。リストがない場合や形式が正しくない場合は、同じ面の `messages` から 4 行すべてを取得します。
+
 ## 焚き火 {#campfires}
 
 `Campfire.read` は現在のリージョン内の焚き火または魂の焚き火を 1 回読み取ります。サーバーからは `whole_world` が必要です。各スタックはアイテムのコーデックで検証されます。4 か所をまとめて見るには `slots` を使います。`slot(index)` は添字が 0 から 3 の範囲にあるかを確認します。空の場所では `item == none` ですが、`elapsed` と `total` のティック数が残る場合があります。スナップショット内の `ItemEdit` を編集してもブロックは変化しません。
@@ -383,6 +500,25 @@ pub fn cooking(ctx: RegionCtx, world: World, pos: BlockPos, index: i32) -> Strin
 ```
 
 `Campfire.decode(ctx, bytes)` は保存済みの `minecraft:campfire` の複合タグ 1 個を最大 1 MiB まで受け取ります。`Items` は省略でき、空きがあっても構いません。各スタックには 0 から 3 の重複しないバイト値 `Slot` が必要です。`CookingTimes` と `CookingTotalTimes` の欠けた値は 0 とし、各配列の先頭 4 個の整数だけを使います。別の種類のブロックエンティティは `bad_argument`、位置や時間の形式が不正な場合は `bad_layout` になります。ブロックやアイテムのエラーはそのまま返します。
+
+## 醸造台 {#brewing-stands}
+
+`BrewingStand.read(ctx, world, pos)` は現在のリージョン、または `whole_world` を持つサーバーコンテキストでメニューの 4 つの値を一度に読み取ります。下の例の最初の組は残り時間と合計時間をティック単位で示します。次の組は燃料の残り使用回数と前回の補給で得た合計回数です。燃料スロットに未使用のアイテムが残っている場合もあります。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.brewing_stands.{BrewingStand}
+import calcite.kit.{Event}
+
+pub fn brew_status(ctx: RegionCtx, event: Event) -> String ! AbiError {
+    let stand = try BrewingStand.from_event(ctx, event)
+    return "{stand.ticks_left}/{stand.total_ticks} {stand.fuel}/{stand.total_fuel}"
+}
+```
+
+`brew_start` ではすでに燃料を 1 回分消費しています。提案された時間の変更はハンドラーの終了後に反映されます。`brew` では残り 1 ティックで、そのティックの燃料補給や材料の消費はまだ行われていません。
+
+`BrewingStand.decode(bytes)` は保存済みの `minecraft:brewing_stand` の複合タグを 1 つ、最大 1 MiB まで受け取ります。`ticks_left` (`BrewTime`)、`total_ticks` (`total_brew_time`)、`fuel` (`Fuel`)、`total_fuel` に対応する値がない場合、既定値は順に 0、400、0、20 です。新しい醸造台は、最初の醸造と最初の燃料補給まで両方の合計を 0 として保存するため、割り算の前に確認してください。数値以外のカウンターには `bad_layout`、別のブロックエンティティには `bad_argument` を返します。
 
 ## ブロックが設定されるタイミング {#when-blocks-are-set}
 
@@ -534,7 +670,7 @@ API 1.40 以降、範囲の対象を特定のものに絞れます。`types` に
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。
+範囲で判断するのは、プレイヤーが壊すか置くブロックとその残り半分で、それに伴って起こることではありません。看板、松明、レールを守る範囲でも、それらが付いているブロックは掘ることができ、掘るとそれらはドロップします。背の低い草、雪、水を守る範囲でも、そこにブロックを置けます。下にあるものも指定するか、`"block_break"` と `"block_place"` をキャンセルしてください。ほかのプラグインが `"block_place"` でブロックを別のものに変えても、改めて判断はしません。クリーパーへの着火は、クリーパーに対する `ACT_USE_ENTITY` なので、`lighter` では止められません。ゴーレムとウィザーは例外です。パターンのブロックのどれか 1 つの変更、または銅ゴーレムが残すチェストを範囲が拒否すると、何も作られず、すべてのブロックが残ります。
 
 額縁にアイテムを入れることと、そこで回転させることは同じ行動で、モブに乗ることと餌をやることも同じ行動です。`#minecraft:logs` の成長を拒否する範囲では幹のない木ができるので、木全体を止めるには苗木を指定してください。ベッドとリスポーンアンカーは、元になるエンティティなしで爆発するので、`all_but` を付けた範囲か `types` のない範囲でしか止められません。
 
@@ -1027,6 +1163,9 @@ pub fn go_on(ctx: GlobalCtx) ! AbiError {
 | `chunk_section_write(world, chunk_x, section_y, chunk_z, section, flags)` | セクション全体を置き換え、ライティングを再計算してクライアントに送信します。`world_write` が必要です。 | チャンク座標が -134217728 から 134217727 の範囲外の場合、セクションがワールドの上や下にある場合、または存在しないブロックステートやバイオームの番号がある場合は `bad_argument`。`states` や `biomes` の長さが誤っている場合、または `reserved` が 0 でない場合は `bad_layout`。`out_of_region`、`not_found`。 |
 | `chunk_at(world, chunk_x, chunk_z)` | チャンク座標にあるチャンク。その NBT、[レコード](data-and-config.md#owners-and-lifetimes)、タスクに使います。 | チャンク座標が -134217728 から 134217727 の範囲外なら `bad_argument`。`out_of_region`、`not_found`。サーバーのチャンクハンドルが足りないときは `budget_exceeded`。 |
 | `chunk_nbt_read(chunk)` | Anvil が保存する形式のチャンクの NBT。`scratch_read` で読むスクラッチバッファに入ります。 | `out_of_region`、`not_found`。無効になったチャンクハンドルは `stale_handle`。スクラッチバッファが多すぎると `budget_exceeded`。 |
+| `chunk_structure_starts(chunk)` | このチャンクを起点とするインデックス内の構造物。 | `out_of_region`, `not_found`, `stale_handle`, `budget_exceeded` は 65536 バイトを超えた場合。 |
+
+`ChunkStarts` を `calcite.structure_starts` からインポートします。`chunk_at` または現在の `"chunk_load"` イベントで取得したハンドルを `ChunkStarts.read(try ctx.chunk_structure_starts(chunk))` に渡します。スナップショットにはチャンクの座標 `chunk_x` と `chunk_z`、保存順に並んだ `starts` が入ります。各開始データには構造物 ID の `structure`、参照数の `references`、境界を含む `bounds`、ピースの一覧 `pieces`（`List<StartPiece>`）があります。各ピースの `kind` は種類の指定がなければ空です。`bounds` は両端を含む `BlockBox` です。ボックスのない開始データは省き、チャンクの読み込みや参照先の検索は行いません。ピースが別のチャンクに及ぶこともあります。インデックスだけでは実際に配置されたブロックは分かりません。
 
 ブロックエンティティとチャンクデータの操作には、通常のリージョン呼び出しと、そのリージョン内の完全に読み込まれたチャンクが必要です。書き込みは成功後に反映され、読み取りには確定済みのデータが返ります。`chunk_at` が返すハンドルは呼び出しをまたいで保持できます。チャンクイベントのハンドルはコールバック中のみ有効です。読み取りのたびに、呼び出し元のリージョンにチャンクが完全に読み込まれているか確認します。非圧縮の Anvil NBT は `scratch_read` で読み取り、`scratch_free` で解放します。
 

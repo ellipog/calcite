@@ -3,8 +3,8 @@
 module plugins
 
 import abi
-import calcite.{AbiError, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED}
-import kit.{LiveCtx, checked, one_tag, str_field, to_bytes}
+import calcite.{AbiError, STATUS_BAD_LAYOUT}
+import kit.{Ctx, LiveCtx, checked, one_tag, str_field, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
 /// A plugin's manifest ID and its version, without build metadata.
@@ -49,6 +49,8 @@ pub enum DependencyState {
     Mismatch
     /// The enabled version meets the requirement.
     Matched
+    /// A state a later server added.
+    Other(String)
 }
 
 pub struct PluginDependency {
@@ -128,7 +130,7 @@ fn api_part(fields: LinkedMap<String, Tag>, key: str) -> u32 ! AbiError {
 /// The running server, including the release stamps it was built with.
 /// A local build normally has only the channel and version numbers.
 pub struct ServerBuild {
-    /// The release channel, such as dev, nightly, maintenance or release.
+    /// The release channel: `release`, `nightly`, `maintenance`, `custom` or `dev`. Later versions can add more.
     pub channel: String
     pub game_version: String
     pub protocol: i32
@@ -145,9 +147,9 @@ pub struct ServerBuild {
 
 impl ServerBuild {
     /// Read the public identity of this build. No plugin directory grant is needed.
-    pub fn read<C: LiveCtx>(ctx: C) -> ServerBuild ! AbiError {
+    pub fn read<C: Ctx>(ctx: C) -> ServerBuild ! AbiError {
         var bytes = List<u8>()
-        _ = try checked(abi.server_build(ctx.live_token(), mut bytes))
+        _ = try checked(abi.server_build(ctx.token_of(), mut bytes))
         return try ServerBuild.decode(bytes)
     }
 
@@ -157,14 +159,14 @@ impl ServerBuild {
         let Tag.String(channel) = fields.find("channel") else fail malformed()
         let Tag.String(game) = fields.find("game_version") else fail malformed()
         let Tag.Int(protocol) = fields.find("protocol") else fail malformed()
-        let Tag.Int(major) = fields.find("api_major") else fail malformed()
-        let Tag.Int(minor) = fields.find("api_minor") else fail malformed()
-        if channel.is_empty() or game.is_empty() or major < 0 or minor < 0 or major > 65535 or minor > 65535 { fail malformed() }
+        let major = try api_part(fields, "api_major")
+        let minor = try api_part(fields, "api_minor")
+        if channel.is_empty() or game.is_empty() { fail malformed() }
         let ok(tag) = str_field(fields, ["tag"]) else fail malformed()
         let ok(commit) = str_field(fields, ["commit"]) else fail malformed()
         let ok(time) = str_field(fields, ["commit_time"]) else fail malformed()
         let ok(base) = str_field(fields, ["base_time"]) else fail malformed()
-        return ServerBuild { channel: channel.copy(), game_version: game.copy(), protocol: protocol, api_major: u32.wrap(major), api_minor: u32.wrap(minor), tag: tag, commit: commit, commit_time: time, base_time: base }
+        return ServerBuild { channel: channel.copy(), game_version: game.copy(), protocol: protocol, api_major: major, api_minor: minor, tag: tag, commit: commit, commit_time: time, base_time: base }
     }
 }
 
@@ -189,10 +191,8 @@ impl PluginDescription {
         return result
     }
 
-    /// Read one compound from `plugin_description`. Replies over 64 KiB or 128 dependencies
-    /// fail with `budget_exceeded`. Malformed replies fail with `bad_layout`.
+    /// Read one compound from `plugin_description`. Malformed replies fail with `bad_layout`.
     pub fn decode(bytes: List<u8>) -> PluginDescription ! AbiError {
-        if bytes.len() > 65536 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
         let Tag.Compound(fields) = try one_tag(bytes) else fail malformed()
         let id = try manifest_id(fields)
         let Tag.String(name) = fields.find("name") else fail malformed()
@@ -200,7 +200,6 @@ impl PluginDescription {
         if not normalized(version) { fail malformed() }
         let ok(mc_version) = str_field(fields, ["mc_version"]) else fail malformed()
         let Tag.List(rows) = fields.find("dependencies") else fail malformed()
-        if rows.len() > 128 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
         var dependencies = List<PluginDependency>()
         for row in rows {
             let Tag.Compound(data) = row else fail malformed()
@@ -212,7 +211,7 @@ impl PluginDescription {
                 "absent" => DependencyState.Absent,
                 "mismatch" => DependencyState.Mismatch,
                 "matched" => DependencyState.Matched,
-                _ => fail malformed(),
+                _ => DependencyState.Other(status.copy()),
             }
             dependencies.push(PluginDependency { id: dep, soft: try flag(data, "soft"), state: state })
         }
@@ -283,8 +282,8 @@ fn sample_description() -> LinkedMap<String, Tag> {
     return fields
 }
 
-fn rejected(bytes: List<u8>, code: i32 = STATUS_BAD_LAYOUT) -> bool {
-    return match PluginDescription.decode(bytes) { ok(_) => false, err(e) => e.code == code }
+fn rejected(bytes: List<u8>) -> bool {
+    return match PluginDescription.decode(bytes) { ok(_) => false, err(e) => e.code == STATUS_BAD_LAYOUT }
 }
 
 @test
@@ -352,7 +351,6 @@ fn description_rejects_bad_dependencies() {
         "[\{id:shop,soft:1b,state:absent\}]",
         "[\{id:Bank,soft:1b,state:absent\}]",
         "[\{id:bank,soft:-1b,state:absent\}]",
-        "[\{id:bank,soft:1b,state:unknown\}]",
         "[\{id:bank,soft:1b,state:1b\}]",
         "[\{id:bank,soft:1,state:matched\}]",
         "[\{id:bank,soft:1b\}]",
@@ -365,36 +363,29 @@ fn description_rejects_bad_dependencies() {
     }
 }
 
+// The host sets the limits, and a later one can raise them or add a state.
 @test
-fn description_limits_are_inclusive() {
+fn description_reads_what_a_later_server_allows() {
     var fields = sample_description()
-    fields.insert("id", Tag.String("a".repeat(64)))
     var rows = List<Tag>()
-    for i in 0..128 { rows.push(parse_snbt("\{id:dep{1000 + i},soft:1b,state:absent\}")!) }
-    fields.insert("dependencies", Tag.List(rows.copy()))
-    let complete = PluginDescription.decode(to_bytes(Tag.Compound(fields.copy())))!
-    assert(complete.dependencies.len() == 128 and complete.dependencies[127].id == "dep1127")
-    rows.push(parse_snbt("\{id:dep1128,soft:1b,state:absent\}")!)
+    for i in 0..300 { rows.push(parse_snbt("\{id:dep{1000 + i},soft:1b,state:pending\}")!) }
     fields.insert("dependencies", Tag.List(rows))
-    assert(rejected(to_bytes(Tag.Compound(fields)), STATUS_BUDGET_EXCEEDED))
-
-    var sized = sample_description()
-    let overhead = to_bytes(Tag.Compound(sized.copy())).len()
-    sized.insert("name", Tag.String("x".repeat(65536 - overhead)))
-    let full = to_bytes(Tag.Compound(sized.copy()))
-    assert(full.len() == 65536 and PluginDescription.decode(full)!.name.len() == 65536 - overhead)
-    sized.insert("name", Tag.String("x".repeat(65537 - overhead)))
-    assert(rejected(to_bytes(Tag.Compound(sized)), STATUS_BUDGET_EXCEEDED))
+    fields.insert("name", Tag.String("x".repeat(65000)))
+    let bytes = to_bytes(Tag.Compound(fields))
+    assert(bytes.len() > 65536)
+    let large = PluginDescription.decode(bytes)!
+    assert(large.dependencies.len() == 300 and large.name.len() == 65000)
+    assert(large.dependencies[299].state == DependencyState.Other(String("pending")))
 }
 
 @test
 fn server_build_reads_the_stamp_and_checks_only_the_declared_pins() {
-    let local = parse_snbt(#"{channel:dev,game_version:'26.4.1',protocol:779,api_major:1,api_minor:123,extra:'ignored'}"#)!
+    let local = parse_snbt(#"{channel:dev,game_version:'26.4.1',protocol:779,api_major:1L,api_minor:123L,extra:'ignored'}"#)!
     let server = ServerBuild.decode(to_bytes(local))!
     assert(server.channel == "dev" and server.game_version == "26.4.1" and server.protocol == 779)
     assert(server.api_major == 1 and server.api_minor == 123)
     assert(server.tag == none and server.commit == none and server.commit_time == none and server.base_time == none)
-    let stamped = parse_snbt(#"{channel:nightly,game_version:'26.4.1',protocol:779,api_major:1,api_minor:124,tag:'nightly-2026-12-25',commit:'abc123',commit_time:'2026-12-25T00:00:00Z',base_time:'2026-12-24T00:00:00Z'}"#)!
+    let stamped = parse_snbt(#"{channel:nightly,game_version:'26.4.1',protocol:779,api_major:1L,api_minor:124L,tag:'nightly-2026-12-25',commit:'abc123',commit_time:'2026-12-25T00:00:00Z',base_time:'2026-12-24T00:00:00Z'}"#)!
     let nightly = ServerBuild.decode(to_bytes(stamped))!
     assert(nightly.tag == some(String("nightly-2026-12-25")) and nightly.commit == some(String("abc123")))
     assert(nightly.commit_time == some(String("2026-12-25T00:00:00Z")) and nightly.base_time == some(String("2026-12-24T00:00:00Z")))
@@ -410,8 +401,8 @@ fn server_build_reads_the_stamp_and_checks_only_the_declared_pins() {
 
 @test
 fn server_build_rejects_malformed_replies() {
-    let Tag.Compound(fields) = parse_snbt(#"{channel:dev,game_version:'26.4.1',protocol:779,api_major:1,api_minor:0}"#)! else panic("fixture")
-    for (key, value) in [("tag", Tag.Int(1)), ("channel", Tag.String("")), ("protocol", Tag.Long(779)), ("api_major", Tag.Int(-1)), ("api_minor", Tag.Int(65536))] {
+    let Tag.Compound(fields) = parse_snbt(#"{channel:dev,game_version:'26.4.1',protocol:779,api_major:1L,api_minor:0L}"#)! else panic("fixture")
+    for (key, value) in [("tag", Tag.Int(1)), ("channel", Tag.String("")), ("protocol", Tag.Long(779)), ("api_major", Tag.Long(-1)), ("api_minor", Tag.Int(4))] {
         var changed = fields.copy()
         changed.insert(String(key), value.copy())
         let err(e) = ServerBuild.decode(to_bytes(Tag.Compound(changed))) else panic("bad field {key}")
