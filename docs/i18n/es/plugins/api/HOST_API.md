@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Por defecto, un plugin recibe las capacidades que solicita salvo `ore_settings` y las que figuran en `deny` en `plugins/capabilities.toml`. El propietario debe conceder `ore_settings` de forma explícita incluso a los plugins de confianza. Para esta capacidad, `deny` prevalece sobre `grant`.
 
-Con `require-trusted-plugins=true` en `calcite.properties`, solo 9 de las 37 capacidades se conceden al solicitarlas, como `files`. Las otras 27, como `providers`, `console` o `net_http`, además requieren que el operador las conceda en `plugins/capabilities.toml`:
+Con `require-trusted-plugins=true` en `calcite.properties`, solo 9 de las 37 capacidades se conceden al solicitarlas, como `files`. Las otras 28, como `providers`, `console` o `net_http`, además requieren que el operador las conceda en `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]

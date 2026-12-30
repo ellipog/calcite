@@ -20,7 +20,7 @@ capabilities = ["files", "net_http"]
 
 Domyślnie (`require-trusted-plugins=false`) Calcite przyznaje znane uprawnienia z pliku `plugin.toml` z wyjątkiem [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` i uprawnień wymienionych w `deny` w pliku `plugins/capabilities.toml`. Właściciel serwera musi jawnie przyznać `ore_settings` i `pause_hold` nawet zaufanej wtyczce. Dla obu uprawnień `deny` ma pierwszeństwo przed `grant`. Jeśli wtyczka automatycznie otrzyma rozszerzone uprawnienia, których operator sam jej wcześniej nie przyznał, Calcite wypisze je w dzienniku przy starcie. Są to uprawnienia spoza grupy 9 podstawowych.
 
-Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 37 uprawnień. Pozostałe 27 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
+Aby włączyć tryb ścisły, ustaw `require-trusted-plugins=true` w pliku `calcite.properties`. W tym trybie serwer przyznaje na żądanie 9 z 37 uprawnień. Pozostałe 28 musi przyznać operator w pliku `plugins/capabilities.toml`. Wpis na liście `deny` odbiera uprawnienie.
 
 ```toml
 [plugins.notes]
