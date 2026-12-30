@@ -53,7 +53,7 @@ Wynik: [`layouts:PlayerInfo`](types.md#playerinfo). Jeden rekord na każdego gra
 
 ## server_broadcast
 
-Wysyła wiadomość systemową do wszystkich graczy online lub tylko do tych, którzy mają wskazane uprawnienie. Wiadomość jest rozsyłana przy barierze synchronizacji w tym samym ticku.
+Wysyła wiadomość systemową do wszystkich graczy online lub tylko do tych, którzy mają wskazane uprawnienie. Wiadomość jest rozsyłana przy barierze synchronizacji w tym samym ticku. Zwraca `denied` podczas `plugin_broadcast`, również w usługach wywołanych przez procedurę obsługi.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -245,3 +245,17 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## network_servers
+
+Serwery sieci, do której należy ten serwer, łącznie z nim samym, w kolejności z `network.toml`. Puste dla serwera, który nie należy do sieci.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Nienazwana lista NBT złożona z compoundów, po jednym na serwer: ciągi `id` i `name` oraz bajty `entry` i `here`, równe 1 dla serwera, na który trafiają nowi gracze, i dla tego serwera.

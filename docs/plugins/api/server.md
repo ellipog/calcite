@@ -53,7 +53,7 @@ Result: [`layouts:PlayerInfo`](types.md#playerinfo). One record per online playe
 
 ## server_broadcast
 
-Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick.
+Sends a system message to every online player, or every one with a permission. It fans out at the barrier, in the same tick. Returns `denied` during `plugin_broadcast`, including in services called by a handler.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -245,3 +245,17 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 Returns 1 for yes and 0 for no.
+
+## network_servers
+
+The servers of the network this server is in, itself among them, in the order `network.toml` has them. Empty for a server that isn't in a network.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. An unnamed NBT list of compounds, one for each server: `id` and `name` strings, and `entry` and `here` bytes, 1 for the server new players go to and for this one.

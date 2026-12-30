@@ -186,7 +186,39 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` viser navnene i en del, og `paths()` viser stien til hver nøkkel på alle nivåer. `set_defaults` og `add_default` angir reserveverdier. `is_set` ser bort fra dem, og `has` tar dem med. `section` gir en egen kopi. `set` og `remove` endrer kopien i minnet. `encode()` gir kontrollert TOML uten kommentarer eller reserveverdier. Under innlasting legger `write_defaults` til de verdiene i delen som mangler i `config.toml`, også reserveverdiene.
 
+Behold en `SectionPath` mellom omlastinger og gi `read` eller `defaults` de nyeste innstillingene. Start med `SectionPath.root()` eller les en TOML-sti. `child` legger til én bokstavelig nøkkel, så `north.east` er navnet på én gruppe her. Bruk `parent` for å gå opp ett nivå eller `relative_to` for å hente stien fra en overordnet del. `install` legger en tabell med en kopi av de eksplisitte verdiene på stien og erstatter enhver lokal verdi der, også en som ikke er en tabell. Standardverdiene i målet og filen forblir uendret.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` leser en liste med boolske verdier og `get_numbers` en liste med heltall eller flyttall. Én verdi av feil type gjør at lesingen mislykkes. `fill_defaults` fyller inn manglende standardverdier, også i tabeller. Eksisterende lister beholdes som de er. For å legge standardverdier i lag kaller du `set_defaults` med dem som skal gjelde først, og så `fill_defaults` med de neste. `get_defaults()` gir en egen kopi av standardverdiene, også dem som innstillingene overstyrer.
+
+For en blandet liste velger `array(path)` hele lista fra fila, selv om den er tom. Hvis nøkkelen mangler eller verdien har feil type, brukes standardlista eller `none` hvis det ikke finnes noen. `array_or(path, fallback)` bruker lista du oppgir i stedet for standardverdiene i konfigurasjonen. Utelater du den, brukes `[]`. `is_array(path)` sjekker standardverdiene bare når nøkkelen mangler i fila. Ugyldige stier og stier gjennom skalarer gir fortsatt feil.
+
+Eksemplet beholder bølgestørrelser fra 1 til 64. Med `waves.sizes = [4, "8", false, 0, 4]` får du `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+Metodene på `ConfigArray` hopper over verdier som ikke passer, beholder rekkefølgen og duplikatene og prøver ikke standardverdiene på nytt. `strings()` tar med strenger, tall og boolske verdier. `bools()` godtar boolske verdier og nøyaktig strengene `"true"` og `"false"`. `sections()` tar bare med tabeller.
+
+`i8s()`, `i16s()`, `i32s()` og `i64s()` sjekker området for desimaltall i tekst, også med sifre fra Unicode-planet BMP. Når et heltall får færre biter, beholdes de laveste. I `i8s()` blir 128 til −128, mens `"128"` hoppes over. Flyttall avkortes mot null og begrenses til ytterverdiene. NaN gir null. For 8 og 16 biter konverteres flyttall først til `i32`, så beholdes de laveste bitene. `f32s()` og `f64s()` godtar tall som tekst, NaN og uendelige verdier. Sjekk at tallene er endelige hvis det kreves.
+
+`utf16_units()` tar med strenger på nøyaktig én UTF-16-enhet og de 16 laveste bitene av tall som er konvertert til `i32`. Resultatet har verdier av typen `u16`. Rediger den separate lista `items` og skriv den tilbake til øyeblikksbildet med `settings.set(path, Toml.Array(values.items))`.
 
 Bruk `get_rgb` for å lese en 24-biters farge som heltall. I en tabell med `x`, `y` og `z` krever `get_block_pos` 32-biters heltall med fortegn, mens `get_vector` godtar endelige tall. `get_location` krever også et verdensnavn i `world`. Vinklene `yaw` og `pitch` er i grader og har null som standard. Standardverdier kan fylle ut enkeltfelt. En manglende innstilling gir `none`. En ufullstendig innstilling eller feil type gir en feil.
 

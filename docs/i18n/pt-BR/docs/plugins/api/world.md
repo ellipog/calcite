@@ -759,13 +759,94 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
 
-## world_clock
+## world_game_features
 
-Lê um relógio em execução ou em pausa neste mundo. Inclui as mudanças de horário pendentes desta chamada. Uma chave inválida retorna `bad_argument` e uma desconhecida retorna `not_found`.
+Lista os recursos do jogo ativados em um mundo carregado.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 502 | 1.124 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 507 | 1.135 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+
+Resultado: `bytes`. Uma lista NBT dos IDs dos recursos como strings. A ordem pode mudar.
+
+## world_void_damage
+
+Lê a regra com as alterações enfileiradas nesta chamada.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 527 | 1.148 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+
+Resultado: [`layout:WorldVoid`](types.md#worldvoid). Dano do vazio a seres vivos em um mundo carregado.
+
+## world_set_void_damage
+
+Enfileira a regra para a barreira do tick. Ela vale até o mundo ser descarregado. Dano negativo ou valores não finitos resultam em `bad_argument`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo carregado. |
+| `enabled` | `bool` | Se o vazio deve causar dano. |
+| `amount` | `f32` | Dano por golpe antes das regras normais. Zero evita o golpe. |
+| `offset` | `f64` | Altura relativa ao limite inferior de construção. Valores negativos colocam o limiar de dano abaixo desse limite. O valor padrão é -64. Só há dano abaixo do limiar. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_sound_with
+
+Como `world_sound` com opções de reprodução. Um alcance fixo, ou o que o plugin registrou para o som, substitui o raio baseado no volume. Só os jogadores a uma distância menor que o raio recebem o som, e o cliente ainda o atenua conforme o volume.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 533 | 1.151 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo, o desta região. |
+| `sound` | `str` | O ID do som. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | O controle de volume com que ele toca. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Onde. |
+| `volume` | `f32` | Volume, 1 para o normal. Acima de 1, chega mais longe. |
+| `pitch` | `f32` | Tom, 1 para o normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Opções de variante, codificação e alcance do som. Deixe os campos não utilizados em zero. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## world_clock
+
+Lê um relógio em execução ou em pausa neste mundo. Inclui as mudanças de horário pendentes desta chamada. Uma chave inválida retorna `bad_argument` e uma desconhecida retorna `not_found`. `paused` é a pausa do próprio relógio e continua falso enquanto `/tick freeze` segura os relógios. Um mundo removido retorna `stale_handle` e um que ainda está abrindo retorna `pending`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
@@ -776,4 +857,4 @@ int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name
 | `world` | [`handle:world`](README.md#handles) | O mundo. |
 | `name` | `str` | Uma chave de `world_clock` ou uma string vazia para o relógio padrão. |
 
-Resultado: `bytes`. Um composto NBT com `name` (string), `ticks` (long), `fraction` e a `rate` configurada (float), além dos indicadores de um byte `paused`, `advance_time`, `is_default` e `private`. Vazio se nenhum relógio foi especificado e o mundo não tem relógio padrão.
+Resultado: `bytes`. Um composto NBT com `name` (string), `ticks` (long), `fraction` e a `rate` configurada (float), além dos indicadores de um byte `paused`, `advance_time`, `is_default` e `own_clocks`. Vazio se nenhum relógio foi especificado e o mundo não tem relógio padrão.

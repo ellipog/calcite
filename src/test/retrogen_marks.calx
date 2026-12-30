@@ -1,0 +1,197 @@
+/// Checks that below-zero retrogen keeps the post-processing marks a saved chunk already has
+/// and appends the marks its surface pass makes, as `ProtoChunk.markPosForPostProcessing` adds
+/// them to each section's saved list. A fresh chunk clears any old marks first.
+module test.retrogen_marks
+
+import nbt.tag.{Tag}
+import storage.chunk.{ChunkData, Retrogen}
+import test.support.refs_saved.{load_overworld}
+import worldgen.blending.{Blender}
+import worldgen.generator.{Job, Made, Parked, TerrainJob, Worker, parked_data}
+
+const X: i32 = 5
+const Z: i32 = 5
+const SECTIONS: i32 = 24
+const MIN_Y: i32 = -64
+
+fn check(cond: bool, what: String) {
+    if not cond {
+        panic(what)
+    }
+}
+
+fn packed(x: i32, y: i32, z: i32) -> i16 {
+    return i16.wrap(x | ((y & 15) << 4) | (z << 8))
+}
+
+fn section_of(y: i32) -> usize {
+    return usize.wrap((y - MIN_Y) >> 4)
+}
+
+fn post_for(marks: List<(i32, i32, i32)>) -> List<List<i16>?> {
+    var post = List<List<i16>?>()
+    for s in 0..SECTIONS {
+        var here = List<i16>()
+        for m in marks {
+            if (m.1 - MIN_Y) >> 4 == s {
+                here.push(packed(m.0, m.1, m.2))
+            }
+        }
+        var entry: List<i16>? = none
+        if not here.is_empty() {
+            entry = some(here)
+        }
+        post.push(entry)
+    }
+    return post
+}
+
+fn saved_with_marks(base: ChunkData, marks: List<(i32, i32, i32)>) -> ChunkData {
+    var data = base.copy()
+    data.post_processing = post_for(marks)
+    return data
+}
+
+fn marked_lists(rows: List<List<u16>>) -> List<List<u16>> {
+    var out = List<List<u16>>()
+    for row in rows {
+        out.push(row.copy())
+    }
+    return out
+}
+
+fn retrogen_marks(worker: mut Worker, around: List<Shared<List<i32>>>, data: own ChunkData) -> List<List<u16>> {
+    let made = worker.run(Job.Terrain(TerrainJob {
+        x: X, z: Z, beard: none, biomes: around.copy(), retro: some(data),
+    }))
+    let Made.Terrain(_, _, rc, _) = made else panic("the retrogen chunk wasn't made")
+    return marked_lists(rc.filled.marked)
+}
+
+fn marks_for(marks: List<(i32, i32, i32)>) -> List<List<u16>> {
+    var out = List<List<u16>>()
+    for _ in 0..SECTIONS {
+        out.push(List<u16>())
+    }
+    for m in marks {
+        out[section_of(m.1)].push(u16.wrap(packed(m.0, m.1, m.2)))
+    }
+    return out
+}
+
+fn new_marks_after(base: List<List<u16>>, s: usize) -> List<u16> {
+    var out = List<u16>()
+    if s < base.len() {
+        for m in base[s] {
+            out.push(m)
+        }
+    }
+    return out
+}
+
+fn expect_old_then_new(label: String, got: List<List<u16>>, old: List<(i32, i32, i32)>, fresh: List<List<u16>>) {
+    let want = marks_for(old)
+    for s in 0..usize.wrap(SECTIONS) {
+        var expected = want[s].copy()
+        expected.extend(new_marks_after(fresh, s))
+        if s < got.len() {
+            check(got[s] == expected, "{label}: section {s} marks are {got[s]}, want {expected}")
+        } else {
+            check(expected.is_empty(), "{label}: section {s} is missing its marks {expected}")
+        }
+    }
+}
+
+fn count_marks(rows: List<List<u16>>) -> usize {
+    var n = 0usize
+    for row in rows {
+        n += row.len()
+    }
+    return n
+}
+
+fn count_both(old: List<(i32, i32, i32)>, fresh: List<List<u16>>) -> usize {
+    let old_rows = marks_for(old)
+    var n = 0usize
+    for s in 0..usize.wrap(SECTIONS) {
+        if not old_rows[s].is_empty() and s < fresh.len() and not fresh[s].is_empty() {
+            n += 1
+        }
+    }
+    return n
+}
+
+pub fn main() {
+    let env = load_overworld()
+    var worker = Worker.new(env.zip.copy(), env.setup.copy())!
+
+    let biomes_made = worker.run(Job.Biomes(1, 1, List<Blender?>()))
+    let Made.Biomes(_, _, list, _) = biomes_made else panic("the biome block wasn't made")
+    var around = List<Shared<List<i32>>>()
+    for dz in 0..3 {
+        for dx in 0..3 {
+            around.push(Shared(list[usize.wrap(dz * 4 + dx)].copy()))
+        }
+    }
+    let made = worker.run(Job.Terrain(TerrainJob { x: X, z: Z, beard: none, biomes: around.copy() }))
+    let Made.Terrain(_, _, original, _) = made else panic("the original chunk wasn't made")
+    var base = parked_data(env.format, env.setup.table.copy(), Parked {
+        x: X, z: Z, made: original, biomes: around[4].value.copy(),
+        structures: Tag.Compound(JavaHashMap<String, Tag>()), decorated: true,
+    })
+    base.status = env.format.statuses.parse("minecraft:empty")!
+    base.retrogen = some(Retrogen {
+        target_status: env.format.statuses.parse("minecraft:full")!,
+        statuses_to_rerun: [
+            env.format.statuses.parse("minecraft:biomes")!,
+            env.format.statuses.parse("minecraft:terrain")!,
+            env.format.statuses.parse("minecraft:features")!,
+        ],
+        has_below_zero_retrogen: true,
+        missing_bedrock: [],
+    })
+
+    let fresh = retrogen_marks(mut worker, around.copy(), saved_with_marks(base.copy(), []))
+    check(count_marks(fresh) > 0, "the retrogen pass marked no fluids below zero to append")
+    for s in 4..SECTIONS {
+        let i = usize.wrap(s)
+        check(i >= fresh.len() or fresh[i].is_empty(), "retrogen marked section {s} at or above zero")
+    }
+
+    // A chunk with no saved marks keeps exactly the marks retrogen makes.
+    let no_marks = retrogen_marks(mut worker, around.copy(), saved_with_marks(base.copy(), []))
+    expect_old_then_new(String("no saved marks"), no_marks, [], fresh)
+
+    // Marks saved at and above y=0 survive retrogen unchanged.
+    let high: List<(i32, i32, i32)> = [(2, 0, 3), (4, 15, 5), (6, 16, 7), (8, 100, 9)]
+    let with_high = retrogen_marks(mut worker, around.copy(), saved_with_marks(base.copy(), high))
+    expect_old_then_new(String("saved marks at and above zero"), with_high, high, fresh)
+    for (x, y, z) in high {
+        let s = section_of(y)
+        let p = u16.wrap(packed(x, y, z))
+        var found = false
+        if s < with_high.len() {
+            for m in with_high[s] {
+                if m == p {
+                    found = true
+                    break
+                }
+            }
+        }
+        check(found, "the saved mark at {x}, {y}, {z} was lost")
+    }
+
+    // Marks saved in the below-zero write range stay first, with new marks appended after them.
+    let overlapping: List<(i32, i32, i32)> = [
+        (1, -64, 2), (3, -49, 4),
+        (5, -48, 6), (7, -33, 8),
+        (9, -32, 10), (11, -17, 12),
+        (13, -16, 14), (15, -1, 15),
+    ]
+    let overlap = retrogen_marks(mut worker, around.copy(), saved_with_marks(base.copy(), overlapping))
+    expect_old_then_new(String("overlapping below-zero marks"), overlap, overlapping, fresh)
+    check(count_both(overlapping, fresh) > 0,
+        "no below-zero mark section had both saved and new marks to check the append order")
+
+    println("ok")
+}

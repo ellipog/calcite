@@ -5,7 +5,7 @@
 /// scene replays on one and four workers.
 module test.plugin_world_state
 
-import plugin.abi_v1.{AbiHandle, CAP_WORLD_WRITE, FEATURES_ALL, HANDLE_WORLD, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_PENDING, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, WorldState}
+import plugin.abi_v1.{AbiHandle, CAP_WORLD_WRITE, FEATURES_ALL, HANDLE_WORLD, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_PENDING, STATUS_STALE_HANDLE, STATUS_WRONG_PHASE, WorldState, WorldVoid}
 import plugin.bundle.{native_ext}
 import plugin.host.{HostBox}
 import plugin.loader.{Notice, PluginHost, Settings}
@@ -40,17 +40,19 @@ import calcite.attrs.{command, on, plugin}
 import calcite.clocks.{Timeline, WorldClock, default_clock}
 import calcite.kit.{Event, Source, Text}
 import calcite.world_tools.{world_like}
-import calcite.worlds.{has_day_cycle, is_night, is_raining, is_thundering, rule_number, rule_on, time_of_day}
+import calcite.worlds.{game_features, has_day_cycle, is_night, is_raining, is_thundering, rule_number, rule_on, time_of_day, void_damage_at}
 import std.nbt.{Tag}
 
-@plugin(id: "almanac", api: "1.124")
+@plugin(id: "almanac", api: "1.153")
 pub struct Almanac {
     look: Look
     here: Here
     raw: Raw
     rule: Rule
     names: Names
+    experiments: Experiments
     put: Put
+    depth: Depth
     broken: Broken
     spare: Spare
     world_changed: WorldChanged
@@ -102,6 +104,8 @@ pub fn look(ctx: GlobalCtx, w: i32) -> Text { return Text.plain(match looked(ctx
 
 fn looked_here(ctx: RegionCtx) -> String ! AbiError {
     let world = try ctx.world_by_name(String("minecraft:overworld"))
+    assert((try ctx.world_void_damage(world)).enabled == 1)
+    assert((try game_features(ctx, world)) == ["minecraft:vanilla"])
     let nights = if try rule_on(ctx, world, String("advance_time")) { "runs" } else { "stands" }
     let state = try ctx.world_state(world)
     let c = (try default_clock(ctx, world)) else panic("no local clock")
@@ -120,6 +124,10 @@ fn looked_raw(ctx: GlobalCtx, high: i32, low: i32) -> String ! AbiError {
     let world = World { raw: u64(u32.wrap(high)) << 32 | u64(u32.wrap(low)) }
     let a = match ctx.world_state(world) { ok(_) => 0, err(e) => e.code }
     let b = match ctx.world_game_rule(world, String("pvp")) { ok(_) => 0, err(e) => e.code }
+    let d = match ctx.world_void_damage(world) { ok(_) => 0, err(e) => e.code }
+    assert(d == a)
+    let f = match game_features(ctx, world) { ok(_) => 0, err(e) => e.code }
+    assert(f == a and f == b, "state {a} rule {b} features {f}")
     let c = match default_clock(ctx, world) { ok(_) => 0, err(e) => e.code }
     return "state {a} rule {b} clock {c}."
 }
@@ -133,6 +141,20 @@ fn ruled(ctx: GlobalCtx, w: i32, name: String) -> String ! AbiError {
 
 @command("rule")
 pub fn rule(ctx: GlobalCtx, w: i32, name: String) -> Text { return Text.plain(match ruled(ctx, w, name) { ok(s) => s, err(e) => "failed {e.code}." }) }
+
+fn enabled(ctx: GlobalCtx, w: i32) -> String ! AbiError {
+    let world = try named(ctx, w)
+    let ids = try game_features(ctx, world)
+    var found = List<String>()
+    for key in ["vanilla", "trade_rebalance", "redstone_experiments", "minecart_improvements"] {
+        if ids.contains("minecraft:{key}") { found.push(String(key)) }
+    }
+    assert(found.len() == ids.len(), "unexpected game features {ids}")
+    return "enabled {found}."
+}
+
+@command("experiments")
+pub fn experiments(ctx: GlobalCtx, w: i32) -> Text { return Text.plain(match enabled(ctx, w) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
 fn rule_names(ctx: GlobalCtx) -> String ! AbiError {
     let world = try named(ctx, 0)
@@ -180,12 +202,50 @@ fn placed(ctx: GlobalCtx, w: i32, what: String, n: i32) -> String ! AbiError {
 @command("put")
 pub fn put(ctx: GlobalCtx, w: i32, what: String, n: i32) -> Text { return Text.plain(match placed(ctx, w, what, n) { ok(s) => s, err(e) => "failed {e.code}." }) }
 
+// Read again before the barrier. Neither an invalid number nor a failed call can change the rule.
+fn depth_rule(ctx: GlobalCtx, w: i32, mode: i32) -> String ! AbiError {
+    let world = try named(ctx, w)
+    match mode {
+        0 => {},
+        1 => try ctx.world_set_void_damage(world, false, 2.5f32, 4.5),
+        2 => try ctx.world_set_void_damage(world, true, 2.5f32, 4.5),
+        3 => try ctx.world_set_void_damage(world, true, 0.0f32, 4.5),
+        4 => try ctx.world_set_void_damage(world, true, 4.0f32, -64.0),
+        5 => {
+            for (amount, offset) in [(-1.0f32, 0.0), (f32.NAN, 1.0), (f32.INFINITY, 2.0), (1.0f32, f64.INFINITY), (1.0f32, f64.NAN)] {
+                let err(bad) = ctx.world_set_void_damage(world, true, amount, offset) else panic("accepted an invalid rule")
+                assert(bad.code == STATUS_BAD_ARGUMENT)
+            }
+        },
+        _ => fail AbiError { code: STATUS_BAD_ARGUMENT },
+    }
+    let policy = try ctx.world_void_damage(world)
+    for info in try ctx.server_worlds() {
+        if info.world != world.raw { continue }
+        let at = f64(info.min_y) + policy.offset
+        assert(void_damage_at(policy, info, at) == 0.0f32)
+        assert(void_damage_at(policy, info, at - 0.25) == (if policy.enabled == 1 { policy.amount } else { 0.0f32 }))
+    }
+    if policy.enabled == 1 and policy.amount == 4.0f32 and policy.offset == -64.0 { return "default depth." }
+    if policy.offset != 4.5 { return "wrong threshold." }
+    if policy.amount == 0.0f32 and policy.enabled == 1 { return "zero hit." }
+    if policy.amount != 2.5f32 { return "wrong amount." }
+    return if policy.enabled == 1 { "depth on." } else { "depth off." }
+}
+
+@command("depth")
+pub fn depth(ctx: GlobalCtx, w: i32, mode: i32) -> Text {
+    return Text.plain(match depth_rule(ctx, w, mode) { ok(s) => s, err(e) => "failed {e.code}." })
+}
+
 @command("broken")
 pub fn broken(ctx: GlobalCtx) -> Text {
     let world = ctx.world_by_name(String("minecraft:overworld"))!
     ctx.world_set_difficulty(world, 1)!
     ctx.world_set_time(world, 5)!
     ctx.world_set_weather(world, 2, 1200)!
+    ctx.world_set_void_damage(world, false, 2.5f32, 4.5)!
+    assert(ctx.world_void_damage(world)!.enabled == 0)
     assert(ctx.world_state(world)!.time == 5)
     panic("broken on purpose")
 }
@@ -246,10 +306,10 @@ import calcite.{AbiError, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, ServerCtx, Vec3,
 import calcite.attrs.{command, on, plugin}
 import calcite.clocks.{WorldClock, default_clock}
 import calcite.kit.{Event, Text}
-import calcite.worlds.{rule_number}
+import calcite.worlds.{game_features, rule_number}
 import std.nbt.{Tag}
 
-@plugin(id: "warden", api: "1.124")
+@plugin(id: "warden", api: "1.153")
 pub struct Warden {
     survey: Survey
     harder: Harder
@@ -262,6 +322,7 @@ fn surveyed(ctx: ServerCtx) -> String ! AbiError {
     let day = WorldClock { id: String("minecraft:overworld") }
     let c = try day.state(ctx, world)
     assert(not c.is_default and not c.own_clocks and c.advance_time and c.shown_rate() == 1.0f32)
+    assert((try game_features(ctx, world)) == ["minecraft:vanilla"])
     try ctx.world_set_difficulty(world, 2)
     return "{(try ctx.world_state(world)).difficulty} at {try rule_number(ctx, world, String("random_tick_speed"))}."
 }
@@ -439,6 +500,7 @@ fn scene(rig: mut Rig) -> List<String> {
     _ = says(mut rig, "look 2", " day 0 at none of 0 moon 0 difficulty 1 flags 152 cycle false night false clear.")
     let here = asked(mut rig, "here")
     assert(here.contains("time 1000 day 0") and here.contains("stands 3"), here)
+    trace.push(says(mut rig, "experiments 0", "enabled [vanilla]."))
     _ = says(mut rig, "names", "good.")
     _ = says(mut rig, "rule 0 spawn_mobs", "is false.")
     _ = says(mut rig, "raw 0 0", "state {STATUS_BAD_HANDLE} rule {STATUS_BAD_HANDLE} clock {STATUS_BAD_HANDLE}.")
@@ -627,6 +689,13 @@ fn scene(rig: mut Rig) -> List<String> {
     _ = says(mut rig, "look 3", "time 24000 day 1 at 0 of 24000 moon 1 difficulty 0 flags 140 cycle true")
     _ = says(mut rig, "raw {handle}", "state 0 rule 0 clock 0.")
     told(mut rig, mut trace, [])
+    _ = says(mut rig, "depth 3 0", "default depth.")
+    _ = says(mut rig, "depth 3 1", "depth off.")
+    // Another call still sees the old setting until the tick barrier.
+    _ = says(mut rig, "depth 3 0", "default depth.")
+    rig.tick()
+    _ = says(mut rig, "depth 3 0", "depth off.")
+    _ = says(mut rig, "depth 0 0", "default depth.")
     _ = says(mut rig, "put 3 difficulty 2", "difficulty 2 ")
     told(mut rig, mut trace, ["almanac:spare 2 for 3: 0 to 2"])
     // The Overworld's time was set for it alone, so it has a clock of its own. A command there moves
@@ -701,7 +770,45 @@ fn scene(rig: mut Rig) -> List<String> {
         _ = says(mut rig, "raw {old}", "state {STATUS_STALE_HANDLE} rule {STATUS_STALE_HANDLE} clock {STATUS_STALE_HANDLE}.")
     }
     told(mut rig, mut trace, [])
+    void_scene(mut rig)
     return trace
+}
+
+// The floor here is -64. A threshold 4.5 blocks above it puts the player, a cow and a
+// stand below the line. A second cow exactly on the line must stay unharmed.
+fn void_scene(rig: mut Rig) {
+    _ = says(mut rig, "depth 0 5", "default depth.")
+    _ = says(mut rig, "depth 0 1", "depth off.")
+    rig.tick()
+    rig.console("gamerule natural_health_regeneration false")
+    rig.console("fill 6 -61 6 10 -61 6 stone")
+    rig.console("tp Steve 6.5 -60 6.5")
+    rig.accept_pending(0)
+    rig.console("gamemode survival Steve")
+    rig.console(#"summon cow 7.5 -60 6.5 {Tags:["lower"],NoAI:1b,NoGravity:1b}"#)
+    rig.console(#"summon cow 8.5 -59.5 6.5 {Tags:["edge"],NoAI:1b,NoGravity:1b}"#)
+    rig.console(#"summon armor_stand 9.5 -60 6.5 {Tags:["stand"],NoGravity:1b}"#)
+    rig.tick_n(3)
+    let cow = "data get entity @e[tag=lower,limit=1] Health"
+    let edge = "data get entity @e[tag=edge,limit=1] Health"
+    let stand = "data get entity @e[tag=stand,limit=1] Health"
+    for (mode, reply) in [(0, "depth off."), (3, "zero hit.")] {
+        _ = says(mut rig, "depth 0 {mode}", String(reply))
+        rig.tick_n(2)
+        _ = says(mut rig, "data get entity Steve Health", ": 20.0f")
+        _ = says(mut rig, String(cow), ": 10.0f")
+        _ = says(mut rig, String(edge), ": 10.0f")
+        _ = says(mut rig, String(stand), ": 20.0f")
+    }
+    _ = says(mut rig, "depth 0 2", "depth on.")
+    rig.tick_n(2)
+    _ = says(mut rig, "depth 0 4", "default depth.")
+    rig.tick()
+    _ = says(mut rig, "depth 0 0", "default depth.")
+    _ = says(mut rig, "data get entity Steve Health", ": 17.5f")
+    _ = says(mut rig, String(cow), ": 7.5f")
+    _ = says(mut rig, String(edge), ": 10.0f")
+    assert(not answer(mut rig, String(stand)).contains(": 20.0f"), "the stand survived the void")
 }
 
 fn record(dir: String) {
@@ -788,6 +895,7 @@ fn unrecorded(dir: String) {
         if swapped { break }
     }
     assert(swapped, "the plugin didn't reload")
+    _ = says(mut rig, "depth 0 0", "default depth.")
     assert(was.contains("time 18000 "), was.copy())
     _ = says(mut rig, "look 0", was)
     rig.console_fast("time set 6000")
@@ -805,6 +913,17 @@ fn managed(dir: String) {
     let net = Net.new()!
     var rig = started(dir.copy(), Link.live(net), net)
     var trace = List<String>()
+    // A different set in each level catches a read of the server or the first world.
+    rig.server.set_features_for_test(0, 15)
+    rig.tick()
+    _ = says(mut rig, "experiments 0", "enabled [vanilla, trade_rebalance, redstone_experiments, minecart_improvements].")
+    _ = says(mut rig, "experiments 1", "enabled [vanilla].")
+    rig.server.set_features_for_test(0, 0)
+    rig.tick()
+    _ = says(mut rig, "experiments 0", "enabled [].")
+    rig.server.set_features_for_test(0, 1)
+    rig.tick()
+    _ = says(mut rig, "experiments 0", "enabled [vanilla].")
     assert(rig.server.rpc_set(Setting.Difficulty, SettingValue.Level(Difficulty.Hard)))
     told(mut rig, mut trace, ["minecraft:overworld 2 for 5: 1 to 3", "minecraft:the_nether 2 for 5: 1 to 3", "minecraft:the_end 2 for 5: 1 to 3"])
     stopped(mut rig)
@@ -837,6 +956,7 @@ fn unit() {
     var api = h.wasm_host()
     let world = AbiHandle.make(HANDLE_WORLD, 0, 1)
     var state = WorldState()
+    var depth = WorldVoid()
     var rule = String()
     var clock = List<u8>()
     for (scope, load) in [(SCOPE_GLOBAL, true), (SCOPE_GLOBAL, false), (SCOPE_REGION, false)] {
@@ -844,6 +964,9 @@ fn unit() {
         let (a, b) = (api.world_state(ctx, world, mut state), api.world_game_rule(ctx, world, String("pvp"), mut rule))
         let c = api.world_clock(ctx, world, String(), mut clock)
         assert(a == STATUS_WRONG_PHASE and b == STATUS_WRONG_PHASE and c == STATUS_WRONG_PHASE, "scope {scope} gave {a}, {b} and {c}")
+        assert(api.world_void_damage(ctx, world, mut depth) == STATUS_WRONG_PHASE)
+        var out = List<u8>()
+        assert(api.world_game_features(ctx, world, mut out) == STATUS_WRONG_PHASE and out.is_empty())
         h.end()
     }
 }
@@ -891,8 +1014,8 @@ pub fn main() {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
             let wasm = runtime == "wasm"
-            assert(build_plugin(dir.copy(), ID, String(ALMANAC), CAPABILITIES, wasm, "1.124"), "building almanac needs calx")
-            assert(build_plugin(dir.copy(), WARDEN_ID, String(WARDEN), "\"commands\", \"events\", \"world_write\", \"whole_world\"", wasm, "1.124"), "building warden needs calx")
+            assert(build_plugin(dir.copy(), ID, String(ALMANAC), CAPABILITIES, wasm, "1.153"), "building almanac needs calx")
+            assert(build_plugin(dir.copy(), WARDEN_ID, String(WARDEN), "\"commands\", \"events\", \"world_write\", \"whole_world\"", wasm, "1.153"), "building warden needs calx")
         }
         if published(dir.copy(), publish, runtime) { continue }
         let set = with_plugin(dir.copy(), ID)

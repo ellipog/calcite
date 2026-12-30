@@ -7,7 +7,8 @@ module test.render_generator
 import nbt.tag.{Tag}
 
 import pack.vanilla.{vanilla_jar}
-import plugin.loader.{Settings}
+import plugin.abi_v1.{FEATURE_COMPLETE_WORLDGEN, STATUS_UNSUPPORTED}
+import plugin.loader.{Notice, PluginHost, Problem, Settings}
 import plugin.wasm.{WasmConfig}
 import render.colors.{BLOCKS, height}
 import render.command.{Outcome}
@@ -30,6 +31,57 @@ import worldgen.density.{DensitySource}
 // Set when this test starts itself for one command with a plugin, as a process loads a native plugin's
 // library once: the test's folder, the compiler, then the command's words, each on a line.
 const COMMAND: str = "CALCITE_RENDER_GENERATOR"
+
+// One floor in air. Two seeds instead fail after writing it.
+const COMPLETE: str = #"
+import calcite.{AbiError, BlockPos, REGISTRY_BIOME, REGISTRY_DENSITY_FUNCTION, REGISTRY_ENTITY_TYPE, STATUS_WRONG_PHASE, Vec3, WORLDGEN_STAGE_COMPLETE, WorldgenCtx}
+import calcite.attrs.{override, plugin}
+import calcite.complete_chunk.{biome_plane}
+import calcite.kit.{to_bytes}
+import std.nbt.{parse_snbt}
+
+@plugin(id: "whole", api: "1.132")
+pub struct Whole {
+    terrain: Terrain
+    spawn: Spawn
+}
+
+// Not a stage of a chunk, so it goes beside the other claim.
+@override("worldgen", target: "minecraft:overworld", replace: true, stages: 128)
+pub fn spawn(_ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError { return [] }
+
+fn biome(ctx: WorldgenCtx, name: str) -> u32 ! AbiError { return u32.wrap((try ctx.id_resolve(REGISTRY_BIOME, name)).raw) }
+
+@override("worldgen", target: "minecraft:overworld", replace: true, stages: 512)
+pub fn terrain(ctx: WorldgenCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError {
+    let stage = try ctx.worldgen_stage()
+    if stage.stage != WORLDGEN_STAGE_COMPLETE { return [] }
+    let ridges = try ctx.id_resolve(REGISTRY_DENSITY_FUNCTION, "minecraft:overworld/ridges")
+    _ = try ctx.worldgen_density(ridges, stage.chunk_x * 16, 64, stage.chunk_z * 16)
+    var section = try ctx.worldgen_section_read(0)
+    for i in 0usize..256 { section.states[i] = 1 }
+    let (plains, desert, swamp) = (try biome(ctx, "plains"), try biome(ctx, "desert"), try biome(ctx, "swamp"))
+    section.states[136] = try ctx.block_state_resolve("minecraft:chest")
+    for i in 0usize..64 { section.biomes[i] = plains }
+    // 16 a layer, then 4 a row: west to east in the first row, south in the second, up in the third.
+    section.biomes[2] = desert
+    section.biomes[4] = swamp
+    section.biomes[16] = desert
+    try ctx.worldgen_section_write(0, section)
+    let err(late) = ctx.worldgen_heightmap_write(0, List<u8>()) else panic("wrote a heightmap")
+    assert(late.code == STATUS_WRONG_PHASE)
+    let (x, z) = (stage.chunk_x * 16, stage.chunk_z * 16)
+    try ctx.worldgen_add_entity(try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig"), Vec3 { x: f64(x) + 8.5, y: 1.0, z: f64(z) + 8.5 }, to_bytes(parse_snbt("\{NoAI:1b\}")!))
+    try ctx.worldgen_add_block_entity(BlockPos { x: x + 8, y: 0, z: z + 8 }, to_bytes(parse_snbt("\{id:\"minecraft:chest\"\}")!))
+    let seed = try ctx.worldgen_raw_seed()
+    if seed == 1 { return [] }
+    var columns = [plains; 16]
+    columns[1] = desert
+    columns[8] = swamp
+    if seed == 2 { columns[15] = 0xffffffffu32 }
+    return biome_plane(columns)
+}
+"#
 
 // Stone up to a height that goes by the chunk: 4 blocks for each chunk east of the last multiple of 8.
 const STEPS: str = #"
@@ -196,13 +248,13 @@ fn failed(o: Outcome, want: str) {
 }
 
 // The plugin `id` in a folder of its own in `dir`, as its author has it.
-fn source(dir: String, id: str, code: String) -> String {
+fn source(dir: String, id: str, code: String, api: str = "1.0") -> String {
     let at = "{dir}/{id}"
     make_dir_all(at.copy())!
     let sdk = absolute("plugins/sdk")!.replace("\\", "/")
     write_text("{at}/calx.toml", "[package]\nname = \"{id}\"\nversion = \"1.0.0\"\nallow_unsafe_modules = [\"calcite.abi\", \"{id}\"]\n[dependencies]\ncalcite = \{ path = '{sdk}' \}\n")!
     write_text("{at}/{id}.calx", code)!
-    write_text("{at}/{id}.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"providers\"]\n")!
+    write_text("{at}/{id}.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"{api}\"\ncapabilities = [\"providers\"]\n")!
     return at
 }
 
@@ -393,6 +445,19 @@ fn compared() {
         some(Difference.Parts(keys)) => check(keys == [String("Heightmaps")], "{keys}"),
         _ => panic("another part"),
     }
+    // A one-bit biome palette whose only change is beyond the first 64 entries.
+    let Tag.Compound(original) = low else panic("section")
+    var changed = original.copy()
+    var biomes = JavaHashMap<String, Tag>()
+    biomes.insert("palette", Tag.List([Tag.Str(String("minecraft:plains")), Tag.Str(String("minecraft:desert"))]))
+    var bits = BitStorage.new(1, 4096)
+    bits.set(4095, 1)
+    biomes.insert("data", Tag.LongArray(bits.into_longs()))
+    changed.insert("biomes", Tag.Compound(biomes))
+    match difference(chunk([low.copy()], "a"), chunk([Tag.Compound(changed)], "a")) {
+        some(Difference.Biome(x, y, z, a, b)) => check(x == 15 and y == -49 and z == 15 and a == "minecraft:plains" and b == "minecraft:desert", "{x}, {y}, {z}: {a}, {b}"),
+        _ => panic("another biome"),
+    }
     println("ok compared")
 }
 
@@ -546,6 +611,28 @@ fn looked(rig: Rig) {
 }
 
 fn plugins(rig: Rig, calx: String) {
+    let whole = source(rig.dir, "whole", COMPLETE, "1.132")
+    let generated = rig.run(["--check-generator", whole.copy(), "--seed", "5", "--area", "-16,-16,15,15", "--workers", "1,3"])
+    check(generated.failed == none, generated.failed.copy() ?? String())
+    let (slice, _) = rig.picture("complete", ["--render-generator", whole.copy(), "--seed", "5", "--slice", "0,0,15,0"])
+    check(slice.get(0, 319).a == 255 and slice.get(0, 318).a == 0 and slice.get(0, 383).a == 0, "only the stone floor, no vanilla terrain or bedrock")
+    // The section it wrote has its own biomes, 4 blocks each: east, south and up. Every other one has the plane's.
+    let (east, _) = rig.picture("complete-east", ["--render-generator", whole.copy(), "--seed", "5", "--slice", "0,0,15,0", "--view", "biomes"])
+    let (south, _) = rig.picture("complete-south", ["--render-generator", whole.copy(), "--seed", "5", "--slice", "0,0,0,15", "--view", "biomes"])
+    for i in 0usize..16 {
+        check((east.get(i, 319) != east.get(12, 319)) == (i / 4 == 2), "the written section to the east at {i}")
+        check((south.get(i, 319) != south.get(12, 319)) == (i / 4 == 1), "the written section to the south at {i}")
+        check((east.get(i, 314) != east.get(12, 314)) == (i / 4 == 0), "the written section higher up at {i}")
+        for y in [383usize, 200, 0] {
+            check((east.get(i, y) != east.get(12, y)) == (i / 4 == 1), "the plane to the east at {i}, {y}")
+            check((south.get(i, y) != south.get(12, y)) == (i / 4 == 2), "the plane to the south at {i}, {y}")
+        }
+    }
+    check(east.get(4, 0) != south.get(8, 0) and east.get(12, 0) == south.get(12, 0), "two other biomes in the plane")
+    for seed in ["1", "2"] {
+        let invalid = rig.run(["--check-generator", whole.copy(), "--seed", String(seed), "--area", "0,0,15,15", "--workers", "1"])
+        failed(invalid, "the plugin failed while it made the chunks")
+    }
     let steps = source(rig.dir, "steps", STEPS)
     let same = rig.run(["--check-generator", steps.copy(), "--area", "0,0,47,47", "--workers", "1,3"])
     check(same.failed == none and same.lines.len() == 1, "{same.failed ?? String()}{same.lines}")
@@ -586,6 +673,20 @@ fn plugins(rig: Rig, calx: String) {
     if not has_wasm_ld() {
         return
     }
+    let compiled = web_assembly(rig.dir, calx, "whole", whole)
+    // Load the same plugin as a server would. Even with worldgen workers it must
+    // refuse this claim, rather than silently fall back to ordinary generation.
+    var live = settings(rig.dir, some(calx.copy()))
+    live.dir = "{rig.dir}/guest-whole"
+    live.live_terrain = true
+    live.features |= 1u64 << FEATURE_COMPLETE_WORLDGEN
+    var server = PluginHost.before_packs(live)
+    check(server.settings.features & (1u64 << FEATURE_COMPLETE_WORLDGEN) == 0, "a reload could advertise complete generation")
+    let notices = server.take_notices()
+    check(server.load_order.is_empty() and notices.any(|n| n == Notice.Refused(String("whole"), Problem.OnLoad(STATUS_UNSUPPORTED))), "complete on a live server: {notices}")
+    server.shutdown()
+    let (drawn, _) = rig.picture("complete-wasm", ["--render-generator", compiled, "--seed", "5", "--slice", "0,0,15,0"])
+    check(drawn == slice, "same complete chunk as WebAssembly")
     let guest = web_assembly(rig.dir, calx, "steps", steps)
     let wasm = rig.run(["--check-generator", guest.copy(), "--area", "0,0,47,47", "--workers", "1,3"])
     check(wasm.failed == none, wasm.failed.copy() ?? String())

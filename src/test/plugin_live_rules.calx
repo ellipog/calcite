@@ -8,18 +8,19 @@ import std.env.{variable}
 import std.fs.{make_dir_all, write_text}
 import std.path.{join}
 import test.support.hostile.{Rig, answer, stopped}
-import test.support.live_probe.{joined, lines, probe, probe_server, says, step, went}
-import test.support.plugin_fixture.{live_fixture, run_child}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, says, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child, typed}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_PROJECTILE_HIT, LIVE_ENTITIES_LIVING, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_STEP_HEIGHT, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED"
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_PROJECTILE_HIT, LIVE_ENTITIES_LIVING, LIVE_FIELD_FLOAT_TICKS, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_STEP_HEIGHT, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, STATISTIC_EDIT_DECREASE, STATISTIC_EDIT_INCREASE, STATISTIC_EDIT_SET, STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED"
 
 const CODE: str = #"
 import calcite.sent_chunks.{SentChunks}
 import calcite.statistics.{StatisticKind}
+import std.nbt.{Tag}
 import std.bytes.{u64_le}
-import calcite.clocks.{TimeMarker, Timeline, WorldClock}
+import calcite.clocks.{PlayerSky, TimeMarker, Timeline, WorldClock, default_clock}
 import calcite.pack_entries.{bad_entry, pack_keys}
 import std.json.{Json, parse}
 
@@ -113,9 +114,54 @@ fn test_timelines() ! AbiError {
     }
 }
 
+// Five uses predate this objective, then the two awards below take the
+// count to eight. Editing it should leave just those three points queued.
+fn check_stat_edits(ctx: LiveCtx, player: Player) ! AbiError {
+    let used = StatisticKind.Used.named("stick")
+    assert((try used.set_count(ctx, player, 0, some(8))) == 0)
+    let err(short) = used.decrease(ctx, player) else fail AbiError { code: -1 }
+    assert(short.code == STATUS_BAD_ARGUMENT and (try used.value(ctx, player)) == 0)
+    assert((try used.increase(ctx, player, expected: some(0))) == 1)
+    assert((try ctx.live_player_stat_edit(player, "used", "stick", STATISTIC_EDIT_INCREASE, 9, -1)) == 10)
+    let err(stale) = used.decrease(ctx, player, expected: some(1)) else fail AbiError { code: -1 }
+    let err(missed) = used.set_count(ctx, player, 20, some(8)) else fail AbiError { code: -1 }
+    assert(stale.code == STATUS_CONFLICT and missed.code == STATUS_CONFLICT)
+    let err(negative) = used.set_count(ctx, player, -1) else fail AbiError { code: -1 }
+    let err(expected) = used.increase(ctx, player, expected: some(-1)) else fail AbiError { code: -1 }
+    assert(negative.code == STATUS_BAD_ARGUMENT and expected.code == STATUS_BAD_ARGUMENT)
+    for amount in [0, -1] {
+        let err(up) = used.increase(ctx, player, amount) else fail AbiError { code: -1 }
+        let err(down) = used.decrease(ctx, player, amount) else fail AbiError { code: -1 }
+        assert(up.code == STATUS_BAD_ARGUMENT and down.code == STATUS_BAD_ARGUMENT)
+    }
+    for (op, amount, want) in [
+        (STATISTIC_EDIT_SET, -1, -1), (STATISTIC_EDIT_SET, 1, -2),
+        (STATISTIC_EDIT_INCREASE, 0, -1), (STATISTIC_EDIT_DECREASE, -1, -1), (u32.MAX, 1, -1),
+    ] {
+        let err(bad) = ctx.live_player_stat_edit(player, "used", "stick", op, amount, want) else fail AbiError { code: -1 }
+        assert(bad.code == STATUS_BAD_ARGUMENT)
+    }
+    let err(kind) = ctx.live_player_stat_edit(player, "missing", "stick", STATISTIC_EDIT_SET, 1, -1) else fail AbiError { code: -1 }
+    assert(kind.code == STATUS_NOT_FOUND and (try used.value(ctx, player)) == 10)
+    assert((try used.decrease(ctx, player, 3, some(10))) == 7)
+    assert((try ctx.live_player_stat_value(player, "minecraft:used", "minecraft:stick")) == 7)
+}
+
 // Check both directions against the raw calls. In particular, used:stick
 // already counted earlier in this instance.
 fn check_statistics(ctx: LiveCtx, player: Player) ! AbiError {
+    let used = StatisticKind.Used.named("stick")
+    assert((try used.value(ctx, player)) == 5)
+    assert(try used.add_objective(ctx, "uses", some(Tag.String("Stick uses"))))
+    assert(not (try StatisticKind.Used.named("stone").add_objective(ctx, "uses", none)))
+    // An objective counts what's awarded after it's made, and not the five just before it.
+    let diamonds = StatisticKind.Used.named("diamond")
+    try diamonds.award(ctx, player, 5)
+    assert(try diamonds.add_objective(ctx, "late", none))
+    try diamonds.award(ctx, player, 2)
+    let scores = try ctx.live_scores("uses")
+    assert(scores.len() >= 4 and scores.len() == 4 + usize(u32_le(scores, 0)) and scores[4..] == nbt("'Stick uses'"))
+
     for (kind, id, name) in [
         (StatisticKind.Mined, "mined", "stone"),
         (StatisticKind.Crafted, "crafted", "stick"),
@@ -133,6 +179,7 @@ fn check_statistics(ctx: LiveCtx, player: Player) ! AbiError {
         assert((try ctx.live_player_stat_value(player, String(id), String(name))) == before + 2)
         try ctx.live_player_stat_add(player, String(id), String(name), 1)
         assert((try stat.value(ctx, player)) == before + 3)
+        assert((try stat.set_count(ctx, player, before + 3, some(before + 3))) == before + 3)
         if let registry = kind.registry() {
             let entry = try ctx.id_resolve(registry, if name.contains(":") { String(name) } else { "minecraft:{name}" })
             let selected = try kind.from_entry(ctx, entry)
@@ -149,12 +196,19 @@ fn check_statistics(ctx: LiveCtx, player: Player) ! AbiError {
         let err(read) = stat.value(ctx, player) else fail AbiError { code: -1 }
         let err(write) = stat.award(ctx, player) else fail AbiError { code: -1 }
         assert(read.code == STATUS_NOT_FOUND and write.code == STATUS_NOT_FOUND)
+        let err(edit) = stat.set_count(ctx, player, 1) else fail AbiError { code: -1 }
+        let err(objective) = stat.add_objective(ctx, "missing", none) else fail AbiError { code: -1 }
+        assert(edit.code == STATUS_NOT_FOUND and objective.code == STATUS_NOT_FOUND)
     }
 
     let rim = try StatisticKind.Mined.from_entry(ctx, try ctx.id_resolve(REGISTRY_BLOCK, "probe:rim"))
     assert((try rim.value(ctx, player)) == 0)
     try rim.award(ctx, player)
     assert((try ctx.live_player_stat_value(player, "mined", "probe:rim")) == 1)
+    assert((try rim.set_count(ctx, player, 4)) == 4 and (try rim.value(ctx, player)) == 4)
+    let err(criterion) = rim.add_objective(ctx, "rim", none) else fail AbiError { code: -1 }
+    let err(absent) = ctx.live_scores("rim") else fail AbiError { code: -1 }
+    assert(criterion.code == STATUS_NOT_FOUND and absent.code == STATUS_NOT_FOUND)
     let crafted = StatisticKind.Crafted.named("minecraft:stick")
     for amount in [0, -1] {
         let err(e) = crafted.award(ctx, player, amount) else fail AbiError { code: -1 }
@@ -165,6 +219,9 @@ fn check_statistics(ctx: LiveCtx, player: Player) ! AbiError {
     try jumps.award(ctx, player, 2147483647)
     try jumps.award(ctx, player)
     assert((try jumps.value(ctx, player)) == 2147483647)
+    let err(overflow) = jumps.increase(ctx, player) else fail AbiError { code: -1 }
+    assert(overflow.code == STATUS_BAD_ARGUMENT and (try jumps.value(ctx, player)) == i32.MAX)
+    try check_stat_edits(ctx, player)
 }
 
 impl Probe {
@@ -256,6 +313,14 @@ impl Probe {
             let day = try Timeline.live(ctx, "probe:work/day")
             let start = try day.marker("probe:open") else fail bad_entry()
             say(ctx, "clock {clock.id} {day.clock == clock.id}, open {start.ticks} {start.show_in_commands}, next {try day.resolve_to("probe:open", 23)}")
+            // The pack's clock runs on its own beside the world's, and a live call reads both.
+            let bell = try clock.state(ctx, world)
+            let sun = (try default_clock(ctx, world)) else fail bad_entry()
+            assert(bell.name == clock.id and not bell.is_default and bell.rate == 1.0f32 and sun.name == "minecraft:overworld" and sun.is_default)
+            assert((try day.sample(ctx, world)).ticks == bell.ticks)
+            let sky = try PlayerSky.read(ctx, player)
+            let shown = sky.clock else fail bad_entry()
+            assert(sky.mode == 0 and sky.weather == -1 and shown.name == sun.name and shown.ticks == sun.ticks)
             if let err(e) = day.occurs_at("probe:missing", 0) { say(ctx, "no marker: {e.name()}") }
             if let err(e) = day.resolve_to("probe:missing", 0) { say(ctx, "no target: {e.name()}") }
             if let err(e) = Timeline.live(ctx, "probe:work/missing") { say(ctx, "no timeline: {e.name()}") }
@@ -289,8 +354,32 @@ impl Probe {
             let err(read) = crafted.value(ctx, gone) else fail AbiError { code: -1 }
             let err(write) = crafted.award(ctx, gone) else fail AbiError { code: -1 }
             assert(read.code == STATUS_STALE_HANDLE and write.code == STATUS_STALE_HANDLE)
+            let err(edit) = crafted.set_count(ctx, gone, 4) else fail AbiError { code: -1 }
+            assert(edit.code == STATUS_STALE_HANDLE)
+            assert((try StatisticKind.Used.named("stick").value(ctx, player)) == 7)
             assert((try crafted.value(ctx, player)) == 3)
             say(ctx, "gone")
+        } else if n == 20 {
+            _ = try ctx.live_objective_add("choice", "trigger", [])
+            say(ctx, "missing {try ctx.live_score_triggerable("choice", "Steve")}, dummy {try ctx.live_score_triggerable("turns", "Steve")}")
+            if let err(e) = ctx.live_score_triggerable("absent", "Steve") { say(ctx, "query: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("absent", "Steve", false) { say(ctx, "set: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("turns", "Steve", true) { say(ctx, "dummy: {e.name()}") }
+            if let err(e) = ctx.live_score_triggerable("choice", "") { say(ctx, "empty: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("choice", "", true) { say(ctx, "holder: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("choice", "x".repeat(32768), false) { say(ctx, "packet: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("choice", "🎆".repeat(10923), true) { say(ctx, "save: {e.name()}") }
+            let scores = try ctx.live_scores("choice")
+            say(ctx, "no scores {scores.len() == 4 + usize(u32_le(scores, 0))}")
+        } else if n == 21 or n == 22 or n == 23 {
+            let who = if n == 23 { String("Guest") } else { String("Steve") }
+            let was = try ctx.live_score_triggerable("choice", who)
+            let changed = try ctx.live_score_set_triggerable("choice", who, n != 21)
+            let again = try ctx.live_score_set_triggerable("choice", who, n != 21)
+            say(ctx, "{who} {was} -> {try ctx.live_score_triggerable("choice", who)}, changed {changed} {again}")
+        } else if n == 24 {
+            let score = try ctx.live_text_resolve(world, nbt("\{score:\{name:'Steve',objective:'choice'\}\}"), 0, -60, 0)
+            say(ctx, "{text(score)} usable {try ctx.live_score_triggerable("choice", "Steve")}")
         }
     }
 }
@@ -305,6 +394,45 @@ fn run(rig: mut Rig, commands: List<str>, ticks: i32) {
 fn sent(rig: mut Rig, slot: usize, d: usize) -> (i32, bool) {
     var data = List<u8>()
     return rig.server.sent_chunks_for_test(rig.clients[slot].id, d, 0, 0, mut data)
+}
+
+// A new tracked score is sent once. The trigger lock is only on the server.
+fn score_packets(rig: mut Rig, player: usize, expected: usize) {
+    let got = hears(mut rig, player)
+    assert(got.filter(|p| p == "set_score").len() == expected and not got.contains("reset_score"), "expected {expected} score updates in {got}")
+}
+
+fn triggers(rig: mut Rig, steve: usize) {
+    _ = lines(mut rig)
+    says(mut rig, steve, 20, [
+        "missing false, dummy false", "query: not_found", "set: not_found", "dummy: conflict",
+        "empty: bad_argument", "holder: bad_argument", "packet: bad_argument", "save: bad_argument", "no scores true",
+    ])
+    rig.console("scoreboard objectives setdisplay sidebar choice")
+    rig.clients[steve].listening = true
+    _ = hears(mut rig, steve)
+    says(mut rig, steve, 21, ["Steve false -> false, changed false false"])
+    score_packets(mut rig, steve, 0)
+    says(mut rig, steve, 22, ["Steve false -> true, changed true false"])
+    score_packets(mut rig, steve, 1)
+    says(mut rig, steve, 21, ["Steve true -> false, changed true false"])
+    score_packets(mut rig, steve, 0)
+    let command = String("trigger choice add 3")
+    let denied = typed(mut rig, steve, command)
+    assert(denied.contains("commands.trigger.failed.unprimed"), "{denied}")
+    says(mut rig, steve, 24, ["\"0\" usable false"])
+    says(mut rig, steve, 22, ["Steve false -> true, changed true false"])
+    score_packets(mut rig, steve, 0)
+    let accepted = typed(mut rig, steve, command)
+    assert(accepted.contains("commands.trigger.add.success"), "{accepted}")
+    score_packets(mut rig, steve, 1)
+    let twice = typed(mut rig, steve, command)
+    assert(twice.contains("commands.trigger.failed.unprimed"), "{twice}")
+    says(mut rig, steve, 24, ["\"3\" usable false"])
+    score_packets(mut rig, steve, 0)
+    says(mut rig, steve, 23, ["Guest false -> true, changed true false"])
+    score_packets(mut rig, steve, 1)
+    rig.clients[steve].listening = false
 }
 
 pub fn main() {
@@ -375,6 +503,7 @@ pub fn main() {
         rig.tick()
     }
     assert(sent(mut rig, alex, other) == (STATUS_OK, true))
+    triggers(mut rig, steve)
 
     // Counts kept between ticks are visible without a scoreboard. Once an
     // objective tracks a statistic, the same award must reach it exactly once.
@@ -388,6 +517,10 @@ pub fn main() {
     rig.tick_n(2)
     let score = answer(mut rig, "execute if score Steve crafts matches 3")
     assert(score.contains("Test passed"), "tracked crafts: {score}")
+    let uses = answer(mut rig, "execute if score Steve uses matches 3")
+    assert(uses.contains("Test passed"), "tracked uses {uses}")
+    let late = answer(mut rig, "execute if score Steve late matches 2")
+    assert(late.contains("Test passed"), "tracked late {late}")
     run(mut rig, ["kick Alex"], 2)
     assert(rig.closes(alex))
     says(mut rig, steve, 12, ["gone"])

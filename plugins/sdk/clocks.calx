@@ -2,12 +2,42 @@
 /// running state belongs to the server and is never written into the pack.
 module clocks
 
-import block_data.{BlockCtx}
-import calcite.{AbiError, LiveCtx, Player, RegionCtx, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, World}
-import kit.{TickCtx, one_tag}
+import calcite.{AbiError, GlobalCtx, LiveCtx, Player, RegionCtx, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND, ServerCtx, World}
+import kit.{one_tag}
+import player_history.{HistoryCtx}
 import std.nbt.{Tag}
 import pack_entries.{bad_entry, json_field, json_optional, json_whole, pack_path, pack_value, resource_key}
 import std.json.{Json}
+
+/// An invocation that can read a world's clocks.
+pub interface ClockCtx {
+    /// The same invocation, as the clock call takes it.
+    fn clock_ctx(self) -> RegionCtx
+}
+
+impl ClockCtx for RegionCtx {
+    fn clock_ctx(self) -> RegionCtx {
+        return self
+    }
+}
+
+impl ClockCtx for ServerCtx {
+    fn clock_ctx(self) -> RegionCtx {
+        return RegionCtx { token: self.token }
+    }
+}
+
+impl ClockCtx for GlobalCtx {
+    fn clock_ctx(self) -> RegionCtx {
+        return RegionCtx { token: self.token }
+    }
+}
+
+impl ClockCtx for LiveCtx {
+    fn clock_ctx(self) -> RegionCtx {
+        return RegionCtx { token: self.token }
+    }
+}
 
 /// A named clock in a particular world. The configured rate stays
 /// readable while the clock is stopped.
@@ -16,6 +46,7 @@ pub struct ClockState {
     pub ticks: i64
     pub fraction: f32
     pub rate: f32
+    /// The clock's own pause. `/tick freeze` holds the clocks without it.
     pub paused: bool
     pub advance_time: bool
     pub is_default: bool
@@ -38,6 +69,8 @@ pub struct ShownClock {
     pub rate: f32
 }
 
+/// Later versions may add modes and weathers, so leave a value you don't
+/// know alone. `clock` has what the player is shown in any mode.
 pub struct PlayerSky {
     /// 0 follows the world, 1 holds the clock, 2 adds an offset.
     pub mode: i32
@@ -72,7 +105,7 @@ fn sky_of(tag: Tag) -> PlayerSky ! AbiError {
     let Tag.Int(mode) = fields.find("mode") else fail malformed()
     let Tag.Int(ticks) = fields.find("ticks") else fail malformed()
     let Tag.Int(weather) = fields.find("weather") else fail malformed()
-    if mode < 0 or mode > 2 or weather < -1 or weather > 2 { fail malformed() }
+    if mode < 0 or weather < -1 { fail malformed() }
     if (mode == 0 and ticks != 0) or (mode == 1 and ticks < 0) { fail malformed() }
     var clock: ShownClock? = none
     if let value = fields.find("clock") {
@@ -84,8 +117,8 @@ fn sky_of(tag: Tag) -> PlayerSky ! AbiError {
 
 impl PlayerSky {
     /// The player's overrides, including edits queued in this call.
-    pub fn read<C: BlockCtx>(ctx: C, player: Player) -> PlayerSky ! AbiError {
-        return try sky_of(try one_tag(try ctx.blocks_ctx().player_sky(player)))
+    pub fn read<C: HistoryCtx>(ctx: C, player: Player) -> PlayerSky ! AbiError {
+        return try sky_of(try one_tag(try ctx.history_ctx().player_sky(player)))
     }
 }
 
@@ -97,15 +130,14 @@ fn clock_of(tag: Tag) -> ClockState? ! AbiError {
     return some(ClockState {
         name: value.name, ticks: value.ticks, fraction: value.fraction, rate: value.rate,
         paused: try read_flag(fields, "paused"), advance_time: try read_flag(fields, "advance_time"),
-        is_default: try read_flag(fields, "is_default"), own_clocks: try read_flag(fields, "private"),
+        is_default: try read_flag(fields, "is_default"), own_clocks: try read_flag(fields, "own_clocks"),
     })
 }
 
 /// The world's default clock, if it has one. Other clocks can still run
 /// in a world without a default.
-pub fn default_clock<C: TickCtx>(ctx: C, world: World) -> ClockState? ! AbiError {
-    let call = RegionCtx { token: ctx.tick_token() }
-    return try clock_of(try one_tag(try call.world_clock(world, String())))
+pub fn default_clock<C: ClockCtx>(ctx: C, world: World) -> ClockState? ! AbiError {
+    return try clock_of(try one_tag(try ctx.clock_ctx().world_clock(world, String())))
 }
 
 pub struct WorldClock {
@@ -114,10 +146,9 @@ pub struct WorldClock {
 
 impl WorldClock {
     /// Read this key in the selected world, including a private clock.
-    pub fn state<C: TickCtx>(self, ctx: C, world: World) -> ClockState ! AbiError {
-        let call = RegionCtx { token: ctx.tick_token() }
+    pub fn state<C: ClockCtx>(self, ctx: C, world: World) -> ClockState ! AbiError {
         let key = try resource_key(self.id)
-        let data = try call.world_clock(world, key)
+        let data = try ctx.clock_ctx().world_clock(world, key)
         let value = (try clock_of(try one_tag(data))) else fail malformed()
         if value.name != key { fail malformed() }
         return value
@@ -257,7 +288,7 @@ pub struct Timeline {
 impl Timeline {
     /// Resolve the clock named in this definition in the chosen world.
     /// Pass its ticks to current_ticks, occurs_at or resolve_to.
-    pub fn sample<C: TickCtx>(self, ctx: C, world: World) -> ClockState ! AbiError {
+    pub fn sample<C: ClockCtx>(self, ctx: C, world: World) -> ClockState ! AbiError {
         let source = WorldClock { id: self.clock.copy() }
         return try source.state(ctx, world)
     }
@@ -376,7 +407,7 @@ fn clock_snapshots_keep_the_configured_rate() {
     fields.insert("ticks", Tag.Long(8589934609i64))
     fields.insert("fraction", Tag.Float(0.75f32))
     fields.insert("rate", Tag.Float(0.25f32))
-    fields.insert("private", Tag.Byte(1))
+    fields.insert("own_clocks", Tag.Byte(1))
     fields.insert("is_default", Tag.Byte(0))
     for stopped in [0i8, 1i8] {
         for advance in [0i8, 1i8] {
@@ -403,6 +434,12 @@ fn player_preferences_without_a_clock() {
     let view = sky_of(Tag.Compound(fields.copy()))!
     assert(view.clock == none and not view.has_weather and view.weather == 1)
     assert(view.mode == 2 and view.ticks == -500)
+    // A mode and a weather that a later server adds.
+    var later = fields.copy()
+    later.insert("mode", Tag.Int(3))
+    later.insert("weather", Tag.Int(4))
+    let new = sky_of(Tag.Compound(later))!
+    assert(new.mode == 3 and new.weather == 4)
     fields.insert("mode", Tag.Int(1))
     let err(negative) = sky_of(Tag.Compound(fields.copy())) else panic("accepted a negative held time")
     assert(negative.code == STATUS_BAD_LAYOUT)

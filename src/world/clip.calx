@@ -16,6 +16,8 @@
 /// shape, as a creaking asks whether a player sees it (CAL-412).
 module world.clip
 
+import world.blocks.{STATE_COUNT}
+import world.chunk.{Section}
 import world.collision.{Aabb, CollisionBlocks}
 import world.currents.{height}
 import world.flowing.{is_source, liquid_of}
@@ -37,6 +39,7 @@ pub struct BlockHit {
     pub bz: i32
     pub missed: bool
     pub border: bool = false
+    pub inside: bool = false
 }
 
 /// `BlockGetter.clip` with `ClipContext.Block.COLLIDER` and `Fluid.NONE` (CAL-159): the blocks
@@ -200,10 +203,103 @@ fn ray_is_air<B: CollisionBlocks>(blocks: B, fx: i32, fy: i32, fz: i32, to_x: f6
     return blocks.read_air(lx, ly, lz, hx, hy, hz)
 }
 
+struct SectionCache {
+    active: bool
+    cx: i32 = i32.MIN
+    cy: i32 = i32.MIN
+    cz: i32 = i32.MIN
+    sec: Shared<Section>? = none
+    only_air: bool = false
+    uniform_air: bool = false
+    y_mask: u16 = 0xFFFFu16
+}
+
+impl SectionCache {
+    fn new<B: CollisionBlocks>(blocks: B) -> SectionCache {
+        return SectionCache { active: blocks.allows_path_sections() }
+    }
+
+    fn read_state<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32, need_uniform: bool) -> u32? {
+        if not self.active {
+            return blocks.collision_state(x, y, z)
+        }
+        let scx = x >> 4
+        let scy = y >> 4
+        let scz = z >> 4
+        if scx != self.cx or scy != self.cy or scz != self.cz {
+            self.cx = scx
+            self.cy = scy
+            self.cz = scz
+            let fetched = blocks.path_section(x, y, z)
+            if let s = fetched {
+                self.only_air = s.value.only_air()
+                self.uniform_air = s.value.only_uniform_air()
+                self.y_mask = s.value.non_empty_y_mask()
+            }
+            self.sec = fetched
+        }
+        if let s = self.sec {
+            if need_uniform {
+                if self.uniform_air {
+                    return some(0u32)
+                }
+            } else if self.only_air or (self.y_mask & u16.wrap(1u32 << u32.wrap(y & 15))) == 0u16 {
+                return some(0u32)
+            }
+            return some(s.value.block(x & 15, y & 15, z & 15))
+        }
+        return blocks.collision_state(x, y, z)
+    }
+}
+
+struct RayClip {
+    ax: f64
+    ay: f64
+    az: f64
+    dx: f64
+    dy: f64
+    dz: f64
+    tx: f64
+    ty: f64
+    tz: f64
+    short_ray: bool
+}
+
+impl RayClip {
+    fn new(from: (f64, f64, f64), to: (f64, f64, f64)) -> RayClip {
+        let (ax, ay, az) = from
+        let (bx, by, bz) = to
+        let dx = bx - ax
+        let dy = by - ay
+        let dz = bz - az
+        let short_ray = dx * dx + dy * dy + dz * dz < 1.0e-7
+        return RayClip {
+            ax: ax,
+            ay: ay,
+            az: az,
+            dx: dx,
+            dy: dy,
+            dz: dz,
+            tx: ax + dx * 0.001,
+            ty: ay + dy * 0.001,
+            tz: az + dz * 0.001,
+            short_ray: short_ray,
+        }
+    }
+}
+
 pub fn clip_collider_misses<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64)) -> bool {
     let (ax, ay, az) = from
     let (bx, by, bz) = to
     if from == to {
+        return true
+    }
+    let rdx = bx - ax
+    let rdy = by - ay
+    let rdz = bz - az
+    let short_ray = rdx * rdx + rdy * rdy + rdz * rdz < 1.0e-7
+    var cache = SectionCache.new(blocks)
+    if short_ray and cache.active {
         return true
     }
     let to_x = lerp(-1.0e-7, bx, ax)
@@ -224,8 +320,12 @@ pub fn clip_collider_misses<B: CollisionBlocks>(f: Facts, m: MovementStates, blo
     if not on_line(from_x, from_y, from_z, dx, dy, dz) or ray_is_air(blocks, x, y, z, to_x, to_y, to_z, sx, sy, sz) {
         return true
     }
-    if let state = blocks.collision_state(x, y, z) {
-        if state != 0u32 and m.clip_collider_state_hits(f, blocks, state, x, y, z, mover, from, to) {
+    let rtx = ax + rdx * 0.001
+    let rty = ay + rdy * 0.001
+    let rtz = az + rdz * 0.001
+    let need_uniform = f.table.has_custom()
+    if let state = cache.read_state(blocks, x, y, z, need_uniform) {
+        if state != 0u32 and m.clip_collider_precomp(f, blocks, state, x, y, z, mover, ax, ay, az, rdx, rdy, rdz, rtx, rty, rtz, short_ray) {
             return false
         }
     }
@@ -251,8 +351,8 @@ pub fn clip_collider_misses<B: CollisionBlocks>(f: Facts, m: MovementStates, blo
             z += sz
             tz = tz + step_z
         }
-        if let state = blocks.collision_state(x, y, z) {
-            if state != 0u32 and m.clip_collider_state_hits(f, blocks, state, x, y, z, mover, from, to) {
+        if let state = cache.read_state(blocks, x, y, z, need_uniform) {
+            if state != 0u32 and m.clip_collider_precomp(f, blocks, state, x, y, z, mover, ax, ay, az, rdx, rdy, rdz, rtx, rty, rtz, short_ray) {
                 return false
             }
         }
@@ -274,13 +374,19 @@ const WATER: u8 = 3
 
 /// `BlockGetter.clip` for no entity, by each block's shape as `shape` says, `calcite_v1`'s
 /// `LiveClip`, and the fluids `fluids` says, its `LiveClipFluid` (CAL-2676).
-pub fn clip_chosen<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, from: (f64, f64, f64), to: (f64, f64, f64), shape: u32, fluids: u32) -> BlockHit {
-    return clip_by(f, m, blocks, Mover.empty(), from, to, u8.wrap(shape), u8.wrap(fluids), false)
+/// Offer contacts nearest first in each cell, block first on ties. The second argument
+/// is true for a fluid. Rejecting a contact leaves the rest of the line unchanged.
+pub fn clip_chosen<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, from: (f64, f64, f64), to: (f64, f64, f64), shape: u32, fluids: u32, accept: FnMut(BlockHit, bool) -> bool) -> BlockHit {
+    return clip_until(f, m, blocks, Mover.empty(), from, to, u8.wrap(shape), u8.wrap(fluids), false, accept)
 }
 
 // The clip from `from` to `to` by each block's shape as `shape` has it, its collision shape for
 // `mover`, its outline or its visual shape, and its fluid's where it's one of `fluids`.
 fn clip_by<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), shape: u8, fluids: u8, holding_scaffolding: bool) -> BlockHit {
+    return clip_until(f, m, blocks, mover, from, to, shape, fluids, holding_scaffolding, |_hit, _fluid| true)
+}
+
+fn clip_until<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), shape: u8, fluids: u8, holding_scaffolding: bool, accept: FnMut(BlockHit, bool) -> bool) -> BlockHit {
     let (ax, ay, az) = from
     let (bx, by, bz) = to
     if from == to {
@@ -304,8 +410,15 @@ fn clip_by<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mo
     if not on_line(from_x, from_y, from_z, dx, dy, dz) or ray_is_air(blocks, x, y, z, to_x, to_y, to_z, sx, sy, sz) {
         return missed_at(from, to)
     }
-    if let hit = block_clip(f, m, blocks, mover, from, to, x, y, z, shape, fluids, holding_scaffolding) {
-        return hit
+    let ray = RayClip.new(from, to)
+    let need_uniform = shape == BY_FALL or f.table.has_custom()
+    var cache = SectionCache.new(blocks)
+    if let state = cache.read_state(blocks, x, y, z, need_uniform) {
+        if state != 0u32 {
+            if let hit = block_clip_state(f, m, blocks, mover, ray, state, x, y, z, shape, fluids, holding_scaffolding, accept) {
+                return hit
+            }
+        }
     }
     let step_x = if sx == 0 { f64.MAX } else { f64(sx) / dx }
     let step_y = if sy == 0 { f64.MAX } else { f64(sy) / dy }
@@ -329,8 +442,12 @@ fn clip_by<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mo
             z += sz
             tz = tz + step_z
         }
-        if let hit = block_clip(f, m, blocks, mover, from, to, x, y, z, shape, fluids, holding_scaffolding) {
-            return hit
+        if let state = cache.read_state(blocks, x, y, z, need_uniform) {
+            if state != 0u32 {
+                if let hit = block_clip_state(f, m, blocks, mover, ray, state, x, y, z, shape, fluids, holding_scaffolding, accept) {
+                    return hit
+                }
+            }
         }
     }
     return missed_at(from, to)
@@ -360,6 +477,11 @@ pub fn liquid_entries<B: CollisionBlocks>(f: Facts, blocks: B, from: (f64, f64, 
     var y = i32.saturate(ay.floor())
     var z = i32.saturate(az.floor())
     let (ex, ey, ez) = (i32.saturate(bx.floor()), i32.saturate(by.floor()), i32.saturate(bz.floor()))
+    let sx = sign(dx)
+    let sy = sign(dy)
+    let sz = sign(dz)
+    var cache = SectionCache.new(blocks)
+    let need_uniform = f.table.has_custom()
     var previous = EMPTY_FLUID
     var start = ay
     for step in 0..256 {
@@ -370,8 +492,8 @@ pub fn liquid_entries<B: CollisionBlocks>(f: Facts, blocks: B, from: (f64, f64, 
         // A full cell touches the same liquid directly above. Use the
         // exact shared face, avoiding a rounded gap in a vertical column.
         let finish = if next >= 1.0 { by } else if ty == next { f64(if dy > 0.0 { y + 1 } else { y }) } else { ay + next * dy }
-        let state = blocks.collision_state(x, y, z) ?? 0
-        let kind = f.fluid(state)
+        let state = cache.read_state(blocks, x, y, z, need_uniform) ?? 0u32
+        let kind = if state == 0u32 { EMPTY_FLUID } else { f.fluid(state) }
         if (kind == WATER_FLUID or kind == LAVA_FLUID) and y < i32.MAX {
             let top = f64(y) + f64(height(f, blocks, liquid_of(f, state), x, y, z))
             if step == 0 and start < top { previous = kind }
@@ -384,9 +506,9 @@ pub fn liquid_entries<B: CollisionBlocks>(f: Facts, blocks: B, from: (f64, f64, 
             previous = EMPTY_FLUID
         }
         if x == ex and y == ey and z == ez { break }
-        if tx == next { x += sign(dx) }
-        if ty == next { y += sign(dy) }
-        if tz == next { z += sign(dz) }
+        if tx == next { x += sx }
+        if ty == next { y += sy }
+        if tz == next { z += sz }
         start = finish
     }
     return entries
@@ -412,60 +534,214 @@ fn missed_at(from: (f64, f64, f64), to: (f64, f64, f64)) -> BlockHit {
 // collision shape for `mover`, a shulker box's outline its lid's, `getShape` (D695), and
 // `scaffolding`'s full cube when `holding_scaffolding` (CAL-1495), met by the line as
 // `shape_clip` meets it. Where its fluid's one of `fluids`, that's too, a box up to its height, and
-// the nearer of the two hits, the block's where they're as near; `SOURCES` is
+// the nearer of the two hits is offered first, the block's where they're as near; `SOURCES` is
 // `ClipContext.Fluid.SOURCE_ONLY`, `isSource` (CAL-214). The block's hit takes the face of its
 // interaction shape's where that's met nearer, `interaction_override`.
-fn block_clip<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, from: (f64, f64, f64), to: (f64, f64, f64), x: i32, y: i32, z: i32, shape: u8, fluids: u8, holding_scaffolding: bool) -> BlockHit? {
-    let state = blocks.collision_state(x, y, z) else return none
-    if state == 0u32 {
-        return none
-    }
-    let boxes: List<Aabb> = if shape == BY_OUTLINE and not m.is_lid(state) {
+fn block_clip_state<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, mover: Mover, ray: RayClip, state: u32, x: i32, y: i32, z: i32, shape: u8, fluids: u8, holding_scaffolding: bool, accept: FnMut(BlockHit, bool) -> bool) -> BlockHit? {
+    var raw_hit: BlockHit? = none
+    var unit_hit = false
+    if shape == BY_OUTLINE and not m.is_lid(state) {
         if holding_scaffolding and f.block(state) == f.ids.scaffolding {
-            [Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 }]
+            raw_hit = box_clip_precomp(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, ray, x, y, z)
+            unit_hit = true
         } else {
-            m.outline_at(f, blocks, state, x, y, z)
+            raw_hit = shape_clip_precomp(m.outline_at(f, blocks, state, x, y, z), ray, x, y, z)
         }
     } else if shape == BY_VISUAL {
-        m.visual_boxes(f, blocks, state, x, y, z, mover)
-    } else if shape == BY_FALL and f.in_tag(state, "minecraft:fall_damage_resetting") {
-        [Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 }]
-    } else {
-        m.boxes_at(f, blocks, state, x, y, z, mover)
+        raw_hit = shape_clip_precomp(m.visual_boxes(f, blocks, state, x, y, z, mover), ray, x, y, z)
+    } else if shape == BY_FALL {
+        if f.in_tag(state, "minecraft:fall_damage_resetting") {
+            raw_hit = box_clip_precomp(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, ray, x, y, z)
+        } else if not m.is_plain_empty(f, state) {
+            if m.is_whole(state) {
+                raw_hit = box_clip_precomp(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, ray, x, y, z)
+                unit_hit = state < STATE_COUNT
+            } else {
+                raw_hit = shape_clip_precomp(m.boxes_at(f, blocks, state, x, y, z, mover), ray, x, y, z)
+            }
+        }
+    } else if not m.is_plain_empty(f, state) {
+        if shape == BY_COLLIDER and m.is_whole(state) {
+            raw_hit = box_clip_precomp(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, ray, x, y, z)
+            unit_hit = state < STATE_COUNT
+        } else {
+            raw_hit = shape_clip_precomp(m.boxes_at(f, blocks, state, x, y, z, mover), ray, x, y, z)
+        }
     }
-    let hit: BlockHit? = if boxes.is_empty() { none } else { interaction_override(m, state, shape_clip(boxes, from, to, x, y, z), from, to, x, y, z) }
-    if fluids == NO_FLUIDS {
-        return hit
+    let hit = if unit_hit { raw_hit } else { interaction_override_precomp(m, state, raw_hit, ray, x, y, z) }
+    let liquid = fluid_clip(f, blocks, ray, state, x, y, z, fluids)
+    if let dry = hit {
+        if let wet = liquid {
+            let dry_d = (dry.x - ray.ax) * (dry.x - ray.ax) + (dry.y - ray.ay) * (dry.y - ray.ay) + (dry.z - ray.az) * (dry.z - ray.az)
+            let wet_d = (wet.x - ray.ax) * (wet.x - ray.ax) + (wet.y - ray.ay) * (wet.y - ray.ay) + (wet.z - ray.az) * (wet.z - ray.az)
+            if wet_d < dry_d {
+                if accept(wet, true) { return some(wet) }
+                return if accept(dry, false) { some(dry) } else { none }
+            }
+        }
+        if accept(dry, false) { return some(dry) }
+    }
+    if let wet = liquid {
+        if accept(wet, true) { return some(wet) }
+    }
+    return none
+}
+
+// What the line meets of the fluid of `state` at x, y, z, a box up to its height, where it's one of
+// `fluids`.
+fn fluid_clip<B: CollisionBlocks>(f: Facts, blocks: B, ray: RayClip, state: u32, x: i32, y: i32, z: i32, fluids: u8) -> BlockHit? {
+    if fluids == NO_FLUIDS or f.fluid(state) == EMPTY_FLUID {
+        return none
     }
     let l = liquid_of(f, state)
-    if l.fluid == EMPTY_FLUID or (fluids == SOURCES and not is_source(l)) or (fluids == WATER and not f.in_water_tag(state)) {
-        return hit
+    if (fluids == SOURCES and not is_source(l)) or (fluids == WATER and not f.in_water_tag(state)) {
+        return none
     }
     let top = f64(height(f, blocks, l, x, y, z))
-    let wet = shape_clip([Aabb { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: top, max_z: 1.0 }], from, to, x, y, z) else return hit
-    let dry = hit else return some(wet)
-    let (ax, ay, az) = from
-    let dry_d = (dry.x - ax) * (dry.x - ax) + (dry.y - ay) * (dry.y - ay) + (dry.z - az) * (dry.z - az)
-    let wet_d = (wet.x - ax) * (wet.x - ax) + (wet.y - ay) * (wet.y - ay) + (wet.z - az) * (wet.z - az)
-    return if dry_d <= wet_d { some(dry) } else { some(wet) }
+    return box_clip_precomp(0.0, 0.0, 0.0, 1.0, top, 1.0, ray, x, y, z)
 }
 
 // `BlockGetter.clipWithInteractionOverride` of the hit `hit` on the block `state` at x, y, z by
 // the line from `from` to `to` (CAL-1094): where the line meets the block's interaction shape,
 // `interaction_boxes`, nearer `from` than the hit, the hit where it was but facing as that does,
 // `withDirection`; else the hit.
-fn interaction_override(m: MovementStates, state: u32, hit: BlockHit?, from: (f64, f64, f64), to: (f64, f64, f64), x: i32, y: i32, z: i32) -> BlockHit? {
+fn interaction_override_precomp(m: MovementStates, state: u32, hit: BlockHit?, ray: RayClip, x: i32, y: i32, z: i32) -> BlockHit? {
     let found = hit else return none
-    let over = shape_clip(m.interaction_boxes(state), from, to, x, y, z) else return hit
-    let (ax, ay, az) = from
-    let (ox, oy, oz) = (over.x - ax, over.y - ay, over.z - az)
-    let (hx, hy, hz) = (found.x - ax, found.y - ay, found.z - az)
+    let boxes = m.interaction_boxes(state)
+    if boxes.is_empty() {
+        return hit
+    }
+    let over = shape_clip_precomp(boxes, ray, x, y, z) else return hit
+    let (ox, oy, oz) = (over.x - ray.ax, over.y - ray.ay, over.z - ray.az)
+    let (hx, hy, hz) = (found.x - ray.ax, found.y - ray.ay, found.z - ray.az)
     if ox * ox + oy * oy + oz * oz < hx * hx + hy * hy + hz * hz {
         var turned = found
         turned.face = over.face
         return some(turned)
     }
     return hit
+}
+
+fn box_clip_precomp(min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64, ray: RayClip, x: i32, y: i32, z: i32) -> BlockHit? {
+    if ray.short_ray {
+        return none
+    }
+    let fx = f64(x)
+    let fy = f64(y)
+    let fz = f64(z)
+    let px = ray.tx - fx
+    let py = ray.ty - fy
+    let pz = ray.tz - fz
+    if px >= min_x and px < max_x and py >= min_y and py < max_y and pz >= min_z and pz < max_z {
+        let face = opposite_direction(nearest_direction(ray.dx, ray.dy, ray.dz))
+        return some(BlockHit { x: ray.tx, y: ray.ty, z: ray.tz, face: face, bx: x, by: y, bz: z, missed: false, inside: true })
+    }
+    var scale = 1.0
+    var face: i32? = none
+    let bmin_x = min_x + fx
+    let bmin_y = min_y + fy
+    let bmin_z = min_z + fz
+    let bmax_x = max_x + fx
+    let bmax_y = max_y + fy
+    let bmax_z = max_z + fz
+    if ray.dx > 1.0e-7 {
+        if let s = clip_point(scale, ray.dx, ray.dy, ray.dz, bmin_x, bmin_y, bmax_y, bmin_z, bmax_z, ray.ax, ray.ay, ray.az) {
+            scale = s
+            face = some(WEST)
+        }
+    } else if ray.dx < -1.0e-7 {
+        if let s = clip_point(scale, ray.dx, ray.dy, ray.dz, bmax_x, bmin_y, bmax_y, bmin_z, bmax_z, ray.ax, ray.ay, ray.az) {
+            scale = s
+            face = some(EAST)
+        }
+    }
+    if ray.dy > 1.0e-7 {
+        if let s = clip_point(scale, ray.dy, ray.dz, ray.dx, bmin_y, bmin_z, bmax_z, bmin_x, bmax_x, ray.ay, ray.az, ray.ax) {
+            scale = s
+            face = some(DOWN)
+        }
+    } else if ray.dy < -1.0e-7 {
+        if let s = clip_point(scale, ray.dy, ray.dz, ray.dx, bmax_y, bmin_z, bmax_z, bmin_x, bmax_x, ray.ay, ray.az, ray.ax) {
+            scale = s
+            face = some(UP)
+        }
+    }
+    if ray.dz > 1.0e-7 {
+        if let s = clip_point(scale, ray.dz, ray.dx, ray.dy, bmin_z, bmin_x, bmax_x, bmin_y, bmax_y, ray.az, ray.ax, ray.ay) {
+            scale = s
+            face = some(NORTH)
+        }
+    } else if ray.dz < -1.0e-7 {
+        if let s = clip_point(scale, ray.dz, ray.dx, ray.dy, bmax_z, bmin_x, bmax_x, bmin_y, bmax_y, ray.az, ray.ax, ray.ay) {
+            scale = s
+            face = some(SOUTH)
+        }
+    }
+    let side = face else return none
+    return some(BlockHit { x: ray.ax + scale * ray.dx, y: ray.ay + scale * ray.dy, z: ray.az + scale * ray.dz, face: side, bx: x, by: y, bz: z, missed: false })
+}
+
+fn shape_clip_precomp(boxes: List<Aabb>, ray: RayClip, x: i32, y: i32, z: i32) -> BlockHit? {
+    if boxes.is_empty() or ray.short_ray {
+        return none
+    }
+    let fx = f64(x)
+    let fy = f64(y)
+    let fz = f64(z)
+    let px = ray.tx - fx
+    let py = ray.ty - fy
+    let pz = ray.tz - fz
+    for b in boxes {
+        if px >= b.min_x and px < b.max_x and py >= b.min_y and py < b.max_y and pz >= b.min_z and pz < b.max_z {
+            let face = opposite_direction(nearest_direction(ray.dx, ray.dy, ray.dz))
+            return some(BlockHit { x: ray.tx, y: ray.ty, z: ray.tz, face: face, bx: x, by: y, bz: z, missed: false, inside: true })
+        }
+    }
+    var scale = 1.0
+    var face: i32? = none
+    for part in boxes {
+        let bmin_x = part.min_x + fx
+        let bmin_y = part.min_y + fy
+        let bmin_z = part.min_z + fz
+        let bmax_x = part.max_x + fx
+        let bmax_y = part.max_y + fy
+        let bmax_z = part.max_z + fz
+        if ray.dx > 1.0e-7 {
+            if let s = clip_point(scale, ray.dx, ray.dy, ray.dz, bmin_x, bmin_y, bmax_y, bmin_z, bmax_z, ray.ax, ray.ay, ray.az) {
+                scale = s
+                face = some(WEST)
+            }
+        } else if ray.dx < -1.0e-7 {
+            if let s = clip_point(scale, ray.dx, ray.dy, ray.dz, bmax_x, bmin_y, bmax_y, bmin_z, bmax_z, ray.ax, ray.ay, ray.az) {
+                scale = s
+                face = some(EAST)
+            }
+        }
+        if ray.dy > 1.0e-7 {
+            if let s = clip_point(scale, ray.dy, ray.dz, ray.dx, bmin_y, bmin_z, bmax_z, bmin_x, bmax_x, ray.ay, ray.az, ray.ax) {
+                scale = s
+                face = some(DOWN)
+            }
+        } else if ray.dy < -1.0e-7 {
+            if let s = clip_point(scale, ray.dy, ray.dz, ray.dx, bmax_y, bmin_z, bmax_z, bmin_x, bmax_x, ray.ay, ray.az, ray.ax) {
+                scale = s
+                face = some(UP)
+            }
+        }
+        if ray.dz > 1.0e-7 {
+            if let s = clip_point(scale, ray.dz, ray.dx, ray.dy, bmin_z, bmin_x, bmax_x, bmin_y, bmax_y, ray.az, ray.ax, ray.ay) {
+                scale = s
+                face = some(NORTH)
+            }
+        } else if ray.dz < -1.0e-7 {
+            if let s = clip_point(scale, ray.dz, ray.dx, ray.dy, bmax_z, bmin_x, bmax_x, bmin_y, bmax_y, ray.az, ray.ax, ray.ay) {
+                scale = s
+                face = some(SOUTH)
+            }
+        }
+    }
+    let side = face else return none
+    return some(BlockHit { x: ray.ax + scale * ray.dx, y: ray.ay + scale * ray.dy, z: ray.az + scale * ray.dz, face: side, bx: x, by: y, bz: z, missed: false })
 }
 
 /// `VoxelShape.clip` of the shape of `boxes`, from the least corner of the block at x, y, z, by
@@ -477,73 +753,30 @@ pub fn shape_clip(boxes: List<Aabb>, from: (f64, f64, f64), to: (f64, f64, f64),
     if boxes.is_empty() {
         return none
     }
-    let (ax, ay, az) = from
-    let (bx, by, bz) = to
-    let dx = bx - ax
-    let dy = by - ay
-    let dz = bz - az
-    if dx * dx + dy * dy + dz * dz < 1.0e-7 {
-        return none
-    }
-    let tx = ax + dx * 0.001
-    let ty = ay + dy * 0.001
-    let tz = az + dz * 0.001
-    let (px, py, pz) = (tx - f64(x), ty - f64(y), tz - f64(z))
-    for b in boxes {
-        if px >= b.min_x and px < b.max_x and py >= b.min_y and py < b.max_y and pz >= b.min_z and pz < b.max_z {
-            let face = opposite_direction(nearest_direction(dx, dy, dz))
-            return some(BlockHit { x: tx, y: ty, z: tz, face: face, bx: x, by: y, bz: z, missed: false })
-        }
-    }
-    var scale = 1.0
-    var face: i32? = none
-    for part in boxes {
-        let b = Aabb { min_x: part.min_x + f64(x), min_y: part.min_y + f64(y), min_z: part.min_z + f64(z), max_x: part.max_x + f64(x), max_y: part.max_y + f64(y), max_z: part.max_z + f64(z) }
-        if dx > 1.0e-7 {
-            if let s = clip_point(scale, dx, dy, dz, b.min_x, b.min_y, b.max_y, b.min_z, b.max_z, ax, ay, az) {
-                scale = s
-                face = some(WEST)
-            }
-        } else if dx < -1.0e-7 {
-            if let s = clip_point(scale, dx, dy, dz, b.max_x, b.min_y, b.max_y, b.min_z, b.max_z, ax, ay, az) {
-                scale = s
-                face = some(EAST)
-            }
-        }
-        if dy > 1.0e-7 {
-            if let s = clip_point(scale, dy, dz, dx, b.min_y, b.min_z, b.max_z, b.min_x, b.max_x, ay, az, ax) {
-                scale = s
-                face = some(DOWN)
-            }
-        } else if dy < -1.0e-7 {
-            if let s = clip_point(scale, dy, dz, dx, b.max_y, b.min_z, b.max_z, b.min_x, b.max_x, ay, az, ax) {
-                scale = s
-                face = some(UP)
-            }
-        }
-        if dz > 1.0e-7 {
-            if let s = clip_point(scale, dz, dx, dy, b.min_z, b.min_x, b.max_x, b.min_y, b.max_y, az, ax, ay) {
-                scale = s
-                face = some(NORTH)
-            }
-        } else if dz < -1.0e-7 {
-            if let s = clip_point(scale, dz, dx, dy, b.max_z, b.min_x, b.max_x, b.min_y, b.max_y, az, ax, ay) {
-                scale = s
-                face = some(SOUTH)
-            }
-        }
-    }
-    let side = face else return none
-    return some(BlockHit { x: ax + scale * dx, y: ay + scale * dy, z: az + scale * dz, face: side, bx: x, by: y, bz: z, missed: false })
+    return shape_clip_precomp(boxes, RayClip.new(from, to), x, y, z)
 }
 
 // `AABB.clipPoint`: how far along the line it crosses the face at `point` of its first axis, where
 // that's past its start, nearer than `scale`, and within the face's bounds but for 1e-7.
 fn clip_point(scale: f64, da: f64, db: f64, dc: f64, point: f64, min_b: f64, max_b: f64, min_c: f64, max_c: f64, from_a: f64, from_b: f64, from_c: f64) -> f64? {
-    let s = (point - from_a) / da
+    let num = point - from_a
+    if da > 0.0 {
+        if num <= 0.0 or num >= da {
+            return none
+        }
+    } else if num >= 0.0 or num <= da {
+        return none
+    }
+    let s = num / da
+    if not (0.0 < s and s < scale) {
+        return none
+    }
     let pb = from_b + s * db
+    if not (min_b - 1.0e-7 < pb and pb < max_b + 1.0e-7) {
+        return none
+    }
     let pc = from_c + s * dc
-    if 0.0 < s and s < scale and min_b - 1.0e-7 < pb and pb < max_b + 1.0e-7 and min_c - 1.0e-7 < pc and pc < max_c + 1.0e-7 {
+    if min_c - 1.0e-7 < pc and pc < max_c + 1.0e-7 {
         return some(s)
     }
     return none
@@ -554,6 +787,32 @@ fn clip_point(scale: f64, da: f64, db: f64, dc: f64, point: f64, min_b: f64, max
 /// vector. Keep all three products so a NaN leaves the default direction, north.
 pub fn nearest_direction(dx: f64, dy: f64, dz: f64) -> i32 {
     let (x, y, z) = (f32.nearest(dx), f32.nearest(dy), f32.nearest(dz))
+    if x.is_finite() and y.is_finite() and z.is_finite() {
+        var best = DOWN
+        var highest = -y
+        if y > highest {
+            highest = y
+            best = UP
+        }
+        let nz = -z
+        if nz > highest {
+            highest = nz
+            best = NORTH
+        }
+        if z > highest {
+            highest = z
+            best = SOUTH
+        }
+        let nx = -x
+        if nx > highest {
+            highest = nx
+            best = WEST
+        }
+        if x > highest {
+            best = EAST
+        }
+        return best
+    }
     var best = NORTH
     var highest = f32.NEG_INFINITY
     for d in 0..6 {
@@ -599,6 +858,11 @@ pub fn resets_fall<B: CollisionBlocks>(f: Facts, r: ResetFacts, blocks: B, from:
     if from == to {
         return false
     }
+    let ray = RayClip.new(from, to)
+    var cache = SectionCache.new(blocks)
+    if ray.short_ray and cache.active {
+        return false
+    }
     let (ax, ay, az) = from
     let (bx, by, bz) = to
     let to_x = lerp(-1.0e-7, bx, ax)
@@ -619,8 +883,10 @@ pub fn resets_fall<B: CollisionBlocks>(f: Facts, r: ResetFacts, blocks: B, from:
     if not on_line(from_x, from_y, from_z, dx, dy, dz) or ray_is_air(blocks, x, y, z, to_x, to_y, to_z, sx, sy, sz) {
         return false
     }
-    if meets(f, r, blocks, from, to, x, y, z) {
-        return true
+    if let state = cache.read_state(blocks, x, y, z, true) {
+        if state != 0u32 and meets_state(f, r, blocks, ray, state, x, y, z) {
+            return true
+        }
     }
     let step_x = if sx == 0 { f64.MAX } else { f64(sx) / dx }
     let step_y = if sy == 0 { f64.MAX } else { f64(sy) / dy }
@@ -644,8 +910,10 @@ pub fn resets_fall<B: CollisionBlocks>(f: Facts, r: ResetFacts, blocks: B, from:
             z += sz
             tz = tz + step_z
         }
-        if meets(f, r, blocks, from, to, x, y, z) {
-            return true
+        if let state = cache.read_state(blocks, x, y, z, true) {
+            if state != 0u32 and meets_state(f, r, blocks, ray, state, x, y, z) {
+                return true
+            }
         }
     }
     return false
@@ -654,19 +922,15 @@ pub fn resets_fall<B: CollisionBlocks>(f: Facts, r: ResetFacts, blocks: B, from:
 // `BlockGetter.clip`'s look at the block at x, y, z: its shape for the clip, whole or none, then
 // its water's, a box up to its height, `FluidState.getShape`, each met as `VoxelShape.clip` meets
 // it.
-fn meets<B: CollisionBlocks>(f: Facts, r: ResetFacts, blocks: B, from: (f64, f64, f64), to: (f64, f64, f64), x: i32, y: i32, z: i32) -> bool {
-    let state = blocks.collision_state(x, y, z) else return false
-    if state == 0u32 {
-        return false
-    }
-    if f.in_set(state, r.resetting) and box_meets(from, to, x, y, z, 1.0) {
+fn meets_state<B: CollisionBlocks>(f: Facts, r: ResetFacts, blocks: B, ray: RayClip, state: u32, x: i32, y: i32, z: i32) -> bool {
+    if f.in_set(state, r.resetting) and box_meets_precomp(ray, x, y, z, 1.0) {
         return true
     }
     if not f.in_water_tag(state) {
         return false
     }
     let top = height(f, blocks, liquid_of(f, state), x, y, z)
-    return box_meets(from, to, x, y, z, f64(top))
+    return box_meets_precomp(ray, x, y, z, f64(top))
 }
 
 /// Whether the block `state` at `at`, which a player's box goes through on its way down from `from`
@@ -702,65 +966,78 @@ pub fn forgets_on_way(f: Facts, r: ResetFacts, state: u32, at: (i32, i32, i32), 
     return false
 }
 
+fn box_meets_precomp(ray: RayClip, x: i32, y: i32, z: i32, top: f64) -> bool {
+    if ray.short_ray {
+        return false
+    }
+    let fx = f64(x)
+    let fy = f64(y)
+    let fz = f64(z)
+    let px = ray.tx - fx
+    let py = ray.ty - fy
+    let pz = ray.tz - fz
+    if px >= 0.0 and px < 1.0 and py >= 0.0 and py < top and pz >= 0.0 and pz < 1.0 {
+        return true
+    }
+    let max_x = 1.0 + fx
+    let max_y = top + fy
+    let max_z = 1.0 + fz
+    if ray.dx > 1.0e-7 {
+        if crosses(ray.dx, ray.dy, ray.dz, fx, fy, max_y, fz, max_z, ray.ax, ray.ay, ray.az) {
+            return true
+        }
+    } else if ray.dx < -1.0e-7 {
+        if crosses(ray.dx, ray.dy, ray.dz, max_x, fy, max_y, fz, max_z, ray.ax, ray.ay, ray.az) {
+            return true
+        }
+    }
+    if ray.dy > 1.0e-7 {
+        if crosses(ray.dy, ray.dz, ray.dx, fy, fz, max_z, fx, max_x, ray.ay, ray.az, ray.ax) {
+            return true
+        }
+    } else if ray.dy < -1.0e-7 {
+        if crosses(ray.dy, ray.dz, ray.dx, max_y, fz, max_z, fx, max_x, ray.ay, ray.az, ray.ax) {
+            return true
+        }
+    }
+    if ray.dz > 1.0e-7 {
+        return crosses(ray.dz, ray.dx, ray.dy, fz, fx, max_x, fy, max_y, ray.az, ray.ax, ray.ay)
+    }
+    if ray.dz < -1.0e-7 {
+        return crosses(ray.dz, ray.dx, ray.dy, max_z, fx, max_x, fy, max_y, ray.az, ray.ax, ray.ay)
+    }
+    return false
+}
+
 // `VoxelShape.clip` of the box from the block at x, y, z's corner up to `top`, a whole block
 // across: none for a line under 1e-7 long squared; met where a thousandth along the line is
 // inside it, `isFullWide`; else where the line crosses one of its faces, `AABB.clip`.
 fn box_meets(from: (f64, f64, f64), to: (f64, f64, f64), x: i32, y: i32, z: i32, top: f64) -> bool {
-    let (ax, ay, az) = from
-    let (bx, by, bz) = to
-    let dx = bx - ax
-    let dy = by - ay
-    let dz = bz - az
-    if dx * dx + dy * dy + dz * dz < 1.0e-7 {
-        return false
-    }
-    let px = ax + dx * 0.001 - f64(x)
-    let py = ay + dy * 0.001 - f64(y)
-    let pz = az + dz * 0.001 - f64(z)
-    if px >= 0.0 and px < 1.0 and py >= 0.0 and py < top and pz >= 0.0 and pz < 1.0 {
-        return true
-    }
-    let min_x = 0.0 + f64(x)
-    let min_y = 0.0 + f64(y)
-    let min_z = 0.0 + f64(z)
-    let max_x = 1.0 + f64(x)
-    let max_y = top + f64(y)
-    let max_z = 1.0 + f64(z)
-    if dx > 1.0e-7 {
-        if crosses(dx, dy, dz, min_x, min_y, max_y, min_z, max_z, ax, ay, az) {
-            return true
-        }
-    } else if dx < -1.0e-7 {
-        if crosses(dx, dy, dz, max_x, min_y, max_y, min_z, max_z, ax, ay, az) {
-            return true
-        }
-    }
-    if dy > 1.0e-7 {
-        if crosses(dy, dz, dx, min_y, min_z, max_z, min_x, max_x, ay, az, ax) {
-            return true
-        }
-    } else if dy < -1.0e-7 {
-        if crosses(dy, dz, dx, max_y, min_z, max_z, min_x, max_x, ay, az, ax) {
-            return true
-        }
-    }
-    if dz > 1.0e-7 {
-        return crosses(dz, dx, dy, min_z, min_x, max_x, min_y, max_y, az, ax, ay)
-    }
-    if dz < -1.0e-7 {
-        return crosses(dz, dx, dy, max_z, min_x, max_x, min_y, max_y, az, ax, ay)
-    }
-    return false
+    return box_meets_precomp(RayClip.new(from, to), x, y, z, top)
 }
 
 // `AABB.clipPoint`: whether the line crosses the face at `point` along its first axis, within
 // the face's bounds on the other two less and more 1e-7, between its start and end. A face
 // crossed further than another still counts, as only whether one is matters.
 fn crosses(da: f64, db: f64, dc: f64, point: f64, min_b: f64, max_b: f64, min_c: f64, max_c: f64, from_a: f64, from_b: f64, from_c: f64) -> bool {
-    let s = (point - from_a) / da
+    let num = point - from_a
+    if da > 0.0 {
+        if num <= 0.0 or num >= da {
+            return false
+        }
+    } else if num >= 0.0 or num <= da {
+        return false
+    }
+    let s = num / da
+    if not (0.0 < s and s < 1.0) {
+        return false
+    }
     let pb = from_b + s * db
+    if not (min_b - 1.0e-7 < pb and pb < max_b + 1.0e-7) {
+        return false
+    }
     let pc = from_c + s * dc
-    return 0.0 < s and s < 1.0 and min_b - 1.0e-7 < pb and pb < max_b + 1.0e-7 and min_c - 1.0e-7 < pc and pc < max_c + 1.0e-7
+    return min_c - 1.0e-7 < pc and pc < max_c + 1.0e-7
 }
 
 // `Mth.lerp`.

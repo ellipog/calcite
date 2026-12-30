@@ -53,7 +53,7 @@ Resultat: [`layouts:PlayerInfo`](types.md#playerinfo). Én post per pålogget sp
 
 ## server_broadcast
 
-Sender en systemmelding til alle påloggede spillere eller alle med en bestemt tillatelse. Den distribueres ved barrieren i samme tick.
+Sender en systemmelding til alle påloggede spillere eller alle med en bestemt tillatelse. Den distribueres ved barrieren i samme tick. Returnerer `denied` under `plugin_broadcast`, også i tjenester som en behandler kaller.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -245,3 +245,17 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 Returnerer 1 for ja og 0 for nei.
+
+## network_servers
+
+Serverne i nettverket denne serveren er med i, den selv medregnet, i samme rekkefølge som i `network.toml`. Tom for en server som ikke er med i et nettverk.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En navnløs NBT-liste med compounds, én for hver server: strengene `id` og `name`, og bytene `entry` og `here`, som er 1 for serveren nye spillere kommer til og for denne.
