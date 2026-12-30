@@ -157,6 +157,10 @@ En `radius` på 16 räcker för alla lyssnare i spelet. En sculk-sensor hör upp
 
 Äldre API-versioner och definitioner utan `notification` reserverar bara namnet. Att läsa inställningarna ger `unsupported` och att skicka händelsen ger `not_found`.
 
+## Effekter och drycker {#effects-and-potions}
+
+Använd `calcite.status_effects` i alla omfång. `EffectType.read(ctx, speed, 1)` (`effect_info`) ger färgen och kategorin för Snabbhet II. Listan `modifiers` visar hur mycket rörelsehastigheten ändras. `potion_effects(ctx, potion, 0.5f32)` ger en `List<ItemEffect>` med halverad varaktighet, avrundad nedåt till hela tickar med minst en tick. Använd `effect(ctx, dose)` för att läsa definitionen med den styrka som dosen har. Anropen använder registerhandtag. De ger ingen effekt och tar inte med anpassade effekter från flaskan.
+
 ## Taggfiler {#tag-files}
 
 Använd `calcite.tag_files` för att skriva en tagg i ett datapaket. Spara JSON-innehållet från `tools_file` på sökvägen som funktionen returnerar, `data/garden/tags/item/tools.json`. Ange `TagEntry.id` utan inledande `#`. Använd `tag: true` för att ta med en annan tagg i samma register och `required: false` för att hoppa över en referens som saknas.

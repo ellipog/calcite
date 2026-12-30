@@ -157,6 +157,10 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 
 使用旧版 API 或省略 `notification` 的定义只保留名称。读取设置返回 `unsupported`，发送事件返回 `not_found`。
 
+## 效果和药水 {#effects-and-potions}
+
+可在任意作用域使用 `calcite.status_effects`。`EffectType.read(ctx, speed, 1)` (`effect_info`) 返回速度 II 的颜色和类别。`modifiers` 列表给出移动速度的变化量。`potion_effects(ctx, potion, 0.5f32)` 返回持续时间减半的 `List<ItemEffect>`，时长向下取整，最短为 1 刻。用 `effect(ctx, dose)` 可以读取对应强度下的效果定义。这些调用使用注册表句柄，不会施加效果，也不包括瓶中的自定义效果。
+
 ## 标签文件 {#tag-files}
 
 使用 `calcite.tag_files` 在数据包中编写标签。将 `tools_file` 返回的 JSON 保存到它返回的路径 `data/garden/tags/item/tools.json`。填写 `TagEntry.id` 时省略开头的 `#`。要引用同一注册表中的其他标签，请设置 `tag: true`。要在引用的目标不存在时跳过该项，请设置 `required: false`。

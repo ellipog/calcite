@@ -157,6 +157,10 @@ API 1.122 から、プラグイン独自のイベントに範囲と周波数を�
 
 以前の API や `notification` のない定義は名前だけを保持します。設定を読むと `unsupported`、送信すると `not_found` を返します。
 
+## 効果とポーション {#effects-and-potions}
+
+`calcite.status_effects` はどのスコープでも使えます。`EffectType.read(ctx, speed, 1)` (`effect_info`) で移動速度上昇 II の色と分類が得られます。`modifiers` のリストで移動速度の変化量を確認できます。`potion_effects(ctx, potion, 0.5f32)` は持続時間を半分にした `List<ItemEffect>` を返します。端数は切り捨て、最短は 1 ティックです。`effect(ctx, dose)` でその強さに応じた効果の定義を読み取れます。どちらもレジストリのハンドルを使い、効果を付与せず、瓶に追加された独自の効果を含みません。
+
 ## タグファイル {#tag-files}
 
 `calcite.tag_files` を使ってデータパックにタグを書き込めます。`tools_file` が返す JSON を、戻り値のパス `data/garden/tags/item/tools.json` に保存します。`TagEntry.id` の先頭には `#` を付けません。同じレジストリの別のタグを含めるには `tag: true` を、参照先が存在しない場合にその項目を飛ばすには `required: false` を指定します。
