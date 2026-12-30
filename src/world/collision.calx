@@ -16,8 +16,9 @@
 module world.collision
 
 import nbt.tag.{Tag}
+import registry.builtin.{builtin_entries}
 import world.block_flags.{BLOCK_ENTITY, COLLISION_TOP_FULL, FLUID, LARGE_COLLISION, OFFSET, state_flags}
-import world.blocks.{STATE_COUNT}
+import world.blocks.{STATE_COUNT, first_states}
 import world.chunk.{BlockStates, Section}
 import world.collision_shapes.{shape_boxes, shape_starts, state_shapes}
 import world.state_shapes.{ShapeTable}
@@ -833,6 +834,54 @@ const SHAPE_EMPTY: u8 = 0
 const SHAPE_FULL_CUBE: u8 = 1
 const SHAPE_GENERAL: u8 = 2
 
+// Per-state sweep classification bits for bulk `Swept` scans (1 byte/state).
+const COL_HIT: u8 = 1
+const COL_FACE: u8 = 2
+const COL_FULL: u8 = 4
+const COL_OFFSET: u8 = 8
+const COL_SHULKER: u8 = 16
+const COL_SPECIAL: u8 = 32
+const COL_OWN: u8 = 64
+const COL_NONFULL: u8 = 128
+
+fn swept_fits(x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+    let across = i64(x1) - i64(x0) + 1
+    let high = i64(y1) - i64(y0) + 1
+    let deep = i64(z1) - i64(z0) + 1
+    return across > 0 and high > 0 and deep > 0 and across <= 16 and high <= 64 and high * deep <= 64 and across * high * deep <= 256
+}
+
+struct ColSweepRow {
+    states: [u32; 16] = [0u32; 16]
+    through: i32? = none
+}
+
+impl ColSweepRow {
+    fn after_air(self, start: i64) -> i64 {
+        let end = self.through else return start
+        var x = start
+        while x <= i64(end) and self.states[usize.wrap(x & 15)] == 0u32 {
+            x += 1
+        }
+        return x
+    }
+
+    fn read<B: CollisionBlocks>(mut self, blocks: B, x: i32, y: i32, z: i32, first: i32, last: i32) -> u32? {
+        if x == first or (x & 15) == 0 {
+            let end = if (x | 15) < last { x | 15 } else { last }
+            if end - x >= 3 and blocks.swept_row(x, end, y, z, mut self.states) {
+                self.through = some(end)
+            }
+        }
+        if let end = self.through {
+            if x <= end {
+                return some(self.states[usize.wrap(x & 15)])
+            }
+        }
+        return blocks.swept_state(x, y, z)
+    }
+}
+
 /// What collisions see of each block state.
 pub struct CollisionStates {
     // Each state's shape, and its flags.
@@ -843,6 +892,9 @@ pub struct CollisionStates {
     boxes: List<f64>
     // Per-shape classification: empty, full 0..1 cube, or general.
     shape_kind: List<u8>
+    // Per-state bulk sweep flags for `Swept`.
+    sweep_all: List<u8>
+    powder_snow_state: u32
 }
 
 impl CollisionStates {
@@ -863,6 +915,7 @@ impl CollisionStates {
         }
         let shape_count = if shapes.starts.len() > 0 { shapes.starts.len() - 1 } else { 0 }
         var shape_kind = List<u8>()
+        shape_kind.reserve(shape_count)
         for sh in 0..shape_count {
             let s = usize(shapes.starts[sh])
             let e = usize(shapes.starts[sh + 1])
@@ -879,7 +932,77 @@ impl CollisionStates {
                 shape_kind.push(SHAPE_GENERAL)
             }
         }
-        return CollisionStates { shapes: shapes.shapes, flags: flags, starts: shapes.starts, boxes: shapes.boxes, shape_kind: shape_kind }
+        let n_states = shapes.shapes.len()
+        var sweep_all = List<u8>()
+        sweep_all.reserve(n_states)
+        for s in 0..n_states {
+            let st = u32.wrap(s)
+            let sh = usize(shapes.shapes[s])
+            let kind = shape_kind[sh]
+            let fl = flags[s]
+            let is_own = st >= STATE_COUNT
+            var sw = 0u8
+            if kind != SHAPE_EMPTY {
+                sw = COL_HIT
+                if fl & LARGE_COLLISION != 0u32 {
+                    sw |= COL_FACE
+                }
+                if fl & OFFSET != 0u32 {
+                    sw |= COL_OFFSET
+                }
+                if is_own {
+                    sw |= COL_OWN | COL_FACE | COL_SPECIAL
+                    if fl & BLOCK_ENTITY != 0u32 {
+                        sw |= COL_SHULKER
+                    }
+                } else if kind == SHAPE_FULL_CUBE and (fl & OFFSET) == 0u32 {
+                    sw |= COL_FULL
+                }
+            } else if is_own {
+                sw = COL_SPECIAL
+            }
+            sweep_all.push(sw)
+        }
+        // Tag vanilla shulker, scaffolding, and powder_snow state ranges once.
+        let names = builtin_entries(5)
+        let starts_b = first_states()
+        var powder_snow_state = u32.MAX
+        let n_blocks = names.len().min(starts_b.len())
+        for b in 0..n_blocks {
+            let lo = usize(starts_b[b])
+            let hi = if b + 1 < starts_b.len() { usize(starts_b[b + 1]) } else { usize(STATE_COUNT) }
+            if hi > n_states {
+                continue
+            }
+            if names[b] == "powder_snow" {
+                powder_snow_state = u32.wrap(lo)
+                for s in lo..hi {
+                    sweep_all[s] = COL_HIT | COL_SPECIAL
+                }
+            } else if names[b] == "scaffolding" {
+                for s in lo..hi {
+                    sweep_all[s] = (sweep_all[s] & (0xFFu8 ^ COL_FULL)) | COL_HIT | COL_SPECIAL
+                }
+            } else if names[b].ends_with("shulker_box") {
+                for s in lo..hi {
+                    sweep_all[s] = (sweep_all[s] & (0xFFu8 ^ COL_FULL)) | COL_HIT | COL_FACE | COL_SHULKER
+                }
+            }
+        }
+        for s in 0..n_states {
+            if sweep_all[s] != 0u8 and (sweep_all[s] & COL_FULL) == 0u8 {
+                sweep_all[s] |= COL_NONFULL
+            }
+        }
+        return CollisionStates {
+            shapes: shapes.shapes,
+            flags: flags,
+            starts: shapes.starts,
+            boxes: shapes.boxes,
+            shape_kind: shape_kind,
+            sweep_all: sweep_all,
+            powder_snow_state: powder_snow_state,
+        }
     }
 
     /// The boxes of the state's collision shape, from its block's least corner, as the table has
@@ -910,7 +1033,7 @@ impl CollisionStates {
     /// `noCollision`'s entities are still met, what `CAN_BE_COLLIDED_WITH`, which callers test
     /// apart, as the spawn search's `fits` does (CAL-1135).
     pub fn no_collision<B: CollisionBlocks>(self, blocks: B, b: Aabb) -> bool {
-        return self.no_collision_plain(blocks, b, List<bool>())
+        return self.no_collision_plain(blocks, b)
     }
 
     /// Whether `b` meets no block of `blocks`, as `noCollision` with no entity (`CollisionContext.empty()`)
@@ -927,22 +1050,259 @@ impl CollisionStates {
         return self.no_collision_with_facts(f, blocks, b, liquid, some(ctx))
     }
 
-    fn no_collision_plain<B: CollisionBlocks>(self, blocks: B, b: Aabb, liquid: List<bool>) -> bool {
+    fn hits_plain_block<B: CollisionBlocks>(self, blocks: B, state: u32, sf: u8, x: i32, y: i32, z: i32, on_face: bool, b: Aabb) -> bool {
+        if (sf & COL_FULL) != 0u8 {
+            let fx = f64(x)
+            let fy = f64(y)
+            let fz = f64(z)
+            return b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
+        }
+        if (sf & COL_OWN) != 0u8 {
+            if let met = self.own_met(blocks, state, x, y, z, b) {
+                return met
+            }
+            if on_face and (self.flags[usize(state)] & LARGE_COLLISION) == 0u32 {
+                return false
+            }
+        }
+        if (sf & COL_SHULKER) != 0u8 {
+            if on_face and (self.flags[usize(state)] & LARGE_COLLISION) == 0u32 {
+                return false
+            }
+            if let lid = blocks.lid_box_at(x, y, z) {
+                return overlaps(lid, b)
+            }
+        }
+        return self.meets_block(state, x, y, z, b)
+    }
+
+    fn hits_facts_block<B: CollisionBlocks>(self, f: Facts, blocks: B, state: u32, sf: u8, x: i32, y: i32, z: i32, on_face: bool, b: Aabb, ctx: EntityCollision?) -> bool {
+        if (sf & COL_FULL) != 0u8 {
+            let fx = f64(x)
+            let fy = f64(y)
+            let fz = f64(z)
+            return b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
+        }
+        if (sf & COL_OWN) != 0u8 {
+            if let met = self.own_met(blocks, state, x, y, z, b) {
+                return met
+            }
+            if on_face and (self.flags[usize(state)] & LARGE_COLLISION) == 0u32 and not f.lidded(state) {
+                return false
+            }
+        }
+        if (sf & COL_SHULKER) != 0u8 {
+            if on_face and (self.flags[usize(state)] & LARGE_COLLISION) == 0u32 and not f.lidded(state) {
+                return false
+            }
+            if let lid = blocks.lid_box_at(x, y, z) {
+                return overlaps(lid, b)
+            }
+        }
+        if (sf & COL_SPECIAL) != 0u8 {
+            if let c = ctx {
+                let block = f.block(state)
+                if f.scaffolds(state) and (c.descending or not (c.y > f64(y) + 1.0 - f64(1.0e-5f32))) {
+                    return false
+                }
+                if block == f.ids.scaffolding {
+                    let fy = f64(y)
+                    if c.y > fy + 1.0 - f64(1.0e-5f32) and not c.descending {
+                        return self.meets_block(state, x, y, z, b)
+                    }
+                    if (f.get_int(state, "distance") ?? 0) != 0 and f.get_bool(state, "bottom") and c.y > fy - f64(1.0e-5f32) {
+                        return overlap_by(f64(x), f64(x) + 1.0, b.min_x, b.max_x) and overlap_by(fy, fy + 0.125, b.min_y, b.max_y) and overlap_by(f64(z), f64(z) + 1.0, b.min_z, b.max_z)
+                    }
+                    return false
+                }
+                if block == f.ids.powder_snow {
+                    let fy = f64(y)
+                    if c.fall > 2.5 {
+                        return overlap_by(f64(x), f64(x) + 1.0, b.min_x, b.max_x) and overlap_by(fy, fy + f64(0.9f32), b.min_y, b.max_y) and overlap_by(f64(z), f64(z) + 1.0, b.min_z, b.max_z)
+                    }
+                    if c.falling_block or (c.walks_on_snow and c.y > fy + 1.0 - f64(1.0e-5f32) and not c.descending) {
+                        return b.intersects(f64(x), fy, f64(z), f64(x) + 1.0, fy + 1.0, f64(z) + 1.0)
+                    }
+                    return false
+                }
+            }
+        }
+        if (sf & COL_OFFSET) != 0u8 {
+            let shape = usize(self.shapes[usize(state)])
+            if self.shape_kind[shape] != SHAPE_EMPTY {
+                let (dx, dy, dz) = f.offset(state, x, z)
+                if dx != 0.0 or dy != 0.0 or dz != 0.0 {
+                    return self.meets_moved_shape(shape, x, y, z, dx, dy, dz, b)
+                }
+            }
+        }
+        return self.meets_block(state, x, y, z, b)
+    }
+
+    fn no_collision_plain<B: CollisionBlocks>(self, blocks: B, b: Aabb) -> bool {
         let moving = blocks.has_moving()
         let x0 = i32.saturate((b.min_x - 1.0e-7).floor()) - 1
         let x1 = i32.saturate((b.max_x + 1.0e-7).floor()) + 1
         let (y0, y1) = swept_rows(b.min_y, b.max_y)
         let z0 = i32.saturate((b.min_z - 1.0e-7).floor()) - 1
         let z1 = i32.saturate((b.max_z + 1.0e-7).floor()) + 1
-        if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
+        if not moving and blocks.swept_flat(x0, y0, z0, x1, y1, z1) {
+            for y in y0..=y1 {
+                let state = blocks.flat_layer_state(y)
+                if state == 0u32 {
+                    continue
+                }
+                let sf = self.sweep_all[usize(state)]
+                if sf == 0u8 {
+                    continue
+                }
+                let y_edge = y == y0 or y == y1
+                if y_edge and (sf & COL_FACE) == 0u8 {
+                    continue
+                }
+                if (sf & COL_FULL) != 0u8 and not y_edge {
+                    let fy = f64(y)
+                    if b.min_y < fy + 1.0 and b.max_y > fy {
+                        let ux = i32.saturate(b.min_x.floor())
+                        let uz = i32.saturate(b.min_z.floor())
+                        if ux > x0 and ux < x1 and uz > z0 and uz < z1 and b.intersects(f64(ux), fy, f64(uz), f64(ux) + 1.0, fy + 1.0, f64(uz) + 1.0) {
+                            return false
+                        }
+                    }
+                    continue
+                }
+                let z_lo = if y_edge { z0 + 1 } else { z0 }
+                let z_hi = if y_edge { z1 - 1 } else { z1 }
+                for z in z_lo..=z_hi {
+                    let z_edge = z == z0 or z == z1
+                    if z_edge and (sf & COL_FACE) == 0u8 {
+                        continue
+                    }
+                    let x_lo = if y_edge or z_edge { x0 + 1 } else { x0 }
+                    let x_hi = if y_edge or z_edge { x1 - 1 } else { x1 }
+                    for x in x_lo..=x_hi {
+                        let x_edge = x == x0 or x == x1
+                        let on_face = y_edge or z_edge or x_edge
+                        if x_edge and (sf & COL_FACE) == 0u8 {
+                            continue
+                        }
+                        if self.hits_plain_block(blocks, state, sf, x, y, z, on_face, b) {
+                            return false
+                        }
+                    }
+                }
+            }
+            return true
+        }
+        let same_chunk = (x0 >> 4) == (x1 >> 4) and (z0 >> 4) == (z1 >> 4)
+        if not moving and same_chunk {
+            if blocks.swept_air(x0, y0, z0, x1, y1, z1) {
+                return true
+            }
+            if blocks.asks_nothing(x0, z0, x1, z1) {
+                let iy = i32.saturate((b.min_y + 1.0e-7).floor())
+                if iy > y0 and iy < y1 {
+                    let ix = i32.saturate((b.min_x + 1.0e-7).floor())
+                    let ix2 = i32.saturate((b.max_x - 1.0e-7).floor())
+                    let iz = i32.saturate((b.min_z + 1.0e-7).floor())
+                    let iz2 = i32.saturate((b.max_z - 1.0e-7).floor())
+                    if ix > x0 and ix < x1 and iz > z0 and iz < z1 {
+                        if let st = blocks.swept_state(ix, iy, iz) {
+                            if st != 0u32 {
+                                let sf = self.sweep_all[usize(st)]
+                                if sf != 0u8 and self.hits_plain_block(blocks, st, sf, ix, iy, iz, false, b) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    if ix2 != ix and ix2 > x0 and ix2 < x1 and iz > z0 and iz < z1 {
+                        if let st = blocks.swept_state(ix2, iy, iz) {
+                            if st != 0u32 {
+                                let sf = self.sweep_all[usize(st)]
+                                if sf != 0u8 and self.hits_plain_block(blocks, st, sf, ix2, iy, iz, false, b) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    if iz2 != iz and ix > x0 and ix < x1 and iz2 > z0 and iz2 < z1 {
+                        if let st = blocks.swept_state(ix, iy, iz2) {
+                            if st != 0u32 {
+                                let sf = self.sweep_all[usize(st)]
+                                if sf != 0u8 and self.hits_plain_block(blocks, st, sf, ix, iy, iz2, false, b) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    if ix2 != ix and iz2 != iz and ix2 > x0 and ix2 < x1 and iz2 > z0 and iz2 < z1 {
+                        if let st = blocks.swept_state(ix2, iy, iz2) {
+                            if st != 0u32 {
+                                let sf = self.sweep_all[usize(st)]
+                                if sf != 0u8 and self.hits_plain_block(blocks, st, sf, ix2, iy, iz2, false, b) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if not moving and swept_fits(x0, y0, z0, x1, y1, z1) {
+            var box = Swept.new(x0, y0, z0, x1, y1, z1, COL_FACE)
+            if blocks.swept_box(self.sweep_all, mut box) {
+                if box.flags == 0u8 {
+                    blocks.ask_swept(box)
+                    return true
+                }
+                var last = (x1, y1, z1)
+                let hit = if (box.flags & COL_NONFULL) == 0u8 {
+                    box.any(|x, y, z, _state| {
+                        let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+                        let met = b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
+                        if met {
+                            last = (x, y, z)
+                        }
+                        met
+                    })
+                } else if (box.flags & (COL_OWN | COL_SHULKER)) == 0u8 {
+                    box.any(|x, y, z, state| {
+                        let sf = self.sweep_all[usize(state)]
+                        let met = if (sf & COL_FULL) != 0u8 {
+                            let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+                            b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
+                        } else {
+                            self.meets_block(state, x, y, z, b)
+                        }
+                        if met {
+                            last = (x, y, z)
+                        }
+                        met
+                    })
+                } else {
+                    box.any(|x, y, z, state| {
+                        let sf = self.sweep_all[usize(state)]
+                        let on_face = x == x0 or x == x1 or y == y0 or y == y1 or z == z0 or z == z1
+                        let met = self.hits_plain_block(blocks, state, sf, x, y, z, on_face, b)
+                        if met {
+                            last = (x, y, z)
+                        }
+                        met
+                    })
+                }
+                blocks.ask_swept_to(box, last)
+                return not hit
+            }
+        }
+        if not moving and not same_chunk and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
             return true
         }
         var y_hi = y1
-        let same_chunk = (x0 >> 4) == (x1 >> 4) and (z0 >> 4) == (z1 >> 4)
         if not moving and same_chunk and y0 + 2 <= y1 and blocks.swept_air(x0, y0 + 2, z0, x1, y1, z1) {
             y_hi = y0 + 1
         }
-        let has_liquid = liquid.len() > 0
+        let use_row = not moving and i64(x1) - i64(x0) >= 3
         var has_last = false
         var last_cx = 0
         var last_cz = 0
@@ -951,7 +1311,12 @@ impl CollisionStates {
             let cz = z >> 4
             for y in y0..=y_hi {
                 let yz_edges = z_edge + (if y == y0 or y == y1 { 1 } else { 0 })
-                for x in x0..=x1 {
+                let inset = if yz_edges == 0 { 0 } else { 1 }
+                var row = ColSweepRow()
+                var next_x = i64(x0)
+                while next_x <= i64(x1) {
+                    let x = i32.wrap(next_x)
+                    next_x += 1
                     let edges = yz_edges + (if x == x0 or x == x1 { 1 } else { 0 })
                     if edges >= 3 {
                         continue
@@ -969,15 +1334,16 @@ impl CollisionStates {
                     has_last = true
                     last_cx = cx
                     last_cz = cz
-                    let state = blocks.swept_state(x, y, z) else continue
+                    let state = (if use_row {
+                        row.read(blocks, x, y, z, x0 + inset, x1 - inset)
+                    } else {
+                        blocks.swept_state(x, y, z)
+                    }) else continue
                     if state == 0u32 {
+                        next_x = row.after_air(next_x)
                         continue
                     }
-                    if has_liquid and liquid[usize(state)] {
-                        continue
-                    }
-                    let flags = self.flags[usize(state)]
-                    if moving and flags & BLOCK_ENTITY != 0 {
+                    if moving and (self.flags[usize(state)] & BLOCK_ENTITY) != 0u32 {
                         if let pieces = blocks.moving_shape(x, y, z, -1) {
                             for (s, dx, dy, dz) in pieces {
                                 if self.meets_moved(s, x, y, z, dx, dy, dz, b) {
@@ -987,24 +1353,18 @@ impl CollisionStates {
                             continue
                         }
                     }
-                    if edges < 2 {
-                        if let met = self.own_met(blocks, state, x, y, z, b) {
-                            if met { return false }
-                            continue
-                        }
-                    }
-                    if edges == 2 or (edges == 1 and flags & LARGE_COLLISION == 0) {
+                    if edges == 2 {
                         continue
                     }
-                    if flags & BLOCK_ENTITY != 0 {
-                        if let lid = blocks.lid_box_at(x, y, z) {
-                            if overlaps(lid, b) {
-                                return false
-                            }
-                            continue
-                        }
+                    let sf = self.sweep_all[usize(state)]
+                    if sf == 0u8 {
+                        continue
                     }
-                    if self.meets_block(state, x, y, z, b) {
+                    let on_face = edges == 1
+                    if on_face and (sf & COL_FACE) == 0u8 {
+                        continue
+                    }
+                    if self.hits_plain_block(blocks, state, sf, x, y, z, on_face, b) {
                         return false
                     }
                 }
@@ -1023,15 +1383,177 @@ impl CollisionStates {
         let (y0, y1) = swept_rows(b.min_y, b.max_y)
         let z0 = i32.saturate((b.min_z - 1.0e-7).floor()) - 1
         let z1 = i32.saturate((b.max_z + 1.0e-7).floor()) + 1
-        if not moving and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
+        let has_liquid = liquid.len() > 0
+        let ps_ok = ctx == none or self.powder_snow_state == f.default_state(f.ids.powder_snow)
+        if not moving and ps_ok and blocks.swept_flat(x0, y0, z0, x1, y1, z1) {
+            for y in y0..=y1 {
+                let state = blocks.flat_layer_state(y)
+                if state == 0u32 {
+                    continue
+                }
+                if has_liquid and liquid[usize(state)] {
+                    continue
+                }
+                let sf = self.sweep_all[usize(state)]
+                if sf == 0u8 {
+                    continue
+                }
+                let y_edge = y == y0 or y == y1
+                if y_edge and (sf & COL_FACE) == 0u8 {
+                    continue
+                }
+                if (sf & COL_FULL) != 0u8 and not y_edge {
+                    let fy = f64(y)
+                    if b.min_y < fy + 1.0 and b.max_y > fy {
+                        let ux = i32.saturate(b.min_x.floor())
+                        let uz = i32.saturate(b.min_z.floor())
+                        if ux > x0 and ux < x1 and uz > z0 and uz < z1 and b.intersects(f64(ux), fy, f64(uz), f64(ux) + 1.0, fy + 1.0, f64(uz) + 1.0) {
+                            return false
+                        }
+                    }
+                    continue
+                }
+                let z_lo = if y_edge { z0 + 1 } else { z0 }
+                let z_hi = if y_edge { z1 - 1 } else { z1 }
+                for z in z_lo..=z_hi {
+                    let z_edge = z == z0 or z == z1
+                    if z_edge and (sf & COL_FACE) == 0u8 {
+                        continue
+                    }
+                    let x_lo = if y_edge or z_edge { x0 + 1 } else { x0 }
+                    let x_hi = if y_edge or z_edge { x1 - 1 } else { x1 }
+                    for x in x_lo..=x_hi {
+                        let x_edge = x == x0 or x == x1
+                        let on_face = y_edge or z_edge or x_edge
+                        if x_edge and (sf & COL_FACE) == 0u8 {
+                            continue
+                        }
+                        if self.hits_facts_block(f, blocks, state, sf, x, y, z, on_face, b, ctx) {
+                            return false
+                        }
+                    }
+                }
+            }
+            return true
+        }
+        let same_chunk = (x0 >> 4) == (x1 >> 4) and (z0 >> 4) == (z1 >> 4)
+        if not moving and same_chunk {
+            if blocks.swept_air(x0, y0, z0, x1, y1, z1) {
+                return true
+            }
+            if ps_ok and blocks.asks_nothing(x0, z0, x1, z1) {
+                let iy = i32.saturate((b.min_y + 1.0e-7).floor())
+                if iy > y0 and iy < y1 {
+                    let ix = i32.saturate((b.min_x + 1.0e-7).floor())
+                    let ix2 = i32.saturate((b.max_x - 1.0e-7).floor())
+                    let iz = i32.saturate((b.min_z + 1.0e-7).floor())
+                    let iz2 = i32.saturate((b.max_z - 1.0e-7).floor())
+                    if ix > x0 and ix < x1 and iz > z0 and iz < z1 {
+                        if let st = blocks.swept_state(ix, iy, iz) {
+                            if st != 0u32 and not (has_liquid and liquid[usize(st)]) {
+                                let sf = self.sweep_all[usize(st)]
+                                if sf != 0u8 and self.hits_facts_block(f, blocks, st, sf, ix, iy, iz, false, b, ctx) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    if ix2 != ix and ix2 > x0 and ix2 < x1 and iz > z0 and iz < z1 {
+                        if let st = blocks.swept_state(ix2, iy, iz) {
+                            if st != 0u32 and not (has_liquid and liquid[usize(st)]) {
+                                let sf = self.sweep_all[usize(st)]
+                                if sf != 0u8 and self.hits_facts_block(f, blocks, st, sf, ix2, iy, iz, false, b, ctx) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    if iz2 != iz and ix > x0 and ix < x1 and iz2 > z0 and iz2 < z1 {
+                        if let st = blocks.swept_state(ix, iy, iz2) {
+                            if st != 0u32 and not (has_liquid and liquid[usize(st)]) {
+                                let sf = self.sweep_all[usize(st)]
+                                if sf != 0u8 and self.hits_facts_block(f, blocks, st, sf, ix, iy, iz2, false, b, ctx) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    if ix2 != ix and iz2 != iz and ix2 > x0 and ix2 < x1 and iz2 > z0 and iz2 < z1 {
+                        if let st = blocks.swept_state(ix2, iy, iz2) {
+                            if st != 0u32 and not (has_liquid and liquid[usize(st)]) {
+                                let sf = self.sweep_all[usize(st)]
+                                if sf != 0u8 and self.hits_facts_block(f, blocks, st, sf, ix2, iy, iz2, false, b, ctx) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if not moving and ps_ok and swept_fits(x0, y0, z0, x1, y1, z1) {
+            var box = Swept.new(x0, y0, z0, x1, y1, z1, COL_FACE)
+            if blocks.swept_box(self.sweep_all, mut box) {
+                if box.flags == 0u8 {
+                    blocks.ask_swept(box)
+                    return true
+                }
+                var last = (x1, y1, z1)
+                let hit = if (box.flags & COL_NONFULL) == 0u8 {
+                    box.any(|x, y, z, state| {
+                        var met = false
+                        if not (has_liquid and liquid[usize(state)]) {
+                            let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+                            met = b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
+                            if met {
+                                last = (x, y, z)
+                            }
+                        }
+                        met
+                    })
+                } else if (box.flags & (COL_OWN | COL_SHULKER | COL_SPECIAL | COL_OFFSET)) == 0u8 {
+                    box.any(|x, y, z, state| {
+                        var met = false
+                        if not (has_liquid and liquid[usize(state)]) {
+                            let sf = self.sweep_all[usize(state)]
+                            met = if (sf & COL_FULL) != 0u8 {
+                                let (fx, fy, fz) = (f64(x), f64(y), f64(z))
+                                b.intersects(fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0)
+                            } else {
+                                self.meets_block(state, x, y, z, b)
+                            }
+                            if met {
+                                last = (x, y, z)
+                            }
+                        }
+                        met
+                    })
+                } else {
+                    box.any(|x, y, z, state| {
+                        var met = false
+                        if not (has_liquid and liquid[usize(state)]) {
+                            let sf = self.sweep_all[usize(state)]
+                            let on_face = x == x0 or x == x1 or y == y0 or y == y1 or z == z0 or z == z1
+                            met = self.hits_facts_block(f, blocks, state, sf, x, y, z, on_face, b, ctx)
+                            if met {
+                                last = (x, y, z)
+                            }
+                        }
+                        met
+                    })
+                }
+                blocks.ask_swept_to(box, last)
+                return not hit
+            }
+        }
+        if not moving and not same_chunk and blocks.swept_air(x0, y0, z0, x1, y1, z1) {
             return true
         }
         var y_hi = y1
-        let same_chunk = (x0 >> 4) == (x1 >> 4) and (z0 >> 4) == (z1 >> 4)
         if not moving and same_chunk and y0 + 2 <= y1 and blocks.swept_air(x0, y0 + 2, z0, x1, y1, z1) {
             y_hi = y0 + 1
         }
-        let has_liquid = liquid.len() > 0
+        let use_row = not moving and i64(x1) - i64(x0) >= 3
         var has_last = false
         var last_cx = 0
         var last_cz = 0
@@ -1040,7 +1562,12 @@ impl CollisionStates {
             let cz = z >> 4
             for y in y0..=y_hi {
                 let yz_edges = z_edge + (if y == y0 or y == y1 { 1 } else { 0 })
-                for x in x0..=x1 {
+                let inset = if yz_edges == 0 { 0 } else { 1 }
+                var row = ColSweepRow()
+                var next_x = i64(x0)
+                while next_x <= i64(x1) {
+                    let x = i32.wrap(next_x)
+                    next_x += 1
                     let edges = yz_edges + (if x == x0 or x == x1 { 1 } else { 0 })
                     // An edge's chunk is asked for too, as `BlockCollisions.computeNext` asks for it
                     // before it looks for a moving piston there, and the server's chunk cache remembers
@@ -1061,8 +1588,13 @@ impl CollisionStates {
                     has_last = true
                     last_cx = cx
                     last_cz = cz
-                    let state = blocks.swept_state(x, y, z) else continue
+                    let state = (if use_row {
+                        row.read(blocks, x, y, z, x0 + inset, x1 - inset)
+                    } else {
+                        blocks.swept_state(x, y, z)
+                    }) else continue
                     if state == 0u32 {
+                        next_x = row.after_air(next_x)
                         continue
                     }
                     if has_liquid and liquid[usize(state)] {
@@ -1081,17 +1613,30 @@ impl CollisionStates {
                             continue
                         }
                     }
-                    if edges < 2 {
-                        if let met = self.own_met(blocks, state, x, y, z, b) {
-                            if met { return false }
-                            continue
-                        }
-                    }
-                    if edges == 2 or (edges == 1 and flags & LARGE_COLLISION == 0 and not f.lidded(state)) {
+                    if edges == 2 {
                         continue
                     }
-                    // An open shulker box's shape is its lid's, met where it overlaps the box by
-                    // more than 1.0E-7, as `joinIsNotEmpty` finds it (D706).
+                    let on_face = edges == 1
+                    if ps_ok {
+                        let sf = self.sweep_all[usize(state)]
+                        if sf == 0u8 {
+                            continue
+                        }
+                        if on_face and (sf & COL_FACE) == 0u8 {
+                            continue
+                        }
+                        if self.hits_facts_block(f, blocks, state, sf, x, y, z, on_face, b, ctx) {
+                            return false
+                        }
+                        continue
+                    }
+                    if let met = self.own_met(blocks, state, x, y, z, b) {
+                        if met { return false }
+                        continue
+                    }
+                    if on_face and flags & LARGE_COLLISION == 0 and not f.lidded(state) {
+                        continue
+                    }
                     if flags & BLOCK_ENTITY != 0 {
                         if let lid = blocks.lid_box_at(x, y, z) {
                             if overlaps(lid, b) {
@@ -1137,7 +1682,7 @@ impl CollisionStates {
                         if self.shape_kind[shape] != SHAPE_EMPTY {
                             let (dx, dy, dz) = f.offset(state, x, z)
                             if dx != 0.0 or dy != 0.0 or dz != 0.0 {
-                                if self.meets_moved(state, x, y, z, dx, dy, dz, b) {
+                                if self.meets_moved_shape(shape, x, y, z, dx, dy, dz, b) {
                                     return false
                                 }
                                 continue
@@ -1160,7 +1705,7 @@ impl CollisionStates {
         let boxes = blocks.own_shape(x, y, z) else return none
         let (fx, fy, fz) = (f64(x), f64(y), f64(z))
         for p in boxes {
-            if overlaps(Aabb { min_x: p.min_x + fx, min_y: p.min_y + fy, min_z: p.min_z + fz, max_x: p.max_x + fx, max_y: p.max_y + fy, max_z: p.max_z + fz }, b) { return some(true) }
+            if overlap_by(p.min_x + fx, p.max_x + fx, b.min_x, b.max_x) and overlap_by(p.min_y + fy, p.max_y + fy, b.min_y, b.max_y) and overlap_by(p.min_z + fz, p.max_z + fz, b.min_z, b.max_z) { return some(true) }
         }
         return some(false)
     }
@@ -1175,25 +1720,31 @@ impl CollisionStates {
         return self.starts[shape] == self.starts[shape + 1]
     }
 
-    /// Whether the state's collision shape at `x`, `y`, `z` overlaps `b` by more than 1.0E-7 on
-    /// every axis, as `Shapes.joinIsNotEmpty` with `AND` finds it (CAL-139, CAL-1438).
-    pub fn meets(self, state: u32, x: i32, y: i32, z: i32, b: Aabb) -> bool {
-        let shape = usize(self.shapes[usize(state)])
-        for i in usize(self.starts[shape])..usize(self.starts[shape + 1]) {
+    fn meets_shape(self, shape: usize, x: i32, y: i32, z: i32, b: Aabb) -> bool {
+        let fx = f64(x)
+        let fy = f64(y)
+        let fz = f64(z)
+        let s = usize(self.starts[shape])
+        let e = usize(self.starts[shape + 1])
+        for i in s..e {
             let at = i * 6
-            let part = Aabb {
-                min_x: f64(x) + self.coordinate(at),
-                min_y: f64(y) + self.coordinate(at + 1),
-                min_z: f64(z) + self.coordinate(at + 2),
-                max_x: f64(x) + self.coordinate(at + 3),
-                max_y: f64(y) + self.coordinate(at + 4),
-                max_z: f64(z) + self.coordinate(at + 5),
+            if not overlap_by(fx + self.boxes[at], fx + self.boxes[at + 3], b.min_x, b.max_x) {
+                continue
             }
-            if overlaps(part, b) {
+            if not overlap_by(fy + self.boxes[at + 1], fy + self.boxes[at + 4], b.min_y, b.max_y) {
+                continue
+            }
+            if overlap_by(fz + self.boxes[at + 2], fz + self.boxes[at + 5], b.min_z, b.max_z) {
                 return true
             }
         }
         return false
+    }
+
+    /// Whether the state's collision shape at `x`, `y`, `z` overlaps `b` by more than 1.0E-7 on
+    /// every axis, as `Shapes.joinIsNotEmpty` with `AND` finds it (CAL-139, CAL-1438).
+    pub fn meets(self, state: u32, x: i32, y: i32, z: i32, b: Aabb) -> bool {
+        return self.meets_shape(usize(self.shapes[usize(state)]), x, y, z, b)
     }
 
     // `BlockCollisions.computeNext` for a static block shape: full cube uses `AABB.intersects`
@@ -1207,7 +1758,7 @@ impl CollisionStates {
         if kind == SHAPE_FULL_CUBE {
             return b.intersects(f64(x), f64(y), f64(z), f64(x) + 1.0, f64(y) + 1.0, f64(z) + 1.0)
         }
-        return self.meets(state, x, y, z, b)
+        return self.meets_shape(shape, x, y, z, b)
     }
 
     /// Whether the state's collision shape at `x`, `y`, `z`, with its `BlockStateBase.getOffset`
@@ -1215,32 +1766,45 @@ impl CollisionStates {
     /// on every axis, as `BlockItem.canPlace` / `CollisionGetter.isUnobstructed` checks it
     /// (CAL-1445).
     pub fn meets_offset(self, f: Facts, state: u32, x: i32, y: i32, z: i32, b: Aabb) -> bool {
-        let (dx, dy, dz) = f.offset(state, x, z)
-        if dx == 0.0 and dy == 0.0 and dz == 0.0 {
+        if (self.flags[usize(state)] & OFFSET) == 0u32 {
             return self.meets(state, x, y, z, b)
         }
-        return self.meets_moved(state, x, y, z, dx, dy, dz, b)
+        let shape = usize(self.shapes[usize(state)])
+        if self.shape_kind[shape] == SHAPE_EMPTY {
+            return false
+        }
+        let (dx, dy, dz) = f.offset(state, x, z)
+        if dx == 0.0 and dy == 0.0 and dz == 0.0 {
+            return self.meets_shape(shape, x, y, z, b)
+        }
+        return self.meets_moved_shape(shape, x, y, z, dx, dy, dz, b)
+    }
+
+    fn meets_moved_shape(self, shape: usize, x: i32, y: i32, z: i32, dx: f64, dy: f64, dz: f64, b: Aabb) -> bool {
+        let fx = f64(x)
+        let fy = f64(y)
+        let fz = f64(z)
+        let s = usize(self.starts[shape])
+        let e = usize(self.starts[shape + 1])
+        for i in s..e {
+            let at = i * 6
+            if not overlap_by((self.boxes[at] + dx) + fx, (self.boxes[at + 3] + dx) + fx, b.min_x, b.max_x) {
+                continue
+            }
+            if not overlap_by((self.boxes[at + 1] + dy) + fy, (self.boxes[at + 4] + dy) + fy, b.min_y, b.max_y) {
+                continue
+            }
+            if overlap_by((self.boxes[at + 2] + dz) + fz, (self.boxes[at + 5] + dz) + fz, b.min_z, b.max_z) {
+                return true
+            }
+        }
+        return false
     }
 
     // Whether the state's collision shape, moved by dx, dy, dz in its block at x, y, z, overlaps
     // `b` by more than 1.0E-7, `joinIsNotEmpty` of a shape that isn't the whole block (CAL-445).
     pub fn meets_moved(self, state: u32, x: i32, y: i32, z: i32, dx: f64, dy: f64, dz: f64, b: Aabb) -> bool {
-        let shape = usize(self.shapes[usize(state)])
-        for i in usize(self.starts[shape])..usize(self.starts[shape + 1]) {
-            let at = i * 6
-            let part = Aabb {
-                min_x: (self.coordinate(at) + dx) + f64(x),
-                min_y: (self.coordinate(at + 1) + dy) + f64(y),
-                min_z: (self.coordinate(at + 2) + dz) + f64(z),
-                max_x: (self.coordinate(at + 3) + dx) + f64(x),
-                max_y: (self.coordinate(at + 4) + dy) + f64(y),
-                max_z: (self.coordinate(at + 5) + dz) + f64(z),
-            }
-            if overlaps(part, b) {
-                return true
-            }
-        }
-        return false
+        return self.meets_moved_shape(usize(self.shapes[usize(state)]), x, y, z, dx, dy, dz, b)
     }
 
     // A box's coordinate, in blocks from its block's least corner: a 32nd, so exactly vanilla's.

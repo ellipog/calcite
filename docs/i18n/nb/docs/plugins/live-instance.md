@@ -296,6 +296,7 @@ Posisjoner er tre `i32` etter handlet til verdenen. Verdener følger med de fles
 | `live_signal`, `live_signal_set` | Leser et redstone-signal, og setter signalene en av pluginens blokker gir. |
 | `live_tick_schedule`, `live_fluid_tick` | Planlegger en tick for blokken eller væsken på et sted, for en blokk høyst 72 000 tick frem. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | De lagrede dataene til en blokkentitet, og det klienter får av den. |
+| `live_sign_editor`, `live_sign_editor_set` | Les, sett eller fjern en reservasjon for å redigere et innlastet skilt. Reservasjonen åpner ingen skjerm og finnes bare i minnet. Serveren sjekker fortsatt teksten som sendes inn. Redigeringen åpnes når spilleren klikker på skiltet, eller når pluginen sender pakken med `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | Hvor langt en chunk er lastet, og hvem som ser den. |
 | `live_chunk_pause` | Får en chunk til å stå stille, eller fortsette. |
 | `live_drops`, `live_tree` | Hva en blokk ville sluppet, og hva en trespire ville vokst til. |
@@ -334,7 +335,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Legger til en, slipper en stabel, fjerner en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Setter den et sted, flytter den så langt blokkene lar den, setter farten, tar den med til en annen verden. |
 | `live_entity_set` | Setter ett tall for den, etter en `LIVE_FIELD_*`: helse i halve hjerter, brann i tick, falldistanse i blokker og så videre. |
-| `live_entity_get` | Leser ett tall for den, etter en `LIVE_FIELD_*`. Foreløpig er det bare `LIVE_FIELD_FISHING_MAX_DISTANCE`, hvor langt en fiskekrok kan være fra eieren. De fleste andre får du fra `live_entity` og `live_entity_read`. |
+| `live_entity_get` | Leser `LIVE_FIELD_FISHING_MAX_DISTANCE` for en fiskekrok eller et av bevegelsesfeltene nedenfor. Se `live_entity` og `live_entity_read` for andre verdier. |
 | `live_entity_read`, `live_entity_write` | De lagrede dataene, lest og flettet slik `/data` gjør. Tregere enn de andre. |
 | `live_entity_kept`, `live_entity_keep` | Pluginens egne data på en hvilken som helst entitet, lagret sammen med den. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skader den, gjør det som følger etter et angrep, gir eller fjerner en effekt, sender hendelsen dens til klienter, svinger armen. |
@@ -347,6 +348,10 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_watch` | Ber om `entity_load`, `entity_unload` og `entity_tick` for vanilla-entiteter av en type, eller om `item_come`. |
 | `live_watchers` | Spillerne som ser den. |
 | `live_collide`, `live_clip` | Hvor langt en boks kan flytte seg, og hva en linje treffer. |
+
+Fra API 1.130 gir `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` andelen av den loddrette farten som beholdes i lufta. `LIVE_FIELD_DEFAULT_GRAVITY` er i blokker per tick i andre og tar med gjeldende attributtjusteringer. En gruvevogn har 0,04, eller 0,005 i vann, og blekkspruter har alltid 0,08. `LIVE_FIELD_GRAVITY` er det samme tallet, eller 0 så lenge tyngdekraften er slått av. Disse skrivebeskyttede verdiene gjelder før effekter som sakte fall og er ikke nok til å forutsi neste hastighet.
+
+De tre feltene gjelder for mober, rustningsstativer, slupne gjenstander, erfaringskuler, antent TNT, fallende blokker, båter, gruvevogner, piler, treforker og vanlige kastede prosjektiler, også lamaspytt. Andre entiteter, som spillere, ildkuler, raketter, fiskekroker og egne typer, gir `unsupported`. Se etter `stale_handle` etter fjerning.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` tar de samme argumentene som `entity_swing` og virker straks. Den første halvdelen av en bevegelse hindrer en ny. Gjenstanden i spillerens hånd kan også hindre den. `live_entity_swing` bruker fortsatt et slag på seks tikk.
 
@@ -361,7 +366,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en annen verden, er en annen entitet med et annet handle der, som `live_entity_level` gir. Spillere beholder sitt. Når en entitet er borte, gir funksjonene `not_found` for den. Det er ingen feil, bare noe du må sjekke hver gang.
+Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en annen verden, er en annen entitet med et annet handle der, som `live_entity_level` gir. Spillere beholder sitt. Når en entitet er borte, gir `live_entity` resultatet `not_found` og `live_entity_get` gir `stale_handle`. Det er ingen feil, bare noe du må sjekke hver gang.
 
 `entity_dismount` lar pluginen sette ned en rytter: svar med en `Vec3`, eller ingenting for serverens sted. `entity_seen` kommer bare for entiteter der `live_entity_spawn_data` ba om det med `when_seen`, og besvares med payloaden til den spilleren. Klienter får først tilsendt en entitet av pluginens typer etter `entity_load`, så det som settes der, når dem i tide, også for en som `/summon` la til.
 
@@ -372,6 +377,7 @@ Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en an
 | `live_player` | Posisjon, rekkevidde, spillmodus, valgt plass, mat, nivåer og flagg, som en `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Inventaret, plass 0–40. |
 | `live_player_cooldown`, `live_player_using` | Nedkjølingen for et item, og det å holde inne bruk. |
+| `live_player_stack_cooldown` | Gruppen fra `use_cooldown` i stabelen, eller gjenstandens ID hvis gruppen mangler. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Gir et kriterium i en advancement, legger til i en statistikk, leser en. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om beskyttelsen rundt spawn, verdensgrensen og andre plugins' vern lar spilleren, eller noen som ikke er pålogget, endre en blokk, og om spillmodusen gjør det. |
 | `live_guarded` | Om andre plugins' vern lar pluginen selv endre det som er på en posisjon. |
@@ -380,7 +386,7 @@ En spiller har to handles: sitt eget, som `live_player` tar, og det til entitete
 
 En plugin som flytter noe, tar det i ett kall og gir det i et annet, og det kan være at bare det første blir nektet: En maskin ved kanten av et vernet område ville kopiert en kiste der med alt den inneholder, eller et item som ligger der, hver tick. Spør derfor `live_guarded` om hver posisjon før noe tas eller gis, og behandle det som er vernet, som om det ikke er der. Den gir 2 der pluginen ikke kan endre noe, 1 der bare andre posisjoner er vernet, og 0 når ingenting i verdenen er det, og da holder det å spørre én gang.
 
-Av hendelsene til andre plugins er det bare `"entity_damage"` og `"entity_heal"` som utløses under et live-kall, og behandlerne deres kan endre eller avbryte det kallet gjør med en spiller eller en mob. Avbryter de et treff, gir `live_entity_hurt` false, og det blir ikke noe skyv, ingen `entity_hit` og ingen drops. Vernet kommer først: Et treff det nekter, spør ingen om. Pluginens egne behandlere for de to hendelsene kjører ikke under dens egne live-kall, og det gjør heller ikke behandlerne til en plugin som kallet bruker en tjeneste fra, eller som behandler en hendelse kallet har utløst. En entitet av en plugins type utløser dem aldri, og får `hurt`-callbacken sin som alltid. Det behandlerne endrer, gjelder etter live-kallet, bortsett fra det de gir spilleren som treffes. De kan ikke laste chunks eller opprette verdener da, og tiden deres regnes som live-kallets.
+Av hendelsene til andre plugins er det `"entity_damage"` og `"entity_heal"` som utløses under et live-kall, og behandlerne deres kan endre eller avbryte det kallet gjør med en spiller eller en mob. Avbryter de et treff, gir `live_entity_hurt` false, og det blir ikke noe skyv, ingen `entity_hit` og ingen drops. Vernet kommer først: Et treff det nekter, spør ingen om. Pluginens egne behandlere for de to hendelsene kjører ikke under dens egne live-kall, og det gjør heller ikke behandlerne til en plugin som kallet bruker en tjeneste fra, eller som behandler en hendelse kallet har utløst. En entitet av en plugins type utløser dem aldri, og får `hurt`-callbacken sin som alltid. Det behandlerne endrer, gjelder etter live-kallet, bortsett fra det de gir spilleren som treffes. De kan ikke laste chunks eller opprette verdener da, og tiden deres regnes som live-kallets. `"explosion"` utløses under et live-kall bare for `live_explode_with_source`, og det samme gjelder behandlerne der: pluginens egne kjører ikke, og tiden deres regnes som live-kallets.
 
 Klikk-kallene kommer før serveren har gjort noe med klikket. Svaret 1 betyr at det er ferdig: ingen blokk brukes, intet item plasseres, og live-instansene til andre plugins blir ikke spurt. Svar det bare for klikk som er dine.
 
@@ -413,7 +419,8 @@ En stabel er itemets runtime-ID som en `u32` i little-endian, antallet som en `i
 | `live_container_side`, `live_container_may` | Plassene en side når, og om en stabel kan inn eller ut. |
 | `live_storage_read`, `live_storage_move` | Ressurslageret til en annen plugin gjennom en side, slik `Storage<T>` i Fabrics Transfer API leser det: visninger av gjenstander, væsker eller energi, og å legge inn eller ta ut opptil en mengde, eller bare finne ut hvor mye som ville blitt flyttet. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | En stabel slik pakker skriver den, lest fra en pakke eller lest fra JSON-en til en oppskrift. |
-| `live_item`, `live_burn_time` | Standardkomponentene til et item, og hvor lenge det brenner. |
+| `live_item`, `live_item_info`, `live_burn_time` | Standardkomponentene til en gjenstand, blokken den plasserer og om den kan ligge i beholdergjenstander, og hvor lenge den brenner. |
+| `live_fluid_info` | Hvordan en væske er i en verden, som `calcite.fluids.FluidInfo`: oversettelsesnøkkel, blokk, bøtte, flyt og fysikk. |
 | `live_craft` | Hva et crafting-rutenett gir. |
 | `live_craft_preview` | Send live-stablene rad for rad til `calcite.crafting.preview(ctx, world, width, height, grid)`. Du får `recipe`, `result`, rutenettet `matrix` etter én crafting og `overflow` for det som ikke fikk plass, hver med sin `slot`. Kallet flytter ingen items og utløser ingen spillerhendelser. Det er en crafting i rutenettet til en spiller eller i et arbeidsbord: en crafter spytter ut alt en oppskrift gir tilbake, og lager aldri en oppskrift som er merket `player_only`. |
 | `live_act`, `live_dispense` | Bruker en stabel slik en spiller ville gjort, uten en spiller, eller slik en dispenser ville gjort. |
@@ -484,11 +491,15 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Lyder, partikler, nivåhendelser og sprekker, for spillerne i nærheten. |
 | `live_game_event`, `live_explode` | Sier fra til sculk-sensorer, setter av en eksplosjon. |
 | `live_minecart_explode` | Sprenger en TNT-gruvevogn. Skaden tilskrives `igniter`, eller med `none` den som tente lunten. `speed` er i blokker per tikk, og `-1.0` bruker vognens egen vannrette fart. Når `tnt_explodes` er slått av, gir kallet false og fjerner bare vogner med tent lunte. Skadebehandlere kan kjøre, men kallet utløser ingen nestet `explosion`-hendelse. |
+| `live_explode_with_source` | Som `live_explode`, men krever en kilde. Med `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` i `flags` kan eksplosjonen også skade og skyve bort kilden. I begge tilfeller kan andre plugins endre styrken, skåne blokker eller avbryte eksplosjonen i `explosion`. `entities` i hendelsen har med kilden hvis eksplosjonen kan treffe den, men ingen andre spillere. Kallet gir false hvis det ikke ble noen eksplosjon, som oftest fordi den ble avbrutt. `live_explode` skåner kilden og utløser ikke `explosion` under kallet. |
 | `live_loot` | Trekker fra en loot table. |
 | `live_portal_exit` | Hvor en nether-portal fører. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlen. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Sjekk eller tillat én bruk av `/trigger`. Opplåsing oppretter en manglende poengsum med verdien 0. En eksisterende poengsum beholder verdien, visningsnavnet og tallformatet. Når kommandoen lykkes, låses poengsummen igjen. |
 | `live_text_resolve` | Fyller inn poeng, selektorer og NBT i en tekst. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Stedet og målestokken til et kart, og pluginens merker på det. |
+
+Fra og med API 1.97 kan en vibrasjon fra `live_particles` følge en enhet i bevegelse. Bruk `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` med enhetens UUID i `destination` og et positivt heltall i `arrival_in_ticks`. Den går til føttene. Sett `y_offset` i `destination` for å angi en høyde over dem, for eksempel 1.62 for øynene til en stående spiller. Målet må være i denne verdenen. Også med `far` eller `only` kan bare spillere som sporer enheten og målspilleren selv se partikkelen.
 
 `live_portal_exit` må kanskje laste chunker, og det kan ikke skje under et kall. Første gang gir den `conflict`, og det samme kallet gir svaret fra slutten av den ticken og i 100 tick. Husk derfor ønsket, og spør igjen neste tick.
 

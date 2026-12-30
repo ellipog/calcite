@@ -1,0 +1,268 @@
+/// Empty-server pause holds across successful calls, rejected calls and plugin replacement.
+module test.plugin_pause_hold
+
+import plugin.abi_v1.{STATUS_MISSING_CAPABILITY}
+import protocol.play.{ClientboundCommandSuggestions, ServerboundCommandSuggestion}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, plugin_host}
+
+const CODE: str = #"
+import calcite.{AbiError, CALL_KIND_COMMAND, CALL_KIND_TASK, CAP_PAUSE_HOLD, COMMAND_ANSWER_UNKNOWN, GlobalCtx, PAUSE_HOLD_RELEASE, PAUSE_HOLD_UNTIL_RELEASED, STATUS_MISSING_CAPABILITY, STATUS_WRONG_PHASE, TASK_OWNER_GLOBAL}
+import calcite.attrs.{plugin}
+import calcite.kit.{CommandInput, Part, Text, arg_spec, arg_text, command_spec, reply, suggest}
+import std.nbt.{Tag}
+
+@plugin(id: "nightwatch", api: "1.123")
+pub struct Nightwatch {
+    watch: Watch
+}
+
+pub struct Watch {}
+
+fn requested(ctx: GlobalCtx, ticks: u32) -> i32 {
+    return match ctx.server_pause_hold(ticks) { ok => 0, err(e) => e.code }
+}
+
+impl Part for Watch {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        if try ctx.has_capability(CAP_PAUSE_HOLD) {
+            if (try ctx.config_read()).contains("awake = true") { try ctx.server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED) }
+        } else {
+            assert(requested(ctx, PAUSE_HOLD_UNTIL_RELEASED) == STATUS_MISSING_CAPABILITY)
+        }
+        let word = arg_spec("action", "word", LinkedMap<String, Tag>(), true)
+        _ = try ctx.command_register(command_spec(["watch"], [word], -1, "", "global"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        let ctx = GlobalCtx { token: token }
+        if kind == CALL_KIND_TASK and target == 5 {
+            ctx.server_pause_hold(PAUSE_HOLD_RELEASE)!
+            return some(0)
+        }
+        if kind != CALL_KIND_COMMAND { return none }
+        let cmd = CommandInput.read(data)!
+        if cmd.command != "watch" { return none }
+        if cmd.suggest != none {
+            let result = requested(ctx, PAUSE_HOLD_UNTIL_RELEASED)
+            suggest(ctx, [if result == STATUS_WRONG_PHASE { String("blocked") } else { "wrong{result}" }])!
+            return some(0)
+        }
+        let action = arg_text(cmd, "action")!!
+        if action == "state" {
+            let paused = ctx.server_paused()!
+            assert(ctx.server_paused()! == paused)
+            reply(ctx, Text.plain("paused {paused}"), false)!
+            return some(0)
+        }
+        if action == "later" {
+            _ = ctx.task_schedule(TASK_OWNER_GLOBAL, 0, 1, 0, 5, [])!
+        } else {
+            if action == "twice" { ctx.server_pause_hold(PAUSE_HOLD_RELEASE)! }
+            let ticks = if action == "release" or action == "fault" { PAUSE_HOLD_RELEASE } else if action == "brief" { 40u32 } else { PAUSE_HOLD_UNTIL_RELEASED }
+            let code = requested(ctx, ticks)
+            if code != 0 {
+                reply(ctx, Text.plain("status {code}"), false)!
+                return some(0)
+            }
+        }
+        if action == "fault" { return some(-1) }
+        if action == "unknown" { return some(i32.wrap(COMMAND_ANSWER_UNKNOWN)) }
+        reply(ctx, Text.plain("done"), action == "fail")!
+        return some(0)
+    }
+}
+"#
+
+const GRANT: str = "[plugins.nightwatch]\ngrant = [\"pause_hold\"]\n"
+
+fn held(rig: Rig) -> bool {
+    return rig.server.driver.value!.host.has_pause_hold()
+}
+
+fn changed(rig: mut Rig, ticks: i32, expected: i32) {
+    let before = rig.game_time()
+    rig.tick_n(ticks)
+    let elapsed = rig.game_time() - before
+    assert(elapsed == expected, "{elapsed} game ticks in {ticks}, wanted {expected}")
+}
+
+fn state(rig: mut Rig, expected: bool) {
+    let said = answer(mut rig, "nightwatch:watch state")
+    assert(said == "paused {expected}", said)
+}
+
+fn watch(rig: mut Rig, action: str) {
+    let said = answer(mut rig, "nightwatch:watch {action}")
+    assert(said == "done", "{action}: {said}")
+}
+
+fn replace_watch(rig: mut Rig, success: bool) {
+    let epoch = rig.server.driver.value!.host.plugins[0].reload_epoch
+    let said = answer(mut rig, "plugin reload nightwatch")
+    assert(said.contains("nightwatch"), said)
+    let start = unsafe { Instant.now() }
+    while rig.server.driver.value!.host.reloading() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "plugin reload timed out")
+        rig.tick()
+        rig.wait_step()
+    }
+    let after = rig.server.driver.value!.host.plugins[0].reload_epoch
+    assert(after == if success { epoch + 1 } else { epoch }, "reload advanced from {epoch} to {after}")
+}
+
+fn suggestion(rig: mut Rig) {
+    let at = rig.join("Sam")
+    rig.clients[at].command_packets = some([])
+    rig.send(at, packet(ServerboundCommandSuggestion { request: 7, command: "/nightwatch:watch b" }, State.Play))
+    rig.tick_n(2)
+    let packets = rig.clients[at].command_packets.take() ?? List<(String, List<u8>)>()
+    for (name, body) in packets {
+        if name != "command_suggestions" { continue }
+        var r = Reader.new(body.copy())
+        let got = ClientboundCommandSuggestions.read(mut r)!
+        if got.request != 7 { continue }
+        assert(got.suggestions.map(|s| s.text.copy()) == [String("blocked")])
+        return
+    }
+    panic("no answer to the suggestion")
+}
+
+fn exercise(dir: String, runtime: String, granted: bool) {
+    let plugins = join(dir.copy(), "plugins")
+    let policy = join(plugins.copy(), "capabilities.toml")
+    let config = "{plugins}/nightwatch/config.toml"
+    make_dir_all("{plugins}/nightwatch")!
+    write_text(config.copy(), "awake = true\n")!
+    if granted { write_text(policy.copy(), String(GRANT))! }
+    let v = load_vanilla_data()
+    var host = plugin_host(dir, ["nightwatch"], fault_limit: 1, wasm: runtime == "wasm")
+    assert(host.plugins.len() == 1 and host.plugins[0].runtime == runtime)
+    assert(host.has_pause_hold() == granted)
+    host.bind_registries(v.registries.copy())
+    let net = Net.new()!
+    var server = open_server_on(v, Link.live(net), join(dir.copy(), "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    // The step that finishes preparing the levels still precedes the first game tick.
+    let start = unsafe { Instant.now() }
+    while not rig.server.ready() {
+        assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "level preparation timed out")
+        rig.tick()
+    }
+    rig.server.set_pause_when_empty(1)
+    if not granted {
+        assert(answer(mut rig, "nightwatch:watch hold") == "status {STATUS_MISSING_CAPABILITY}")
+        rig.tick_n(21)
+        changed(mut rig, 2, 0)
+        state(mut rig, true)
+        stopped(mut rig)
+        return
+    }
+
+    changed(mut rig, 25, 25)
+    // A rejected replacement leaves the running plugin and its original grant alone.
+    write_text(policy.copy(), "{GRANT}deny = [\"pause_hold\"]\n")!
+    replace_watch(mut rig, false)
+    assert(held(rig))
+    write_text(policy, String(GRANT))!
+    // A fresh load that makes no request inherits nothing.
+    write_text(config.copy(), "awake = false\n")!
+    replace_watch(mut rig, true)
+    assert(not held(rig))
+    rig.tick_n(21)
+    changed(mut rig, 2, 0)
+    _ = answer(mut rig, "nightwatch:watch fail")
+    _ = answer(mut rig, "nightwatch:watch unknown")
+    assert(not held(rig))
+    changed(mut rig, 2, 0)
+    // A command while already paused must allow the very next world tick.
+    state(mut rig, true)
+    watch(mut rig, "twice")
+    assert(held(rig))
+    changed(mut rig, 2, 2)
+    watch(mut rig, "hold")
+    watch(mut rig, "release")
+    changed(mut rig, 19, 19)
+    state(mut rig, false)
+    state(mut rig, false)
+    changed(mut rig, 1, 0)
+    state(mut rig, true)
+    changed(mut rig, 1, 0)
+    // A hold with an end keeps exactly its own ticks going, then the countdown starts again.
+    assert(rig.server.empty(), "an empty server can fall asleep")
+    let paused_at = rig.game_time()
+    watch(mut rig, "brief")
+    assert(held(rig) and not rig.server.empty(), "a held server stays awake")
+    var waited = 0
+    while held(rig) {
+        rig.tick()
+        waited += 1
+        assert(waited <= 40, "the hold has no end")
+    }
+    assert(rig.game_time() - paused_at == 40, "{rig.game_time() - paused_at} ticks of 40")
+    assert(rig.server.empty(), "released, it can fall asleep")
+    changed(mut rig, 19, 19)
+    changed(mut rig, 2, 0)
+    write_text(config, "awake = true\n")!
+    replace_watch(mut rig, true)
+    assert(held(rig))
+    changed(mut rig, 2, 2)
+    watch(mut rig, "later")
+    rig.tick_n(4)
+    assert(not held(rig), "the global task released the hold")
+    rig.tick_n(21)
+    changed(mut rig, 2, 0)
+    rig.server.set_pause_when_empty(0)
+    changed(mut rig, 23, 23)
+    state(mut rig, false)
+    suggestion(mut rig)
+    assert(not held(rig))
+    watch(mut rig, "hold")
+    _ = answer(mut rig, "nightwatch:watch fault")
+    assert(not rig.server.driver.value!.host.plugins[0].enabled)
+    assert(not held(rig), "disabling the owner releases its hold")
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PAUSE_HOLD_DIR") {
+        exercise(dir, variable("CALCITE_PAUSE_HOLD_RUNTIME")!, variable("CALCITE_PAUSE_HOLD_GRANTED")! == "yes")
+        return
+    }
+    let prebuilt = variable("CALCITE_PAUSE_HOLD_FIXTURES")
+    let publish = "CALCITE_BUILD_PAUSE_HOLD_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["nightwatch"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "nightwatch", String(CODE), #""commands", "pause_hold""#, runtime == "wasm", "1.123"))
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            // A native library can stay mapped until exit.
+            for granted in ["no", "yes"] {
+                let child = Command.new(current_exe()).arg("plugin_pause_hold").env("CALCITE_PAUSE_HOLD_DIR", dir.copy()).env("CALCITE_PAUSE_HOLD_RUNTIME", String(runtime)).env("CALCITE_PAUSE_HOLD_GRANTED", String(granted))
+                let result = child.output()!
+                assert(result.status.success(), "{runtime} {granted}: {result.text()}{result.error_text()}")
+            }
+            println("{runtime} pause holds")
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

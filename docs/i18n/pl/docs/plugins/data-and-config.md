@@ -186,7 +186,61 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` wylicza nazwy w sekcji, a `paths()` ścieżki wszystkich kluczy na każdym poziomie. `set_defaults` i `add_default` ustawiają wartości zapasowe. `is_set` je pomija, a `has` je uwzględnia. `section` zwraca niezależną kopię. `set` i `remove` zmieniają kopię w pamięci. `encode()` tworzy sprawdzony tekst TOML bez komentarzy i wartości zapasowych. Podczas ładowania `write_defaults` dopisuje do `config.toml` te wartości sekcji, których brakuje w pliku, także zapasowe.
 
+Zachowaj `SectionPath` między przeładowaniami i przekaż bieżące ustawienia do `read` lub `defaults`. Zacznij od `SectionPath.root()` albo odczytaj ścieżkę TOML. `child` dodaje jeden dosłowny klucz, więc `north.east` jest tu nazwą jednej grupy. `parent` przechodzi o poziom wyżej, a `relative_to` podaje ścieżkę względem sekcji nadrzędnej. `install` umieszcza pod tą ścieżką tabelę z kopią jawnie ustawionych wartości i zastępuje każdą lokalną wartość w tym miejscu, nawet jeśli nie jest tabelą. Wartości domyślne w miejscu docelowym i plik pozostają bez zmian.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` odczytuje tablicę wartości logicznych, a `get_numbers` tablicę liczb całkowitych lub zmiennoprzecinkowych. Jedna wartość niewłaściwego typu przerywa odczyt. `fill_defaults` uzupełnia brakujące wartości domyślne również wewnątrz tabel. Istniejące tablice pozostają bez zmian. Aby nałożyć kilka warstw, wywołaj `set_defaults` z wartościami, które mają pierwszeństwo, a potem `fill_defaults` z następnymi. `get_defaults()` zwraca osobną kopię wartości domyślnych, również tych przesłoniętych przez bieżące ustawienia.
+
+Użyj `get_rgb`, aby odczytać 24-bitowy kolor jako liczbę całkowitą. W tabeli z polami `x`, `y` i `z` funkcja `get_block_pos` wymaga 32-bitowych liczb całkowitych ze znakiem, a `get_vector` przyjmuje liczby skończone. Funkcja `get_location` wymaga też nazwy świata w polu `world`. Kąty `yaw` i `pitch` są w stopniach i domyślnie wynoszą zero. Wartości domyślne mogą uzupełniać poszczególne pola. Brak ustawienia daje `none`. Niepełne ustawienie lub zły typ powoduje błąd.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Zapisz pełny identyfikator wymiaru w polu `world`. Wyszukiwanie wymaga dokładnej zgodności nazwy. Dla Nadziemia użyj `minecraft:overworld`. Skrócona nazwa `overworld` nie zostanie rozpoznana. Pobierz go przez `NamedLocation.capture(ctx, at)`, a gdy potrzebujesz położenia, znajdź wczytany świat przez `resolve(ctx)`. Wyszukiwanie nigdy nie wczytuje świata. W tej samej migawce funkcje `set_rgb`, `set_block_pos`, `set_vector` i `set_location` zastępują w pamięci całe wybrane ustawienie.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+Gdy rejestry przedmiotów są dostępne, `settings.get_item(ctx, "reward")` odczytuje cały stos z jednego ciągu SNBT. Przed zmianą migawki `settings.set_item(ctx, "reward", item)` sprawdza, czy zapisanie i ponowne odczytanie stosu zachowuje jego zawartość. Oba wywołania używają mechanizmów sprawdzania przedmiotów hosta i ograniczają tekst SNBT do 2 MiB. Nie zmieniają ekwipunku.
+
+Jeśli brak ustawienia przedmiotu, odczyt zwraca `none`. Błędy typu `String` wskazują ścieżkę i przyczynę niepowodzenia podczas analizy lub weryfikacji. Limit 64 poziomów zagnieżdżenia kontenerów dotyczy całego stosu, w tym korzenia i komponentów.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Ustawienia ukrywania rud na serwerze {#server-ore-settings}
 

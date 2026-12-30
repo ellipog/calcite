@@ -1,0 +1,335 @@
+module test.plugin_slow_download
+
+// CAL-3914: a plugin's download from a store that sends it slowly. It's said at once, with its size,
+// then how far it is, also while nothing comes, in the console's language there and in the player's
+// above their hotbar. A restart asked for meanwhile says what it waits for, once, and so does another
+// `restart`. A server that stops ends the download rather than wait for it.
+
+import calcite.{tell_restart_waits}
+import chat.language.{Language}
+import plugin.directory_client.{Source, check_directory, stage_release}
+import server.commands.{PluginAsk}
+import server.i18n.{Locale, RestartWait, cmd_restart_already, cmd_restart_already_in_progress, download_size, restart_waits, store_download_progress, store_downloaded, store_downloading}
+import server.log.{Log}
+import server.plugin_store.{HostPlugin}
+import server.updater.{UpdateEvent, UpdateMsg, Updater}
+import std.fs.{is_file, make_dir_all, read, read_text, write}
+import std.http.server.{BodyStream, Response, Server, ServerEvent}
+import std.net.{Net}
+import std.random.{Random}
+import std.thread.{Task, sleep}
+import std.time.{Instant, Timestamp}
+import test.cal_1553.{new_network, run_console}
+import test.plugin_commands.{Offer, Store, closed, offer, publish, store}
+
+const PLAYER: u64 = 7
+const SIZE: usize = 2000000
+
+fn check(good: bool, what: String) {
+    if not good {
+        panic(what)
+    }
+}
+
+// The store's files, as `Host` serves them, but only a bundle's headers and first half come at
+// once, or only its headers without `half`, and the rest once `go` is told.
+struct Slow {
+    root: String
+    half: bool
+    go: Receiver<bool>
+    ready: Sender<u16>
+    stop: Receiver<bool>
+}
+
+impl Task for Slow {
+    fn run(own self) {
+        var me = self
+        var server = Server.listen(0)!
+        server.log = false
+        me.ready.send(server.port)
+        var waiting = List<(BodyStream, List<u8>)>()
+        while me.stop.next() == none {
+            if let e = server.next_event(20) {
+                if let ServerEvent.Request(req) = e {
+                    let path = "{me.root}{req.path}"
+                    if not is_file(path.copy()) {
+                        server.respond(req, Response.error(404))
+                        continue
+                    }
+                    let bytes = read(path)!
+                    if not req.path.starts_with("/blobs/") {
+                        server.respond(req, Response.new(200, String("application/json"), bytes))
+                        continue
+                    }
+                    let half = if me.half { bytes.len() / 2 } else { 0usize }
+                    let s = server.respond_stream(req, Response.new(200, String("application/octet-stream"), List<u8>()).with_header("Content-Length", "{bytes.len()}"))
+                    if half > 0 { _ = server.write_body(s, bytes[..half].copy()) }
+                    waiting.push((s, bytes[half..].copy()))
+                }
+            }
+            if me.go.next() != none {
+                while let (s, rest) = waiting.pop() { _ = server.write_body(s, rest) }
+            }
+        }
+        server.shutdown(100)
+    }
+}
+
+struct SlowStore {
+    store: Store
+    thread: Thread
+    go: Sender<bool>
+    stop: Sender<bool>
+}
+
+// A store with one plugin of `SIZE` bytes, `Slow 1.0.0`, that sends it as `Slow` does. With `old`,
+// a `Slow 0.9.0` is on this server.
+fn slow_store(half: bool = true, old: bool = false) -> SlowStore {
+    var s = store()
+    var random = Random.new(3914)
+    if old {
+        let was = offer(mut s, Offer { id: String("slow"), name: String("Slow"), version: String("0.9.0") })
+        write("{s.setup.plugins_dir}/slow.calcite", was)!
+    }
+    _ = offer(mut s, Offer { id: String("slow"), name: String("Slow"), library: random.bytes(SIZE) })
+    publish(mut s)
+    var ready = Receiver<u16>()
+    let stop = Receiver<bool>()
+    let end = stop.sender()
+    let go = Receiver<bool>()
+    let rest = go.sender()
+    let serving = unsafe { Thread.spawn(Slow { root: s.host.root.copy(), half: half, go: go, ready: ready.sender(), stop: stop }) }
+    let port = ready.wait() ?? panic("the slow server didn't start")
+    s.setup.plugin_source = "http://127.0.0.1:{port}/"
+    s.setup.download_log_ms = 400
+    return SlowStore { store: s, thread: serving, go: rest, stop: end }
+}
+
+fn done(s: own SlowStore) {
+    var end = s
+    end.stop.send(true)
+    end.thread.join()
+    closed(end.store)
+}
+
+struct Heard {
+    console: List<String> = List<String>()
+    chat: List<String> = List<String>()
+    bar: List<String> = List<String>()
+}
+
+fn hear(up: mut Updater, h: mut Heard) {
+    let words = Language.empty()
+    while let ev = up.next_event() {
+        match ev {
+            UpdateEvent.Log(_, text) => h.console.push(text),
+            UpdateEvent.PluginBar(text, who) => {
+                check(who == PLAYER, "told {who} above the hotbar")
+                h.bar.push(text)
+            },
+            UpdateEvent.PluginLines { lines, client: _, logged: _ } => {
+                for l in lines {
+                    h.console.push(l.plain.copy())
+                    h.chat.push(l.chat.get_string(words))
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Everything told until what the player who reads `theirs` asked for is done. The store sends the
+// rest of the bundle once the console has said `then`.
+fn ran(up: mut Updater, s: mut SlowStore, theirs: Locale, msg: own UpdateMsg, then: String) -> Heard {
+    up.send(UpdateMsg.ReplyTo(PLAYER, theirs))
+    up.send(msg)
+    var h = Heard {}
+    var sent = false
+    for _ in 0..6000 {
+        let busy = up.busy()
+        hear(mut up, mut h)
+        if not busy {
+            check(sent, "it ended without `{then}`: {h.console}")
+            return h
+        }
+        if not sent and h.console.contains(then.copy()) {
+            s.go.send(true)
+            sent = true
+        }
+        unsafe { sleep(10000000) }
+    }
+    panic("it didn't end: {h.console}")
+}
+
+// The size of the bundle the store has.
+fn bundle_size(s: SlowStore) -> u64 {
+    return u64.wrap(s.store.releases[s.store.releases.len() - 1].size)
+}
+
+// What `text` begins with, up to its first digit: the words of a line whose numbers aren't known.
+fn opening(text: String) -> String {
+    let b = text.to_bytes()
+    for i in 0..b.len() {
+        if b[i] >= b'0' and b[i] <= b'9' { return text[..i].copy() }
+    }
+    return text.copy()
+}
+
+fn sizes() {
+    check(download_size(Locale.En, 40685262) == "40.7 MB" and download_size(Locale.Nb, 40685262) == "40,7 MB", "megabytes")
+    check(download_size(Locale.En, 999499) == "999 kB" and download_size(Locale.En, 999500) == "1.0 MB" and download_size(Locale.En, 1000000) == "1.0 MB" and download_size(Locale.En, 0) == "0 kB", "kilobytes")
+    check(store_download_progress(Locale.En, 12300000, 40685262, 410000) == "Downloaded 12.3 MB of 40.7 MB (30%), 410 kB/s", "progress")
+    check(cmd_restart_already(Locale.En, none) == "A restart is already in progress", "nothing holds it")
+    check(cmd_restart_already(Locale.En, some(RestartWait.Plugins(String("Nowhere 1.2.0")))) == "A restart is already in progress. The restart waits until the plugin change is done: Nowhere 1.2.0", "a plugin holds it")
+    check(cmd_restart_already(Locale.En, some(RestartWait.Calcite)) == "A restart is already in progress. The restart waits until the Calcite update is done", "an update holds it")
+}
+
+// Each language in the console, with a player who reads another one, over a store that sends nothing
+// for a while.
+fn told() {
+    let all = Locale.all()
+    for n in 0..all.len() {
+        let loc = all[n]
+        let theirs = all[(n + 1) % all.len()]
+        var s = slow_store()
+        s.store.setup.locale = loc
+        var up = Updater.start_with(s.store.setup.copy())
+        let size = bundle_size(s)
+        let half = store_download_progress(loc, size / 2, size, 0)
+        let start = unsafe { Instant.now() }
+        let h = ran(mut up, mut s, theirs, UpdateMsg.Plugins(PluginAsk.Install(String("slow")), List<HostPlugin>(), theirs), half)
+        let seconds = usize.wrap(unsafe { Instant.now() }.nanos_since(start) / 1000000000)
+        up.stop()
+        check(h.console[0] == store_downloading(loc, String("Slow 1.0.0"), size) and h.chat[0] == store_downloading(theirs, String("Slow 1.0.0"), size), "{loc.code()}, first: {h.console[0]} / {h.chat[0]}")
+        check(h.console.contains(store_downloaded(loc)) and h.chat.contains(store_downloaded(theirs)), "{loc.code()}, once it's here: {h.console}")
+        check(h.bar.len() >= 1 and h.bar.len() <= seconds, "{h.bar.len()} lines above the hotbar in {seconds} seconds")
+        let opens = opening(store_download_progress(theirs, size / 2, size, 0))
+        for b in h.bar { check(b.starts_with(opens.copy()), "{theirs.code()}, above the hotbar: {b}") }
+        for c in h.chat { check(not c.contains("/s"), "progress in chat: {c}") }
+        done(s)
+        println("ok told {loc.code()}")
+    }
+}
+
+// `/update --plugins` from a player tells them how far it is in their language too.
+fn updated() {
+    var s = slow_store(old: true)
+    var up = Updater.start_with(s.store.setup.copy())
+    let size = bundle_size(s)
+    let half = store_download_progress(Locale.En, size / 2, size, 0)
+    let h = ran(mut up, mut s, Locale.Nb, UpdateMsg.ApplyUpdate { tag: String(), include_plugins: true, force: false }, half)
+    up.stop()
+    check(h.chat.contains(store_downloading(Locale.Nb, String("Slow 1.0.0"), size)), "first: {h.chat}")
+    let opens = opening(store_download_progress(Locale.Nb, size / 2, size, 0))
+    check(not h.bar.is_empty() and h.bar.all(|b| b.starts_with(opens.copy())), "above the hotbar: {h.bar}")
+    check(u64(read("{s.store.setup.plugins_dir}/slow.calcite")!.len()) == size, "the new one is in")
+    done(s)
+    println("ok updated")
+}
+
+// A store that stops sending is given up on: after `quiet_ms` in the middle of a bundle, and after
+// `first_ms` before the first of it.
+fn given_up() {
+    let usual = Source.new(String("https://example.org/"))!
+    check(usual.quiet_ms == 30000 and usual.first_ms == 120000, "the usual limits")
+    for half in [true, false] {
+        let s = slow_store(half: half)
+        var source = Source.new(s.store.setup.plugin_source.copy())!
+        if half { source.quiet_ms = 1500 } else { source.first_ms = 1500 }
+        let now = unsafe { Timestamp.now() }.unix_ms / 1000
+        let index = check_directory(s.store.state.copy(), s.store.setup.plugin_directory!, source.copy(), now, 0)!
+        let start = unsafe { Instant.now() }
+        var most: u64 = 0
+        match stage_release(source, index, s.store.releases[0].copy(), "{s.store.state}/slow.part", |at| {
+            most = at
+            true
+        }) {
+            err(e) => check(e.describe().contains("timed out"), "why: {e.describe()}"),
+            ok(_) => panic("a bundle that never came whole"),
+        }
+        let took = unsafe { Instant.now() }.nanos_since(start) / 1000000
+        check(took >= 1400 and took < 25000, "given up on after {took} ms")
+        check(most == (if half { bundle_size(s) / 2 } else { 0u64 }), "{most} bytes had come")
+        done(s)
+    }
+    println("ok given_up")
+}
+
+fn restart_waiting() {
+    var s = slow_store()
+    let net = Net.new()!
+    var server = new_network(net)
+    var now: u64 = 0
+    make_dir_all("{s.store.state}/logs")!
+    var log = unsafe { Log.open("{s.store.state}/logs", Timestamp.now()) }
+    var up = Updater.start_with(s.store.setup.copy())
+    check(up.restart_wait() == none, "nothing under way")
+    up.send(UpdateMsg.Plugins(PluginAsk.Install(String("slow")), List<HostPlugin>(), Locale.En))
+    var h = Heard {}
+    while h.console.is_empty() {
+        hear(mut up, mut h)
+        unsafe { sleep(5000000) }
+    }
+    run_console(mut server, mut now, "restart")
+    _ = server.take_logs()
+    let names = RestartWait.Plugins(String("Slow 1.0.0"))
+    for _ in 0..3 {
+        hear(mut up, mut h)
+        check(server.restart_due() and not up.begin_restart(), "a restart began in the middle of an install")
+        check(up.restart_wait() == some(names.copy()), "what it waits for")
+        tell_restart_waits(up.restart_wait(), mut log, mut server)
+    }
+    run_console(mut server, mut now, "restart")
+    var again = false
+    for l in server.take_logs() { again = again or l.message.contains(cmd_restart_already(Locale.En, some(names.copy()))) }
+    check(again, "another restart doesn't say what the first waits for")
+    s.go.send(true)
+    while up.busy() {
+        hear(mut up, mut h)
+        unsafe { sleep(5000000) }
+    }
+    check(up.restart_wait() == none and up.begin_restart(), "the restart doesn't begin once the plugin is in")
+    check(server.take_restart() != none, "the restart is still asked for")
+    run_console(mut server, mut now, "restart")
+    server.set_restarting(true)
+    run_console(mut server, mut now, "restart")
+    var plain = List<String>()
+    for l in server.take_logs() { if l.message.contains(cmd_restart_already_in_progress(Locale.En)) { plain.push(l.message.copy()) } }
+    check(plain.len() == 1 and not plain[0].contains("waits"), "a restart that waits for nothing: {plain}")
+    log.close()
+    let logged = read_text("{s.store.state}/logs/latest.log")! ?? String()
+    check(logged.split(restart_waits(Locale.En, names)).len() == 2, "said once: {logged}")
+    up.stop()
+    net.free()
+    done(s)
+    println("ok restart_waiting")
+}
+
+// Two installs asked for before a stop, from a store that sends nothing more.
+fn stops() {
+    let s = slow_store()
+    var up = Updater.start_with(s.store.setup.copy())
+    for _ in 0..2 { up.send(UpdateMsg.Plugins(PluginAsk.Install(String("slow")), List<HostPlugin>(), Locale.En)) }
+    var h = Heard {}
+    while h.console.is_empty() {
+        hear(mut up, mut h)
+        unsafe { sleep(5000000) }
+    }
+    let start = unsafe { Instant.now() }
+    up.stop()
+    let took = unsafe { Instant.now() }.nanos_since(start) / 1000000
+    check(took < 15000, "the stop took {took} ms")
+    check(not is_file("{s.store.setup.plugins_dir}/slow.calcite"), "nothing went in")
+    done(s)
+    println("ok stops")
+}
+
+pub fn main() {
+    sizes()
+    told()
+    updated()
+    given_up()
+    restart_waiting()
+    stops()
+    println("ok")
+}

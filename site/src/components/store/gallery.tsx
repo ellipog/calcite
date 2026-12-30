@@ -42,7 +42,7 @@ function Viewer({ project, start, onClose }: { project: Project; start: number; 
 	return createPortal(
 		<dialog
 			ref={ref}
-			className="viewer"
+			className="viewer light"
 			aria-label={fill(d.gallery.label, { name: project.name })}
 			onClose={(e) => shut(e.currentTarget, () => onClose(i))}
 			onKeyDown={(e) => {
