@@ -440,6 +440,26 @@ läser varje fil i världen i `<folder>`, mappen som innehåller `level.dat`, oc
 
 Den ändrar ingenting och låser inte världen. Kör den med servern stoppad: en fil som servern skriver just då kan se ut att saknas. Tillfälliga filer som ett sparande lämnat kvar (`*.tmp`) räknas men är inga problem.
 
+### Reparera världens regionfiler {#repairing-the-worlds-region-files}
+
+```
+calcite --repair-world <folder>
+```
+
+reparerar region-, entitets- och POI-filerna i världen i `<folder>`, mappen som innehåller `level.dat` eller `level.dat_old`. Kör det med servern stoppad, som användaren som kör servern: ändrade filer tillhör den som kör kommandot.
+
+**Vad det gör.** Det tar världens `session.lock` medan det kör och stannar om en annan server håller den. Det avvisar en mapp utan `level.dat` eller `level.dat_old`, och en värld som ett lagringsplugin håller, och säger vilket plugin. Det hoppar över `datapacks/`, `storage/`, `dimensions/<namespace>/<name>/storage/anvil/` (där en lagringskonvertering behåller de gamla filerna), sin egen mapp `repair-backups/`, som `--check-world` också hoppar över, samt länkade filer och mappar, och skriver en rad för varje länk det hoppar över. Behållna chunks behåller sin sparade tid och skrivs på nytt från första sektorn efter huvudet, vilket kompakterar delade sektorer och oanvänt utrymme. En chunk vars byte ligger i sin `c.X.Z.mcc`-fil behåller den filen och dess stubbe skrivs på nytt; en `c.X.Z.mcc`-fil i regionen som ingen behållen chunk använder tas bort.
+
+**Vad det slänger.** Det slänger en chunk vars huvudpost pekar in i huvudet, förbi filen eller på inga sektorer, vars ström är avkortad eller inte packas upp, vars komprimering är okänd eller som inte läses som NBT av sin typ. En chunk som säger sig höra någon annanstans slängs bara när chunken den påstår sig vara också finns i filen med samma data; om data skiljer sig behålls den med en varning.
+
+**Vad det behåller.** En läsbar chunk med fel eller saknad sparad position behålls med en varning. En chunk över 32 MiB behålls med en varning.
+
+**Var säkerhetskopian finns.** Före en omskrivning som slänger en chunk eller tar bort en extern fil kopieras den ursprungliga regionfilen och varje borttagen `.mcc`-fil, synkas och sparas i en daterad mapp under `repair-backups/`, och kommandot skriver ut mappens sökväg. Ändrade regionfiler ersätts i ett steg och behåller sitt filläge.
+
+**Så här lägger du tillbaka en säkerhetskopia.** Stoppa servern. Kopiera regionfilen från `<folder>/repair-backups/<date>/` tillbaka till dess gamla sökväg i `<folder>` (till exempel `dimensions/minecraft/overworld/region/r.0.0.mca`), och kopiera tillbaka eventuella `.mcc`-filer från samma mapp. Att lägga tillbaka en regionfil ångrar också allt som byggts i den regionen sedan reparationen. Starta servern igen.
+
+Kommandot skriver en rad för varje slängd eller med varning behållen chunk, borttagen fil, överhoppad länk, säkerhetskopieringsmapp, reparerad eller kompakterad fil och fel, och sedan en sammanfattning som räknar reparerade och kompakterade filer var för sig. Det avslutas med status 1 om en fil inte kunde läsas, listas eller skrivas, inte heter `r.X.Z.mca`, mappen inte är en värld eller är låst, eller ett lagringsplugin håller världen, annars 0.
+
 ## Starta igen efter en krasch {#starting-again-after-a-crash}
 
 Vanilla avslutas när den kraschar, och det som startade den måste starta den igen. Calcite startar sig själv igen. Med `crash-guard=true`, standard på Linux och macOS, är processen du startar en supervisor: den kör servern som en egen process och startar den igen efter en krasch. Den behåller sitt process-id hela tiden, så PID 1 i en container, en systemd-tjänst eller en terminal fortsätter att vänta på den, och den är [hållaren](#the-holder) för hot restart.
