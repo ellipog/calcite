@@ -16,6 +16,7 @@ import { StoreBar } from '@/components/store/header';
 import { ProjectPage } from '@/components/store/project';
 import { Rich } from '@/components/store/rich';
 import { Shop } from '@/components/store/shop';
+import { ReleaseHeading, TranslationBar } from '@/components/store/translated';
 import { getClientDict } from '@/lib/i18n/client';
 import { LOCALES, localePath, type Locale } from '@/lib/i18n/config';
 import { getForumDict } from '@/lib/i18n/forum';
@@ -24,6 +25,7 @@ import { catalogueOf, ymd, type Project } from '@/lib/store/catalogue';
 import { creatorsOf, publisherOf } from '@/lib/store/creators';
 import { AS_OF, NEWEST, SHELVES } from '@/lib/store/fixtures/listings';
 import type { ForumMode } from '@/lib/store/forum-mode';
+import type { State } from '@/lib/store/translation';
 
 // What a crawler reads: the page's text with its tags taken out and nothing put in their place.
 // "99" beside "4 days ago" was read as "994 days ago" (CAL-3428).
@@ -46,6 +48,30 @@ const render = (locale: Locale, content: ReactNode, asOf = ymd(AS_OF), forumMode
 };
 
 const plain = (html: string) => html.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+
+test('the store marks a partial translation and offers the missing language by the notes', () => {
+	const ready = { is: 'ready' } as const;
+	const ask = { is: 'ask' } as const;
+	const sources: Locale[] = ['en', 'zh'];
+	const t = getStoreDict('nb').translation;
+	const bar = (states: (State | undefined)[], working = false) =>
+		plain(render('nb', <TranslationBar sources={sources} states={states} working={working} />));
+	assert.equal(bar([ready, ask]), [t.partial, t.rest, t.original].join(' '));
+	assert.equal(bar([ready, undefined]), [t.partial, t.original].join(' '), 'the browser cannot translate the other language');
+	assert.equal(bar([ready, ready], true), [t.translating, t.original].join(' '));
+	assert.equal(bar([ready, ready]), [t.done, t.original].join(' '));
+	assert.equal(bar([undefined, undefined]), '');
+	assert.equal(bar([ready, { ...ask, failed: true }]), [t.failed, t.rest, t.original].join(' '));
+
+	const heading = (states: (State | undefined)[]) =>
+		plain(render('nb', <ReleaseHeading notes={['zh']} progress={{ sources, states, working: false }} />));
+	assert.ok(heading([ask, ask]).includes(t.notes));
+	assert.ok(heading([ready, ask]).includes(t.notes));
+	assert.ok(heading([{ is: 'loading', done: 0.5 }, ask]).includes(t.notes), 'progress for the description belongs at the top');
+	assert.ok(heading([ready, { is: 'loading', done: 0.5 }]).includes('50'));
+	assert.ok(heading([ready, { ...ask, failed: true }]).includes(t.failed));
+	for (const state of [undefined, ready]) assert.equal(heading([ask, state]), getStoreDict('nb').page.releases);
+});
 
 /** Every place where two texts touch once the tags between them are gone. A single tag for code,
  *  emphasis, a link or the words only screen readers get can stand in the middle of a sentence. */

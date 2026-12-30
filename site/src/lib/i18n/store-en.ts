@@ -63,7 +63,7 @@ export interface StoreDict {
 	};
 	card: { downloads: string; updated: string; save: string; saved: string; unsave: string; saveNamed: string; more: string; less: string };
 	/** The line where the reader's browser translates the creators' texts. */
-	translation: { start: string; rest: string; loading: string; translating: string; done: string; original: string; again: string; failed: string };
+	translation: { start: string; rest: string; notes: string; loading: string; translating: string; partial: string; done: string; original: string; again: string; failed: string };
 	clients: { vanilla: string };
 	port: { tag: string; unofficial: string; confirmed: string };
 	/** A creator's description when their profile has no bio. */
@@ -481,7 +481,7 @@ export const STORE_EN: StoreDict = {
 		browseAll: 'Browse all',
 	},
 	card: { downloads: 'Downloads', updated: 'Updated {when}', save: 'Save', saved: 'Saved', unsave: 'Remove from saved', saveNamed: 'Save {name}', more: '+{n} more', less: 'Less' },
-	translation: { start: 'Translate to English', rest: 'Translate the rest', loading: 'Getting the language ready: {n}', translating: 'Translating…', done: 'Translated by your browser', original: 'Show original', again: 'Show translation', failed: 'The texts couldn’t be translated.' },
+	translation: { start: 'Translate to English', rest: 'Translate the rest', notes: 'Translate release notes', loading: 'Getting the language ready: {n}', translating: 'Translating…', partial: 'Partly translated by your browser', done: 'Translated by your browser', original: 'Show original', again: 'Show translation', failed: 'The texts couldn’t be translated.' },
 	clients: { vanilla: 'Vanilla client' },
 	port: { tag: 'Mod port', unofficial: 'Unofficial', confirmed: 'Confirmed official' },
 	byline: 'Plugins and mod ports by {name}.',
