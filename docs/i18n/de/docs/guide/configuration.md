@@ -300,6 +300,7 @@ Ein Plugin, das aus einem Java-Plugin für Paper entstanden ist, hat `follows = 
 | Der Slot der Schnellzugriffsleiste, den ein Spieler nach Tod und Respawn hält | Der erste | Der zuvor gehaltene |
 | Der Weg eines Spielers seit seinem letzten Schrittgeräusch, nach Tod und Respawn | Zählt ab null | Zählt weiter |
 | Was der Client eines Spielers nach einem Respawn oder Weltwechsel mit dem Inventar erhält | Keine Attribute | Auch die Attribute des Spielers |
+| Was ein Spieler beim Tod durch `keepInventory` behält, für Fortschritte über Gegenstände im Inventar | Gilt nach dem Respawn als neu | Gilt nicht als neu |
 | Selektoren, Punktestände und Daten in einem Buch, wenn es geöffnet oder auf ein Lesepult gelegt wird | Sie werden eingesetzt, und das Buch wird als fertig markiert | Das Buch bleibt, wie es ist |
 | Was `/time` und Schlafen in einer Welt ändern, der ein Plugin eine eigene Zeit gegeben hat | Die Zeit dieser Welt und die, die sich alle anderen Welten teilen | Nur die Zeit dieser Welt |
 | Auf einem Spieler reiten | Das kann nichts | Ein Plugin kann einen Spieler oder eine Entität darauf setzen |

@@ -300,6 +300,7 @@ Un plugin hecho a partir de un plugin de Java para Paper tiene `follows = "paper
 | La ranura de la barra rápida que tiene seleccionada un jugador al morir y reaparecer | La primera | La que tenía |
 | La distancia recorrida desde el último sonido de paso de un jugador, tras morir y reaparecer | Se cuenta desde cero | Se sigue contando |
 | Lo que recibe el cliente de un jugador con el inventario al reaparecer o cambiar de mundo | Sin atributos | También los atributos del jugador |
+| Lo que un jugador conserva al morir con `keepInventory`, para los progresos sobre objetos del inventario | Cuenta como nuevo al reaparecer | No cuenta como nuevo |
 | Selectores, puntuaciones y datos de un libro al abrirlo o ponerlo en un atril | Se sustituyen por sus valores y el libro queda marcado como resuelto | El libro se queda como está |
 | Lo que cambian `/time` y dormir en un mundo al que un plugin dio su propia hora | La hora de ese mundo y la que comparten todos los demás | Solo la hora de ese mundo |
 | Montar sobre un jugador | Nada puede | Un plugin puede hacer que lo haga un jugador o una entidad |

@@ -300,6 +300,7 @@ Um plugin feito a partir de um plugin Java para Paper tem `follows = "paper"` no
 | O espaço da barra de atalhos selecionado depois que um jogador morre e renasce | O primeiro | O que estava selecionado |
 | A distância percorrida desde o último som de passo de um jogador, depois que ele morre e renasce | Contada do zero | Continua sendo contada |
 | O que o cliente de um jogador recebe com o inventário ao renascer ou mudar de mundo | Sem atributos | Também os atributos do jogador |
+| O que um jogador mantém ao morrer com `keepInventory`, para os progressos sobre itens no inventário | Conta como novo ao renascer | Não conta como novo |
 | Seletores, pontuações e dados de um livro ao abri-lo ou colocá-lo em um atril | São substituídos pelos seus valores e o livro é marcado como resolvido | O livro fica como está |
 | O que `/time` e dormir mudam em um mundo ao qual um plugin deu um horário próprio | O horário desse mundo e o que todos os outros compartilham | Só o horário desse mundo |
 | Montar em um jogador | Nada pode | Um plugin pode fazer um jogador ou uma entidade montar |

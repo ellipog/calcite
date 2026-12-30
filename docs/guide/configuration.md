@@ -300,6 +300,7 @@ A plugin made from a Java plugin for Paper has `follows = "paper"` in its `plugi
 | The hotbar slot a player holds after they die and respawn | The first | The one they held |
 | The way a player has gone since their last footstep, after they die and respawn | Counted from zero | Counted on |
 | What a player's client gets with the inventory after a respawn or a change of world | No attributes | The player's attributes too |
+| What a player kept as they died, with `keepInventory`, for advancements about items in the inventory | Counts as new after the respawn | Doesn't count as new |
 | Selectors, scores and data in a book, as it's opened or put on a lectern | They're filled in and the book is marked as done | The book stays as it is |
 | What `/time` and sleep change in a world that a plugin gave a time of its own | That world's time and the one all other worlds share | That world's time alone |
 | Riding a player | Nothing can | A plugin can have a player or an entity do it |
