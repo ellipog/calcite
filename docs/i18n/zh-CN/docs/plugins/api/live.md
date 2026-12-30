@@ -3403,3 +3403,26 @@ int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, 
 | `expected` | `i32` | 要匹配的分数值。锁定状态、标签和数字格式不参与比较。 |
 
 是则返回 1，否则返回 0。
+
+## live_equipment_apply
+
+一次为生物或盔甲架更换装备。世界、UUID、类型及所有涉及的槽位必须仍然匹配。槽位已变化、保护规则拒绝，或某个区域正在处理该实体时返回 `conflict`。实体已不存在或不是所指的实体时返回 `stale_handle`，区块未完全加载时返回 `not_found`，目标是玩家或非生物实体，或物品不适合该槽位时返回 `bad_argument`。返回值表示是否做了改动。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 实体，不能是玩家的实体。 |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | 实体类型。 |
+| `changes` | `bytes` | 包含 1 到 8 个复合标签的 NBT 列表，发送时和读入内存后都不超过 1 MiB，嵌套不超过 64 层，超出时返回 `budget_exceeded`。每个标签都有不重复的 `slot`（整数形式的 `LiveSlot`）以及保存的物品堆 `before` 和 `after`。空槽用空复合标签表示。 |
+| `quiet` | `bool` | 不播放此次更换装备的声音。 |
+
+是则返回 1，否则返回 0。

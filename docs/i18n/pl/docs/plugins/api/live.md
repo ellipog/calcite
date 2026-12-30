@@ -3403,3 +3403,26 @@ int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, 
 | `expected` | `i32` | Wartość wyniku do sprawdzenia. Porównanie pomija blokadę, etykietę i format liczb. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_equipment_apply
+
+Zmienia wyposażenie moba lub stojaka na zbroję w jednym kroku. Świat, UUID, typ i wszystkie wskazane miejsca muszą się nadal zgadzać. Zmiana zawartości miejsca daje `conflict`, podobnie jak odmowa reguły ochrony lub region, który właśnie używa bytu. Daje `stale_handle`, gdy bytu już nie ma lub nie jest to wskazany byt, `not_found` w chunku, który nie jest w pełni wczytany, oraz `bad_argument` dla gracza, bytu nieożywionego lub przedmiotu, który nie pasuje do miejsca. Zwraca informację, czy coś się zmieniło.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Byt inny niż gracz. |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Identyfikator UUID. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Typ bytu. |
+| `changes` | `bytes` | Lista NBT złożona z 1 do 8 znaczników złożonych, łącznie do 1 MiB zarówno po wysłaniu, jak i w pamięci, zagnieżdżona najwyżej na 64 poziomy. Przekroczenie daje `budget_exceeded`. Każdy zawiera unikalne pole `slot` (`LiveSlot` jako liczbę całkowitą) i zapisane stosy `before` oraz `after`. Pusty znacznik złożony oznacza puste miejsce. |
+| `quiet` | `bool` | Pomija dźwięki tej zmiany. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.

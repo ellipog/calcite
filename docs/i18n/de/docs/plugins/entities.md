@@ -392,6 +392,27 @@ Verwende endliche, nicht negative Werte. `set_drop_chance(slot)` stellt den Stan
 
 Beide Aufrufe lesen die Kreatur erneut aus. Haben sich Gegenstand, Anzahl oder Komponenten in einem bearbeiteten Platz geändert, schlägt die gesamte Änderung mit `STATUS_CONFLICT` fehl. In einer Region kann sich die Ausrüstung zwischen dieser Prüfung und der eingereihten Zusammenführung noch ändern.
 
+`EquipmentEdit.live(ctx, entity)` erfasst Welt, UUID, Typ und gespeicherte Ausrüstung eines Lebewesens außer Spielern. Hier erhält eine Wache in einem Schritt einen Helm und ein Schwert.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Mit `set` bearbeitest du einen beliebigen der acht Plätze. Übergib `none`, um ihn zu leeren. `replace_armor` übernimmt ein `ArmorContents` und ersetzt den Inhalt der vier Plätze von den Füßen bis zum Kopf. `clear_armor()` leert diese vier, `clear()` alle acht.
+
+`apply` (`live_equipment_apply`) prüft, ob Welt, UUID und Typ noch übereinstimmen. Es vergleicht die gespeicherten Gegenstände nur auf den bearbeiteten Plätzen. Ein Konflikt oder ein nicht unterstützter Stapel führt zu einem Fehler. Entweder werden alle Änderungen sofort übernommen oder die gesamte Ausrüstung bleibt unverändert. Du erhältst `true`, wenn sich etwas geändert hat, und `false`, wenn schon alles übereinstimmte.
+
+`quiet` ist standardmäßig `false`. Mit `true` unterdrückst du nur die Geräusche, die beim Anlegen durch diese Änderung entstehen würden. Welche Gegenstände auf die einzelnen Plätze passen, bestimmen die üblichen Befehlsregeln. Die Kreatur benutzt den Gegenstand möglicherweise nicht. Die Chance, dass sie ihn fallen lässt, bleibt gleich.
+
 ## Rüstungsständer {#armor-stands}
 
 `ArmorStand.read(ctx, stand)` liefert die sechs Drehungen einschließlich der von null abweichenden Standardwerte für Arme und Beine sowie die Merkmale `small`, `arms`, `base_plate`, `visible` und `marker`. Verwende einen `RegionCtx` oder einen `ServerCtx` mit `whole_world`. Änderungen erfordern `world_write`.

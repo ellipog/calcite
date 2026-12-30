@@ -3403,3 +3403,26 @@ int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, 
 | `expected` | `i32` | Der abzugleichende Punktestand. Sperre, Beschriftung und Zahlenformat bleiben beim Vergleich außer Betracht. |
 
 Gibt 1 für ja und 0 für nein zurück.
+
+## live_equipment_apply
+
+Ändert die Ausrüstung einer Kreatur oder eines Rüstungsständers in einem Schritt. Welt, UUID, Typ und alle betroffenen Plätze müssen noch übereinstimmen. Hat sich ein Platz geändert, ergibt das `conflict`, ebenso wenn eine Schutzregel ablehnt oder eine Region die Entität gerade bearbeitet. Ergibt `stale_handle`, wenn die Entität weg ist oder nicht die angegebene ist, `not_found` in einem nicht vollständig geladenen Chunk und `bad_argument` bei einem Spieler, einer nicht lebenden Entität oder einem Gegenstand, der nicht auf den Platz passt. Gibt an, ob sich etwas geändert hat.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, keine Spielerentität. |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Die UUID. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Der Entitätstyp. |
+| `changes` | `bytes` | Eine NBT-Liste mit 1 bis 8 Verbundtags, insgesamt höchstens 1 MiB, sowohl gesendet als auch im Speicher, und höchstens 64 Ebenen tief verschachtelt. Mehr ergibt `budget_exceeded`. Jeder Eintrag enthält einen eigenen `slot` (`LiveSlot` als Ganzzahl) und die gespeicherten Stapel `before` und `after`. Ein leerer Verbundtag steht für einen leeren Platz. |
+| `quiet` | `bool` | Unterdrückt die Geräusche dieser Änderung. |
+
+Gibt 1 für ja und 0 für nein zurück.

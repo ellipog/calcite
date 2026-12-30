@@ -3403,3 +3403,26 @@ int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, 
 | `expected` | `i32` | The score to match. The lock, label and number format are not compared. |
 
 Returns 1 for yes and 0 for no.
+
+## live_equipment_apply
+
+Equip a mob or armor stand in one step. The world, UUID, type and all touched slots must still match. A changed slot gives `conflict`, and so does a guard that refuses or a region that is using the entity. Gives `stale_handle` if the entity is gone or isn't the one named, `not_found` in a chunk that isn't fully loaded, and `bad_argument` for a player, an entity that isn't living or an item the slot doesn't take. Returns whether anything changed.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | The entity, not a player's. |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The UUID. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | The entity type. |
+| `changes` | `bytes` | An NBT list of 1 to 8 compounds, up to 1 MiB as sent and also in memory, and nested at most 64 levels deep. More than that gives `budget_exceeded`. Each has a distinct `slot` (`LiveSlot` as an int) and the saved stacks `before` and `after`, with an empty compound for an empty slot. |
+| `quiet` | `bool` | Skip the sounds of this change. |
+
+Returns 1 for yes and 0 for no.

@@ -392,6 +392,27 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
 
 どちらの呼び出しもモブの状態を読み直します。編集対象のスロットでアイテムの種類、個数、コンポーネントのいずれかが変わっていれば、編集全体が `STATUS_CONFLICT` で失敗します。リージョンでは、この確認からキュー内のマージが実行されるまでに装備が変わることがあります。
 
+`EquipmentEdit.live(ctx, entity)` は、プレイヤー以外の生物のワールド、UUID、種類、保存済みの装備を記録します。この例では、衛兵にヘルメットと剣を一度に装備させます。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+`set` で 8 つのスロットのどれでも編集できます。空にするには `none` を渡します。`replace_armor` は `ArmorContents` を受け取り、足から頭までの 4 スロットを入れ替えます。`clear_armor()` はその 4 つを、`clear()` は 8 つすべてを空にします。
+
+`apply`（`live_equipment_apply`）はワールド、UUID、種類が変わっていないことを確認します。保存済みのアイテムは編集対象のスロットだけ照合します。競合や未対応のスタックがあるとエラーになります。変更はすべて即座にまとめて反映されるか、まったく反映されません。変更があれば `true`、すでに指定どおりなら `false` を返します。
+
+`quiet` の既定値は `false` です。`true` を渡すと、この編集で新たに発生する装備音だけを抑えます。各スロットに入るアイテムは通常のコマンドと同じ規則で決まります。モブがそのアイテムを使うとは限りません。ドロップ率は変わりません。
+
 ## 防具立て {#armor-stands}
 
 `ArmorStand.read(ctx, stand)` は、腕と脚のゼロ以外の既定値を含む6か所の回転と、`small`、`arms`、`base_plate`、`visible`、`marker` の各フラグを返します。`RegionCtx` または `whole_world` を持つ `ServerCtx` を使います。変更には `world_write` が必要です。

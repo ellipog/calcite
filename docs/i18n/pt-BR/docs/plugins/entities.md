@@ -392,6 +392,27 @@ Use valores finitos e não negativos. `set_drop_chance(slot)` restaura o padrão
 
 As duas chamadas leem novamente os dados da criatura. Se o item, a quantidade ou os componentes de algum espaço editado tiverem mudado, toda a edição falha com `STATUS_CONFLICT`. Em uma região, o equipamento ainda pode mudar entre essa verificação e a execução da mesclagem na fila.
 
+`EquipmentEdit.live(ctx, entity)` registra o mundo, o UUID, o tipo e o equipamento salvo de uma entidade viva que não seja jogador. Este exemplo equipa um guarda com capacete e espada de uma só vez.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Use `set` para editar qualquer um dos oito espaços. Passe `none` para esvaziá-lo. `replace_armor` recebe um `ArmorContents` e substitui os quatro espaços dos pés à cabeça. `clear_armor()` esvazia esses quatro e `clear()` esvazia os oito.
+
+`apply` (`live_equipment_apply`) confere se o mundo, o UUID e o tipo continuam iguais. Só compara os itens salvos nos espaços que você editou. Um conflito ou uma pilha incompatível gera um erro. Todas as mudanças entram em vigor juntas e de imediato ou nenhuma delas é aplicada. Retorna `true` se algo mudou e `false` se tudo já estava como solicitado.
+
+Por padrão, `quiet` vale `false`. Passar `true` silencia apenas os sons de equipar itens que essa edição geraria. As regras normais dos comandos determinam o que cabe em cada espaço. A criatura pode não usar o item. As chances de ela soltá-lo permanecem iguais.
+
 ## Suportes de armaduras {#armor-stands}
 
 `ArmorStand.read(ctx, stand)` retorna as seis rotações, incluindo os valores padrão diferentes de zero dos braços e das pernas, e os indicadores `small`, `arms`, `base_plate`, `visible` e `marker`. Use um `RegionCtx` ou um `ServerCtx` com `whole_world`. As alterações exigem `world_write`.

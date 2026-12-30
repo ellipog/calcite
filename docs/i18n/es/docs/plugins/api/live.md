@@ -3403,3 +3403,26 @@ int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, 
 | `expected` | `i32` | El valor que debe coincidir. El bloqueo, la etiqueta y el formato numérico quedan fuera de la comparación. |
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## live_equipment_apply
+
+Cambia de una vez el equipo de una criatura o un soporte para armaduras. El mundo, el UUID, el tipo y todas las ranuras afectadas deben seguir coincidiendo. Si alguna ranura ha cambiado, da `conflict`, igual que si una regla de protección lo rechaza o una región está usando la entidad. Da `stale_handle` si la entidad ya no está o no es la indicada, `not_found` en un chunk que no está cargado del todo y `bad_argument` para un jugador, una entidad que no es un ser vivo o un objeto que la ranura no admite. Devuelve si hubo cambios.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad, que no puede ser la de un jugador. |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | El tipo de entidad. |
+| `changes` | `bytes` | Lista NBT de 1 a 8 compuestos, de hasta 1 MiB tanto al enviarla como en memoria, y con 64 niveles de anidamiento como máximo. Si se supera, da `budget_exceeded`. Cada uno tiene un `slot` distinto (`LiveSlot` como entero) y las pilas guardadas `before` y `after`. Un compuesto vacío representa una ranura vacía. |
+| `quiet` | `bool` | Omite los sonidos de este cambio. |
+
+Devuelve 1 si se cumple la condición y 0 si no.

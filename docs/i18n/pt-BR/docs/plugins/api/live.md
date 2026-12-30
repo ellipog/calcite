@@ -3403,3 +3403,26 @@ int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, 
 | `expected` | `i32` | O valor da pontuação a conferir. O bloqueio, o rótulo e o formato numérico ficam fora da comparação. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_equipment_apply
+
+Troca de uma só vez o equipamento de um mob ou de um suporte de armaduras. O mundo, o UUID, o tipo e todos os espaços afetados devem continuar iguais. Se algum espaço mudou, retorna `conflict`, assim como quando uma regra de proteção recusa ou uma região está usando a entidade. Retorna `stale_handle` se a entidade não existe mais ou não é a indicada, `not_found` em um chunk que não está totalmente carregado e `bad_argument` para um jogador, uma entidade que não é viva ou um item que o espaço não aceita. Indica se houve alteração.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade, que não pode ser a de um jogador. |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | O UUID. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | O tipo de entidade. |
+| `changes` | `bytes` | Lista NBT de 1 a 8 compostos, de até 1 MiB tanto no envio quanto na memória, com no máximo 64 níveis de aninhamento. Acima disso, retorna `budget_exceeded`. Cada um tem um `slot` distinto (`LiveSlot` como inteiro) e as pilhas salvas `before` e `after`. Use um composto vazio para um espaço vazio. |
+| `quiet` | `bool` | Omite os sons desta troca. |
+
+Retorna 1 se a condição for verdadeira e 0 caso contrário.

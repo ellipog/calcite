@@ -4600,4 +4600,12 @@ int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, 
     return t->live_score_reset(t->host, ctx, objective_ptr, objective_len, serial, holder_ptr, holder_len, expected);
 }
 
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 570u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_equipment_apply) + sizeof(t->live_equipment_apply) || t->live_equipment_apply == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_equipment_apply(t->host, ctx, entity, world, uuid_ptr, uuid_len, kind, changes_ptr, changes_len, quiet);
+}
+
 #endif

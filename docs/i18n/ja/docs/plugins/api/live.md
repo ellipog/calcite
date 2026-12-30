@@ -3403,3 +3403,26 @@ int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, 
 | `expected` | `i32` | 照合するスコアの値。ロック状態、ラベル、数値形式は比較しません。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## live_equipment_apply
+
+モブや防具立ての装備を一度に変更します。ワールド、UUID、種類、対象の全スロットが一致している必要があります。スロットが変わっている場合、保護ルールが拒否した場合、リージョンがそのエンティティを処理中の場合は `conflict` になります。エンティティがもういないか指定と異なる場合は `stale_handle`、チャンクが完全に読み込まれていない場合は `not_found`、プレイヤーや生物ではないエンティティ、スロットに合わないアイテムの場合は `bad_argument` になります。変更があったかどうかを返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものは指定できません。 |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | エンティティの種類。 |
+| `changes` | `bytes` | 1 個から 8 個の複合タグを含む NBT リスト。送信時もメモリ上でも 1 MiB 以内、入れ子は 64 段までです。超えると `budget_exceeded` になります。各タグは重複しない `slot`（`LiveSlot` の整数値）と、保存形式のスタック `before` と `after` を持ちます。空のスロットには空の複合タグを使います。 |
+| `quiet` | `bool` | この変更の音を鳴らしません。 |
+
+該当する場合は 1、そうでなければ 0 を返します。

@@ -3403,3 +3403,26 @@ int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, 
 | `expected` | `i32` | Poengsummen som må stemme. Lås, etikett og tallformat holdes utenfor sammenligningen. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## live_equipment_apply
+
+Bytter utstyret til en mob eller et rustningsstativ i én operasjon. Verden, UUID, type og alle berørte plasser må fortsatt stemme. En endret plass gir `conflict`, og det gjør også en beskyttelsesregel som avviser det eller en region som holder på med entiteten. Gir `stale_handle` hvis entiteten er borte eller ikke er den som er oppgitt, `not_found` i en chunk som ikke er helt lastet inn, og `bad_argument` for en spiller, en entitet som ikke lever, eller en gjenstand plassen ikke tar. Returnerer om noe ble endret.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, ikke en spillers. |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID-en. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Entitetstypen. |
+| `changes` | `bytes` | En NBT-liste med 1 til 8 sammensatte tagger på til sammen høyst 1 MiB, både som sendt og i minnet, og med høyst 64 nivåer. Mer enn det gir `budget_exceeded`. Hver har sin egen `slot` (`LiveSlot` som heltall) og de lagrede stablene `before` og `after`. Bruk en tom sammensatt tagg for en tom plass. |
+| `quiet` | `bool` | Utelater lydene fra denne endringen. |
+
+Returnerer 1 for ja og 0 for nei.

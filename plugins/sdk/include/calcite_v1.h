@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 164u
-#define CALCITE_V1_ABI_VERSION 0x100a4u
-#define CALCITE_V1_FN_COUNT 570u
+#define CALCITE_V1_ABI_MINOR 165u
+#define CALCITE_V1_ABI_VERSION 0x100a5u
+#define CALCITE_V1_FN_COUNT 571u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2786,6 +2786,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_score)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_score_edit)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
     int32_t (*live_score_reset)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+    int32_t (*live_equipment_apply)(void* host, uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5623,6 +5624,13 @@ CALCITE_V1_IMPORT("live_score_edit") int32_t calcite_v1_live_score_edit(uint64_t
  * score and gives `conflict` for a different value. (ID 569)
  */
 CALCITE_V1_IMPORT("live_score_reset") int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+/* Equip a mob or armor stand in one step. The world, UUID, type and all touched slots must still
+ * match. A changed slot gives `conflict`, and so does a guard that refuses or a region that is
+ * using the entity. Gives `stale_handle` if the entity is gone or isn't the one named, `not_found`
+ * in a chunk that isn't fully loaded, and `bad_argument` for a player, an entity that isn't living
+ * or an item the slot doesn't take. Returns whether anything changed. (ID 570)
+ */
+CALCITE_V1_IMPORT("live_equipment_apply") int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -392,6 +392,27 @@ Bruk endelige, ikke-negative verdier. `set_drop_chance(slot)` gjenoppretter stan
 
 Begge kallene leser skapningens data på nytt. Hvis gjenstanden, antallet eller komponentene har endret seg på en av plassene du redigerer, avvises hele endringen med `STATUS_CONFLICT`. I en region kan utstyret fortsatt endre seg mellom denne kontrollen og sammenslåingen som ligger i kø.
 
+`EquipmentEdit.live(ctx, entity)` registrerer verden, UUID, type og lagret utstyr for en levende entitet som ikke er en spiller. Her får en vakt hjelm og sverd i samme operasjon.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Bruk `set` for å endre en av de åtte plassene. Send inn `none` for å tømme den. `replace_armor` tar en `ArmorContents` og erstatter innholdet på de fire plassene fra føttene til hodet. `clear_armor()` tømmer disse fire og `clear()` tømmer alle åtte.
+
+`apply` (`live_equipment_apply`) sjekker at verden, UUID og type fortsatt stemmer. Bare de lagrede gjenstandene på plassene du har redigert, blir sammenlignet. En konflikt eller en stabel som ikke støttes, gir en feil. Alle endringene utføres straks i én operasjon, ellers blir utstyret stående uendret. Du får `true` hvis noe ble endret og `false` hvis alt allerede stemte.
+
+`quiet` er `false` som standard. Med `true` demper du bare lydene som ville oppstått når utstyret ble tatt på i denne operasjonen. De vanlige kommandoreglene avgjør hva som passer på hver plass. Det er ikke sikkert at skapningen bruker gjenstanden. Sjansen for å slippe den er uendret.
+
 ## Rustningsstativer {#armor-stands}
 
 `ArmorStand.read(ctx, stand)` gir de seks rotasjonene, inkludert standardverdiene som er ulike null for armer og bein, og flaggene `small`, `arms`, `base_plate`, `visible` og `marker`. Bruk en `RegionCtx` eller en `ServerCtx` med `whole_world`. Endringer krever `world_write`.

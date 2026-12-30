@@ -190,6 +190,8 @@ import plugin.loot.{LootFallback, LootParty, loot_answer, loot_bytes, loot_input
 import plugin.loot_additions.{LootAddition}
 import plugin.abi_v1.{PROVIDER_TRADES, PROVIDER_TRADES_OP_OFFERS}
 import plugin.trades.{TRADE_TARGETS, trade_answer, trade_input}
+import plugin.equipment.{equipment_changes}
+import world.entities.{EquipmentEffects}
 import plugin.abi_v1.{FluidSpreadCall, FluidTickAnswer, FluidTickCall, PROVIDER_FLUID_RULES, PROVIDER_FLUID_RULES_OP_SCHEDULED_TICK, PROVIDER_FLUID_RULES_OP_SPREAD}
 import plugin.fluid_rules.{fluid_answer_valid, fluid_handler, fluid_input}
 import world.living.{COMBAT_COOLDOWN, COMBAT_DAMAGE, COMBAT_KNOCKBACK, CombatAsks, CombatCalls, HEARS_BODY_WEAR, HEARS_DAMAGE, HEARS_EFFECT_TICK, HEARS_HEAL, HEARS_LAND, HEARS_MOB_BLOCK_CONTACT, HIT_FULL, HIT_IGNORE, HURT_PUSH, HealOrigin, KNOCK_ATTACK, KNOCK_EXPLOSION, KNOCK_HURT, KNOCK_PROJECTILE, KNOCK_SHIELD, KNOCK_SWEEP, Knock, Reductions, Victim, armor_step, cooldown_rule, draws_protection, forgets_fall, knock_motion, protection_step, resistance_step}
@@ -197099,6 +197101,13 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_equipment_apply(mut self, ctx: CtxToken, entity: AbiHandle, world: AbiHandle, uuid: PluginUuid, kind: AbiHandle, changes: List<u8>, quiet: bool) -> i32 {
+        var n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_equipment_apply(entity, world, uuid, kind, changes, quiet)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_write(mut self, ctx: CtxToken, entity: AbiHandle, nbt: List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_write(entity, nbt)
@@ -201578,6 +201587,69 @@ impl Network {
             LiveFound.Mob(d, id) => Accessor.Entity(d, id),
         })
         return if let ok = data.write_any(mut out) { STATUS_OK } else { STATUS_INTERNAL }
+    }
+
+    fn on_live_equipment_apply(mut self, entity: AbiHandle, world: AbiHandle, uuid: PluginUuid, kind: AbiHandle, changes: List<u8>, quiet: bool) -> i32 {
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        let LiveFound.Mob(d, id) = found else return STATUS_BAD_ARGUMENT
+        if self.live_world(world.raw) != some(d) { return STATUS_STALE_HANDLE }
+        {
+            let held = self.entities[d] else return STATUS_STALE_HANDLE
+            let es = held.value else return STATUS_STALE_HANDLE
+            if not es.list.equipment_here(id) { return STATUS_CONFLICT }
+            let (x, _, z) = es.list.live_place(id) else return STATUS_STALE_HANDLE
+            if not self.levels[d].full(ChunkPos.containing(x, z)) { return STATUS_NOT_FOUND }
+        }
+        if self.block_facts(d) == none or not self.items_ready() { return STATUS_UNSUPPORTED }
+        let (seen, _) = self.live_seen(d, id) else return STATUS_STALE_HANDLE
+        if seen.uuid_most != uuid.most or seen.uuid_least != uuid.least or seen.kind != kind.raw { return STATUS_STALE_HANDLE }
+        if seen.flags & 64 == 0 { return STATUS_BAD_ARGUMENT }
+        if self.live_kept(d, id) { return STATUS_CONFLICT }
+
+        let items = self.items.take() else return STATUS_UNSUPPORTED
+        var effects = EquipmentEffects {}
+        let status = self.live_equip_into(d, id, items, changes, mut effects)
+        self.items = some(items)
+        if status != 1 { return status }
+
+        // Deliver only this change's effects, after all slots are visible.
+        // Quiet still uses the ordinary setters, including their random draws.
+        let was = self.levels[d].begin_cause(ChangeCause { kind: CAUSE_PLUGIN, plugin: self.live_name.copy() })
+        // What an armor stand held goes in the change log here, as this plugin's doing.
+        let settled = self.take_entities(d)
+        self.put_entities(d, settled)
+        var played = 0usize
+        for (heard, event) in effects.posted {
+            if not quiet { played = self.play_until(d, effects.sounds, played, heard) }
+            self.send_level_events(d)
+            self.post_shown(d, [event.copy()])
+        }
+        if not quiet { _ = self.play_until(d, effects.sounds, played, effects.sounds.len()) }
+        self.send_level_events(d)
+        self.levels[d].end_cause(was)
+        return 1
+    }
+
+    fn live_equip_into(mut self, d: usize, id: i32, items: ItemCodecs, changes: List<u8>, effects: mut EquipmentEffects) -> i32 {
+        let hard = self.difficulty_in(d) == Difficulty.Hard
+        let rows = match equipment_changes(changes, items) {
+            ok(value) => value,
+            err(code) => return code,
+        }
+        for row in rows {
+            if let stack = row.after {
+                let slot = live_slot_id(u32.wrap(row.slot)) else return STATUS_BAD_ARGUMENT
+                if not self.fits_entity_slot(d, id, slot, stack) { return STATUS_BAD_ARGUMENT }
+            }
+        }
+        let level = mut self.entities[d] else return STATUS_STALE_HANDLE
+        let stored = mut level.value else return STATUS_STALE_HANDLE
+        match stored.list.apply_equipment(id, items, hard, rows, mut effects) {
+            ok(changed) => { if not changed { return STATUS_OK } },
+            err(code) => return code,
+        }
+        stored.bump_see_mut()
+        return 1
     }
 
     fn on_live_entity_write(mut self, entity: AbiHandle, nbt: List<u8>) -> i32 {
