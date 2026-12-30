@@ -312,6 +312,12 @@ pub interface World {
         _ = (handle, level)
     }
 
+    /// Who `handle` names, with their operator level, if they're about to leave and nobody has been told yet, or `none`.
+    fn leaver(self, handle: u64) -> (Uuid, i32)? {
+        _ = handle
+        return none
+    }
+
     /// The UUID of the entity `handle` names, or `none`.
     fn entity_uuid(self, handle: u64) -> Uuid?
 
@@ -427,9 +433,10 @@ pub struct Snapshot {
     pub players: List<(u64, Uuid, i32)> = []
     // Adopted connections still outside play are not visible to plugin calls.
     pub configuring: List<u64> = []
-    // Those of `players` whose client has closed the connection. They're there for plugins until those are told that they left, but a
-    // message for one of them waits until they're back, or goes, as for whoever is offline.
-    pub leaving: List<Uuid> = []
+    // Whoever's client has closed the connection, as `players` has the others. They aren't among those any more: tasks, messages and all
+    // else that goes by a player end or wait here already. Only what a plugin made for Paper asks of their rights and their persistent data
+    // finds them, until plugins are told that they left (CAL-2835).
+    pub leaving: List<(u64, Uuid, i32)> = []
     pub worlds: List<(u64, String)> = []
     pub region: u32 = 1
 }
@@ -467,6 +474,14 @@ impl World for Snapshot {
 
     fn level_changed(mut self, handle: u64, level: i32) {
         for p in mut self.players { if p.0 == handle { p.2 = level } }
+        for p in mut self.leaving { if p.0 == handle { p.2 = level } }
+    }
+
+    fn leaver(self, handle: u64) -> (Uuid, i32)? {
+        for (h, u, level) in self.leaving {
+            if h == handle { return some((u, level)) }
+        }
+        return none
     }
 
     fn entity_uuid(self, handle: u64) -> Uuid? {
@@ -1032,6 +1047,8 @@ pub struct ServiceHost {
     pub folders: DataFolders
     files: DiskFiles
     world: dyn World
+    // The plugins made for Paper, which find whoever is leaving where they ask for rights or persistent data.
+    papers: Set<String> = Set<String>()
     // The entity the call under way names, by its handle and UUID, set around each such call.
     named: (u64, Uuid)? = none
     // The entities and chunks with session records, tasks or loaded files, so the barrier looks
@@ -2034,11 +2051,11 @@ impl ServiceHost {
     /// `permission_check` with `granted_to` for who has a node no plugin registered, given what the
     /// permission provider said (CAL-2839). It isn't kept for the tick, as another caller's default
     /// can differ.
-    pub fn permission_vote_default(self, player: AbiHandle, node: String, granted_to: u32, answer: Answer, newcomer: Uuid? = none) -> i32 {
+    pub fn permission_vote_default(self, player: AbiHandle, node: String, granted_to: u32, answer: Answer, newcomer: Uuid? = none, for_paper: bool = false) -> i32 {
         // What plugins said of the player comes before the provider's answer (D2592).
         if let has = self.permissions.settled(player.raw, node) { return if has { 1 } else { 0 } }
         // One who's logging in isn't among the players yet, and is an operator already.
-        let level = if let id = newcomer { self.op_level_of(id, none) ?? 0 } else { self.world.op_level(player.raw) }
+        let level = if let id = newcomer { self.op_level_of(id, none) ?? 0 } else if let (_, theirs) = self.asked_about(player.raw, for_paper) { theirs } else { 0 }
         let has = match answer {
             Answer.Granted => true,
             Answer.Denied => false,
@@ -2048,15 +2065,43 @@ impl ServiceHost {
     }
 
     /// The UUID of the player `player` names, for a permission provider to be asked about.
-    pub fn permission_subject(self, player: AbiHandle) -> Uuid ! i32 {
+    pub fn permission_subject(self, player: AbiHandle, for_paper: bool = false) -> Uuid ! i32 {
         if not player.is(HANDLE_PLAYER) { fail STATUS_BAD_HANDLE }
-        let id = self.world.player_uuid(player.raw) else fail STATUS_STALE_HANDLE
+        let (id, _) = self.asked_about(player.raw, for_paper) else fail STATUS_STALE_HANDLE
         return id
+    }
+
+    /// Has the services know that the plugin `id` is made for Paper, or that it isn't.
+    pub fn made_for_paper(mut self, id: own String, is_so: bool) {
+        if is_so { self.papers.insert(id) } else { self.papers.remove(id) }
+    }
+
+    // Who the player `handle` names is, with their operator level, for a question about rights or persistent data. Whoever is leaving is
+    // found only for a plugin made for Paper.
+    fn asked_about(self, handle: u64, for_paper: bool) -> (Uuid, i32)? {
+        if let id = self.world.player_uuid(handle) { return some((id, self.world.op_level(handle))) }
+        return if for_paper { self.world.leaver(handle) } else { none }
+    }
+
+    // Whether the call `ctx` is of a plugin made for Paper.
+    fn asks_for_paper(self, ctx: CtxToken) -> bool {
+        return not self.papers.is_empty() and self.papers.contains(self.plugin_of(ctx))
+    }
+
+    // `owner_of` for persistent data, which a plugin made for Paper has of whoever is leaving too.
+    fn data_owner(self, ctx: CtxToken, owner: u32, key: u64) -> Owner ! i32 {
+        if owner == DATA_OWNER_PLAYER and self.world.player_uuid(key) == none and self.asks_for_paper(ctx) {
+            if let (id, _) = self.world.leaver(key) { return Owner.Player(id) }
+        }
+        return try self.owner_of(owner, key)
     }
 
     /// The operator level of the player `id`, whose handle is `online` where they're on the server.
     pub fn op_level_of(self, id: Uuid, online: u64?) -> i32? {
-        if let raw = online { return some(self.world.op_level(raw)) }
+        if let raw = online {
+            // Whoever is leaving isn't among the players any more, and has the level the list of operators says.
+            if self.world.player_uuid(raw) != none { return some(self.world.op_level(raw)) }
+        }
         let facts = self.facts else return none
         for (op, level) in facts.value.ops {
             if op == id { return some(level) }
@@ -2798,7 +2843,12 @@ impl ServiceHost {
 
     /// The plugin to ask about `node` before the check in the call `ctx` goes on, or none (D2927).
     pub fn permission_answerer(self, ctx: CtxToken, player: AbiHandle, node: String) -> String? {
-        if self.world.player_uuid(player.raw) == none { return none }
+        if self.world.player_uuid(player.raw) == none {
+            // About somebody who's leaving only a plugin made for Paper is asked, and by one alone.
+            if not self.asks_for_paper(ctx) or self.world.leaver(player.raw) == none { return none }
+            let who = self.permissions.to_ask(self.plugin_of(ctx), player.raw, node) else return none
+            return if self.papers.contains(who) { some(who) } else { none }
+        }
         return self.permissions.to_ask(self.plugin_of(ctx), player.raw, node)
     }
 
@@ -3323,7 +3373,8 @@ impl HostV1 for ServiceHost {
             said.insert(node.copy(), b != 0)
         }
         for p in self.permissions.given_players() {
-            if self.world.player_uuid(p) == none { self.permissions.forget_player(p) }
+            // Whoever is leaving has theirs until plugins are told of it.
+            if self.world.player_uuid(p) == none and self.world.leaver(p) == none { self.permissions.forget_player(p) }
         }
         let plugin = self.plugin_of(ctx)
         let before = self.give_permissions(plugin, player.raw, said)
@@ -3362,8 +3413,8 @@ impl HostV1 for ServiceHost {
         if not player.is(HANDLE_PLAYER) {
             return STATUS_BAD_HANDLE
         }
-        let id = self.world.player_uuid(player.raw) else return STATUS_STALE_HANDLE
-        let level = self.world.op_level(player.raw)
+        let is_here = self.world.player_uuid(player.raw) != none
+        let (id, level) = self.asked_about(player.raw, not is_here and self.asks_for_paper(ctx)) else return STATUS_STALE_HANDLE
         let key = self.region_of(ctx) ?? GLOBAL_CACHE
         if not self.caches.contains(key) {
             self.caches.insert(key, RegionCache.new())
@@ -3374,7 +3425,7 @@ impl HostV1 for ServiceHost {
     }
 
     fn data_read(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, out: mut List<u8>) -> i32 {
-        let o = match self.owner_of(owner, key) {
+        let o = match self.data_owner(ctx, owner, key) {
             ok(v) => v,
             err(s) => return s,
         }
@@ -3384,7 +3435,7 @@ impl HostV1 for ServiceHost {
     }
 
     fn data_write(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String, nbt: List<u8>) -> i32 {
-        let o = match self.owner_of(owner, key) {
+        let o = match self.data_owner(ctx, owner, key) {
             ok(v) => v,
             err(s) => return s,
         }
@@ -3406,7 +3457,7 @@ impl HostV1 for ServiceHost {
     }
 
     fn data_remove(mut self, ctx: CtxToken, owner: u32, key: u64, lifetime: u32, name: String) -> i32 {
-        let o = match self.owner_of(owner, key) {
+        let o = match self.data_owner(ctx, owner, key) {
             ok(v) => v,
             err(s) => return s,
         }
