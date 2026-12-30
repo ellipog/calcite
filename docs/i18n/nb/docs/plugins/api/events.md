@@ -747,6 +747,10 @@ Automatisk lagring starter. Plugindata lagres samtidig.
 | --- | --- | --- | --- | --- |
 | 44 | 1.0 | global | nei | `core` |
 
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen, der en plugin laget for Paper fikk lagret bare denne. Bare andre plugins med `follows = "paper"` får vite om det. Utelates når det er alle verdenene. Valgfritt. |
+
 ## plugin_enabled
 
 En annen plugin er ferdig lastet.

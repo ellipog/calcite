@@ -747,6 +747,10 @@ En autosparning börjar. Plugindata sparas med den.
 | --- | --- | --- | --- | --- |
 | 44 | 1.0 | global | nej | `core` |
 
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nej | Världen, när en plugin gjord för Paper lät spara bara den här. Bara andra plugins med `follows = "paper"` får veta det. Utelämnas när det är alla världar. Valfritt. |
+
 ## plugin_enabled
 
 En annan plugin har laddats färdigt.
