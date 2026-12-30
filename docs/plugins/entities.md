@@ -279,7 +279,9 @@ These are for any entity:
 | `set` | Changes its saved data. | `patch`, a compound that's merged into it, and `remove`, a list of keys that go first, so a key in both is replaced. For a player only what the game keeps apart from items, places and abilities, such as `Health`, `Fire`, `Air`, `Tags` and `data`. With `lasts` 1, what `set` changed of a player stays when they respawn, and so do their walking and flying speed and their portal cooldown. |
 | `attribute` | Changes an attribute. | `attribute`, and one of `base`, a double, `reset`, `add`, a modifier's ID with its `amount` and `operation`, or `remove`, a modifier's ID. A modifier added with `keep` 0 isn't saved. `register` gives the entity one its type hasn't, with the attribute's own default. One it has starts anew. `make` has the game make the entity's own one, unchanged, and tell clients of it. |
 | `hurt` | Deals damage. Answers `hurt` and `dead`. | `amount`, `type`, a damage type, `by`, the attacker, `direct`, what hit it, such as an arrow, and `at`, where it came from. `final` is what's taken in the end, whatever protects it. With `told`, the plugin's own `"entity_damage"` handlers don't run for it. |
-| `kill` | Kills it. | `type`. |
+| `kill` | Kills it. With `quiet` it isn't hurt first, so plugins hear of its death and not of any damage. | `type`, and `quiet`, 0 or 1. |
+| `heal` | Gives it health back. The other plugins are asked first with `"entity_heal"` and can change or stop it. | `amount`, the most health it can have, `most`, the `health` it has where it's neither a mob nor a player, and a `reason`, `plugin` without one. |
+| `teleport` | Moves something that isn't a player. The other plugins are asked first with `"entity_moved"` and can send it elsewhere or stop it. `entity_teleport` moves it without asking. | `to` as three numbers, `world`, `yaw` and `pitch`. |
 | `effect`, `remove_effect` | Gives a mob effect, or takes one. Answers `changed`. | `id`, `duration` in ticks, `amplifier` and `flags`, as `entity_add_effect` has them. `remove_effect` without an `id` takes all. With `told`, the other plugins are asked first and can stop it, `"player_effect_give"` for a player and `"effect_apply"` for a mob. |
 | `air` | Sets how much air it has. The other plugins are asked first with `"entity_air"` and can change or stop it. | `air`, in ticks. |
 | `ride` | Has it get on something, or off. Returns `conflict` where it can't. | `on`, or nothing to get off. With `told`, the other plugins are asked first with `"entity_mount"`, and about what it gets on right after, `next`, too. `leaves` goes with it where a player gets off. If `leaves` is the handle of what they ride and the same call removes that, it only goes once the others have heard. With `quiet`, no plugin hears of it. With `free`, only one that rides nothing gets on. `goes` is for a player who's teleported right after getting off. |
@@ -329,7 +331,7 @@ These are for players:
 | `kick` | Disconnects them. | `reason`. |
 | `say` | Says something in chat as if they typed it, so plugins hear of it. | `text`, up to 256 characters. |
 | `respawn` | Has them respawn if they're dead, once the call is done. To have it during the call, `ask` first: that finds where and answers `world`, `at`, `yaw`, `pitch`, `kind` and `missing` as `player_respawn` has them, or `later` if it has to wait until the call is done. Then `go` has them there. Your own `player_respawn` handler isn't asked that way, only other plugins'. | `ask` or `go`. With `go` also `world`, `at`, `yaw` and `pitch`, to have them somewhere else. |
-| `respawn_point` | Sets where they respawn, or forgets it. | `pos`, `dimension`, `yaw`, `pitch` and `forced`. |
+| `respawn_point` | Sets where they respawn, or forgets it. With `told`, the other plugins are asked first with `"player_spawn_set"`. | `pos`, `dimension`, `yaw`, `pitch`, `forced` and `told`. |
 | `sleep`, `wake` | Puts them to bed, or gets them up. `sleep` answers `slept`. | `pos`, and `forced` to sleep whatever the time. |
 | `sleep_ignored` | Lets the night pass without them. | `on`. |
 | `open_sign` | Opens the editor of a sign in their world, once the call is done. | `pos`, and `front`, 0 for the back. |
@@ -338,7 +340,7 @@ These are for players:
 | `cooldown` | Sets how long an item can't be used. | `group` and `ticks`. |
 | `mend` | Mends what they have on with experience. Answers how much is `left`. | `amount`. |
 | `active` | Counts as something they did, against `player-idle-timeout`. | |
-| `break_block` | Breaks a block with what they hold, as if they had mined it. Answers `broke`. | `pos`. |
+| `break_block` | Breaks a block with what they hold, as if they had mined it. Answers `broke`. With `told`, the plugin's own handlers of `"block_break"` aren't asked, and where other plugins listen the block breaks as the call ends, without an answer. | `pos` and `told`, 0 or 1. |
 | `view_distance` | Sets how many chunks away they're sent, up to what the server sends. | `chunks`, or 0 for as many as the server has it. |
 | `simulation_distance` | Sets how many chunks away from them the world ticks, whatever the server's own distance is. | `chunks`, from 2 to 32, or 0 for as many as the server has it. |
 | `save` | Saves them now. | |

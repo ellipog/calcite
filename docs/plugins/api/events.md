@@ -491,7 +491,7 @@ A player or a mob is about to heal.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `amount` | `f32` | yes | Health points, finite and at least 0. |
-| `reason` | `str` | no | Why: `eating`, `peaceful`, `regen`, `magic` or `wither`. |
+| `reason` | `str` | no | Why: `eating`, `peaceful`, `regen`, `magic`, `wither` or `plugin`. |
 | `source` | [`enum:HealSource`](types.md#healsource) | no | The action that restores health. Since 1.111. Older hosts send only `reason` for the cause. Optional. |
 
 ## effect_apply
@@ -3736,7 +3736,7 @@ A player is about to take what a trade gives in a merchant's menu. A shift-click
 
 ## player_spawn_set
 
-A player's spawn point is about to be set, by a bed, a respawn anchor or `/spawnpoint`. Cancelling leaves it where it was.
+A player's spawn point is about to be set, by a bed, a respawn anchor, `/spawnpoint` or another plugin. Cancelling leaves it where it was.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -3745,7 +3745,7 @@ A player's spawn point is about to be set, by a bed, a respawn anchor or `/spawn
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
-| `why` | `str` | no | What sets it: `bed`, `anchor` or `command`. |
+| `why` | `str` | no | What sets it: `bed`, `anchor`, `command` or `plugin`. |
 | `world` | [`handle:world`](README.md#handles) | yes | The world it's in. |
 | `to` | `vec3` | yes | The block. |
 | `yaw` | `f32` | yes | The yaw they spawn with. |

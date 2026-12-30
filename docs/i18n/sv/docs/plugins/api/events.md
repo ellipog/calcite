@@ -491,7 +491,7 @@ En spelare eller en mobb ska just läka.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten. |
 | `amount` | `f32` | ja | Hälsopoäng, ändligt och minst 0. |
-| `reason` | `str` | nej | Orsaken: `eating`, `peaceful`, `regen`, `magic` eller `wither`. |
+| `reason` | `str` | nej | Orsaken: `eating`, `peaceful`, `regen`, `magic`, `wither` eller `plugin`. |
 | `source` | [`enum:HealSource`](types.md#healsource) | nej | Det som återställer hälsan. Sedan 1.111. Äldre värdar anger orsaken bara i `reason`. Valfritt. |
 
 ## effect_apply
@@ -3736,7 +3736,7 @@ En spelare ska just ta det ett byte ger i en handlares meny. Ett skiftklick utl�
 
 ## player_spawn_set
 
-En spelares återuppståndelsepunkt ska just sättas, av en säng, ett återuppståndelseankare eller `/spawnpoint`. Avbryter du blir den där den var.
+En spelares återuppståndelsepunkt ska just sättas, av en säng, ett återuppståndelseankare, `/spawnpoint` eller ett annat plugin. Avbryter du blir den där den var.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -3745,7 +3745,7 @@ En spelares återuppståndelsepunkt ska just sättas, av en säng, ett återupps
 | Fält | Typ | Ändringsbart | Beskrivning |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
-| `why` | `str` | nej | Vad som sätter den: `bed`, `anchor` eller `command`. |
+| `why` | `str` | nej | Vad som sätter den: `bed`, `anchor`, `command` eller `plugin`. |
 | `world` | [`handle:world`](README.md#handles) | ja | Världen den är i. |
 | `to` | `vec3` | ja | Blocket. |
 | `yaw` | `f32` | ja | Den yaw de återuppstår med. |

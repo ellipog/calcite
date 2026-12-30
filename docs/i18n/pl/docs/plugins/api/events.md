@@ -491,7 +491,7 @@ Gracz lub mob ma odzyskać zdrowie.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `amount` | `f32` | tak | Liczba punktów zdrowia. Musi być skończona i wynosić co najmniej 0. |
-| `reason` | `str` | nie | Przyczyną jest `eating`, `peaceful`, `regen`, `magic` lub `wither`. |
+| `reason` | `str` | nie | Przyczyną jest `eating`, `peaceful`, `regen`, `magic`, `wither` lub `plugin`. |
 | `source` | [`enum:HealSource`](types.md#healsource) | nie | Co przywraca zdrowie. Od wersji 1.111. Starsze hosty podają przyczynę tylko w polu `reason`. Opcjonalne. |
 
 ## effect_apply
@@ -3736,7 +3736,7 @@ Gracz ma zabrać z menu handlarza to, co daje wymiana. Kliknięcie z klawiszem S
 
 ## player_spawn_set
 
-Ma zostać ustawiony punkt odrodzenia gracza przez łóżko, kotwicę odrodzenia lub `/spawnpoint`. Po anulowaniu pozostaje dotychczasowy.
+Ma zostać ustawiony punkt odrodzenia gracza przez łóżko, kotwicę odrodzenia, `/spawnpoint` lub inną wtyczkę. Po anulowaniu pozostaje dotychczasowy.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -3745,7 +3745,7 @@ Ma zostać ustawiony punkt odrodzenia gracza przez łóżko, kotwicę odrodzenia
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
-| `why` | `str` | nie | Co go ustawia: `bed`, `anchor` lub `command`. |
+| `why` | `str` | nie | Co go ustawia: `bed`, `anchor`, `command` lub `plugin`. |
 | `world` | [`handle:world`](README.md#handles) | tak | Świat, w którym znajduje się byt. |
 | `to` | `vec3` | tak | Blok. |
 | `yaw` | `f32` | tak | Obrót przy odrodzeniu. |

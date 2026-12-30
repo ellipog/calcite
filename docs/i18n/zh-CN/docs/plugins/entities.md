@@ -279,7 +279,9 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `set` | 更改保存的数据。 | `patch`，要合并进去的复合标签；`remove`，先移除的键的列表，因此同时出现在两者中的键会被整个替换。对玩家只能更改物品、位置和能力以外游戏所保存的内容，例如 `Health`、`Fire`、`Air`、`Tags` 和 `data`。将 `lasts` 设为 1 时，`set` 对玩家所做的更改会在重生后保留，行走速度、飞行速度和传送门冷却也会保留。 |
 | `attribute` | 更改属性。 | `attribute`，以及以下之一：`base`，一个 double；`reset`；`add`，修饰符的 ID，附带 `amount` 和 `operation`；`remove`，修饰符的 ID。以 `keep` 0 添加的修饰符不会保存。`register` 为实体添加其类型所没有的属性，取该属性自身的默认值。已有的属性会重新开始。 |
 | `hurt` | 造成伤害。返回 `hurt` 和 `dead`。 | `amount`；`type`，伤害类型；`by`，攻击者；`direct`，击中它的东西，例如箭；`at`，伤害来自哪里。`final` 是无论有何防护最终扣除的数值。带有 `told` 时，不会运行该插件自己的 `"entity_damage"` 处理程序。 |
-| `kill` | 杀死它。 | `type`。 |
+| `kill` | 杀死它。有 `quiet` 时不会先受到伤害，因此插件只会得知它的死亡，不会得知任何伤害。 | `type`，以及为 0 或 1 的 `quiet`。 |
+| `heal` | 恢复它的生命值。会先用 `"entity_heal"` 询问其他插件，它们可以更改或阻止。 | `amount`、生命值上限 `most`、既不是生物也不是玩家时的当前生命值 `health`，以及 `reason`，不填则为 `plugin`。 |
+| `teleport` | 移动不是玩家的实体。会先用 `"entity_moved"` 询问其他插件，它们可以改变目的地或阻止。`entity_teleport` 则不询问直接移动。 | 由三个数组成的 `to`、`world`、`yaw` 和 `pitch`。 |
 | `effect`、`remove_effect` | 施加或移除状态效果。返回 `changed`。 | `id`、以游戏刻为单位的 `duration`、`amplifier` 和 `flags`，与 `entity_add_effect` 相同。`remove_effect` 不带 `id` 时移除全部。 带上 `told` 时会先询问其他插件，它们可以阻止：玩家用 `"player_effect_give"`，生物用 `"effect_apply"`。 |
 | `air` | 设置它有多少空气。会先用 `"entity_air"` 询问其他插件，它们可以更改或阻止。 | `air`，以游戏刻为单位。 |
 | `ride` | 让它骑乘某物或下来。做不到时返回 `conflict`。 | `on`，不带则下来。带 `told` 时，先用 `"entity_mount"` 询问其他插件；若用 `next` 指明随后要骑乘的东西，也会一并询问。玩家下来时再带上 `leaves`。如果 `leaves` 是所骑乘之物的句柄，而同一次调用又移除了它，那么要等其他插件得知之后它才会消失。带 `quiet` 时，没有插件会得知。带 `free` 时，只有没骑乘任何东西的才会骑上去。`goes` 用于下来后马上被传送的玩家。 |
@@ -329,7 +331,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `kick` | 断开玩家的连接。 | `reason`。 |
 | `say` | 像玩家自己输入一样在聊天中发言，插件会得知。 | `text`，最多 256 个字符。 |
 | `respawn` | 在调用结束后让死亡的玩家重生。要在调用期间完成，先使用 `ask`：它会找出位置，并像 `player_respawn` 那样返回 `world`、`at`、`yaw`、`pitch`、`kind` 和 `missing`；如果必须等到调用结束，则返回 `later`。然后用 `go` 让玩家出现在那里。这样不会询问你自己的 `player_respawn` 处理程序，只会询问其他插件的。 | `ask` 或 `go`。使用 `go` 时还可以有 `world`、`at`、`yaw` 和 `pitch`，让玩家出现在别处。 |
-| `respawn_point` | 设置重生位置，或清除它。 | `pos`、`dimension`、`yaw`、`pitch` 和 `forced`。 |
+| `respawn_point` | 设置重生位置，或清除它。有 `told` 时，会先用 `"player_spawn_set"` 询问其他插件。 | `pos`、`dimension`、`yaw`、`pitch`、`forced` 和 `told`。 |
 | `sleep`、`wake` | 让玩家上床或起床。`sleep` 返回 `slept`。 | `pos`；带 `forced` 时任何时间都能睡。 |
 | `sleep_ignored` | 不等该玩家入睡也能度过夜晚。 | `on`。 |
 | `open_sign` | 调用结束后，打开玩家所在世界中某个告示牌的编辑界面。 | `pos`；背面时 `front` 为 0。 |
@@ -338,7 +340,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `cooldown` | 设置物品多久不能使用。 | `group` 和 `ticks`。 |
 | `mend` | 用经验修补玩家穿戴的物品。返回剩余的经验 `left`。 | `amount`。 |
 | `active` | 对 `player-idle-timeout` 而言，算作玩家做了某事。 | |
-| `break_block` | 用玩家手中的物品破坏方块，如同玩家挖掉它。返回 `broke`。 | `pos`。 |
+| `break_block` | 用玩家手中的物品破坏方块，如同玩家挖掉它。返回 `broke`。有 `told` 时不会询问该插件自己的 `"block_break"` 处理函数；若有其他插件监听，方块会在调用结束时破坏，且没有返回值。 | `pos`，以及为 0 或 1 的 `told`。 |
 | `view_distance` | 设置发送给玩家的区块距离，最多为服务器发送的距离。 | `chunks`，为 0 时与服务器相同。 |
 | `simulation_distance` | 设置世界在玩家周围多少区块内进行刻更新，与服务器自身的距离无关。 | `chunks`，2 到 32，为 0 时与服务器相同。 |
 | `save` | 立即保存玩家。 | |

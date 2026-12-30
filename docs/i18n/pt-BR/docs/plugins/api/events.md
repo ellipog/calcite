@@ -491,7 +491,7 @@ Um jogador ou uma criatura está prestes a recuperar vida.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `amount` | `f32` | sim | Pontos de vida, finitos e no mínimo 0. |
-| `reason` | `str` | não | O motivo: `eating`, `peaceful`, `regen`, `magic` ou `wither`. |
+| `reason` | `str` | não | O motivo: `eating`, `peaceful`, `regen`, `magic`, `wither` ou `plugin`. |
 | `source` | [`enum:HealSource`](types.md#healsource) | não | A ação que restaura a vida. Desde a versão 1.111. Servidores anteriores indicam a causa apenas em `reason`. Opcional. |
 
 ## effect_apply
@@ -3736,7 +3736,7 @@ Um jogador está prestes a pegar o que uma troca dá no menu de um mercador. Um 
 
 ## player_spawn_set
 
-O ponto de renascimento de um jogador está prestes a ser definido, por uma cama, uma âncora de renascimento ou `/spawnpoint`. Cancelar o deixa onde estava.
+O ponto de renascimento de um jogador está prestes a ser definido, por uma cama, uma âncora de renascimento, `/spawnpoint` ou outro plugin. Cancelar o deixa onde estava.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -3745,7 +3745,7 @@ O ponto de renascimento de um jogador está prestes a ser definido, por uma cama
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
-| `why` | `str` | não | O que o define: `bed`, `anchor` ou `command`. |
+| `why` | `str` | não | O que o define: `bed`, `anchor`, `command` ou `plugin`. |
 | `world` | [`handle:world`](README.md#handles) | sim | O mundo em que fica. |
 | `to` | `vec3` | sim | O bloco. |
 | `yaw` | `f32` | sim | O yaw com que ele renasce. |

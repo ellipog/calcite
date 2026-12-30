@@ -491,7 +491,7 @@ En spiller eller en mob er i ferd med å få tilbake helse.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten. |
 | `amount` | `f32` | ja | Helsepoeng, endelig og minst 0. |
-| `reason` | `str` | nei | Årsaken: `eating`, `peaceful`, `regen`, `magic` eller `wither`. |
+| `reason` | `str` | nei | Årsaken: `eating`, `peaceful`, `regen`, `magic`, `wither` eller `plugin`. |
 | `source` | [`enum:HealSource`](types.md#healsource) | nei | Det som gir helse tilbake. Siden 1.111. Eldre verter oppgir årsaken bare i `reason`. Valgfritt. |
 
 ## effect_apply
@@ -3736,7 +3736,7 @@ En spiller skal til å ta det en byttehandel gir, i menyen til en handler. Et sk
 
 ## player_spawn_set
 
-Gjenoppstandelsespunktet til en spiller skal til å settes, av en seng, et livsanker eller `/spawnpoint`. Avbryter du, blir det der det var.
+Gjenoppstandelsespunktet til en spiller skal til å settes, av en seng, et livsanker, `/spawnpoint` eller en annen plugin. Avbryter du, blir det der det var.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -3745,7 +3745,7 @@ Gjenoppstandelsespunktet til en spiller skal til å settes, av en seng, et livsa
 | Felt | Type | Kan endres | Beskrivelse |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
-| `why` | `str` | nei | Hva som setter det: `bed`, `anchor` eller `command`. |
+| `why` | `str` | nei | Hva som setter det: `bed`, `anchor`, `command` eller `plugin`. |
 | `world` | [`handle:world`](README.md#handles) | ja | Verdenen det er i. |
 | `to` | `vec3` | ja | Blokken. |
 | `yaw` | `f32` | ja | Yaw-en de gjenoppstår med. |

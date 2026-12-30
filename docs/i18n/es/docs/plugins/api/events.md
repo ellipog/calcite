@@ -491,7 +491,7 @@ Un jugador o una criatura está a punto de recuperar salud.
 | --- | --- | --- | --- |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
 | `amount` | `f32` | sí | Puntos de salud, finitos y como mínimo 0. |
-| `reason` | `str` | no | El motivo: `eating`, `peaceful`, `regen`, `magic` o `wither`. |
+| `reason` | `str` | no | El motivo: `eating`, `peaceful`, `regen`, `magic`, `wither` o `plugin`. |
 | `source` | [`enum:HealSource`](types.md#healsource) | no | La acción que restaura la salud. Desde la versión 1.111. Los servidores anteriores solo indican la causa en `reason`. Opcional. |
 
 ## effect_apply
@@ -3736,7 +3736,7 @@ Un jugador está a punto de coger lo que da un intercambio en el menú de un com
 
 ## player_spawn_set
 
-El punto de reaparición de un jugador está a punto de fijarse, por una cama, un nexo de reaparición o `/spawnpoint`. Cancelar lo deja donde estaba.
+El punto de reaparición de un jugador está a punto de fijarse, por una cama, un nexo de reaparición, `/spawnpoint` u otro plugin. Cancelar lo deja donde estaba.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -3745,7 +3745,7 @@ El punto de reaparición de un jugador está a punto de fijarse, por una cama, u
 | Campo | Tipo | Mutable | Descripción |
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
-| `why` | `str` | no | Qué lo fija: `bed`, `anchor` o `command`. |
+| `why` | `str` | no | Qué lo fija: `bed`, `anchor`, `command` o `plugin`. |
 | `world` | [`handle:world`](README.md#handles) | sí | El mundo en el que está. |
 | `to` | `vec3` | sí | El bloque. |
 | `yaw` | `f32` | sí | El yaw con el que reaparece. |
