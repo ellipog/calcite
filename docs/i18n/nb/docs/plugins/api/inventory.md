@@ -11,7 +11,7 @@ Inventarer via handles, virtuelle beholdere og stabler med items i NBT-format.
 
 ## inventory_size
 
-Hvor mange plasser et inventar har.
+Hvor mange plasser et inventar har. Gir `conflict` for redigeringen av en sporet meny etter at en skriving til den har feilet, hvis pluginen oppgir API 1.174 eller nyere.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Returnerer antallet. Antall plasser i inventaret.
 
 ## inventory_get
 
-Itemstabelen på en plass.
+Itemstabelen på en plass. Gir `conflict` for redigeringen av en sporet meny etter at en skriving til den har feilet, hvis pluginen oppgir API 1.174 eller nyere.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

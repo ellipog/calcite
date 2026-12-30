@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque sin preguntar. `block_entity_data` lo comunica, con los datos después de 24 bytes de mundo, posición y estado. Llega después de `place`, pero `/setblock` y `/fill` con `strict` omiten `place`, así que acepta también ahí una entidad de bloque que no conozcas.
+Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque sin preguntar. `block_entity_data` lo comunica, con los datos después de 24 bytes de mundo, posición y estado. Llega después de `place`, pero `/setblock` y `/fill` con `strict` omiten `place`, así que acepta también ahí una entidad de bloque que no conozcas. Desde la API 1.173 también avisa el `live_block_entity_write` de otro plugin, y su `live_block_entity_read` pregunta antes con `block_entity_read`. Así, un plugin que mueve bloques se lleva también lo que guardas en memoria.
 
 ### Generadores de criaturas {#spawners}
 
@@ -550,6 +550,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` es lo que llegó. `unconfirmed` es lo que ningún extremo confirma: si falla el plugin del destino, puede haber guardado el recurso, así que no se devuelve, porque podría duplicarse. El recurso se pierde si sacarlo consumió casi todo el tiempo que deja el watchdog de bloqueos, pues entonces ya no se puede preguntar a ningún extremo. Es más probable en `start` o con un `crash-hang-seconds` bajo. Da `conflict` si otro plugin protege alguno de los extremos, antes de mover nada. La simulación por sí sola no comprueba las protecciones, así que consulta `guarded` si usas `extract` e `insert` directamente. `calcite.energy` ofrece lo mismo para la energía con la forma de Team Reborn Energy.
 
 `slot(n)` limita un almacenamiento a una de sus ranuras o tanques, contando desde 0 como los enumera `views`: `tank.slot(1).move_to(...)`. Sin `calcite.transfer` es `live_storage_slot_move`. Para ello, el propietario responde además `storage_slot_move`, o el byte 0 si su almacenamiento no tiene ranuras a las que llegar. Entonces el resultado es `unsupported`, igual que al simular si el propietario no responde nada. Lo que el destino no acepta al final vuelve a la misma ranura, así que, si en ella no se puede poner nada, queda en `unconfirmed`.
+
+Los objetos también pueden contener algo, como un tanque o una batería. Entonces su definición tiene `storage: 1b` y la instancia responde `item_storage_read` e `item_storage_move`. Otro plugin usa `HeldItems`, `HeldFluids` o `HeldEnergy` de `calcite.transfer` con una pila de uno: `fill_from(ctx, tank, ...)` lo llena desde el almacenamiento de un bloque y `empty_into(ctx, tank, ...)` lo vacía en él. Cuando terminan, el bloque ya ha cambiado, pero el objeto solo en `stack`. Úsalos solo con un objeto que el plugin pueda cambiar y devuelve `stack` a su ranura justo después: si no, lo movido queda duplicado o se pierde. `stack` puede ser entonces otro objeto o estar vacía, así que ten dónde poner lo que vuelva. Los objetos de una pila de varios se tratan uno a uno. Disponible desde la API de plugins 1.172.
 
 ## Menús {#menus}
 
@@ -859,7 +861,7 @@ La mayoría de estos salieron al convertir el mod Create en un plugin.
 - **Lo que los clientes pueden hacer que recuerde el plugin.** Una carga útil puede nombrar cualquier posición, jugador o número. Limita cuánto se guarda por cada jugador, y descártalo en `player_leave`.
 - **Un handle antiguo.** Una entidad en otro mundo tiene otro handle. Guarda los UUID para lo que tiene que durar, y búscalos con `live_entity_by_uuid`.
 - **Una respuesta a `craft` que depende de algo más que la cuadrícula.** El servidor guarda cada respuesta.
-- **Recetas con un manejador `craft`.** Ambas llamadas usan las respuestas guardadas por el servidor. `live_craft` omite las recetas sin respuesta. `live_craft_preview` se detiene en la primera y devuelve `pending`. La fabricación normal aporta la respuesta, así que puede seguir en `pending` hasta que alguien pruebe esa cuadrícula. No se pueden anidar llamadas live. Por la misma razón, `entity_save` y `block_entity_read` no llegan durante una llamada: `live_entity_read` da lo último que se conservó.
+- **Recetas con un manejador `craft`.** Ambas llamadas usan las respuestas guardadas por el servidor. `live_craft` omite las recetas sin respuesta. `live_craft_preview` se detiene en la primera y devuelve `pending`. La fabricación normal aporta la respuesta, así que puede seguir en `pending` hasta que alguien pruebe esa cuadrícula. No se pueden anidar llamadas live. Por la misma razón, `entity_save` no llega durante una llamada: `live_entity_read` da lo último que se conservó.
 - **Una compilación de depuración en uso.** Consulta [límites](#limits).
 
 ## Pruebas {#testing}

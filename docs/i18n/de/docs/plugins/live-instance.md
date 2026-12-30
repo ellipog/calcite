@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine Blockentität schreiben. `block_entity_data` meldet das und liefert die Daten nach 24 Byte für Welt, Position und Zustand. Normalerweise folgt der Aufruf auf `place`. Bei `/setblock` und `/fill` mit `strict` entfällt jedoch `place`. Übernimm daher auch hier Blockentitäten, die du noch nicht kennst.
+Befehle, Strukturen und Gegenstände können ohne Rückfrage NBT-Daten in eine Blockentität schreiben. `block_entity_data` meldet das und liefert die Daten nach 24 Byte für Welt, Position und Zustand. Normalerweise folgt der Aufruf auf `place`. Bei `/setblock` und `/fill` mit `strict` entfällt jedoch `place`. Übernimm daher auch hier Blockentitäten, die du noch nicht kennst. Seit API 1.173 gilt das auch für `live_block_entity_write` eines anderen Plugins, und dessen `live_block_entity_read` fragt vorher mit `block_entity_read`. So nimmt ein Plugin, das Blöcke bewegt, auch mit, was du im Speicher hältst.
 
 ### Spawner {#spawners}
 
@@ -550,6 +550,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` ist angekommen. `unconfirmed` ist, was keines der beiden Enden bestätigt: Scheitert das Plugin des Ziels, kann es die Ressource gespeichert haben, deshalb wird sie nicht zurückgelegt, sonst gäbe es sie womöglich zweimal. Verloren ist die Ressource, wenn das Entnehmen fast die ganze Zeit verbraucht hat, die der Hänger-Watchdog lässt, denn dann kann keines der beiden Enden mehr gefragt werden. Am ehesten passiert das in `start` oder mit einem niedrigen `crash-hang-seconds`. Schützt ein anderes Plugin eines der Enden, ergibt es `conflict`, bevor sich etwas bewegt. Das Simulieren allein prüft den Schutz nicht. Frage deshalb `guarded`, wenn du `extract` und `insert` selbst verwendest. `calcite.energy` bietet dasselbe für Energie in der Form von Team Reborn Energy.
 
 `slot(n)` grenzt einen Speicher auf einen seiner Slots oder Tanks ein, ab 0 gezählt, wie `views` sie auflistet: `tank.slot(1).move_to(...)`. Ohne `calcite.transfer` ist das `live_storage_slot_move`. Der Besitzer beantwortet dafür zusätzlich `storage_slot_move`, oder mit dem Byte 0, wenn sein Speicher keine einzeln erreichbaren Slots hat. Dann lautet das Ergebnis `unsupported`, ebenso beim Simulieren, wenn der Besitzer gar nicht antwortet. Was das Ziel doch nicht annimmt, geht in denselben Slot zurück. Lässt sich dort nichts einlegen, bleibt es in `unconfirmed`.
+
+Auch Gegenstände können etwas enthalten, etwa ein Tank oder ein Akku. Ihre Definition hat dann `storage: 1b`, und die Instanz beantwortet `item_storage_read` und `item_storage_move`. Ein anderes Plugin verwendet `HeldItems`, `HeldFluids` oder `HeldEnergy` aus `calcite.transfer` mit einem Stapel aus einem Gegenstand: `fill_from(ctx, tank, ...)` füllt ihn aus dem Speicher eines Blocks, `empty_into(ctx, tank, ...)` leert ihn hinein. Wenn sie zurückkehren, ist der Block bereits geändert, der Gegenstand aber nur in `stack`. Verwende sie deshalb nur mit einem Gegenstand, den das Plugin ändern darf, und lege `stack` gleich danach in seinen Slot zurück. Sonst gibt es das Bewegte zweimal, oder es ist verloren. `stack` kann dann ein anderer Gegenstand oder leer sein, also halte einen Platz für das bereit, was zurückkommt. Mehrere Gegenstände eines Stapels werden einzeln behandelt. Das geht ab Plugin-API 1.172.
 
 ## Menüs {#menus}
 
@@ -859,7 +861,7 @@ Die meisten dieser Probleme traten bei der Umsetzung der Create-Mod als Plugin a
 - **Clients können das Plugin dazu bringen, zu viele Daten zu speichern.** Nutzdaten können beliebige Positionen, Spieler oder Zahlen enthalten. Begrenze die gespeicherte Datenmenge pro Spieler und lösche sie bei `player_leave`.
 - **Ein Handle ist veraltet.** Nach einem Weltwechsel hat eine Entität ein anderes Handle. Speichere für dauerhafte Verweise die UUID und schlage die Entität mit `live_entity_by_uuid` nach.
 - **Die Antwort auf `craft` hängt von mehr als dem Inhalt des Handwerksfelds ab.** Der Server speichert jede Antwort zwischen.
-- **Rezepte mit einem `craft`-Handler.** Beide Aufrufe verwenden die vom Server gespeicherten Antworten. `live_craft` überspringt unbeantwortete Rezepte. `live_craft_preview` hält beim ersten davon an und liefert `pending`. Die normale Herstellung liefert die Antwort. Bis jemand dieses Feld ausprobiert, kann es daher bei `pending` bleiben. Live-Aufrufe lassen sich nicht verschachteln. Aus demselben Grund erfolgen `entity_save` und `block_entity_read` nie während eines Aufrufs. `live_entity_read` liefert die zuletzt gespeicherten Daten.
+- **Rezepte mit einem `craft`-Handler.** Beide Aufrufe verwenden die vom Server gespeicherten Antworten. `live_craft` überspringt unbeantwortete Rezepte. `live_craft_preview` hält beim ersten davon an und liefert `pending`. Die normale Herstellung liefert die Antwort. Bis jemand dieses Feld ausprobiert, kann es daher bei `pending` bleiben. Live-Aufrufe lassen sich nicht verschachteln. Aus demselben Grund erfolgt `entity_save` nie während eines Aufrufs. `live_entity_read` liefert die zuletzt gespeicherten Daten.
 - **Das Plugin läuft als Debug-Build.** Siehe [Grenzwerte](#limits).
 
 ## Tests {#testing}

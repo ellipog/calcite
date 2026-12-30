@@ -12,8 +12,10 @@ import { ThemeToggle } from '@/components/theme';
 import { cn } from '@/lib/cn';
 import { stripLocale } from '@/lib/i18n/config';
 import { PLUGIN_STORE, SITE } from '@/lib/site';
+import { FORUM_BASE } from '@/lib/store/config';
 
-const on = (path: string, href: string) => path === href || path.startsWith(href + '/');
+const on = (path: string, href: string) => path === href || path.startsWith(href + '/') ||
+	(href === PLUGIN_STORE && (path === FORUM_BASE || path.startsWith(FORUM_BASE + '/')));
 
 export function SiteHeader() {
 	const rawPath = usePathname();

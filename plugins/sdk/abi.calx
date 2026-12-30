@@ -21,7 +21,7 @@ const FRAME_DIRECTION_CLOSED: u64 = 2
 /// anything else and refuses another major version (D35).
 @export_c("calcite_v1_plugin_abi")
 fn plugin_abi() -> u32 {
-    return 0x100ab
+    return 0x100ae
 }
 
 /// A native translator's state, owned by one claimed connection. The SDK calls the
@@ -1093,7 +1093,8 @@ pub fn chunk_nbt_read(ctx: u64, chunk: u64, out: mut u64) -> i32 {
 @import_module("calcite_v1", "inventory_size")
 extern "C" fn calcite_v1_inventory_size(ctx: u64, inventory: u64) -> i32
 
-/// How many slots an inventory has.
+/// How many slots an inventory has. Gives `conflict` for an edit of a tracked menu once a write to
+/// it has failed, if the plugin declares API 1.174 or newer.
 pub fn inventory_size(ctx: u64, inventory: u64) -> i32 {
     return unsafe { calcite_v1_inventory_size(ctx, inventory) }
 }
@@ -1102,7 +1103,8 @@ pub fn inventory_size(ctx: u64, inventory: u64) -> i32 {
 @import_module("calcite_v1", "inventory_get")
 extern "C" fn calcite_v1_inventory_get(ctx: u64, inventory: u64, slot: u32, out_ptr: *u8, out_cap: usize) -> i32
 
-/// The item stack in a slot.
+/// The item stack in a slot. Gives `conflict` for an edit of a tracked menu once a write to it has
+/// failed, if the plugin declares API 1.174 or newer.
 pub fn inventory_get(ctx: u64, inventory: u64, slot: u32, out: mut List<u8>) -> i32 {
     out.clear()
     if out.capacity() < 256 {
@@ -4535,7 +4537,11 @@ pub fn live_tick_schedule(ctx: u64, world: u64, x: i32, y: i32, z: i32, delay: u
 @import_module("calcite_v1", "live_block_entity_read")
 extern "C" fn calcite_v1_live_block_entity_read(ctx: u64, world: u64, x: i32, y: i32, z: i32, out_ptr: *u8, out_cap: usize) -> i32
 
-/// The saved data of the block entity at a position. Gives `not_found` where there's none.
+/// The saved data of the block entity at a position. Gives `not_found` where there's none. Since
+/// 1.173 another plugin's is asked with `block_entity_read` first, so what it kept in memory is in
+/// it. One in the middle of a call, or whose instance isn't up, isn't asked, and none is while this
+/// plugin is itself being asked by another: that gives what was written last. Gives
+/// `budget_exceeded` once other plugins took as long in a tick as the watchdog lets them.
 pub fn live_block_entity_read(ctx: u64, world: u64, x: i32, y: i32, z: i32, out: mut List<u8>) -> i32 {
     out.clear()
     if out.capacity() < 256 {
@@ -4555,7 +4561,9 @@ extern "C" fn calcite_v1_live_block_entity_write(ctx: u64, world: u64, x: i32, y
 
 /// Sets the data of the block entity at a position. Its type and place stay as they are. For a
 /// block entity of the plugin's, `client` is what clients get, now and with the chunk; for any
-/// other, vanilla decides.
+/// other, vanilla decides. Since 1.173 the plugin of another's block entity is told with
+/// `block_entity_data`, after the block's `place`. Until then, container and storage calls on that
+/// block give `conflict`.
 pub fn live_block_entity_write(ctx: u64, world: u64, x: i32, y: i32, z: i32, saved: List<u8>, client: List<u8>, send: bool) -> i32 {
     return unsafe { calcite_v1_live_block_entity_write(ctx, world, x, y, z, saved.as_ptr(), saved.len(), client.as_ptr(), client.len(), wire_bool(send)) }
 }
@@ -8925,4 +8933,50 @@ extern "C" fn calcite_v1_live_entry_reset(ctx: u64, holder_ptr: *const u8, holde
 /// the scoreboard had the entry.
 pub fn live_entry_reset(ctx: u64, holder: String) -> i32 {
     return unsafe { calcite_v1_live_entry_reset(ctx, holder.as_ptr(), holder.len()) }
+}
+
+/// The raw import of `live_item_storage_read`.
+@import_module("calcite_v1", "live_item_storage_read")
+extern "C" fn calcite_v1_live_item_storage_read(ctx: u64, stack_ptr: *const u8, stack_len: usize, kind: u32, out_ptr: *u8, out_cap: usize) -> i32
+
+/// What an item of another plugin holds, such as a tank or a battery carried along, as Fabric's
+/// `ItemStorage.ITEM` and its like read it and the item capabilities of NeoForge and Forge. The
+/// item's definition has `storage: 1b`, and its plugin's live instance answers `item_storage_read`.
+/// The answer and its failures are as for `live_storage_read`: `not_found` for vanilla's items, the
+/// plugin's own and those without storage of that kind. `bad_argument` for a stack that isn't of
+/// exactly one.
+pub fn live_item_storage_read(ctx: u64, stack: List<u8>, kind: u32, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_live_item_storage_read(ctx, stack.as_ptr(), stack.len(), kind, out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
+}
+
+/// The raw import of `live_item_storage_move`.
+@import_module("calcite_v1", "live_item_storage_move")
+extern "C" fn calcite_v1_live_item_storage_move(ctx: u64, stack_ptr: *const u8, stack_len: usize, kind: u32, variant_ptr: *const u8, variant_len: usize, amount: i64, take: u32, out_ptr: *u8, out_cap: usize) -> i32
+
+/// What an item of another plugin becomes as a resource is put into it or taken out. **It changes
+/// nothing by itself**: it gives how much would move and the stack as it is then, and the plugin
+/// puts that in the old one's place, or drops it, and then nothing happened. So there's no
+/// `simulate`. The item's definition has `storage: 1b`, and its plugin's live instance answers
+/// `item_storage_move`. Fails as `live_storage_move` does, but never `conflict`, with `not_found`
+/// where its plugin answers nothing and `bad_argument` for a stack that isn't of exactly one.
+pub fn live_item_storage_move(ctx: u64, stack: List<u8>, kind: u32, variant: List<u8>, amount: i64, take: bool, out: mut List<u8>) -> i32 {
+    out.clear()
+    if out.capacity() < 256 {
+        out.reserve(256)
+    }
+    var n = unsafe { calcite_v1_live_item_storage_move(ctx, stack.as_ptr(), stack.len(), kind, variant.as_ptr(), variant.len(), amount, wire_bool(take), out.as_mut_ptr(), out.capacity()) }
+    if n > 0 and usize.wrap(n) > out.capacity() {
+        out.reserve(usize.wrap(n))
+        n = unsafe { calcite_v1_take_result(ctx, out.as_mut_ptr(), out.capacity()) }
+    }
+    return filled(mut out, n)
 }

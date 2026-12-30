@@ -34,7 +34,7 @@ pub struct LampItem {
 | 属性 | 注册的内容 |
 | --- | --- |
 | `@block(id, template:)` | 一个行为与 `template`（默认 `minecraft:stone`）相同的方块。每个字段是它的一个属性：`bool` 的取值是 `false` 和 `true`，整数的取值来自 `@range(min, max)`，且须在其类型范围内，从 `i32` 范围内开始时不得超过 2,147,483,647，`String` 的取值来自 `@values("a", "b")`，只用小写字母、数字和 `_`。每个字段的默认值都是字面量，这些默认值构成它的默认状态。一个方块最多有 65,536 个状态。 |
-| `@item(id, base:)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base` 和 `crafting_remainder`（`String`）、`can_fit_inside_container`（`bool`）、`creative`、`swings` 和 `breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（字面量组成的 `List<String>`）、`reloadable` 和 `retired`（`bool`）。`base` 也可以作为参数而不是字段给出。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block` 或 `base`），会使构建失败。 |
+| `@item(id, base:)` | 一个物品，其定义的键就是各字段及其默认值：`max_stack`（`i32`）、`components`（复合标签的 SNBT 文本，`String`，例如 `#"{'minecraft:rarity': 'rare'}"#`）、`block`、`base` 和 `crafting_remainder`（`String`）、`can_fit_inside_container`（`bool`）、`creative`、`swings` 和 `breaks_blocks`（`bool`）、`use_duration`（`i32`）、`callbacks`（字面量组成的 `List<String>`）、`storage`、`reloadable` 和 `retired`（`bool`）。`base` 也可以作为参数而不是字段给出。其他名称或类型的字段，或服务器不接受的值（例如不在 1 到 99 之间的 `max_stack`，或不是 ID 的 `block` 或 `base`），会使构建失败。 |
 | `@entity(id)` | 一个实体类型，方式相同，键为 `template` 和 `display`（`String`），`width`、`height` 和 `eye_height`（`f32`），`category`（`String`），`tracking_range` 和 `update_interval`（`i32`），`fire_immune`、`summonable`、`sync_velocity`、`no_gravity`、`no_physics`、`saved`、`solo_rider`、`attached`、`pickable` 和 `ignore_rider_moves`（`bool`），`pick_item`（`String`），`held`（含 3 个数字的列表的 SNBT 文本，`String`），`mob`（复合标签的 SNBT 文本，`String`），`data`（数据槽复合标签列表的 SNBT 文本，`String`）以及 `callbacks`（`List<String>`）。`data` 数据槽的 `codec`，以及其 `default` 是否符合它，由服务器在加载插件时检查。 |
 | `@fluid(id)` | 流体的定义键取自结构体字段的默认值：`block`、`bucket`（`String`），`tick_rate`、`spread`、`slope_distance`（`i32`），`source_conversion`（`bool`），`turns_lava`（`List<String>`），`physics`（`String`：`none`、`water` 或 `lava`），`fall_distance`（`f32`）以及 `translation_key`（`String`，客户端用来翻译其名称的键，默认为其方块的键）。`REGISTRY_FLUID` 定义也接受这些键。 |
 
@@ -243,6 +243,8 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 定义中有 `container` 的方块，也只有当定义中还有 `container_shared: 1b` 时，另一个插件的 live 实例才能访问；没有它，这些调用得到 `not_found`，也不会询问该方块的实例，而漏斗、投掷器和合成器仍能访问。
 
 定义中带有 `storage: 1b` 的方块允许其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问其资源存储，并用 `StorageKind` 指定物品、流体或能量。方块的实例应答 `storage_read` 和 `storage_move`；对不支持的类型不返回内容。没有 `storage` 时，这些调用返回 `not_found`，并且不会询问方块的实例。基于槽位的 `container` 接口仍然单独存在，用于漏斗和物品栏。调用方插件可以使用 [`calcite.transfer`](live-instance.md#containers-and-stacks) 中带类型的存储。
+
+物品的定义也可以带有 `storage: 1b`。这样其他插件的实例就能通过 `live_item_storage_read` 和 `live_item_storage_move` 读取并改变它所含的内容。参见 [live 实例](live-instance.md#containers-and-stacks)。
 
 ### 会旋转的方块 {#blocks-that-turn}
 

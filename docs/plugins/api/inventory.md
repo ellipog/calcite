@@ -11,7 +11,7 @@ Inventories by handle, virtual containers, and item stacks as NBT.
 
 ## inventory_size
 
-How many slots an inventory has.
+How many slots an inventory has. Gives `conflict` for an edit of a tracked menu once a write to it has failed, if the plugin declares API 1.174 or newer.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Returns the count. How many slots it has.
 
 ## inventory_get
 
-The item stack in a slot.
+The item stack in a slot. Gives `conflict` for an edit of a tracked menu once a write to it has failed, if the plugin declares API 1.174 or newer.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

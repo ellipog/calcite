@@ -11,7 +11,7 @@ Inventarier efter handtag, virtuella behållare, och föremålsstackar som NBT.
 
 ## inventory_size
 
-Hur många platser ett inventarium har.
+Hur många platser ett inventarium har. Ger `conflict` för redigeringen av en spårad meny efter att en skrivning till den har misslyckats, om pluginen anger API 1.174 eller senare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Returnerar antalet. Hur många platser det har.
 
 ## inventory_get
 
-Föremålsstacken på en plats.
+Föremålsstacken på en plats. Ger `conflict` för redigeringen av en spårad meny efter att en skrivning till den har misslyckats, om pluginen anger API 1.174 eller senare.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

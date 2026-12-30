@@ -404,6 +404,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`registry_load_bench.calx`](../src/rig/registry_load_bench.calx) | Loading the registries |
 | [`entity_tick_bench.calx`](../src/rig/entity_tick_bench.calx) | Server ticks with one kind of entity, including orbs, displays and mobs with waypoints (1,000 by default) |
 | [`entity_updates_bench.calx`](../src/rig/entity_updates_bench.calx) | Time to tick a server when falling items send their positions to 48 players |
+| [`vehicle_move_bench.calx`](../src/rig/vehicle_move_bench.calx) | Server ticks with 10 and 50 players standing, and riding horses and boats, with and without enchanted equipment |
 | [`entity_scenes_bench.calx`](../src/rig/entity_scenes_bench.calx) | Compare tick times, saved entities and packets in crowds of vehicles, mobs, items and orbs |
 
 `hoppers.calx`, `technical.calx` and `tnt.calx` take `--server` (a Calcite binary or a server jar), `--dir` (a new folder) and `--eula-file` (an `eula.txt` you've accepted).

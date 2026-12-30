@@ -204,7 +204,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_block_entity_read
 
-De lagrede dataene til blokkentiteten på en posisjon. Gir `not_found` når det ikke er noen der.
+De lagrede dataene til blokkentiteten på en posisjon. Gir `not_found` når det ikke er noen der. Fra og med 1.173 blir en annen plugin først spurt med `block_entity_read`, så det den bare hadde i minnet, er med. En plugin som er midt i et kall, eller som ikke har en kjørende instans, blir ikke spurt. Ingen blir spurt mens en annen plugin spør denne: Da får du det som sist ble skrevet. Gir `budget_exceeded` når andre plugins har brukt så lang tid i et tick som vakthunden tillater.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Resultat: `bytes`. En binær NBT-compound uten navn.
 
 ## live_block_entity_write
 
-Setter dataene til blokkentiteten på en posisjon. Typen og plasseringen blir som de er. For en av pluginens blokkentiteter er `client` det klientene får, nå og sammen med chunken. For alle andre bestemmer vanilla.
+Setter dataene til blokkentiteten på en posisjon. Typen og plasseringen blir som de er. For en av pluginens blokkentiteter er `client` det klientene får, nå og sammen med chunken. For alle andre bestemmer vanilla. Fra og med 1.173 får pluginen som eier en annens blokkentitet, vite om det med `block_entity_data`, etter blokkens `place`. Til da gir kall til beholderen og lageret i den blokken `conflict`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3745,3 +3745,44 @@ int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, siz
 | `holder` | `str` | Det nøyaktige navnet på oppføringen. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## live_item_storage_read
+
+Hva en gjenstand fra en annen plugin inneholder, for eksempel en tank eller et batteri man bærer med seg, slik Fabrics `ItemStorage.ITEM` og lignende og gjenstandsegenskapene i NeoForge og Forge leser det. Definisjonen til gjenstanden har `storage: 1b`, og instansen til pluginen svarer på `item_storage_read`. Svaret og feilene er som for `live_storage_read`: `not_found` for vanilla-gjenstander, pluginens egne og dem uten lager av den typen. `bad_argument` for en stabel som ikke er på nøyaktig én.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | Stabelen, på én. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Hva lageret inneholder. |
+
+Resultat: `bytes`. Visningene, slik `live_storage_read` gir dem.
+
+## live_item_storage_move
+
+Hva en gjenstand fra en annen plugin blir til når en ressurs legges i eller tas ut. **Kallet endrer ingenting selv**: Det gir hvor mye som ville blitt flyttet, og stabelen slik den er da. Pluginen legger den i stedet for den gamle, eller forkaster den, og da har ingenting skjedd. Derfor finnes det ingen `simulate`. Definisjonen til gjenstanden har `storage: 1b`, og instansen til pluginen svarer på `item_storage_move`. Feiler som `live_storage_move`, men aldri med `conflict`. Gir `not_found` når pluginen ikke svarer noe, og `bad_argument` for en stabel som ikke er på nøyaktig én.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | Stabelen, på én. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Hva lageret inneholder. |
+| `variant` | `bytes` | Ressursvarianten: tom for energi. For en gjenstand eller væske er den kjøretids-ID-en som `u32` i little-endian-format og, hvis den har komponenter, et navnløst binært NBT-compound. |
+| `amount` | `i64` | Det meste som skal flyttes: antall gjenstander, droplets av en væske eller energienheter. |
+| `take` | `bool` | Om den tas ut, ellers legges den inn. |
+
+Resultat: `bytes`. Mengden som `i64` i little-endian-format, så stabelen slik den er da, ingenting for en tom.
