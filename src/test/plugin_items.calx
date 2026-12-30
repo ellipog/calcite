@@ -43,7 +43,7 @@ import calcite.artwork.{
     set_banner_layers, set_painting, set_pottery_pattern,
 }
 import calcite.combat_items.{AttackRange, BlockingWear, BlocksAttacks, DamageReduction}
-import calcite.equipment.{Bonuses, Piece, Slot, equipped, set_count}
+import calcite.equipment.{Bonuses, EquipmentModifier, ItemEquipment, ModifierDisplay, ModifierEdits, Piece, Slot, equipped, set_count}
 import calcite.item_cooldowns.{Cooldown, Cooldowns}
 import calcite.item_stats.{Stat, StatOp}
 import calcite.progression.{Track}
@@ -294,7 +294,116 @@ fn exercise_stats(ctx: RegionCtx) ! AbiError {
     if let ok(_) = total.value() { fail bad }
 }
 
+// The host supplies the boots' armor and checks every attribute in the finished stack.
+fn exercise_modifier_edits(ctx: RegionCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var boots = try new_item("diamond_boots")
+    try boots.set("custom_name", Tag.String("Trail"))
+    let base = try ItemEquipment.read(ctx, boots)
+    let n = base.modifiers.len()
+    assert(base.slot == some(Slot.Feet) and not base.for_attribute("armor", some(Slot.Feet)).is_empty())
+    let missing = ModifierEdits { remove: [(String("luck"), String("smith:absent"))] }
+    let same = ModifierEdits { replace: some(base.modifiers.copy()) }
+    assert(not (try missing.apply(ctx, mut boots)) and not (try same.apply(ctx, mut boots)))
+    assert((try boots.change("attribute_modifiers")) == Change.Inherit)
+
+    // The same ID on two attributes identifies two different entries.
+    let luck = EquipmentModifier {
+        modifier: Modifier { attribute: "luck", id: ":trail", amount: 1.0, slot: "hand" },
+        display: ModifierDisplay.Hidden,
+    }
+    let speed = EquipmentModifier {
+        modifier: Modifier { attribute: "movement_speed", id: "trail", amount: 0.02, slot: "armor" },
+        display: ModifierDisplay.Override(parse_snbt("\{text:'Swift',color:'gold',bold:1b\}")!),
+    }
+    let add = ModifierEdits { insert: [luck.copy(), speed.copy()] }
+    assert(try add.apply(ctx, mut boots))
+    let added = try ItemEquipment.read(ctx, boots)
+    assert(added.modifiers.len() == n + 2)
+    for i in 0..n { assert(added.modifiers[i] == base.modifiers[i]) }
+    assert(added.modifiers[n].modifier.id == "minecraft:trail" and added.modifiers[n].display == ModifierDisplay.Hidden)
+    let ModifierDisplay.Override(label) = added.modifiers[n + 1].display else fail bad
+    assert(label.get("text") == some(Tag.String("Swift")) and label.get("color") == some(Tag.String("gold")))
+
+    let pending = try boots.change("attribute_modifiers")
+    let built = try boots.build(ctx)
+    var alias = speed.modifier.copy()
+    alias.attribute = ":movement_speed"
+    alias.id = "minecraft:trail"
+    let unchanged = ModifierEdits { update: [alias.copy()] }
+    assert(not (try unchanged.apply(ctx, mut boots)))
+    assert((try boots.change("attribute_modifiers")) == pending)
+
+    alias.amount = 0.125
+    alias.operation = "add_multiplied_base"
+    alias.slot = "feet"
+    var unknown = luck.copy()
+    unknown.modifier.attribute = "smith:no_such_attribute"
+    for refused in [
+        ModifierEdits { update: [Modifier { attribute: "luck", id: "smith:absent", amount: 2.0 }] },
+        ModifierEdits { insert: [speed.copy()] },
+        ModifierEdits { update: [alias.copy(), speed.modifier.copy()] },
+        ModifierEdits { update: [alias.copy()], remove_slots: [Slot.Body] },
+        ModifierEdits { update: [alias.copy()], insert: [unknown.copy()] },
+    ] {
+        let err(e) = refused.apply(ctx, mut boots) else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT)
+        assert((try boots.change("attribute_modifiers")) == pending)
+    }
+    assert((try boots.build(ctx)) == built)
+
+    let adjust = ModifierEdits { update: [alias.copy()], remove: [(String(":luck"), String("trail"))] }
+    assert(try adjust.apply(ctx, mut boots))
+    let changed = try ItemEquipment.read(ctx, try edit_item(ctx, try boots.build(ctx)))
+    assert(changed.modifiers.len() == n + 1 and changed.for_attribute("luck").is_empty())
+    for i in 0..n { assert(changed.modifiers[i] == base.modifiers[i]) }
+    alias.attribute = "minecraft:movement_speed"
+    assert(changed.modifiers[n].modifier == alias and changed.modifiers[n].display == added.modifiers[n + 1].display)
+
+    // Targeted edits must leave ambiguous or unrecognized pending data intact.
+    let row = parse_snbt("\{type:luck,id:trail,amount:1d,operation:add_value\}")!
+    let extra_row = parse_snbt("\{type:luck,id:trail,amount:1d,operation:add_value,future:1\}")!
+    let extra_display = parse_snbt("\{type:luck,id:trail,amount:1d,operation:add_value,display:\{type:hidden,future:1\}\}")!
+    let revise = ModifierEdits { update: [luck.modifier.copy()] }
+    for raw in [Tag.List([extra_row]), Tag.List([extra_display]), Tag.List([row.copy(), row.copy()])] {
+        try boots.set("attribute_modifiers", raw)
+        let err(e) = revise.apply(ctx, mut boots) else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT)
+        assert((try boots.change("attribute_modifiers")) == Change.Value(raw.copy()))
+    }
+
+    // A complete replacement resolves duplicates. Removing the off hand
+    // drops both the hand group and the unrestricted entry. Armor includes body and excludes saddle.
+    let saddle = EquipmentModifier {
+        modifier: Modifier { attribute: "armor", id: "smith:seat", amount: 2.0, slot: "saddle" },
+        display: ModifierDisplay.Default,
+    }
+    let any = EquipmentModifier {
+        modifier: Modifier { attribute: "luck", id: "smith:all", amount: 3.0 },
+        display: ModifierDisplay.Default,
+    }
+    let replace = ModifierEdits { replace: some([saddle.copy(), luck.copy(), any, speed.copy()]) }
+    assert(try replace.apply(ctx, mut boots))
+    let ordered = (try ItemEquipment.read(ctx, boots)).modifiers
+    assert(ordered.len() == 4 and ordered[0].modifier.id == "smith:seat" and ordered[2].modifier.id == "smith:all")
+    assert(ordered[1] == added.modifiers[n] and ordered[3] == added.modifiers[n + 1])
+    let hand = ModifierEdits { remove_slots: [Slot.OffHand] }
+    let body = ModifierEdits { remove_slots: [Slot.Body] }
+    assert(try hand.apply(ctx, mut boots))
+    let left = (try ItemEquipment.read(ctx, boots)).modifiers
+    assert(left.len() == 2 and left[0] == ordered[0] and left[1] == ordered[3])
+    assert(try body.apply(ctx, mut boots))
+    let last = (try ItemEquipment.read(ctx, boots)).modifiers
+    assert(last.len() == 1 and last[0] == ordered[0])
+    let clear = ModifierEdits { replace: some([]) }
+    assert(try clear.apply(ctx, mut boots))
+    assert(not (try clear.apply(ctx, mut boots)))
+    assert((try ItemEquipment.read(ctx, boots)).modifiers.is_empty())
+    assert((try boots.change("custom_name")) == Change.Value(Tag.String("Trail")))
+}
+
 fn custom_equipment(ctx: RegionCtx) ! AbiError {
+    try exercise_modifier_edits(ctx)
     try exercise_stats(ctx)
     try exercise_cooldowns()
     let bad = AbiError { code: STATUS_BAD_ARGUMENT }

@@ -273,6 +273,29 @@ pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
 }
 ```
 
+Use `ModifierEdits` to change several modifiers on a detached `ItemEdit`. This example removes an old armor bonus if present and adds one armor point in the feet slot. It fails if `trail:boots` already exists for `armor`. Write the item back separately to change an inventory.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+Each pair of attribute and modifier ID identifies one entry. Bare names and names starting with `:` use `minecraft`. An ID can appear on different attributes. `insert` appends new entries in order. `update` requires an existing pair and changes the amount, operation and slot in place, keeping the display. `ItemEdit.modifier` still adds or updates one entry.
+
+`remove` takes pairs. `remove_slots` removes each whole original entry that applies to a selected slot. `any` covers all slots, `hand` both hands and `armor` includes the body and excludes the saddle. Other entries keep their order. Targeted edits reject duplicate pairs, updates to entries removed by slot and unknown fields in a pending entry or its display. Use `replace` alone to supply an ordered list, resolve duplicates or clear all modifiers with `some([])`. Display options are `Default`, `Hidden` and `Override(Tag)` for custom text with optional styling.
+
+`apply` validates the entire edited item first. An error leaves the original edit intact. It returns true only if the effective list changes. Empty edits, removals that match nothing and equivalent lists return false without overriding inherited values or replacing a pending patch.
+
 `MobEquipment.read(ctx, mob)` takes a snapshot of a mob's saved equipment and base drop chances. Use a `RegionCtx` or a `ServerCtx` with `whole_world`. The entity data must fit in 1 MiB. Players, armor stands and mannequins have no such rolls. `occupied()` lists occupied slots in game order, hands first, then feet to head, body armor and saddle. `item(ctx, slot)` returns a detached item or `none`.
 
 ```calx

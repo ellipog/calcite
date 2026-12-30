@@ -273,6 +273,29 @@ pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
 }
 ```
 
+独立した `ItemEdit` の複数の修飾子をまとめて変えるには `ModifierEdits` を使います。この例では古い防御力ボーナスがあれば取り除き、足のスロットで防御力を 1 増やします。属性 `armor` にすでに `trail:boots` があれば失敗します。インベントリを変更するには別途アイテムを書き戻してください。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+属性と修飾子 ID の組で一つの項目を識別します。名前空間を省略した名前と `:` で始まる名前には `minecraft` を使います。異なる属性で同じ ID を使えます。`insert` は指定順に項目を末尾に追加します。`update` は既存の組を指定し、表示と位置を保ったまま量、演算、スロットを変更します。`ItemEdit.modifier` では引き続き一つの項目を追加または更新できます。
+
+`remove` には組を指定します。`remove_slots` は選んだスロットのいずれかに適用される項目を丸ごと削除します。`any` は全スロット、`hand` は両手、`armor` は胴体を含み鞍を除く防具スロットです。他の項目の順序は変わりません。組が重複する場合、スロット指定で削除する項目を同時に更新する場合、保留中の項目やその表示設定に未知のフィールドがある場合は、個別の編集に失敗します。`replace` を単独で使うと、指定順のリストに置き換えて重複を解消したり、`some([])` で修飾子をすべて消したりできます。表示方法は `Default`、`Hidden`、スタイル付きのテキストも指定できる `Override(Tag)` です。
+
+`apply` は適用前に編集後のアイテム全体を検証します。エラー時は保留中の編集をそのまま残します。有効なリストが変わった場合だけ true を返します。編集が空、削除対象がない、またはリストが同等の場合は false を返し、継承値と保留中の編集を維持します。
+
 `MobEquipment.read(ctx, mob)` でモブに保存された装備と基本ドロップ率のスナップショットを取得します。`RegionCtx` または `ServerCtx` を使います。後者には `whole_world` が必要です。エンティティのデータは 1 MiB 以内に収めます。プレイヤー、防具立て、マネキンにはこの抽選がありません。`occupied()` は空でないスロットを両手、足から頭までの防具、胴体用の防具、鞍の順に返します。`item(ctx, slot)` はアイテムの独立したコピーか `none` を返します。
 
 ```calx

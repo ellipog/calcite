@@ -273,6 +273,29 @@ pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
 }
 ```
 
+用 `ModifierEdits` 一次修改独立 `ItemEdit` 上的多个修饰符。以下示例会移除已有的旧护甲加成，并在脚部槽位增加 1 点护甲。如果 `armor` 属性已有 `trail:boots`，修改就会失败。要更新物品栏，需另行写回物品。
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+属性和修饰符 ID 共同标识一个条目。省略命名空间或以 `:` 开头的名称都使用 `minecraft`。不同属性可以使用相同的 ID。`insert` 按给定顺序追加新条目。`update` 要求该组合已存在，并在原处修改数值、运算和槽位，保留显示方式。`ItemEdit.modifier` 仍可添加或更新单个条目。
+
+`remove` 接受属性和 ID 对。`remove_slots` 会整条移除适用于任一所选槽位的修饰符。`any` 包含所有槽位，`hand` 包含双手，`armor` 包含身体但不含鞍。其他条目的顺序保持不变。若属性和 ID 对重复、要更新的条目同时按槽位移除，或待提交的条目或其显示设置含有未知字段，则无法执行定向修改。单独使用 `replace` 可按顺序替换列表、消除重复项，或用 `some([])` 清空所有修饰符。显示方式有 `Default`、`Hidden` 和用于自定义文本及其样式的 `Override(Tag)`。
+
+`apply` 会先验证修改后的整个物品。出错时保留待处理的修改。只有实际生效的列表发生变化时才返回 true。空修改、仅移除不存在的条目或提供等效列表时返回 false，并保留继承值和待处理的修改。
+
 `MobEquipment.read(ctx, mob)` 获取生物已保存的装备和基础掉落概率快照。使用 `RegionCtx` 或 `ServerCtx`，后者需要 `whole_world` 权限。实体数据不得超过 1 MiB。玩家、盔甲架和假人不使用这种掉落判定。`occupied()` 按游戏顺序列出非空槽位，依次为双手、从脚到头的护甲、身体护甲和鞍。`item(ctx, slot)` 返回独立的物品副本或 `none`。
 
 ```calx
