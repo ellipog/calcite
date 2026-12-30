@@ -76,6 +76,19 @@ Calcite's own commands come after vanilla's. `gmc` and its like, `flyspeed`, `di
 
 A plugin made for Paper can take the name of one of these, such as `/health`, as it would there. The log says so once as it starts. Calcite's own is `/calcite:health` then. That name always works, so use it in scripts.
 
+## In chat
+
+A player who runs one of Calcite's commands reads the answer beside a colored edge, so it's clear where it starts and ends. The color says how it went:
+
+| Edge | Meaning | Example |
+| --- | --- | --- |
+| Blue | An answer, a setting you changed, or something that has begun | `tps`, `flyspeed` or a page of the plugin store |
+| Green | It's done, or there was nothing left to do | A backup is saved, or you already have the newest build |
+| Yellow | It waits for you, or went another way than you asked for | A new build or a plugin that waits for a restart |
+| Red | It wasn't done, and why | A download that failed |
+
+While the server checks or downloads something, it says so above the hotbar. When it starts to download a new build or make a backup, it says so in chat too. Point at a plugin's name or a shortened text for the rest of it, and click the words in brackets, such as `[Install]`, to go on. The console, RCON and command blocks get the same answers as plain text.
+
 ## Logs
 
 Each line goes to the console and to `logs/latest.log`, in Mojang's pattern, `[12:04:31] [Server thread/INFO]: ...`, and the file rolls as vanilla's does: at the start and at the first line of each day, into `logs/<day>-<N>.log.gz`, seven a day at most. The file is written, rolled and compressed off the server thread, so a slow disk never holds a tick up.

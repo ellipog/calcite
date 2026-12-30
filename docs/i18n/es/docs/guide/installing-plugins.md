@@ -22,7 +22,7 @@ description: Buscar, instalar, actualizar, eliminar y revertir plugins con /plug
 | `/plugin rollback` | Explica qué pasa al deshacer el último cambio. `/plugin rollback confirm` lo deshace |
 | `/plugin reload <id>`, `/plugin reload all` | Vuelve a cargar el archivo de un plugin con el servidor en marcha ([Recarga](../plugins/reloading.md)) |
 
-En el chat, el nombre de un plugin de la tienda abre su página, y los botones que lo siguen dan el siguiente paso. Un botón que cambia el servidor solo pone el comando en el cuadro de chat, así que no pasa nada hasta que lo envías.
+En el chat, el nombre de un plugin muestra más información sobre él, y el título de esa respuesta abre su página en la tienda. El botón de la derecha da el siguiente paso. Un botón que cambia el servidor solo pone el comando en el cuadro de chat, así que no pasa nada hasta que lo envías.
 
 Desde RCON, las respuestas van al registro del servidor. RCON solo puede instalar, actualizar, quitar o revertir plugins con `restart-into-from-rcon=true`.
 

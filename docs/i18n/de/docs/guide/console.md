@@ -76,6 +76,19 @@ Nach den Vanilla-Befehlen folgen die eigenen Befehle von Calcite. Für `gmc` und
 
 Ein für Paper gemachtes Plugin kann den Namen eines dieser Befehle übernehmen, etwa `/health`, wie es das auch dort könnte. Das Log meldet das beim Start einmal. Der Befehl von Calcite heißt dann `/calcite:health`. Dieser Name funktioniert immer. Verwende also ihn in Skripten.
 
+## Im Chat {#in-chat}
+
+Führt ein Spieler einen der Calcite-Befehle aus, steht die Antwort neben einem farbigen Rand. So ist klar, wo sie beginnt und endet. Die Farbe zeigt, wie es ausgegangen ist:
+
+| Rand | Bedeutung | Beispiel |
+| --- | --- | --- |
+| Blau | Eine Antwort, eine geänderte Einstellung oder etwas, das gerade begonnen hat | `tps`, `flyspeed` oder eine Seite des Plugin-Stores |
+| Grün | Es ist erledigt, oder es gab nichts mehr zu tun | Ein Backup ist gespeichert, oder du hast schon den neuesten Build |
+| Gelb | Es wartet auf dich, oder es lief anders als gewünscht | Ein neuer Build oder ein Plugin, das auf einen Neustart wartet |
+| Rot | Es wurde nicht ausgeführt, mit dem Grund | Ein fehlgeschlagener Download |
+
+Während der Server etwas prüft oder herunterlädt, steht das über der Schnellzugriffsleiste. Beginnt er, einen neuen Build herunterzuladen oder ein Backup zu erstellen, steht es auch im Chat. Zeige mit der Maus auf den Namen eines Plugins oder einen gekürzten Text, um den Rest zu sehen. Mit einem Klick auf die Wörter in Klammern, etwa `[Installieren]`, geht es weiter. Konsole, RCON und Befehlsblöcke erhalten dieselben Antworten als reinen Text.
+
 ## Logs {#logs}
 
 Jede Zeile erscheint in der Konsole und in `logs/latest.log` im Format von Mojang, etwa `[12:04:31] [Server thread/INFO]: ...`. Wie Vanilla archiviert Calcite die Logdatei beim Start und bei der ersten Zeile jedes neuen Tages unter `logs/<day>-<N>.log.gz`. Pro Tag bleiben höchstens sieben Archive erhalten. Das Schreiben, Archivieren und Komprimieren läuft außerhalb des Server-Threads. So verzögert eine langsame Festplatte keinen Tick.

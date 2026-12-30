@@ -76,6 +76,19 @@ Los comandos propios de Calcite vienen además de los de vanilla. `gmc` y simila
 
 Un plugin hecho para Paper puede tomar el nombre de uno de estos, como `/health`, igual que allí. El registro lo dice una vez cuando el plugin arranca. El de Calcite pasa a ser `/calcite:health`. Ese nombre funciona siempre, así que úsalo en los scripts.
 
+## En el chat {#in-chat}
+
+Cuando un jugador usa uno de los comandos de Calcite, la respuesta aparece junto a un borde de color, así se ve dónde empieza y dónde termina. El color indica cómo fue:
+
+| Borde | Significado | Ejemplo |
+| --- | --- | --- |
+| Azul | Una respuesta, un ajuste que cambiaste o algo que ha empezado | `tps`, `flyspeed` o una página de la tienda de plugins |
+| Verde | Está hecho, o no quedaba nada por hacer | Se guardó una copia de seguridad, o ya tienes la compilación más reciente |
+| Amarillo | Espera algo de ti, o salió de otra forma de la que pediste | Una compilación nueva o un plugin que espera un reinicio |
+| Rojo | No se hizo, y por qué | Una descarga que falló |
+
+Mientras el servidor comprueba o descarga algo, lo indica encima de la barra de acceso rápido. Cuando empieza a descargar una compilación nueva o a hacer una copia de seguridad, también lo dice en el chat. Pasa el ratón sobre el nombre de un plugin o un texto recortado para ver el resto, y haz clic en las palabras entre corchetes, como `[Instalar]`, para continuar. La consola, RCON y los bloques de comandos reciben las mismas respuestas como texto simple.
+
 ## Registros {#logs}
 
 Cada línea va a la consola y a `logs/latest.log`, con el formato de Mojang, `[12:04:31] [Server thread/INFO]: ...`, y el archivo rota igual que en vanilla: al arrancar y en la primera línea de cada día, hacia `logs/<day>-<N>.log.gz`, hasta siete por día. El archivo se escribe, rota y comprime fuera del hilo del servidor, de modo que un disco lento nunca retrasa un tick.

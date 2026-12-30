@@ -53,32 +53,45 @@ export function useTranslated<T>(value: T, sources: Locale[], work: (value: T, l
 		setDone(null);
 		retry((n) => n + 1);
 	};
-	const bar = <TranslationBar sources={sources} states={states} working={working} retry={result?.failed && !working ? again : undefined} />;
-	return [result && !result.failed ? result.value : value, bar] as const;
+	const progress = { sources, states, working, retry: result?.failed && !working ? again : undefined };
+	const bar = <TranslationBar {...progress} />;
+	return [result && !result.failed ? result.value : value, bar, progress] as const;
 }
 
-/** The way back to the originals beside another button. When it goes, the button that takes its place
- *  takes the keyboard's focus too. */
-function Second({ children, onClick, next }: { children: string; onClick: () => void; next: RefObject<HTMLButtonElement | null> }) {
+type Progress = { sources: Locale[]; states: (State | undefined)[]; working: boolean; retry?: () => void };
+
+/** When an action goes away, keep the keyboard's focus where the reader was. */
+function Action({ children, onClick, next, disabled }: { children: string; onClick: () => void; next: RefObject<HTMLElement | null>; disabled?: boolean }) {
 	const button = useRef<HTMLButtonElement>(null);
 	useLayoutEffect(() => {
 		const own = button.current;
 		const first = next.current;
 		return () => {
-			if (document.activeElement === own) first?.focus();
+			if (document.activeElement === own) first?.focus({ preventScroll: true });
 		};
 	}, [next]);
 	return (
-		<button type="button" className="link" ref={button} onClick={onClick}>
+		<button type="button" className="link" ref={button} aria-disabled={disabled || undefined} onClick={disabled ? undefined : onClick}>
 			{children}
 		</button>
 	);
 }
 
+/** The page and the release list can each offer the next language their texts need. */
+function useLanguages(sources: Locale[], states: Progress['states']) {
+	const { d, intl } = useStore();
+	const asks = sources.find((_, i) => states[i]?.is === 'ask');
+	const failed = states.some((s) => s?.is === 'ask' && s.failed);
+	const ready = states.some((s) => s?.is === 'ready');
+	const loading = states.find((s) => s?.is === 'loading');
+	const progress = (done: number) => fill(d.translation.loading, { n: new Intl.NumberFormat(intl, { style: 'percent' }).format(done) });
+	return { asks, failed, ready, loading, progress };
+}
+
 /** Says that the browser translated the page's texts, with a way back to the originals, or offers to
  *  when it has to download the language first. Nothing where it can't translate. */
-function TranslationBar({ sources, states, working, retry }: { sources: Locale[]; states: (State | undefined)[]; working: boolean; retry?: () => void }) {
-	const { d, locale, intl } = useStore();
+export function TranslationBar({ sources, states, working, retry }: Progress) {
+	const { d, locale } = useStore();
 	const t = d.translation;
 	const [originals, setOriginals] = useOriginals();
 	const main = useRef<HTMLButtonElement>(null);
@@ -89,20 +102,17 @@ function TranslationBar({ sources, states, working, retry }: { sources: Locale[]
 		window.addEventListener(LANGUAGE_PICKED, picked);
 		return () => window.removeEventListener(LANGUAGE_PICKED, picked);
 	}, [originals]);
-	const asks = sources.find((_, i) => states[i]?.is === 'ask');
-	const failed = !!retry || states.some((s) => s?.is === 'ask' && s.failed);
-	const loading = states.find((s) => s?.is === 'loading');
-	const ready = states.some((s) => s?.is === 'ready');
+	const { asks, failed, ready, loading, progress } = useLanguages(sources, states);
 	if (!asks && !loading && !ready) return null;
 	const toggle = () => setOriginals(!originals);
 	const again = originals ? t.again : t.original;
 	const offer = ready && !retry ? t.rest : t.start;
-	const progress = (done: number) => fill(t.loading, { n: new Intl.NumberFormat(intl, { style: 'percent' }).format(done) });
+	const status = states.every((s) => s?.is === 'ready') ? t.done : t.partial;
 	return (
 		<p className="translation">
 			<span role="status">
 				{/* Read out at every quarter, where the button shows every percent. */}
-				{loading ? <span className="sr-only">{progress(Math.floor(loading.done * 4) / 4)}</span> : working ? t.translating : failed ? t.failed : ready && !originals ? t.done : ''}
+				{loading ? <span className="sr-only">{progress(Math.floor(loading.done * 4) / 4)}</span> : working ? t.translating : retry || failed ? t.failed : ready && !originals ? status : ''}
 			</span>{' '}
 			{/* One button through every step, so it keeps the keyboard's focus. */}
 			<button
@@ -124,11 +134,42 @@ function TranslationBar({ sources, states, working, retry }: { sources: Locale[]
 			{ready && !retry && (asks || loading) && (
 				<>
 					{' '}
-					<Second onClick={toggle} next={main}>
+					<Action onClick={toggle} next={main}>
 						{again}
-					</Second>
+					</Action>
 				</>
 			)}
 		</p>
+	);
+}
+
+/** Readers can reach the notes without seeing the page controls. Offer only a language the
+ *  notes need, even when the description is waiting for a different one. */
+export function ReleaseHeading({ notes, progress }: { notes: Locale[]; progress: Progress }) {
+	const { d, locale } = useStore();
+	const [originals] = useOriginals();
+	const heading = useRef<HTMLHeadingElement>(null);
+	const { sources, states, working, retry } = progress;
+	const t = d.translation;
+	const languages = notes.map((from) => states[sources.indexOf(from)]);
+	const { asks, failed, ready, loading, progress: percent } = useLanguages(notes, languages);
+	const pending = asks || loading || (ready && (working || retry));
+	const busy = states.some((s) => s?.is === 'loading') || (!asks && working);
+	const translate = () => {
+		if (asks) void start(asks, locale);
+		else retry?.();
+	};
+	return (
+		<>
+			<h2 ref={heading} tabIndex={-1}>{d.page.releases}</h2>{' '}
+			{!originals && pending && (
+				<p className="translation">
+					{(retry || failed) && <span>{t.failed}</span>}
+					<Action next={heading} disabled={busy} onClick={translate}>
+						{loading ? percent(loading.done) : !asks && working ? t.translating : t.notes}
+					</Action>
+				</p>
+			)}
+		</>
 	);
 }

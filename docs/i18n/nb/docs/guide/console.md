@@ -76,6 +76,19 @@ Calcites egne kommandoer kommer etter vanillas. `gmc` og de andre kortformene, `
 
 En plugin laget for Paper kan ta navnet til en av disse, som `/health`, slik den ville gjort der. Loggen sier fra én gang når den starter. Calcites egen heter da `/calcite:health`. Det navnet virker alltid, så bruk det i skript.
 
+## I chatten {#in-chat}
+
+Når en spiller kjører en av Calcites kommandoer, står svaret ved siden av en farget kant, så det er lett å se hvor det begynner og slutter. Fargen sier hvordan det gikk:
+
+| Kant | Betydning | Eksempel |
+| --- | --- | --- |
+| Blå | Et svar, en innstilling du endret, eller noe som har begynt | `tps`, `flyspeed` eller en side i pluginbutikken |
+| Grønn | Det er gjort, eller det var ingenting igjen å gjøre | En sikkerhetskopi er lagret, eller du har allerede den nyeste versjonen |
+| Gul | Den venter på deg, eller det gikk annerledes enn du ba om | En ny versjon eller en plugin som venter på en omstart |
+| Rød | Det ble ikke gjort, og hvorfor | En nedlasting som feilet |
+
+Mens serveren sjekker eller laster ned noe, står det over hotbaren. Når den begynner å laste ned en ny versjon eller ta en sikkerhetskopi, står det i chatten også. Hold pekeren over navnet på en plugin eller en forkortet tekst for å se resten, og klikk på ordene i klammer, som `[Installer]`, for å gå videre. Konsollen, RCON og kommandoblokker får de samme svarene som ren tekst.
+
 ## Logger {#logs}
 
 Hver linje går til konsollen og til `logs/latest.log`, i Mojangs format, `[12:04:31] [Server thread/INFO]: ...`. Filen roteres slik som i vanilla: ved oppstart og ved første linje hver dag, til `logs/<day>-<N>.log.gz`, høyst sju per dag. Filen skrives, roteres og komprimeres utenfor servertråden, så en treg disk holder aldri igjen en tick.
