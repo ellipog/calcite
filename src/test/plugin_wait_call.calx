@@ -1,0 +1,116 @@
+/// A real plugin call gets the default one-second wait allowance, natively and in WebAssembly:
+/// a call that waits 800 ms finishes, while one that waits 1.2 s faults over budget.
+module test.plugin_wait_call
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import server.i18n.{Locale}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import test.support.hostile.{Rig, load_vanilla_data, open_server, stopped}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, run_child}
+
+// The fixture waits in `ctx.server_tick`, which the host sleeps in for `STALL_NS` a call.
+const WAITER: str = #"
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+
+@plugin(id: "waiter", api: "1.20")
+pub struct Waiter {
+    wait: Wait
+}
+
+@command("wait")
+pub fn wait(ctx: GlobalCtx, calls: i64) -> Text ! Text {
+    var last = 0i64
+    for _ in 0i64..calls { last = try ctx.server_tick() }
+    return Text.plain("waited {calls} at {last}")
+}
+"#
+
+// Each host call sleeps this long, so four calls take 800 ms and six take 1.2 s.
+const STALL_NS: u64 = 200000000
+
+fn started(dir: String, runtime: String) -> Rig {
+    let vanilla = load_vanilla_data()
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("waiter")] }
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == 1 and host.plugins[0].runtime == runtime)
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn typed(rig: mut Rig, line: String) -> String {
+    if let d = mut rig.server.driver.value { d.host.new_tick() }
+    rig.server.rcon(line)
+    return rig.server.rcon_reply()
+}
+
+fn faults(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { out.push("{f.kind.name()} {f.message}") }
+        }
+    }
+    return out
+}
+
+fn exercise(dir: String, runtime: String) {
+    var rig = started(dir, runtime)
+    if let d = mut rig.server.driver.value { d.host.bindings.stall_ns = STALL_NS }
+    _ = faults(mut rig)
+    // 800 ms is under the default 1 s wait allowance, whatever the 10 ms tick budget.
+    let under = typed(mut rig, "waiter:wait 4")
+    let under_faults = faults(mut rig)
+    assert(under.contains("waited 4") and under_faults.is_empty(), "{runtime} under the default: {under}, {under_faults}")
+    // 1.2 s is over the default 1 s wait allowance.
+    let over = typed(mut rig, "waiter:wait 6")
+    let over_faults = faults(mut rig)
+    assert(not over.contains("waited 6") and over_faults.len() == 1 and over_faults[0].contains("over_budget") and over_faults[0].contains("/ 1000 ms"), "{runtime} over the default: {over}, {over_faults}")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_WAIT_CALL_DIR") {
+        exercise(dir, "native")
+        return
+    }
+    let prebuilt = variable("CALCITE_WAIT_CALL_FIXTURES")
+    let publish = "CALCITE_BUILD_WAIT_CALL_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["waiter"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            let wasm = runtime == "wasm"
+            assert(build_plugin(dir.copy(), "waiter", WAITER, "\"commands\"", wasm, "1.20"), "building waiter needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+            remove_dir_all(dir)!
+        } else if runtime == "native" {
+            run_child("plugin_wait_call", "CALCITE_WAIT_CALL_DIR", dir)
+        } else {
+            exercise(dir.copy(), String(runtime))
+            remove_dir_all(dir)!
+        }
+    }
+    println("ok")
+}

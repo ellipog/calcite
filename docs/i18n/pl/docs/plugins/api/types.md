@@ -380,7 +380,7 @@ Powody, dla których serwer wywołuje instancję live poza wywołaniami wspólny
 | `map_mark_check` | 46 | Na mapie trzymanej w ręce ponownie narysowano obszar, w którym znajduje się jeden ze znaczników wtyczki (`checkBanners`). Wtyczka może zmienić znacznik za pomocą `live_map_mark` lub usunąć go za pomocą `live_map_unmark`, jeśli oznaczonego obiektu już nie ma. Wywołanie następuje krótko po narysowaniu kolumny bloków, w której umieszczono znacznik. Dotyczy tylko niezablokowanych map w wymiarach bez stropu. Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, ID mapy jako `i32`, klucz znacznika poprzedzony jego długością jako `u32`, a następnie dane znacznika. Wszystkie liczby są zapisane w porządku little-endian. Bez odpowiedzi. |
 | `container_fits` | 60 | Odpowiednik `container_may` przy wkładaniu stosu, z jednym zapytaniem obejmującym wszystkie sloty. Wskaż, do których slotów zwróconych przez `container_read` można włożyć stos zgodnie z `canPlaceItem` i `canPlaceItemThroughFace`. Na wejściu wtyczka otrzymuje dane jak dla `container_read`, a następnie stos. Zwróć bajt o wartości 1, a po nim numery odpowiednich slotów jako `u32` w porządku little-endian, w dowolnej kolejności. Jeśli żaden slot nie pasuje, nie podawaj numerów. Pomiń sloty, w których obecnie nie ma miejsca na ten stos, bo i tak nic do nich nie trafi. Lej najpierw wysyła to zapytanie i odczytuje kontener tylko wtedy, gdy znajdzie się odpowiedni slot. Jeśli z danej strony blok nie udostępnia kontenera, zwróć sam bajt o wartości 1. Jeśli wtyczka nie zwróci nic lub zwróci 0, serwer będzie odtąd pytać o każdy slot osobno przez `container_may` aż do ponownego uruchomienia instancji. Dlatego obsługuj to zapytanie dla wszystkich kontenerów wtyczki albo dla żadnego. |
 | `storage_read` | 61 | Instancja innej wtyczki odczytuje za pomocą `live_storage_read` magazyn zasobów bloku tej wtyczki, którego definicja ma `storage`. Dane wejściowe: uchwyt świata jako `u64`, X, Y i Z jako `i32`, stan bloku jako `u32`, strona jako `u32` (6, gdy jej nie podano) i rodzaj zasobu jako `u32` (`StorageKind`), wszystkie w formacie little-endian. Nie zwracaj niczego, jeśli blok nie ma po tej stronie magazynu tego rodzaju. W przeciwnym razie zwróć bajt 1, a potem każdy widok poprzedzony jego długością jako `u32`: długość wariantu jako `u32`, wariant oraz ilość i pojemność jako `i64`. Wariant jest pusty, gdy nie ma zasobu, a dla energii zawsze. W pozostałych przypadkach jest to identyfikator zasobu z czasu działania jako `u32`, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
-| `storage_move` | 62 | Instancja innej wtyczki za pomocą `live_storage_move` wkłada zasób do bloku tej wtyczki, którego definicja ma `storage`, lub go z niego wyjmuje. Dane wejściowe jak w `storage_read`, a dalej największa ilość do przeniesienia jako `i64`, 1, aby wyjąć, lub 0, aby włożyć, jako `u32`, 1, aby tylko zasymulować, lub 0, aby przenieść, jako `u32`, oraz wariant. Wszystkie liczby są w formacie little-endian. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Zwróć ilość, która została przeniesiona lub zostałaby przeniesiona, jako `i64`. Podczas symulacji niczego nie zmieniaj. Najpierw sprawdzaj, a zapisuj na końcu: gdy to wywołanie się nie powiedzie, wywołujący otrzyma `not_found`, nawet jeśli zasób został już przeniesiony. Porównuj komponenty jako NBT, a nie bajt po bajcie, bo ich klucze mogą mieć dowolną kolejność. Bez komponentów nie ma znacznika złożonego, a pusty jest nieprawidłowy. |
+| `storage_move` | 62 | Instancja innej wtyczki za pomocą `live_storage_move` wkłada zasób do bloku tej wtyczki, którego definicja ma `storage`, lub go z niego wyjmuje. Dane wejściowe jak w `storage_read`, a dalej największa ilość do przeniesienia jako `i64`, 1, aby wyjąć, lub 0, aby włożyć, jako `u32`, 1, aby tylko zasymulować, lub 0, aby przenieść, jako `u32`, oraz wariant. Wszystkie liczby są w formacie little-endian. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Zwróć ilość, która została przeniesiona lub zostałaby przeniesiona, jako `i64`. Podczas symulacji niczego nie zmieniaj. Najpierw sprawdzaj, a zapisuj na końcu: gdy to wywołanie się nie powiedzie, wywołujący otrzyma `service_failed`, nawet jeśli zasób został już przeniesiony. Porównuj komponenty jako NBT, a nie bajt po bajcie, bo ich klucze mogą mieć dowolną kolejność. Bez komponentów nie ma znacznika złożonego, a pusty jest nieprawidłowy. Odpowiedz 0, gdy nic nie zostaje przeniesione: brak odpowiedzi na rzeczywiste przeniesienie jest uznawany za niepowodzenie. |
 
 ### LiveWatch
 
@@ -689,6 +689,7 @@ Etapy generowania chunka, które dostawca generatora świata może zastąpić lu
 | `surface_and_carvers` | 3 | Stosuje połączone reguły kształtowania powierzchni i drąży jaskinie oraz wąwozy. Wartość 4 nie oznacza osobnego etapu. |
 | `features` | 5 | Rozmieszcza elementy terenu i części struktur. |
 | `initial_mobs` | 6 | Tworzy pierwsze moby w chunku. Funkcja opakowująca może zachować lub wyłączyć domyślne tworzenie mobów i dodać własne byty. Nie może sprawdzać ani modyfikować mobów tworzonych przez podstawową wersję gry. |
+| `complete` | 9 | Tworzy niezależny chunk z powietrza, wraz z biomami i elementami terenu. Calcite oblicza mapy wysokości. Narzędzia pomijają początkowe pojawianie się mobów z gry podstawowej i porównują byty przekazane przez generator. Tylko w narzędziach generatora. |
 
 ### PathType
 
@@ -966,7 +967,7 @@ Sposób przemieszczania bytu przez `live_entity_place`.
 
 ### LiveField
 
-Pole liczbowe bytu ustawiane przez `live_entity_set`. Pola logiczne przyjmują wartość 0 lub 1. Odległości podaje się w blokach.
+Pole liczbowe bytu. Flagi mają wartość 0 lub 1. Odległości podaje się w blokach.
 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
@@ -1008,6 +1009,9 @@ Pole liczbowe bytu ustawiane przez `live_entity_set`. Pola logiczne przyjmują w
 | `damage_cooldown` | 80 | Liczba ticków pozostałych w liczniku, który ogranicza obrażenia żywego bytu do nadwyżki ponad ostatnio otrzymane obrażenia (`damageCooldownTime`). Ograniczenie obowiązuje, dopóki wartość licznika przekracza 10. |
 | `needs_sync` | 81 | Czy przy najbliższej aktualizacji bytu wysłać jego pozycję i ruch (`needsSync`), nawet jeśli zgodnie z harmonogramem nie trzeba jeszcze ich wysyłać. |
 | `fishing_max_distance` | 82 | Jak daleko od wędkarza może być ten haczyk, w blokach, powyżej 0 i do 512. Początkowo 32. Nowy limit jest sprawdzany w następnym ticku lub przy zwijaniu żyłki. |
+| `air_drag` | 83 | Tylko do odczytu. Część prędkości pionowej zachowywana w powietrzu, z uwzględnieniem bieżącego modyfikatora oporu u żywych bytów. |
+| `default_gravity` | 84 | Tylko do odczytu. Przyspieszenie grawitacyjne w blokach na tick do kwadratu, także gdy grawitacja jest wyłączona. Obejmuje bieżące modyfikatory atrybutów i mniejszą wartość dla wagonika w wodzie. |
+| `gravity` | 85 | Tylko do odczytu. Ta sama liczba albo 0, gdy grawitacja jest wyłączona. Nie obejmuje efektów takich jak powolne opadanie. |
 
 ### LiveSlot
 
@@ -1169,6 +1173,29 @@ Dwie specjalne wartości `ticks` w `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Wycofuje żądanie tej wtyczki. |
 | `until_released` | 4294967295 | Działa, dopóki wtyczka go nie wycofa. |
+
+### NetPayloadKind
+
+Powód wywołania sieciowego. Kolejne wersje mogą dodać więcej przypadków, ale dane, które już mają jeden z nich, go zachowają.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `task_start` | 1 | Rozpoczyna się zadanie konfiguracji. Na wejściu są kanały zgłoszone przez klienta, rozdzielone bajtami NUL. |
+| `task_reply` | 2 | Zadanie konfiguracji otrzymuje kanał w postaci ciągu protokołu, a po nim dane. |
+| `login_declined` | 3 | Klient odrzucił zapytanie przy logowaniu. Wejście jest puste. |
+| `login_reply` | 4 | Klient odpowiedział na zapytanie przy logowaniu. Odpowiedź może być pusta. |
+| `config_payload` | 5 | Kanał otrzymał dane w trakcie konfiguracji poza trwającym zadaniem właściciela. |
+| `play_payload` | 6 | Kanał otrzymał dane w trakcie gry. |
+
+### SoundFlag
+
+Z czego składa się `flags` w `SoundOptions`. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `seed` | 1 | Użyj `seed`, także zera. |
+| `inline` | 2 | Wyślij pełną definicję, nawet jeśli klient zna dźwięk pod identyfikatorem. |
+| `range` | 4 | Użyj `range`. Wymaga `inline`. |
 
 ### StatisticEdit
 
@@ -2000,3 +2027,51 @@ Udział najeźdźcy w najazdach w jego świecie. Rozmiar 32 B, wyrównanie do 8.
 | `leader` | `u32` | 20 | 1, jeśli przewodzi tej fali. Dowódca patrolu nie musi dowodzić falą. |
 | `active` | `u32` | 24 | 1, jeśli najazd trwa. Przez pewien czas po jego zakończeniu nadal wynosi 1, a gdy środek najazdu nie jest wczytany, wynosi 0. |
 | `can_join` | `u32` | 28 | 1, jeśli mob może być rekrutowany. Liczą się też zdrowie, czas bezczynności i pozycja. |
+
+### BlockConditions
+
+Stan, biom i klimat w miejscu jednego wczytanego bloku. Rozmiar 24 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Uchwyt wpisu w rejestrze dla biomu ustalonego dokładnie w miejscu tego bloku. |
+| `temperature` | `f32` | 8 | Temperatura po zastosowaniu modyfikatora biomu i poprawki wysokości względem poziomu morza w tym świecie. |
+| `downfall` | `f32` | 12 | Wartość opadów dla tego samego biomu, niezależna od bieżącej pogody. |
+| `state` | `u32` | 16 | Identyfikator stanu bloku w czasie działania serwera. |
+| `suffocating` | `u32` | 20 | 1, jeśli blok powoduje tu duszenie, w przeciwnym razie 0. Shulkerowa skrzynia musi mieć zamknięte wieko. |
+
+### LiveRayHit
+
+Jedno trafienie bloku lub płynu na odcinku. Rozmiar 48 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Współrzędna X punktu trafienia. |
+| `y` | `f64` | 8 | Współrzędna Y punktu trafienia. |
+| `z` | `f64` | 16 | Współrzędna Z punktu trafienia. |
+| `block_x` | `i32` | 24 | Współrzędna X komórki. |
+| `block_y` | `i32` | 28 | Współrzędna Y komórki. |
+| `block_z` | `i32` | 32 | Współrzędna Z komórki. |
+| `side` | `u32` | 36 | Trafiona ściana (0 – dolna, 1 – górna, 2 – północna, 3 – południowa, 4 – zachodnia, 5 – wschodnia). |
+| `fluid` | `u32` | 40 | 1 dla płynu, 0 dla bloku. |
+| `inside` | `u32` | 44 | 1, jeśli punkt w jednej tysięcznej długości pierwotnego odcinka leży wewnątrz kształtu, w przeciwnym razie 0. Przy wartości 1 ten punkt jest zwracany jako miejsce trafienia. |
+
+### WorldVoid
+
+Obrażenia od pustki dla żywych istot we wczytanym świecie. Rozmiar 16 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Wysokość względem dolnej granicy budowania. Wartości ujemne ustawiają próg obrażeń poniżej tej granicy. Wartość domyślna to -64. Obrażenia dotyczą tylko bytów poniżej progu. |
+| `amount` | `f32` | 8 | Obrażenia na uderzenie przed zastosowaniem zwykłych zasad. Zero pomija uderzenie. |
+| `enabled` | `u32` | 12 | 1 dla włączonej zasady, 0 dla wyłączonej. |
+
+### SoundOptions
+
+Opcjonalne ustawienia wariantu, kodowania i zasięgu dźwięku. Nieużywane pola ustaw na zero. Rozmiar 16 B, wyrównanie do 8.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Z bitem 1 użyj tego ziarna, także zera, bez pobierania liczby losowej ze świata. |
+| `range` | `f32` | 8 | Z bitem 4 skończony, nieujemny promień w blokach. Wymaga bitu 2. |
+| `flags` | `u32` | 12 | Bity `SoundFlag`: 1 dla ziarna, 2 dla pełnej definicji nawet przy znanym identyfikatorze i 4 dla stałego zasięgu. Inne bity są nieprawidłowe. |

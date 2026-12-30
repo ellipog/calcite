@@ -8,8 +8,8 @@ import std.env.{variable}
 import std.fs.{make_dir_all, write_text}
 import std.path.{join}
 import test.support.hostile.{Rig, answer, stopped}
-import test.support.live_probe.{joined, lines, probe, probe_server, says, step, went}
-import test.support.plugin_fixture.{live_fixture, run_child}
+import test.support.live_probe.{hears, joined, lines, probe, probe_server, says, step, went}
+import test.support.plugin_fixture.{live_fixture, run_child, typed}
 
 const ID: str = "probe"
 
@@ -154,6 +154,11 @@ fn check_statistics(ctx: LiveCtx, player: Player) ! AbiError {
     assert((try used.value(ctx, player)) == 5)
     assert(try used.add_objective(ctx, "uses", some(Tag.String("Stick uses"))))
     assert(not (try StatisticKind.Used.named("stone").add_objective(ctx, "uses", none)))
+    // An objective counts what's awarded after it's made, and not the five just before it.
+    let diamonds = StatisticKind.Used.named("diamond")
+    try diamonds.award(ctx, player, 5)
+    assert(try diamonds.add_objective(ctx, "late", none))
+    try diamonds.award(ctx, player, 2)
     let scores = try ctx.live_scores("uses")
     assert(scores.len() >= 4 and scores.len() == 4 + usize(u32_le(scores, 0)) and scores[4..] == nbt("'Stick uses'"))
 
@@ -346,6 +351,27 @@ impl Probe {
             assert((try StatisticKind.Used.named("stick").value(ctx, player)) == 7)
             assert((try crafted.value(ctx, player)) == 3)
             say(ctx, "gone")
+        } else if n == 20 {
+            _ = try ctx.live_objective_add("choice", "trigger", [])
+            say(ctx, "missing {try ctx.live_score_triggerable("choice", "Steve")}, dummy {try ctx.live_score_triggerable("turns", "Steve")}")
+            if let err(e) = ctx.live_score_triggerable("absent", "Steve") { say(ctx, "query: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("absent", "Steve", false) { say(ctx, "set: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("turns", "Steve", true) { say(ctx, "dummy: {e.name()}") }
+            if let err(e) = ctx.live_score_triggerable("choice", "") { say(ctx, "empty: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("choice", "", true) { say(ctx, "holder: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("choice", "x".repeat(32768), false) { say(ctx, "packet: {e.name()}") }
+            if let err(e) = ctx.live_score_set_triggerable("choice", "🎆".repeat(10923), true) { say(ctx, "save: {e.name()}") }
+            let scores = try ctx.live_scores("choice")
+            say(ctx, "no scores {scores.len() == 4 + usize(u32_le(scores, 0))}")
+        } else if n == 21 or n == 22 or n == 23 {
+            let who = if n == 23 { String("Guest") } else { String("Steve") }
+            let was = try ctx.live_score_triggerable("choice", who)
+            let changed = try ctx.live_score_set_triggerable("choice", who, n != 21)
+            let again = try ctx.live_score_set_triggerable("choice", who, n != 21)
+            say(ctx, "{who} {was} -> {try ctx.live_score_triggerable("choice", who)}, changed {changed} {again}")
+        } else if n == 24 {
+            let score = try ctx.live_text_resolve(world, nbt("\{score:\{name:'Steve',objective:'choice'\}\}"), 0, -60, 0)
+            say(ctx, "{text(score)} usable {try ctx.live_score_triggerable("choice", "Steve")}")
         }
     }
 }
@@ -360,6 +386,45 @@ fn run(rig: mut Rig, commands: List<str>, ticks: i32) {
 fn sent(rig: mut Rig, slot: usize, d: usize) -> (i32, bool) {
     var data = List<u8>()
     return rig.server.sent_chunks_for_test(rig.clients[slot].id, d, 0, 0, mut data)
+}
+
+// A new tracked score is sent once. The trigger lock is only on the server.
+fn score_packets(rig: mut Rig, player: usize, expected: usize) {
+    let got = hears(mut rig, player)
+    assert(got.filter(|p| p == "set_score").len() == expected and not got.contains("reset_score"), "expected {expected} score updates in {got}")
+}
+
+fn triggers(rig: mut Rig, steve: usize) {
+    _ = lines(mut rig)
+    says(mut rig, steve, 20, [
+        "missing false, dummy false", "query: not_found", "set: not_found", "dummy: conflict",
+        "empty: bad_argument", "holder: bad_argument", "packet: bad_argument", "save: bad_argument", "no scores true",
+    ])
+    rig.console("scoreboard objectives setdisplay sidebar choice")
+    rig.clients[steve].listening = true
+    _ = hears(mut rig, steve)
+    says(mut rig, steve, 21, ["Steve false -> false, changed false false"])
+    score_packets(mut rig, steve, 0)
+    says(mut rig, steve, 22, ["Steve false -> true, changed true false"])
+    score_packets(mut rig, steve, 1)
+    says(mut rig, steve, 21, ["Steve true -> false, changed true false"])
+    score_packets(mut rig, steve, 0)
+    let command = String("trigger choice add 3")
+    let denied = typed(mut rig, steve, command)
+    assert(denied.contains("commands.trigger.failed.unprimed"), "{denied}")
+    says(mut rig, steve, 24, ["\"0\" usable false"])
+    says(mut rig, steve, 22, ["Steve false -> true, changed true false"])
+    score_packets(mut rig, steve, 0)
+    let accepted = typed(mut rig, steve, command)
+    assert(accepted.contains("commands.trigger.add.success"), "{accepted}")
+    score_packets(mut rig, steve, 1)
+    let twice = typed(mut rig, steve, command)
+    assert(twice.contains("commands.trigger.failed.unprimed"), "{twice}")
+    says(mut rig, steve, 24, ["\"3\" usable false"])
+    score_packets(mut rig, steve, 0)
+    says(mut rig, steve, 23, ["Guest false -> true, changed true false"])
+    score_packets(mut rig, steve, 1)
+    rig.clients[steve].listening = false
 }
 
 pub fn main() {
@@ -430,6 +495,7 @@ pub fn main() {
         rig.tick()
     }
     assert(sent(mut rig, alex, other) == (STATUS_OK, true))
+    triggers(mut rig, steve)
 
     // Counts kept between ticks are visible without a scoreboard. Once an
     // objective tracks a statistic, the same award must reach it exactly once.
@@ -445,6 +511,8 @@ pub fn main() {
     assert(score.contains("Test passed"), "tracked crafts: {score}")
     let uses = answer(mut rig, "execute if score Steve uses matches 3")
     assert(uses.contains("Test passed"), "tracked uses {uses}")
+    let late = answer(mut rig, "execute if score Steve late matches 2")
+    assert(late.contains("Test passed"), "tracked late {late}")
     run(mut rig, ["kick Alex"], 2)
     assert(rig.closes(alex))
     says(mut rig, steve, 12, ["gone"])

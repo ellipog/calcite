@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | 自世界创建以来的游戏刻数，即原版的游戏时间。 | 在世界生成工作线程上返回 `unsupported`。 |
 | `server_now_millis` | 自 Unix 纪元以来的毫秒数，在游戏刻开始时读取一次并录制，因此同一游戏刻内的所有调用方看到相同的时间。世界生成中不可用。 | |
 | `server_players` | 游戏刻开始时每名在线玩家的 `PlayerInfo`，顺序固定。世界生成中不可用。 | 在宿主没有玩家目录的地方（如加载期间）返回 `wrong_phase`。 |
-| `server_broadcast` | 向控制台和所有在线玩家发送系统消息，也可只向拥有指定权限的玩家发送。仅在 region 和 global 作用域中可用。 | 字节不是文本组件、消息超过 1 MiB，或权限不是有效节点时返回 `bad_argument`。调用用尽效果字节时返回 `budget_exceeded`。 |
+| `server_broadcast` | 将系统消息加入发送队列，接收者可以是所有在线玩家，也可以仅限拥有指定权限的玩家。默认会向控制台发送副本。可在 region、global 和 server 作用域中使用。 | 字节不是文本组件、消息超过 1 MiB，或权限不是有效节点时返回 `bad_argument`。调用用尽效果字节时返回 `budget_exceeded`。处理 `plugin_broadcast` 时返回 `denied`，包括处理函数调用的服务。 |
 | `server_protocol` | 服务器使用的协议版本。 | |
 | `server_game_version` | Minecraft 版本，如 `26.4.1`。 | |
 | `server_plugins` | 按加载顺序列出已启用的插件，每行一组 `id version`，不含构建元数据。生成世界时不可用。需要 `messaging`。 | 超过 1 MiB 时返回 `budget_exceeded`。 |
@@ -161,7 +161,31 @@ pub fn visit(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `world_uuid` | 世界自己的 UUID，重启后不变。世界文件夹中有 Bukkit 的 `uid.dat` 时取自该文件。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。`stale_handle` |
 | `player_op_level` | 按 UUID 查询管理员等级，无论是否在线，其他人为 0。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
 | `player_sound`、`world_sound` | 播放声音，名称写法与 `/playsound` 相同，使用某个 `SOUND_CATEGORY_*` 滑块。在区域作用域中也可用。 | 名称不是 ID 或滑块未知时返回 `bad_argument`。 |
+| `player_sound_with`、`world_sound_with` | 在对应的声音调用末尾加上 `SoundOptions`。可在 `RegionCtx`、`ServerCtx` 和 `LiveCtx` 中使用。 | 标志、范围或未使用字段的值无效时返回 `bad_argument`。 |
 | `permission_check_default` | 与 `permission_check` 相同，但对没有插件注册的节点使用调用者的默认值。在区域和全局作用域中也可用。 | 句柄不是玩家的句柄时返回 `bad_handle`。服务器不认识该玩家时返回 `stale_handle`。默认值大于 6 时返回 `bad_argument`。在权限提供者自己的检查中调用时返回 `denied`。 |
 | `server_online_mode`、`server_max_players`、`server_level_name` | `online-mode`、`max-players` 和 `level-name`。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
+| `network_servers` | 此服务器所在[群组服](../guide/network.md)的各台服务器（包括其自身），以 NBT 列表给出。SDK 的 `servers(ctx)` 可读取它。不属于群组服的服务器返回空列表。在区域和全局作用域中也可用。 | 加载期间返回 `wrong_phase`。 |
+
+## 指定位置的声音 {#positional-sounds}
+
+在 `RegionCtx` 或 `ServerCtx` 中使用 `calcite.sounds.SoundEvent`。`play_to` 只向指定玩家发送试听声音，服务器不检查距离。位置 `at` 属于该玩家所在的世界。`play_at` 向 `world` 中距离声源小于 24 格的玩家发送钟声。范围决定向谁发送声音。随后客户端会在 `16 × max(1, volume)` 格的距离内逐渐减弱声音，除非资源包指定了其他 `attenuation_distance`。因此钟声的音量设为 1.5，这样在该距离内都能听到。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, SOUND_CATEGORY_BLOCK, Vec3, World}
+import calcite.sounds.{SoundEvent}
+
+pub fn ring_bell(ctx: RegionCtx, world: World, at: Vec3, preview: Player? = none) ! AbiError {
+    let bell = SoundEvent.Inline("minecraft:block.bell.use", some(24.0f32))
+    if let player = preview {
+        try bell.play_to(ctx, player, SOUND_CATEGORY_BLOCK, at, seed: some(0i64))
+    } else {
+        try bell.play_at(ctx, world, SOUND_CATEGORY_BLOCK, at, 1.5f32, seed: some(0i64))
+    }
+}
+```
+
+`SoundEvent.Named` 和未指定固定范围的内联声音使用的半径均为 `16 × max(1, volume)` 格。插件注册声音时指定了范围的，使用该范围。`SoundEvent.Inline` 也可以为内置声音指定固定半径。音量和音高均默认为 1。显式指定 `i64` 种子（包括零）时，客户端可以重复选择同一变体，服务器无需消耗世界的随机数。省略种子时，服务器为每次播放取一个随机数。
+
+直接调用时，在 `SoundOptions.flags`（`u32`）中组合 `SoundFlag` 的标志位。用 `1` 指定 `seed`，用 `2` 内联定义声音，用 `4` 固定以格为单位的 `range`（有限的非负 `f32` 值）。设置 `4` 时必须同时设置 `2`。未使用的字段和标志位保持为零。
 
 签名、作用域和数据布局见参考文档（英文）：[核心](../../../../../docs/plugins/api/core.md)、[服务器、时间与随机数](../../../../../docs/plugins/api/server.md)、[命名空间 ID](../../../../../docs/plugins/api/id.md) 和[文本](../../../../../docs/plugins/api/text.md)。

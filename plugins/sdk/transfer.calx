@@ -2,13 +2,18 @@
 /// `ItemStorage`, `FluidStorage` and `EnergyStorage` name a block and a side. Amounts are item
 /// counts, fluid droplets (81000 a bucket) or energy units.
 ///
+/// `move_to` takes from one storage and puts in another, and says what became of it.
+///
 /// This is the calling side only: a block's own instance answers `storage_read` and
-/// `storage_move` itself. A plugin's own storage and vanilla blocks give `not_found`. The calls are
+/// `storage_move` itself. A plugin's own storage and vanilla blocks give `not_found`. Every call
+/// gives `budget_exceeded` where the tick's time for other plugins was used up, so the block wasn't
+/// asked: try again next tick. It gives `service_failed` where the block was asked and its plugin
+/// failed, and a real move may have moved something before that. The calls are
 /// from plugin API 1.69, so a plugin for older servers checks `ctx.abi_version()` is at least
 /// `0x10045` first.
 module transfer
 
-import calcite.{AbiError, HANDLE_REGISTRY_ENTRY, LiveCtx, REGISTRY_FLUID, REGISTRY_ITEM, RegistryEntry, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM, World}
+import calcite.{AbiError, HANDLE_REGISTRY_ENTRY, LiveCtx, REGISTRY_FLUID, REGISTRY_ITEM, RegistryEntry, STATUS_BAD_HANDLE, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM, World}
 import item_nbt.{same_item_tag}
 import std.bytes.{i64_le, put_i64_le, put_u32_le, u32_le}
 import std.nbt.{Tag, decode_any, encode_any, parse_snbt}
@@ -87,6 +92,18 @@ pub struct EnergyView {
     pub capacity: i64
 }
 
+/// What a move from one storage to another did.
+pub struct Moved {
+    /// How much went into the target.
+    pub amount: i64
+    /// How much was taken from the source, and neither did the target confirm it nor the source
+    /// take it back. The target may still have it, where its plugin failed after it stored it. It's
+    /// lost where taking it used up nearly all the time the server's hang watchdog leaves, as then
+    /// neither end can be asked again. That's likeliest in `start`, or with a low
+    /// `crash-hang-seconds`.
+    pub unconfirmed: i64
+}
+
 /// The items a block stores, reached from one side.
 pub struct ItemStorage {
     spot: Spot
@@ -107,13 +124,13 @@ impl ItemStorage {
     }
 
     /// Puts in up to `amount` and gives how many went in. With `simulate` nothing moves and it
-    /// gives how many would. A real move can fail with `not_found` after the block took something.
+    /// gives how many would. A real move can fail with `service_failed` after the block took something.
     pub fn insert(self, ctx: LiveCtx, item: ItemVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
         return try self.spot.move(ctx, encoded(item.id, item.components), amount, false, simulate)
     }
 
     /// Takes out up to `amount` and gives how many came out, or would with `simulate`. A real move
-    /// can fail with `not_found` after the block gave something.
+    /// can fail with `service_failed` after the block gave something.
     pub fn extract(self, ctx: LiveCtx, item: ItemVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
         return try self.spot.move(ctx, encoded(item.id, item.components), amount, true, simulate)
     }
@@ -121,6 +138,23 @@ impl ItemStorage {
     /// Whether another plugin guards the block, so a real `insert` or `extract` gives `conflict`.
     /// Simulating doesn't check this. Ask before taking out of one storage what goes into another.
     pub fn guarded(self, ctx: LiveCtx) -> bool ! AbiError { return try self.spot.guarded(ctx) }
+
+    /// How many `move_to` would move now. Changes nothing.
+    pub fn would_move_to(self, ctx: LiveCtx, to: ItemStorage, item: ItemVariant, most: i64) -> i64 ! AbiError {
+        return try would_carry(ctx, self.spot, to.spot, encoded(item.id, item.components), most)
+    }
+
+    /// Moves up to `most` of an item to another storage, as Fabric's `StorageUtil.move`. It tries both
+    /// ends first, and what the other doesn't take goes back. Gives `conflict` where another plugin
+    /// guards either, before anything moved.
+    ///
+    /// Nothing can undo a move that fails halfway. Where the target's plugin fails, it may have
+    /// stored what it was given, so that isn't given back, which could double it, but counted as
+    /// `unconfirmed`. An error means that nothing is known to have moved, though the source's
+    /// plugin can fail after it took something out.
+    pub fn move_to(self, ctx: LiveCtx, to: ItemStorage, item: ItemVariant, most: i64) -> Moved ! AbiError {
+        return try carry(ctx, self.spot, to.spot, encoded(item.id, item.components), most)
+    }
 }
 
 /// The fluids a block stores, reached from one side.
@@ -143,13 +177,13 @@ impl FluidStorage {
     }
 
     /// Puts in up to `amount` droplets and gives how many went in, or would with `simulate`. A
-    /// real move can fail with `not_found` after the block took something.
+    /// real move can fail with `service_failed` after the block took something.
     pub fn insert(self, ctx: LiveCtx, fluid: FluidVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
         return try self.spot.move(ctx, encoded(fluid.id, fluid.components), amount, false, simulate)
     }
 
     /// Takes out up to `amount` droplets and gives how many came out, or would with `simulate`. A
-    /// real move can fail with `not_found` after the block gave something.
+    /// real move can fail with `service_failed` after the block gave something.
     pub fn extract(self, ctx: LiveCtx, fluid: FluidVariant, amount: i64, simulate: bool) -> i64 ! AbiError {
         return try self.spot.move(ctx, encoded(fluid.id, fluid.components), amount, true, simulate)
     }
@@ -157,6 +191,23 @@ impl FluidStorage {
     /// Whether another plugin guards the block, so a real `insert` or `extract` gives `conflict`.
     /// Simulating doesn't check this. Ask before taking out of one storage what goes into another.
     pub fn guarded(self, ctx: LiveCtx) -> bool ! AbiError { return try self.spot.guarded(ctx) }
+
+    /// How many `move_to` would move now. Changes nothing.
+    pub fn would_move_to(self, ctx: LiveCtx, to: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
+        return try would_carry(ctx, self.spot, to.spot, encoded(fluid.id, fluid.components), most)
+    }
+
+    /// Moves up to `most` droplets of a fluid to another storage, as Fabric's `StorageUtil.move`. It tries both
+    /// ends first, and what the other doesn't take goes back. Gives `conflict` where another plugin
+    /// guards either, before anything moved.
+    ///
+    /// Nothing can undo a move that fails halfway. Where the target's plugin fails, it may have
+    /// stored what it was given, so that isn't given back, which could double it, but counted as
+    /// `unconfirmed`. An error means that nothing is known to have moved, though the source's
+    /// plugin can fail after it took something out.
+    pub fn move_to(self, ctx: LiveCtx, to: FluidStorage, fluid: FluidVariant, most: i64) -> Moved ! AbiError {
+        return try carry(ctx, self.spot, to.spot, encoded(fluid.id, fluid.components), most)
+    }
 }
 
 /// The energy a block stores, reached from one side.
@@ -177,13 +228,13 @@ impl EnergyStorage {
     }
 
     /// Puts in up to `amount` and gives how much went in, or would with `simulate`. A real move
-    /// can fail with `not_found` after the block took something.
+    /// can fail with `service_failed` after the block took something.
     pub fn insert(self, ctx: LiveCtx, amount: i64, simulate: bool) -> i64 ! AbiError {
         return try self.spot.move(ctx, [], amount, false, simulate)
     }
 
     /// Takes out up to `amount` and gives how much came out, or would with `simulate`. A real move
-    /// can fail with `not_found` after the block gave something.
+    /// can fail with `service_failed` after the block gave something.
     pub fn extract(self, ctx: LiveCtx, amount: i64, simulate: bool) -> i64 ! AbiError {
         return try self.spot.move(ctx, [], amount, true, simulate)
     }
@@ -191,6 +242,23 @@ impl EnergyStorage {
     /// Whether another plugin guards the block, so a real `insert` or `extract` gives `conflict`.
     /// Simulating doesn't check this. Ask before taking out of one storage what goes into another.
     pub fn guarded(self, ctx: LiveCtx) -> bool ! AbiError { return try self.spot.guarded(ctx) }
+
+    /// How many `move_to` would move now. Changes nothing.
+    pub fn would_move_to(self, ctx: LiveCtx, to: EnergyStorage, most: i64) -> i64 ! AbiError {
+        return try would_carry(ctx, self.spot, to.spot, [], most)
+    }
+
+    /// Moves up to `most` energy to another storage, as Fabric's `StorageUtil.move`. It tries both
+    /// ends first, and what the other doesn't take goes back. Gives `conflict` where another plugin
+    /// guards either, before anything moved.
+    ///
+    /// Nothing can undo a move that fails halfway. Where the target's plugin fails, it may have
+    /// stored what it was given, so that isn't given back, which could double it, but counted as
+    /// `unconfirmed`. An error means that nothing is known to have moved, though the source's
+    /// plugin can fail after it took something out.
+    pub fn move_to(self, ctx: LiveCtx, to: EnergyStorage, most: i64) -> Moved ! AbiError {
+        return try carry(ctx, self.spot, to.spot, [], most)
+    }
 }
 
 // A side of a block and the kind of storage asked for there.
@@ -215,6 +283,38 @@ impl Spot {
     fn move(self, ctx: LiveCtx, variant: List<u8>, amount: i64, take: bool, simulate: bool) -> i64 ! AbiError {
         return try ctx.live_storage_move(self.world, self.x, self.y, self.z, self.side, self.kind, variant, amount, take, simulate)
     }
+}
+
+// What would go from one storage to the other. A guard isn't seen by trying, so it's asked about.
+fn would_carry(ctx: LiveCtx, from: Spot, to: Spot, variant: List<u8>, most: i64) -> i64 ! AbiError {
+    let there = try from.move(ctx, variant.copy(), most, true, true)
+    if there == 0 { return 0 }
+    let fits = try to.move(ctx, variant, there, false, true)
+    if fits == 0 { return 0 }
+    if try from.guarded(ctx) or try to.guarded(ctx) { fail AbiError { code: STATUS_CONFLICT } }
+    return fits
+}
+
+fn carry(ctx: LiveCtx, from: Spot, to: Spot, variant: List<u8>, most: i64) -> Moved ! AbiError {
+    let fits = try would_carry(ctx, from, to, variant.copy(), most)
+    if fits == 0 { return Moved { amount: 0, unconfirmed: 0 } }
+    let taken = try from.move(ctx, variant.copy(), fits, true, false)
+    if taken == 0 { return Moved { amount: 0, unconfirmed: 0 } }
+    let put = match to.move(ctx, variant.copy(), taken, false, false) {
+        ok(n) => n,
+        err(e) => {
+            // Only these two say that its plugin wasn't asked. After any other it may have kept it.
+            if e.code != STATUS_CONFLICT and e.code != STATUS_BUDGET_EXCEEDED { return Moved { amount: 0, unconfirmed: taken } }
+            0i64
+        },
+    }
+    let rest = taken - put
+    if rest == 0 { return Moved { amount: put, unconfirmed: 0 } }
+    let back = match from.move(ctx, variant, rest, false, false) {
+        ok(n) => n,
+        err(_) => 0i64,
+    }
+    return Moved { amount: put, unconfirmed: rest - back }
 }
 
 struct RawView {

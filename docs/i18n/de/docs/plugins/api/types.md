@@ -380,7 +380,7 @@ Anlässe für Serveraufrufe an eine Live-Instanz zusätzlich zu den Aufrufen, di
 | `map_mark_check` | 46 | Eine in der Hand gehaltene Karte wurde an einer Markierung des Plugins neu gezeichnet (`checkBanners`). Das Plugin kann die Markierung mit `live_map_mark` ändern oder mit `live_map_unmark` entfernen, wenn das markierte Objekt nicht mehr existiert. Der Aufruf erfolgt kurz nach dem Zeichnen der Blocksäule, an der die Markierung gesetzt wurde, nur bei nicht gesperrten Karten in Dimensionen ohne Decke. Die Eingabe enthält das Welt-Handle als `u64`, die Karten-ID als `i32`, den Schlüssel der Markierung mit vorangestellter Länge als `u32` und dann ihre Daten. Alle Zahlen sind im Little-Endian-Format kodiert. Keine Antwort. |
 | `container_fits` | 60 | Sammelabfrage von `container_may` für alle Slots beim Einlegen eines Stapels. Welche von `container_read` gelieferten Slots nehmen den Stapel gemäß `canPlaceItem` und `canPlaceItemThroughFace` an? Eingabe wie bei `container_read`, gefolgt vom Stapel. Antworte mit dem Byte 1 und den Slotnummern als Little-Endian-`u32` in beliebiger Reihenfolge. Passt der Stapel nirgends hinein, entfallen die Nummern. Lass Slots ohne freien Platz aus. Ein Trichter fragt zuerst hier nach und liest den Container nur, wenn ein Slot infrage kommt. Ist der Block von dieser Seite kein Container, antworte nur mit dem Byte 1. Bei leerer Antwort oder 0 fragt der Server bis zum Neustart der Instanz stattdessen für jeden Slot einzeln `container_may` ab. Beantworte die Sammelabfrage daher für alle Container des Plugins oder für keinen. |
 | `storage_read` | 61 | Die Instanz eines anderen Plugins liest mit `live_storage_read` den Ressourcenspeicher eines Blocks dieses Plugins, dessen Definition `storage` hat. Die Eingabe enthält das Welt-Handle als `u64`, X, Y und Z als `i32`, den Blockzustand als `u32`, die Seite als `u32` (6 ohne Seitenangabe) und die Ressourcenart als `u32` (`StorageKind`), alle in Little-Endian-Reihenfolge. Antworte nichts, wenn der Block auf dieser Seite keinen Speicher dieser Art hat, sonst mit dem Byte 1 und danach jeder Ansicht mit vorangestellter Länge als `u32`: der Länge der Variante als `u32`, der Variante sowie Menge und Kapazität als `i64`. Eine Variante ist ohne Ressource leer, bei Energie immer. Sonst besteht sie aus der Laufzeit-ID der Ressource als `u32`, gefolgt von einem namenlosen binären NBT-Compound, falls sie Komponenten hat. |
-| `storage_move` | 62 | Die Instanz eines anderen Plugins legt mit `live_storage_move` eine Ressource in einen Block dieses Plugins, dessen Definition `storage` hat, oder entnimmt sie. Die Eingabe entspricht der von `storage_read`, danach folgen die Höchstmenge als `i64`, 1 zum Entnehmen oder 0 zum Einlegen als `u32`, 1 zum bloßen Simulieren oder 0 zum Bewegen als `u32` und die Variante, alle Zahlen in Little-Endian-Reihenfolge. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Antworte mit der bewegten Menge oder der Menge, die bewegt würde, als `i64`. Ändere beim Simulieren nichts. Prüfe zuerst und schreibe zuletzt: Schlägt dieser Aufruf fehl, erhält der Aufrufer `not_found`, auch wenn die Ressource bereits bewegt wurde. Vergleiche Komponenten als NBT und nicht byteweise, denn ihre Schlüssel können in beliebiger Reihenfolge kommen. Ohne Komponenten folgt kein Compound, und ein leeres ist ungültig. |
+| `storage_move` | 62 | Die Instanz eines anderen Plugins legt mit `live_storage_move` eine Ressource in einen Block dieses Plugins, dessen Definition `storage` hat, oder entnimmt sie. Die Eingabe entspricht der von `storage_read`, danach folgen die Höchstmenge als `i64`, 1 zum Entnehmen oder 0 zum Einlegen als `u32`, 1 zum bloßen Simulieren oder 0 zum Bewegen als `u32` und die Variante, alle Zahlen in Little-Endian-Reihenfolge. Nur dieselbe Ressource mit denselben Komponenten wird bewegt. Antworte mit der bewegten Menge oder der Menge, die bewegt würde, als `i64`. Ändere beim Simulieren nichts. Prüfe zuerst und schreibe zuletzt: Schlägt dieser Aufruf fehl, erhält der Aufrufer `service_failed`, auch wenn die Ressource bereits bewegt wurde. Vergleiche Komponenten als NBT und nicht byteweise, denn ihre Schlüssel können in beliebiger Reihenfolge kommen. Ohne Komponenten folgt kein Compound, und ein leeres ist ungültig. Antworte mit 0, wenn nichts bewegt wird: Keine Antwort auf eine echte Bewegung gilt als Fehlschlag. |
 
 ### LiveWatch
 
@@ -689,6 +689,7 @@ Phasen der Chunk-Generierung, die ein Provider für die Weltgenerierung ersetzen
 | `surface_and_carvers` | 3 | Wendet die zusammengefassten Oberflächenregeln an und formt Höhlen und Schluchten. Der Wert 4 bezeichnet keine eigene Phase. |
 | `features` | 5 | Platziert Features und Teile von Bauwerken. |
 | `initial_mobs` | 6 | Erzeugt die ersten Mobs des Chunks. Ein Wrapper kann das Spawnen durch Vanilla zulassen oder unterdrücken und Entitäten hinzufügen. Die von Vanilla erzeugten Mobs kann er weder untersuchen noch ändern. |
+| `complete` | 9 | Erzeugt einen unabhängigen Chunk mit Biomen und Oberflächenmerkmalen aus Luft. Calcite berechnet die Höhenkarten. Die Werkzeuge überspringen das anfängliche Spawnen von Vanilla und vergleichen die vom Generator gelieferten Entitäten. Nur in den Generatorwerkzeugen. |
 
 ### PathType
 
@@ -966,7 +967,7 @@ Was eine Entität bewegt, `MoverType`.
 
 ### LiveField
 
-Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 oder 1. Entfernungen werden in Blöcken angegeben.
+Zahlenwert einer Entität. Schalter haben den Wert 0 oder 1. Entfernungen werden in Blöcken angegeben.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
@@ -1008,6 +1009,9 @@ Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 od
 | `damage_cooldown` | 80 | Verbleibende Ticks, in denen eine lebende Entität nur den Schaden erleidet, der den letzten Schaden übersteigt. Dies gilt, solange `damageCooldownTime` über 10 liegt. |
 | `needs_sync` | 81 | Ob Position und Bewegung beim nächsten Update übertragen werden (`needsSync`), auch wenn noch kein Update fällig ist. |
 | `fishing_max_distance` | 82 | Wie weit sich dieser Angelhaken vom Angler entfernen darf, in Blöcken, über 0 und bis 512. Anfangs 32. Die neue Grenze gilt beim nächsten Tick oder Einholen. |
+| `air_drag` | 83 | Nur lesbar. Anteil der vertikalen Geschwindigkeit, der in der Luft erhalten bleibt, bei Lebewesen einschließlich des aktuellen Widerstandsmodifikators. |
+| `default_gravity` | 84 | Nur lesbar. Schwerkraft in Blöcken pro Tick zum Quadrat, auch wenn sie abgeschaltet ist. Aktuelle Attributmodifikatoren und die geringere Schwerkraft einer Lore im Wasser zählen mit. |
+| `gravity` | 85 | Nur lesbar. Dieselbe Zahl oder 0, solange die Schwerkraft abgeschaltet ist. Effekte wie sanfter Fall zählen nicht mit. |
 
 ### LiveSlot
 
@@ -1169,6 +1173,29 @@ Die zwei besonderen Werte für `ticks` bei `server_pause_hold`.
 | --- | --- | --- |
 | `release` | 0 | Beendet die Anforderung dieses Plugins. |
 | `until_released` | 4294967295 | Gilt, bis das Plugin sie aufhebt. |
+
+### NetPayloadKind
+
+Anlass des Netzwerkaufrufs. In späteren Versionen können weitere Fälle hinzukommen, eine Eingabe mit einem dieser Fälle behält ihn aber.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `task_start` | 1 | Eine Konfigurationsaufgabe beginnt. Die Eingabe enthält die vom Client gemeldeten Kanäle, getrennt durch NUL-Bytes. |
+| `task_reply` | 2 | Eine Konfigurationsaufgabe erhält den Kanal als Protokollstring, gefolgt von den Nutzdaten. |
+| `login_declined` | 3 | Der Client hat eine Anmeldeanfrage abgelehnt. Die Eingabe ist leer. |
+| `login_reply` | 4 | Der Client hat eine Anmeldeanfrage beantwortet. Die Nutzdaten können leer sein. |
+| `config_payload` | 5 | Ein Kanal erhielt während der Konfiguration Nutzdaten außerhalb der laufenden Aufgabe seines Besitzers. |
+| `play_payload` | 6 | Ein Kanal erhielt im Spiel Nutzdaten. |
+
+### SoundFlag
+
+Woraus `flags` von `SoundOptions` besteht. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `seed` | 1 | `seed` verwenden, auch null. |
+| `inline` | 2 | Die vollständige Definition senden, auch wenn der Client den Sound unter einer ID kennt. |
+| `range` | 4 | `range` verwenden. Erfordert `inline`. |
 
 ### StatisticEdit
 
@@ -2000,3 +2027,51 @@ Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausg
 | `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
 | `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
 | `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |
+
+### BlockConditions
+
+Blockzustand, Biom und Klima an einem geladenen Block. 24 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Handle des Registry-Eintrags für das an genau diesem Block ermittelte Biom. |
+| `temperature` | `f32` | 8 | Temperatur nach Anwendung des Biommodifikators und der Höhenkorrektur für den Meeresspiegel dieser Welt. |
+| `downfall` | `f32` | 12 | Niederschlagswert desselben Bioms, unabhängig vom aktuellen Wetter. |
+| `state` | `u32` | 16 | Die Laufzeit-ID des Blockzustands. |
+| `suffocating` | `u32` | 20 | 1, wenn der Block hier Ersticken verursacht, sonst 0. Bei einer Shulkerkiste muss der Deckel geschlossen sein. |
+
+### LiveRayHit
+
+Ein Treffer der Strecke auf einen Block oder eine Flüssigkeit. 48 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Die X-Koordinate des Treffers. |
+| `y` | `f64` | 8 | Die Y-Koordinate des Treffers. |
+| `z` | `f64` | 16 | Die Z-Koordinate des Treffers. |
+| `block_x` | `i32` | 24 | Die X-Koordinate der Zelle. |
+| `block_y` | `i32` | 28 | Die Y-Koordinate der Zelle. |
+| `block_z` | `i32` | 32 | Die Z-Koordinate der Zelle. |
+| `side` | `u32` | 36 | Die getroffene Seite (0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten). |
+| `fluid` | `u32` | 40 | 1 für eine Flüssigkeit, 0 für einen Block. |
+| `inside` | `u32` | 44 | 1, wenn der Punkt bei einem Tausendstel der ursprünglichen Strecke innerhalb der Form liegt, sonst 0. Bei 1 ist dieser Punkt der gemeldete Treffer. |
+
+### WorldVoid
+
+Schaden durch die Leere für Lebewesen in einer geladenen Welt. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Höhe relativ zur unteren Baugrenze. Negative Werte legen die Grenze für den Schaden darunter. Der Standardwert ist -64. Schaden entsteht erst unterhalb dieser Schwelle. |
+| `amount` | `f32` | 8 | Schaden pro Treffer vor den üblichen Schadensregeln. Bei null entfällt der Treffer. |
+| `enabled` | `u32` | 12 | 1 bei aktiver Regel, sonst 0. |
+
+### SoundOptions
+
+Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Mit Bit 1 diesen Startwert, auch null, verwenden, ohne eine Zufallszahl der Welt zu verbrauchen. |
+| `range` | `f32` | 8 | Mit Bit 4 ein endlicher, nicht negativer Radius in Blöcken. Erfordert Bit 2. |
+| `flags` | `u32` | 12 | Bits von `SoundFlag`: 1 für den Startwert, 2 für die vollständige Definition auch bei bekannter ID und 4 für eine feste Reichweite kombinieren. Andere Bits sind ungültig. |

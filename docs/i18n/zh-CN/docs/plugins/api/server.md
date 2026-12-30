@@ -53,7 +53,7 @@ int32_t calcite_v1_server_players(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 
 ## server_broadcast
 
-向所有在线玩家或拥有指定权限的在线玩家发送系统消息。消息在同一刻的屏障处分发。
+向所有在线玩家或拥有指定权限的在线玩家发送系统消息。消息在同一刻的屏障处分发。处理 `plugin_broadcast` 时返回 `denied`，包括处理器调用的服务。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -245,3 +245,17 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 是则返回 1，否则返回 0。
+
+## network_servers
+
+此服务器所在群组服的各台服务器，包括其自身，按 `network.toml` 中的顺序排列。不属于群组服的服务器返回空列表。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个无名 NBT 列表，每台服务器对应一个复合标签：字符串 `id` 和 `name`，以及字节 `entry` 和 `here`，新玩家进入的服务器和此服务器分别为 1。
