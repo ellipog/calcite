@@ -339,6 +339,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_read`、`live_entity_write` | 保存データを、`/data` と同じように読み取り、マージします。ほかの関数より遅くなります。 |
 | `live_entity_kept`、`live_entity_keep` | どのエンティティにも持たせられる、プラグイン自身のデータ。エンティティと一緒に保存されます。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | ダメージを与える、攻撃の後に起きることをする、効果を与える・取り除く、イベントをクライアントに送る、腕を振らせる。 |
+| `live_entity_sounds` | `calcite.sounds` の `EntitySounds.read(ctx, who)` は無音のエンティティでも設定された音を読み取ります。最後の引数にダメージの種類を渡すと被ダメージ音を調べられます。`fall(5)` は大きな落下音を選びます。 |
 | `live_entity_hurt_animation` | ダメージを与えずに被弾の演出をすぐに表示します。引数は `entity_hurt_animation` と同じです。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 乗ること、乗っているもの、乗り手が座る位置。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 襲撃 ID を使う前に `raid_status` を確認してください。別の襲撃に参加するには先に離脱してください。近くの襲撃に再び参加させないようにするには、`live_raider_leave` に false を渡します。襲撃者の位置か襲撃の中心の保護ルールで変更が拒否されることがあります。 |
@@ -347,7 +348,41 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 当たり判定、通り抜けるブロック、中にいるブロックがそのエンティティにすること。 |
 | `live_entity_watch` | ある種類のバニラのエンティティの `entity_load`、`entity_unload`、`entity_tick`、または `item_come` を求めます。 |
 | `live_watchers` | それが見えているプレイヤー。 |
-| `live_collide`、`live_clip` | 箱がどこまで動けるか、線が何に当たるか。 |
+| `live_collide`、`live_clip`、`live_clip_hits` | 箱がどこまで動けるか、線が何に当たるか。 |
+
+`live_clip` は従来どおり `LiveHit` を 1 件返します。`live_clip_hits` は交点ごとに `LiveRayHit` を返し、`fluid` はブロックなら 0、液体なら 1 です。同じマスで両方に当たると近い順に返し、距離が完全に等しいときはブロックを先に返します。液体を対象外にしたときのブロックの交点は従来と同じです。両端点は動かさず、読み取れないマスは飛ばします。
+
+`Ray.directed` には始点、ゼロでない方向、ブロック単位の有限の射程を渡します。`Ray.first_block` はブロックや液体との各交点を `LiveRayHit` として判定関数に渡し、最初に条件を満たす交点を `LiveRayHit?` で返します。例の `first_water` は壁を含むすべてのブロックを無視します。
+
+`Ray.first` は指定したマスクで `live_entities` が返す当たり判定も調べます。両方のリストを読み取ってから条件を評価します。始点がエンティティの箱の中なら、始点が交点で面はありません。長さ 0 の線分に対象はありません。`padding` を 0 から 4096 に設定するとエンティティの箱だけを広げられます。
+
+結果は `RayTarget.Block(LiveRayHit)`、`RayTarget.Fluid(LiveRayHit)`、`RayTarget.Entity` のいずれかです。エンティティが優先されるのは、条件を満たすブロックや液体の交点より近く、距離の差が `1e-7` ブロックを超える場合だけです。プレイヤーの目からレイを飛ばすときは、`aim` のように本人を除外してください。
+
+元の線分の始点から長さの 1000 分の 1 だけ進んだ点が形状の中にあると `inside` は 1 です。返される交点はそのままです。`Ray.first` は距離を比較するときに限り、始点がそのマス内にあればこの交点までの距離を 0 とします。マスの各座標の下限は含み、上限は含みません。
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
+
+`source` はどの `SoundSource` の音量設定を使うかを示します。ゾンビには固有の足音 `step` があります。`step` がない場合は `step_from_block` を確認してください。プレイヤーなら `true` で、足元のブロックで足音が決まります。ミツバチなら `false` で、通常の足音はありません。`volume` と `ambient_interval` は Mob のみが持ち、間隔の単位はティックです。マネキンにはどちらのフィールドもありません。
+
+`ambient` はエンティティの現在の状態によって変わります。水中のドラウンドでは `minecraft:entity.drowned.ambient_water` です。再生時にランダムに選ぶ場合は通常の鳴き声を返します。読み取りで状態は変わらず、乱数も消費しません。スケルトンホースは `swim` に `minecraft:entity.skeleton_horse.swim` を返します。ドラゴンの有効な部位には通常の泳ぐ音と水しぶきの音があり、ドラゴン自身の鳴き声は含まれません。
 
 API 1.130 以降では `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` で空中で維持される垂直速度の割合を取得できます。`LIVE_FIELD_DEFAULT_GRAVITY` の単位はブロック毎ティック毎ティックで、現在の属性修飾子を含みます。トロッコは 0.04、水中では 0.005 で、イカは常に 0.08 です。`LIVE_FIELD_GRAVITY` は同じ値ですが、重力が無効な間は 0 です。これらは低速落下などの効果を適用する前の読み取り専用の値で、これだけでは次の速度は分かりません。
 
@@ -379,6 +414,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_player_cooldown`、`live_player_using` | アイテムのクールダウンと、使用ボタンを押し続けること。 |
 | `live_player_stack_cooldown` | スタックの `use_cooldown` のグループを使い、グループがなければアイテム ID を使います。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 進捗の条件を与える、統計に加える、統計を読み取る。 |
+| `live_player_stat_edit` | スコアを変えずに統計値を修正します。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | スポーン地点の保護、ワールドボーダー、ほかのプラグインの保護が、そのプレイヤーやオンラインでない人にブロックの変更を許すかどうかと、ゲームモードが許すかどうか。 |
 | `live_guarded` | ある位置にあるものをプラグイン自身が変えることを、ほかのプラグインの保護が許すかどうか。 |
 
@@ -408,6 +444,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` には短い ID または名前空間付きの ID を渡します。組み込みカウンターは `StatisticKind.Custom.named("jump")` のように名前でのみ指定できます。サーバーは読み取りや加算のたびに名前を確認します。未知の名前には `not_found` を返します。既知の統計の初期値はゼロです。
 
 `award` は既定で 1 を加算します。ゼロまたは負の値を指定すると `bad_argument` を返します。サーバーはカウントの上限を `2147483647` とし、対応するスコアボードの目標を通常どおり更新します。
+
+`set_count`、`increase`、`decrease` はカウントを修正して新しい値を返します。任意の期待値には、このティックですでに獲得した分も含めます。一致しない場合は `conflict` を返します。加減する量には正の数を指定します。結果が 0 から 2147483647 の範囲を外れると `bad_argument` を返します。どちらのエラーでも値は変わりません。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` は組み込みの統計に対応するスコアボードの目標を作ります。既定のタイトルを使うには `none` を渡します。すでに目標があればそのまま残し、`false` を返します。獲得やリセットはスコアに反映されますが、値を修正してもスコアは変わりません。すでにある目標は別の統計を数えている場合があります。作った目標はプラグインを外しても残るため、名前にプラグインの ID を入れてください。
 
 ## コンテナとスタック {#containers-and-stacks}
 
@@ -581,11 +631,12 @@ pub fn pig_files() -> (Json, Json) ! AbiError {
 
 live 呼び出しの中では、リージョンとグローバルのスコープの関数のうち、リージョンに依存しないものも使えます。`log`、`id_resolve`、`player_send`、`data_read` と `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` などです。どこにいるプレイヤーにも使え、必要な権限はほかの場所と同じです。変更は呼び出しが終わってから行われ、呼び出しが失敗すると何も起きません。
 
-次のものは使えないので、代わりに live 関数を使います。
+次の通常の関数は live コールバックでは使えません。
 
-| 代わりに使わないもの | 返すもの | 使うもの |
+| 代わりに使わないもの | 返すもの | 代替手段 |
 | --- | --- | --- |
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
+| `block_conditions` | `out_of_region` | リージョンまたはサーバーのスコープで呼び出します。 |
 | `entity_spawn` など、リージョンのエンティティへの呼び出し | `wrong_phase` または `unsupported` | `live_entity_spawn` など |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -631,7 +682,7 @@ impl Notes {
 | メモリ | `plugin-heap-mb`、既定値 256 MiB。または `plugins/capabilities.toml` にあるプラグイン自身の `heap-mb` で、最大 1024 です。実行している間にインスタンスが持つすべてのものが入ります。 |
 | ログ | 1 回の呼び出しで 128 行または 64 KiB。 |
 | `live_blocks_read` | 4,096 ブロック。 |
-| `live_clip` | 各軸 4,096 ブロック。 |
+| `live_clip`、`live_clip_hits` | 各軸 4,096 ブロック。 |
 | `live_collide`、`live_entity_move`、`live_entity_box` | 箱とその経路が通る 33,554,432 ブロックと、各軸 1,000 の経路。 |
 | `live_tick_schedule` | 72,000 ティック。 |
 | 位置 | 中心から x と z で 30,000,000 ブロック、y で 20,000,000 ブロック。 |

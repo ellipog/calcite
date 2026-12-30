@@ -201,6 +201,25 @@ fn store_group(settings: mut Section, name: String, values: Section) -> String !
 
 `get_bools` liest ein Array von Wahrheitswerten, `get_numbers` eines mit Ganz- oder Gleitkommazahlen. Schon ein einziger Wert vom falschen Typ lässt das Lesen scheitern. `fill_defaults` ergänzt fehlende Standardwerte auch in Tabellen. Bestehende Arrays bleiben unverändert. Für mehrere Ebenen rufst du `set_defaults` mit den Werten auf, die Vorrang haben, und danach `fill_defaults` mit den nächsten. `get_defaults()` gibt eine eigene Kopie der Standardwerte zurück, auch der durch Einstellungen verdeckten Werte.
 
+Bei gemischten Arrays wählt `array(path)` das gesamte Array aus der Datei, auch wenn es leer ist. Fehlt der Schlüssel oder hat der Wert den falschen Typ, wird das Standardarray verwendet. Fehlt auch dieses, erhältst du `none`. `array_or(path, fallback)` verwendet anstelle der konfigurierten Standardwerte die angegebene Liste. Ohne diese Angabe gilt `[]`. `is_array(path)` prüft die Standardwerte nur, wenn der Schlüssel in der Datei fehlt. Ungültige Pfade und Pfade durch Skalare führen weiterhin zu einem Fehler.
+
+Dieses Beispiel behält Wellengrößen von 1 bis 64. Bei `waves.sizes = [4, "8", false, 0, 4]` liefert es `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+Die Methoden von `ConfigArray` überspringen unpassende Einträge, erhalten Reihenfolge und Duplikate und greifen danach nicht erneut auf Standardwerte zurück. `strings()` übernimmt Zeichenketten, Zahlen und Wahrheitswerte. `bools()` akzeptiert Wahrheitswerte und die exakten Zeichenketten `"true"` und `"false"`. `sections()` übernimmt nur Tabellen.
+
+`i8s()`, `i16s()`, `i32s()` und `i64s()` prüfen bei Dezimaltext den Wertebereich, auch für Ziffern aus der Unicode-Ebene BMP. Beim Verkleinern einer Ganzzahl bleiben die niedrigen Bits erhalten. `i8s()` macht aus 128 den Wert −128 und überspringt `"128"`. Gleitkommazahlen werden in Richtung null gekürzt und auf die Bereichsgrenzen beschränkt. NaN ergibt null. Für 8 oder 16 Bit werden Gleitkommazahlen zuerst in `i32` umgewandelt. Die niedrigsten Bits bleiben erhalten. `f32s()` und `f64s()` akzeptieren Zahlen als Text, NaN und Unendlichkeiten. Prüfe bei Bedarf, ob die Werte endlich sind.
+
+`utf16_units()` übernimmt Zeichenketten aus genau einer UTF-16-Codeeinheit und die niedrigsten 16 Bits von Zahlen nach der Umwandlung in `i32`. Das Ergebnis enthält `u16`-Werte. Bearbeite die unabhängige Liste `items` und schreibe sie mit `settings.set(path, Toml.Array(values.items))` in die Momentaufnahme zurück.
+
 Lies mit `get_rgb` eine 24-Bit-Farbe als Ganzzahl. Für eine Tabelle mit `x`, `y` und `z` verlangt `get_block_pos` vorzeichenbehaftete 32-Bit-Ganzzahlen und `get_vector` akzeptiert endliche Zahlen. `get_location` verlangt außerdem einen Weltnamen in `world`. Die Winkel `yaw` und `pitch` werden in Grad angegeben und sind standardmäßig null. Vorgaben können einzelne Felder ergänzen. Fehlt die Einstellung, erhältst du `none`. Unvollständige Einstellungen und falsche Typen führen zu einem Fehler.
 
 ```toml

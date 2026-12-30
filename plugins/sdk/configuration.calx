@@ -9,6 +9,7 @@ import item_nbt.{item_bytes, item_size, same_item_tag}
 import items.{ItemEdit, edit_item}
 import kit.{Ctx, TickCtx, checked, one_tag}
 import std.nbt.{Tag, parse_snbt}
+import std.text.ucd.{DIGIT, range_start}
 import std.toml.{Toml, parse as parse_toml, write as write_toml}
 
 // Bound recursion on constructed tables and paths as well as parsed arrays and inline tables.
@@ -254,6 +255,26 @@ impl Section {
         if let err(e) = self.set(path, Toml.Str(text)) { fail "cannot set `{path}` ({e})" }
     }
 
+    /// Whether the value visible at the path is an array. A scalar in the file
+    /// hides a default here, even when `array` can use the default.
+    pub fn is_array(self, path: String) -> bool ! String {
+        return try visit(self.fields, self.defaults, try path_parts(path), 0, array_kind)
+    }
+
+    /// A detached array from the file, falling back to a default array for a
+    /// missing key or a value of another type. An empty array counts.
+    pub fn array(self, path: String) -> ConfigArray? ! String {
+        return try visit(self.fields, self.defaults, try path_parts(path), 0, selected_array)
+    }
+
+    /// An array from the file or a copy of `fallback`. Ignore configured defaults.
+    /// As with `array`, a malformed path or a non-table on the way is an error.
+    pub fn array_or(self, path: String, fallback: List<Toml> = []) -> ConfigArray ! String {
+        let from_file = try visit(self.fields, LinkedMap<String, Toml>(), try path_parts(path), 0, selected_array)
+        if let found = from_file { return found }
+        return ConfigArray { items: fallback.copy() }
+    }
+
     pub fn get_strings(self, path: String) -> List<String>? ! String {
         let v = try self.get(path) else return none
         let Toml.Array(items) = v else fail "`{path}` should be an array"
@@ -451,6 +472,187 @@ impl SectionPath {
 }
 
 // TOML quoting can make even a valid input longer when rendered again.
+fn array_kind(fields: LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, key: String) -> bool ! String {
+    if let value = fields.find(key) {
+        if let Toml.Array(_) = value { return true }
+        return false
+    }
+    if let Toml.Array(_) = defaults.find(key) { return true }
+    return false
+}
+
+fn selected_array(fields: LinkedMap<String, Toml>, defaults: LinkedMap<String, Toml>, key: String) -> ConfigArray? ! String {
+    if let Toml.Array(items) = fields.find(key) { return some(ConfigArray { items: items.copy() }) }
+    if let Toml.Array(items) = defaults.find(key) { return some(ConfigArray { items: items.copy() }) }
+    return none
+}
+
+/// A separate copy of one configuration array. Each operation takes just the
+/// entries it understands, in order, keeping repeats. For strict validation
+/// use the section's `get_strings`, `get_bools`, `get_ints`, `get_numbers` or `sections`.
+pub struct ConfigArray {
+    pub items: List<Toml> = []
+}
+
+impl ConfigArray {
+    /// Strings as written and numbers and booleans as text.
+    pub fn strings(self) -> List<String> {
+        var out = List<String>()
+        for item in self.items {
+            match item {
+                Toml.Str(s) => out.push(s.copy()),
+                Toml.Bool(b) => out.push(if b { String("true") } else { String("false") }),
+                Toml.Int(n) => out.push("{n}"),
+                Toml.Float(n) => out.push("{n}"),
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    /// Booleans and the two exact strings "true" and "false".
+    pub fn bools(self) -> List<bool> {
+        var out = List<bool>()
+        for item in self.items {
+            if let Toml.Bool(b) = item { out.push(b) }
+            if let Toml.Str(s) = item {
+                if s == "true" { out.push(true) }
+                if s == "false" { out.push(false) }
+            }
+        }
+        return out
+    }
+
+    /// Signed bytes. Keep the low eight bits of a number. Decimal strings
+    /// must fit, so 128 gives -128 but "128" contributes nothing.
+    pub fn i8s(self) -> List<i8> {
+        var out = List<i8>()
+        for item in self.items {
+            if let n = array_integer(item, -128, 127) { out.push(i8.wrap(n)) }
+        }
+        return out
+    }
+
+    /// As `i8s`, with sixteen bits.
+    pub fn i16s(self) -> List<i16> {
+        var out = List<i16>()
+        for item in self.items {
+            if let n = array_integer(item, -32768, 32767) { out.push(i16.wrap(n)) }
+        }
+        return out
+    }
+
+    /// Low 32 bits of integers, decimal strings in range and floats truncated
+    /// toward zero. Floats saturate at the bounds and NaN gives zero.
+    pub fn i32s(self) -> List<i32> {
+        var out = List<i32>()
+        for item in self.items {
+            if let n = array_integer(item, i64(i32.MIN), i64(i32.MAX)) { out.push(i32.wrap(n)) }
+        }
+        return out
+    }
+
+    /// Integers and decimal strings in range, with the same truncation as
+    /// `i32s` at the 64-bit bounds.
+    pub fn i64s(self) -> List<i64> {
+        var out = List<i64>()
+        for item in self.items {
+            if let n = array_integer(item, i64.MIN, i64.MAX) { out.push(n) }
+        }
+        return out
+    }
+
+    /// Numbers and numeric strings, read directly at single precision.
+    /// This can include signed zero, infinities and NaN.
+    pub fn f32s(self) -> List<f32> {
+        var out = List<f32>()
+        for item in self.items {
+            match item {
+                Toml.Int(n) => out.push(f32.nearest(n)),
+                Toml.Float(n) => out.push(f32.nearest(n)),
+                Toml.Str(s) => { if let n = f32.parse(s) { out.push(n) } },
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    /// As `f32s`, read at double precision.
+    pub fn f64s(self) -> List<f64> {
+        var out = List<f64>()
+        for item in self.items {
+            match item {
+                Toml.Int(n) => out.push(f64.nearest(n)),
+                Toml.Float(n) => out.push(n),
+                Toml.Str(s) => { if let n = f64.parse(s) { out.push(n) } },
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    /// Strings exactly one UTF-16 unit long and the low sixteen bits of
+    /// numbers after conversion to i32. Numeric units can be lone surrogates.
+    pub fn utf16_units(self) -> List<u16> {
+        var out = List<u16>()
+        for item in self.items {
+            match item {
+                Toml.Int(n) => out.push(u16.wrap(n)),
+                Toml.Float(n) => out.push(u16.wrap(i32.saturate(n))),
+                Toml.Str(s) => {
+                    if s.utf16_len() == 1 {
+                        for r in s.runes() { out.push(u16.wrap(u32(r))) }
+                    }
+                },
+                _ => {},
+            }
+        }
+        return out
+    }
+
+    /// Detached sections for the tables in the array. No defaults are added.
+    pub fn sections(self) -> List<Section> {
+        var out = List<Section>()
+        for item in self.items {
+            if let Toml.Table(t) = item {
+                out.push(Section { fields: t.copy(), defaults: LinkedMap<String, Toml>() })
+            }
+        }
+        return out
+    }
+}
+
+// Floats narrow through i32 for the two smaller widths. An integer takes
+// the low bits directly. A string must parse at the requested width.
+fn array_integer(item: Toml, low: i64, high: i64) -> i64? {
+    match item {
+        Toml.Int(n) => return some(n),
+        Toml.Float(n) => return some(if low == i64.MIN { i64.saturate(n) } else { i64(i32.saturate(n)) }),
+        Toml.Str(s) => {
+            let n = decimal_text(s) else return none
+            return if n >= low and n <= high { some(n) } else { none }
+        },
+        _ => return none,
+    }
+}
+
+// Use the standard parser for ASCII. A decimal digit that fits in one
+// UTF-16 unit has the same value as its ASCII counterpart.
+fn decimal_text(s: String) -> i64? {
+    for i in 0..s.len() {
+        if s.byte_at(i) < 128u8 { continue }
+        var text = s[..i]
+        for r in s[i..].runes() {
+            let c = u32(r)
+            if c > 0xffff { return none }
+            let first = range_start(DIGIT, c) else return none
+            text.push(rune(u8.wrap(48 + (c - first) % 10)))
+        }
+        return i64.parse(text)
+    }
+    return i64.parse(s)
+}
+
 fn checked_path(parts: own List<String>) -> SectionPath ! String {
     let address = SectionPath { parts: parts }
     if address.path().len() > MAX_PATH { fail "config path is too long" }
@@ -741,4 +943,57 @@ fn installing_a_section_keeps_defaults_on_the_root() {
         place.install(mut other, next)!
         assert(place.read(other)!!.get_int("limit")! == none and other.is_set(key)!)
     }
+}
+
+@test
+fn integer_lists_keep_low_bits_but_check_the_range_of_text() {
+    let bytes = Section.parse("a = [128, '128', -129, '-129', '+127', '-128', ' 3', '4 ', '1.0', '0x10', '1_0', '', '+', '−8', '−', '９1', '1٢', '-१२', '𝟙', 'Ⅲ', '①']")!.array("a")!!
+    assert(bytes.i8s() == [-128i8, 127i8, 127i8, -128i8, 91i8, 12i8, -12i8])
+    let shorts = Section.parse("a = [65535, '65535', '-32768', '32767', '-32769', '32768']")!.array("a")!!
+    assert(shorts.i16s() == [-1i16, -32768i16, 32767i16])
+    let ints = Section.parse("a = [5000000000, '5000000000', '2147483647', '2147483648', '-2147483648', '-2147483649']")!.array("a")!!
+    assert(ints.i32s() == [705032704, i32.MAX, i32.MIN])
+    let wide = Section.parse("a = [9007199254740993, '-9223372036854775808', '9223372036854775807', '-9223372036854775809', '9223372036854775808']")!.array("a")!!
+    assert(wide.i64s() == [9007199254740993i64, i64.MIN, i64.MAX])
+}
+
+@test
+fn floating_lists_round_once_and_preserve_special_values() {
+    let values = Section.parse("a = [3.9, -3.9, nan, +inf, -inf, -0.0, 'NaN', 'Infinity', '-0', '1.25f', '0x1.8p1', 'bad', 4611686293305294849, '1.000000059604644775390625000001']")!.array("a")!!
+    let small = values.f32s()
+    let large = values.f64s()
+    assert(small.len() == 13 and large.len() == 13)
+    assert(small[2].is_nan() and large[6].is_nan())
+    assert(small[3] == small[7] and large[3] == large[7] and not large[3].is_finite())
+    assert(small[5].to_bits() == 0x8000_0000 and large[8].to_bits() == 0x8000_0000_0000_0000)
+    assert(large[9] == 1.25 and small[10] == 3.0f32)
+    // Both values round to a midpoint if read through a double first.
+    assert(small[11].to_bits() == 0x5e80_0001 and small[12].to_bits() == 0x3f80_0001)
+    assert(large[12] == 1.000000059604644775390625)
+    assert(values.i8s() == [3i8, -3i8, 0i8, -1i8, 0i8, 0i8, 0i8, 1i8])
+    assert(values.i16s() == [3i16, -3i16, 0i16, -1i16, 0i16, 0i16, 0i16, 1i16])
+    assert(values.i32s() == [3, -3, 0, i32.MAX, i32.MIN, 0, 0, 1])
+    assert(values.i64s() == [3i64, -3, 0, i64.MAX, i64.MIN, 0, 0, 4611686293305294849])
+}
+
+@test
+fn unit_lists_check_the_length_in_utf16() {
+    let values = Section.parse("a = ['0', 0, 65535, -1, -1.5, 55296, 'ç', '水', '🎯', 'ab', 'é', '', false, nan, +inf, -inf]")!.array("a")!!
+    assert(values.utf16_units() == [48u16, 0, 65535, 65535, 65535, 55296, 231, 27700, 0, 65535, 0])
+}
+
+@test
+fn arrays_respect_path_limits_and_do_not_convert_strict_reads() {
+    let cfg = Section.parse("a = [false, 'true', 'True', 'FALSE', 'false', 2.0, 3, '3', -0.0, [1], 2026-01-01]")!
+    let values = cfg.array("a")!!
+    assert(values.bools() == [false, true, false])
+    let expected: List<String> = ["false", "true", "True", "FALSE", "false", "2.0", "3", "3", "-0.0"]
+    assert(values.strings() == expected)
+    if let ok(_) = cfg.get_bools("a") { panic("coerced a mixed array") }
+    if let ok(_) = cfg.get_ints("a") { panic("coerced a mixed array") }
+    if let ok(_) = cfg.get_numbers("a") { panic("coerced a mixed array") }
+    let long = "a".repeat(MAX_PATH + 1)
+    if let ok(_) = cfg.array(long) { panic("accepted a long path") }
+    if let ok(_) = cfg.array_or(long) { panic("accepted a long path") }
+    if let ok(_) = cfg.is_array(long) { panic("accepted a long path") }
 }

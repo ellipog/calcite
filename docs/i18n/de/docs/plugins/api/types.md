@@ -1174,6 +1174,39 @@ Die zwei besonderen Werte für `ticks` bei `server_pause_hold`.
 | `release` | 0 | Beendet die Anforderung dieses Plugins. |
 | `until_released` | 4294967295 | Gilt, bis das Plugin sie aufhebt. |
 
+### NetPayloadKind
+
+Anlass des Netzwerkaufrufs. In späteren Versionen können weitere Fälle hinzukommen, eine Eingabe mit einem dieser Fälle behält ihn aber.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `task_start` | 1 | Eine Konfigurationsaufgabe beginnt. Die Eingabe enthält die vom Client gemeldeten Kanäle, getrennt durch NUL-Bytes. |
+| `task_reply` | 2 | Eine Konfigurationsaufgabe erhält den Kanal als Protokollstring, gefolgt von den Nutzdaten. |
+| `login_declined` | 3 | Der Client hat eine Anmeldeanfrage abgelehnt. Die Eingabe ist leer. |
+| `login_reply` | 4 | Der Client hat eine Anmeldeanfrage beantwortet. Die Nutzdaten können leer sein. |
+| `config_payload` | 5 | Ein Kanal erhielt während der Konfiguration Nutzdaten außerhalb der laufenden Aufgabe seines Besitzers. |
+| `play_payload` | 6 | Ein Kanal erhielt im Spiel Nutzdaten. |
+
+### SoundFlag
+
+Woraus `flags` von `SoundOptions` besteht. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `seed` | 1 | `seed` verwenden, auch null. |
+| `inline` | 2 | Die vollständige Definition senden, auch wenn der Client den Sound unter einer ID kennt. |
+| `range` | 4 | `range` verwenden. Erfordert `inline`. |
+
+### StatisticEdit
+
+Direkte Änderung einer Spielerstatistik.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `set` | 1 | Den Zähler durch einen nichtnegativen Wert ersetzen. |
+| `increase` | 2 | Einen positiven Betrag addieren. |
+| `decrease` | 3 | Einen positiven Betrag abziehen. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.
@@ -1994,3 +2027,51 @@ Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausg
 | `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
 | `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
 | `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |
+
+### BlockConditions
+
+Blockzustand, Biom und Klima an einem geladenen Block. 24 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Handle des Registry-Eintrags für das an genau diesem Block ermittelte Biom. |
+| `temperature` | `f32` | 8 | Temperatur nach Anwendung des Biommodifikators und der Höhenkorrektur für den Meeresspiegel dieser Welt. |
+| `downfall` | `f32` | 12 | Niederschlagswert desselben Bioms, unabhängig vom aktuellen Wetter. |
+| `state` | `u32` | 16 | Die Laufzeit-ID des Blockzustands. |
+| `suffocating` | `u32` | 20 | 1, wenn der Block hier Ersticken verursacht, sonst 0. Bei einer Shulkerkiste muss der Deckel geschlossen sein. |
+
+### LiveRayHit
+
+Ein Treffer der Strecke auf einen Block oder eine Flüssigkeit. 48 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Die X-Koordinate des Treffers. |
+| `y` | `f64` | 8 | Die Y-Koordinate des Treffers. |
+| `z` | `f64` | 16 | Die Z-Koordinate des Treffers. |
+| `block_x` | `i32` | 24 | Die X-Koordinate der Zelle. |
+| `block_y` | `i32` | 28 | Die Y-Koordinate der Zelle. |
+| `block_z` | `i32` | 32 | Die Z-Koordinate der Zelle. |
+| `side` | `u32` | 36 | Die getroffene Seite (0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten). |
+| `fluid` | `u32` | 40 | 1 für eine Flüssigkeit, 0 für einen Block. |
+| `inside` | `u32` | 44 | 1, wenn der Punkt bei einem Tausendstel der ursprünglichen Strecke innerhalb der Form liegt, sonst 0. Bei 1 ist dieser Punkt der gemeldete Treffer. |
+
+### WorldVoid
+
+Schaden durch die Leere für Lebewesen in einer geladenen Welt. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Höhe relativ zur unteren Baugrenze. Negative Werte legen die Grenze für den Schaden darunter. Der Standardwert ist -64. Schaden entsteht erst unterhalb dieser Schwelle. |
+| `amount` | `f32` | 8 | Schaden pro Treffer vor den üblichen Schadensregeln. Bei null entfällt der Treffer. |
+| `enabled` | `u32` | 12 | 1 bei aktiver Regel, sonst 0. |
+
+### SoundOptions
+
+Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Mit Bit 1 diesen Startwert, auch null, verwenden, ohne eine Zufallszahl der Welt zu verbrauchen. |
+| `range` | `f32` | 8 | Mit Bit 4 ein endlicher, nicht negativer Radius in Blöcken. Erfordert Bit 2. |
+| `flags` | `u32` | 12 | Bits von `SoundFlag`: 1 für den Startwert, 2 für die vollständige Definition auch bei bekannter ID und 4 für eine feste Reichweite kombinieren. Andere Bits sind ungültig. |

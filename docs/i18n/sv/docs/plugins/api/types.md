@@ -1174,6 +1174,39 @@ De två särskilda värdena för `ticks` i `server_pause_hold`.
 | `release` | 0 | Återkallar den här pluginens begäran. |
 | `until_released` | 4294967295 | Gäller tills pluginen återkallar den. |
 
+### NetPayloadKind
+
+Orsaken till nätverksanropet. Senare versioner kan lägga till fler fall, men indata som redan har ett av dem behåller det.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `task_start` | 1 | En konfigurationsuppgift börjar. Indata listar de kanaler som klienten har anmält, åtskilda av NUL-byte. |
+| `task_reply` | 2 | En konfigurationsuppgift tar emot kanalen som en protokollsträng följd av nyttolasten. |
+| `login_declined` | 3 | Klienten avböjde en fråga vid inloggning. Indata är tomma. |
+| `login_reply` | 4 | Klienten besvarade en fråga vid inloggning. Nyttolasten kan vara tom. |
+| `config_payload` | 5 | En kanal tog emot data under konfigurationen utanför ägarens pågående uppgift. |
+| `play_payload` | 6 | En kanal tog emot data under spel. |
+
+### SoundFlag
+
+Det som `flags` i `SoundOptions` består av. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `seed` | 1 | Använd `seed`, även noll. |
+| `inline` | 2 | Skicka hela definitionen, även för ett ljud som klienten känner till med ett ID. |
+| `range` | 4 | Använd `range`. Kräver `inline`. |
+
+### StatisticEdit
+
+En direkt ändring av en spelares statistik.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `set` | 1 | Ersätt räknarens värde med ett icke-negativt tal. |
+| `increase` | 2 | Lägg till ett positivt belopp. |
+| `decrease` | 3 | Dra av ett positivt belopp. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.
@@ -1994,3 +2027,51 @@ En angripares deltagande i räder i dess värld. 32 byte, justerat till 8.
 | `leader` | `u32` | 20 | 1 om angriparen leder den här vågen. En patrulledare behöver inte leda en våg. |
 | `active` | `u32` | 24 | 1 om räden är i gång. Värdet är 1 en stund efter att räden är över, och 0 medan rädens mitt inte är inläst. |
 | `can_join` | `u32` | 28 | 1 om varelsen får rekryteras. Hälsa, inaktiv tid och position spelar också roll. |
+
+### BlockConditions
+
+Tillstånd, biom och klimat för ett inläst block. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Handtaget till registerposten för det biom som har fastställts vid just det här blocket. |
+| `temperature` | `f32` | 8 | Temperaturen efter biomets justering och höjdjusteringen utifrån havsnivån i den här världen. |
+| `downfall` | `f32` | 12 | Nederbördsvärdet för samma biom, oberoende av det aktuella vädret. |
+| `state` | `u32` | 16 | Blocktillståndets ID vid körning. |
+| `suffocating` | `u32` | 20 | 1 om blocket orsakar kvävning här, annars 0. En shulkerlåda måste ha stängt lock. |
+
+### LiveRayHit
+
+En träff på ett block eller en vätska längs linjen. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Träffpunktens X-koordinat. |
+| `y` | `f64` | 8 | Träffpunktens Y-koordinat. |
+| `z` | `f64` | 16 | Träffpunktens Z-koordinat. |
+| `block_x` | `i32` | 24 | Cellens X-koordinat. |
+| `block_y` | `i32` | 28 | Cellens Y-koordinat. |
+| `block_z` | `i32` | 32 | Cellens Z-koordinat. |
+| `side` | `u32` | 36 | Sidan den mötte (0 ned, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster). |
+| `fluid` | `u32` | 40 | 1 för en vätska, 0 för ett block. |
+| `inside` | `u32` | 44 | 1 om punkten en tusendel längs den ursprungliga linjen ligger i formen, annars 0. Vid 1 är det den punkten som returneras som träffpunkt. |
+
+### WorldVoid
+
+Skada från tomrummet för levande varelser i en inläst värld. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `offset` | `f64` | 0 | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
+| `amount` | `f32` | 8 | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
+| `enabled` | `u32` | 12 | 1 om regeln är aktiv, annars 0. |
+
+### SoundOptions
+
+Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända fält till noll. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Med bit 1 används detta frö, även noll, utan att förbruka ett slumptal från världen. |
+| `range` | `f32` | 8 | Med bit 4 en ändlig, icke-negativ radie i block. Kräver bit 2. |
+| `flags` | `u32` | 12 | Bitar från `SoundFlag`: 1 för frö, 2 för att skicka hela definitionen även för ett känt ID och 4 för fast räckvidd. Övriga bitar är ogiltiga. |

@@ -647,3 +647,17 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 | `highest_section` | `i32` | A coordenada Y da seção mais alta. A que fica logo acima do mundo também tem luz, e o que está mais acima é deixado de fora. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## net_payload_kind
+
+Identifica a entrada da chamada atual de `config_task` ou `message`. Mantém o destino e os bytes de entrada. Retorna `wrong_phase` fora de chamadas dos canais ou das tarefas do próprio plugin.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+Resultado: [`enum:NetPayloadKind`](types.md#netpayloadkind). O tipo de entrada desta chamada.

@@ -1,0 +1,108 @@
+/// Select a block, a fluid or an entity along one finite line in a live world.
+module rays
+
+import calcite.{Aabb, AbiError, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_NONE, LiveCtx, LiveEntity, LiveRayHit, STATUS_BAD_ARGUMENT, Vec3, World}
+import geometry.{add, bounds, distance, distance_squared, expand, finite, high, in_box, length, low, normalize, ray_trace, scale, subtract}
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+
+/// For an entity the point is the first contact with its expanded box. An
+/// origin on or inside the box is a hit at the start, without an entry face.
+pub enum RayTarget {
+    Block(LiveRayHit)
+    Fluid(LiveRayHit)
+    Entity(LiveEntity, Vec3, u32?)
+}
+
+impl RayTarget {
+    pub fn point(self) -> Vec3 {
+        return match self {
+            RayTarget.Block(b) => Vec3 { x: b.x, y: b.y, z: b.z },
+            RayTarget.Fluid(b) => Vec3 { x: b.x, y: b.y, z: b.z },
+            RayTarget.Entity(_, p, _) => p,
+        }
+    }
+
+    pub fn face(self) -> u32? {
+        return match self {
+            RayTarget.Block(b) => some(b.side),
+            RayTarget.Fluid(b) => some(b.side),
+            RayTarget.Entity(_, _, side) => side,
+        }
+    }
+}
+
+/// A line between two points. Only entity boxes grow with `padding`.
+pub struct Ray {
+    pub start: Vec3
+    pub end: Vec3
+    pub blocks: u32 = LIVE_CLIP_COLLIDER
+    pub fluids: u32 = LIVE_CLIP_FLUID_NONE
+    pub padding: f64 = 0.0
+}
+
+impl Ray {
+    /// Scale a direction to a reach in blocks. Its original length doesn't matter.
+    pub fn directed(start: Vec3, direction: Vec3, reach: f64) -> Ray ! AbiError {
+        if not finite(start) or not reach.is_finite() or reach < 0.0 { fail invalid() }
+        let normal = normalize(direction) else fail invalid()
+        let end = add(start, scale(normal, reach))
+        if not finite(end) { fail invalid() }
+        return Ray { start, end }
+    }
+
+    /// Test the block and fluid of each cell in contact order. Rejecting
+    /// one leaves the other in the list, with the original endpoints.
+    pub fn first_block(self, ctx: LiveCtx, world: World, accept: FnMut(LiveRayHit) -> bool) -> LiveRayHit? ! AbiError {
+        for hit in try ctx.live_clip_hits(world, self.start, self.end, self.blocks, self.fluids) {
+            if accept(hit) { return some(hit) }
+        }
+        return none
+    }
+
+    /// Find the closest accepted target. Use a LIVE_ENTITIES_* mask, as for
+    /// live_entities. An entity must be more than 1e-7 blocks closer than
+    /// the block or fluid. Tied entities keep query order.
+    /// Both snapshots are taken before the predicates run.
+    pub fn first(self, ctx: LiveCtx, world: World, kinds: u32, block: FnMut(LiveRayHit) -> bool, entity: FnMut(LiveEntity) -> bool) -> RayTarget? ! AbiError {
+        if not (self.padding >= 0.0 and self.padding <= 4096.0) or kinds == 0 or kinds >= 32 { fail invalid() }
+        let hits = try ctx.live_clip_hits(world, self.start, self.end, self.blocks, self.fluids)
+        if self.start == self.end { return none }
+        // live_entities uses strict overlap. Include boxes that only touch
+        // the line here and test the exact requested width below.
+        let radius = self.padding + 1.0e-7
+        let area = expand(bounds(self.start, self.end), Vec3 { x: radius, y: radius, z: radius })
+        let candidates = try ctx.live_entities(world, area, kinds)
+        var best: RayTarget? = none
+        var closest = f64.INFINITY
+        for b in hits {
+            if not block(b) { continue }
+            let found = if b.fluid == 1 { RayTarget.Fluid(b) } else { RayTarget.Block(b) }
+            // The inside point is a thousandth along the ray. For long rays
+            // it can be in another cell, beyond an entity in front of us.
+            let at_start = b.inside == 1 and self.start.x.floor() == f64(b.block_x) and self.start.y.floor() == f64(b.block_y) and self.start.z.floor() == f64(b.block_z)
+            let before = if at_start { 0.0 } else { (distance(self.start, found.point()) - 1.0e-7).max(0.0) }
+            closest = before * before
+            best = some(found)
+            break
+        }
+        let direction = subtract(self.end, self.start)
+        let reach = length(direction)
+        let extra = Vec3 { x: self.padding, y: self.padding, z: self.padding }
+        for e in candidates {
+            let box = expand(Aabb { min_x: e.min_x, min_y: e.min_y, min_z: e.min_z, max_x: e.max_x, max_y: e.max_y, max_z: e.max_z }, extra)
+            var p = self.start
+            var side: u32? = none
+            if not in_box(p, low(box), high(box)) {
+                let touch = ray_trace(box, self.start, direction, reach) else continue
+                p = touch.point
+                side = some(touch.face)
+            }
+            let away = distance_squared(self.start, p)
+            if away >= closest or not entity(e) { continue }
+            best = some(RayTarget.Entity(e, p, side))
+            closest = away
+        }
+        return best
+    }
+}

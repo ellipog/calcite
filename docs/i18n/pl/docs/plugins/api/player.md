@@ -1575,3 +1575,63 @@ int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uin
 | `server` | `str` | ID serwera w `network.toml`. |
 
 W razie powodzenia zwraca 0.
+
+## player_menu_view
+
+Odczytuje zatwierdzony stan menu podczas wywołania regionu lub serwera z dostępem do ekwipunku. Zwraca `wrong_phase` podczas tury moba, gdy obsługa kliknięcia lub receptury zajmuje menu, gdy wymagane encje są niedostępne lub gdy usługa, dostawca albo `mob_ai` odczytuje śledzony widok. Zwraca `denied` dla nieśledzonego widoku lub widoku innej wtyczki, `conflict` dla nieprawidłowego pojemnika lub takiego, któremu dodano `LootTable`, `unsupported` dla ekranu instancji działającej na żywo i `budget_exceeded` powyżej 1 MiB.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `bytes`. Bezimienny złożony znacznik NBT. Oprócz opcjonalnego stosu `carried` zawiera `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). Znacznik `contents` używa indeksów dziesiętnych i pomija puste miejsca. Dodatkowe pola zależą od menu. Odczytuje go `MenuView.read`. Dodatkowe pola tworzą jedną z tych grup (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` zawiera identyfikator menu, `mount` dla wierzchowca lub `inventory` dla siatki wytwarzania gracza. Wytwarzacz ma tu dziewięć pól wejściowych bez pola wyniku. W późniejszych wersjach mogą pojawić się dodatkowe pola.
+
+## player_sound_with
+
+Jak `player_sound` z opcjami odtwarzania. Pakiet zawiera stały zasięg. Serwer wysyła go do odbiorcy niezależnie od odległości.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `sound` | `str` | Identyfikator dźwięku, np. `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | Suwak regulujący głośność tego dźwięku. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja w świecie gracza. |
+| `volume` | `f32` | Głośność. Wartość 1 oznacza normalną głośność. |
+| `pitch` | `f32` | Wysokość dźwięku. Wartość 1 oznacza normalną wysokość. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Opcjonalne ustawienia wariantu, kodowania i zasięgu dźwięku. Nieużywane pola ustaw na zero. |
+
+W razie powodzenia zwraca 0.
+
+## player_sky
+
+Odczytuje czas i pogodę ustawione dla gracza wraz z oczekującymi zmianami z tego wywołania. Osobisty czas dotyczy tylko domyślnego zegara. Gracz z innego regionu daje `out_of_region`. Późniejsze wersje mogą dodać kolejne wartości `mode` i `weather`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
+
+Wynik: `bytes`. Złożony znacznik NBT zawierający `mode` i `ticks` z `player_set_time`, `weather` z `player_set_weather` (liczby całkowite) i `has_weather` (bajt). Jeśli istnieje domyślny zegar, `clock` zawiera `name`, `ticks`, `fraction` i `rate` w postaci wysyłanej przez serwer.
