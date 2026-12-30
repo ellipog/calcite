@@ -440,7 +440,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_game_event
 
-Avisa de un evento de juego a los sensores de sculk y a otros oyentes.
+Avisa de un evento de juego, del propio juego o de un plugin, a los sensores de sculk y a otros oyentes. Devuelve `not_found` para un evento que el servidor no conoce o que no tiene ajustes de notificación, y `wrong_phase` antes de que los datos de bloques del mundo estén listos. Si el chunk no está cargado, la llamada tiene éxito y nadie lo oye.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

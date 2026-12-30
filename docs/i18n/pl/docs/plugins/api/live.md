@@ -440,7 +440,7 @@ W razie powodzenia zwraca 0.
 
 ## live_game_event
 
-Powiadamia skalkowe czujniki i innych odbiorców o zdarzeniu w grze.
+Powiadamia skalkowe czujniki i innych odbiorców o zdarzeniu gry lub wtyczki. Zwraca `not_found` dla zdarzenia, którego serwer nie zna lub które nie ma ustawień powiadamiania, oraz `wrong_phase`, zanim dane bloków świata będą gotowe. Gdy chunk nie jest wczytany, wywołanie się udaje, ale nikt tego nie słyszy.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

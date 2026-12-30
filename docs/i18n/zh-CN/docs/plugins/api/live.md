@@ -440,7 +440,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 
 ## live_game_event
 
-把游戏事件通知幽匿感测体和其他监听者。
+把游戏或插件的游戏事件通知幽匿感测体和其他监听者。事件不为服务器所知或没有通知设置时返回 `not_found`，世界的方块数据就绪之前返回 `wrong_phase`。所在区块未加载时调用成功，但没有监听者能听到。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

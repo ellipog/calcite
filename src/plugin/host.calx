@@ -32,7 +32,7 @@ import world.effects.{contents_color, effect_id as gear_effect_id, effect_names,
 import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
-import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
+import plugin.abi_v1.{ABI_MINOR, ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
 import plugin.abi_v1.{PROVIDER_LOOT, PROVIDER_TRADES}
@@ -947,6 +947,9 @@ pub const INVENTORY_SERIAL_MASK: u64 = 0x7fffffffffffff
 /// The first SDK whose ItemEdit reads inactive levels. Plugins through
 /// 1.55 can still register an empty definition and expect the original stack.
 pub const ENCHANTMENT_STACKS_MINOR: u32 = 56
+
+/// Older plugins could register a game event with any compound as its definition.
+pub const GAME_EVENT_PROFILES_MINOR: u32 = 122
 
 // A spinning player isn't checked for floating, so a plugin's spin has an end.
 const MAX_SPIN_TICKS: i32 = 1200
@@ -1964,7 +1967,7 @@ fn checked_brew(before: Tag, tag: Tag, bindings: Bindings) -> Tag ! i32 {
             continue
         }
         var next = proposed.copy()
-        if bindings.legacy_enchantments { keep_levels(previous, mut next) }
+        if bindings.api_minor < ENCHANTMENT_STACKS_MINOR { keep_levels(previous, mut next) }
         let stack = try checked_result(next, bindings, CONTAINER_STACK_DEPTH)
         if soulbound(stack) or count_of(some(stack.copy())) != 1 { fail STATUS_BAD_ARGUMENT }
         results.insert(slot.copy(), stack)
@@ -2568,8 +2571,8 @@ fn after_orders(orders: List<EntityOrder>, raw: u64, view: own EventEntity?, spa
 }
 
 pub struct Bindings {
-    /// The original SDK rejects an unknown root key on an item stack.
-    pub legacy_enchantments: bool = false
+    /// The calling plugin's declared API version within this major.
+    pub api_minor: u32 = ABI_MINOR
     pub visibility_settings: Shared<List<u8>>? = none
     pub visibility_stats: Shared<List<u8>>? = none
     pub menu_owner: (u32, u64)? = none
@@ -7068,7 +7071,7 @@ impl HostV1 for CoreHost {
         }
         if let item = mut stack {
             var s = unsafe { state_at(self.state) }
-            let older = if let b = s.value.bindings { b.legacy_enchantments } else { false }
+            let older = if let b = s.value.bindings { b.api_minor < ENCHANTMENT_STACKS_MINOR } else { false }
             if older and older_stack(mut item) and not s.value.older_reads.contains((inventory.raw, slot)) {
                 s.value.older_reads.push((inventory.raw, slot))
             }
@@ -10051,17 +10054,28 @@ impl HostV1 for CoreHost {
         if registry != REGISTRY_GAME_EVENT { return STATUS_BAD_HANDLE }
         // Built-in IDs index the same tables as post. A plugin's entries
         // follow them, including while the plugin is still loading.
-        let s = unsafe { state_at(self.state) }
-        let base = if let b = s.value.bindings { b.custom.value.base(registry) } else { 0u32 }
-        unsafe { _ = s.into_ptr() }
-        let i = usize(id)
-        if id >= base or i >= EVENT_RADIUS_BY_IDX.len() {
-            var name = String()
-            let status = self.id_name(ctx, event, mut name)
-            return if status == STATUS_OK { STATUS_UNSUPPORTED } else { status }
+        var s = unsafe { state_at(self.state) }
+        var status = STATUS_BAD_HANDLE
+        if let b = s.value.bindings {
+            if id < b.custom.value.base(registry) {
+                let i = usize(id)
+                if i < EVENT_RADIUS_BY_IDX.len() {
+                    out = GameEventInfo { range: EVENT_RADIUS_BY_IDX[i], frequency: EVENT_FREQ_BY_IDX[i] }
+                    status = STATUS_OK
+                } else {
+                    status = STATUS_UNSUPPORTED
+                }
+            } else {
+                status = b.custom.value.game_event_info(id, mut out)
+            }
         }
-        out = GameEventInfo { range: EVENT_RADIUS_BY_IDX[i], frequency: EVENT_FREQ_BY_IDX[i] }
-        return STATUS_OK
+        if status == STATUS_BAD_HANDLE and ctx.in_load() and s.value.effects != 0 {
+            let e = s.value.changes()
+            if let reg = e.value.load { status = reg.custom.game_event_info(id, mut out) }
+            unsafe { _ = e.into_ptr() }
+        }
+        unsafe { _ = s.into_ptr() }
+        return status
     }
 
     // The custom blocks aren't numbered until every plugin has loaded, nor are the packs read.
@@ -10230,10 +10244,11 @@ impl HostV1 for CoreHost {
         var e = s.value.registration()
         let plugin = s.value.bindings!.plugin
         let vanilla = s.value.bindings!.vanilla.copy()
-        let legacy = s.value.bindings!.legacy_enchantments
+        let minor = s.value.bindings!.api_minor
         let (status, h) = if let reg = mut e.value.load {
             reg.custom.last_error.clear()
-            let made = reg.custom.register_budgeted(plugin, s.value.id, registry, name, definition, mut s.value.effect_left, vanilla, ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0, legacy)
+            let made = reg.custom.register_budgeted(plugin, s.value.id, registry, name, definition, mut s.value.effect_left, vanilla,
+                ((self.granted >> u64(CAP_MODDED_CLIENTS)) & 1) != 0, minor < ENCHANTMENT_STACKS_MINOR, minor >= GAME_EVENT_PROFILES_MINOR)
             if registry == REGISTRY_ENCHANTMENT and made.0 < 0 and not reg.custom.last_error.is_empty() {
                 s.value.error = "registry_register: {status_name(made.0)}: {reg.custom.last_error}".to_bytes()
                 s.value.said = true
@@ -12507,9 +12522,9 @@ impl HostBox {
         return none
     }
 
-    pub fn attach(mut self, bindings: Bindings, epoch: u64 = 0, legacy_enchantments: bool = false) -> u64 {
+    pub fn attach(mut self, bindings: Bindings, epoch: u64 = 0, api_minor: u32 = ABI_MINOR) -> u64 {
         self.state.value.bindings = some(bindings.copy())
-        if let b = mut self.state.value.bindings { b.legacy_enchantments = legacy_enchantments }
+        if let b = mut self.state.value.bindings { b.api_minor = api_minor }
         self.state.value.reload_epoch = epoch
         return self.ctx.value.state
     }

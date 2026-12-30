@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 121u
-#define CALCITE_V1_ABI_VERSION 0x10079u
+#define CALCITE_V1_ABI_MINOR 122u
+#define CALCITE_V1_ABI_VERSION 0x1007au
 #define CALCITE_V1_FN_COUNT 500u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -2031,7 +2031,7 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, modified) == 8, "Calc
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, kind) == 16, "CalciteV1DataFolderStat.kind is at 16");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1DataFolderStat, reserved) == 20, "CalciteV1DataFolderStat.reserved is at 20");
 
-/* How the server notifies listeners of a built-in game event. */
+/* How the server notifies listeners of a game event. */
 typedef struct CalciteV1GameEventInfo {
     int32_t range;
     int32_t frequency;
@@ -4131,7 +4131,11 @@ CALCITE_V1_IMPORT("live_destroy_progress") int32_t calcite_v1_live_destroy_progr
 CALCITE_V1_IMPORT("live_sound") int32_t calcite_v1_live_sound(uint64_t ctx, uint64_t world, uint64_t sound, uint32_t source, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, uint64_t except);
 /* Shows particles, as `ServerLevel.sendParticles` does. (ID 320) */
 CALCITE_V1_IMPORT("live_particles") int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* particle_ptr, size_t particle_len, const uint8_t* at_ptr, size_t at_len, const uint8_t* spread_ptr, size_t spread_len, float speed, int32_t count, uint32_t far, uint64_t only);
-/* Tells sculk sensors and other listeners of a game event. (ID 321) */
+/* Tells sculk sensors and other listeners of a game event, the game's or a plugin's. Returns
+ * `not_found` for an event the server doesn't know or that has no notification settings, and
+ * `wrong_phase` before the world's block data is ready. Where the chunk isn't loaded it succeeds
+ * and nobody hears it. (ID 321)
+ */
 CALCITE_V1_IMPORT("live_game_event") int32_t calcite_v1_live_game_event(uint64_t ctx, uint64_t world, const uint8_t* event_ptr, size_t event_len, const uint8_t* at_ptr, size_t at_len, uint64_t entity);
 /* Sets off an explosion, as `Level.explode` does. Chunks that aren't loaded are air to it. (ID
  * 322)
@@ -4883,8 +4887,9 @@ CALCITE_V1_IMPORT("entity_hurt_animation") int32_t calcite_v1_entity_hurt_animat
  * `entity_hurt_animation`. The entity takes no damage or knockback. (ID 467)
  */
 CALCITE_V1_IMPORT("live_entity_hurt_animation") int32_t calcite_v1_live_entity_hurt_animation(uint64_t ctx, uint64_t entity, float yaw, uint64_t viewer, uint32_t to_self);
-/* Reads the range and vibration frequency of a built-in game event. A plugin's event returns
- * `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID 468)
+/* Reads the range and vibration frequency. A registered event without notification settings
+ * returns `unsupported`. An unknown entry or one from another registry returns `bad_handle`. (ID
+ * 468)
  */
 CALCITE_V1_IMPORT("game_event_info") int32_t calcite_v1_game_event_info(uint64_t ctx, uint64_t event, uint8_t* out_ptr, size_t out_cap);
 /* Lists the permissions plugins have registered, even before anyone checks them. Explicit nodes

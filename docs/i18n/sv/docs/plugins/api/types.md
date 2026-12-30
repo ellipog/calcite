@@ -1961,7 +1961,7 @@ Det `data_folder_stat` hittade. 24 byte, justerat till 8.
 
 ### GameEventInfo
 
-Hur servern meddelar lyssnare om en inbyggd spelhändelse. 8 byte, justerat till 4.
+Hur servern meddelar lyssnare om en spelhändelse. 8 byte, justerat till 4.
 
 | Fält | Typ | Förskjutning | Betydelse |
 | --- | --- | --- | --- |

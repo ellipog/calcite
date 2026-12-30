@@ -125,7 +125,19 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 
 どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。
 
-範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。プラグイン独自のイベントでは `unsupported` が返ります。
+範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。
+
+API 1.122 から、プラグイン独自のイベントに範囲と周波数を指定できます。ロード時に `registry_register` にレジストリ `REGISTRY_GAME_EVENT`、名前 `bell`、次の NBT コンパウンドを渡します。
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+名前空間が `camp` なら ID は `camp:bell` です。スカルクセンサーがベルを感知できるよう、データパックの `data/minecraft/tags/game_event/vibrations.json` にこの ID を追加します。ライブプラグインはこの ID で `live_game_event` を呼び出せます。パックを再読み込みすると、新しいパックに含まれるタグが使われます。
+
+ゲーム内のどのリスナーにも `radius` は 16 で足ります。スカルクセンサーは 8 ブロック先まで、調律されたスカルクセンサー、ウォーデン、アレイは 16 ブロック先まで感知します。これより大きくしても、サーバーが調べるチャンクセクションが増えるだけです。古い API 用のプラグインでは、このような `notification` はただのデータとして保持され、サーバーが警告をログに出します。
+
+以前の API や `notification` のない定義は名前だけを保持します。設定を読むと `unsupported`、送信すると `not_found` を返します。
 
 ## タグファイル {#tag-files}
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block`（液体ブロック。その `level` プロパティが量を表し、水源は 0、1 から 7 は順に少なく、8 は落下中です。このプロパティがなければ流れません）、`bucket`（バケツのアイテム。プレイヤーとディスペンサーが空にしたり満たしたりします）、`tick_rate`（1 段ごとのティック数、既定値 5）、`spread`（平地で流れる距離、1 から 8、既定値 4。バニラの規則には 4 から 6 の距離がないので、3 になります。水は 7）、`slope_distance`（下り口を探す距離、1 から 8、既定値 4）、`source_conversion`（2 つの水源が 3 つ目を作るかどうか、既定値 true）、`turns_lava`（隣の溶岩源と流れる溶岩がそれぞれ変わる 2 つのブロックステート。例：`minecraft:oak_log[axis=x]`）、`physics`（中にいるものの動き方。`none` は空気中と同じ（既定値）、`water` は水中のように泳ぎ、浮き、溺れます。`lava` は浅い溶岩のように遅くなりますが燃えず、アイテムは沈みます）、`translation_key`（クライアントが名前の翻訳に使うキー、既定値はブロックの `block.<namespace>.<path>`）、`fall_distance`（中で動くたびに残る落下距離の割合、0 から 1。既定値は `water` で 0、`lava` で 0.5、`none` で 1）。ほかの液体がこの液体の場所に流れ込むのは、水や溶岩と同じく、そのブロックがブロックタグ `minecraft:washed_away_by_fluids` に入っているときだけです。タグにはプラグインのデータパックが追加します。液体は、全プラグイン合わせて 29 種類まで登録できます。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
+| `REGISTRY_GAME_EVENT` | 省略可能な `notification` には、0 から 128 の `radius` と 0 から 15 の `frequency` の 2 つの整数だけを指定します。設定がある場合、名前空間を含む ID は最大 256 バイトです。 |
 | `REGISTRY_SOUND_EVENT` | `range`（聞こえる固定の距離）。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`、`fallback`（バニラの引数の種類、既定値 `brigadier:string`）。 |

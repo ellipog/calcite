@@ -440,7 +440,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_game_event
 
-Varsler sculk-sensorer og andre lyttere om en spillhendelse.
+Varsler sculk-sensorer og andre lyttere om en spillhendelse, spillets egen eller en plugins. Gir `not_found` for en hendelse serveren ikke kjenner eller som ikke har slike innstillinger, og `wrong_phase` før verdenens blokkdata er klare. Der chunken ikke er lastet, lykkes kallet uten at noen hører det.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

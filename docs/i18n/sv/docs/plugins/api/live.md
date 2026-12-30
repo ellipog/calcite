@@ -440,7 +440,7 @@ Returnerar 0 vid framgång.
 
 ## live_game_event
 
-Meddelar sculk-sensorer och andra lyssnare en spelhändelse.
+Meddelar sculk-sensorer och andra lyssnare en spelhändelse, spelets egen eller en plugins. Ger `not_found` för en händelse som servern inte känner till eller som saknar sådana inställningar, och `wrong_phase` innan världens blockdata är klara. Där chunken inte är inläst lyckas anropet utan att någon hör det.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

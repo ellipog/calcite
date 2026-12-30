@@ -440,7 +440,7 @@ Returns 0 on success.
 
 ## live_game_event
 
-Tells sculk sensors and other listeners of a game event.
+Tells sculk sensors and other listeners of a game event, the game's or a plugin's. Returns `not_found` for an event the server doesn't know or that has no notification settings, and `wrong_phase` before the world's block data is ready. Where the chunk isn't loaded it succeeds and nobody hears it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

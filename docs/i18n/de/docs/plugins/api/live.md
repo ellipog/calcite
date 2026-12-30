@@ -440,7 +440,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_game_event
 
-Benachrichtigt Sculk-Sensoren und andere Empfänger über ein Spielereignis.
+Benachrichtigt Sculk-Sensoren und andere Empfänger über ein Spielereignis, des Spiels oder eines Plugins. Gibt `not_found` für ein Ereignis zurück, das der Server nicht kennt oder das keine Einstellungen dafür hat, und `wrong_phase`, bevor die Blockdaten der Welt bereit sind. Ist der Chunk nicht geladen, gelingt der Aufruf und niemand hört es.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

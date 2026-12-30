@@ -1961,7 +1961,7 @@ O que `data_folder_stat` encontrou. 24 bytes, com alinhamento de 8.
 
 ### GameEventInfo
 
-Como o servidor avisa os ouvintes sobre um evento de jogo integrado. 8 bytes, com alinhamento de 4.
+Como o servidor avisa os ouvintes de um evento do jogo. 8 bytes, com alinhamento de 4.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |

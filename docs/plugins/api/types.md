@@ -1961,7 +1961,7 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 
 ### GameEventInfo
 
-How the server notifies listeners of a built-in game event. 8 bytes, aligned to 4.
+How the server notifies listeners of a game event. 8 bytes, aligned to 4.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |

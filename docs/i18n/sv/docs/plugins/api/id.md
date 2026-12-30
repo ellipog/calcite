@@ -103,7 +103,7 @@ Resultat: `str`. Tillståndet, som `minecraft:chest[facing=north,type=single,wat
 
 ## game_event_info
 
-Läser räckvidden och vibrationsfrekvensen för en inbyggd spelhändelse. En händelse från ett insticksprogram ger `unsupported`. En okänd post eller en post från ett annat register ger `bad_handle`.
+Läser räckvidd och vibrationsfrekvens. En registrerad händelse utan aviseringsinställningar ger `unsupported`. En okänd post eller en post från ett annat register ger `bad_handle`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
