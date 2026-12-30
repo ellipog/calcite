@@ -1748,3 +1748,21 @@ Before a spinning player strikes a player, mob or armor stand. Cancel to skip th
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
+
+## thrown_egg_hatch
+
+A thrown egg has landed. Cancelling stops all hatching from this egg. Eggs that hatch as blocks, such as turtle eggs, aren't part of it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The egg at impact. Read its snapshot during this call. |
+| `world` | [`handle:world`](README.md#handles) | no | The world where it landed. |
+| `item` | `item` | no | The stack the egg carried. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | The living shooter, if still available in this world. Optional. |
+| `rolled` | `i32` | no | How many chickens the egg rolled, from 0 to 4. Changing `count` leaves it alone. |
+| `count` | `i32` | yes | How many mobs to try to hatch, from 0 to 4. Changes require `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | yes | The summonable mob type, initially `minecraft:chicken`. Changes require `world_write`. |

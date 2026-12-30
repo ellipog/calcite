@@ -1748,3 +1748,21 @@ Bevor ein Spieler beim Drehen einen Spieler, eine Kreatur oder einen Rüstungsst
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, gegebenenfalls ein Spieler. |
+
+## thrown_egg_hatch
+
+Ein geworfenes Ei ist aufgetroffen. Bei einem Abbruch schlüpft aus diesem Ei nichts. Eier, die als Block schlüpfen, etwa Schildkröteneier, gehören nicht dazu.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nein | Das Ei beim Aufprall. Sein Zustand kann während dieses Aufrufs gelesen werden. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der es auftraf. |
+| `item` | `item` | nein | Der Gegenstandsstapel des Eis. |
+| `shooter` | [`handle:entity`](README.md#handles) | nein | Der lebende Werfer, falls in dieser Welt noch verfügbar. Optional. |
+| `rolled` | `i32` | nein | Wie viele Hühner für das Ei ausgelost wurden, von 0 bis 4. Bleibt gleich, wenn `count` geändert wird. |
+| `count` | `i32` | ja | Wie viele Mobs schlüpfen sollen, von 0 bis 4. Änderungen erfordern `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | ja | Der beschwörbare Mob-Typ, anfangs `minecraft:chicken`. Änderungen erfordern `world_write`. |

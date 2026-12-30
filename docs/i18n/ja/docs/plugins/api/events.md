@@ -1748,3 +1748,21 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。プレイヤーの場合もあります。 |
+
+## thrown_egg_hatch
+
+投げられた卵が着弾しました。キャンセルすると、この卵からは何もかえりません。カメの卵のようにブロックとしてふ化するものは含まれません。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | はい | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | いいえ | 着弾時の卵。この呼び出し中にスナップショットを読み取れます。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 着弾したワールド。 |
+| `item` | `item` | いいえ | 卵が保持していたアイテムスタック。 |
+| `shooter` | [`handle:entity`](README.md#handles) | いいえ | 投げた生物がこのワールドでまだ参照できる場合、そのエンティティ。 省略できます。 |
+| `rolled` | `i32` | いいえ | 卵の抽選で決まったニワトリの数。0 から 4 までで、`count` を変更しても変わりません。 |
+| `count` | `i32` | はい | ふ化を試みるモブの数。0 から 4 までで、変更には `world_write` が必要です。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | はい | 召喚可能なモブの種類。初期値は `minecraft:chicken` です。変更には `world_write` が必要です。 |

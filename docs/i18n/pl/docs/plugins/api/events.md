@@ -1748,3 +1748,21 @@ Tuż przed uderzeniem gracza, moba lub stojaka na zbroję przez obracającego si
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Atakowany byt, którym może być też gracz. |
+
+## thrown_egg_hatch
+
+Rzucone jajko w coś trafiło. Po anulowaniu nic się z niego nie wykluje. Nie obejmuje jaj, które wykluwają się jako bloki, na przykład żółwich.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Jajko w chwili uderzenia. Jego stan można odczytać podczas tego wywołania. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym doszło do uderzenia. |
+| `item` | `item` | nie | Stos przedmiotów przenoszony przez jajko. |
+| `shooter` | [`handle:entity`](README.md#handles) | nie | Żywa istota, która rzuciła jajkiem, jeśli nadal jest dostępna w tym świecie. Opcjonalne. |
+| `rolled` | `i32` | nie | Ile kurczaków wylosowało jajko, od 0 do 4. Zmiana `count` na to nie wpływa. |
+| `count` | `i32` | tak | Ile mobów serwer spróbuje wykluć, od 0 do 4. Zmiana wymaga `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | tak | Typ moba, którego można przywołać, początkowo `minecraft:chicken`. Zmiana wymaga `world_write`. |

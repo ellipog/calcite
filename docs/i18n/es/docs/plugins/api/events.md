@@ -1748,3 +1748,21 @@ Antes de que un jugador que gira golpee a otro jugador, una criatura o un soport
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad, que puede ser un jugador. |
+
+## thrown_egg_hatch
+
+Un huevo lanzado ha impactado. Al cancelar, no nace nada de este huevo. No incluye los huevos que eclosionan como bloques, como los de tortuga.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | no | El huevo en el momento del impacto. Puedes consultar su estado durante esta llamada. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo donde impactó. |
+| `item` | `item` | no | La pila de objetos que llevaba el huevo. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | La entidad viva que lo lanzó, si sigue disponible en este mundo. Opcional. |
+| `rolled` | `i32` | no | Cuántos pollos salieron en el sorteo del huevo, de 0 a 4. No cambia al modificar `count`. |
+| `count` | `i32` | sí | Número de mobs que se intentará hacer nacer, de 0 a 4. Cambiarlo requiere `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | sí | Tipo de mob que se puede invocar, inicialmente `minecraft:chicken`. Cambiarlo requiere `world_write`. |
