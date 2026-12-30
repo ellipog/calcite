@@ -36,6 +36,8 @@ pub struct BrewingState {
     pub last: List<bool>? = none
     pub hint: String? = none
     pub refused: (i64, u64, Tag)? = none
+    hint_epoch: i64 = -1
+    hint_index: usize = 0
 }
 
 // The input and result compounds are keyed by the stand's bottle slot,
@@ -61,14 +63,16 @@ pub fn offer_brew(loot: Loot, saved: Tag, hint: String?, finishing: bool) -> Bre
     let slots = brewing_slots(tags)
     let ingredient = slots[3] else return none
     var next = hint.copy()
-    if not is_brewable(loot, slots, mut next) { return none }
+    var hint_idx: usize = 0
+    var hint_epoch = -1i64
+    if not is_brewable(loot, slots, mut next, mut hint_idx, mut hint_epoch) { return none }
     var bottles = JavaHashMap<String, Tag>()
     var recipes = JavaHashMap<String, Tag>()
     var results = JavaHashMap<String, Tag>()
     for i in 0usize..3 {
         let bottle = slots[i] else continue
         bottles.insert("{i}", bottle.copy())
-        let r = cached_brewing(loot, slots[i].copy(), slots[3].copy(), mut next) else continue
+        let r = cached_brewing(loot, slots[i], slots[3], mut next, mut hint_idx, mut hint_epoch) else continue
         recipes.insert("{i}", Tag.Str(loot.brewing[r].id.copy()))
         if not finishing { continue }
         var warned = List<String>()
@@ -105,14 +109,24 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
     var total_brew = int_or(tags, "total_brew_time", 400)
     var fuel = int_or(tags, "Fuel", 0)
     var total_fuel = int_or(tags, "total_fuel", 20)
-    var speed = if tags.contains("speed_multiplier") { tags["speed_multiplier"].number_float() ?? 1.0f32 } else { 1.0f32 }
+    var speed = if let sv = tags.find("speed_multiplier") { sv.number_float() ?? 1.0f32 } else { 1.0f32 }
+    // Fast read-only path: when no fuel will burn, no brew will complete this tick, and no
+    // refused batch needs comparing, avoid deep-copying all five slot compounds.
+    if fuel > 0 and brew_time != 1 and keep.refused == none {
+        if let shared = level.world_loot() {
+            if let Tag.List(items_ref) = tags.find("Items") {
+                return try brewing_tick_readonly(f, mut level, state, x, y, z, keep, first, shared.value, tags, items_ref, brew_time, total_brew, fuel, total_fuel, speed)
+            }
+            return try brewing_tick_readonly(f, mut level, state, x, y, z, keep, first, shared.value, tags, List<Tag>(), brew_time, total_brew, fuel, total_fuel, speed)
+        }
+    }
     var slots = brewing_slots(tags)
     // `loadAdditional`: a brew saved partway is of what its reagent slot holds.
     if first and brew_time > 0 {
-        keep.ingredient = some(item_of(slots[3].copy()))
+        keep.ingredient = some(item_of(slots[3]))
     }
     let shared = level.world_loot() else {
-        if brew_time > 0 or count_of(slots[3].copy()) > 0 or count_of(slots[4].copy()) > 0 {
+        if brew_time > 0 or count_of(slots[3]) > 0 or count_of(slots[4]) > 0 {
             level.unimplemented(String("A brewing stand's brewing where the world has no recipes"))
         }
         return try shown_bottles(f, mut level, state, x, y, z, slots, keep, brew_time == 0)
@@ -127,44 +141,51 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
         keep.refused = none
     }
     let block = f.block(state)
-    let old = (brew_time, total_brew, fuel, total_fuel, speed.to_bits())
+    let old_brew_time = brew_time
+    let old_total_brew = total_brew
+    let old_fuel = fuel
+    let old_total_fuel = total_fuel
+    let old_speed_bits = speed.to_bits()
     var stacks_changed = false
     var changed = false
-    let fuel_stack = slots[4].copy()
-    let protected_fuel = if let stack = fuel_stack { bound(stack) } else { false }
-    if fuel <= 0 and not protected_fuel {
+    if fuel <= 0 {
+        let fuel_stack = slots[4].copy()
         if let s = fuel_stack {
-            if let Tag.Compound(c) = shared.value.items.component(s.copy(), String("minecraft:brewing_fuel")) {
-                // Each in the stand's loot context, as it is when it's asked: its speed once its
-                // fuel's set to the uses (CAL-711), with what the level was lent of the world
-                // (CAL-678).
-                var params = container_params(shared.value, state, x, y, z, saved.copy())
-                level.give_lent_loot(mut params, none)
-                fuel = if c.contains("uses") { context_number(f, mut level, shared.value, params, c["uses"]) } else { 0 }
-                total_fuel = fuel
-                var now_tags = tags.copy()
-                now_tags.insert(String("Fuel"), Tag.Int(fuel))
-                now_tags.insert(String("total_fuel"), Tag.Int(total_fuel))
-                let fuelled = container_params(shared.value, state, x, y, z, Tag.Compound(now_tags))
-                speed = if c.contains("speed_multiplier") { context_speed(f, mut level, shared.value, fuelled, c["speed_multiplier"]) } else { 1.0f32 }
-                let left = with_count(s.copy(), count_of(some(s.copy())) - 1)
-                if let r = crafting_remainder(some(s.copy()), shared.value.items) {
-                    if left == none {
-                        slots[4] = some(r)
+            if not bound(s) {
+                if let Tag.Compound(c) = shared.value.items.component(s, String("minecraft:brewing_fuel")) {
+                    // Each in the stand's loot context, as it is when it's asked: its speed once its
+                    // fuel's set to the uses (CAL-711), with what the level was lent of the world
+                    // (CAL-678).
+                    var params = container_params(shared.value, state, x, y, z, saved.copy())
+                    level.give_lent_loot(mut params, none)
+                    fuel = if let u = c.find("uses") { context_number(f, mut level, shared.value, params, u) } else { 0 }
+                    total_fuel = fuel
+                    var now_tags = tags.copy()
+                    now_tags.insert(String("Fuel"), Tag.Int(fuel))
+                    now_tags.insert(String("total_fuel"), Tag.Int(total_fuel))
+                    let fuelled = container_params(shared.value, state, x, y, z, Tag.Compound(now_tags))
+                    speed = if let sm = c.find("speed_multiplier") { context_speed(f, mut level, shared.value, fuelled, sm) } else { 1.0f32 }
+                    let left = with_count(s, count_of(fuel_stack) - 1)
+                    if let r = crafting_remainder(fuel_stack, shared.value.items) {
+                        if left == none {
+                            slots[4] = some(r)
+                        } else {
+                            spill_stack(mut level, x, y, z, some(r))
+                            slots[4] = left
+                        }
                     } else {
-                        spill_stack(mut level, x, y, z, some(r))
                         slots[4] = left
                     }
-                } else {
-                    slots[4] = left
+                    stacks_changed = true
+                    changed = true
                 }
-                stacks_changed = true
-                changed = true
             }
         }
     }
     var hint = keep.hint.copy()
-    let brewable = is_brewable(shared.value, slots, mut hint)
+    var hint_idx = keep.hint_index
+    var hint_epoch = keep.hint_epoch
+    let brewable = is_brewable(shared.value, slots, mut hint, mut hint_idx, mut hint_epoch)
     if brew_time > 0 {
         brew_time -= 1
         if brew_time == 0 and brewable {
@@ -172,14 +193,14 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
                 if vote.cancelled {
                     keep.refused = some((shared.value.epoch, policy_epoch, batch_inputs(slots)))
                 } else {
-                    brew(mut level, shared.value, mut slots, x, y, z, mut hint, vote.results.copy())
+                    brew(mut level, shared.value, mut slots, x, y, z, mut hint, mut hint_idx, mut hint_epoch, vote.results.copy())
                     stacks_changed = true
                 }
             } else {
-                brew(mut level, shared.value, mut slots, x, y, z, mut hint, none)
+                brew(mut level, shared.value, mut slots, x, y, z, mut hint, mut hint_idx, mut hint_epoch, none)
                 stacks_changed = true
             }
-        } else if not brewable or keep.ingredient != some(item_of(slots[3].copy())) {
+        } else if not brewable or not ingredient_matches(slots[3], keep.ingredient) {
             brew_time = 0
         }
         changed = true
@@ -188,17 +209,15 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
         fuel -= 1
         brew_time = i32.saturate(f64(400.0f32 / s).ceil())
         total_brew = brew_time
-        keep.ingredient = some(item_of(slots[3].copy()))
+        keep.ingredient = some(item_of(slots[3]))
         changed = true
     }
     keep.hint = hint
-    let now = (brew_time, total_brew, fuel, total_fuel, speed.to_bits())
-    if now != old {
-        level.keep_block_entity_value(x, y, z, "BrewTime", Tag.Int(brew_time))
-        level.keep_block_entity_value(x, y, z, "total_brew_time", Tag.Int(total_brew))
-        level.keep_block_entity_value(x, y, z, "Fuel", Tag.Int(fuel))
-        level.keep_block_entity_value(x, y, z, "total_fuel", Tag.Int(total_fuel))
-        level.keep_block_entity_value(x, y, z, "speed_multiplier", Tag.Float(speed))
+    keep.hint_index = hint_idx
+    keep.hint_epoch = hint_epoch
+    let speed_bits = speed.to_bits()
+    if brew_time != old_brew_time or total_brew != old_total_brew or fuel != old_fuel or total_fuel != old_total_fuel or speed_bits != old_speed_bits {
+        write_brewing_fields(mut level, x, y, z, tags, brew_time, old_brew_time, total_brew, old_total_brew, fuel, old_fuel, total_fuel, old_total_fuel, speed, speed_bits, old_speed_bits)
     }
     if stacks_changed {
         level.keep_block_entity_value(x, y, z, "Items", items_of(slots))
@@ -211,21 +230,106 @@ pub fn brewing_tick<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: F
     return try shown_bottles(f, mut level, state, x, y, z, slots, keep, not changed and brew_time == 0)
 }
 
+fn brewing_tick_readonly<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, kept: own BrewingState, first: bool, loot: Loot, tags: JavaHashMap<String, Tag>, items_ref: List<Tag>, brew_time_in: i32, total_brew_in: i32, fuel_in: i32, total_fuel: i32, speed: f32) -> (BrewingState, bool) ! Thrown {
+    var keep = kept
+    var brew_time = brew_time_in
+    var total_brew = total_brew_in
+    var fuel = fuel_in
+    let idx = brewing_slot_indices(items_ref)
+    if first and brew_time > 0 {
+        keep.ingredient = some(if let i3 = idx[3] { item_of_tag(items_ref[i3]) } else { String("minecraft:air") })
+    }
+    let block = f.block(state)
+    let old_brew_time = brew_time
+    let old_total_brew = total_brew
+    let old_fuel = fuel
+    var changed = false
+    var hint = keep.hint.copy()
+    var hint_idx = keep.hint_index
+    var hint_epoch = keep.hint_epoch
+    let brewable = is_brewable_indexed(loot, items_ref, idx, mut hint, mut hint_idx, mut hint_epoch)
+    if brew_time > 0 {
+        brew_time -= 1
+        if not brewable or not ingredient_matches_idx(items_ref, idx[3], keep.ingredient) {
+            brew_time = 0
+        }
+        changed = true
+    } else if brewable and fuel > 0 {
+        let s = if speed > 0.0f32 { speed } else { 1.0f32 }
+        fuel -= 1
+        brew_time = i32.saturate(f64(400.0f32 / s).ceil())
+        total_brew = brew_time
+        keep.ingredient = some(if let i3 = idx[3] { item_of_tag(items_ref[i3]) } else { String("minecraft:air") })
+        changed = true
+    }
+    keep.hint = hint
+    keep.hint_index = hint_idx
+    keep.hint_epoch = hint_epoch
+    if brew_time != old_brew_time or total_brew != old_total_brew or fuel != old_fuel {
+        let speed_bits = speed.to_bits()
+        write_brewing_fields(mut level, x, y, z, tags, brew_time, old_brew_time, total_brew, old_total_brew, fuel, old_fuel, total_fuel, total_fuel, speed, speed_bits, speed_bits)
+    }
+    if changed {
+        level.touch_block_entity(x, y, z)
+        try update_output_signal(f, mut level, block, x, y, z)
+    }
+    let b0 = if let i0 = idx[0] { count_of_tag(items_ref[i0]) > 0 } else { false }
+    let b1 = if let i1 = idx[1] { count_of_tag(items_ref[i1]) > 0 } else { false }
+    let b2 = if let i2 = idx[2] { count_of_tag(items_ref[i2]) > 0 } else { false }
+    return try shown_bottles_bits(f, mut level, state, x, y, z, b0, b1, b2, idx[3] == none and idx[4] == none, keep, not changed and brew_time == 0)
+}
+
+fn write_brewing_fields<L: BlockLevel>(level: mut L, x: i32, y: i32, z: i32, tags: JavaHashMap<String, Tag>, brew_time: i32, old_brew_time: i32, total_brew: i32, old_total_brew: i32, fuel: i32, old_fuel: i32, total_fuel: i32, old_total_fuel: i32, speed: f32, speed_bits: u32, old_speed_bits: u32) {
+    if brew_time != old_brew_time or not has_int_tag(tags, "BrewTime") {
+        level.keep_block_entity_value(x, y, z, "BrewTime", Tag.Int(brew_time))
+    }
+    if total_brew != old_total_brew or not has_int_tag(tags, "total_brew_time") {
+        level.keep_block_entity_value(x, y, z, "total_brew_time", Tag.Int(total_brew))
+    }
+    if fuel != old_fuel or not has_int_tag(tags, "Fuel") {
+        level.keep_block_entity_value(x, y, z, "Fuel", Tag.Int(fuel))
+    }
+    if total_fuel != old_total_fuel or not has_int_tag(tags, "total_fuel") {
+        level.keep_block_entity_value(x, y, z, "total_fuel", Tag.Int(total_fuel))
+    }
+    if speed_bits != old_speed_bits or not has_float_tag(tags, "speed_multiplier") {
+        level.keep_block_entity_value(x, y, z, "speed_multiplier", Tag.Float(speed))
+    }
+}
+
+fn has_int_tag(tags: JavaHashMap<String, Tag>, key: str) -> bool {
+    let Tag.Int(_) = tags.find(key) else return false
+    return true
+}
+
+fn has_float_tag(tags: JavaHashMap<String, Tag>, key: str) -> bool {
+    let Tag.Float(_) = tags.find(key) else return false
+    return true
+}
+
+const HAS_BOTTLE_PROPS: [str; 3] = ["has_bottle_0", "has_bottle_1", "has_bottle_2"]
+
 // The bottles the brewing stand at x, y, z shows, `has_bottle_0` to `_2`, set with flags 2 where
 // which of `slots` hold one isn't what it last was, `keep.last`, as it first ticks too.
 fn shown_bottles<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, slots: List<Tag?>, kept: own BrewingState, quiet: bool) -> (BrewingState, bool) ! Thrown {
+    return try shown_bottles_bits(f, mut level, state, x, y, z, count_of(slots[0]) > 0, count_of(slots[1]) > 0, count_of(slots[2]) > 0, slots[3] == none and slots[4] == none, kept, quiet)
+}
+
+fn shown_bottles_bits<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, b0: bool, b1: bool, b2: bool, no_inputs: bool, kept: own BrewingState, quiet: bool) -> (BrewingState, bool) ! Thrown {
     var keep = kept
-    let block = f.block(state)
-    var bits = List<bool>()
-    for i in 0usize..3 {
-        bits.push(count_of(slots[i].copy()) > 0)
+    let same = if let prev = keep.last {
+        prev.len() == 3 and prev[0] == b0 and prev[1] == b1 and prev[2] == b2
+    } else {
+        false
     }
-    if keep.last != some(bits.copy()) {
-        keep.last = some(bits.copy())
+    if not same {
+        keep.last = some([b0, b1, b2])
+        let block = f.block(state)
         if f.class_name(block) == "BrewingStandBlock" {
+            let bits = [b0, b1, b2]
             var shown = state
             for i in 0usize..3 {
-                shown = try f.with_bool(shown, "has_bottle_{i}", bits[i])
+                shown = try f.with_bool(shown, HAS_BOTTLE_PROPS[i], bits[i])
             }
             _ = level.set_block_limited(x, y, z, shown, 2, UPDATE_LIMIT)
         }
@@ -234,14 +338,14 @@ fn shown_bottles<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32
     }
     // Without either input there is no fuel context to draw, no recipe to
     // try and no timer left. Bottles already on display need no work.
-    let idle = quiet and slots[3] == none and slots[4] == none and keep.refused == none
+    let idle = quiet and no_inputs and keep.refused == none
     return (keep, idle)
 }
 
 /// Whether `stack`'s item is a brewing reagent, as the property set `BREWING_REAGENTS` holds it:
 /// a reagent of one of the world's brewing recipes.
 pub fn is_reagent(loot: Loot, stack: Tag?) -> bool {
-    let item = item_of(stack.copy())
+    let item = item_of(stack)
     for r in loot.brewing {
         if r.reagent.items.contains(item) {
             return true
@@ -275,7 +379,7 @@ fn brews(loot: Loot, i: usize, bottle: Tag?, reagent: Tag?) -> bool {
 // `quickCheck.getRecipeFor` (CAL-711): the recipe the stand last found, `hint`, by its ID, where
 // it brews `bottle` with `reagent`, as `getRecipeFor` with a recipe hint tries it first; else
 // `brewing_for`'s; what it finds kept as the hint, `lastRecipe`.
-fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?) -> usize? {
+fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?, hint_idx: mut usize, hint_epoch: mut i64) -> usize? {
     if let held = bottle {
         if bound(held) { return none }
     }
@@ -283,14 +387,25 @@ fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?) ->
         if bound(ingredient) { return none }
     }
     var found: usize? = none
+    var hint_matched = false
     if count_of(bottle) > 0 and count_of(reagent) > 0 {
-        if let h = hint.copy() {
-            for i in 0..loot.brewing.len() {
-                if loot.brewing[i].id == h {
-                    if brews(loot, i, bottle, reagent) {
-                        found = some(i)
+        if let h = hint {
+            if hint_epoch == loot.epoch and hint_idx < loot.brewing.len() and loot.brewing[hint_idx].id == h {
+                hint_matched = true
+                if brews(loot, hint_idx, bottle, reagent) {
+                    found = some(hint_idx)
+                }
+            } else {
+                for i in 0..loot.brewing.len() {
+                    if loot.brewing[i].id == h {
+                        hint_matched = true
+                        hint_idx = i
+                        hint_epoch = loot.epoch
+                        if brews(loot, i, bottle, reagent) {
+                            found = some(i)
+                        }
+                        break
                     }
-                    break
                 }
             }
         }
@@ -300,7 +415,11 @@ fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?) ->
     }
     if let r = found {
         if bound(loot.brewing[r].output) { return none }
-        hint = some(loot.brewing[r].id.copy())
+        if not hint_matched or hint_epoch != loot.epoch or hint_idx != r {
+            hint = some(loot.brewing[r].id.copy())
+            hint_idx = r
+            hint_epoch = loot.epoch
+        }
     }
     return found
 }
@@ -310,19 +429,20 @@ fn cached_brewing(loot: Loot, bottle: Tag?, reagent: Tag?, hint: mut String?) ->
 /// which they must be of one; and its `effects`, `potion_effects_hold` (CAL-519).
 pub fn potions_match(loot: Loot, p: Tag, contents: Tag?) -> bool {
     let Tag.Compound(m) = p else return true
-    if m.contains("potions") {
-        let Tag.Compound(c) = contents.copy() ?? Tag.End else return false
-        if not c.contains("potion") {
-            return false
-        }
-        let Tag.Str(name) = c["potion"] else return false
+    if let potions_pred = m.find("potions") {
+        let content_tag = contents else return false
+        let Tag.Compound(c) = content_tag else return false
+        let Tag.Str(name) = c.find("potion") else return false
         let id = loot.items.builtin_id("potion", name.copy()) else return false
-        if not loot.items.holder_set_has("potion", m["potions"], id) {
+        if not loot.items.holder_set_has("potion", potions_pred, id) {
             return false
         }
     }
-    if m.contains("effects") {
-        return potion_effects_hold(loot, m["effects"], contents.copy() ?? Tag.End)
+    if let effects_pred = m.find("effects") {
+        if let content_tag = contents {
+            return potion_effects_hold(loot, effects_pred, content_tag)
+        }
+        return potion_effects_hold(loot, effects_pred, Tag.End)
     }
     return true
 }
@@ -341,23 +461,121 @@ fn potion_ingredient(loot: Loot, ingredient: Ingredient, potions: Tag?, stack: T
 
 // `isBrewable`: a reagent the world's brewing recipes take, `BREWING_REAGENTS`, and a bottle a
 // recipe brews with it, each found by the stand's `quickCheck`, `hint` (CAL-711).
-fn is_brewable(loot: Loot, slots: List<Tag?>, hint: mut String?) -> bool {
-    if count_of(slots[3]) <= 0 or not is_reagent(loot, slots[3]) {
+fn is_brewable(loot: Loot, slots: List<Tag?>, hint: mut String?, hint_idx: mut usize, hint_epoch: mut i64) -> bool {
+    if count_of(slots[3]) <= 0 {
         return false
     }
+    let item = item_of(slots[3])
+    let known_reagent = hint_epoch == loot.epoch and hint_idx < loot.brewing.len() and loot.brewing[hint_idx].reagent.items.contains(item)
+    if not known_reagent {
+        var found_reagent = false
+        for r in loot.brewing {
+            if r.reagent.items.contains(item) {
+                found_reagent = true
+                break
+            }
+        }
+        if not found_reagent {
+            return false
+        }
+    }
+    if let ing = slots[3] {
+        if bound(ing) { return false }
+    }
     for dest in 0usize..3 {
-        if count_of(slots[dest]) > 0 and cached_brewing(loot, slots[dest], slots[3], mut hint) != none {
+        if count_of(slots[dest]) > 0 and cached_brewing(loot, slots[dest], slots[3], mut hint, mut hint_idx, mut hint_epoch) != none {
             return true
         }
     }
     return false
 }
 
+fn is_brewable_indexed(loot: Loot, items: List<Tag>, idx: [usize?; 5], hint: mut String?, hint_idx: mut usize, hint_epoch: mut i64) -> bool {
+    let i3 = idx[3] else return false
+    if count_of_tag(items[i3]) <= 0 {
+        return false
+    }
+    let item = item_of_tag(items[i3])
+    let known_reagent = hint_epoch == loot.epoch and hint_idx < loot.brewing.len() and loot.brewing[hint_idx].reagent.items.contains(item)
+    if not known_reagent {
+        var found_reagent = false
+        for r in loot.brewing {
+            if r.reagent.items.contains(item) {
+                found_reagent = true
+                break
+            }
+        }
+        if not found_reagent {
+            return false
+        }
+    }
+    if bound(items[i3]) {
+        return false
+    }
+    var reagent_opt: Tag? = none
+    for dest in 0usize..3 {
+        let di = idx[dest] else continue
+        if count_of_tag(items[di]) <= 0 {
+            continue
+        }
+        if bound(items[di]) {
+            continue
+        }
+        if reagent_opt == none {
+            reagent_opt = some(items[i3].copy())
+        }
+        if cached_brewing(loot, some(items[di].copy()), reagent_opt, mut hint, mut hint_idx, mut hint_epoch) != none {
+            return true
+        }
+    }
+    return false
+}
+
+fn count_of_tag(t: Tag) -> i32 {
+    let Tag.Compound(m) = t else return 0
+    let cv = m.find("count") else return 1
+    return match cv {
+        Tag.Int(n) => n,
+        _ => 1,
+    }
+}
+
+fn item_of_tag(t: Tag) -> String {
+    let Tag.Compound(m) = t else return String("minecraft:air")
+    let Tag.Str(i) = m.find("id") else return String("minecraft:air")
+    return i.copy()
+}
+
+fn ingredient_matches_idx(items: List<Tag>, i3: usize?, expected: String?) -> bool {
+    let want = expected else return false
+    let idx = i3 else return want == "minecraft:air"
+    let Tag.Compound(m) = items[idx] else return want == "minecraft:air"
+    let Tag.Str(i) = m.find("id") else return want == "minecraft:air"
+    return i == want
+}
+
+fn brewing_slot_indices(items: List<Tag>) -> [usize?; 5] {
+    var idx: [usize?; 5] = [none, none, none, none, none]
+    for i in 0..items.len() {
+        let Tag.Compound(m) = items[i] else continue
+        var at = 0
+        if let sv = m.find("Slot") {
+            let n = sv.number_int() else continue
+            at = n & 255
+        }
+        if at >= 5 {
+            continue
+        }
+        idx[usize.wrap(at)] = some(i)
+    }
+    return idx
+}
+
 // `doBrew`: each bottle brewed by the recipe it matches with the reagent, found by the stand's
 // `quickCheck`, `hint` (CAL-711), `assemble`, its output made a stack, else left; one of the
 // reagent used up, what its item leaves taking its place, else dropped; then the level event
 // 1035 for everyone.
-fn brew<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, loot: Loot, slots: mut List<Tag?>, x: i32, y: i32, z: i32, hint: mut String?, edits: JavaHashMap<String, Tag>?) {
+fn brew<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, loot: Loot, slots: mut List<Tag?>, x: i32, y: i32, z: i32, hint: mut String?, hint_idx: mut usize, hint_epoch: mut i64, edits: JavaHashMap<String, Tag>?) {
     // Validate the whole batch before changing a bottle or spending the reagent.
     if let results = edits {
         for dest in 0usize..3 {
@@ -368,7 +586,7 @@ fn brew<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, lo
     }
     let reagent = slots[3].copy()
     for dest in 0usize..3 {
-        if let r = cached_brewing(loot, slots[dest].copy(), reagent.copy(), mut hint) {
+        if let r = cached_brewing(loot, slots[dest], reagent, mut hint, mut hint_idx, mut hint_epoch) {
             // Nothing where its output isn't valid, `ItemStackTemplate.create` (CAL-1088), warned
             // of (CAL-1201).
             var warned = List<String>()
@@ -382,8 +600,8 @@ fn brew<L: BlockAccess + BlockLevel + DropLevel + RandomSource>(level: mut L, lo
         }
     }
     if let s = reagent {
-        let left = with_count(s.copy(), count_of(some(s.copy())) - 1)
-        if let r = crafting_remainder(some(s.copy()), loot.items) {
+        let left = with_count(s, count_of(reagent) - 1)
+        if let r = crafting_remainder(reagent, loot.items) {
             if left == none {
                 slots[3] = some(r)
             } else {
@@ -425,7 +643,8 @@ fn context_speed<L: BlockAccess + BlockLevel + DropLevel>(f: Facts, level: mut L
 /// A brewing stand's menu's data, `dataAccess`, from what it saved as, `saved` (CAL-337): its
 /// brew's time left, its fuel, its brew's time in all, then its fuel in all.
 pub fn brewing_data(saved: Tag?) -> List<i32> {
-    let Tag.Compound(tags) = saved.copy() ?? Tag.End else return [0, 0, 400, 20]
+    let s = saved else return [0, 0, 400, 20]
+    let Tag.Compound(tags) = s else return [0, 0, 400, 20]
     return [int_or(tags, "BrewTime", 0), int_or(tags, "Fuel", 0), int_or(tags, "total_brew_time", 400), int_or(tags, "total_fuel", 20)]
 }
 
@@ -436,22 +655,33 @@ pub fn loaded_ingredient(tags: JavaHashMap<String, Tag>) -> String? {
     if int_or(tags, "BrewTime", 0) <= 0 {
         return none
     }
-    return some(item_of(brewing_slots(tags)[3].copy()))
+    var found = String("minecraft:air")
+    if let Tag.List(items) = tags.find("Items") {
+        for item in items {
+            let Tag.Compound(m) = item else continue
+            var at = 0
+            if let sv = m.find("Slot") {
+                let n = sv.number_int() else continue
+                at = n & 255
+            }
+            if at == 3 {
+                found = if let Tag.Str(id) = m.find("id") { id.copy() } else { String("minecraft:air") }
+            }
+        }
+    }
+    return some(found)
 }
 
 /// A brewing stand's five slots as `Items` holds them, by their `Slot`: its three bottles, its
 /// reagent and its fuel, nothing in those it hasn't.
 pub fn brewing_slots(tags: JavaHashMap<String, Tag>) -> List<Tag?> {
     var slots: List<Tag?> = [none, none, none, none, none]
-    if not tags.contains("Items") {
-        return slots
-    }
-    let Tag.List(items) = tags["Items"] else return slots
+    let Tag.List(items) = tags.find("Items") else return slots
     for item in items {
         let Tag.Compound(m) = item else continue
         var at = 0
-        if m.contains("Slot") {
-            let n = m["Slot"].number_int() else continue
+        if let sv = m.find("Slot") {
+            let n = sv.number_int() else continue
             at = n & 255
         }
         if at >= 5 {
@@ -467,21 +697,22 @@ pub fn brewing_slots(tags: JavaHashMap<String, Tag>) -> List<Tag?> {
 // The int field `key`, `fallback` where it has none, as `getIntOr` reads it, `NumericTag.intValue`:
 // a float or a double rounded down, so `-0.5d` is -1 (CAL-1196).
 fn int_or(tags: JavaHashMap<String, Tag>, key: str, fallback: i32) -> i32 {
-    if not tags.contains(key) {
-        return fallback
-    }
-    return tags[key].int_value() ?? fallback
+    let v = tags.find(key) else return fallback
+    return v.int_value() ?? fallback
 }
 
 // A stack's item, by its whole ID, air for nothing.
 fn item_of(stack: Tag?) -> String {
     let s = stack else return String("minecraft:air")
     let Tag.Compound(m) = s else return String("minecraft:air")
-    if not m.contains("id") {
-        return String("minecraft:air")
-    }
-    return match m["id"] {
-        Tag.Str(i) => i.copy(),
-        _ => String("minecraft:air"),
-    }
+    let Tag.Str(i) = m.find("id") else return String("minecraft:air")
+    return i.copy()
+}
+
+fn ingredient_matches(stack: Tag?, expected: String?) -> bool {
+    let want = expected else return false
+    let s = stack else return want == "minecraft:air"
+    let Tag.Compound(m) = s else return want == "minecraft:air"
+    let Tag.Str(i) = m.find("id") else return want == "minecraft:air"
+    return i == want
 }
