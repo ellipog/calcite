@@ -1617,3 +1617,21 @@ int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_
 | `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optional control over the sound variant, encoding and hearing distance. Set unused fields to zero. |
 
 Returns 0 on success.
+
+## player_sky
+
+Read the time and weather set for one player, including this call's pending edits. Only the default clock takes the player's time override. A player of another region gives `out_of_region`. Later versions may add values for `mode` and `weather`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player in this region. |
+
+Result: `bytes`. An NBT compound with `mode` and `ticks` from `player_set_time`, `weather` from `player_set_weather` (integers) and `has_weather` (byte). If a default clock exists, `clock` contains `name`, `ticks`, `fraction` and `rate` as the server would send them.

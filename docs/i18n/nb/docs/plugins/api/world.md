@@ -839,3 +839,22 @@ int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t*
 | `options` | [`layout:SoundOptions`](types.md#soundoptions) | Valgfrie innstillinger for lydvariant, koding og rekkevidde. Sett ubrukte felt til null. |
 
 Returnerer 0 når kallet lykkes.
+
+## world_clock
+
+Les en klokke i denne verdenen, enten den går eller er satt på pause. Tar med tidsendringer som er lagt i kø i dette kallet. En ugyldig nøkkel gir `bad_argument`, og en ukjent nøkkel gir `not_found`. `paused` er pausen til klokken selv og forblir usann mens `/tick freeze` holder klokkene igjen. En verden som er borte gir `stale_handle`, og en som fortsatt åpnes gir `pending`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `name` | `str` | En nøkkel i `world_clock` eller en tom streng for standardklokken. |
+
+Resultat: `bytes`. En NBT-sammensetning med `name` (streng), `ticks` (long), `fraction` og innstilt `rate` (float) og byteflaggene `paused`, `advance_time`, `is_default` og `own_clocks`. Tom hvis ingen klokke er angitt og verdenen mangler standardklokke.

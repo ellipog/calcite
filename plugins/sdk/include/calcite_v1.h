@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 152u
-#define CALCITE_V1_ABI_VERSION 0x10098u
-#define CALCITE_V1_FN_COUNT 535u
+#define CALCITE_V1_ABI_MINOR 153u
+#define CALCITE_V1_ABI_VERSION 0x10099u
+#define CALCITE_V1_FN_COUNT 537u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2703,6 +2703,8 @@ typedef struct CalciteHostV1 {
     int32_t (*player_sound_with)(void* host, uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
     int32_t (*world_sound_with)(void* host, uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
     int32_t (*live_player_stat_edit)(void* host, uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+    int32_t (*world_clock)(void* host, uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*player_sky)(void* host, uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5374,6 +5376,17 @@ CALCITE_V1_IMPORT("world_sound_with") int32_t calcite_v1_world_sound_with(uint64
  * outside 0 through 2147483647. (ID 534)
  */
 CALCITE_V1_IMPORT("live_player_stat_edit") int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+/* Read a running or paused clock in this world. Includes time changes queued by this call. An
+ * invalid key gives `bad_argument` and an unknown key gives `not_found`. `paused` is the clock's
+ * own pause and stays false while `/tick freeze` holds the clocks. A world that's gone gives
+ * `stale_handle` and one still opening gives `pending`. (ID 535)
+ */
+CALCITE_V1_IMPORT("world_clock") int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+/* Read the time and weather set for one player, including this call's pending edits. Only the
+ * default clock takes the player's time override. A player of another region gives
+ * `out_of_region`. Later versions may add values for `mode` and `weather`. (ID 536)
+ */
+CALCITE_V1_IMPORT("player_sky") int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

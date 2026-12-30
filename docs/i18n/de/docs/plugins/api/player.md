@@ -1617,3 +1617,21 @@ int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_
 | `options` | [`layout:SoundOptions`](types.md#soundoptions) | Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. |
 
 Gibt bei Erfolg 0 zurück.
+
+## player_sky
+
+Liest die für einen Spieler eingestellte Zeit und das Wetter einschließlich der vorgemerkten Änderungen dieses Aufrufs. Die persönliche Zeit gilt nur für die Standarduhr. Ein Spieler einer anderen Region ergibt `out_of_region`. Spätere Versionen können weitere Werte für `mode` und `weather` ergänzen.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `bytes`. Ein NBT-Verbund mit `mode` und `ticks` aus `player_set_time`, `weather` aus `player_set_weather` (Ganzzahlen) und `has_weather` (Byte). Gibt es eine Standarduhr, enthält `clock` die Werte `name`, `ticks`, `fraction` und `rate`, die der Server senden würde.

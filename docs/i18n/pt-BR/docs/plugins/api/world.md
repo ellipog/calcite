@@ -839,3 +839,22 @@ int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t*
 | `options` | [`layout:SoundOptions`](types.md#soundoptions) | Opções de variante, codificação e alcance do som. Deixe os campos não utilizados em zero. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## world_clock
+
+Lê um relógio em execução ou em pausa neste mundo. Inclui as mudanças de horário pendentes desta chamada. Uma chave inválida retorna `bad_argument` e uma desconhecida retorna `not_found`. `paused` é a pausa do próprio relógio e continua falso enquanto `/tick freeze` segura os relógios. Um mundo removido retorna `stale_handle` e um que ainda está abrindo retorna `pending`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `name` | `str` | Uma chave de `world_clock` ou uma string vazia para o relógio padrão. |
+
+Resultado: `bytes`. Um composto NBT com `name` (string), `ticks` (long), `fraction` e a `rate` configurada (float), além dos indicadores de um byte `paused`, `advance_time`, `is_default` e `own_clocks`. Vazio se nenhum relógio foi especificado e o mundo não tem relógio padrão.

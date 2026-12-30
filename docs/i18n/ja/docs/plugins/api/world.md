@@ -839,3 +839,22 @@ int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t*
 | `options` | [`layout:SoundOptions`](types.md#soundoptions) | サウンドの種類、エンコード、可聴距離を指定するオプション。未使用のフィールドは 0 にします。 |
 
 成功時は 0 を返します。
+
+## world_clock
+
+このワールドで動作中または一時停止中の時計を読み取ります。この呼び出しで予約した時刻の変更も反映します。キーの形式が不正な場合は `bad_argument`、未知のキーの場合は `not_found` を返します。`paused` は時計自体の一時停止を示し、`/tick freeze` で時計が止まっている間は偽のままです。なくなったワールドでは `stale_handle`、まだ開いている途中のワールドでは `pending` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 535 | 1.153 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 対象のワールド。 |
+| `name` | `str` | `world_clock` のキー。既定の時計を読むには空文字列を指定します。 |
+
+結果: `bytes`. `name`（文字列）、`ticks`（long）、`fraction` と設定値 `rate`（float）、バイトフラグ `paused`、`advance_time`、`is_default`、`own_clocks` を含む NBT コンパウンド。時計を指定せず、ワールドに既定の時計がない場合は空です。

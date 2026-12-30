@@ -243,6 +243,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` 和 `Timeline.live` 读取已选数据包中的文件。已有 JSON 可用 `Timeline.read` 读取。同一时钟下的标记键必须唯一。标记必须位于周期结束之前，轨道的最后一个关键帧则可以恰好位于周期终点。如需一次性标记，将 `period_ticks` 设为 `none`。向 `occurs_at` 和 `resolve_to` 传入驱动该时间轴的时钟刻数。`WorldState.time` 只适用于世界的默认时钟。若当前时刻正好位于重复标记处，`resolve_to` 会向前推算一个完整周期。
 
+加载数据包后，将 `market_day()` 返回的第二个 JSON 值作为 `file` 传入。即使这个世界使用其他默认时钟，`Timeline.sample` 也会读取 `market:bell`。当时钟走到第 100 刻时，示例返回 1300，即下次开市的绝对刻数。暂停和变速会影响到达该时刻所需的实际时间。
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+在 `RegionCtx`、`ServerCtx`、`GlobalCtx` 或 `LiveCtx` 中调用 `default_clock(ctx, world)`（ABI `world_clock`） 时，如果世界没有默认时钟，就会返回 `none`。若指定名称的时钟不存在，`WorldClock.state` 和 `Timeline.sample` 会报告 `not_found`。`ClockState` 包含时钟名称 `name`、整刻数 `ticks` 和不足一刻的小数部分 `fraction`。`is_default` 表示该时钟是否为默认时钟，`own_clocks` 表示世界是否有独立的一组时钟。`rate` 是配置的速率。`paused` 为真或 `advance_time` 为假时，`shown_rate()` 返回零。
+
+可以在 `RegionCtx` 中对本区域的玩家调用 `PlayerSky.read(ctx, player)`（ABI `player_sky`），也可以在 `ServerCtx` 或 `LiveCtx` 中调用。结果包含已生效的个人设置和本次回调已加入队列的修改。`mode` 和 `ticks` 只能固定或偏移默认时钟的时间。`clock` 给出服务器将发送的值，没有默认时钟时为 `none`。实际显示由客户端决定。`weather` 是玩家的天气设置（`-1` 表示跟随世界），`has_weather` 表示世界是否支持天气。
+
 ## 在传送前查看某个地点 {#looking-at-a-place-before-a-teleport}
 
 `block_get` 只能看到调用区域。以下调用可以从区域或全局实例查看任何已加载的世界，因此插件可以先找到安全的位置，再传送玩家：

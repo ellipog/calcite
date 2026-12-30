@@ -111,7 +111,7 @@ import plugin.hooks.{ActiveHooks}
 import plugin.abi_v1.{EVENT_EXPERIENCE_ORB_RULES, EVENT_AUTOSAVE, EVENT_DATAPACK_RELOAD}
 import plugin.abi_v1.{CALL_KIND_EVENT, EVENT_CONFIGURATION_START, EVENT_PLAYER_LOGIN, EVENT_PRE_AUTH, EVENT_STATUS_PING, PROTOCOL_STATE_STATUS, SCOPE_NET}
 import plugin.host.{ConnSnapshot, MAX_EGG_HATCH, NetCall, NetSubject, Post, parse_login_profile, waits_for}
-import plugin.host.{BanAction, BanFrame, WorldChange, WorldRow}
+import plugin.host.{BanAction, BanFrame, ClockFrame, PersonalSky, WorldChange, WorldRow, show_player_time}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{SOUND_FLAG_INLINE, SOUND_FLAG_RANGE, SOUND_FLAG_SEED, SoundOptions, Vec3 as AbiVec3}
 import plugin.host.{CONTAINER_ANSWERS_MINOR, Fare, PacketFx, SOUND_REGISTERED, gateway_position}
@@ -42855,7 +42855,13 @@ impl Network {
                     let root = if let origin = c.mining_origin {
                         if mining_tick.wrapping_sub(origin.tick) <= 200 { origin.op } else { 0i64 }
                     } else { 0i64 }
-                    online.push(OnlinePlayer { info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, suffix: suffix, skin: skin, skin_full: full, ally_rules: c.ally_rules.copy(), removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, reconfiguring: c.registry_configuring, configurable: configurable(c, taped), departing: leaving == some(slot), newcomer: c.newcomer, entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
+                    var sky = PersonalSky()
+                    if let (_, _, mode, ticks) = c.own_time {
+                        sky.mode = mode
+                        sky.ticks = ticks
+                    }
+                    if let (_, _, weather) = c.own_weather { sky.weather = weather }
+                    online.push(OnlinePlayer { sky: some(sky), info: info, name: p.name.copy(), locale: c.information.language.copy(), prefix: prefix, suffix: suffix, skin: skin, skin_full: full, ally_rules: c.ally_rules.copy(), removed: c.player.removed, waiting_for_respawn: c.player.waiting_for_respawn, reconfiguring: c.registry_configuring, configurable: configurable(c, taped), departing: leaving == some(slot), newcomer: c.newcomer, entity: c.player.plugin_entity, yaw: c.player.y_rot, pitch: c.player.x_rot, selected_slot: u32.wrap(c.player.selected), mining_origin: root })
                     if joins or regional { online_slots.push(slot) }
                 }
             }
@@ -49099,25 +49105,36 @@ impl Network {
         return (Shared(clocks), Shared(weather))
     }
 
+    fn plugin_clocks(self, clocks: Clocks) -> Shared<ClockFrame> {
+        var readings = List<(ClockUpdate, bool)>()
+        readings.reserve(clocks.clocks.len())
+        for c in clocks.clocks {
+            readings.push((ClockUpdate { clock: c.id, total_ticks: c.total_ticks, partial_tick: c.partial_tick, rate: c.rate }, c.paused))
+        }
+        return Shared(ClockFrame { registries: self.world.registries.copy(), readings, advance: self.world.advance_time })
+    }
+
     // The state of each world as plugins read it, by its place among the dimensions.
     fn world_rows_now(self) -> List<WorldRow> {
         var rows = List<WorldRow>()
+        let shared = self.plugin_clocks(self.world.clocks)
         for d in 0..self.world.dims.len() {
             if self.world.dims[d].inactive {
                 rows.push(WorldRow())
             } else if let local = self.world.dims[d].clocks_override {
-                rows.push(self.world_row(d, local))
+                rows.push(self.world_row(d, local, self.plugin_clocks(local)))
             } else {
-                rows.push(self.world_row(d, self.world.clocks))
+                rows.push(self.world_row(d, self.world.clocks, shared.copy()))
             }
         }
         return rows
     }
 
-    fn world_row(self, d: usize, clocks: Clocks) -> WorldRow {
-        var row = WorldRow { void_rule: self.levels[d].void_rule, world: self.plugin_world_handle(d), type_id: u32.wrap(self.world.dims[d].type_id), difficulty: u32.wrap(self.difficulty_in(d).id()) }
+    fn world_row(self, d: usize, clocks: Clocks, frame: own Shared<ClockFrame>) -> WorldRow {
+        var row = WorldRow { void_rule: self.levels[d].void_rule, clocks: some(frame), own_clocks: self.world.dims[d].clocks_override != none, world: self.plugin_world_handle(d), type_id: u32.wrap(self.world.dims[d].type_id), difficulty: u32.wrap(self.difficulty_in(d).id()) }
         if let clock = self.world.dims[d].default_clock {
             if let i = clocks.index_of(clock) {
+                row.default_clock = some(clock)
                 row.time = clocks.clocks[i].total_ticks
                 row.set(WORLD_FLAG_HAS_CLOCK, true)
                 row.set(WORLD_FLAG_TIME_RUNNING, self.world.advance_time and not clocks.clocks[i].paused)
@@ -49194,7 +49211,7 @@ impl Network {
         if let why = cause {
             if self.hooks.has(EVENT_WORLD_STATE_CHANGE) {
                 for i in 0..rows.len().min(before.value.len()) {
-                    let (a, b) = (before.value[i], rows[i])
+                    let (a, b) = (before.value[i].copy(), rows[i].copy())
                     if b.world == 0 or a.world != b.world { continue }
                     self.note_field(b.world, WORLD_STATE_FIELD_TIME, why, a.time, b.time)
                     let weather = WORLD_FLAG_RAINING | WORLD_FLAG_THUNDERING
@@ -51376,6 +51393,7 @@ impl Network {
                 let next: (usize, u64, i32, i32)? = if mode == 0 { none } else { some((owner, epoch, mode, ticks)) }
                 if c.own_time != next {
                     c.own_time = next
+                    self.tick_callbacks = none
                     if next != none { self.own_skies = true }
                     self.tell_time(mut c)
                 }
@@ -51388,6 +51406,7 @@ impl Network {
                 let next: (usize, u64, i32)? = if weather < 0 { none } else { some((owner, epoch, weather)) }
                 if c.own_weather != next {
                     c.own_weather = next
+                    self.tick_callbacks = none
                     if next != none { self.own_skies = true }
                     self.tell_weather(mut c)
                 }
@@ -51670,12 +51689,14 @@ impl Network {
         if let (owner, epoch, _, _) = c.own_time {
             if self.plugin_epoch(owner) != some(epoch) {
                 c.own_time = none
+                self.tick_callbacks = none
                 self.tell_time(mut c)
             }
         }
         if let (owner, epoch, _) = c.own_weather {
             if self.plugin_epoch(owner) != some(epoch) {
                 c.own_weather = none
+                self.tick_callbacks = none
                 self.tell_weather(mut c)
             }
         }
@@ -158070,15 +158091,7 @@ impl Network {
         let (_, _, mode, ticks) = con.own_time else return clocks
         for i in 0..clocks.len() {
             if some(clocks[i].clock) != self.world.dims[d].default_clock { continue }
-            if mode == 1 {
-                clocks[i].total_ticks = i64(ticks)
-                clocks[i].partial_tick = 0.0f32
-                clocks[i].rate = 0.0f32
-            } else {
-                clocks[i].total_ticks = clocks[i].total_ticks.wrapping_add(i64(ticks))
-                // The moon's phases go round in 8 days.
-                if clocks[i].total_ticks < 0 { clocks[i].total_ticks = clocks[i].total_ticks % 192000 + 192000 }
-            }
+            show_player_time(mut clocks[i], mode, ticks)
         }
         return clocks
     }
@@ -192892,6 +192905,32 @@ fn plugin_spectator_visibility() {
             server.put_conn(slot, current)
         }
     }
+}
+
+// What one handler of an event set for a player's sky is what the next one reads, before the
+// server has applied it.
+@test
+fn plugin_sky_between_handlers() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile.offline("Steve"))
+    let raw = plugin_player(c)
+    server.put_conn(slot, c)
+    var joined = List<usize>()
+    let (original, _) = server.player_directory([slot], true, mut joined, true)
+    var bindings = Bindings.empty(none)
+    bindings.online = some(original.copy())
+    bindings.project_player(PlayerChange.OwnTime(raw, 1, 1, 18000))
+    bindings.project_player(PlayerChange.OwnWeather(raw, 1, 2))
+    let held = bindings.online!.value[0].sky!
+    assert(held.mode == 1 and held.ticks == 18000 and held.weather == 2)
+    bindings.project_player(PlayerChange.OwnTime(raw, 1, 0, 123))
+    let back = bindings.online!.value[0].sky!
+    assert(back.mode == 0 and back.ticks == 0 and back.weather == 2)
+    let before = original.value[0].sky!
+    assert(before.mode == 0 and before.ticks == 0 and before.weather == -1)
 }
 
 @test

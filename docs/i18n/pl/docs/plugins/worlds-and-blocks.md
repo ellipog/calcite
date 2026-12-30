@@ -243,6 +243,24 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 
 `WorldClock.live` i `Timeline.live` odczytują pliki wybranych paczek. Do gotowego JSON użyj `Timeline.read`. Klucze znaczników muszą być unikalne w obrębie zegara. Znaczniki muszą wypadać przed końcem okresu, a ostatnia klatka kluczowa ścieżki może wypadać dokładnie na jego końcu. Dla jednorazowych znaczników ustaw `period_ticks` na `none`. Do `occurs_at` i `resolve_to` przekaż liczbę ticków zegara sterującego osią czasu. Używaj `WorldState.time` tylko dla domyślnego zegara świata. Gdy zegar wskazuje powtarzający się znacznik, `resolve_to` zwraca czas o cały okres późniejszy.
 
+Po wczytaniu paczki przekaż drugą wartość JSON z `market_day()` jako `file`. `Timeline.sample` odczytuje `market:bell` w tym świecie, nawet jeśli domyślny jest inny zegar. W tiku 100 przykład zwraca 1300, czyli bezwzględny numer tiku kolejnego otwarcia. Pauzy i zmiany tempa wpływają na to, ile czasu zostało do otwarcia.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.clocks.{Timeline}
+import std.json.{Json}
+
+pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiError {
+    let day = try Timeline.read(file)
+    let bell = try day.sample(ctx, world)
+    return try day.resolve_to("market:open", bell.ticks)
+}
+```
+
+W `RegionCtx`, `ServerCtx`, `GlobalCtx` lub `LiveCtx` wywołanie `default_clock(ctx, world)` (ABI `world_clock`) zwraca `none`, jeśli świat nie ma domyślnego zegara. `WorldClock.state` i `Timeline.sample` zgłaszają błąd `not_found`, gdy brakuje zegara o podanej nazwie. `ClockState` zawiera nazwę `name`, liczbę pełnych tików `ticks` i ułamek tiku `fraction`. `is_default` wskazuje zegar domyślny, a `own_clocks` informuje, czy świat ma własny zestaw zegarów. `rate` to ustawione tempo. `shown_rate()` zwraca zero, gdy `paused` ma wartość prawda lub `advance_time` ma wartość fałsz.
+
+Użyj `PlayerSky.read(ctx, player)` (ABI `player_sky`) w `RegionCtx` dla gracza w tym regionie albo w `ServerCtx` lub `LiveCtx`. Wynik uwzględnia zatwierdzone ustawienia gracza i zmiany już dodane do kolejki przez to wywołanie zwrotne. Pola `mode` i `ticks` pozwalają ustalić stałą godzinę lub przesunąć czas tylko na zegarze domyślnym. `clock` zawiera wartości, które wysłałby serwer, albo `none`, gdy nie ma domyślnego zegara. O sposobie wyświetlania decyduje klient. `weather` określa pogodę gracza (`-1` oznacza pogodę świata), a `has_weather` wskazuje, czy świat obsługuje pogodę.
+
 ## Sprawdzanie miejsca docelowego przed teleportacją {#looking-at-a-place-before-a-teleport}
 
 Funkcja `block_get` widzi tylko region wywołania. Poniższe funkcje pozwalają z regionu lub z instancji globalnej sprawdzić teren w dowolnym wczytanym świecie. Dzięki temu wtyczka może znaleźć bezpieczne miejsce przed teleportacją gracza.

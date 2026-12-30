@@ -1617,3 +1617,21 @@ int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_
 | `options` | [`layout:SoundOptions`](types.md#soundoptions) | サウンドの種類、エンコード、可聴距離を指定するオプション。未使用のフィールドは 0 にします。 |
 
 成功時は 0 を返します。
+
+## player_sky
+
+プレイヤー個別の時刻と天候の設定を、この呼び出しで予約した変更も含めて読み取ります。個別の時刻は既定の時計にのみ適用されます。別のリージョンのプレイヤーでは `out_of_region` を返します。今後のバージョンで `mode` と `weather` の値が増えることがあります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
+
+結果: `bytes`. `player_set_time` の `mode` と `ticks`、`player_set_weather` の `weather`（整数）、`has_weather`（byte）を含む NBT コンパウンド。既定の時計がある場合、`clock` にはサーバーが送信する際の `name`、`ticks`、`fraction`、`rate` が入ります。
