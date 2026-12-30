@@ -531,7 +531,7 @@ Czynność to słowo i złożony tag NBT z potrzebnymi danymi, których klucze m
 
 Czynność następuje od razu, więc to, co wywołanie odczyta później, już ją uwzględnia, a przed nią wykonywane jest to, co wywołanie zleciło dla bytów wcześniej. Pozostaje, jeśli wywołanie później się nie powiedzie, a wtyczki nie otrzymują jej zdarzeń. Wyjątkiem jest to, co utworzyła: dla tego po zakończeniu wywołania następuje `"entity_coming"`. Jeśli inna wtyczka obsługuje `"entity_damage"`, `hurt` też na to czeka, aby mogła je zatrzymać. Tak samo czeka `break_block`, jeśli inna wtyczka obsługuje `"block_break"`. Z `after` w złożonym tagu czynność następuje po zakończeniu wywołania, a wtyczki otrzymują zdarzenia.
 
-W funkcji obsługi zdarzenia serwer jest w trakcie kroku, więc czynność następuje na jego końcu, a odpowiedź to `{later:1b}`. Inaczej jest w `"server_started"`, `"server_stopping"`, `"restart_handoff"` i `"player_join"`: tam czynności następują od razu. Czynności wtyczki natywnej zawsze czekają na koniec jej wywołania.
+W funkcji obsługi zdarzenia serwer jest w trakcie kroku, więc czynność następuje na jego końcu, a odpowiedź to `{later:1b}`. Inaczej jest w `"server_started"`, `"server_stopping"`, `"restart_handoff"` i `"player_join"`: tam czynności następują od razu. Tak samo `break_block` w `"block_break"`, które można jeszcze anulować, gdy żadna inna wtyczka nie nasłuchuje niszczenia: ten blok znika pierwszy. Czynności wtyczki natywnej zawsze czekają na koniec jej wywołania.
 
 Te dotyczą każdego bytu:
 

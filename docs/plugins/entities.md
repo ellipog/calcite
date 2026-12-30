@@ -531,7 +531,7 @@ An act is a word and an NBT compound of what it needs, whose keys can be left ou
 
 An act is done at once, so what the call reads next has it, after what the call staged for entities before it. It stays done if the call fails later, and plugins don't get events of it, except that what it spawned fires `"entity_coming"` once the call has ended. Where another plugin handles `"entity_damage"`, `hurt` waits for that too, so they can stop it. So does `break_block` where another plugin handles `"block_break"`. With `after` in the compound it's done when the call has ended, and plugins do.
 
-In an event's handler the server is in the middle of a step, so there an act is done as the step ends, and the answer is `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` and `"player_join"` are different: acts are done at once there. A native plugin's acts always wait for its call to end.
+In an event's handler the server is in the middle of a step, so there an act is done as the step ends, and the answer is `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` and `"player_join"` are different: acts are done at once there. So is `break_block` in a `"block_break"` that can still be cancelled, where no other plugin listens to breaks: that block goes first. A native plugin's acts always wait for its call to end.
 
 These are for any entity:
 

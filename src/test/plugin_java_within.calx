@@ -1,0 +1,220 @@
+/// A converted plugin that has a player break a block while the server asks about another one the player breaks (CAL-2839). As on Paper 26.4.1
+/// (round 164) the inner one goes through whole in there: its break, the tool's wear, its drops and what falls, and then the outer one goes on.
+/// Each drops what its own events were told of, once, whether the outer one is cancelled, gone by then or the very block the plugin breaks.
+module test.plugin_java_within
+
+import protocol.play.{ON_GROUND, ServerboundMovePlayerRot, ServerboundPlayerAction}
+import protocol.state.{State}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, packet}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.digging.{START_DESTROY_BLOCK}
+import world.pos.{BlockPos}
+
+const WITHIN: str = #"
+field String way
+enable
+  way = "looks"
+command does
+  way = Arrays.asList(args).get(0) as String
+on BlockBreakEvent
+  log "breaks", e.getBlock().getX(), e.getExpToDrop()
+  if e.getBlock().getLocation().getX() < 3.0
+    Block other = e.getBlock().getWorld().getBlockAt(6, -60, 0)
+    if way.equals("fells")
+      log "inner", e.getPlayer().breakBlock(other), other.getType()
+    end
+    if way.equals("stays")
+      log "inner", e.getPlayer().breakBlock(other), other.getType()
+      e.setCancelled(true)
+    end
+    if way.equals("itself")
+      way = "looks"
+      log "inner", e.getPlayer().breakBlock(e.getBlock()), e.getBlock().getType()
+    end
+    if way.equals("takes")
+      e.getBlock().setType(Material.AIR)
+    end
+  end
+on BlockBreakEvent MONITOR
+  log "broke", e.getBlock().getX(), e.isCancelled()
+on BlockDropItemEvent
+  log "drops", e.getBlock().getX()
+  for Item item : e.getItems()
+    log "has", item.getItemStack().getAmount()
+  end
+on ItemSpawnEvent
+  log "falls", e.getEntity().getItemStack().getAmount()
+on PlayerItemDamageEvent
+  log "wears", e.getDamage()
+"#
+
+const BESIDE: str = #"
+on BlockBreakEvent MONITOR
+  log "sees", e.getBlock().getX()
+"#
+
+struct Scene {
+    s: Server
+    ann: usize = 0
+}
+
+impl Scene {
+    fn comes(mut self) {
+        self.s.rig.console("gamerule minecraft:spawn_mobs false")
+        self.ann = self.s.join("Ann")
+        self.s.rig.accept_pending(self.ann)
+        // Too far away to pick up what falls in these few ticks.
+        for l in ["gamemode survival Ann", "attribute Ann minecraft:block_break_speed base set 1024", "attribute Ann minecraft:block_interaction_range base set 6", "tp Ann -1.5 -60 0.5 -90 25"] { self.s.rig.console(l) }
+        self.s.rig.tick_n(3)
+        self.s.rig.accept_pending(self.ann)
+        self.s.rig.send(self.ann, packet(ServerboundMovePlayerRot { y_rot: -90.0f32, x_rot: 25.0f32, flags: ON_GROUND }, State.Play))
+        self.s.rig.tick_n(2)
+    }
+
+    // Puts an ore near her and `beyond` further off, and has her break the first by hand or runs `line`. Gives what the plugins logged.
+    fn after(mut self, line: str, beyond: str) -> List<String> {
+        for l in ["kill @e[type=minecraft:item]", "kill @e[type=minecraft:experience_orb]", "item replace entity Ann weapon.mainhand with iron_pickaxe", "setblock 2 -60 0 redstone_ore"] { self.s.rig.console(l) }
+        self.s.rig.console("setblock 6 -60 0 {beyond}")
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        self.s.log.clear()
+        if line == "hand" {
+            self.s.rig.send(self.ann, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 2, y: -60, z: 0 }, direction: 4u8, sequence: 1 }, State.Play))
+        } else { self.s.rig.console(line) }
+        self.s.rig.tick_n(2)
+        self.s.listen()
+        return self.s.log.filter(|l| l.starts_with("[within] ") or l.starts_with("[beside] ")).map(|l| l[9..].copy())
+    }
+
+    // How many entities `picked` finds.
+    fn count(mut self, picked: String) -> i32 {
+        let said = answer_fast(mut self.s.rig, "execute if entity @e[{picked}]")
+        let at = said.find("Count: ") else return 0
+        return i32.parse(said[at + 7..].trim().trim_suffix("]")) ?? -1
+    }
+
+    // How much of `item` lies there, and how much experience.
+    fn lies(mut self, item: str) -> (i32, i32) {
+        var things = 0
+        for n in 1..12 { things += n * self.count("type=minecraft:item,nbt=\{Item:\{id:\"minecraft:{item}\",count:{n}\}\}") }
+        // `getExperienceValue`'s orbs of up to 10, each a pile of some.
+        var experience = 0
+        for value in [7, 3, 1] { for n in 1..6 { experience += value * n * self.count("type=minecraft:experience_orb,nbt=\{Value:{value}s,Count:{n}\}") } }
+        return (things, experience)
+    }
+
+    // What stands there and how worn the tool is.
+    fn is_so(mut self, what: str, near: str, far: str, worn: i32) {
+        for (x, block) in [(2, near), (6, far)] {
+            let there = answer_fast(mut self.s.rig, "execute if block {x} -60 0 minecraft:{block}")
+            self.s.want(there.contains("passed"), "{what}: at {x} there's no {block}: {there}")
+        }
+        let tool = answer_fast(mut self.s.rig, "execute if items entity Ann weapon.mainhand minecraft:iron_pickaxe[damage={worn}]")
+        self.s.want(tool.contains("passed"), "{what}: the tool isn't {worn} worn: {tool}")
+    }
+}
+
+// The number at the end of each of `lines` that starts with `word`, in their order.
+fn numbers(lines: List<String>, word: str) -> List<i32> {
+    return lines.filter(|l| l.starts_with(word)).map(|l| i32.parse(l[(l.find_last(" ") ?? 0) + 1..]) ?? -1)
+}
+
+// `lines` with an N for how much there was of what an ore drops and gives.
+fn shape(lines: List<String>) -> List<String> {
+    return lines.map(|l| if l.starts_with("breaks ") or l.starts_with("has ") or l.starts_with("falls ") { "{l[..l.find_last(" ") ?? 0]} N" } else { l.copy() })
+}
+
+fn sum(all: List<i32>) -> i32 {
+    var n = 0
+    for one in all { n += one }
+    return n
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    var jars: List<String> = []
+    for (name, lines) in [("Within", WITHIN), ("Beside", BESIDE)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar.copy(), plugin_jar(name, lines))!
+        jars.push(jar)
+    }
+    let made = convert(calx.copy(), [jars[0].copy()], join(plugins.copy(), "within.calcite"))
+    assert(not made.contains("aren't there") and not made.contains("never tells it"), made)
+    var t = Scene { s: Server.start(dir.copy()) }
+    t.comes()
+
+    // The inner one is over before the plugin's call goes on, and before the last of those who listen hear of the outer one.
+    t.s.rig.console("does fells")
+    let within: List<String> = ["breaks 2 N", "breaks 6 N", "broke 6 false", "wears 1", "drops 6", "has N", "falls N", "inner true AIR", "broke 2 false"]
+    // The tool wears for her own block after its drops are told of, where Paper has that before them (`DIFFERENCES.md`).
+    var whole = within.copy()
+    whole.extend(["drops 2", "has N", "wears 1", "falls N"])
+    var alike = 0
+    for i in 0..8 {
+        let told = t.after("hand", "redstone_ore")
+        t.s.want(shape(told) == whole, "one within another, {i}: {told}")
+        let (gives, has, falls) = (numbers(told, "breaks "), numbers(told, "has "), numbers(told, "falls "))
+        t.s.want(has == falls and gives.all(|n| n >= 1 and n <= 5), "what's told is what falls, {i}: {told}")
+        let (things, experience) = t.lies("redstone")
+        t.s.want(things == sum(has) and experience == sum(gives), "once each, {i}: {things} things and {experience} experience lie there: {told}")
+        t.is_so("one within another", "air", "air", 2)
+        if gives.len() == 2 and gives[0] == gives[1] and has[0] == has[1] { alike += 1 }
+    }
+    // Two rolls, not one that's used twice.
+    t.s.want(alike < 8, "the inner one gave just what the outer one did all 8 times")
+
+    // The outer one is cancelled after that.
+    t.s.rig.console("does stays")
+    let kept = t.after("hand", "redstone_ore")
+    var stays: List<String> = within[..8].copy()
+    stays.push("broke 2 true")
+    t.s.want(shape(kept) == stays, "the outer one is cancelled: {kept}")
+    let (kept_things, kept_experience) = t.lies("redstone")
+    t.s.want(kept_things == sum(numbers(kept, "has ")) and kept_experience == numbers(kept, "breaks 6 ")[0], "the inner one alone falls: {kept_things} and {kept_experience}: {kept}")
+    t.is_so("the outer one is cancelled", "redstone_ore", "air", 1)
+
+    // It's the same block, which breaks once.
+    t.s.rig.console("does itself")
+    let same = t.after("hand", "stone")
+    t.s.want(shape(same) == ["breaks 2 N", "breaks 2 N", "broke 2 false", "wears 1", "drops 2", "has N", "falls N", "inner true AIR", "broke 2 false"], "the block itself: {same}")
+    let (same_things, same_experience) = t.lies("redstone")
+    t.s.want(same_things == sum(numbers(same, "has ")) and same_experience == numbers(same, "breaks ")[1], "it falls once: {same_things} and {same_experience}: {same}")
+    t.is_so("the block itself", "air", "stone", 1)
+
+    // It takes the block away, which then doesn't break, and nobody hears of drops.
+    t.s.rig.console("does takes")
+    let taken = t.after("hand", "stone")
+    t.s.want(shape(taken) == ["breaks 2 N", "broke 2 false"], "one that's taken away: {taken}")
+    let none_left = t.lies("redstone")
+    t.s.want(none_left == (0, 0), "nothing falls of it: {none_left}")
+    t.is_so("one that's taken away", "air", "stone", 0)
+
+    t.s.stop()
+    t.s.all_well()
+
+    // Where another file listens to breaks, the inner one waits till the call is over, and all of it comes once too.
+    _ = convert(calx, [jars[1].copy()], join(plugins, "beside.calcite"))
+    var u = Scene { s: Server.start(dir.copy(), plugins: 2) }
+    u.comes()
+    u.s.rig.console("does fells")
+    let beside = u.after("hand", "redstone_ore")
+    u.s.want(beside.contains(String("inner true REDSTONE_ORE")) and beside.contains(String("sees 2")) and beside.contains(String("sees 6")), "beside another: {beside}")
+    let (things, _) = u.lies("redstone")
+    u.s.want(numbers(beside, "has ").len() == 2 and things == sum(numbers(beside, "has ")), "beside another, once each: {things}: {beside}")
+    u.is_so("beside another", "air", "air", 2)
+    u.s.stop()
+    u.s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

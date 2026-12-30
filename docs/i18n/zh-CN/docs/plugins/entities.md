@@ -531,7 +531,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 操作会立即执行，排在本次调用先前为实体排队的更改之后，因此调用接下来读到的内容已包含结果。即使调用随后失败，操作也不会撤销，插件也不会收到相关事件，只有它生成的实体会在调用结束后触发 `"entity_coming"`。如果有其他插件处理 `"entity_damage"`，`hurt` 也会等到那时才执行，以便该插件阻止它。如果有其他插件处理 `"block_break"`，`break_block` 也是如此。复合标签中带有 `after` 时，操作会在调用结束后执行，插件会收到事件。
 
-在事件的处理函数中，服务器正处于一个步骤中间，因此操作会在该步骤结束时执行，返回 `{later:1b}`。`"server_started"`、`"server_stopping"`、`"restart_handoff"` 和 `"player_join"` 是例外：操作在那里会立即执行。原生插件的操作总是等到调用结束后才执行。
+在事件的处理函数中，服务器正处于一个步骤中间，因此操作会在该步骤结束时执行，返回 `{later:1b}`。`"server_started"`、`"server_stopping"`、`"restart_handoff"` 和 `"player_join"` 是例外：操作在那里会立即执行。在仍可取消的 `"block_break"` 中，如果没有其他插件监听方块破坏，`break_block` 也会立即执行：那个方块先被破坏。原生插件的操作总是等到调用结束后才执行。
 
 以下操作适用于任何实体：
 

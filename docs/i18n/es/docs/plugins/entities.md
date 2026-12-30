@@ -531,7 +531,7 @@ Una acción es una palabra y un compuesto NBT con lo que necesita, cuyas claves 
 
 Una acción se hace en el momento, después de lo que la llamada ya había puesto en cola para entidades, así que lo siguiente que lea la llamada incluye el resultado. Se queda hecha aunque la llamada falle después, y los plugins no reciben eventos de ella, salvo que lo que generó dispara `"entity_coming"` cuando la llamada ha terminado. Si otro plugin maneja `"entity_damage"`, `hurt` también espera a ese momento, para que pueda impedirlo. Lo mismo hace `break_block` si otro plugin maneja `"block_break"`. Con `after` en el compuesto se hace cuando la llamada ha terminado, y entonces los plugins sí los reciben.
 
-En el manejador de un evento, el servidor está en mitad de un paso, así que ahí una acción se hace al terminar el paso y la respuesta es `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` y `"player_join"` son distintos: ahí las acciones se hacen en el momento. Las acciones de un plugin nativo siempre esperan a que termine su llamada.
+En el manejador de un evento, el servidor está en mitad de un paso, así que ahí una acción se hace al terminar el paso y la respuesta es `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` y `"player_join"` son distintos: ahí las acciones se hacen en el momento. También `break_block` en un `"block_break"` que aún se puede cancelar, si ningún otro plugin escucha las roturas: ese bloque se rompe primero. Las acciones de un plugin nativo siempre esperan a que termine su llamada.
 
 Estas son para cualquier entidad:
 

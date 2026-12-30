@@ -2448,6 +2448,16 @@ struct BreakRewards {
     xp: i32 = 0
 }
 
+// The randoms of a break whose plugins may have a player break another block at once, within its event (CAL-2839): first as its trial left them,
+// where those within go on from, so none repeats what it drew. Once one `has_begun` they're as the trial found them, and the break itself goes
+// from there, so what drops is what its event was told of.
+struct BreaksWithin {
+    dim: usize
+    random: TapedRandom? = none
+    sequences: Sequences? = none
+    has_begun: bool = false
+}
+
 struct BreakEdits {
     items: List<Tag>? = none
     xp: i32? = none
@@ -2466,6 +2476,9 @@ struct Projected {
     refused: bool = false
     // What stopped its dry run, so the break can't be cancelled.
     stop: DryStop? = none
+    // The level's random and the server's random sequences as it left them.
+    random: TapedRandom? = none
+    sequences: Sequences? = none
 }
 
 // How many ticks go by before what isn't done while the world is saved past the rescue journal is asked
@@ -16741,6 +16754,8 @@ pub struct Network {
     held_breaks: List<HeldBreak> = List<HeldBreak>()
     // Whether a player's break of a block is half done.
     is_breaking: bool = false
+    // Set while the event of a break runs that lets its plugins have a player break others in it.
+    within: BreaksWithin? = none
     // The plugin that had a player break the block that breaks now, whose listeners have heard of that in its call and hear of the drops only now.
     break_owner: String? = none
     // And what those listeners made of the break, the fields of `block_break` they changed.
@@ -62332,6 +62347,7 @@ impl Network {
             "break_block" => {
                 let (x, y, z) = block_field(m, "pos")
                 var is_cancelled = false
+                if self.answers_now { self.begin_within() }
                 if int_or(m, "told", 0) != 0 { self.unheard_by(EVENT_BLOCK_BREAK, plugin) }
                 // With `holds` the plugin's own listeners hear of what drops before it falls, where it can be told so in its call.
                 let d = con.player.dim
@@ -63027,7 +63043,7 @@ impl Network {
     // `stays`, or the mode they're in, `barred`. Where `tries` and nothing does, a trial says how much experience it gives, `xp`, if it can give any
     // and no step of the server's is half done.
     fn break_look(mut self, slot: usize, at: (i32, i32, i32), tries: bool) -> LiveAnswer {
-        let is_ready = tries and not self.is_breaking and not self.loading_for_plugin and self.dry == none and self.pass_allowed() and not self.connections.any(|c| if let bx = c { bx.value == none } else { false })
+        let is_ready = tries and (not self.is_breaking or self.lets_break_within()) and not self.loading_for_plugin and self.dry == none and self.pass_allowed() and not self.connections.any(|c| if let bx = c { bx.value == none } else { false })
         let con = self.take_conn(slot) else return LiveAnswer.Refused(STATUS_STALE_HANDLE, "gone")
         let (x, y, z) = at
         let d = con.player.dim
@@ -63042,6 +63058,7 @@ impl Network {
                 if self.stays_for(con, f, state) { out.insert(String("stays"), Tag.Byte(1)) }
                 if self.restricted(con, f, state, x, y, z) { out.insert(String("barred"), Tag.Byte(1)) }
                 if is_ready and out.is_empty() and f.exp_flags(f.block(state)) & (EXP_XP_RANGE | EXP_XP_SPECIAL) != 0 {
+                    self.begin_within()
                     if let xp = self.tried_experience(con, d, shared, BlockPos { x: x, y: y, z: z }, state) { out.insert(String("xp"), Tag.Int(xp)) }
                 }
             }
@@ -63954,6 +63971,7 @@ impl Network {
             let is_heard = self.hooks.has(EVENT_EXPLOSION) or self.hooks.has(EVENT_EXPLOSION_BLOCKS) or self.hooks.has(EVENT_ENTITY_DAMAGE)
             return LiveAnswer.Done(Tag.Byte(if is_heard { 1 } else { 0 }))
         }
+        if what == "get_within" { return LiveAnswer.Done(Tag.Byte(if self.lets_break_within() { 1 } else { 0 })) }
         if what == "get_ready" {
             // Whether what a call did to players can be done in the middle of it: not where a plugin
             // would hear of it, and not outside the tick and commands, where it needs a frame of its own.
@@ -145880,7 +145898,11 @@ impl Network {
                 out.stop = some(DryStop.ChunkLoad)
             }
             out.refused = dry.refused and out.stop == none
-            if complete and out.stop == none and not in_roll { out.rewards = break_rewards(view, 0, self.items) }
+            if complete and out.stop == none and not in_roll {
+                out.rewards = break_rewards(view, 0, self.items)
+                if view.has_random() and not view.taping() { out.random = some(view.lend_random()) }
+                out.sequences = view.sequences.take()
+            }
             break
         }
         if in_roll { self.finish_roll_maps(d, false) }
@@ -145922,6 +145944,37 @@ impl Network {
         // where they weren't held go with it, so nothing later takes its answers for the level's.
         self.end_mined(con.player.dim, out.staged, false)
         return out.refused
+    }
+
+    // Has the randoms in `w` and those the world draws from change places.
+    fn turn_randoms(mut self, w: mut BreaksWithin) {
+        let random = w.random.take() else return
+        let previous = self.sequences_at
+        self.sequences_to(w.dim)
+        w.random = some(self.levels[w.dim].lend_random())
+        self.levels[w.dim].give_back_random(random)
+        let ours = self.levels[w.dim].sequences.take()
+        self.levels[w.dim].sequences = w.sequences.take()
+        w.sequences = ours
+        self.restore_sequences(previous)
+    }
+
+    // A break within the event of another one begins, or a trial of it.
+    fn begin_within(mut self) {
+        var w = self.within.take() else return
+        if not w.has_begun {
+            w.has_begun = true
+            self.turn_randoms(mut w)
+        }
+        self.within = some(w)
+    }
+
+    // Whether a plugin that hears of a break may have a player break another block at once: where the event is that of a break nothing of which is
+    // done yet, and nothing plugins did before waits for it to end.
+    fn lets_break_within(self) -> bool {
+        if self.within == none { return false }
+        let d = self.driver.value else return false
+        return d.host.block_writes.is_empty() and d.host.menu_ops.is_empty() and d.host.entity_orders.is_empty()
     }
 
     // Ends a mining transaction's searches: kept where its break goes ahead, their claims
@@ -146046,8 +146099,10 @@ impl Network {
         var late = false
         var checked = false
         var replaced = false
+        // What broke within its event, where anything did.
+        var others: BreaksWithin? = none
         if listens or checks {
-            let Projected { rewards: projected, searches: searches, staged: staged, refused: refused, .. } = self.dry_run(con, x, z, DryTask.Break(target.copy(), shared.copy()))
+            let Projected { rewards: projected, searches: searches, staged: staged, refused: refused, random: random, sequences: sequences, .. } = self.dry_run(con, x, z, DryTask.Break(target.copy(), shared.copy()))
             if refused {
                 self.end_mined(d, staged, false)
                 return false
@@ -146055,7 +146110,16 @@ impl Network {
             if let rewards = projected {
                 if listens {
                     dispatched = true
+                    // A search for a map holds on to what others would make their own.
+                    if random != none and not staged and searches.is_empty() and attempt.origin == 0 { self.within = some(BreaksWithin { dim: d, random: random, sequences: sequences }) }
                     let result = self.ask_break(mut con, x, y, z, state, rewards, true, [])
+                    others = self.within.take()
+                    if if let w = others { w.has_begun } else { false } {
+                        // What they dropped falls before anything of this one does, and also where it's cancelled.
+                        self.refresh_entity_place(d)
+                        self.make_drops_for(mut con)
+                        self.send_level_events_with(d, mut con)
+                    } else { others = none }
                     if result.cancelled {
                         cancelled = true
                         self.end_mined(d, staged, false)
@@ -146083,7 +146147,11 @@ impl Network {
             }
         }
         let reward_op = if observe { attempt.op } else { 0i64 }
+        // It drops what its trial rolled, whatever was broken since, and the world goes on from where those left it.
+        if replaced { others = none }
+        if let w = mut others { self.turn_randoms(mut w) }
         let mined = self.break_body(mut con, target, shared, false, edits, late, checked, mut dispatched, mut attempt.harvested, reward_op, attempt.op)
+        if let w = mut others { self.turn_randoms(mut w) }
         self.levels[d].done_mined()
         if self.mining_clock != 0 and self.dry == none and mined and attempt.harvested and con.player.dim == d {
             self.observe_dig(mut con, VIEW_MINED, x, y, z, attempt.op, origin: attempt.origin)

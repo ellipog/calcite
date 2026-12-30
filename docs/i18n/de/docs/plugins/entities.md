@@ -531,7 +531,7 @@ Eine Aktion besteht aus einem Wort und einem NBT-Compound mit dem, was sie brauc
 
 Eine Aktion geschieht sofort. Was der Aufruf als Nächstes liest, enthält sie also, und zuvor geschieht, was der Aufruf für Entitäten vorgemerkt hat. Sie bleibt bestehen, wenn der Aufruf später fehlschlägt, und Plugins erhalten keine Ereignisse davon. Nur für das, was sie gespawnt hat, wird nach dem Aufruf `"entity_coming"` ausgelöst. Behandelt ein anderes Plugin `"entity_damage"`, wartet auch `hurt` darauf, damit es den Schaden verhindern kann. Ebenso wartet `break_block`, wenn ein anderes Plugin `"block_break"` behandelt. Mit `after` im Compound geschieht die Aktion nach dem Aufruf, und Plugins erhalten die Ereignisse.
 
-Im Handler eines Ereignisses ist der Server mitten in einem Schritt. Dort geschieht eine Aktion am Ende des Schritts, und die Antwort ist `{later:1b}`. Anders ist es bei `"server_started"`, `"server_stopping"`, `"restart_handoff"` und `"player_join"`: Dort geschehen Aktionen sofort. Die Aktionen eines nativen Plugins warten immer auf das Ende seines Aufrufs.
+Im Handler eines Ereignisses ist der Server mitten in einem Schritt. Dort geschieht eine Aktion am Ende des Schritts, und die Antwort ist `{later:1b}`. Anders ist es bei `"server_started"`, `"server_stopping"`, `"restart_handoff"` und `"player_join"`: Dort geschehen Aktionen sofort. Das gilt auch für `break_block` in einem `"block_break"`, das noch abgebrochen werden kann, wenn kein anderes Plugin auf Abbauen hört: Dieser Block geht zuerst. Die Aktionen eines nativen Plugins warten immer auf das Ende seines Aufrufs.
 
 Diese gelten für jede Entität:
 

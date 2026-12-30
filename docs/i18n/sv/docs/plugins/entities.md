@@ -531,7 +531,7 @@ En handling är ett ord och ett NBT-compound med det den behöver, vars nycklar 
 
 En handling görs direkt, efter det som anropet redan har köat för entiteter, så att det anropet läser härnäst har med resultatet. Den står kvar om anropet misslyckas senare, och plugins får inga händelser om den, förutom att det den skapade utlöser `"entity_coming"` när anropet är slut. Hanterar en annan plugin `"entity_damage"` väntar även `hurt` till dess, så att den kan stoppa det. Detsamma gör `break_block` om en annan plugin hanterar `"block_break"`. Med `after` i compoundet görs den när anropet är slut, och då får plugins händelser.
 
-I en händelses hanterare är servern mitt i ett steg, så där görs en handling när steget är slut och svaret är `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` och `"player_join"` är undantag: där görs handlingar direkt. En native-plugins handlingar väntar alltid tills dess anrop är slut.
+I en händelses hanterare är servern mitt i ett steg, så där görs en handling när steget är slut och svaret är `{later:1b}`. `"server_started"`, `"server_stopping"`, `"restart_handoff"` och `"player_join"` är undantag: där görs handlingar direkt. Det gäller även `break_block` i en `"block_break"` som fortfarande kan avbrytas, när inget annat plugin lyssnar på att block förstörs: det blocket går först. En native-plugins handlingar väntar alltid tills dess anrop är slut.
 
 De här är för alla entiteter:
 
