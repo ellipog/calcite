@@ -223,10 +223,26 @@ pub fn market_day() -> (Json, Json) ! AbiError {
 | Llamada | Hace | Falla con |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | Pide al servidor que cargue el chunk con el bloque `x`, `z`, cuando la llamada termine con éxito. No se mueve a nadie. Pedir otra vez el mismo chunk no cuesta nada. Requiere `world_write`. | `budget_exceeded` cuando los plugins ya retienen entre todos `plugin-terrain-tickets` chunks (16 por defecto). `wrong_phase` durante la carga o en una llamada de servicio. |
+| `terrain_request_batch(world, chunks)` | Pide de 1 a 16 chunks, incluidos los repetidos. El servidor acepta el lote entero o lo rechaza. La carga puede generar terreno. | `bad_argument` si la cantidad o alguna coordenada no es válida. `budget_exceeded` si los nuevos tickets o el lote superan el límite. |
 | `terrain_top_y(world, x, z, heightmap)` | La Y por encima del bloque más alto de la columna. | `pending` hasta que el chunk está cargado del todo. `bad_argument` para los dos mapas de altura que solo tiene un chunk mientras se genera. |
 | `terrain_block_get(world, pos)` | El estado de bloque que hay allí. | `pending` hasta que el chunk está cargado del todo. `bad_argument` por encima o por debajo del mundo. |
 
 Pide en un tick y lee en uno posterior. Nunca esperes dentro de una llamada. El servidor suelta un chunk `plugin-terrain-ready-ticks` ticks después de cargarlo (100 por defecto). Ambos ajustes están en `calcite.properties`. X y Z van de -30.000.000 a 30.000.000, sin incluir 30.000.000.
+
+A partir de la API 1.124, declara `world_write` y `events` y suscríbete primero a [`"terrain_result"`](events.md#world). Haz la petición durante un tick en una llamada de región, global o de servidor. Usa **coordenadas de chunk** entre `-1875000` y `1874999`, ambos incluidos, en los dos ejes. En `calcite.terrain`, `request` recibe una lista de pares de coordenadas de tipo `TerrainChunk`. `request_area` incluye ambas esquinas y recorre cada fila en orden creciente de X antes de avanzar en Z. Así pides los nueve chunks alrededor del origen.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+Guarda el número positivo de la petición. Los tickets comparten el límite con `terrain_request`. Para un ticket nuevo, el servidor comprueba el terreno hasta 100 veces. Con el mundo en pausa, varias comprobaciones pueden tener el mismo número de tick. Si vuelves a pedir el mismo chunk, solo queda el tiempo restante del ticket. Puede haber hasta 8 lotes pendientes de entrega por plugin y 256 en todo el servidor. Si el mundo aún se está abriendo, la llamada devuelve `pending`. Si no se pudo abrir, devuelve `io_error`.
+
+Sin la suscripción, durante la carga o el apagado y en llamadas en vivo, de proveedor, de servicio o de sugerencias, recibes `wrong_phase`. Si el comando indica que falló, se descarta el lote aunque la petición ya haya devuelto un número.
 
 ## Bloques {#blocks}
 

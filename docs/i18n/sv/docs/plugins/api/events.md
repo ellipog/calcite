@@ -1745,3 +1745,17 @@ Innan en snurrande spelare träffar en annan spelare, en varelse eller ett rustn
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `entity` | [`handle:entity`](README.md#handles) | nej | Entiteten, som också kan vara en spelare. |
+
+## terrain_result
+
+Skickar resultaten till den plugininstans som begärde dem. Varje rad beskriver en tidigare kontroll. Kontrollera chunken igen innan du använder den.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 110 | 1.124 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `request` | `i64` | nej | Det positiva nummer som `terrain_request_batch` returnerar. |
+| `world` | [`handle:world`](README.md#handles) | nej | Den begärda världen. Handtaget kan ha blivit ogiltigt. |
+| `chunks` | `nbt` | nej | I begärans ordning, inklusive dubbletter. Varje sammansatt tagg innehåller chunkkoordinaterna `x` och `z`, serverns `tick` och en `status` som är `ready`, `expired` eller `closed`. |

@@ -758,3 +758,44 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | O Z do chunk. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## terrain_request_batch
+
+Solicita tickets de carregamento temporários para todos os chunks ou nenhum. O carregamento pode gerar terreno. Inscreva-se primeiro em `terrain_result`. O limite de tickets é compartilhado com `terrain_request`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo de destino. |
+| `chunks` | `bytes` | De um a dezesseis pares de coordenadas de chunk. Cada par contém X e depois Z como `i32` em ordem little-endian de -1875000 a 1874999, inclusive. |
+
+Resultado: `i64`. O número positivo que `terrain_request_batch` retorna.
+
+## region_owns_chunks
+
+Verifica se a chamada atual controla um retângulo de chunks, incluindo os dois cantos. Os limites devem estar ordenados, caber em coordenadas de bloco de 32 bits com sinal e abranger no máximo 1.024 chunks. Não carrega nem reserva chunks.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `min_x` | `i32` | Menor X de chunk. |
+| `min_z` | `i32` | Menor Z de chunk. |
+| `max_x` | `i32` | Maior X de chunk. |
+| `max_z` | `i32` | Maior Z de chunk. |
+
+Resultado: `bool`. Verdadeiro no escopo do servidor ou quando a região controla todos os chunks, incluindo os emprestados temporariamente. Falso em chamadas globais e ao vivo.

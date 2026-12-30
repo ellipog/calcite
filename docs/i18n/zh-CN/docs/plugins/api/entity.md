@@ -491,3 +491,23 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | 按字面匹配的字段名，长度为 1 到 65535 字节。 |
 
 成功时返回 0。
+
+## entities_in_box_filtered
+
+按与 `entities_in_box` 相同的顺序读取相同的位置，只保留符合已注册过滤器的实体。过滤器直接检查快照。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.124 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 方块范围，含两端。 |
+| `filter` | [`handle:filter`](README.md#handles) | 本插件注册的过滤器。 |
+
+结果： [`layouts:EntitySnapshot`](types.md#entitysnapshot). 按查询顺序返回匹配的快照。

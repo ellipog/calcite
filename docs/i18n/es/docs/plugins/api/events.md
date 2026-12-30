@@ -1745,3 +1745,17 @@ Antes de que un jugador que gira golpee a otro jugador, una criatura o un soport
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `entity` | [`handle:entity`](README.md#handles) | no | La entidad, que puede ser un jugador. |
+
+## terrain_result
+
+Envía los resultados a la instancia del plugin que los pidió. Cada fila describe una comprobación anterior. Vuelve a comprobar el chunk antes de usarlo.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 110 | 1.124 | global | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | El número positivo que devuelve `terrain_request_batch`. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo solicitado. Su identificador puede haber caducado. |
+| `chunks` | `nbt` | no | En el orden de la solicitud, con duplicados. Cada compuesto incluye las coordenadas de chunk `x` y `z`, el `tick` del servidor y un `status` de `ready`, `expired` o `closed`. |

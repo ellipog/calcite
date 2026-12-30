@@ -491,3 +491,23 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | A literal field name, 1 to 65535 bytes. |
 
 Returns 0 on success.
+
+## entities_in_box_filtered
+
+Read the same positions in the same order as `entities_in_box`, keeping only entities that pass a registered filter. This tests the snapshots themselves.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.124 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | The inclusive block bounds. |
+| `filter` | [`handle:filter`](README.md#handles) | A filter registered by this plugin. |
+
+Result: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Matching snapshots, in query order.

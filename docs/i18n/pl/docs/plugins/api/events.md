@@ -1745,3 +1745,17 @@ Tuż przed uderzeniem gracza, moba lub stojaka na zbroję przez obracającego si
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Atakowany byt, którym może być też gracz. |
+
+## terrain_result
+
+Wysyła wyniki do instancji wtyczki, która o nie poprosiła. Każdy wiersz opisuje wcześniejszą kontrolę. Przed użyciem sprawdź chunk ponownie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 110 | 1.124 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Dodatni numer zwrócony przez `terrain_request_batch`. |
+| `world` | [`handle:world`](README.md#handles) | nie | Żądany świat. Jego uchwyt mógł wygasnąć. |
+| `chunks` | `nbt` | nie | W kolejności żądania, z powtórzeniami. Każdy znacznik złożony zawiera współrzędne chunka `x` i `z`, `tick` serwera oraz `status` o wartości `ready`, `expired` lub `closed`. |

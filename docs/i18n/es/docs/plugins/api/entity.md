@@ -491,3 +491,23 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | Nombre literal de campo de 1 a 65535 bytes. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## entities_in_box_filtered
+
+Lee las mismas posiciones en el mismo orden que `entities_in_box` y conserva solo las entidades que pasan un filtro registrado. El filtro se aplica a las propias instantáneas.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.124 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Límites de bloques, ambos inclusive. |
+| `filter` | [`handle:filter`](README.md#handles) | Un filtro registrado por este plugin. |
+
+Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Instantáneas que coinciden, en el orden de la consulta.

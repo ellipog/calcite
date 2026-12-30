@@ -1745,3 +1745,17 @@ Før en spiller i spinn treffer en annen spiller, en skapning eller et rustnings
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `entity` | [`handle:entity`](README.md#handles) | nei | Entiteten, som også kan være en spiller. |
+
+## terrain_result
+
+Sender resultatene til plugininstansen som ba om dem. Hver rad beskriver en tidligere sjekk. Sjekk chunken på nytt før bruk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 110 | 1.124 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `request` | `i64` | nei | Det positive nummeret `terrain_request_batch` returnerer. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen det ble spurt om. Håndtaket kan ha utløpt. |
+| `chunks` | `nbt` | nei | I samme rekkefølge som i forespørselen, med duplikater. Hver sammensatte tagg inneholder chunkkoordinatene `x` og `z`, serverens `tick` og en `status` som er `ready`, `expired` eller `closed`. |

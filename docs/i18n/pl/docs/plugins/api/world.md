@@ -758,3 +758,44 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Współrzędna Z chunku. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## terrain_request_batch
+
+Prosi o tymczasowe bilety wczytywania dla wszystkich chunków albo żadnego. Wczytywanie może wygenerować teren. Najpierw zasubskrybuj `terrain_result`. Limit biletów jest wspólny z `terrain_request`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat docelowy. |
+| `chunks` | `bytes` | Od jednej do szesnastu par współrzędnych chunków. Każda para to X, a następnie Z jako `i32` w porządku little-endian od -1875000 do 1874999 włącznie. |
+
+Wynik: `i64`. Dodatni numer zwrócony przez `terrain_request_batch`.
+
+## region_owns_chunks
+
+Sprawdza, czy bieżące wywołanie ma pod kontrolą prostokąt chunków wraz z oboma narożnikami. Granice muszą być uporządkowane, mieścić się w 32-bitowych współrzędnych bloków ze znakiem i obejmować najwyżej 1024 chunki. Nie ładuje ani nie rezerwuje chunków.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `min_x` | `i32` | Najmniejsze X chunka. |
+| `min_z` | `i32` | Najmniejsze Z chunka. |
+| `max_x` | `i32` | Największe X chunka. |
+| `max_z` | `i32` | Największe Z chunka. |
+
+Wynik: `bool`. Prawda w zakresie serwera lub gdy wszystkie chunki należą do regionu, także tymczasowo. Fałsz w wywołaniach globalnych i na żywo.

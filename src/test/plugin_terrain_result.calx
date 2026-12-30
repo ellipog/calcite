@@ -1,0 +1,342 @@
+/// A terrain batch belongs to its requester, including when a result handler asks again.
+module test.plugin_terrain_result
+
+import plugin.abi_v1.{AbiHandle, CAP_EVENTS, CAP_WORLD_WRITE, CtxToken, EVENT_TERRAIN_RESULT, FEATURES_ALL, FN_TERRAIN_REQUEST_BATCH, HANDLE_WORLD, Invocation, PRIORITY_OBSERVE}
+import plugin.abi_v1.{SCOPE_GLOBAL, SCOPE_REGION, SCOPE_SERVER, STATUS_MISSING_CAPABILITY, STATUS_OK, STATUS_WRONG_PHASE, check_call}
+import plugin.host.{Bindings, HostBox, collect_effects}
+import plugin.isolation.{Clocked}
+import plugin.loader.{Notice}
+import server.link.{Link}
+import std.env.{variable}
+import std.net.{Net}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, load_vanilla_data, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, plugin_host, published, recorded_with_data, replayed_with_data, run_child_on, typed}
+
+const SCOUT: str = #"
+import calcite.{AbiError, EVENT_FLAG_CANCELLABLE, GlobalCtx, LOG_LEVEL_INFO, RegionCtx}
+import calcite.attrs.{Priority, command, on, plugin}
+import calcite.kit.{CommandInput, Event, Part, Text, command_spec}
+import calcite.{CALL_KIND_COMMAND, COMMAND_ANSWER_UNKNOWN}
+import calcite.terrain.{TerrainChunk, TerrainResult, TerrainStatus, request, request_area}
+
+@plugin(id: "scout", api: "1.124")
+pub struct Scout {
+    unrecognized: Unrecognized
+    survey: Survey
+    arrived: Arrived
+    observed: Observed
+}
+
+/// A command can return the unknown-command status without sending any error text.
+pub struct Unrecognized {}
+
+impl Part for Unrecognized {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.command_register(command_spec(["unrecognized"], [], -1, "", "global"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        _ = target
+        if kind != CALL_KIND_COMMAND { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        if cmd.command != "unrecognized" { return none }
+        let ctx = GlobalCtx { token: token }
+        let world = ctx.world_by_name("minecraft:overworld")!
+        assert(request_area(ctx, world, 1, 0, 1, 0)! > 0)
+        return some(i32.wrap(COMMAND_ANSWER_UNKNOWN))
+    }
+}
+
+@command("survey")
+pub fn survey(ctx: RegionCtx, mode: String) -> Text ! Text {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    if mode == "decline" {
+        let n = try request_area(ctx, world, 1, 0, 1, 0)
+        assert(n > 0)
+        fail Text.plain("discard batch")
+    }
+    if mode == "before" or mode == "after" {
+        let x = if mode == "before" { 1i32 } else { 2i32 }
+        if mode == "before" { try ctx.terrain_request(world, x * 16, 0) }
+        let n = try request(ctx, world, [TerrainChunk { x: x, z: 0 }, TerrainChunk { x: 3, z: 0 }])
+        assert(n > 0)
+        if mode == "after" { try ctx.terrain_request(world, x * 16, 0) }
+        fail Text.plain("keep single")
+    }
+    let a = TerrainChunk { x: 0, z: 1 }
+    let b = TerrainChunk { x: -1, z: 0 }
+    assert(try ctx.chunk_loaded(world, a.x, a.z))
+    assert(try ctx.chunk_loaded(world, b.x, b.z))
+    let n = try request(ctx, world, [a, b, b])
+    assert(n > 0)
+    return Text.plain("asked {n}.")
+}
+
+@on("terrain_result", priority: Priority.Early)
+pub fn arrived(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try TerrainResult.read(e)
+    assert((try ctx.event_flags()) & EVENT_FLAG_CANCELLABLE == 0)
+    assert(result.world.raw == (try ctx.world_by_name("minecraft:overworld")).raw)
+    let tick = result.chunks[0].tick
+    assert(tick > 0)
+    for row in result.chunks {
+        assert(row.status == TerrainStatus.Ready and row.tick == tick)
+        assert(try ctx.chunk_loaded(result.world, row.x, row.z))
+    }
+    try ctx.log(LOG_LEVEL_INFO, "{result.request} {tick}")
+    if result.chunks.len() == 3 {
+        assert(result.chunks[0].x == 0 and result.chunks[0].z == 1)
+        for i in 1usize..3 { assert(result.chunks[i].x == -1 and result.chunks[i].z == 0) }
+        let next = try request_area(ctx, result.world, -1, 0, -1, 0)
+        assert(next > result.request)
+        try ctx.log(LOG_LEVEL_INFO, "again {next}")
+    } else {
+        assert(result.chunks.len() == 1 and result.chunks[0].x == -1 and result.chunks[0].z == 0)
+    }
+}
+
+@on("terrain_result", priority: Priority.Observe)
+pub fn observed(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try TerrainResult.read(e)
+    try ctx.log(LOG_LEVEL_INFO, "observed {result.request}")
+}
+"#
+
+const BYSTANDER: str = #"
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "bystander", api: "1.124")
+pub struct Bystander {
+    arrived: Arrived
+}
+
+@on("terrain_result")
+pub fn arrived(ctx: GlobalCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "leaked {e.fields.len()}")
+}
+"#
+
+const QUIET: str = #"
+import calcite.{RegionCtx, STATUS_WRONG_PHASE}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Text}
+import calcite.terrain.{request_area}
+
+@plugin(id: "quiet", api: "1.124")
+pub struct Quiet {
+    check: Check
+}
+
+@command("checkterrain")
+pub fn check(ctx: RegionCtx) -> Text ! Text {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let err(e) = request_area(ctx, world, 0, 0, 0, 0) else fail Text.plain("accepted without a listener")
+    assert(e.code == STATUS_WRONG_PHASE)
+    return Text.plain("listener needed")
+}
+"#
+
+fn scopes() {
+    let world_write = 1u64 << u64(CAP_WORLD_WRITE)
+    let events = 1u64 << u64(CAP_EVENTS)
+    for scope in [SCOPE_REGION, SCOPE_GLOBAL, SCOPE_SERVER] {
+        let token = CtxToken.make(scope, false, 1, 1)
+        var call = Invocation { token: token, granted: events, features: FEATURES_ALL }
+        assert(check_call(FN_TERRAIN_REQUEST_BATCH, token, call) == STATUS_MISSING_CAPABILITY)
+        call.granted |= world_write
+        assert(check_call(FN_TERRAIN_REQUEST_BATCH, token, call) == STATUS_OK)
+        call.query = true
+        assert(check_call(FN_TERRAIN_REQUEST_BATCH, token, call) == STATUS_WRONG_PHASE)
+        call.query = false
+        call.act_service = true
+        assert(check_call(FN_TERRAIN_REQUEST_BATCH, token, call) == STATUS_WRONG_PHASE)
+    }
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1)
+    let origin: List<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    for grant in [events, events | world_write] {
+        var h = HostBox.new("probe", grant, FEATURES_ALL)
+        var host = h.wasm_host()
+        let state = h.attach(Bindings.empty(none))
+        let load = h.begin_load()
+        var sub = AbiHandle { raw: 0 }
+        let got = host.event_subscribe(load, EVENT_TERRAIN_RESULT, PRIORITY_OBSERVE, mut sub)
+        if grant == events {
+            assert(got == STATUS_MISSING_CAPABILITY)
+            _ = collect_effects(state, false)
+            h.end()
+            continue
+        }
+        assert(got == STATUS_OK)
+        var n = 0i64
+        assert(host.terrain_request_batch(load, world, origin, mut n) == STATUS_WRONG_PHASE)
+        _ = collect_effects(state, false)
+        h.end()
+        for lent in [false, true] {
+            var b = Bindings.empty(none)
+            b.terrain_requests_open = true
+            b.terrain_window = some((String("probe"), 1usize, 1i64))
+            b.lent = lent
+            b.serving = not lent
+            let bound = h.attach(b)
+            let ctx = h.begin(SCOPE_GLOBAL, false, [])
+            assert(host.terrain_request_batch(ctx, world, origin, mut n) == STATUS_WRONG_PHASE)
+            _ = collect_effects(bound, false)
+            h.end()
+        }
+    }
+}
+
+fn logs(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugin host")
+    var heard = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => heard.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler} failed with {f.message}"),
+            _ => {},
+        }
+    }
+    return heard
+}
+
+fn scene(rig: mut Rig, skip: bool) {
+    rig.console("gamerule spawn_mobs false")
+    let steve = rig.join("Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.tick_n(5)
+    _ = logs(mut rig)
+    let other = rig.server.driver.value!.host.find("bystander")!
+    let epoch = rig.server.driver.value!.host.plugins[other].reload_epoch
+    assert(rig.server.driver.value!.host.terrain_owner_live(other, epoch))
+    let before = rig.server.driver.value!.host.plugins[other].guard.calls
+    assert(typed(mut rig, steve, "quiet:checkterrain").contains("listener needed"))
+    assert(typed(mut rig, steve, "scout:survey decline").contains("discard batch"))
+    assert(rig.server.driver.value!.host.terrain_requests.is_empty())
+    let unknown = typed(mut rig, steve, "scout:unrecognized")
+    assert(unknown.contains("command.unknown.command"), unknown)
+    assert(rig.server.driver.value!.host.terrain_requests.is_empty())
+    rig.tick()
+    assert(logs(mut rig).is_empty())
+    assert(rig.server.driver.value!.host.terrain_requests.is_empty())
+    assert(rig.server.driver.value!.host.terrain_tickets.is_empty())
+    assert(not rig.server.driver.value!.host.terrain_receipts.waiting_on_chunks())
+    assert(rig.server.driver.value!.host.terrain_receipts.ready.is_empty())
+
+    let asked = typed(mut rig, steve, "scout:survey warm")
+    assert(rig.server.driver.value!.host.terrain_receipts.waiting_on_chunks(), asked.copy())
+    assert(rig.server.driver.value!.host.terrain_requests.len() == 2)
+    assert(logs(mut rig).is_empty())
+    if skip {
+        // Only Early runs out of time. Observe sees the result on the first attempt.
+        let owner = rig.server.driver.value!.host.find("scout")!
+        if let d = mut rig.server.driver.value { d.host.force_clock(owner, some(Clocked { ms: 0 })) }
+    }
+    rig.tick()
+    var first = logs(mut rig)
+    assert(first.len() == (if skip { 1usize } else { 3usize }), "{first}")
+    let observed = first.pop()!
+    if skip {
+        assert(rig.server.driver.value!.host.terrain_receipts.ready.len() == 1)
+        rig.tick()
+        first = logs(mut rig)
+        assert(first.len() == 2, "{first}")
+    }
+    let row = first[0].split(" ")
+    assert(row.len() == 2 and asked.contains("asked {row[0]}.") and observed == "observed {row[0]}", "{asked} {first} {observed}")
+    assert(rig.server.driver.value!.host.terrain_tickets.len() == 2)
+    assert(rig.server.driver.value!.host.terrain_receipts.waiting_on_chunks())
+
+    // The callback joined a held ticket. It still gets its own result on a later tick.
+    rig.tick()
+    let second = logs(mut rig)
+    assert(second.len() == 2, "{second}")
+    let next = second[0].split(" ")
+    assert(next.len() == 2 and first[1] == "again {next[0]}" and second[1] == "observed {next[0]}", "{first} {second}")
+    assert(i64.parse(next[1])! > i64.parse(row[1])!)
+    rig.tick()
+    assert(logs(mut rig).is_empty())
+    assert(not rig.server.driver.value!.host.terrain_receipts.waiting_on_chunks())
+    assert(rig.server.driver.value!.host.terrain_receipts.ready.is_empty())
+    for (mode, x) in [("before", 1i32), ("after", 2i32)] {
+        let message = typed(mut rig, steve, "scout:survey {mode}")
+        assert(message.contains("keep single"), message)
+        let pending = rig.server.driver.value!.host.terrain_requests.copy()
+        assert(pending.len() == 1 and pending[0].cx == x and pending[0].cz == 0)
+        rig.tick()
+        assert(logs(mut rig).is_empty())
+        assert(not rig.server.driver.value!.host.terrain_receipts.waiting_on_chunks())
+        assert(rig.server.driver.value!.host.terrain_receipts.ready.is_empty())
+    }
+    assert(rig.server.driver.value!.host.plugins[other].guard.calls == before)
+}
+
+// A recording supplies its own clock decisions. Use an untaped server
+// for the one call that must skip the Early priority.
+fn retry(dir: String) {
+    set_workers(case_workers())
+    let net = Net.new()!
+    let host = plugin_host(dir.copy(), ["scout", "bystander", "quiet"], wasm: exists("{dir}/plugins/scout.wasm"))
+    var server = open_server_on(load_vanilla_data(), Link.live(net), join(dir, "terrain-retry"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net, server, port, clients: [], now: 0, loud: false }
+    scene(mut rig, true)
+    stopped(mut rig)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TERRAIN_RESULT_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["scout", "bystander", "quiet"], join(dir.copy(), "terrain-record"), exists("{dir}/plugins/scout.wasm"))
+        var rig = start
+        scene(mut rig, false)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_TERRAIN_RESULT_RETRY") {
+        retry(dir)
+        return
+    }
+    if let dir = variable("CALCITE_TERRAIN_RESULT_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        let world = join(dir.copy(), "terrain-replay-{workers}")
+        var server = replayed_with_data(dir.copy(), ["scout", "bystander", "quiet"], world, exists("{dir}/plugins/scout.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    scopes()
+    let prebuilt = variable("CALCITE_TERRAIN_RESULT_FIXTURES")
+    let publish = "CALCITE_BUILD_TERRAIN_RESULT_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["scout", "bystander", "quiet"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            let wasm = runtime == "wasm"
+            assert(build_plugin(dir.copy(), "scout", String(SCOUT), "\"commands\", \"events\", \"world_write\"", wasm, "1.124"))
+            assert(build_plugin(dir.copy(), "bystander", String(BYSTANDER), "\"events\", \"world_write\"", wasm, "1.124"))
+            assert(build_plugin(dir.copy(), "quiet", String(QUIET), "\"commands\", \"world_write\"", wasm, "1.124"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_terrain_result", "CALCITE_TERRAIN_RESULT_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_terrain_result", "CALCITE_TERRAIN_RESULT_REPLAY", dir.copy(), workers, true)
+        }
+        // The forced clock is local to this separate run.
+        run_child_on("plugin_terrain_result", "CALCITE_TERRAIN_RESULT_RETRY", dir.copy(), 4, true)
+        remove_dir_all(dir)!
+        println("{runtime} terrain results and 1 and 4 worker replay")
+    }
+    println("ok")
+}

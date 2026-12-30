@@ -491,3 +491,23 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | Ein wörtlicher Feldname von 1 bis 65535 Byte. |
 
 Gibt bei Erfolg 0 zurück.
+
+## entities_in_box_filtered
+
+Liest dieselben Positionen in derselben Reihenfolge wie `entities_in_box`. Nur Entitäten, die den registrierten Filter erfüllen, bleiben erhalten. Der Filter prüft die Momentaufnahmen selbst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.124 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Die Blockgrenzen einschließlich der Randblöcke. |
+| `filter` | [`handle:filter`](README.md#handles) | Ein von diesem Plugin registrierter Filter. |
+
+Ergebnis: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Passende Momentaufnahmen in Abfragereihenfolge.

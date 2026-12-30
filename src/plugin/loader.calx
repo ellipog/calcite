@@ -36,6 +36,7 @@ import chat.language.{Language}
 import plugin.abi_v1.{EVENT_PLAYER_LEVEL_CHANGE, CALL_KIND_DIALOG, CAP_WHOLE_WORLD, SCOPE_SERVER, CAP_DATA_FOLDER, FEATURE_DATA_FOLDER}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, CALL_KIND_EVENT, FRAME_DIRECTION_CLOSED, TRANSLATE_FLAG_CONNECTION_HEAP, CAPS_GRANTED, FEATURE_CORE, FEATURE_CUSTOM_REGISTRIES, FEATURE_MANAGEMENT_RPC, FEATURE_RAW_PACKETS, FEATURE_RESOURCE_PACKS, FEATURE_MODDED_CLIENTS, FEATURE_WEB, HostV1, PRIORITY_OBSERVE, SCOPE_GLOBAL, SCOPE_LIVE, SCOPE_NET, event_info, scope_bit}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_PROVIDER, EVENT_BLOCK_BREAK, FEATURE_PLUGIN_EVENTS, FEATURE_PROVIDERS, PLUGIN_EVENT_BASE, HANDLE_INVENTORY, HANDLE_PROVIDER, PROVIDER_PERMISSIONS_OP_CHECK, SCOPE_REGION}
+import plugin.abi_v1.{COMMAND_ANSWER_UNKNOWN}
 import plugin.abi_v1.{CALL_KIND_ASYNC, CALL_KIND_CALLBACK, CALL_KIND_COMMAND, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_RELOAD, CALL_KIND_RPC, CALL_KIND_TASK, CtxToken, DIRECTION_SERVERBOUND, FEATURE_ASYNC_IO, LOG_LEVEL_WARN, STATUS_OK}
 import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE, EVENT_PHANTOM_SPAWN}
@@ -64,12 +65,13 @@ import java.uuid.{Uuid}
 import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract_entry, extract_tree, id_from_file, native_ext, target as native_target, wasm_bytes}
 import plugin.resource_assets.{Assets, Pack as AssetPack, snapshot as snapshot_assets}
 import plugin.host.{AuthCompletion, PermissionSubject, StorageClaim, VirtualInventoryOpen, VirtualMenuOp, services_at}
-import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainRequest, TerrainTicket, WorldgenCall, WorldgenContinuation}
+import plugin.host.{AheadCall, AheadRun, BlockWrite, Effects, EntityOrder, MAX_SERVICE_BYTES, MobCall, Post, Routed, ServiceRouter, TerrainNeed, TerrainRequest, TerrainTicket, WorldgenCall, WorldgenContinuation}
 import plugin.abi_v1.{CALL_KIND_SERVICE, CAP_MESSAGING, FEATURE_SERVICES, FEATURE_VIRTUAL, STATUS_DENIED, STATUS_SERVICE_FAILED, STATUS_STALE_CONTEXT}
 import plugin.abi_v1.{CALL_KIND_SERVICE_UNDO, CAP_MODERATION, PROVIDER_MOB_AI}
 import plugin.abi_v1.{CAP_MINE_AS_PLAYER, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{CALL_KIND_LIVE, CAP_LIVE, CAP_MODDED_CLIENTS, FEATURE_LIVE, LIVE_CALL_START, REGISTRY_RECIPE_SERIALIZER}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_WORLD_WRITE, EVENT_PLAYER_TELEPORT_RESULT, EVENT_TERRAIN_RESULT, EVENT_WORLD_RESTORE_RESULT}
+import plugin.terrain_results.{TerrainReceipts, TerrainReply}
 import plugin.abi_v1.{EVENT_GAME_RULE_CHANGE, EVENT_WORLD_STATE_CHANGE}
 import plugin.abi_v1.{CAP_VIRTUAL, EVENT_VIRTUAL_MENU}
 import plugin.permissions.{Answer, PermissionProvider, default_allows}
@@ -4211,6 +4213,31 @@ fn a_host_that_takes_over_has_each_world_looked_at_again() {
 }
 
 @test
+fn terrain_trips_count_promoted_mail_once() {
+    var host = PluginHost.empty()
+    host.settings.terrain_ticket_limit = 2
+    let a = TerrainRequest { world: 1, cx: 2, cz: -1 }
+    let b = TerrainRequest { world: 1, cx: 3, cz: -1 }
+    let c = TerrainRequest { world: 1, cx: 4, cz: -1 }
+    host.terrain_tickets.push(TerrainTicket { request: a, left: 0, mail: true })
+    assert(host.trip_terrain(a))
+    assert(host.terrain_requests == [a])
+    assert(host.trip_terrain(b) and host.trip_terrain(a))
+    assert(not host.trip_terrain(c))
+    host.settings.terrain_ticket_limit = 1
+    assert(host.trip_terrain(b) and not host.trip_terrain(c))
+    assert(host.terrain_requests == [a, b])
+
+    // A skipped callback can be outside the queue when another callback
+    // disables its owner. Putting it back must not revive the old load.
+    host.terrain_receipts.add(0, 1, 1, [a])
+    host.terrain_receipts.discard(0, 1)
+    host.defer_terrain_reply(TerrainReply { owner: 0, epoch: 1, input: [], retry: some(1) })
+    assert(host.terrain_receipts.ready.is_empty())
+    assert(host.terrain_receipts.window(0, 2).0 == 8)
+}
+
+@test
 fn mining_turns_cross_ticks_and_keep_the_next_player_on_reload() {
     var host = PluginHost.empty()
     var request = MineRequest { player: 1, world: 1, pos: BlockPos {}, expected: 1, origin: 1, request: 0, batch: 1, count: 1 }
@@ -4451,9 +4478,8 @@ pub struct PluginHost {
     waiting_blocks: (usize, Shared<Map<(u64, i32, i32, i32), u32>>)? = none
     pub terrain_requests: List<TerrainRequest> = []
     pub terrain_tickets: List<TerrainTicket> = []
-    terrain_held_cache: Shared<Set<TerrainRequest>>? = none
-    // How many of `terrain_tickets` only plugin messages hold, as of the cache above.
-    mail_tickets: usize = 0
+    pub terrain_receipts: TerrainReceipts = TerrainReceipts {}
+    terrain_held_cache: Shared<Map<TerrainRequest, TerrainNeed>>? = none
     mines: List<(usize, u64, MineRequest)> = []
     batch_mines: MiningQueue = MiningQueue {}
     batch_serial: i64 = 0
@@ -4650,7 +4676,7 @@ fn seal_safe_event(event: u32) -> bool {
         EVENT_TICK_START | EVENT_TICK_END | EVENT_EXPERIENCE_ORB_RULES => true,
         // What went as entities ticked is told once they have (CAL-2896).
         EVENT_ENTITY_REMOVE => true,
-        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_PLAYER_TELEPORT_RESULT | EVENT_WORLD_RESTORE_RESULT => true,
+        EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_PLAYER_TELEPORT_RESULT | EVENT_TERRAIN_RESULT | EVENT_WORLD_RESTORE_RESULT => true,
         EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE => true,
         _ => false,
     }
@@ -6947,18 +6973,36 @@ impl PluginHost {
         self.terrain_held_cache = none
     }
 
-    fn held_terrain_requests(mut self) -> Shared<Set<TerrainRequest>> {
+    // A trip shares the same physical tickets as messages and plugin requests.
+    pub fn trip_terrain(mut self, request: TerrainRequest) -> bool {
+        let held = self.held_terrain_requests()
+        let need = held.value.get(request) ?? TerrainNeed.New
+        if need == TerrainNeed.Held { return true }
+        if need == TerrainNeed.New and held.value.len() >= self.settings.terrain_ticket_limit { return false }
+        self.terrain_requests.push(request)
+        self.invalidate_terrain_held()
+        return true
+    }
+
+    // An earlier callback can retire an owner while the drain holds its reply.
+    pub fn defer_terrain_reply(mut self, reply: own TerrainReply) {
+        if self.terrain_owner_live(reply.owner, reply.epoch) {
+            self.terrain_receipts.ready.push_last(reply)
+        } else {
+            self.terrain_receipts.done(reply.owner, reply.epoch)
+        }
+    }
+
+    fn held_terrain_requests(mut self) -> Shared<Map<TerrainRequest, TerrainNeed>> {
         if let cached = self.terrain_held_cache {
             return cached.copy()
         }
-        var held = Set<TerrainRequest>()
-        for request in self.terrain_requests { held.insert(request) }
-        self.mail_tickets = 0
-        // A plugin that asks for a chunk a message holds takes the ticket over, so the message's
-        // delivery doesn't let it go.
+        var held = Map<TerrainRequest, TerrainNeed>()
         for ticket in self.terrain_tickets {
-            if ticket.mail { self.mail_tickets += 1 } else { held.insert(ticket.request) }
+            held.insert(ticket.request, if ticket.mail { TerrainNeed.TakeOver } else { TerrainNeed.Held })
         }
+        // A promotion that's already queued counts once, even across callbacks.
+        for request in self.terrain_requests { held.insert(request, TerrainNeed.Held) }
         let shared = Shared(held)
         self.terrain_held_cache = some(shared.copy())
         return shared
@@ -6990,7 +7034,6 @@ impl PluginHost {
         self.bindings.terrain_requests_open = (self.bindings.levels != none or self.bindings.terrain_levels != none) and slot != SLOT_SUGGEST
         if self.bindings.terrain_requests_open and (not self.terrain_requests.is_empty() or not self.terrain_tickets.is_empty()) {
             self.bindings.terrain_held = some(self.held_terrain_requests())
-            self.bindings.terrain_ticket_limit = self.settings.terrain_ticket_limit.saturating_sub(self.mail_tickets)
         }
         let id = self.plugins[i].manifest.id.copy()
         let token = self.begin_service_call(id, scope, false, input, kind == CALL_KIND_COMMAND, task_id)
@@ -7026,6 +7069,14 @@ impl PluginHost {
                 self.bindings.travelling = some((id.copy(), 256usize.saturating_sub(self.trip_count), self.trip_serial + 1, self.trips_by_player()))
                 self.trip_serial += 256
             } else { self.bindings.travelling = some((id.copy(), 0, 0, [])) }
+        }
+        if self.bindings.terrain_requests_open and self.hooks.has(EVENT_TERRAIN_RESULT) and
+            (fired_in == SCOPE_REGION or fired_in == SCOPE_GLOBAL or whole) and kind != CALL_KIND_PROVIDER and
+            not (kind == CALL_KIND_EVENT and u32.wrap(subject) == EVENT_SERVER_STOPPING) and
+            not self.unload_prepared and not self.bindings.lent and not self.bindings.serving and
+            self.terrain_owner_live(i, self.plugins[i].reload_epoch) {
+            let (room, first) = self.terrain_receipts.window(i, self.plugins[i].reload_epoch)
+            self.bindings.terrain_window = some((id.copy(), room, first))
         }
         // A restore needs its result event to say how it went (CAL-2537). With 256 waiting, those
         // this tick runs and results not yet told among them, a call has no room, and fails with
@@ -7089,6 +7140,7 @@ impl PluginHost {
         if scope == SCOPE_LIVE { self.living = none }
         if apart { self.living_back() }
         self.bindings.terrain_requests_open = false
+        self.bindings.terrain_window = none
         self.bindings.terrain_held = none
         self.bindings.menu_owner = none
         self.bindings.menu_serial = 0
@@ -7194,9 +7246,20 @@ impl PluginHost {
             owned.plugin = id.copy()
             self.block_writes.push(owned)
         }
-        if out.fault == none and out.status != none and out.code() >= 0 and not out.effects.terrain_requests.is_empty() {
-            self.terrain_requests.extend(out.effects.terrain_requests)
-            self.terrain_held_cache = none
+        // Commit the receipts and their tickets together, including batches
+        // for which every ticket was already held.
+        if out.fault == none and out.status != none and out.code() >= 0 {
+            if not out.effects.terrain_batches.is_empty() and
+                ((kind == CALL_KIND_COMMAND and out.code() == i32.wrap(COMMAND_ANSWER_UNKNOWN)) or out.effects.replies.position(|r| r.1) != none) {
+                out.effects.decline_terrain_batches()
+            }
+            if not out.effects.terrain_requests.is_empty() {
+                self.terrain_requests.extend(out.effects.terrain_requests)
+                self.terrain_held_cache = none
+            }
+            for (number, targets) in out.effects.terrain_batches {
+                self.terrain_receipts.add(i, self.plugins[i].reload_epoch, number, targets)
+            }
         }
         if not out.effects.world_opens.is_empty() {
             if let active = self.bindings.world_opens.copy() {
@@ -7575,11 +7638,15 @@ impl PluginHost {
         return out
     }
 
-    pub fn trip_owner_live(self, owner: usize, epoch: u64) -> bool {
-        return self.can_charge_travel(owner, epoch) and self.subscribed_to(owner, EVENT_PLAYER_TELEPORT_RESULT)
+    pub fn terrain_owner_live(self, owner: usize, epoch: u64) -> bool {
+        return self.can_receive_world_result(owner, epoch) and self.subscribed_to(owner, EVENT_TERRAIN_RESULT)
     }
 
-    pub fn can_charge_travel(self, owner: usize, epoch: u64) -> bool {
+    pub fn trip_owner_live(self, owner: usize, epoch: u64) -> bool {
+        return self.can_receive_world_result(owner, epoch) and self.subscribed_to(owner, EVENT_PLAYER_TELEPORT_RESULT)
+    }
+
+    pub fn can_receive_world_result(self, owner: usize, epoch: u64) -> bool {
         return owner < self.plugins.len() and self.plugins[owner].reload_epoch == epoch and
             self.calls_run(owner) and not self.plugins[owner].guard.disabled and
             self.plugins[owner].granted & (1u64 << CAP_WORLD_WRITE) != 0
@@ -7762,6 +7829,7 @@ impl PluginHost {
         self.plugins[i].enabled = false
         let epoch = self.plugins[i].reload_epoch
         self.discard_mining(i, epoch)
+        self.terrain_receipts.discard(i, epoch)
         let gone = self.plugins[i].manifest.id.copy()
         self.stop_watching(gone)
         _ = self.update_batch(i, 0, MineUpdate.Clear)
@@ -11996,6 +12064,7 @@ impl PluginHost {
         if old.assets != fresh.assets { self.assets_changed = true }
         old.guard.disable()
         self.discard_mining(i, old.reload_epoch)
+        self.terrain_receipts.discard(i, old.reload_epoch)
         if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)

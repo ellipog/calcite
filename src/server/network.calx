@@ -86,7 +86,8 @@ import server.bound_menu.{keeps_bound}
 import plugin.abi_v1.{CAP_WORLD_WRITE, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_VISIBILITY_CONTROL, EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED}
 import plugin.abi_v1.{EVENT_PROJECTILE_FIRED, EVENT_PROJECTILE_PREPARE, PROJECTILE_PHASE_LAUNCH, PROJECTILE_PHASE_LOAD}
 import plugin.abi_v1.{EVENT_PLAYER_ADVANCEMENT_AWARDED, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PROJECTILE_LAUNCH}
-import plugin.abi_v1.{EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{EVENT_PLAYER_TELEPORT_RESULT, EVENT_TERRAIN_RESULT, EVENT_WORLD_RESTORE_RESULT}
+import plugin.terrain_results.{TerrainProgress, TerrainReply}
 import plugin.abi_v1.{TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_RESUME}
 import plugin.abi_v1.{QUIT_CAUSE_DISCONNECTED, QUIT_CAUSE_FAULT, QUIT_CAUSE_IDLE, QUIT_CAUSE_KICKED, QUIT_CAUSE_REPLACED, QUIT_CAUSE_SERVER, QUIT_CAUSE_TIMED_OUT, QUIT_CAUSE_TRANSFERRED}
 import plugin.restore.{RestoreRequest, as_given, same_stacks, stacks_in}
@@ -23454,7 +23455,8 @@ impl Network {
         self.retry_failed()
         self.link.tick(now)
         let has_terrain_requests = if let d = self.driver.value {
-            not d.host.terrain_requests.is_empty() or not d.host.terrain_tickets.is_empty() or d.host.has_loading_mail()
+            not d.host.terrain_requests.is_empty() or not d.host.terrain_tickets.is_empty() or
+                d.host.terrain_receipts.waiting_on_chunks() or d.host.has_loading_mail()
         } else { false }
         if has_terrain_requests { self.settle_terrain_requests() }
         if self.handshakes_waiting { self.resume_handshakes(now) }
@@ -25370,6 +25372,7 @@ impl WholeTick for Network {
         // Restores plugins asked for, checked against the world as the tick starts (CAL-2537).
         self.requested_restores()
         self.tell_trips()
+        self.tell_terrain()
         self.requested_edits()
         self.profiler.part(STEP_PLUGIN_REQUESTS)
         self.locates_in()
@@ -41760,6 +41763,8 @@ impl Network {
             next.auth_revision = old.host.auth_revision + 1
             next.terrain_requests = old.host.terrain_requests.copy()
             next.terrain_tickets = old.host.terrain_tickets.copy()
+            // The old loads retire with their answers. Keep only the high-water mark.
+            next.terrain_receipts.serial = old.host.terrain_receipts.serial
             next.adopt_protection(old.host)
             next.edits.extend(old.host.edits)
             next.edits_ended.extend(old.host.edits_ended)
@@ -49194,7 +49199,11 @@ impl Network {
         var active = List<TerrainTicket>()
         var ready_ticks = 100u64
         var limit = 0usize
+        var targets = Map<TerrainRequest, TerrainProgress>()
         if let d = mut self.driver.value {
+            if d.host.terrain_receipts.waiting_on_chunks() {
+                targets = d.host.terrain_receipts.destinations()
+            }
             ready_ticks = d.host.settings.terrain_ready_ticks
             limit = d.host.settings.terrain_ticket_limit
             queued = d.host.terrain_requests.copy()
@@ -49224,6 +49233,14 @@ impl Network {
             } else if ttl > ready_ticks {
                 ttl = ready_ticks
             }
+            if not targets.is_empty() and targets.get(held.request) != none {
+                // A new waiter may have joined during retention. Check the
+                // current chunk even then. Full wins on the last tick.
+                let full = if held.ready { self.levels[dim].full(pos) } else { ready }
+                targets.insert(held.request, if full { TerrainProgress.Ready } else if ttl <= 1 {
+                    TerrainProgress.Expired
+                } else { TerrainProgress.Waiting })
+            }
             if ttl > 1 {
                 kept.push(TerrainTicket { request: held.request, left: ttl - 1, ready: ready })
             } else if wanted.contains(held.request) {
@@ -49234,6 +49251,10 @@ impl Network {
         }
         for destination in queued {
             let dim = self.plugin_world_slot(destination.world) else continue
+            if not targets.is_empty() and targets.get(destination) != none {
+                let full = self.levels[dim].full(ChunkPos { x: destination.cx, z: destination.cz })
+                targets.insert(destination, if full { TerrainProgress.Ready } else { TerrainProgress.Waiting })
+            }
             let asked = TerrainTicket { request: destination, left: 100u64, ready: false }
             if let at = kept.position(|t| t.mail and t.request == destination) {
                 kept[at] = asked
@@ -49251,6 +49272,7 @@ impl Network {
             kept.push(TerrainTicket { request: destination, left: 0, mail: true })
         }
         if let d = mut self.driver.value {
+            if not targets.is_empty() { d.host.terrain_receipts.settle(i64(self.ticks) + 1, targets) }
             d.host.terrain_tickets = kept
             d.host.invalidate_terrain_held()
         }
@@ -49868,10 +49890,7 @@ impl Network {
                 for cz in (mth_floor(bounds.min_z) >> 4)..=(mth_floor(bounds.max_z) >> 4) {
                     for cx in (mth_floor(bounds.min_x) >> 4)..=(mth_floor(bounds.max_x) >> 4) {
                         let need = TerrainRequest { world: to.world, cx: cx, cz: cz }
-                        if d.host.terrain_requests.contains(need) or d.host.terrain_tickets.any(|t| t.request == need) { continue }
-                        if d.host.terrain_requests.len() + d.host.terrain_tickets.len() >= d.host.settings.terrain_ticket_limit { return some(TripLanding.Crowded) }
-                        d.host.terrain_requests.push(need)
-                        d.host.invalidate_terrain_held()
+                        if not d.host.trip_terrain(need) { return some(TripLanding.Crowded) }
                     }
                 }
             }
@@ -49898,6 +49917,48 @@ impl Network {
             }
         }
         return true
+    }
+
+    // Give other plugins a turn when one has spent its budget. Retry only
+    // the priorities that didn't run, ahead of later answers to that owner.
+    fn tell_terrain(mut self) {
+        let n = if let d = self.driver.value { d.host.terrain_receipts.ready.len() } else { 0usize }
+        if n == 0 { return }
+        var held = Set<usize>()
+        var later = Deque<TerrainReply>()
+        var retry = Deque<TerrainReply>()
+        var told = 0
+        for _ in 0..n {
+            var next: TerrainReply? = none
+            if let d = mut self.driver.value {
+                let r = d.host.terrain_receipts.ready.pop_first() else break
+                if not d.host.terrain_owner_live(r.owner, r.epoch) {
+                    d.host.terrain_receipts.done(r.owner, r.epoch)
+                    continue
+                }
+                next = some(r)
+            }
+            var reply = next else return
+            let owner = reply.owner
+            if held.contains(owner) {
+                retry.push_last(reply)
+                continue
+            }
+            if told >= 16 {
+                later.push_last(reply)
+                continue
+            }
+            told += 1
+            if let again = self.tell_owner(EVENT_TERRAIN_RESULT, owner, reply.input, reply.retry) {
+                held.insert(owner)
+                reply.retry = some(again)
+                retry.push_last(reply)
+            } else if let current = mut self.driver.value { current.host.terrain_receipts.done(owner, reply.epoch) }
+        }
+        if let d = mut self.driver.value {
+            while let r = later.pop_first() { d.host.defer_terrain_reply(r) }
+            while let r = retry.pop_first() { d.host.defer_terrain_reply(r) }
+        }
     }
 
     fn tell_trips(mut self) {
@@ -49960,7 +50021,7 @@ impl Network {
 
     fn travel_authorized(self, owner: usize, epoch: u64) -> bool {
         let driver = self.driver.value else return false
-        return driver.host.can_charge_travel(owner, epoch)
+        return driver.host.can_receive_world_result(owner, epoch)
     }
 
     // Where `by` takes the player from where they are now, turned as they are, or `to` where

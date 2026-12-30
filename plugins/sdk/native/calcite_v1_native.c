@@ -4056,4 +4056,28 @@ int32_t calcite_v1_server_paused(uint64_t ctx) {
     return t->server_paused(t->host, ctx);
 }
 
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 502u || (size_t)t->struct_size < offsetof(CalciteHostV1, terrain_request_batch) + sizeof(t->terrain_request_batch) || t->terrain_request_batch == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->terrain_request_batch(t->host, ctx, world, chunks_ptr, chunks_len, out);
+}
+
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 503u || (size_t)t->struct_size < offsetof(CalciteHostV1, region_owns_chunks) + sizeof(t->region_owns_chunks) || t->region_owns_chunks == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->region_owns_chunks(t->host, ctx, world, min_x, min_z, max_x, max_z, out);
+}
+
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 504u || (size_t)t->struct_size < offsetof(CalciteHostV1, entities_in_box_filtered) + sizeof(t->entities_in_box_filtered) || t->entities_in_box_filtered == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->entities_in_box_filtered(t->host, ctx, world, box_ptr, box_len, filter, out_ptr, out_cap);
+}
+
 #endif

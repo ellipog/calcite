@@ -22,12 +22,12 @@ import world.pos.{BlockPos}
 
 // Hears of what its filters take.
 const CENSUS: str = #"
-import calcite.{AbiError, EVENT_CHUNK_LOAD, EVENT_ENTITY_DEATH, EntitySnapshot, Filter, GlobalCtx, LOG_LEVEL_INFO, PRIORITY_NORMAL, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_DENIED}
+import calcite.{AbiError, BlockBox, EVENT_CHUNK_LOAD, EVENT_ENTITY_DEATH, EntitySnapshot, Filter, GlobalCtx, LOG_LEVEL_INFO, PRIORITY_NORMAL, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_OUT_OF_REGION, STATUS_STALE_HANDLE, World}
 import calcite.attrs.{Priority, entity_filter, on, plugin}
 import calcite.kit.{Event, Part, to_bytes}
 import std.nbt.{Tag, parse_snbt}
 
-@plugin(id: "census", api: "1.110")
+@plugin(id: "census", api: "1.124")
 pub struct Census {
     farm: Farm
     undead: Undead
@@ -142,7 +142,18 @@ pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
     let entity = e.entity("entity") else fail AbiError { code: -1 }
     assert(try Monsters.has(ctx, entity))
     assert(not (try Farm.has(ctx, entity)))
-    let name = try kind(ctx, try ctx.entity_snapshot(entity))
+    let mob = try ctx.entity_snapshot(entity)
+    let name = try kind(ctx, mob)
+    // After reload the eastern zombie is in Alex's region. Even a filter
+    // that would find nothing cannot read a box reaching Steve's chunk.
+    if mob.x >= 1024.0 {
+        let world = try ctx.world_by_name("minecraft:overworld")
+        assert(try ctx.region_owns_chunks(world, 64, 0, 64, 0))
+        assert(not (try ctx.region_owns_chunks(world, 0, 0, 64, 0)))
+        let both = BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 1024, max_y: 0, max_z: 15 }
+        let err(far) = ctx.entities_in_box_filtered(world, both, try Crystals.filter(ctx)) else fail AbiError { code: -1 }
+        assert(far.code == STATUS_OUT_OF_REGION)
+    }
     assert((try Undead.has(ctx, entity)) == (name == "skeleton"))
     try ctx.log(LOG_LEVEL_INFO, "{name} died")
 }
@@ -150,13 +161,42 @@ pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
 @on("player_attack_entity", filter: "Farm")
 pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
     let entity = e.entity("entity") else fail AbiError { code: -1 }
+    let world = try ctx.entity_world(entity)
+    let farm = try Farm.filter(ctx)
+    let box = pen()
+    assert(try ctx.region_owns_chunks(world, 0, 0, 0, 0))
+    let err(bad) = ctx.region_owns_chunks(World { raw: farm.raw }, 0, 0, 0, 0) else fail AbiError { code: -1 }
+    assert(bad.code == STATUS_BAD_HANDLE)
+    // Steve and a sheep are here too. Only the pig passes the registered filter.
+    let pigs = try ctx.entities_in_box_filtered(world, box, farm)
+    assert(pigs.len() == 1 and pigs[0].entity == entity.raw)
+    assert((try ctx.entities_in_box_filtered(world, box, try Undead.filter(ctx))).is_empty())
+    let err(wrong) = ctx.entities_in_box_filtered(world, box, Filter { raw: world.raw }) else fail AbiError { code: -1 }
+    assert(wrong.code == STATUS_BAD_HANDLE)
+    for raw in [farm.raw + 1000, farm.raw ^ (1u64 << 32)] {
+        let err(stale) = ctx.entities_in_box_filtered(world, box, Filter { raw: raw }) else fail AbiError { code: -1 }
+        assert(stale.code == STATUS_STALE_HANDLE)
+    }
+    var invalid = box
+    invalid.min_y = box.max_y + 1
+    let err(backwards) = ctx.entities_in_box_filtered(world, invalid, farm) else fail AbiError { code: -1 }
+    assert(backwards.code == STATUS_BAD_ARGUMENT)
     try ctx.log(LOG_LEVEL_INFO, "hit {try kind(ctx, try ctx.entity_snapshot(entity))}")
+}
+
+fn pen() -> BlockBox {
+    return BlockBox { min_x: 0, min_y: -64, min_z: 0, max_x: 15, max_y: -55, max_z: 15 }
 }
 
 @on("player_attack_entity", priority: Priority.Observe, filter: "People")
 pub fn hit_player(ctx: RegionCtx, e: Event) ! AbiError {
     let entity = e.entity("entity") else fail AbiError { code: -1 }
     assert(try People.has(ctx, entity))
+    let world = try ctx.entity_world(entity)
+    let all = try ctx.entities_in_box(world, pen())
+    let players = try ctx.entities_in_box_filtered(world, pen(), try People.filter(ctx))
+    assert(players.len() == 2 and players[1].entity == entity.raw)
+    for i in 0..players.len() { assert(players[i].encode() == all[i].encode()) }
     try ctx.log(LOG_LEVEL_INFO, "hit {try kind(ctx, try ctx.entity_snapshot(entity))}")
 }
 
@@ -510,7 +550,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            assert(build_plugin(dir.copy(), "census", String(CENSUS), "\"events\"", runtime == "wasm", "1.110"), "building census needs calx")
+            assert(build_plugin(dir.copy(), "census", String(CENSUS), "\"events\"", runtime == "wasm", "1.124"), "building census needs calx")
         }
         if published(dir.copy(), publish, runtime) { continue }
         let live = temp_dir()!

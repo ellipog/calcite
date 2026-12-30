@@ -47,6 +47,32 @@ Vanlige regionhendelser, oppgaver som følger en spiller og regionkommandoer kan
 
 Kallet gir `stale_handle` hvis entiteten ikke finnes, og `out_of_region` hvis den er i en annen region.
 
+## Tilgang til chunker og søk etter entiteter {#chunk-access-and-entity-queries}
+
+Fra API 1.124 sjekker `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` alle chunkene mellom de to hjørnene, med begge hjørnene inkludert. Omvendte grenser, mer enn 1024 chunker eller en chunk utenfor `i32`-området for blokkkoordinater gir `bad_argument`. Et utdatert verdenshåndtak gir `stale_handle`.
+
+En region gir bare sann hvis den eier alle chunkene. Chunker lånt ut til dette kallet teller med. For et gyldig område gir serverkonteksten med `whole_world` sann. Global kontekst og live-kontekst gir usann. Resultatet sier ikke hvem som eier chunkene og garanterer verken at de er lastet inn, at du kan skrive eller at du har tilgang ved neste kall.
+
+I `calcite.regions` sjekker `owns_chunk`, `owns_block` og `owns_location` et kvadrat med radius fra 0 til 15 chunker. Standardverdien er 0. `owns_entity` gir usann ved `out_of_region` og sender andre feil videre.
+
+`ctx.entities_in_box_filtered(world, box, filter)` tar en `BlockBox` og et `Filter` som programtillegget registrerte da det sist ble lastet inn. Posisjonstesten, øyeblikksbildet og rekkefølgen er de samme som for `entities_in_box`. Filteret utvider ikke tilgangen.
+
+SDK-funksjonene `entities` og `nearest` tar et valgfritt filter. De tester nøyaktige posisjoner i en `Aabb` med nedre grenser inkludert og øvre grenser utelatt. `nearest` tar et punkt av typen `Vec3` og velger første treff ved lik avstand. Bruk positiv lengde langs hver akse og et punkt med endelige koordinater.
+
+`count_in_block` gir `none` utenfor regionen og `some(0)` for en tilgjengelig blokk uten treff.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## Gjenstander på bakken {#dropped-items}
 
 Bruk `calcite.dropped_items` med et `minecraft:item` i en region eller med `whole_world`. De to valgfrie UUID-ene har ulike roller. `owner` begrenser hvem som kan plukke opp gjenstanden, til én spiller. `thrower` registrerer hvem som kastet den. `ready_for` sjekker bare eieren og ventetiden. Bindingen til stabelen, beskyttelse, hendelser og plass i inventaret spiller også inn. Trakter ser bort fra både eieren og ventetiden, og mobber ser bort fra eieren.

@@ -758,3 +758,44 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | チャンクの Z。 |
 
 該当する場合は 1、そうでなければ 0 を返します。
+
+## terrain_request_batch
+
+すべてのチャンクの一時読み込みチケットをまとめて要求します。一部だけを受け付けることはありません。読み込み時に地形が生成される場合があります。先に `terrain_result` を購読してください。チケット上限は `terrain_request` と共通です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 対象のワールド。 |
+| `chunks` | `bytes` | 1 ～ 16 組のチャンク座標。各組は X、Z の順で、それぞれ -1875000 以上 1874999 以下のリトルエンディアン `i32` です。 |
+
+結果: `i64`. `terrain_request_batch` が返した正の番号。
+
+## region_owns_chunks
+
+現在の呼び出しが、両端を含む長方形の範囲のチャンクを所有しているか調べます。最小値は最大値以下とし、ブロック座標は符号付き32ビット整数の範囲内、チャンク数は最大1,024個です。チャンクの読み込みや予約は行いません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 対象のワールド。 |
+| `min_x` | `i32` | チャンクの最小X座標。 |
+| `min_z` | `i32` | チャンクの最小Z座標。 |
+| `max_x` | `i32` | チャンクの最大X座標。 |
+| `max_z` | `i32` | チャンクの最大Z座標。 |
+
+結果: `bool`. サーバースコープの場合、または一時的に借りたものも含めてリージョンが全チャンクを所有している場合は真です。グローバル呼び出しとライブ呼び出しでは偽です。

@@ -29,9 +29,9 @@ import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANT
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PROJECTILE_LAUNCH, event_field}
 import world.effects.{contents_color, effect_id as gear_effect_id, effect_names, potion_effects}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_TERRAIN_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
-import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
+import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, SCOPE_SERVER, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
 import plugin.abi_v1.{ABI_MINOR, ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
 import plugin.abi_v1.{CAP_AUTH, CAP_LIVE, CAP_MODDED_CLIENTS, HANDLE_INVENTORY, PROVIDER_AUTH, STATUS_INTERNAL, STATUS_SERVICE_FAILED, WORLD_OPEN_STATE_PENDING, WORLD_OPEN_STATE_FAILED, STATUS_PENDING, STATUS_IO_ERROR}
 import plugin.abi_v1.{WorldBorderState, REGISTRY_DIMENSION_TYPE, WORLD_FLAG_HARDCORE, WORLD_FLAG_PVP, WORLD_FLAG_RAINING, WORLD_FLAG_SPAWNING, WORLD_FLAG_THUNDERING, WorldState}
@@ -703,6 +703,14 @@ pub struct TerrainRequest {
     pub world: u64
     pub cx: i32
     pub cz: i32
+}
+
+// A message already holds a real ticket. Asking to keep it after
+// delivery takes it over without using another slot.
+pub enum TerrainNeed {
+    Held
+    TakeOver
+    New
 }
 
 pub struct TerrainTicket {
@@ -1893,7 +1901,11 @@ pub struct Effects {
     // Filled only if a whole-world call asks for the height of a column.
     placed_tops: PlacedTops? = none
     pub terrain_requests: List<TerrainRequest> = []
-    terrain_request_set: Set<TerrainRequest>? = none
+    // Tickets are shared. An answer still needs every row in the order requested.
+    pub terrain_batches: List<(i64, List<TerrainRequest>)> = []
+    // Whether an ordinary request also needs each staged ticket.
+    terrain_staged: Map<TerrainRequest, bool>? = none
+    terrain_new: usize = 0
     pub mines: List<MineRequest> = []
     pub batch_mines: List<MineRequest> = []
     /// The teleports the call wants an answer to: the player, where to, and the number it was given.
@@ -2765,8 +2777,9 @@ pub struct Bindings {
     /// where a level fired the event in the middle of its own work.
     pub whole_reads: WholeReads? = none
     pub terrain_requests_open: bool = false
+    pub terrain_window: (String, usize, i64)? = none
     pub terrain_ticket_limit: usize = DEFAULT_TERRAIN_TICKETS
-    pub terrain_held: Shared<Set<TerrainRequest>>? = none
+    pub terrain_held: Shared<Map<TerrainRequest, TerrainNeed>>? = none
     /// The address of the loader's `ClockTape`, which records or forces what the clock decides of
     /// calls on the tick budget, or 0 for none (CAL-1737).
     pub clocks: u64 = 0
@@ -2820,8 +2833,9 @@ pub struct CallAside {
     live: dyn HostV1?
     terrain_levels: dyn LentWorlds?
     terrain_requests_open: bool
+    terrain_window: (String, usize, i64)?
     terrain_ticket_limit: usize
-    terrain_held: Shared<Set<TerrainRequest>>?
+    terrain_held: Shared<Map<TerrainRequest, TerrainNeed>>?
     voter: dyn PermissionProvider?
     router: dyn ServiceRouter?
 }
@@ -2854,7 +2868,7 @@ impl Bindings {
             conn_snapshots: self.conn_snapshots.take(), event: self.event.take(), inventories: self.inventories.take(), players: self.players.take(),
             services: self.services, service_ctx: self.service_ctx, mob: self.mob.take(), region_entities: self.region_entities.take(), blocks: self.blocks.take(),
             draws: self.draws.take(), levels: self.levels.take(), live: self.live.take(), terrain_levels: self.terrain_levels.take(),
-            terrain_requests_open: self.terrain_requests_open, terrain_ticket_limit: self.terrain_ticket_limit, terrain_held: self.terrain_held.take(),
+            terrain_window: self.terrain_window.take(), terrain_requests_open: self.terrain_requests_open, terrain_ticket_limit: self.terrain_ticket_limit, terrain_held: self.terrain_held.take(),
             voter: self.voter.take(), router: self.router.take(),
         }
         self.menu_serial = 0
@@ -2918,6 +2932,7 @@ impl Bindings {
         self.live = held.live
         self.terrain_levels = held.terrain_levels
         self.terrain_requests_open = held.terrain_requests_open
+        self.terrain_window = held.terrain_window
         self.terrain_ticket_limit = held.terrain_ticket_limit
         self.terrain_held = held.terrain_held
         self.voter = held.voter
@@ -6231,6 +6246,84 @@ fn world_slot(worlds: List<(u64, String)>, world: AbiHandle) -> usize? {
     return some(d)
 }
 
+impl Effects {
+    fn terrain_need(self, held: Shared<Map<TerrainRequest, TerrainNeed>>?, request: TerrainRequest) -> TerrainNeed {
+        if let staged = self.terrain_staged {
+            if staged.get(request) != none { return TerrainNeed.Held }
+        }
+        if let active = held {
+            if let need = active.value.get(request) { return need }
+        }
+        return TerrainNeed.New
+    }
+
+    fn stage_terrain(mut self, request: TerrainRequest, need: TerrainNeed, single: bool) {
+        if need == TerrainNeed.Held {
+            if single {
+                if let staged = mut self.terrain_staged {
+                    if staged.get(request) == some(false) { staged.insert(request, true) }
+                }
+            }
+            return
+        }
+        self.terrain_requests.push(request)
+        if need == TerrainNeed.New { self.terrain_new += 1 }
+        if let staged = mut self.terrain_staged {
+            staged.insert(request, single)
+        } else {
+            var entries = Map<TerrainRequest, bool>()
+            entries.insert(request, single)
+            self.terrain_staged = some(entries)
+        }
+    }
+
+    // A command's error reply cancels its batches, but an ordinary
+    // terrain_request in the same call keeps its existing behavior.
+    pub fn decline_terrain_batches(mut self) {
+        self.terrain_batches.clear()
+        if let staged = self.terrain_staged.take() {
+            self.terrain_requests.retain(|row| staged.get(row) == some(true))
+        }
+    }
+}
+
+@test
+fn terrain_requests_share_mail_and_keep_single_requests_on_failure() {
+    let target = TerrainRequest { world: 7, cx: -3, cz: 8 }
+    let other = TerrainRequest { world: 7, cx: 0, cz: 1 }
+    var active = Map<TerrainRequest, TerrainNeed>()
+    active.insert(target, TerrainNeed.TakeOver)
+    let held = some(Shared(active))
+    for single_first in [false, true] {
+        var changes = Effects {}
+        let need = changes.terrain_need(held, target)
+        assert(need == TerrainNeed.TakeOver)
+        changes.stage_terrain(target, need, single_first)
+        assert(changes.terrain_new == 0)
+        let again = changes.terrain_need(held, target)
+        assert(again == TerrainNeed.Held)
+        changes.stage_terrain(target, again, not single_first)
+        changes.stage_terrain(other, TerrainNeed.New, false)
+        changes.terrain_batches.push((1, [target, other]))
+        assert(changes.terrain_requests == [target, other] and changes.terrain_new == 1)
+        changes.decline_terrain_batches()
+        assert(changes.terrain_batches.is_empty() and changes.terrain_requests == [target])
+    }
+}
+
+fn terrain_rows(world: u64, chunks: List<u8>) -> List<TerrainRequest> ! i32 {
+    if chunks.len() % 8 != 0 { fail STATUS_BAD_LAYOUT }
+    if chunks.is_empty() or chunks.len() > 16 * 8 { fail STATUS_BAD_ARGUMENT }
+    var rows = List<TerrainRequest>()
+    for i in 0..chunks.len() / 8 {
+        let cx = i32_le(chunks, i * 8)
+        let cz = i32_le(chunks, i * 8 + 4)
+        if cx < -1875000 or cx >= 1875000 or cz < -1875000 or cz >= 1875000 { fail STATUS_BAD_ARGUMENT }
+        rows.push(TerrainRequest { world, cx, cz })
+    }
+    return rows
+}
+
 fn terrain_destination(b: Bindings, world: AbiHandle, x: i32, z: i32) -> (dyn LentWorlds, usize) ! i32 {
     if b.subject != none or b.mob != none { fail STATUS_WRONG_PHASE }
     if x < -30000000 or x >= 30000000 or z < -30000000 or z >= 30000000 { fail STATUS_BAD_ARGUMENT }
@@ -6289,6 +6382,44 @@ fn has_control(text: String) -> bool {
     return false
 }
 
+fn filter_snapshots(filter: HeldFilter, out: mut List<EntitySnapshot>) -> i32 {
+    // Filter these very snapshots. Looking up each handle again could
+    // give a different view from the one the provider received.
+    var kept = 0usize
+    for i in 0..out.len() {
+        let (_, kind) = entry_of(AbiHandle { raw: out[i].kind }) else return STATUS_INTERNAL
+        if not filter.kinds.has(kind) { continue }
+        if kept != i { out[kept] = out[i] }
+        kept += 1
+    }
+    while out.len() > kept { _ = out.pop() }
+    return STATUS_OK
+}
+
+// Include the chunks temporarily lent to this call. Two corners can have
+// the same owner while a chunk between them belongs to another region.
+fn owns_rectangle(owners: Owners, region: u32, dim: usize, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> bool {
+    for x in min_x..=max_x {
+        for z in min_z..=max_z {
+            if owners.of(dim, x, z) != region { return false }
+        }
+    }
+    return true
+}
+
+fn region_access(b: Bindings, scope: u32, world: AbiHandle, min_x: i32, min_z: i32, max_x: i32, max_z: i32, out: mut bool) -> i32 {
+    if b.subject != none { return STATUS_WRONG_PHASE }
+    let worlds = b.worlds else return STATUS_WRONG_PHASE
+    let dim = world_slot(worlds.value, world) else return STATUS_STALE_HANDLE
+    if min_x > max_x or min_z > max_z or chunk_box(min_x, 0, min_z) == none or chunk_box(max_x, 0, max_z) == none { return STATUS_BAD_ARGUMENT }
+    if (i64(max_x) - i64(min_x) + 1) * (i64(max_z) - i64(min_z) + 1) > MAX_BOX_CHUNKS { return STATUS_BAD_ARGUMENT }
+    out = scope == SCOPE_SERVER and b.whole
+    if scope != SCOPE_REGION or b.region == 0 or b.region_world != world.raw { return STATUS_OK }
+    let owners = b.owners else return STATUS_WRONG_PHASE
+    out = owns_rectangle(owners.value, b.region, dim, min_x, min_z, max_x, max_z)
+    return STATUS_OK
+}
+
 fn block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
     if b.subject != none { return STATUS_WRONG_PHASE }
     if b.blocks == none and b.levels == none { return STATUS_UNSUPPORTED }
@@ -6298,11 +6429,7 @@ fn block_status(b: Bindings, world: AbiHandle, box: BlockBox) -> i32 {
     if block_dimensions(box) == none { return STATUS_BAD_ARGUMENT }
     if b.whole { return STATUS_OK }
     let owners = b.owners.copy() else return STATUS_WRONG_PHASE
-    for cx in box.min_x >> 4..=box.max_x >> 4 {
-        for cz in box.min_z >> 4..=box.max_z >> 4 {
-            if owners.value.of(dim, cx, cz) != b.region { return STATUS_OUT_OF_REGION }
-        }
-    }
+    if not owns_rectangle(owners.value, b.region, dim, box.min_x >> 4, box.min_z >> 4, box.max_x >> 4, box.max_z >> 4) { return STATUS_OUT_OF_REGION }
     return STATUS_OK
 }
 
@@ -6558,7 +6685,9 @@ impl CoreHost {
         if event == EVENT_PLAYER_BREAK_CHECK and priority < PRIORITY_OBSERVE and self.has_capability(ctx, CAP_PROTECT_MINING) == 0 {
             return STATUS_MISSING_CAPABILITY
         }
-        if event == EVENT_PLAYER_TELEPORT_RESULT and self.has_capability(ctx, CAP_WORLD_WRITE) == 0 { return STATUS_MISSING_CAPABILITY }
+        if (event == EVENT_PLAYER_TELEPORT_RESULT or event == EVENT_TERRAIN_RESULT) and self.has_capability(ctx, CAP_WORLD_WRITE) == 0 {
+            return STATUS_MISSING_CAPABILITY
+        }
         if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED or
             event == EVENT_WORLD_RESTORE_RESULT {
             // Observers also receive the full record.
@@ -6627,6 +6756,21 @@ fn edits_queued_before_the_next_tick_take_room() {
 }
 
 impl CoreHost {
+    // Keep the registered set alive across the query. Both paths check the
+    // owner and the reload generation before reading any entity.
+    fn active_filter(self, filter: AbiHandle) -> (Shared<Map<u32, List<HeldFilter>>>, u32, usize) ! i32 {
+        if not filter.is(HANDLE_FILTER) { fail STATUS_BAD_HANDLE }
+        let s = unsafe { state_at(self.state) }
+        let epoch = s.value.reload_epoch
+        let bound = if let b = s.value.bindings { some((b.filters.copy(), b.plugin)) } else { none }
+        unsafe { _ = s.into_ptr() }
+        let (filters, owner) = bound else fail STATUS_WRONG_PHASE
+        let count = if let made = filters.value.find(owner) { made.len() } else { 0usize }
+        let at = usize(filter.index())
+        if at >= count or filter_handle(at, owner, epoch).raw != filter.raw { fail STATUS_STALE_HANDLE }
+        return (filters, owner, at)
+    }
+
     fn chunk_ready(self, world: AbiHandle, chunk_x: i32, chunk_z: i32, with_entities: bool) -> i32 {
         let s = unsafe { state_at(self.state) }
         let status = if let frame = s.value.bindings {
@@ -6710,6 +6854,21 @@ impl HostV1 for CoreHost {
             out.push(WorldInfo { world: worlds.value[dim].0, min_y: low, height: high - low })
         }
         return STATUS_OK
+    }
+
+    fn region_owns_chunks(mut self, ctx: CtxToken, world: AbiHandle, min_x: i32, min_z: i32, max_x: i32, max_z: i32, out: mut bool) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        if not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
+        if world.generation() == 2 {
+            let status = self.world_open_status(world)
+            if status != STATUS_OK { return status }
+        }
+        let s = unsafe { state_at(self.state) }
+        let status = if let b = s.value.bindings {
+            region_access(b, ctx.scope(), world, min_x, min_z, max_x, max_z, mut out)
+        } else { STATUS_WRONG_PHASE }
+        unsafe { _ = s.into_ptr() }
+        return status
     }
 
     fn chunk_loaded(mut self, ctx: CtxToken, world: AbiHandle, chunk_x: i32, chunk_z: i32) -> i32 {
@@ -8786,20 +8945,12 @@ impl HostV1 for CoreHost {
     }
 
     fn entity_matches(mut self, ctx: CtxToken, entity: AbiHandle, filter: AbiHandle, out: mut bool) -> i32 {
-        if not filter.is(HANDLE_FILTER) { return STATUS_BAD_HANDLE }
-        let s = unsafe { state_at(self.state) }
-        let epoch = s.value.reload_epoch
-        let bound = s.value.bindings.copy()
-        unsafe { _ = s.into_ptr() }
-        let b = bound else return STATUS_WRONG_PHASE
-        let made = b.filters.value.find(b.plugin) else return STATUS_STALE_HANDLE
-        let at = usize(filter.index())
-        if at >= made.len() or filter_handle(at, b.plugin, epoch).raw != filter.raw { return STATUS_STALE_HANDLE }
+        let (filters, owner, at) = match self.active_filter(filter) { ok(v) => v, err(e) => return e }
         var seen = EntitySnapshot {}
         let status = self.entity_snapshot(ctx, entity, mut seen)
         if status != STATUS_OK { return status }
         let (_, kind) = entry_of(AbiHandle { raw: seen.kind }) else return STATUS_INTERNAL
-        out = made[at].kinds.has(kind)
+        out = filters.value[owner][at].kinds.has(kind)
         return STATUS_OK
     }
 
@@ -8857,15 +9008,7 @@ impl HostV1 for CoreHost {
         let (cx0, cz0, cx1, cz1) = (box.min_x >> 4, box.min_z >> 4, box.max_x >> 4, box.max_z >> 4)
         if (i64(cx1) - i64(cx0) + 1) * (i64(cz1) - i64(cz0) + 1) > MAX_BOX_CHUNKS { return STATUS_BAD_ARGUMENT }
         let owners = self.owners() else return STATUS_WRONG_PHASE
-        var cx = cx0
-        while cx <= cx1 {
-            var cz = cz0
-            while cz <= cz1 {
-                if owners.value.of(dim, cx, cz) != region { return STATUS_OUT_OF_REGION }
-                cz += 1
-            }
-            cx += 1
-        }
+        if not owns_rectangle(owners.value, region, dim, cx0, cz0, cx1, cz1) { return STATUS_OUT_OF_REGION }
         out.clear()
         if let online = self.directory() {
             for p in online.value {
@@ -8881,6 +9024,13 @@ impl HostV1 for CoreHost {
             entities.in_box(dim, region, region_world, box, mut out)
         }
         return STATUS_OK
+    }
+
+    fn entities_in_box_filtered(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, filter: AbiHandle, out: mut List<EntitySnapshot>) -> i32 {
+        let (filters, owner, at) = match self.active_filter(filter) { ok(v) => v, err(e) => return e }
+        let status = self.entities_in_box(ctx, world, box, mut out)
+        if status != STATUS_OK { return status }
+        return filter_snapshots(filters.value[owner][at], mut out)
     }
 
     fn try_break_as_player(mut self, ctx: CtxToken, player: AbiHandle, world: AbiHandle, pos: BlockPos, expected: u32, origin: i64, out: mut i64) -> i32 {
@@ -9574,21 +9724,66 @@ impl HostV1 for CoreHost {
         let held = s.value.bindings!.terrain_held.copy()
         let request = TerrainRequest { world: world.raw, cx: x >> 4, cz: z >> 4 }
         var e = s.value.changes()
-        let dup = if let seen = e.value.terrain_request_set { seen.contains(request) } else { false }
-        if dup { return leave(s, e, STATUS_OK) }
-        if let active = held {
-            if active.value.contains(request) { return leave(s, e, STATUS_OK) }
+        let need = e.value.terrain_need(held, request)
+        if need == TerrainNeed.New {
+            let active = if let set = held { set.value.len() } else { 0usize }
+            if active + e.value.terrain_new >= limit { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         }
+        e.value.stage_terrain(request, need, true)
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn terrain_request_batch(mut self, ctx: CtxToken, world: AbiHandle, chunks: List<u8>, out: mut i64) -> i32 {
+        if ctx.in_load() { return STATUS_WRONG_PHASE }
+        let rows = match terrain_rows(world.raw, chunks) {
+            ok(rows) => rows,
+            err(status) => return status,
+        }
+        if not world.is(HANDLE_WORLD) { return STATUS_BAD_HANDLE }
+        if world.generation() == 2 {
+            let status = self.world_open_status(world)
+            if status != STATUS_OK { return status }
+        }
+        var s = unsafe { state_at(self.state) }
+        var grant: (usize, i64)? = none
+        if let b = s.value.bindings {
+            if let (owner, room, start) = b.terrain_window {
+                if owner == s.value.id and b.terrain_requests_open and not b.serving and not b.lent {
+                    grant = some((room, start))
+                }
+            }
+        }
+        let (room, start) = grant else {
+            unsafe { _ = s.into_ptr() }
+            return STATUS_WRONG_PHASE
+        }
+        // All rows address one world. Bounds were checked before conversion to blocks.
+        if let err(status) = terrain_destination(s.value.bindings!, world, rows[0].cx * 16, rows[0].cz * 16) {
+            unsafe { _ = s.into_ptr() }
+            return status
+        }
+        let limit = s.value.bindings!.terrain_ticket_limit
+        let held = s.value.bindings!.terrain_held.copy()
+        var e = s.value.changes()
+        if e.value.terrain_batches.len() >= room { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
         let active = if let set = held { set.value.len() } else { 0usize }
-        if active + e.value.terrain_requests.len() >= limit { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
-        e.value.terrain_requests.push(request)
-        if let seen = mut e.value.terrain_request_set {
-            seen.insert(request)
-        } else {
-            var seen = Set<TerrainRequest>()
-            seen.insert(request)
-            e.value.terrain_request_set = some(seen)
+        var free = limit.saturating_sub(active + e.value.terrain_new)
+        // Preflight the distinct new tickets without touching staged requests.
+        // A late join to an existing ticket never extends its lifetime.
+        var add = List<(TerrainRequest, TerrainNeed)>()
+        for row in rows {
+            let need = e.value.terrain_need(held, row)
+            if need == TerrainNeed.Held or add.any(|pair| pair.0 == row) { continue }
+            if need == TerrainNeed.New {
+                if free == 0 { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+                free -= 1
+            }
+            add.push((row, need))
         }
+        if not s.value.reserve(32 + 16 * rows.len()) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        for (row, need) in add { e.value.stage_terrain(row, need, false) }
+        out = start + i64.wrap(e.value.terrain_batches.len())
+        e.value.terrain_batches.push((out, rows))
         return leave(s, e, STATUS_OK)
     }
 

@@ -758,3 +758,44 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | The chunk's Z. |
 
 Returns 1 for yes and 0 for no.
+
+## terrain_request_batch
+
+Requests temporary loading tickets for all the chunks or none. Loading can generate terrain. Subscribe to `terrain_result` first. Shares the ticket limit with `terrain_request`.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The destination world. |
+| `chunks` | `bytes` | One to sixteen pairs of chunk coordinates. Each pair is X then Z as little-endian `i32` values from -1875000 through 1874999. |
+
+Result: `i64`. The positive number returned by `terrain_request_batch`.
+
+## region_owns_chunks
+
+Check the current call’s ownership of a rectangle of chunks, including both corners. The bounds must be ordered, fit in signed 32-bit block coordinates and cover at most 1,024 chunks. This neither loads chunks nor reserves them.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `min_x` | `i32` | Lowest chunk X. |
+| `min_z` | `i32` | Lowest chunk Z. |
+| `max_x` | `i32` | Highest chunk X. |
+| `max_z` | `i32` | Highest chunk Z. |
+
+Result: `bool`. True for the whole server scope or when the region owns every chunk, including temporary loans. False in global and live calls.

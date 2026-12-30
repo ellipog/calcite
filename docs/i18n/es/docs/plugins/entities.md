@@ -47,6 +47,32 @@ Los eventos regionales, las tareas que siguen a un jugador y los comandos region
 
 Falla con `stale_handle` para una entidad que no encuentra y con `out_of_region` para una que está en otra región.
 
+## Acceso a chunks y consultas de entidades {#chunk-access-and-entity-queries}
+
+Desde la API 1.124, `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` comprueba todos los chunks entre las dos esquinas, ambas incluidas. Devuelve `bad_argument` si los límites están invertidos, hay más de 1024 chunks o algún chunk queda fuera del rango `i32` de coordenadas de bloque. Un identificador de mundo obsoleto da `stale_handle`.
+
+Una región devuelve verdadero solo si posee todos los chunks. Los prestados para esta llamada también cuentan. Para un área válida, el ámbito de servidor con `whole_world` devuelve verdadero. Los ámbitos global y en vivo devuelven falso. El resultado no identifica al propietario ni garantiza que los chunks estén cargados, que puedas escribir o que conserves el acceso en otra llamada.
+
+En `calcite.regions`, `owns_chunk`, `owns_block` y `owns_location` comprueban un cuadrado de radio de 0 a 15 chunks. El valor predeterminado es 0. `owns_entity` devuelve falso ante `out_of_region` y propaga los demás errores.
+
+`ctx.entities_in_box_filtered(world, box, filter)` usa una `BlockBox` y un `Filter` que este plugin registró en la carga actual. Conserva la prueba de posición, la instantánea y el orden de `entities_in_box` sin ampliar el acceso.
+
+Las funciones del SDK `entities` y `nearest` aceptan un filtro opcional. Comprueban posiciones exactas dentro de una `Aabb`, incluidos los límites inferiores y excluidos los superiores. `nearest` recibe un punto `Vec3` y elige la primera coincidencia si las distancias son iguales. Usa una longitud positiva en cada eje y un punto de coordenadas finitas.
+
+`count_in_block` devuelve `none` fuera de la región y `some(0)` para un bloque accesible sin coincidencias.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## Objetos soltados {#dropped-items}
 
 Usa `calcite.dropped_items` con un `minecraft:item` en una región o con `whole_world`. Los dos UUID opcionales cumplen funciones distintas. `owner` limita la recogida a un jugador. `thrower` registra quién lanzó el objeto. `ready_for` solo comprueba el propietario y la espera. También influyen la vinculación de la pila, la protección, los eventos y el espacio del inventario. Las tolvas ignoran el propietario y la espera, y los mobs ignoran el propietario.

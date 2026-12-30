@@ -758,3 +758,44 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | 区块的 Z。 |
 
 是则返回 1，否则返回 0。
+
+## terrain_request_batch
+
+为所有区块一起申请临时加载票。申请失败时不会保留部分请求。加载时可能生成地形。请先订阅 `terrain_result`。加载票上限与 `terrain_request` 共用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `chunks` | `bytes` | 1 至 16 对区块坐标。每对先写 X，再写 Z，均为小端序 `i32`，取值范围为 -1875000 至 1874999（含两端）。 |
+
+结果： `i64`. `terrain_request_batch` 返回的正数编号。
+
+## region_owns_chunks
+
+检查当前调用是否拥有矩形范围内的全部区块，包含两个端点。最小坐标不得大于最大坐标，方块坐标必须在 32 位有符号整数范围内，最多可检查 1,024 个区块。此操作不会加载或预留区块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `min_x` | `i32` | 区块 X 坐标下限。 |
+| `min_z` | `i32` | 区块 Z 坐标下限。 |
+| `max_x` | `i32` | 区块 X 坐标上限。 |
+| `max_z` | `i32` | 区块 Z 坐标上限。 |
+
+结果： `bool`. 在服务器作用域内，或区域拥有所有区块（包括临时借用的区块）时为真。全局调用和实时调用均返回假。

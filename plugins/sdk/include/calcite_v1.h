@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 123u
-#define CALCITE_V1_ABI_VERSION 0x1007bu
-#define CALCITE_V1_FN_COUNT 502u
+#define CALCITE_V1_ABI_MINOR 124u
+#define CALCITE_V1_ABI_VERSION 0x1007cu
+#define CALCITE_V1_FN_COUNT 505u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -852,6 +852,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_FISHING_HOOK_PROGRESS 107u
 #define CALCITE_V1_EVENT_PLAYER_BLOCK_CONTACT 108u
 #define CALCITE_V1_EVENT_PLAYER_SPIN_CONTACT 109u
+#define CALCITE_V1_EVENT_TERRAIN_RESULT 110u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2575,6 +2576,9 @@ typedef struct CalciteHostV1 {
     int32_t (*server_ticking_worlds)(void* host, uint64_t ctx);
     int32_t (*server_pause_hold)(void* host, uint64_t ctx, uint32_t ticks);
     int32_t (*server_paused)(void* host, uint64_t ctx);
+    int32_t (*terrain_request_batch)(void* host, uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out);
+    int32_t (*region_owns_chunks)(void* host, uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+    int32_t (*entities_in_box_filtered)(void* host, uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -2859,8 +2863,8 @@ CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t c
  * `missing_capability` without it: `action_audit` for `block_break_check`,
  * `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining`
  * for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and
- * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` also needs
- * `world_write`. (ID 74)
+ * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` and
+ * `terrain_result` also need `world_write`. (ID 74)
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
@@ -5072,6 +5076,19 @@ CALCITE_V1_IMPORT("server_pause_hold") int32_t calcite_v1_server_pause_hold(uint
  * hold takes effect at the next decision. This flag is independent of `/tick freeze`. (ID 501)
  */
 CALCITE_V1_IMPORT("server_paused") int32_t calcite_v1_server_paused(uint64_t ctx);
+/* Requests temporary loading tickets for all the chunks or none. Loading can generate terrain.
+ * Subscribe to `terrain_result` first. Shares the ticket limit with `terrain_request`. (ID 502)
+ */
+CALCITE_V1_IMPORT("terrain_request_batch") int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out);
+/* Check the current call’s ownership of a rectangle of chunks, including both corners. The
+ * bounds must be ordered, fit in signed 32-bit block coordinates and cover at most 1,024 chunks.
+ * This neither loads chunks nor reserves them. (ID 503)
+ */
+CALCITE_V1_IMPORT("region_owns_chunks") int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+/* Read the same positions in the same order as `entities_in_box`, keeping only entities that pass
+ * a registered filter. This tests the snapshots themselves. (ID 504)
+ */
+CALCITE_V1_IMPORT("entities_in_box_filtered") int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

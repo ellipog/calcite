@@ -1745,3 +1745,17 @@ Bevor ein Spieler beim Drehen einen Spieler, eine Kreatur oder einen Rüstungsst
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, gegebenenfalls ein Spieler. |
+
+## terrain_result
+
+Meldet die Ergebnisse nur der anfragenden Plugin-Instanz. Jede Zeile beschreibt eine frühere Prüfung. Prüfe den Chunk vor der Verwendung erneut.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 110 | 1.124 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die positive Nummer, die `terrain_request_batch` zurückgibt. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die angefragte Welt. Ihr Handle kann abgelaufen sein. |
+| `chunks` | `nbt` | nein | In der Reihenfolge der Anfrage, einschließlich Duplikaten. Jeder Verbund enthält die Chunk-Koordinaten `x` und `z`, den Server-`tick` und den `status` `ready`, `expired` oder `closed`. |

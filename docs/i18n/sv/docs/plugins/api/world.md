@@ -758,3 +758,44 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Chunkens Z. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## terrain_request_batch
+
+Begär tillfälliga laddningsbiljetter för alla chunkar eller inga. Laddningen kan generera terräng. Prenumerera först på `terrain_result`. Delar biljettgräns med `terrain_request`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Målvärlden. |
+| `chunks` | `bytes` | Ett till sexton par chunkkoordinater. Varje par är X följt av Z som `i32` i little-endian-ordning från och med -1875000 till och med 1874999. |
+
+Resultat: `i64`. Det positiva nummer som `terrain_request_batch` returnerar.
+
+## region_owns_chunks
+
+Kontrollerar om anropet råder över en rektangel av chunkar, med båda hörnen. Gränserna ska vara ordnade, rymmas i 32-bitars blockkoordinater med tecken och omfatta högst 1 024 chunkar. Inga chunkar läses in eller reserveras.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `min_x` | `i32` | Minsta X för chunkarna. |
+| `min_z` | `i32` | Minsta Z för chunkarna. |
+| `max_x` | `i32` | Största X för chunkarna. |
+| `max_z` | `i32` | Största Z för chunkarna. |
+
+Resultat: `bool`. Sant i serveromfånget eller när regionen råder över alla chunkar, även tillfälligt lånade. Falskt i globala anrop och liveanrop.

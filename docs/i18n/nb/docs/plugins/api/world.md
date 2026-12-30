@@ -758,3 +758,44 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Z for chunken. |
 
 Returnerer 1 for ja og 0 for nei.
+
+## terrain_request_batch
+
+Ber om midlertidige lastebilletter for alle chunkene eller ingen. Lasting kan generere terreng. Abonner først på `terrain_result`. Deler billettgrense med `terrain_request`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | region, global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Målverdenen. |
+| `chunks` | `bytes` | Ett til seksten par chunkkoordinater. Hvert par er X fulgt av Z som `i32` i little-endian-rekkefølge fra og med -1875000 til og med 1874999. |
+
+Resultat: `i64`. Det positive nummeret `terrain_request_batch` returnerer.
+
+## region_owns_chunks
+
+Sjekker om kallet rår over et rektangel av chunker, med begge hjørnene. Grensene må stå i riktig rekkefølge, få plass i 32-bits blokkkoordinater med fortegn og dekke høyst 1 024 chunker. Ingen chunker lastes eller reserveres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `min_x` | `i32` | Minste X for chunkene. |
+| `min_z` | `i32` | Minste Z for chunkene. |
+| `max_x` | `i32` | Største X for chunkene. |
+| `max_z` | `i32` | Største Z for chunkene. |
+
+Resultat: `bool`. Sant i serveromfanget eller når regionen rår over alle chunkene, også dem den låner midlertidig. Usant i globale kall og livekall.

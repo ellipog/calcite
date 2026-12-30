@@ -491,3 +491,23 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | Dosłowna nazwa pola o długości od 1 do 65535 bajtów. |
 
 W razie powodzenia zwraca 0.
+
+## entities_in_box_filtered
+
+Odczytuje te same pozycje w tej samej kolejności co `entities_in_box` i zachowuje tylko byty spełniające zarejestrowany filtr. Filtr sprawdza bezpośrednio migawki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.124 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Granice bloków włącznie. |
+| `filter` | [`handle:filter`](README.md#handles) | Filtr zarejestrowany przez tę wtyczkę. |
+
+Wynik: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Pasujące migawki w kolejności zapytania.

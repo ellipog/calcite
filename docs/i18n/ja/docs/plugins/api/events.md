@@ -1745,3 +1745,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | いいえ | プレイヤー。 |
 | `entity` | [`handle:entity`](README.md#handles) | いいえ | エンティティ。プレイヤーの場合もあります。 |
+
+## terrain_result
+
+要求したプラグインのインスタンスだけに結果を送ります。各行は確認時点の記録です。チャンクを使う前にもう一度確認してください。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 110 | 1.124 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | いいえ | `terrain_request_batch` が返した正の番号。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 要求したワールド。ハンドルは無効になっている場合があります。 |
+| `chunks` | `nbt` | いいえ | 重複も含めた要求順のリスト。各コンパウンドにはチャンク座標 `x` と `z`、サーバーの `tick`、および `ready`、`expired`、`closed` のいずれかの `status` が入ります。 |
