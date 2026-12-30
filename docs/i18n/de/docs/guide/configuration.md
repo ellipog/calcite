@@ -296,6 +296,7 @@ Ein Plugin, das aus einem Java-Plugin für Paper entstanden ist, hat `follows = 
 | Was | Im Spiel | Wie bei Paper |
 | --- | --- | --- |
 | Was die anderen erfahren, wenn ein Spieler gekickt wird | Der Name ist anklickbar | Der Name ist einfacher Text |
+| Der Name dessen, der im Chat schreibt | Der Name ist anklickbar | Der Name ist einfacher Text |
 | Wann ein Spieler zum ersten Mal beigetreten ist und sich zuletzt angemeldet hat | Nicht gespeichert | In der Datei des Spielers gespeichert, in `bukkit` und `Paper` |
 | Der Slot der Schnellzugriffsleiste, den ein Spieler nach Tod und Respawn hält | Der erste | Der zuvor gehaltene |
 | Der Weg eines Spielers seit seinem letzten Schrittgeräusch, nach Tod und Respawn | Zählt ab null | Zählt weiter |

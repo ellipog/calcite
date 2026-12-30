@@ -296,6 +296,7 @@ En plugin som gjorts av en Java-plugin för Paper har `follows = "paper"` i sin 
 | Vad | I spelet | Som på Paper |
 | --- | --- | --- |
 | Vad de andra får veta när en spelare sparkas ut | Namnet går att klicka på | Namnet är vanlig text |
+| Namnet på den som skriver i chatten | Namnet går att klicka på | Namnet är vanlig text |
 | När en spelare först kom in och senast loggade in | Sparas inte | Sparas i spelarens fil, i `bukkit` och `Paper` |
 | Rutan i snabbfältet som en spelare har vald efter att ha dött och återuppstått | Den första | Den de hade vald |
 | Hur långt en spelare har gått sedan sitt senaste fotsteg, efter att ha dött och återuppstått | Räknas från noll | Räknas vidare |

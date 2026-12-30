@@ -296,6 +296,7 @@ Un plugin hecho a partir de un plugin de Java para Paper tiene `follows = "paper
 | Qué | En el juego | Como en Paper |
 | --- | --- | --- |
 | Lo que se dice a los demás cuando se expulsa a un jugador | Se puede hacer clic en el nombre | El nombre es texto simple |
+| El nombre de quien escribe en el chat | Se puede hacer clic en el nombre | El nombre es texto simple |
 | Cuándo entró un jugador por primera vez y cuándo inició sesión por última vez | No se guarda | Se guarda en el archivo del jugador, en `bukkit` y `Paper` |
 | La ranura de la barra rápida que tiene seleccionada un jugador al morir y reaparecer | La primera | La que tenía |
 | La distancia recorrida desde el último sonido de paso de un jugador, tras morir y reaparecer | Se cuenta desde cero | Se sigue contando |
