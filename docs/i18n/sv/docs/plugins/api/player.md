@@ -1635,3 +1635,41 @@ int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, s
 | `player` | [`handle:player`](README.md#handles) | Spelaren i den här regionen. |
 
 Resultat: `bytes`. En NBT-sammansättning med `mode` och `ticks` från `player_set_time`, `weather` från `player_set_weather` (heltal) och `has_weather` (byte). Om det finns en standardklocka innehåller `clock` fälten `name`, `ticks`, `fraction` och `rate` som servern skulle skicka dem.
+
+## player_profile_by_name
+
+Köar en profilsökning med kontonamnet. Prenumerera först på `player_profile_result`. Uppslag kan inte köas av leverantörer, tjänstehanterare, kod för kommandoförslag eller liveinstanser, vid `server_stopping` eller när pluginen laddas ur.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | En till sexton ASCII-bokstäver, siffror eller understreck. Ett namnuppslag kan läsa en giltig koppling till ett UUID. Det skapar inga offlineidentiteter och ändrar varken sparade användare eller deras ordning efter senaste användning. |
+| `cache_only` | `bool` | Kontrollera bara cachen. Skicka ingen nätverksbegäran. |
+
+Resultat: `i64`. Det positiva nummer som uppslaget gav tillbaka.
+
+## player_profile_by_uuid
+
+Köar en profilsökning med UUID. Prenumerera först på `player_profile_result`. Uppslag kan inte köas av leverantörer, tjänstehanterare, kod för kommandoförslag eller liveinstanser, vid `server_stopping` eller när pluginen laddas ur.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Kontots UUID. |
+| `cache_only` | `bool` | Kontrollera bara cachen. Skicka ingen nätverksbegäran. |
+
+Resultat: `i64`. Det positiva nummer som uppslaget gav tillbaka.

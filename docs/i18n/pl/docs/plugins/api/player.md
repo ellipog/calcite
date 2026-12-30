@@ -1635,3 +1635,41 @@ int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, s
 | `player` | [`handle:player`](README.md#handles) | Gracz w tym regionie. |
 
 Wynik: `bytes`. Złożony znacznik NBT zawierający `mode` i `ticks` z `player_set_time`, `weather` z `player_set_weather` (liczby całkowite) i `has_weather` (bajt). Jeśli istnieje domyślny zegar, `clock` zawiera `name`, `ticks`, `fraction` i `rate` w postaci wysyłanej przez serwer.
+
+## player_profile_by_name
+
+Kolejkuje wyszukanie profilu po nazwie konta. Najpierw zasubskrybuj `player_profile_result`. Zapytania są niedostępne w dostawcach, obsłudze usług, podpowiedziach poleceń, instancjach live i `server_stopping` oraz podczas wyładowywania wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `name` | `str` | Od jednego do szesnastu znaków ASCII, tylko litery, cyfry i podkreślenia. Wyszukiwanie po nazwie może odczytać ważne powiązanie z UUID. Nie tworzy tożsamości offline ani nie zmienia zapisanych użytkowników czy ich kolejności według ostatniego użycia. |
+| `cache_only` | `bool` | Sprawdź tylko pamięć podręczną. Nie wysyłaj żądania sieciowego. |
+
+Wynik: `i64`. Dodatni numer zwrócony przez zapytanie.
+
+## player_profile_by_uuid
+
+Kolejkuje wyszukanie profilu po UUID. Najpierw zasubskrybuj `player_profile_result`. Zapytania są niedostępne w dostawcach, obsłudze usług, podpowiedziach poleceń, instancjach live i `server_stopping` oraz podczas wyładowywania wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID konta. |
+| `cache_only` | `bool` | Sprawdź tylko pamięć podręczną. Nie wysyłaj żądania sieciowego. |
+
+Wynik: `i64`. Dodatni numer zwrócony przez zapytanie.

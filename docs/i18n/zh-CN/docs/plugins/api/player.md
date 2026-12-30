@@ -1635,3 +1635,41 @@ int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, s
 | `player` | [`handle:player`](README.md#handles) | 此区域中的玩家。 |
 
 结果： `bytes`. NBT 复合标签，包含 `player_set_time` 的 `mode` 和 `ticks`、`player_set_weather` 的 `weather`（整数）以及 `has_weather`（字节）。如果存在默认时钟，`clock` 包含服务器准备发送的 `name`、`ticks`、`fraction` 和 `rate`。
+
+## player_profile_by_name
+
+按账号名将档案查询加入队列。请先订阅 `player_profile_result`。提供程序、服务处理函数、命令补全处理函数和 live 实例不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 1 到 16 个 ASCII 字母、数字或下划线。按名称查询时，可以读取尚未过期的名称与 UUID 映射。查询不会创建离线身份，也不会更改已保存的用户或其最近使用顺序。 |
+| `cache_only` | `bool` | 仅检查缓存，不发送网络请求。 |
+
+结果： `i64`. 查询返回的正数编号。
+
+## player_profile_by_uuid
+
+按 UUID 将档案查询加入队列。请先订阅 `player_profile_result`。提供程序、服务处理函数、命令补全处理函数和 live 实例不能将查询加入队列。处理 `server_stopping` 事件和卸载插件期间也不能入队。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | 账号的 UUID。 |
+| `cache_only` | `bool` | 仅检查缓存，不发送网络请求。 |
+
+结果： `i64`. 查询返回的正数编号。

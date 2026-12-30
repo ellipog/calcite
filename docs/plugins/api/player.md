@@ -1635,3 +1635,41 @@ int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, s
 | `player` | [`handle:player`](README.md#handles) | The player in this region. |
 
 Result: `bytes`. An NBT compound with `mode` and `ticks` from `player_set_time`, `weather` from `player_set_weather` (integers) and `has_weather` (byte). If a default clock exists, `clock` contains `name`, `ticks`, `fraction` and `rate` as the server would send them.
+
+## player_profile_by_name
+
+Queues a profile lookup by account name. Subscribe to `player_profile_result` first. Providers, service handlers, command completion handlers and live instances cannot queue lookups. This also applies during `server_stopping` and unload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `name` | `str` | One to sixteen ASCII letters, digits or underscores. A name lookup can read an unexpired UUID mapping. It creates no offline identities and leaves saved users and their last-use order unchanged. |
+| `cache_only` | `bool` | Only check the cache. Never start a network request. |
+
+Result: `i64`. The positive number returned by the lookup.
+
+## player_profile_by_uuid
+
+Queues a profile lookup by UUID. Subscribe to `player_profile_result` first. Providers, service handlers, command completion handlers and live instances cannot queue lookups. This also applies during `server_stopping` and unload.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | The account UUID. |
+| `cache_only` | `bool` | Only check the cache. Never start a network request. |
+
+Result: `i64`. The positive number returned by the lookup.

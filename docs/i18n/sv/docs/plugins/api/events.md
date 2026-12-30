@@ -1933,3 +1933,18 @@ Skickar resultaten till den plugininstans som begärde dem. Varje rad beskriver 
 | `request` | `i64` | nej | Det positiva nummer som `terrain_request_batch` returnerar. |
 | `world` | [`handle:world`](README.md#handles) | nej | Den begärda världen. Handtaget kan ha blivit ogiltigt. |
 | `chunks` | `nbt` | nej | I begärans ordning, inklusive dubbletter. Varje sammansatt tagg innehåller chunkkoordinaterna `x` och `z`, serverns `tick` och en `status` som är `ready`, `expired` eller `closed`. `tick` är tidpunkten för kontrollen så som `server_tick` anger den. Senare versioner kan lägga till fler statusar. |
+
+## player_profile_result
+
+Resultatet skickas till den instans av pluginen som frågade. Kräver `net_http`. Leveransen upphör när pluginen läses in på nytt eller inaktiveras. Pågående tjänsteanrop tar upp plats tills servern har hämtat svaren.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nej | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `request` | `i64` | nej | Det positiva nummer som uppslaget gav tillbaka. Om ett kommando svarar med ett fel kastar servern de uppslag som kommandot köade. |
+| `cached` | `bool` | nej | Träff i den delade profilcachen med begränsat utrymme. Även sparade negativa svar räknas. |
+| `status` | `i32` | nej | `ok` för en profil, `not_found` om inget konto stämmer eller ett uppslag enbart i cachen inte hittar något, `io_error` om kontotjänsterna misslyckades eller har paus efter fel, `budget_exceeded` om profilen är för stor. |
+| `profile` | `nbt` | nej | UUID, namn och egenskaper med eventuella signaturer. Servern kan gruppera egenskaperna efter namn när händelsen skapas. Valfritt. |

@@ -1933,3 +1933,18 @@ Meldet die Ergebnisse nur der anfragenden Plugin-Instanz. Jede Zeile beschreibt 
 | `request` | `i64` | nein | Die positive Nummer, die `terrain_request_batch` zurückgibt. |
 | `world` | [`handle:world`](README.md#handles) | nein | Die angefragte Welt. Ihr Handle kann abgelaufen sein. |
 | `chunks` | `nbt` | nein | In der Reihenfolge der Anfrage, einschließlich Duplikaten. Jeder Verbund enthält die Chunk-Koordinaten `x` und `z`, den Server-`tick` und den `status` `ready`, `expired` oder `closed`. `tick` ist die Zeit der Prüfung, wie `server_tick` sie angibt. Spätere Versionen können weitere Status ergänzen. |
+
+## player_profile_result
+
+Ergebnis für die anfragende Plugin-Instanz. Erfordert `net_http`. Neuladen oder Deaktivieren beendet die Zustellung. Laufende Dienstaufrufe belegen ihren Platz, bis der Server die Antworten abgeholt hat.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `request` | `i64` | nein | Die positive Nummer, die die Abfrage zurückgibt. Antwortet ein Befehl mit einem Fehler, verwirft der Server dessen Abfragen. |
+| `cached` | `bool` | nein | Treffer im gemeinsamen, größenbegrenzten Profilcache, auch bei einem gespeicherten negativen Ergebnis. |
+| `status` | `i32` | nein | `ok` bei Erfolg, `not_found`, wenn kein Konto passt oder eine reine Cacheabfrage nichts findet, `io_error`, wenn die Kontodienste ausfallen oder nach Fehlern pausieren, `budget_exceeded` bei einem zu großen Profil. |
+| `profile` | `nbt` | nein | UUID, Name und Eigenschaften mit optionalen Signaturen. Der Server kann Eigenschaften im Ereignis nach Namen gruppieren. Optional. |

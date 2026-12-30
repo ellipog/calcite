@@ -11,7 +11,7 @@ Suscripción a eventos, modificación y cancelación del evento actual y eventos
 
 ## event_subscribe
 
-Suscribe el plugin a un evento. El anfitrión solo distribuye eventos con algún plugin suscrito, por lo que no hay coste por eventos sin suscriptores. Algunos eventos requieren otra capacidad además de `events`, y sin ella devuelven `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` y `world_restore_result`, `protect_mining` para `player_break_check` con una prioridad anterior a `observe`, `mine_as_player` para `player_mined` y `player_break_result`, y `virtual` para `virtual_menu`. `player_teleport_result` y `terrain_result` también requieren `world_write`. `plugin_broadcast` requiere `broadcast_filter`. Para suscribirse a `service_change` también hace falta `messaging`.
+Suscribe el plugin a un evento. El anfitrión solo distribuye eventos con algún plugin suscrito, por lo que no hay coste por eventos sin suscriptores. Algunos eventos requieren otra capacidad además de `events`, y sin ella devuelven `missing_capability`: `action_audit` para `block_break_check`, `block_break_committed`, `item_pickup_committed` y `world_restore_result`, `protect_mining` para `player_break_check` con una prioridad anterior a `observe`, `mine_as_player` para `player_mined` y `player_break_result`, y `virtual` para `virtual_menu`. `player_teleport_result` y `terrain_result` también requieren `world_write`. `plugin_broadcast` requiere `broadcast_filter`. Para suscribirse a `service_change` también hace falta `messaging`. `player_profile_result` también necesita `net_http`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

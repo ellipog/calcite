@@ -4496,4 +4496,20 @@ int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint6
     return t->task_schedule_until_leave(t->host, ctx, owner, key, delay, period, callback, on_leave, captures_ptr, captures_len, out);
 }
 
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 557u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_profile_by_name) + sizeof(t->player_profile_by_name) || t->player_profile_by_name == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_profile_by_name(t->host, ctx, name_ptr, name_len, cache_only, out);
+}
+
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 558u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_profile_by_uuid) + sizeof(t->player_profile_by_uuid) || t->player_profile_by_uuid == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_profile_by_uuid(t->host, ctx, uuid_ptr, uuid_len, cache_only, out);
+}
+
 #endif

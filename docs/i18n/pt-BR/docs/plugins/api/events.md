@@ -1933,3 +1933,18 @@ Envia os resultados à instância do plugin que os solicitou. Cada linha descrev
 | `request` | `i64` | não | O número positivo que `terrain_request_batch` retorna. |
 | `world` | [`handle:world`](README.md#handles) | não | O mundo solicitado. O identificador pode ter expirado. |
 | `chunks` | `nbt` | não | Na ordem do pedido, incluindo duplicatas. Cada composto contém as coordenadas de chunk `x` e `z`, o `tick` do servidor e um `status` de `ready`, `expired` ou `closed`. `tick` é o momento da verificação, como `server_tick` informa. Versões futuras podem adicionar mais estados. |
+
+## player_profile_result
+
+Resultado para a instância do plugin que fez a consulta. Requer `net_http`. Recarregar ou desativar o plugin interrompe a entrega. As chamadas em andamento ocupam suas vagas até o servidor recolher as respostas.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número positivo retornado pela consulta. Se um comando responder com erro, o servidor descartará as consultas que ele enfileirou. |
+| `cached` | `bool` | não | Resultado encontrado no cache de perfis compartilhado e de tamanho limitado, inclusive se a resposta salva for negativa. |
+| `status` | `i32` | não | `ok` se houver um perfil, `not_found` se nenhuma conta corresponder ou uma consulta só ao cache não encontrar nada, `io_error` se os serviços de contas falharam ou estão em pausa após falhas, `budget_exceeded` se o perfil for grande demais. |
+| `profile` | `nbt` | não | UUID, nome e propriedades com assinaturas opcionais. O servidor pode agrupar as propriedades por nome ao montar o evento. Opcional. |

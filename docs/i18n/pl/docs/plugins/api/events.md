@@ -1933,3 +1933,18 @@ Wysyła wyniki do instancji wtyczki, która o nie poprosiła. Każdy wiersz opis
 | `request` | `i64` | nie | Dodatni numer zwrócony przez `terrain_request_batch`. |
 | `world` | [`handle:world`](README.md#handles) | nie | Żądany świat. Jego uchwyt mógł wygasnąć. |
 | `chunks` | `nbt` | nie | W kolejności żądania, z powtórzeniami. Każdy znacznik złożony zawiera współrzędne chunka `x` i `z`, `tick` serwera oraz `status` o wartości `ready`, `expired` lub `closed`. `tick` to czas sprawdzenia, taki jaki podaje `server_tick`. Późniejsze wersje mogą dodać kolejne stany. |
+
+## player_profile_result
+
+Wynik dla instancji wtyczki, która wysłała zapytanie. Wymaga `net_http`. Przeładowanie lub wyłączenie wtyczki kończy dostarczanie wyników. Trwające wywołania usług zajmują miejsca do chwili odebrania odpowiedzi przez serwer.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Dodatni numer zwrócony przez zapytanie. Jeśli polecenie odpowie błędem, serwer odrzuci zapytania dodane przez nie do kolejki. |
+| `cached` | `bool` | nie | Trafienie we wspólnej pamięci podręcznej profili o ograniczonej pojemności. Dotyczy też zapisanych odpowiedzi negatywnych. |
+| `status` | `i32` | nie | `ok` po znalezieniu profilu, `not_found`, gdy żadne konto nie pasuje lub zapytanie tylko do pamięci podręcznej nic nie znalazło, `io_error`, gdy usługi kont zawiodły lub mają przerwę po błędach, `budget_exceeded` przy zbyt dużym profilu. |
+| `profile` | `nbt` | nie | UUID, nazwa i właściwości z opcjonalnymi podpisami. Serwer może grupować właściwości według nazwy podczas tworzenia zdarzenia. Opcjonalne. |

@@ -1635,3 +1635,41 @@ int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, s
 | `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
 
 Resultado: `bytes`. Un compuesto NBT con `mode` y `ticks` de `player_set_time`, `weather` de `player_set_weather` (enteros) y `has_weather` (byte). Si hay un reloj predeterminado, `clock` contiene `name`, `ticks`, `fraction` y `rate` tal como los enviaría el servidor.
+
+## player_profile_by_name
+
+Encola una consulta de perfil por nombre de cuenta. Suscríbete primero a `player_profile_result`. No se admiten consultas desde proveedores, manejadores de servicios, autocompletado de comandos, instancias live o `server_stopping`, ni al retirar el plugin de la memoria.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `name` | `str` | Entre uno y dieciséis caracteres ASCII, solo letras, dígitos y guiones bajos. La consulta por nombre puede leer un vínculo vigente con un UUID. No crea usuarios sin conexión ni modifica los usuarios guardados o su orden de uso reciente. |
+| `cache_only` | `bool` | Consulta solo la caché. No inicies una petición de red. |
+
+Resultado: `i64`. El número positivo que devuelve la consulta.
+
+## player_profile_by_uuid
+
+Encola una consulta de perfil por UUID. Suscríbete primero a `player_profile_result`. No se admiten consultas desde proveedores, manejadores de servicios, autocompletado de comandos, instancias live o `server_stopping`, ni al retirar el plugin de la memoria.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | El UUID de la cuenta. |
+| `cache_only` | `bool` | Consulta solo la caché. No inicies una petición de red. |
+
+Resultado: `i64`. El número positivo que devuelve la consulta.

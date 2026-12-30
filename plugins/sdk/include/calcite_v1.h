@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 159u
-#define CALCITE_V1_ABI_VERSION 0x1009fu
-#define CALCITE_V1_FN_COUNT 557u
+#define CALCITE_V1_ABI_MINOR 160u
+#define CALCITE_V1_ABI_VERSION 0x100a0u
+#define CALCITE_V1_FN_COUNT 559u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -886,6 +886,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_PLUGIN_BROADCAST 118u
 #define CALCITE_V1_EVENT_SERVICE_CHANGE 119u
 #define CALCITE_V1_EVENT_TERRAIN_RESULT 120u
+#define CALCITE_V1_EVENT_PLAYER_PROFILE_RESULT 121u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2727,6 +2728,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_cart_spawner_reset)(void* host, uint64_t ctx, uint64_t cart);
     int32_t (*live_trial_spawner)(void* host, uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
     int32_t (*task_schedule_until_leave)(void* host, uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+    int32_t (*player_profile_by_name)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+    int32_t (*player_profile_by_uuid)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3014,7 +3017,8 @@ CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t c
  * for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and
  * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` and
  * `terrain_result` also need `world_write`. `plugin_broadcast` requires `broadcast_filter`.
- * Subscribing to `service_change` also needs `messaging`. (ID 74)
+ * Subscribing to `service_change` also needs `messaging`. `player_profile_result` also needs
+ * `net_http`. (ID 74)
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
@@ -5512,6 +5516,16 @@ CALCITE_V1_IMPORT("live_trial_spawner") int32_t calcite_v1_live_trial_spawner(ui
  * stays pending and runs late, where `task_schedule` drops it. (ID 556)
  */
 CALCITE_V1_IMPORT("task_schedule_until_leave") int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+/* Queues a profile lookup by account name. Subscribe to `player_profile_result` first. Providers,
+ * service handlers, command completion handlers and live instances cannot queue lookups. This also
+ * applies during `server_stopping` and unload. (ID 557)
+ */
+CALCITE_V1_IMPORT("player_profile_by_name") int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+/* Queues a profile lookup by UUID. Subscribe to `player_profile_result` first. Providers, service
+ * handlers, command completion handlers and live instances cannot queue lookups. This also applies
+ * during `server_stopping` and unload. (ID 558)
+ */
+CALCITE_V1_IMPORT("player_profile_by_uuid") int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

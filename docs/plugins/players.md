@@ -67,6 +67,52 @@ Most calls work only on a player in the calling region, and fail with `out_of_re
 
 A handle for a player who is offline but has been seen before works only with `player_name`, `player_uuid` and `player_online`.
 
+## Account profiles
+
+In API 1.160, queue `player_profile_by_name` or `player_profile_by_uuid` only from `GlobalCtx` or from `ServerCtx` with `whole_world`. Request `events` and `net_http` and subscribe to `"player_profile_result"` first. Use 1 to 16 ASCII letters, digits or underscores for a name.
+
+Providers, service handlers, command completion handlers and live instances cannot queue lookups. This also applies during `server_stopping` and unload. If a command replies with an error, the server drops the lookups it queued.
+
+Each accepted request returns a positive `i64` that matches `request` in the event. The server takes up to 4 requests from the queue per tick and sends at most 1 to the account services. Each request counts toward the limits of 8 per plugin and 64 across the server until delivery finishes. A full queue returns `budget_exceeded`.
+
+Reloading or disabling the plugin stops delivery. Pending service calls keep their slots until the server collects the replies.
+
+Lookups share a bounded profile cache with `/fetchprofile`. A name lookup can read an unexpired UUID mapping. It creates no offline identities and leaves saved users and their last-use order unchanged. Set `cache_only: true` to prevent network requests.
+
+Use `ProfileResult.read(e)`. On `ok`, `profile` contains the UUID, name and properties with optional signatures. Properties follow the event order, which may differ from the service response. `cached` includes cached misses. `not_found` means that no account matches, or with `cache_only` that the cache has none. `io_error` means that the account services failed, which says nothing about the account. When they refuse a request because there were too many, the server sends them no lookups for 60 seconds, and after three failures in a row for 30 seconds. A lookup that needs them gets `io_error` at once during that time. In the event, `budget_exceeded` means the profile was too large to send.
+
+This example also needs `commands`. The sender gets the request number. The server logs the property count or the result status.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Reading a player
 
 | Call | Returns | Fails with |

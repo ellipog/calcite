@@ -67,6 +67,52 @@ Większość funkcji działa tylko na graczach w regionie, z którego pochodzi w
 
 Uchwyt gracza, który był już kiedyś na serwerze, ale teraz nie jest połączony, działa tylko z funkcjami `player_name`, `player_uuid` i `player_online`.
 
+## Profile kont {#account-profiles}
+
+Od wersji API 1.160 zapytania przez `player_profile_by_name` lub `player_profile_by_uuid` możesz dodawać do kolejki tylko z `GlobalCtx` lub z `ServerCtx` z uprawnieniem `whole_world`. Najpierw poproś o `events` i `net_http` i zasubskrybuj `"player_profile_result"`. Nazwa może zawierać od 1 do 16 liter ASCII, cyfr lub znaków podkreślenia.
+
+Zapytania są niedostępne w dostawcach, obsłudze usług, podpowiedziach poleceń, instancjach live i `server_stopping` oraz podczas wyładowywania wtyczki. Jeśli polecenie odpowie błędem, serwer odrzuci zapytania dodane przez nie do kolejki.
+
+Każde przyjęte zapytanie zwraca dodatnią wartość `i64` odpowiadającą polu `request` w zdarzeniu. Serwer pobiera z kolejki do 4 zapytań na tick i wysyła najwyżej 1 do usług kont. Każde zapytanie wlicza się do limitu 8 na wtyczkę i 64 na cały serwer aż do zakończenia dostarczania wyniku. Pełna kolejka powoduje zwrócenie `budget_exceeded`.
+
+Przeładowanie lub wyłączenie wtyczki kończy dostarczanie wyników. Trwające wywołania usług zajmują miejsca do chwili odebrania odpowiedzi przez serwer.
+
+Zapytania korzystają z tej samej pamięci podręcznej profili o ograniczonej pojemności co `/fetchprofile`. Wyszukiwanie po nazwie może odczytać ważne powiązanie z UUID. Nie tworzy tożsamości offline ani nie zmienia zapisanych użytkowników czy ich kolejności według ostatniego użycia. Użyj `cache_only: true`, aby uniknąć zapytań sieciowych.
+
+Odczytaj zdarzenie za pomocą `ProfileResult.read(e)`. Przy statusie `ok` pole `profile` zawiera UUID, nazwę i właściwości z opcjonalnymi podpisami. Właściwości mają kolejność ze zdarzenia, która może się różnić od kolejności w odpowiedzi usługi. `cached` obejmuje też zapisane odpowiedzi negatywne. `not_found` oznacza, że żadne konto nie pasuje, a przy `cache_only`, że nie ma go w pamięci podręcznej. `io_error` oznacza, że usługi kont zawiodły, co nic nie mówi o koncie. Gdy odrzucą zapytanie, bo było ich zbyt wiele, serwer przez 60 sekund nie wysyła do nich zapytań, a po trzech błędach z rzędu przez 30 sekund. W tym czasie zapytanie, które ich potrzebuje, od razu otrzymuje `io_error`. W zdarzeniu `budget_exceeded` oznacza, że profil był za duży do wysłania.
+
+Ten przykład wymaga też `commands`. Osoba wykonująca polecenie otrzymuje numer zapytania. Serwer zapisuje w dzienniku liczbę właściwości lub status wyniku.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Odczytywanie danych gracza {#reading-a-player}
 
 | Wywołanie | Wynik | Możliwe błędy |

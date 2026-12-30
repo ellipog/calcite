@@ -67,6 +67,52 @@ A maioria das chamadas só funciona com um jogador na região que faz a chamada 
 
 O handle de um jogador offline que o servidor já viu antes só funciona com `player_name`, `player_uuid` e `player_online`.
 
+## Perfis de conta {#account-profiles}
+
+A partir da API 1.160, só é possível enfileirar consultas de `player_profile_by_name` ou `player_profile_by_uuid` em `GlobalCtx` ou em `ServerCtx` com `whole_world`. Primeiro, solicite `events` e `net_http` e assine `"player_profile_result"`. Os nomes aceitam de 1 a 16 letras ASCII, dígitos ou sublinhados.
+
+Provedores, manipuladores de serviços, sugestões de comandos e instâncias live não podem enfileirar consultas. Isso também vale em `server_stopping` e durante o descarregamento do plugin. Se um comando responder com erro, o servidor descartará as consultas que ele enfileirou.
+
+Cada solicitação aceita retorna um `i64` positivo que corresponde a `request` no evento. O servidor retira até 4 solicitações da fila por tick e envia no máximo 1 aos serviços de contas. Cada solicitação conta para os limites de 8 por plugin e 64 no servidor inteiro até o fim da entrega. Quando a fila está cheia, a chamada retorna `budget_exceeded`.
+
+Recarregar ou desativar o plugin interrompe a entrega. As chamadas em andamento ocupam suas vagas até o servidor recolher as respostas.
+
+As consultas compartilham um cache de perfis de tamanho limitado com `/fetchprofile`. A busca por nome pode ler um vínculo ainda válido com um UUID. Ela não cria identidades offline nem altera os usuários salvos ou a ordem de uso recente. Use `cache_only: true` para evitar solicitações de rede.
+
+Leia o evento com `ProfileResult.read(e)`. Quando o status é `ok`, `profile` contém o UUID, o nome e as propriedades com assinaturas opcionais. As propriedades seguem a ordem do evento, que pode diferir da ordem na resposta do serviço. `cached` também vale para respostas negativas em cache. `not_found` significa que nenhuma conta corresponde ou, com `cache_only`, que ela não está no cache. `io_error` significa que os serviços de contas falharam, o que não diz nada sobre a conta. Quando eles recusam uma solicitação porque houve muitas, o servidor não envia consultas a eles por 60 segundos e, após três falhas seguidas, por 30 segundos. Nesse período, uma consulta que precise deles recebe `io_error` na hora. No evento, `budget_exceeded` significa que o perfil era grande demais para ser enviado.
+
+Este exemplo também precisa de `commands`. Quem executa o comando recebe o número da solicitação. O servidor registra a quantidade de propriedades ou o status do resultado.
+
+```calx
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO}
+import calcite.attrs.{command, on, plugin}
+import calcite.kit.{Event, Text}
+import calcite.profiles.{ProfileResult}
+
+@plugin(id: "profilecheck", api: "1.160")
+pub struct ProfileCheck {
+    lookup: Lookup
+    ready: Ready
+}
+
+@command("cachedprofile")
+pub fn lookup(ctx: GlobalCtx, name: String) -> Text ! Text {
+    let request = try ctx.player_profile_by_name(name, cache_only: true)
+    return Text.plain("Queued request {request}")
+}
+
+@on("player_profile_result")
+pub fn ready(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try ProfileResult.read(e)
+    if let profile = result.profile {
+        let count = profile.properties.len()
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned {count} properties")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "Request {result.request} returned status {result.status}")
+    }
+}
+```
+
 ## Ler um jogador {#reading-a-player}
 
 | Chamada | Retorna | Falha com |

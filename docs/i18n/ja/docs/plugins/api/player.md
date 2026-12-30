@@ -1635,3 +1635,41 @@ int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, s
 | `player` | [`handle:player`](README.md#handles) | このリージョンのプレイヤー。 |
 
 結果: `bytes`. `player_set_time` の `mode` と `ticks`、`player_set_weather` の `weather`（整数）、`has_weather`（byte）を含む NBT コンパウンド。既定の時計がある場合、`clock` にはサーバーが送信する際の `name`、`ticks`、`fraction`、`rate` が入ります。
+
+## player_profile_by_name
+
+アカウント名でプロフィールの照会を予約します。先に `player_profile_result` を購読してください。プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、ライブインスタンス、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | ASCII の英数字とアンダースコアで 1～16 文字です。名前による照会では、有効期限内の UUID との対応を読み取れます。オフライン用のユーザーは作成せず、保存済みのユーザーや最終使用順も変更しません。 |
+| `cache_only` | `bool` | キャッシュだけを調べ、ネットワークへの要求を開始しません。 |
+
+結果: `i64`. 照会時に返された正の番号です。
+
+## player_profile_by_uuid
+
+UUID でプロフィールの照会を予約します。先に `player_profile_result` を購読してください。プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、ライブインスタンス、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | アカウントの UUID です。 |
+| `cache_only` | `bool` | キャッシュだけを調べ、ネットワークへの要求を開始しません。 |
+
+結果: `i64`. 照会時に返された正の番号です。

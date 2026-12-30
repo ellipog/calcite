@@ -1933,3 +1933,18 @@ Sender resultatene til plugininstansen som ba om dem. Hver rad beskriver en tidl
 | `request` | `i64` | nei | Det positive nummeret `terrain_request_batch` returnerer. |
 | `world` | [`handle:world`](README.md#handles) | nei | Verdenen det ble spurt om. Håndtaket kan ha utløpt. |
 | `chunks` | `nbt` | nei | I samme rekkefølge som i forespørselen, med duplikater. Hver sammensatte tagg inneholder chunkkoordinatene `x` og `z`, serverens `tick` og en `status` som er `ready`, `expired` eller `closed`. `tick` er tidspunktet for sjekken slik `server_tick` oppgir det. Senere versjoner kan legge til flere statuser. |
+
+## player_profile_result
+
+Resultat til instansen av pluginen som spurte. Krever `net_http`. Leveringen stopper når pluginen lastes på nytt eller deaktiveres. Pågående tjenestekall beholder plassen til serveren har hentet svarene.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `request` | `i64` | nei | Det positive nummeret som oppslaget ga tilbake. Hvis en kommando svarer med en feil, forkaster serveren oppslagene kommandoen la i kø. |
+| `cached` | `bool` | nei | Treff i det delte mellomlageret for profiler, som har begrenset plass. Lagrede negative svar teller også. |
+| `status` | `i32` | nei | `ok` ved treff, `not_found` hvis ingen konto passer eller et oppslag bare i mellomlageret ikke finner noe, `io_error` hvis kontotjenestene sviktet eller har pause etter feil, `budget_exceeded` hvis profilen er for stor. |
+| `profile` | `nbt` | nei | UUID, navn og egenskaper med eventuelle signaturer. Serveren kan gruppere egenskapene etter navn når den lager hendelsen. Valgfritt. |

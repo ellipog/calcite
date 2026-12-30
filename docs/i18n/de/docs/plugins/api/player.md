@@ -1635,3 +1635,41 @@ int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, s
 | `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
 
 Ergebnis: `bytes`. Ein NBT-Verbund mit `mode` und `ticks` aus `player_set_time`, `weather` aus `player_set_weather` (Ganzzahlen) und `has_weather` (Byte). Gibt es eine Standarduhr, enthält `clock` die Werte `name`, `ticks`, `fraction` und `rate`, die der Server senden würde.
+
+## player_profile_by_name
+
+Merkt eine Profilabfrage nach Kontonamen vor. Zuerst `player_profile_result` abonnieren. In Providern, Diensthandlern, der Befehlsvervollständigung, Live-Instanzen, `server_stopping` und beim Entladen sind keine Abfragen möglich.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `name` | `str` | Ein bis sechzehn ASCII-Buchstaben, Ziffern oder Unterstriche. Die Namenssuche kann eine gültige UUID-Zuordnung lesen. Sie erzeugt keine Offline-Identitäten und ändert weder gespeicherte Benutzer noch deren Reihenfolge nach letzter Nutzung. |
+| `cache_only` | `bool` | Nur den Cache prüfen. Keine Netzwerkanfrage senden. |
+
+Ergebnis: `i64`. Die positive Nummer, die die Abfrage zurückgibt.
+
+## player_profile_by_uuid
+
+Merkt eine Profilabfrage nach UUID vor. Zuerst `player_profile_result` abonnieren. In Providern, Diensthandlern, der Befehlsvervollständigung, Live-Instanzen, `server_stopping` und beim Entladen sind keine Abfragen möglich.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | Die UUID des Kontos. |
+| `cache_only` | `bool` | Nur den Cache prüfen. Keine Netzwerkanfrage senden. |
+
+Ergebnis: `i64`. Die positive Nummer, die die Abfrage zurückgibt.
