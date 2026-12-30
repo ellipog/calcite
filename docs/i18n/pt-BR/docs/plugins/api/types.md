@@ -696,6 +696,17 @@ Por que uma entidade foi gerada.
 | `conversion` | 8 | A conversão de outra entidade, como ao curar um aldeão zumbi. |
 | `other` | 9 | Qualquer outro caso, como um item solto, um projétil, um bloco que cai, um golem construído ou uma invasão. |
 
+### OrbSource
+
+A recompensa que criou um orbe de experiência. Versões futuras podem acrescentar outras.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `bottle` | 0 | Um frasco de experiência se quebrou. |
+| `trade` | 1 | Um comerciante recompensou uma troca. |
+| `breeding` | 2 | Animais se reproduziram. |
+| `fishing` | 3 | Um jogador recolheu uma captura na pesca. |
+
 ### WorldgenStage
 
 As etapas da geração de chunks que um provedor de geração do mundo pode substituir ou envolver.
@@ -1161,6 +1172,23 @@ Por que um jogador saiu.
 | `replaced` | 6 | A mesma conta entrou de novo, aqui ou em outro servidor da rede. |
 | `idle` | 7 | O jogador ficou inativo por mais tempo do que o servidor permite. |
 
+### LiveExplodeFlag
+
+Do que os `flags` de `live_explode_with_source` são feitos. Versões posteriores podem adicionar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `include_source` | 1 | A explosão também pode ferir e empurrar a entidade de origem. Valem as proteções habituais. |
+
+### PauseHold
+
+Os dois valores especiais de `ticks` em `server_pause_hold`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `release` | 0 | Retira o pedido deste plugin. |
+| `until_released` | 4294967295 | Vale até o plugin retirar o pedido. |
+
 ### ProjectilePhase
 
 O que o jogador está prestes a fazer com o item.
@@ -1179,6 +1207,31 @@ O estado do anzol.
 | `flying` | 0 | O anzol está no ar. |
 | `hooked` | 1 | O anzol fisgou uma entidade. |
 | `bobbing` | 2 | O anzol está boiando. |
+
+### FishingHookProgress
+
+Uma mudança enquanto o anzol boia na água. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Um peixe começa a se aproximar do anzol. |
+| `bite` | 1 | Um peixe morde a isca. O jogador pode puxá-lo. |
+| `missed` | 2 | O peixe escapou antes que o jogador recolhesse a linha. |
+
+### HealSource
+
+O que restaura a vida em `entity_heal`. Versões futuras podem acrescentar outros.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `regeneration` | 0 | O efeito de regeneração cura a entidade. |
+| `passive` | 1 | Uma criatura recupera vida por conta própria. |
+| `wither_spawn` | 2 | Um wither se cura ao surgir. |
+| `instant_effect` | 3 | Um efeito instantâneo restaura a vida. |
+| `peaceful` | 4 | O jogador recupera vida porque a dificuldade está no modo pacífico. |
+| `food` | 5 | Um jogador recupera vida com a alimentação ou a saturação. |
+| `interaction` | 6 | Um jogador alimenta ou conserta uma criatura. |
+| `wither_skull` | 7 | Um crânio de wither mata uma entidade e cura quem o disparou. |
 
 ## Layouts {#layouts}
 
@@ -2018,7 +2071,7 @@ O que `data_folder_space` encontrou, tudo em bytes. 24 bytes, com alinhamento de
 
 ### GameEventInfo
 
-Como o servidor avisa os ouvintes sobre um evento de jogo integrado. 8 bytes, com alinhamento de 4.
+Como o servidor avisa os ouvintes de um evento do jogo. 8 bytes, com alinhamento de 4.
 
 | Campo | Tipo | Deslocamento | Significado |
 | --- | --- | --- | --- |

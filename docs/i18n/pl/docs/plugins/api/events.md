@@ -236,6 +236,7 @@ Gracz użył przedmiotu na bycie lub kliknął byt pustą ręką.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
+| `drop_leads` | `bool` | tak | Czy smycze odpięte tym kliknięciem wypadają jako przedmioty. Domyślnie `true`. Ustaw `false`, aby temu zapobiec bez anulowania kliknięcia. Od 1.110. |
 | `at` | `vec3` | nie | Kliknięte miejsce na bycie, licząc od jego stóp. Dostępne od wersji 1.900. |
 
 ## block_break
@@ -303,6 +304,8 @@ Gracz ma podnieść przedmiot leżący w świecie.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt przedmiotu. |
 | `item` | `item` | nie | Stos przedmiotów tego bytu. |
+| `remaining` | `i32` | nie | Ile przedmiotów zostałoby na ziemi przy stanie ekwipunku sprzed wywołania procedur obsługi. Od 1.108. |
+| `show_pickup` | `bool` | tak | Czy po podniesieniu całego stosu wysłać animację graczom śledzącym przedmiot. Początkowo true. Klient odtwarza razem z nią dźwięk podnoszenia. Od 1.108. |
 
 ## item_consumed
 
@@ -412,6 +415,7 @@ Byt ma się pojawić w świecie, niezależnie od przyczyny. Anulowanie temu zapo
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nie | Przyczyna pojawienia się bytu. |
 | `parent` | [`handle:entity`](README.md#handles) | nie | Ustawione przy podziale shulkera: pierwotny shulker, który już się teleportował. Anulowanie zapobiega powstaniu kopii i pozostawia oryginał w miejscu docelowym. Późniejsze wersje mogą ustawiać je także dla innych bytów, więc sprawdź typ bytu. Opcjonalne. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | nie | Za co przyznano tę nową kulę doświadczenia, jeśli wiadomo. Od wersji 1.114. Kolejne wersje mogą ustawiać je dla innych kul, więc jego brak traktuj jako nieznane pochodzenie. Opcjonalne. |
 
 ## entity_remove
 
@@ -488,6 +492,7 @@ Gracz lub mob ma odzyskać zdrowie.
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `amount` | `f32` | tak | Liczba punktów zdrowia. Musi być skończona i wynosić co najmniej 0. |
 | `reason` | `str` | nie | Przyczyną jest `eating`, `peaceful`, `regen`, `magic` lub `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | nie | Co przywraca zdrowie. Od wersji 1.111. Starsze hosty podają przyczynę tylko w polu `reason`. Opcjonalne. |
 
 ## effect_apply
 
@@ -578,6 +583,7 @@ Gracz lub inny byt ma przejść przez portal. Zdarzenie występuje przed utworze
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `from` | [`handle:world`](README.md#handles) | nie | Świat, który byt opuszcza. |
 | `to` | [`handle:world`](README.md#handles) | tak | Świat, do którego byt przechodzi. Można go zmienić dla portalu do Netheru oraz gdy gracz przechodzi przez portal Endu. W innych przypadkach zmiana zwraca `denied`. Tylko gracza można przenieść w obrębie jego obecnego świata, inny byt zostaje na miejscu. |
+| `entry` | `block_pos` | nie | Blok portalu w świecie `from`, który rozpoczął podróż. W przypadku widza jest to kliknięty blok. Od 1.115. |
 | `kind` | `str` | nie | Rodzaj: `nether`, `end` lub `gateway`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `at` | `vec3` | tak | Dokąd prowadzi, zanim zostanie tam wyszukane wyjście. Można to zmienić dla portalu do Netheru oraz gdy gracz przechodzi przez portal Endu, który przenosi go wtedy dokładnie w to miejsce. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `search_radius` | `i32` | tak | Jak daleko szukać tam portalu, w blokach, najwyżej 256. Tylko dla portalu do Netheru, od wersji 1.900. Opcjonalne. |
@@ -903,11 +909,11 @@ Gracz ginie. Nikt jeszcze o tym nie wie i nic nie wypadło. Po anulowaniu zostaj
 
 ## player_swing
 
-Klient zgłosił zamach ręką. Zdarzenie występuje przed obsługą zamachu przez serwer. Pakiet nie określa ręki, więc serwer używa ręki głównej.
+Klient zażądał zamachu główną ręką. Po anulowaniu inni gracze go nie widzą. Siła ataku nadal się zeruje. Można je anulować od 1.113.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nie | `core` |
+| 54 | 1.1 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1803,6 +1809,50 @@ Aktywny efekt ma zaraz zadziałać. Anulowanie pomija tylko to działanie. Czas 
 | `flags` | `u32` | nie | Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. |
 | `player` | [`handle:player`](README.md#handles) | nie | Pole występuje tylko wtedy, gdy efekt działa na gracza. Opcjonalne. |
 
+## fishing_hook_progress
+
+Ryba zaczęła się zbliżać, chwyciła przynętę lub uciekła. Tego powiadomienia nie można anulować.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk wędki. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym jest haczyk. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nie | Co właśnie stało się przy haczyku. |
+| `ticks` | `i32` | nie | Nowa wartość licznika zbliżania się ryby lub brania, a po utracie ryby zero. Deszcz i zadaszenie wpływają na tempo zbliżania się ryby. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz łowiący ryby, jeśli nadal jest w tym świecie. Opcjonalne. |
+
+## player_block_contact
+
+Gracz dotyka jednego z wbudowanych bloków wymienionych w przewodniku po zdarzeniach, na przykład ognia lub pajęczyny. Późniejsze wersje mogą dodać kolejne. Anulowanie pomija tylko reakcję tego bloku na ten kontakt. Ten sam blok może zapytać ponownie w następnym ticku.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok dotknięty przez gracza. |
+| `state` | `u32` | nie | Identyfikator stanu bloku w czasie działania. |
+
+## player_spin_contact
+
+Tuż przed uderzeniem gracza, moba lub stojaka na zbroję przez obracającego się gracza. Anulowanie pomija ten cel. W tym samym ticku można trafić następny. Dozwolone trafienie jak zwykle kończy obrót i odwraca ruch gracza. Klient może nadal przewidzieć odbicie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Atakowany byt, którym może być też gracz. |
+
 ## entity_change_block
 
 Byt, który nie jest graczem, ma zmienić blok: enderman zabiera lub stawia blok, spadający blok ląduje, owca skubie trawę, zombie wyłamuje drzwi, mob tratuje pole uprawne, dewastator lub Wither niszczy to, co stoi mu na drodze, a łódź liść lilii wodnej. Po anulowaniu blok pozostaje. Spadający blok, któremu odmówiono, znika i nic z niego nie wypada.
@@ -1885,7 +1935,7 @@ Podpalono moba, gracza, upuszczony przedmiot lub kulę doświadczenia, zanim zac
 
 ## player_fish
 
-Gracz zarzuca wędkę lub ją zwija albo ryba bierze. Anulowanie zarzucenia sprawia, że haczyk nie pojawia się w świecie, po anulowaniu brania ryba puszcza haczyk, a w pozostałych przypadkach haczyk zostaje na miejscu.
+Gracz zarzuca wędkę lub ją zwija albo ryba podpływa, bierze lub ucieka. Anulowanie zarzucenia sprawia, że haczyk nie pojawia się w świecie, po anulowaniu brania ryba znika, zanim ktokolwiek ją zobaczy lub usłyszy, a w pozostałych przypadkach haczyk zostaje na miejscu. Podpłynięcia ani ucieczki ryby nie można anulować.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -1895,7 +1945,7 @@ Gracz zarzuca wędkę lub ją zwija albo ryba bierze. Anulowanie zarzucenia spra
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk. |
-| `state` | `str` | nie | `fishing` przy zarzucaniu, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` lub `bite`, gdy ryba bierze. |
+| `state` | `str` | nie | `fishing` przy zarzucaniu, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` lub `bite`, gdy ryba bierze, `lured`, gdy podpływa, i `failed_attempt`, gdy uciekła. |
 | `caught` | [`handle:entity`](README.md#handles) | nie | Przyciągany byt lub złowiony przedmiot, którego nie ma jeszcze w świecie i który można zmienić. Opcjonalne. |
 | `xp` | `i32` | tak | Doświadczenie za zdobycz. Nie mniej niż 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka trzymająca wędkę. |
@@ -4834,7 +4884,7 @@ Byt opuścił swój świat: został zabity, usunięty, zniknął samoistnie, usu
 
 ## mob_target
 
-Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia, a funkcja obsługi może wskazać inny cel. Zdarzenie nie obejmuje mobów kierujących się wspomnieniami, takich jak pigliny czy osadnicy. Występuje też, zanim mob pójdzie za jedzeniem w ręce gracza, za każdym razem, gdy go szuka, czyli co drugi tick, oraz zanim kula doświadczenia ruszy do gracza.
+Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia, a funkcja obsługi może wskazać inny cel. Zdarzenie nie obejmuje mobów kierujących się wspomnieniami, takich jak pigliny czy osadnicy. Występuje też, zanim mob pójdzie za jedzeniem w ręce gracza, za każdym razem, gdy go szuka, czyli co drugi tick lub, gdy kieruje się wspomnieniami, co dwudziesty, oraz zanim kula doświadczenia ruszy do gracza i gdy go zgubi. Mob ze wspomnieniami, który już idzie, po anulowaniu idzie dalej, a każdy inny się zatrzymuje.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

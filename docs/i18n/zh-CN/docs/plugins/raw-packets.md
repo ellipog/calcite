@@ -194,19 +194,49 @@ Calcite 会提前在其他线程上准备区块，但开启了 `level_chunk_with
 
 ### 在地图上绘制 {#drawing-on-a-map}
 
-用 `calcite.maps` 向指定连接发送一块矩形像素区域。发送需要 `raw_packets` 和协议 779。标记和已保存的地图数据保持不变。后续服务器更新可能覆盖绘制内容。`filled_map(id)` 用现有 ID 创建物品，`map_id(ctx, item)` 读取其 ID。通过实时实例中的 `live_map` 获取缩放级别和锁定状态。
+用 `calcite.maps` 向指定连接发送一块矩形像素区域。发送需要 `raw_packets` 和协议 779。`Patch.send` 始终保留标记，已保存的地图数据保持不变。后续服务器更新可能覆盖绘制内容。`filled_map(id)` 用现有 ID 创建物品，`map_id(ctx, item)` 读取其 ID。通过实时实例中的 `live_map` 获取缩放级别和锁定状态。
+
+用 `send_markers` 单独发送标记。要在一次更新中同时发送像素和标记，请向 `Patch.send_with_markers` 传入 `markers: list`。两种方式都会替换该玩家在这张地图上看到的全部标记，包括服务器标记。空列表会清除所有标记。后续地图更新仍可替换它们。要保存标记，请用 `live_map_mark`。
+
+`MarkerKind.named` 接受 `marker_names()` 以 `List<String>` 形式返回的 40 个原版键。`Marker` 的 `x` 和 `y` 以地图中心为原点，以半个像素为单位，范围为 -128 到 127。`x` 轴正方向向右，`y` 轴正方向向下。两条轴上，画布的像素坐标 `p` 对应的标记坐标都是 `2 * p - 128`。`rotation` 为 0 到 15，每级旋转一圈的十六分之一。可选的 `label` 是纯文本。SDK 最多接受 256 个标记，所有标签按修改版 UTF-8 编码后合计不得超过 65,535 字节。输入无效时会返回 `bad_argument`，整次更新都不会发送。
 
 为不同的视图分别保留一个 `Canvas`。`Canvas.new()` 初始为透明。`Canvas.new(base)` 接受按行排列的 16,384 个字节。给 `put` 或 `fill` 传入 `none` 可以显示底图。字节 0–3 绘制透明色，248–255 无效。`draw` 会先校验全部输入，再裁剪到 0–127 的坐标范围。`packed` 将方块的 `map_color` 和 0–3 的明暗级别组合起来。请按字节 4–247 的顺序向 `Palette.from_rgb` 传入自己的 244 种颜色。`nearest` 最多检查 244 种颜色，透明度通道小于 128 时返回 0。
 
+如果你有每种基色的高亮度色值，请按基色 1 到 61 的顺序向 `Palette.from_bases` 传入 61 个 `0xRRGGBB` 格式的值，即可得到各基色的四种明暗级别。对于 `0xAARRGGBB` 格式的像素，`nearest_argb`、`pack_argb` 和 `draw_argb` 默认使用与 `nearest` 相同的固定 RGB 权重（`ColorMatch.Fixed`）。选用 `ColorMatch.RedMean` 可以根据每对颜色的红色通道均值调整红色和蓝色的权重。距离相同时选择较小的字节值。
+
+即使使用缓存，转换一幅包含许多不同颜色、细节丰富的 128 × 128 像素图像也可能超出插件在单个游戏刻内的预算。如果可以保留转换结果，请在 `on_load` 中转换图像。也可以将图像分成条带，在多个游戏刻内分批转换。
+
+两种批量操作最多接受 16,384 个像素。绘制时宽高必须为正，并按行顺序为每个位置提供一个像素，包括画布外的位置。透明度通道值小于 128 时，字节 0 会遮住底图。`Palette.argb` 和 `Patch.argb` 将字节 0–3 导出为零，将不透明颜色的透明度通道值设为 255。下面的预览将一个 8 × 8 的图标放在整张地图的中央。
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 

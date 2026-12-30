@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Por padrão (`require-trusted-plugins=false`), o Calcite concede as capacidades conhecidas de `plugin.toml`, exceto [`ore_settings`](data-and-config.md#server-ore-settings) e as listadas em `deny` de `plugins/capabilities.toml`. O proprietário precisa conceder `ore_settings` explicitamente até para plugins confiáveis. Para essa capacidade, `deny` prevalece sobre `grant`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
+Por padrão (`require-trusted-plugins=false`), o Calcite concede as capacidades conhecidas de `plugin.toml`, exceto [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` e as listadas em `deny` de `plugins/capabilities.toml`. O proprietário precisa conceder `ore_settings` e `pause_hold` explicitamente até para plugins confiáveis. Para as duas capacidades, `deny` prevalece sobre `grant`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
 
-Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 38 capacidades são concedidas só por pedir e as outras 29 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
+Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 39 capacidades são concedidas só por pedir e as outras 30 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
 
 ```toml
 [plugins.notes]
@@ -28,11 +28,28 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir. Com `require-trusted-plugins=true`, o sim de um provedor de permissões a um comando do Minecraft só conta se o plugin também tiver `session_op`, e o não sempre conta.
+No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `tcp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir. Com `require-trusted-plugins=true`, o sim de um provedor de permissões a um comando do Minecraft só conta se o plugin também tiver `session_op`, e o não sempre conta.
 
 Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console cita o que não foi concedido, `has_capability` retorna false para isso, e cada função que precisa disso retorna `missing_capability`. Uma [recarga](reloading.md) cuja nova versão receberia outras capacidades é recusada, então a mudança exige reiniciar.
 
 Se uma falha desativar um plugin, as regras de `reserved_loot` continuam valendo. Se o plugin estiver ausente, falhar ao carregar ou não tiver permissão, os contêineres ficam desprotegidos.
+
+### Manter o servidor ativo sem jogadores {#keeping-an-empty-server-ticking}
+
+Solicite `pause_hold` e peça ao proprietário que conceda a capacidade em `plugins/capabilities.toml`. Para continuar um trabalho depois que todos saírem, chame `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` em `on_load`, em um comando global ou em uma tarefa global. Ao terminar, chame `server_pause_hold(PAUSE_HOLD_RELEASE)`. Repetir o pedido não o duplica. Se o servidor já estiver pausado, os mundos voltam a funcionar no tick seguinte. Quando o último pedido é retirado e ninguém está jogando, a contagem de `pause-when-empty-seconds` recomeça.
+
+Em vez de `PAUSE_HOLD_UNTIL_RELEASED`, você pode passar um número de ticks do servidor. O pedido então termina sozinho. Cada plugin tem um só pedido, então cada chamada substitui o que resta do anterior. O servidor registra quando ele começa e termina. Tudo isso exige a API 1.123.
+
+Um mundo sem jogadores continua seguindo a regra do próprio jogo. Depois de 300 ticks, as entidades e entidades de bloco dele param e ele não recebe `level_tick`. Se o trabalho precisar delas, mantenha um chunk desse mundo carregado com `/forceload`.
+
+`server_paused()` indica a última decisão de pausa por falta de jogadores. A leitura mantém a contagem regressiva. Um pedido entra em vigor na próxima decisão. O valor independe de `/tick freeze`.
+
+```toml
+[plugins.nightwatch]
+grant = ["pause_hold"]
+```
+
+Desativar um plugin remove o pedido dele. Após uma recarga bem-sucedida ou uma reinicialização, o plugin precisa pedir de novo. Se a recarga falhar, a versão anterior continua ativa. Reinicie o servidor para alterar as permissões. O pedido não cancela `/tick freeze` nem impede o desligamento. Enquanto ele vale, o servidor não entra em [sono profundo](../hosting.md#deep-sleep).
 
 ### Quais portas um plugin pode abrir {#which-ports-a-plugin-may-open}
 

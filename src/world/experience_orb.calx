@@ -23,11 +23,14 @@ import random.legacy.{LegacyRandom}
 import server.log.{Entry}
 import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, stays_invisible, int_or, short_or}
 import world.collision.{Aabb, CollisionBlocks, counted_ground}
+import world.callbacks.{BLOCK_LAND, BLOCK_STEP_ON}
+import world.collision.{counted_in}
+import world.currents.{InOwn}
 import world.damage.{BYPASSES_INVULNERABILITY, DamageTypes}
 import world.entity_data.{EntityData, floating_data}
-import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, risen, touch_block_with}
+import world.inside.{Acted, BlockEffect, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, LAVA_IGNITE, Gateways, Inside, Movement, Rain, Told, Touched, bubble_open_above, fluid_effects, inside_check_cached, risen, touch_block_with}
 import world.pos.{BlockPos}
-import world.movement.{Mover, MovementStates, moved}
+import world.movement.{Mover, MovementStates, cut_tiny, moved}
 import world.portal.{free_center}
 import world.refs.{EntityRefs}
 import world.scoreboard.{Allegiance}
@@ -324,6 +327,132 @@ pub struct ExperienceOrb {
     pub acted_after: List<usize> = List<usize>()
     // Whether it was in a block as its tick began, which it moves by.
     colliding: bool = false
+    // Fast-path state from `tick_start` for unfollowed resting (1) or airborne (2) orbs in plain air.
+    air_fast: u8 = 0u8
+    fast_bx: i32 = 0
+    fast_by: i32 = 0
+    fast_bz: i32 = 0
+    fast_bst: u32 = 0u32
+    fast_x: f64 = 0.0
+    fast_y: f64 = 0.0
+    fast_z: f64 = 0.0
+    fast_vx: f64 = 0.0
+    fast_vy: f64 = 0.0
+    fast_vz: f64 = 0.0
+    fast_nx: f64 = 0.0
+    fast_ny: f64 = 0.0
+    fast_nz: f64 = 0.0
+}
+
+fn orb_look_along<B: CollisionBlocks>(blocks: B, x: f64, z: f64, vx: f64, vz: f64) -> bool {
+    let (nx, nz) = (x + vx, z + vz)
+    let reach = 0.25 + 1.0e-5
+    let x0 = i32.saturate((x.min(nx) - reach).floor() - 1.0)
+    let x1 = i32.saturate((x.max(nx) + reach).floor() + 1.0)
+    let z0 = i32.saturate((z.min(nz) - reach).floor() - 1.0)
+    let z1 = i32.saturate((z.max(nz) + reach).floor() + 1.0)
+    return blocks.look_about(x0, z0, x1, z1)
+}
+
+fn orb_all_air<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, below: f32) -> bool {
+    if not (vx.abs() <= 1.5 and vy.abs() <= 2.5 and vz.abs() <= 1.5) {
+        return false
+    }
+    let nx = x + vx
+    let ny = y + vy
+    let nz = z + vz
+    let bx0 = i32.saturate(((if x < nx { x } else { nx }) - 0.25 - 1.0e-5).floor())
+    let bx1 = i32.saturate(((if x > nx { x } else { nx }) + 0.25 + 1.0e-5).floor())
+    let by0 = i32.saturate(((if ny < y { ny } else { y }) - 1.0e-7).floor())
+    let by1 = i32.saturate(((if y > ny { y } else { ny }) + 0.5 + 1.0e-5).floor())
+    let bz0 = i32.saturate(((if z < nz { z } else { nz }) - 0.25 - 1.0e-5).floor())
+    let bz1 = i32.saturate(((if z > nz { z } else { nz }) + 0.25 + 1.0e-5).floor())
+    let nbx = i32.saturate(nx.floor())
+    let nby = i32.saturate(ny.floor())
+    let nbz = i32.saturate(nz.floor())
+    let sp_y = i32.saturate((ny - f64(below)).floor())
+    var all_air = match blocks.collision_state(nbx, sp_y, nbz) {
+        some(s) => s == 0u32 or (m.speed_factor(f.block(s)) == 1.0f32 and not f.calls_back(s, BLOCK_LAND)),
+        none => false,
+    }
+    if all_air and nby - 1 != sp_y {
+        all_air = match blocks.collision_state(nbx, nby - 1, nbz) {
+            some(s) => s == 0u32 or (m.speed_factor(f.block(s)) == 1.0f32 and not f.calls_back(s, BLOCK_LAND)),
+            none => false,
+        }
+    }
+    var iy = by0
+    while all_air and iy <= by1 {
+        var iz = bz0
+        while all_air and iz <= bz1 {
+            var ix = bx0
+            while ix <= bx1 {
+                if blocks.collision_state(ix, iy, iz) != some(0u32) {
+                    all_air = false
+                    break
+                }
+                ix += 1
+            }
+            iz += 1
+        }
+        iy += 1
+    }
+    var uz = bz0
+    while all_air and uz <= bz1 {
+        for ux in bx0..=bx1 {
+            if let under = blocks.collision_state(ux, by0 - 1, uz) {
+                if under == 0u32 or not f.stands_out(under) {
+                    continue
+                }
+            }
+            all_air = false
+            break
+        }
+        uz += 1
+    }
+    return all_air and not blocks.reached_into(f, bx0 - 1, by0 - 1, bz0 - 1, bx1 + 1, by1 + 1, bz1 + 1)
+}
+
+fn orb_box_air<B: CollisionBlocks>(f: Facts, blocks: B, x: f64, y: f64, z: f64) -> bool {
+    let bx0 = i32.saturate((x - 0.25 - 1.0e-5).floor())
+    let bx1 = i32.saturate((x + 0.25 + 1.0e-5).floor())
+    let by0 = i32.saturate((y - 1.0e-7).floor())
+    let by1 = i32.saturate((y + 0.5 + 1.0e-5).floor())
+    let bz0 = i32.saturate((z - 0.25 - 1.0e-5).floor())
+    let bz1 = i32.saturate((z + 0.25 + 1.0e-5).floor())
+    for iy in by0..=by1 {
+        for iz in bz0..=bz1 {
+            for ix in bx0..=bx1 {
+                if blocks.collision_state(ix, iy, iz) != some(0u32) {
+                    return false
+                }
+            }
+        }
+    }
+    for uz in bz0..=bz1 {
+        for ux in bx0..=bx1 {
+            if let under = blocks.collision_state(ux, by0 - 1, uz) {
+                if under == 0u32 or not f.stands_out(under) {
+                    continue
+                }
+            }
+            return false
+        }
+    }
+    return not blocks.reached_into(f, bx0 - 1, by0 - 1, bz0 - 1, bx1 + 1, by1 + 1, bz1 + 1)
+}
+
+fn orb_last_moves_still(moves: List<Movement>, bx: i32, by: i32, bz: i32) -> bool {
+    if moves.len() != 1usize {
+        return false
+    }
+    let mv = moves[0]
+    let min_x = f64(bx) + 0.25 + 1.0e-6
+    let max_x = f64(bx + 1) - 0.25 - 1.0e-6
+    let min_z = f64(bz) + 0.25 + 1.0e-6
+    let max_z = f64(bz + 1) - 0.25 - 1.0e-6
+    let fy = f64(by)
+    return mv.from.1 == fy and mv.to.1 == fy and mv.from.0 > min_x and mv.from.0 < max_x and mv.to.0 > min_x and mv.to.0 < max_x and mv.from.2 > min_z and mv.from.2 < max_z and mv.to.2 > min_z and mv.to.2 < max_z
 }
 
 impl ExperienceOrb {
@@ -473,6 +602,110 @@ impl ExperienceOrb {
     /// it's to look. Its hurts are of `types` (D435).
     pub fn tick_start<B: CollisionBlocks + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, blocks: B, min_y: i32, fast_lava: bool, time: i64) {
         self.merge_due = false
+        self.air_fast = 0u8
+        let plain_extras = self.body.extras.is_empty() or (not self.body.extras.contains("TicksFrozen") and not self.body.extras.contains("HasVisualFire"))
+        if not self.body.first_tick and not self.body.removed and self.body.owned and self.body.gravity == 0.03 and self.body.width == 0.5f32 and self.body.height == 0.5f32 and self.body.vehicle == none and self.body.portal_process == none and self.body.portal_cooldown == 0 and self.body.fire == 0 and not self.body.in_water and not self.body.in_lava() and not self.body.in_swimmable and not self.body.water_eyes and not self.body.lava_eyes and not self.body.swimmable_eyes and not self.body.touched_water and self.body.water == 0.0 and self.body.lava == 0.0 and self.body.in_own.depth == 0.0 and self.body.in_own.water == 0.0 and not self.body.in_own.water_eyes and self.body.others.is_empty() and not self.body.no_gravity and not self.body.slow_falling and plain_extras and not self.body.still and self.body.boat_top == none and self.body.own_box == none and self.body.sunk == 0.0 and not self.body.emits_events and not self.body.emits_sounds and self.body.moves.is_empty() and self.body.stuck.0 == 0.0 and self.body.stuck.1 == 0.0 and self.body.stuck.2 == 0.0 and self.body.y >= f64(min_y - 64) and not blocks.intersections_asked() {
+            let x = self.body.x
+            let y = self.body.y
+            let z = self.body.z
+            let ovx = self.body.vx
+            let ovy = self.body.vy
+            let ovz = self.body.vz
+            let border = blocks.collision_border()
+            let border_ok = match border {
+                none => true,
+                some((bw, bn, be, bs)) => x >= bw + 2.0 and x <= be - 2.0 and z >= bn + 2.0 and z <= bs - 2.0,
+            }
+            let looked = border_ok and orb_look_along(blocks, x, z, ovx, ovz)
+            if looked and self.body.on_ground and self.body.fall == 0.0 and not self.body.no_physics and ovy == 0.0 {
+                let bx = i32.saturate(x.floor())
+                let by = i32.saturate(y.floor())
+                let bz = i32.saturate(z.floor())
+                let min_x = f64(bx) + 0.25 + 1.0e-6
+                let max_x = f64(bx + 1) - 0.25 - 1.0e-6
+                let min_z = f64(bz) + 0.25 + 1.0e-6
+                let max_z = f64(bz + 1) - 0.25 - 1.0e-6
+                let mx = cut_tiny(ovx)
+                let mz = cut_tiny(ovz)
+                let nx = x + mx
+                let nz = z + mz
+                if y == f64(by) and x > min_x and x < max_x and z > min_z and z < max_z and nx > min_x and nx < max_x and nz > min_z and nz < max_z and self.body.support == some((bx, by - 1, bz)) and self.body.through == none and orb_last_moves_still(self.body.last_moves, bx, by, bz) {
+                    if blocks.collision_state(bx, by, bz) == some(0u32) {
+                        if let bst = blocks.collision_state(bx, by - 1, bz) {
+                            let bblk = f.block(bst)
+                            if f.collision_full_block(bst) and not f.stands_out(bst) and not f.collides_by_who(bst) and not f.own_shaped(bst) and not f.calls_back(bst, BLOCK_STEP_ON) and not f.calls_back(bst, BLOCK_LAND) and not f.is_air(bst) and not f.is_liquid(bst) and not f.in_fire(bst) and t.is_plain_step(bblk) and m.bounce(bblk) == 0.0f32 and m.speed_factor(bblk) == 1.0f32 and not blocks.reached_into(f, bx - 1, by - 1, bz - 1, bx + 1, by + 1, bz + 1) {
+                                self.body.xo = x
+                                self.body.yo = y
+                                self.body.zo = z
+                                self.body.count_down_unhurt()
+                                self.body.tick_count += 1
+                                self.set_on_fire(false)
+                                self.colliding = false
+                                let vy1 = ovy + -0.03
+                                self.body.vy = vy1
+                                self.merge_due = self.body.tick_count % 20 == 1
+                                self.air_fast = 1u8
+                                self.fast_bx = bx
+                                self.fast_by = by
+                                self.fast_bz = bz
+                                self.fast_bst = bst
+                                self.fast_x = x
+                                self.fast_y = y
+                                self.fast_z = z
+                                self.fast_vx = ovx
+                                self.fast_vy = vy1
+                                self.fast_vz = ovz
+                                self.fast_nx = nx
+                                self.fast_ny = y
+                                self.fast_nz = nz
+                                return
+                            }
+                        }
+                    }
+                }
+            } else if looked and not self.body.no_physics {
+                let vy1 = ovy + -0.03
+                if self.followed == none {
+                    if orb_all_air(f, m, blocks, x, y, z, ovx, vy1, ovz, self.body.below) {
+                        self.body.xo = x
+                        self.body.yo = y
+                        self.body.zo = z
+                        self.body.count_down_unhurt()
+                        self.body.tick_count += 1
+                        self.set_on_fire(false)
+                        self.colliding = false
+                        self.body.vy = vy1
+                        self.merge_due = self.body.tick_count % 20 == 1
+                        self.air_fast = 2u8
+                        self.fast_x = x
+                        self.fast_y = y
+                        self.fast_z = z
+                        self.fast_vx = ovx
+                        self.fast_vy = vy1
+                        self.fast_vz = ovz
+                        self.fast_nx = x + ovx
+                        self.fast_ny = y + vy1
+                        self.fast_nz = z + ovz
+                        return
+                    }
+                } else if not self.body.on_ground and orb_box_air(f, blocks, x, y, z) {
+                    self.body.xo = x
+                    self.body.yo = y
+                    self.body.zo = z
+                    self.body.count_down_unhurt()
+                    self.body.tick_count += 1
+                    self.set_on_fire(false)
+                    self.colliding = false
+                    self.body.vy = vy1
+                    self.merge_due = self.body.tick_count % 20 == 1
+                    self.air_fast = 3u8
+                    self.fast_x = x
+                    self.fast_y = y
+                    self.fast_z = z
+                    return
+                }
+            }
+        }
         // `commonTick`.
         self.body.xo = self.body.x
         self.body.yo = self.body.y
@@ -502,7 +735,7 @@ impl ExperienceOrb {
         }
         var none_heard = List<EntitySound>()
         _ = self.body.update_fluids(f, t, blocks, fast_lava, false, mut none_heard)
-        if self.body.fire_tick(false) {
+        if self.body.fire > 0 and self.body.fire_tick(false) {
             _ = self.hurt(types, types.id("on_fire"), 1.0f32, false)
         }
         if self.body.y < f64(min_y - 64) {
@@ -562,7 +795,145 @@ impl ExperienceOrb {
     /// slowing and bounce, and its age; what blocks do to it along its moves,
     /// `applyEffectsFromBlocks`, its hurts of `types` and its sounds to `sounds` (D435).
     pub fn tick_rest<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, types: DamageTypes, blocks: B, players: List<Follower>, away: List<Follower>, sounds: mut List<EntitySound>) {
+        let fast = self.air_fast
+        self.air_fast = 0u8
         self.follow(players, away, sounds.len())
+        if fast == 3u8 and not self.body.removed and self.body.x == self.fast_x and self.body.y == self.fast_y and self.body.z == self.fast_z {
+            let x = self.fast_x
+            let y = self.fast_y
+            let z = self.fast_z
+            let nvx = self.body.vx
+            let nvy = self.body.vy
+            let nvz = self.body.vz
+            if orb_look_along(blocks, x, z, nvx, nvz) and orb_all_air(f, m, blocks, x, y, z, nvx, nvy, nvz, self.body.below) {
+                let nx = x + nvx
+                let ny = y + nvy
+                let nz = z + nvz
+                self.body.hit_ground = none
+                self.body.bounced_on = none
+                self.body.honey_fell = false
+                self.body.x = nx
+                self.body.y = ny
+                self.body.z = nz
+                self.body.horizontal_collision = false
+                self.body.vertical_collision = false
+                self.body.vertical_below = false
+                self.body.on_ground = false
+                self.body.support = none
+                self.body.no_blocks = false
+                self.body.water = 0.0
+                self.body.lava = 0.0
+                self.body.water_eyes = false
+                self.body.lava_eyes = false
+                self.body.in_swimmable = false
+                self.body.swimmable_eyes = false
+                self.body.in_own = InOwn()
+                if self.body.last_moves.len() == 1usize {
+                    self.body.last_moves[0] = Movement { from: (x, y, z), to: (nx, ny, nz) }
+                } else {
+                    self.body.last_moves = [Movement { from: (x, y, z), to: (nx, ny, nz) }]
+                }
+                if self.body.owned {
+                    self.body.accumulate_fall(ny - y)
+                }
+                self.body.ask_rain(blocks)
+                let scale = f64(0.98f32)
+                self.body.vx = nvx * scale
+                self.body.vy = nvy * scale
+                self.body.vz = nvz * scale
+                self.age += 1
+                if self.age >= ORB_LIFETIME {
+                    self.body.removed = true
+                }
+                return
+            }
+        }
+        if fast != 0u8 and fast != 3u8 and self.followed == none and not self.body.removed and self.body.x == self.fast_x and self.body.y == self.fast_y and self.body.z == self.fast_z and self.body.vx == self.fast_vx and self.body.vy == self.fast_vy and self.body.vz == self.fast_vz {
+            if fast == 1u8 {
+                let x = self.fast_x
+                let y = self.fast_y
+                let z = self.fast_z
+                let mx = cut_tiny(self.fast_vx)
+                let mz = cut_tiny(self.fast_vz)
+                let moved_xz = mx * mx + mz * mz > 1.0e-7
+                let fx = if moved_xz { self.fast_nx } else { x }
+                let fz = if moved_xz { self.fast_nz } else { z }
+                self.body.x = fx
+                self.body.z = fz
+                self.body.vy = 0.0
+                self.body.vertical_collision = true
+                self.body.vertical_below = true
+                self.body.horizontal_collision = false
+                self.body.on_ground = true
+                self.body.fall = 0.0
+                self.body.hit_ground = none
+                self.body.bounced_on = none
+                self.body.honey_fell = false
+                if self.body.last_moves.len() == 1usize {
+                    self.body.last_moves[0] = Movement { from: (x, y, z), to: (fx, y, fz) }
+                } else {
+                    self.body.last_moves = [Movement { from: (x, y, z), to: (fx, y, fz) }]
+                }
+                self.body.ask_rain(blocks)
+                let scale = f64(0.98f32 * m.friction_of(f, counted_in(f, blocks, self.fast_bst, self.fast_bx, self.fast_by - 1, self.fast_bz)))
+                self.body.vx = self.fast_vx * scale
+                self.body.vy = 0.0
+                self.body.vz = self.fast_vz * scale
+                if blocks.rains_at_all() {
+                    _ = blocks.collision_state(self.fast_bx, self.fast_by - 1, self.fast_bz)
+                }
+                self.age += 1
+                if self.age >= ORB_LIFETIME {
+                    self.body.removed = true
+                }
+                return
+            }
+            if fast == 2u8 {
+                let x = self.fast_x
+                let y = self.fast_y
+                let z = self.fast_z
+                let nx = self.fast_nx
+                let ny = self.fast_ny
+                let nz = self.fast_nz
+                self.body.hit_ground = none
+                self.body.bounced_on = none
+                self.body.honey_fell = false
+                self.body.x = nx
+                self.body.y = ny
+                self.body.z = nz
+                self.body.horizontal_collision = false
+                self.body.vertical_collision = false
+                self.body.vertical_below = false
+                self.body.on_ground = false
+                self.body.support = none
+                self.body.no_blocks = false
+                self.body.water = 0.0
+                self.body.lava = 0.0
+                self.body.water_eyes = false
+                self.body.lava_eyes = false
+                self.body.in_swimmable = false
+                self.body.swimmable_eyes = false
+                self.body.in_own = InOwn()
+                if self.body.last_moves.len() == 1usize {
+                    self.body.last_moves[0] = Movement { from: (x, y, z), to: (nx, ny, nz) }
+                } else {
+                    self.body.last_moves = [Movement { from: (x, y, z), to: (nx, ny, nz) }]
+                }
+                if self.body.owned {
+                    self.body.accumulate_fall(ny - y)
+                }
+                self.body.ask_rain(blocks)
+                let scale = f64(0.98f32)
+                self.body.vx = self.fast_vx * scale
+                self.body.vy = self.fast_vy * scale
+                self.body.vz = self.fast_vz * scale
+                self.age += 1
+                if self.age >= ORB_LIFETIME {
+                    self.body.removed = true
+                }
+                return
+            }
+        }
         if self.followed == none and self.colliding {
             let b = self.body.bounding_box()
             if self.collides(f, m, blocks, moved(b, self.body.vx, self.body.vy, self.body.vz)) {
@@ -574,11 +945,13 @@ impl ExperienceOrb {
         let fall_speed = self.body.vy
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
         self.body.move_by_no_fall(f, m, t, blocks, vx, vy, vz)
-        for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
-            self.act(a.copy(), heard)
+        if self.body.has_moved_acts() {
+            for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
+                self.act(a.copy(), heard)
+            }
         }
-        let moves = self.body.final_moves()
-        self.blocks_act(f, t, types, blocks, moves, mut sounds)
+        self.body.finish_moves()
+        self.blocks_act_last(f, t, types, blocks, mut sounds)
         var friction = 0.98f32
         if self.body.on_ground {
             let (bx, by, bz) = self.body.on_pos(f, t, blocks, 0.999999f32)
@@ -629,6 +1002,26 @@ impl ExperienceOrb {
         self.body.forget_move()
     }
 
+    fn blocks_act_last<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, sounds: mut List<EntitySound>) {
+        if self.body.removed or self.body.no_physics {
+            return
+        }
+        if let a = self.body.step_on_block(f, t, blocks, none) {
+            self.act(a, sounds.len())
+        }
+        let lit = self.body.fire > 0
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
+        let was = (self.body.burning(false), froze, self.body.fire)
+        let asked = blocks.intersections_asked()
+        let (inside, said) = inside_check_cached(f, t.inside, blocks, self.body.last_moves, self.body.width, self.body.height, none, self.body.fall, asked, mut self.body.plain_env)
+        if inside.is_empty() and not asked and not self.body.owned and not lit and not froze and self.body.fire == 0 {
+            self.body.ask_rain(blocks)
+            return
+        }
+        let move_dy = if self.body.owned { risen(self.body.last_moves) } else { 0.0 }
+        self.apply_inside(f, t, types, blocks, inside, said, was, move_dy, asked, mut sounds)
+    }
+
     fn blocks_act<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
         if self.body.removed or self.body.no_physics {
             return
@@ -636,133 +1029,150 @@ impl ExperienceOrb {
         if let a = self.body.step_on_block(f, t, blocks, none) {
             self.act(a, sounds.len())
         }
-        let froze = self.body.extras.contains("TicksFrozen")
+        let lit = self.body.fire > 0
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
         let was = (self.body.burning(false), froze, self.body.fire)
-        var c = Collector()
-        let (inside, said) = inside_told(f, blocks, moves, self.body.width, self.body.height, self.body.fall, blocks.intersections_asked())
+        let asked = blocks.intersections_asked()
+        let (inside, said) = inside_check_cached(f, t.inside, blocks, moves, self.body.width, self.body.height, none, self.body.fall, asked, mut self.body.plain_env)
+        if inside.is_empty() and not asked and not self.body.owned and not lit and not froze and self.body.fire == 0 {
+            self.body.ask_rain(blocks)
+            return
+        }
+        let move_dy = if self.body.owned { risen(moves) } else { 0.0 }
+        self.apply_inside(f, t, types, blocks, inside, said, was, move_dy, asked, mut sounds)
+    }
+
+    fn apply_inside<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, inside: List<Inside>, said: own Told, was: (bool, bool, i32), move_dy: f64, asked: bool, sounds: mut List<EntitySound>) {
         var told = said
-        for i in inside {
-            self.tell_met(told.done(), sounds.len())
-            if self.body.removed {
-                break
-            }
-            self.tell_met(told.before(i), sounds.len())
-            if i.block {
-                c.advance(i.step)
-                match touch_block_with(f, t.inside, i, mut c, false, false, self.body.on_ground, self.body.y) {
-                    Touched.Cactus => {
-                        _ = self.hurt(types, types.id("cactus"), 1.0f32, false)
-                    },
-                    Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
-                    Touched.Plate(at) => {
-                        let by = self.body.event_source(none)
-                        self.act(Acted.Plate((at, by)), sounds.len())
-                    },
-                    Touched.Button(at) => self.act(Acted.Pressed(at), sounds.len()),
-                    Touched.Tripwire(at) => self.act(Acted.Tripwire(at), sounds.len()),
-                    Touched.Dripleaf(at) => self.act(Acted.Dripleaf(at), sounds.len()),
-                    Touched.Rail(at) => self.act(Acted.Rail(at), sounds.len()),
-                    Touched.Portal((px, py, pz)) => {
-                        if not self.body.removed and self.body.vehicle == none {
-                            self.body.inside_portal(px, py, pz, PORTAL_DELAY, false)
-                        }
-                    },
-                    Touched.EndPortal((px, py, pz)) => {
-                        if not self.body.removed and self.body.vehicle == none {
-                            self.body.inside_portal(px, py, pz, PORTAL_DELAY, true)
-                        }
-                    },
-                    Touched.Gateway(g) => {
-                        // Gone into where it may go through it, `canUsePortal`, and the
-                        // gateway's open, its cooldown then begun by its level (D594).
-                        let (at, cursor) = g
-                        let (gx, gy, gz) = at
-                        if not self.body.removed and self.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
-                            self.body.inside_gateway(gx, gy, gz, PORTAL_DELAY)
-                            self.act(Acted.Gateway((at, cursor)), sounds.len())
-                        }
-                    },
-                    Touched.Web => self.body.web(),
-                    Touched.Honey((hx, hy, hz)) => _ = self.body.honey_slide(hx, hy, hz),
-                    Touched.Bubble((drag, (bx, by, bz))) => {
-                        let above = bubble_open_above(f, blocks, bx, by, bz)
-                        self.body.bubble_column(drag, above)
-                        if above {
-                            self.act(Acted.Bubbles((bx, by, bz)), sounds.len())
-                        }
-                    },
-                    Touched.PowderSnow((_, sy, _)) => {
-                        if self.body.powder_snow() {
-                            let at = (self.body.x, f64(sy + 1), self.body.z)
-                            self.act(Acted.Snow(at), sounds.len())
-                        }
-                    },
-                    _ => {},
+        if not inside.is_empty() {
+            var c = Collector()
+            for i in inside {
+                self.tell_met(told.done(), sounds.len())
+                if self.body.removed {
+                    break
+                }
+                self.tell_met(told.before(i), sounds.len())
+                if i.block {
+                    c.advance(i.step)
+                    match touch_block_with(f, t.inside, i, mut c, false, false, self.body.on_ground, self.body.y) {
+                        Touched.Cactus => {
+                            _ = self.hurt(types, types.id("cactus"), 1.0f32, false)
+                        },
+                        Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
+                        Touched.Plate(at) => {
+                            let by = self.body.event_source(none)
+                            self.act(Acted.Plate((at, by)), sounds.len())
+                        },
+                        Touched.Button(at) => self.act(Acted.Pressed(at), sounds.len()),
+                        Touched.Tripwire(at) => self.act(Acted.Tripwire(at), sounds.len()),
+                        Touched.Dripleaf(at) => self.act(Acted.Dripleaf(at), sounds.len()),
+                        Touched.Rail(at) => self.act(Acted.Rail(at), sounds.len()),
+                        Touched.Portal((px, py, pz)) => {
+                            if not self.body.removed and self.body.vehicle == none {
+                                self.body.inside_portal(px, py, pz, PORTAL_DELAY, false)
+                            }
+                        },
+                        Touched.EndPortal((px, py, pz)) => {
+                            if not self.body.removed and self.body.vehicle == none {
+                                self.body.inside_portal(px, py, pz, PORTAL_DELAY, true)
+                            }
+                        },
+                        Touched.Gateway(g) => {
+                            // Gone into where it may go through it, `canUsePortal`, and the
+                            // gateway's open, its cooldown then begun by its level (D594).
+                            let (at, cursor) = g
+                            let (gx, gy, gz) = at
+                            if not self.body.removed and self.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
+                                self.body.inside_gateway(gx, gy, gz, PORTAL_DELAY)
+                                self.act(Acted.Gateway((at, cursor)), sounds.len())
+                            }
+                        },
+                        Touched.Web => self.body.web(),
+                        Touched.Honey((hx, hy, hz)) => _ = self.body.honey_slide(hx, hy, hz),
+                        Touched.Bubble((drag, (bx, by, bz))) => {
+                            let above = bubble_open_above(f, blocks, bx, by, bz)
+                            self.body.bubble_column(drag, above)
+                            if above {
+                                self.act(Acted.Bubbles((bx, by, bz)), sounds.len())
+                            }
+                        },
+                        Touched.PowderSnow((_, sy, _)) => {
+                            if self.body.powder_snow() {
+                                let at = (self.body.x, f64(sy + 1), self.body.z)
+                                self.act(Acted.Snow(at), sounds.len())
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if i.fluid {
+                    c.advance(i.step)
+                    fluid_effects(f, i, mut c)
                 }
             }
-            if i.fluid {
-                c.advance(i.step)
-                fluid_effects(f, i, mut c)
+            self.tell_met(told.done(), sounds.len())
+            if not self.body.removed {
+                self.tell_met(told.rest(), sounds.len())
             }
-        }
-        self.tell_met(told.done(), sounds.len())
-        if not self.body.removed {
-            self.tell_met(told.rest(), sounds.len())
-        }
-        self.body.ask_inside(f, mut c)
-        for e in c.finish() {
-            if self.body.removed {
-                break
-            }
-            match e {
-                BlockEffect.Apply(kind) => {
-                    if kind == FIRE_IGNITE {
-                        let had = self.body.fire
-                        if self.body.fire_ignite(false, 0) {
+            self.body.ask_inside(f, mut c)
+            for e in c.finish() {
+                if self.body.removed {
+                    break
+                }
+                match e {
+                    BlockEffect.Apply(kind) => {
+                        if kind == FIRE_IGNITE {
+                            let had = self.body.fire
+                            if self.body.fire_ignite(false, 0) {
+                                self.thaw()
+                            }
+                            if self.asks_burn and self.body.fire > had { self.act(Acted.Burns(had), sounds.len()) }
+                        } else if kind == LAVA_IGNITE {
+                            self.body.ignite_for(300)
+                            self.thaw()
+                        } else if kind == EXTINGUISH {
+                            self.body.put_out()
+                        } else if kind == FREEZE {
+                            let freezes = t.can_freeze("minecraft:experience_orb") and not self.body.burning(false)
+                            if self.body.freeze(freezes) {
+                                self.frozen_changed = true
+                            }
+                        } else {
                             self.thaw()
                         }
-                        if self.asks_burn and self.body.fire > had { self.act(Acted.Burns(had), sounds.len()) }
-                    } else if kind == LAVA_IGNITE {
-                        self.body.ignite_for(300)
-                        self.thaw()
-                    } else if kind == EXTINGUISH {
-                        self.body.put_out()
-                    } else if kind == FREEZE {
-                        let freezes = t.can_freeze("minecraft:experience_orb") and not self.body.burning(false)
-                        if self.body.freeze(freezes) {
-                            self.frozen_changed = true
+                    },
+                    BlockEffect.InFire(amount) => {
+                        _ = self.hurt(types, types.id("in_fire"), amount, false)
+                    },
+                    BlockEffect.LavaHurt => {
+                        if self.hurt(types, types.id("lava"), 4.0f32, false) and not self.body.extras.contains("Silent") {
+                            let pitch = 2.0f32 + self.body.random.next_float() * 0.4f32
+                            sounds.push(EntitySound { sound: String("entity.generic.burn"), x: self.body.x, y: self.body.y, z: self.body.z, volume: 0.4f32, pitch: pitch, source: self.body.sound_source })
                         }
-                    } else {
-                        self.thaw()
-                    }
-                },
-                BlockEffect.InFire(amount) => {
-                    _ = self.hurt(types, types.id("in_fire"), amount, false)
-                },
-                BlockEffect.LavaHurt => {
-                    if self.hurt(types, types.id("lava"), 4.0f32, false) and not self.body.extras.contains("Silent") {
-                        let pitch = 2.0f32 + self.body.random.next_float() * 0.4f32
-                        sounds.push(EntitySound { sound: String("entity.generic.burn"), x: self.body.x, y: self.body.y, z: self.body.z, volume: 0.4f32, pitch: pitch, source: self.body.sound_source })
-                    }
-                },
-                BlockEffect.Doused(at) => {
-                    if self.body.burning(false) {
-                        self.act(Acted.Doused(at), sounds.len())
-                    }
-                },
-                BlockEffect.Melted(at) => {
-                    if self.body.burning(false) {
-                        self.act(Acted.Melted(at), sounds.len())
-                    }
-                },
+                    },
+                    BlockEffect.Doused(at) => {
+                        if self.body.burning(false) {
+                            self.act(Acted.Doused(at), sounds.len())
+                        }
+                    },
+                    BlockEffect.Melted(at) => {
+                        if self.body.burning(false) {
+                            self.act(Acted.Melted(at), sounds.len())
+                        }
+                    },
+                }
             }
+        } else if asked and not self.body.removed {
+            self.tell_met(told.rest(), sounds.len())
         }
-        for (a, heard) in self.body.land(f, t, blocks, risen(moves), none, mut sounds) {
+        for (a, heard) in self.body.land(f, t, blocks, move_dy, none, mut sounds) {
             self.act(a.copy(), heard)
         }
         let rained = self.body.in_rain(blocks)
-        let freezing = self.body.extras.contains("TicksFrozen")
-        self.body.after_inside(false, was, freezing, rained, mut sounds)
+        let freezing = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
+        if rained or was.0 or was.1 or self.body.fire != 0 or was.2 != 0 {
+            self.body.after_inside(false, was, freezing, rained, mut sounds)
+        }
     }
 
     // `clearFreeze`, which changes its data where it was frozen at all (D698).
@@ -809,28 +1219,68 @@ impl ExperienceOrb {
     // Where plugins are asked, it follows one only once they've let it, which they're asked after its tick, and what
     // they said goes for one look (CAL-2839).
     fn follow(mut self, players: List<Follower>, away: List<Follower>, heard: usize) {
-        if let kept = self.followed.take() {
-            var now: Follower? = none
-            for p in players {
-                if p.id == kept.id and p.object == kept.object {
-                    now = some(p.copy())
-                }
-            }
-            for p in away {
-                if p.id == kept.id and p.object == kept.object {
-                    now = some(p.copy())
-                }
-            }
-            self.followed = none
-            if let found = now {
-                self.followed = some(found)
-            }
+        var keep = false
+        var px = 0.0
+        var py = 0.0
+        var pz = 0.0
+        var peyes = 0.0f32
+        var kept_id = 0
+        var kept_obj: u64 = 0
+        var has_kept = false
+        if let kept = self.followed {
+            kept_id = kept.id
+            kept_obj = kept.object
+            has_kept = true
         }
-        let keep = match self.followed {
-            some(p) => not p.spectator and self.distance_to(p) <= 64.0,
-            none => false,
+        if has_kept {
+            var found_in: u8 = 0u8
+            var found_idx: usize = 0
+            for i in 0..away.len() {
+                if away[i].id == kept_id and away[i].object == kept_obj {
+                    found_in = 2u8
+                    found_idx = i
+                }
+            }
+            if found_in == 0u8 {
+                for i in 0..players.len() {
+                    if players[i].id == kept_id and players[i].object == kept_obj {
+                        found_in = 1u8
+                        found_idx = i
+                    }
+                }
+            }
+            if found_in == 1u8 {
+                if not players[found_idx].spectator and self.distance_to(players[found_idx]) <= 64.0 {
+                    keep = true
+                    px = players[found_idx].x
+                    py = players[found_idx].y
+                    pz = players[found_idx].z
+                    peyes = players[found_idx].eyes
+                    if let cur = mut self.followed {
+                        sync_follower(mut cur, players[found_idx])
+                    }
+                } else {
+                    self.followed = none
+                }
+            } else if found_in == 2u8 {
+                if not away[found_idx].spectator and self.distance_to(away[found_idx]) <= 64.0 {
+                    keep = true
+                    px = away[found_idx].x
+                    py = away[found_idx].y
+                    pz = away[found_idx].z
+                    peyes = away[found_idx].eyes
+                    if let cur = mut self.followed {
+                        sync_follower(mut cur, away[found_idx])
+                    }
+                } else {
+                    self.followed = none
+                }
+            } else {
+                self.followed = none
+            }
         }
         if not keep {
+            let had: i32? = if has_kept { some(kept_id) } else { none }
             var best = -1.0
             var nearest: usize? = none
             for i in 0..players.len() {
@@ -846,25 +1296,42 @@ impl ExperienceOrb {
             self.followed = none
             if let i = nearest {
                 if not players[i].spectator and not players[i].dead {
-                    if self.asks_target { self.follow_asked(players, players[i].id, heard) } else { self.followed = some(players[i].copy()) }
+                    if self.asks_target { self.follow_asked(players, players[i].id, had, heard) } else { self.followed = some(players[i].copy()) }
+                    if let now = self.followed {
+                        px = now.x
+                        py = now.y
+                        pz = now.z
+                        peyes = now.eyes
+                        keep = true
+                    }
                 }
+            } else if self.asks_target and had != none {
+                // Plugins hear once of one who got away, as recorded on Paper (CAL-2839).
+                self.act(Acted.Follows((had, none)), heard)
             }
         }
-        let p = self.followed?.copy() else return
-        let dx = p.x - self.body.x
-        let dy = p.y + f64(p.eyes) / 2.0 - self.body.y
-        let dz = p.z - self.body.z
-        let length = dx * dx + dy * dy + dz * dz
-        let power = 1.0 - length.sqrt() / 8.0
-        let (nx, ny, nz) = normalize(dx, dy, dz)
+        if not keep {
+            return
+        }
+        let dx = px - self.body.x
+        let dy = py + f64(peyes) / 2.0 - self.body.y
+        let dz = pz - self.body.z
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+        if dist < f64(1.0e-5f32) {
+            self.body.vx = self.body.vx + 0.0
+            self.body.vy = self.body.vy + 0.0
+            self.body.vz = self.body.vz + 0.0
+            return
+        }
+        let power = 1.0 - dist / 8.0
         let pull = power * power * 0.1
-        self.body.vx = self.body.vx + nx * pull
-        self.body.vy = self.body.vy + ny * pull
-        self.body.vz = self.body.vz + nz * pull
+        self.body.vx = self.body.vx + (dx / dist) * pull
+        self.body.vy = self.body.vy + (dy / dist) * pull
+        self.body.vz = self.body.vz + (dz / dist) * pull
     }
 
-    // It follows whom plugins let it of the player `id`, or they're to be asked.
-    fn follow_asked(mut self, players: List<Follower>, id: i32, heard: usize) {
+    // It follows whom plugins let it of the player `id`, after `had`, or they're to be asked.
+    fn follow_asked(mut self, players: List<Follower>, id: i32, had: i32?, heard: usize) {
         if let (asked, left) = self.follow_left.take() {
             if asked == id and left != none {
                 for p in players {
@@ -873,7 +1340,7 @@ impl ExperienceOrb {
                 return
             }
         }
-        self.act(Acted.Follows(id), heard)
+        self.act(Acted.Follows((had, some(id))), heard)
     }
 
     // `distanceToSqr` from the player `p`.
@@ -930,17 +1397,110 @@ pub fn orb_values(amount: i32) -> List<i32> {
     return out
 }
 
+// Updates `dst` from `src` in place without cloning unchanged heap fields (`effects`, `masks`,
+// `grudges`, `side`) when following the same player across ticks.
+fn sync_follower(dst: mut Follower, src: Follower) {
+    dst.x = src.x
+    dst.y = src.y
+    dst.z = src.z
+    dst.eyes = src.eyes
+    dst.height = src.height
+    dst.spectator = src.spectator
+    dst.dead = src.dead
+    dst.no_physics = src.no_physics
+    dst.input_forward = src.input_forward
+    dst.input_backward = src.input_backward
+    dst.input_left = src.input_left
+    dst.input_right = src.input_right
+    dst.input_jump = src.input_jump
+    dst.server_steers = src.server_steers
+    dst.invulnerable = src.invulnerable
+    dst.slips = src.slips
+    if dst.hidden_from != src.hidden_from {
+        dst.hidden_from = src.hidden_from.copy()
+    }
+    dst.pushable = src.pushable
+    dst.collides = src.collides
+    dst.riding = src.riding
+    dst.discrete = src.discrete
+    dst.tempts = src.tempts
+    dst.unseen = src.unseen
+    dst.uuid = src.uuid
+    dst.friendly_fire = src.friendly_fire
+    dst.enemy = src.enemy
+    dst.seen_as_enemy = src.seen_as_enemy
+    dst.creative = src.creative
+    dst.bounds = src.bounds
+    dst.hitbox = src.hitbox
+    dst.y_rot = src.y_rot
+    dst.x_rot = src.x_rot
+    dst.disguised = src.disguised
+    dst.vx = src.vx
+    dst.vz = src.vz
+    dst.health = src.health
+    dst.vy = src.vy
+    dst.gliding = src.gliding
+    dst.rocket_left = src.rocket_left
+    dst.fishing_rod = src.fishing_rod
+    dst.known_dx = src.known_dx
+    dst.known_dy = src.known_dy
+    dst.known_dz = src.known_dz
+    dst.sprinting = src.sprinting
+    dst.swimming = src.swimming
+    dst.main_hand = src.main_hand
+    dst.hand_object = src.hand_object
+    dst.hand_left = src.hand_left
+    dst.invisible = src.invisible
+    dst.armor_cover = src.armor_cover
+    dst.hero = src.hero
+    dst.mob = src.mob
+    dst.species = src.species
+    dst.kind = src.kind
+    dst.baby = src.baby
+    dst.color = src.color
+    dst.elsewhere = src.elsewhere
+    dst.in_water = src.in_water
+    dst.width = src.width
+    dst.yaw = src.yaw
+    dst.steers_pigs = src.steers_pigs
+    dst.steers_striders = src.steers_striders
+    dst.gold_safe = src.gold_safe
+    dst.loved = src.loved
+    dst.sleeping = src.sleeping
+    dst.sleep_timer = src.sleep_timer
+    dst.moved_across = src.moved_across
+    dst.scared = src.scared
+    dst.wants_golem = src.wants_golem
+    dst.attacked = src.attacked
+    dst.hurt_by = src.hurt_by
+    dst.hurt_by_stamp = src.hurt_by_stamp
+    dst.hurt_by_uuid = src.hurt_by_uuid
+    dst.despawn = src.despawn
+    dst.retaliated = src.retaliated
+    dst.hurt_mob = src.hurt_mob
+    dst.strength = src.strength
+    dst.hurt_mob_stamp = src.hurt_mob_stamp
+    dst.tamed = src.tamed
+    dst.owner = src.owner
+    dst.flying = src.flying
+    dst.on_ground = src.on_ground
+    dst.shoulder_free = src.shoulder_free
+    dst.in_powder_snow = src.in_powder_snow
+    dst.shoulders_free = src.shoulders_free
+    if dst.effects != src.effects {
+        dst.effects = src.effects.copy()
+    }
+    if dst.grudges != src.grudges {
+        dst.grudges = src.grudges.copy()
+    }
+    if dst.masks != src.masks {
+        dst.masks = src.masks.copy()
+    }
+    dst.side = src.side
+}
+
 // `noCollision(box)` with no entity, as an orb asks it: whether a block's shape meets `b`, as an
 // empty collision context sees them, always above and never falling.
 fn blocked<B: CollisionBlocks>(f: Facts, m: MovementStates, blocks: B, b: Aabb) -> bool {
     return m.has_collider(f, blocks, b, Mover.empty())
-}
-
-// `Vec3.normalize`: none where it's shorter than 1.0E-5F.
-fn normalize(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
-    let d = (x * x + y * y + z * z).sqrt()
-    if d < f64(1.0e-5f32) {
-        return (0.0, 0.0, 0.0)
-    }
-    return (x / d, y / d, z / d)
 }

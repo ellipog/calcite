@@ -69,6 +69,31 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` の範囲は -32768 ～ 32767 です。6000 ティックでアイテムが消えます。`FROZEN_AGE` で経過時間の加算が止まります。`pickup_delay` の範囲は 0 ～ 32767 ティックです。一部のモブもこの待ち時間を確認します。`NEVER_PICKUP` では待ち時間が減りません。どちらの特殊値でもスタックはまとめられません。該当フィールドを 0 にすると、寿命を最初から数え直すか、待ち時間を終了できます。ライブインスタンスでは `live_set_age` と `live_set_pickup_delay` で即座に変更できます。
 
+## 範囲効果の雲 {#area-effect-clouds}
+
+リージョン内の既存の `minecraft:area_effect_cloud` を `CloudState.read` で読み取ります。`whole_world` でも利用できます。エンティティの NBT 全体を読む処理です。ここでは所有者の UUID は読み取り専用です。保存された効果の持続時間は倍率を適用する前の値です。`custom_color` には明示的に指定した色だけが入ります。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` は待機終了後のティック数です。`-1` にすると時間経過では消えません。変更しても雲の経過時間はそのままです。半径は 0 以上 32 以下の有限値にします。待機時間と再適用までの時間に負の値は指定できません。組み込みのポーションと効果のみ使用してください。縮小中の雲の半径が `0.5` 未満なら、次のアクティブなティックで消えます。
+
+`put_custom` は既存の種類を既定でスキップします。`replace: true` では最初の一致を置き換え、`remove_custom` は一致するものをすべて削除します。`CloudEdit.apply` は `world_write` によるマージを 1 件キューに入れます。省略したフィールドは変わりません。`custom_effects` はリスト全体を置き換えるため、変更をまとめて適用してください。空のリストで消去できます。後のコールバックで読み直して結果を確認します。
+
+`CloudEdit` で `base` や `custom_color` に `none` を指定すると現在の値が残ります。どちらもこの方法では削除できません。2 つのプラグインが同じ効果リストを読み取って別々に編集すると、両方の呼び出しが成功しても、後のリストが先のリストを置き換えます。
+
 ## 村人の噂 {#villager-gossip}
 
 リージョン内または `whole_world` で村人や村人ゾンビのデータを読み取ります。ライブインスタンスでは `VillagerGossip.live(ctx, entity)` を使えます。どちらもエンティティの NBT 複合タグ全体を一度読み取ります。複数の UUID を調べる際は結果を再利用してください。
@@ -410,7 +435,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 
 | 対象 | 語 |
 | --- | --- |
-| プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。`full_regen_every` は満腹の人が回復する間隔のティック数で、通常は 10。`regen_every` は満腹に少し足りない人の間隔で、通常は 80。`starve_every` は空腹で次にダメージを受けるまでの間隔で、通常は 80。`hurt_yaw` は最後に受けた攻撃の来た向きで、向いていた方向からの角度です。読み取り専用は、`view_distance` で設定した値の `view_chunks` と、`simulation_distance` で設定した値の `simulation_chunks`。 同じく読み取り専用の `sent_chunks` は、クライアントが持っているチャンクで、それぞれ `z << 32 | (x & 0xffffffff)` です。 |
+| プレイヤー | `ticks` はここにいる時間。`exp_ticks` は再び経験値を拾えるまでの時間。`affects_spawning` を 0 にすると、その人のためには何もスポーンしません。`flying_fall_damage` を 1 にすると、飛べる人も落下でダメージを受けます（プラグインが設定するまでは -1）。`floating_ticks` は空中に浮いている時間で、長いと切断されます。`full_regen_every` は満腹の人が回復する間隔のティック数で、通常は 10。`regen_every` は満腹に少し足りない人の間隔で、通常は 80。`starve_every` は空腹で次にダメージを受けるまでの間隔で、通常は 80。`hurt_yaw` は最後に受けた攻撃の来た向きで、向いていた方向からの角度です。読み取り専用は、`view_distance` で設定した値の `view_chunks` と、`simulation_distance` で設定した値の `simulation_chunks`。 同じく読み取り専用の `sent_chunks` は、クライアントが持っているチャンクで、それぞれ `z << 32 \| (x & 0xffffffff)` です。 |
 | プレイヤー、モブ、防具立て | `most_air` は息を止めていられるティック数。`collides` を 0 にすると他のものに押されず、飛び道具も通り抜けます。`most_no_damage_ticks` は攻撃を受けた後の `no_damage_ticks` の開始値で、通常は 20。`pose_locked` と `freeze_locked` を 1 にすると、姿勢や凍り具合がそのまま保たれます。`stays_invisible` を 1 にすると、`invisible` で透明にした後、エフェクトやゲームモードに関係なく透明のままになります。変更専用は、姿勢の番号の `stance`。`exempt` は `collides` が逆になる相手の UUID のリスト。読み取り専用は、いま使える装備スロットを足し合わせた `slots`: メインハンド 1、オフハンド 2、足 4、脚 8、胴 16、頭 32、体 64、鞍 128。 |
 | プレイヤー以外のすべて | `ticks` は存在している時間。`saved` を 0 にするとワールドの保存に含まれません。`no_physics` を 1 にするとブロックを通り抜けます。`incendiary` は爆発が火を残すかどうかで、プラグインが設定するまで省かれます。`blast_power` は火の玉やウィザーの頭蓋骨の爆発の強さで、プラグインが設定するまで省かれます。`shot_from` は撃ち出したディスペンサーの位置で、3 つの値の int array です。 `size` は幅と高さの 2 つの float で、大きさを決める何かが変わるまで有効です。空のリストで通常の大きさに戻ります。読み取り専用: `controller` は操縦している相手、`can_be_shot` は飛び道具が当たるかどうか、`lets_through` はそれでも火の玉が通り抜けるかどうか。`ticks_itself` を 0 にするとサーバーは tick せず、プラグインが変えるまでそのままです。`step_height` は上れる段差の高さで、生き物では代わりに属性が決めます。 `friction` を 0 にすると空気や地面で減速せず、1 にすると必ず減速し、-1 で種類ごとの動きになります。アイテムは水平方向の速さだけを保ち、トロッコには効きません。 `needs_sync`は1にすると、このティックのうちに動きをクライアントへ伝えます。参照のみ：`was_at`は最後のティックが始まったときにいた場所（double 3つ）、`collided`はそのときぶつかったものの合計で、壁が1、上か下にあるものが2、地面が4です。 |
 | モブ | 読み取り専用: `seats` は向きを変える前の乗り手の位置で、1 人につき 3 つの double のリストです。`moves_to` はまっすぐ向かう先と速さで、4 つの double です。空のリストで止まります。`operation` は 0 なら待機、1 なら移動中、2 なら横歩き、3 ならブロックへのジャンプ中です。`behaviors` は頭脳にすることがあるかどうかで、0 ですべて取り除きます。変更専用: `behaving` は 0 で頭脳がしていることを終わらせ、次に考えるときにまた始めます。`path_next` は今の道で次に向かうノードです。`strafes` は前と横に動く量で 2 つの float、`jumps` は 1 でジャンプさせます。読み取り専用: `moves` と `looks` はまっすぐ向かっているか、どこかを見ているか、`looks_to` は見ている先です。 |
@@ -505,6 +530,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 モブは、次に思考するときに命令へ一度だけ従います。モブ自身のゴールや Brain は動き続け、そのあとで経路やターゲットを変えることがあるため、続けさせるには命令を出し直します。種類ごとに最後の命令だけが有効です。[`"mob_ai"` プロバイダー](providers.md#mob-ai)がその種類を置き換えるかラップしている場合は、`act` の命令が、ここで出した同じ種類の命令より優先されます。
 
 `NoAI` の場合など、モブが次の番で思考しないとき、またはチャンクがエンティティをティックしないとき、命令は破棄されます。`/tick freeze` の間は待機します。モブでないもの、エンダードラゴン、マネキンは `unsupported` を返し、別のリージョンのモブは `out_of_region` を返します。モブが取れるターゲットと `mob_attack` で攻撃できる相手は、[モブの AI](providers.md#mob-ai) と同じです。
+
+## モブの装備 {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` でモブに保存された装備と基本ドロップ率のスナップショットを取得します。`RegionCtx` または `ServerCtx` を使います。後者には `whole_world` が必要です。エンティティのデータは 1 MiB 以内に収めます。プレイヤー、防具立て、マネキンにはこの抽選がありません。`occupied()` は空でないスロットを両手、足から頭までの防具、胴体用の防具、鞍の順に返します。`item(ctx, slot)` はアイテムの独立したコピーか `none` を返します。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+基本ドロップ率が `0` なら通常の装備ドロップ抽選を行いません。`1` 以下ではプレイヤーによる討伐として扱われる必要があり、アイテムがさらに損傷することがあります。`1` を超えると討伐者を問わず、元の損傷値が保たれます。エンチャントや消滅の呪い、モブ固有の戦利品ルールもドロップに影響します。この確率は、モブがより良いアイテムを拾ったときに元のアイテムをドロップするかどうかにも使われます。`0` では元のアイテムが消滅します。
+
+ドロップ率には有限の非負値を指定します。`set_drop_chance(slot)` は既定値の `0.085` に戻します。同じスロットでは最後の編集が有効です。`apply(ctx)` は編集した確率だけを一度の `world_write` マージとしてキューに入れます。結果は後のコールバックで読み直します。ライブインスタンスでは `MobEquipment.live(ctx, mob)` と `apply_live(ctx)` で即時に変更できます。
+
+どちらの呼び出しもモブの状態を読み直します。編集対象のスロットでアイテムの種類、個数、コンポーネントのいずれかが変わっていれば、編集全体が `STATUS_CONFLICT` で失敗します。リージョンでは、この確認からキュー内のマージが実行されるまでに装備が変わることがあります。
 
 ## 防具立て {#armor-stands}
 

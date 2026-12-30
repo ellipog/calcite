@@ -8,7 +8,7 @@
 module test.plugin_projectile_hit
 
 import java.uuid.{Uuid}
-import plugin.abi_v1.{EVENT_FISHING_HOOK_STATE, EVENT_PROJECTILE_ENTER_LIQUID}
+import plugin.abi_v1.{EVENT_FISHING_HOOK_PROGRESS, EVENT_FISHING_HOOK_STATE, EVENT_PROJECTILE_ENTER_LIQUID}
 import plugin.async_io.{IoTape}
 import plugin.bundle.{native_ext}
 import plugin.hooks.{ActiveHooks}
@@ -38,11 +38,12 @@ const ID: str = "butts"
 // a portal and sends it up.
 const BUTTS: str = #"
 import calcite.{AbiError, BlockPos, EVENT_FLAG_CANCELLABLE, Entity, FISHING_HOOK_STATE_BOBBING, FISHING_HOOK_STATE_FLYING, FISHING_HOOK_STATE_HOOKED, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_DENIED, Vec3}
+import calcite.{FISHING_HOOK_PROGRESS_BITE, FISHING_HOOK_PROGRESS_LURED, FISHING_HOOK_PROGRESS_MISSED}
 import calcite.attrs.{Priority, entity_filter, on, plugin}
 import calcite.kit.{Event, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "butts", api: "1.87")
+@plugin(id: "butts", api: "1.900")
 pub struct Butts {
     hit: Hit
     seen: Seen
@@ -50,6 +51,8 @@ pub struct Butts {
     shots: Shots
     entered: Entered
     changed: Changed
+    progress: Progress
+    fishes: Fishes
 }
 
 fn kind_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
@@ -96,6 +99,37 @@ pub fn changed(ctx: RegionCtx, e: Event) ! AbiError {
         try ctx.log(LOG_LEVEL_INFO, "hook {name} {state}")
     }
 }
+
+@on("fishing_hook_progress")
+pub fn progress(ctx: RegionCtx, e: Event) ! AbiError {
+    assert((try ctx.event_flags()) & EVENT_FLAG_CANCELLABLE == 0)
+    let err(denied) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
+    assert(denied.code == STATUS_DENIED)
+    for key in ["hook", "world", "player", "phase", "ticks"] {
+        let err(fixed) = ctx.event_set_field(key, to_bytes(e.fields[key])) else fail AbiError { code: -1 }
+        assert(fixed.code == STATUS_DENIED)
+    }
+    assert((try kind_of(ctx, e.get<u64>("hook")!)) == "fishing_bobber")
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    assert(e.get<u64>("world") == some(world.raw))
+    let name = try ctx.player_name(e.player("player")!)
+    let phase = e.get<u32>("phase")!
+    let Tag.Int(ticks) = e.fields["ticks"] else fail AbiError { code: -1 }
+    if phase == FISHING_HOOK_PROGRESS_LURED {
+        assert(ticks >= 20 and ticks <= 80)
+        try ctx.log(LOG_LEVEL_INFO, "fish {name} lured {ticks}")
+    } else if phase == FISHING_HOOK_PROGRESS_BITE {
+        assert(ticks >= 20 and ticks <= 40)
+        try ctx.log(LOG_LEVEL_INFO, "fish {name} bite {ticks}")
+    } else {
+        assert(phase == FISHING_HOOK_PROGRESS_MISSED and ticks == 0)
+        try ctx.log(LOG_LEVEL_INFO, "fish {name} missed {ticks}")
+    }
+}
+
+// Asked whether a fish bites, it lets it. The bite is told of all the same, once it's let.
+@on("player_fish")
+pub fn fishes(_ctx: RegionCtx, _e: Event) {}
 
 @on("projectile_hit")
 pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
@@ -464,8 +498,33 @@ fn liquid_shots(rig: mut Rig, trace: mut List<String>, steve: usize) {
     clear(mut rig, mut trace)
 }
 
+// Leave a cast alone long enough for a fish to bite and escape. Later fish
+// can follow. Each starts a new sequence, with no repeat while the hook bobs.
+fn fishing_pool(rig: mut Rig, steve: usize, listens: bool) -> List<String> {
+    rig.console("fill 2 -62 -3 9 -61 3 minecraft:water")
+    rig.console("item replace entity Steve weapon.mainhand with minecraft:fishing_rod[enchantments=\{lure:3\}]")
+    rig.tick()
+    rig.send(steve, use_item(1, -90.0f32, 15.0f32))
+    rig.tick_n(600)
+    passes(mut rig, "if entity @e[type=fishing_bobber]")
+    let bobbed = heard(mut rig)
+    if not listens {
+        check(bobbed.is_empty(), "unobserved cast: {bobbed}")
+        return bobbed
+    }
+    check(bobbed.filter(|l| l == "hook Steve bobbing").len() == 1, "one change while bobbing: {bobbed}")
+    check(bobbed.filter(|l| l.starts_with("fishing_bobber minecraft:water ")).len() == 1, "one entry: {bobbed}")
+    let fish = bobbed.filter(|l| l.starts_with("fish Steve "))
+    check(fish.len() >= 3 and bobbed.len() == fish.len() + 2, "expected a missed bite: {bobbed}")
+    let phases = ["lured", "bite", "missed"]
+    for (i, row) in fish.enumerate() {
+        check(row.starts_with("fish Steve {phases[i % 3]} "), "fish progress out of order: {bobbed}")
+    }
+    return bobbed
+}
+
 // Shots through water into a mob or the wall in one movement, and a hook that floats, with a plugin
-// that hears only of liquid entries and changes of hook state, or of nothing. Compare each packet.
+// that hears only of liquid entries and fishing, or of nothing. Compare each packet.
 fn alone(dir: String, listens: bool) {
     set_workers(1)
     var tape = LiveInputs {}
@@ -486,6 +545,7 @@ fn alone(dir: String, listens: bool) {
         if listens {
             assert(hooks.add(EVENT_PROJECTILE_ENTER_LIQUID))
             assert(hooks.add(EVENT_FISHING_HOOK_STATE))
+            assert(hooks.add(EVENT_FISHING_HOOK_PROGRESS))
         }
         d.host.hooks = hooks
     }
@@ -513,19 +573,7 @@ fn alone(dir: String, listens: bool) {
         rig.console("fill 2 -61 7 8 -49 11 minecraft:air replace minecraft:water")
         clear(mut rig, mut trace)
     }
-    // One entry as it lands in the pool, however long it bobs there.
-    rig.console("fill 2 -62 -3 9 -61 3 minecraft:water")
-    rig.console("item replace entity Steve weapon.mainhand with minecraft:fishing_rod")
-    rig.tick()
-    rig.send(steve, use_item(1, -90.0f32, 15.0f32))
-    rig.tick_n(200)
-    passes(mut rig, "if entity @e[type=fishing_bobber]")
-    let bobbed = heard(mut rig)
-    check(bobbed.len() == (if listens { 2usize } else { 0 }), "{name}: a floating hook's entries: {bobbed}")
-    if listens {
-        check(bobbed.filter(|l| l == "hook Steve bobbing").len() == 1, "one change while bobbing: {bobbed}")
-        check(bobbed.filter(|l| l.starts_with("fishing_bobber minecraft:water ")).len() == 1, "one entry: {bobbed}")
-    }
+    _ = fishing_pool(mut rig, steve, listens)
     if let sent = rig.clients[steve].play_bytes {
         let names = packet_names(State.Play, Bound.Clientbound)
         for (id, body) in sent { trace.push("{names[usize.wrap(id)]} {sha256(body)}") }
@@ -555,6 +603,8 @@ fn session(rig: mut Rig) -> List<String> {
     fireballs(mut rig, mut trace)
     orders(mut rig, mut trace)
     liquid_shots(mut rig, mut trace, steve)
+    trace.extend(fishing_pool(mut rig, steve, true))
+    clear(mut rig, mut trace)
 
     // A dragon is one entity, whichever of its parts the arrow's way goes through. A summoned
     // entity's `Motion` past 10 is taken as none.
@@ -826,7 +876,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
         } else {
-            check(build_plugin(dir.copy(), ID, String(BUTTS), "\"events\", \"world_write\"", runtime == "wasm", "1.87"), String("building butts needs calx"))
+            check(build_plugin(dir.copy(), ID, String(BUTTS), "\"events\", \"world_write\"", runtime == "wasm", "1.900"), String("building butts needs calx"))
         }
         if published(dir.copy(), publish, runtime) { continue }
         for threads in [1usize, 4] { run_child_on("plugin_projectile_hit", "CALCITE_HITS_RECORD", dir.copy(), threads, true) }

@@ -69,6 +69,31 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` accepts -32768 to 32767. At 6000 ticks the item despawns. `FROZEN_AGE` stops aging. `pickup_delay` accepts 0 to 32767 ticks. Some mobs also check this delay. `NEVER_PICKUP` keeps the delay from counting down. Either special value prevents merging. Set the corresponding field to 0 to restart the lifetime or end the delay. A live instance can change the timers immediately with `live_set_age` and `live_set_pickup_delay`.
 
+## Area effect clouds
+
+Use `CloudState.read` on an existing `minecraft:area_effect_cloud` in a region or with `whole_world`. It reads the full entity NBT. The owner UUID is read-only here. The saved doses precede duration scaling and `custom_color` is only an explicit override.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` counts ticks after the wait. `-1` disables expiry by time. Changing it preserves age. The radius must be finite and between 0 and 32. Wait and reapplication times cannot be negative. Use built-in potions and effects only. A shrinking cloud with a radius below `0.5` disappears on its next active tick.
+
+`put_custom` skips an existing type by default. `replace: true` replaces the first match. `remove_custom` removes all matches. `CloudEdit.apply` queues one `world_write` merge. Omitted fields stay unchanged. `custom_effects` replaces the whole list, so combine changes before applying. An empty list clears it. Read again in a later callback to check what took effect.
+
+In `CloudEdit`, `none` keeps the current `base` or `custom_color`. Neither can be cleared this way. If two plugins read the same effects list and each add an effect, both calls can succeed and the second list replaces the first.
+
 ## Villager gossip
 
 Read a villager or zombie villager in a region or with `whole_world`. A live instance can use `VillagerGossip.live(ctx, entity)`. Both read the full entity compound once. Keep the snapshot to look up several UUIDs.
@@ -410,7 +435,7 @@ Yes or no is 1 or 0. Another entity is its handle in the act, or 0 for none, and
 
 | For | Words |
 | --- | --- |
-| Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. `affects_spawning`, 0 to have nothing spawn for them. `flying_fall_damage`, 1 to have falls hurt them even if they may fly, -1 until a plugin sets it. `floating_ticks`, how long they've hung in the air, for which they're disconnected. `full_regen_every`, how many ticks pass between what heals somebody full of food, usually 10, `regen_every`, the same for one who isn't quite full, usually 80, and `starve_every`, how many until hunger hurts them again, usually 80. `hurt_yaw`, which way their last hit came from, in degrees off where they faced. Only to look at: `view_chunks`, what `view_distance` set, and `simulation_chunks`, what `simulation_distance` set. `sent_chunks`, also only to look at, is the chunks their client has, each as `z << 32 | (x & 0xffffffff)`. |
+| Players | `ticks`, how long they've been here. `exp_ticks`, how long until they can pick up experience again. `affects_spawning`, 0 to have nothing spawn for them. `flying_fall_damage`, 1 to have falls hurt them even if they may fly, -1 until a plugin sets it. `floating_ticks`, how long they've hung in the air, for which they're disconnected. `full_regen_every`, how many ticks pass between what heals somebody full of food, usually 10, `regen_every`, the same for one who isn't quite full, usually 80, and `starve_every`, how many until hunger hurts them again, usually 80. `hurt_yaw`, which way their last hit came from, in degrees off where they faced. Only to look at: `view_chunks`, what `view_distance` set, and `simulation_chunks`, what `simulation_distance` set. `sent_chunks`, also only to look at, is the chunks their client has, each as `z << 32 \| (x & 0xffffffff)`. |
 | Players, mobs, armor stands | `most_air`, how many ticks it can hold its breath. `collides`, 0 so that others don't push it and projectiles fly through it. `most_no_damage_ticks`, what `no_damage_ticks` starts at after a blow, usually 20. `pose_locked` and `freeze_locked`, 1 to keep its pose, or how frozen it is, as it is. `stays_invisible`, 1 to keep it invisible whatever its effects and game mode say, once `invisible` made it so. Only to change: `stance`, the number of its pose. `exempt`, a list of UUIDs for whom `collides` is the other way around. Only to look at: `slots`, which slots of equipment it can use right now, added up: main hand 1, off hand 2, feet 4, legs 8, chest 16, head 32, body 64, saddle 128. |
 | All but players | `ticks`, how long it has lived. `saved`, 0 to keep it out of the world's save. `no_physics`, 1 to let it through blocks. `incendiary`, whether its explosion leaves fire, left out until a plugin sets it. `blast_power`, how strong the explosion of a fireball or a wither skull is, left out until a plugin sets it. `shot_from`, the dispenser it came out of, an int array of three. `size`, how wide and how high it is, two floats, which holds until something of it that decides its size changes; an empty list goes back to its usual size. Only to look at: `controller`, who steers it, `can_be_shot`, whether a projectile can hit it, and `lets_through`, whether a fireball goes through it all the same. `ticks_itself`, 0 so that the server doesn't tick it: it stays as it is until a plugin changes it. `step_height`, how high it steps up, which what lives has from its attribute instead. `friction`, 0 so that neither the air nor the ground slows it, 1 so that they always do, -1 as its kind has it. An item keeps how fast it goes across only, and a minecart doesn't go by it. `needs_sync`, 1 to have clients told in this tick how it moves. Only to look at: `was_at`, where it was as its last tick began, three doubles, and `collided`, what it ran into then, added up: 1 for a wall, 2 for something above or below it, 4 for the ground. |
 | Mobs | Only to look at: `seats`, where those riding it are held before it turns, a list of three doubles for each. `moves_to`, where it goes in a straight line and how fast, four doubles, or an empty list to stop. `operation`, 0 while it waits, 1 on its way there, 2 while it strafes and 3 while it jumps up a block. `behaviors`, whether its brain has anything to do, 0 to take all of it out. Only to change: `behaving`, 0 to end what its brain is at, to begin again when it next thinks, `path_next`, which node of the path it's on it goes to next, `strafes`, how far forwards and sideways it steps, two floats, and `jumps`, 1 to have it jump. Only to look at: `moves` and `looks`, whether it's on its way in a straight line and looking somewhere, and `looks_to`, where. |
@@ -505,6 +530,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 The mob follows an order once, the next time it thinks. Its own goals or Brain keep running and can change its path or target after that, so give an order again to hold a mob to it. The last order of each kind counts. If a [`"mob_ai"` provider](providers.md#mob-ai) replaces or wraps the type, what its `act` orders comes before an order of the same kind given here.
 
 An order is dropped if the mob doesn't think in its next turn, as with `NoAI`, or if its chunk doesn't tick entities. It waits while `/tick freeze` is on. What isn't a mob returns `unsupported`, as do an ender dragon and a mannequin. A mob in another region returns `out_of_region`. Which targets a mob takes and what `mob_attack` can hit is the same as in [mob AI](providers.md#mob-ai).
+
+## Mob equipment
+
+`MobEquipment.read(ctx, mob)` takes a snapshot of a mob's saved equipment and base drop chances. Use a `RegionCtx` or a `ServerCtx` with `whole_world`. The entity data must fit in 1 MiB. Players, armor stands and mannequins have no such rolls. `occupied()` lists occupied slots in game order, hands first, then feet to head, body armor and saddle. `item(ctx, slot)` returns a detached item or `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+A base chance of `0` skips the normal equipment roll. Up to and including `1`, a player must get credit for the kill and the item can take damage. A value above `1` removes the player requirement and preserves existing damage. Enchantments, vanishing and the mob's own loot rules can still affect what drops. This chance also decides whether a mob drops its old item when it picks up a better one. At `0` the old item is destroyed.
+
+Use finite, nonnegative chances. `set_drop_chance(slot)` restores the default of `0.085`. The last edit to a slot wins. `apply(ctx)` queues a single `world_write` merge of just the edited chances. Read again in a later callback to see the result. A live instance uses `MobEquipment.live(ctx, mob)` and `apply_live(ctx)` for an immediate change.
+
+Both calls reread the mob. If the item, count or components in any edited slot have changed, the entire edit fails with `STATUS_CONFLICT`. In a region the equipment can still change between this check and the queued merge.
 
 ## Armor stands
 

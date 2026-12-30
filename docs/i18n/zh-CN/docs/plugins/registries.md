@@ -125,7 +125,19 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 
 在任何作用域中，都可以用 `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` 获取脚步事件的句柄。将它传给 `ctx.game_event_info`，即可读出范围（`range`）为 16 格，频率（`frequency`）为 1。读取这些值不需要额外权限。实时插件可以调用 `live_game_event` 发送事件。
 
-范围决定服务器搜索哪些区块段。每个监听器还会检查自身与事件的距离。用 `id_in_tag` 查询数据包当前的标签。频率为 0 表示该事件没有振动频率。查询插件自定义的事件会返回 `unsupported`。
+范围决定服务器搜索哪些区块段。每个监听器还会检查自身与事件的距离。用 `id_in_tag` 查询数据包当前的标签。频率为 0 表示该事件没有振动频率。
+
+从 API 1.122 起，插件可以为自己的事件指定范围和频率。加载时将注册表 `REGISTRY_GAME_EVENT`、名称 `bell` 和以下 NBT 复合标签传给 `registry_register`。
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+命名空间为 `camp` 时，ID 是 `camp:bell`。要让幽匿感测体听到铃声，请将该 ID 加入数据包的 `data/minecraft/tags/game_event/vibrations.json`。之后，实时插件可以使用该 ID 调用 `live_game_event`。重新加载数据包后，标签是否包含该 ID 取决于新的数据包。
+
+`radius` 取 16 就足以覆盖游戏中的所有监听者。幽匿感测体最远能听到 8 格外的声音，校频幽匿感测体、监守者和悦灵最远能听到 16 格外的声音。更大的值只会让服务器搜索更多的区块子区块。对于面向旧版 API 的插件，这样的 `notification` 只作为普通数据保留，服务器会记录一条警告。
+
+使用旧版 API 或省略 `notification` 的定义只保留名称。读取设置返回 `unsupported`，发送事件返回 `not_found`。
 
 ## 标签文件 {#tag-files}
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block`，它的流体方块，其 `level` 属性表示有多少流体，0 为源，1 到 7 依次减少，8 为下落的（没有该属性则不流动）；`bucket`，它的桶，玩家和发射器可以倒空和装满；`tick_rate`，两步之间的刻数（默认 5）；`spread`，它在平地上流多远，1 到 8（默认 4；原版规则没有 4 到 6 这几种距离，因此结果为 3；水为 7）；`slope_distance`，它在多远范围内寻找向下的路，1 到 8（默认 4）；`source_conversion`，两个源是否生成第三个（默认 true）；`turns_lava`，两个方块状态，例如 `minecraft:oak_log[axis=x]`，分别是它旁边的熔岩源和流动熔岩变成的状态；`physics`，其中的东西如何运动：`none`，如同在空气中（默认），`water`，像在水中一样游泳、漂浮和溺水，或 `lava`，像在浅层熔岩中一样减速但不会着火，且物品会下沉；`translation_key`，客户端用来翻译其名称的键（默认为其方块的 `block.<namespace>.<path>`）；以及 `fall_distance`，每次在其中移动后剩余的下落距离比例，0 到 1（`water` 默认 0，`lava` 默认 0.5，`none` 默认 1）。只有当它的方块位于方块标签 `minecraft:washed_away_by_fluids` 中时，其他流体才会流入它的位置，水和熔岩就是如此；该标签由插件的数据包添加。所有插件合计最多 29 种流体。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
+| `REGISTRY_GAME_EVENT` | 可选的 `notification` 仅含两个整数，`radius` 为 0 到 128，`frequency` 为 0 到 15。指定这些设置时，完整 ID 最多为 256 字节。 |
 | `REGISTRY_SOUND_EVENT` | `range`，能听到它的固定距离。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`；`fallback`，一个原版参数类型（默认 `brigadier:string`）。 |
@@ -170,6 +183,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`，它在客户端 `map_decorations` 图集中的精灵图（默认是它自己的 ID）；`show_on_item_frame`，是否绘制在物品展示框里的地图上（默认 false）；`track_count`，是否计入 256 个标记的上限，超过后地图不再接受旗帜（默认 false）。用 [`live_map_mark`](live-instance.md#marks-on-maps) 把它的标记放到地图上。没有它的客户端不会收到这些标记。 |
 
 条目没有的键取默认值，宿主不认识的键会被保留。方块和实体类型还接受 `callbacks`，即插件为它们处理的方法，见下文。生物群系和伤害类型的定义会原样保留。宿主使用与数据包相同的编解码器检查[魔咒](#enchantments)。
+
+插件的伤害类型排在所选数据包的伤害类型之后。数据包可在 `data/minecraft/tags/damage_type/is_freezing.json` 中加入 `frost:chill`。从第一次命中起，战斗就会使用该标签和已注册的定义。数据包和插件不能同时定义同一种伤害类型。
 
 定义中有 `container` 的方块，也只有当定义中还有 `container_shared: 1b` 时，另一个插件的 live 实例才能访问；没有它，这些调用得到 `not_found`，也不会询问该方块的实例，而漏斗、投掷器和合成器仍能访问。
 
@@ -493,6 +508,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 `recipe_register(name, definition)` 在插件加载时添加一个配方。`definition` 是 JSON 文本，形式与数据包中的配方相同，并带有完整的 `type`。它需要 `registries`。
 
+从 API 1.107 起，有序或无序合成配方的一个槽位可以单独使用 `"#minecraft:planks"` 这样的标签。列表和组件检查仍然使用物品 ID。服务器构建配方表时，会根据所选数据包解析标签。如果标签缺失或为空，服务器会跳过整条配方，并写入日志。标签也可以包含插件的物品。重新加载数据包可能改变可选物品，也可能让已跳过的配方重新生效。
+
 为模组客户端同步配方的插件可以在配方表就绪后调用 `recipe_stream`，并传入客户端声明支持的序列化器 ID。该调用使用原版网络编解码器编码当前启用的配方，包括兼容的插件声明。发送时机和通道由插件决定。 使用原版配方持有者格式时，调用 `recipe_holders_stream`。
 
 注册合成序列化器后，通过 recipe_register 声明自定义配方及 calcite:example 示例。直接从数据包加载的自定义配方仅保留类型，因此示例须通过此 API 声明。
@@ -546,7 +563,7 @@ impl Part for Recipes {
 
 每个类型都以 `minecraft:` 开头。在合成类型中，`"player_only": true` 表示该配方只供玩家使用：合成器会跳过它。要让配方取决于由谁合成，请在 [`"craft_item"`](events.md#blocks-items-and-inventories) 中检查。合成网格以外的材料须为原版物品。产物可以是插件自己的物品，前提是它已经注册并带有 `base`。
 
-使用 `calcite.ingredients` 中的 `GridIngredient` 和 `IngredientPart` 可以构造有序配方中 `key` 的一个值或 `ingredients` 中的一个条目。对 `GridIngredient.Item("flint")` 或 `GridIngredient.Choices(set)` 调用 `.json()`。集合应为直接列出物品的非空 `RegistrySet`。注册时配方读取器无法访问物品标签，因此空气和标签都会返回 `bad_argument`。
+使用 `calcite.ingredients` 中的 `GridIngredient` 和 `IngredientPart` 可以构造有序配方中 `key` 的一个值或 `ingredients` 中的一个条目。对 `GridIngredient.Item("flint")` 或 `GridIngredient.Choices(set)` 调用 `.json()`。集合应为非空的物品 `RegistrySet`，或由 `RegistrySet.tag` 得到的物品标签。空气会返回 `bad_argument`。在 API 1.107 之前的服务器上，标签也会如此。
 
 使用 `std.json` 中的 `Json` 时，`try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` 要求使用名为 Notes 的书。还可检查 `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents` 和 `PotionDurationScale`。每项条件最多指定一次。列出的每个组件都按实际生效的值匹配，包括默认值。允许存在其他组件。`recipe_register` 会检查完整配方。
 

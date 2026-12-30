@@ -125,7 +125,19 @@ Felt du utelater, beholder verdien. Et vellykket kall legger endringen i kø. Le
 
 Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som helst virkefelt for å få håndtaket til et skritt. Send det til `ctx.game_event_info` for å lese rekkevidden (`range`) på 16 blokker og frekvensen (`frequency`) på 1. Dette krever ingen ekstra rettigheter. En live-plugin kan sende hendelsen med `live_game_event`.
 
-Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens. En plugins egen hendelse gir `unsupported`.
+Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens.
+
+Fra API 1.122 kan en plugin angi rekkevidde og frekvens for egne hendelser. Ved innlasting sender du registeret `REGISTRY_GAME_EVENT`, navnet `bell` og denne NBT-forbindelsen til `registry_register`.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+I navnerommet `camp` blir ID-en `camp:bell`. Legg den til i `data/minecraft/tags/game_event/vibrations.json` i en datapakke slik at sensorene hører bjellen. En live-plugin kan så kalle `live_game_event` med denne ID-en. Etter en ny innlasting gjelder taggene i de nye pakkene.
+
+En `radius` på 16 er nok for alle lyttere i spillet. En sculk-sensor hører opptil 8 blokker unna, og en kalibrert sensor, en warden eller en allay opptil 16. En større gir bare serveren flere chunk-seksjoner å lete i. Hos en plugin laget for et eldre API blir en slik `notification` liggende som rene data, og serveren logger en advarsel.
+
+Tidligere API-versjoner og definisjoner uten `notification` reserverer bare navnet. Lesing av innstillingene gir `unsupported` og sending av hendelsen gir `not_found`.
 
 ## Taggfiler {#tag-files}
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block` er væskeblokken, der egenskapen `level` sier hvor mye det er av den, 0 for en kilde, 1–7 stadig mindre og 8 for fallende (uten den renner væsken ikke). `bucket` er bøtta, som spillere og dispensere tømmer og fyller. `tick_rate` er antall tick mellom stegene (standard 5). `spread` er hvor langt den renner på flat mark, 1–8 (standard 4; vanilla-reglene har ingen av avstandene 4–6, så de gir 3; vann har 7). `slope_distance` er hvor langt den leter etter en vei ned, 1–8 (standard 4). `source_conversion` avgjør om to kilder lager en tredje (standard true). `turns_lava` er to blokktilstander, for eksempel `minecraft:oak_log[axis=x]`, som en lavakilde og rennende lava ved siden av blir til. `physics` er hvordan det som er i den beveger seg: `none` som i luft (standard), `water` slik at det svømmer, flyter og drukner som i vann, eller `lava` slik at det bremses som i grunn lava uten å brenne, og items synker. `translation_key` er nøkkelen klienten oversetter til navnet (standard blokkens, `block.<namespace>.<path>`). `fall_distance` er andelen av et fall som er igjen etter hver bevegelse i den, 0–1 (standard 0 for `water`, 0.5 for `lava`, 1 for `none`). En annen væske renner bare inn på plassen dens hvis blokken er i blokk-taggen `minecraft:washed_away_by_fluids`, slik vann og lava er. Datapacken til pluginen legger den til der. Det er plass til 29 væsker for alle plugins til sammen. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Valgfri `notification` med nøyaktig to heltall, `radius` fra 0 til 128 og `frequency` fra 0 til 15. Med disse innstillingene kan hele ID-en være opptil 256 byte. |
 | `REGISTRY_SOUND_EVENT` | `range` angir den faste avstanden lyden høres på. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` og `fallback`, en vanilla-argumenttype (standard `brigadier:string`). |
@@ -170,6 +183,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` er spriten i klientens `map_decorations`-atlas (standard er typens egen ID), `show_on_item_frame` avgjør om den tegnes på et kart i en ramme (standard false), og `track_count` avgjør om den teller med mot de 256 dekorasjonene et kart kan ha før det ikke tar imot flere bannere (standard false). Merker av typen settes på kart med [`live_map_mark`](live-instance.md#marks-on-maps). En klient uten typen får dem ikke tilsendt. |
 
 Utelatte nøkler får standardverdier, og ukjente nøkler beholdes. Blokker og entitetstyper godtar også `callbacks` med metodene pluginen håndterer for dem, som beskrevet nedenfor. Biomer og skadetyper beholder definisjonen uendret. Hosten sjekker [enchantments](#enchantments) med samme kodek som for en datapack.
+
+Skadetypene fra programtillegg kommer etter typene fra de valgte pakkene. En pakke kan ta med `frost:chill` i `data/minecraft/tags/damage_type/is_freezing.json`. Kamp bruker taggen og den registrerte definisjonen fra første treff. En pakke og et programtillegg kan ikke definere samme type.
 
 En blokk hvis definisjon har `container`, er også bare tilgjengelig for en annen plugins live-instans når definisjonen har `container_shared: 1b`; uten den gir kallene `not_found` og blokkens instans blir ikke spurt, mens hoppere, droppere og craftere fortsatt når den.
 
@@ -493,6 +508,8 @@ På en `ItemEdit` støtter `ArmorTrim.set` og `ArmorTrim.read` både navngitte o
 
 `recipe_register(name, definition)` legger til en oppskrift mens pluginen lastes inn. `definition` er JSON-tekst i samme format som en oppskrift i en datapack, med hele navnet i `type`. Krever `registries`.
 
+Fra og med API 1.107 kan et felt i en oppskrift med eller uten mønster ta en tagg som `"#minecraft:planks"`. Bruk den alene. Lister og komponentsjekker krever fortsatt gjenstands-ID-er. Når serveren bygger oppskriftstabellen, slår den opp taggene i de valgte pakkene. Hvis en tagg mangler eller er tom, hopper den over hele oppskriften og skriver det i loggen. En tagg kan også inneholde gjenstander fra pluginer. En ny innlasting av pakkene kan endre valgene eller hente tilbake en utelatt oppskrift.
+
 En plugin som synkroniserer oppskrifter til klienter med modifikasjoner, kan kalle `recipe_stream` når oppskriftstabellen er klar. Oppgi serializer-ID-ene klienten har annonsert. Kallet koder aktive oppskrifter, inkludert kompatible plugin-deklarasjoner, med vanillas nettverkskodeker. Pluginen velger tidspunkt og kanal for sending. Bruk `recipe_holders_stream` for vanillas oppskriftsholdere.
 
 Registrer den egne oppskriften og calcite:example-eksemplet med recipe_register etter serialisereren. Egne oppskrifter lest direkte fra datapakker beholder bare typen, så eksemplene må erklæres gjennom dette API-et.
@@ -546,7 +563,7 @@ impl Part for Recipes {
 
 Alle typene begynner med `minecraft:`. I crafting-typene gjør `"player_only": true` at bare spillere kan bruke oppskriften, så crafter-blokker hopper over den. Skal det komme an på hvem som bruker oppskriften, sjekker du det i [`"craft_item"`](events.md#blocks-items-and-inventories). I oppskrifter som ikke bruker craftingrutenettet, er ingrediensene vanilla-items. Resultatet kan være et av pluginens egne items hvis det allerede er registrert og har en `base`.
 
-Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verdi i `key` i en formet oppskrift eller én oppføring i `ingredients`. Kall `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med et `RegistrySet` som inneholder minst én eksplisitt angitt gjenstand. Luft og tagger gir `bad_argument`. Oppskriftsleseren har ikke tilgang til gjenstandstagger under registreringen.
+Bruk `GridIngredient` og `IngredientPart` fra `calcite.ingredients` for én verdi i `key` i en formet oppskrift eller én oppføring i `ingredients`. Kall `.json()` på `GridIngredient.Item("flint")` eller `GridIngredient.Choices(set)` med et `RegistrySet` som ikke er tomt, eller en gjenstandstagg fra `RegistrySet.tag`. Luft gir `bad_argument`. Det gjør også en tagg på en server før API 1.107.
 
 Med `Json` fra `std.json` krever `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok som heter Notes. Du kan også sjekke `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` og `PotionDurationScale`. Oppgi hver høyst én gang. Den gjeldende verdien for hver oppgitt komponent må stemme, også når den kommer fra en standardverdi. Ekstra komponenter er tillatt. `recipe_register` sjekker hele oppskriften.
 

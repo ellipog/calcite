@@ -391,6 +391,44 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 
 Result: `bytes`. 48 bytes a box: its least corner's X, Y and Z, then its greatest's, as little-endian `f64`s in blocks from the block's least corner. Nothing for an empty shape. A box can reach past the block, as a fence's collision does.
 
+## block_fluid_current
+
+Calculates which way a state's fluid flows at a place, from the committed blocks in the four columns beside it. A block set earlier in the same call doesn't count. The result is a direction and says nothing about how hard the fluid pushes. Returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | The center block and its four sides must be in loaded chunks in this region. |
+| `state` | `u32` | The runtime state to try at the center. |
+
+Result: [`layout:Vec3`](types.md#vec3). A unit direction or zero for a dry block or still fluid.
+
+## block_poi
+
+The point of interest for this block state, with the same availability as `block_info`. Reads no chunk. Returns `not_found` for a valid state with no point of interest, `bad_argument` for an invalid state and `wrong_phase` during loading or without registries.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `state` | `u32` | The runtime block-state ID. |
+
+Result: `bytes`. An unnamed NBT compound with `type` (namespaced string), `max_tickets` (Int, the type's capacity) and `valid_range` (Int, how close a mob must be in blocks). Later versions can add keys, and types you don't know.
+
 ## block_look
 
 The biome, the light, the redstone signals and the climate of a block, and whether a state could stay there. It's as the world is while the call runs, so what the call did to blocks isn't in it. Returns what `block_get` does where it can't read the block, and above and below the world too.

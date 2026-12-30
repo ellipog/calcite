@@ -69,6 +69,31 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` kan være fra -32768 til 32767. Etter 6000 tikk forsvinner gjenstanden. `FROZEN_AGE` stanser aldringen. `pickup_delay` kan være fra 0 til 32767 tikk. Noen mobber sjekker også denne ventetiden. Med `NEVER_PICKUP` teller ventetiden ikke ned. Begge spesialverdiene hindrer sammenslåing. Sett det aktuelle feltet til 0 for å starte levetiden på nytt eller avslutte ventetiden. En live-instans kan endre tidene straks med `live_set_age` og `live_set_pickup_delay`.
 
+## Områdeskyer med effekter {#area-effect-clouds}
+
+Bruk `CloudState.read` på en eksisterende `minecraft:area_effect_cloud` i en region eller med `whole_world`. Kallet leser alle NBT-dataene til entiteten. Eierens UUID kan bare leses her. De lagrede effektene har varigheten fra før skalering. `custom_color` viser bare en farge som er satt eksplisitt.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` teller tikk etter ventetiden. `-1` slår av tidsgrensen. En endring beholder alderen. Radien må være endelig og ligge mellom 0 og 32. Ventetiden og tiden mellom påføringer kan ikke være negative. Bruk bare innebygde brygg og effekter. En krympende sky med radius under `0.5` forsvinner ved neste aktive tikk.
+
+`put_custom` hopper som standard over en type som allerede finnes. `replace: true` erstatter første treff. `remove_custom` fjerner alle treff. `CloudEdit.apply` legger én sammenslåing med `world_write` i kø. Utelatte felt beholdes. `custom_effects` erstatter hele listen, så samle endringene før du bruker dem. En tom liste tømmer den. Les på nytt i et senere tilbakekall for å kontrollere resultatet.
+
+I `CloudEdit` beholder `none` den nåværende verdien av `base` eller `custom_color`. Ingen av dem kan fjernes på denne måten. Hvis to pluginer redigerer hver sin kopi av den samme effektlisten, kan begge kallene lykkes, og den andre listen erstatter den første.
+
 ## Sladder blant landsbyboere {#villager-gossip}
 
 Les dataene til en landsbyboer eller zombielandsbyboer i en region eller med `whole_world`. En live-instans kan bruke `VillagerGossip.live(ctx, entity)`. Begge kallene leser hele NBT-strukturen til entiteten én gang. Ta vare på resultatet for å slå opp flere UUID-er.
@@ -410,7 +435,7 @@ Ja eller nei er 1 eller 0. En annen entitet er sitt handle i handlingen, eller 0
 
 | For | Ord |
 | --- | --- |
-| Spillere | `ticks`, hvor lenge de har vært her. `exp_ticks`, hvor lenge til de kan plukke opp erfaring igjen. `affects_spawning`, 0 for at ingenting skal dukke opp på grunn av dem. `flying_fall_damage`, 1 for at fall skal skade dem selv om de kan fly, -1 til en plugin setter det. `floating_ticks`, hvor lenge de har hengt i luften, som de blir koblet fra for. `full_regen_every`, hvor mange tick det går mellom det som leger noen som er mette, vanligvis 10, `regen_every`, det samme for en som ikke er helt mett, vanligvis 80, og `starve_every`, hvor mange til sulten skader dem igjen, vanligvis 80. `hurt_yaw`, hvilken vei det siste slaget kom fra, i grader fra der de så. Bare til å lese: `view_chunks`, det `view_distance` satte, og `simulation_chunks`, det `simulation_distance` satte. `sent_chunks`, også bare til å lese, er chunkene klienten deres har, hver som `z << 32 | (x & 0xffffffff)`. |
+| Spillere | `ticks`, hvor lenge de har vært her. `exp_ticks`, hvor lenge til de kan plukke opp erfaring igjen. `affects_spawning`, 0 for at ingenting skal dukke opp på grunn av dem. `flying_fall_damage`, 1 for at fall skal skade dem selv om de kan fly, -1 til en plugin setter det. `floating_ticks`, hvor lenge de har hengt i luften, som de blir koblet fra for. `full_regen_every`, hvor mange tick det går mellom det som leger noen som er mette, vanligvis 10, `regen_every`, det samme for en som ikke er helt mett, vanligvis 80, og `starve_every`, hvor mange til sulten skader dem igjen, vanligvis 80. `hurt_yaw`, hvilken vei det siste slaget kom fra, i grader fra der de så. Bare til å lese: `view_chunks`, det `view_distance` satte, og `simulation_chunks`, det `simulation_distance` satte. `sent_chunks`, også bare til å lese, er chunkene klienten deres har, hver som `z << 32 \| (x & 0xffffffff)`. |
 | Spillere, mobs, rustningsstativer | `most_air`, hvor mange tick den kan holde pusten. `collides`, 0 for at andre ikke skal dytte den og prosjektiler skal fly gjennom den. `most_no_damage_ticks`, det `no_damage_ticks` starter på etter et slag, vanligvis 20. `pose_locked` og `freeze_locked`, 1 for å holde posituren, eller hvor frossen den er, som den er. `stays_invisible`, 1 for at den skal forbli usynlig uansett hva effektene og spillmodusen sier, når `invisible` har gjort den usynlig. Bare til å endre: `stance`, nummeret på posituren. `exempt`, en liste med UUID-er som `collides` gjelder motsatt for. Bare til å lese: `slots`, hvilke utstyrsplasser den kan bruke akkurat nå, lagt sammen: hovedhånd 1, venstre hånd 2, føtter 4, bein 8, bryst 16, hode 32, kropp 64, sal 128. |
 | Alle unntatt spillere | `ticks`, hvor lenge den har levd. `saved`, 0 for å holde den utenfor lagringen av verdenen. `no_physics`, 1 for å slippe den gjennom blokker. `incendiary`, om eksplosjonen etterlater ild, utelatt til en plugin setter det. `blast_power`, hvor sterk eksplosjonen til en ildkule eller en witherskalle er, utelatt til en plugin setter det. `shot_from`, dispenseren den kom ut av, en int array på tre. `size`, hvor bred og hvor høy den er, to flyttall, som gjelder til noe ved den som bestemmer størrelsen endrer seg; en tom liste gir den vanlige størrelsen tilbake. Bare til å lese: `controller`, hvem som styrer den, `can_be_shot`, om et prosjektil kan treffe den, og `lets_through`, om en ildkule går gjennom den likevel. `ticks_itself`, 0 for at serveren ikke skal ticke den: den blir som den er til en plugin endrer den. `step_height`, hvor høyt den tråkker opp, noe det som lever har fra attributtet sitt i stedet. `friction`, 0 for at verken lufta eller bakken bremser den, 1 for at de alltid gjør det, -1 slik typen har det. En gjenstand beholder bare farten bortover, og en gruvevogn bryr seg ikke om den. `needs_sync`, 1 for at klientene skal få vite i denne ticken hvordan den beveger seg. Bare til å se på: `was_at`, hvor den var da den siste ticken dens begynte, tre double-tall, og `collided`, hva den støtte mot da, lagt sammen: 1 for en vegg, 2 for noe over eller under den, 4 for bakken. |
 | Skapninger | Bare til å lese: `seats`, hvor de som rir på den holdes før den snur seg, en liste med tre desimaltall for hver. `moves_to`, hvor den går i rett linje og hvor fort, fire desimaltall, eller en tom liste for å stoppe. `operation`, 0 mens den venter, 1 på vei dit, 2 mens den går sidelengs og 3 mens den hopper opp på en blokk. `behaviors`, om hjernen har noe å gjøre, 0 for å ta ut alt. Bare til å endre: `behaving`, 0 for å avslutte det hjernen holder på med, til den tenker neste gang, `path_next`, hvilken node på stien den går til nå, `strafes`, hvor langt fram og til siden den går, to flyttall, og `jumps`, 1 for å få den til å hoppe. Bare til å lese: `moves` og `looks`, om den er på vei i rett linje og ser et sted, og `looks_to`, hvor. |
@@ -505,6 +530,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Moben følger en ordre én gang, neste gang den tenker. Målene eller hjernen til moben kjører fortsatt og kan endre sti eller angrepsmål etterpå. Gi ordren på nytt hvis moben skal holde på den. Den siste ordren av hver type teller. Hvis en [`"mob_ai"`-leverandør](providers.md#mob-ai) erstatter typen eller legger et lag rundt den, går ordrene fra `act` foran en ordre av samme type gitt her.
 
 En ordre faller bort hvis moben ikke tenker når det blir dens tur, som med `NoAI`, eller hvis chunken ikke oppdaterer entiteter. Den venter mens `/tick freeze` er på. Det som ikke er en mob, gir `unsupported`. Det gjelder også en enderdrage og en mannequin. En mob i en annen region gir `out_of_region`. Hvilke angrepsmål en mob velger, og hva `mob_attack` kan treffe, er det samme som for [mob-AI](providers.md#mob-ai).
+
+## Utstyr på skapninger {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` gir et øyeblikksbilde av skapningens lagrede utstyr og grunnsjansene for å slippe det. Bruk `RegionCtx` eller `ServerCtx` med `whole_world`. Enhetsdataene må få plass i 1 MiB. Denne trekningen gjelder ikke spillere, rustningsstativer eller utstillingsdukker. `occupied()` viser plassene som er i bruk, i spillets rekkefølge, først hendene, så rustning fra føtter til hode, kroppsrustning og sal. `item(ctx, slot)` gir en frittstående kopi av gjenstanden eller `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+En grunnsjanse på `0` hopper over den vanlige utstyrstrekningen. Til og med `1` må en spiller få æren for drapet, og gjenstanden kan ta skade. Over `1` faller spillerkravet bort, og gjenstanden beholder slitasjen den hadde. Fortryllelser, forsvinningsforbannelsen og skapningens egne bytteregler kan fortsatt påvirke resultatet. Sjansen avgjør også om en skapning slipper den gamle gjenstanden når den plukker opp en bedre. Ved `0` blir den gamle gjenstanden ødelagt.
+
+Bruk endelige, ikke-negative verdier. `set_drop_chance(slot)` gjenoppretter standardverdien `0.085`. Den siste endringen per plass gjelder. `apply(ctx)` legger én sammenslåing med `world_write` i køen med bare de endrede sjansene. Les på nytt i et senere tilbakekall for å se resultatet. En live-instans kan bruke `MobEquipment.live(ctx, mob)` og `apply_live(ctx)` for å gjøre endringen straks.
+
+Begge kallene leser skapningens data på nytt. Hvis gjenstanden, antallet eller komponentene har endret seg på en av plassene du redigerer, avvises hele endringen med `STATUS_CONFLICT`. I en region kan utstyret fortsatt endre seg mellom denne kontrollen og sammenslåingen som ligger i kø.
 
 ## Rustningsstativer {#armor-stands}
 

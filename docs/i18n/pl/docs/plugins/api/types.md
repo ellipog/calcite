@@ -696,6 +696,17 @@ Przyczyna pojawienia się bytu.
 | `conversion` | 8 | Przemiana innego bytu, np. wyleczenie osadnika zombie. |
 | `other` | 9 | Wszystko inne, np. upuszczony przedmiot, pocisk, spadający blok, zbudowany golem lub najazd. |
 
+### OrbSource
+
+Nagroda, która utworzyła kulę doświadczenia. W kolejnych wersjach mogą pojawić się inne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `bottle` | 0 | Rozbiła się butelka z doświadczeniem. |
+| `trade` | 1 | Kupiec przyznał nagrodę za wymianę. |
+| `breeding` | 2 | Zwierzęta się rozmnożyły. |
+| `fishing` | 3 | Gracz wyciągnął zdobycz na wędce. |
+
 ### WorldgenStage
 
 Etapy generowania chunka, które dostawca generatora świata może zastąpić lub otoczyć własną logiką.
@@ -1161,6 +1172,23 @@ Dlaczego gracz opuścił serwer.
 | `replaced` | 6 | To samo konto zalogowało się ponownie, tutaj lub na innym serwerze sieci. |
 | `idle` | 7 | Gracz był nieaktywny dłużej, niż pozwala serwer. |
 
+### LiveExplodeFlag
+
+Z czego składa się `flags` w `live_explode_with_source`. Późniejsze wersje mogą dodać kolejne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `include_source` | 1 | Eksplozja może zranić i odrzucić również swoje źródło. Obowiązują zwykłe zasady ochrony. |
+
+### PauseHold
+
+Dwie specjalne wartości `ticks` w `server_pause_hold`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `release` | 0 | Wycofuje żądanie tej wtyczki. |
+| `until_released` | 4294967295 | Działa, dopóki wtyczka go nie wycofa. |
+
 ### ProjectilePhase
 
 Co gracz zamierza zrobić z przedmiotem.
@@ -1179,6 +1207,31 @@ Stan haczyka wędki.
 | `flying` | 0 | Haczyk jest w locie. |
 | `hooked` | 1 | Haczyk zaczepił się o byt. |
 | `bobbing` | 2 | Haczyk unosi się na wodzie. |
+
+### FishingHookProgress
+
+Zmiana podczas unoszenia się haczyka na wodzie. W kolejnych wersjach mogą pojawić się inne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `lured` | 0 | Ryba zaczyna się zbliżać do haczyka. |
+| `bite` | 1 | Ryba bierze. Gracz może ją wyciągnąć. |
+| `missed` | 2 | Ryba uciekła, zanim gracz zwinął żyłkę. |
+
+### HealSource
+
+Co przywraca zdrowie w zdarzeniu `entity_heal`. W kolejnych wersjach mogą pojawić się inne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `regeneration` | 0 | Efekt regeneracji przywraca zdrowie bytowi. |
+| `passive` | 1 | Mob sam odzyskuje zdrowie. |
+| `wither_spawn` | 2 | Wither odzyskuje zdrowie podczas pojawiania się. |
+| `instant_effect` | 3 | Natychmiastowy efekt przywraca zdrowie. |
+| `peaceful` | 4 | Gracz odzyskuje zdrowie dzięki pokojowemu poziomowi trudności. |
+| `food` | 5 | Gracz odzyskuje zdrowie dzięki jedzeniu lub nasyceniu. |
+| `interaction` | 6 | Gracz karmi lub naprawia moba. |
+| `wither_skull` | 7 | Czaszka withera zabija byt i leczy tego, kto ją wystrzelił. |
 
 ## Układy rekordów {#layouts}
 
@@ -2018,7 +2071,7 @@ Wynik `data_folder_space`, każda wartość w bajtach. Rozmiar 24 B, wyrównanie
 
 ### GameEventInfo
 
-Sposób, w jaki serwer powiadamia odbiorców o wbudowanym zdarzeniu gry. Rozmiar 8 B, wyrównanie do 4.
+Jak serwer powiadamia odbiorców o zdarzeniu w grze. Rozmiar 8 B, wyrównanie do 4.
 
 | Pole | Typ | Przesunięcie | Znaczenie |
 | --- | --- | --- | --- |

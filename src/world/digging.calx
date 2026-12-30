@@ -14,8 +14,7 @@ import std.java.math.{pow}
 import registry.components.{ItemCodecs}
 import resources.identifier.{Identifier}
 import world.adventure_marks.{kept_numbers, kept_tag}
-import world.attributes.{Attributes, attribute_id, broken, level_based}
-import world.block_facts.{destroy_speeds, needs_tool_blocks}
+import world.attributes.{Attributes, broken, level_based}
 import world.block_level.{BLOCK_BROKEN, BlockLevel, Breaker, destroy_block, dragon_egg_teleport, remove_block, update_output_signal}
 import world.block_entity_ticks.{release_all}
 import world.block_updates.{play_note}
@@ -83,10 +82,17 @@ pub fn in_reach(attributes: Attributes, pose: i32, scale: f32, px: f64, py: f64,
     return within_range(attributes, pose, scale, px, py, pz, x, y, z, 1.0)
 }
 
+// Vanilla attribute numeric IDs matching `world.attributes.attribute_id_str`.
+const ATTR_BLOCK_BREAK_SPEED: u32 = 7u32
+const ATTR_BLOCK_INTERACTION_RANGE: u32 = 8u32
+const ATTR_ENTITY_INTERACTION_RANGE: u32 = 13u32
+const ATTR_MINING_EFFICIENCY: u32 = 24u32
+const ATTR_SUBMERGED_MINING_SPEED: u32 = 34u32
+
 /// `Player.isWithinBlockInteractionRange(pos, buffer)`: as `in_reach`, with `buffer` more in
 /// place of 1, as a container's menu, `Container.stillValidBlockEntity`, has 4 (CAL-144).
 pub fn within_range(attributes: Attributes, pose: i32, scale: f32, px: f64, py: f64, pz: f64, x: i32, y: i32, z: i32, buffer: f64) -> bool {
-    let range = attributes.value(attribute_id(String("block_interaction_range")) ?? 0) + buffer
+    let range = attributes.value(ATTR_BLOCK_INTERACTION_RANGE) + buffer
     let eye = py + scaled_eye_height(pose, scale)
     let dx = (f64(x) - px).max(px - f64(x + 1)).max(0.0)
     let dy = (f64(y) - eye).max(eye - f64(y + 1)).max(0.0)
@@ -99,7 +105,7 @@ pub fn within_range(attributes: Attributes, pose: i32, scale: f32, px: f64, py: 
 /// scale have them (CAL-745), than their `entity_interaction_range` and `buffer` more,
 /// `AABB.distanceToSqr` (CAL-158).
 pub fn entity_in_reach(attributes: Attributes, pose: i32, scale: f32, px: f64, py: f64, pz: f64, b: Aabb, buffer: f64) -> bool {
-    let range = attributes.value(attribute_id(String("entity_interaction_range")) ?? 0) + buffer
+    let range = attributes.value(ATTR_ENTITY_INTERACTION_RANGE) + buffer
     let eye = py + scaled_eye_height(pose, scale)
     let dx = (b.min_x - px).max(px - b.max_x).max(0.0)
     let dy = (b.min_y - eye).max(eye - b.max_y).max(0.0)
@@ -171,21 +177,28 @@ impl AdventureKept {
         if not wants_mark(stack) {
             return stack
         }
-        let Tag.Compound(m) = stack.copy() ?? Tag.End else return stack
+        let Tag.Compound(m) = stack else return stack
         var out = m.copy()
         var n = self.next
-        if stamp != 0 and self.stamps.contains(stamp) {
-            n = self.stamps[stamp]
-        } else {
-            self.next += 1
-            if stamp != 0 {
+        if stamp != 0 {
+            if let existing = self.stamps.find(stamp) {
+                n = existing
+            } else {
+                self.next += 1
                 self.stamps.insert(stamp, n)
             }
+        } else {
+            self.next += 1
         }
         // Only the component without a number gets this one, as a modifier that set the other
         // gave it its own (CAL-765).
-        let breaks = kept_for(stack.copy(), CAN_BREAK) ?? n
-        let places = kept_for(stack.copy(), CAN_PLACE_ON) ?? n
+        let (had_breaks, had_places) = if let hidden = m.find(HIDDEN) {
+            kept_numbers(hidden)
+        } else {
+            (none, none)
+        }
+        let breaks = had_breaks ?? n
+        let places = had_places ?? n
         if let t = kept_tag(some(breaks), some(places)) {
             out.insert(String(HIDDEN), calcite_mark(t))
         }
@@ -301,13 +314,14 @@ pub fn contents_dropped(saved: Tag?) -> Tag? {
 /// Whether `AdventureKept.marked` would give `stack` a number: its `can_break` or `can_place_on`
 /// reads a block entity and has none.
 pub fn wants_mark(stack: Tag?) -> bool {
-    let s = stack else return false
-    let Tag.Compound(m) = s else return false
-    if not m.contains("components") {
-        return false
+    let Tag.Compound(m) = stack else return false
+    let Tag.Compound(patch) = m.find("components") else return false
+    let (breaks, places) = if let hidden = m.find(HIDDEN) {
+        kept_numbers(hidden)
+    } else {
+        (none, none)
     }
-    let Tag.Compound(patch) = m["components"] else return false
-    return (reads_entity(patch, CAN_BREAK) and kept_for(stack.copy(), CAN_BREAK) == none) or (reads_entity(patch, CAN_PLACE_ON) and kept_for(stack.copy(), CAN_PLACE_ON) == none)
+    return (breaks == none and reads_entity(patch, CAN_BREAK)) or (places == none and reads_entity(patch, CAN_PLACE_ON))
 }
 
 /// The number of the `can_break` predicate of `stack`, which `AdventureKept.marked` or a
@@ -321,11 +335,9 @@ pub fn kept_id(stack: Tag?) -> i64? {
 /// `HIDDEN`, a long where both have the same number, else a long array of `can_break`'s and
 /// `can_place_on`'s, 0 for none.
 pub fn kept_for(stack: Tag?, component: str) -> i64? {
-    let Tag.Compound(m) = stack.copy() ?? Tag.End else return none
-    if not m.contains(HIDDEN) {
-        return none
-    }
-    let (breaks, places) = kept_numbers(m[HIDDEN])
+    let Tag.Compound(m) = stack else return none
+    let hidden = m.find(HIDDEN) else return none
+    let (breaks, places) = kept_numbers(hidden)
     return if component == CAN_PLACE_ON { places } else { breaks }
 }
 
@@ -369,10 +381,8 @@ fn kept_key(id: i64, component: str) -> i64 {
 // Whether a stack's component `component` in its patch `patch`, as no item has one by default, has
 // a predicate that reads a block entity, `requiresNbt`.
 fn reads_entity(patch: JavaHashMap<String, Tag>, component: str) -> bool {
-    if not patch.contains(component) {
-        return false
-    }
-    return predicates_read_entity(patch[component])
+    let given = patch.find(component) else return false
+    return predicates_read_entity(given)
 }
 
 // Whether one of `given`'s block predicates, one or a list of them, has `nbt`.
@@ -410,7 +420,7 @@ pub fn may_use_in_adventure(held: Tag?, f: Facts, state: u32, entity: Tag?, item
 /// `may_use_in_adventure` of the block at `place`, which the predicate keeps where it tests it
 /// afresh, `test_at` (CAL-495).
 pub fn may_use_at(held: Tag?, f: Facts, state: u32, entity: Tag?, items: ItemCodecs, component: str, kept: mut AdventureKept, place: AdventurePlace?) -> bool {
-    let stack = held.copy() else return false
+    let stack = held else return false
     let given = items.component(stack, String(component)) else return false
     return kept.test_at(kept_for(held, component), component, given, f, state, entity, items, place)
 }
@@ -422,23 +432,27 @@ pub fn may_use_at(held: Tag?, f: Facts, state: u32, entity: Tag?, items: ItemCod
 /// `adventure_matches` has it, kept in `tested`. A test that found none holding doesn't read the
 /// block entity next time, so a block of the same state answers the same whatever its data.
 pub fn adventure_test(given: Tag, f: Facts, state: u32, entity: Tag?, items: ItemCodecs, tested: mut AdventureCache) -> bool {
-    let here = saved_with_id(entity.copy())
-    if tested.set and tested.given == some(given.copy()) and tested.state == state {
+    if tested.set and tested.state == state and tested.given == some(given.copy()) {
         if not tested.checks {
             return tested.result
         }
+        let here = saved_with_id(entity)
         if here == tested.entity {
             return tested.result
         }
+        let (result, checks) = adventure_matches(given, f, state, entity, items)
+        tested = AdventureCache { set: true, given: some(given.copy()), state: state, entity: here, checks: checks, result: result }
+        return result
     }
-    let (result, checks) = adventure_matches(given.copy(), f, state, entity, items)
+    let here = saved_with_id(entity)
+    let (result, checks) = adventure_matches(given, f, state, entity, items)
     tested = AdventureCache { set: true, given: some(given.copy()), state: state, entity: here, checks: checks, result: result }
     return result
 }
 
 /// A block entity's data as `saveWithId` writes it: `saveWithFullMetadata`'s without its place.
 fn saved_with_id(entity: Tag?) -> Tag? {
-    let Tag.Compound(m) = entity.copy() ?? Tag.End else return none
+    let Tag.Compound(m) = entity else return none
     var out = JavaHashMap<String, Tag>()
     for (k, v) in m {
         if not (k == "x" or k == "y" or k == "z") {
@@ -448,45 +462,41 @@ fn saved_with_id(entity: Tag?) -> Tag? {
     return some(Tag.Compound(out))
 }
 
-// `AdventureModePredicate.test` of `given`, one block predicate or a list of them, at the block
-// state `state`, without what it keeps (CAL-491): whether one holds,
-// `BlockPredicate.matches(BlockInWorld)`, its `blocks` having the block, its `state`'s properties
-// the state's, `StatePropertiesPredicate.matches` (CAL-521), and its `nbt` held by the block's
-// entity, `entity`, as it saves with its full metadata, `NbtPredicate.matches`, none holding where
-// there's no block entity (CAL-597), its `components` not read there; and whether the predicate
-// that held has `nbt`, `requiresNbt`.
+fn predicate_matches(p: Tag, f: Facts, state: u32, block: i32, entity: Tag?, items: ItemCodecs) -> (bool, bool) {
+    let Tag.Compound(m) = p else return (false, false)
+    if let blocks = m.find("blocks") {
+        if not items.holder_set_has("block", blocks, block) {
+            return (false, false)
+        }
+    }
+    if let wanted = m.find("state") {
+        if not properties_match(f, wanted, state) {
+            return (false, false)
+        }
+    }
+    if let wanted = m.find("nbt") {
+        if not nbt_holds(wanted, entity) {
+            return (false, false)
+        }
+        return (true, true)
+    }
+    return (true, false)
+}
+
 fn adventure_matches(given: Tag, f: Facts, state: u32, entity: Tag?, items: ItemCodecs) -> (bool, bool) {
-    var predicates = List<Tag>()
+    let block = i32.wrap(f.block(state))
     match given {
         Tag.List(list) => {
             for p in list {
-                predicates.push(p.copy())
+                let (matched, checks) = predicate_matches(p, f, state, block, entity, items)
+                if matched {
+                    return (true, checks)
+                }
             }
+            return (false, false)
         },
-        t => predicates.push(t.copy()),
+        _ => return predicate_matches(given, f, state, block, entity, items),
     }
-    let block = i32.wrap(f.block(state))
-    for p in predicates {
-        let Tag.Compound(m) = p else continue
-        if let blocks = field(m, "blocks") {
-            if not items.holder_set_has("block", blocks, block) {
-                continue
-            }
-        }
-        if let wanted = field(m, "state") {
-            if not properties_match(f, wanted, state) {
-                continue
-            }
-        }
-        if let wanted = field(m, "nbt") {
-            if not nbt_holds(wanted, entity.copy()) {
-                continue
-            }
-            return (true, true)
-        }
-        return (true, false)
-    }
-    return (false, false)
 }
 
 /// `NbtPredicate.matches` of `wanted`, a compound or SNBT of one, `TagParser.LENIENT_CODEC`,
@@ -517,15 +527,15 @@ pub fn properties_match(f: Facts, given: Tag, state: u32) -> bool {
                 }
             },
             Tag.Compound(range) => {
-                if range.contains("min") {
-                    let Tag.Str(v) = range["min"] else return false
+                if let min_tag = range.find("min") {
+                    let Tag.Str(v) = min_tag else return false
                     let at = f.codec.value_of(p, v.copy()) else return false
                     if f.codec.compare(p, have, at) < 0 {
                         return false
                     }
                 }
-                if range.contains("max") {
-                    let Tag.Str(v) = range["max"] else return false
+                if let max_tag = range.find("max") {
+                    let Tag.Str(v) = max_tag else return false
                     let at = f.codec.value_of(p, v.copy()) else return false
                     if f.codec.compare(p, have, at) > 0 {
                         return false
@@ -547,54 +557,359 @@ pub fn java_int(v: f32) -> i32 {
     return i32.saturate(whole)
 }
 
-/// The field `key` of `m`, or none.
-fn field(m: JavaHashMap<String, Tag>, key: str) -> Tag? {
-    if not m.contains(key) {
-        return none
-    }
-    return some(m[key].copy())
+// Each block's destroy speed, in block ID order, -1 for one that cannot be broken (D376).
+const DESTROY_SPEEDS: [f32; 1311] = [
+    0.0f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 0.6f32, 0.5f32, 0.5f32, 0.5f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32,
+    2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, -1.0f32, 100.0f32, 100.0f32, 0.5f32, 0.25f32, 0.5f32, 0.6f32, 0.25f32, 3.0f32, 4.5f32, 3.0f32, 4.5f32,
+    3.0f32, 4.5f32, 3.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.7f32, 0.7f32, 2.0f32,
+    2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32,
+    2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.2f32, 0.2f32,
+    0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.6f32, 0.6f32, 0.3f32, 3.0f32,
+    4.5f32, 3.0f32, 3.5f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32,
+    0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.2f32, 0.7f32, 0.7f32, 1.5f32, 4.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.5f32, 1.5f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32,
+    0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32,
+    0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32,
+    0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, -1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 3.0f32, 5.0f32, 2.0f32, 0.0f32, 1.5f32, 1.5f32, 2.0f32,
+    2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 50.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 5.0f32, 10.0f32, 2.0f32, 2.5f32, 0.0f32, 3.0f32, 4.5f32, 5.0f32, 2.5f32, 0.0f32, 0.6f32, 3.5f32, 1.0f32, 1.0f32,
+    1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 3.0f32, 0.4f32, 0.7f32, 2.0f32, 1.0f32, 1.0f32, 1.0f32,
+    1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+    1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+    1.0f32, 1.0f32, 0.5f32, 0.5f32, 5.0f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+    3.0f32, 4.5f32, 0.0f32, 0.0f32, 0.5f32, 0.1f32, 0.5f32, 0.2f32, 0.6f32, 0.6f32, 0.6f32, 0.6f32, 0.4f32, 0.0f32, 0.6f32, 0.0f32,
+    2.0f32, 2.0f32, 0.4f32, 0.5f32, 0.5f32, 1.25f32, 1.25f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.3f32, -1.0f32, 1.0f32, 1.0f32, 0.5f32,
+    0.0f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32,
+    0.3f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32,
+    1.0f32, 1.5f32, 0.75f32, 1.0f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.2f32, 0.2f32, 0.2f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32,
+    5.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32, 5.0f32, 0.3f32, 1.0f32, 1.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.2f32, 0.2f32, 0.0f32, 2.0f32, 2.0f32, 1.5f32, 1.5f32, 0.6f32, 0.0f32, 0.0f32, 1.5f32, 1.5f32,
+    1.5f32, 1.5f32, 1.5f32, 2.0f32, 2.0f32, 2.0f32, 0.0f32, 5.0f32, 0.5f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, -1.0f32, -1.0f32, 3.0f32,
+    3.0f32, 0.3f32, 0.2f32, 0.0f32, 0.8f32, 3.0f32, 4.5f32, 22.5f32, 0.0f32, 0.0f32, 5.0f32, 2.0f32, 2.0f32, 2.0f32, -1.0f32, 3.0f32,
+    2.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 1.0f32, 1.0f32,
+    1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 5.0f32, 5.0f32, 5.0f32, 2.5f32,
+    0.5f32, 0.5f32, 0.0f32, 0.2f32, 5.0f32, 3.0f32, 3.0f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 0.7f32, 3.5f32, 1.25f32, 1.25f32, 1.25f32,
+    1.25f32, 1.25f32, 1.25f32, 1.25f32, 1.25f32, 1.25f32, 1.25f32, 1.25f32, 1.25f32, 1.25f32, 1.25f32, 1.25f32, 1.25f32, 0.3f32, 0.3f32, 0.3f32,
+    0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 0.3f32, 2.0f32, 2.0f32, 2.0f32,
+    2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.0f32, -1.0f32, -1.0f32, 5.0f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32,
+    1.5f32, 1.5f32, 0.3f32, 0.5f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32,
+    0.1f32, 0.1f32, 0.1f32, 0.1f32, 1.25f32, 5.0f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+    1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32,
+    1.0f32, 1.0f32, 0.8f32, 0.8f32, 0.8f32, 0.8f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32,
+    2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 1.5f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32,
+    2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32,
+    2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32,
+    3.0f32, 0.0f32, 0.4f32, 0.4f32, 1.5f32, 2.0f32, 1.5f32, 1.5f32, 3.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.65f32, -1.0f32, -1.0f32,
+    -1.0f32, 0.5f32, 0.5f32, 0.5f32, 1.0f32, 2.0f32, 2.0f32, 0.0f32, 3.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32,
+    2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 1.4f32, 1.4f32, 1.4f32, 1.4f32, 1.4f32, 1.4f32,
+    1.4f32, 1.4f32, 1.4f32, 1.4f32, 1.4f32, 1.4f32, 1.4f32, 1.4f32, 1.4f32, 1.4f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32,
+    1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32,
+    1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32,
+    1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 1.8f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+    0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.0f32, 0.0f32, 0.5f32, 0.5f32, 0.5f32, 0.0f32,
+    1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 2.8f32, 3.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.5f32, 2.0f32, 1.5f32, 1.5f32, 2.0f32, 3.0f32, 1.5f32, 2.0f32, 2.0f32, 1.5f32, 1.5f32, 2.0f32, 1.5f32, 1.5f32, 1.5f32,
+    2.0f32, 1.5f32, 1.5f32, 2.0f32, 3.0f32, 2.0f32, 2.0f32, 1.5f32, 1.5f32, 2.0f32, 1.5f32, 1.5f32, 2.0f32, 1.5f32, 0.8f32, 1.5f32,
+    1.5f32, 1.5f32, 1.5f32, 2.0f32, 1.5f32, 2.0f32, 0.8f32, 3.0f32, 1.5f32, 0.0f32, 2.5f32, 2.5f32, 3.5f32, 3.5f32, 2.5f32, 2.5f32,
+    2.0f32, 2.5f32, 2.5f32, 3.5f32, 5.0f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 2.0f32,
+    2.0f32, 0.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.4f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.4f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.5f32, 0.5f32, 2.0f32, 2.0f32, 3.0f32,
+    3.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 0.5f32, 0.5f32, 3.0f32, 3.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, -1.0f32, -1.0f32, -1.0f32,
+    -1.0f32, 0.6f32, 0.5f32, 0.3f32, 0.6f32, 0.0f32, 0.6f32, 50.0f32, 30.0f32, 50.0f32, 50.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 3.5f32,
+    1.5f32, 1.5f32, 1.5f32, 2.0f32, 2.0f32, 1.5f32, 1.5f32, 1.5f32, 2.0f32, 1.5f32, 1.5f32, 1.5f32, 2.0f32, 2.0f32, 0.5f32, 0.5f32,
+    2.0f32, 2.0f32, 2.0f32, 0.8f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32,
+    0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.1f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32,
+    0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32,
+    1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32,
+    1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32,
+    1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 1.5f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32, 0.75f32,
+    0.75f32, 0.75f32, 0.75f32, 0.3f32, 0.25f32, 1.5f32, 1.5f32, 0.2f32, 0.2f32, 3.0f32, 3.0f32, 2.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32,
+    3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 4.5f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32,
+    3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32,
+    3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32,
+    3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32,
+    3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32,
+    3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32, 1.5f32, 0.5f32,
+    1.5f32, 1.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32, 0.0f32, 0.0f32, 0.0f32, 0.1f32, 0.1f32, 0.1f32, 0.0f32, 0.0f32,
+    0.5f32, 0.5f32, 3.0f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32,
+    3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 3.5f32, 1.5f32, 1.25f32, 5.0f32, 5.0f32, 5.0f32, 0.0f32, 0.0f32, 0.3f32, 0.3f32, 0.3f32,
+    0.0f32, 55.0f32, 0.0f32, 1.5f32, 50.0f32, 50.0f32, 10.0f32, 0.1f32, 0.1f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+]
+
+// Bitset of blocks that require the right tool for drops (`needs_tool_blocks`), 64 blocks per word.
+const NEEDS_TOOL_BITS: [u64; 21] = [
+    2234207627645182u64, 17873661021126656u64, 2048u64, 2559223265046298624u64,
+    4096u64, 17293822569109262243u64, 11439080381895145474u64, 214128u64,
+    35184236851200u64, 17248588922624u64, 2251782637748224u64, 18158515250221023232u64,
+    288230376151711743u64, 2183563520704512u64, 2588250371784702u64, 9763909545255534656u64,
+    16230973057044267007u64, 17296074368916389887u64, 18446673979843280895u64, 18445618175946014719u64,
+    1983u64,
+]
+
+fn has_plugin_default(items: ItemCodecs, id: String) -> bool {
+    let regs = items.item_registries()
+    let ext = regs.value.item_extensions else return false
+    return ext.value.defaults.contains(id)
 }
 
-/// The held stack's `tool`, as its patch or item gives it, or none.
-fn tool_of(held: Tag?, items: ItemCodecs) -> JavaHashMap<String, Tag>? {
-    let stack = held.copy() else return none
-    return match items.component(stack, String("minecraft:tool")) {
-        some(Tag.Compound(m)) => some(m.copy()),
+fn block_registry_index(items: ItemCodecs) -> usize? {
+    let regs = items.item_registries()
+    if regs.value.builtin.len() > 5 and regs.value.builtin[5].name.path == "block" {
+        return some(5usize)
+    }
+    return regs.value.find_builtin(String("block"))
+}
+
+// Single pass over the live block registry tags to test both `incorrect` and `mineable` tags.
+fn block_in_two_tags(items: ItemCodecs, tag_a: str, tag_b: str, block: i32) -> (bool, bool) {
+    let b_idx = block_registry_index(items) else return (false, false)
+    let regs = items.item_registries()
+    var has_a = false
+    var has_b = false
+    var found_a = false
+    var found_b = false
+    for t in regs.value.builtin[b_idx].tags {
+        if t.name.namespace != "minecraft" {
+            continue
+        }
+        if not found_a and t.name.path == tag_a {
+            found_a = true
+            has_a = t.values.contains(block)
+            if found_b { break }
+        } else if not found_b and t.name.path == tag_b {
+            found_b = true
+            has_b = t.values.contains(block)
+            if found_a { break }
+        }
+    }
+    return (has_a, has_b)
+}
+
+fn block_in_tag(items: ItemCodecs, tag_path: str, block: i32) -> bool {
+    let b_idx = block_registry_index(items) else return false
+    let regs = items.item_registries()
+    for t in regs.value.builtin[b_idx].tags {
+        if t.name.namespace == "minecraft" and t.name.path == tag_path {
+            return t.values.contains(block)
+        }
+    }
+    return false
+}
+
+fn block_is_cobweb(items: ItemCodecs, block: i32) -> bool {
+    let b_idx = block_registry_index(items) else return false
+    let regs = items.item_registries()
+    return regs.value.builtin[b_idx].id_named(String("cobweb")) == some(block)
+}
+
+// Returns `(incorrect_tag, mineable_tag, tier_speed)` for the 28 vanilla digging tools.
+fn vanilla_dig_tool(path: String) -> (str, str, f32)? {
+    return match path {
+        "wooden_shovel" => some(("incorrect_for_wooden_tool", "mineable/shovel", 2.0f32)),
+        "wooden_pickaxe" => some(("incorrect_for_wooden_tool", "mineable/pickaxe", 2.0f32)),
+        "wooden_axe" => some(("incorrect_for_wooden_tool", "mineable/axe", 2.0f32)),
+        "wooden_hoe" => some(("incorrect_for_wooden_tool", "mineable/hoe", 2.0f32)),
+        "copper_shovel" => some(("incorrect_for_copper_tool", "mineable/shovel", 5.0f32)),
+        "copper_pickaxe" => some(("incorrect_for_copper_tool", "mineable/pickaxe", 5.0f32)),
+        "copper_axe" => some(("incorrect_for_copper_tool", "mineable/axe", 5.0f32)),
+        "copper_hoe" => some(("incorrect_for_copper_tool", "mineable/hoe", 5.0f32)),
+        "stone_shovel" => some(("incorrect_for_stone_tool", "mineable/shovel", 4.0f32)),
+        "stone_pickaxe" => some(("incorrect_for_stone_tool", "mineable/pickaxe", 4.0f32)),
+        "stone_axe" => some(("incorrect_for_stone_tool", "mineable/axe", 4.0f32)),
+        "stone_hoe" => some(("incorrect_for_stone_tool", "mineable/hoe", 4.0f32)),
+        "golden_shovel" => some(("incorrect_for_gold_tool", "mineable/shovel", 12.0f32)),
+        "golden_pickaxe" => some(("incorrect_for_gold_tool", "mineable/pickaxe", 12.0f32)),
+        "golden_axe" => some(("incorrect_for_gold_tool", "mineable/axe", 12.0f32)),
+        "golden_hoe" => some(("incorrect_for_gold_tool", "mineable/hoe", 12.0f32)),
+        "iron_shovel" => some(("incorrect_for_iron_tool", "mineable/shovel", 6.0f32)),
+        "iron_pickaxe" => some(("incorrect_for_iron_tool", "mineable/pickaxe", 6.0f32)),
+        "iron_axe" => some(("incorrect_for_iron_tool", "mineable/axe", 6.0f32)),
+        "iron_hoe" => some(("incorrect_for_iron_tool", "mineable/hoe", 6.0f32)),
+        "diamond_shovel" => some(("incorrect_for_diamond_tool", "mineable/shovel", 8.0f32)),
+        "diamond_pickaxe" => some(("incorrect_for_diamond_tool", "mineable/pickaxe", 8.0f32)),
+        "diamond_axe" => some(("incorrect_for_diamond_tool", "mineable/axe", 8.0f32)),
+        "diamond_hoe" => some(("incorrect_for_diamond_tool", "mineable/hoe", 8.0f32)),
+        "netherite_shovel" => some(("incorrect_for_netherite_tool", "mineable/shovel", 9.0f32)),
+        "netherite_pickaxe" => some(("incorrect_for_netherite_tool", "mineable/pickaxe", 9.0f32)),
+        "netherite_axe" => some(("incorrect_for_netherite_tool", "mineable/axe", 9.0f32)),
+        "netherite_hoe" => some(("incorrect_for_netherite_tool", "mineable/hoe", 9.0f32)),
         _ => none,
     }
+}
+
+fn vanilla_is_sword(path: String) -> bool {
+    return match path {
+        "wooden_sword" | "copper_sword" | "stone_sword" | "golden_sword" | "iron_sword" | "diamond_sword" | "netherite_sword" => true,
+        _ => false,
+    }
+}
+
+fn vanilla_max_damage(path: String) -> i32? {
+    return match path {
+        "wooden_sword" | "wooden_shovel" | "wooden_pickaxe" | "wooden_axe" | "wooden_hoe" => some(59),
+        "copper_sword" | "copper_shovel" | "copper_pickaxe" | "copper_axe" | "copper_hoe" => some(190),
+        "stone_sword" | "stone_shovel" | "stone_pickaxe" | "stone_axe" | "stone_hoe" => some(131),
+        "golden_sword" | "golden_shovel" | "golden_pickaxe" | "golden_axe" | "golden_hoe" => some(32),
+        "iron_sword" | "iron_shovel" | "iron_pickaxe" | "iron_axe" | "iron_hoe" => some(250),
+        "diamond_sword" | "diamond_shovel" | "diamond_pickaxe" | "diamond_axe" | "diamond_hoe" => some(1561),
+        "netherite_sword" | "netherite_shovel" | "netherite_pickaxe" | "netherite_axe" | "netherite_hoe" => some(2031),
+        "shears" => some(238),
+        "mace" => some(500),
+        "trident" => some(250),
+        _ => none,
+    }
+}
+
+// Evaluates default vanilla `minecraft:tool` rules without decoding defaults when the stack has
+// no `minecraft:tool` override in its patch and no plugin default override. Returns `some((correct, speed))`
+// when resolved, or `none` to fall back to the general component path.
+fn vanilla_tool_eval(stack: Tag, block: i32, items: ItemCodecs, need: bool) -> (bool, f32)? {
+    let Tag.Compound(m) = stack else return some((not need, 1.0f32))
+    if let Tag.Compound(patch) = m.find("components") {
+        if patch.contains("minecraft:tool") {
+            return none
+        }
+        if not patch.is_empty() and patch.contains("!minecraft:tool") {
+            return some((not need, 1.0f32))
+        }
+    }
+    let Tag.Str(id) = m.find("id") else return some((not need, 1.0f32))
+    if has_plugin_default(items, id) or not id.starts_with("minecraft:") {
+        return none
+    }
+    let path = id[10..id.len()]
+    if let (inc_tag, mine_tag, tier_speed) = vanilla_dig_tool(path) {
+        if need {
+            let (in_inc, in_mine) = block_in_two_tags(items, inc_tag, mine_tag, block)
+            let speed = if in_mine { tier_speed } else { 1.0f32 }
+            let correct = not in_inc and in_mine
+            return some((correct, speed))
+        }
+        let in_mine = block_in_tag(items, mine_tag, block)
+        return some((true, if in_mine { tier_speed } else { 1.0f32 }))
+    }
+    if vanilla_is_sword(path) {
+        if block_is_cobweb(items, block) {
+            return some((true, 15.0f32))
+        }
+        let (inst, eff) = block_in_two_tags(items, "sword_instantly_mines", "sword_efficient", block)
+        let speed = if inst { 3.4028235e+38f32 } else if eff { 1.5f32 } else { 1.0f32 }
+        return some((not need, speed))
+    }
+    if path == "shears" {
+        if block_is_cobweb(items, block) {
+            return some((true, 15.0f32))
+        }
+        if block_in_tag(items, "shears_extreme_breaking_speed", block) {
+            return some((not need, 15.0f32))
+        }
+        let (maj, minor) = block_in_two_tags(items, "shears_major_breaking_speed", "shears_minor_breaking_speed", block)
+        let speed = if maj { 5.0f32 } else if minor { 2.0f32 } else { 1.0f32 }
+        return some((not need, speed))
+    }
+    // `mace`, `trident`, and every other vanilla item have empty or absent tool rules.
+    return some((not need, 1.0f32))
+}
+
+// Resolves both `has_correct_tool` and `mining_speed` in a single `minecraft:tool` lookup and pass.
+fn tool_speed_and_correct(held: Tag?, block: i32, items: ItemCodecs, need: bool) -> (bool, f32) {
+    let stack = held else return (not need, 1.0f32)
+    if let fast = vanilla_tool_eval(stack, block, items, need) {
+        return fast
+    }
+    let Tag.Compound(tool) = items.component(stack, String("minecraft:tool")) else return (not need, 1.0f32)
+    var got_speed = false
+    var speed = 1.0f32
+    var got_correct = not need
+    var correct = not need
+    if let Tag.List(rules) = tool.find("rules") {
+        for rule in rules {
+            let Tag.Compound(m) = rule else continue
+            var has_s = false
+            var s_val = 1.0f32
+            if not got_speed {
+                if let st = m.find("speed") {
+                    has_s = true
+                    s_val = st.number_float() ?? 1.0f32
+                }
+            }
+            var has_c = false
+            var c_val = false
+            if not got_correct {
+                if let ct = m.find("correct_for_drops") {
+                    has_c = true
+                    c_val = ct.number_bool() ?? false
+                }
+            }
+            if not has_s and not has_c {
+                continue
+            }
+            let blocks = m.find("blocks") else continue
+            if items.holder_set_has("block", blocks, block) {
+                if has_s {
+                    speed = s_val
+                    got_speed = true
+                }
+                if has_c {
+                    correct = c_val
+                    got_correct = true
+                }
+                if got_speed and got_correct {
+                    break
+                }
+            }
+        }
+    }
+    if not got_speed {
+        if let default = tool.find("default_mining_speed") {
+            speed = default.number_float() ?? 1.0f32
+        }
+    }
+    return (correct, speed)
 }
 
 /// `Item.getDestroySpeed`: the speed of the first of the held stack's `tool` rules whose
 /// blocks have `block` and which gives a speed, or the tool's default, 1 without one.
 pub fn mining_speed(held: Tag?, block: i32, items: ItemCodecs) -> f32 {
-    let tool = tool_of(held, items) else return 1.0f32
-    match field(tool, "rules") {
-        some(Tag.List(rules)) => {
-            for rule in rules {
-                let Tag.Compound(m) = rule else continue
-                let speed = field(m, "speed") else continue
-                let blocks = field(m, "blocks") else continue
-                if items.holder_set_has("block", blocks, block) {
-                    return speed.number_float() ?? 1.0f32
-                }
-            }
-        },
-        _ => {},
+    let stack = held else return 1.0f32
+    if let (_, speed) = vanilla_tool_eval(stack, block, items, false) {
+        return speed
     }
-    let default = field(tool, "default_mining_speed") else return 1.0f32
+    let Tag.Compound(tool) = items.component(stack, String("minecraft:tool")) else return 1.0f32
+    if let Tag.List(rules) = tool.find("rules") {
+        for rule in rules {
+            let Tag.Compound(m) = rule else continue
+            let speed = m.find("speed") else continue
+            let blocks = m.find("blocks") else continue
+            if items.holder_set_has("block", blocks, block) {
+                return speed.number_float() ?? 1.0f32
+            }
+        }
+    }
+    let default = tool.find("default_mining_speed") else return 1.0f32
     return default.number_float() ?? 1.0f32
 }
 
 /// `Item.isCorrectToolForDrops`: what the first of the held stack's `tool` rules whose blocks
 /// have `block` and which says, false where none does or there's no tool.
 pub fn correct_for_drops(held: Tag?, block: i32, items: ItemCodecs) -> bool {
-    let tool = tool_of(held, items) else return false
-    let r = field(tool, "rules") else return false
-    let Tag.List(rules) = r else return false
+    let stack = held else return false
+    if let (correct, _) = vanilla_tool_eval(stack, block, items, true) {
+        return correct
+    }
+    let Tag.Compound(tool) = items.component(stack, String("minecraft:tool")) else return false
+    let Tag.List(rules) = tool.find("rules") else return false
     for rule in rules {
         let Tag.Compound(m) = rule else continue
-        let says = field(m, "correct_for_drops") else continue
-        let blocks = field(m, "blocks") else continue
+        let says = m.find("correct_for_drops") else continue
+        let blocks = m.find("blocks") else continue
         if items.holder_set_has("block", blocks, block) {
             return says.number_bool() ?? false
         }
@@ -604,12 +919,11 @@ pub fn correct_for_drops(held: Tag?, block: i32, items: ItemCodecs) -> bool {
 
 /// Whether `block` drops nothing unless dug with the right tool, `requiresCorrectToolForDrops`.
 pub fn needs_tool(block: i32) -> bool {
-    for b in needs_tool_blocks() {
-        if i32.wrap(b) == block {
-            return true
-        }
+    if block < 0 or block >= 1344 {
+        return false
     }
-    return false
+    let b = u32.wrap(block)
+    return (NEEDS_TOOL_BITS[usize(b >> 6)] & (1u64 << (b & 63))) != 0u64
 }
 
 /// `Player.hasCorrectToolForDrops`: `block` needs no tool, or the held stack's right for it.
@@ -621,29 +935,54 @@ pub fn has_correct_tool(held: Tag?, block: i32, items: ItemCodecs, needs: bool? 
 /// `Item.canDestroyBlock`: a `tool` that can't break blocks in creative mode can't for a player
 /// who builds instantly.
 pub fn can_destroy(held: Tag?, items: ItemCodecs, instabuild: bool) -> bool {
-    let tool = tool_of(held, items) else return true
-    let can = match field(tool, "can_destroy_blocks_in_creative") {
-        some(t) => t.number_bool() ?? true,
-        none => true,
+    if not instabuild {
+        return true
     }
-    return can or not instabuild
+    let stack = held else return true
+    let Tag.Compound(tool) = items.component(stack, String("minecraft:tool")) else return true
+    if let t = tool.find("can_destroy_blocks_in_creative") {
+        return t.number_bool() ?? true
+    }
+    return true
 }
 
 /// The held stack's `tool`'s `damage_per_block`, 1 by default, or none without a tool, which
 /// `Item.mineBlock` reads.
 pub fn damage_per_block(held: Tag?, items: ItemCodecs) -> i32? {
-    let tool = tool_of(held, items) else return none
-    let given = field(tool, "damage_per_block") else return some(1)
+    let stack = held else return none
+    let Tag.Compound(tool) = items.component(stack, String("minecraft:tool")) else return none
+    let given = tool.find("damage_per_block") else return some(1)
     return some(given.number_int() ?? 1)
 }
 
 /// `block`'s destroy speed, `getDestroySpeed`, -1 for one that can't be broken.
 pub fn destroy_speed(block: i32) -> f32 {
-    let speeds = destroy_speeds()
-    if block < 0 or usize.wrap(block) >= speeds.len() {
+    if block < 0 or block >= 1311 {
         return 0.0f32
     }
-    return speeds[usize.wrap(block)]
+    return DESTROY_SPEEDS[usize.wrap(block)]
+}
+
+fn player_speed_with(base_speed: f32, attributes: mut Attributes, in_water: bool, on_ground: bool, boost: i32, fatigue: i32) -> f32 {
+    var speed = base_speed
+    if speed > 1.0f32 {
+        speed += f32.nearest(attributes.value(ATTR_MINING_EFFICIENCY))
+    }
+    if boost >= 0 {
+        speed *= 1.0f32 + f32.nearest(boost + 1) * 0.2f32
+    }
+    if fatigue >= 0 {
+        speed *= f32.nearest(pow(0.3, f64(fatigue + 1)))
+    }
+    speed *= f32.nearest(attributes.value(ATTR_BLOCK_BREAK_SPEED))
+    if in_water {
+        _ = attributes.instance(ATTR_SUBMERGED_MINING_SPEED)
+        speed *= f32.nearest(attributes.value(ATTR_SUBMERGED_MINING_SPEED))
+    }
+    if not on_ground {
+        speed /= 5.0f32
+    }
+    return speed
 }
 
 /// `Player.getDestroySpeed`: the held stack's speed on `block`, `mining_efficiency` added where
@@ -652,26 +991,7 @@ pub fn destroy_speed(block: i32) -> f32 {
 /// or the conduit's power, `boost` their amplifier, -1 with neither, a fifth more a level; mining
 /// fatigue, `fatigue` its amplifier, -1 without it, 0.3 of it a level (D514).
 pub fn player_speed(held: Tag?, block: i32, items: ItemCodecs, attributes: mut Attributes, in_water: bool, on_ground: bool, boost: i32, fatigue: i32) -> f32 {
-    var speed = mining_speed(held, block, items)
-    if speed > 1.0f32 {
-        speed += f32.nearest(attributes.value(attribute_id(String("mining_efficiency")) ?? 0))
-    }
-    if boost >= 0 {
-        speed *= 1.0f32 + f32.nearest(boost + 1) * 0.2f32
-    }
-    if fatigue >= 0 {
-        speed *= f32.nearest(pow(0.3, f64(fatigue + 1)))
-    }
-    speed *= f32.nearest(attributes.value(attribute_id(String("block_break_speed")) ?? 0))
-    if in_water {
-        let submerged = attribute_id(String("submerged_mining_speed")) ?? 0
-        _ = attributes.instance(submerged)
-        speed *= f32.nearest(attributes.value(submerged))
-    }
-    if not on_ground {
-        speed /= 5.0f32
-    }
-    return speed
+    return player_speed_with(mining_speed(held, block, items), mut attributes, in_water, on_ground, boost, fatigue)
 }
 
 /// `BlockBehaviour.getDestroyProgress`: how far a tick of digging takes `block`, the player's
@@ -683,8 +1003,23 @@ pub fn destroy_progress(held: Tag?, block: i32, items: ItemCodecs, attributes: m
     if destroy == -1.0f32 {
         return 0.0f32
     }
-    let modifier = if has_correct_tool(held, block, items, needs) { 30.0f32 } else { 100.0f32 }
-    return player_speed(held, block, items, mut attributes, in_water, on_ground, boost, fatigue) / destroy / modifier
+    let need = needs ?? needs_tool(block)
+    let (correct, base_speed) = tool_speed_and_correct(held, block, items, need)
+    let modifier = if correct { 30.0f32 } else { 100.0f32 }
+    return player_speed_with(base_speed, mut attributes, in_water, on_ground, boost, fatigue) / destroy / modifier
+}
+
+fn effect_kind_path(named: String) -> String? {
+    if named.starts_with("minecraft:") {
+        let rest = named[10..named.len()]
+        if rest.len() > 0 {
+            return some(rest)
+        }
+    }
+    return match Identifier.parse(named.copy()) {
+        ok(i) => some(i.path),
+        err(_) => none,
+    }
 }
 
 // Whether the loot condition `c`, of an enchantment effect's `requirements`, holds for the
@@ -695,58 +1030,53 @@ pub fn destroy_progress(held: Tag?, block: i32, items: ItemCodecs, attributes: m
 // what runs without it, a dispenser's wear and a block's experience.
 fn holds(c: Tag, stack: Tag, items: ItemCodecs) -> bool {
     let Tag.Compound(m) = c else return false
-    let named = match field(m, "type") {
-        some(Tag.Str(s)) => s.copy(),
-        _ => match field(m, "condition") {
-            some(Tag.Str(s)) => s.copy(),
-            _ => return false,
-        },
-    }
-    let kind = match Identifier.parse(named) {
-        ok(i) => i.path.copy(),
-        err(_) => return false,
+    var kind = String()
+    if let Tag.Str(s) = m.find("type") {
+        let k = effect_kind_path(s) else return false
+        kind = k
+    } else if let Tag.Str(s) = m.find("condition") {
+        let k = effect_kind_path(s) else return false
+        kind = k
+    } else {
+        return false
     }
     if kind == "inverted" {
-        let term = field(m, "term") else return false
+        let term = m.find("term") else return false
         return not holds(term, stack, items)
     }
     if kind == "all_of" or kind == "any_of" {
-        let t = field(m, "terms") else return kind == "all_of"
+        let t = m.find("terms") else return kind == "all_of"
         // A list, or one term alone as the codec writes a list of one (CAL-1340). A predicate's
         // ID or a `#` tag of them is never read here, as a named predicate isn't.
-        let terms = match t {
-            Tag.List(l) => l.copy(),
-            Tag.Compound(_) => [t.copy()],
+        match t {
+            Tag.List(terms) => {
+                for each in terms {
+                    let h = holds(each, stack, items)
+                    if kind == "all_of" and not h {
+                        return false
+                    }
+                    if kind == "any_of" and h {
+                        return true
+                    }
+                }
+                return kind == "all_of"
+            },
+            Tag.Compound(_) => return holds(t, stack, items),
             _ => return false,
         }
-        for each in terms {
-            let h = holds(each, stack, items)
-            if kind == "all_of" and not h {
-                return false
-            }
-            if kind == "any_of" and h {
-                return true
-            }
-        }
-        return kind == "all_of"
     }
     if kind == "match_tool" {
-        let p = field(m, "predicate") else return true
+        let p = m.find("predicate") else return true
         let Tag.Compound(predicate) = p else return false
         for (k, _) in predicate {
             if k != "items" {
                 return false
             }
         }
-        let set = field(predicate, "items") else return true
-        let id = match stack {
-            Tag.Compound(s) => match field(s, "id") {
-                some(Tag.Str(i)) => i.copy(),
-                _ => return false,
-            },
-            _ => return false,
-        }
-        let n = items.builtin_id("item", id) else return false
+        let set = predicate.find("items") else return true
+        let Tag.Compound(s) = stack else return false
+        let Tag.Str(id) = s.find("id") else return false
+        let n = items.builtin_id("item", id.copy()) else return false
         return items.holder_set_has("item", set, n)
     }
     return false
@@ -758,16 +1088,90 @@ fn chance_of(value: Tag, level: i32) -> f32 {
     return level_based(value, level)
 }
 
+// Fast lookup for a vanilla tool's `(max_damage, current_damage, unbreakable, most_is_int)`.
+// Returns `none` when the general component path is required.
+fn vanilla_damage_info(stack: Tag, items: ItemCodecs) -> (i32, i32, bool, bool)? {
+    let Tag.Compound(m) = stack else return none
+    let Tag.Str(id) = m.find("id") else return none
+    if has_plugin_default(items, id) or not id.starts_with("minecraft:") {
+        return none
+    }
+    let def_max = vanilla_max_damage(id[10..id.len()]) else return none
+    var most = def_max
+    var most_int = true
+    var now = 0
+    var unbreakable = false
+    if let Tag.Compound(patch) = m.find("components") {
+        if patch.contains("minecraft:unbreakable") {
+            unbreakable = true
+        }
+        if let t = patch.find("minecraft:max_damage") {
+            most = t.number_int() ?? 0
+            most_int = match t {
+                Tag.Int(_) => true,
+                _ => false,
+            }
+        } else if not patch.is_empty() and patch.contains("!minecraft:max_damage") {
+            return none
+        }
+        if let t = patch.find("minecraft:damage") {
+            now = t.number_int() ?? 0
+        } else if not patch.is_empty() and patch.contains("!minecraft:damage") {
+            return none
+        }
+    }
+    return some((most, now, unbreakable, most_int))
+}
+
+// Whether raw NBT bytes contain the exact ASCII byte sequence of `needle`.
+// Non-NUL ASCII compound keys are stored verbatim in modified UTF-8 NBT, so absence guarantees
+// the key is not present; non-ASCII or NUL keys bypass the prefilter and decode directly.
+fn raw_bytes_contain(hay: List<u8>, needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    for k in 0..nlen {
+        let b = needle.byte_at(k)
+        if b == 0u8 or b > 127u8 {
+            return true
+        }
+    }
+    if hay.len() < nlen {
+        return false
+    }
+    let first = needle.byte_at(0)
+    let limit = hay.len() - nlen + 1
+    var i: usize = 0
+    while i < limit {
+        if hay[i] == first {
+            var j: usize = 1
+            while j < nlen and hay[i + j] == needle.byte_at(j) {
+                j += 1
+            }
+            if j == nlen {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
 /// `ItemStack.processDurabilityChange`: the damage `amount` comes to on `stack`, none for one
 /// that isn't damageable or a player with infinite materials, and otherwise, where it's more
 /// than 0, as its enchantments' `item_damage` effects make it, each whose requirements hold, in
 /// order: `remove_binomial` takes away each point of it at its chance, a float drawn from the
 /// level's random for each, as unbreaking does, `add`, `multiply` and `set` as they say.
 pub fn durability_change<R: RandomSource>(stack: Tag, amount: i32, items: ItemCodecs, infinite: bool, random: mut R) -> i32 {
-    if items.component(stack, String("minecraft:max_damage")) == none or items.component(stack, String("minecraft:unbreakable")) != none or items.component(stack, String("minecraft:damage")) == none {
+    if infinite {
         return 0
     }
-    if infinite {
+    if let (_, _, unbreakable, _) = vanilla_damage_info(stack, items) {
+        if unbreakable {
+            return 0
+        }
+    } else if items.component(stack, String("minecraft:max_damage")) == none or items.component(stack, String("minecraft:unbreakable")) != none or items.component(stack, String("minecraft:damage")) == none {
         return 0
     }
     if amount <= 0 {
@@ -783,30 +1187,120 @@ pub fn durability_change<R: RandomSource>(stack: Tag, amount: i32, items: ItemCo
 /// change, and whether that broke it, `isBroken`, which `shrink`s it; none where it didn't change,
 /// so nothing's done.
 pub fn item_damage_changed<R: RandomSource>(stack: Tag, amount: i32, items: ItemCodecs, infinite: bool, random: mut R) -> (Tag, i32, bool)? {
-    if items.component(stack.copy(), String("minecraft:max_damage")) == none or items.component(stack.copy(), String("minecraft:damage")) == none {
+    if infinite {
         return none
     }
-    let change = durability_change(stack.copy(), amount, items, infinite, mut random)
-    return item_damage_applied(stack, change, items)
+    if let (most, now, unbreakable, most_int) = vanilla_damage_info(stack, items) {
+        if unbreakable {
+            return none
+        }
+        let change = if amount <= 0 { amount } else { enchanted_value(stack, "minecraft:item_damage", amount, items, mut random) }
+        if change == 0 {
+            return none
+        }
+        let (damaged, kept, default_int) = with_damage_max(stack, now + change, most, items)
+        let broke = if most_int {
+            if default_int { kept >= most } else { broken(damaged, items) }
+        } else {
+            false
+        }
+        return some((damaged, change, broke))
+    }
+    let most_tag = items.component(stack, String("minecraft:max_damage")) else return none
+    let now_tag = items.component(stack, String("minecraft:damage")) else return none
+    if items.component(stack, String("minecraft:unbreakable")) != none {
+        return none
+    }
+    let change = if amount <= 0 { amount } else { enchanted_value(stack, "minecraft:item_damage", amount, items, mut random) }
+    if change == 0 {
+        return none
+    }
+    let most = most_tag.number_int() ?? 0
+    let now = now_tag.number_int() ?? 0
+    let (damaged, kept, default_int) = with_damage_max(stack, now + change, most, items)
+    let broke = match most_tag {
+        Tag.Int(m) => if default_int { kept >= m } else { broken(damaged, items) },
+        _ => false,
+    }
+    return some((damaged, change, broke))
 }
 
 /// `item_damage_changed` of the change `change` that `hurtAndBreak` worked out for `stack`,
 /// `processDurabilityChange`, as one whose requirements are tested in their item context has it
 /// (CAL-675): none where it hasn't both `max_damage` and `damage` or the change is none.
 pub fn item_damage_applied(stack: Tag, change: i32, items: ItemCodecs) -> (Tag, i32, bool)? {
-    if items.component(stack.copy(), String("minecraft:max_damage")) == none or items.component(stack.copy(), String("minecraft:damage")) == none {
-        return none
-    }
     if change == 0 {
         return none
     }
-    let now = match items.component(stack.copy(), String("minecraft:damage")) {
-        some(t) => t.number_int() ?? 0,
-        none => 0,
+    if let (most, now, unbreakable, most_int) = vanilla_damage_info(stack, items) {
+        let (damaged, kept, default_int) = with_damage_max(stack, now + change, most, items)
+        let broke = if unbreakable {
+            false
+        } else if most_int {
+            if default_int { kept >= most } else { broken(damaged, items) }
+        } else {
+            false
+        }
+        return some((damaged, change, broke))
     }
-    let damaged = with_damage(stack, now + change, items)
-    let broke = broken(damaged.copy(), items)
+    let most_tag = items.component(stack, String("minecraft:max_damage")) else return none
+    let now_tag = items.component(stack, String("minecraft:damage")) else return none
+    let most = most_tag.number_int() ?? 0
+    let now = now_tag.number_int() ?? 0
+    let (damaged, kept, default_int) = with_damage_max(stack, now + change, most, items)
+    let broke = if items.component(stack, String("minecraft:unbreakable")) != none {
+        false
+    } else {
+        match most_tag {
+            Tag.Int(m) => if default_int { kept >= m } else { broken(damaged, items) },
+            _ => false,
+        }
+    }
     return some((damaged, change, broke))
+}
+
+fn apply_enchant_levels<R: RandomSource>(levels: JavaHashMap<String, Tag>, stack: Tag, name: str, amount: i32, items: ItemCodecs, random: mut R) -> i32 {
+    if levels.is_empty() {
+        return java_int(f32.nearest(amount))
+    }
+    let regs = items.item_registries()
+    let place = regs.value.find(String("minecraft:enchantment")) else return java_int(f32.nearest(amount))
+    var value = f32.nearest(amount)
+    for (k, v) in levels {
+        let key = match Identifier.parse(k.copy()) {
+            ok(i) => i,
+            err(_) => continue,
+        }
+        let n = regs.value.synced[place].id(key) else continue
+        let idx = usize.wrap(n)
+        if idx >= regs.value.synced[place].contents.len() {
+            continue
+        }
+        let has_raw = if idx < regs.value.synced[place].full.len() and not regs.value.synced[place].full[idx].is_empty() {
+            raw_bytes_contain(regs.value.synced[place].full[idx], name)
+        } else {
+            raw_bytes_contain(regs.value.synced[place].contents[idx], name)
+        }
+        if not has_raw {
+            continue
+        }
+        let read = regs.value.synced[place].server_tag(idx) else continue
+        let Tag.Compound(definition) = read else continue
+        let Tag.Compound(effects) = definition.find("effects") else continue
+        let Tag.List(list) = effects.find(name) else continue
+        let level = v.number_int() ?? 0
+        for each in list {
+            let Tag.Compound(m) = each else continue
+            if let r = m.find("requirements") {
+                if not holds(r, stack, items) {
+                    continue
+                }
+            }
+            let effect = m.find("effect") else continue
+            value = value_effect(effect, level, value, mut random)
+        }
+    }
+    return java_int(value)
 }
 
 /// `amount` as the enchantments on `stack` change it with their value effects of the component
@@ -814,33 +1308,35 @@ pub fn item_damage_applied(stack: Tag, change: i32, items: ItemCodecs) -> (Tag, 
 /// `MutableFloat.intValue`. `minecraft:item_damage` is unbreaking's, `minecraft:block_experience`
 /// silk touch's, `minecraft:repair_with_xp` mending's (CAL-154).
 pub fn enchanted_value<R: RandomSource>(stack: Tag, name: str, amount: i32, items: ItemCodecs, random: mut R) -> i32 {
-    var value = f32.nearest(amount)
-    for (level, definition) in items.enchantments(stack) {
-        let e = field(definition, "effects") else continue
-        let Tag.Compound(effects) = e else continue
-        let d = field(effects, name) else continue
-        let Tag.List(list) = d else continue
-        for each in list {
-            let Tag.Compound(m) = each else continue
-            if let r = field(m, "requirements") {
-                if not holds(r, stack, items) {
-                    continue
-                }
+    if let Tag.Compound(m) = stack {
+        if let Tag.Compound(patch) = m.find("components") {
+            if let ench = patch.find("minecraft:enchantments") {
+                let Tag.Compound(levels) = ench else return java_int(f32.nearest(amount))
+                return apply_enchant_levels(levels, stack, name, amount, items, mut random)
             }
-            let effect = field(m, "effect") else continue
-            value = value_effect(effect, level, value, mut random)
+            if not patch.is_empty() and patch.contains("!minecraft:enchantments") {
+                return java_int(f32.nearest(amount))
+            }
         }
+        let Tag.Str(id) = m.find("id") else return java_int(f32.nearest(amount))
+        if not has_plugin_default(items, id) {
+            return java_int(f32.nearest(amount))
+        }
+    } else {
+        return java_int(f32.nearest(amount))
     }
-    return java_int(value)
+    let found = items.component(stack, String("minecraft:enchantments")) else return java_int(f32.nearest(amount))
+    let Tag.Compound(levels) = found else return java_int(f32.nearest(amount))
+    return apply_enchant_levels(levels, stack, name, amount, items, mut random)
 }
 
 /// `ItemStack.isDamaged`: one that can be damaged, `isDamageableItem`, with some damage.
 pub fn is_damaged(stack: Tag, items: ItemCodecs) -> bool {
-    if items.component(stack, String("minecraft:max_damage")) == none or items.component(stack, String("minecraft:unbreakable")) != none {
+    let d = items.component(stack, String("minecraft:damage")) else return false
+    if (d.number_int() ?? 0) <= 0 {
         return false
     }
-    let d = items.component(stack, String("minecraft:damage")) else return false
-    return (d.number_int() ?? 0) > 0
+    return items.component(stack, String("minecraft:max_damage")) != none and items.component(stack, String("minecraft:unbreakable")) == none
 }
 
 /// Whether the enchantment `definition` mends with experience, `repair_with_xp`, worn in the
@@ -848,44 +1344,36 @@ pub fn is_damaged(stack: Tag, items: ItemCodecs) -> bool {
 /// own, `hand` for a hand or `armor` for armor, `EquipmentSlot.isArmor`, the body's too
 /// (CAL-1088).
 pub fn mends_in(definition: JavaHashMap<String, Tag>, slot: String) -> bool {
-    let e = field(definition, "effects") else return false
-    let Tag.Compound(effects) = e else return false
+    let Tag.Compound(effects) = definition.find("effects") else return false
     if not effects.contains("minecraft:repair_with_xp") {
         return false
     }
-    let groups = match field(definition, "slots") {
-        some(Tag.List(l)) => l.copy(),
-        some(Tag.Str(s)) => [Tag.Str(s.copy())],
-        _ => return false,
-    }
+    let slots = definition.find("slots") else return false
     let hand = slot == "mainhand" or slot == "offhand"
     let armor = slot == "feet" or slot == "legs" or slot == "chest" or slot == "head" or slot == "body"
-    for g in groups {
-        let Tag.Str(name) = g else continue
-        if name == "any" or name == slot or (name == "hand" and hand) or (name == "armor" and armor) {
-            return true
-        }
+    match slots {
+        Tag.List(l) => {
+            for g in l {
+                let Tag.Str(name) = g else continue
+                if name == "any" or name == slot or (name == "hand" and hand) or (name == "armor" and armor) {
+                    return true
+                }
+            }
+            return false
+        },
+        Tag.Str(name) => return name == "any" or name == slot or (name == "hand" and hand) or (name == "armor" and armor),
+        _ => return false,
     }
-    return false
 }
 
 /// `EnchantmentValueEffect.process` of `effect` at `level` on `n`, drawing from `random` where it
 /// draws.
 pub fn value_effect<R: RandomSource>(effect: Tag, level: i32, n: f32, random: mut R) -> f32 {
     let Tag.Compound(m) = effect else return n
-    let named = match field(m, "type") {
-        some(Tag.Str(s)) => s.copy(),
-        _ => return n,
-    }
-    let kind = match Identifier.parse(named) {
-        ok(i) => i.path.copy(),
-        err(_) => return n,
-    }
+    let Tag.Str(named) = m.find("type") else return n
+    let kind = effect_kind_path(named) else return n
     if kind == "remove_binomial" {
-        let p = match field(m, "chance") {
-            some(t) => chance_of(t, level),
-            none => 0.0f32,
-        }
+        let p = if let t = m.find("chance") { chance_of(t, level) } else { 0.0f32 }
         var drop = 0
         if not (n <= 128.0f32) and not (n * p < 20.0f32) and not (n * (1.0f32 - p) < 20.0f32) {
             let miu = f64(n * p).floor()
@@ -912,7 +1400,7 @@ pub fn value_effect<R: RandomSource>(effect: Tag, level: i32, n: f32, random: mu
     }
     if kind == "all_of" {
         // `AllOf.ValueEffects`: each of `effects` in turn.
-        let Tag.List(effects) = field(m, "effects") ?? Tag.End else return n
+        let Tag.List(effects) = m.find("effects") else return n
         var out = n
         for each in effects {
             out = value_effect(each, level, out, mut random)
@@ -942,10 +1430,10 @@ pub fn value_effect<R: RandomSource>(effect: Tag, level: i32, n: f32, random: mu
 
 // The `LevelBasedValue` field `name` of a value effect at `level`, 0 where it hasn't one.
 fn level_value(m: JavaHashMap<String, Tag>, name: str, level: i32) -> f32 {
-    return match field(m, name) {
-        some(t) => chance_of(t, level),
-        none => 0.0f32,
+    if let t = m.find(name) {
+        return chance_of(t, level)
     }
+    return 0.0f32
 }
 
 /// `ServerPlayerGameMode.destroyBlock`, from `playerWillDestroy` to `Block.destroy`, of the block
@@ -972,12 +1460,12 @@ pub fn finish_break_block<L: BlockAccess + BlockLevel + RandomSource>(e: Env, le
     let Env { facts: f, .. } = e
     try post(f, mut level, String("minecraft:block_destroy"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, breaker, some(adjusted))
     let changed = try remove_block(f, mut level, x, y, z)
-    if changed and f.is_a(f.block(state), "MovingPistonBlock") {
+    if changed and f.is_a_str(f.block(state), "MovingPistonBlock") {
         // `MovingPistonBlock.destroy`: the extended piston behind it is removed too.
         let back = opposite(try facing_of(f, adjusted))
         let (bx, by, bz) = (x + step_x(back), y + step_y(back), z + step_z(back))
         let base = try level.state(f, bx, by, bz)
-        if f.is_a(f.block(base), "PistonBaseBlock") and f.get_bool(base, "extended") {
+        if f.is_a_str(f.block(base), "PistonBaseBlock") and f.state_extended(base) {
             _ = try remove_block(f, mut level, bx, by, bz)
         }
     }
@@ -999,10 +1487,10 @@ pub fn finish_break_block<L: BlockAccess + BlockLevel + RandomSource>(e: Env, le
 pub fn player_destroy<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L, state: u32, x: i32, y: i32, z: i32, block_entity: Tag?, keeps_ice: bool, keeps_bees: bool, breaker: Breaker) ! Thrown {
     let Env { facts: f, .. } = e
     let block = f.block(state)
-    if f.is_a(block, "TurtleEggBlock") {
+    if f.is_a_str(block, "TurtleEggBlock") {
         let pitch = 0.9f32 + level.next_float() * 0.2f32
         try decrease_eggs(e, mut level, state, x, y, z, pitch)
-    } else if f.is_a(block, "IceBlock") {
+    } else if f.is_a_str(block, "IceBlock") {
         if keeps_ice {
             return
         }
@@ -1012,10 +1500,10 @@ pub fn player_destroy<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level:
         }
         let below = try level.state(f, x, y - 1, z)
         if f.in_tag(below, "minecraft:ice_melts_when_destroyed_above") or f.is_liquid(below) {
-            let into = if f.is_a(block, "BrittleIceBlock") { f.ids.air_state } else { f.ids.water_state }
+            let into = if f.is_a_str(block, "BrittleIceBlock") { f.ids.air_state } else { f.ids.water_state }
             _ = level.set_block_limited(x, y, z, into, 3, UPDATE_LIMIT)
         }
-    } else if f.is_a(block, "BeehiveBlock") {
+    } else if f.is_a_str(block, "BeehiveBlock") {
         let be = block_entity else return
         if keeps_bees {
             return
@@ -1060,7 +1548,7 @@ fn will_destroy<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L
     let Env { facts: f, .. } = e
     let player = breaker.id
     let block = f.block(state)
-    if f.is_a(block, "AbstractBedBlock") {
+    if f.is_a_str(block, "AbstractBedBlock") {
         if instabuild and (f.get_name(state, "part") ?? String()) == "foot" {
             let facing = try facing_of(f, state)
             let (hx, hz) = (x + step_x(facing), z + step_z(facing))
@@ -1070,11 +1558,11 @@ fn will_destroy<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L
                 level.level_event_from(player, DESTROY_BLOCK, hx, y, hz, i32.wrap(head))
             }
         }
-    } else if f.is_a(block, "DoorBlock") {
+    } else if f.is_a_str(block, "DoorBlock") {
         if instabuild or not correct {
             try keep_bottom(f, mut level, state, x, y, z, player)
         }
-    } else if f.is_a(block, "DoublePlantBlock") {
+    } else if f.is_a_str(block, "DoublePlantBlock") {
         // What it drops, with no block entity, broken by the player with what's in their hand;
         // `playerDestroy` drops what air does after.
         if instabuild {
@@ -1082,7 +1570,7 @@ fn will_destroy<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L
         } else if not plant_dropped {
             level.drop_resources(f, state, x, y, z, none, some(player), held)
         }
-    } else if f.is_a(block, "PistonHeadBlock") {
+    } else if f.is_a_str(block, "PistonHeadBlock") {
         if instabuild {
             let back = opposite(try facing_of(f, state))
             let (bx, by, bz) = (x + step_x(back), y + step_y(back), z + step_z(back))
@@ -1090,20 +1578,20 @@ fn will_destroy<L: BlockAccess + BlockLevel + RandomSource>(e: Env, level: mut L
                 _ = try destroy_block(e, mut level, bx, by, bz, false, none, UPDATE_LIMIT)
             }
         }
-    } else if f.is_a(block, "TripWireBlock") {
+    } else if f.is_a_str(block, "TripWireBlock") {
         // Then `SHEAR` made by the player, with no state, `gameEvent(player, SHEAR, pos)`
         // (CAL-703).
-        if item_id(held) == "minecraft:shears" {
+        if item_is_shears(held) {
             _ = level.set_block_limited(x, y, z, try f.with_bool(state, "disarmed", true), 260, UPDATE_LIMIT)
             try post(f, mut level, String("minecraft:shear"), f64(x) + 0.5, f64(y) + 0.5, f64(z) + 0.5, breaker, none)
         }
-    } else if f.is_a(block, "TntBlock") {
+    } else if f.is_a_str(block, "TntBlock") {
         // Unstable TNT primed as a player not in creative mode breaks it, owned by nobody,
         // `TntBlock.prime(level, pos)` (CAL-182).
         if not instabuild and f.get_bool(state, "unstable") and level.let_prime(x, y, z, "block_break", none, none) {
             _ = level.prime_tnt(x, y, z, none, false)
         }
-    } else if f.is_a(block, "CreakingHeartBlock") {
+    } else if f.is_a_str(block, "CreakingHeartBlock") {
         // `CreakingHeartBlock.playerWillDestroy` (CAL-412): its creaking dead of the player's
         // attack, `removeProtector`, then 20 to 24 experience where the player doesn't stop drops,
         // isn't spectating and the heart's natural, `tryAwardExperience`; its level's.
@@ -1131,14 +1619,11 @@ fn keep_bottom<L: BlockAccess + BlockLevel>(f: Facts, level: mut L, state: u32, 
     level.level_event_from(player, DESTROY_BLOCK, x, y - 1, z, i32.wrap(bottom))
 }
 
-// The item of the stack `held`, as `minecraft:shears`, or empty for none.
-fn item_id(held: Tag?) -> String {
-    let stack = held.copy() else return String()
-    let Tag.Compound(m) = stack else return String()
-    return match field(m, "id") {
-        some(Tag.Str(s)) => s.copy(),
-        _ => String(),
-    }
+// Whether the held stack's item ID is `minecraft:shears`.
+fn item_is_shears(held: Tag?) -> bool {
+    let Tag.Compound(m) = held else return false
+    let Tag.Str(s) = m.find("id") else return false
+    return s == "minecraft:shears"
 }
 
 /// `BlockBehaviour.attack` of the block `state` at `x`, `y`, `z`, as its class has it, as a
@@ -1147,11 +1632,11 @@ fn item_id(held: Tag?) -> String {
 /// `dragon_egg_teleport` (CAL-465). The stats they count come with stats.
 pub fn attack<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level: mut L, state: u32, x: i32, y: i32, z: i32, by: EventSource) ! Thrown {
     let block = f.block(state)
-    if f.is_a(block, "NoteBlock") {
+    if f.is_a_str(block, "NoteBlock") {
         try play_note(f, mut level, state, x, y, z, by)
-    } else if f.is_a(block, "RedStoneOreBlock") {
+    } else if f.is_a_str(block, "RedStoneOreBlock") {
         try interact_ore(f, mut level, state, x, y, z)
-    } else if f.is_a(block, "DragonEggBlock") {
+    } else if f.is_a_str(block, "DragonEggBlock") {
         try dragon_egg_teleport(f, mut level, state, x, y, z)
     }
 }
@@ -1169,43 +1654,43 @@ pub fn interact_ore<L: BlockAccess + BlockLevel + RandomSource>(f: Facts, level:
             _ = level.next_float()
         }
     }
-    if not f.get_bool(state, "lit") {
-        _ = level.set_block_limited(x, y, z, try f.with_bool(state, "lit", true), 3, UPDATE_LIMIT)
+    if not f.state_lit(state) {
+        _ = level.set_block_limited(x, y, z, f.with_lit_fast(state, true), 3, UPDATE_LIMIT)
     }
 }
 
 /// Whether the block's a `GameMasterBlock`, which only a player who builds instantly with
 /// permission level 2 may break: a command block, structure block, jigsaw, or test block.
 pub fn game_master(f: Facts, block: u32) -> bool {
-    let kinds: List<str> = ["CommandBlock", "StructureBlock", "JigsawBlock", "TestBlock", "TestInstanceBlock"]
-    for k in kinds {
-        if f.is_a(block, String(k)) {
-            return true
-        }
-    }
-    return false
+    return f.is_a_str(block, "CommandBlock") or f.is_a_str(block, "StructureBlock") or f.is_a_str(block, "JigsawBlock") or f.is_a_str(block, "TestBlock") or f.is_a_str(block, "TestInstanceBlock")
 }
 
-/// `ItemStack.setDamageValue`: `stack` with `damage`, kept from 0 to its `max_damage`, in its
-/// patch, or out of it where that's its item's own, as `PatchedDataComponentMap.set` leaves it.
-pub fn with_damage(stack: Tag, damage: i32, items: ItemCodecs) -> Tag {
-    let most = match items.component(stack, String("minecraft:max_damage")) {
-        some(t) => t.number_int() ?? 0,
-        none => 0,
-    }
+// Shared core of `with_damage` when `max_damage` is already known. Also returns the clamped
+// damage and whether the resulting stack's `minecraft:damage` is guaranteed to be a `Tag.Int`.
+fn with_damage_max(stack: Tag, damage: i32, most: i32, items: ItemCodecs) -> (Tag, i32, bool) {
     let kept = damage.max(0).min(most)
-    let Tag.Compound(m) = stack else return stack.copy()
+    let Tag.Compound(m) = stack else return (stack.copy(), kept, false)
     var out = m.copy()
-    var patch = match field(out, "components") {
-        some(Tag.Compound(p)) => p.copy(),
-        _ => JavaHashMap<String, Tag>(),
+    var patch = if let Tag.Compound(p) = out.find("components") {
+        p.copy()
+    } else {
+        JavaHashMap<String, Tag>()
     }
     _ = patch.remove(String("!minecraft:damage"))
-    var bare = out.copy()
-    _ = bare.remove(String("components"))
-    let item_damage = match items.component(Tag.Compound(bare), String("minecraft:damage")) {
-        some(t) => t.number_int(),
-        none => none,
+    var item_damage: i32? = none
+    var default_int = true
+    if let Tag.Str(id) = out.find("id") {
+        if id.starts_with("minecraft:") and not has_plugin_default(items, id) and vanilla_max_damage(id[10..id.len()]) != none {
+            item_damage = some(0)
+        } else if let default_tag = items.default_component(id.copy(), String("minecraft:damage")) {
+            item_damage = default_tag.number_int()
+            if item_damage == some(kept) {
+                default_int = match default_tag {
+                    Tag.Int(_) => true,
+                    _ => false,
+                }
+            }
+        }
     }
     if item_damage == some(kept) {
         _ = patch.remove(String("minecraft:damage"))
@@ -1217,7 +1702,22 @@ pub fn with_damage(stack: Tag, damage: i32, items: ItemCodecs) -> Tag {
     } else {
         out.insert(String("components"), Tag.Compound(patch))
     }
-    return Tag.Compound(out)
+    return (Tag.Compound(out), kept, default_int)
+}
+
+/// `ItemStack.setDamageValue`: `stack` with `damage`, kept from 0 to its `max_damage`, in its
+/// patch, or out of it where that's its item's own, as `PatchedDataComponentMap.set` leaves it.
+pub fn with_damage(stack: Tag, damage: i32, items: ItemCodecs) -> Tag {
+    let most = if let (m, _, _, _) = vanilla_damage_info(stack, items) {
+        m
+    } else {
+        match items.component(stack, String("minecraft:max_damage")) {
+            some(t) => t.number_int() ?? 0,
+            none => 0,
+        }
+    }
+    let (out, _, _) = with_damage_max(stack, damage, most, items)
+    return out
 }
 
 /// `stack` with `n` fewer of it, as `shrink` leaves it, or nothing once none's left.
@@ -1232,10 +1732,7 @@ pub fn emptied(stack: Tag) -> Tag {
 
 pub fn shrunk(stack: Tag, n: i32) -> Tag? {
     let Tag.Compound(m) = stack else return none
-    let count = match field(m, "count") {
-        some(Tag.Int(c)) => c,
-        _ => 1,
-    }
+    let count = if let Tag.Int(c) = m.find("count") { c } else { 1 }
     if count - n <= 0 {
         return none
     }
@@ -1250,7 +1747,9 @@ pub fn shrunk(stack: Tag, n: i32) -> Tag? {
 /// counts no use.
 pub fn mining_damage(held: Tag?, f: Facts, state: u32, items: ItemCodecs) -> i32? {
     let damage = damage_per_block(held, items) else return none
-    let block = f.block(state)
-    let fits = if item_id(held) == "minecraft:shears" { not f.tag(String("minecraft:fire")).contains(block) } else { f.hardness(block) != 0.0f32 }
-    return some(if fits and damage > 0 { damage } else { 0 })
+    if damage <= 0 {
+        return some(0)
+    }
+    let fits = if item_is_shears(held) { not f.in_tag(state, "minecraft:fire") } else { f.hardness(f.block(state)) != 0.0f32 }
+    return some(if fits { damage } else { 0 })
 }

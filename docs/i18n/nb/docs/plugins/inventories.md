@@ -159,7 +159,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks` (0 til 72 000) viser ventetiden på itemet som i vanilla, og virker bare med `"player_use_item"`. En armsving kan ikke avbrytes, så angrepet går som vanlig selv om du bruker `claim` på den.
+- `cooldown_ticks` (0 til 72 000) viser ventetiden på itemet som i vanilla, og virker bare med `"player_use_item"`. Å ta hånd om et sving beholder animasjonen. Bruk `Event.cancel` for å skjule den for andre spillere. Angrepet behandles separat.
 - For å bruke en ladning når nedkjølingen starter, sett `after_use: some(try item.build(ctx))` i `Ability`-regelen du sender til `claim` i `player_use_item`. Det foreslår en endring. La plassen være urørt til hendelsen er ferdig. Bruk `after_use: some([])` for å tømme hånden. Utelat argumentet for å beholde gjenstanden.
 - Et klikk på en blokk kan også sende en bruk av itemet. Med en `AbilityGate` for hver spiller kjører en evne høyst én gang per tick.
 - Kjenn igjen itemet på ID-en eller en privat komponent, aldri på navnet eller loren. De kan en spiller kopiere.
@@ -172,6 +172,26 @@ Andre moduler tar seg av resten:
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` gir indeksen til den første regelen som passer med en hendelse, ut fra item, hånd, blokk, verden, tillatelse og så videre. Den kjører ingenting. |
 | `calcite.item_instances` | Unike items. Hvert item får et serienummer og et revisjonsnummer i private komponenter og en lagret post. En kopi av en gammel revisjon avvises. Skal bare kalles fra den globale instansen. Øverst i modulen står det hvordan du leverer et item trygt. |
 | `calcite.item_models` | For et byggeverktøy. Lager itemdefinisjonene, modellene, teksturene og utstyrsfilene til en resource pack (`ModelPack`). De legges i pluginens mappe før den pakkes. |
+
+### Sjekk bildefilene før du pakker {#check-image-files-before-packing}
+
+`TextureAsset.new` knytter en ID til en PNG-fil. `identifier()` gir ID-en, `texture_path()` gir ressursnøkkelen og `file()` gir stien fra roten av programtillegget. `TextureAsset.from_file` finner ID-en for en vanlig sti. En egen nøkkel som andre argument beskriver hvor klienten allerede leter etter bildet. Den endrer ikke hvor klienten leter.
+
+En eksplisitt sti må angi en PNG-fil under `textures/`, for eksempel `smith:textures/entity/ash.png`. Bruk `none` for animasjon på dyreskinn og utstyr som bæres. Animasjonsdata gjelder bilder i et teksturatlas, som blokk- og gjenstandsteksturer.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` viser hvert bilde én gang, med voksne dyr først. `EquipmentLayers.textures()` følger tegnerekkefølgen. To kroppsdeler kan bruke samme ID med ulike filer. `missing_textures` viser hver fil som mangler i dette navnerommet, én gang. Sett `include_external` til `true` for å ta med andre navnerom. Sjekken ser bare filene som er lagt til i dette bygget.
 
 ### Settbonuser og stats {#equipment-sets-and-stats}
 
@@ -415,6 +435,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` fyller først opp like stabler og bruker deretter tomme plasser. Den laveste verdien av gjenstandens `max_stack_size` og den valgfrie grensen per plass (1 til 99, standard 99) gjelder. `remove` tar ut like gjenstander i oppgitt rekkefølge. Begge bruker det forespurte antallet, ser bort fra antallet i eksemplaret og returnerer antallet som ble flyttet. Private data, antall i nøstede stabler og inaktive fortryllelser må stemme overens. `stack(slot)` leser det planlagte resultatet.
 
 Planen endrer ingenting i inventaret. Uten endringer returnerer `transaction()` verdien `none`. Bygg ellers forespørselen og send den med `player_item_transaction` for samme spiller. Bare endrede plasser sammenlignes med øyeblikksbildet. Hvert øyeblikksbilde kan være på opptil 262144 byte. Grensen ovenfor gjelder fortsatt hele forespørselen.
+
+### Sjekk en byttehandel {#checking-a-trade}
+
+Bruk `stock` på den gjeldende planen. For tre passende stabler med 5, 2 og 5 smaragder viser `slots` plassnumre og antall i valgt rekkefølge. Med fem i prøvestabelen inneholder `exact` numrene på den første og tredje plassen. `units` er 12.
+
+Byttet koster sju smaragder og ett eple. `quote` prøver inntil 36 kostnader i rekkefølge før den prøver å plassere inntil 36 belønninger. Hvert par angir et antall. Null hopper over linjen.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` viser hvor mye som mangler for hver kostnad i rekkefølge, og hopper over belønningene. `StorageQuote.Overflow` viser hvor mye som ikke fikk plass, i samme rekkefølge som belønningene. Begge beholder nuller. `StorageQuote.Fits` inkluderer tidligere endringer og inneholder `none` hvis det ikke er noen nettoendring.
+
+Beregningen lar planen stå uendret og reserverer ingenting. Kall `build` for å sjekke størrelsen på forespørselen. Send den for samme spiller og kontroller `player_item_sequence` senere. Byttet kan fortsatt mislykkes hvis innholdet på en plass har endret seg eller en belønning er bundet til en annen spiller.
 
 ## Menyer over hva som helst {#menus-over-anything}
 

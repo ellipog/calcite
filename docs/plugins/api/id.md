@@ -103,7 +103,7 @@ Result: `str`. The state, such as `minecraft:chest[facing=north,type=single,wate
 
 ## game_event_info
 
-Reads the range and vibration frequency of a built-in game event. A plugin's event returns `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
+Reads the range and vibration frequency. A registered event without notification settings returns `unsupported`. An unknown entry or one from another registry returns `bad_handle`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

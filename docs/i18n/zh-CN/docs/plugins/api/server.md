@@ -200,6 +200,52 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 
 结果： `str`. 每行一组 `id version`，不含构建元数据。请跳过一行中在此之后的内容，后续版本可能会增加。没有启用的插件时为空。
 
+## server_ticking_worlds
+
+本次调用是否发生在服务器执行某个世界的世界刻的过程中，不论是哪个世界。冻结的刻也算在内。嵌套调用看到的阶段相同。`tick_start` 和 `tick_end` 都在此阶段之外执行。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+是则返回 1，否则返回 0。
+
+## server_pause_hold
+
+设置本插件是否阻止空服自动暂停。仅可在 `on_load`、全局命令或全局任务中调用，否则返回 `wrong_phase`。在 `live` 插件的命令中也会返回该值，这类插件可以改为安排一个全局任务。仅成功调用中的最后一次请求生效。命令未知或报告失败时不会改变状态。插件停用或被替换时会撤销请求。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `ticks` | `u32` | 保持运行的服务器刻数，或 `PauseHold` 中的值。它会替换本插件上一个请求的剩余部分，不影响其他插件的请求。 |
+
+成功时返回 0。
+
+## server_paused
+
+返回服务器最近一次判断是否因无人在线而暂停的结果。读取该值不会改变倒计时。保持运行的请求从下一次判断起生效。该值与 `/tick freeze` 无关。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+是则返回 1，否则返回 0。
+
 ## scoreboard_read
 
 世界记分板的当前状态，不含本次调用请求的更改：即游戏保存它所用的 NBT 复合标签，包含 `Objectives`、`PlayerScores`、`DisplaySlots` 和 `Teams`，为空的会省略。

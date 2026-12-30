@@ -19,8 +19,8 @@ import server.unstored.{GoneBack, Unstored}
 import std.net.{Waker}
 import std.thread.{Task, set_name as thread_name}
 import std.time.{Instant, Timestamp}
-import storage.entities.{EntityChunk, write_entities}
-import storage.region.{Compression, External, Stored}
+import storage.entities.{EntityChunk, write_empty_entities_bytes}
+import storage.region.{Compression, External, Stored, encode_cached}
 import storage.regions.{ChunkRead, SYNCS_AT_ONCE, encode_tag, encode_tag_cached, unpack_root}
 import storage.rescue.{Journal, JournalSetup, spatial_key}
 import storage.store.{FILES_HANDED_ON, RecordKind, RecordStore, StoreId, take_late}
@@ -223,6 +223,9 @@ pub struct PendingEntityWrite {
     pub gen: u64 = 0
     // When it was taken, where the store is told (CAL-3281).
     taken: Instant? = none
+    // Cached encoded bytes from WAL journaling so region flush does not re-encode and re-deflate.
+    encoded: List<u8>? = none
+    encoded_comp: u8 = 0u8
 }
 
 pub struct PendingEntityWrites {
@@ -377,39 +380,32 @@ impl PendingEntityWrites {
         var region_z: i32 = 0
         var chosen = false
         if prefer_largest {
-            var counts = Map<i64, usize>()
-            var earliest = Map<i64, u64>()
-            for w in self.list {
-                if gated and w.need > durable {
+            var stats = OpenHashMap<i64, (usize, u64, i32, i32, usize)>()
+            for i in 0..self.list.len() {
+                if gated and self.list[i].need > durable {
                     continue
                 }
-                let rx = w.pos.x >> 5
-                let rz = w.pos.z >> 5
+                let rx = self.list[i].pos.x >> 5
+                let rz = self.list[i].pos.z >> 5
+                let at_ns = self.list[i].at_ns
                 let rkey = chunk_key(rx, rz)
-                counts.insert(rkey, (counts.get(rkey) ?? 0) + 1)
-                if let prev = earliest.get(rkey) {
-                    if w.at_ns < prev {
-                        earliest.insert(rkey, w.at_ns)
-                    }
+                if let prev = stats.get(rkey) {
+                    let (c, t, _, _, fi) = prev
+                    stats.insert(rkey, (c + 1usize, if at_ns < t { at_ns } else { t }, rx, rz, fi))
                 } else {
-                    earliest.insert(rkey, w.at_ns)
+                    stats.insert(rkey, (1usize, at_ns, rx, rz, i))
                 }
             }
             var best_count: usize = 0
             var best_time: u64 = 0
-            for w in self.list {
-                if gated and w.need > durable {
-                    continue
-                }
-                let rx = w.pos.x >> 5
-                let rz = w.pos.z >> 5
-                let rkey = chunk_key(rx, rz)
-                let c = counts.get(rkey) ?? 0
-                let t = earliest.get(rkey) ?? 0
-                if not chosen or c > best_count or (c == best_count and t < best_time) {
+            var best_first: usize = 0
+            for (_, entry) in stats {
+                let (c, t, rx, rz, fi) = entry
+                if not chosen or c > best_count or (c == best_count and (t < best_time or (t == best_time and fi < best_first))) {
                     chosen = true
                     best_count = c
                     best_time = t
+                    best_first = fi
                     region_x = rx
                     region_z = rz
                 }
@@ -532,7 +528,23 @@ pub struct EntityIoState {
     comp_buf: List<u8> = List<u8>()
 }
 
+const SCRATCH_KEEP_MAX: usize = 262144
+
 impl EntityIoState {
+    fn cap_scratch(mut self) {
+        if self.nbt_buf.len() > SCRATCH_KEEP_MAX {
+            self.nbt_buf = List<u8>()
+        }
+        if self.comp_buf.len() > SCRATCH_KEEP_MAX {
+            self.comp_buf = List<u8>()
+        }
+    }
+
+    fn drop_scratch(mut self) {
+        self.nbt_buf = List<u8>()
+        self.comp_buf = List<u8>()
+    }
+
     pub fn now_ns(self) -> u64 {
         if let fixed = self.clock_override {
             return fixed
@@ -711,9 +723,17 @@ impl EntityIoState {
             if t > most {
                 most = t
             }
-            let bytes: List<u8> = match self.writes.list[i].tag {
-                some(tag) => encode_tag(tag, self.compression),
-                none => List<u8>(),
+            let comp_id = self.compression.id()
+            var bytes = List<u8>()
+            if self.writes.list[i].encoded_comp == comp_id and self.writes.list[i].encoded != none {
+                bytes = self.writes.list[i].encoded!.copy()
+            } else if let tag = self.writes.list[i].tag.take() {
+                let enc = encode_tag_cached(tag, self.compression, mut self.nbt_buf, mut self.comp_buf)
+                self.cap_scratch()
+                self.writes.list[i].tag = some(tag)
+                self.writes.list[i].encoded = some(enc.copy())
+                self.writes.list[i].encoded_comp = comp_id
+                bytes = enc
             }
             entries.push((spatial_key(self.folder_key, pos), t, bytes))
             force.push(self.writes.list[i].coalesced)
@@ -796,7 +816,11 @@ impl EntityIoState {
                 most = t
             }
             let enc: List<u8>? = match tag {
-                some(tg) => some(encode_tag_cached(tg, self.compression, mut self.nbt_buf, mut self.comp_buf)),
+                some(tg) => {
+                    let b = encode_tag_cached(tg, self.compression, mut self.nbt_buf, mut self.comp_buf)
+                    self.cap_scratch()
+                    some(b)
+                },
                 none => none,
             }
             if self.wal != none {
@@ -1138,11 +1162,31 @@ impl EntityIoState {
         // Clearing a chunk that never was in its file leaves no time there, and a start would then put back
         // the entities the journal has, so past that journal it's written as one with none.
         let clears = not self.past or not self.decode_entities or not self.storage.is_anvil()
+        let comp_id = self.compression.id()
         for w in batch {
-            let empty: Tag? = if clears { none } else { write_entities(w.pos, some(List<Tag>())) }
             let bytes: List<u8>? = match w.tag {
-                some(t) => some(encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)),
-                none => if let t = empty { some(encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)) } else { none },
+                some(t) => if w.encoded_comp == comp_id {
+                    if let cached = w.encoded {
+                        some(cached.copy())
+                    } else {
+                        let b = encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)
+                        self.cap_scratch()
+                        some(b)
+                    }
+                } else {
+                    let b = encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)
+                    self.cap_scratch()
+                    some(b)
+                },
+                none => if clears {
+                    none
+                } else {
+                    self.nbt_buf.clear()
+                    write_empty_entities_bytes(w.pos, mut self.nbt_buf)
+                    let b = encode_cached(self.nbt_buf, self.compression, mut self.comp_buf)
+                    self.cap_scratch()
+                    some(b)
+                },
             }
             encoded.push((w.pos, bytes))
         }
@@ -1190,7 +1234,8 @@ impl EntityIoState {
     fn holding(self) -> Holding {
         var out = Holding { why: self.retry.why.copy() }
         for w in self.writes.list {
-            out.bytes += HELD_ENTRY + if let tag = w.tag { tag_size(tag) } else { 0 }
+            let enc_bytes = if let enc = w.encoded { u64(enc.len()) } else { 0 }
+            out.bytes += HELD_ENTRY + enc_bytes + if let tag = w.tag { tag_size(tag) } else { 0 }
             if w.need == REFUSED { out.refused += 1 }
         }
         return out
@@ -1207,7 +1252,8 @@ impl EntityIoState {
         var all = self.writes.take_all()
         all.reverse()
         while let w = all.pop() {
-            let size = if let tag = w.tag { HELD_ENTRY + tag_size(tag) } else { 0 }
+            let enc_bytes = if let enc = w.encoded { u64(enc.len()) } else { 0 }
+            let size = if let tag = w.tag { HELD_ENTRY + enc_bytes + tag_size(tag) } else { 0 }
             if size == 0 or taken >= bytes or not self.gated or w.need <= self.durable {
                 kept.push(w)
                 continue
@@ -1278,13 +1324,20 @@ impl EntityIoState {
     fn read_one(mut self, pos: ChunkPos) {
         let key = chunk_key(pos.x, pos.z)
         if let idx = self.writes.place(key) {
-            let mem: ChunkRead = match self.writes.list[idx].tag {
-                some(t) => {
-                    let bytes = encode_tag(t, self.compression)
-                    let len = i64.wrap(bytes.len())
-                    ChunkRead.Stored(Stored { sectors: bytes, length: len, external: External.None })
-                },
-                none => ChunkRead.Absent,
+            let comp_id = self.compression.id()
+            var mem = ChunkRead.Absent
+            if self.writes.list[idx].encoded_comp == comp_id and self.writes.list[idx].encoded != none {
+                let bytes = self.writes.list[idx].encoded!.copy()
+                let len = i64.wrap(bytes.len())
+                mem = ChunkRead.Stored(Stored { sectors: bytes, length: len, external: External.None })
+            } else if let t = self.writes.list[idx].tag.take() {
+                let bytes = encode_tag_cached(t, self.compression, mut self.nbt_buf, mut self.comp_buf)
+                self.cap_scratch()
+                self.writes.list[idx].tag = some(t)
+                self.writes.list[idx].encoded = some(bytes.copy())
+                self.writes.list[idx].encoded_comp = comp_id
+                let len = i64.wrap(bytes.len())
+                mem = ChunkRead.Stored(Stored { sectors: bytes, length: len, external: External.None })
             }
             send_read_done(pos, List<Entry>(), mem, self.decode_entities, self.keep_raw, mut self.done)
             return
@@ -1758,6 +1811,7 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
                 got = unsafe { asks.wait_for(IDLE_TRIM_NANOS) }
                 if got == none {
                     s.dirty_mem = false
+                    s.drop_scratch()
                     unsafe { cx_alloc_idle() }
                     got = asks.wait()
                 }
@@ -2244,18 +2298,24 @@ fn write_out(storage: mut RecordStore, writes: mut List<(ChunkPos, List<u8>?)>, 
     // Each that failed then reported, `reportChunkSaveFailure` (CAL-505): with Anvil, every
     // chunk of a region file that can't be written, or of the whole write without `sync-chunk-writes`.
     let result = storage.write(writes, now, mut logged, times)
-    var failed_set = Set<i64>()
-    for (pos, e) in result.failed {
-        let key = chunk_key(pos.x, pos.z)
-        failed_set.insert(key)
-        failed_writes.insert(key)
-        logged.push(Entry.error("Failed to store entity chunk [{pos.x}, {pos.z}]: {e}"))
-        logged.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("java.io.IOException: {e}"))
-    }
-    for (pos, _) in writes {
-        let key = chunk_key(pos.x, pos.z)
-        if not failed_set.contains(key) {
-            failed_writes.remove(key)
+    if result.failed.is_empty() {
+        for (pos, _) in writes {
+            failed_writes.remove(chunk_key(pos.x, pos.z))
+        }
+    } else {
+        var failed_set = Set<i64>()
+        for (pos, e) in result.failed {
+            let key = chunk_key(pos.x, pos.z)
+            failed_set.insert(key)
+            failed_writes.insert(key)
+            logged.push(Entry.error("Failed to store entity chunk [{pos.x}, {pos.z}]: {e}"))
+            logged.push(Entry.error("Failed to save chunk {pos.x},{pos.z}").with_thrown("java.io.IOException: {e}"))
+        }
+        for (pos, _) in writes {
+            let key = chunk_key(pos.x, pos.z)
+            if not failed_set.contains(key) {
+                failed_writes.remove(key)
+            }
         }
     }
     writes.clear()

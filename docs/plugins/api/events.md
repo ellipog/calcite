@@ -236,6 +236,7 @@ A player used an item on an entity, or clicked it with an empty hand.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `drop_leads` | `bool` | yes | Whether this click drops the leads it releases. Defaults to `true`. Set it to `false` to keep the leads from dropping without cancelling the click. Since 1.110. |
 | `at` | `vec3` | no | Where on the entity they clicked, from its feet. Since 1.900. |
 
 ## block_break
@@ -303,6 +304,8 @@ A player is about to pick up an item entity.
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `entity` | [`handle:entity`](README.md#handles) | no | The item entity. |
 | `item` | `item` | no | Its stack. |
+| `remaining` | `i32` | no | How many would stay on the ground with the inventory as it was before handlers ran. Since 1.108. |
+| `show_pickup` | `bool` | yes | Whether to send the collection animation to players tracking the item if the whole stack is taken. Starts true. Clients play the pickup sound with it. Since 1.108. |
 
 ## item_consumed
 
@@ -412,6 +415,7 @@ An entity is about to come into a world, whatever brings it. Cancelling keeps it
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | Why it spawns. |
 | `parent` | [`handle:entity`](README.md#handles) | no | Set for a shulker duplicate: the original shulker, which has already teleported. Cancelling keeps the duplicate out and leaves the parent where it went. Later versions may set it for other spawns, so check the entity's type. Optional. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | no | What awarded this new experience orb, when known. Since 1.114. Later versions may set it for other orbs, so treat a missing one as unknown. Optional. |
 
 ## entity_remove
 
@@ -488,6 +492,7 @@ A player or a mob is about to heal.
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `amount` | `f32` | yes | Health points, finite and at least 0. |
 | `reason` | `str` | no | Why: `eating`, `peaceful`, `regen`, `magic` or `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | no | The action that restores health. Since 1.111. Older hosts send only `reason` for the cause. Optional. |
 
 ## effect_apply
 
@@ -578,6 +583,7 @@ A player or another entity is about to go through a portal, before the way out i
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
 | `to` | [`handle:world`](README.md#handles) | yes | The world it goes to. It can be changed for a Nether portal, and where a player goes through an end portal. Elsewhere the change gives `denied`. Only a player can be led within the world they're in: another entity stays where it is. |
+| `entry` | `block_pos` | no | The portal block in `from` that started the trip. For a spectator, the block they clicked. Since 1.115. |
 | `kind` | `str` | no | Which kind: `nether`, `end` or `gateway`. Hosts from 1.900 on send it. Optional. |
 | `at` | `vec3` | yes | Where it takes them, before a way out is looked for there. It can be changed for a Nether portal, and where a player goes through an end portal, which then takes them to that very place. Hosts from 1.900 on send it. Optional. |
 | `search_radius` | `i32` | yes | How far it looks for a portal there, in blocks, 256 at most. Only for a Nether portal, since 1.900. Optional. |
@@ -903,11 +909,11 @@ A player is dying, before anybody's told and before anything drops. Cancelling k
 
 ## player_swing
 
-A client requested a swing, before the server handles it. The packet supplies no hand; the server uses the main hand.
+The client requested a main-hand swing. Cancelling hides it from other players. Attack strength still resets. Cancellable since 1.113.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | no | `core` |
+| 54 | 1.1 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1803,6 +1809,50 @@ An active effect is about to act. Cancelling skips just this action. Its timer s
 | `flags` | `u32` | no | Add 1 for ambient, 2 for particles and 4 for the icon. |
 | `player` | [`handle:player`](README.md#handles) | no | Present when the affected entity is a player. Optional. |
 
+## fishing_hook_progress
+
+A fish has started approaching, bitten or escaped. This notice cannot be cancelled.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | no | The fishing hook. |
+| `world` | [`handle:world`](README.md#handles) | no | The hook's world. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | What just happened at the hook. |
+| `ticks` | `i32` | no | The new approach or bite counter, zero for a missed bite. Rain and cover affect how fast the approach counts down. |
+| `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |
+
+## player_block_contact
+
+A player touches one of the built-in blocks listed in the events guide, such as fire or a cobweb. Later versions may add more. Cancel to skip just this block's reaction for this contact. The same block can ask again next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block the player touched. |
+| `state` | `u32` | no | The block state's runtime ID. |
+
+## player_spin_contact
+
+Before a spinning player strikes a player, mob or armor stand. Cancel to skip that target. The spin can reach the next one in the same tick. An accepted hit ends the spin and reverses the player's motion as usual. A client can still predict a bounce.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
+
 ## entity_change_block
 
 An entity that isn't a player is about to change a block: an enderman takes or leaves one, a falling block settles, a sheep grazes, a zombie breaks a door, a mob tramples farmland, a ravager or a wither breaks what's in its way, or a boat a lily pad. Cancelling keeps the block. A falling block that's refused is gone and drops nothing.
@@ -1885,7 +1935,7 @@ A mob, a player, a dropped item or an experience orb has been set on fire, befor
 
 ## player_fish
 
-A player casts a fishing rod or reels it in, or a fish bites at their hook. Cancelling a cast keeps the hook out of the world, cancelling a bite has the fish let go, and cancelling the rest leaves the hook where it is.
+A player casts a fishing rod or reels it in, or a fish comes, bites at their hook or gets away. Cancelling a cast keeps the hook out of the world, cancelling a bite has the fish go before anybody sees or hears it, and cancelling the rest leaves the hook where it is. That a fish comes or gets away can't be cancelled.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1895,7 +1945,7 @@ A player casts a fishing rod or reels it in, or a fish bites at their hook. Canc
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `hook` | [`handle:entity`](README.md#handles) | no | The hook. |
-| `state` | `str` | no | `fishing` as they cast, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, or `bite` as a fish bites. |
+| `state` | `str` | no | `fishing` as they cast, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, or `bite` as a fish bites, `lured` as one comes and `failed_attempt` as one got away. |
 | `caught` | [`handle:entity`](README.md#handles) | no | The entity they pull in, or the item they caught, which isn't in the world yet and can be changed. Optional. |
 | `xp` | `i32` | yes | The experience a catch gives. Not below 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the rod. |
@@ -4834,7 +4884,7 @@ An entity went out of its world: killed, discarded, despawned, unloaded or off t
 
 ## mob_target
 
-A mob is about to take a target, or lets the one it has go. Cancelling leaves it as it was, and a handler can give it another one. Mobs that find their way by memories, such as piglins or villagers, aren't told of. It also comes before a mob follows the food in a player's hand, each time it looks for one, every other tick, and before an experience orb goes to a player.
+A mob is about to take a target, or lets the one it has go. Cancelling leaves it as it was, and a handler can give it another one. Mobs that find their way by memories, such as piglins or villagers, aren't told of. It also comes before a mob follows the food in a player's hand, each time it looks for one, every other tick or, for one that goes by memories, every twentieth, and before an experience orb goes to a player and once it has lost them. A mob with memories that follows already goes on where that's cancelled, and any other stops.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

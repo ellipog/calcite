@@ -125,7 +125,19 @@ An omitted field keeps its value. A successful call means the change was queued.
 
 In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get a step's handle. Pass it to `ctx.game_event_info` to read its `range` of 16 blocks and its `frequency` of 1. Reading these values needs no extra capability. To send the event, a live plugin can call `live_game_event`.
 
-The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
+The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency.
+
+From API 1.122 a plugin can give its own events a range and frequency. During load, pass `registry_register` the registry `REGISTRY_GAME_EVENT`, the name `bell` and this NBT compound.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+With the namespace `camp` the ID is `camp:bell`. To let sensors hear the bell, add that ID to `data/minecraft/tags/game_event/vibrations.json` in a data pack. A live plugin can then call `live_game_event` with that ID. The tag still applies after a pack reload only if the new packs include it.
+
+A `radius` of 16 is enough for every listener in the game. A sculk sensor hears up to 8 blocks away, and a calibrated sensor, warden or allay up to 16. A larger one only gives the server more chunk sections to search. A plugin made for an older API keeps such a `notification` as plain data, and the server logs a warning.
+
+Earlier API versions and definitions without `notification` keep a name only. Reading its settings returns `unsupported` and sending it returns `not_found`.
 
 ## Tag files
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block`, its fluid block, whose `level` property says how much of it there is, 0 for a source, 1 to 7 less and less and 8 for falling (without one it doesn't flow); `bucket`, its bucket item, which players and dispensers empty and fill; `tick_rate`, the ticks between its steps (default 5); `spread`, how far it flows on flat ground, 1 to 8 (default 4; of the distances from 4 to 6 vanilla's rules have none, so they come to 3; water's is 7); `slope_distance`, how far it looks for a way down, 1 to 8 (default 4); `source_conversion`, whether two sources make a third (default true); `turns_lava`, two block states, such as `minecraft:oak_log[axis=x]`, that a source of lava and flowing lava beside it turn to; `physics`, how what's in it moves: `none`, as in air (default), `water`, so it swims, floats and drowns as in water, or `lava`, so it's slowed as in shallow lava and doesn't burn, and items sink; `translation_key`, the key a client translates for its name (default its block's, `block.<namespace>.<path>`); and `fall_distance`, the share of a fall that's left after each move in it, 0 to 1 (default 0 for `water`, 0.5 for `lava`, 1 for `none`). Another fluid flows into its place only where its block is in the block tag `minecraft:washed_away_by_fluids`, as water and lava are, which the plugin's data pack adds. There's room for 29 fluids, all plugins' together. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Optional `notification` with exactly two integers, `radius` from 0 to 128 and `frequency` from 0 to 15. With settings, the full ID can use up to 256 bytes. |
 | `REGISTRY_SOUND_EVENT` | `range`, the fixed distance it's heard at. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, a vanilla argument type (default `brigadier:string`). |
@@ -170,6 +183,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, its sprite in the client's `map_decorations` atlas (default its own ID); `show_on_item_frame`, whether it's drawn on a map in a frame (default false); `track_count`, whether it counts toward the 256 decorations over which a map takes no more banners (default false). Marks of it are put on maps with [`live_map_mark`](live-instance.md#marks-on-maps). A client without it isn't sent them. |
 
 Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes and damage types keep the definition as given. The host checks [enchantments](#enchantments) with the same codec as a data pack.
+
+A plugin's damage types follow the selected packs' types. A pack can include `frost:chill` in `data/minecraft/tags/damage_type/is_freezing.json`. Combat uses that tag and the registered definition from the first hit. A pack and a plugin can't both define the same type.
 
 A block whose definition has `container` is also reachable by another plugin's live instance only when the definition has `container_shared: 1b`; without it those calls give `not_found` and the block's instance isn't asked, while hoppers, droppers and crafters still reach it.
 
@@ -493,6 +508,8 @@ On an `ItemEdit`, `ArmorTrim.set` and `ArmorTrim.read` accept named and inline e
 
 `recipe_register(name, definition)` adds a recipe while the plugin loads. `definition` is JSON text in the form a data pack recipe has, with a full `type`. It needs `registries`.
 
+Since API 1.107, a slot in a shaped or shapeless recipe can take a tag such as `"#minecraft:planks"`. Use it on its own. Lists and component checks still take item IDs. When the server builds the recipe table it resolves tags against the selected packs. If a tag is missing or empty, it skips the whole recipe and says so in the log. A tag can also hold plugins' items. Reloading the packs can change the choices or bring back a skipped recipe.
+
 A plugin that synchronizes recipes to modded clients can call `recipe_stream` after the recipe table is ready. Pass the serializer IDs the client announced. It encodes the active table, including compatible plugin declarations, with the vanilla network codecs. The plugin decides when and on which channel to send the bytes. For a payload that uses vanilla recipe holders, use `recipe_holders_stream`.
 
 Register the custom recipe and its calcite:example example through recipe_register after registering the crafting serializer. Raw custom serializer recipes from datapacks retain only their type, so declare their examples through this API.
@@ -546,7 +563,7 @@ impl Part for Recipes {
 
 Each type starts with `minecraft:`. In the crafting types, `"player_only": true` leaves the recipe to players: crafters skip it. To make a recipe depend on who crafts it, check in [`"craft_item"`](events.md#blocks-items-and-inventories). Ingredients outside the crafting grid are vanilla items. A result can be one of the plugin's own items if it's registered already and has a `base`.
 
-Use `GridIngredient` and `IngredientPart` from `calcite.ingredients` for one shaped `key` value or one entry in `ingredients`. Call `.json()` on `GridIngredient.Item("flint")` or `GridIngredient.Choices(set)` with a nonempty `RegistrySet` of explicit items. Air and tags give `bad_argument`. The registration reader has no item tags.
+Use `GridIngredient` and `IngredientPart` from `calcite.ingredients` for one shaped `key` value or one entry in `ingredients`. Call `.json()` on `GridIngredient.Item("flint")` or `GridIngredient.Choices(set)` with a nonempty `RegistrySet` of items or an item tag from `RegistrySet.tag`. Air gives `bad_argument`. So does a tag on a server before API 1.107.
 
 With `Json` from `std.json`, `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` requires a book named Notes. Other checks are `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` and `PotionDurationScale`. Supply each at most once. Each listed component must match its effective value, including defaults. Extra components are allowed. `recipe_register` checks the complete recipe.
 

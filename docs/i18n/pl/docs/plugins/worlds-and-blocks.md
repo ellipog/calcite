@@ -340,6 +340,12 @@ Funkcja zwraca kształt samego bloku, bez uwzględniania otoczenia. W świecie k
 
 Przy pierwszym z tych wywołań serwer jednorazowo oblicza dane wszystkich stanów. Ten czas nie obciąża budżetu wtyczki na tick.
 
+### Punkty zainteresowania {#points-of-interest}
+
+Od API 1.120 funkcja `point_of_interest(ctx, state)` z modułu `calcite.blocks` zwraca `PointOfInterest` lub `none`. Przy wezgłowiu czerwonego łóżka `kind` ma wartość `minecraft:home`. Druga połowa łóżka i łóżko ze słomy nie mają punktu. Blok wtyczki na razie nie ma punktu, bez względu na to, co ma jego szablon. Późniejsze wersje mogą na to pozwolić.
+
+Dla dzwonu `kind` ma wartość `minecraft:meeting`, `max_tickets` wynosi 32, a `valid_range` to 6 bloków. Limit pozostaje stały, gdy moby zajmują miejsca. Ul ma punkt o limicie zero. Funkcja zamienia `not_found` z `block_poi(state)` na `none` i przekazuje pozostałe błędy. Podobnie jak `block_info`, nie wymaga świata ani uprawnień.
+
 ### Wysokość płynu {#fluid-height}
 
 `FluidState.of(info)` odczytuje `BlockInfo` bez wywołania serwera. W suchym bloku `entry` ma wartość `none`, a `amount` wynosi 0. Zarówno źródło (`source`), jak i spadający płyn mają ilość równą 8. Funkcja `is_falling()` pozwala sprawdzić, czy płyn spada.
@@ -358,6 +364,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Prąd płynu {#fluid-current}
+
+Od API 1.119 `block_fluid_current(world, pos, state)` podaje kierunek, w którym płyn płynie w danym miejscu, czyli dokąd popycha tam byty. To wektor o długości 1 albo zerowy, jeśli blok jest suchy lub płyn stoi, i nie mówi nic o sile popychania. Przekaż wynik `block_get`, aby poznać obecny prąd, albo inny stan, aby go wypróbować. Krawędź może skierować nurt w bok, a ściana skierować spadającą wodę w dół.
+
+Liczą się tylko zastosowane zmiany u sąsiadów. W zakresie serwera `block_get` pokazuje blok, który wywołanie właśnie ustawiło, ale prąd jest jeszcze taki jak wcześniej.
+
+Funkcja zwraca `bad_argument` dla błędnego stanu lub wysokości, `out_of_region` po przekroczeniu granicy regionu, `not_found`, gdy sąsiedni chunk nie jest wczytany lub jest właśnie wyładowywany, oraz `wrong_phase` w wywołaniu dostawcy lub podczas sprawdzania uprawnień.
 
 ## Ogniska {#campfires}
 
@@ -409,6 +423,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 ```
 
 Domyślna wartość `target_cooldown_length` przywoływacza to 36 000 ticków, a `required_player_range` to 14 bloków (1–128). Dla skarbca wartości `activation_range` i `deactivation_range` wynoszą domyślnie 4 i 4,5 bloku. Do `decode(state, bytes)` przekaż pasujące do siebie `BlockData` i pełny zapisany tag z tego samego ticka, do 1 MiB. Niezgodność typów daje `bad_argument`, a nieprawidłowe czasy lub zasięgi dają `bad_layout`.
+
+### Ustawienia przywoływaczy {#spawner-settings}
+
+Użyj `calcite.spawners`, aby edytować kopię danych. `SpawnerSettings.read` odczytuje zwykły przywoływacz stworzeń. `decode(bytes)` oczekuje pełnego zapisanego znacznika o identyfikatorze `minecraft:mob_spawner`. Opóźnienie `-1` oznacza ponowne losowanie. Zasięg wykrywania gracza równy `0` wyłącza aktywację, a wartość ujemna pomija sprawdzanie odległości.
+
+`TrialSettings.read` osobno przechowuje warianty `normal` i `ominous`. `TrialConfig.Named` zachowuje klucz rejestru. `TrialConfig.Inline` zawiera reguły przywoływania i nagrody z przypisanymi wagami. `targets(additional_players)` zaokrągla w dół po uwzględnieniu każdego gracza poza pierwszym. Przykład przygotowuje zmianę tylko dla złowrogiego wariantu zapisanego bezpośrednio w bloku.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Podczas odczytu sprawdzane są typy pól, dzięki czemu możesz poprawić nietypowe zapisane wartości. `patch()` sprawdza i zwraca tylko pola, które różnią się od wartości z pierwszego odczytu. Bez zmian otrzymasz pusty znacznik złożony. Zmieniona lista zastępuje całą poprzednią listę i zachowuje dodatkowe pola wpisów, które przenosisz.
+
+W tym samym wywołaniu zwrotnym użyj `block_entity_nbt_merge` na odczytanym bloku, aby dodać zmianę do kolejki. Wymagane są uprawnienia `world_write` i `console`. Serwer sprawdza blok i stosuje własne reguły zapisu. Po każdym scaleniu odczytaj blok ponownie, zanim wprowadzisz kolejne zmiany.
+
+W obu rodzajach przywoływaczy zmiana `potentials` nie wpływa na już wylosowane stworzenie. Scalanie nie pozwala usuwać kluczy. Jeśli zastąpienie `next_spawn` w zwykłym przywoływaczu usunęłoby reguły, wyposażenie lub inne dane, `patch()` zwraca `bad_argument`. Zastąp `potentials` i ustaw `delay = -1`, aby przy aktywacji nastąpiło ponowne losowanie. `SpawnPotential.of` sprawdza składnię identyfikatora bez wyszukiwania stworzenia. W próbnym przywoływaczu czas odnowienia i zasięg wykrywania gracza są tylko do odczytu.
 
 ## Cofanie zmian {#restoring-changes}
 

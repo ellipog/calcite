@@ -1,0 +1,170 @@
+module test.directory_credits
+
+// A co-creator opts in to a public credit on a listed plugin. Ownership stays with the
+// publisher, and neither an old credit nor an old invitation follows a hand-over or relisting.
+
+import plugin.directory_handover.{Owner}
+import plugin.directory_review.{Decision, Review}
+import plugin.directory_store.{CREDITS_MAX, CreditResult, DirectoryStore, INCOMING_CREDITS_MAX, Staged}
+import std.fs.{remove_dir_all, temp_dir}
+import std.json.{parse}
+import std.sqlite.{Database, Value}
+import test.support.directory_uploads.{NOW, account, admin, key_list, loaded, online, stage_by, staged, unlisted, upload}
+
+fn check(good: bool, what: String) {
+    if not good { panic(what) }
+}
+
+fn published(store: DirectoryStore, owner: Owner, id: str, version: str) -> Review {
+    let r = staged(store, upload(id, version, "release"), owner)
+    check(store.decide(r, Decision.ManuallyApproved, false, admin(), NOW)!, "approved {id} {version}")
+    check(store.publish(r.sha256.copy(), unlisted(7, "online-1"), NOW)!, "published {id} {version}")
+    return r
+}
+
+fn invite(store: DirectoryStore, owner: Owner, who: Owner) -> i64 {
+    check(store.invite_credit(owner, "sample", some(who.copy()))! == CreditResult.Changed, "invited {who.account}")
+    let incoming = store.credits(who, "")!!
+    check(incoming.len() == 1 and incoming[0].publisher == owner and incoming[0].creator == who and incoming[0].id == "sample" and not incoming[0].accepted, "one incoming invitation")
+    return incoming[0].credit
+}
+
+fn consent() {
+    let dir = temp_dir()!
+    let alice = account("100")
+    let bob = account("200")
+    let carol = account("300")
+    let first = DirectoryStore.open(dir)!
+    let r = staged(first, upload("sample", "1.0.0", "credit"), alice)
+    check(first.decide(r, Decision.ManuallyApproved, false, admin(), NOW)!, "approval")
+    check(first.invite_credit(alice, "sample", some(bob.copy()))! == CreditResult.Missing, "approval alone isn't a listing")
+    check(first.publish(r.sha256.copy(), unlisted(7, "online-1"), NOW)!, "published")
+    let entry = first.listing("sample")![0].entry.copy()
+    first.close()!
+
+    // A catalog from before credits keeps its plugin and starts with an empty list.
+    let db = Database.open("{dir}/catalog.sqlite")!
+    db.execute_script("DROP TRIGGER credits_handed_over; DROP TRIGGER credits_unlisted; DROP TABLE plugin_credits;")!
+    db.close()!
+    let store = DirectoryStore.open(dir)!
+    check(store.credits(alice, "sample")!!.is_empty(), "no invitations yet")
+    check(store.invite_credit(bob, "sample", none)! == CreditResult.NotOwner, "only the owner can check a login")
+    check(store.invite_credit(alice, "sample", none)! == CreditResult.UnknownLogin, "unknown login")
+    check(store.invite_credit(alice, "sample", some(account("000")))! == CreditResult.UnknownLogin, "invalid account")
+    check(store.invite_credit(alice, "sample", some(alice.copy()))! == CreditResult.SelfInvite, "owner is already named")
+    let one = invite(store, alice, bob)
+    let two = invite(store, alice, carol)
+    check(store.invite_credit(alice, "sample", some(bob.copy()))! == CreditResult.Conflict, "no duplicate")
+    check(store.credits(alice, "sample")!!.len() == 2 and store.credits(bob, "sample")! == none, "only the owner sees both")
+    check(store.listing("sample")![0].co_creators.is_empty() and not store.lists_for(bob)!, "pending credits are private")
+    check(store.accept_credit(alice, one)! == CreditResult.Missing and store.accept_credit(carol, one)! == CreditResult.Missing, "only the invited account accepts")
+    check(store.remove_credit(carol, one)! == CreditResult.Missing, "only the parties can remove a credit")
+    check(store.accept_credit(carol, two)! == CreditResult.Changed, "carol accepts first")
+    check(store.listing("sample")![0].co_creators == [carol.copy()], "only carol is public")
+    store.close()!
+
+    let again = DirectoryStore.open(dir)!
+    check(again.credits(carol, "")!![0].accepted and again.credits(alice, "sample")!![1].accepted, "both see the acceptance after a restart")
+    check(again.accept_credit(bob, one)! == CreditResult.Changed and again.accept_credit(bob, one)! == CreditResult.Conflict, "one acceptance")
+    check(again.invite_credit(alice, "sample", some(bob.copy()))! == CreditResult.Conflict, "no duplicate after acceptance")
+    let detail = again.listing("sample")![0].copy()
+    check(detail.co_creators == [bob.copy(), carol.copy()] and detail.entry == entry and detail.owner == alice, "invitation order alongside an unchanged signed entry")
+    check(again.listings(none, 1)![0].co_creators.is_empty(), "only the detail page")
+    check(again.lists_for(bob)! and again.lists_for(carol)!, "public profiles without their own releases")
+    check(again.invite_credit(bob, "sample", some(carol.copy()))! == CreditResult.NotOwner, "no inviting others")
+    check(again.creator_release(bob, r.sha256.copy())! == none and not again.set_ci_repositories("sample", bob, [7])!, "no release or CI access")
+    let draft = parse(#"{"name":"A draft"}"#)!
+    check(again.create_creator_project(alice, "sample", draft)!, "publisher has a draft")
+    check(again.creator_projects(bob, "sample")!.is_empty() and not again.update_creator_project(bob, "sample", 1, draft)!, "no access to the publisher's draft")
+    check(again.take_out(bob, "sample", none, NOW)! == none, "no taking it down")
+    check(match stage_by(again, upload("sample", "2.0.0", "other"), bob) { Staged.Refused(_) => true, Staged.Accepted(_) => false }, "no uploading as the publisher")
+    check(again.remove_credit(bob, one)! == CreditResult.Changed and again.remove_credit(alice, two)! == CreditResult.Changed, "either side can end a credit")
+    check(not again.lists_for(bob)! and again.listing("sample")![0].co_creators.is_empty(), "public credit ends immediately")
+    let decline = invite(again, alice, bob)
+    check(again.remove_credit(bob, decline)! == CreditResult.Changed, "declined")
+    again.close()!
+
+    let reopened = DirectoryStore.open(dir)!
+    let next = invite(reopened, alice, bob)
+    check(next > decline and reopened.accept_credit(bob, decline)! == CreditResult.Missing, "no reuse after a restart")
+    check(reopened.remove_credit(alice, decline)! == CreditResult.Missing and reopened.remove_credit(alice, next)! == CreditResult.Changed, "only the current invitation is cancellable")
+    reopened.close()!
+    remove_dir_all(dir)!
+}
+
+fn lifetime() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let alice = account("100")
+    let bob = account("200")
+    let carol = account("300")
+    let first = published(store, alice, "sample", "1.0.0")
+    let second = published(store, alice, "sample", "1.1.0")
+    check(store.accept_credit(bob, invite(store, alice, bob))! == CreditResult.Changed, "accepted")
+    let pending = invite(store, alice, carol)
+    check(store.revoke(first.sha256.copy(), admin(), none, NOW)!, "one withdrawn")
+    check(store.listing("sample")![0].co_creators == [bob.copy()] and store.credits(alice, "sample")!!.len() == 2, "another release remains")
+    // A failure after the last release is withdrawn rolls its credits back with it.
+    let db = Database.open("{dir}/catalog.sqlite")!
+    db.execute_script("CREATE TRIGGER halt BEFORE INSERT ON creator_removals BEGIN SELECT RAISE(ABORT,'halted'); END;")!
+    if let ok(_) = store.take_out(alice, "sample", none, NOW) { panic("withdrawal should fail") }
+    db.execute_script("DROP TRIGGER halt;")!
+    db.close()!
+    check(store.listing("sample")![0].co_creators == [bob.copy()] and store.credits(carol, "")!![0].credit == pending, "accepted and pending credits restored")
+    check(store.take_out(alice, "sample", some(second.sha256.copy()), NOW)! != none, "last one taken out")
+    check(store.credits(bob, "")!!.is_empty() and store.credits(carol, "")!!.is_empty() and not store.lists_for(bob)!, "no outstanding invites or public profile")
+    check(store.invite_credit(alice, "sample", some(bob.copy()))! == CreditResult.Missing, "not listed anymore")
+    let third = published(store, alice, "sample", "2.0.0")
+    check(store.listing("sample")![0].co_creators.is_empty() and store.accept_credit(carol, pending)! == CreditResult.Missing, "neither restored")
+
+    check(store.accept_credit(bob, invite(store, alice, bob))! == CreditResult.Changed, "new credit")
+    let stale = invite(store, alice, carol)
+    let list = key_list(1, 1, NOW - 100, 90, [online(7, "online-1", NOW + 2592000)])
+    let signer = loaded(dir, 7, "online-1", list, NOW)
+    check(store.offer_handover("sample", alice, bob, NOW)! and store.accept_handover("sample", bob, signer, NOW + 1)!, "handed over")
+    check(store.credits(bob, "sample")!!.is_empty() and store.listing("sample")![0].co_creators.is_empty(), "new publisher starts without credits")
+    check(store.accept_credit(carol, stale)! == CreditResult.Missing, "old invitation expired")
+    check(store.accept_credit(alice, invite(store, bob, alice))! == CreditResult.Changed, "former owner accepts a new credit")
+    check(store.take_down(third.sha256.copy(), admin(), String("withdrawn"), NOW + 2)! and store.credits(alice, "")!!.is_empty(), "admin takedown clears credits too")
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+fn limits() {
+    let dir = temp_dir()!
+    let store = DirectoryStore.open(dir)!
+    let alice = account("100")
+    let bob = account("200")
+    _ = published(store, alice, "sample", "1.0.0")
+    let one = invite(store, alice, bob)
+    check(store.accept_credit(bob, one)! == CreditResult.Changed, "accepted credits count too")
+    for i in 1..CREDITS_MAX {
+        _ = invite(store, alice, Owner { provider: String("github"), account: "30{i}" })
+    }
+    check(store.invite_credit(alice, "sample", some(account("400")))! == CreditResult.Limit, "plugin full")
+    // Fill all but one incoming slot without staging and signing a hundred releases.
+    let db = Database.open("{dir}/catalog.sqlite")!
+    _ = db.execute(#"
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+        INSERT INTO owners(id,provider,account,first_provider,first_account)
+        SELECT 'fixture'||i,'github','100','github','100' FROM n
+        "#, [Value.Int(INCOMING_CREDITS_MAX - 2)])!
+    _ = db.execute("INSERT INTO plugin_credits(id,provider,account) SELECT id,'github','200' FROM owners WHERE id LIKE 'fixture%'")!
+    db.close()!
+    _ = published(store, alice, "next", "1.0.0")
+    check(store.invite_credit(alice, "next", some(bob.copy()))! == CreditResult.Changed, "last incoming slot")
+    _ = published(store, alice, "last", "1.0.0")
+    check(store.invite_credit(alice, "last", some(bob.copy()))! == CreditResult.Limit, "inbox full")
+    check(store.remove_credit(bob, one)! == CreditResult.Changed, "space for both")
+    check(store.invite_credit(alice, "last", some(bob.copy()))! == CreditResult.Changed, "inbox has room")
+    _ = invite(store, alice, account("400"))
+    store.close()!
+    remove_dir_all(dir)!
+}
+
+pub fn main() {
+    consent()
+    lifetime()
+    limits()
+    println("ok")
+}

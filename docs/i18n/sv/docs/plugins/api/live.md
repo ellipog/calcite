@@ -440,7 +440,7 @@ Returnerar 0 vid framgång.
 
 ## live_game_event
 
-Meddelar sculk-sensorer och andra lyssnare en spelhändelse.
+Meddelar sculk-sensorer och andra lyssnare en spelhändelse, spelets egen eller en plugins. Ger `not_found` för en händelse som servern inte känner till eller som saknar sådana inställningar, och `wrong_phase` innan världens blockdata är klara. Där chunken inte är inläst lyckas anropet utan att någon hör det.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2751,3 +2751,28 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | En ansluten spelare i den här världen eller 0 för att frigöra skylten. Kan vara nollhandtaget. |
 
 Returnerar 0 vid framgång.
+
+## live_explode_with_source
+
+Utlöser en explosion med en källa. Andra pluginer kan avbryta den, ändra styrkan eller skona block. Chunken i mitten måste vara inläst. Ger true om explosionen gick av och false om den inte gjorde det, oftast för att den avbröts.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
+| `power` | `f32` | Styrka från 0 till 128, 4 för TNT. |
+| `fire` | `bool` | Om den lämnar eld efter sig. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Vad den gör med block. |
+| `source` | [`handle:entity`](README.md#handles) | Entiteten som utlöste explosionen. |
+| `damage` | `str` | Skadetypens id, eller ingenting för en explosions egen. |
+| `flags` | `u32` | Bitar från `LiveExplodeFlag`. Alla andra bitar ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.

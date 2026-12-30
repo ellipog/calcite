@@ -10,7 +10,7 @@ module server.commands
 
 import chat.component.{ClickEvent, Component}
 import command.coordinates.{Coordinates}
-import command.dispatcher.{BlockInput, BlockTest, Context, Holder, ItemInput, Kind, Message, NOWHERE, Node, Parse, PluginRun, ResourceNames, Tree, Value, finish, parse as dispatch, parse_collecting, signable}
+import command.dispatcher.{BlockInput, BlockTest, Context, Holder, ItemInput, Kind, Message, NOWHERE, Node, Parse, PluginRun, ResourceNames, Tree, Value, check_finished, parse as dispatch, parse_collecting, signable}
 import command.item_test.{ItemTest}
 import command.selector.{Doubles, Ints, Selector}
 import java.uuid.{Uuid}
@@ -1341,26 +1341,25 @@ pub fn packet(t: Tree, level: i32) -> ClientboundCommands {
 // that's been copied already, and otherwise to none, as `converted` hasn't it yet.
 fn fill(t: Tree, source: usize, target: usize, level: i32, specs: mut List<Spec>, converted: mut List<i32>) {
     for child in t.nodes[source].children {
-        let n = t.nodes[child].copy()
-        if n.level > level {
+        if t.nodes[child].level > level {
             continue
         }
         var to: usize? = none
-        if let r = n.redirect {
+        if let r = t.nodes[child].redirect {
             if converted[r] >= 0 {
                 to = some(usize.wrap(converted[r]))
             }
         }
-        let kind = match n.kind {
+        let kind = match t.nodes[child].kind {
             Kind.Root => NodeKind.Root,
-            Kind.Literal => NodeKind.Literal(n.name.copy()),
-            Kind.Argument(_) => NodeKind.Argument { name: n.name.copy(), parser: n.parser, properties: n.properties.copy(), suggestions: n.suggestions.copy() },
+            Kind.Literal => NodeKind.Literal(t.nodes[child].name.copy()),
+            Kind.Argument(_) => NodeKind.Argument { name: t.nodes[child].name.copy(), parser: t.nodes[child].parser, properties: t.nodes[child].properties.copy(), suggestions: t.nodes[child].suggestions.copy() },
         }
-        specs.push(Spec { kind: kind, executable: n.executable, restricted: n.level > 0 or n.let_off, children: [], redirect: to })
+        specs.push(Spec { kind: kind, executable: t.nodes[child].executable, restricted: t.nodes[child].level > 0 or t.nodes[child].let_off, children: [], redirect: to })
         let made = specs.len() - 1
         converted[child] = i32.wrap(made)
         specs[target].children.push(made)
-        if not n.children.is_empty() {
+        if not t.nodes[child].children.is_empty() {
             fill(t, child, made, level, mut specs, mut converted)
         }
     }
@@ -1386,7 +1385,7 @@ pub fn parse(input: String, level: i32, types: Registry) -> Parsed ! Failure {
 /// commands it may not use aren't there for it. One that reads but has nothing here to run it is
 /// `Unrun`.
 pub fn parse_in(t: Tree, input: String, level: i32, types: Registry) -> Parsed ! Failure {
-    return try parsed_of(t, dispatch(t, input.copy(), level, types))
+    return try parsed_of(t, dispatch(t, input, level, types))
 }
 
 /// `parse_in` of a function's command, whose loot arguments aren't checked as they're read but
@@ -1397,32 +1396,80 @@ pub fn parse_line(t: Tree, input: String, level: i32, types: Registry, given: mu
 
 // What a parse gives to run, or why there's nothing.
 fn parsed_of(t: Tree, p: Parse) -> Parsed ! Failure {
-    let c = match finish(p) {
-        ok(c) => c,
+    match check_finished(p) {
+        ok => {},
         err(e) => fail Failure.of(e),
     }
-    let first = words_of(t, p.contexts[0])[0].copy()
-    if first == "execute" or (first == "return" and p.contexts.len() > 1) {
+    if first_is(t, p.contexts[0], "execute") or (p.contexts.len() > 1 and first_is(t, p.contexts[0], "return")) {
         return execute_of(t, p)
     }
-    return command_of(t, c, p.reader.text.value)
+    return command_of(t, p.contexts[p.contexts.len() - 1], p.reader.text.value)
 }
 
-// The names of the nodes a context read, from the node it started at where that isn't the root,
-// as `execute` for a step after another.
-fn words_of(t: Tree, c: Context) -> List<String> {
-    var words = List<String>()
+// Count of node names a context read (including its non-root starting node).
+fn word_count(c: Context) -> usize {
+    return (if c.root != 0 { 1usize } else { 0usize }) + c.nodes.len()
+}
+
+// The `i`th node index a context read (including its non-root starting node).
+fn node_at(c: Context, i: usize) -> usize {
     if c.root != 0 {
-        words.push(t.nodes[c.root].name.copy())
+        return if i == 0 { c.root } else { c.nodes[i - 1].node }
     }
-    for n in c.nodes {
-        words.push(t.nodes[n.node].name.copy())
+    return c.nodes[i].node
+}
+
+// Whether `c` is of the command `s`, one of the server's own. One whose name a plugin took goes by
+// `minecraft:give` or `calcite:health`, and is still that command (CAL-2835).
+fn first_is(t: Tree, c: Context, s: str) -> bool {
+    return t.nodes[node_at(c, 0)].name.trim_prefix("minecraft:").trim_prefix("calcite:") == s
+}
+
+// Whether the `i`th node name of `c` equals `s`.
+fn word_eq(t: Tree, c: Context, i: usize, s: str) -> bool {
+    return i < word_count(c) and t.nodes[node_at(c, i)].name == s
+}
+
+// Whether any node name of `c` equals `s`.
+fn has_word(t: Tree, c: Context, s: str) -> bool {
+    let n = word_count(c)
+    for i in 0..n {
+        if t.nodes[node_at(c, i)].name == s {
+            return true
+        }
     }
-    // One whose name a plugin took goes by `minecraft:give` or `calcite:health`, and is still that command (CAL-2835).
-    if not words.is_empty() {
-        words[0] = words[0].trim_prefix("minecraft:").trim_prefix("calcite:").copy()
+    return false
+}
+
+// Whether any strictly interior node name (not first or last) of `c` equals `s`.
+fn has_word_mid(t: Tree, c: Context, s: str) -> bool {
+    let n = word_count(c)
+    if n < 3 {
+        return false
     }
-    return words
+    for i in 1..n - 1 {
+        if t.nodes[node_at(c, i)].name == s {
+            return true
+        }
+    }
+    return false
+}
+
+// The names of the nodes a context read, joined by spaces (cold fallback for `Unrun`).
+fn join_words(t: Tree, c: Context) -> String {
+    var out = String()
+    let n = word_count(c)
+    for i in 0..n {
+        if i > 0 {
+            out.push_str(" ")
+        }
+        if i == 0 {
+            out.push_str(t.nodes[node_at(c, 0)].name.trim_prefix("minecraft:").trim_prefix("calcite:"))
+        } else {
+            out.push_str(t.nodes[node_at(c, i)].name)
+        }
+    }
+    return out
 }
 
 // `execute`, as its contexts read it (CAL-165): each context but the last a step, or a redirect
@@ -1433,27 +1480,28 @@ fn execute_of(t: Tree, p: Parse) -> Parsed {
     var steps = List<ExecuteStep>()
     let n = p.contexts.len()
     for i in 0..n - 1 {
-        let words = words_of(t, p.contexts[i])
-        if words.len() == 2 and words[0] == "return" and words[1] == "run" {
+        let wlen = word_count(p.contexts[i])
+        if wlen == 2 and first_is(t, p.contexts[i], "return") and word_eq(t, p.contexts[i], 1, "run") {
             steps.push(ExecuteStep.ReturnRun)
             continue
         }
-        if words[0] != "execute" or (words.len() == 2 and words[1] == "run") {
+        if not first_is(t, p.contexts[i], "execute") or (wlen == 2 and word_eq(t, p.contexts[i], 1, "run")) {
             continue
         }
-        let step = step_of(p.contexts[i], words) else return Parsed.Unrun(t.path(p.contexts[i]))
+        let step = step_of(t, p.contexts[i]) else return Parsed.Unrun(t.path(p.contexts[i]))
         steps.push(step)
     }
-    let words = words_of(t, p.contexts[n - 1])
-    if words[0] == "execute" {
-        if words[1] == "if" or words[1] == "unless" {
-            if let cond = condition_of(p.contexts[n - 1], words) {
-                return Parsed.Execute(steps, ExecuteEnd.Test(words[1] == "if", cond))
+    let last = n - 1
+    if first_is(t, p.contexts[last], "execute") {
+        let is_if = word_eq(t, p.contexts[last], 1, "if")
+        if is_if or word_eq(t, p.contexts[last], 1, "unless") {
+            if let cond = condition_of(t, p.contexts[last]) {
+                return Parsed.Execute(steps, ExecuteEnd.Test(is_if, cond))
             }
         }
-        return Parsed.Unrun(join(words))
+        return Parsed.Unrun(join_words(t, p.contexts[last]))
     }
-    let run = command_of(t, p.contexts[n - 1], p.reader.text.value)
+    let run = command_of(t, p.contexts[last], p.reader.text.value)
     if let Parsed.Unrun(path) = run {
         return Parsed.Unrun(path.copy())
     }
@@ -1465,161 +1513,226 @@ fn execute_of(t: Tree, p: Parse) -> Parsed {
 // its node reads, which a parsed command's always is (CAL-1112). A `store` into a block
 // entity's, an entity's or storage's data names its target `target`, as
 // `DataCommands.TARGET_PROVIDERS` names each with the prefix it's given.
-fn step_of(c: Context, words: List<String>) -> ExecuteStep? {
-    var rest = List<String>()
-    for i in 1..words.len() {
-        rest.push(words[i].copy())
+fn step_of(t: Tree, c: Context) -> ExecuteStep? {
+    let wlen = word_count(c)
+    if wlen < 2 {
+        return none
     }
-    let path = join(rest)
-    if path == "as targets" or path == "at targets" or path == "positioned as targets" or path == "rotated as targets" {
-        let who = entities(c.argument("targets")) else return none
-        return some(if path == "as targets" { ExecuteStep.As(who) } else if path == "at targets" { ExecuteStep.At(who) } else if path == "positioned as targets" { ExecuteStep.PositionedAs(who) } else { ExecuteStep.RotatedAs(who) })
+    return match t.nodes[node_at(c, 1)].name {
+        "as" => {
+            if wlen == 3 and word_eq(t, c, 2, "targets") {
+                let who = entities_arg(c, "targets") else return none
+                return some(ExecuteStep.As(who))
+            }
+            none
+        },
+        "at" => {
+            if wlen == 3 and word_eq(t, c, 2, "targets") {
+                let who = entities_arg(c, "targets") else return none
+                return some(ExecuteStep.At(who))
+            }
+            none
+        },
+        "if" => {
+            let cond = condition_of(t, c) else return none
+            some(ExecuteStep.Test(true, cond))
+        },
+        "unless" => {
+            let cond = condition_of(t, c) else return none
+            some(ExecuteStep.Test(false, cond))
+        },
+        "store" => {
+            if wlen < 6 {
+                return none
+            }
+            let result = word_eq(t, c, 2, "result")
+            let k_node = node_at(c, 3)
+            if t.nodes[k_node].name == "score" {
+                let h = holder_arg(c, "targets") else return none
+                return some(ExecuteStep.Store(result, StoreTarget.Score(h, text_arg(c, "objective"))))
+            }
+            if t.nodes[k_node].name == "bossbar" {
+                return some(ExecuteStep.Store(result, StoreTarget.Bossbar(id_arg(c, "id"), word_eq(t, c, 5, "value"))))
+            }
+            if wlen >= 8 {
+                let target = data_target_arg(t.nodes[k_node].name, c, "target") else return none
+                let p = path_arg(c, "path") else return none
+                return some(ExecuteStep.Store(result, StoreTarget.Data(target, p, t.nodes[node_at(c, 6)].name.copy(), double_arg(c, "scale") ?? 1.0)))
+            }
+            none
+        },
+        "positioned" => {
+            if wlen == 3 and word_eq(t, c, 2, "pos") {
+                let at = place_arg(c, "pos") else return none
+                return some(ExecuteStep.Positioned(at))
+            }
+            if wlen == 4 and word_eq(t, c, 2, "as") and word_eq(t, c, 3, "targets") {
+                let who = entities_arg(c, "targets") else return none
+                return some(ExecuteStep.PositionedAs(who))
+            }
+            if wlen == 4 and word_eq(t, c, 2, "over") and word_eq(t, c, 3, "heightmap") {
+                return some(ExecuteStep.Over(text_arg(c, "heightmap")))
+            }
+            none
+        },
+        "rotated" => {
+            if wlen == 3 and word_eq(t, c, 2, "rot") {
+                let turn = place_arg(c, "rot") else return none
+                return some(ExecuteStep.Rotated(turn))
+            }
+            if wlen == 4 and word_eq(t, c, 2, "as") and word_eq(t, c, 3, "targets") {
+                let who = entities_arg(c, "targets") else return none
+                return some(ExecuteStep.RotatedAs(who))
+            }
+            none
+        },
+        "facing" => {
+            if wlen == 3 and word_eq(t, c, 2, "pos") {
+                let at = place_arg(c, "pos") else return none
+                return some(ExecuteStep.Facing(at))
+            }
+            if wlen == 5 and word_eq(t, c, 2, "entity") and word_eq(t, c, 3, "targets") and word_eq(t, c, 4, "anchor") {
+                let who = entities_arg(c, "targets") else return none
+                return some(ExecuteStep.FacingEntity(who, eyes_arg(c, "anchor")))
+            }
+            none
+        },
+        "align" => {
+            if wlen == 3 and word_eq(t, c, 2, "axes") {
+                let i = c.arg_index("axes") else return none
+                return match c.arguments[i].value {
+                    Value.Axes(a) => some(ExecuteStep.Align(a)),
+                    _ => none,
+                }
+            }
+            none
+        },
+        "anchored" => {
+            if wlen == 3 and word_eq(t, c, 2, "anchor") {
+                return some(ExecuteStep.Anchored(eyes_arg(c, "anchor")))
+            }
+            none
+        },
+        "in" => {
+            if wlen == 3 and word_eq(t, c, 2, "dimension") {
+                return some(ExecuteStep.In(id_arg(c, "dimension")))
+            }
+            none
+        },
+        "on" => {
+            if wlen == 3 {
+                return some(ExecuteStep.On(t.nodes[node_at(c, 2)].name.copy()))
+            }
+            none
+        },
+        "summon" => {
+            if wlen == 3 and word_eq(t, c, 2, "entity") {
+                return some(ExecuteStep.Summon(id_arg(c, "entity")))
+            }
+            none
+        },
+        _ => none,
     }
-    if path == "positioned pos" {
-        let at = place(c.argument("pos")) else return none
-        return some(ExecuteStep.Positioned(at))
-    }
-    if path == "positioned over heightmap" {
-        return some(ExecuteStep.Over(text(c.argument("heightmap"))))
-    }
-    if path == "rotated rot" {
-        let turn = place(c.argument("rot")) else return none
-        return some(ExecuteStep.Rotated(turn))
-    }
-    if path == "facing pos" {
-        let at = place(c.argument("pos")) else return none
-        return some(ExecuteStep.Facing(at))
-    }
-    if path == "facing entity targets anchor" {
-        let who = entities(c.argument("targets")) else return none
-        return some(ExecuteStep.FacingEntity(who, eyes_of(c.argument("anchor"))))
-    }
-    if path == "align axes" {
-        return match c.argument("axes") {
-            some(Value.Axes(a)) => some(ExecuteStep.Align(a)),
-            _ => none,
-        }
-    }
-    if path == "anchored anchor" {
-        return some(ExecuteStep.Anchored(eyes_of(c.argument("anchor"))))
-    }
-    if path == "in dimension" {
-        return some(ExecuteStep.In(id(c.argument("dimension"))))
-    }
-    if rest[0] == "on" and rest.len() == 2 {
-        return some(ExecuteStep.On(rest[1].copy()))
-    }
-    if path == "summon entity" {
-        return some(ExecuteStep.Summon(id(c.argument("entity"))))
-    }
-    if rest[0] == "if" or rest[0] == "unless" {
-        let cond = condition_of(c, words) else return none
-        return some(ExecuteStep.Test(rest[0] == "if", cond))
-    }
-    if rest[0] == "store" and rest.len() >= 5 {
-        let result = rest[1] == "result"
-        let kind = rest[2].copy()
-        if kind == "score" {
-            let h = holder_of(c.argument("targets")) else return none
-            return some(ExecuteStep.Store(result, StoreTarget.Score(h, text(c.argument("objective")))))
-        }
-        if kind == "bossbar" {
-            return some(ExecuteStep.Store(result, StoreTarget.Bossbar(id(c.argument("id")), rest[4] == "value")))
-        }
-        if rest.len() >= 7 {
-            let target = data_target(kind.copy(), c.argument("target")) else return none
-            let p = path_of(c.argument("path")) else return none
-            return some(ExecuteStep.Store(result, StoreTarget.Data(target, p, rest[5].copy(), double_of(c.argument("scale")) ?? 1.0)))
-        }
-    }
-    return none
 }
 
 // What `execute if` or `execute unless` tests, by the names of the nodes from `execute`.
-fn condition_of(c: Context, words: List<String>) -> Condition? {
-    if words.len() < 4 {
+fn condition_of(t: Tree, c: Context) -> Condition? {
+    let wlen = word_count(c)
+    if wlen < 4 {
         return none
     }
-    let kind = words[2].copy()
-    if kind == "block" {
-        let at = place(c.argument("pos")) else return none
-        return match c.argument("block") {
-            some(Value.BlockTest(b)) => some(Condition.Block(at, b.copy())),
-            _ => none,
-        }
-    }
-    if kind == "blocks" and words.len() >= 7 {
-        let start = place(c.argument("start")) else return none
-        let end = place(c.argument("end")) else return none
-        let to = place(c.argument("destination")) else return none
-        return some(Condition.Blocks(start, end, to, words[6] == "masked"))
-    }
-    if kind == "entity" {
-        let who = entities(c.argument("entities")) else return none
-        return some(Condition.Entity(who))
-    }
-    if kind == "score" and words.len() >= 6 {
-        let target = holder_of(c.argument("target")) else return none
-        let objective = text(c.argument("targetObjective"))
-        if words[5] == "matches" {
-            return match c.argument("range") {
-                some(Value.Range(r)) => some(Condition.Matches(target, objective, r)),
+    return match t.nodes[node_at(c, 2)].name {
+        "score" => {
+            if wlen < 6 {
+                return none
+            }
+            let target = holder_arg(c, "target") else return none
+            let objective = text_arg(c, "targetObjective")
+            let op_node = node_at(c, 5)
+            if t.nodes[op_node].name == "matches" {
+                let i = c.arg_index("range") else return none
+                return match c.arguments[i].value {
+                    Value.Range(r) => some(Condition.Matches(target, objective, r)),
+                    _ => none,
+                }
+            }
+            let source = holder_arg(c, "source") else return none
+            some(Condition.Score(target, objective, t.nodes[op_node].name.copy(), source, text_arg(c, "sourceObjective")))
+        },
+        "entity" => {
+            let who = entities_arg(c, "entities") else return none
+            some(Condition.Entity(who))
+        },
+        "block" => {
+            let at = place_arg(c, "pos") else return none
+            let b = block_test_arg(c, "block") else return none
+            some(Condition.Block(at, b))
+        },
+        "blocks" => {
+            if wlen < 7 {
+                return none
+            }
+            let start = place_arg(c, "start") else return none
+            let end = place_arg(c, "end") else return none
+            let to = place_arg(c, "destination") else return none
+            some(Condition.Blocks(start, end, to, word_eq(t, c, 6, "masked")))
+        },
+        "data" => {
+            let from = data_target_arg(t.nodes[node_at(c, 3)].name, c, "source") else return none
+            let p = path_arg(c, "path") else return none
+            some(Condition.Data(from, p))
+        },
+        "dimension" => some(Condition.Dimension(id_arg(c, "dimension"))),
+        "function" => {
+            let i = c.arg_index("name") else return none
+            match c.arguments[i].value {
+                Value.Function(n, is_tag) => some(Condition.Function(n.copy(), is_tag)),
                 _ => none,
             }
-        }
-        let source = holder_of(c.argument("source")) else return none
-        return some(Condition.Score(target, objective, words[5].copy(), source, text(c.argument("sourceObjective"))))
+        },
+        "loaded" => {
+            let at = place_arg(c, "pos") else return none
+            some(Condition.Loaded(at))
+        },
+        "predicate" => {
+            let i = c.arg_index("predicate") else return none
+            match c.arguments[i].value {
+                Value.Loot(tag) => some(Condition.Predicate(tag.copy(), loot_key(tag))),
+                _ => none,
+            }
+        },
+        "stopwatch" => {
+            let i = c.arg_index("range") else return none
+            let range = match c.arguments[i].value {
+                Value.Doubles(r) => r,
+                _ => return none,
+            }
+            some(Condition.Stopwatch(id_arg(c, "id"), range))
+        },
+        "biome" => {
+            let at = place_arg(c, "pos") else return none
+            let i = c.arg_index("biome") else return none
+            match c.arguments[i].value {
+                Value.Key(key, tag) => some(Condition.Biome(at, key.copy(), tag)),
+                _ => none,
+            }
+        },
+        "items" => {
+            let target = item_target_arg(t.nodes[node_at(c, 3)].name, c, "source") else return none
+            let slots = slots_arg(c, "slots") else return none
+            let i = c.arg_index("item_predicate") else return none
+            match c.arguments[i].value {
+                Value.ItemTest(given) => some(Condition.Items(target, slots, given.copy())),
+                _ => none,
+            }
+        },
+        "slots" => {
+            let target = item_target_arg(t.nodes[node_at(c, 3)].name, c, "source") else return none
+            let slots = slots_arg(c, "slots") else return none
+            some(Condition.Slots(target, slots))
+        },
+        _ => none,
     }
-    if kind == "data" {
-        let from = data_target(words[3].copy(), c.argument("source")) else return none
-        let p = path_of(c.argument("path")) else return none
-        return some(Condition.Data(from, p))
-    }
-    if kind == "dimension" {
-        return some(Condition.Dimension(id(c.argument("dimension"))))
-    }
-    if kind == "function" {
-        return match c.argument("name") {
-            some(Value.Function(n, is_tag)) => some(Condition.Function(n.copy(), is_tag)),
-            _ => none,
-        }
-    }
-    if kind == "loaded" {
-        let at = place(c.argument("pos")) else return none
-        return some(Condition.Loaded(at))
-    }
-    if kind == "predicate" {
-        return match c.argument("predicate") {
-            some(Value.Loot(t)) => some(Condition.Predicate(t.copy(), loot_key(t))),
-            _ => none,
-        }
-    }
-    if kind == "stopwatch" {
-        let range = match c.argument("range") {
-            some(Value.Doubles(r)) => r,
-            _ => return none,
-        }
-        return some(Condition.Stopwatch(id(c.argument("id")), range))
-    }
-    if kind == "biome" {
-        let at = place(c.argument("pos")) else return none
-        return match c.argument("biome") {
-            some(Value.Key(key, tag)) => some(Condition.Biome(at, key.copy(), tag)),
-            _ => none,
-        }
-    }
-    if kind == "items" or kind == "slots" {
-        let target = item_target(words[3].copy(), c.argument("source")) else return none
-        let slots = slots_of(c.argument("slots")) else return none
-        if kind == "slots" {
-            return some(Condition.Slots(target, slots))
-        }
-        return match c.argument("item_predicate") {
-            some(Value.ItemTest(given)) => some(Condition.Items(target, slots, given.copy())),
-            _ => none,
-        }
-    }
-    return none
 }
 
 // An anchor argument: whether it's the eyes.
@@ -1637,1055 +1750,1117 @@ fn command_of(t: Tree, c: Context, original: String) -> Parsed {
             return Parsed.Plugin(c.copy(), original.copy(), run.copy())
         }
     }
-    let words = words_of(t, c)
-    let path = join(words)
-    let first = words[0].copy()
-    if first == "gamemode" {
-        let selected = GameType.by_name(words[1]) ?? mode(c.argument("gamemode"))
-        return Parsed.GameMode(selected, entities(c.argument("target")))
-    }
-    if first == "save-all" {
-        return Parsed.Save(if words.len() > 1 { SAVE_FLUSH } else { SAVE_ALL })
-    }
-    if first == "save-off" or first == "save-on" {
-        return Parsed.Save(if first == "save-off" { SAVE_OFF } else { SAVE_ON })
-    }
-    if first == "loot" and words.len() > 4 {
-        // The target's words, then the source's.
-        let target = if words[1] == "give" {
-            let given = entities(c.argument("players")) else return Parsed.Unrun(path)
-            LootTarget.Give(given)
-        } else if words[1] == "spawn" {
-            let at = place(c.argument("targetPos")) else return Parsed.Unrun(path)
-            LootTarget.Spawn(at)
-        } else if words[1] == "insert" {
-            let at = place(c.argument("targetPos")) else return Parsed.Unrun(path)
-            LootTarget.Insert(at)
-        } else if words[1] == "replace" and words[2] == "entity" {
-            let who = entities(c.argument("entities")) else return Parsed.Unrun(path)
-            let slot = int_of(c.argument("slot")) else return Parsed.Unrun(path)
-            LootTarget.Entity(who, slot, int_of(c.argument("count")))
-        } else if words[1] == "replace" {
-            let at = place(c.argument("targetPos")) else return Parsed.Unrun(path)
-            let slot = int_of(c.argument("slot")) else return Parsed.Unrun(path)
-            LootTarget.Block(at, slot, int_of(c.argument("count")))
-        } else {
-            return Parsed.Unrun(path)
-        }
-        // Where the source's words start: after `replace`'s slot and its count, if any.
-        let k: usize = if words[1] == "replace" { if words[5] == "count" { 6 } else { 5 } } else { 3 }
-        if words.len() <= k + 1 {
-            return Parsed.Unrun(path)
-        }
-        let kind = words[k].copy()
-        if kind == "kill" {
-            let victim = entities(c.argument("target")) else return Parsed.Unrun(path)
-            return Parsed.Loot(target, LootSource.Kill(victim))
-        }
-        let tool = match c.argument("tool") {
-            some(Value.Stack(item)) => LootTool.Given(item),
-            _ => if words.len() > k + 2 and (words[words.len() - 1] == "mainhand" or words[words.len() - 1] == "offhand") { LootTool.Hand(words[words.len() - 1] == "offhand") } else { LootTool.Bare },
-        }
-        if kind == "mine" {
-            let at = place(c.argument("pos")) else return Parsed.Unrun(path)
-            return Parsed.Loot(target, LootSource.Mine(at, tool))
-        }
-        let table = match c.argument("loot_table") {
-            some(Value.Loot(given)) => given.copy(),
-            _ => return Parsed.Unrun(path),
-        }
-        if kind == "fish" {
-            let at = place(c.argument("pos")) else return Parsed.Unrun(path)
-            return Parsed.Loot(target, LootSource.Fish(table, at, tool))
-        }
-        return Parsed.Loot(target, LootSource.Table(table))
-    }
-    if first == "transfer" {
-        return Parsed.Transfer(text(c.argument("hostname")), int_of(c.argument("port")) ?? 25565, entities(c.argument("players")))
-    }
-    if first == "particle" {
-        let (name, options) = match c.argument("name") {
-            some(Value.Particle(n, o)) => (n.copy(), o.copy()),
-            _ => return Parsed.Unrun(path),
-        }
-        var force = false
-        for w in words {
-            if w == "force" {
-                force = true
+    let wlen = word_count(c)
+    // One whose name a plugin took is still that command, as in `first_is`.
+    match t.nodes[node_at(c, 0)].name.trim_prefix("minecraft:").trim_prefix("calcite:") {
+        "scoreboard" => {
+            if let action = scoreboard_of(t, c) {
+                return Parsed.Scoreboard(action)
             }
-        }
-        return Parsed.Particle(ParticleGiven { name: name, options: options, at: place(c.argument("pos")), delta: place(c.argument("delta")), speed: float_of(c.argument("speed")) ?? 0.0f32, count: int_of(c.argument("count")) ?? 0, force: force, viewers: entities(c.argument("viewers")) })
-    }
-    if first == "dialog" and words.len() > 2 {
-        let targets = entities(c.argument("targets")) else return Parsed.Unrun(path)
-        if words[1] == "clear" {
-            return Parsed.Dialog(DialogAction.Clear(targets))
-        }
-        return match c.argument("dialog") {
-            some(Value.Loot(given)) => Parsed.Dialog(DialogAction.Show(targets, given.copy())),
-            _ => Parsed.Unrun(path),
-        }
-    }
-    if first == "stopwatch" and words.len() > 2 {
-        let named = id(c.argument("id"))
-        return Parsed.Stopwatch(if words[1] == "create" { StopwatchAction.Create(named) } else if words[1] == "query" { StopwatchAction.Query(named, double_of(c.argument("scale")) ?? 1.0) } else if words[1] == "restart" { StopwatchAction.Restart(named) } else { StopwatchAction.Remove(named) })
-    }
-    if first == "kick" {
-        let targets = entities(c.argument("targets")) else return Parsed.Unrun(path)
-        let reason: Message? = if words.len() > 2 { some(message_of(c.argument("reason"))) } else { none }
-        return Parsed.Kick(targets, reason)
-    }
-    if first == "spectate" {
-        return Parsed.Spectate(entities(c.argument("target")), entities(c.argument("player")))
-    }
-    if first == "op" or first == "deop" or first == "pardon" {
-        let targets = holder_of(c.argument("targets")) else return Parsed.Unrun(path)
-        return if first == "op" { Parsed.Op(targets) } else if first == "deop" { Parsed.Deop(targets) } else { Parsed.Pardon(targets) }
-    }
-    if first == "ban" {
-        let targets = holder_of(c.argument("targets")) else return Parsed.Unrun(path)
-        let reason: Message? = if words.len() > 2 { some(message_of(c.argument("reason"))) } else { none }
-        return Parsed.Ban(targets, reason)
-    }
-    if first == "ban-ip" {
-        let reason: Message? = if words.len() > 2 { some(message_of(c.argument("reason"))) } else { none }
-        return Parsed.BanIp(text(c.argument("target")), reason)
-    }
-    if first == "pardon-ip" {
-        return Parsed.PardonIp(text(c.argument("target")))
-    }
-    if first == "banlist" {
-        return Parsed.BanList(if words.len() < 2 { 0 } else if words[1] == "ips" { 1 } else { 2 })
-    }
-    if first == "whitelist" and words.len() > 1 {
-        let second = words[1].copy()
-        if second == "add" or second == "remove" {
-            let targets = holder_of(c.argument("targets")) else return Parsed.Unrun(path)
-            return Parsed.Whitelist(if second == "add" { WhitelistAction.Add(targets) } else { WhitelistAction.Remove(targets) })
-        }
-        return Parsed.Whitelist(if second == "on" { WhitelistAction.On } else if second == "off" { WhitelistAction.Off } else if second == "list" { WhitelistAction.List } else { WhitelistAction.Reload })
-    }
-    if first == "version" {
-        return Parsed.Version
-    }
-    if first == "stop" {
-        return Parsed.Stop
-    }
-    if first == "restart" {
-        if words.len() > 1 and words[1] == "transfer" {
-            return Parsed.Restart(RestartAsk.Transfer)
-        }
-        if words.len() > 1 and words[1] == "into" {
-            return Parsed.Restart(RestartAsk.Into(text(c.argument("path"))))
-        }
-        return Parsed.Restart(RestartAsk.Here)
-    }
-    if first == "agents" {
-        let second = if words.len() > 1 { words[1].copy() } else { String("list") }
-        if second == "add" {
-            let level = AgentLevel.of(if words.len() > 3 { words[3].copy() } else { String() }) ?? AgentLevel.Look
-            return Parsed.Agents(AgentsAsk.Add(text(c.argument("name")), level))
-        }
-        return Parsed.Agents(if second == "remove" { AgentsAsk.Remove(text(c.argument("name"))) } else { AgentsAsk.List })
-    }
-    if first == "moment" {
-        let second = if words.len() > 1 { words[1].copy() } else { String("list") }
-        if second == "list" { return Parsed.Moment(MomentAsk.List) }
-        let name = text(c.argument("name"))
-        return Parsed.Moment(match second {
-            "save" => MomentAsk.Save(name),
-            "back" => MomentAsk.Back(name, words.len() > 3),
-            _ => MomentAsk.Delete(name),
-        })
-    }
-    if first == "quarantine" and words.len() > 1 {
-        if words[1] == "release" {
-            return Parsed.QuarantineRelease(u32.wrap(int_of(c.argument("id")) ?? 0))
-        }
-        return Parsed.QuarantineList
-    }
-    if first == "plugin" {
-        let second = if words.len() > 1 { words[1].copy() } else { String("list") }
-        let third = if words.len() > 2 { words[2].copy() } else { String() }
-        if second == "reload" {
-            if third == "all" {
-                return Parsed.PluginReload(none, false)
+        },
+        "tag" => {
+            if wlen >= 3 and word_eq(t, c, 1, "targets") {
+                let who = entities_arg(c, "targets") else panic("tag has no targets")
+                let name = text_opt_arg(c, "name")
+                return Parsed.Tag(who, name, word_eq(t, c, 2, "add"))
             }
-            let cascade = words.len() > 3 and words[3] == "--cascade"
-            return Parsed.PluginReload(some(text(c.argument("id"))), cascade)
-        }
-        let ask = if second == "browse" {
-            PluginAsk.Browse(int_of(c.argument("page")) ?? 1)
-        } else if second == "search" {
-            search_of(text(c.argument("query")))
-        } else if second == "info" {
-            PluginAsk.Info(text(c.argument("id")))
-        } else if second == "install" {
-            PluginAsk.Install(text(c.argument("release")))
-        } else if second == "update" {
-            if third.is_empty() or third == "check" {
-                PluginAsk.UpdateCheck
-            } else if third == "all" {
-                PluginAsk.Update(none)
+        },
+        "data" => {
+            if let action = data_of(t, c) {
+                return Parsed.Data(action)
+            }
+        },
+        "function" => {
+            // `function <name> [<arguments> | with <source> [<path>]]`, each data source's
+            // argument named `source`, as `DataCommands.SOURCE_PROVIDERS` names them (D567).
+            var named: Identifier? = none
+            var tag = false
+            if let i = c.arg_index("name") {
+                match c.arguments[i].value {
+                    Value.Function(n, is_tag) => {
+                        named = some(n.copy())
+                        tag = is_tag
+                    },
+                    _ => {},
+                }
+            }
+            let name = named else return Parsed.Unrun(join_words(t, c))
+            if wlen == 2 and word_eq(t, c, 1, "name") {
+                return Parsed.Function(name, tag, FunctionArgs.None)
+            }
+            if wlen == 3 and word_eq(t, c, 1, "name") and word_eq(t, c, 2, "arguments") {
+                let given = nbt_arg(c, "arguments") else return Parsed.Unrun(join_words(t, c))
+                return Parsed.Function(name, tag, FunctionArgs.Given(given))
+            }
+            if wlen >= 5 and word_eq(t, c, 2, "with") {
+                let target = data_target_arg(t.nodes[node_at(c, 3)].name, c, "source") else return Parsed.Unrun(join_words(t, c))
+                return Parsed.Function(name, tag, FunctionArgs.With(target, path_arg(c, "path")))
+            }
+        },
+        "return" => {
+            if wlen == 2 {
+                if word_eq(t, c, 1, "value") {
+                    let value = int_arg(c, "value") else return Parsed.Unrun(join_words(t, c))
+                    return Parsed.Return(some(value))
+                }
+                if word_eq(t, c, 1, "fail") {
+                    return Parsed.Return(none)
+                }
+            }
+        },
+        "teleport" => {
+            if (wlen == 2 and word_eq(t, c, 1, "destination")) or (wlen == 3 and word_eq(t, c, 1, "targets") and word_eq(t, c, 2, "destination")) {
+                let to = entities_arg(c, "destination") else panic("teleport has no destination")
+                return Parsed.Teleport(entities_arg(c, "targets"), Destination.To(to))
+            }
+            if (wlen == 2 and word_eq(t, c, 1, "location")) or (wlen == 3 and word_eq(t, c, 1, "targets") and word_eq(t, c, 2, "location")) or (wlen == 4 and word_eq(t, c, 1, "targets") and word_eq(t, c, 2, "location") and word_eq(t, c, 3, "rotation")) {
+                let at = place_arg(c, "location") else panic("teleport has no location")
+                return Parsed.Teleport(entities_arg(c, "targets"), Destination.At(at, place_arg(c, "rotation"), none))
+            }
+            if wlen == 5 and word_eq(t, c, 1, "targets") and word_eq(t, c, 2, "location") and word_eq(t, c, 3, "facing") and word_eq(t, c, 4, "facingLocation") {
+                let at = place_arg(c, "location") else panic("teleport has no location")
+                let toward = place_arg(c, "facingLocation") else panic("teleport faces no place")
+                return Parsed.Teleport(entities_arg(c, "targets"), Destination.At(at, none, some(Facing.Place(toward))))
+            }
+            if wlen >= 6 and word_eq(t, c, 1, "targets") and word_eq(t, c, 2, "location") and word_eq(t, c, 3, "facing") and word_eq(t, c, 4, "entity") and word_eq(t, c, 5, "facingEntity") {
+                let at = place_arg(c, "location") else panic("teleport has no location")
+                let toward = entities_arg(c, "facingEntity") else panic("teleport faces no entity")
+                return Parsed.Teleport(entities_arg(c, "targets"), Destination.At(at, none, some(Facing.Entity(toward, eyes_arg(c, "facingAnchor")))))
+            }
+        },
+        "setblock" => {
+            if wlen >= 3 and word_eq(t, c, 1, "pos") and word_eq(t, c, 2, "block") {
+                let at = place_arg(c, "pos") else panic("setblock has no place")
+                let block = block_arg(c, "block") else panic("setblock has no block")
+                let how = if wlen > 3 { t.nodes[node_at(c, 3)].name.copy() } else { String("replace") }
+                return Parsed.SetBlock(at, block, how)
+            }
+        },
+        "fill" => {
+            if wlen >= 4 and word_eq(t, c, 1, "from") and word_eq(t, c, 2, "to") and word_eq(t, c, 3, "block") {
+                let from = place_arg(c, "from") else panic("fill has no corner")
+                let to = place_arg(c, "to") else panic("fill has no corner")
+                let block = block_arg(c, "block") else panic("fill has no block")
+                let filter = block_test_arg(c, "filter")
+                let at = if wlen > 5 and word_eq(t, c, 5, "filter") { 6usize } else { 4usize }
+                let how = if wlen > at { t.nodes[node_at(c, at)].name.copy() } else { String("replace") }
+                return Parsed.Fill(from, to, block, how, filter)
+            }
+        },
+        "summon" => {
+            if wlen >= 2 and word_eq(t, c, 1, "entity") {
+                return Parsed.Summon(id_arg(c, "entity"), place_arg(c, "pos"), nbt_arg(c, "nbt"))
+            }
+        },
+        "kill" => {
+            if wlen == 1 or (wlen == 2 and word_eq(t, c, 1, "targets")) {
+                return Parsed.Kill(entities_arg(c, "targets"))
+            }
+        },
+        "tellraw" => {
+            if wlen == 3 and word_eq(t, c, 1, "targets") and word_eq(t, c, 2, "message") {
+                let who = entities_arg(c, "targets") else panic("tellraw has no targets")
+                return Parsed.TellRaw(who, component_arg_of(c, "message"))
+            }
+        },
+        "effect" => {
+            if wlen >= 4 and word_eq(t, c, 1, "give") and word_eq(t, c, 2, "targets") and word_eq(t, c, 3, "effect") {
+                let who = entities_arg(c, "targets") else panic("effect has no targets")
+                let seconds = if wlen > 4 and word_eq(t, c, 4, "infinite") { some(-1) } else { int_arg(c, "seconds") }
+                let hide = bool_arg(c, "hideParticles")
+                let what = if let i = c.arg_index("effect") {
+                    match c.arguments[i].value {
+                        Value.Key(k, is_tag) => (k.copy(), is_tag),
+                        Value.Id(k) => (k.copy(), false),
+                        _ => (Identifier { namespace: "minecraft", path: "speed" }, false),
+                    }
+                } else {
+                    (Identifier { namespace: "minecraft", path: "speed" }, false)
+                }
+                return Parsed.EffectGive(who, what, seconds, int_arg(c, "amplifier") ?? 0, not hide)
+            }
+            if wlen > 1 and word_eq(t, c, 1, "clear") {
+                let what = if let i = c.arg_index("effect") {
+                    match c.arguments[i].value {
+                        Value.Key(k, is_tag) => some((k.copy(), is_tag)),
+                        Value.Id(k) => some((k.copy(), false)),
+                        _ => none,
+                    }
+                } else {
+                    none
+                }
+                return Parsed.EffectClear(entities_arg(c, "targets"), what)
+            }
+        },
+        "item" => {
+            if wlen >= 6 {
+                if let made = item_of(t, c) {
+                    return Parsed.Item(made)
+                }
+            }
+        },
+        "clear" => {
+            if wlen == 1 or word_eq(t, c, 1, "targets") {
+                let test = item_test_arg(c, "item") ?? ItemTest.any()
+                return Parsed.Clear(entities_arg(c, "targets"), test, int_arg(c, "maxCount") ?? -1)
+            }
+        },
+        "give" => {
+            if wlen >= 3 and word_eq(t, c, 1, "targets") and word_eq(t, c, 2, "item") {
+                let who = entities_arg(c, "targets") else panic("give has no targets")
+                let item = stack_arg(c, "item") else panic("give has no item")
+                return Parsed.Give(who, item, int_arg(c, "count") ?? 1)
+            }
+        },
+        "gamerule" => {
+            let n1 = node_at(c, 1)
+            let name = if t.nodes[n1].name.starts_with("minecraft:") { t.nodes[n1].name[10..t.nodes[n1].name.len()] } else { t.nodes[n1].name.copy() }
+            let value = if let i = c.arg_index("value") {
+                match c.arguments[i].value {
+                    Value.Bool(b) => some(if b { 1 } else { 0 }),
+                    Value.Int(v) => some(v),
+                    _ => none,
+                }
             } else {
-                PluginAsk.Update(some(text(c.argument("id"))))
+                none
             }
-        } else if second == "remove" {
-            PluginAsk.Remove(text(c.argument("id")), words.len() > 3)
-        } else if second == "rollback" {
-            PluginAsk.Rollback(third == "confirm")
-        } else {
-            PluginAsk.List
-        }
-        return Parsed.Update(UpdateAsk.Plugin(ask))
-    }
-    if first == "update" {
-        if words.len() > 1 and words[1] == "check" {
-            return Parsed.Update(UpdateAsk.Check)
-        }
-        if words.len() > 1 and words[1] == "rollback" {
-            return Parsed.Update(UpdateAsk.Rollback)
-        }
-        // Any other word after it changes nothing.
-        if words.len() > 1 and words[1] == "channel" {
-            let to = if words.len() > 2 { words[2].copy() } else { String() }
-            return Parsed.Update(UpdateAsk.Channel(if to == "release" or to == "nightly" { to } else { String() }))
-        }
-        let raw = match c.argument("options") {
-            some(Value.Text(s)) => s.copy(),
-            _ => String(),
-        }
-        var tag = String()
-        var include_plugins = false
-        var force = false
-        for tok in raw.split(" ") {
-            let part = tok.trim()
-            if part.is_empty() {
-                continue
+            return Parsed.GameRule(name, value)
+        },
+        "gamemode" => {
+            let selected = GameType.by_name(t.nodes[node_at(c, 1)].name) ?? mode(c.argument("gamemode"))
+            return Parsed.GameMode(selected, entities(c.argument("target")))
+        },
+        "gmc" => return Parsed.GameMode(GameType.Creative, entities(c.argument("target"))),
+        "gms" => return Parsed.GameMode(GameType.Survival, entities(c.argument("target"))),
+        "gma" => return Parsed.GameMode(GameType.Adventure, entities(c.argument("target"))),
+        "gmsp" => return Parsed.GameMode(GameType.Spectator, entities(c.argument("target"))),
+        "save-all" => return Parsed.Save(if wlen > 1 { SAVE_FLUSH } else { SAVE_ALL }),
+        "save-off" => return Parsed.Save(SAVE_OFF),
+        "save-on" => return Parsed.Save(SAVE_ON),
+        "loot" => {
+            if wlen > 4 {
+                // The target's words, then the source's.
+                let w1_node = node_at(c, 1)
+                let target = if t.nodes[w1_node].name == "give" {
+                    let given = entities(c.argument("players")) else return Parsed.Unrun(join_words(t, c))
+                    LootTarget.Give(given)
+                } else if t.nodes[w1_node].name == "spawn" {
+                    let at = place(c.argument("targetPos")) else return Parsed.Unrun(join_words(t, c))
+                    LootTarget.Spawn(at)
+                } else if t.nodes[w1_node].name == "insert" {
+                    let at = place(c.argument("targetPos")) else return Parsed.Unrun(join_words(t, c))
+                    LootTarget.Insert(at)
+                } else if t.nodes[w1_node].name == "replace" and word_eq(t, c, 2, "entity") {
+                    let who = entities(c.argument("entities")) else return Parsed.Unrun(join_words(t, c))
+                    let slot = int_of(c.argument("slot")) else return Parsed.Unrun(join_words(t, c))
+                    LootTarget.Entity(who, slot, int_of(c.argument("count")))
+                } else if t.nodes[w1_node].name == "replace" {
+                    let at = place(c.argument("targetPos")) else return Parsed.Unrun(join_words(t, c))
+                    let slot = int_of(c.argument("slot")) else return Parsed.Unrun(join_words(t, c))
+                    LootTarget.Block(at, slot, int_of(c.argument("count")))
+                } else {
+                    return Parsed.Unrun(join_words(t, c))
+                }
+                // Where the source's words start: after `replace`'s slot and its count, if any.
+                let k: usize = if t.nodes[w1_node].name == "replace" { if word_eq(t, c, 5, "count") { 6 } else { 5 } } else { 3 }
+                if wlen <= k + 1 {
+                    return Parsed.Unrun(join_words(t, c))
+                }
+                let kind_node = node_at(c, k)
+                if t.nodes[kind_node].name == "kill" {
+                    let victim = entities(c.argument("target")) else return Parsed.Unrun(join_words(t, c))
+                    return Parsed.Loot(target, LootSource.Kill(victim))
+                }
+                let tool = match c.argument("tool") {
+                    some(Value.Stack(item)) => LootTool.Given(item),
+                    _ => if wlen > k + 2 and (word_eq(t, c, wlen - 1, "mainhand") or word_eq(t, c, wlen - 1, "offhand")) { LootTool.Hand(word_eq(t, c, wlen - 1, "offhand")) } else { LootTool.Bare },
+                }
+                if t.nodes[kind_node].name == "mine" {
+                    let at = place(c.argument("pos")) else return Parsed.Unrun(join_words(t, c))
+                    return Parsed.Loot(target, LootSource.Mine(at, tool))
+                }
+                let table = match c.argument("loot_table") {
+                    some(Value.Loot(given)) => given.copy(),
+                    _ => return Parsed.Unrun(join_words(t, c)),
+                }
+                if t.nodes[kind_node].name == "fish" {
+                    let at = place(c.argument("pos")) else return Parsed.Unrun(join_words(t, c))
+                    return Parsed.Loot(target, LootSource.Fish(table, at, tool))
+                }
+                return Parsed.Loot(target, LootSource.Table(table))
             }
-            if part == "--plugins" {
-                include_plugins = true
-            } else if part == "--force" {
-                force = true
-            } else if part == "check" and tag.is_empty() and not include_plugins and not force {
+        },
+        "transfer" => return Parsed.Transfer(text(c.argument("hostname")), int_of(c.argument("port")) ?? 25565, entities(c.argument("players"))),
+        "particle" => {
+            let (name, options) = match c.argument("name") {
+                some(Value.Particle(n, o)) => (n.copy(), o.copy()),
+                _ => return Parsed.Unrun(join_words(t, c)),
+            }
+            let force = has_word(t, c, "force")
+            return Parsed.Particle(ParticleGiven { name: name, options: options, at: place(c.argument("pos")), delta: place(c.argument("delta")), speed: float_of(c.argument("speed")) ?? 0.0f32, count: int_of(c.argument("count")) ?? 0, force: force, viewers: entities(c.argument("viewers")) })
+        },
+        "dialog" => {
+            if wlen > 2 {
+                let targets = entities(c.argument("targets")) else return Parsed.Unrun(join_words(t, c))
+                if word_eq(t, c, 1, "clear") {
+                    return Parsed.Dialog(DialogAction.Clear(targets))
+                }
+                return match c.argument("dialog") {
+                    some(Value.Loot(given)) => Parsed.Dialog(DialogAction.Show(targets, given.copy())),
+                    _ => Parsed.Unrun(join_words(t, c)),
+                }
+            }
+        },
+        "stopwatch" => {
+            if wlen > 2 {
+                let named = id(c.argument("id"))
+                return Parsed.Stopwatch(if word_eq(t, c, 1, "create") { StopwatchAction.Create(named) } else if word_eq(t, c, 1, "query") { StopwatchAction.Query(named, double_of(c.argument("scale")) ?? 1.0) } else if word_eq(t, c, 1, "restart") { StopwatchAction.Restart(named) } else { StopwatchAction.Remove(named) })
+            }
+        },
+        "kick" => {
+            let targets = entities(c.argument("targets")) else return Parsed.Unrun(join_words(t, c))
+            let reason: Message? = if wlen > 2 { some(message_of(c.argument("reason"))) } else { none }
+            return Parsed.Kick(targets, reason)
+        },
+        "spectate" => return Parsed.Spectate(entities(c.argument("target")), entities(c.argument("player"))),
+        "op" => {
+            let targets = holder_of(c.argument("targets")) else return Parsed.Unrun(join_words(t, c))
+            return Parsed.Op(targets)
+        },
+        "deop" => {
+            let targets = holder_of(c.argument("targets")) else return Parsed.Unrun(join_words(t, c))
+            return Parsed.Deop(targets)
+        },
+        "pardon" => {
+            let targets = holder_of(c.argument("targets")) else return Parsed.Unrun(join_words(t, c))
+            return Parsed.Pardon(targets)
+        },
+        "ban" => {
+            let targets = holder_of(c.argument("targets")) else return Parsed.Unrun(join_words(t, c))
+            let reason: Message? = if wlen > 2 { some(message_of(c.argument("reason"))) } else { none }
+            return Parsed.Ban(targets, reason)
+        },
+        "ban-ip" => {
+            let reason: Message? = if wlen > 2 { some(message_of(c.argument("reason"))) } else { none }
+            return Parsed.BanIp(text(c.argument("target")), reason)
+        },
+        "pardon-ip" => return Parsed.PardonIp(text(c.argument("target"))),
+        "banlist" => return Parsed.BanList(if wlen < 2 { 0 } else if word_eq(t, c, 1, "ips") { 1 } else { 2 }),
+        "whitelist" => {
+            if wlen > 1 {
+                let s_node = node_at(c, 1)
+                if t.nodes[s_node].name == "add" or t.nodes[s_node].name == "remove" {
+                    let targets = holder_of(c.argument("targets")) else return Parsed.Unrun(join_words(t, c))
+                    return Parsed.Whitelist(if t.nodes[s_node].name == "add" { WhitelistAction.Add(targets) } else { WhitelistAction.Remove(targets) })
+                }
+                return Parsed.Whitelist(if t.nodes[s_node].name == "on" { WhitelistAction.On } else if t.nodes[s_node].name == "off" { WhitelistAction.Off } else if t.nodes[s_node].name == "list" { WhitelistAction.List } else { WhitelistAction.Reload })
+            }
+        },
+        "version" => return Parsed.Version,
+        "stop" => return Parsed.Stop,
+        "restart" => {
+            if wlen > 1 and word_eq(t, c, 1, "transfer") {
+                return Parsed.Restart(RestartAsk.Transfer)
+            }
+            if wlen > 1 and word_eq(t, c, 1, "into") {
+                return Parsed.Restart(RestartAsk.Into(text(c.argument("path"))))
+            }
+            return Parsed.Restart(RestartAsk.Here)
+        },
+        "agents" => {
+            if wlen > 1 and word_eq(t, c, 1, "add") {
+                let level = if wlen > 3 { AgentLevel.of(t.nodes[node_at(c, 3)].name) ?? AgentLevel.Look } else { AgentLevel.Look }
+                return Parsed.Agents(AgentsAsk.Add(text(c.argument("name")), level))
+            }
+            return Parsed.Agents(if wlen > 1 and word_eq(t, c, 1, "remove") { AgentsAsk.Remove(text(c.argument("name"))) } else { AgentsAsk.List })
+        },
+        "moment" => {
+            if wlen <= 1 or word_eq(t, c, 1, "list") { return Parsed.Moment(MomentAsk.List) }
+            let name = text(c.argument("name"))
+            return Parsed.Moment(match t.nodes[node_at(c, 1)].name {
+                "save" => MomentAsk.Save(name),
+                "back" => MomentAsk.Back(name, wlen > 3),
+                _ => MomentAsk.Delete(name),
+            })
+        },
+        "quarantine" => {
+            if wlen > 1 {
+                if word_eq(t, c, 1, "release") {
+                    return Parsed.QuarantineRelease(u32.wrap(int_of(c.argument("id")) ?? 0))
+                }
+                return Parsed.QuarantineList
+            }
+        },
+        "plugin" => {
+            if wlen > 1 and word_eq(t, c, 1, "reload") {
+                if word_eq(t, c, 2, "all") {
+                    return Parsed.PluginReload(none, false)
+                }
+                let cascade = word_eq(t, c, 3, "--cascade")
+                return Parsed.PluginReload(some(text(c.argument("id"))), cascade)
+            }
+            let ask = if wlen <= 1 {
+                PluginAsk.List
+            } else {
+                match t.nodes[node_at(c, 1)].name {
+                    "browse" => PluginAsk.Browse(int_of(c.argument("page")) ?? 1),
+                    "search" => search_of(text(c.argument("query"))),
+                    "info" => PluginAsk.Info(text(c.argument("id"))),
+                    "install" => PluginAsk.Install(text(c.argument("release"))),
+                    "update" => {
+                        if wlen <= 2 or t.nodes[node_at(c, 2)].name.is_empty() or word_eq(t, c, 2, "check") {
+                            PluginAsk.UpdateCheck
+                        } else if word_eq(t, c, 2, "all") {
+                            PluginAsk.Update(none)
+                        } else {
+                            PluginAsk.Update(some(text(c.argument("id"))))
+                        }
+                    },
+                    "remove" => PluginAsk.Remove(text(c.argument("id")), wlen > 3),
+                    "rollback" => PluginAsk.Rollback(word_eq(t, c, 2, "confirm")),
+                    _ => PluginAsk.List,
+                }
+            }
+            return Parsed.Update(UpdateAsk.Plugin(ask))
+        },
+        "update" => {
+            if word_eq(t, c, 1, "check") {
                 return Parsed.Update(UpdateAsk.Check)
-            } else if part == "rollback" and tag.is_empty() and not include_plugins and not force {
+            }
+            if word_eq(t, c, 1, "rollback") {
                 return Parsed.Update(UpdateAsk.Rollback)
-            } else if not part.starts_with("-") and tag.is_empty() {
-                tag = part.copy()
             }
-        }
-        return Parsed.Update(UpdateAsk.Apply(tag, include_plugins, force))
-    }
-    if first == "upgrade" {
-        if words.len() > 1 and words[1] == "check" {
-            return Parsed.Upgrade(UpgradeAsk.Check)
-        }
-        let raw = match c.argument("options") {
-            some(Value.Text(s)) => s.copy(),
-            _ => String(),
-        }
-        var target_version = String()
-        var backup = true
-        var include_plugins = true
-        var force = false
-        for tok in raw.split(" ") {
-            let part = tok.trim()
-            if part.is_empty() {
-                continue
+            // Any other word after it changes nothing.
+            if word_eq(t, c, 1, "channel") {
+                let to = if wlen > 2 and (word_eq(t, c, 2, "release") or word_eq(t, c, 2, "nightly")) { t.nodes[node_at(c, 2)].name.copy() } else { String() }
+                return Parsed.Update(UpdateAsk.Channel(to))
             }
-            if part == "--no-backup" {
-                backup = false
-            } else if part == "--no-plugins" {
-                include_plugins = false
-            } else if part == "--force" {
-                force = true
-            } else if part == "check" and target_version.is_empty() and backup and include_plugins and not force {
+            let raw = match c.argument("options") {
+                some(Value.Text(s)) => s.copy(),
+                _ => String(),
+            }
+            var tag = String()
+            var include_plugins = false
+            var force = false
+            for tok in raw.split(" ") {
+                let part = tok.trim()
+                if part.is_empty() {
+                    continue
+                }
+                if part == "--plugins" {
+                    include_plugins = true
+                } else if part == "--force" {
+                    force = true
+                } else if part == "check" and tag.is_empty() and not include_plugins and not force {
+                    return Parsed.Update(UpdateAsk.Check)
+                } else if part == "rollback" and tag.is_empty() and not include_plugins and not force {
+                    return Parsed.Update(UpdateAsk.Rollback)
+                } else if not part.starts_with("-") and tag.is_empty() {
+                    tag = part.copy()
+                }
+            }
+            return Parsed.Update(UpdateAsk.Apply(tag, include_plugins, force))
+        },
+        "upgrade" => {
+            if word_eq(t, c, 1, "check") {
                 return Parsed.Upgrade(UpgradeAsk.Check)
-            } else if not part.starts_with("-") and target_version.is_empty() {
-                target_version = part.copy()
             }
-        }
-        return Parsed.Upgrade(UpgradeAsk.Apply(target_version, backup, include_plugins, force))
-    }
-    if first == "seed" {
-        return Parsed.Seed
-    }
-    if first == "posteffect" and words.len() > 2 {
-        let targets = entities(c.argument(if words[1] == "list" { "target" } else { "targets" })) else return Parsed.Unrun(path)
-        return Parsed.PostEffect(if words[1] == "add" { PostEffectAction.Add(targets, id(c.argument("posteffect"))) } else if words[1] == "remove" { PostEffectAction.Remove(targets, id(c.argument("posteffect"))) } else if words[1] == "clear" { PostEffectAction.Clear(targets) } else { PostEffectAction.List(targets) })
-    }
-    if first == "setidletimeout" {
-        return Parsed.IdleTimeout(int_of(c.argument("minutes")) ?? 0)
-    }
-    if first == "test" and words.len() > 1 {
-        let sub = words[1].copy()
-        if sub == "create" {
-            let made = match c.argument("id") {
-                some(Value.Id(i)) => i.copy(),
-                _ => return Parsed.Unrun(path),
+            let raw = match c.argument("options") {
+                some(Value.Text(s)) => s.copy(),
+                _ => String(),
             }
-            // `createNewStructure`: 5 each way, or the width each way, or all three.
-            let width = int_of(c.argument("width")) ?? 5
-            return Parsed.Test(TestAction.Create(made, width, int_of(c.argument("height")) ?? width, int_of(c.argument("depth")) ?? width))
-        }
-        if sub == "pos" {
-            let name = match c.argument("var") {
-                some(Value.Text(named)) => named.copy(),
-                _ => String("pos"),
+            var target_version = String()
+            var backup = true
+            var include_plugins = true
+            var force = false
+            for tok in raw.split(" ") {
+                let part = tok.trim()
+                if part.is_empty() {
+                    continue
+                }
+                if part == "--no-backup" {
+                    backup = false
+                } else if part == "--no-plugins" {
+                    include_plugins = false
+                } else if part == "--force" {
+                    force = true
+                } else if part == "check" and target_version.is_empty() and backup and include_plugins and not force {
+                    return Parsed.Upgrade(UpgradeAsk.Check)
+                } else if not part.starts_with("-") and target_version.is_empty() {
+                    target_version = part.copy()
+                }
             }
-            return Parsed.Test(TestAction.Pos(name))
-        }
-        if sub == "locate" {
-            return match c.argument("tests") {
-                some(Value.Ids(ids)) => Parsed.Test(TestAction.Locate(ids.copy())),
-                _ => Parsed.Unrun(path),
+            return Parsed.Upgrade(UpgradeAsk.Apply(target_version, backup, include_plugins, force))
+        },
+        "seed" => return Parsed.Seed,
+        "posteffect" => {
+            if wlen > 2 {
+                let is_list = word_eq(t, c, 1, "list")
+                let targets = entities(c.argument(if is_list { "target" } else { "targets" })) else return Parsed.Unrun(join_words(t, c))
+                return Parsed.PostEffect(if word_eq(t, c, 1, "add") { PostEffectAction.Add(targets, id(c.argument("posteffect"))) } else if word_eq(t, c, 1, "remove") { PostEffectAction.Remove(targets, id(c.argument("posteffect"))) } else if word_eq(t, c, 1, "clear") { PostEffectAction.Clear(targets) } else { PostEffectAction.List(targets) })
             }
-        }
-        if sub == "clearall" {
-            // 250 without a radius, else the one given kept from 0 to 1024.
-            var radius = 250
-            if let r = int_of(c.argument("radius")) {
-                radius = if r < 0 { 0 } else if r > 1024 { 1024 } else { r }
+        },
+        "setidletimeout" => return Parsed.IdleTimeout(int_of(c.argument("minutes")) ?? 0),
+        "test" => {
+            if wlen > 1 {
+                let sub_node = node_at(c, 1)
+                if t.nodes[sub_node].name == "create" {
+                    let made = match c.argument("id") {
+                        some(Value.Id(i)) => i.copy(),
+                        _ => return Parsed.Unrun(join_words(t, c)),
+                    }
+                    // `createNewStructure`: 5 each way, or the width each way, or all three.
+                    let width = int_of(c.argument("width")) ?? 5
+                    return Parsed.Test(TestAction.Create(made, width, int_of(c.argument("height")) ?? width, int_of(c.argument("depth")) ?? width))
+                }
+                if t.nodes[sub_node].name == "pos" {
+                    let name = match c.argument("var") {
+                        some(Value.Text(named)) => named.copy(),
+                        _ => String("pos"),
+                    }
+                    return Parsed.Test(TestAction.Pos(name))
+                }
+                if t.nodes[sub_node].name == "locate" {
+                    return match c.argument("tests") {
+                        some(Value.Ids(ids)) => Parsed.Test(TestAction.Locate(ids.copy())),
+                        _ => Parsed.Unrun(join_words(t, c)),
+                    }
+                }
+                if t.nodes[sub_node].name == "clearall" {
+                    // 250 without a radius, else the one given kept from 0 to 1024.
+                    var radius = 250
+                    if let r = int_of(c.argument("radius")) {
+                        radius = if r < 0 { 0 } else if r > 1024 { 1024 } else { r }
+                    }
+                    return Parsed.Test(TestAction.Clear(TestNear.Radius(radius)))
+                }
+                if t.nodes[sub_node].name == "clearthese" {
+                    return Parsed.Test(TestAction.Clear(TestNear.Nearby))
+                }
+                if t.nodes[sub_node].name == "clearthat" {
+                    return Parsed.Test(TestAction.Clear(TestNear.LookedAt))
+                }
+                if t.nodes[sub_node].name == "resetclosest" {
+                    return Parsed.Test(TestAction.Reset(TestNear.Nearest))
+                }
+                if t.nodes[sub_node].name == "resetthese" {
+                    return Parsed.Test(TestAction.Reset(TestNear.Nearby))
+                }
+                if t.nodes[sub_node].name == "resetthat" {
+                    return Parsed.Test(TestAction.Reset(TestNear.LookedAt))
+                }
+                if t.nodes[sub_node].name == "stop" {
+                    return Parsed.Test(TestAction.Stop)
+                }
+                if t.nodes[sub_node].name == "verify" {
+                    return match c.argument("tests") {
+                        some(Value.Ids(ids)) => Parsed.Test(TestAction.Verify(ids.copy())),
+                        _ => Parsed.Unrun(join_words(t, c)),
+                    }
+                }
+                // `runWithRetryOptions`: once and stopping at a failure, `noRetries`, else the times given
+                // and, where it's given, whether it stops at a failure, then the quarter turns and how
+                // many a row has, 0 and 8 where they aren't given.
+                var pick: TestPick? = none
+                if t.nodes[sub_node].name == "run" or t.nodes[sub_node].name == "runmultiple" {
+                    if let Value.Ids(ids) = c.argument("tests") ?? Value.Bool(false) {
+                        pick = some(TestPick.Ids(ids.copy(), if t.nodes[sub_node].name == "runmultiple" { int_of(c.argument("amount")) ?? 1 } else { 1 }))
+                    }
+                } else if t.nodes[sub_node].name == "runthese" {
+                    pick = some(TestPick.Near(TestNear.Nearby))
+                } else if t.nodes[sub_node].name == "runclosest" {
+                    pick = some(TestPick.Near(TestNear.Nearest))
+                } else if t.nodes[sub_node].name == "runthat" {
+                    pick = some(TestPick.Near(TestNear.LookedAt))
+                } else if t.nodes[sub_node].name == "runfailed" {
+                    let only = match c.argument("onlyRequiredTests") {
+                        some(Value.Bool(b)) => b,
+                        _ => false,
+                    }
+                    pick = some(TestPick.Failed(only))
+                }
+                if let chosen = pick {
+                    var tries = 1
+                    var halts = true
+                    if let n = int_of(c.argument("numberOfTimes")) {
+                        tries = n
+                        halts = false
+                        if let Value.Bool(b) = c.argument("untilFailed") ?? Value.Int(0) {
+                            halts = b
+                        }
+                    }
+                    let turns = int_of(c.argument("rotationSteps")) ?? 0
+                    let per_row = int_of(c.argument("testsPerRow")) ?? 8
+                    return Parsed.Test(TestAction.Run(chosen, tries, halts, turns, per_row))
+                }
             }
-            return Parsed.Test(TestAction.Clear(TestNear.Radius(radius)))
-        }
-        if sub == "clearthese" {
-            return Parsed.Test(TestAction.Clear(TestNear.Nearby))
-        }
-        if sub == "clearthat" {
-            return Parsed.Test(TestAction.Clear(TestNear.LookedAt))
-        }
-        if sub == "resetclosest" {
-            return Parsed.Test(TestAction.Reset(TestNear.Nearest))
-        }
-        if sub == "resetthese" {
-            return Parsed.Test(TestAction.Reset(TestNear.Nearby))
-        }
-        if sub == "resetthat" {
-            return Parsed.Test(TestAction.Reset(TestNear.LookedAt))
-        }
-        if sub == "stop" {
-            return Parsed.Test(TestAction.Stop)
-        }
-        if sub == "verify" {
-            return match c.argument("tests") {
-                some(Value.Ids(ids)) => Parsed.Test(TestAction.Verify(ids.copy())),
-                _ => Parsed.Unrun(path),
+        },
+        "compute" => {
+            if wlen > 3 {
+                let provider = match c.argument("provider") {
+                    some(Value.Loot(given)) => given.copy(),
+                    _ => return Parsed.Unrun(join_words(t, c)),
+                }
+                var from = ComputeFrom.Default
+                if word_eq(t, c, 1, "block") {
+                    let at = place(c.argument("computePos")) else return Parsed.Unrun(join_words(t, c))
+                    from = ComputeFrom.Block(at)
+                } else if word_eq(t, c, 1, "entity") {
+                    let who = entities(c.argument("computeTarget")) else return Parsed.Unrun(join_words(t, c))
+                    from = ComputeFrom.Entity(who)
+                }
+                let float = has_word_mid(t, c, "float")
+                return Parsed.Compute(from, float, provider, if float { float_of(c.argument("scale")) ?? 1.0f32 } else { 1.0f32 })
             }
-        }
-        // `runWithRetryOptions`: once and stopping at a failure, `noRetries`, else the times given
-        // and, where it's given, whether it stops at a failure, then the quarter turns and how
-        // many a row has, 0 and 8 where they aren't given.
-        var pick: TestPick? = none
-        if sub == "run" or sub == "runmultiple" {
-            if let Value.Ids(ids) = c.argument("tests") ?? Value.Bool(false) {
-                pick = some(TestPick.Ids(ids.copy(), if sub == "runmultiple" { int_of(c.argument("amount")) ?? 1 } else { 1 }))
+        },
+        "debug" => {
+            if wlen > 1 {
+                if word_eq(t, c, 1, "start") {
+                    return Parsed.Debug(DebugAction.Start)
+                }
+                if word_eq(t, c, 1, "stop") {
+                    return Parsed.Debug(DebugAction.Stop)
+                }
+                return match c.argument("name") {
+                    some(Value.Function(n, is_tag)) => Parsed.Debug(DebugAction.Function(n.copy(), is_tag)),
+                    _ => Parsed.Unrun(join_words(t, c)),
+                }
             }
-        } else if sub == "runthese" {
-            pick = some(TestPick.Near(TestNear.Nearby))
-        } else if sub == "runclosest" {
-            pick = some(TestPick.Near(TestNear.Nearest))
-        } else if sub == "runthat" {
-            pick = some(TestPick.Near(TestNear.LookedAt))
-        } else if sub == "runfailed" {
-            let only = match c.argument("onlyRequiredTests") {
+        },
+        "perf" => {
+            if wlen > 1 {
+                return Parsed.Perf(word_eq(t, c, 1, "start"))
+            }
+        },
+        "jfr" => {
+            if wlen > 1 {
+                return Parsed.Jfr(word_eq(t, c, 1, "start"))
+            }
+        },
+        "fetchprofile" => {
+            if wlen > 2 {
+                if word_eq(t, c, 1, "name") {
+                    return match c.argument("name") {
+                        some(Value.Text(n)) => Parsed.FetchProfile(ProfileAsk.Name(n.copy())),
+                        _ => Parsed.Unrun(join_words(t, c)),
+                    }
+                }
+                if word_eq(t, c, 1, "id") {
+                    return match c.argument("id") {
+                        some(Value.Id128(u)) => Parsed.FetchProfile(ProfileAsk.Id(u)),
+                        _ => Parsed.Unrun(join_words(t, c)),
+                    }
+                }
+                let who = entities(c.argument("entity")) else return Parsed.Unrun(join_words(t, c))
+                return Parsed.FetchProfile(ProfileAsk.Entity(who))
+            }
+        },
+        "tick" => {
+            if wlen > 1 {
+                let s_node = node_at(c, 1)
+                if t.nodes[s_node].name == "query" {
+                    return Parsed.Tick(TickAction.Query)
+                }
+                if t.nodes[s_node].name == "rate" {
+                    return Parsed.Tick(TickAction.Rate(float_of(c.argument("rate")) ?? 20.0f32))
+                }
+                if t.nodes[s_node].name == "step" {
+                    if word_eq(t, c, 2, "stop") {
+                        return Parsed.Tick(TickAction.StepStop)
+                    }
+                    return Parsed.Tick(TickAction.Step(int_of(c.argument("time")) ?? 1))
+                }
+                if t.nodes[s_node].name == "sprint" {
+                    if word_eq(t, c, 2, "stop") {
+                        return Parsed.Tick(TickAction.SprintStop)
+                    }
+                    return Parsed.Tick(TickAction.Sprint(int_of(c.argument("time")) ?? 1))
+                }
+                return Parsed.Tick(TickAction.Freeze(t.nodes[s_node].name == "freeze"))
+            }
+        },
+        "difficulty" => return Parsed.Difficulty(if wlen > 1 { Difficulty.by_name(t.nodes[node_at(c, 1)].name) } else { none }),
+        "defaultgamemode" => return Parsed.DefaultMode(mode(c.argument("gamemode"))),
+        "setworldspawn" => return Parsed.WorldSpawn(place(c.argument("pos")), place(c.argument("rotation"))),
+        "playsound" => {
+            let from = if wlen > 2 { sound_source(t.nodes[node_at(c, 2)].name) } else { 0 }
+            return Parsed.PlaySound(id(c.argument("sound")), from, entities(c.argument("targets")), place(c.argument("pos")), float_of(c.argument("volume")) ?? 1.0f32, float_of(c.argument("pitch")) ?? 1.0f32, float_of(c.argument("minVolume")) ?? 0.0f32)
+        },
+        "attribute" => {
+            let target = entities(c.argument("target")) else panic("attribute has its target")
+            let named = id(c.argument("attribute"))
+            let scale = double_of(c.argument("scale")) ?? 1.0
+            if word_eq(t, c, 3, "get") {
+                return Parsed.Attribute(target, named, AttributeAction.Get(scale))
+            }
+            if word_eq(t, c, 3, "base") {
+                if word_eq(t, c, 4, "get") {
+                    return Parsed.Attribute(target, named, AttributeAction.BaseGet(scale))
+                }
+                if word_eq(t, c, 4, "set") {
+                    return Parsed.Attribute(target, named, AttributeAction.BaseSet(double_of(c.argument("value")) ?? 0.0))
+                }
+                return Parsed.Attribute(target, named, AttributeAction.BaseReset)
+            }
+            let modifier = id(c.argument("id"))
+            if word_eq(t, c, 4, "add") {
+                let operation = if word_eq(t, c, 7, "add_value") { 0 } else if word_eq(t, c, 7, "add_multiplied_base") { 1 } else { 2 }
+                return Parsed.Attribute(target, named, AttributeAction.Add(modifier, double_of(c.argument("value")) ?? 0.0, operation))
+            }
+            if word_eq(t, c, 4, "remove") {
+                return Parsed.Attribute(target, named, AttributeAction.Remove(modifier))
+            }
+            return Parsed.Attribute(target, named, AttributeAction.ModifierGet(modifier, scale))
+        },
+        "spreadplayers" => {
+            let center = place(c.argument("center")) else panic("spreadplayers has its centre")
+            let targets = entities(c.argument("targets")) else panic("spreadplayers has its targets")
+            let teams = match c.argument("respectTeams") {
                 some(Value.Bool(b)) => b,
                 _ => false,
             }
-            pick = some(TestPick.Failed(only))
-        }
-        if let chosen = pick {
-            var tries = 1
-            var halts = true
-            if let n = int_of(c.argument("numberOfTimes")) {
-                tries = n
-                halts = false
-                if let Value.Bool(b) = c.argument("untilFailed") ?? Value.Int(0) {
-                    halts = b
+            return Parsed.SpreadPlayers(center, float_of(c.argument("spreadDistance")) ?? 0.0f32, float_of(c.argument("maxRange")) ?? 1.0f32, int_of(c.argument("maxHeight")), teams, targets)
+        },
+        "clone" => {
+            let begin = place(c.argument("begin")) else panic("clone has its corners")
+            let end = place(c.argument("end")) else panic("clone has its corners")
+            let destination = place(c.argument("destination")) else panic("clone has its destination")
+            let from_dim = id_given(c.argument("sourceDimension"))
+            let to_dim = id_given(c.argument("targetDimension"))
+            var strict = false
+            var taking = CloneFilter.Replace
+            var how = CLONE_NORMAL
+            for i in 0..wlen {
+                match t.nodes[node_at(c, i)].name {
+                    "strict" => { strict = true },
+                    "masked" => { taking = CloneFilter.Masked },
+                    "force" => { how = CLONE_FORCE },
+                    "move" => { how = CLONE_MOVE },
+                    _ => {},
                 }
             }
-            let turns = int_of(c.argument("rotationSteps")) ?? 0
-            let per_row = int_of(c.argument("testsPerRow")) ?? 8
-            return Parsed.Test(TestAction.Run(chosen, tries, halts, turns, per_row))
-        }
-    }
-    if first == "compute" and words.len() > 3 {
-        let provider = match c.argument("provider") {
-            some(Value.Loot(given)) => given.copy(),
-            _ => return Parsed.Unrun(path),
-        }
-        var from = ComputeFrom.Default
-        if words[1] == "block" {
-            let at = place(c.argument("computePos")) else return Parsed.Unrun(path)
-            from = ComputeFrom.Block(at)
-        } else if words[1] == "entity" {
-            let who = entities(c.argument("computeTarget")) else return Parsed.Unrun(path)
-            from = ComputeFrom.Entity(who)
-        }
-        let float = path.contains(" float ")
-        return Parsed.Compute(from, float, provider, if float { float_of(c.argument("scale")) ?? 1.0f32 } else { 1.0f32 })
-    }
-    if first == "debug" and words.len() > 1 {
-        if words[1] == "start" {
-            return Parsed.Debug(DebugAction.Start)
-        }
-        if words[1] == "stop" {
-            return Parsed.Debug(DebugAction.Stop)
-        }
-        return match c.argument("name") {
-            some(Value.Function(n, is_tag)) => Parsed.Debug(DebugAction.Function(n.copy(), is_tag)),
-            _ => Parsed.Unrun(path),
-        }
-    }
-    if first == "perf" and words.len() > 1 {
-        return Parsed.Perf(words[1] == "start")
-    }
-    if first == "jfr" and words.len() > 1 {
-        return Parsed.Jfr(words[1] == "start")
-    }
-    if first == "fetchprofile" and words.len() > 2 {
-        if words[1] == "name" {
-            return match c.argument("name") {
-                some(Value.Text(n)) => Parsed.FetchProfile(ProfileAsk.Name(n.copy())),
-                _ => Parsed.Unrun(path),
+            if let Value.BlockTest(b) = c.argument("filter") ?? Value.Text(String()) {
+                taking = CloneFilter.Filtered(b.copy())
             }
-        }
-        if words[1] == "id" {
-            return match c.argument("id") {
-                some(Value.Id128(u)) => Parsed.FetchProfile(ProfileAsk.Id(u)),
-                _ => Parsed.Unrun(path),
+            return Parsed.Clone(from_dim, begin, end, to_dim, destination, strict, taking, how)
+        },
+        "fillbiome" => {
+            let from = place(c.argument("from")) else panic("fillbiome has its corners")
+            let to = place(c.argument("to")) else panic("fillbiome has its corners")
+            let filter = match c.argument("filter") {
+                some(Value.Key(key, tag)) => some((key.copy(), tag)),
+                _ => none,
             }
-        }
-        let who = entities(c.argument("entity")) else return Parsed.Unrun(path)
-        return Parsed.FetchProfile(ProfileAsk.Entity(who))
-    }
-    if first == "tick" and words.len() > 1 {
-        let second = words[1].copy()
-        if second == "query" {
-            return Parsed.Tick(TickAction.Query)
-        }
-        if second == "rate" {
-            return Parsed.Tick(TickAction.Rate(float_of(c.argument("rate")) ?? 20.0f32))
-        }
-        if second == "step" {
-            if words.len() > 2 and words[2] == "stop" {
-                return Parsed.Tick(TickAction.StepStop)
+            return Parsed.FillBiome(from, to, id(c.argument("biome")), filter)
+        },
+        "advancement" => {
+            let targets = entities(c.argument("targets")) else panic("advancement has its targets")
+            let taken = match t.nodes[node_at(c, 3)].name {
+                "from" => ADVANCEMENT_FROM,
+                "until" => ADVANCEMENT_UNTIL,
+                "through" => ADVANCEMENT_THROUGH,
+                "everything" => ADVANCEMENT_EVERYTHING,
+                _ => ADVANCEMENT_ONLY,
             }
-            return Parsed.Tick(TickAction.Step(int_of(c.argument("time")) ?? 1))
-        }
-        if second == "sprint" {
-            if words.len() > 2 and words[2] == "stop" {
-                return Parsed.Tick(TickAction.SprintStop)
+            let criterion = match c.argument("criterion") {
+                some(Value.Text(named)) => some(named.copy()),
+                _ => none,
             }
-            return Parsed.Tick(TickAction.Sprint(int_of(c.argument("time")) ?? 1))
-        }
-        return Parsed.Tick(TickAction.Freeze(second == "freeze"))
-    }
-    if first == "difficulty" {
-        return Parsed.Difficulty(if words.len() > 1 { Difficulty.by_name(words[1].copy()) } else { none })
-    }
-    if first == "defaultgamemode" {
-        return Parsed.DefaultMode(mode(c.argument("gamemode")))
-    }
-    if first == "setworldspawn" {
-        return Parsed.WorldSpawn(place(c.argument("pos")), place(c.argument("rotation")))
-    }
-    if first == "playsound" {
-        let from = if words.len() > 2 { sound_source(words[2]) } else { 0 }
-        return Parsed.PlaySound(id(c.argument("sound")), from, entities(c.argument("targets")), place(c.argument("pos")), float_of(c.argument("volume")) ?? 1.0f32, float_of(c.argument("pitch")) ?? 1.0f32, float_of(c.argument("minVolume")) ?? 0.0f32)
-    }
-    if first == "attribute" {
-        let target = entities(c.argument("target")) else panic("attribute has its target")
-        let named = id(c.argument("attribute"))
-        let scale = double_of(c.argument("scale")) ?? 1.0
-        if words[3] == "get" {
-            return Parsed.Attribute(target, named, AttributeAction.Get(scale))
-        }
-        if words[3] == "base" {
-            if words[4] == "get" {
-                return Parsed.Attribute(target, named, AttributeAction.BaseGet(scale))
+            return Parsed.Advancement(word_eq(t, c, 1, "grant"), targets, taken, id_given(c.argument("advancement")), criterion)
+        },
+        "recipe" => {
+            let targets = entities(c.argument("targets")) else panic("recipe has its targets")
+            return Parsed.Recipe(word_eq(t, c, 1, "give"), targets, id_given(c.argument("recipe")))
+        },
+        "enchant" => {
+            let targets = entities(c.argument("targets")) else panic("enchant has its targets")
+            return Parsed.Enchant(targets, id(c.argument("enchantment")), int_of(c.argument("level")) ?? 1)
+        },
+        "rotate" => {
+            let target = entities(c.argument("target")) else panic("rotate has its target")
+            if wlen == 3 and word_eq(t, c, 1, "target") and word_eq(t, c, 2, "rotation") {
+                return Parsed.Rotate(target, place(c.argument("rotation")), none)
             }
-            if words[4] == "set" {
-                return Parsed.Attribute(target, named, AttributeAction.BaseSet(double_of(c.argument("value")) ?? 0.0))
+            if wlen == 4 and word_eq(t, c, 1, "target") and word_eq(t, c, 2, "facing") and word_eq(t, c, 3, "facingLocation") {
+                let toward = place(c.argument("facingLocation")) else panic("rotate faces no place")
+                return Parsed.Rotate(target, none, some(Facing.Place(toward)))
             }
-            return Parsed.Attribute(target, named, AttributeAction.BaseReset)
-        }
-        let modifier = id(c.argument("id"))
-        if words[4] == "add" {
-            let operation = if words[7] == "add_value" { 0 } else if words[7] == "add_multiplied_base" { 1 } else { 2 }
-            return Parsed.Attribute(target, named, AttributeAction.Add(modifier, double_of(c.argument("value")) ?? 0.0, operation))
-        }
-        if words[4] == "remove" {
-            return Parsed.Attribute(target, named, AttributeAction.Remove(modifier))
-        }
-        return Parsed.Attribute(target, named, AttributeAction.ModifierGet(modifier, scale))
-    }
-    if first == "spreadplayers" {
-        let center = place(c.argument("center")) else panic("spreadplayers has its centre")
-        let targets = entities(c.argument("targets")) else panic("spreadplayers has its targets")
-        let teams = match c.argument("respectTeams") {
-            some(Value.Bool(b)) => b,
-            _ => false,
-        }
-        return Parsed.SpreadPlayers(center, float_of(c.argument("spreadDistance")) ?? 0.0f32, float_of(c.argument("maxRange")) ?? 1.0f32, int_of(c.argument("maxHeight")), teams, targets)
-    }
-    if first == "clone" {
-        let begin = place(c.argument("begin")) else panic("clone has its corners")
-        let end = place(c.argument("end")) else panic("clone has its corners")
-        let destination = place(c.argument("destination")) else panic("clone has its destination")
-        let from_dim = id_given(c.argument("sourceDimension"))
-        let to_dim = id_given(c.argument("targetDimension"))
-        var strict = false
-        var taking = CloneFilter.Replace
-        var how = CLONE_NORMAL
-        for w in words {
-            if w == "strict" {
-                strict = true
-            } else if w == "masked" {
-                taking = CloneFilter.Masked
-            } else if w == "force" {
-                how = CLONE_FORCE
-            } else if w == "move" {
-                how = CLONE_MOVE
+            let toward = entities(c.argument("facingEntity")) else panic("rotate faces no entity")
+            return Parsed.Rotate(target, none, some(Facing.Entity(toward, eyes_of(c.argument("facingAnchor")))))
+        },
+        "swing" => {
+            let hand = if word_eq(t, c, 2, "offhand") { 1 } else { 0 }
+            let kind = match c.argument("animation") {
+                some(Value.Swing(k)) => k,
+                _ => 1,
             }
-        }
-        if let Value.BlockTest(b) = c.argument("filter") ?? Value.Text(String()) {
-            taking = CloneFilter.Filtered(b.copy())
-        }
-        return Parsed.Clone(from_dim, begin, end, to_dim, destination, strict, taking, how)
-    }
-    if first == "fillbiome" {
-        let from = place(c.argument("from")) else panic("fillbiome has its corners")
-        let to = place(c.argument("to")) else panic("fillbiome has its corners")
-        let filter = match c.argument("filter") {
-            some(Value.Key(key, tag)) => some((key.copy(), tag)),
-            _ => none,
-        }
-        return Parsed.FillBiome(from, to, id(c.argument("biome")), filter)
-    }
-    if first == "advancement" {
-        let targets = entities(c.argument("targets")) else panic("advancement has its targets")
-        let taken = if words[3] == "from" { ADVANCEMENT_FROM } else if words[3] == "until" { ADVANCEMENT_UNTIL } else if words[3] == "through" { ADVANCEMENT_THROUGH } else if words[3] == "everything" { ADVANCEMENT_EVERYTHING } else { ADVANCEMENT_ONLY }
-        let criterion = match c.argument("criterion") {
-            some(Value.Text(named)) => some(named.copy()),
-            _ => none,
-        }
-        return Parsed.Advancement(words[1] == "grant", targets, taken, id_given(c.argument("advancement")), criterion)
-    }
-    if first == "recipe" {
-        let targets = entities(c.argument("targets")) else panic("recipe has its targets")
-        return Parsed.Recipe(words[1] == "give", targets, id_given(c.argument("recipe")))
-    }
-    if first == "enchant" {
-        let targets = entities(c.argument("targets")) else panic("enchant has its targets")
-        return Parsed.Enchant(targets, id(c.argument("enchantment")), int_of(c.argument("level")) ?? 1)
-    }
-    if first == "rotate" {
-        let target = entities(c.argument("target")) else panic("rotate has its target")
-        if path == "rotate target rotation" {
-            return Parsed.Rotate(target, place(c.argument("rotation")), none)
-        }
-        if path == "rotate target facing facingLocation" {
-            let toward = place(c.argument("facingLocation")) else panic("rotate faces no place")
-            return Parsed.Rotate(target, none, some(Facing.Place(toward)))
-        }
-        let toward = entities(c.argument("facingEntity")) else panic("rotate faces no entity")
-        return Parsed.Rotate(target, none, some(Facing.Entity(toward, eyes_of(c.argument("facingAnchor")))))
-    }
-    if first == "swing" {
-        let hand = if words.len() > 2 and words[2] == "offhand" { 1 } else { 0 }
-        let kind = match c.argument("animation") {
-            some(Value.Swing(k)) => k,
-            _ => 1,
-        }
-        return Parsed.Swing(entities(c.argument("targets")), hand, kind, int_of(c.argument("duration")) ?? 6)
-    }
-    if first == "stopsound" {
-        let from = if words.len() > 2 { sound_source(words[2]) } else { -1 }
-        let targets = entities(c.argument("targets")) else panic("stopsound has its targets")
-        return Parsed.StopSound(targets, from, id_given(c.argument("sound")))
-    }
-    let aliases = [("gmc", GameType.Creative)
-        , ("gms", GameType.Survival), ("gma", GameType.Adventure), ("gmsp", GameType.Spectator)]
-    for (name, m) in aliases {
-        if first == String(name) {
-            return Parsed.GameMode(m, entities(c.argument("target")))
-        }
-    }
-    if first == "flyspeed" {
-        return Parsed.FlySpeed(float_of(c.argument("speed")))
-    }
-    if first == "dimension" {
-        return Parsed.Dimension(id(c.argument("dimension")), entities(c.argument("target")))
-    }
-    if first == "language" {
-        return Parsed.Language(if words.len() > 1 { some(words[1].copy()) } else { none })
-    }
-    if first == "tps" {
-        return Parsed.Tps
-    }
-    if first == "mspt" {
-        if words.len() > 1 and words[1] == "xray" {
-            return Parsed.MsptXray
-        }
-        return Parsed.Mspt
-    }
-    if first == "health" {
-        return Parsed.Health
-    }
-    if first == "diag" {
-        return Parsed.Diag(words.len() > 1)
-    }
-    if first == "profile" {
-        return Parsed.Profile(profile_action_of(words, c.argument("options")))
-    }
-    if first == "pregen" {
-        return Parsed.Pregen(pregen_of(words, c.argument("dimension"), c.argument("x"), c.argument("z"), c.argument("radius"), c.argument("radius_z"), c.argument("seconds")))
-    }
-    if path == "help" {
-        return Parsed.Help(none)
-    }
-    if path == "help command" {
-        return Parsed.Help(some(text(c.argument("command"))))
-    }
-    if path == "list" or path == "list uuids" {
-        return Parsed.List(path == "list uuids")
-    }
-    if path == "me action" {
-        return Parsed.Me(message_of(c.argument("action")))
-    }
-    if path == "msg targets message" {
-        let who = entities(c.argument("targets")) else panic("msg has no targets")
-        return Parsed.Msg(who, message_of(c.argument("message")))
-    }
-    if first == "gamerule" {
-        let named = words[1].copy()
-        let name = if named.starts_with("minecraft:") { named[10..named.len()] } else { named }
-        let value = match c.argument("value") {
-            some(Value.Bool(b)) => some(if b { 1 } else { 0 }),
-            some(Value.Int(i)) => some(i),
-            _ => none,
-        }
-        return Parsed.GameRule(name, value)
-    }
-    if path == "say message" {
-        return Parsed.Say(message_of(c.argument("message")))
-    }
-    if path.starts_with("weather ") {
-        let kind = if path.starts_with("weather clear") { WeatherKind.Clear } else if path.starts_with("weather rain") { WeatherKind.Rain } else { WeatherKind.Thunder }
-        return Parsed.Weather(kind, int_of(c.argument("duration")))
-    }
-    if path == "ride target mount vehicle" or path == "ride target dismount" {
-        let who = entities(c.argument("target")) else panic("ride has no target")
-        return Parsed.Ride(who, entities(c.argument("vehicle")))
-    }
-    if path == "clear" or path.starts_with("clear targets") {
-        let test = match c.argument("item") {
-            some(Value.ItemTest(given)) => given,
-            _ => ItemTest.any(),
-        }
-        return Parsed.Clear(entities(c.argument("targets")), test, int_of(c.argument("maxCount")) ?? -1)
-    }
-    if path == "kill" or path == "kill targets" {
-        return Parsed.Kill(entities(c.argument("targets")))
-    }
-    if path.starts_with("tag targets ") {
-        let who = entities(c.argument("targets")) else panic("tag has no targets")
-        let name: String? = match c.argument("name") {
-            some(Value.Text(word)) => some(word.copy()),
-            _ => none,
-        }
-        return Parsed.Tag(who, name, path.starts_with("tag targets add"))
-    }
-    if path.starts_with("damage target amount") {
-        let who = entities(c.argument("target")) else panic("damage has no target")
-        let amount = float_of(c.argument("amount")) ?? 0.0f32
-        let kind: Identifier? = match c.argument("damageType") {
-            some(Value.Id(i)) => some(i.copy()),
-            _ => none,
-        }
-        var from = DamageFrom.Nowhere
-        if let at = place(c.argument("location")) {
-            from = DamageFrom.At(at)
-        } else if let by = entities(c.argument("entity")) {
-            from = DamageFrom.By(by, entities(c.argument("cause")))
-        }
-        return Parsed.Damage(who, amount, kind, from)
-    }
-    if path.starts_with("place jigsaw pool target max_depth") {
-        return Parsed.PlaceJigsaw(id(c.argument("pool")), id(c.argument("target")), int_of(c.argument("max_depth")) ?? 1, place(c.argument("position")))
-    }
-    if path.starts_with("place structure structure") {
-        return Parsed.PlaceStructure(id(c.argument("structure")), place(c.argument("pos")))
-    }
-    if path.starts_with("place template template") {
-        let template = id(c.argument("template"))
-        let rotation = match c.argument("rotation") {
-            some(Value.Text(name)) => name.copy(),
-            _ => String("none"),
-        }
-        let mirror = match c.argument("mirror") {
-            some(Value.Text(name)) => name.copy(),
-            _ => String("none"),
-        }
-        let strict = words.len() > 0 and words[words.len() - 1] == "strict"
-        return Parsed.PlaceTemplate(template, place(c.argument("pos")), rotation, mirror, float_of(c.argument("integrity")) ?? 1.0f32, int_of(c.argument("seed")) ?? 0, strict)
-    }
-    if path.starts_with("place feature feature") {
-        let feature = match c.argument("feature") {
-            some(Value.Loot(given)) => given.copy(),
-            _ => panic("place feature has no feature"),
-        }
-        return Parsed.PlaceFeature(feature, place(c.argument("pos")))
-    }
-    if path.starts_with("setblock pos block") {
-        let at = place(c.argument("pos")) else panic("setblock has no place")
-        let block = match c.argument("block") {
-            some(Value.Block(b)) => b,
-            _ => panic("setblock has no block"),
-        }
-        let how = if words.len() > 3 { words[3].copy() } else { String("replace") }
-        return Parsed.SetBlock(at, block, how)
-    }
-    if path.starts_with("fill from to block") {
-        let from = place(c.argument("from")) else panic("fill has no corner")
-        let to = place(c.argument("to")) else panic("fill has no corner")
-        let block = match c.argument("block") {
-            some(Value.Block(b)) => b,
-            _ => panic("fill has no block"),
-        }
-        let filter = match c.argument("filter") {
-            some(Value.BlockTest(b)) => some(b.copy()),
-            _ => none,
-        }
-        let at = if words.len() > 5 and words[5] == "filter" { 6usize } else { 4usize }
-        let how = if words.len() > at { words[at].copy() } else { String("replace") }
-        return Parsed.Fill(from, to, block, how, filter)
-    }
-    if path.starts_with("summon entity") {
-        let nbt = match c.argument("nbt") {
-            some(Value.Nbt(tag)) => some(tag),
-            _ => none,
-        }
-        return Parsed.Summon(id(c.argument("entity")), place(c.argument("pos")), nbt)
-    }
-    if path.starts_with("give targets item") {
-        let who = entities(c.argument("targets")) else panic("give has no targets")
-        let item = match c.argument("item") {
-            some(Value.Stack(s)) => s,
-            _ => panic("give has no item"),
-        }
-        return Parsed.Give(who, item, int_of(c.argument("count")) ?? 1)
-    }
-    if first == "time" {
-        // Its nodes past `time`, and past `of <clock>` where there's that.
-        var rest = List<String>()
-        let of = words.len() > 2 and words[1] == "of"
-        for i in 1..words.len() {
-            if of and i <= 2 {
-                continue
+            return Parsed.Swing(entities(c.argument("targets")), hand, kind, int_of(c.argument("duration")) ?? 6)
+        },
+        "stopsound" => {
+            let from = if wlen > 2 { sound_source(t.nodes[node_at(c, 2)].name) } else { -1 }
+            let targets = entities(c.argument("targets")) else panic("stopsound has its targets")
+            return Parsed.StopSound(targets, from, id_given(c.argument("sound")))
+        },
+        "flyspeed" => return Parsed.FlySpeed(float_of(c.argument("speed"))),
+        "dimension" => return Parsed.Dimension(id(c.argument("dimension")), entities(c.argument("target"))),
+        "language" => return Parsed.Language(if wlen > 1 { some(t.nodes[node_at(c, 1)].name.copy()) } else { none }),
+        "tps" => return Parsed.Tps,
+        "mspt" => {
+            if word_eq(t, c, 1, "xray") {
+                return Parsed.MsptXray
             }
-            rest.push(words[i].copy())
-        }
-        let sub = join(rest)
-        let clock = match c.argument("clock") {
-            some(Value.Id(i)) => some(i.copy()),
-            _ => none,
-        }
-        let action = if sub == "set time" {
-            TimeAction.Set(int_of(c.argument("time")) ?? 0)
-        } else if sub == "set timemarker" {
-            TimeAction.SetMarker(id(c.argument("timemarker")))
-        } else if sub == "add time" {
-            TimeAction.Add(int_of(c.argument("time")) ?? 0)
-        } else if sub == "pause" {
-            TimeAction.Pause
-        } else if sub == "resume" {
-            TimeAction.Resume
-        } else if sub == "rate rate" {
-            TimeAction.Rate(float_of(c.argument("rate")) ?? 1.0f32)
-        } else if sub == "query time" {
-            TimeAction.QueryTime
-        } else if sub == "query timeline" {
-            TimeAction.QueryTimeline(id(c.argument("timeline")))
-        } else if sub == "query timeline repetition" {
-            TimeAction.QueryRepetitions(id(c.argument("timeline")))
-        } else if sub == "query gametime" {
-            TimeAction.QueryGameTime
-        } else {
-            return Parsed.Unrun(path)
-        }
-        return Parsed.Time(clock, action)
+            return Parsed.Mspt
+        },
+        "health" => return Parsed.Health,
+        "diag" => return Parsed.Diag(wlen > 1),
+        "profile" => return Parsed.Profile(profile_action_of(t, c, c.argument("options"))),
+        "pregen" => return Parsed.Pregen(pregen_of(t, c, c.argument("dimension"), c.argument("x"), c.argument("z"), c.argument("radius"), c.argument("radius_z"), c.argument("seconds"))),
+        "help" => {
+            if wlen == 1 {
+                return Parsed.Help(none)
+            }
+            if wlen == 2 and word_eq(t, c, 1, "command") {
+                return Parsed.Help(some(text(c.argument("command"))))
+            }
+        },
+        "list" => {
+            if wlen == 1 {
+                return Parsed.List(false)
+            }
+            if wlen == 2 and word_eq(t, c, 1, "uuids") {
+                return Parsed.List(true)
+            }
+        },
+        "me" => {
+            if wlen == 2 and word_eq(t, c, 1, "action") {
+                return Parsed.Me(message_of(c.argument("action")))
+            }
+        },
+        "msg" => {
+            if wlen == 3 and word_eq(t, c, 1, "targets") and word_eq(t, c, 2, "message") {
+                let who = entities(c.argument("targets")) else panic("msg has no targets")
+                return Parsed.Msg(who, message_of(c.argument("message")))
+            }
+        },
+        "say" => {
+            if wlen == 2 and word_eq(t, c, 1, "message") {
+                return Parsed.Say(message_of(c.argument("message")))
+            }
+        },
+        "weather" => {
+            if wlen >= 2 {
+                let kind = if word_eq(t, c, 1, "clear") { WeatherKind.Clear } else if word_eq(t, c, 1, "rain") { WeatherKind.Rain } else { WeatherKind.Thunder }
+                return Parsed.Weather(kind, int_of(c.argument("duration")))
+            }
+        },
+        "ride" => {
+            if (wlen == 4 and word_eq(t, c, 1, "target") and word_eq(t, c, 2, "mount") and word_eq(t, c, 3, "vehicle")) or (wlen == 3 and word_eq(t, c, 1, "target") and word_eq(t, c, 2, "dismount")) {
+                let who = entities(c.argument("target")) else panic("ride has no target")
+                return Parsed.Ride(who, entities(c.argument("vehicle")))
+            }
+        },
+        "damage" => {
+            if wlen >= 3 and word_eq(t, c, 1, "target") and word_eq(t, c, 2, "amount") {
+                let who = entities(c.argument("target")) else panic("damage has no target")
+                let amount = float_of(c.argument("amount")) ?? 0.0f32
+                let kind: Identifier? = match c.argument("damageType") {
+                    some(Value.Id(i)) => some(i.copy()),
+                    _ => none,
+                }
+                var from = DamageFrom.Nowhere
+                if let at = place(c.argument("location")) {
+                    from = DamageFrom.At(at)
+                } else if let by = entities(c.argument("entity")) {
+                    from = DamageFrom.By(by, entities(c.argument("cause")))
+                }
+                return Parsed.Damage(who, amount, kind, from)
+            }
+        },
+        "place" => {
+            if wlen >= 5 and word_eq(t, c, 1, "jigsaw") and word_eq(t, c, 2, "pool") and word_eq(t, c, 3, "target") and word_eq(t, c, 4, "max_depth") {
+                return Parsed.PlaceJigsaw(id(c.argument("pool")), id(c.argument("target")), int_of(c.argument("max_depth")) ?? 1, place(c.argument("position")))
+            }
+            if wlen >= 3 and word_eq(t, c, 1, "structure") and word_eq(t, c, 2, "structure") {
+                return Parsed.PlaceStructure(id(c.argument("structure")), place(c.argument("pos")))
+            }
+            if wlen >= 3 and word_eq(t, c, 1, "template") and word_eq(t, c, 2, "template") {
+                let template = id(c.argument("template"))
+                let rotation = match c.argument("rotation") {
+                    some(Value.Text(name)) => name.copy(),
+                    _ => String("none"),
+                }
+                let mirror = match c.argument("mirror") {
+                    some(Value.Text(name)) => name.copy(),
+                    _ => String("none"),
+                }
+                let strict = word_eq(t, c, wlen - 1, "strict")
+                return Parsed.PlaceTemplate(template, place(c.argument("pos")), rotation, mirror, float_of(c.argument("integrity")) ?? 1.0f32, int_of(c.argument("seed")) ?? 0, strict)
+            }
+            if wlen >= 3 and word_eq(t, c, 1, "feature") and word_eq(t, c, 2, "feature") {
+                let feature = match c.argument("feature") {
+                    some(Value.Loot(given)) => given.copy(),
+                    _ => panic("place feature has no feature"),
+                }
+                return Parsed.PlaceFeature(feature, place(c.argument("pos")))
+            }
+        },
+        "time" => {
+            // Its nodes past `time`, and past `of <clock>` where there's that.
+            let of = wlen > 2 and word_eq(t, c, 1, "of")
+            let base: usize = if of { 3 } else { 1 }
+            let rlen = if wlen >= base { wlen - base } else { 0 }
+            let clock = match c.argument("clock") {
+                some(Value.Id(i)) => some(i.copy()),
+                _ => none,
+            }
+            if rlen == 0 {
+                return Parsed.Unrun(join_words(t, c))
+            }
+            let action = match t.nodes[node_at(c, base)].name {
+                "set" => {
+                    if rlen == 2 and word_eq(t, c, base + 1, "time") {
+                        TimeAction.Set(int_of(c.argument("time")) ?? 0)
+                    } else if rlen == 2 and word_eq(t, c, base + 1, "timemarker") {
+                        TimeAction.SetMarker(id(c.argument("timemarker")))
+                    } else {
+                        return Parsed.Unrun(join_words(t, c))
+                    }
+                },
+                "add" => {
+                    if rlen == 2 and word_eq(t, c, base + 1, "time") {
+                        TimeAction.Add(int_of(c.argument("time")) ?? 0)
+                    } else {
+                        return Parsed.Unrun(join_words(t, c))
+                    }
+                },
+                "pause" => {
+                    if rlen == 1 { TimeAction.Pause } else { return Parsed.Unrun(join_words(t, c)) }
+                },
+                "resume" => {
+                    if rlen == 1 { TimeAction.Resume } else { return Parsed.Unrun(join_words(t, c)) }
+                },
+                "rate" => {
+                    if rlen == 2 and word_eq(t, c, base + 1, "rate") {
+                        TimeAction.Rate(float_of(c.argument("rate")) ?? 1.0f32)
+                    } else {
+                        return Parsed.Unrun(join_words(t, c))
+                    }
+                },
+                "query" => {
+                    if rlen == 2 and word_eq(t, c, base + 1, "time") {
+                        TimeAction.QueryTime
+                    } else if rlen == 2 and word_eq(t, c, base + 1, "timeline") {
+                        TimeAction.QueryTimeline(id(c.argument("timeline")))
+                    } else if rlen == 3 and word_eq(t, c, base + 1, "timeline") and word_eq(t, c, base + 2, "repetition") {
+                        TimeAction.QueryRepetitions(id(c.argument("timeline")))
+                    } else if rlen == 2 and word_eq(t, c, base + 1, "gametime") {
+                        TimeAction.QueryGameTime
+                    } else {
+                        return Parsed.Unrun(join_words(t, c))
+                    }
+                },
+                _ => return Parsed.Unrun(join_words(t, c)),
+            }
+            return Parsed.Time(clock, action)
+        },
+        "title" => {
+            if wlen >= 3 and word_eq(t, c, 1, "targets") {
+                let who = entities(c.argument("targets")) else panic("title has no targets")
+                let action = if wlen == 3 and word_eq(t, c, 2, "clear") {
+                    TitleAction.Clear
+                } else if wlen == 3 and word_eq(t, c, 2, "reset") {
+                    TitleAction.Reset
+                } else if wlen == 4 and word_eq(t, c, 2, "title") and word_eq(t, c, 3, "title") {
+                    TitleAction.Title(component_arg(c.argument("title")))
+                } else if wlen == 4 and word_eq(t, c, 2, "subtitle") and word_eq(t, c, 3, "title") {
+                    TitleAction.Subtitle(component_arg(c.argument("title")))
+                } else if wlen == 4 and word_eq(t, c, 2, "actionbar") and word_eq(t, c, 3, "title") {
+                    TitleAction.ActionBar(component_arg(c.argument("title")))
+                } else {
+                    TitleAction.Times(int_of(c.argument("fadeIn")) ?? 0, int_of(c.argument("stay")) ?? 0, int_of(c.argument("fadeOut")) ?? 0)
+                }
+                return Parsed.Title(who, action)
+            }
+        },
+        "teammsg" => {
+            if wlen == 2 and word_eq(t, c, 1, "message") {
+                return Parsed.TeamMsg(message_of(c.argument("message")))
+            }
+        },
+        "trigger" => {
+            let objective = text(c.argument("objective"))
+            var change = TriggerChange.Simple
+            if let v = int_of(c.argument("value")) {
+                change = if word_eq(t, c, 2, "add") { TriggerChange.Add(v) } else { TriggerChange.Set(v) }
+            }
+            return Parsed.Trigger(objective, change)
+        },
+        "worldborder" => {
+            if wlen == 2 and word_eq(t, c, 1, "get") {
+                return Parsed.WorldBorder(BorderAction.Get)
+            }
+            if wlen > 2 {
+                let s_node = node_at(c, 1)
+                if t.nodes[s_node].name == "set" or t.nodes[s_node].name == "add" {
+                    return Parsed.WorldBorder(BorderAction.Size(t.nodes[s_node].name == "add", double_of(c.argument("distance")) ?? 0.0, int_of(c.argument("time"))))
+                }
+                if t.nodes[s_node].name == "center" {
+                    let at = place(c.argument("pos")) else panic("worldborder center has its pos")
+                    return Parsed.WorldBorder(BorderAction.Center(at))
+                }
+                if t.nodes[s_node].name == "damage" {
+                    let buffer = word_eq(t, c, 2, "buffer")
+                    return Parsed.WorldBorder(BorderAction.Damage(buffer, float_of(c.argument(if buffer { "distance" } else { "damagePerBlock" })) ?? 0.0f32))
+                }
+                let time = word_eq(t, c, 2, "time")
+                return Parsed.WorldBorder(BorderAction.Warning(time, int_of(c.argument(if time { "time" } else { "distance" })) ?? 0))
+            }
+        },
+        "waypoint" => {
+            if wlen == 2 and word_eq(t, c, 1, "list") {
+                return Parsed.Waypoint(WaypointAction.List)
+            }
+            let target = entities(c.argument("waypoint")) else panic("waypoint has its waypoint")
+            if word_eq(t, c, 3, "style") {
+                let style = if word_eq(t, c, 4, "reset") { Identifier { namespace: "minecraft", path: "default" } } else { id(c.argument("style")) }
+                return Parsed.Waypoint(WaypointAction.Style(target, style))
+            }
+            if word_eq(t, c, 4, "reset") {
+                return Parsed.Waypoint(WaypointAction.ResetColor(target))
+            }
+            let color = int_of(c.argument("color")) ?? 0
+            return Parsed.Waypoint(if word_eq(t, c, 4, "hex") { WaypointAction.Hex(target, color) } else { WaypointAction.Color(target, color) })
+        },
+        "team" => {
+            if let action = team_of(t, c) {
+                return Parsed.Team(action)
+            }
+        },
+        "random" => {
+            if (wlen == 3 or (wlen == 4 and word_eq(t, c, 3, "sequence"))) and (word_eq(t, c, 1, "value") or word_eq(t, c, 1, "roll")) and word_eq(t, c, 2, "range") {
+                let sequence = if wlen > 3 { some(id(c.argument("sequence"))) } else { none }
+                match c.argument("range") {
+                    some(Value.Range(r)) => return Parsed.Random(r, word_eq(t, c, 1, "roll"), sequence),
+                    _ => {},
+                }
+            }
+            if wlen > 2 and word_eq(t, c, 1, "reset") {
+                // `random reset * | <sequence> [<seed> [<includeWorldSeed> [<includeSequenceId>]]]`
+                // (CAL-498): the flags `true` where they're not given.
+                let sequence: Identifier? = if word_eq(t, c, 2, "*") { none } else { some(id(c.argument("sequence"))) }
+                let seeded = match int_of(c.argument("seed")) {
+                    some(salt) => some((salt, flag_or_true(c.argument("includeWorldSeed")), flag_or_true(c.argument("includeSequenceId")))),
+                    none => none,
+                }
+                return Parsed.RandomReset(sequence, seeded)
+            }
+        },
+        "schedule" => {
+            if wlen >= 4 and word_eq(t, c, 1, "function") and word_eq(t, c, 2, "function") and word_eq(t, c, 3, "time") {
+                match (c.argument("function"), int_of(c.argument("time"))) {
+                    (some(Value.Function(n, is_tag)), some(ticks)) => {
+                        return Parsed.Schedule(ScheduleAction.Function(n.copy(), is_tag, ticks, not word_eq(t, c, wlen - 1, "append")))
+                    },
+                    _ => {},
+                }
+            }
+            if wlen == 3 and word_eq(t, c, 1, "clear") and word_eq(t, c, 2, "function") {
+                return Parsed.Schedule(ScheduleAction.Clear(id(c.argument("function"))))
+            }
+        },
+        "bossbar" => {
+            if let action = bossbar_of(t, c) {
+                return Parsed.BossBar(action)
+            }
+        },
+        "reload" => {
+            if wlen == 1 {
+                return Parsed.Reload
+            }
+        },
+        "experience" => {
+            if wlen > 2 {
+                if let who = entities(c.argument("target")) {
+                    return Parsed.Experience(t.nodes[node_at(c, 1)].name.copy(), who, int_of(c.argument("amount")) ?? 0, word_eq(t, c, wlen - 1, "levels"))
+                }
+            }
+        },
+        "spawnpoint" => return Parsed.SpawnPoint(entities(c.argument("targets")), place(c.argument("pos")), place(c.argument("rotation"))),
+        "locate" => {
+            if wlen == 3 {
+                if word_eq(t, c, 1, "structure") and word_eq(t, c, 2, "structure") {
+                    if let Value.Key(key, tag) = c.argument("structure") ?? Value.Bool(false) {
+                        return Parsed.LocateStructure(key.copy(), tag)
+                    }
+                } else if word_eq(t, c, 1, "biome") and word_eq(t, c, 2, "biome") {
+                    if let Value.Key(key, tag) = c.argument("biome") ?? Value.Bool(false) {
+                        return Parsed.LocateBiome(key.copy(), tag)
+                    }
+                } else if word_eq(t, c, 1, "poi") and word_eq(t, c, 2, "poi") {
+                    if let Value.Key(key, tag) = c.argument("poi") ?? Value.Bool(false) {
+                        return Parsed.LocatePoi(key.copy(), tag)
+                    }
+                }
+            }
+        },
+        "datapack" => {
+            if let made = datapack_of(t, c) {
+                return Parsed.DataPack(made)
+            }
+        },
+        "forceload" => {
+            if wlen == 3 and word_eq(t, c, 1, "remove") and word_eq(t, c, 2, "all") {
+                return Parsed.ForceLoad(ForceLoadAction.RemoveAll)
+            }
+            if word_eq(t, c, 1, "query") and (wlen == 2 or (wlen == 3 and word_eq(t, c, 2, "pos"))) {
+                return Parsed.ForceLoad(ForceLoadAction.Query(place(c.argument("pos"))))
+            }
+            if wlen >= 3 and (word_eq(t, c, 1, "add") or word_eq(t, c, 1, "remove")) and word_eq(t, c, 2, "from") {
+                if let from = place(c.argument("from")) {
+                    return Parsed.ForceLoad(ForceLoadAction.Change(from, place(c.argument("to")), word_eq(t, c, 1, "add")))
+                }
+            }
+        },
+        _ => {},
     }
-    if path == "teleport destination" or path == "teleport targets destination" {
-        let to = entities(c.argument("destination")) else panic("teleport has no destination")
-        return Parsed.Teleport(entities(c.argument("targets")), Destination.To(to))
-    }
-    if path == "teleport location" or path == "teleport targets location" or path == "teleport targets location rotation" {
-        let at = place(c.argument("location")) else panic("teleport has no location")
-        return Parsed.Teleport(entities(c.argument("targets")), Destination.At(at, place(c.argument("rotation")), none))
-    }
-    if path == "teleport targets location facing facingLocation" {
-        let at = place(c.argument("location")) else panic("teleport has no location")
-        let toward = place(c.argument("facingLocation")) else panic("teleport faces no place")
-        return Parsed.Teleport(entities(c.argument("targets")), Destination.At(at, none, some(Facing.Place(toward))))
-    }
-    if path.starts_with("teleport targets location facing entity facingEntity") {
-        let at = place(c.argument("location")) else panic("teleport has no location")
-        let toward = entities(c.argument("facingEntity")) else panic("teleport faces no entity")
-        let eyes = match c.argument("facingAnchor") {
-            some(Value.Eyes(e)) => e,
-            _ => false,
-        }
-        return Parsed.Teleport(entities(c.argument("targets")), Destination.At(at, none, some(Facing.Entity(toward, eyes))))
-    }
-    if path == "tellraw targets message" {
-        let who = entities(c.argument("targets")) else panic("tellraw has no targets")
-        return Parsed.TellRaw(who, component_arg(c.argument("message")))
-    }
-    if path.starts_with("title targets ") {
-        let who = entities(c.argument("targets")) else panic("title has no targets")
-        let action = if path == "title targets clear" {
-            TitleAction.Clear
-        } else if path == "title targets reset" {
-            TitleAction.Reset
-        } else if path == "title targets title title" {
-            TitleAction.Title(component_arg(c.argument("title")))
-        } else if path == "title targets subtitle title" {
-            TitleAction.Subtitle(component_arg(c.argument("title")))
-        } else if path == "title targets actionbar title" {
-            TitleAction.ActionBar(component_arg(c.argument("title")))
-        } else {
-            TitleAction.Times(int_of(c.argument("fadeIn")) ?? 0, int_of(c.argument("stay")) ?? 0, int_of(c.argument("fadeOut")) ?? 0)
-        }
-        return Parsed.Title(who, action)
-    }
-    if path == "teammsg message" {
-        return Parsed.TeamMsg(message_of(c.argument("message")))
-    }
-    if first == "trigger" {
-        let objective = text(c.argument("objective"))
-        var change = TriggerChange.Simple
-        if let v = int_of(c.argument("value")) {
-            change = if words[2] == "add" { TriggerChange.Add(v) } else { TriggerChange.Set(v) }
-        }
-        return Parsed.Trigger(objective, change)
-    }
-    if first == "worldborder" and words.len() > 2 {
-        let sub = words[1].copy()
-        if sub == "set" or sub == "add" {
-            return Parsed.WorldBorder(BorderAction.Size(sub == "add", double_of(c.argument("distance")) ?? 0.0, int_of(c.argument("time"))))
-        }
-        if sub == "center" {
-            let at = place(c.argument("pos")) else panic("worldborder center has its pos")
-            return Parsed.WorldBorder(BorderAction.Center(at))
-        }
-        if sub == "damage" {
-            let buffer = words[2] == "buffer"
-            return Parsed.WorldBorder(BorderAction.Damage(buffer, float_of(c.argument(if buffer { "distance" } else { "damagePerBlock" })) ?? 0.0f32))
-        }
-        let time = words[2] == "time"
-        return Parsed.WorldBorder(BorderAction.Warning(time, int_of(c.argument(if time { "time" } else { "distance" })) ?? 0))
-    }
-    if path == "worldborder get" {
-        return Parsed.WorldBorder(BorderAction.Get)
-    }
-    if first == "waypoint" {
-        if path == "waypoint list" {
-            return Parsed.Waypoint(WaypointAction.List)
-        }
-        let target = entities(c.argument("waypoint")) else panic("waypoint has its waypoint")
-        if words[3] == "style" {
-            let style = if words[4] == "reset" { Identifier { namespace: "minecraft", path: "default" } } else { id(c.argument("style")) }
-            return Parsed.Waypoint(WaypointAction.Style(target, style))
-        }
-        if words[4] == "reset" {
-            return Parsed.Waypoint(WaypointAction.ResetColor(target))
-        }
-        let color = int_of(c.argument("color")) ?? 0
-        return Parsed.Waypoint(if words[4] == "hex" { WaypointAction.Hex(target, color) } else { WaypointAction.Color(target, color) })
-    }
-    if first == "team" {
-        if let action = team_of(c, words) {
-            return Parsed.Team(action)
-        }
-    }
-    if first == "scoreboard" {
-        if let action = scoreboard_of(c, words, path.copy()) {
-            return Parsed.Scoreboard(action)
-        }
-    }
-    if first == "data" {
-        if let action = data_of(c, words) {
-            return Parsed.Data(action)
-        }
-    }
-    if path == "random value range" or path == "random roll range" or path == "random value range sequence" or path == "random roll range sequence" {
-        let sequence = if words.len() > 3 { some(id(c.argument("sequence"))) } else { none }
-        match c.argument("range") {
-            some(Value.Range(r)) => return Parsed.Random(r, words[1] == "roll", sequence),
-            _ => {},
-        }
-    }
-    if first == "random" and words.len() > 2 and words[1] == "reset" {
-        // `random reset * | <sequence> [<seed> [<includeWorldSeed> [<includeSequenceId>]]]`
-        // (CAL-498): the flags `true` where they're not given.
-        let sequence: Identifier? = if words[2] == "*" { none } else { some(id(c.argument("sequence"))) }
-        let seeded = match int_of(c.argument("seed")) {
-            some(salt) => some((salt, flag_or_true(c.argument("includeWorldSeed")), flag_or_true(c.argument("includeSequenceId")))),
-            none => none,
-        }
-        return Parsed.RandomReset(sequence, seeded)
-    }
-    if first == "function" {
-        // `function <name> [<arguments> | with <source> [<path>]]`, each data source's
-        // argument named `source`, as `DataCommands.SOURCE_PROVIDERS` names them (D567).
-        var named: Identifier? = none
-        var tag = false
-        match c.argument("name") {
-            some(Value.Function(n, is_tag)) => {
-                named = some(n.copy())
-                tag = is_tag
-            },
-            _ => {},
-        }
-        let name = named else return Parsed.Unrun(path)
-        if path == "function name" {
-            return Parsed.Function(name.copy(), tag, FunctionArgs.None)
-        }
-        if path == "function name arguments" {
-            let given = nbt_of(c.argument("arguments")) else return Parsed.Unrun(path)
-            return Parsed.Function(name.copy(), tag, FunctionArgs.Given(given))
-        }
-        if words.len() >= 5 and words[2] == "with" {
-            let target = data_target(words[3].copy(), c.argument("source")) else return Parsed.Unrun(path)
-            return Parsed.Function(name.copy(), tag, FunctionArgs.With(target, path_of(c.argument("path"))))
-        }
-    }
-    if path == "return value" {
-        let value = int_of(c.argument("value")) else return Parsed.Unrun(path)
-        return Parsed.Return(some(value))
-    }
-    if path == "return fail" {
-        return Parsed.Return(none)
-    }
-    if path.starts_with("schedule function function time") {
-        match (c.argument("function"), int_of(c.argument("time"))) {
-            (some(Value.Function(n, is_tag)), some(ticks)) => {
-                return Parsed.Schedule(ScheduleAction.Function(n.copy(), is_tag, ticks, not path.ends_with("append")))
-            },
-            _ => {},
-        }
-    }
-    if path == "schedule clear function" {
-        return Parsed.Schedule(ScheduleAction.Clear(id(c.argument("function"))))
-    }
-    if first == "bossbar" {
-        if let action = bossbar_of(c, words, path.copy()) {
-            return Parsed.BossBar(action)
-        }
-    }
-    if first == "item" and words.len() >= 6 {
-        if let made = item_of(c, words) {
-            return Parsed.Item(made)
-        }
-    }
-    if path == "reload" {
-        return Parsed.Reload
-    }
-    if first == "experience" and words.len() > 2 {
-        if let who = entities(c.argument("target")) {
-            return Parsed.Experience(words[1].copy(), who, int_of(c.argument("amount")) ?? 0, words[words.len() - 1] == "levels")
-        }
-    }
-    if first == "spawnpoint" {
-        return Parsed.SpawnPoint(entities(c.argument("targets")), place(c.argument("pos")), place(c.argument("rotation")))
-    }
-    if path == "locate structure structure" {
-        if let Value.Key(key, tag) = c.argument("structure") ?? Value.Bool(false) {
-            return Parsed.LocateStructure(key.copy(), tag)
-        }
-    }
-    if path == "locate biome biome" {
-        if let Value.Key(key, tag) = c.argument("biome") ?? Value.Bool(false) {
-            return Parsed.LocateBiome(key.copy(), tag)
-        }
-    }
-    if path == "locate poi poi" {
-        if let Value.Key(key, tag) = c.argument("poi") ?? Value.Bool(false) {
-            return Parsed.LocatePoi(key.copy(), tag)
-        }
-    }
-    if first == "datapack" {
-        if let made = datapack_of(c, path) {
-            return Parsed.DataPack(made)
-        }
-    }
-    if path == "forceload remove all" {
-        return Parsed.ForceLoad(ForceLoadAction.RemoveAll)
-    }
-    if path == "forceload query" or path == "forceload query pos" {
-        return Parsed.ForceLoad(ForceLoadAction.Query(place(c.argument("pos"))))
-    }
-    if path.starts_with("forceload add from") or path.starts_with("forceload remove from") {
-        if let from = place(c.argument("from")) {
-            return Parsed.ForceLoad(ForceLoadAction.Change(from, place(c.argument("to")), path.starts_with("forceload add")))
-        }
-    }
-    if path.starts_with("effect give targets effect") {
-        let who = entities(c.argument("targets")) else panic("effect has no targets")
-        let seconds = if words.len() > 4 and words[4] == "infinite" { some(-1) } else { int_of(c.argument("seconds")) }
-        let hide = match c.argument("hideParticles") {
-            some(Value.Bool(b)) => b,
-            _ => false,
-        }
-        let what = match c.argument("effect") {
-            some(Value.Key(i, is_tag)) => (i.copy(), is_tag),
-            some(Value.Id(i)) => (i.copy(), false),
-            _ => (Identifier { namespace: "minecraft", path: "speed" }, false),
-        }
-        return Parsed.EffectGive(who, what, seconds, int_of(c.argument("amplifier")) ?? 0, not hide)
-    }
-    if first == "effect" and words.len() > 1 and words[1] == "clear" {
-        let what = match c.argument("effect") {
-            some(Value.Key(i, is_tag)) => some((i.copy(), is_tag)),
-            some(Value.Id(i)) => some((i.copy(), false)),
-            _ => none,
-        }
-        return Parsed.EffectClear(entities(c.argument("targets")), what)
-    }
-    return Parsed.Unrun(path)
+    return Parsed.Unrun(join_words(t, c))
 }
 
-// `datapack` as its nodes, `path`, and its arguments read (D573).
-fn datapack_of(c: Context, path: String) -> DataPackAction? {
-    if path == "datapack list" {
-        return some(DataPackAction.List(true, true))
+// `datapack` as its nodes and arguments read (D573).
+fn datapack_of(t: Tree, c: Context) -> DataPackAction? {
+    let wlen = word_count(c)
+    if wlen < 2 {
+        return none
     }
-    if path == "datapack list enabled" {
-        return some(DataPackAction.List(true, false))
+    if word_eq(t, c, 1, "list") {
+        if wlen == 2 {
+            return some(DataPackAction.List(true, true))
+        }
+        if wlen == 3 and word_eq(t, c, 2, "enabled") {
+            return some(DataPackAction.List(true, false))
+        }
+        if wlen == 3 and word_eq(t, c, 2, "available") {
+            return some(DataPackAction.List(false, true))
+        }
+        return none
     }
-    if path == "datapack list available" {
-        return some(DataPackAction.List(false, true))
-    }
-    if path == "datapack disable name" {
+    if wlen == 3 and word_eq(t, c, 1, "disable") and word_eq(t, c, 2, "name") {
         return some(DataPackAction.Disable(text(c.argument("name"))))
     }
-    if path == "datapack create id description" {
+    if wlen == 4 and word_eq(t, c, 1, "create") and word_eq(t, c, 2, "id") and word_eq(t, c, 3, "description") {
         return some(DataPackAction.Create(text(c.argument("id")), component_arg(c.argument("description"))))
     }
-    if not path.starts_with("datapack enable name") {
+    if not (wlen >= 3 and word_eq(t, c, 1, "enable") and word_eq(t, c, 2, "name")) {
         return none
     }
     let name = text(c.argument("name"))
-    let at = if path == "datapack enable name first" {
+    let at = if wlen == 4 and word_eq(t, c, 3, "first") {
         PackPlace.First
-    } else if path == "datapack enable name last" {
+    } else if wlen == 4 and word_eq(t, c, 3, "last") {
         PackPlace.Last
-    } else if path == "datapack enable name before existing" {
+    } else if wlen == 5 and word_eq(t, c, 3, "before") and word_eq(t, c, 4, "existing") {
         PackPlace.Before(text(c.argument("existing")))
-    } else if path == "datapack enable name after existing" {
+    } else if wlen == 5 and word_eq(t, c, 3, "after") and word_eq(t, c, 4, "existing") {
         PackPlace.After(text(c.argument("existing")))
     } else {
         PackPlace.Default
@@ -2697,47 +2872,52 @@ fn datapack_of(c: Context, path: String) -> DataPackAction? {
 // `entity` and then `target`, its slots, and `modify`'s modifier, or what goes in, `with` an
 // item and its count, 1 where none's given, or `from` a source's slots, with a modifier where
 // one's given.
-fn item_of(c: Context, words: List<String>) -> ItemAction? {
-    let target = item_target(words[2].copy(), c.argument("target")) else return none
-    let slots = slots_of(c.argument("slots")) else return none
-    if words[1] == "modify" {
-        return match c.argument("modifier") {
-            some(Value.Loot(m)) => some(ItemAction.Modify(target, slots, m.copy())),
+fn item_of(t: Tree, c: Context) -> ItemAction? {
+    let wlen = word_count(c)
+    let target = item_target_arg(t.nodes[node_at(c, 2)].name, c, "target") else return none
+    let slots = slots_arg(c, "slots") else return none
+    if word_eq(t, c, 1, "modify") {
+        let i = c.arg_index("modifier") else return none
+        return match c.arguments[i].value {
+            Value.Loot(m) => some(ItemAction.Modify(target, slots, m.copy())),
             _ => none,
         }
     }
-    if words[5] == "with" {
-        return match c.argument("item") {
-            some(Value.Stack(s)) => some(ItemAction.Set(words[1].copy(), target, slots, ItemFrom.With(s.copy(), int_of(c.argument("count")) ?? 1))),
-            _ => none,
-        }
+    if word_eq(t, c, 5, "with") {
+        let s = stack_arg(c, "item") else return none
+        return some(ItemAction.Set(t.nodes[node_at(c, 1)].name.copy(), target, slots, ItemFrom.With(s, int_arg(c, "count") ?? 1)))
     }
-    if words.len() < 9 {
+    if wlen < 9 {
         return none
     }
-    let source = item_target(words[6].copy(), c.argument("source")) else return none
-    let from = slots_of(c.argument("sourceSlots")) else return none
-    let md = match c.argument("modifier") {
-        some(Value.Loot(m)) => some(m.copy()),
-        _ => none,
+    let source = item_target_arg(t.nodes[node_at(c, 6)].name, c, "source") else return none
+    let from = slots_arg(c, "sourceSlots") else return none
+    let md = if let i = c.arg_index("modifier") {
+        match c.arguments[i].value {
+            Value.Loot(m) => some(m.copy()),
+            _ => none,
+        }
+    } else {
+        none
     }
-    return some(ItemAction.Set(words[1].copy(), target, slots, ItemFrom.From(source, from, md)))
+    return some(ItemAction.Set(t.nodes[node_at(c, 1)].name.copy(), target, slots, ItemFrom.From(source, from, md)))
 }
 
 // `item`'s target or source, of the kind named, `block` or `entity`, its argument read.
-fn item_target(kind: String, v: Value?) -> ItemTarget? {
+fn item_target_arg(kind: String, c: Context, name: str) -> ItemTarget? {
     if kind == "block" {
-        let at = place(v) else return none
+        let at = place_arg(c, name) else return none
         return some(ItemTarget.Block(at))
     }
-    let who = entities(v) else return none
+    let who = entities_arg(c, name) else return none
     return some(ItemTarget.Entity(who))
 }
 
 // A slot source argument, as `item` is given it.
-fn slots_of(v: Value?) -> SlotsGiven? {
-    return match v {
-        some(Value.Slots(name, source)) => some(SlotsGiven { name: name.copy(), source: source.copy() }),
+fn slots_arg(c: Context, name: str) -> SlotsGiven? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Slots(n, source) => some(SlotsGiven { name: n.copy(), source: source.copy() }),
         _ => none,
     }
 }
@@ -2749,156 +2929,150 @@ pub fn signable_in(t: Tree, input: String, level: i32, types: Registry) -> List<
     return signable(t, dispatch(t, input, level, types, true))
 }
 
-// Words joined by spaces.
-fn join(words: List<String>) -> String {
-    var out = String()
-    for w in words {
-        if not out.is_empty() {
-            out.push_str(" ")
-        }
-        out.push_str(w)
-    }
-    return out
-}
-
 // What `pregen`'s nodes read.
-fn pregen_of(words: List<String>, dimension: Value?, x: Value?, z: Value?, radius: Value?, radius_z: Value?, seconds: Value?) -> PregenCommand {
-    let sub = words[1].copy()
-    let plain = [("start", PregenCommand.Start), ("pause", PregenCommand.Pause), ("continue", PregenCommand.Continue), ("cancel", PregenCommand.Cancel), ("progress", PregenCommand.Progress), ("selection", PregenCommand.Selection), ("spawn", PregenCommand.Spawn), ("worldborder", PregenCommand.WorldBorder), ("silent", PregenCommand.Silent)]
-    for (name, c) in plain {
-        if sub == String(name) {
-            return c.copy()
-        }
-    }
-    if sub == "dimension" or sub == "world" {
-        return PregenCommand.Dimension(id(dimension))
-    }
-    if sub == "center" {
-        if let cx = double_of(x) {
-            if let cz = double_of(z) {
-                return PregenCommand.Center(some((cx, cz)))
+fn pregen_of(t: Tree, c: Context, dimension: Value?, x: Value?, z: Value?, radius: Value?, radius_z: Value?, seconds: Value?) -> PregenCommand {
+    let sub_node = node_at(c, 1)
+    match t.nodes[sub_node].name {
+        "start" => return PregenCommand.Start,
+        "pause" => return PregenCommand.Pause,
+        "continue" => return PregenCommand.Continue,
+        "cancel" => return PregenCommand.Cancel,
+        "progress" => return PregenCommand.Progress,
+        "selection" => return PregenCommand.Selection,
+        "spawn" => return PregenCommand.Spawn,
+        "worldborder" => return PregenCommand.WorldBorder,
+        "silent" => return PregenCommand.Silent,
+        "dimension" => return PregenCommand.Dimension(id(dimension)),
+        "world" => return PregenCommand.Dimension(id(dimension)),
+        "center" => {
+            if let cx = double_of(x) {
+                if let cz = double_of(z) {
+                    return PregenCommand.Center(some((cx, cz)))
+                }
             }
-        }
-        return PregenCommand.Center(none)
-    }
-    if sub == "radius" {
-        if let r = double_of(radius) {
-            return PregenCommand.Radius(r, double_of(radius_z))
-        }
-    }
-    if sub == "shape" {
-        for s in Shape.all() {
-            if words[2] == String(s.name()) {
-                return PregenCommand.Shape(s)
+            return PregenCommand.Center(none)
+        },
+        "radius" => {
+            if let r = double_of(radius) {
+                return PregenCommand.Radius(r, double_of(radius_z))
             }
-        }
-    }
-    if sub == "pattern" {
-        for p in Pattern.all() {
-            if words[2] == String(p.name()) {
-                return PregenCommand.Pattern(p)
+        },
+        "shape" => {
+            let w2 = node_at(c, 2)
+            for s in Shape.all() {
+                if t.nodes[w2].name == s.name() {
+                    return PregenCommand.Shape(s)
+                }
             }
-        }
+        },
+        "pattern" => {
+            let w2 = node_at(c, 2)
+            for p in Pattern.all() {
+                if t.nodes[w2].name == p.name() {
+                    return PregenCommand.Pattern(p)
+                }
+            }
+        },
+        _ => {},
     }
     if let s = int_of(seconds) {
         return PregenCommand.Quiet(s)
     }
-    panic("pregen {sub} isn't one of its commands")
+    panic("pregen {t.nodes[sub_node].name} isn't one of its commands")
 }
 
-// What `data`'s nodes read, by the names of the nodes `words` (CAL-165), or none for a path that
+// What `data`'s nodes read, by the names of the nodes (CAL-165), or none for a path that
 // isn't one of its commands. Each target or source is a literal, `entity`, `block` or
 // `storage`, then the argument after it, `target` or `source`.
-fn data_of(c: Context, words: List<String>) -> DataAction? {
-    if words.len() < 4 {
+fn data_of(t: Tree, c: Context) -> DataAction? {
+    let wlen = word_count(c)
+    if wlen < 4 {
         return none
     }
-    let target = data_target(words[2].copy(), c.argument("target")) else return none
-    let sub = words[1].copy()
-    if sub == "merge" {
-        let nbt = nbt_of(c.argument("nbt")) else return none
+    let target = data_target_arg(t.nodes[node_at(c, 2)].name, c, "target") else return none
+    let sub_node = node_at(c, 1)
+    if t.nodes[sub_node].name == "merge" {
+        let nbt = nbt_arg(c, "nbt") else return none
         return some(DataAction.Merge(target, nbt))
     }
-    if sub == "get" {
-        return some(DataAction.Get(target, path_of(c.argument("path")), double_of(c.argument("scale"))))
+    if t.nodes[sub_node].name == "get" {
+        return some(DataAction.Get(target, path_arg(c, "path"), double_arg(c, "scale")))
     }
-    if sub == "remove" {
-        let p = path_of(c.argument("path")) else return none
+    if t.nodes[sub_node].name == "remove" {
+        let p = path_arg(c, "path") else return none
         return some(DataAction.Remove(target, p))
     }
-    if sub != "modify" or words.len() < 7 {
+    if t.nodes[sub_node].name != "modify" or wlen < 7 {
         return none
     }
-    let to = path_of(c.argument("targetPath")) else return none
-    let word = words[5].copy()
+    let to = path_arg(c, "targetPath") else return none
     var at: usize = 6
-    let how = if word == "insert" {
-        at = 7
-        DataHow.Insert(int_of(c.argument("index")) ?? 0)
-    } else if word == "prepend" {
-        DataHow.Insert(0)
-    } else if word == "append" {
-        DataHow.Insert(-1)
-    } else if word == "set" {
-        DataHow.Set
-    } else if word == "merge" {
-        DataHow.Merge
-    } else {
+    let how = match t.nodes[node_at(c, 5)].name {
+        "insert" => {
+            at = 7
+            DataHow.Insert(int_arg(c, "index") ?? 0)
+        },
+        "prepend" => DataHow.Insert(0),
+        "append" => DataHow.Insert(-1),
+        "set" => DataHow.Set,
+        "merge" => DataHow.Merge,
+        _ => return none,
+    }
+    if at >= wlen {
         return none
     }
-    if at >= words.len() {
-        return none
-    }
-    let kind = words[at].copy()
-    if kind == "value" {
-        let v = nbt_of(c.argument("value")) else return none
+    let kind_node = node_at(c, at)
+    if t.nodes[kind_node].name == "value" {
+        let v = nbt_arg(c, "value") else return none
         return some(DataAction.Modify(target, to, how, DataSource.Value(v)))
     }
-    if at + 1 >= words.len() {
+    if at + 1 >= wlen {
         return none
     }
-    if kind == "compute" {
+    if t.nodes[kind_node].name == "compute" {
         // `compute default|block <computePos>|entity <computeTarget> float|integer <provider>`,
         // `LootContextSources.addContextSources` (CAL-498).
-        let provider = match c.argument("provider") {
-            some(Value.Loot(given)) => given.copy(),
+        let pi = c.arg_index("provider") else return none
+        let provider = match c.arguments[pi].value {
+            Value.Loot(given) => given.copy(),
             _ => return none,
         }
         var from = ComputeFrom.Default
-        if words[at + 1] == "block" {
-            let p = place(c.argument("computePos")) else return none
+        if word_eq(t, c, at + 1, "block") {
+            let p = place_arg(c, "computePos") else return none
             from = ComputeFrom.Block(p)
-        } else if words[at + 1] == "entity" {
-            let who = entities(c.argument("computeTarget")) else return none
+        } else if word_eq(t, c, at + 1, "entity") {
+            let who = entities_arg(c, "computeTarget") else return none
             from = ComputeFrom.Entity(who)
         }
-        let float = words[words.len() - 2] == "float"
+        let float = word_eq(t, c, wlen - 2, "float")
         return some(DataAction.Modify(target, to, how, DataSource.Compute(from, float, provider)))
     }
-    let from = data_target(words[at + 1].copy(), c.argument("source")) else return none
-    let from_path = path_of(c.argument("sourcePath"))
-    if kind == "from" {
+    let from = data_target_arg(t.nodes[node_at(c, at + 1)].name, c, "source") else return none
+    let from_path = path_arg(c, "sourcePath")
+    if t.nodes[kind_node].name == "from" {
         return some(DataAction.Modify(target, to, how, DataSource.From(from, from_path)))
     }
-    if kind == "string" {
-        return some(DataAction.Modify(target, to, how, DataSource.Text(from, from_path, int_of(c.argument("start")), int_of(c.argument("end")))))
+    if t.nodes[kind_node].name == "string" {
+        return some(DataAction.Modify(target, to, how, DataSource.Text(from, from_path, int_arg(c, "start"), int_arg(c, "end"))))
     }
     return none
 }
 
 // A `data` target or source, by the literal before it and its argument.
-fn data_target(kind: String, v: Value?) -> DataTarget? {
+fn data_target_arg(kind: String, c: Context, name: str) -> DataTarget? {
     if kind == "entity" {
-        let s = entities(v) else return none
+        let s = entities_arg(c, name) else return none
         return some(DataTarget.Entity(s))
     }
     if kind == "block" {
-        let p = place(v) else return none
+        let p = place_arg(c, name) else return none
         return some(DataTarget.Block(p))
     }
     if kind == "storage" {
-        return match v {
-            some(Value.Id(i)) => some(DataTarget.Storage(i.copy())),
+        let i = c.arg_index(name) else return none
+        return match c.arguments[i].value {
+            Value.Id(idv) => some(DataTarget.Storage(idv.copy())),
             _ => none,
         }
     }
@@ -2906,83 +3080,76 @@ fn data_target(kind: String, v: Value?) -> DataTarget? {
 }
 
 // An NBT path argument.
-fn path_of(v: Value?) -> NbtPath? {
-    return match v {
-        some(Value.Path(p)) => some(p.copy()),
+fn path_arg(c: Context, name: str) -> NbtPath? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Path(p) => some(p.copy()),
         _ => none,
     }
 }
 
 // A tag argument.
-fn nbt_of(v: Value?) -> Tag? {
-    return match v {
-        some(Value.Nbt(t)) => some(t.copy()),
+fn nbt_arg(c: Context, name: str) -> Tag? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Nbt(t) => some(t.copy()),
         _ => none,
     }
 }
 
-// What `team`'s nodes read, by the names of the nodes `words` (CAL-165), or none for a path
+// What `team`'s nodes read, by the names of the nodes (CAL-165), or none for a path
 // that isn't one of its commands.
-fn team_of(c: Context, words: List<String>) -> TeamAction? {
-    if words.len() < 2 {
+fn team_of(t: Tree, c: Context) -> TeamAction? {
+    let wlen = word_count(c)
+    if wlen < 2 {
         return none
     }
-    let sub = words[1].copy()
-    if sub == "list" {
-        return some(TeamAction.List(if words.len() > 2 { some(text(c.argument("team"))) } else { none }))
+    let sub_node = node_at(c, 1)
+    if t.nodes[sub_node].name == "list" {
+        return some(TeamAction.List(if wlen > 2 { some(text(c.argument("team"))) } else { none }))
     }
-    if words.len() < 3 {
+    if wlen < 3 {
         return none
     }
-    if sub == "leave" {
+    if t.nodes[sub_node].name == "leave" {
         let members = holder_of(c.argument("members")) else return none
         return some(TeamAction.Leave(members))
     }
     let name = text(c.argument("team"))
-    if sub == "add" {
+    if t.nodes[sub_node].name == "add" {
         let shown = match c.argument("displayName") {
             some(Value.Shown(s)) => some(s.copy()),
             _ => none,
         }
         return some(TeamAction.Add(name, shown))
     }
-    if sub == "remove" {
+    if t.nodes[sub_node].name == "remove" {
         return some(TeamAction.Remove(name))
     }
-    if sub == "empty" {
+    if t.nodes[sub_node].name == "empty" {
         return some(TeamAction.Empty(name))
     }
-    if sub == "join" {
+    if t.nodes[sub_node].name == "join" {
         return some(TeamAction.Join(name, holder_of(c.argument("members"))))
     }
-    if sub != "modify" or words.len() < 5 {
+    if t.nodes[sub_node].name != "modify" or wlen < 5 {
         return none
     }
-    let what = words[3].copy()
     let allowed = match c.argument("allowed") {
         some(Value.Bool(b)) => b,
         _ => false,
     }
-    let change = if what == "displayName" {
-        TeamChange.Name(component_arg(c.argument("displayName")))
-    } else if what == "color" {
-        TeamChange.Color(if words[4] == "reset" { none } else { int_of(c.argument("value")) })
-    } else if what == "friendlyFire" {
-        TeamChange.FriendlyFire(allowed)
-    } else if what == "seeFriendlyInvisibles" {
-        TeamChange.SeeInvisibles(allowed)
-    } else if what == "nametagVisibility" {
-        TeamChange.NameTags(visibility_named(words[4]))
-    } else if what == "deathMessageVisibility" {
-        TeamChange.DeathMessages(visibility_named(words[4]))
-    } else if what == "collisionRule" {
-        TeamChange.Collision(collision_named(words[4]))
-    } else if what == "prefix" {
-        TeamChange.Prefix(component_arg(c.argument("prefix")))
-    } else if what == "suffix" {
-        TeamChange.Suffix(component_arg(c.argument("suffix")))
-    } else {
-        return none
+    let change = match t.nodes[node_at(c, 3)].name {
+        "displayName" => TeamChange.Name(component_arg(c.argument("displayName"))),
+        "color" => TeamChange.Color(if word_eq(t, c, 4, "reset") { none } else { int_of(c.argument("value")) }),
+        "friendlyFire" => TeamChange.FriendlyFire(allowed),
+        "seeFriendlyInvisibles" => TeamChange.SeeInvisibles(allowed),
+        "nametagVisibility" => TeamChange.NameTags(visibility_named(t.nodes[node_at(c, 4)].name)),
+        "deathMessageVisibility" => TeamChange.DeathMessages(visibility_named(t.nodes[node_at(c, 4)].name)),
+        "collisionRule" => TeamChange.Collision(collision_named(t.nodes[node_at(c, 4)].name)),
+        "prefix" => TeamChange.Prefix(component_arg(c.argument("prefix"))),
+        "suffix" => TeamChange.Suffix(component_arg(c.argument("suffix"))),
+        _ => return none,
     }
     return some(TeamAction.Change(name, change))
 }
@@ -2996,101 +3163,115 @@ fn collision_named(word: String) -> i32 {
     return if word == "never" { 1 } else if word == "pushOtherTeams" { 2 } else if word == "pushOwnTeam" { 3 } else { 0 }
 }
 
-// What `scoreboard`'s nodes read, by the names of the nodes `words` and `path` (CAL-165), or none
+// What `scoreboard`'s nodes read, by the names of the nodes (CAL-165), or none
 // for a path that isn't one of its commands.
-fn scoreboard_of(c: Context, words: List<String>, path: String) -> ScoreboardAction? {
-    if path == "scoreboard objectives list" {
-        return some(ScoreboardAction.ListObjectives)
+fn scoreboard_of(t: Tree, c: Context) -> ScoreboardAction? {
+    let wlen = word_count(c)
+    if wlen < 3 {
+        return none
     }
-    if path.starts_with("scoreboard objectives add objective criteria") {
-        let shown = match c.argument("displayName") {
-            some(Value.Shown(s)) => some(s.copy()),
-            _ => none,
+    if word_eq(t, c, 1, "objectives") {
+        let w2 = node_at(c, 2)
+        if wlen == 3 and t.nodes[w2].name == "list" {
+            return some(ScoreboardAction.ListObjectives)
         }
-        return some(ScoreboardAction.AddObjective(text(c.argument("objective")), text(c.argument("criteria")), shown))
-    }
-    if path == "scoreboard objectives remove objective" {
-        return some(ScoreboardAction.RemoveObjective(text(c.argument("objective"))))
-    }
-    if path.starts_with("scoreboard objectives setdisplay slot") {
-        let slot = int_of(c.argument("slot")) ?? 0
-        let shown = match c.argument("objective") {
-            some(Value.Text(t)) => some(t.copy()),
-            _ => none,
+        if wlen >= 5 and t.nodes[w2].name == "add" and word_eq(t, c, 3, "objective") and word_eq(t, c, 4, "criteria") {
+            let shown = component_opt_arg(c, "displayName")
+            return some(ScoreboardAction.AddObjective(text_arg(c, "objective"), text_arg(c, "criteria"), shown))
         }
-        return some(ScoreboardAction.SetDisplay(usize.wrap(slot), shown))
-    }
-    if path.starts_with("scoreboard objectives modify objective ") {
-        let name = text(c.argument("objective"))
-        let what = words[4].copy()
-        if what == "displayname" {
-            return some(ScoreboardAction.DisplayName(name, component_arg(c.argument("displayName"))))
+        if wlen == 4 and t.nodes[w2].name == "remove" and word_eq(t, c, 3, "objective") {
+            return some(ScoreboardAction.RemoveObjective(text_arg(c, "objective")))
         }
-        if what == "rendertype" {
-            return some(ScoreboardAction.RenderType(name, words[5] == "hearts"))
+        if wlen >= 4 and t.nodes[w2].name == "setdisplay" and word_eq(t, c, 3, "slot") {
+            let slot = int_arg(c, "slot") ?? 0
+            let shown = text_opt_arg(c, "objective")
+            return some(ScoreboardAction.SetDisplay(usize.wrap(slot), shown))
         }
-        if what == "displayautoupdate" {
-            let on = match c.argument("value") {
-                some(Value.Bool(b)) => b,
-                _ => false,
+        if wlen >= 5 and t.nodes[w2].name == "modify" and word_eq(t, c, 3, "objective") {
+            let name = text_arg(c, "objective")
+            let what_node = node_at(c, 4)
+            if t.nodes[what_node].name == "displayname" {
+                return some(ScoreboardAction.DisplayName(name, component_arg_of(c, "displayName")))
             }
-            return some(ScoreboardAction.AutoUpdate(name, on))
+            if t.nodes[what_node].name == "rendertype" {
+                return some(ScoreboardAction.RenderType(name, word_eq(t, c, 5, "hearts")))
+            }
+            if t.nodes[what_node].name == "displayautoupdate" {
+                return some(ScoreboardAction.AutoUpdate(name, bool_arg(c, "value")))
+            }
+            return some(ScoreboardAction.ObjectiveFormat(name, format_given(t, c, 5)))
         }
-        return some(ScoreboardAction.ObjectiveFormat(name, format_given(c, words, 5)))
+        return none
     }
-    if path == "scoreboard players list" or path == "scoreboard players list target" {
-        return some(ScoreboardAction.ListHolders(holder_of(c.argument("target"))))
-    }
-    if path == "scoreboard players get target objective" {
-        let who = holder_of(c.argument("target")) ?? Holder.Named(String())
-        return some(ScoreboardAction.Get(who, text(c.argument("objective"))))
-    }
-    let targets = holder_of(c.argument("targets")) ?? Holder.Named(String())
-    let sub = if words.len() > 2 { words[2].copy() } else { String() }
-    if (sub == "set" or sub == "add" or sub == "remove") and words.len() == 6 {
-        return some(ScoreboardAction.Change(sub, targets, text(c.argument("objective")), int_of(c.argument("score")) ?? 0))
-    }
-    if sub == "reset" {
-        let objective = match c.argument("objective") {
-            some(Value.Text(t)) => some(t.copy()),
-            _ => none,
+    if word_eq(t, c, 1, "players") {
+        let w2 = node_at(c, 2)
+        if t.nodes[w2].name == "list" and (wlen == 3 or (wlen == 4 and word_eq(t, c, 3, "target"))) {
+            return some(ScoreboardAction.ListHolders(holder_arg(c, "target")))
         }
-        return some(ScoreboardAction.Reset(targets, objective))
-    }
-    if sub == "enable" {
-        return some(ScoreboardAction.Enable(targets, text(c.argument("objective"))))
-    }
-    if path.starts_with("scoreboard players display name targets objective") {
-        let shown = match c.argument("name") {
-            some(Value.Shown(s)) => some(s.copy()),
-            _ => none,
+        if wlen == 5 and t.nodes[w2].name == "get" and word_eq(t, c, 3, "target") and word_eq(t, c, 4, "objective") {
+            let who = holder_arg(c, "target") ?? Holder.Named(String())
+            return some(ScoreboardAction.Get(who, text_arg(c, "objective")))
         }
-        return some(ScoreboardAction.ScoreName(targets, text(c.argument("objective")), shown))
-    }
-    if path.starts_with("scoreboard players display numberformat targets objective") {
-        return some(ScoreboardAction.ScoreFormat(targets, text(c.argument("objective")), format_given(c, words, 6)))
-    }
-    if path == "scoreboard players operation targets targetObjective operation source sourceObjective" {
-        let from = holder_of(c.argument("source")) ?? Holder.Named(String())
-        return some(ScoreboardAction.Operation(targets, text(c.argument("targetObjective")), text(c.argument("operation")), from, text(c.argument("sourceObjective"))))
+        let targets = holder_arg(c, "targets") ?? Holder.Named(String())
+        match t.nodes[w2].name {
+            "set" => {
+                if wlen == 6 {
+                    return some(ScoreboardAction.Change(String("set"), targets, text_arg(c, "objective"), int_arg(c, "score") ?? 0))
+                }
+            },
+            "add" => {
+                if wlen == 6 {
+                    return some(ScoreboardAction.Change(String("add"), targets, text_arg(c, "objective"), int_arg(c, "score") ?? 0))
+                }
+            },
+            "remove" => {
+                if wlen == 6 {
+                    return some(ScoreboardAction.Change(String("remove"), targets, text_arg(c, "objective"), int_arg(c, "score") ?? 0))
+                }
+            },
+            "reset" => {
+                let objective = text_opt_arg(c, "objective")
+                return some(ScoreboardAction.Reset(targets, objective))
+            },
+            "enable" => return some(ScoreboardAction.Enable(targets, text_arg(c, "objective"))),
+            "display" => {
+                if wlen >= 6 and word_eq(t, c, 4, "targets") and word_eq(t, c, 5, "objective") {
+                    if word_eq(t, c, 3, "name") {
+                        let shown = component_opt_arg(c, "name")
+                        return some(ScoreboardAction.ScoreName(targets, text_arg(c, "objective"), shown))
+                    }
+                    if word_eq(t, c, 3, "numberformat") {
+                        return some(ScoreboardAction.ScoreFormat(targets, text_arg(c, "objective"), format_given(t, c, 6)))
+                    }
+                }
+            },
+            "operation" => {
+                if wlen == 8 and word_eq(t, c, 3, "targets") and word_eq(t, c, 4, "targetObjective") and word_eq(t, c, 5, "operation") and word_eq(t, c, 6, "source") and word_eq(t, c, 7, "sourceObjective") {
+                    let from = holder_arg(c, "source") ?? Holder.Named(String())
+                    return some(ScoreboardAction.Operation(targets, text_arg(c, "targetObjective"), text_arg(c, "operation"), from, text_arg(c, "sourceObjective")))
+                }
+            },
+            _ => {},
+        }
     }
     return none
 }
 
 // The number format a `numberformat` node's children give, the word at `at` saying which, or
 // none where there are no more.
-fn format_given(c: Context, words: List<String>, at: usize) -> NumberFormatGiven? {
-    if words.len() <= at {
+fn format_given(t: Tree, c: Context, at: usize) -> NumberFormatGiven? {
+    if word_count(c) <= at {
         return none
     }
-    if words[at] == "blank" {
+    if word_eq(t, c, at, "blank") {
         return some(NumberFormatGiven.Blank)
     }
-    if words[at] == "fixed" {
-        return some(NumberFormatGiven.Fixed(component_arg(c.argument("contents"))))
+    if word_eq(t, c, at, "fixed") {
+        return some(NumberFormatGiven.Fixed(component_arg_of(c, "contents")))
     }
-    return match c.argument("style") {
-        some(Value.Nbt(t)) => some(NumberFormatGiven.Styled(t.copy())),
+    let i = c.arg_index("style") else return none
+    return match c.arguments[i].value {
+        Value.Nbt(tag) => some(NumberFormatGiven.Styled(tag.copy())),
         _ => none,
     }
 }
@@ -3105,48 +3286,50 @@ fn holder_of(v: Value?) -> Holder? {
 
 // `bossbar`'s action, as `BossBarCommands.register` reads it (D606), or none for a path it
 // doesn't run.
-fn bossbar_of(c: Context, words: List<String>, path: String) -> BossBarAction? {
-    if path == "bossbar list" {
+fn bossbar_of(t: Tree, c: Context) -> BossBarAction? {
+    let wlen = word_count(c)
+    if wlen == 2 and word_eq(t, c, 1, "list") {
         return some(BossBarAction.List)
     }
-    if words.len() < 3 {
+    if wlen < 3 {
         return none
     }
     let bar = id(c.argument("id"))
-    if path == "bossbar add id name" {
+    if wlen == 4 and word_eq(t, c, 1, "add") and word_eq(t, c, 2, "id") and word_eq(t, c, 3, "name") {
         return some(BossBarAction.Add(bar, component_arg(c.argument("name"))))
     }
-    if path == "bossbar remove id" {
+    if wlen == 3 and word_eq(t, c, 1, "remove") and word_eq(t, c, 2, "id") {
         return some(BossBarAction.Remove(bar))
     }
-    if words[1] == "get" and words.len() == 4 {
-        return some(BossBarAction.Get(bar, words[3].copy()))
+    if wlen == 4 and word_eq(t, c, 1, "get") {
+        return some(BossBarAction.Get(bar, t.nodes[node_at(c, 3)].name.copy()))
     }
-    if words[1] != "set" or words.len() < 4 {
+    if not word_eq(t, c, 1, "set") or wlen < 4 {
         return none
     }
-    let what = words[3].copy()
-    if path == "bossbar set id name name" {
+    let what_node = node_at(c, 3)
+    if wlen == 5 and word_eq(t, c, 2, "id") and t.nodes[what_node].name == "name" and word_eq(t, c, 4, "name") {
         return some(BossBarAction.Name(bar, component_arg(c.argument("name"))))
     }
-    if (what == "color" or what == "style") and words.len() == 5 {
-        return some(BossBarAction.Look(bar, what == "color", words[4].copy()))
+    if wlen == 5 and (t.nodes[what_node].name == "color" or t.nodes[what_node].name == "style") {
+        return some(BossBarAction.Look(bar, t.nodes[what_node].name == "color", t.nodes[node_at(c, 4)].name.copy()))
     }
-    if path == "bossbar set id value value" or path == "bossbar set id max max" {
-        let n = int_of(c.argument(if what == "value" { "value" } else { "max" })) else return none
-        return some(BossBarAction.Number(bar, what == "value", n))
+    if wlen == 5 and word_eq(t, c, 2, "id") and ((t.nodes[what_node].name == "value" and word_eq(t, c, 4, "value")) or (t.nodes[what_node].name == "max" and word_eq(t, c, 4, "max"))) {
+        let is_val = t.nodes[what_node].name == "value"
+        let n = int_of(c.argument(if is_val { "value" } else { "max" })) else return none
+        return some(BossBarAction.Number(bar, is_val, n))
     }
-    if path == "bossbar set id visible visible" {
+    if wlen == 5 and word_eq(t, c, 2, "id") and t.nodes[what_node].name == "visible" and word_eq(t, c, 4, "visible") {
         let on = match c.argument("visible") {
             some(Value.Bool(b)) => b,
             _ => false,
         }
         return some(BossBarAction.Visible(bar, on))
     }
-    if path == "bossbar set id players" {
+    if wlen == 4 and word_eq(t, c, 2, "id") and t.nodes[what_node].name == "players" {
         return some(BossBarAction.Players(bar, none))
     }
-    if path == "bossbar set id players targets" {
+    if wlen == 5 and word_eq(t, c, 2, "id") and t.nodes[what_node].name == "players" and word_eq(t, c, 4, "targets") {
         return some(BossBarAction.Players(bar, entities(c.argument("targets"))))
     }
     return none
@@ -3283,6 +3466,135 @@ fn entities(v: Value?) -> Selector? {
     }
 }
 
+// Zero-extra-copy argument readers indexed directly into `c.arguments`.
+fn entities_arg(c: Context, name: str) -> Selector? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Entities(s) => some(s.copy()),
+        _ => none,
+    }
+}
+
+fn place_arg(c: Context, name: str) -> Coordinates? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Place(p) => some(p),
+        _ => none,
+    }
+}
+
+fn text_arg(c: Context, name: str) -> String {
+    let i = c.arg_index(name) else panic("the argument isn't text")
+    return match c.arguments[i].value {
+        Value.Text(s) => s.copy(),
+        _ => panic("the argument isn't text"),
+    }
+}
+
+fn text_opt_arg(c: Context, name: str) -> String? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Text(s) => some(s.copy()),
+        _ => none,
+    }
+}
+
+fn id_arg(c: Context, name: str) -> Identifier {
+    let i = c.arg_index(name) else panic("the argument isn't an identifier")
+    return match c.arguments[i].value {
+        Value.Id(v) => v.copy(),
+        _ => panic("the argument isn't an identifier"),
+    }
+}
+
+fn int_arg(c: Context, name: str) -> i32? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Int(v) => some(v),
+        _ => none,
+    }
+}
+
+fn double_arg(c: Context, name: str) -> f64? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Double(v) => some(v),
+        _ => none,
+    }
+}
+
+fn bool_arg(c: Context, name: str) -> bool {
+    let i = c.arg_index(name) else return false
+    return match c.arguments[i].value {
+        Value.Bool(b) => b,
+        _ => false,
+    }
+}
+
+fn eyes_arg(c: Context, name: str) -> bool {
+    let i = c.arg_index(name) else return false
+    return match c.arguments[i].value {
+        Value.Eyes(e) => e,
+        _ => false,
+    }
+}
+
+fn holder_arg(c: Context, name: str) -> Holder? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Holder(h) => some(h.copy()),
+        _ => none,
+    }
+}
+
+fn component_arg_of(c: Context, name: str) -> Component {
+    let i = c.arg_index(name) else panic("the argument isn't a component")
+    return match c.arguments[i].value {
+        Value.Shown(comp) => comp.copy(),
+        _ => panic("the argument isn't a component"),
+    }
+}
+
+fn component_opt_arg(c: Context, name: str) -> Component? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Shown(comp) => some(comp.copy()),
+        _ => none,
+    }
+}
+
+fn block_arg(c: Context, name: str) -> BlockInput? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Block(b) => some(b.copy()),
+        _ => none,
+    }
+}
+
+fn block_test_arg(c: Context, name: str) -> BlockTest? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.BlockTest(b) => some(b.copy()),
+        _ => none,
+    }
+}
+
+fn item_test_arg(c: Context, name: str) -> ItemTest? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.ItemTest(it) => some(it.copy()),
+        _ => none,
+    }
+}
+
+fn stack_arg(c: Context, name: str) -> ItemInput? {
+    let i = c.arg_index(name) else return none
+    return match c.arguments[i].value {
+        Value.Stack(s) => some(s.copy()),
+        _ => none,
+    }
+}
+
 /// `getSmartUsage`: how each child of the node `at` the source may use is used, for `help`,
 /// in the order they were added.
 pub fn usage(t: Tree, at: usize, level: i32) -> List<String> {
@@ -3300,22 +3612,21 @@ pub fn usage(t: Tree, at: usize, level: i32) -> List<String> {
 // deep, where it redirects, or its one child's usage, or its children's if they're used alike,
 // or their own usages, `(a|b)`, in brackets where the node runs a command.
 fn smart_usage(t: Tree, at: usize, level: i32, optional: bool, deep: bool) -> String? {
-    let n = t.nodes[at].copy()
-    if n.level > level {
+    if t.nodes[at].level > level {
         return none
     }
-    let own_text = usage_text(n)
+    let own_text = usage_text(t, at)
     let shown = if optional { "[{own_text}]" } else { own_text }
-    let child_optional = n.executable
+    let child_optional = t.nodes[at].executable
     if deep {
         return some(shown)
     }
-    if let r = n.redirect {
-        let to = if r == 0 { String("...") } else { "-> {usage_text(t.nodes[r].copy())}" }
+    if let r = t.nodes[at].redirect {
+        let to = if r == 0 { String("...") } else { "-> {usage_text(t, r)}" }
         return some("{shown} {to}")
     }
     var children = List<usize>()
-    for c in n.children {
+    for c in t.nodes[at].children {
         if t.nodes[c].level <= level {
             children.push(c)
         }
@@ -3349,7 +3660,7 @@ fn smart_usage(t: Tree, at: usize, level: i32, optional: bool, deep: bool) -> St
                 if not all.is_empty() {
                     all.push_str("|")
                 }
-                all.push_str(usage_text(t.nodes[c].copy()))
+                all.push_str(usage_text(t, c))
             }
             return some(if child_optional { "{shown} [{all}]" } else { "{shown} ({all})" })
         }
@@ -3358,10 +3669,10 @@ fn smart_usage(t: Tree, at: usize, level: i32, optional: bool, deep: bool) -> St
 }
 
 // `getUsageText`: a literal's word, or an argument's name in angle brackets.
-fn usage_text(n: Node) -> String {
-    return match n.kind {
-        Kind.Argument(_) => "<{n.name}>",
-        _ => n.name.copy(),
+fn usage_text(t: Tree, at: usize) -> String {
+    return match t.nodes[at].kind {
+        Kind.Argument(_) => "<{t.nodes[at].name}>",
+        _ => t.nodes[at].name.copy(),
     }
 }
 
@@ -3484,36 +3795,23 @@ pub fn registry_resource_names(r: Registries, out: mut List<ResourceNames>) {
         out.push(ResourceNames { registry: String("minecraft:worldgen/structure"), names: r.world[at].entries.copy(), tags: tags })
     }
     if let at = r.find_world(String("worldgen/template_pool")) {
-        out.push(ResourceNames { registry: String("minecraft:worldgen/template_pool"), names: r.world[at].entries.copy() })
-    }
-    // The damage types, for `damage` (CAL-165).
-    if let at = r.find(String("damage_type")) {
-        out.push(ResourceNames { registry: String("minecraft:damage_type"), names: r.synced[at].entries.copy() })
-    }
-    // The advancements, for `advancement`'s keys to suggest (CAL-1182).
-    if let at = r.find_reloadable(String("advancement")) {
-        out.push(ResourceNames { registry: String("minecraft:advancement"), names: r.reloadable[at].entries.copy() })
-    }
-    // The structures and their tags, for `place structure` and `locate structure`, and the
-    // template pools, for `place jigsaw`, to suggest (CAL-1182).
-    for name in ["worldgen/structure", "worldgen/template_pool"] {
-        if let at = r.find_world(String(name)) {
-            var tags = List<Identifier>()
-            for t in r.world[at].tags {
-                tags.push(t.name.copy())
-            }
-            out.push(ResourceNames { registry: "minecraft:{name}", names: r.world[at].entries.copy(), tags: tags })
+        var tags = List<Identifier>()
+        for t in r.world[at].tags {
+            tags.push(t.name.copy())
         }
+        out.push(ResourceNames { registry: String("minecraft:worldgen/template_pool"), names: r.world[at].entries.copy(), tags: tags })
     }
 }
 
-fn profile_action_of(words: List<String>, opt_val: Value?) -> ProfileAction {
-    let sub = if words.len() > 1 { words[1].copy() } else { String("status") }
+fn profile_action_of(t: Tree, c: Context, opt_val: Value?) -> ProfileAction {
     let opts = match opt_val {
         some(Value.Text(s)) => s.copy(),
         _ => String(),
     }
-    return match sub {
+    if word_count(c) <= 1 {
+        return ProfileAction.Status
+    }
+    return match t.nodes[node_at(c, 1)].name {
         "start" => ProfileAction.Start(opts),
         "stop" => ProfileAction.Stop(opts),
         "status" => ProfileAction.Status,

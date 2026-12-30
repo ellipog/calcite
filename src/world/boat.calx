@@ -31,10 +31,11 @@ import world.collision.{Aabb, CollisionBlocks, counted_ground, counted_in}
 import world.currents.{height}
 import world.damage.{BYPASSES_INVULNERABILITY, DamageTypes}
 import world.entity_data.{AIR_SUPPLY, BOAT_BUBBLE_TIME, BOAT_PADDLE_LEFT, BOAT_PADDLE_RIGHT, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, INVISIBLE_FLAG, NO_GRAVITY, ON_FIRE_FLAG, SHARED_FLAGS, SILENT, TICKS_FROZEN, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value, boat_data}
-import world.flowing.{is_source, liquid_of}
+import world.flowing.{is_source}
+import world.flowing.{Liquid}
 import world.living.{view_vector}
 import world.leash.{ELASTIC_DISTANCE, Held, Holding, Leash, SNAP_DISTANCE, box_distance, lead_stack, leash_data, leash_pull, quad_leash_pull}
-import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, LAVA_IGNITE, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, risen, touch_block_with}
+import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, Inside, LAVA_IGNITE, Movement, Rain, Told, Touched, bubble_open_above, fluid_effects, inside_check_cached, risen, touch_block_with}
 import world.pos.{BlockPos}
 import world.event_source.{EventSource}
 import world.movement.{MovementStates, Mover, meets}
@@ -49,6 +50,24 @@ pub const IN_AIR: i32 = 4
 // What it is before its first tick finds it, null.
 const NO_STATUS: i32 = -1
 
+const BOAT_NAMES: [str; 22] = [
+    "minecraft:oak_boat", "minecraft:spruce_boat", "minecraft:birch_boat", "minecraft:jungle_boat",
+    "minecraft:acacia_boat", "minecraft:cherry_boat", "minecraft:dark_oak_boat", "minecraft:pale_oak_boat",
+    "minecraft:mangrove_boat", "minecraft:poplar_boat", "minecraft:bamboo_raft",
+    "minecraft:oak_chest_boat", "minecraft:spruce_chest_boat", "minecraft:birch_chest_boat", "minecraft:jungle_chest_boat",
+    "minecraft:acacia_chest_boat", "minecraft:cherry_chest_boat", "minecraft:dark_oak_chest_boat", "minecraft:pale_oak_chest_boat",
+    "minecraft:mangrove_chest_boat", "minecraft:poplar_chest_boat", "minecraft:bamboo_chest_raft",
+]
+
+fn find_boat_kind(name: String) -> u8? {
+    for i in 0usize..22usize {
+        if name == BOAT_NAMES[i] {
+            return some(u8.wrap(i))
+        }
+    }
+    return none
+}
+
 /// The boats' and rafts' types, by name, `EntityTypes`' `boatFactory`, `chestBoatFactory`,
 /// `raftFactory` and `chestRaftFactory`, each dropping the item of its own name.
 pub fn boat_kinds() -> List<str> {
@@ -57,12 +76,7 @@ pub fn boat_kinds() -> List<str> {
 
 /// Whether `name` is a boat's or a raft's type, and so its item's.
 pub fn is_boat_kind(name: String) -> bool {
-    for k in boat_kinds() {
-        if name == k {
-            return true
-        }
-    }
-    return false
+    return find_boat_kind(name) != none
 }
 
 /// The class `name`'s type makes, as `EntityTypeTest.forExactClass` tells types apart: the ten
@@ -95,9 +109,15 @@ pub struct Boat {
     pub data: EntityData
     /// Its type, as `minecraft:oak_boat`, which is the item it drops too, `getDropItem`.
     pub kind: String
+    kind_id: u8 = 0u8
+    is_raft: bool = false
+    is_chest: bool = false
     /// Where it is in water and was last tick, `status` and `oldStatus`.
     pub status: i32 = NO_STATUS
     old_status: i32 = NO_STATUS
+    status_x: f64 = f64.NAN
+    status_y: f64 = f64.NAN
+    status_z: f64 = f64.NAN
     /// How long it's been under water, `outOfControlTicks`.
     out_of_control: f32 = 0.0f32
     /// How fast it turns, `deltaRotation`, which its float slows.
@@ -162,7 +182,10 @@ impl Boat {
         body.emits_events = true
         // No drag through the air, `AbstractBoat.getAirDrag`, so a bounce isn't slowed (CAL-1409).
         body.air_drag = 1.0f32
-        var b = Boat { body: body, data: boat_data(), kind: kind }
+        let kind_id = find_boat_kind(kind) ?? 0u8
+        let is_raft = kind.ends_with("_raft")
+        let is_chest = kind.ends_with("_chest_boat") or kind.ends_with("_chest_raft")
+        var b = Boat { body: body, data: boat_data(), kind: kind, kind_id: kind_id, is_raft: is_raft, is_chest: is_chest }
         if b.has_chest() {
             for _ in 0..27 {
                 b.items.push(none)
@@ -184,22 +207,17 @@ impl Boat {
 
     /// Its type's name, `EntityType.getKey`, as its saved data's `id`.
     pub fn type_name(self) -> str {
-        for k in boat_kinds() {
-            if self.kind == k {
-                return k
-            }
-        }
-        return "minecraft:oak_boat"
+        return BOAT_NAMES[usize(self.kind_id)]
     }
 
     /// Whether it's a raft, whose riders sit higher, `Raft`.
     pub fn raft(self) -> bool {
-        return self.kind.ends_with("_raft")
+        return self.is_raft
     }
 
     /// Whether it has a chest, `AbstractChestBoat`.
     pub fn has_chest(self) -> bool {
-        return self.kind.ends_with("_chest_boat") or self.kind.ends_with("_chest_raft")
+        return self.is_chest
     }
 
     /// Whether it's silent, `isSilent`.
@@ -236,6 +254,9 @@ impl Boat {
         self.body.tick_count += 1
         self.old_status = self.status
         self.status = self.find_status(f, m, blocks)
+        self.status_x = self.body.x
+        self.status_y = self.body.y
+        self.status_z = self.body.z
         if self.status != UNDER_WATER and self.status != UNDER_FLOWING_WATER {
             self.out_of_control = 0.0f32
         } else {
@@ -264,6 +285,7 @@ impl Boat {
         }
         let at = self.saved_knot() else return none
         self.knot_asked = true
+        self.status_x = f64.NAN
         return some(at)
     }
 
@@ -289,7 +311,7 @@ impl Boat {
         } else {
             // The server's with no player steering it: no rider works its paddles. With one whose
             // client can't move it, their keys row it here as that client would.
-            if not steered {
+            if not steered and (self.data.flag(BOAT_PADDLE_LEFT) or self.data.flag(BOAT_PADDLE_RIGHT)) {
                 self.set_paddles(false, false)
             }
             self.float_boat(f, m, blocks)
@@ -298,15 +320,15 @@ impl Boat {
             }
             let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
             self.move_boat(f, m, t, blocks, vx, vy, vz)
-            if not self.body.removed {
+            if not self.body.removed and self.body.has_moved_acts() {
                 for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
                     self.act(a.copy(), heard)
                 }
             }
         }
         for i in 0..2 {
-            let moves = self.body.final_moves()
-            self.blocks_act(f, t, types, blocks, moves, i == 0 and not client_moves, drops, active_steerer, mut sounds)
+            self.body.finish_moves()
+            self.blocks_act_last(f, t, types, blocks, i == 0 and not client_moves, drops, active_steerer, mut sounds)
         }
         // Riders a column drags down lets go are gone before the paddles turn, so none's worked
         // then, `getPaddleState`'s `getControllingPassenger` (CAL-1191); likewise a boat broken in
@@ -315,10 +337,15 @@ impl Boat {
         let bubble_steered = client_moves and not self.body.removed
         let ejected = self.tick_bubble_column(bubble_steered, sounds.len())
         let working = steered and not ejected and not self.body.removed
+        var paddle_status: i32? = if self.status != NO_STATUS and self.body.x.to_bits() == self.status_x.to_bits() and self.body.y.to_bits() == self.status_y.to_bits() and self.body.z.to_bits() == self.status_z.to_bits() {
+            some(self.status)
+        } else {
+            none
+        }
         let left = self.paddle_left
-        self.paddle_left = self.paddle(f, m, blocks, 0, left, working, mut sounds)
+        self.paddle_left = self.paddle(f, m, blocks, 0, left, working, mut paddle_status, mut sounds)
         let right = self.paddle_right
-        self.paddle_right = self.paddle(f, m, blocks, 1, right, working, mut sounds)
+        self.paddle_right = self.paddle(f, m, blocks, 1, right, working, mut paddle_status, mut sounds)
     }
 
     // `controlBoat` by the keys `held`, the part of its tick only the client of the player
@@ -353,7 +380,7 @@ impl Boat {
     // it's silent, beside it where it is, as it is in water or on land as found again then,
     // `getPaddleSound`, which keeps what that finds of the water and the blocks under it. Where
     // it's round to now.
-    fn paddle<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B, side: i32, at: f32, steered: bool, sounds: mut List<EntitySound>) -> f32 {
+    fn paddle<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B, side: i32, at: f32, steered: bool, cached_status: mut i32?, sounds: mut List<EntitySound>) -> f32 {
         let worked = steered and self.data.flag(if side == 0 { BOAT_PADDLE_LEFT } else { BOAT_PADDLE_RIGHT })
         if not worked {
             return 0.0f32
@@ -362,7 +389,13 @@ impl Boat {
         let eighth = 0.7853982f32
         let sixteenth = 0.3926991f32
         if not self.silent() and at % turn <= eighth and (at + sixteenth) % turn >= eighth {
-            let status = self.find_status(f, m, blocks)
+            let status = if let s = cached_status {
+                s
+            } else {
+                let s = self.find_status(f, m, blocks)
+                cached_status = some(s)
+                s
+            }
             let sound = if status == IN_WATER or status == UNDER_WATER or status == UNDER_FLOWING_WATER { "entity.boat.paddle_water" } else if status == ON_LAND { "entity.boat.paddle_land" } else { "" }
             if sound != "" {
                 let (vx, _, vz) = view_vector(self.body.x_rot, self.body.y_rot)
@@ -460,7 +493,7 @@ impl Boat {
         _ = self.body.update_fluids(f, t, blocks, fast_lava, true, mut sounds)
         // A silent one's splash unheard, its draws made all the same, as `playSound` asks `isSilent`
         // once its pitch is drawn (CAL-930).
-        if self.silent() {
+        if sounds.len() > heard_before and self.silent() {
             sounds.truncate(heard_before)
         }
         // Its splash's `SPLASH`, made by it (CAL-275).
@@ -606,6 +639,9 @@ impl Boat {
     // holder's pull, which settles its fall to 1, `onElasticLeashPull`. Its leash's turn then
     // turns it, and slows by what's under it, `angularFriction`.
     fn leash_tick<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, drops: bool, sounds: mut List<EntitySound>) {
+        if self.tether == none {
+            return
+        }
         let l = self.tether.copy() else return
         let seen = self.holding.take()
         if l.holder == none {
@@ -713,12 +749,144 @@ impl Boat {
     // `checkInWater`; else on land where the blocks under it have friction, `getGroundFriction`,
     // which it keeps; else in the air.
     fn find_status<B: CollisionBlocks>(mut self, f: Facts, m: MovementStates, blocks: B) -> i32 {
-        if let under = self.underwater(f, blocks) {
-            self.water_level = self.body.bounding_box().max_y
-            return under
-        }
-        if self.check_in_water(f, blocks) {
-            return IN_WATER
+        let b = self.body.bounding_box()
+        let x0 = i32.saturate(b.min_x.floor())
+        let x1 = i32.saturate(b.max_x.ceil())
+        let z0 = i32.saturate(b.min_z.floor())
+        let z1 = i32.saturate(b.max_z.ceil())
+        let top = b.max_y + 0.001
+        let uy0 = i32.saturate(b.max_y.floor())
+        let uy1 = i32.saturate(top.ceil())
+        let cy0 = i32.saturate(b.min_y.floor())
+        let cy1 = i32.saturate((b.min_y + 0.001).ceil())
+        let waters = f.water_tag_mask()
+        if uy0 == cy0 and uy1 == cy1 {
+            var under = false
+            var wet = false
+            var max_wl = -1.7976931348623157e308
+            for x in x0..x1 {
+                for y in uy0..uy1 {
+                    for z in z0..z1 {
+                        let state = blocks.collision_state(x, y, z) ?? 0
+                        if state == 0u32 {
+                            continue
+                        }
+                        let fl = f.fluid(state)
+                        if waters & (1u32 << fl) == 0 {
+                            continue
+                        }
+                        let l = Liquid { fluid: fl, amount: f.fluid_amount(state), source: f.is_source(state) }
+                        let h_top = f64(f32.nearest(y) + height(f, blocks, l, x, y, z))
+                        if top < h_top {
+                            if not is_source(l) {
+                                self.water_level = b.max_y
+                                return UNDER_FLOWING_WATER
+                            }
+                            under = true
+                        }
+                        if h_top > max_wl {
+                            max_wl = h_top
+                        }
+                        wet = wet or b.min_y < h_top
+                    }
+                }
+            }
+            if under {
+                self.water_level = b.max_y
+                return UNDER_WATER
+            }
+            self.water_level = max_wl
+            if wet {
+                return IN_WATER
+            }
+        } else {
+            var under = false
+            var wet = false
+            var max_wl = -1.7976931348623157e308
+            for x in x0..x1 {
+                for y in uy0..uy1 {
+                    let in_c = y >= cy0 and y < cy1
+                    for z in z0..z1 {
+                        let state = blocks.collision_state(x, y, z) ?? 0
+                        if state == 0u32 {
+                            continue
+                        }
+                        let fl = f.fluid(state)
+                        if waters & (1u32 << fl) == 0 {
+                            continue
+                        }
+                        let l = Liquid { fluid: fl, amount: f.fluid_amount(state), source: f.is_source(state) }
+                        let h_top = f64(f32.nearest(y) + height(f, blocks, l, x, y, z))
+                        if top < h_top {
+                            if not is_source(l) {
+                                self.water_level = b.max_y
+                                return UNDER_FLOWING_WATER
+                            }
+                            under = true
+                        }
+                        if in_c {
+                            if h_top > max_wl {
+                                max_wl = h_top
+                            }
+                            wet = wet or b.min_y < h_top
+                        }
+                    }
+                }
+            }
+            if under {
+                self.water_level = b.max_y
+                return UNDER_WATER
+            }
+            let cy_end = if uy0 < cy1 { uy0 } else { cy1 }
+            if cy0 < cy_end {
+                for x in x0..x1 {
+                    for y in cy0..cy_end {
+                        for z in z0..z1 {
+                            let state = blocks.collision_state(x, y, z) ?? 0
+                            if state == 0u32 {
+                                continue
+                            }
+                            let fl = f.fluid(state)
+                            if waters & (1u32 << fl) == 0 {
+                                continue
+                            }
+                            let l = Liquid { fluid: fl, amount: f.fluid_amount(state), source: f.is_source(state) }
+                            let h_top = f64(f32.nearest(y) + height(f, blocks, l, x, y, z))
+                            if h_top > max_wl {
+                                max_wl = h_top
+                            }
+                            wet = wet or b.min_y < h_top
+                        }
+                    }
+                }
+            }
+            if uy1 < cy1 {
+                let cy_start = if uy1 > cy0 { uy1 } else { cy0 }
+                for x in x0..x1 {
+                    for y in cy_start..cy1 {
+                        for z in z0..z1 {
+                            let state = blocks.collision_state(x, y, z) ?? 0
+                            if state == 0u32 {
+                                continue
+                            }
+                            let fl = f.fluid(state)
+                            if waters & (1u32 << fl) == 0 {
+                                continue
+                            }
+                            let l = Liquid { fluid: fl, amount: f.fluid_amount(state), source: f.is_source(state) }
+                            let h_top = f64(f32.nearest(y) + height(f, blocks, l, x, y, z))
+                            if h_top > max_wl {
+                                max_wl = h_top
+                            }
+                            wet = wet or b.min_y < h_top
+                        }
+                    }
+                }
+            }
+            self.water_level = max_wl
+            if wet {
+                return IN_WATER
+            }
         }
         let friction = self.ground_friction(f, m, blocks)
         if friction > 0.0f32 {
@@ -726,70 +894,6 @@ impl Boat {
             return ON_LAND
         }
         return IN_AIR
-    }
-
-    // `isUnderwater`: water over its top in a block its top's in, flowing water first found
-    // giving `UNDER_FLOWING_WATER`, else a source `UNDER_WATER`; none where there's neither.
-    fn underwater<B: CollisionBlocks>(self, f: Facts, blocks: B) -> i32? {
-        let b = self.body.bounding_box()
-        let top = b.max_y + 0.001
-        let x0 = i32.saturate(b.min_x.floor())
-        let x1 = i32.saturate(b.max_x.ceil())
-        let y0 = i32.saturate(b.max_y.floor())
-        let y1 = i32.saturate(top.ceil())
-        let z0 = i32.saturate(b.min_z.floor())
-        let z1 = i32.saturate(b.max_z.ceil())
-        let waters = f.water_tag_mask()
-        var under = false
-        for x in x0..x1 {
-            for y in y0..y1 {
-                for z in z0..z1 {
-                    let state = blocks.collision_state(x, y, z) ?? 0
-                    if waters & (1u32 << f.fluid(state)) == 0 {
-                        continue
-                    }
-                    let l = liquid_of(f, state)
-                    if top < f64(f32.nearest(y) + height(f, blocks, l, x, y, z)) {
-                        if not is_source(l) {
-                            return some(UNDER_FLOWING_WATER)
-                        }
-                        under = true
-                    }
-                }
-            }
-        }
-        return if under { some(UNDER_WATER) } else { none }
-    }
-
-    // `checkInWater`: whether water in the blocks its bottom's in comes above its bottom, the
-    // water level the highest such water's top.
-    fn check_in_water<B: CollisionBlocks>(mut self, f: Facts, blocks: B) -> bool {
-        let b = self.body.bounding_box()
-        let x0 = i32.saturate(b.min_x.floor())
-        let x1 = i32.saturate(b.max_x.ceil())
-        let y0 = i32.saturate(b.min_y.floor())
-        let y1 = i32.saturate((b.min_y + 0.001).ceil())
-        let z0 = i32.saturate(b.min_z.floor())
-        let z1 = i32.saturate(b.max_z.ceil())
-        let waters = f.water_tag_mask()
-        var wet = false
-        self.water_level = -1.7976931348623157e308
-        for x in x0..x1 {
-            for y in y0..y1 {
-                for z in z0..z1 {
-                    let state = blocks.collision_state(x, y, z) ?? 0
-                    if waters & (1u32 << f.fluid(state)) == 0 {
-                        continue
-                    }
-                    let top = f32.nearest(y) + height(f, blocks, liquid_of(f, state), x, y, z)
-                    if f64(top) > self.water_level {
-                        self.water_level = f64(top)
-                    }
-                    wet = wet or b.min_y < f64(top)
-                }
-            }
-        }
-        return wet
     }
 
     // `getGroundFriction`: the friction of the blocks whose shapes meet a slab a thousandth deep
@@ -818,8 +922,21 @@ impl Boat {
                         continue
                     }
                     let state = blocks.collision_state(x, y, z) ?? 0
+                    if state == 0u32 or m.is_plain_empty(f, state) {
+                        continue
+                    }
+                    if m.is_whole(state) {
+                        let fx = f64(x)
+                        let fy = f64(y)
+                        let fz = f64(z)
+                        if fx + 1.0 - slab.min_x > 1.0e-7 and slab.max_x - fx > 1.0e-7 and fy + 1.0 - slab.min_y > 1.0e-7 and slab.max_y - fy > 1.0e-7 and fz + 1.0 - slab.min_z > 1.0e-7 and slab.max_z - fz > 1.0e-7 {
+                            friction += m.friction_of(f, counted_in(f, blocks, state, x, y, z))
+                            count += 1
+                        }
+                        continue
+                    }
                     let block = f.block(state)
-                    if f.is_a(block, String("LilyPadBlock")) {
+                    if f.is_a_str(block, "LilyPadBlock") {
                         continue
                     }
                     var meets_it = false
@@ -872,6 +989,7 @@ impl Boat {
                 self.last_yd = 0.0
             }
             self.status = IN_WATER
+            self.status_x = f64.NAN
             return
         }
         if self.status == IN_WATER {
@@ -915,8 +1033,13 @@ impl Boat {
             for x in x0..x1 {
                 for z in z0..z1 {
                     let state = blocks.collision_state(x, y, z) ?? 0
-                    if waters & (1u32 << f.fluid(state)) != 0 {
-                        let h = height(f, blocks, liquid_of(f, state), x, y, z)
+                    if state == 0u32 {
+                        continue
+                    }
+                    let fl = f.fluid(state)
+                    if waters & (1u32 << fl) != 0 {
+                        let l = Liquid { fluid: fl, amount: f.fluid_amount(state), source: f.is_source(state) }
+                        let h = height(f, blocks, l, x, y, z)
                         if h > top {
                             top = h
                         }
@@ -978,10 +1101,44 @@ impl Boat {
         if let a = self.body.step_on_block(f, t, blocks, steerer) {
             self.act(a, sounds.len())
         }
-        let froze = self.body.extras.contains("TicksFrozen")
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
+        let asked = blocks.intersections_asked()
+        let (inside, said) = inside_check_cached(f, t.inside, blocks, moves, self.body.width, self.body.height, none, self.body.fall, asked, mut self.body.plain_env)
+        if inside.is_empty() and not asked and self.body.fire == 0 and not froze {
+            if falls {
+                self.fall_after(risen(moves))
+            }
+            self.body.ask_rain(blocks)
+            return
+        }
+        self.blocks_act_inside(f, t, types, blocks, inside, said, froze, falls, if falls { risen(moves) } else { 0.0 }, drops, steerer, mut sounds)
+    }
+
+    fn blocks_act_last<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, falls: bool, drops: bool, steerer: (i64, i64)?, sounds: mut List<EntitySound>) {
+        if self.body.removed or self.body.no_physics {
+            return
+        }
+        if let a = self.body.step_on_block(f, t, blocks, steerer) {
+            self.act(a, sounds.len())
+        }
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
+        let asked = blocks.intersections_asked()
+        let (inside, said) = inside_check_cached(f, t.inside, blocks, self.body.last_moves, self.body.width, self.body.height, none, self.body.fall, asked, mut self.body.plain_env)
+        if inside.is_empty() and not asked and self.body.fire == 0 and not froze {
+            if falls {
+                let dy = risen(self.body.last_moves)
+                self.fall_after(dy)
+            }
+            self.body.ask_rain(blocks)
+            return
+        }
+        let dy = if falls { risen(self.body.last_moves) } else { 0.0 }
+        self.blocks_act_inside(f, t, types, blocks, inside, said, froze, falls, dy, drops, steerer, mut sounds)
+    }
+
+    fn blocks_act_inside<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, t: BodyFacts, types: DamageTypes, blocks: B, inside: List<Inside>, said: own Told, froze: bool, falls: bool, fall_dy: f64, drops: bool, steerer: (i64, i64)?, sounds: mut List<EntitySound>) {
         let was = (self.body.burning(false), froze, self.body.fire)
         var c = Collector()
-        let (inside, said) = inside_told(f, blocks, moves, self.body.width, self.body.height, self.body.fall, blocks.intersections_asked())
         var told = said
         for i in inside {
             self.tell_met(told.done(), sounds.len())
@@ -1116,10 +1273,10 @@ impl Boat {
             }
         }
         if falls {
-            self.fall_after(risen(moves))
+            self.fall_after(fall_dy)
         }
         let rained = self.body.in_rain(blocks)
-        let freezing = self.body.extras.contains("TicksFrozen")
+        let freezing = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
         self.body.after_inside(false, was, freezing, rained, mut sounds)
     }
 
@@ -1149,10 +1306,13 @@ impl Boat {
     // not while a player steers it, `steered`, whose client moves it, `canSimulateMovement`
     // (CAL-1191). Whether its riders were let go.
     fn tick_bubble_column(mut self, steered: bool, heard: usize) -> bool {
-        if not self.above_bubble {
-            self.data.set(BOAT_BUBBLE_TIME, Value.Number(0))
-        }
         var time = self.data.number(BOAT_BUBBLE_TIME)
+        if not self.above_bubble {
+            if time != 0 {
+                self.data.set(BOAT_BUBBLE_TIME, Value.Number(0))
+                time = 0
+            }
+        }
         var ejected = false
         if time > 0 {
             time -= 1

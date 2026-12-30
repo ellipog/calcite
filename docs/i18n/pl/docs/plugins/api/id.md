@@ -103,7 +103,7 @@ Wynik: `str`. Stan, np. `minecraft:chest[facing=north,type=single,waterlogged=fa
 
 ## game_event_info
 
-Odczytuje zasięg i częstotliwość wibracji wbudowanego zdarzenia gry. Zdarzenie z wtyczki zwraca `unsupported`. Nieznany wpis lub wpis z innego rejestru zwraca `bad_handle`.
+Odczytuje zasięg i częstotliwość wibracji. Zarejestrowane zdarzenie bez ustawień powiadomień zwraca `unsupported`. Nieznany wpis lub wpis z innego rejestru zwraca `bad_handle`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

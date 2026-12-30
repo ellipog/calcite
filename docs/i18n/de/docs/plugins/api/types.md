@@ -696,6 +696,17 @@ Grund für das Erscheinen einer Entität.
 | `conversion` | 8 | Umwandlung einer anderen Entität, etwa bei der Heilung eines Zombiedorfbewohners. |
 | `other` | 9 | Alles andere, etwa ein fallen gelassener Gegenstand, ein Projektil, ein fallender Block, ein gebauter Golem oder ein Überfall. |
 
+### OrbSource
+
+Der Anlass für eine neue Erfahrungskugel. In späteren Versionen können weitere hinzukommen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `bottle` | 0 | Ein Erfahrungsfläschchen ist zerbrochen. |
+| `trade` | 1 | Ein Händler hat einen Handel belohnt. |
+| `breeding` | 2 | Tiere haben sich gepaart. |
+| `fishing` | 3 | Ein Spieler hat einen Fang eingeholt. |
+
 ### WorldgenStage
 
 Phasen der Chunk-Generierung, die ein Provider für die Weltgenerierung ersetzen oder um eigene Logik erweitern kann.
@@ -1161,6 +1172,23 @@ Warum ein Spieler den Server verlassen hat.
 | `replaced` | 6 | Dasselbe Konto hat sich erneut angemeldet, hier oder auf einem anderen Server des Netzwerks. |
 | `idle` | 7 | Der Spieler war länger inaktiv, als der Server erlaubt. |
 
+### LiveExplodeFlag
+
+Woraus `flags` bei `live_explode_with_source` besteht. Spätere Versionen können weitere ergänzen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `include_source` | 1 | Die Explosion kann auch den Verursacher verletzen und wegstoßen. Die üblichen Schutzregeln gelten. |
+
+### PauseHold
+
+Die zwei besonderen Werte für `ticks` bei `server_pause_hold`.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `release` | 0 | Beendet die Anforderung dieses Plugins. |
+| `until_released` | 4294967295 | Gilt, bis das Plugin sie aufhebt. |
+
 ### ProjectilePhase
 
 Was der Spieler mit dem Gegenstand vorhat.
@@ -1179,6 +1207,31 @@ Was der Angelhaken gerade tut.
 | `flying` | 0 | Der Haken fliegt. |
 | `hooked` | 1 | Der Haken hängt an einer Entität. |
 | `bobbing` | 2 | Der Haken schwimmt im Wasser. |
+
+### FishingHookProgress
+
+Eine Änderung, während der Angelhaken im Wasser schwimmt. In späteren Versionen können weitere hinzukommen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `lured` | 0 | Ein Fisch nähert sich dem Haken. |
+| `bite` | 1 | Ein Fisch beißt an. Der Angler kann ihn einholen. |
+| `missed` | 2 | Der Fisch hat vor dem Einholen losgelassen. |
+
+### HealSource
+
+Was bei `entity_heal` die Gesundheit wiederherstellt. In späteren Versionen können weitere hinzukommen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `regeneration` | 0 | Der Effekt Regeneration heilt die Entität. |
+| `passive` | 1 | Ein Mob heilt sich von selbst. |
+| `wither_spawn` | 2 | Ein Wither heilt sich beim Erscheinen. |
+| `instant_effect` | 3 | Ein Soforteffekt stellt Gesundheit wieder her. |
+| `peaceful` | 4 | Im Schwierigkeitsgrad Friedlich erhält ein Spieler Lebenspunkte zurück. |
+| `food` | 5 | Ein Spieler heilt sich durch Nahrung oder Sättigung. |
+| `interaction` | 6 | Ein Spieler füttert oder repariert einen Mob. |
+| `wither_skull` | 7 | Ein Witherschädel tötet eine Entität und heilt den Schützen. |
 
 ## Layouts {#layouts}
 
@@ -2018,7 +2071,7 @@ Was `data_folder_space` ermittelt hat, jeweils in Bytes. 24 Byte, ausgerichtet a
 
 ### GameEventInfo
 
-Wie der Server Empfänger über ein eingebautes Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
+Wie der Server Empfänger über ein Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
 
 | Feld | Typ | Offset | Bedeutung |
 | --- | --- | --- | --- |

@@ -696,6 +696,17 @@ Hvorfor en entitet spawnet.
 | `conversion` | 8 | En annen entitet forvandles, for eksempel når en zombielandsbyboer kureres. |
 | `other` | 9 | Andre årsaker, for eksempel en gjenstand som slippes, et prosjektil, en fallende blokk, en golem som bygges, eller et raid. |
 
+### OrbSource
+
+Belønningen som skapte en erfaringskule. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `bottle` | 0 | En erfaringsflaske knuste. |
+| `trade` | 1 | En kjøpmann ga en belønning for en handel. |
+| `breeding` | 2 | Dyr paret seg. |
+| `fishing` | 3 | En spiller dro inn en fangst. |
+
 ### WorldgenStage
 
 Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte eller pakke inn.
@@ -1161,6 +1172,23 @@ Hvorfor en spiller forlot serveren.
 | `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
 | `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
 
+### LiveExplodeFlag
+
+Det `flags` i `live_explode_with_source` består av. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `include_source` | 1 | Eksplosjonen kan også skade og skyve bort kilden. Vanlige vern gjelder. |
+
+### PauseHold
+
+De to spesielle verdiene for `ticks` i `server_pause_hold`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `release` | 0 | Trekker tilbake denne pluginens forespørsel. |
+| `until_released` | 4294967295 | Gjelder til pluginen trekker den tilbake. |
+
 ### ProjectilePhase
 
 Hva spilleren skal gjøre med gjenstanden.
@@ -1179,6 +1207,31 @@ Hva fiskekroken gjør.
 | `flying` | 0 | Kroken er i lufta. |
 | `hooked` | 1 | Kroken har festet seg i en entitet. |
 | `bobbing` | 2 | Kroken flyter i vannet. |
+
+### FishingHookProgress
+
+En endring mens fiskekroken flyter i vannet. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `lured` | 0 | En fisk begynner å nærme seg kroken. |
+| `bite` | 1 | En fisk biter på. Spilleren kan sveive den inn. |
+| `missed` | 2 | Fisken slapp taket før spilleren sveivet inn. |
+
+### HealSource
+
+Hva som gir helse tilbake i `entity_heal`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten gir entiteten helse tilbake. |
+| `passive` | 1 | En mob får helse tilbake av seg selv. |
+| `wither_spawn` | 2 | En wither får helse tilbake mens den dukker opp. |
+| `instant_effect` | 3 | En øyeblikkelig effekt gir helse tilbake. |
+| `peaceful` | 4 | Spilleren får helse tilbake fordi vanskelighetsgraden er Fredelig. |
+| `food` | 5 | En spiller får helse tilbake fra mat eller metthet. |
+| `interaction` | 6 | En spiller mater eller reparerer en mob. |
+| `wither_skull` | 7 | En witherskalle dreper en entitet og gir skytteren helse tilbake. |
 
 ## Minneoppsett {#layouts}
 
@@ -2018,7 +2071,7 @@ Det `data_folder_space` fant, alt i byte. 24 byte, justert til 8 byte.
 
 ### GameEventInfo
 
-Hvordan serveren varsler lyttere om en innebygd spillhendelse. 8 byte, justert til 4 byte.
+Hvordan serveren varsler lyttere om en spillhendelse. 8 byte, justert til 4 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |

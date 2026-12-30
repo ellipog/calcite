@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Standardmäßig erhält ein Plugin die angeforderten Berechtigungen mit Ausnahme von `ore_settings` und den Einträgen unter `deny` in `plugins/capabilities.toml`. Der Serverbetreiber muss `ore_settings` auch vertrauenswürdigen Plugins ausdrücklich erteilen. Für diese Berechtigung hat `deny` Vorrang vor `grant`.
 
-Ist `require-trusted-plugins=true` in `calcite.properties` gesetzt, erhält ein Plugin nur 9 der 38 Berechtigungen auf Anfrage, darunter `files`. Die übrigen 29, etwa `providers`, `console` oder `net_http`, muss der Betreiber zusätzlich in `plugins/capabilities.toml` erteilen.
+Ist `require-trusted-plugins=true` in `calcite.properties` gesetzt, erhält ein Plugin nur 9 der 39 Berechtigungen auf Anfrage, darunter `files`. Die übrigen 30, etwa `providers`, `console` oder `net_http`, muss der Betreiber zusätzlich in `plugins/capabilities.toml` erteilen.
 
 ```toml
 [plugins.notes]

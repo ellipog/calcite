@@ -125,7 +125,19 @@ pub fn black_cat(ctx: RegionCtx, cat: Entity) ! AbiError {
 
 どのスコープでも `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` で足音のハンドルを取得できます。これを `ctx.game_event_info` に渡すと、範囲（`range`）は 16 ブロック、周波数（`frequency`）は 1 と分かります。読み取りに追加の権限は不要です。ライブプラグインは `live_game_event` でイベントを送信できます。
 
-範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。プラグイン独自のイベントでは `unsupported` が返ります。
+範囲はサーバーが探すチャンクセクションを決めます。各リスナーも自身との距離を確認します。現在のデータパックのタグは `id_in_tag` で確認できます。周波数 0 は、そのイベントに振動の周波数がないことを示します。
+
+API 1.122 から、プラグイン独自のイベントに範囲と周波数を指定できます。ロード時に `registry_register` にレジストリ `REGISTRY_GAME_EVENT`、名前 `bell`、次の NBT コンパウンドを渡します。
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+名前空間が `camp` なら ID は `camp:bell` です。スカルクセンサーがベルを感知できるよう、データパックの `data/minecraft/tags/game_event/vibrations.json` にこの ID を追加します。ライブプラグインはこの ID で `live_game_event` を呼び出せます。パックを再読み込みすると、新しいパックに含まれるタグが使われます。
+
+ゲーム内のどのリスナーにも `radius` は 16 で足ります。スカルクセンサーは 8 ブロック先まで、調律されたスカルクセンサー、ウォーデン、アレイは 16 ブロック先まで感知します。これより大きくしても、サーバーが調べるチャンクセクションが増えるだけです。古い API 用のプラグインでは、このような `notification` はただのデータとして保持され、サーバーが警告をログに出します。
+
+以前の API や `notification` のない定義は名前だけを保持します。設定を読むと `unsupported`、送信すると `not_found` を返します。
 
 ## タグファイル {#tag-files}
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block`（液体ブロック。その `level` プロパティが量を表し、水源は 0、1 から 7 は順に少なく、8 は落下中です。このプロパティがなければ流れません）、`bucket`（バケツのアイテム。プレイヤーとディスペンサーが空にしたり満たしたりします）、`tick_rate`（1 段ごとのティック数、既定値 5）、`spread`（平地で流れる距離、1 から 8、既定値 4。バニラの規則には 4 から 6 の距離がないので、3 になります。水は 7）、`slope_distance`（下り口を探す距離、1 から 8、既定値 4）、`source_conversion`（2 つの水源が 3 つ目を作るかどうか、既定値 true）、`turns_lava`（隣の溶岩源と流れる溶岩がそれぞれ変わる 2 つのブロックステート。例：`minecraft:oak_log[axis=x]`）、`physics`（中にいるものの動き方。`none` は空気中と同じ（既定値）、`water` は水中のように泳ぎ、浮き、溺れます。`lava` は浅い溶岩のように遅くなりますが燃えず、アイテムは沈みます）、`translation_key`（クライアントが名前の翻訳に使うキー、既定値はブロックの `block.<namespace>.<path>`）、`fall_distance`（中で動くたびに残る落下距離の割合、0 から 1。既定値は `water` で 0、`lava` で 0.5、`none` で 1）。ほかの液体がこの液体の場所に流れ込むのは、水や溶岩と同じく、そのブロックがブロックタグ `minecraft:washed_away_by_fluids` に入っているときだけです。タグにはプラグインのデータパックが追加します。液体は、全プラグイン合わせて 29 種類まで登録できます。 |
 | `REGISTRY_MENU` | `slots`、`screen`。 |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`、`codec`。 |
+| `REGISTRY_GAME_EVENT` | 省略可能な `notification` には、0 から 128 の `radius` と 0 から 15 の `frequency` の 2 つの整数だけを指定します。設定がある場合、名前空間を含む ID は最大 256 バイトです。 |
 | `REGISTRY_SOUND_EVENT` | `range`（聞こえる固定の距離）。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`、`fallback`（バニラの引数の種類、既定値 `brigadier:string`）。 |
@@ -170,6 +183,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
 エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
+
+プラグインのダメージタイプは選択したデータパックのものに続きます。データパックでは `data/minecraft/tags/damage_type/is_freezing.json` に `frost:chill` を含められます。最初の攻撃からタグと登録済みの定義が使われます。データパックとプラグインで同じタイプを重複して定義することはできません。
 
 定義に `container` があるブロックも、定義に `container_shared: 1b` がある場合だけ別のプラグインのライブインスタンスから到達できます。なければその呼び出しは `not_found` になり、ブロックのインスタンスには問い合わせず、ホッパー、ドロッパー、クラフターは引き続き到達します。
 
@@ -493,6 +508,8 @@ pub fn gallery_title(ctx: LiveCtx) -> Json? ! AbiError {
 
 `recipe_register(name, definition)` は、プラグインの読み込み中にレシピを追加します。`definition` はデータパックのレシピと同じ形式の JSON テキストで、`type` は省略せずに書きます。`registries` が必要です。
 
+API 1.107 以降、定形・不定形レシピの各マスには `"#minecraft:planks"` などのタグを単独で指定できます。リストとコンポーネントの判定には引き続きアイテム ID を使います。サーバーはレシピ表を作るときに、選択したパックを使ってタグを解決します。タグが存在しない場合や空の場合は、レシピ全体を除外してログに記録します。タグにはプラグインのアイテムも含められます。パックの再読み込みで候補が変わったり、除外されたレシピが復活したりします。
+
 Mod 入りクライアントとレシピを同期するプラグインは、レシピ一覧の準備ができたら `recipe_stream` を呼び出します。クライアントが通知したシリアライザー ID を渡すと、有効なレシピと互換性のあるプラグイン宣言がバニラの通信コーデックでエンコードされます。送信のタイミングとチャンネルはプラグインが決めます。 バニラのレシピホルダー形式には `recipe_holders_stream` を使います。
 
 クラフトシリアライザーの登録後、独自レシピと calcite:example の表示例を recipe_register で宣言します。データパックから直接読み込む独自レシピは種類のみ保持されるため、表示例はこの API で宣言してください。
@@ -546,7 +563,7 @@ impl Part for Recipes {
 
 どの種類も `minecraft:` で始まります。クラフトの種類では、`"player_only": true` を指定するとプレイヤー専用のレシピになり、クラフターはそのレシピを使いません。誰がクラフトするかによってレシピを変えるには、[`"craft_item"`](events.md#blocks-items-and-inventories) で確認します。クラフトグリッド以外の材料はバニラのアイテムです。完成品には、すでに登録済みで `base` を持つ、プラグイン自身のアイテムも使えます。
 
-定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合にはアイテムを直接指定した空でない `RegistrySet` を渡します。登録時のレシピ読み込みではアイテムタグを参照できません。空気やタグを指定すると `bad_argument` になります。
+定形レシピの `key` の値や `ingredients` の各要素には、`calcite.ingredients` の `GridIngredient` と `IngredientPart` を使えます。`GridIngredient.Item("flint")` または `GridIngredient.Choices(set)` に対して `.json()` を呼び出します。集合には空でないアイテムの `RegistrySet` か、`RegistrySet.tag` で作ったアイテムタグを渡します。空気を指定すると `bad_argument` になります。API 1.107 より前のサーバーではタグも同様です。
 
 `std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
 

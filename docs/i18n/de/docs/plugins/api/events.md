@@ -236,6 +236,7 @@ Ein Spieler hat einen Gegenstand auf eine Entität angewendet oder sie mit leere
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `drop_leads` | `bool` | ja | Ob die bei diesem Klick gelösten Leinen als Gegenstände herunterfallen. Standardwert ist `true`. Mit `false` verhinderst du das Fallenlassen, ohne den Klick abzubrechen. Seit 1.110. |
 | `at` | `vec3` | nein | Die angeklickte Stelle der Entität, von ihren Füßen aus. Seit 1.900. |
 
 ## block_break
@@ -303,6 +304,8 @@ Ein Spieler ist im Begriff, eine Gegenstandsentität aufzusammeln.
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Gegenstandsentität. |
 | `item` | `item` | nein | Der Stapel der Gegenstandsentität. |
+| `remaining` | `i32` | nein | Wie viele Gegenstände mit dem Inventar vor dem ersten Handler am Boden bleiben würden. Seit 1.108. |
+| `show_pickup` | `bool` | ja | Ob beim Aufsammeln des ganzen Stapels alle Spieler, die den Gegenstand sehen, die Animation erhalten. Anfangs true. Clients spielen das Geräusch beim Aufsammeln mit ihr ab. Seit 1.108. |
 
 ## item_consumed
 
@@ -412,6 +415,7 @@ Eine Entität kommt gleich in eine Welt, unabhängig vom Auslöser. Ein Abbruch 
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nein | Warum die Entität spawnt. |
 | `parent` | [`handle:entity`](README.md#handles) | nein | Bei der Verdopplung eines Shulkers gesetzt: der ursprüngliche Shulker, der sich bereits teleportiert hat. Ein Abbruch verhindert das Duplikat und lässt den Shulker am Ziel. Spätere Versionen können es auch bei anderen Entitäten setzen, prüfe daher den Typ der Entität. Optional. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | nein | Wofür diese neue Erfahrungskugel vergeben wurde, falls bekannt. Seit 1.114. Spätere Versionen können es für andere Kugeln setzen, behandle ein fehlendes Feld daher als unbekannt. Optional. |
 
 ## entity_remove
 
@@ -488,6 +492,7 @@ Ein Spieler oder Mob erhält gleich Lebenspunkte zurück.
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `amount` | `f32` | ja | Lebenspunkte, endlich und mindestens 0. |
 | `reason` | `str` | nein | Ursache (`eating`, `peaceful`, `regen`, `magic` oder `wither`). |
+| `source` | [`enum:HealSource`](types.md#healsource) | nein | Was die Heilung auslöst. Seit 1.111. Ältere Hosts geben als Ursache nur `reason` an. Optional. |
 
 ## effect_apply
 
@@ -578,6 +583,7 @@ Ein Spieler oder eine andere Entität steht kurz vor dem Durchqueren eines Porta
 | `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
 | `from` | [`handle:world`](README.md#handles) | nein | Die Welt, die sie verlässt. |
 | `to` | [`handle:world`](README.md#handles) | ja | Die Zielwelt der Entität. Änderbar bei einem Netherportal und wenn ein Spieler durch ein Endportal geht. Sonst liefert die Änderung `denied`. Nur ein Spieler kann innerhalb seiner jetzigen Welt versetzt werden, eine andere Entität bleibt, wo sie ist. |
+| `entry` | `block_pos` | nein | Der Portalblock in `from`, der die Reise ausgelöst hat. Bei Zuschauern ist es der angeklickte Block. Seit 1.115. |
 | `kind` | `str` | nein | Welche Art: `nether`, `end` oder `gateway`. Hosts ab 1.900 senden es. Optional. |
 | `at` | `vec3` | ja | Wohin es führt, bevor dort nach einem Ausgang gesucht wird. Änderbar bei einem Netherportal und wenn ein Spieler durch ein Endportal geht, das dann genau an diese Stelle führt. Hosts ab 1.900 senden es. Optional. |
 | `search_radius` | `i32` | ja | Wie weit dort nach einem Portal gesucht wird, in Blöcken, höchstens 256. Nur bei einem Netherportal, seit 1.900. Optional. |
@@ -903,11 +909,11 @@ Ein Spieler stirbt gerade. Noch hat es niemand erfahren, und nichts ist gefallen
 
 ## player_swing
 
-Ein Client hat eine Schlagbewegung angefordert. Der Server hat sie noch nicht verarbeitet. Da das Paket keine Hand angibt, verwendet der Server die Haupthand.
+Der Client hat einen Schwung mit der Haupthand angefordert. Bei einem Abbruch sehen andere Spieler ihn nicht. Die Angriffsstärke wird trotzdem zurückgesetzt. Seit 1.113 abbrechbar.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nein | `core` |
+| 54 | 1.1 | region | ja | `core` |
 
 | Feld | Typ | Änderbar | Beschreibung |
 | --- | --- | --- | --- |
@@ -1803,6 +1809,50 @@ Ein aktiver Effekt steht kurz vor seiner nächsten Wirkung. Ein Abbruch überspr
 | `flags` | `u32` | nein | Addiere 1 für Umgebungseffekte, 2 für Partikel und 4 für das Symbol. |
 | `player` | [`handle:player`](README.md#handles) | nein | Nur vorhanden, wenn ein Spieler betroffen ist. Optional. |
 
+## fishing_hook_progress
+
+Ein Fisch nähert sich, hat angebissen oder ist entkommen. Diese Meldung lässt sich nicht abbrechen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nein | Der Angelhaken. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt des Hakens. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nein | Was gerade am Haken passiert ist. |
+| `ticks` | `i32` | nein | Der neue Zähler für die Annäherung oder den Biss, bei einem verpassten Biss null. Regen und Überdachung beeinflussen die Geschwindigkeit der Annäherung. |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler mit der Angel, falls er noch in dieser Welt ist. Optional. |
+
+## player_block_contact
+
+Ein Spieler berührt einen der eingebauten Blöcke, die im Ereignisleitfaden aufgeführt sind, etwa Feuer oder Spinnweben. Spätere Versionen können weitere ergänzen. Ein Abbruch unterdrückt nur die Reaktion dieses Blocks bei dieser Berührung. Im nächsten Tick kann derselbe Block das Ereignis erneut auslösen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der berührte Block. |
+| `state` | `u32` | nein | Die Laufzeit-ID des Blockzustands. |
+
+## player_spin_contact
+
+Bevor ein Spieler beim Drehen einen Spieler, eine Kreatur oder einen Rüstungsständer trifft. Abbrechen überspringt dieses Ziel. Die Drehung kann im selben Tick das nächste Ziel erreichen. Ein zugelassener Treffer beendet die Drehung und kehrt die Bewegung wie gewohnt um. Der Client kann trotzdem einen Rückstoß vorhersagen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität, gegebenenfalls ein Spieler. |
+
 ## entity_change_block
 
 Eine Entität, die kein Spieler ist, ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob zertrampelt Ackerboden, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
@@ -1885,7 +1935,7 @@ Ein Mob, ein Spieler, ein fallengelassener Gegenstand oder eine Erfahrungskugel 
 
 ## player_fish
 
-Ein Spieler wirft eine Angel aus oder holt sie ein, oder ein Fisch beißt an. Bricht man das Auswerfen ab, gelangt der Haken nicht in die Welt. Bricht man das Anbeißen ab, lässt der Fisch los. In allen anderen Fällen bleibt der Haken, wo er ist.
+Ein Spieler wirft eine Angel aus oder holt sie ein, oder ein Fisch kommt, beißt an oder entkommt. Bricht man das Auswerfen ab, gelangt der Haken nicht in die Welt. Bricht man das Anbeißen ab, verschwindet der Fisch, bevor ihn jemand sieht oder hört. In allen anderen Fällen bleibt der Haken, wo er ist. Dass ein Fisch kommt oder entkommt, lässt sich nicht abbrechen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1895,7 +1945,7 @@ Ein Spieler wirft eine Angel aus oder holt sie ein, oder ein Fisch beißt an. Br
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `hook` | [`handle:entity`](README.md#handles) | nein | Der Haken. |
-| `state` | `str` | nein | `fishing` beim Auswerfen, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` oder, wenn ein Fisch anbeißt, `bite`. |
+| `state` | `str` | nein | `fishing` beim Auswerfen, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` oder, wenn ein Fisch anbeißt, `bite`, wenn einer kommt, `lured`, und wenn einer entkommen ist, `failed_attempt`. |
 | `caught` | [`handle:entity`](README.md#handles) | nein | Die herangezogene Entität oder der gefangene Gegenstand, der noch nicht in der Welt ist und geändert werden kann. Optional. |
 | `xp` | `i32` | ja | Die Erfahrung für einen Fang. Nicht unter 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die die Angel hält. |
@@ -4834,7 +4884,7 @@ Eine Entität hat ihre Welt verlassen: getötet, entfernt, despawnt, entladen od
 
 ## mob_target
 
-Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet. Das Ereignis kommt auch, bevor ein Mob dem Futter in der Hand eines Spielers folgt, und zwar jedes Mal, wenn er danach sucht, also jeden zweiten Tick, und bevor eine Erfahrungskugel zu einem Spieler schwebt.
+Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet. Das Ereignis kommt auch, bevor ein Mob dem Futter in der Hand eines Spielers folgt, und zwar jedes Mal, wenn er danach sucht, also jeden zweiten Tick oder, wenn er sich nach Erinnerungen richtet, jeden zwanzigsten, und bevor eine Erfahrungskugel zu einem Spieler schwebt und sobald sie ihn verloren hat. Ein Mob mit Erinnerungen, der schon folgt, macht bei einem Abbruch weiter, jeder andere bleibt stehen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

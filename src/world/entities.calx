@@ -3240,6 +3240,8 @@ pub struct Entities {
     paused_hook: usize? = none
     /// Listen for changes of a fishing hook's state, as set by the level each tick.
     pub watches_hook_states: bool = false
+    /// Whether to report a fish approaching, biting or escaping.
+    pub watches_hook_progress: bool = false
     // The hook and its next state while its level tells plugins of the change.
     hook_state_due: (i32, i32)? = none
     /// Whether plugins are to be asked about what projectiles hit, `projectile_hit`, as its level
@@ -27982,6 +27984,8 @@ impl Entities {
         if self.pearl_vanishes(p) {
             p.body.removed = true
         }
+        let ticked = p.body.id
+        var progress: (i32, i32)? = none
         if p.spit and not p.body.removed {
             // A llama's spit's own tick, `LlamaSpit.tick` (CAL-201): `Projectile.tick`'s and
             // `baseTick` first, then what it hits along its motion, then its move.
@@ -28077,6 +28081,7 @@ impl Entities {
             }
             p.asks_bite = self.asks_fishing
             let before = p.hook_state
+            let (approach, nibble) = (p.until_hooked, p.nibble)
             let look = p.hook_start(f, m, t, blocks, min_y, fast_lava, owner, keeps, sky, self.game_time, border, hooked, mut sounds)
             if self.watches_hook_states and p.hook_state != before and not p.body.removed {
                 // hook_start has already decided the change. Publish the hook with its old
@@ -28108,6 +28113,12 @@ impl Entities {
                 self.hook_moves(mut p, f, m, t, blocks, mut sounds)
             }
             self.spray_shown(mut p)
+            // While bobbing, only catching changes these counters. A stalled
+            // approach and each tick of the same bite stay quiet.
+            if self.watches_hook_progress and before == HOOK_BOBBING and not p.body.removed and
+                ((approach <= 0 and p.until_hooked > 0) or (nibble > 0) != (p.nibble > 0)) {
+                progress = some((p.until_hooked, p.nibble))
+            }
         } else if not p.body.removed {
             let owner = self.owner_of(p.owner, players)
             let border = self.border ?? widest_border()
@@ -28125,6 +28136,12 @@ impl Entities {
             self.thrown_met(mut p, hit, false, f, m, blocks, players, mut sounds)
         }
         self.thrown_done(i, p, from, sounds.len())
+        // Last, after what plugins are told of the fish by `player_fish`. A bite they're asked about is told by `hook_bitten`.
+        if let (approach, nibble) = progress {
+            self.shown.push(Shown.HookProgress(approach, nibble))
+            self.shown_by.push(ticked)
+            self.shown_after.push(sounds.len())
+        }
     }
 
     // What the thrown item `p`, no fishing hook, met, `hit` the entity, else a block or the world
@@ -28344,6 +28361,21 @@ impl Entities {
         } else {
             self.move_section(id, key)
         }
+    }
+
+    /// The fish at the hook `id` bites, as plugins let it, at the level's time `time`: its sounds go to `sounds`, and its
+    /// particles are given back to be shown, then the notice of the bite where plugins listen for that (CAL-2839).
+    pub fn hook_bitten(mut self, id: i32, time: i64, sounds: mut List<EntitySound>) -> List<Shown> {
+        var out = List<Shown>()
+        var p = self.lend_thrown(id) else return out
+        p.bites_at(time, mut sounds)
+        for s in p.sprays {
+            out.push(Shown.Spread(Spread { particle: s.particle.copy(), x: s.x, y: s.y, z: s.z, count: s.count, dx: s.dx, dy: s.dy, dz: s.dz, speed: s.speed }))
+        }
+        p.sprays.clear()
+        if self.watches_hook_progress { out.push(Shown.HookProgress(p.until_hooked, p.nibble)) }
+        self.give_back_thrown(p)
+        return out
     }
 
     // A fishing hook's particles, `p`'s, its level's to send after the sounds that came before
@@ -34331,12 +34363,12 @@ impl Entities {
         }
     }
 
-    // What a brain reads of the mob or armor stand `o` in the row `idx`, `near_now`, kept as
-    // `seen_as` keeps what targeting reads (CAL-2665): for all that look for it till its row
-    // changes, `unsee`, or the tick ends, but one that rides something and one read as a split
-    // tick's cut held it made anew. It's made as from a job site in this level, and in plain sight; what hangs
-    // on who looks, its job site for one whose own is in another dimension and how visible it is
-    // where it's invisible or wears something, `getVisibilityPercent` (CAL-1197), is put on a copy.
+    // Brains share what they read of this mob or armor stand until its row changes (`unsee`)
+    // or the tick ends (CAL-2665). Read a split tick's cut anew, and a rider too if its seat
+    // changed its hitbox. The shared record assumes a job site in this level and plain sight.
+    // Recheck job sites for observers whose own is in another dimension. Where invisibility
+    // or equipment affects how well this mob sees the other, apply `getVisibilityPercent`
+    // (CAL-1197) to a copy.
     fn near_as(mut self, o: i32, idx: usize, site_dimension: String, kind: i32, lf: LivingFacts) -> Shared<Near>? {
         var p = self.near_kept(o, idx, lf) else return none
         if p.value.job_site != none and site_dimension != self.dimension {
@@ -34363,7 +34395,7 @@ impl Entities {
             self.seen_time = self.game_time
             self.unsee_all()
         }
-        if idx < self.nears_at.len() and self.nears_at[idx] == self.seen_tick {
+        if idx < self.nears_at.len() and self.nears_at[idx] == self.seen_tick and self.near_seat_matches(idx, self.nears[idx]!.value) {
             if self.check_entities {
                 self.records_held += 1u64
                 let now = self.near_now(o, idx, self.dimension, lf) else panic("CALCITE_CHECK_ENTITIES (near_as): {o} is kept but gone")
@@ -34375,15 +34407,22 @@ impl Entities {
             return self.nears[idx].copy()
         }
         let p = self.near_now(o, idx, self.dimension, lf) else return none
-        if not p.value.passenger {
-            while self.nears_at.len() <= idx {
-                self.nears.push(none)
-                self.nears_at.push(0)
-            }
-            self.nears[idx] = some(p.copy())
-            self.nears_at[idx] = self.seen_tick
+        while self.nears_at.len() <= idx {
+            self.nears.push(none)
+            self.nears_at.push(0)
         }
+        self.nears[idx] = some(p.copy())
+        self.nears_at[idx] = self.seen_tick
         return some(p)
+    }
+
+    // The rider's row is still current, but its vehicle can move or be lent out without
+    // touching that row. Only the melee hitbox depends on where the vehicle seats it now.
+    fn near_seat_matches(self, idx: usize, kept: Near) -> bool {
+        if not kept.passenger { return true }
+        let row = self.stores[self.home[idx]].rows[self.offset[idx]] else return false
+        let (_, vehicle, _) = riding_of(row.value!)
+        return vehicle != none and self.riding_hitbox(kept.id, vehicle, kept.bounds) == kept.hitbox
     }
 
     // What a brain reads of the mob or armor stand `o` in the row `idx` now, in plain sight, by a
@@ -36284,8 +36323,8 @@ impl Entities {
                 Acted.Lit(at) => Shown.Lit(at),
                 Acted.Ended => Shown.Ended,
                 Acted.Burns(had) => Shown.Burns((had, 160, BURNS_FIRE)),
-                Acted.Follows(player) => Shown.Follows(player),
-                Acted.Bites => Shown.Bites,
+                Acted.Follows(whom) => Shown.Follows(whom),
+                Acted.Bites(what) => Shown.Bites(what),
                 Acted.Hurts(hurt) => Shown.Hurts(hurt),
                 Acted.SensorStep(stepped) => Shown.SensorStep(stepped),
                 Acted.Shrieked(stepped) => Shown.Shrieked(stepped),

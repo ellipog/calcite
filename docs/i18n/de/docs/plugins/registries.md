@@ -125,7 +125,19 @@ Ausgelassene Felder behalten ihren Wert. Ein erfolgreicher Aufruf stellt die Än
 
 In jedem Gültigkeitsbereich erhältst du mit `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` das Handle eines Schritts. Übergebe es an `ctx.game_event_info`, um die Reichweite (`range`) von 16 Blöcken und die Frequenz (`frequency`) von 1 zu lesen. Dafür brauchst du keine zusätzliche Berechtigung. Ein Live-Plugin kann das Ereignis mit `live_game_event` senden.
 
-Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz. Für ein eigenes Ereignis eines Plugins liefert der Aufruf `unsupported`.
+Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz.
+
+Ab API 1.122 kann ein Plugin für eigene Ereignisse Reichweite und Frequenz festlegen. Übergib beim Laden die Registry `REGISTRY_GAME_EVENT`, den Namen `bell` und dieses NBT-Compound an `registry_register`.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+Im Namensraum `camp` lautet die ID `camp:bell`. Damit Sensoren die Glocke hören, trage die ID in `data/minecraft/tags/game_event/vibrations.json` in einem Datenpaket ein. Ein Live-Plugin kann dann `live_game_event` mit dieser ID aufrufen. Nach dem Neuladen gelten die Tags der neuen Pakete.
+
+Ein `radius` von 16 reicht für jeden Empfänger im Spiel. Ein Sculk-Sensor hört bis zu 8 Blöcke weit, ein kalibrierter Sensor, ein Wärter oder ein Hilfsgeist bis zu 16. Ein größerer Wert gibt dem Server nur mehr Chunk-Abschnitte zu durchsuchen. Bei einem Plugin für eine ältere API bleibt ein solches `notification` reine Daten und der Server schreibt eine Warnung ins Log.
+
+Ältere API-Versionen und Definitionen ohne `notification` reservieren nur den Namen. Das Lesen der Einstellungen liefert `unsupported`, das Senden des Ereignisses `not_found`.
 
 ## Tag-Dateien {#tag-files}
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block` ist der Flüssigkeitsblock. Seine Eigenschaft `level` steht mit 0 für eine Quelle, 1 bis 7 für abnehmende Füllstände und 8 für fallende Flüssigkeit. Ohne Block fließt die Flüssigkeit nicht. `bucket` ist der Eimer, den Spieler und Werfer füllen und leeren können. `tick_rate` bestimmt den Abstand zwischen Schritten in Ticks (Standardwert 5). `spread` gibt die Reichweite auf ebenem Boden von 1 bis 8 an (Standardwert 4). Da die Vanilla-Regeln keine Distanzen von 4 bis 6 vorsehen, ergeben diese 3. Wasser hat eine Reichweite von 7. `slope_distance` bestimmt den Suchradius für einen Weg nach unten von 1 bis 8 (Standardwert 4). `source_conversion` lässt zwei Quellen eine dritte bilden (standardmäßig aktiv). `turns_lava` enthält zwei Blockzustände, etwa `minecraft:oak_log[axis=x]`, für die Umwandlung benachbarter Lavaquellen und fließender Lava. `physics` regelt die Bewegung. `none` entspricht Luft (Standardwert), `water` erlaubt Schwimmen, Treiben und Ertrinken wie in Wasser, `lava` bremst wie flache Lava, verursacht aber keinen Brandschaden und lässt Gegenstände sinken. `translation_key` ist der Schlüssel, den der Client für den Namen übersetzt (standardmäßig der des Blocks, `block.<namespace>.<path>`). `fall_distance` bestimmt den verbleibenden Anteil der Fallstrecke nach jeder Bewegung zwischen 0 und 1 (Standardwerte 0 für `water`, 0,5 für `lava` und 1 für `none`). Andere Flüssigkeiten verdrängen diese Flüssigkeit nur, wenn das Datenpaket des Plugins ihren Block wie Wasser und Lava dem Block-Tag `minecraft:washed_away_by_fluids` zuordnet. Alle Plugins zusammen können 29 Flüssigkeiten registrieren. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Optionales `notification` mit genau zwei Ganzzahlen, `radius` von 0 bis 128 und `frequency` von 0 bis 15. Mit diesen Einstellungen darf die vollständige ID bis zu 256 Byte lang sein. |
 | `REGISTRY_SOUND_EVENT` | `range` ist die feste Hörweite. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` sowie `fallback` als Vanilla-Argumenttyp (Standardwert `brigadier:string`). |
@@ -170,6 +183,8 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` benennt die Grafik im Atlas `map_decorations` des Clients (standardmäßig die eigene ID). `show_on_item_frame` bestimmt die Sichtbarkeit auf Karten in Rahmen (standardmäßig aus). `track_count` bestimmt, ob die Markierung zum Limit von 256 Dekorationen zählt, ab dem die Karte keine weiteren Banner annimmt (standardmäßig aus). Mit [`live_map_mark`](live-instance.md#marks-on-maps) setzt du solche Markierungen auf Karten. Clients, die den Typ nicht kennen, erhalten sie nicht. |
 
 Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Biome und Schadensarten behalten die übergebene Definition bei. Der Host prüft [Verzauberungen](#enchantments) mit demselben Codec wie ein Datenpaket.
+
+Die Schadenstypen der Plugins folgen auf die der ausgewählten Pakete. Ein Paket kann `frost:chill` in `data/minecraft/tags/damage_type/is_freezing.json` aufnehmen. Ab dem ersten Treffer gelten das Tag und die registrierte Definition. Ein Paket und ein Plugin können nicht denselben Typ definieren.
 
 Ein Block, dessen Definition `container` hat, ist für die Live-Instanz eines anderen Plugins nur erreichbar, wenn die Definition auch `container_shared: 1b` hat; ohne diesen Schlüssel ergeben jene Aufrufe `not_found` und die Instanz des Blocks wird nicht gefragt, während Trichter, Spender und Werker ihn weiterhin erreichen.
 
@@ -493,6 +508,8 @@ Für ein `ItemEdit` unterstützen `ArmorTrim.set` und `ArmorTrim.read` sowohl be
 
 Mit `recipe_register(name, definition)` fügst du beim Laden des Plugins ein Rezept hinzu. `definition` enthält JSON-Text im Format eines Datenpaketrezepts mit vollständigem `type`. Dafür brauchst du `registries`.
 
+Ab API 1.107 kann ein Feld in geformten und ungeformten Rezepten ein Tag wie `"#minecraft:planks"` enthalten. Verwende es allein. Listen und Komponentenprüfungen erwarten weiterhin Gegenstands-IDs. Beim Aufbau der Rezepttabelle löst der Server Tags anhand der ausgewählten Pakete auf. Fehlt ein Tag oder ist es leer, überspringt der Server das ganze Rezept und vermerkt das im Protokoll. Ein Tag kann auch Gegenstände von Plugins enthalten. Nach erneutem Laden der Pakete kann sich die Auswahl ändern oder das Rezept wieder verfügbar sein.
+
 Ein Plugin, das Rezepte mit Clients mit Mods abgleicht, kann `recipe_stream` aufrufen, sobald die Rezepttabelle bereit ist. Übergib die IDs der Serializer, die der Client gemeldet hat. Die Funktion kodiert die aktiven Rezepte samt passender Plugin-Deklarationen mit den Netzwerk-Codecs von Vanilla. Wann und auf welchem Kanal die Bytes gesendet werden, entscheidet das Plugin. Verwende `recipe_holders_stream` für Nutzdaten mit den Rezepteinträgen von Vanilla.
 
 Registriere das eigene Rezept mit seinem Beispiel `calcite:example` über `recipe_register`, nachdem du den Crafting-Serializer registriert hast. Von Rezepten mit eigenem Serializer aus Datenpaketen bleibt nur der Typ erhalten. Gib ihre Beispiele deshalb über diese API an.
@@ -546,7 +563,7 @@ impl Part for Recipes {
 
 Jeder Typ beginnt mit `minecraft:`. Bei Handwerksrezepten beschränkt `"player_only": true` die Herstellung auf Spieler. Werker überspringen diese Rezepte. Soll das Ergebnis vom jeweiligen Spieler abhängen, prüfe dies in [`"craft_item"`](events.md#blocks-items-and-inventories). Außerhalb des Handwerksfelds sind nur Vanilla-Gegenstände als Zutaten zulässig. Ein eigener Gegenstand kann das Ergebnis sein, wenn er bereits registriert ist und eine `base` besitzt.
 
-Verwende `GridIngredient` und `IngredientPart` aus `calcite.ingredients` für einen Wert in `key` bei geformten Rezepten oder einen Eintrag in `ingredients`. Rufe `.json()` auf `GridIngredient.Item("flint")` oder `GridIngredient.Choices(set)` auf. Als Menge dient ein nicht leeres `RegistrySet` mit einzeln angegebenen Gegenständen. Luft und Tags führen zu `bad_argument`. Beim Einlesen der Registrierung sind keine Gegenstands-Tags verfügbar.
+Verwende `GridIngredient` und `IngredientPart` aus `calcite.ingredients` für einen Wert in `key` bei geformten Rezepten oder einen Eintrag in `ingredients`. Rufe `.json()` auf `GridIngredient.Item("flint")` oder `GridIngredient.Choices(set)` auf. Als Menge dient ein nicht leeres `RegistrySet` mit Gegenständen oder ein Gegenstands-Tag aus `RegistrySet.tag`. Luft führt zu `bad_argument`. Auf einem Server vor API 1.107 gilt das auch für ein Tag.
 
 Mit `Json` aus `std.json` verlangt `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` ein Buch mit dem Namen Notes. Weitere Prüfungen sind `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` und `PotionDurationScale`. Gib jede höchstens einmal an. Der wirksame Wert jeder genannten Komponente muss übereinstimmen, einschließlich der Standardwerte. Zusätzliche Komponenten sind erlaubt. `recipe_register` prüft das vollständige Rezept.
 

@@ -236,6 +236,7 @@ Um jogador usou um item em uma entidade ou clicou nela com a mão vazia.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão usada. |
+| `drop_leads` | `bool` | sim | Indica se os laços soltos por este clique caem como itens. O padrão é `true`. Use `false` para evitar que caiam sem cancelar o clique. Desde a versão 1.110. |
 | `at` | `vec3` | não | Em que parte da entidade clicou, a partir dos pés dela. Desde a 1.900. |
 
 ## block_break
@@ -303,6 +304,8 @@ Um jogador está prestes a recolher uma entidade de item.
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade de item. |
 | `item` | `item` | não | Sua pilha de itens. |
+| `remaining` | `i32` | não | Quantos itens ficariam no chão com o inventário que o jogador tinha antes da execução dos manipuladores. Desde a versão 1.108. |
+| `show_pickup` | `bool` | sim | Indica se os jogadores que acompanham o item recebem a animação de coleta quando a pilha inteira é recolhida. Começa em true. Os clientes tocam o som de coleta junto com ela. Desde a versão 1.108. |
 
 ## item_consumed
 
@@ -412,6 +415,7 @@ Uma entidade está prestes a chegar a um mundo, seja qual for a origem. Cancelar
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | não | O motivo pelo qual a entidade aparece. |
 | `parent` | [`handle:entity`](README.md#handles) | não | Presente quando um shulker se duplica: o shulker original, que já se teleportou. Cancelar impede a criação da cópia e mantém o original no destino. Versões futuras podem incluí-lo em outros surgimentos, então confira o tipo da entidade. Opcional. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | não | O que gerou este novo orbe de experiência, quando conhecido. Desde a versão 1.114. Versões futuras podem incluí-lo em outros orbes, então trate a ausência como origem desconhecida. Opcional. |
 
 ## entity_remove
 
@@ -488,6 +492,7 @@ Um jogador ou uma criatura está prestes a recuperar vida.
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `amount` | `f32` | sim | Pontos de vida, finitos e no mínimo 0. |
 | `reason` | `str` | não | O motivo: `eating`, `peaceful`, `regen`, `magic` ou `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | não | A ação que restaura a vida. Desde a versão 1.111. Servidores anteriores indicam a causa apenas em `reason`. Opcional. |
 
 ## effect_apply
 
@@ -578,6 +583,7 @@ Um jogador ou outra entidade vai atravessar um portal, antes de a saída ser con
 | `entity` | [`handle:entity`](README.md#handles) | não | A entidade. |
 | `from` | [`handle:world`](README.md#handles) | não | O mundo de onde a entidade sai. |
 | `to` | [`handle:world`](README.md#handles) | sim | O mundo para o qual ele vai. Pode ser mudado em um portal do Nether, e quando um jogador atravessa um do End. Nos outros casos a mudança retorna `denied`. Só um jogador pode ser levado dentro do mundo em que está: outra entidade fica onde está. |
+| `entry` | `block_pos` | não | O bloco do portal em `from` que iniciou a viagem. Para um espectador, é o bloco em que ele clicou. Desde a versão 1.115. |
 | `kind` | `str` | não | De que tipo: `nether`, `end` ou `gateway`. Enviado por hosts a partir da 1.900. Opcional. |
 | `at` | `vec3` | sim | Para onde o leva, antes de procurar uma saída lá. Pode ser mudado em um portal do Nether, e quando um jogador atravessa um do End, que então o leva a esse lugar exato. Enviado por hosts a partir da 1.900. Opcional. |
 | `search_radius` | `i32` | sim | A que distância procura um portal lá, em blocos, no máximo 256. Só para um portal do Nether, desde a 1.900. Opcional. |
@@ -903,11 +909,11 @@ Um jogador está prestes a morrer, antes que alguém seja avisado e antes que al
 
 ## player_swing
 
-O cliente pediu para balançar o braço, antes de o servidor processar o pedido. O pacote não indica a mão; o servidor usa a principal.
+O cliente pediu uma animação da mão principal. Ao cancelar, os outros jogadores não a veem. A força do ataque é reiniciada mesmo assim. Pode ser cancelado desde a versão 1.113.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | não | `core` |
+| 54 | 1.1 | region | sim | `core` |
 
 | Campo | Tipo | Mutável | Descrição |
 | --- | --- | --- | --- |
@@ -1803,6 +1809,50 @@ Um efeito ativo está prestes a agir. O cancelamento pula apenas esta ação. A 
 | `flags` | `u32` | não | Some 1 para efeito ambiente, 2 para partículas e 4 para o ícone. |
 | `player` | [`handle:player`](README.md#handles) | não | Presente apenas quando a entidade afetada é um jogador. Opcional. |
 
+## fishing_hook_progress
+
+Um peixe começou a se aproximar, mordeu a isca ou escapou. Esse aviso não pode ser cancelado.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo em que está o anzol. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | não | O que acabou de acontecer no anzol. |
+| `ticks` | `i32` | não | O novo contador de aproximação ou de fisgada, ou zero se o peixe escapou. A chuva e a cobertura alteram a velocidade de aproximação. |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador que está pescando, se ainda estiver neste mundo. Opcional. |
+
+## player_block_contact
+
+Um jogador toca um dos blocos nativos listados no guia de eventos, como fogo ou uma teia. Versões posteriores podem adicionar outros. Cancelar ignora apenas a reação desse bloco a esse contato. O mesmo bloco pode perguntar de novo no próximo tick.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo. |
+| `pos` | `block_pos` | não | O bloco tocado pelo jogador. |
+| `state` | `u32` | não | O ID de execução do estado do bloco. |
+
+## player_spin_contact
+
+Antes que um jogador em rotação atinja outro jogador, uma criatura ou um suporte de armaduras. Cancele para pular esse alvo. A rotação pode atingir o próximo no mesmo tick. Um golpe permitido encerra a rotação e inverte o movimento como de costume. O cliente ainda pode prever um rebote.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | sim | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | não | O jogador. |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade, que pode ser um jogador. |
+
 ## entity_change_block
 
 Uma entidade que não é um jogador está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura pisoteia terra arada, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.
@@ -1885,7 +1935,7 @@ Uma criatura, um jogador, um item no chão ou um orbe de experiência pegou fogo
 
 ## player_fish
 
-Um jogador lança uma vara de pescar ou a recolhe, ou um peixe morde a isca. Cancelar um lançamento impede que o anzol entre no mundo, cancelar uma mordida faz o peixe se soltar, e cancelar o resto deixa o anzol onde está.
+Um jogador lança uma vara de pescar ou a recolhe, ou um peixe se aproxima, morde a isca ou escapa. Cancelar um lançamento impede que o anzol entre no mundo, cancelar uma mordida faz o peixe ir embora antes que alguém o veja ou ouça, e cancelar o resto deixa o anzol onde está. Que um peixe se aproxime ou escape não pode ser cancelado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1895,7 +1945,7 @@ Um jogador lança uma vara de pescar ou a recolhe, ou um peixe morde a isca. Can
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
-| `state` | `str` | não | `fishing` ao lançar, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, ou `bite` quando um peixe morde a isca. |
+| `state` | `str` | não | `fishing` ao lançar, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, ou `bite` quando um peixe morde a isca, `lured` quando um se aproxima e `failed_attempt` quando um escapou. |
 | `caught` | [`handle:entity`](README.md#handles) | não | A entidade que ele puxa, ou o item que pescou, que ainda não está no mundo e pode ser mudado. Opcional. |
 | `xp` | `i32` | sim | A experiência que uma captura dá. Não menos que 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura a vara. |
@@ -4834,7 +4884,7 @@ Uma entidade saiu do mundo dela: morta, descartada, sumida, descarregada ou a ca
 
 ## mob_target
 
-Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões. Também vem antes de uma criatura seguir a comida na mão de um jogador, cada vez que ela procura, a cada dois ticks, e antes de um orbe de experiência ir até um jogador.
+Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões. Também vem antes de uma criatura seguir a comida na mão de um jogador, cada vez que ela procura, a cada dois ticks ou, se ela se guia por memórias, a cada vinte, e antes de um orbe de experiência ir até um jogador e quando ele o perdeu. Uma criatura com memórias que já está seguindo continua se isso for cancelado, e qualquer outra para.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

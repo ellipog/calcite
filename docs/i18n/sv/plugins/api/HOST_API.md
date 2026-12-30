@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 Som standard får en plugin de behörigheter den begär utom `ore_settings` och de som står under `deny` i `plugins/capabilities.toml`. Ägaren måste uttryckligen bevilja `ore_settings` även för betrodda pluginer. För den här behörigheten går `deny` före `grant`.
 
-Med `require-trusted-plugins=true` i `calcite.properties` beviljas bara 9 av de 38 behörigheterna på begäran, som `files`. De andra 29, som `providers`, `console` eller `net_http`, kräver också att operatören beviljar dem i `plugins/capabilities.toml`:
+Med `require-trusted-plugins=true` i `calcite.properties` beviljas bara 9 av de 39 behörigheterna på begäran, som `files`. De andra 30, som `providers`, `console` eller `net_http`, kräver också att operatören beviljar dem i `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]

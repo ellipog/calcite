@@ -69,6 +69,31 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` erlaubt Werte von -32768 bis 32767. Nach 6000 Ticks verschwindet der Gegenstand. `FROZEN_AGE` hält die Alterung an. `pickup_delay` erlaubt 0 bis 32767 Ticks. Auch einige Mobs beachten diese Wartezeit. Mit `NEVER_PICKUP` läuft die Wartezeit nie ab. Beide Sonderwerte verhindern das Zusammenführen. Setze das jeweilige Feld auf 0, um die Lebensdauer neu zu starten oder die Wartezeit zu beenden. Eine Live-Instanz ändert die Zeiten mit `live_set_age` und `live_set_pickup_delay` sofort.
 
+## Flächenwirkungswolken {#area-effect-clouds}
+
+Mit `CloudState.read` liest du eine vorhandene `minecraft:area_effect_cloud` in einer Region oder mit `whole_world`. Der Aufruf liest die vollständigen NBT-Daten der Entität. Die UUID des Besitzers ist hier schreibgeschützt. Die gespeicherten Effekte enthalten die Dauer vor der Skalierung. `custom_color` gibt nur eine ausdrücklich gesetzte Farbe an.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` zählt die Ticks nach der Wartezeit. `-1` hebt die zeitliche Begrenzung auf. Eine Änderung setzt das Alter nicht zurück. Der Radius muss endlich sein und zwischen 0 und 32 liegen. Wartezeit und Zeit bis zur erneuten Anwendung dürfen nicht negativ sein. Verwende nur integrierte Tränke und Effekte. Eine schrumpfende Wolke mit einem Radius unter `0.5` verschwindet beim nächsten aktiven Tick.
+
+`put_custom` überspringt vorhandene Typen. `replace: true` ersetzt den ersten Treffer. `remove_custom` entfernt alle Treffer. `CloudEdit.apply` stellt eine einzige Zusammenführung mit `world_write` in die Warteschlange. Ausgelassene Felder bleiben unverändert. `custom_effects` ersetzt die ganze Liste. Fasse Änderungen vor dem Anwenden zusammen. Eine leere Liste löscht alle eigenen Effekte. Prüfe das Ergebnis in einem späteren Rückruf.
+
+Bei `CloudEdit` behält `none` den bisherigen Wert von `base` oder `custom_color` bei. Beide lassen sich so nicht entfernen. Bearbeiten zwei Plugins dieselbe Ausgangsliste der Effekte, können beide Aufrufe erfolgreich sein. Die zweite Liste ersetzt die erste.
+
 ## Dorfklatsch {#villager-gossip}
 
 Lies die Daten eines Dorfbewohners oder Zombiedorfbewohners in einer Region oder mit `whole_world`. Eine Live-Instanz kann `VillagerGossip.live(ctx, entity)` nutzen. Beide Aufrufe lesen das vollständige NBT-Compound der Entität einmal. Behalte das Ergebnis, um mehrere UUIDs nachzuschlagen.
@@ -410,7 +435,7 @@ Ja oder nein ist 1 oder 0. Eine andere Entität ist in der Aktion ihr Handle ode
 
 | Für | Wörter |
 | --- | --- |
-| Spieler | `ticks`, wie lange er schon da ist. `exp_ticks`, wie lange es dauert, bis er wieder Erfahrung aufheben kann. `affects_spawning`, 0, damit seinetwegen nichts spawnt. `flying_fall_damage`, 1, damit Stürze ihn verletzen, auch wenn er fliegen darf, -1, bis ein Plugin es setzt. `floating_ticks`, wie lange er schon in der Luft hängt, wofür seine Verbindung getrennt wird. `full_regen_every`, wie viele Ticks zwischen den Heilungen eines ganz satten Spielers liegen, normalerweise 10, `regen_every`, dasselbe für einen nicht ganz satten, normalerweise 80, und `starve_every`, wie viele es sind, bis der Hunger ihn wieder verletzt, normalerweise 80. `hurt_yaw`, aus welcher Richtung sein letzter Treffer kam, in Grad gegenüber seiner Blickrichtung. Nur zum Lesen: `view_chunks`, was `view_distance` gesetzt hat, und `simulation_chunks`, was `simulation_distance` gesetzt hat. `sent_chunks`, ebenfalls nur zum Lesen, sind die Chunks, die sein Client hat, jeder als `z << 32 | (x & 0xffffffff)`. |
+| Spieler | `ticks`, wie lange er schon da ist. `exp_ticks`, wie lange es dauert, bis er wieder Erfahrung aufheben kann. `affects_spawning`, 0, damit seinetwegen nichts spawnt. `flying_fall_damage`, 1, damit Stürze ihn verletzen, auch wenn er fliegen darf, -1, bis ein Plugin es setzt. `floating_ticks`, wie lange er schon in der Luft hängt, wofür seine Verbindung getrennt wird. `full_regen_every`, wie viele Ticks zwischen den Heilungen eines ganz satten Spielers liegen, normalerweise 10, `regen_every`, dasselbe für einen nicht ganz satten, normalerweise 80, und `starve_every`, wie viele es sind, bis der Hunger ihn wieder verletzt, normalerweise 80. `hurt_yaw`, aus welcher Richtung sein letzter Treffer kam, in Grad gegenüber seiner Blickrichtung. Nur zum Lesen: `view_chunks`, was `view_distance` gesetzt hat, und `simulation_chunks`, was `simulation_distance` gesetzt hat. `sent_chunks`, ebenfalls nur zum Lesen, sind die Chunks, die sein Client hat, jeder als `z << 32 \| (x & 0xffffffff)`. |
 | Spieler, Mobs, Rüstungsständer | `most_air`, wie viele Ticks lang sie den Atem anhalten kann. `collides`, 0, damit andere sie nicht schieben und Projektile durch sie hindurchfliegen. `most_no_damage_ticks`, womit `no_damage_ticks` nach einem Schlag beginnt, normalerweise 20. `pose_locked` und `freeze_locked`, 1, damit ihre Pose oder ihre Unterkühlung bleibt, wie sie ist. `stays_invisible`, 1, damit sie unsichtbar bleibt, egal was ihre Effekte und ihr Spielmodus sagen, sobald `invisible` sie unsichtbar gemacht hat. Nur zum Ändern: `stance`, die Nummer ihrer Pose. `exempt`, eine Liste von UUIDs, für die `collides` umgekehrt gilt. Nur zum Lesen: `slots`, welche Ausrüstungsplätze sie gerade benutzen kann, zusammengezählt: Haupthand 1, Nebenhand 2, Füße 4, Beine 8, Brust 16, Kopf 32, Körper 64, Sattel 128. |
 | Alle außer Spielern | `ticks`, wie lange sie schon lebt. `saved`, 0, um sie nicht mit der Welt zu speichern. `no_physics`, 1, um sie durch Blöcke zu lassen. `incendiary`, ob ihre Explosion Feuer hinterlässt, weggelassen, bis ein Plugin es setzt. `blast_power`, wie stark die Explosion eines Feuerballs oder Witherschädels ist, weggelassen, bis ein Plugin es setzt. `shot_from`, der Werfer, aus dem sie kam, ein Int-Array aus drei Werten. `size`, wie breit und wie hoch sie ist, zwei Floats. Das gilt, bis sich etwas an ihr ändert, das ihre Größe bestimmt. Eine leere Liste stellt die übliche Größe wieder her. Nur zum Lesen: `controller`, wer sie steuert, `can_be_shot`, ob ein Projektil sie treffen kann, und `lets_through`, ob ein Feuerball trotzdem durch sie hindurchfliegt. `ticks_itself`, 0, damit der Server sie nicht tickt: Sie bleibt, wie sie ist, bis ein Plugin sie ändert. `step_height`, welche Höhe sie im Gehen überwindet. Lebende Entitäten haben das stattdessen aus ihrem Attribut. `friction`, 0, damit weder Luft noch Boden sie bremst, 1, damit beide es immer tun, -1 wie bei ihrer Art. Ein Gegenstand behält dabei nur sein waagerechtes Tempo, und eine Lore richtet sich nicht danach. `needs_sync`, 1, damit Clients in diesem Tick erfahren, wie sie sich bewegt. Nur zum Lesen: `was_at`, wo sie zu Beginn ihres letzten Ticks war, drei Doubles, und `collided`, wogegen sie dabei gestoßen ist, zusammengezählt: 1 für eine Wand, 2 für etwas über oder unter ihr, 4 für den Boden. |
 | Mobs | Nur zum Lesen: `seats`, wo seine Reiter sitzen, bevor er sich dreht, eine Liste aus drei Doubles für jeden. `moves_to`, wohin er geradeaus geht und wie schnell, vier Doubles, oder eine leere Liste zum Anhalten. `operation`, 0, während er wartet, 1 auf dem Weg dorthin, 2 beim Seitwärtsgehen und 3 beim Sprung auf einen Block. `behaviors`, ob sein Gehirn etwas zu tun hat, 0, um alles daraus zu entfernen. Nur zum Ändern: `behaving`, 0, um zu beenden, was sein Gehirn gerade tut, sodass es beim nächsten Denken neu beginnt, `path_next`, zu welchem Knoten seines Wegs er als Nächstes geht, `strafes`, wie weit er vorwärts und seitwärts tritt, zwei Floats, und `jumps`, 1, um ihn springen zu lassen. Nur zum Lesen: `moves` und `looks`, ob er geradeaus unterwegs ist und ob er irgendwohin schaut, und `looks_to`, wohin. |
@@ -505,6 +530,29 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Der Mob befolgt eine Anweisung einmal, bei seinem nächsten KI-Schritt. Seine eigenen KI-Ziele oder sein Brain laufen weiter und können Weg oder Angriffsziel danach ändern. Soll er dabei bleiben, gib die Anweisung erneut. Pro Art zählt die letzte Anweisung. Ersetzt oder umhüllt ein [`"mob_ai"`-Provider](providers.md#mob-ai) den Typ, haben Anweisungen aus seinem `act` Vorrang vor gleichartigen Anweisungen von hier.
 
 Eine Anweisung verfällt, wenn der Mob in seinem nächsten Zug keinen KI-Schritt ausführt, etwa mit `NoAI`, oder wenn sein Chunk keine Entitäten tickt. Solange `/tick freeze` aktiv ist, wartet sie. Was kein Mob ist, ergibt `unsupported`, ebenso ein Enderdrache und ein Mannequin. Ein Mob in einer anderen Region ergibt `out_of_region`. Welche Ziele ein Mob annimmt und was `mob_attack` treffen kann, ist wie bei der [Mob-KI](providers.md#mob-ai).
+
+## Ausrüstung von Kreaturen {#mob-equipment}
+
+`MobEquipment.read(ctx, mob)` erfasst die gespeicherte Ausrüstung einer Kreatur und die Grundchancen, mit denen sie diese fallen lässt. Verwende `RegionCtx` oder `ServerCtx` mit `whole_world`. Die Entitätsdaten dürfen höchstens 1 MiB groß sein. Für Spieler, Rüstungsständer und Schaufensterpuppen gibt es diese Würfe nicht. `occupied()` listet die belegten Plätze in Spielreihenfolge auf, zuerst die Hände, dann die Rüstung von den Füßen bis zum Kopf, Körperpanzer und Sattel. `item(ctx, slot)` liefert eine unabhängige Kopie des Gegenstands oder `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+Bei einer Grundchance von `0` entfällt der normale Ausrüstungswurf. Bis einschließlich `1` muss die Tötung einem Spieler zugerechnet werden und der Gegenstand kann Schaden nehmen. Über `1` entfällt diese Bedingung und der vorhandene Schaden bleibt erhalten. Verzauberungen, der Fluch des Verschwindens und die Beuteregeln der Kreatur können das Ergebnis weiterhin beeinflussen. Die Chance entscheidet auch, ob eine Kreatur ihren bisherigen Gegenstand fallen lässt, wenn sie einen besseren aufhebt. Bei `0` wird der alte Gegenstand zerstört.
+
+Verwende endliche, nicht negative Werte. `set_drop_chance(slot)` stellt den Standardwert `0.085` wieder her. Pro Platz gilt die letzte Änderung. `apply(ctx)` reiht mit `world_write` eine einzige Zusammenführung ein, die ausschließlich die geänderten Chancen enthält. Lies das Ergebnis in einem späteren Rückruf aus. Eine Live-Instanz verwendet `MobEquipment.live(ctx, mob)` und `apply_live(ctx)` für eine sofortige Änderung.
+
+Beide Aufrufe lesen die Kreatur erneut aus. Haben sich Gegenstand, Anzahl oder Komponenten in einem bearbeiteten Platz geändert, schlägt die gesamte Änderung mit `STATUS_CONFLICT` fehl. In einer Region kann sich die Ausrüstung zwischen dieser Prüfung und der eingereihten Zusammenführung noch ändern.
 
 ## Rüstungsständer {#armor-stands}
 

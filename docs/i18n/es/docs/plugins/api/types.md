@@ -696,6 +696,17 @@ Por qué apareció una entidad.
 | `conversion` | 8 | La conversión de otra entidad, como al curar a un aldeano zombi. |
 | `other` | 9 | Cualquier otro caso, como un objeto soltado, un proyectil, un bloque que cae, un gólem construido o una invasión. |
 
+### OrbSource
+
+La recompensa que creó un orbe de experiencia. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `bottle` | 0 | Se rompió una botella de experiencia. |
+| `trade` | 1 | Un comerciante recompensó un intercambio. |
+| `breeding` | 2 | Se reprodujeron animales. |
+| `fishing` | 3 | Un jugador recogió una captura al pescar. |
+
 ### WorldgenStage
 
 Las etapas de generación de chunks que un proveedor de generación del mundo puede reemplazar o envolver.
@@ -1161,6 +1172,23 @@ Por qué se fue un jugador.
 | `replaced` | 6 | La misma cuenta volvió a iniciar sesión, aquí o en otro servidor de la red. |
 | `idle` | 7 | El jugador estuvo inactivo más tiempo del que permite el servidor. |
 
+### LiveExplodeFlag
+
+De qué se componen los `flags` de `live_explode_with_source`. Las versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `include_source` | 1 | La explosión también puede dañar y empujar a la entidad que la causó. Se aplican las protecciones habituales. |
+
+### PauseHold
+
+Los dos valores especiales de `ticks` en `server_pause_hold`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `release` | 0 | Retira la petición de este plugin. |
+| `until_released` | 4294967295 | Se mantiene hasta que el plugin la retire. |
+
 ### ProjectilePhase
 
 Qué va a hacer el jugador con el objeto.
@@ -1179,6 +1207,31 @@ Lo que hace el anzuelo.
 | `flying` | 0 | El anzuelo está en vuelo. |
 | `hooked` | 1 | El anzuelo se ha enganchado a una entidad. |
 | `bobbing` | 2 | El anzuelo está flotando. |
+
+### FishingHookProgress
+
+Un cambio mientras el anzuelo flota en el agua. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Un pez comienza a acercarse al anzuelo. |
+| `bite` | 1 | Un pez pica. El jugador puede recoger el sedal. |
+| `missed` | 2 | El pez escapó antes de que el jugador recogiera el sedal. |
+
+### HealSource
+
+Qué restaura la salud en `entity_heal`. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `regeneration` | 0 | El efecto de regeneración cura a la entidad. |
+| `passive` | 1 | Una criatura recupera salud por sí sola. |
+| `wither_spawn` | 2 | Un wither se cura al aparecer. |
+| `instant_effect` | 3 | Un efecto instantáneo restaura la salud. |
+| `peaceful` | 4 | Un jugador recupera salud gracias a la dificultad pacífica. |
+| `food` | 5 | Un jugador se cura gracias a la comida o la saturación. |
+| `interaction` | 6 | Un jugador alimenta o repara a una criatura. |
+| `wither_skull` | 7 | Una calavera de wither mata a una entidad y cura a quien la disparó. |
 
 ## Disposiciones {#layouts}
 
@@ -2018,7 +2071,7 @@ Lo que encontró `data_folder_space`, todo en bytes. 24 bytes, con alineación d
 
 ### GameEventInfo
 
-Cómo avisa el servidor a los receptores de un evento de juego integrado. 8 bytes, con alineación de 4.
+Cómo avisa el servidor a los oyentes de un evento de juego. 8 bytes, con alineación de 4.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |

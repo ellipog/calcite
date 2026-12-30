@@ -194,19 +194,49 @@ net の呼び出しからの場合、呼び出し自身の接続に、接続の�
 
 ### 地図に描画する {#drawing-on-a-map}
 
-`calcite.maps` で指定した接続に長方形のピクセル領域を送信できます。送信には `raw_packets` とプロトコル 779 が必要です。装飾や保存済みの地図データは変わりません。次のサーバー更新で上書きされることがあります。`filled_map(id)` は既存の ID を使うアイテムを作り、`map_id(ctx, item)` はその ID を読み取ります。縮尺とロック状態はライブインスタンスの `live_map` で取得します。
+`calcite.maps` で指定した接続に長方形のピクセル領域を送信できます。送信には `raw_packets` とプロトコル 779 が必要です。`Patch.send` は常にマーカーを維持します。保存済みの地図データは変わりません。次のサーバー更新で上書きされることがあります。`filled_map(id)` は既存の ID を使うアイテムを作り、`map_id(ctx, item)` はその ID を読み取ります。縮尺とロック状態はライブインスタンスの `live_map` で取得します。
+
+マーカーだけを送るには `send_markers` を使います。ピクセルと同時に送るには `Patch.send_with_markers` に `markers: list` を渡します。どちらも、そのプレイヤーの地図上にあるすべてのマーカーをサーバーのものも含めて置き換えます。空のリストで全件を消去できます。後の地図更新で再び置き換わることがあります。地図に保存する印には `live_map_mark` を使います。
+
+`MarkerKind.named` は、`marker_names()` が `List<String>` として返すバニラの 40 個のキーを受け付けます。`Marker` の `x` と `y` は中心を基準とする半ピクセル単位の座標で、範囲は -128 から 127 です。`x` は右向き、`y` は下向きが正です。どちらの軸でも、キャンバスのピクセル座標 `p` に対応するマーカー座標は `2 * p - 128` です。`rotation` は 0 から 15 で、1 回転の 16 分の 1 刻みです。省略可能な `label` はプレーンテキストです。SDK の上限はマーカー 256 個、全ラベルの合計が修正 UTF-8 で 65,535 バイトです。入力が無効な場合は更新を一切送らず `bad_argument` を返します。
 
 表示ごとに別の `Canvas` を使います。`Canvas.new()` は透明な状態で始まります。`Canvas.new(base)` には行順に並べた 16,384 バイトを渡します。`put` と `fill` に `none` を渡すと背景が見えます。バイト値 0–3 は透明色で、248–255 は無効です。`draw` は入力全体を検証してから座標 0–127 に切り詰めます。`packed` はブロックの `map_color` と 0–3 の明るさを組み合わせます。`Palette.from_rgb` にはバイト値 4–247 の順に 244 色を渡します。`nearest` は最大 244 色を調べ、アルファ値が 128 未満なら 0 を返します。
 
+各基本色の明るい段階の色がある場合は、基本色 1 から 61 の順に `Palette.from_bases` に `0xRRGGBB` 形式の値を 61 個渡します。各色の明るさが 4 段階すべて求まります。`0xAARRGGBB` 形式のピクセルを扱う `nearest_argb`、`pack_argb`、`draw_argb` は、既定で `nearest` と同じ固定の RGB の重み（`ColorMatch.Fixed`）を使います。`ColorMatch.RedMean` を選ぶと、比較する 2 色の赤成分の平均に応じて赤と青の重みが変わります。距離が等しい場合は小さい方のバイト値を選びます。
+
+キャッシュを使っても、異なる色を多数含む 128 × 128 ピクセルの精細な画像を変換すると、プラグインの 1 ティック分の予算を超えることがあります。結果を保持できる場合は `on_load` で変換できます。画像を帯状に分割し、複数のティックに分けて変換する方法もあります。
+
+リストを扱う 2 つの操作では最大 16,384 ピクセルを指定できます。描画には正の幅と高さを指定し、キャンバスの外側も含めて各位置に 1 ピクセルずつ行順に渡します。アルファ値が 128 未満の場合はバイト値 0 で背景を隠します。`Palette.argb` と `Patch.argb` はバイト値 0–3 をゼロ、不透明色をアルファ値 255 で出力します。次のプレビューでは地図全体の中央に 8 × 8 のアイコンを置きます。
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 

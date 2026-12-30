@@ -340,6 +340,12 @@ A forma é a do próprio bloco, sem contar nada do que está em volta. No mundo,
 
 A primeira dessas chamadas faz o servidor calcular todos os estados, uma única vez. Esse tempo não conta para o orçamento de tick de nenhum plugin.
 
+### Pontos de interesse {#points-of-interest}
+
+Desde a API 1.120, `point_of_interest(ctx, state)` de `calcite.blocks` retorna um `PointOfInterest` ou `none`. Na cabeceira de uma cama vermelha, `kind` vale `minecraft:home`. O pé da cama e a cama de palha não têm ponto de interesse. O bloco de um plugin não tem nenhum por enquanto, seja qual for o do modelo. Versões futuras podem permitir isso.
+
+Para um sino, `kind` vale `minecraft:meeting`, `max_tickets` é 32 e `valid_range` é de 6 blocos. O limite permanece igual quando os mobs ocupam vagas. Uma colmeia tem um ponto de interesse com limite zero. A função converte `not_found` de `block_poi(state)` em `none` e repassa os demais erros. Assim como `block_info`, ela dispensa mundo e permissão.
+
 ### Altura do fluido {#fluid-height}
 
 `FluidState.of(info)` lê um `BlockInfo` sem chamar o servidor. Em um bloco seco, `entry` vale `none` e `amount` vale 0. Tanto uma fonte (`source`) quanto um fluido em queda têm quantidade 8. Use `is_falling()` para verificar se o fluido está caindo.
@@ -358,6 +364,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Corrente de um fluido {#fluid-current}
+
+Desde a API 1.119, `block_fluid_current(world, pos, state)` dá a direção em que um fluido corre em um lugar, que é para onde ele empurra as entidades. É um vetor de comprimento 1, ou zero se o bloco estiver seco ou o fluido estiver parado, e não diz nada sobre a força do empurrão. Passe o resultado de `block_get` para a corrente atual, ou outro estado para testá-lo. Uma borda pode desviar a corrente e uma parede pode dirigir a água em queda para baixo.
+
+Só contam as alterações já aplicadas nos vizinhos. No escopo do servidor, `block_get` mostra um bloco que a chamada acabou de colocar, mas a corrente ainda é a de antes.
+
+Retorna `bad_argument` para estado ou altura inválidos, `out_of_region` ao cruzar o limite de uma região, `not_found` se um chunk vizinho não estiver carregado ou estiver sendo descarregado, e `wrong_phase` na chamada de um provedor ou em uma verificação de permissão.
 
 ## Fogueiras {#campfires}
 
@@ -409,6 +423,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 ```
 
 No gerador, os valores padrão de `target_cooldown_length` e `required_player_range` são 36.000 ticks e 14 blocos (1–128). No cofre, `activation_range` e `deactivation_range` têm como padrão 4 e 4,5 blocos. Para `decode(state, bytes)`, use o `BlockData` correspondente e a tag salva completa do mesmo tick, de até 1 MiB. Tipos incompatíveis resultam em `bad_argument`. Tempos ou alcances inválidos resultam em `bad_layout`.
+
+### Configurações do gerador {#spawner-settings}
+
+Use `calcite.spawners` para editar uma cópia. `SpawnerSettings.read` lê um gerador de criaturas. `decode(bytes)` espera a etiqueta salva completa com o ID `minecraft:mob_spawner`. Um atraso de `-1` solicita um novo sorteio. Um alcance de jogador igual a `0` impede a ativação. Um valor negativo dispensa a verificação de distância.
+
+`TrialSettings.read` mantém `normal` e `ominous` separados. `TrialConfig.Named` preserva a chave do registro. `TrialConfig.Inline` contém as regras de geração e as recompensas com seus pesos. `targets(additional_players)` arredonda para baixo depois de contar os jogadores além do primeiro. O exemplo prepara uma alteração apenas para a configuração sombria definida diretamente.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+A leitura verifica os tipos dos campos para que você possa corrigir valores salvos fora do comum. `patch()` valida e retorna apenas os campos que diferem da leitura original. Se nada mudou, retorna uma etiqueta composta vazia. Uma lista alterada substitui a lista inteira e preserva os campos extras das entradas que você mantiver.
+
+No mesmo callback, use `block_entity_nbt_merge` no bloco que você leu para enfileirar a alteração. São necessárias as permissões `world_write` e `console`. O servidor verifica o bloco e aplica suas próprias regras de gravação. Depois de cada mesclagem, leia o bloco novamente antes de fazer outra alteração.
+
+Nos dois tipos de gerador, mudar `potentials` mantém a criatura já escolhida. Uma mesclagem não pode excluir chaves. Se substituir `next_spawn` em um gerador de criaturas fizer com que se percam regras, equipamentos ou outros dados, `patch()` retorna `bad_argument`. Substitua `potentials` e defina `delay = -1` para que ocorra um novo sorteio na ativação. `SpawnPotential.of` verifica a sintaxe do ID sem consultar o registro de criaturas. No gerador do desafio, o tempo de recarga e o alcance de detecção de jogadores são somente leitura.
 
 ## Restaurar mudanças {#restoring-changes}
 

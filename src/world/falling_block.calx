@@ -24,10 +24,12 @@ module world.falling_block
 import nbt.tag.{Tag}
 import server.log.{Entry}
 import world.body.{Body, BodyFacts, EntitySound, PORTAL_DELAY, stays_invisible, bool_or, int_or}
+import world.chunk.{Section}
 import world.clip.{clip_collider_sources}
 import world.collision.{CollisionBlocks}
 import world.entity_data.{AIR_SUPPLY, CUSTOM_NAME, CUSTOM_NAME_VISIBLE, EntityData, GLOWING_FLAG, INVISIBLE_FLAG, NO_GRAVITY, SHARED_FLAGS, SILENT, TICKS_FROZEN, Value, falling_block_data, falling_block_data_at}
-import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, LAVA_IGNITE, Movement, Rain, Touched, bubble_open_above, fluid_effects, inside_told, risen, touch_block_with}
+import world.inside.{Acted, BlockEffect, CLEAR_FREEZE, Collector, EXTINGUISH, FIRE_IGNITE, FREEZE, Gateways, LAVA_IGNITE, Movement, Rain, Touched, bubble_open_above, fluid_effects, risen, touch_block_with}
+import world.inside.{Inside, Told, inside_check_cached}
 import world.pos.{BlockPos}
 import world.living.{FallingHurt, Fell}
 import world.movement.{MovementStates}
@@ -199,8 +201,37 @@ impl FallingBlock {
         var iy = check_hi
         var hit_y = i32.MIN
         var hit_st: u32 = 0u32
+        let use_sec = blocks.allows_path_sections()
+        var cached_cy = i32.MIN
+        var cached_sec: Shared<Section>? = none
+        var cached_uniform_air = false
+        let lx = bx & 15
+        let lz = bz & 15
         while iy >= check_lo {
-            let st_opt = blocks.collision_state(bx, iy, bz)
+            var st_opt: u32? = none
+            if use_sec {
+                let cy = iy >> 4
+                if cy != cached_cy {
+                    cached_cy = cy
+                    cached_sec = blocks.path_section(bx, iy, bz)
+                    cached_uniform_air = match cached_sec {
+                        some(s) => s.value.only_uniform_air(),
+                        none => false,
+                    }
+                }
+                if let s = cached_sec {
+                    if cached_uniform_air {
+                        let next_iy = (cy << 4) - 1
+                        iy = if next_iy < check_lo - 1 { check_lo - 1 } else { next_iy }
+                        continue
+                    }
+                    st_opt = some(s.value.block(lx, iy & 15, lz))
+                } else {
+                    st_opt = blocks.collision_state(bx, iy, bz)
+                }
+            } else {
+                st_opt = blocks.collision_state(bx, iy, bz)
+            }
             if st_opt != some(0u32) {
                 let st = st_opt else return (0u8, 0, 0u32)
                 hit_y = iy
@@ -220,7 +251,27 @@ impl FallingBlock {
             return (0u8, 0, 0u32)
         }
         // A fence or a wall under what it goes through stands up into it (CAL-3045).
-        let under = blocks.collision_state(bx, check_lo - 1, bz) else return (0u8, 0, 0u32)
+        let under_y = check_lo - 1
+        var under_opt: u32? = none
+        if use_sec {
+            let cy = under_y >> 4
+            if cy != cached_cy {
+                cached_cy = cy
+                cached_sec = blocks.path_section(bx, under_y, bz)
+                cached_uniform_air = match cached_sec {
+                    some(s) => s.value.only_uniform_air(),
+                    none => false,
+                }
+            }
+            if let s = cached_sec {
+                under_opt = some(if cached_uniform_air { 0u32 } else { s.value.block(lx, under_y & 15, lz) })
+            } else {
+                under_opt = blocks.collision_state(bx, under_y, bz)
+            }
+        } else {
+            under_opt = blocks.collision_state(bx, under_y, bz)
+        }
+        let under = under_opt else return (0u8, 0, 0u32)
         if under != 0u32 and f.stands_out(under) {
             return (0u8, 0, 0u32)
         }
@@ -253,7 +304,16 @@ impl FallingBlock {
     }
 
     pub fn tick<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, air: bool, concrete: bool, end: bool, min_y: i32, max_y: i32, sounds: mut List<EntitySound>) {
-        if self.tick_air_fast(f, blocks, air, concrete, min_y, max_y) {
+        if air {
+            self.body.xo = self.body.x
+            self.body.yo = self.body.y
+            self.body.zo = self.body.z
+            self.body.count_down_unhurt()
+            self.body.tick_count += 1
+            self.body.removed = true
+            return
+        }
+        if self.tick_air_fast(f, blocks, false, concrete, min_y, max_y) {
             return
         }
         self.body.xo = self.body.x
@@ -261,20 +321,18 @@ impl FallingBlock {
         self.body.zo = self.body.z
         self.body.count_down_unhurt()
         self.body.tick_count += 1
-        if air {
-            self.body.removed = true
-            return
-        }
         self.tick_state = some(self.state)
         self.time += 1
         self.body.vy = self.body.vy - self.body.gravity_now()
         let (vx, vy, vz) = (self.body.vx, self.body.vy, self.body.vz)
         self.body.move_by_no_fall(f, m, t, blocks, vx, vy, vz)
-        for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
-            self.act(a.copy(), heard)
+        if self.body.has_moved_acts() {
+            for (a, heard) in self.body.moved_acts(f, t, blocks, true, mut sounds) {
+                self.act(a.copy(), heard)
+            }
         }
-        let moves = self.body.final_moves()
-        self.blocks_act(f, m, t, blocks, moves, mut sounds)
+        self.body.finish_moves()
+        self.blocks_act_last(f, m, t, blocks, mut sounds)
         // `handlePortal`: its cooldown, then its way through the portal it's in, its cooldown
         // then 300, what it saves then its level's to take on (D578).
         if self.body.portal_cooldown > 0 {
@@ -337,19 +395,26 @@ impl FallingBlock {
     // bounce; a pointed dripstone's tip pointing up 2.5 more; any other block's the fall less its
     // `fallDistanceReduction`, `Block.fallOn`. Farmland's draw is its level's, `FarmlandFall`.
     pub fn fall_on(mut self, f: Facts, m: MovementStates, on: u32, fell: f64) {
-        let block = f.block(on)
-        if f.is_a(block, String("PowderSnowBlock")) {
+        if not self.hurt_entities {
             return
         }
-        var distance = fell * f64(m.fall_left(f, on))
-        if f.is_a(block, String("HayBlock")) or f.is_a(block, String("HoneyBlock")) or f.is_a(block, String("SlimeBlock")) {
+        let block = f.block(on)
+        if f.is_a_str(block, "PowderSnowBlock") {
+            return
+        }
+        var distance = fell
+        if f.is_honey_or_slime(block) or f.is_a_str(block, "HayBlock") {
             distance = fell
-        } else if f.is_a(block, String("PointedDripstoneBlock")) or f.is_a(block, String("IcicleBlock")) {
+        } else if f.is_a_str(block, "PointedDripstoneBlock") or f.is_a_str(block, "IcicleBlock") {
             let up = f.get_name(on, String("vertical_direction")) == some(String("up"))
             let tip = f.get_name(on, String("thickness")) == some(String("tip"))
             if up and tip {
                 distance = fell + 2.5
+            } else {
+                distance = fell * f64(m.fall_left(f, on))
             }
+        } else {
+            distance = fell * f64(m.fall_left(f, on))
         }
         self.cause_fall_damage(f, distance)
     }
@@ -371,14 +436,13 @@ impl FallingBlock {
         let scaled = i32.saturate(f64((f32.nearest(distance) * self.fall_hurt_amount).floor()))
         let damage = if scaled < self.fall_hurt_max { scaled } else { self.fall_hurt_max }
         var kind = 0
-        if f.is_a(block, String("AnvilBlock")) {
+        if f.is_anvil(block) {
             kind = 1
-        } else if f.is_a(block, String("SpeleothemBlock")) {
+        } else if f.is_a_str(block, "SpeleothemBlock") {
             kind = 2
         }
         var chipped = false
-        let is_anvil = f.in_set(self.state, f.tag_or_empty(String("minecraft:anvil")))
-        if is_anvil and damage > 0 and self.body.random.next_float() < 0.05f32 + f32.nearest(distance) * 0.05f32 {
+        if damage > 0 and f.in_tag(self.state, "minecraft:anvil") and self.body.random.next_float() < 0.05f32 + f32.nearest(distance) * 0.05f32 {
             let name = f.codec.blocks.name(block)
             var next: String? = none
             if name == "minecraft:anvil" {
@@ -412,6 +476,21 @@ impl FallingBlock {
     // which only sends its motion again, `hurt_marked`; what burns it puts out a water
     // cauldron's or melts powder snow (CAL-1137). Then the rain, and the hiss of its fire or
     // freezing gone, as for any entity.
+    fn blocks_act_last<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, sounds: mut List<EntitySound>) {
+        if self.body.removed or self.body.no_physics {
+            return
+        }
+        if let a = self.body.step_on_block(f, t, blocks, none) {
+            self.act(a, sounds.len())
+        }
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
+        let was = (self.body.burning(false), froze, self.body.fire)
+        let asked = blocks.intersections_asked()
+        let (inside, said) = inside_check_cached(f, t.inside, blocks, self.body.last_moves, self.body.width, self.body.height, none, self.body.fall, asked, mut self.body.plain_env)
+        let move_dy = risen(self.body.last_moves)
+        self.apply_inside(f, m, t, blocks, inside, said, was, move_dy, asked, mut sounds)
+    }
+
     fn blocks_act<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, moves: List<Movement>, sounds: mut List<EntitySound>) {
         if self.body.removed or self.body.no_physics {
             return
@@ -419,129 +498,139 @@ impl FallingBlock {
         if let a = self.body.step_on_block(f, t, blocks, none) {
             self.act(a, sounds.len())
         }
-        let froze = self.body.extras.contains("TicksFrozen")
+        let froze = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
         let was = (self.body.burning(false), froze, self.body.fire)
-        var c = Collector()
-        let (inside, said) = inside_told(f, blocks, moves, self.body.width, self.body.height, self.body.fall, blocks.intersections_asked())
+        let asked = blocks.intersections_asked()
+        let (inside, said) = inside_check_cached(f, t.inside, blocks, moves, self.body.width, self.body.height, none, self.body.fall, asked, mut self.body.plain_env)
+        let move_dy = risen(moves)
+        self.apply_inside(f, m, t, blocks, inside, said, was, move_dy, asked, mut sounds)
+    }
+
+    fn apply_inside<B: CollisionBlocks + Rain + Gateways>(mut self, f: Facts, m: MovementStates, t: BodyFacts, blocks: B, inside: List<Inside>, said: own Told, was: (bool, bool, i32), move_dy: f64, asked: bool, sounds: mut List<EntitySound>) {
         var told = said
-        for i in inside {
-            self.tell_met(told.done(), sounds.len())
-            if self.body.removed {
-                break
-            }
-            self.tell_met(told.before(i), sounds.len())
-            if i.block {
-                c.advance(i.step)
-                match touch_block_with(f, t.inside, i, mut c, false, false, self.body.on_ground, self.body.y) {
-                    // `CactusBlock.entityInside`'s hurt, there and then (CAL-1137).
-                    Touched.Cactus => self.hurt_marked(),
-                    Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
-                    Touched.Plate(at) => {
-                        let by = self.body.event_source(none)
-                        self.act(Acted.Plate((at, by)), sounds.len())
-                    },
-                    Touched.Button(at) => self.act(Acted.Pressed(at), sounds.len()),
-                    Touched.Tripwire(at) => self.act(Acted.Tripwire(at), sounds.len()),
-                    Touched.Dripleaf(at) => self.act(Acted.Dripleaf(at), sounds.len()),
-                    Touched.Rail(at) => self.act(Acted.Rail(at), sounds.len()),
-                    Touched.Portal((px, py, pz)) => {
-                        if not self.body.removed and self.body.vehicle == none {
-                            self.body.inside_portal(px, py, pz, PORTAL_DELAY, false)
-                        }
-                    },
-                    Touched.EndPortal((px, py, pz)) => {
-                        if not self.body.removed and self.body.vehicle == none {
-                            self.body.inside_portal(px, py, pz, PORTAL_DELAY, true)
-                        }
-                    },
-                    Touched.Gateway(g) => {
-                        let (at, cursor) = g
-                        let (gx, gy, gz) = at
-                        if not self.body.removed and self.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
-                            self.body.inside_gateway(gx, gy, gz, PORTAL_DELAY)
-                            self.act(Acted.Gateway((at, cursor)), sounds.len())
-                        }
-                    },
-                    Touched.Web => self.body.web(),
-                    // A falling block slides down a honey block's side but makes none of its
-                    // sounds or events, which only living things, minecarts, TNT and boats do,
-                    // `doesEntityDoHoneyBlockSlideEffects` (CAL-1403).
-                    Touched.Honey((hx, hy, hz)) => _ = self.body.honey_slide(hx, hy, hz),
-                    Touched.PowderSnow((_, sy, _)) => {
-                        if self.body.powder_snow() {
-                            let at = (self.body.x, f64(sy + 1), self.body.z)
-                            self.act(Acted.Snow(at), sounds.len())
-                        }
-                    },
-                    Touched.Bubble((drag, (bx, by, bz))) => {
-                        let above = bubble_open_above(f, blocks, bx, by, bz)
-                        self.body.bubble_column(drag, above)
-                        if above {
-                            self.act(Acted.Bubbles((bx, by, bz)), sounds.len())
-                        }
-                    },
-                    // `FrogspawnBlock.entityInside`: a falling block breaks it, without drops and
-                    // by nothing, `destroyBlock(pos, false)` (CAL-503).
-                    Touched.Frogspawn(at) => self.act(Acted.Destroyed((at, false, false)), sounds.len()),
-                    _ => {},
+        if not inside.is_empty() {
+            var c = Collector()
+            for i in inside {
+                self.tell_met(told.done(), sounds.len())
+                if self.body.removed {
+                    break
+                }
+                self.tell_met(told.before(i), sounds.len())
+                if i.block {
+                    c.advance(i.step)
+                    match touch_block_with(f, t.inside, i, mut c, false, false, self.body.on_ground, self.body.y) {
+                        // `CactusBlock.entityInside`'s hurt, there and then (CAL-1137).
+                        Touched.Cactus => self.hurt_marked(),
+                        Touched.Missing(what) => self.act(Acted.Missing(what), sounds.len()),
+                        Touched.Plate(at) => {
+                            let by = self.body.event_source(none)
+                            self.act(Acted.Plate((at, by)), sounds.len())
+                        },
+                        Touched.Button(at) => self.act(Acted.Pressed(at), sounds.len()),
+                        Touched.Tripwire(at) => self.act(Acted.Tripwire(at), sounds.len()),
+                        Touched.Dripleaf(at) => self.act(Acted.Dripleaf(at), sounds.len()),
+                        Touched.Rail(at) => self.act(Acted.Rail(at), sounds.len()),
+                        Touched.Portal((px, py, pz)) => {
+                            if not self.body.removed and self.body.vehicle == none {
+                                self.body.inside_portal(px, py, pz, PORTAL_DELAY, false)
+                            }
+                        },
+                        Touched.EndPortal((px, py, pz)) => {
+                            if not self.body.removed and self.body.vehicle == none {
+                                self.body.inside_portal(px, py, pz, PORTAL_DELAY, true)
+                            }
+                        },
+                        Touched.Gateway(g) => {
+                            let (at, cursor) = g
+                            let (gx, gy, gz) = at
+                            if not self.body.removed and self.body.vehicle == none and blocks.gateway_open(gx, gy, gz) {
+                                self.body.inside_gateway(gx, gy, gz, PORTAL_DELAY)
+                                self.act(Acted.Gateway((at, cursor)), sounds.len())
+                            }
+                        },
+                        Touched.Web => self.body.web(),
+                        // A falling block slides down a honey block's side but makes none of its
+                        // sounds or events, which only living things, minecarts, TNT and boats do,
+                        // `doesEntityDoHoneyBlockSlideEffects` (CAL-1403).
+                        Touched.Honey((hx, hy, hz)) => _ = self.body.honey_slide(hx, hy, hz),
+                        Touched.PowderSnow((_, sy, _)) => {
+                            if self.body.powder_snow() {
+                                let at = (self.body.x, f64(sy + 1), self.body.z)
+                                self.act(Acted.Snow(at), sounds.len())
+                            }
+                        },
+                        Touched.Bubble((drag, (bx, by, bz))) => {
+                            let above = bubble_open_above(f, blocks, bx, by, bz)
+                            self.body.bubble_column(drag, above)
+                            if above {
+                                self.act(Acted.Bubbles((bx, by, bz)), sounds.len())
+                            }
+                        },
+                        // `FrogspawnBlock.entityInside`: a falling block breaks it, without drops and
+                        // by nothing, `destroyBlock(pos, false)` (CAL-503).
+                        Touched.Frogspawn(at) => self.act(Acted.Destroyed((at, false, false)), sounds.len()),
+                        _ => {},
+                    }
+                }
+                if i.fluid {
+                    c.advance(i.step)
+                    fluid_effects(f, i, mut c)
                 }
             }
-            if i.fluid {
-                c.advance(i.step)
-                fluid_effects(f, i, mut c)
+            self.tell_met(told.done(), sounds.len())
+            if not self.body.removed {
+                self.tell_met(told.rest(), sounds.len())
             }
-        }
-        self.tell_met(told.done(), sounds.len())
-        if not self.body.removed {
-            self.tell_met(told.rest(), sounds.len())
-        }
-        self.body.ask_inside(f, mut c)
-        for e in c.finish() {
-            if self.body.removed {
-                break
-            }
-            match e {
-                BlockEffect.Apply(kind) => {
-                    if kind == CLEAR_FREEZE {
-                        _ = self.body.extras.remove("TicksFrozen")
-                        self.data.set(TICKS_FROZEN, Value.Number(0))
-                    } else if kind == FIRE_IGNITE {
-                        // `BaseFireBlock.fireIgnite`: it isn't fire immune, so 8 seconds of
-                        // fire, which no `baseTick` of its own counts down (CAL-1137).
-                        if self.body.fire_ignite(false, 0) {
+            self.body.ask_inside(f, mut c)
+            for e in c.finish() {
+                if self.body.removed {
+                    break
+                }
+                match e {
+                    BlockEffect.Apply(kind) => {
+                        if kind == CLEAR_FREEZE {
                             _ = self.body.extras.remove("TicksFrozen")
                             self.data.set(TICKS_FROZEN, Value.Number(0))
+                        } else if kind == FIRE_IGNITE {
+                            // `BaseFireBlock.fireIgnite`: it isn't fire immune, so 8 seconds of
+                            // fire, which no `baseTick` of its own counts down (CAL-1137).
+                            if self.body.fire_ignite(false, 0) {
+                                _ = self.body.extras.remove("TicksFrozen")
+                                self.data.set(TICKS_FROZEN, Value.Number(0))
+                            }
+                        } else if kind == LAVA_IGNITE {
+                            self.body.ignite_for(300)
+                            _ = self.body.extras.remove("TicksFrozen")
+                            self.data.set(TICKS_FROZEN, Value.Number(0))
+                        } else if kind == EXTINGUISH {
+                            self.body.put_out()
+                        } else if kind == FREEZE {
+                            let freezes = t.can_freeze("minecraft:falling_block") and not self.body.burning(false)
+                            _ = self.body.freeze(freezes)
+                            self.data.set(TICKS_FROZEN, Value.Number(self.body.frozen()))
                         }
-                    } else if kind == LAVA_IGNITE {
-                        self.body.ignite_for(300)
-                        _ = self.body.extras.remove("TicksFrozen")
-                        self.data.set(TICKS_FROZEN, Value.Number(0))
-                    } else if kind == EXTINGUISH {
-                        self.body.put_out()
-                    } else if kind == FREEZE {
-                        let freezes = t.can_freeze("minecraft:falling_block") and not self.body.burning(false)
-                        _ = self.body.freeze(freezes)
-                        self.data.set(TICKS_FROZEN, Value.Number(self.body.frozen()))
-                    }
-                },
-                // Fire's and lava's hurts, `hurtServer`'s `markHurt`; it takes no damage, so
-                // lava's burn is never heard (CAL-1137).
-                BlockEffect.InFire(_) => self.hurt_marked(),
-                BlockEffect.LavaHurt => self.hurt_marked(),
-                BlockEffect.Doused(at) => {
-                    if self.body.burning(false) {
-                        self.act(Acted.Doused(at), sounds.len())
-                    }
-                },
-                BlockEffect.Melted(at) => {
-                    if self.body.burning(false) {
-                        self.act(Acted.Melted(at), sounds.len())
-                    }
-                },
+                    },
+                    // Fire's and lava's hurts, `hurtServer`'s `markHurt`; it takes no damage, so
+                    // lava's burn is never heard (CAL-1137).
+                    BlockEffect.InFire(_) => self.hurt_marked(),
+                    BlockEffect.LavaHurt => self.hurt_marked(),
+                    BlockEffect.Doused(at) => {
+                        if self.body.burning(false) {
+                            self.act(Acted.Doused(at), sounds.len())
+                        }
+                    },
+                    BlockEffect.Melted(at) => {
+                        if self.body.burning(false) {
+                            self.act(Acted.Melted(at), sounds.len())
+                        }
+                    },
+                }
             }
+        } else if asked and not self.body.removed {
+            self.tell_met(told.rest(), sounds.len())
         }
         self.body.fell_on = none
-        for (a, heard) in self.body.land(f, t, blocks, risen(moves), none, mut sounds) {
+        for (a, heard) in self.body.land(f, t, blocks, move_dy, none, mut sounds) {
             // What it hurts comes in the block's `fallOn`, before the `HIT_GROUND` posted after it.
             if let Acted.GameEventBy(_) = a {
                 if let (fell, on) = self.body.fell_on.take() {
@@ -553,8 +642,10 @@ impl FallingBlock {
             self.act(a.copy(), heard)
         }
         let rained = self.body.in_rain(blocks)
-        let freezing = self.body.extras.contains("TicksFrozen")
-        self.body.after_inside(false, was, freezing, rained, mut sounds)
+        let freezing = not self.body.extras.is_empty() and self.body.extras.contains("TicksFrozen")
+        if rained or was.0 or was.1 or self.body.fire != 0 or was.2 != 0 {
+            self.body.after_inside(false, was, freezing, rained, mut sounds)
+        }
     }
 
     // `FallingBlockEntity.hurtServer`, which hurts it not at all: unless it's gone or
@@ -671,5 +762,5 @@ fn flag_or(tag: JavaHashMap<String, Tag>, key: str, fallback: bool) -> bool {
 // chunk isn't loaded.
 fn water_at<B: CollisionBlocks>(f: Facts, blocks: B, x: i32, y: i32, z: i32) -> bool {
     let state = blocks.collision_state(x, y, z) else return false
-    return f.fluid_in(state, "minecraft:water")
+    return f.in_water_tag(state)
 }

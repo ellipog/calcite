@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に宣言された既知の権限のうち、[`ore_settings`](data-and-config.md#server-ore-settings) と `plugins/capabilities.toml` の `deny` に指定した権限を除くすべてが付与されます。信頼されたプラグインでも `ore_settings` はサーバー所有者が明示的に付与する必要があります。この権限では `grant` より `deny` が優先されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
+デフォルト（`require-trusted-plugins=false`）では、`plugin.toml` に宣言された既知の権限のうち、[`ore_settings`](data-and-config.md#server-ore-settings)、`pause_hold` と `plugins/capabilities.toml` の `deny` に指定した権限を除くすべてが付与されます。信頼されたプラグインでも `ore_settings` と `pause_hold` はサーバー所有者が明示的に付与する必要があります。これらの権限では `grant` より `deny` が優先されます。基本 9 権限以外の昇格権限が自動で付与された場合、Calcite は起動時のログにそれらを記録します。
 
-厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 38 個の権限のうち 9 個が要求で付与され、残り 29 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
+厳格モードにするには `calcite.properties` で `require-trusted-plugins=true` を設定します。厳格モードでは 39 個の権限のうち 9 個が要求で付与され、残り 30 個は `plugins/capabilities.toml` で管理者が付与する必要があります。`deny` で権限を取り消せます。
 
 ```toml
 [plugins.notes]
@@ -28,11 +28,28 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 10 個は引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。
+厳格モードでは、ID が `trusted-plugins` にあるプラグインに、要求した権限のうち `session_op`、`action_audit`、`udp_listen`、`tcp_listen`、`mine_from_origin`、`mining_observer`、`visibility_control`、`reserved_loot`、`ore_settings`、`pause_hold`、`mine_as_player` と `protect_mining` 以外がすべて付与されます。これら 11 個は引き続き `grant` が必要です。権限の付与はネイティブコードをサンドボックスに隔離するものではありません。どの権限が要求すれば付与されるかは[リファレンス](../../../../../docs/plugins/api/README.md#capabilities)に載っています。`require-trusted-plugins=true` の場合、パーミッションプロバイダーによる Minecraft のコマンドの許可は、プラグインに `session_op` もあるときだけ有効です。拒否は常に有効です。
 
 付与されない権限を要求したプラグインも読み込まれます。付与されなかった権限はコンソールに表示され、`has_capability` はそれに対して false を返し、それを必要とする関数はどれも `missing_capability` を返します。新しいバージョンに別の権限が付与されることになる[リロード](reloading.md)は拒否されるので、その変更には再起動が必要です。
 
 障害でプラグインが無効になっても `reserved_loot` のルールは有効です。プラグインがない場合や、読み込みに失敗した場合、権限がない場合、対象のコンテナは保護されません。
+
+### 無人時もティックを継続する {#keeping-an-empty-server-ticking}
+
+`pause_hold` を要求し、所有者に `plugins/capabilities.toml` での許可を依頼します。最後のプレイヤーが退出した後も処理を続けるには、`on_load`、グローバルコマンド、グローバルタスクで `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` を呼び、処理後に `server_pause_hold(PAUSE_HOLD_RELEASE)` を呼びます。要求を繰り返しても重複しません。サーバーがすでに一時停止中なら、次のティックからワールドの処理が再開します。最後の要求が解除され、プレイヤーがいなければ、`pause-when-empty-seconds` のカウントが最初から始まります。
+
+`PAUSE_HOLD_UNTIL_RELEASED` の代わりにサーバーのティック数を渡すと、要求はその後自動で解除されます。要求はプラグインごとに 1 つだけなので、呼び出すたびに前の要求の残りが置き換えられます。要求の開始と終了はログに記録されます。これらには API 1.123 が必要です。
+
+プレイヤーがいないワールドにはゲーム本来の規則も適用されます。300 ティックが過ぎると、エンティティとブロックエンティティは止まり、`level_tick` も届きません。処理に必要な場合は、`/forceload` でそのワールドのチャンクを読み込んだままにしてください。
+
+`server_paused()` はサーバーが無人のときの一時停止について、直近の判定結果を返します。読み取ってもカウントダウンは変わりません。停止を防ぐ要求は次の判定で反映されます。`/tick freeze` とは独立しています。
+
+```toml
+[plugins.nightwatch]
+grant = ["pause_hold"]
+```
+
+プラグインを無効にすると要求は解除されます。再読み込みの成功後やサーバーの再起動後は、プラグインが再び要求する必要があります。再読み込みに失敗した場合は以前のバージョンが残ります。権限の変更には再起動が必要です。この要求は `/tick freeze` を解除せず、サーバーの終了も妨げません。要求が有効な間、サーバーは[ディープスリープ](../hosting.md#deep-sleep)に入りません。
 
 ### プラグインが開けるポート {#which-ports-a-plugin-may-open}
 

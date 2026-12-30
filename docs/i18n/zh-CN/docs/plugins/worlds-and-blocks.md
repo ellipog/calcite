@@ -340,6 +340,12 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
 
+### 兴趣点 {#points-of-interest}
+
+从 API 1.120 起，`calcite.blocks` 中的 `point_of_interest(ctx, state)` 返回 `PointOfInterest` 或 `none`。红色床的床头对应的 `kind` 为 `minecraft:home`。床尾和稻草床没有兴趣点。无论模板有没有兴趣点，插件的方块目前都没有。以后的版本可能会允许它拥有兴趣点。
+
+钟的 `kind` 为 `minecraft:meeting`，`max_tickets` 为 32，`valid_range` 为 6 格。生物占用名额后，上限保持不变。蜂箱是上限为零的兴趣点。此函数将 `block_poi(state)` 返回的 `not_found` 转为 `none`，其他错误照常传递。与 `block_info` 一样，它无需指定世界或申请权限。
+
 ### 流体高度 {#fluid-height}
 
 `FluidState.of(info)` 直接读取 `BlockInfo`，无需调用服务器。在不含流体的方块中，`entry` 为 `none`，`amount` 为 0。流体源（`source`）和下落中的流体的量都是 8。可以用 `is_falling()` 判断流体是否正在下落。
@@ -358,6 +364,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### 流体的流向 {#fluid-current}
+
+从 API 1.119 起，`block_fluid_current(world, pos, state)` 给出流体在某处的流动方向，也就是它在那里推动实体的方向。结果是长度为 1 的向量，方块没有流体或流体静止时为零向量。它不表示推力的大小。传入 `block_get` 的结果可获取该处当前的流向，也可以传入其他状态来试算。落差会使水流偏向一侧，墙壁会使下落的水沿墙向下流动。
+
+相邻方块只计入已生效的变化。在服务器作用域中，`block_get` 能看到本次调用刚放置的方块，但流向仍是放置之前的。
+
+状态或高度无效时返回 `bad_argument`，跨越区域边界时返回 `out_of_region`，相邻区块未加载或正在卸载时返回 `not_found`，在提供者的调用或权限检查中返回 `wrong_phase`。
 
 ## 营火 {#campfires}
 
@@ -409,6 +423,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 ```
 
 刷怪笼的 `target_cooldown_length` 默认为 36,000 游戏刻，`required_player_range` 默认为 14 格（1–128）。宝库的 `activation_range` 和 `deactivation_range` 分别默认为 4 格和 4.5 格。使用 `decode(state, bytes)` 时，传入同一游戏刻中相互匹配的 `BlockData` 和完整的存档标签，标签上限为 1 MiB。类型不匹配时返回 `bad_argument`，时间或范围无效时返回 `bad_layout`。
+
+### 刷怪笼设置 {#spawner-settings}
+
+使用 `calcite.spawners` 编辑快照。`SpawnerSettings.read` 读取普通刷怪笼。`decode(bytes)` 需要完整的存档标签，其 ID 为 `minecraft:mob_spawner`。延迟为 `-1` 时会重新抽取。玩家范围为 `0` 时不会激活，负数表示不检查距离。
+
+`TrialSettings.read` 分别保留 `normal` 和 `ominous` 设置。`TrialConfig.Named` 保留注册表键。`TrialConfig.Inline` 包含生成规则和带权重的奖励。`targets(additional_players)` 计入首位玩家以外的玩家后再向下取整。本例只为内嵌的不祥配置准备更改。
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+读取时会检查字段类型，因此你可以修复存档中的异常值。`patch()` 只校验并返回与初次读取时不同的字段。没有改动时返回空复合标签。修改列表会替换整个列表，保留下来的条目仍带有原来的额外字段。
+
+在同一次回调中，对刚读取的方块调用 `block_entity_nbt_merge`，将更改加入队列。需要同时拥有 `world_write` 和 `console` 权限。服务器会检查方块并应用自身的保存规则。每次合并完成后，先重新读取方块，再进行下一次编辑。
+
+对于两种刷怪笼，更改 `potentials` 都不会改变已经选中的生物。合并无法删除键。如果替换普通刷怪笼的 `next_spawn` 会丢失规则、装备或其他数据，`patch()` 会返回 `bad_argument`。此时可以替换 `potentials` 并设置 `delay = -1`，让刷怪笼在激活时重新抽取。`SpawnPotential.of` 只检查 ID 的格式，不会查找对应的生物。试炼刷怪笼的冷却时间和玩家检测范围为只读。
 
 ## 恢复更改 {#restoring-changes}
 

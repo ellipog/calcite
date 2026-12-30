@@ -696,6 +696,17 @@ Why an entity spawned.
 | `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
 | `other` | 9 | Anything else, such as a drop, a projectile, a falling block, a golem that's built or a raid. |
 
+### OrbSource
+
+The award that created an experience orb. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `bottle` | 0 | An experience bottle broke. |
+| `trade` | 1 | A merchant rewarded a trade. |
+| `breeding` | 2 | Animals bred. |
+| `fishing` | 3 | A player reeled in a catch. |
+
 ### WorldgenStage
 
 The chunk generation stages a worldgen provider can replace or wrap.
@@ -1161,6 +1172,23 @@ Why a player left.
 | `replaced` | 6 | The same account logged in again, here or on another server of the network. |
 | `idle` | 7 | The player did nothing for longer than the server allows. |
 
+### LiveExplodeFlag
+
+What the `flags` of `live_explode_with_source` are made of. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `include_source` | 1 | The blast can hurt and push its source too. The usual protections apply. |
+
+### PauseHold
+
+The two special values for `ticks` in `server_pause_hold`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `release` | 0 | Ends this plugin's hold. |
+| `until_released` | 4294967295 | Holds until the plugin releases it. |
+
 ### ProjectilePhase
 
 What the player is about to do with the item.
@@ -1179,6 +1207,31 @@ What a fishing hook is doing.
 | `flying` | 0 | The hook is flying. |
 | `hooked` | 1 | The hook is attached to an entity. |
 | `bobbing` | 2 | The hook is bobbing. |
+
+### FishingHookProgress
+
+A change while a fishing hook bobs in water. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `lured` | 0 | A fish starts approaching the hook. |
+| `bite` | 1 | A fish bites. The angler can reel it in. |
+| `missed` | 2 | The bite expired before the angler reeled in. |
+
+### HealSource
+
+What restores health in `entity_heal`. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `regeneration` | 0 | The Regeneration effect heals the entity. |
+| `passive` | 1 | A mob recovers health on its own. |
+| `wither_spawn` | 2 | A wither heals as it spawns. |
+| `instant_effect` | 3 | An instant effect restores health. |
+| `peaceful` | 4 | Peaceful difficulty restores a player's health. |
+| `food` | 5 | A player heals from food or saturation. |
+| `interaction` | 6 | A player feeds or repairs a mob. |
+| `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
 
 ## Layouts
 
@@ -2018,7 +2071,7 @@ What `data_folder_space` found, each in bytes. 24 bytes, aligned to 8.
 
 ### GameEventInfo
 
-How the server notifies listeners of a built-in game event. 8 bytes, aligned to 4.
+How the server notifies listeners of a game event. 8 bytes, aligned to 4.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
