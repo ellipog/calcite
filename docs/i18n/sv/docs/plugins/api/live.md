@@ -2875,13 +2875,717 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 
 Resultat: `bytes`. En struktur med samma nycklar som `live_environment` ger.
 
+## live_entity_sounds
+
+Läser ljuden även om entiteten är tyst. Uppslaget spelar inte upp något, ändrar inget tillstånd och förbrukar inga slumptal. `ambient` följer det aktuella tillståndet och ger det vanliga ljudet när valet annars skulle vara slumpmässigt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En aktiv entitet. |
+| `damage` | `str` | Skadetypen för spelarens skadeljud och kontrollen av vargens rustning. En okänd typ ger `not_found`. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg innehåller alltid `source` (Int, ett värde från `SoundSource`), `step_from_block` (Byte, 0 eller 1) och ljud-ID:na `swim`, `splash`, `fast_splash` (String). Valfria ID:n av typen String är `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Otillgängliga eller avstängda ljud utelämnas. När `step` saknas betyder 1 att blocket under fötterna avgör ljudet och 0 att det inte finns något vanligt stegljud. Bara mobbar har `volume` (Float) och `ambient_interval` (Int, i tick). En skyltdocka har inget av fälten. Ignorera okända nycklar som läggs till senare.
+
+## live_clip_hits
+
+Går igenom cellerna i samma ordning som `live_clip` med de ursprungliga ändpunkterna, högst 4096 block per axel. Om linjen träffar både ett block och en vätska i samma cell returneras båda träffarna med den närmaste först. Vid exakt samma avstånd kommer blocket först.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Var den börjar. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Var den slutar. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Vilken form av varje block som räknas. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Vilka vätskor som räknas. |
+
+Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). En `LiveRayHit` per träff. När vätskor är avstängda återstår bara blockträffar. Inga träffar eller en linje av längden noll ger en tom lista.
+
+## live_entity_weapon
+
+Läser attackens föremålsstapel vid live-anropet, inklusive ändringar från tidigare live-anrop. Anropet ger `conflict` om en annan tråd har hand om entiteten.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 530 | 1.148 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En entitet i valfri inläst värld. |
+
+Resultat: `bytes`. Samma sammansatta tagg och storleksgräns som för `entity_weapon`. Läs med `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Ändrar en statistikuppgift direkt utan att ge poäng eller nollställa ett mål. Tar hänsyn till väntande ändringar. Ger `conflict` vid avvikelse eller en tvetydig nyckel, `not_found` vid okänd statistik och `bad_argument` vid en ogiltig ändring eller ett resultat utanför intervallet 0 till 2147483647.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `kind` | `str` | Statistikens typ, till exempel `minecraft:custom` eller `minecraft:used`. |
+| `name` | `str` | Vad den räknar. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | Ändringen som ska göras. |
+| `amount` | `i32` | Det nya värdet eller beloppet som ska läggas till eller dras av. |
+| `expected` | `i32` | Det förväntade värdet eller -1 för att hoppa över jämförelsen. |
+
+Returnerar antalet. Värdet efter ändringen.
+
+## live_team
+
+Läser ett befintligt lag på resultattavlan. Om laget saknas returneras `not_found`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.156 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Lagets exakta namn. Det får inte vara tomt. Mer än 128 byte i UTF-8 ger `budget_exceeded`. |
+
+Resultat: `bytes`. En namnlös NBT-tagg av typen compound på högst 256 KiB. Den innehåller strängen `name` och heltalen `serial` (positivt) och `count` (antal medlemmar). `title`, `prefix` och `suffix` är textkomponenter. Heltalet `color` är 0 till 15, eller -1 för ingen färg. `friendly_fire` och `see_friendly_invisibles` är byte med värdet 0 eller 1. Strängarna `name_tag_visibility` och `death_message_visibility` är `always`, `never`, `hideForOtherTeams` eller `hideForOwnTeam`, och `collision_rule` är `always`, `never`, `pushOtherTeams` eller `pushOwnTeam`. Senare versioner kan lägga till färger och regler.
+
+## live_team_of
+
+Hämtar laget för en post på resultattavlan.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.156 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `holder` | `str` | Den exakta posten. Den får inte vara tom. Mer än 1 024 byte i UTF-8 ger `budget_exceeded`. |
+
+Resultat: `bytes`. Samma ögonblicksbild som från `live_team` eller noll byte om posten saknar lag.
+
+## live_team_entry
+
+Hämtar entitetens post på resultattavlan. Ett inaktuellt handtag ger `stale_handle`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.156 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, som även kan vara en spelare. |
+
+Resultat: `str`. Spelarens namn eller en annan entitets UUID som text. En del av en enderdrake ger drakens UUID.
+
+## live_team_members
+
+Läser alla medlemmar i spelets ordning. Om laget saknas returneras `not_found` och om serienumret skiljer sig returneras `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.156 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Lagets exakta namn. Det får inte vara tomt. Mer än 128 byte i UTF-8 ger `budget_exceeded`. |
+| `serial` | `i32` | Det positiva serienumret från ögonblicksbilden. Det gäller bara tills servern startas om. |
+
+Resultat: `bytes`. En namnlös NBT-lista med högst 4 096 strängar och 1 MiB. Större listor ger `budget_exceeded`.
+
+## live_team_edit
+
+Ändrar ett befintligt lag direkt. Utelämnade inställningar behåller sina värden. Returnerar true bara om ett värde ändras. Om laget saknas returneras `not_found` och om serienumret skiljer sig returneras `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.156 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `name` | `str` | Lagets exakta namn. Det får inte vara tomt. Mer än 128 byte i UTF-8 ger `budget_exceeded`. |
+| `serial` | `i32` | Det positiva serienumret från ögonblicksbilden. Det gäller bara tills servern startas om. |
+| `changes` | `bytes` | En namnlös NBT-tagg av typen compound på högst 256 KiB med minst en inställning från `live_team`. Fälten `name`, `serial` och `count` är skrivskyddade. Okända fält eller felaktigt format ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_team_move
+
+Kontrollerar båda lagen och alla poster innan någon flyttas, även om lagen är desamma. Om ett lag saknas returneras `not_found`. Fel serienummer eller lagtillhörighet ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.156 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `source` | `str` | Det exakta namnet på laget som posterna ska flyttas från. En tom sträng kräver att posterna saknar lag. |
+| `source_serial` | `i32` | Lagets positiva serienummer eller 0 om namnet är tomt. |
+| `destination` | `str` | Det exakta namnet på laget som posterna ska flyttas till, eller en tom sträng för att lämna laget. |
+| `destination_serial` | `i32` | Lagets positiva serienummer eller 0 om namnet är tomt. |
+| `entries` | `bytes` | En namnlös NBT-lista med 1 till 256 olika strängar som inte är tomma. Varje sträng får ta högst 1 024 byte i UTF-8 och hela listan högst 1 MiB. Ogiltiga data ger `bad_argument`. En överskriden gräns ger `budget_exceeded`. Detsamma gäller om namnet, inställningarna och medlemmarna i laget de flyttas till skulle ta mer än 1 MiB tillsammans. |
+
+Returnerar antalet. Antalet poster vars lagtillhörighet ändrades.
+
+## live_spawner
+
+Läser de aktuella värdena för en vanlig monstergenerator. Ger `not_found` om chunken inte är inläst eller om det inte finns någon sådan generator där. Ett svar på över 1 MiB ger `budget_exceeded`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.158 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. De sju räknarna är heltal. Innehåller `SpawnData` och `SpawnPotentials` när de finns samt bytevärdena `player_in_range` och `spawner_blocks_work`. Läsningen drar inga slumptal.
+
+## live_cart_spawner
+
+Läser de aktuella värdena för en gruvvagn med generator. Ger `not_found` om det inte är en inläst gruvvagn med generator och `conflict` medan en annan region tickar den. Ett svar på över 1 MiB ger `budget_exceeded`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 550 | 1.158 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Gruvvagnen med generator. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. De sju räknarna är heltal. Innehåller `SpawnData` och `SpawnPotentials` när de finns samt bytevärdena `player_in_range` och `spawner_blocks_work`. Läsningen drar inga slumptal.
+
+## live_spawner_edit
+
+Ändrar en vanlig monstergenerator. Ger true vid ändring. Ett avslag lämnar alla fält orörda. Skyddade ändringar ger `conflict`. `Delay` får gå ned till -1, `RequiredPlayerRange` får vara negativt och de övriga börjar på 0. Allt annat, eller en minsta väntetid över den största, ger `bad_argument`. Mer än 512 byte ger `budget_exceeded`. Ger `not_found` om chunken inte är inläst eller om det inte finns någon sådan generator där.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 551 | 1.158 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `changes` | `bytes` | En namnlös NBT-sammansättning på högst 512 byte. Ange ett eller flera av `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` och `SpawnRange` som short-värden. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_cart_spawner_edit
+
+Ändrar en gruvvagn med generator. Ger true vid ändring. Ett avslag lämnar alla fält orörda. Skyddade ändringar ger `conflict`. `Delay` får gå ned till -1, `RequiredPlayerRange` får vara negativt och de övriga börjar på 0. Allt annat, eller en minsta väntetid över den största, ger `bad_argument`. Mer än 512 byte ger `budget_exceeded`. Ger `not_found` om det inte är en inläst gruvvagn med generator och `conflict` medan en annan region tickar den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 552 | 1.158 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Gruvvagnen med generator. |
+| `changes` | `bytes` | En namnlös NBT-sammansättning på högst 512 byte. Ange ett eller flera av `Delay`, `MinSpawnDelay`, `MaxSpawnDelay`, `SpawnCount`, `MaxNearbyEntities`, `RequiredPlayerRange` och `SpawnRange` som short-värden. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_spawner_reset
+
+Återställer en vanlig monstergenerator direkt. Anger väntetiden, drar nästa varelse när det finns alternativ och skickar händelse 1. Försöker inte skapa någon varelse. Skyddade ändringar ger `conflict`. Ger `bad_argument` om väntetiderna eller vikterna är för stora för att lotta med. Ger `not_found` om chunken inte är inläst eller om det inte finns någon sådan generator där.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 553 | 1.158 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Returnerar 0 vid framgång.
+
+## live_cart_spawner_reset
+
+Återställer en gruvvagn med generator direkt. Anger väntetiden, drar nästa varelse när det finns alternativ och skickar händelse 1. Försöker inte skapa någon varelse. Skyddade ändringar ger `conflict`. Ger `bad_argument` om väntetiderna eller vikterna är för stora för att lotta med. Ger `not_found` om det inte är en inläst gruvvagn med generator och `conflict` medan en annan region tickar den.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 554 | 1.158 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | Gruvvagnen med generator. |
+
+Returnerar 0 vid framgång.
+
+## live_trial_spawner
+
+Läser båda regeluppsättningarna för en prövningsgenerator med världens aktuella datapaket. Ger `not_found` om chunken inte är inläst eller om det inte finns någon sådan generator där. Ett svar på över 1 MiB ger `budget_exceeded`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 555 | 1.158 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. Varje läge anger gällande inställningar, källa och eventuell sparad nyckel. Innehåller också `target_cooldown_length`, `required_player_range` och `can_spawn`. Källan är `named`, `inline`, `default` eller `missing`. Senare versioner kan lägga till fler.
+
+## live_entity_active_item
+
+Läser föremålet som användes vid den senaste uppdateringen i liveinstansen. Väntande ändringar av platser påverkar inte avläsningen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 560 | 1.161 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spelare, en levande mobb eller ett rustningsställ. |
+
+Resultat: `bytes`. En namnlös NBT-tagg av typen Compound på högst 1 MiB. Den är tom om inget föremål används eller om det saknas en användbar stack. Annars innehåller den `hand` (Int, 0 för huvudhanden eller 1 för den andra handen), `item` (Compound), `duration` och `remaining` (Int) samt ibland `block_delay` (Int, endast för spelare). Tiderna är antal tick med tecken. `remaining` kan vara negativt.
+
+## live_actor_controls
+
+Läser aktuella styrsignaler och kollisionsflaggor med behörigheten `live`. Utelämnar `climbing` om uppgifter saknas. Begär aldrig chunkar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 561 | 1.161 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spelare, en levande mobb eller ett rustningsställ. |
+
+Resultat: `bytes`. En namnlös NBT-tagg av typen Compound på högst 1024 byte. `horizontal_collision`, `vertical_collision` och det valfria fältet `climbing` har typen Byte (0 eller 1). Spelare har `input_flags` (Int, 0–127). Mobbar och rustningsställ har `body_yaw`, `sideways`, `upward`, `forward` (Float) och `jumping` (Byte, 0 eller 1).
+
+## live_projectile_state
+
+Läser en projektil i liveinstansen utan att orsaka träffar eller utlösa händelser.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 562 | 1.162 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Den lokala projektilen. |
+
+Resultat: [`layout:LiveProjectile`](types.md#liveprojectile). En ögonblicksbild av familj, ägare, flaggor och tillämpliga fält.
+
+## live_arrow_edit
+
+Validerar hela ändringen innan pilen uppdateras direkt. Returnerar true vid ändring och false vid likvärdiga värden. Ett senare fel i insticksprogrammet ångrar inte ändringen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 563 | 1.162 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | En lokal vanlig pil eller spektralpil. |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | Fälten som ska ändras. En pausad kontakt ger `conflict`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_projectile_can_hit
+
+Kontrollerar om projektilen kan träffa nu under flykten. Hänsyn tas till ägare, fordon, lag, tidigare kontakter och drakdelar. Anropet orsakar ingen träff och ger ingen behörighet. Räckvidd, skydd och skada bedöms separat.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 564 | 1.162 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | Den lokala projektilen. |
+| `target` | [`handle:entity`](README.md#handles) | Den tilltänkta målentiteten i samma värld. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_objective
+
+Läser ett mål på huvudresultattavlan utan att lista några poäng. Om målet saknas returneras `not_found`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 565 | 1.163 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning med `serial`, `criterion`, `title`, `hearts`, `auto_update`, `read_only`, `slots` och eventuellt `format`. Guiden för liveinstansen har typerna och gränserna. Senare versioner kan lägga till fält, platser och format.
+
+## live_objective_edit
+
+Ändrar titel, visning, automatisk uppdatering eller talformat för ett mål. Returnerar true om något ändrades.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 566 | 1.163 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `serial` | `i32` | Serienumret som `live_objective` returnerade under den här serverkörningen. Om målet har ersatts returneras `conflict`. |
+| `changes` | `bytes` | En namnlös NBT-sammansättning med valfri kombination av `title`, `hearts`, `auto_update`, `format` och `clear_format`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_score
+
+Läser poängen för en post. En poängpost som saknas skapas inte.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 567 | 1.163 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `serial` | `i32` | Serienumret från `live_objective`. |
+| `holder` | `str` | Postens exakta namn. |
+
+Resultat: `bytes`. Noll byte om poängen saknas. Annars en namnlös NBT-sammansättning med `value`, `locked` och eventuellt `label` och `format`.
+
+## live_score_edit
+
+Ändrar poängen om värdet fortfarande stämmer. Returnerar true vid en ändring. Ett annat värde eller ett försök att skriva till ett skrivskyddat värde ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 568 | 1.163 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `serial` | `i32` | Serienumret från `live_objective`. |
+| `holder` | `str` | Postens exakta namn. |
+| `changes` | `bytes` | En namnlös NBT-sammansättning med det aktuella värdet i `expected` och valfri kombination av `value`, `label`, `clear_label`, `format` och `clear_format`. Utelämna `expected` och ange `value` för att skapa en poängpost som saknas. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_score_reset
+
+Tar bort en poängpost om värdet fortfarande stämmer, även en skrivskyddad. Returnerar false om posten saknas och ger `conflict` om värdet är ett annat.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 569 | 1.163 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `serial` | `i32` | Serienumret från `live_objective`. |
+| `holder` | `str` | Postens exakta namn. |
+| `expected` | `i32` | Poängvärdet som måste stämma. Lås, etikett och talformat ingår inte i jämförelsen. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_equipment_apply
+
+Byter utrustning på en mob eller ett rustningsställ i ett steg. Värld, UUID, typ och alla berörda platser måste fortfarande stämma. En ändrad plats ger `conflict`, och det gör även en skyddsregel som nekar eller en region som håller på med entiteten. Ger `stale_handle` om entiteten är borta eller inte är den angivna, `not_found` i en chunk som inte är helt inläst och `bad_argument` för en spelare, en entitet som inte lever eller ett föremål som platsen inte tar. Anger om något ändrades.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten, inte en spelares. |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID:t. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | Entitetstypen. |
+| `changes` | `bytes` | En NBT-lista med 1 till 8 sammansatta taggar, högst 1 MiB totalt både som skickad och i minnet, och högst 64 nivåer djup. Mer än så ger `budget_exceeded`. Varje tagg har ett unikt `slot` (`LiveSlot` som heltal) och de sparade staplarna `before` och `after`. Använd en tom sammansatt tagg för en tom plats. |
+| `quiet` | `bool` | Hoppar över ljuden från den här ändringen. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_conversion_state
+
+Läser en typ av omvandling hos en lokal varelse.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 573 | 1.167 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande varelse från grundspelet i en inläst chunk. |
+| `track` | `u32` | 1 vatten, 2 pudersnö, 3 botande av en zombiebybo, 4 zombifiering. |
+
+Resultat: [`layout:LiveConversion`](types.md#liveconversion). Aktuell timer, exponering och flaggor.
+
+## live_conversion_edit
+
+Ändrar omvandlingen hos en lokal varelse direkt. Returnerar om något ändrades. Om varelsen omvandlas avgörs fortfarande under en vanlig tick.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 574 | 1.167 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande varelse från grundspelet i en inläst chunk. |
+| `track` | `u32` | 1 vatten, 2 pudersnö, 3 botande av en zombiebybo, 4 zombifiering. |
+| `patch` | [`layout:LiveConversionEdit`](types.md#liveconversionedit) | En kontrollerad ändring för den här typen av omvandling. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_mob_timer
+
+Läser en tidtagare för en lokal varelse.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 575 | 1.167 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande varelse från grundspelet i en inläst chunk. |
+| `timer` | `u32` | 1 livstidsgräns för vex, 2 förfluten livstid för endermite, 3 väntetid tills en allay kan skapa en kopia. |
+
+Resultat: [`layout:LiveMobTimer`](types.md#livemobtimer). Tidtagaren och varelsens flaggor.
+
+## live_mob_timer_set
+
+Ställer in en tidtagare för en lokal varelse. Returnerar om den ändrades.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 576 | 1.167 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande varelse från grundspelet i en inläst chunk. |
+| `timer` | `u32` | 1 livstidsgräns för vex, 2 förfluten livstid för endermite, 3 väntetid tills en allay kan skapa en kopia. |
+| `ticks` | `i32` | Minst noll tick. En endermite tillåter upp till 2400. Använd -1 för att ta bort gränsen för en vex eller pausa väntetiden för en allay. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_creeper_fuse
+
+Läser stubinen på en lokal creeper.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 577 | 1.167 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande creeper från grundspelet i en inläst chunk. |
+
+Resultat: [`layout:LiveCreeperFuse`](types.md#livecreeperfuse). Stubinens aktuella tillstånd och flaggor.
+
+## live_creeper_fuse_edit
+
+Ändrar stubinen på en creeper. Returnerar om något ändrades. Nästa tick hanterar nedräkningen och en eventuell explosion.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 578 | 1.167 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En levande creeper från grundspelet i en inläst chunk. |
+| `patch` | [`layout:LiveCreeperEdit`](types.md#livecreeperedit) | En ändring av stubinen som kontrolleras i sin helhet. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_bee_timers
+
+Läser tidtagarna för ett lokalt bi.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 579 | 1.167 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ett levande bi från grundspelet i en inläst chunk. |
+
+Resultat: [`layout:LiveBeeTimers`](types.md#livebeetimers). Biets aktuella räknare och flaggor.
+
+## live_bee_timers_edit
+
+Ändrar biets tidtagare direkt. Returnerar om något ändrades. När biet får nektar nollställs tiden utan nektar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 580 | 1.167 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ett levande bi från grundspelet i en inläst chunk. |
+| `patch` | [`layout:LiveBeeEdit`](types.md#livebeeedit) | En ändring av biet som kontrolleras i sin helhet. |
+
+Returnerar 1 för ja och 0 för nej.
+
 ## live_explode_at
 
 Utlöser en explosion utan en entitet som källa. Andra pluginer kan avbryta den, ändra styrkan eller skona block. Chunken i mitten måste vara inläst. Ger true om explosionen gick av, även om den inte träffade något.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 516 | 1.141 | live | `live` | `live` | versionstålig |
+| 581 | 1.168 | live | `live` | `live` | versionstålig |
 
 ```c
 int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);

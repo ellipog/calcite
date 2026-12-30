@@ -490,6 +490,8 @@ W poniższych przypadkach serwer nie wywołuje dostawcy.
 - Tabela zdefiniowana bezpośrednio w miejscu użycia i przedmiot wyświetlany przez skarbiec.
 - Łupy wylosowane przez [instancję live](live-instance.md) lub pochodzące z bytów, które zabiła w ramach własnych wywołań.
 
+Aby dodać pule do tabeli, także jednej z powyższych, użyj [`loot_table_add`](registries.md#loot-tables).
+
 Próba rejestracji dla tabeli z wersji Vanilla w `blocks/`, `chests/`, `barrels/`, `dispensers/` lub `pots/` zwraca `unsupported`. Wyjątkiem są nagrody ze skarbców `minecraft:chests/trial_chambers/reward` i `minecraft:chests/trial_chambers/reward_ominous`. Serwer nie wie, gdzie paczka danych korzysta z własnych tabel, więc rejestracja dla takiej tabeli powiedzie się, nawet jeśli serwer nigdy nie zapyta o nią dostawcy.
 
 ## Handel {#trades}
@@ -517,6 +519,30 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` zwraca niezależne kopie w kolejności losowania. Każdy `TradeItem` obejmuje od 1 do 99 sztuk. Składniki wskazane dla przedmiotów użytych do zapłaty muszą być dokładnie zgodne. Tylko w wyniku można usunąć składnik za pomocą pustego znacznika złożonego pod kluczem rozpoczynającym się od `!`. `write_offers` sprawdza zapisane liczby i stosuje limit 1 MiB osobno dla rozmiaru po zakodowaniu oraz naliczonego zużycia pamięci. Serwer sprawdza nazwy przedmiotów i składników oraz oblicza cenę dla klienta.
+
+W tej ofercie klient płaci cztery szmaragdy za kompas z własną nazwą i połyskiem zaklęcia.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+Przy zapłacie musi się zgadzać wartość każdego jawnie ustawionego składnika, nawet jeśli jest to domyślna wartość przedmiotu. Użyj `reset`, aby pominąć ten składnik w cenie. Użyj `item.edit(ctx)`, aby zamienić przedmiot użyty do zapłaty lub wynik z powrotem w `ItemEdit`. Nie uda się to dla kosztu, którego liczba przekracza limit stosu. Koszt nie może usuwać składników. Po `remove_data` wywołaj też `reset("custom_data")`. Konwersja odrzuca `calcite:inactive_enchantments` na najwyższym poziomie oraz dodatkowe pola zapisanych danych.
+
+`TradeCosts.new()` zaczyna od pustej listy. `offer.costs()` pobiera koszty z oferty. `add` dopisuje koszt na końcu, a `replace` zastępuje listę. `items()` zwraca kopię w tej samej kolejności. `remove(0)` usuwa pierwszy koszt i go zwraca. `costs.offer(sell)` i `offer.with_costs(costs)` wymagają jednego lub dwóch kosztów.
+
+`offer.adjust_item(ctx, item)` kopiuje prawidłowy stos i zmienia tylko liczbę przedmiotów zgodnie z zapisanymi warunkami oferty i limitem tego stosu. Zapasy i dane klienta pozostają bez zmian. Wywołuje `trade_price`, dostępne od API 1.140.
 
 `offer.adjusted_buy(ctx)` podaje pierwszy koszt z zapisaną korektą, a `offer.villager_buy(ctx, 10, some(0))` liczy go dla klienta z reputacją 10 i efektem Bohater wioski I. Pomiń ostatni argument, jeśli nie ma efektu. Obie metody zwracają kopię z uwzględnieniem popytu i limitu stosu. Nie zmieniają drugiego kosztu, nie sprawdzają zapasów ani nie otwierają menu. Obie metody wywołują `trade_price` dla jednej oferty.
 

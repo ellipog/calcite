@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque sin preguntar. `block_entity_data` lo comunica, con los datos después de 24 bytes de mundo, posición y estado. Llega después de `place`, pero `/setblock` y `/fill` con `strict` omiten `place`, así que acepta también ahí una entidad de bloque que no conozcas.
 
+### Generadores de criaturas {#spawners}
+
+Desde la API 1.158, usa `LiveSpawner.read` (`live_spawner`) para leer un generador cargado o `read_cart` (`live_cart_spawner`) para una vagoneta con generador cargada. `player_in_range` comprueba si hay un jugador que cumpla los requisitos. `spawner_blocks_work` indica por separado el valor de la regla de juego. El ejemplo amplía a 200 ticks una cuenta atrás más corta y respeta los reinicios pendientes.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Aplica `edit` (`live_spawner_edit`) o `edit_cart` (`live_cart_spawner_edit`) al mismo objetivo. Ambos envían solo los valores numéricos modificados y devuelven false si nada cambia. Si cambiaste `next_spawn` o `potentials`, `edit` falla con `bad_argument`.
+
+`LiveSpawner.reset` (`live_spawner_reset`) y `reset_cart` (`live_cart_spawner_reset`) fijan la demora de inmediato. Si hay algún peso positivo, el reinicio sortea la próxima criatura. Envía el evento 1 sin intentar generarla. Si una protección impide la edición o el reinicio, la llamada devuelve `conflict`. Una vagoneta que procesa otra región también da `conflict`, incluso al leerla. Si el objetivo no está cargado o no es un generador, la llamada da `not_found`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) solo permite leer el generador de pruebas. Tanto `normal` como `ominous` indican las reglas vigentes en `rules`, su origen en `source` y la clave guardada en `key`, si la hay. `TrialSource.Missing` indica que una recarga quitó la entrada con el bloque cargado, así que se aplican las reglas de reserva. Un nombre que no existía al cargar el bloque aparece como `Default`. Versiones posteriores pueden añadir orígenes, que aparecen como `Other`. `can_spawn` solo comprueba la dificultad y las reglas de juego. Las tres lecturas dan `budget_exceeded` con más de 1 MiB de datos.
+
 ## Entidades {#entities}
 
 | Función | Qué hace |
@@ -332,6 +355,7 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_by_uuid`, `live_entity_numbered` | Encuentran una por su UUID, o por el ID de red que nombra el paquete de un cliente. |
 | `live_player_hook`, `live_hook_pull` | Busca el anzuelo del jugador y tira del sedal sin recogerlo. Si no hay captura, devuelve false. |
 | `live_hook_retrieve` | Recoge este lance con la caña de la mano 0 o 1. La llamada procesa la captura y devuelve el coste en durabilidad. Aplica tú el desgaste si hace falta. Nunca vuelve a lanzar la caña. No reproduce ningún sonido. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Lee un proyectil, modifica una flecha directamente o comprueba un posible objetivo. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Añaden una, sueltan una pila, quitan una. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | La ponen en un sitio, la mueven hasta donde dejan los bloques, fijan su velocidad, la llevan a otro mundo. |
 | `live_entity_set` | Fija un número suyo, según un `LIVE_FIELD_*`: la salud en medios corazones, el fuego en ticks, la distancia de caída en bloques, etc. |
@@ -339,6 +363,7 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_read`, `live_entity_write` | Sus datos guardados, leídos y combinados como hace `/data`. Más lentas que las demás. |
 | `live_entity_kept`, `live_entity_keep` | Los datos propios del plugin en una entidad, cualquiera, guardados con ella. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Le hacen daño, hacen lo que sigue a un ataque, le dan o quitan un efecto, envían su evento a los clientes, mueven su brazo. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` de `calcite.sounds` lee la configuración incluso si la entidad está silenciada. Pasa el tipo de daño como último argumento para consultar el sonido al recibir daño. `fall(5)` elige el sonido de caída fuerte. |
 | `live_entity_hurt_animation` | Muestra el impacto de inmediato sin causar daño. Recibe los mismos argumentos que `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Montar, quién monta, dónde se sienta. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Comprueba `raid_status` antes de usar el ID de incursión. Sal de una incursión antes de unirte a otra. Pasa false a `live_raider_leave` para que una incursión cercana no recupere al asaltante. Una regla de protección en la posición del asaltante o en el centro de la incursión puede impedir el cambio. |
@@ -347,7 +372,41 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Su caja, un bloque que atraviesa, y lo que le hacen los bloques en los que está. |
 | `live_entity_watch` | Pide `entity_load`, `entity_unload` y `entity_tick` de las entidades de vanilla de un tipo, o `item_come`. |
 | `live_watchers` | Los jugadores que la ven. |
-| `live_collide`, `live_clip` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+
+`live_clip` sigue devolviendo un solo `LiveHit`. `live_clip_hits` devuelve un `LiveRayHit` por impacto, con `fluid` igual a 0 para un bloque o 1 para un fluido. Una celda puede dar ambos impactos, primero el más cercano. En un empate exacto va primero el bloque. Al desactivar los fluidos se mantienen los mismos impactos con bloques. Los extremos no cambian y se omiten las celdas no disponibles.
+
+`Ray.directed` recibe un inicio, una dirección no nula y un alcance finito en bloques. `Ray.first_block` pasa cada impacto con un bloque o fluido a tu filtro como `LiveRayHit` y devuelve la primera coincidencia como `LiveRayHit?`. El ejemplo `first_water` ignora los bloques, incluso las paredes.
+
+`Ray.first` también prueba las cajas que devuelve `live_entities` para la máscara indicada. Lee ambas listas antes de aplicar los filtros. Si la línea empieza dentro de una caja de entidad, devuelve el inicio sin cara. Una línea de longitud cero no tiene objetivo. Usa `padding` de 0 a 4096 para ampliar solo las cajas de las entidades.
+
+El resultado puede ser `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` o `RayTarget.Entity`. La entidad solo tiene prioridad si está más de `1e-7` bloques por delante del impacto aceptado con el bloque o fluido. Si el rayo parte de los ojos de un jugador, excluye a ese jugador como en `aim`.
+
+`inside` vale 1 cuando la forma contiene el punto a una milésima del recorrido original. El resultado conserva ese punto. Solo al comparar distancias, `Ray.first` cuenta este impacto a distancia cero si el inicio está en la celda alcanzada. La celda incluye los límites inferiores y excluye los superiores.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
+
+`source` identifica el control de volumen de `SoundSource`. Un zombi tiene su propio sonido en `step`. Si falta `step`, consulta `step_from_block`. Para un jugador vale `true` y el bloque bajo los pies determina el sonido. Para una abeja vale `false` y no hay sonido de pasos habitual. Solo los mobs tienen `volume` y `ambient_interval`. El intervalo se mide en ticks. Un maniquí no tiene ninguno de los dos campos.
+
+`ambient` refleja el estado actual de la entidad. Un ahogado en el agua devuelve `minecraft:entity.drowned.ambient_water`. Si el juego eligiera al azar, la consulta devuelve el sonido habitual. No modifica el estado ni consume números aleatorios. Un caballo esqueleto devuelve `minecraft:entity.skeleton_horse.swim` en `swim`. Una parte válida del dragón tiene los sonidos básicos de natación y salpicadura, sin los rugidos del dragón.
 
 Desde la API 1.130, `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` da la fracción de la velocidad vertical que se conserva en el aire. `LIVE_FIELD_DEFAULT_GRAVITY` se mide en bloques por tick al cuadrado e incluye los modificadores actuales de los atributos. Una vagoneta tiene 0,04, o 0,005 en el agua, y los calamares siempre tienen 0,08. `LIVE_FIELD_GRAVITY` es el mismo número, o 0 mientras la gravedad está desactivada. Estos valores de solo lectura preceden a efectos como la caída lenta y no bastan para predecir la velocidad siguiente.
 
@@ -370,6 +429,33 @@ Los handles siguen siendo válidos mientras la entidad está en su mundo. Una qu
 
 `entity_dismount` permite al plugin elegir dónde queda quien se baja: responde un `Vec3`, o nada para usar el lugar del servidor. `entity_seen` solo llega para las entidades cuyo `live_entity_spawn_data` lo pidió con `when_seen`, y se responde con la carga útil para ese jugador. A los clientes solo se les envía una entidad de los tipos del plugin después de su `entity_load`, así que lo que se fija ahí les llega a tiempo, también para una añadida con `/summon`.
 
+### Proyectiles {#projectiles}
+
+Usa `calcite.projectiles` en una instancia nativa con el permiso `live`. `ProjectileState.read` devuelve la familia, el UUID opcional del dueño y los indicadores de vuelo. Una familia que añada un servidor posterior llega como `Other` con su número. El UUID del dueño puede ser todo ceros. Los campos que no se aplican valen `none`. Los contadores con signo conservan el valor guardado. En flechas y tridentes, `grounded_ticks` cuenta los ticks para la desaparición y puede reiniciarse.
+
+Este ejemplo aumenta a 120 ticks la duración del brillo de una flecha espectral si ahora puede alcanzar al objetivo. El cambio se mantiene en la flecha aunque acabe impactando en otro objetivo.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` comprueba el dueño, el vehículo, el equipo, los contactos anteriores y las partes del dragón. No provoca impactos ni eventos y tampoco concede permisos. El alcance, la protección y el daño se evalúan aparte. `projectile_hit_entity` sigue poniendo en cola una solicitud de impacto.
+
+Usa `ArrowEdit` con flechas normales y espectrales. Define al menos un campo. `pickup` admite 0 (nunca), 1 (permitida) o 2 (solo en creativo). `critical` es un booleano, `pierce` va de 0 a 127 y `base_damage` debe ser finito y estar entre 0 y 2147483647, ambos incluidos. Solo las flechas espectrales admiten `glow_ticks`, con un mínimo de 0.
+
+`apply` valida todos los cambios y conserva el movimiento y el historial de contactos. Devuelve true si algo cambia y false si los valores son equivalentes. Un fallo posterior del plugin no revierte el cambio. Un identificador inválido da `bad_handle`, una entidad que ya no existe da `stale_handle` y una entidad remota o de otro mundo da `out_of_region`. Un tipo o cambio incorrecto da `bad_argument` y un contacto en pausa da `conflict`.
+
 ## Jugadores {#players}
 
 | Función | Qué hace |
@@ -379,6 +465,7 @@ Los handles siguen siendo válidos mientras la entidad está en su mundo. Una qu
 | `live_player_cooldown`, `live_player_using` | El enfriamiento de un objeto, y mantener pulsado el uso. |
 | `live_player_stack_cooldown` | El grupo de `use_cooldown` de la pila o, si no tiene grupo, el ID del objeto. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Dan un criterio de un avance, suman a una estadística, leen una. |
+| `live_player_stat_edit` | Corrige una estadística sin cambiar la puntuación. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Si la protección del punto de aparición, el borde del mundo y las protecciones de otros plugins les dejan cambiar un bloque, a ellos o a alguien que no está conectado, y si su modo de juego lo permite. |
 | `live_guarded` | Si las protecciones de otros plugins dejan que el propio plugin cambie lo que hay en una posición. |
 
@@ -408,6 +495,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` acepta un ID corto o con espacio de nombres. Los contadores integrados solo se seleccionan por nombre, como en `StatisticKind.Custom.named("jump")`. El servidor comprueba el nombre al leer el valor o incrementarlo. Un nombre desconocido devuelve `not_found`. Las estadísticas conocidas empiezan en cero.
 
 `award` suma uno de forma predeterminada. Si la cantidad es cero o negativa, devuelve `bad_argument`. El servidor limita el contador a `2147483647` y actualiza los objetivos correspondientes del marcador como de costumbre.
+
+`set_count`, `increase` y `decrease` corrigen el contador y devuelven el nuevo valor. El valor esperado opcional incluye lo ganado en este tick. Si difiere, se obtiene `conflict`. Para sumar o restar se necesita una cantidad positiva. Un resultado fuera del intervalo de 0 a 2147483647 da `bad_argument`. Ambos errores dejan el contador intacto.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` crea un objetivo en el marcador para una estadística integrada. Usa `none` para el título predeterminado. Si el objetivo existe, queda intacto y la llamada devuelve `false`. Otorgar o reiniciar afecta a la puntuación. Las correcciones la conservan. Puede seguir otra estadística. Un objetivo nuevo permanece aunque se quite el plugin, así que incluye el ID del plugin en el nombre.
 
 ## Contenedores y pilas {#containers-and-stacks}
 
@@ -494,6 +595,10 @@ Ambas cosas necesitan `modded_clients`. Sale cuando termina la llamada. Si la ll
 | `live_portal_exit` | Adónde lleva un portal del Nether. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Objetivos del marcador. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Consulta o permite un uso de `/trigger`. Desbloquear crea la puntuación a cero si falta. Si ya existe, conserva su valor, nombre visible y formato numérico. Al ejecutar el comando con éxito, vuelve a bloquearse. |
+| `live_team`, `live_team_of`, `live_team_entry` | Consulta un equipo por nombre o entrada, u obtiene la entrada de una entidad. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | Lista los miembros, modifica los ajustes o mueve varias entradas a la vez. |
+| `live_objective`, `live_objective_edit` | Lee o edita un objetivo del marcador principal. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Lee, edita o elimina la puntuación de una entrada. |
 | `live_text_resolve` | Rellena las puntuaciones, los selectores y el NBT de un texto. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | El lugar y la escala de un mapa, y las marcas del plugin en él. |
 
@@ -504,6 +609,35 @@ En un manejador de región de `explosion`, pasa una `List<BlockPos>` a `calcite.
 Desde la API 1.97, con `live_particles` una vibración puede seguir a una entidad en movimiento. Usa `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` con su UUID en `destination` y un entero positivo en `arrival_in_ticks`. Va a los pies del destino. Con `y_offset` en `destination` puedes dar una altura desde los pies, como 1.62 para los ojos de un jugador de pie. El destino debe estar en este mundo. Incluso con `far` u `only`, solo pueden verla los jugadores que siguen a la entidad y el propio jugador de destino.
 
 `live_portal_exit` puede tener que cargar chunks, y eso no puede ocurrir durante una llamada. La primera vez da `conflict`, y la misma llamada da la respuesta desde el final de ese tick, durante 100 ticks. Así que guarda lo que querías y vuelve a preguntar en el tick siguiente.
+
+### Equipos del marcador {#scoreboard-teams}
+
+Las llamadas en vivo actúan sobre equipos existentes. Puedes leer los cambios de inmediato. Las llamadas habituales para crear, eliminar o dar formato a un equipo o asignar un jugador siguen en la cola.
+
+`LiveTeam.named` busca el nombre exacto. `LiveTeam.of` da `none` si la entrada no tiene equipo. En ese caso, la llamada directa `live_team_of` devuelve cero bytes. La clave `key` combina el nombre con un número de serie positivo. Pide otra clave si se reinicia el servidor o se vuelve a crear el equipo.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` lee la lista completa. `key.edit` conserva los ajustes omitidos y solo devuelve true si cambia algún valor.
+
+`move_members` comprueba todas las entradas antes de moverlas. Admite entre 1 y 256 entradas distintas. Pasa `none` como origen para entradas sin equipo o como destino para salir del equipo. Si cambia la pertenencia o el número de serie, devuelve `conflict`.
+
+El nombre admite 128 bytes en UTF-8 y cada entrada 1.024. Una instantánea o modificación admite 256 KiB. La lista de miembros admite hasta 4.096 entradas. Cada lista admite 1 MiB. Superar un límite da `budget_exceeded`. Un equipo mayor se puede seguir modificando y admite más miembros mientras su nombre, sus ajustes y sus miembros no superen 1 MiB en total.
 
 ### Efectos de bloques {#block-effects}
 
@@ -521,6 +655,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 Los jugadores del mismo mundo a menos de 64 bloques de distancia ven las partículas de rotura, salvo `player`. Omite `silent` para incluir el sonido. Omite `some(player)` para incluir a todos los jugadores cercanos. Envía `BlockCue.brush_complete(state)` y `BlockCue.bone_meal()` de la misma forma. Ambos incluyen también un sonido. Las partículas del polvo de hueso dependen del bloque que el cliente tiene en `pos`: debe ser agua o un bloque en el que funcione el polvo de hueso. El paquete admite valores de `pos.y` de -2048 a 2047.
+
+### Objetivos y puntuaciones {#objectives-and-scores}
+
+Usa `calcite.live_scores` desde un `LiveCtx` nativo con la capacidad `live` para acceder al marcador principal persistente. `LiveObjective.named` devuelve una instantánea, cuya `key` lee y cambia el objetivo y sus puntuaciones. `score` lee una sola entrada y devuelve `none` si falta la puntuación. Vuelve a leerla para ver los cambios. El número positivo `serial` solo es válido durante la ejecución actual del servidor. Si falta el objetivo, se obtiene `not_found`. Si se sustituyó por otro con el mismo nombre, se obtiene `conflict`.
+
+Este ejemplo oculta el número en el objetivo modificable `points`. `edit_score` compara antes el valor y `create_score` exige que falte la puntuación. Si el número ya está en blanco, el ejemplo devuelve false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` recibe un `ObjectiveEdit`. `edit_score` y `create_score` reciben un `ScoreEdit`. Todos validan la edición completa antes de aplicarla y solo devuelven true si hubo cambios. Los cambios son inmediatos y se conservan aunque falle una operación posterior de la misma función de respuesta. Los campos omitidos conservan su valor. Cada edición de un objetivo o puntuación en seguimiento envía a lo sumo una actualización. `reset` elimina una puntuación y devuelve false si falta. Solo se compara el valor con `expected`. Si difiere o se intenta escribir un valor de solo lectura, se obtiene `conflict`. Una puntuación de solo lectura se puede eliminar, como hace `/scoreboard players reset`. Una puntuación nueva no tiene etiqueta si no le das una. En un objetivo con `auto_update`, cuando un comando, un disparador o un criterio cambia la puntuación, la etiqueta pasa a ser el nombre visible de su titular. Aún puedes editar la etiqueta y el formato numérico de una puntuación existente. Las puntuaciones nuevas nacen bloqueadas. Los cambios de presentación conservan el bloqueo de `/trigger`.
+
+Las llamadas directas usan compuestos NBT sin nombre. Si falta la puntuación, se reciben cero bytes. `serial`, `value` y `expected` son campos `Int`. `criterion` es una cadena. `slots` enumera los nombres de las posiciones de visualización por ID. `hearts`, `auto_update`, `read_only` y `locked` son indicadores `Byte` de valor 0 o 1. `title` y `label` son componentes de texto en su formato guardado. El campo `type` de `format` admite `minecraft:blank`, `minecraft:fixed` con un componente en `value` o `minecraft:styled` con campos de estilo. Las versiones posteriores pueden añadir campos, posiciones y formatos. El SDK entrega en `other_format` un formato que no conoce.
+
+Asigna el valor `Byte` 1 a `clear_label` o `clear_format` y omite el campo correspondiente. Las ediciones vacías, las claves desconocidas o repetidas, los campos contradictorios y los tipos incorrectos dan `bad_argument`. Los nombres del objetivo y de la entrada deben tener contenido y respetar ambos límites por nombre, 32.767 unidades UTF-16 y 65.535 bytes en UTF-8 modificado. Una respuesta o edición NBT de más de 256 KiB o con más de 64 niveles de anidamiento da `budget_exceeded`.
 
 ### Marcas en los mapas {#marks-on-maps}
 
@@ -586,11 +747,12 @@ Añade entradas `SpawnRule` a `spawn_conditions` para la aparición natural. Una
 
 En una llamada live también funcionan las funciones del ámbito de región y global que no dependen de una región: `log`, `id_resolve`, `player_send`, `data_read` y `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send`, etc. Funcionan para cualquier jugador, esté donde esté, y necesitan las mismas capacidades que en otros sitios. Lo que cambian ocurre cuando la llamada ha terminado, y no ocurre si falla.
 
-Estas no funcionan, y tienen en su lugar una función live:
+Estas funciones ordinarias no están disponibles en una llamada live.
 
-| En lugar de | Que da | Usa |
+| En lugar de | Que da | Alternativa |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Úsala en el ámbito de región o de servidor. |
 | `entity_spawn` y otras llamadas sobre las entidades de una región | `wrong_phase` o `unsupported` | `live_entity_spawn` y las demás |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -636,7 +798,7 @@ Para esto `part_call` tiene que pasar `CALL_KIND_ASYNC`, y un plugin que tambié
 | Memoria | `plugin-heap-mb`, 256 MiB por defecto, o el `heap-mb` propio del plugin en `plugins/capabilities.toml`, hasta 1024. Contiene todo lo que guarda la instancia, mientras esté en marcha. |
 | Registro | 128 líneas o 64 KiB en una llamada. |
 | `live_blocks_read` | 4.096 bloques. |
-| `live_clip` | 4.096 bloques en cada eje. |
+| `live_clip`, `live_clip_hits` | 4.096 bloques en cada eje. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33.554.432 bloques que abarquen la caja y su recorrido, y un recorrido de 1.000 en cada eje. |
 | `live_tick_schedule` | 72.000 ticks. |
 | Posiciones | 30.000.000 de bloques desde el centro en x y z, y 20.000.000 en y. |

@@ -31,6 +31,13 @@ const Creators = (() => {
 	function byline(person) {
 		return `<a class="creator-link" href="${profile(person)}">${avatar(person)}<span>${person.name}</span></a>`;
 	}
+	function projectByline(p) {
+		const publisher = byline(p.publisher);
+		const others = new Set(p.coCreators);
+		others.delete(p.publisher.handle);
+		const links = [...others].filter(handle => people.has(handle)).map(handle => byline(people.get(handle)));
+		return links.length ? `<span>${publisher} (publisher)</span> ${links.join(' ')}` : publisher;
+	}
 	function studioLink() {
 		return `<a class="studio-link btn" aria-label="Creator studio" href="#/studio">${avatar(owner)}<span>Creator studio</span></a>`;
 	}
@@ -357,5 +364,5 @@ const Creators = (() => {
 			if (play) play.onclick = e => { e.stopPropagation(); Publisher.play(p); };
 		}
 	}
-	return { byline, studioLink, show };
+	return { byline, projectByline, studioLink, show };
 })();
