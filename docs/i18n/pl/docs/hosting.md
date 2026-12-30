@@ -514,7 +514,7 @@ Niektórych połączeń nie da się utrzymać, ponieważ klient jest w trakcie o
 
 Jeśli liczba awarii osiągnie limit `crash-loop-limit` i serwer pozostanie wyłączony, wszyscy gracze, których połączenia są podtrzymywane, otrzymają komunikat `crash-loop-message` i zostaną rozłączeni. Proces nadzorujący rozłącza też gracza, który przetrwał na tym samym połączeniu 3 awarie bez powrotu do gry.
 
-Zawieszenie również liczy się jako awaria. Mechanizm ochrony przed zawieszeniem wymusza zakończenie pracy serwera po upływie liczby sekund określonej przez `crash-hang-seconds`, domyślnie 25. Przez cały ten czas klienci nie otrzymują od serwera żadnych danych, a po 30 sekundach zrywają połączenie. Ustaw więc wartość mniejszą niż 28.
+Zawieszenie również liczy się jako awaria. Mechanizm ochrony przed zawieszeniem wymusza zakończenie pracy serwera po upływie liczby sekund określonej przez `crash-hang-seconds`, domyślnie 25. Przez cały ten czas klienci nie otrzymują od serwera żadnych danych, a po 30 sekundach zrywają połączenie. Ustaw więc wartość mniejszą niż 28. Tylko wolny komputer z ciężkimi wtyczkami przekonwertowanymi z Paper może wymagać wartości 60, aby ponowne uruchomienie nie przerwało długiego zapisu, choć gracze mogą w tym czasie stracić połączenie.
 
 Jeśli podczas restartu na gorąco nowy proces przestanie działać po przejęciu obsługi graczy, proces nadzorujący w ten sam sposób podtrzyma ich połączenia. Dotychczasowy serwer odzyska kontrolę, ponownie przeprowadzi konfigurację i zaloguje graczy. Również w tym przypadku gracze, których wersję protokołu tłumaczy wtyczka, zostaną rozłączeni.
 

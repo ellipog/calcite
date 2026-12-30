@@ -514,7 +514,7 @@ Some connections can't be held, because the client is partway into something tha
 
 If the server crashes `crash-loop-limit` times and is left stopped, everyone held is told `crash-loop-message` and disconnected. A player held through 3 crashes without getting back into play is let go.
 
-A hang also counts as a crash. The hang guard kills a hung server after `crash-hang-seconds`, 25 by default. Clients have heard nothing from the server for that long, and give up after 30 seconds, so keep it below 28.
+A hang also counts as a crash. The hang guard kills a hung server after `crash-hang-seconds`, 25 by default. Clients have heard nothing from the server for that long, and give up after 30 seconds, so keep it below 28. Only a slow machine with heavy plugins converted from Paper may need 60, so that a long save isn't cut off by the restart, though players can lose the connection meanwhile.
 
 If a hot restart's new process dies after it took the players over, the supervisor holds them the same way, and the old server, which takes the server back, configures them again and logs them in. Players whose protocol version a plugin translates are disconnected here too.
 
