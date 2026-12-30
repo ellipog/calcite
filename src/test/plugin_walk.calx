@@ -2,9 +2,10 @@
 module test.plugin_walk
 
 import nbt.tag.{Tag}
+import pack.repository.{Setup as PackSetup}
 import plugin.loader.{Notice, PluginHost, Settings}
 import protocol.ids.{packet_names}
-import protocol.play.{REQUEST_STATS, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot}
+import protocol.play.{REQUEST_STATS, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundMovePlayerPosRot, ServerboundMovePlayerRot, ServerboundPlayerInput}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import registry.registries.{Registries, builtin_registries}
@@ -12,15 +13,17 @@ import server.link.{Link}
 import server.log.{Entry, Level}
 import std.crypto.{RsaKey}
 import std.env.{variable}
-import std.fs.{copy_dir_all, read, write}
+import std.fs.{copy_dir_all, make_dir_all, read, write, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.pool.{set_workers, workers}
 import std.process.{Command, current_exe}
+import storage.level.{DataPacks, VANILLA_FEATURES}
 import storage.region.{Compression, RegionFile}
 import storage.regions.{encode_tag, read_root}
+import storage.symlinks.{AllowList}
 import test.support.hostile.{Rig, answer, load_vanilla_data, one_player, open_server, open_server_on, packet, stopped, vehicle_move}
-import test.support.plugin_fixture.{carried_server, fixture_dir, published, run_child}
+import test.support.plugin_fixture.{carried_server, fixture_dir, published, recorded_server, run_child}
 import world.pos.{ChunkPos}
 
 const WALK: str = #"
@@ -66,6 +69,10 @@ pub fn early(ctx: RegionCtx, e: Event) ! AbiError {
     let b = e.get<BlockPos>("to") else fail AbiError { code: -1 }
     if e.get<u32>("cause") != some(MOVE_CAUSE_WALK) { fail AbiError { code: -1 } }
     try ctx.log(LOG_LEVEL_INFO, "{try ctx.player_name(p)} {a.x},{a.y},{a.z} {b.x},{b.y},{b.z}")
+    if b.z == 20 {
+        let first = try ctx.inventory_get(try ctx.player_inventory(p), 0)
+        try ctx.log(LOG_LEVEL_INFO, if first.is_empty() { "empty" } else { "holds" })
+    }
     if b.x == 1 or b.x == -24 { try Event.cancel(ctx, true) }
     if b.x == 4 {
         var to = try ctx.player_location(p)
@@ -118,6 +125,15 @@ fn walk(rig: mut Rig, x: f64, y: f64 = -60.0, flags: u8 = 1, z: f64 = -0.25) {
     rig.send(0, packet(ServerboundClientTickEnd {}, State.Play))
     rig.send(0, packet(ServerboundMovePlayerPos { x: x, y: y, z: z, flags: flags }, State.Play))
     rig.tick()
+}
+
+// Steve's stacks and equipment, and whether they met the first advancement's criterion.
+fn owned(rig: mut Rig) -> String {
+    var out = List<String>()
+    for command in ["data get entity Steve Inventory", "data get entity Steve equipment", "execute if entity @a[name=Steve,advancements=\{minecraft:story/root=\{crafting_table=true\}\}]"] {
+        out.push(answer(mut rig, command))
+    }
+    return out.join("; ")
 }
 
 fn cold_walks(rig: mut Rig, watched: bool) {
@@ -673,6 +689,46 @@ fn ordered(dir: String, watched: bool) -> String {
 
 // Runs the part `name` in a process of its own on a copy of the plugin, as a native plugin's
 // library binds once a process: what it printed.
+// A careful step near a sculk sensor earns Steve an emerald, through an advancement. A plugin hears of
+// that step with the inventory from before it, of the next with the emerald, and Steve keeps it.
+fn rewarded(dir: String) {
+    let packs = join(dir.copy(), "packs")
+    let pack = join(packs.copy(), "step")
+    make_dir_all(join(pack.copy(), "data/walk/advancement"))!
+    make_dir_all(join(pack.copy(), "data/walk/loot_table"))!
+    write_text(join(pack.copy(), "pack.mcmeta"), String(#"{"pack":{"description":"walk","min_format":129,"max_format":129}}"#))!
+    write_text(join(pack.copy(), "data/walk/advancement/step.json"), String(#"{"criteria":{"step":{"trigger":"minecraft:avoid_vibration"}},"rewards":{"loot":["walk:step"]}}"#))!
+    write_text(join(pack, "data/walk/loot_table/step.json"), String(#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#))!
+    var v = load_vanilla_data().copy()
+    v.world.packs_setup = some(PackSetup { datapacks: packs, make: false, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: [String("vanilla")], disabled: [] } })
+    v.world.allow = some(AllowList.nothing())
+    var rig = recorded_server(dir.copy(), ["walk"], v, join(dir, "world"))
+    rig.server.find_packs_at_start()
+    let c = rig.join("Steve")
+    quiet(mut rig)
+    rig.console("reload")
+    rig.console("setblock 14 -60 23 minecraft:sculk_sensor")
+    rig.console("tp Steve 10.5 -60 20.5")
+    rig.accept_pending(c)
+    rig.send(c, packet(ServerboundPlayerInput { flags: 32 }, State.Play))
+    rig.tick_n(3)
+    _ = walked(mut rig)
+    var earned = false
+    for x in 11..18 {
+        // Sneaking on the ground makes no steps, but sneaking over it, as their client says, does.
+        rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+        rig.send(c, packet(ServerboundMovePlayerPos { x: f64(x) - 0.5, y: -60.0, z: 20.5, flags: 0 }, State.Play))
+        walk(mut rig, f64(x) + 0.5, -60.0, 0, 20.5)
+        let seen = walked(mut rig)
+        let held = answer(mut rig, "data get entity Steve Inventory").contains("minecraft:emerald")
+        assert(seen.contains(if earned { "holds" } else { "empty" }), "at {x}, earned {earned}: {seen}")
+        assert(held or not earned, "the emerald was lost at {x}")
+        earned = held
+    }
+    assert(earned, "no step earned the emerald")
+    stopped(mut rig)
+}
+
 fn part(dir: String, name: str, arg: String = String()) -> String {
     let at = join(dir.copy(), "part-{name}")
     copy_dir_all(join(dir, "plugins"), join(at.copy(), "plugins"))!
@@ -694,6 +750,7 @@ fn run_part(dir: String, name: String, arg: String) {
         "knock-cancel" => print(knocked(dir, true)),
         "order-unwatched" => print(ordered(dir, false)),
         "order-watched" => print(ordered(dir, true)),
+        "reward" => rewarded(dir),
         _ => panic("no part {name}"),
     }
 }
@@ -730,6 +787,8 @@ fn exercise(dir: String) {
     let watched = part(dir.copy(), "order-watched")
     assert(watched == unwatched, "against the unwatched walks:\n--- unwatched\n{unwatched}--- watched\n{watched}")
 
+    _ = part(dir.copy(), "reward")
+
     let (plain, _) = one_player(load_vanilla_data(), RsaKey.generate(1024), "walk-unwatched", "Steve")
     var baseline = plain
     cold_walks(mut baseline, false)
@@ -762,6 +821,42 @@ fn exercise(dir: String) {
     walk(mut rig, 0.25)
     expect(mut rig, "Steve -1,-60,-1 0,-60,-1; observe false")
     rig.tick_n(21)
+    expect(mut rig, "")
+
+    // Steve's stacks, advancements and menu come through walks a plugin hears, taken or cancelled, and
+    // none of it is sent to them again.
+    rig.console("give Steve minecraft:stone 5")
+    rig.console("item replace entity Steve armor.head with minecraft:golden_helmet")
+    rig.console("advancement grant Steve only minecraft:story/root")
+    rig.tick_n(3)
+    let had = owned(mut rig)
+    assert(had.contains("minecraft:stone") and had.contains("minecraft:golden_helmet") and had.contains("Test passed"), had)
+    rig.clients[c].listening = true
+    walk(mut rig, -0.25)
+    walk(mut rig, 0.25)
+    walk(mut rig, 1.5)
+    rig.tick()
+    rig.clients[c].listening = false
+    let heard = rig.clients[c].heard.join(", ")
+    assert(heard.contains("player_position") and not heard.contains("container") and not heard.contains("inventory") and not heard.contains("advancements"), heard)
+    rig.accept_pending(c)
+    expect(mut rig, "Steve 0,-60,-1 -1,-60,-1; observe false; Steve -1,-60,-1 0,-60,-1; observe false; Steve 0,-60,-1 1,-60,-1; observe true")
+    let has = owned(mut rig)
+    assert(has == had, "had {had}, has {has}")
+    // The menu still knows what it sent, so the client hears that both stacks are gone, besides the
+    // crafting result, which `clear` always sends.
+    rig.clients[c].heard.clear()
+    rig.clients[c].listening = true
+    rig.console("clear Steve")
+    rig.tick_n(2)
+    rig.clients[c].listening = false
+    var slots: usize = 0
+    for name in rig.clients[c].heard {
+        if name == "container_set_slot" { slots += 1 }
+    }
+    assert(slots == 3, "{slots} in {rig.clients[c].heard}")
+    // On the ground again after the correction, for the jump below.
+    walk(mut rig, 0.25)
     expect(mut rig, "")
 
     rig.console("scoreboard objectives add jumps minecraft.custom:minecraft.jump")

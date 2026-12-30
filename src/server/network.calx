@@ -119,7 +119,7 @@ import plugin.host.{ConnSnapshot, MAX_EGG_HATCH, NetCall, NetSubject, Post, pars
 import plugin.host.{BanAction, BanFrame, ClockFrame, PersonalSky, WorldChange, WorldRow, show_player_time}
 import plugin.abi_v1.{WorldBorderState}
 import plugin.abi_v1.{SOUND_FLAG_INLINE, SOUND_FLAG_RANGE, SOUND_FLAG_SEED, SoundOptions, Vec3 as AbiVec3}
-import plugin.host.{CONTAINER_ANSWERS_MINOR, Fare, PacketFx, SOUND_REGISTERED, gateway_position}
+import plugin.host.{CONTAINER_ANSWERS_MINOR, Fare, PacketFx, SOUND_REGISTERED, gateway_position, swap_values}
 import plugin.host.{InventoryChange, InventoryGrant, MAX_TRANSFER_HOST, PLAYER_SLOTS, PlayerItems, VirtualInventoryOpen, VirtualMenu, VirtualMenuOp, damaged_item_receipts, item_sequence, player_slot_id}
 import plugin.host.{BlockWrite, EntityAction, EntityDraws, EntityNbtRead, EntityOrder, LentChunks, LentDirectory, LentPlayers, LentRegionEntities, LentWorlds, MOB_HANDLE_GENERATION, MobBlocks, MobCall, MobLayer, MobView, SpawnOrder, TerrainRequest, TerrainTicket, WholeReads, mob_handle}
 import plugin.abi_v1.{BlockBox, BlockConditions, BlockPos as PluginBlockPos, ChunkSection, BLOCK_UPDATE_CLIENTS, REGISTRY_BIOME}
@@ -1046,6 +1046,34 @@ struct Mining {
 
 struct PluginPackUpdate {
     previous: Uuid?
+}
+
+// What takes longest to copy of a player: their stacks, what their menu last saw of them and their
+// advancements.
+struct Belongings {
+    inventory: Inventory = Inventory()
+    seen: List<Tag?> = List<Tag?>()
+    advancements: PlayerAdvancements = PlayerAdvancements()
+}
+
+impl Belongings {
+    // Those of `con`, moved out until `give`.
+    fn take(con: mut Connection) -> Belongings {
+        var out = Belongings()
+        out.swap(mut con)
+        return out
+    }
+
+    fn give(own self, con: mut Connection) {
+        var held = self
+        held.swap(mut con)
+    }
+
+    fn swap(mut self, con: mut Connection) {
+        swap_values(mut self.inventory, mut con.player.inventory)
+        swap_values(mut self.seen, mut con.player.menu.last)
+        swap_values(mut self.advancements, mut con.player.advancements)
+    }
 }
 
 struct Connection {
@@ -14171,6 +14199,10 @@ pub struct Network {
     // Grants held until every player is back in `self.connections`, for function rewards or when
     // `holding_grants` is set (CAL-1240, CAL-1363).
     holding_grants: bool = false
+    // Whether a move being made will be put to a plugin, and the player's belongings from before it
+    // where the move itself earned them something.
+    move_watched: bool = false
+    move_belongings: Belongings? = none
     // Announcements from cross-player grants made while `con` is out of `self.connections`,
     // delivered inline to `con` via `send_pending_grant_chat` (CAL-1446).
     catching_grant_chat: bool = false
@@ -160980,7 +161012,7 @@ impl Network {
     // gives the yaw and pitch it ends at (D2336), then, unless that's cancelled, a walk's
     // `player_move_block`, where `crossed`. The event that cancelled it, if one did, as one does
     // whose handler that could cancel it didn't run, its budget for clients spent (CAL-2019).
-    fn cancel_walk(mut self, con: mut Connection, before: own Connection, to: (f64, f64, f64), turn: (f32, f32)?, crossed: bool) -> u32? {
+    fn cancel_walk(mut self, con: mut Connection, before: own Connection, earlier: own Belongings?, to: (f64, f64, f64), turn: (f32, f32)?, crossed: bool) -> u32? {
         let slot = before.conn.slot()
         if self.connections[slot] != none { return none }
         let raw = plugin_player(before)
@@ -161006,7 +161038,15 @@ impl Network {
             fields.insert(String("cause"), Tag.Int(i32.wrap(MOVE_CAUSE_WALK)))
             walked = some(frame_event(fields)!)
         }
-        self.put_conn(slot, before)
+        var shown = before
+        // The listeners see what the player had before the move.
+        let lends = earlier == none
+        if let had = earlier {
+            had.give(mut shown)
+        } else {
+            Belongings.take(mut con).give(mut shown)
+        }
+        self.put_conn(slot, shown)
         let slots = self.by_joining()
         var joined = List<usize>()
         // Nearly every call reads only the player who moved, if anyone. The rest are made as one asks for
@@ -161064,13 +161104,25 @@ impl Network {
         self.give_back_draws(drawn)
         self.queue_plugin_writes()
         // The directory may have allocated the first entity handle of this life.
-        con.player.plugin_entity = self.take_conn(slot)!.player.plugin_entity
+        var back = self.take_conn(slot)!
+        con.player.plugin_entity = back.player.plugin_entity
+        if lends { Belongings.take(mut back).give(mut con) }
         return by
+    }
+
+    // Whether no plugin's change to a player, an inventory or a menu waits to be applied.
+    fn nothing_to_apply(self) -> bool {
+        let d = self.driver.value else return true
+        return d.host.player_changes.is_empty() and d.host.inventory_changes.is_empty() and d.host.virtual_inventory_opens.is_empty()
     }
 
     // Apply listener writes to the final player, so a plugin teleport isn't overwritten
     // by the walk or its correction.
     fn finish_walk(mut self, con: mut Connection) {
+        // Mostly the listeners asked for nothing and nobody has anything to expire.
+        if self.nothing_to_apply() and not self.player_change_expires(con) and not self.inventory_needs_expiry(con.conn.slot()) {
+            return
+        }
         let lent = self.lend_player(con)
         let slots = self.by_joining()
         var pending = List<(usize, PlayerChange)>()
@@ -161165,8 +161217,19 @@ impl Network {
             if (sx, sy, sz) != (tx, ty, tz) or to_yaw != con.player.y_rot or to_pitch != con.player.x_rot { turn = some((to_yaw, to_pitch)) }
         }
         let watching = crossed or turn != none
-        var before: Box<Connection>? = if watching { some(Box(con.copy())) } else { none }
+        // Their belongings stay with them, as copying those takes longer than the rest of the move.
+        // `cancel_walk` lends them to the copy.
+        var before: Box<Connection?>? = none
+        if watching {
+            let kept = Belongings.take(mut con)
+            before = some(Box(some(con.copy())))
+            kept.give(mut con)
+            self.move_belongings = none
+            self.move_watched = true
+        }
         let jumped = self.client_move(mut con, tx - lx, dy, tz - lz, ground)
+        self.move_watched = false
+        let earlier = self.move_belongings.take()
         let (wx, wz) = (tx - con.player.x, tz - con.player.z)
         let mode = con.player.mode
         let spectator = mode == GameType.Spectator
@@ -161190,10 +161253,10 @@ impl Network {
         // A cancelled `player_move` also puts back the way they faced; `player_move_block`'s keeps
         // the turn, as the server's own rejection does (D2336).
         if watching {
-            let b = before.take()!
-            let was = b.value.copy()
+            var b = before.take()!
+            let was = b.value.take()!
             let faced = (was.player.y_rot, was.player.x_rot)
-            if let by = self.cancel_walk(mut con, was, (tx, ty, tz), turn, crossed) {
+            if let by = self.cancel_walk(mut con, was, earlier, (tx, ty, tz), turn, crossed) {
                 let (ry, rx) = if by == EVENT_PLAYER_MOVE { faced } else { (y_rot, x_rot) }
                 self.reject_move(mut con, (sx, sy, sz), ry, rx, ground)
                 self.finish_walk(mut con)
@@ -162577,6 +162640,12 @@ impl Network {
         self.levels[d].avoided.clear()
         for who in avoided {
             if who == con.player.entity_id {
+                // What this earns them isn't theirs yet as a plugin hears of the move.
+                if self.move_watched and self.move_belongings == none {
+                    let had = Belongings.take(mut con)
+                    self.move_belongings = some(had.copy())
+                    had.give(mut con)
+                }
                 self.trigger_simple(mut con, "minecraft:avoid_vibration")
             } else if let slot = self.slot_of_entity(who) {
                 if let taken = self.take_conn(slot) {
