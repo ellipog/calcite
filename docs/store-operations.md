@@ -43,17 +43,49 @@ sudo diff /etc/caddy/sites/calcite-store.caddy /srv/calcite/store-state/caddy/ca
 
 Lines that only the installed one has (`<`) are lost when you replace it. If one was added by hand, stop and keep it. To serve `/api/heartbeat` on the site, set `STORE_HEARTBEAT_UPSTREAM` in `.env` to the address of the service that counts heartbeats, and `render` writes the route. It passes on no client addresses and keeps them out of the access log.
 
-Restrict the snippet to root and the Caddy service. Validate the full host configuration and reload host Caddy. Use Caddy 2.11.7 or newer, which closes a connection whose client takes or sends nothing for a minute. If the gateway's global configuration sets `read_body`, give it at least 10 minutes, as `Caddy-global.template` does, so a slow upload of a large archive gets through. Repeat validation and reload for routing, port or staging-auth changes. When a new revision changes the addresses the staging gate covers, check it out, run `render` with its own `store.calx`, and install and reload the snippet before running the bootstrap, so the new pages are never served without the gate. While `STORE_PRIVATE=1`, a deploy over a running Store stops before it starts the new revision, and `health` fails, unless `/plugins` asks for the staging password. The Store never edits or reloads the host gateway.
+Restrict the snippet to root and the Caddy service. Validate the full host configuration and reload host Caddy. Use Caddy 2.11.7 or newer, which closes a connection whose client takes or sends nothing for a minute. If the gateway's global configuration sets `read_body`, give it at least 10 minutes, as `Caddy-global.template` does, so a slow upload of a large archive gets through. Repeat validation and reload for routing, port or staging-auth changes. When a new revision changes the addresses the staging gate covers, check it out, run `render` with its own `store.calx`, and install and reload the snippet before running the bootstrap, so the new pages are never served without the gate. The Store never edits or reloads the host gateway.
+
+With `STORE_PRIVATE=1`, both `health` and a shared deploy over a running Store check that unauthenticated requests for `/plugins`, `/plugins/..%2Fdocs`, `/forums`, `/nb/forums/1` and `/ru/forums/1` all return HTTP 401. The password check runs before looking up the thread, so no test thread needs to exist. Any other response stops the deploy before the new revision starts. Install the new snippet and reload Caddy before retrying.
+
+Install the new snippet for a public Store too. A forum edit sends both the original and the replacement text, each up to 4,000 Unicode characters. Caddy accepts and buffers up to 64 KiB for `POST /api/v1/forum` and `POST /api/v1/forum/<thread>`. These requests share the directory’s short-request pool of 128 connections. An old snippet can reject valid edits over 16 KiB with HTTP 413.
 
 ### Main site and Store on one hostname
 
-For the shared public layout, set `STORE_SITE_HOST=calcitemc.com`, `STORE_LEGACY_SITE_HOST=store.calcitemc.com` and `STORE_BUILD=public`. Set `STORE_PRIVATE=0` to allow public access without the staging password. Leave `STORE_INDEXABLE` unset or set it to `0` to keep Store pages out of search and the sitemap, or set it to `1` to have them in both. With `STORE_PRIVATE=1`, the legacy hostname setting scopes the gate to localized Store pages, the directory browser API and auth paths, in upper or lower case, to Next's `/_next/data/` addresses, and to any address with an encoded slash or backslash in its path. The main site, release routes and the separately authenticated MCP endpoint remain outside the gate. The old hostname redirects GET and HEAD requests at its root and Store pages; it rejects callbacks and other requests rather than forwarding them to the new origin.
+For the shared public layout, set `STORE_SITE_HOST=calcitemc.com`, `STORE_LEGACY_SITE_HOST=store.calcitemc.com` and `STORE_BUILD=public`. Set `STORE_PRIVATE=0` to allow public access without the staging password. Leave `STORE_INDEXABLE` unset or set it to `0` to keep Store pages out of search and the sitemap, or set it to `1` to have them in both. With `STORE_PRIVATE=1`, the legacy hostname setting scopes the gate to Store and forum pages (including `/forums`, thread URLs and all ten locale prefixes), the directory browser API and auth paths, in upper or lower case, to Next's `/_next/data/` addresses, and to any address with an encoded slash or backslash in its path. The main site, release routes and the separately authenticated MCP endpoint remain outside the gate. The old hostname redirects GET and HEAD requests at its root and Store pages; it rejects callbacks and other requests rather than forwarding them to the new origin.
 
 Use a **DNS-only** apex A record pointed at the shared VPS and no apex AAAA unless the VPS serves IPv6. On this layout Caddy overwrites the client IP header used for profile upload rate limiting with the direct peer's IP and still caps those uploads at 4 MiB. Do not enable a proxy without changing the trusted client IP configuration. Leave the download, media and unrelated DNS records unchanged.
 
 To redirect another hostname to the site, such as `www.calcitemc.com`, add its DNS-only record first, then set `STORE_WWW_HOST` to it and run the bootstrap again. Every address there redirects for good (301) to the same path and query on `STORE_SITE_HOST`. It gets a certificate of its own, which `health` then checks too. On a shared host, then add its domain token from `caddy/allowed-domains` to the gateway and install the new snippet; `health` fails until both are in. Empty, the default, leaves the hostname out.
 
 Render into a separate checkout/state pair first: rendering also writes the directory's public URL. Add the new apex to the staged TLS allowlist and validate the complete candidate before activation. Probe both names on a private listener using host resolution overrides. At cutover, coordinate the Caddy configuration, apex DNS, directory public URL and GitHub callback `https://calcitemc.com/auth/callback/directory`. Directory sessions remain host-only; old sessions do not carry over. Update the health probe's `monitor.netrc` hostname and verify sign-in and the signed index before retiring the old host's Store routes.
+
+## Forum
+
+**Deploy the new directory with the forum off first.** Leave `STORE_FORUM_MODE` unset or set it to `off` in the state directory's `.env`. This omits the entire `[forum]` table from `directory/config/directory.toml`. The old directory rejects that table, even with `mode = "off"`. A backup can restart the old service after the settings are rendered and before the new binary is in place.
+
+Once the new directory is running and `GET /api/v1/forum/status` returns `{"mode":"off"}`, set `STORE_FORUM_MODE` to `read_only` or `on` and run the bootstrap again in the same deployment mode. It regenerates the settings and restarts the directory. A service restart alone reuses the last rendered file. Both `render` and `deploy` overwrite manual edits to that file. Before rolling back to a directory that predates the forum, render with the forum off again.
+
+If you run the directory without the installer, omit `[forum]` until the new version is running. Then set `mode` under `[forum]` in `directory.toml`, for example `mode = "read_only"`. Restart the directory after changing it.
+
+- `off` is the default, including on upgrades. It removes forum links, plugin discussions and report webhook choices from the site. Forum pages, their share images and API routes other than status return HTTP 404. Existing data stays in the directory.
+- `read_only` allows reading and searching. All changes, including moderation and reports, return HTTP 403.
+- `on` allows signed-in users to contribute and accounts in `STORE_ADMINS` to moderate.
+
+Check the active mode with `GET /api/v1/forum/status` on the site hostname. It works in every mode, behind the usual password gate on a private Store. For the gateway and publish smoke tests, set `STORE_FORUM_MODE=on` on the disposable test Store before deploying it.
+
+The directory limits each account to 20 changes per minute. For seven days after the first post, an account can post up to 5 times an hour and 20 times a day. After that the limits are 30 an hour and 100 a day. These rolling limits count new threads, comments and replies.
+
+The shared allowance is 20 posts per minute and 200 per hour. First-week contributors can use up to 10 per minute and 100 per hour between them, leaving room for established contributors. Admins retain their personal limits but do not use the shared allowance. Blocking an account frees its shared capacity immediately. Unblocking it counts any recent posts again. The directory returns HTTP 429 with `Retry-After` and distinguishes `forum_full` from a personal `rate_limited` response. These checks do not require IP addresses.
+
+Forum reads run on a separate thread with a read-only catalog connection and a bounded queue. Searches need at least three characters. If the queue fills or a query exceeds its execution budget, retry after the interval in the HTTP 503 response.
+
+To stop abuse, block the account or lock the thread against replies and edits. Hiding a post keeps its text and reports for review. Hiding all posts from an account also hides other people’s replies in threads it started. Admins can restore hidden posts individually.
+
+When the author deletes a post, it disappears from public views and search immediately. A placeholder keeps surviving replies in context. If the post was reported, only admins can still see the report, its snapshot and the author's account. Dismissing the report removes that evidence and its link to the author. An admin deleting a post also erases its reports.
+
+Admins can erase an account's forum history, including posts, votes, saved threads and reports. Even if no posts remain, open **Blocked accounts** and choose **Moderate by GitHub account ID** to block or erase an account. A block stays in effect until an admin lifts it under **Blocked accounts**. While blocked, the account ID is retained to enforce that decision.
+
+With the forum enabled, select **Forum post reported** (`forum.reported`) when adding a destination on the Webhooks tab in Store admin. It is off by default. The event carries the thread and post IDs, report count and plugin ID where applicable. It omits account details, post text and reasons. Sign in as an admin and open **Reports** in the forum to review the reasons and the text as it was reported.
 
 ## Update and rollback
 
@@ -86,6 +118,8 @@ The timer runs on the Store's own host, so it can't tell you when that host is d
 ## Backup and restore
 
 The daily timer stops the directory during the local snapshot and restarts it before upload. Run the operator tool with backup to do it manually. Archives contain SQLite, private staging, approved blobs, deployment metadata and directory configuration, including encrypted copies of its credentials. They do not include the root private key, the age identity, Caddy's TLS keys, profile uploads, or the rclone and monitor credentials. Keep the age identity and transport credentials separately. Limit access to plaintext scratch on the VPS and investigate any scratch directory left after a crash before reusing that disk.
+
+Deleting forum data leaves existing backups intact until they expire. Restrict access to local and off-host copies. When restoring, set `STORE_FORUM_MODE=off` in the fresh `.env` before deploying. If the snapshot predates any deletions or account erasures, reapply them with the forum enabled only on an isolated instance. Verify the restored data before reopening the forum.
 
 Use only an archive from the trusted backup destination. Stop the old stack, keep its data aside, and prepare a fresh state directory and .env with init. Point it at the correct project, hosts and backup target. With an authorized copy of the age identity on protected storage, run:
 
