@@ -758,3 +758,21 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 | `chunk_z` | `i32` | Współrzędna Z chunku. |
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## world_game_features
+
+Wylicza funkcje gry włączone we wczytanym świecie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Wczytany świat. |
+
+Wynik: `bytes`. Lista NBT z identyfikatorami funkcji w postaci ciągów znaków. Kolejność może się zmieniać.

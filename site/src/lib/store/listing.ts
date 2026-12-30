@@ -1,10 +1,10 @@
 // What the store shows of each listing, as the directory service's public API gives it (CAL-1990):
-// the signed entry, the publishing account, when the release was published, and its approved
-// images, the release's description, commands and trailer link, and the plugin's download count
-// and trend. All of it but the counts is publisher text: the pages render it as text, never as HTML, link https
-// addresses only, and show images only from https or this site.
+// the signed entry, publisher and accepted credits, publication date, approved images, description,
+// commands, trailer link, download count and trend. The pages render publisher text as text, never
+// as HTML, link https addresses only, and show images only from https or this site.
 
 import type { Locale } from '@/lib/i18n/config';
+import { isAccount, sameAccount } from './creators';
 import type { Entry } from './directory';
 import { httpsUrl, imageSrc } from './safe';
 
@@ -23,6 +23,7 @@ export const TAG = /^[a-z0-9-]{1,24}$/;
 export const DESCRIPTION_MAX = 20000;
 export const TRANSLATED_NAME_MAX = 256;
 export type Translations = Partial<Record<Locale, Partial<Record<'name' | 'summary' | 'description', string>>>>;
+export const CO_CREATORS_MAX = 8;
 export const COMMANDS_MAX = 16;
 /** Cap on a command's length, in characters. */
 export const COMMAND_MAX = 128;
@@ -41,7 +42,7 @@ export interface DirectoryTable {
 	issues?: string;
 }
 
-/** A publishing account. Profiles with display names come later (CAL-1930). */
+/** A directory account, identified independently of its display name. */
 export interface Account {
 	provider: string;
 	account_id: string;
@@ -73,6 +74,8 @@ export interface ApiListing {
 	id: string;
 	entry: Entry;
 	publisher: Account;
+	/** Accepted credits for the project, sent by /api/v1/listings/<id>. */
+	co_creators?: Account[];
 	order: number;
 	/** Its version, to when it was published in Unix seconds. */
 	published: Record<string, number>;
@@ -186,6 +189,22 @@ export function imageOf(v: unknown): Image | null {
 	return url ? { url, alt: text(v.alt) ?? '', width: v.width, height: v.height, ...(isFocus(v.focus) ? { focus: v.focus } : {}), ...(count(v.pixels) ? { pixels: v.pixels } : {}) } : null;
 }
 
+function coCreatorsOf(value: unknown, publisher: Account): Account[] {
+	const creators: Account[] = [];
+	if (!Array.isArray(value)) return creators;
+	for (const item of value) {
+		if (!isObject(item)) continue;
+		const provider = text(item.provider);
+		const account_id = text(item.account_id);
+		if (!provider || !account_id || !isAccount(provider, account_id)) continue;
+		const account = { provider, account_id };
+		if (sameAccount(publisher, account) || creators.some((a) => sameAccount(a, account))) continue;
+		creators.push(account);
+		if (creators.length === CO_CREATORS_MAX) break;
+	}
+	return creators;
+}
+
 /** A LISTING from the service, or null when it is malformed. Only what the pages read is checked;
  *  the entry itself the directory signed after checking it against entry-v1.schema.json. */
 export function apiListingOf(v: unknown): ApiListing | null {
@@ -198,12 +217,15 @@ export function apiListingOf(v: unknown): ApiListing | null {
 	const provider = text(v.publisher.provider);
 	const account = text(v.publisher.account_id);
 	if (!provider || !account) return null;
+	const publisher = { provider, account_id: account };
+	const coCreators = coCreatorsOf(v.co_creators, publisher);
 	const published: Record<string, number> = {};
 	for (const [version, at] of Object.entries(v.published)) if (count(at)) published[version] = at;
 	return {
 		id,
 		entry: e as unknown as Entry,
-		publisher: { provider, account_id: account },
+		publisher,
+		...(coCreators.length ? { co_creators: coCreators } : {}),
 		order: typeof v.order === 'number' ? v.order : 0,
 		published,
 		icon: imageOf(v.icon),

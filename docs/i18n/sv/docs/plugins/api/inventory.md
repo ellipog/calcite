@@ -354,3 +354,42 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | Ingrediensens post i föremålsregistret. |
 
 Resultat: [`handle:registry_entry`](README.md#handles). Registerposten för föremålet som blir kvar.
+
+## item_potion
+
+Läser en stapels brygdinnehåll, grundeffekterna före användning och färgen som visas. Inga effekter tillämpas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Stapeln som NBT. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg med sparade `contents`, listan `base_effects` och 32-bitarsheltalet `color`. Varje effekt har ett `id`. Saknas `duration`, i tickar och med -1 för utan slut, eller `amplifier` är värdet 0. Saknas `ambient` är den false, `show_particles` är true och `show_icon` är samma som `show_particles`. `amplifier` är en byte som läses utan tecken, från 0 till 255. Tom byteföljd om komponenten saknas eller stapeln är tom.
+
+## trade_price
+
+Beräknar den första kostnaden enligt samma regler som handelsmenyn. Ändrar varken erbjudandet, lagret eller spelaren. Ger `wrong_phase` under inläsning eller innan föremålsregistren är klara och `bad_argument` vid ogiltigt erbjudande eller ogiltig kund.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `offer` | `bytes` | En namnlös NBT-lista från en handelsleverantör med exakt ett erbjudande, högst 1 MiB. |
+| `villager` | `bool` | Räkna om specialpriset för en bybos kund. Med false används det sparade värdet. |
+| `reputation` | `i32` | Anseende hos den här bybon. Ange 0 för sparat pris. |
+| `hero` | `i32` | Förstärkare för Byns hjälte från 0 till 255 eller -1 utan effekt. Ange -1 för sparat pris. |
+
+Resultat: `i32`. Antal föremål för den första kostnaden från 1 till stapelgränsen.

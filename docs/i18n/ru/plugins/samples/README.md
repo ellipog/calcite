@@ -48,6 +48,12 @@ Web link делает страницы локальной программы д�
 
 Соберите [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) в каталоге `weblink/` командой `calx build --plugin weblink.calx` или `calx build --target wasm32 weblink.calx`. Поместите результат рядом с [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). В `plugins/weblink/config.toml` задайте путь `path`, например `"/"`, и адрес локальной программы `address`, например `"127.0.0.1:8000"`. При `require-trusted-plugins=true` выдайте плагину разрешение `web`. Подробнее см. в разделе [«Веб-страницы»](../../../../plugins/web-pages.md).
 
+## Servers {#servers}
+
+Плагин Servers позволяет игрокам переходить между серверами одной [сети](../../docs/guide/network.md). В меню Esc появляется кнопка со списком остальных серверов. Команда `/server` открывает тот же список, а `/server <id>` сразу переводит игрока на указанный сервер. Для команд нужно право `servers.use`.
+
+В папке `servers/` соберите [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) командой `calx build --plugin servers.calx` или `calx build --target wasm32 servers.calx`. Поместите собранный файл и [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) в общую папку `plugins/` рядом с `network.toml`. Оттуда они попадут на каждый сервер сети. В файле `plugins/servers/config.toml` параметры `button`, `title` и `icon` задают текст кнопки, заголовок списка и значок рядом с ними. Параметр `icons` задаёт значки серверов, например `["survival=iron_sword"]`, а `hidden` скрывает указанные серверы из списка. При `require-trusted-plugins=true` выдайте плагину разрешения `player_admin` и `virtual`.
+
 ## Пример для клиента с модом {#modded-client-showcase}
 
 Соберите [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) в каталоге `modded_showcase/` командой `calx build --plugin modded_showcase.calx` или `calx build --target wasm32 modded_showcase.calx`. Поместите результат рядом с [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Выдайте плагину `registries` и `modded_clients` в разделе `[plugins.modded_showcase]` файла `plugins/capabilities.toml`.

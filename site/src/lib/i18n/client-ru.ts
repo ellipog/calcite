@@ -119,6 +119,7 @@ export const CLIENT_RU: ClientDict = {
 		language: 'Язык',
 		chooseLanguage: 'Выбрать язык',
 		suggestedLanguage: 'Рекомендуемый',
+		darkTheme: 'Тёмная тема',
 	},
 	code: {
 		copy: 'копировать',

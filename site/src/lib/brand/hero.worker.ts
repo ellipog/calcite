@@ -6,10 +6,11 @@
 import { Hero, type HeroOptions } from './hero';
 
 type Message =
-	| { type: 'init'; canvas: OffscreenCanvas; o: Pick<HeroOptions, 'cps' | 'still' | 'touch' | 'seed'> }
+	| { type: 'init'; canvas: OffscreenCanvas; o: Pick<HeroOptions, 'cps' | 'still' | 'touch' | 'seed' | 'ink'> }
 	| { type: 'size'; w: number; h: number; dpr: number }
 	| { type: 'point'; p: [number, number] | null }
 	| { type: 'wake' }
+	| { type: 'ink'; ink: number }
 	| { type: 'pause'; on: boolean }
 	| { type: 'show'; on: boolean };
 
@@ -31,6 +32,7 @@ scope.onmessage = (e) => {
 	else if (m.type === 'size') hero.resize(m.w, m.h, m.dpr);
 	else if (m.type === 'point') hero.point(m.p);
 	else if (m.type === 'wake') hero.wake();
+	else if (m.type === 'ink') hero.tint(m.ink);
 	else if (m.type === 'pause') hero.pause(m.on);
 	else if (m.type === 'show') hero.show(m.on);
 };

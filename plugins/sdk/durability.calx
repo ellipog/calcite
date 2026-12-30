@@ -2,10 +2,10 @@
 /// or a mob and Mend for repairs paid for with experience.
 module durability
 
-import calcite.{AbiError, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE, Entity, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, World}
+import calcite.{AbiError, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE, EVENT_PLAYER_ACTION, Entity, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, World}
 import item_nbt.{item_bytes}
 import items.{ItemEdit, edit_item}
-import kit.{Event, to_bytes}
+import kit.{Event, one_tag, to_bytes}
 import std.nbt.{Tag}
 
 fn number(e: Event, name: str) -> i32 ! AbiError {
@@ -92,6 +92,44 @@ impl ItemWear {
     pub fn refuse(ctx: RegionCtx) ! AbiError { try Event.cancel(ctx, true) }
 }
 
+/// The current proposal for one step of Mending. Another handler may still
+/// change it. A cancelled repair or an unusable target spends nothing.
+pub struct MendPlan {
+    /// Inventory index, or -1 for a body or saddle slot.
+    pub target: i32
+    /// Durability after applying the damage cap.
+    pub amount: i32
+    pub spent: i32
+    /// Available to another repair or the experience gain event.
+    pub left: i32
+    pub cancelled: bool
+}
+
+/// The result of one committed repair, observed later in `player_action`.
+pub struct MendSettlement {
+    /// The inventory index at the repair, or -1 outside the inventory.
+    pub target: i32
+    pub amount: i32
+    pub spent: i32
+    /// Before any subsequent repair or adjustment to experience gain.
+    pub left: i32
+    /// `orb` or `mining`. The orb itself may already be gone.
+    pub source: String
+}
+
+impl MendSettlement {
+    /// None for other actions and for older hosts without repair accounting.
+    pub fn read(e: Event) -> MendSettlement? ! AbiError {
+        if e.id != EVENT_PLAYER_ACTION { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        if (try word(e, "action")) != "mending" { return none }
+        if not e.fields.contains("xp_spent") and not e.fields.contains("xp_left") and not e.fields.contains("mend_slot") and not e.fields.contains("xp_source") { return none }
+        return some(MendSettlement {
+            target: try number(e, "mend_slot"), amount: try number(e, "amount"),
+            spent: try number(e, "xp_spent"), left: try number(e, "xp_left"), source: try word(e, "xp_source"),
+        })
+    }
+}
+
 /// Experience about to repair an item, for `item_mend`.
 pub struct Mend {
     pub player: Player
@@ -123,6 +161,20 @@ impl Mend {
         }
     }
 
+    /// Ask the current `item_mend` handler's host for its proposal after all
+    /// edits so far. Reads the actual target, even after `send_to` or a raw
+    /// `event_set_field` call. Outside this event the call returns wrong_phase.
+    pub fn proposal(ctx: RegionCtx) -> MendPlan ! AbiError {
+        let bad = AbiError { code: STATUS_BAD_LAYOUT }
+        let Tag.Compound(fields) = try one_tag(try ctx.event_mend_plan()) else fail bad
+        let Tag.Int(target) = fields.find("target") else fail bad
+        let Tag.Int(amount) = fields.find("amount") else fail bad
+        let Tag.Int(spent) = fields.find("spent") else fail bad
+        let Tag.Int(left) = fields.find("left") else fail bad
+        let Tag.Byte(cancelled) = fields.find("cancelled") else fail bad
+        return MendPlan { target: target, amount: amount, spent: spent, left: left, cancelled: cancelled != 0 }
+    }
+
     /// The item the game picked, before it.
     pub fn item(self, ctx: RegionCtx) -> ItemEdit ! AbiError { return try edit_item(ctx, self.stack) }
 
@@ -146,8 +198,8 @@ impl Mend {
         self.repairs = amount
     }
 
-    /// The experience left for this proposal. The cost rounds down, so less than
-    /// one point is free. The server checks the target's damage after the event.
+    /// Estimate from this copy's amount or explicit remainder. For a live
+    /// target, its damage cap and cancellation, use `Mend.proposal(ctx)`.
     pub fn left(self) -> i32 {
         if let kept = self.kept { return kept }
         if self.repairs <= 0 or self.worth <= 0 { return self.experience }
