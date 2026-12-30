@@ -137,6 +137,10 @@ fn permissions(dir: String) {
     let solved = ForumQuery { filter: String("solved") }
     check(count(store, solved) == 0, "a hidden solution doesn't match a solved search")
     check(count(store, ForumQuery { q: String("spawn") }) == 0 and post(store, other, topic, edit) == ForumResult.Missing, "hidden text doesn't match search and can't be edited")
+    for filter in ["reported", "hidden"] {
+        let list = read(store, 0, ForumQuery { filter: String(filter) }, some(admin()))
+        check(at(list, "/threads/0/moderation_post") == Json.Int(reply), "link straight to the {filter} reply")
+    }
     let queue = read(store, topic, ForumQuery {}, some(admin()))
     check(at(queue, "/replies/0/reported") == Json.Bool(true) and at(queue, "/replies/0/hidden") == Json.Bool(true), "admin sees both flags")
     let restore = hide.replace("true", "false")
@@ -201,9 +205,9 @@ fn limits(dir: String) {
     restored.close()!
 }
 
-fn reported(result: ForumResult, count: i64) {
+fn reported(result: ForumResult, expected: i64) {
     let ForumResult.Reported(event) = result else panic("report not accepted: {result}")
-    check(at(event, "/count") == Json.Int(count), "updated report count")
+    check(at(event, "/count") == Json.Int(expected), "updated report count")
 }
 
 fn moderation(dir: String) {
@@ -219,11 +223,15 @@ fn moderation(dir: String) {
     let hide = #"{"action":"hide_all","post":#{topic}}"#
     let delete = #"{"action":"delete","post":#{topic}}"#
     let unblock = String(#"{"action":"unblock","provider":"github","account_id":"345"}"#)
-    for doc in [lock.copy(), block.copy(), hide.copy(), delete.copy(), #"{"action":"erase_account","post":#{topic}}"#] {
+    for doc in [String(lock), block.copy(), hide.copy(), delete.copy(), #"{"action":"erase_account","post":#{topic}}"#] {
         check(post(store, other, topic, doc) == ForumResult.Forbidden, "ordinary account can't moderate")
     }
     check(post(store, other, 0, unblock) == ForumResult.Forbidden, "unblocking requires an admin")
-    check(store.forum(ForumRequest { actor: some(admin()), admin: true, admins: [author.copy()], thread: topic, body: some(json.parse(block.copy())!) })! == ForumResult.Forbidden, "an admin can't block another admin")
+    for doc in [block.copy(), hide.copy(), #"{"action":"erase_account","post":#{topic}}"#] {
+        check(store.forum(ForumRequest { actor: some(admin()), admin: true, admins: [author.copy()], thread: topic, body: some(json.parse(doc.copy())!) })! == ForumResult.Forbidden, "protect admin accounts from bulk actions")
+    }
+    let protected = data(store.forum(ForumRequest { actor: some(admin()), admin: true, admins: [author.copy()], thread: topic })!)
+    check(at(protected, "/thread/protected") == Json.Bool(true), "admin receives protected status")
     let reason = #"{"action":"report","post":#{topic},"reason":"Not helpful"}"#
     check(post(store, other, topic, reason.replace("Not helpful", "  ")) == ForumResult.Invalid, "empty report")
     check(post(store, other, topic, reason.replace("Not helpful", "字".repeat(301))) == ForumResult.Invalid, "report too long")
@@ -281,6 +289,10 @@ fn erasure(dir: String) {
     let intact = read(store, guide, ForumQuery {}, some(reader.copy()))
     check(at(intact, "/thread/votes") == Json.Int(1) and at(intact, "/thread/following") == Json.Bool(true) and at(intact, "/thread/replies") == Json.Int(0), "erase only the selected account's votes, follows and replies")
     check(count(store, ForumQuery { q: String("redacted") }) == 0, "erased posts disappear from search")
+    check(post(store, author, 0, String(COMMENT)) == ForumResult.Forbidden, "erasing a blocked account does not lift the block")
+    let blocks = read(store, 0, ForumQuery { filter: String("blocked") }, some(admin()))
+    check(at(blocks, "/blocked_accounts/0/account_id") == Json.Str(author.account.copy()), "admin can find the block after erasure")
+    _ = data(post(store, admin(), 0, #"{"action":"unblock","provider":"github","account_id":"92436812349876"}"#))
     store.close()!
     let bytes = file_bytes(catalog_path(dir.copy()))!
     for text in ["redacted-", "92436812349876"] {
@@ -292,6 +304,36 @@ fn erasure(dir: String) {
     _ = data(post(again, reader, topic, #"{"action":"delete","post":#{kept}}"#))
     check(again.forum(ForumRequest { thread: topic })! == ForumResult.Missing, "drop a tombstone when the last reply goes away")
     again.close()!
+}
+
+// An account can have votes, saves and reports without ever writing a post.
+fn erase_by_id(dir: String) {
+    let store = DirectoryStore.open(dir.copy())!
+    let topic = id(post(store, account("97"), 0, String(COMMENT)))
+    let target = account("98")
+    let unrelated = account("99")
+    let erase = String(#"{"action":"erase_account","provider":"github","account_id":"98"}"#)
+    for who in [target.copy(), unrelated.copy()] {
+        _ = data(post(store, who, topic, #"{"action":"follow","enabled":true}"#))
+        _ = data(post(store, who, topic, #"{"action":"vote","enabled":true}"#))
+    }
+    reported(post(store, target, topic, #"{"action":"report","post":#{topic},"reason":"First"}"#), 1)
+    reported(post(store, unrelated, topic, #"{"action":"report","post":#{topic},"reason":"Second"}"#), 2)
+    check(post(store, target, 0, erase) == ForumResult.Forbidden, "erasing by ID requires an admin")
+    check(post(store, admin(), 0, erase.replace("98", "1")) == ForumResult.Forbidden, "an admin can't erase their own account")
+    check(store.forum(ForumRequest { actor: some(admin()), admin: true, admins: [target.copy()], body: some(json.parse(erase.copy())!) })! == ForumResult.Forbidden, "can't bypass protected status by supplying the ID")
+    for bad in ["", "0", "098", "98'", "98 "] {
+        check(post(store, admin(), 0, erase.replace("98", bad)) == ForumResult.Invalid, "reject an invalid ID")
+    }
+    check(at(data(post(store, admin(), 0, erase)), "/changed") == Json.Bool(true), "erase a reader without posts")
+    check(at(data(post(store, admin(), 0, erase)), "/changed") == Json.Bool(false), "retry after erasure")
+    let view = read(store, topic, ForumQuery {}, some(target))
+    check(at(view, "/thread/voted") == Json.Bool(false) and at(view, "/thread/following") == Json.Bool(false), "remove the reader's votes and saves")
+    let kept = read(store, topic, ForumQuery {}, some(unrelated))
+    check(at(kept, "/thread/voted") == Json.Bool(true) and at(kept, "/thread/following") == Json.Bool(true) and at(kept, "/thread/votes") == Json.Int(1), "retain unrelated votes and saves")
+    let review = read(store, topic, ForumQuery {}, some(admin()))
+    check(at(review, "/thread/report_count") == Json.Int(1) and at(review, "/thread/reports/0/reason") == Json.Str(String("Second")), "retain the other reader's report")
+    store.close()!
 }
 
 fn migration() {
@@ -306,8 +348,40 @@ fn migration() {
         "#)!
     prepare_forum(db)!
     prepare_forum(db)!
-    check(db.query("SELECT deleted,locked,reason,forum_reports.body FROM forum_posts JOIN forum_threads USING(id) JOIN forum_reports ON post=id")! == [[Value.Int(0),Value.Int(0),Value.Text(String()),Value.Text(String())]], "older reports survive without manufacturing evidence")
+    check(db.query("SELECT deleted,locked,reason,forum_reports.body FROM forum_posts JOIN forum_threads USING(id) JOIN forum_reports ON post=id")! == [[Value.Int(0), Value.Int(0), Value.Text(String()), Value.Text(String())]], "older reports survive without manufacturing evidence")
     db.close()!
+}
+
+// Exercise both sides of the FTS probe. An old thread whose new reply matches too must come
+// first, exactly once. Hidden rows must never fill a page or contribute to a public result.
+fn search_pages(dir: String) {
+    DirectoryStore.open(dir.copy())!.close()!
+    let db = Database.open(catalog_path(dir.copy()))!
+    db.execute_script(#"
+        BEGIN;
+        WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<520)
+        INSERT INTO forum_posts(id,provider,account,nonce,digest,body,created,hidden)
+            SELECT n,'github','7','fixture-'||n,'','shared phrase',n,n=520 FROM numbers;
+        INSERT INTO forum_threads(id,area,plugin,version,kind,title,activity)
+            SELECT id,'general','','','comment','',id FROM forum_posts;
+        INSERT INTO forum_posts(id,thread,provider,account,nonce,digest,body,created,hidden)
+            VALUES(521,1,'github','8','fixture-521','','shared unusual',521,0),
+                  (522,2,'github','8','fixture-522','','shared withheld',522,1);
+        UPDATE forum_threads SET activity=521 WHERE id=1;
+        INSERT INTO forum_search(rowid,words) SELECT id,body FROM forum_posts;
+        COMMIT;
+        "#)!
+    db.close()!
+    let store = DirectoryStore.open(dir.copy())!
+    let page = read(store, 0, ForumQuery { q: String("shared"), limit: 2 }, none)
+    check(at(page, "/threads/0/id") == Json.Int(1) and at(page, "/threads/1/id") == Json.Int(519), "broad search follows visible activity")
+    let next = at(page, "/next").as_str() ?? panic("no search cursor")
+    let more = read(store, 0, ForumQuery { q: String("shared"), limit: 2, after: next }, none)
+    check(at(more, "/threads/0/id") == Json.Int(518), "broad search keyset")
+    check(count(store, ForumQuery { q: String("shared"), plugin: String("other") }) == 0, "broad terms respect plugin filters")
+    check(count(store, ForumQuery { q: String("unusual") }) == 1 and count(store, ForumQuery { q: String("withheld") }) == 0, "rare and hidden matches")
+    check(count(store, ForumQuery { q: String("nothing") }) == 0, "no matches")
+    store.close()!
 }
 
 pub fn main() {
@@ -317,7 +391,9 @@ pub fn main() {
     limits("{dir}/limits")
     moderation("{dir}/moderation")
     erasure("{dir}/erasure")
+    erase_by_id("{dir}/by-id")
     migration()
+    search_pages("{dir}/search")
     remove_dir_all(dir)!
     println("ok")
 }

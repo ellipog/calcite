@@ -26,7 +26,9 @@ const AccountContext = createContext<Session | null | undefined>(undefined);
 /** The header and discussions see the same signed-in account, including while it loads. */
 export const useStoreAccount = () => useContext(AccountContext);
 
-export function StoreProvider({ children, asOf = '1970-01-01', names = {}, forum = FORUM_EN, forumMode = 'off', ...value }: Pick<StoreData, 'd' | 'categories'> & Partial<StoreData> & { forumMode?: ForumMode; children?: ReactNode }) {
+type StoreProviderProps = Pick<StoreData, 'd' | 'categories'> & Partial<StoreData> & { forumMode?: ForumMode; children?: ReactNode };
+
+export function StoreProvider({ children, asOf = '1970-01-01', names = {}, forum = FORUM_EN, forumMode = 'off', ...value }: StoreProviderProps) {
 	const [account, setAccount] = useState<Session | null | undefined>(undefined);
 	useEffect(() => {
 		let live = true;

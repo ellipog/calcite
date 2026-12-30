@@ -57,6 +57,7 @@ export function Stamp({ time }: { time: number }) {
 
 export function Author({ post }: { post: Post }) {
 	const { forum: d, href } = useStore();
+	if (post.deleted) return <div className="forum-author">{d.deleted} <Stamp time={post.created_at} /> {post.hidden && <b className="danger">{d.hidden}</b>}</div>;
 	const label = post.author.login || d.anonymous;
 	return (
 		<div className="forum-author">
@@ -77,11 +78,13 @@ export function Topic({ thread, name }: { thread: Thread; name?: string }) {
 	return (
 		<div className="forum-topic">
 			{thread.solution && <b className="forum-badge">{d.solvedBadge}</b>}{' '}
+			{thread.locked && <span>{d.locked}</span>}{' '}
+			{thread.archived && <span>{d.archived}</span>}{' '}
 			<span>{d[thread.kind]}</span>{' '}
-			{plugin
+			{thread.archived ? <span>{name || plugin}</span> : plugin
 				? <Link href={href(projectPath(plugin))}>{name || plugin}</Link>
 				: <Link href={href(FORUM_BASE + queryFor({ area }))}>{d[area || 'general']}</Link>}{' '}
-			{version && <Link href={href(FORUM_BASE + queryFor({ plugin, version }))}>v{version}</Link>}
+			{version && (thread.archived ? <span>v{version}</span> : <Link href={href(FORUM_BASE + queryFor({ plugin, version }))}>v{version}</Link>)}
 		</div>
 	);
 }

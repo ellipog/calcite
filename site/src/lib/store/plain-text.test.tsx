@@ -91,7 +91,7 @@ test('turning the forum off hides the tab, project link and section, while read-
 	for (const mode of ['off', 'read_only'] as const) {
 		const html = render('en', <><StoreBar /><ProjectPage project={project} publisher={null} description={null} /></>, undefined, mode);
 		assert.ok(html.includes('href="/plugins"') && html.includes('href="/plugins/creators"'));
-		for (const marker of ['href="/forums"', 'href="#discussions"', 'id="discussions"', `href="/forums?plugin=${project.id}"`]) {
+		for (const marker of ['href="/forums"', 'href="#discussions"', 'id="discussions"', `href="/forums?plugin=${project.id}"`, getForumDict('en').readOnly]) {
 			assert.equal(html.includes(marker), mode === 'read_only', `${mode}: ${marker}`);
 		}
 	}

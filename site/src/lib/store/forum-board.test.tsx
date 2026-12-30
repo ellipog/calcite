@@ -6,6 +6,7 @@ import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { StoreProvider } from '@/components/store/context';
 import { Forum, PluginDiscussions, ThreadRow } from '@/components/store/forum';
+import { Evidence, Moderation, ReportForm } from '@/components/store/forum-moderation';
 import { Editor } from '@/components/store/forum-editor';
 import { FORUM_EN as d } from '@/lib/i18n/forum-en';
 import { STORE_EN } from '@/lib/i18n/store-en';
@@ -87,4 +88,38 @@ test('the editor flags whitespace padding and disables saving', () => {
 		assert.match(html, /<button class="action" disabled/);
 	}
 	assert.ok(!edit('a\n\n\nb').includes(d.tooManyLines));
+});
+
+test('moderation filters link to the specific reply, including after the first page', () => {
+	const html = render(<ThreadRow thread={{ ...thread, moderation_post: 112, archived: true, locked: true }} />);
+	assert.match(html, /href="\/forums\/9\?post=112#post-112"/);
+	assert.ok(html.includes(d.archived) && html.includes(d.locked));
+});
+
+test('a report requires a reason and shows the exact report count and escaped original text', () => {
+	const props = { post: thread, change: () => {}, pending: false };
+	const form = render(<ReportForm {...props} cancel={() => {}} />);
+	assert.ok(form.includes(d.reportReason));
+	assert.match(form, /<button class="action" disabled/);
+	assert.equal(render(<Evidence post={thread} />), '');
+	const reports = [{ at: 10, reason: 'Unwanted <img>', title: 'Earlier title', body: '<script>earlier text</script>' }];
+	const html = render(<Evidence post={{ ...thread, report_count: 21, reports }} />);
+	assert.match(html, /Reports · 21/);
+	assert.match(html, /Earlier title/);
+	assert.match(html, /Unwanted &lt;img&gt;/);
+	assert.match(html, /&lt;script&gt;earlier text&lt;\/script&gt;/);
+	assert.doesNotMatch(html, /<script>|<img>|First post/);
+});
+
+test('deleted openers keep thread controls, protected authors have no account actions', () => {
+	const menu = (fields: Partial<Thread>) => render(<Moderation post={{ ...thread, ...fields }} thread={thread} mine={false} pending={false} change={() => {}} />);
+	const active = menu({});
+	for (const label of [d.hide, d.block, d.lock, d.hideAll, d.eraseAccount, d.deletePost]) assert.ok(active.includes(label));
+	assert.doesNotMatch(active, /<dialog/);
+	for (const html of [menu({ deleted: true }), menu({ protected: true })]) {
+		assert.ok(html.includes(d.lock));
+		assert.ok(!html.includes(d.block) && !html.includes(d.eraseAccount));
+	}
+	assert.ok(!menu({ deleted: true }).includes(d.deletePost));
+	assert.ok(menu({ blocked: true }).includes(d.unblock));
 });

@@ -1,14 +1,16 @@
 'use client';
 
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { api, ApiError } from '@/lib/store/admin';
 import { FORUM_BASE } from '@/lib/store/config';
 import { sameAccount } from '@/lib/store/creators';
-import { forumError, postPath, threadPath, type Conversation, type Post, type Thread } from '@/lib/store/forum';
+import { forumError, postParts, postPath, threadPath, type Conversation, type Post, type Thread } from '@/lib/store/forum';
 import { useStore, useStoreAccount } from './context';
 import { Author, ReadStatus, SignIn, Topic, useForumRead } from './forum-common';
 import { Editor } from './forum-editor';
+import { DeletePost, Evidence, Moderation, ReportForm, type Change } from './forum-moderation';
 import { Icon } from './icons';
 
 function Copy({ path, code }: { path?: string; code?: string }) {
@@ -35,11 +37,7 @@ function Copy({ path, code }: { path?: string; code?: string }) {
 
 /** Only paired, fenced code blocks have special meaning. Everything else stays plain text. */
 export function PostText({ body }: { body: string }) {
-	const parts = body.split('```');
-	if (parts.length % 2 === 0) {
-		const tail = parts.pop();
-		parts[parts.length - 1] += '```' + tail;
-	}
+	const parts = postParts(body);
 	return (
 		<div className="forum-text">
 			{parts.map((text, i) => i % 2 === 0
@@ -49,32 +47,48 @@ export function PostText({ body }: { body: string }) {
 	);
 }
 
-type Change =
-	| { action: 'vote' | 'follow'; enabled: boolean }
-	| { action: 'moderate' | 'solve'; post: number; enabled: boolean }
-	| { action: 'report' | 'dismiss'; post: number };
-
-function Message({ thread, post, refresh }: { thread: Thread; post: Post; refresh: () => void }) {
-	const { forum: d, href } = useStore();
+function Message({ thread, post, writable, refresh }: { thread: Thread; post: Post; writable: boolean; refresh: () => void }) {
+	const { forum: d, href, intl } = useStore();
+	const router = useRouter();
 	const account = useStoreAccount();
+	const [reporting, setReporting] = useState(false);
 	const [editing, setEditing] = useState(false);
 	const [sent, setSent] = useState(false);
 	const [pending, setPending] = useState(false);
 	const [error, setError] = useState<unknown>();
 	const root = thread.id === post.id;
 	const solution = thread.solution === post.id;
-	const mine = account && sameAccount(account.account, post.author);
-	const visible = !thread.hidden && !post.hidden;
+	const mine = !!account && sameAccount(account.account, post.author);
+	const visible = !thread.hidden && !thread.archived && !post.hidden && !post.deleted;
+	const canPost = writable && visible && !thread.locked;
+	const admin = writable && account?.admin;
 	const maySolve = account && !root && thread.kind === 'question' && sameAccount(account.account, thread.author);
 	const change = async (body: Change) => {
-		if (pending || !account) return;
+		if (pending || !account || !writable) return;
 		setPending(true);
 		setError(undefined);
 		try {
 			const result = await api<{ changed: boolean }>('POST', '/forum/' + thread.id, account.form_token, body);
 			if (typeof result?.changed !== 'boolean') throw new Error();
-			if (body.action === 'report') setSent(true);
-			else refresh();
+			if (body.action === 'report') {
+				setReporting(false);
+				setSent(true);
+				if (!admin) return;
+			}
+			if (body.action === 'delete' || body.action === 'erase_account') {
+				setEditing(false);
+				if (mine) {
+					try { sessionStorage.removeItem(['calcite.forum', account.account.account_id, 'edit', post.id].join('.')); }
+					catch { /* Storage can be disabled. */ }
+				}
+				// Erasing several posts can also remove the final reply to a deleted opener.
+				if (body.action === 'erase_account' || (root && !thread.replies) || (thread.deleted && thread.replies === 1)) {
+					router.replace(href(FORUM_BASE));
+					return;
+				}
+				if (root) router.refresh();
+			}
+			refresh();
 		} catch (e) { setError(e); }
 		finally { setPending(false); }
 	};
@@ -82,11 +96,12 @@ function Message({ thread, post, refresh }: { thread: Thread; post: Post; refres
 		<article className="forum-message" id={'post-' + post.id} data-solution={solution || undefined} data-hidden={post.hidden || undefined}>
 			{solution && <strong className="forum-badge">{d.solution}</strong>}{' '}
 			<Author post={post} />{' '}
-			<PostText body={post.body} />
-			{editing && account && visible && <Editor account={account} target={{ mode: 'edit', thread: thread.id, post }}
-				cancel={() => setEditing(false)} done={() => { setEditing(false); refresh(); }} />}
+			{post.deleted ? <p className="forum-text">{d.deletedBody}</p> : <PostText body={post.body} />}
+			{account?.admin && <Evidence post={post} />}
+			{editing && account && canPost && <Editor account={account} target={{ mode: 'edit', thread: thread.id, post }}
+				cancel={() => setEditing(false)} done={() => { setEditing(false); refresh(); if (root) router.refresh(); }} />}
 			<fieldset className="forum-actions" disabled={pending} aria-busy={pending}>
-				{root && visible && (account ? (
+				{root && visible && (writable && account ? (
 					<>
 						<button aria-pressed={thread.voted} onClick={() => change({ action: 'vote', enabled: !thread.voted })}>
 							<Icon name="up" /> {thread.votes} · {thread.voted ? d.unvote : d.vote}
@@ -96,32 +111,32 @@ function Message({ thread, post, refresh }: { thread: Thread; post: Post; refres
 						</button>
 					</>
 				) : <span><Icon name="up" /> {thread.votes}</span>)}
-				{visible && account && <a href="#reply">{d.reply}</a>}
-				{visible && maySolve && <button onClick={() => change({ action: 'solve', post: post.id, enabled: !solution })}>{solution ? d.removeSolution : d.markSolution}</button>}
-				{visible && mine && !editing && <button onClick={() => setEditing(true)}>{d.edit}</button>}
+				{canPost && account && <a href="#reply">{d.reply}</a>}
+				{writable && visible && maySolve && <button onClick={() => change({ action: 'solve', post: post.id, enabled: !solution })}>{solution ? d.removeSolution : d.markSolution}</button>}
+				{canPost && mine && !editing && <button onClick={() => setEditing(true)}>{d.edit}</button>}
 				<Copy path={postPath(thread.id, post.id)} />
-				{visible && account && !mine && <button disabled={sent} onClick={() => change({ action: 'report', post: post.id })}>{sent ? d.reportSent : d.report}</button>}
-				{account?.admin && (
-					<>
-						{post.reported && <button onClick={() => change({ action: 'dismiss', post: post.id })}>{d.dismiss}</button>}
-						<button className="danger" onClick={() => change({ action: 'moderate', post: post.id, enabled: !post.hidden })}>{post.hidden ? d.restore : d.hide}</button>
-					</>
-				)}
+				{writable && visible && account && !mine && <button disabled={sent} aria-expanded={reporting}
+					onClick={() => setReporting(!reporting)}>{sent ? d.reportSent : d.report}</button>}
+				{writable && mine && (visible || admin) && <DeletePost post={post} change={change} />}
 			</fieldset>
+			{reporting && writable && visible && <ReportForm post={post} pending={pending} cancel={() => setReporting(false)} change={change} />}
+			{admin && <Moderation thread={thread} post={post} mine={mine} pending={pending} change={change} />}
 			{root && thread.solution && <Link className="link" href={href(postPath(thread.id, thread.solution))}>{d.solution} ↓</Link>}
-			{error != null && <p role="alert">{forumError(d, error)} {error instanceof ApiError && error.status === 401 && <SignIn path={threadPath(thread.id)} />}</p>}
+			{error != null && <p role="alert">{forumError(d, error, false, intl)} {error instanceof ApiError && error.status === 401 && <SignIn path={threadPath(thread.id)} />}</p>}
 		</article>
 	);
 }
 
 export function ThreadPage({ id, focus }: { id: number; focus: number }) {
-	const { forum: d, href } = useStore();
+	const { forum: d, href, forumMode } = useStore();
 	const account = useStoreAccount();
 	const [pages, setPages] = useState<string[]>([focus ? String(focus - 1) : '']);
 	const [posted, setPosted] = useState(0);
 	const cursor = pages.at(-1);
 	const read = useForumRead<Conversation>('/forum/' + id + '?limit=30' + (cursor ? '&after=' + cursor : ''));
 	const page = read.data;
+	const notice = forumMode === 'read_only' ? d.readOnly : page?.viewer_blocked ? d.blockedNotice : '';
+	const writable = forumMode === 'on' && !notice;
 	const jump = posted || (pages.length === 1 ? focus : 0);
 	useEffect(() => {
 		if (!page || read.busy) return;
@@ -134,19 +149,20 @@ export function ThreadPage({ id, focus }: { id: number; focus: number }) {
 			{page && (
 				<>
 					<Topic thread={page.thread} />{' '}
-					<h1>{page.thread.title || d.comment}</h1>{' '}
-					<Message thread={page.thread} post={page.thread} refresh={read.reload} />
+					<h1>{page.thread.deleted ? d.deleted : page.thread.title || d.comment}</h1>
+					{notice && <p className="forum-join" role="status">{notice}</p>}{' '}
+					<Message thread={page.thread} post={page.thread} writable={writable} refresh={read.reload} />
 					<div id="replies" className="forum-heading">
 						<h2>{d.replies} · {page.thread.replies}</h2>
 						{cursor && <Link className="link" href={href(threadPath(id))} onClick={() => { setPages(['']); setPosted(0); }}>{d.first}</Link>}
 					</div>
 					{jump > 0 && !read.busy && !page.replies.some((post) => post.id === jump) && <p role="status">{d.missing}</p>}
-					{page.replies.map((post) => <Message key={post.id} thread={page.thread} post={post} refresh={read.reload} />)}
+					{page.replies.map((post) => <Message key={post.id} thread={page.thread} post={post} writable={writable} refresh={read.reload} />)}
 					<div className="forum-controls">
 						{pages.length > 1 && <button className="btn" onClick={() => setPages(pages.slice(0, -1))}>{d.previous}</button>}
 						{page.next && <button className="btn" onClick={() => { setPages([...pages, page.next!]); setPosted(0); }}>{d.next}</button>}
 					</div>
-					{!page.thread.hidden && <div id="reply" tabIndex={-1}>
+					{writable && !page.thread.hidden && !page.thread.archived && !page.thread.locked && <div id="reply" tabIndex={-1}>
 						{account ? <Editor account={account} target={{ mode: 'reply', thread: id }} done={(reply) => {
 							setPosted(reply);
 							if (page.next || page.replies.length >= 30) setPages([String(reply - 1)]);

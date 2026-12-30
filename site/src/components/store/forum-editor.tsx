@@ -93,7 +93,7 @@ function initial(target: Target, key: string): Draft {
 export function Editor({ account, target, done, cancel }: {
 	account: Session; target: Target; done: (id: number) => void; cancel?: () => void;
 }) {
-	const { forum: d, forumMode } = useStore();
+	const { forum: d, forumMode, intl } = useStore();
 	const { mode } = target;
 	const thread = 'thread' in target ? target.thread : 0;
 	const context = target.mode === 'edit' ? target.post.id : target.mode === 'comment' ? target.plugin : thread;
@@ -182,7 +182,7 @@ export function Editor({ account, target, done, cancel }: {
 				</div>
 				{needsTitle && [...title.trim()].length > 110 && <p role="alert">{d.titleLimit}</p>}
 				{bodyError && <p role="alert">{bodyError}</p>}
-				{error != null && <p role="alert">{forumError(d, error)} {error instanceof ApiError && error.status === 401 && <SignIn path={path} />}</p>}
+				{error != null && <p role="alert">{forumError(d, error, false, intl)} {error instanceof ApiError && error.status === 401 && <SignIn path={path} />}</p>}
 			</fieldset>
 		</form>
 	);

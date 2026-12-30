@@ -214,6 +214,10 @@ fn blocked(db: LiveDb, who: Owner) -> bool ! SqliteError {
     return not who.provider.is_empty() and try db.query_one("SELECT 1 FROM forum_blocks WHERE provider=? AND account=?", identity(who)) != none
 }
 
+fn protected_account(request: ForumRequest, author: Owner) -> bool {
+    return request.actor == some(author.copy()) or request.admins.contains(author.copy())
+}
+
 fn account_json(author: Owner, logins: Logins?) -> Json ! SqliteError {
     var login = author.account.copy()
     if not author.account.is_empty() {
@@ -249,7 +253,7 @@ fn evidence(db: LiveDb, post: Value, out: mut LinkedMap<String, Json>) ! SqliteE
     out.insert(String("reports"), Json.Array(reports))
 }
 
-fn post_json(db: LiveDb, row: List<Value>, logins: Logins?, admin: bool, thread: bool) -> Json ! SqliteError {
+fn post_json(db: LiveDb, row: List<Value>, logins: Logins?, request: ForumRequest, thread: bool) -> Json ! SqliteError {
     let author = Owner { provider: row[1].as_text() ?? String(), account: row[2].as_text() ?? String() }
     var out = LinkedMap<String, Json>()
     out.insert(String("id"), number(row[0]))
@@ -259,9 +263,10 @@ fn post_json(db: LiveDb, row: List<Value>, logins: Logins?, admin: bool, thread:
     out.insert(String("edited_at"), number(row[5]))
     out.insert(String("developer"), Json.Bool(row[7].as_int() == some(1)))
     out.insert(String("deleted"), Json.Bool(row[8].as_int() == some(1)))
-    if admin {
+    if request.admin {
         out.insert(String("hidden"), Json.Bool(row[6].as_int() == some(1)))
         out.insert(String("blocked"), Json.Bool(try blocked(db, author)))
+        out.insert(String("protected"), Json.Bool(protected_account(request, author)))
         try evidence(db, row[0], mut out)
     }
     if thread {
@@ -277,7 +282,10 @@ fn post_json(db: LiveDb, row: List<Value>, logins: Logins?, admin: bool, thread:
         out.insert(String("voted"), Json.Bool(row[19].as_int() == some(1)))
         out.insert(String("following"), Json.Bool(row[20].as_int() == some(1)))
         out.insert(String("locked"), Json.Bool(row[21].as_int() == some(1)))
-        if admin { out.insert(String("archived"), Json.Bool(row[22].as_int() == some(1))) }
+        if request.admin {
+            out.insert(String("archived"), Json.Bool(row[22].as_int() == some(1)))
+            if not row[23].is_null() { out.insert(String("moderation_post"), number(row[23])) }
+        }
     }
     return Json.Object(out)
 }
@@ -307,6 +315,9 @@ fn read_page(db: LiveDb, logins: Logins?, request: ForumRequest) -> ForumResult 
     if q.limit < 1 or q.limit > 50 or not valid_target(q.plugin, q.version, q.area) or (not q.kind.is_empty() and not valid_kind(q.kind)) {
         return ForumResult.Invalid
     }
+    if not q.q.is_empty() and (q.q.len() > 800 or text_problem(q.q.copy()) != none or characters(q.q) > 200 or characters(q.q.trim().copy()) < 3) {
+        return ForumResult.Invalid
+    }
     var after = if list { SAFE_INTEGER + 1 } else { 0 }
     if not q.after.is_empty() {
         let n = i64.parse(q.after.copy()) else return ForumResult.Invalid
@@ -321,11 +332,37 @@ fn read_page(db: LiveDb, logins: Logins?, request: ForumRequest) -> ForumResult 
         if not request.admin { return ForumResult.Forbidden }
         return try block_list(db, logins, after, q.limit, mut out)
     }
+    if (q.filter == "mine" or q.filter == "following") and request.actor == none { return ForumResult.Forbidden }
+    if (q.filter == "reported" or q.filter == "hidden") and not request.admin { return ForumResult.Forbidden }
+    // For rare terms go directly to the matching post IDs. With many matches SQLite would
+    // fetch and sort every matching thread. Walk the activity index instead, stopping once
+    // the page is full. The bounded probe and the page share the same read transaction.
+    var index = ""
+    var hits = ""
+    var key = String()
+    if list and not q.q.is_empty() {
+        let term = q.q.trim().to_lower_root()
+        key = "\"{term.replace("\"", "\"\"")}\""
+        let probe = try db.bounded_query("SELECT count(*),json_group_array(rowid) FROM (SELECT rowid FROM forum_search WHERE forum_search MATCH ? LIMIT 512)", [Value.Text(key.copy())], READ_MS) else return ForumResult.Busy
+        if probe[0][0].as_int() == some(512) {
+            index = if q.plugin.is_empty() { "INDEXED BY forum_activity" } else { "INDEXED BY forum_plugin" }
+            hits = "forum_search JOIN forum_posts f ON f.id=forum_search.rowid WHERE forum_search MATCH ? AND"
+        } else {
+            key = probe[0][1].as_text() ?? String("[]")
+            hits = "json_each(?) h JOIN forum_posts f ON f.id=h.value WHERE"
+        }
+    }
     // A hidden answer doesn't solve the question while hidden. Restoring it brings the mark
     // back only if the author hasn't chosen another answer in the meantime.
     let visibility = if request.admin { "1" } else { LISTED }
     let archive = if request.admin { "NOT {LISTED}" } else { String("0") }
-    let select = "SELECT {POST},{THREAD},{archive} FROM forum_threads t JOIN forum_posts p ON p.id=t.id LEFT JOIN owners o ON o.id=t.plugin LEFT JOIN forum_posts accepted ON accepted.id=t.solution AND accepted.hidden=0 AND accepted.deleted=0 WHERE (p.hidden=0 OR ?3) AND {visibility} AND (p.deleted=0 OR EXISTS(SELECT 1 FROM forum_posts WHERE thread=t.id AND deleted=0 AND (hidden=0 OR ?3)))"
+    // Take admins directly to the first matching reply even when it is on a later page.
+    let focus = match q.filter {
+        "reported" => "CASE WHEN EXISTS(SELECT 1 FROM forum_reports WHERE post=t.id) THEN t.id ELSE (SELECT min(f.id) FROM forum_posts f WHERE f.thread=t.id AND EXISTS(SELECT 1 FROM forum_reports WHERE post=f.id)) END",
+        "hidden" => "CASE WHEN p.hidden=1 THEN t.id ELSE (SELECT min(id) FROM forum_posts WHERE thread=t.id AND hidden=1) END",
+        _ => "NULL",
+    }
+    let select = "SELECT {POST},{THREAD},{archive},{focus} FROM forum_threads t {index} JOIN forum_posts p ON p.id=t.id LEFT JOIN owners o ON o.id=t.plugin LEFT JOIN forum_posts accepted ON accepted.id=t.solution AND accepted.hidden=0 AND accepted.deleted=0 WHERE (p.hidden=0 OR ?3) AND {visibility} AND (p.deleted=0 OR EXISTS(SELECT 1 FROM forum_posts WHERE thread=t.id AND deleted=0 AND (hidden=0 OR ?3)))"
     var sql = String()
     if not list {
         if not q.plugin.is_empty() or not q.kind.is_empty() or not q.area.is_empty() or not q.filter.is_empty() or not q.q.is_empty() {
@@ -334,7 +371,7 @@ fn read_page(db: LiveDb, logins: Logins?, request: ForumRequest) -> ForumResult 
         args.push(Value.Int(request.thread))
         let rows = try db.bounded_query("{select} AND t.id=?4", args.copy(), READ_MS) else return ForumResult.Busy
         if rows.is_empty() { return ForumResult.Missing }
-        out.insert(String("thread"), try post_json(db, rows[0], logins, request.admin, true))
+        out.insert(String("thread"), try post_json(db, rows[0], logins, request, true))
         sql = "SELECT {POST} FROM forum_posts p JOIN forum_threads t ON t.id=p.thread LEFT JOIN owners o ON o.id=t.plugin WHERE p.thread=?4 AND p.id>?5 AND p.deleted=0 AND (p.hidden=0 OR ?3) ORDER BY p.id"
         args.push(Value.Int(after))
     } else {
@@ -347,8 +384,6 @@ fn read_page(db: LiveDb, logins: Logins?, request: ForumRequest) -> ForumResult 
                 args.push(Value.Text(value.copy()))
             }
         }
-        if (q.filter == "mine" or q.filter == "following") and request.actor == none { return ForumResult.Forbidden }
-        if (q.filter == "reported" or q.filter == "hidden") and not request.admin { return ForumResult.Forbidden }
         let clause = match q.filter {
             "" => "",
             "solved" => " AND accepted.id IS NOT NULL",
@@ -361,11 +396,8 @@ fn read_page(db: LiveDb, logins: Logins?, request: ForumRequest) -> ForumResult 
         }
         sql = "{sql}{clause}"
         if not q.q.is_empty() {
-            if q.q.len() > 800 or text_problem(q.q.copy()) != none or characters(q.q) > 200 or characters(q.q.trim().copy()) < 3 { return ForumResult.Invalid }
-            let term = q.q.trim().to_lower_root()
-            let literal = "\"{term.replace("\"", "\"\"")}\""
-            sql = "{sql} AND t.id IN (SELECT COALESCE(f.thread,f.id) FROM forum_search JOIN forum_posts f ON f.id=forum_search.rowid WHERE forum_search MATCH ? AND f.deleted=0 AND (f.hidden=0 OR ?3))"
-            args.push(Value.Text(literal))
+            sql = "{sql} AND t.id IN (SELECT COALESCE(f.thread,f.id) FROM {hits} f.deleted=0 AND (f.hidden=0 OR ?3))"
+            args.push(Value.Text(key))
         }
         sql = "{sql} ORDER BY t.activity DESC"
     }
@@ -380,7 +412,7 @@ fn read_page(db: LiveDb, logins: Logins?, request: ForumRequest) -> ForumResult 
             break
         }
         last = row[if list { 14 } else { 0 }].as_int() ?? 0
-        posts.push(try post_json(db, row, logins, request.admin, list))
+        posts.push(try post_json(db, row, logins, request, list))
     }
     out.insert(if list { String("threads") } else { String("replies") }, Json.Array(posts))
     out.insert(String("next"), next)
@@ -547,17 +579,20 @@ fn erase(db: LiveDb, author: Owner, post: i64, all: bool) -> ForumResult ! Sqlit
                 AND NOT EXISTS(SELECT 1 FROM forum_posts WHERE thread=?1 AND deleted=0)
             "#, [Value.Int(thread)])
     }
+    var changed = not rows.is_empty()
     if all {
-        _ = try db.execute("DELETE FROM forum_marks WHERE provider=? AND account=?", identity(author))
-        _ = try db.execute("DELETE FROM forum_reports WHERE provider=? AND account=?", identity(author))
-        _ = try db.execute("DELETE FROM forum_blocks WHERE provider=? AND account=?", identity(author))
-        try erase_limits(db, author)
+        let marks = try db.execute("DELETE FROM forum_marks WHERE provider=? AND account=?", identity(author))
+        let reports = try db.execute("DELETE FROM forum_reports WHERE provider=? AND account=?", identity(author))
+        // A moderation block is independent of content. Erasure must not silently unblock
+        // a spammer. Only an explicit unblock removes that record from the admin queue.
+        let limits = try erase_limits(db, author)
+        changed = changed or marks > 0 or reports > 0 or limits
     }
-    return answer("changed", Json.Bool(not rows.is_empty()))
+    return answer("changed", Json.Bool(changed))
 }
 
 fn block(db: LiveDb, request: ForumRequest, author: Owner, on: bool) -> ForumResult ! SqliteError {
-    if on and (request.actor == some(author.copy()) or request.admins.contains(author.copy())) { return ForumResult.Forbidden }
+    if on and protected_account(request, author) { return ForumResult.Forbidden }
     let sql = if on { "INSERT INTO forum_blocks(provider,account) VALUES(?,?) ON CONFLICT DO NOTHING" } else { "DELETE FROM forum_blocks WHERE provider=? AND account=?" }
     let changed = try db.execute(String(sql), identity(author))
     return answer("changed", Json.Bool(changed > 0))
@@ -588,13 +623,17 @@ fn write(db: LiveDb, request: ForumRequest, who: Owner, doc: Json) -> ForumResul
     if try blocked(db, who) { return ForumResult.Forbidden }
     let action = field(doc, "action") else return ForumResult.Invalid
     if request.thread == 0 {
-        if action != "unblock" { return try create(db, request, who, doc) }
+        if action != "unblock" and action != "erase_account" { return try create(db, request, who, doc) }
         if not request.admin { return ForumResult.Forbidden }
         if not only(doc, ["action", "provider", "account_id"]) { return ForumResult.Invalid }
         let provider = field(doc, "provider") else return ForumResult.Invalid
         let account = field(doc, "account_id") else return ForumResult.Invalid
         let target = Owner { provider: provider, account: account }
         if target.problem() != none { return ForumResult.Invalid }
+        if action == "erase_account" {
+            if protected_account(request, target) { return ForumResult.Forbidden }
+            return try erase(db, target, 0, true)
+        }
         return try block(db, request, target, false)
     }
     let admin_only = action == "moderate" or action == "dismiss" or action == "block" or action == "hide_all" or action == "lock" or action == "erase_account"
@@ -628,6 +667,7 @@ fn write(db: LiveDb, request: ForumRequest, who: Owner, doc: Json) -> ForumResul
     if not moderating and row[2].as_int() != some(0) { return ForumResult.Missing }
     if row[4].as_int() != some(0) and (action != "moderate" or post != request.thread) { return ForumResult.Missing }
     let author = Owner { provider: row[0].as_text() ?? String(), account: row[1].as_text() ?? String() }
+    if (action == "hide_all" or action == "erase_account") and protected_account(request, author) { return ForumResult.Forbidden }
     let own_post = author == who
     var changed: usize = 0
     match action {

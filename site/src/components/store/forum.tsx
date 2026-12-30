@@ -5,16 +5,18 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, signInTo, type Session } from '@/lib/store/admin';
 import { FORUM_BASE, projectPath } from '@/lib/store/config';
-import { KINDS, appendPage, filtersFrom, forumError, previewText, queryFor, threadPath, threadTitle, type Filter, type Filters, type Kind, type Listing, type Plugin, type Thread } from '@/lib/store/forum';
+import { isAccount } from '@/lib/store/creators';
+import { KINDS, appendPage, filtersFrom, forumError, postPath, previewText, queryFor, threadPath, threadTitle, type Filter, type Filters, type Kind, type Listing, type Plugin, type Thread } from '@/lib/store/forum';
 import { useStore, useStoreAccount } from './context';
 import { Author, ReadStatus, SignIn, Stamp, Topic, useForumRead } from './forum-common';
 import { Destination, Editor, Versions } from './forum-editor';
 import { Icon } from './icons';
 import { Select } from './parts';
+import { Prompt } from './prompt';
 
 export function ThreadRow({ thread, name }: { thread: Thread; name?: string }) {
 	const { forum: d, href } = useStore();
-	const path = href(threadPath(thread.id));
+	const path = href(postPath(thread.id, thread.moderation_post || thread.id));
 	return (
 		<li className="forum-row">
 			<div>
@@ -73,6 +75,49 @@ function ThreadList({ query, compact, plugins, reset, onBlocked }: Viewer & {
 
 type BlockedAccount = NonNullable<Listing['blocked_accounts']>[number];
 
+// A reader may only have submitted votes or reports, with no surviving post to act on.
+function EraseAccount({ account }: { account: Session }) {
+	const { forum: d } = useStore();
+	const [id, setId] = useState('');
+	const [confirm, setConfirm] = useState('');
+	const [pending, setPending] = useState(false);
+	const [status, setStatus] = useState('');
+	const [error, setError] = useState<unknown>();
+	const valid = isAccount('github', id) && id !== account.account.account_id;
+	const erase = async () => {
+		if (pending || !confirm || confirm !== id || !valid) return;
+		setConfirm('');
+		setPending(true);
+		setError(undefined);
+		setStatus('');
+		try {
+			const result = await api<{ changed: boolean }>('POST', '/forum', account.form_token,
+				{ action: 'erase_account', provider: 'github', account_id: id });
+			if (typeof result?.changed !== 'boolean') throw new Error();
+			setStatus(result.changed ? d.erased : d.nothingToErase);
+			setId('');
+		} catch (e) { setError(e); }
+		finally { setPending(false); }
+	};
+	return <details className="forum-erase">
+		<summary>{d.eraseAccount}</summary>
+		<form className="forum-editor" onSubmit={(event) => { event.preventDefault(); if (valid) setConfirm(id); }}>
+			<fieldset disabled={pending}>
+				<label>{d.accountId}
+					<input inputMode="numeric" required maxLength={20} value={id} aria-invalid={!!id && !valid}
+						onChange={(event) => { setId(event.target.value.trim()); setError(undefined); setStatus(''); }} />
+				</label>
+				<button className="btn" disabled={!valid}>{pending ? d.loading : d.eraseAccount}</button>
+			</fieldset>
+			{error != null && <p role="alert">{forumError(d, error)}</p>}
+			{status && <p role="status">{status}</p>}
+		</form>
+		{confirm && <Prompt title={d.confirmErase} keep={d.cancel} act={d.confirm} onKeep={() => setConfirm('')} onAct={erase}>
+			<p>{d.accountId} <strong>#{confirm}</strong></p>
+		</Prompt>}
+	</details>;
+}
+
 /** An account can still be unblocked after all of its posts have been erased. */
 function BlockedAccounts({ account, onBlocked }: Viewer & { account: Session }) {
 	const { forum: d, forumMode } = useStore();
@@ -82,9 +127,9 @@ function BlockedAccounts({ account, onBlocked }: Viewer & { account: Session }) 
 	const params = new URLSearchParams({ filter: 'blocked', limit: '20' });
 	if (page.after) params.set('after', page.after);
 	const read = useListing(params, onBlocked);
-	const accounts = [...page.previous, ...read.data?.blocked_accounts ?? []];
+	const accounts = [...page.previous, ...(read.data?.blocked_accounts ?? [])];
 	const next = read.data?.next;
-	const writable = forumMode === 'on' && !read.data?.viewer_blocked;
+	const writable = forumMode === 'on' && read.data && !read.data.viewer_blocked;
 	const unblock = async ({ provider, account_id }: BlockedAccount) => {
 		if (!writable || pending || read.busy) return;
 		setPending(account_id);
@@ -102,15 +147,16 @@ function BlockedAccounts({ account, onBlocked }: Viewer & { account: Session }) 
 			<h2 className="forum-heading">{d.blocked}{read.data && !accounts.length && ' · 0'}</h2>
 			<ul>{accounts.map((a) => (
 				<li key={a.account_id} className="forum-row">
-					<strong>{a.login || d.anonymous} · GitHub #{a.account_id}</strong>{' '}
+					<strong>{a.login && a.login + ' · '}GitHub #{a.account_id}</strong>{' '}
 					{writable && <button className="btn" disabled={!!pending || read.busy} onClick={() => unblock(a)}>
 						{pending === a.account_id ? d.loading : d.unblock}
 					</button>}
 				</li>
 			))}</ul>
-			{error != null && <p role="alert">{forumError(d, error)} {error instanceof ApiError && <SignIn path={FORUM_BASE + '?filter=blocked'} />}</p>}
+			{error != null && <p role="alert">{forumError(d, error)} {error instanceof ApiError && error.status === 401 && <SignIn path={FORUM_BASE + '?filter=blocked'} />}</p>}
 			<ReadStatus {...read} />
 			{next && <button className="btn" disabled={!!pending || read.busy} onClick={() => setPage({ previous: accounts, after: next })}>{d.loadMore}</button>}
+			{writable && read.data && <EraseAccount account={account} />}
 		</div>
 	);
 }
@@ -129,11 +175,11 @@ function useFilters(plugins: Plugin[]) {
 	useEffect(() => {
 		const restore = () => {
 			cancel();
-			if (search.current) search.current.value = filtersFrom(new URLSearchParams(location.search), plugins).q;
+			if (search.current) search.current.value = filtersFrom(new URLSearchParams(location.search), []).q;
 		};
 		window.addEventListener('popstate', restore);
 		return () => { window.removeEventListener('popstate', restore); cancel(); };
-	}, [plugins]);
+	}, []);
 	// A router update for an earlier search can land after the next keystroke.
 	useEffect(() => {
 		if (pending.current?.url === location.href) return;
@@ -145,7 +191,7 @@ function useFilters(plugins: Plugin[]) {
 	}, [params, filters.q, plugins]);
 	const update = (changes: Partial<Filters>) => {
 		const latest = filtersFrom(new URLSearchParams(location.search), plugins);
-		if (pending.current && search.current) latest.q = search.current.value;
+		if (pending.current?.url === location.href && search.current) latest.q = search.current.value;
 		cancel();
 		const path = base + queryFor(changes.filter === 'blocked' ? changes : { ...latest, ...changes });
 		if (location.pathname + location.search !== path) window.history.replaceState(null, '', path);
@@ -157,6 +203,7 @@ function useFilters(plugins: Plugin[]) {
 		const url = location.href;
 		const timer = window.setTimeout(() => {
 			if (location.href === url) update({ q });
+			else cancel();
 		}, 300);
 		pending.current = { timer, url };
 	};
@@ -178,7 +225,8 @@ export function Forum({ plugins }: { plugins: Plugin[] }) {
 	if (forumMode === 'off') return null;
 	const notice = forumMode === 'read_only' ? d.readOnly : blocked ? d.blockedNotice : '';
 	const query = queryFor(filters);
-	const short = !!filters.q.trim() && [...filters.q.trim()].length < 3;
+	const length = [...filters.q.trim()].length;
+	const short = length > 0 && length < 3;
 	const showAccounts = filters.filter === 'blocked';
 	const tabs: [Filter | '', string][] = [['', d.all], ['unanswered', d.unanswered], ['solved', d.solved]];
 	if (account) tabs.push(['mine', d.mine], ['following', d.following]);
@@ -206,8 +254,9 @@ export function Forum({ plugins }: { plugins: Plugin[] }) {
 					</>}
 					{query && <button className="link" onClick={reset}>{d.reset}</button>}
 				</aside>
-				{showAccounts ? account?.admin ? <BlockedAccounts account={account} onBlocked={setBlocked} />
-					: account !== undefined && <p role="alert">{d.forbidden}</p> : <div>
+				{showAccounts && account?.admin && <BlockedAccounts account={account} onBlocked={setBlocked} />}
+				{showAccounts && account !== undefined && !account?.admin && <p role="alert">{d.forbidden}</p>}
+				{!showAccounts && <div>
 					<div className="forum-search">
 						<Icon name="search" size={22} />
 						<input type="search" ref={search} aria-label={d.search} placeholder={d.search} defaultValue={filters.q} onChange={(e) => type(e.currentTarget)} />

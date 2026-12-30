@@ -62,13 +62,22 @@ When the browser supports the Translator API for a language pair, it can transla
 
 ### Forums
 
-Open **Forums** in the Store to search threads and replies or filter by area, plugin, version or type. Guide pages link to `/forums?area=guide` and the download page links to `/forums?area=release`. Under **Discussions** on a plugin or mod port page, a comment starts a thread for the selected release or all versions. All nine languages share the same posts. The interface text lives in `src/lib/i18n/forum-*.ts`.
+Enable the forum in the [directory settings](../src/directory/settings.calx) and restart the directory. Omit the section to keep the forum off. Set `mode = "read_only"` to allow reading and searching while suspending all changes, including moderation.
 
-Posts, GitHub logins and account IDs are public. Sign in with GitHub through the Store to post, edit your own messages, vote, follow threads or report a post. Whoever asked a question can mark a reply as the solution. Only Store admins can see reports and hidden posts, dismiss reports or hide and restore posts. Hiding the first post hides the whole thread.
+```toml
+[forum]
+mode = "on"
+```
 
-When `sessionStorage` is available, drafts survive reloads in the same tab and stay separate by account. Posting or choosing **Cancel** clears the draft. The directory allows 110 characters per title, 4,000 per message and 20 changes per account per minute. Comments and replies have no title.
+Open **Forums** next to **Plugins** and **Creators** to search threads and replies using at least three characters. Filter results by area, plugin, version or type. Guides link to `/forums?area=guide` and downloads to `/forums?area=release`. Under **Discussions** on a plugin or mod port page, a comment starts a thread for the selected release or all versions. All ten site languages share the same posts. The interface text lives in `src/lib/i18n/forum-*.ts`.
 
-For local development, configure a separate store and keys using the [directory settings](../src/directory/settings.calx). Run `calx src/directory/service.calx directory.toml` from the repository root. With the example listener, start Next from `site/` with `CALCITE_DIRECTORY_URL=http://127.0.0.1:8640 bun run dev`. Next forwards `/api/v1/*` to the directory. Forum responses depend on the session, so keep them out of shared caches.
+Posts, GitHub logins and account IDs are public. Sign in through the Store to post, edit or delete your own messages, vote, save threads or report a post. Saving adds the thread to **Saved** without sending notifications. Whoever asked a question can mark a reply as the solution. When you delete the first post, any replies remain below a placeholder.
+
+Admins can open **Moderation** on a post to lock the thread, hide or delete the post, block the author, hide all of their posts or erase their forum data. Hiding the first post hides the whole thread. **Reports** opens the reported post even on a withdrawn release. Admins can compare the current text with the latest 20 reports and their reasons. See [Store operations](../docs/store-operations.md#forum) for blocks, erasure and webhooks.
+
+When `sessionStorage` is available, drafts survive reloads in the same tab and stay separate by account. Posting or choosing **Cancel** clears the draft. Titles allow 110 characters. Messages allow 4,000 characters across 100 lines, with at most two consecutive blank lines. Comments and replies have no title.
+
+For local development, use a separate store and keys. Run `calx src/directory/service.calx directory.toml` from the repository root. With the example listener, start Next from `site/` with `CALCITE_DIRECTORY_URL=http://127.0.0.1:8640 bun run dev`. Next forwards `/api/v1/*` to the directory. Thread pages also read the directory on the server to set the page title and return HTTP 404 for missing or inaccessible threads. Use a trusted directory URL and keep these responses out of shared caches.
 
 To test sign-in, serve both processes behind one origin. Set the directory's `public_url` to that origin with a trailing slash. Route `/auth/callback/directory` to the directory and register its full URL in both `sign_in.redirect_url` and the GitHub OAuth app. See [Store operations](../docs/store-operations.md) for the proxy and admin settings.
 

@@ -18,6 +18,7 @@ export interface Post {
 	edited_at: number | null;
 	deleted?: boolean;
 	blocked?: boolean;
+	protected?: boolean;
 	hidden?: boolean;
 	reported?: boolean;
 	report_count?: number;
@@ -38,6 +39,7 @@ export interface Thread extends Post {
 	following: boolean;
 	locked?: boolean;
 	archived?: boolean;
+	moderation_post?: number;
 }
 
 interface Page {
@@ -72,7 +74,7 @@ export function queryFor(filters: Partial<Filters>) {
 export const threadPath = (id: number) => FORUM_BASE + '/' + id;
 export const postPath = (thread: number, id: number) => threadPath(thread) + (thread === id ? '' : '?post=' + id + '#post-' + id);
 
-export function forumError(d: ForumDict, error: unknown, reading = false) {
+export function forumError(d: ForumDict, error: unknown, reading = false, intl?: string) {
 	if (error instanceof ApiError) {
 		if (error.code === 'forum_read_only') return d.readOnly;
 		switch (error.status) {
@@ -82,7 +84,9 @@ export function forumError(d: ForumDict, error: unknown, reading = false) {
 			case 403: return d.forbidden;
 			case 404: return d.missing;
 			case 409: return d.changed;
-			case 429: return d.tooFast;
+			case 429: return error.retryAt
+				? d.tooFast + ' ' + error.retryAt.toLocaleString(intl, { dateStyle: 'short', timeStyle: 'medium' })
+				: d.tooFast;
 		}
 	}
 	return reading ? d.unavailable : d.failed;

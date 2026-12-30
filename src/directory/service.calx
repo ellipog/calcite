@@ -7,8 +7,9 @@
 /// upload's inspection. The store has a thread of its own, since its calls read files and the
 /// remote blob store. Each inspection, and each listing image taken in, runs on a thread of its
 /// own, as many at once as the limits allow. An image's thread starts a process of its own to
-/// decode it (`directory.media_process`). Nothing waits in a queue: what's over a limit is
-/// refused, with when to try again.
+/// decode it (`directory.media_process`). When the forum is enabled, its pages have a separate
+/// thread, read-only catalog connection and 32 waiting slots. Forum writes go through the store
+/// with publication and ownership changes. A request over a limit is refused with when to retry.
 ///
 /// With a `[media]` table, listing images are served by a second listener on a thread of its own
 /// (`directory.media_host`), at an origin apart from the directory's, so an image can never run
@@ -364,7 +365,7 @@ enum StoreAsk {
     // A page of the reviews staged for this publisher.
     Uploads(u64, Owner, String?, usize)
     Studio(u64, StudioAsk)
-    Forum(u64, ForumRequest)
+    ForumWrite(u64, ForumRequest)
     // The admins' queue, and the reviews decided last.
     Pending(u64, String?, usize)
     Decisions(u64)
@@ -1078,7 +1079,7 @@ fn answered(store: DirectoryStore, signer: OnlineKey, lifetime: i64, ask: own St
                 err(e) => [failed(t, e)],
             }
         },
-        StoreAsk.Forum(t, request) => match store.forum(request) {
+        StoreAsk.ForumWrite(t, request) => match store.forum(request) {
             ok(ForumResult.Reported(data)) => [StoreAnswer.Event(EventKind.ForumReported, data), StoreAnswer.Changed(t, some(true))],
             ok(result) => [StoreAnswer.Forum(t, result)],
             err(e) => [failed(t, e)],
@@ -2659,6 +2660,13 @@ impl Loop {
         }
     }
 
+    // The moderator view and the write checks must agree on accounts protected from blocks.
+    fn forum_admins(self) -> List<Owner> {
+        var admins: List<Owner> = []
+        for account in self.settings.admins { admins.push(owner_of(account)) }
+        return admins
+    }
+
     // A missing or expired session may still read public posts. The caller cannot
     // put an identity or an admin flag into either the URL or the request body.
     fn read_forum(mut self, at: own Parked, thread: i64, now: i64) {
@@ -2691,11 +2699,12 @@ impl Loop {
             self.busy(at)
             return
         }
+        let admins = if admin { self.forum_admins() } else { List<Owner>() }
         let reader = mut self.forum_reader else {
             self.unavailable(at)
             return
         }
-        let request = ForumRequest { actor: actor, admin: admin, thread: thread, query: query, now: now }
+        let request = ForumRequest { actor: actor, admin: admin, admins: admins, thread: thread, query: query, now: now }
         reader.waiting.push(ForumWait { at: at, request: request })
         if reader.waiting.len() == 1 { reader.send_first() }
     }
@@ -3050,11 +3059,9 @@ impl Loop {
                     self.send(at, refusal(403, "admins_only", directory_admins_only(loc)))
                     return
                 }
-                var admins: List<Owner> = []
-                for account in self.settings.admins { admins.push(owner_of(account)) }
-                let request = ForumRequest { actor: some(owner_of(session.account)), admin: admin, admins: admins, thread: thread, body: some(body), now: now }
+                let request = ForumRequest { actor: some(owner_of(session.account)), admin: admin, admins: self.forum_admins(), thread: thread, body: some(body), now: now }
                 let ticket = self.ticket()
-                self.store_asks.send(StoreAsk.Forum(ticket, request))
+                self.store_asks.send(StoreAsk.ForumWrite(ticket, request))
                 self.park(ticket, at, Then.Plain)
             },
             Route.SignOut => {

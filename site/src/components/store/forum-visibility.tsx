@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { HTML_LANG, localePath, type Locale } from '@/lib/i18n/config';
 import { FORUM_BASE } from '@/lib/store/config';
-import { readForumMode, type ForumMode } from '@/lib/store/forum-mode';
+import { readForumMode, type ForumMode } from '@/lib/store/forum-status';
 
 export const ForumModeContext = createContext<ForumMode | null>(null);
 
@@ -16,7 +16,8 @@ export function ForumLink({ locale, area, children }: { locale: Locale; area: 'g
 		if (mode !== null) return;
 		const controller = new AbortController();
 		readForumMode(async (path) => {
-			const res = await fetch(`/api/v1${path}`, { cache: 'no-store', credentials: 'omit', signal: controller.signal });
+			// Public pages should never prompt for the staging store's password.
+			const res = await fetch(`/api/v1${path}`, { cache: 'no-store', headers: { 'X-Calcite-Forum-Link': '1' }, signal: controller.signal });
 			return res.ok ? res.json() : null;
 		}).then((value) => {
 			if (!controller.signal.aborted) setStatus(value);

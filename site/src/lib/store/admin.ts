@@ -131,6 +131,7 @@ export class ApiError extends Error {
 		message: string,
 		readonly field = '',
 		readonly reason = '',
+		readonly retryAt?: Date,
 	) {
 		super(message);
 	}
@@ -161,7 +162,9 @@ export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: st
 	if (!res.ok) {
 		const e = (value ?? {}) as Record<string, unknown>;
 		const text = (key: string) => (typeof e[key] === 'string' ? e[key] : '');
-		throw new ApiError(res.status, text('error'), text('message'), text('field'), text('reason'));
+		const delay = res.status === 429 ? Number(res.headers.get('Retry-After')) : 0;
+		const retryAt = Number.isInteger(delay) && delay > 0 && delay <= 86400 ? new Date(Date.now() + delay * 1000) : undefined;
+		throw new ApiError(res.status, text('error'), text('message'), text('field'), text('reason'), retryAt);
 	}
 	return value as T;
 }

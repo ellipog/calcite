@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FORUM_NB } from '@/lib/i18n/forum-nb';
-import { ApiError } from './admin';
+import { api, ApiError } from './admin';
 import { projectPath } from './config';
-import { appendPage, filtersFrom, forumError, postPath, queryFor, threadPath, validPost } from './forum';
+import { appendPage, filtersFrom, forumError, postParts, postPath, previewText, queryFor, threadPath, threadTitle, validPost, type Thread } from './forum';
 
 const plugins = ['forums', 'general', 'guide', 'release', 'constructor'].map((id) => ({ id, name: id }));
 const read = (query: string) => filtersFrom(new URLSearchParams(query), plugins);
@@ -36,7 +36,7 @@ test('only supported thread types and filters survive a shared link', () => {
 	for (const kind of ['question', 'suggestion', 'discussion', 'comment']) {
 		assert.equal(read('?kind=' + kind).kind, kind);
 	}
-	for (const filter of ['solved', 'unanswered', 'mine', 'following', 'reported', 'hidden']) {
+	for (const filter of ['solved', 'unanswered', 'mine', 'following', 'reported', 'hidden', 'blocked']) {
 		assert.equal(read('?filter=' + filter).filter, filter);
 	}
 	assert.equal(queryFor(read('?plugin=__proto__&version=1&area=unknown&filter=all&kind=other&after=123')), '');
@@ -97,4 +97,40 @@ test('thread links keep the forums plugin reachable and only replies need a post
 	assert.equal(threadPath(42), '/forums/42');
 	assert.equal(postPath(42, 42), '/forums/42');
 	assert.equal(postPath(42, 85), '/forums/42?post=85#post-85');
+});
+
+test('fences consume one surrounding line break and preserve code whitespace and unmatched text', () => {
+	const fence = '```';
+	const body = 'Before' + fence + '\r\n  const x = 1;\n\n\n' + fence + 'After';
+	assert.deepEqual(postParts(body), ['Before', '  const x = 1;\n\n', 'After']);
+	assert.equal(previewText(body), 'Before const x = 1; After');
+	assert.deepEqual(postParts('a' + fence + 'b'), ['a' + fence + 'b']);
+	assert.deepEqual(postParts(fence + 'a\nb' + fence), ['', 'a\nb', '']);
+});
+
+test('thread titles use the title, a bounded comment preview or an anonymous placeholder', () => {
+	const comment = { title: '', body: '🧱'.repeat(81) } as Thread;
+	assert.equal(threadTitle(comment, FORUM_NB), '🧱'.repeat(79) + '…');
+	assert.equal(threadTitle({ ...comment, title: 'Help' }, FORUM_NB), 'Help');
+	assert.equal(threadTitle({ ...comment, title: 'Help', deleted: true }, FORUM_NB), FORUM_NB.deleted);
+});
+
+test('blank padding counts at both ends and the hundredth content line is allowed', () => {
+	for (const padded of ['x' + '\n'.repeat(3999), 'x\n\t\n \n\ny', '\n\n\nx', 'x\n\n\n', 'x\n'.repeat(100) + 'x']) {
+		assert.equal(validPost('', padded, false), false);
+	}
+	assert.equal(validPost('', 'x\r\n'.repeat(99) + 'x', false), true);
+	assert.equal(validPost('', 'x\n\n\ny', false), true);
+});
+
+test('a posting limit gives the local retry date and time, with a fallback for an invalid delay', async (t) => {
+	let delay = '3600';
+	t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'rate_limited' }, { status: 429, headers: { 'Retry-After': delay } }));
+	const before = Date.now();
+	const error = await api('POST', '/forum').catch((e) => e);
+	assert.ok(error instanceof ApiError && error.retryAt && error.retryAt.getTime() >= before + 3600000);
+	const expected = error.retryAt.toLocaleString('nb-NO', { dateStyle: 'short', timeStyle: 'medium' });
+	assert.ok(forumError(FORUM_NB, error, false, 'nb-NO').includes(expected));
+	delay = 'NaN';
+	assert.equal(forumError(FORUM_NB, await api('POST', '/forum').catch((e) => e)), FORUM_NB.tooFast);
 });

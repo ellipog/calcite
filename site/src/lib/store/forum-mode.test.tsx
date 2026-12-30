@@ -4,7 +4,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { StoreProvider } from '@/components/store/context';
 import { ForumLink } from '@/components/store/forum-visibility';
 import { STORE_EN } from '@/lib/i18n/store-en';
-import { forumMode, readForumMode } from './forum-mode';
+import { forumMode } from './forum-mode';
+import { readForumMode } from './forum-status';
 
 test('only an explicit public forum status enables discussions', async () => {
 	for (const status of [null, {}, 'on', { mode: true }, { mode: 'read-only' }, { mode: 'unknown' }]) {
@@ -26,7 +27,10 @@ test('the server checks the public status without shared caching and defaults to
 		assert.equal(await forumMode(), 'off');
 		assert.equal(reads.length, 0);
 		process.env.CALCITE_DIRECTORY_URL = 'https://directory.example.invalid/';
-		for (mode of ['on', 'read_only', 'off', '']) assert.equal(await forumMode(), mode || 'off');
+		for (const value of ['on', 'read_only', 'off', '']) {
+			mode = value;
+			assert.equal(await forumMode(), mode || 'off');
+		}
 		assert.deepEqual(reads, Array(4).fill(['https://directory.example.invalid/api/v1/forum/status', 0]));
 	} finally {
 		if (base === undefined) delete process.env.CALCITE_DIRECTORY_URL;

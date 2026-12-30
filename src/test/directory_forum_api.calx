@@ -2,7 +2,7 @@
 module test.directory_forum_api
 
 import directory.routes.{LONG_BODY_MAX, Route, SESSION_COOKIE, SIGN_IN_COOKIE, forum_query, route}
-import directory.settings.{ForumMode}
+import directory.settings.{Account, ForumMode}
 import directory.sign_in.{store_return}
 import server.i18n.{Locale, directory_forum_forbidden}
 import std.fs.{remove_dir_all, temp_dir}
@@ -29,7 +29,7 @@ fn paths() {
     for bad in ["", "0", "01", "-1", "+2", "1/2", "1/", "9007199254740992", "9223372036854775808", "new"] {
         assert(route("GET", "{FORUM}/{bad}", "/callback") == Route.Unknown, "thread ID {bad}")
     }
-    for locale in ["", "/en", "/zh", "/ja", "/es", "/pt", "/nb", "/sv", "/de", "/pl"] {
+    for locale in ["", "/en", "/zh", "/ja", "/es", "/pt", "/nb", "/sv", "/de", "/pl", "/ru"] {
         for page in ["", "/21"] {
             let path = "{locale}/forums{page}"
             assert(store_return(path.copy()) == path)
@@ -88,9 +88,11 @@ fn status(port: u16, expected: str) {
 }
 
 fn guard(port: u16, author: List<Header>) {
-    let (back, state) = sign_in_callback(port, "88", "?return_to=%2Fnb%2Fforums%2F42")
-    let redirect = send("GET", port, back, [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [])
-    assert(redirect.status == 302 and header(redirect.headers, "Location") == some(String("/nb/forums/42")))
+    for (query, page) in [("?return_to=%2Fnb%2Fforums%2F42", "/nb/forums/42"), ("?return_to=%2Fru%2Fforums%2F42", "/ru/forums/42")] {
+        let (back, state) = sign_in_callback(port, "88", query)
+        let redirect = send("GET", port, back, [h("Cookie", "{SIGN_IN_COOKIE}={state}")], [])
+        assert(redirect.status == 302 and header(redirect.headers, "Location") == some(String(page)))
+    }
     let wrong = send("DELETE", port, String(FORUM), [], [])
     refused(wrong, 405, "wrong_method", "delete a forum")
     assert(header(wrong.headers, "Allow") == some(String("GET, POST")))
@@ -168,7 +170,7 @@ fn moderation(port: u16, id: i64, answer: i64, author: List<Header>, developer: 
     assert(events.pointer(String("/events/0/data")) == some(data), "reports omit private text and identities")
     changed(post(port, path, admin, #"{"action":"lock","enabled":false}"#))
     let visible = accepted(get(port, path, developer))
-    for key in ["reported", "hidden", "blocked", "reports", "report_count"] {
+    for key in ["reported", "hidden", "blocked", "protected", "reports", "report_count"] {
         assert(visible.pointer("/replies/0/{key}") == none)
     }
     let details = accepted(get(port, path, [admin[0].copy()]))
@@ -223,6 +225,7 @@ fn discussion(port: u16, author: List<Header>, developer: List<Header>, admin: L
     moderation(port, id, answer, author, developer, admin)
     let queue = accepted(get(port, "?filter=reported", admin))
     assert(queue.pointer(String("/threads/0/id")) == some(Json.Int(id)))
+    assert(queue.pointer(String("/threads/0/moderation_post")) == some(Json.Int(answer)))
     changed(post(port, path, admin, #"{"action":"dismiss","post":#{answer}}"#))
     assert(accepted(get(port, "?filter=reported", admin)).pointer(String("/threads/0")) == none)
     changed(post(port, path, admin, #"{"action":"moderate","post":#{answer},"enabled":true}"#))
@@ -232,6 +235,25 @@ fn discussion(port: u16, author: List<Header>, developer: List<Header>, admin: L
     changed(post(port, path, admin, #"{"action":"moderate","post":#{answer},"enabled":false}"#))
     assert(accepted(get(port, path)).pointer(String("/replies/0/body")) == some(Json.Str(String("Use /home set base"))))
     return path
+}
+
+fn erasure(port: u16, author: List<Header>, admin: List<Header>) {
+    let id = created(post(port, "", author, #"{"kind":"discussion","area":"general","title":"Remove my post","body":"Private data","nonce":"remove-this"}"#))
+    let path = "/{id}"
+    let other = browser(port, "91")
+    let reply = created(post(port, path, other, #"{"action":"reply","nonce":"erase-post","body":"My reply"}"#))
+    let remove = #"{"action":"delete","post":#{id}}"#
+    refused(post(port, path, other, remove), 403, "forbidden", "delete someone else's post")
+    changed(post(port, path, author, remove))
+    let kept = accepted(get(port, path))
+    assert(kept.pointer(String("/thread/deleted")) == some(Json.Bool(true)))
+    assert(kept.pointer(String("/thread/author/account_id")) == some(Json.Str(String())))
+    assert(kept.pointer(String("/replies/0/id")) == some(Json.Int(reply)))
+    assert(not "{kept}".contains("Private data") and not "{kept}".contains("Remove my post"))
+    changed(post(port, path, admin, #"{"action":"hide_all","post":#{reply}}"#))
+    refused(get(port, path), 404, "not_found", "no visible replies to deleted thread")
+    changed(post(port, path, admin, #"{"action":"erase_account","post":#{reply}}"#))
+    refused(get(port, path, admin), 404, "not_found", "no posts left")
 }
 
 fn limits(port: u16) {
@@ -274,6 +296,7 @@ pub fn main() {
     let digest = listing(svc.port, developer, admin)
     comment(svc.port, author)
     let path = discussion(svc.port, author, developer, admin)
+    erasure(svc.port, author, admin)
     limits(svc.port)
     svc.stop()
 
@@ -286,7 +309,12 @@ pub fn main() {
     frozen.stop()
 
     settings.forum_mode = ForumMode.On
+    settings.admins.push(Account { provider: String("github"), account: String("88") })
     let again = started(settings)
+    let page = accepted(get(again.port, path, admin))
+    assert(page.pointer(String("/replies/0/protected")) == some(Json.Bool(true)))
+    let reply = page.pointer(String("/replies/0/id"))?.as_i64() ?? panic("no reply")
+    refused(post(again.port, path, admin, #"{"action":"block","post":#{reply},"enabled":true}"#), 403, "forbidden", "block another admin")
     assert(accepted(get(again.port, path, developer)).pointer(String("/thread/following")) == some(Json.Bool(true)))
     changed(send("POST", again.port, "/api/v1/admin/revoke/{digest}", admin, []))
     refused(get(again.port, path), 404, "not_found", "the plugin is no longer listed")
