@@ -1935,7 +1935,7 @@ Podpalono moba, gracza, upuszczony przedmiot lub kulę doświadczenia, zanim zac
 
 ## player_fish
 
-Gracz zarzuca wędkę lub ją zwija albo ryba bierze. Anulowanie zarzucenia sprawia, że haczyk nie pojawia się w świecie, po anulowaniu brania ryba puszcza haczyk, a w pozostałych przypadkach haczyk zostaje na miejscu.
+Gracz zarzuca wędkę lub ją zwija albo ryba podpływa, bierze lub ucieka. Anulowanie zarzucenia sprawia, że haczyk nie pojawia się w świecie, po anulowaniu brania ryba znika, zanim ktokolwiek ją zobaczy lub usłyszy, a w pozostałych przypadkach haczyk zostaje na miejscu. Podpłynięcia ani ucieczki ryby nie można anulować.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
@@ -1945,7 +1945,7 @@ Gracz zarzuca wędkę lub ją zwija albo ryba bierze. Anulowanie zarzucenia spra
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk. |
-| `state` | `str` | nie | `fishing` przy zarzucaniu, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` lub `bite`, gdy ryba bierze. |
+| `state` | `str` | nie | `fishing` przy zarzucaniu, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` lub `bite`, gdy ryba bierze, `lured`, gdy podpływa, i `failed_attempt`, gdy uciekła. |
 | `caught` | [`handle:entity`](README.md#handles) | nie | Przyciągany byt lub złowiony przedmiot, którego nie ma jeszcze w świecie i który można zmienić. Opcjonalne. |
 | `xp` | `i32` | tak | Doświadczenie za zdobycz. Nie mniej niż 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka trzymająca wędkę. |
@@ -4883,7 +4883,7 @@ Byt opuścił swój świat: został zabity, usunięty, zniknął samoistnie, usu
 
 ## mob_target
 
-Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia, a funkcja obsługi może wskazać inny cel. Zdarzenie nie obejmuje mobów kierujących się wspomnieniami, takich jak pigliny czy osadnicy. Występuje też, zanim mob pójdzie za jedzeniem w ręce gracza, za każdym razem, gdy go szuka, czyli co drugi tick, oraz zanim kula doświadczenia ruszy do gracza.
+Mob ma obrać cel lub porzuca dotychczasowy. Po anulowaniu nic się nie zmienia, a funkcja obsługi może wskazać inny cel. Zdarzenie nie obejmuje mobów kierujących się wspomnieniami, takich jak pigliny czy osadnicy. Występuje też, zanim mob pójdzie za jedzeniem w ręce gracza, za każdym razem, gdy go szuka, czyli co drugi tick lub, gdy kieruje się wspomnieniami, co dwudziesty, oraz zanim kula doświadczenia ruszy do gracza i gdy go zgubi. Mob ze wspomnieniami, który już idzie, po anulowaniu idzie dalej, a każdy inny się zatrzymuje.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |

@@ -1935,7 +1935,7 @@ En mobb, en spelare, ett tappat föremål eller en erfarenhetskula har fattat el
 
 ## player_fish
 
-En spelare kastar ut ett fiskespö eller drar in det, eller en fisk nappar på kroken. Att avbryta ett kast håller kroken utanför världen, att avbryta ett napp får fisken att släppa taget, och att avbryta resten låter kroken vara där den är.
+En spelare kastar ut ett fiskespö eller drar in det, eller en fisk kommer, nappar på kroken eller kommer undan. Att avbryta ett kast håller kroken utanför världen, att avbryta ett napp får fisken att försvinna innan någon ser eller hör den, och att avbryta resten låter kroken vara där den är. Att en fisk kommer eller kommer undan går inte att avbryta.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |
@@ -1945,7 +1945,7 @@ En spelare kastar ut ett fiskespö eller drar in det, eller en fisk nappar på k
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nej | Spelaren. |
 | `hook` | [`handle:entity`](README.md#handles) | nej | Kroken. |
-| `state` | `str` | nej | `fishing` vid kastet, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, eller `bite` när en fisk nappar. |
+| `state` | `str` | nej | `fishing` vid kastet, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, eller `bite` när en fisk nappar, `lured` när en kommer och `failed_attempt` när en kom undan. |
 | `caught` | [`handle:entity`](README.md#handles) | nej | Entiteten som dras in, eller föremålet som fångades, som inte är i världen än och kan ändras. Valfritt. |
 | `xp` | `i32` | ja | Erfarenheten en fångst ger. Inte under 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som håller spöet. |
@@ -4883,7 +4883,7 @@ En entitet försvann ur sin värld: dödad, kasserad, despawnad, utladdad eller 
 
 ## mob_target
 
-En mobb ska just välja ett mål, eller ger upp det den har. Att avbryta låter det vara som förut, och en hanterare kan ge den ett annat. Mobbar som styrs av minnen, till exempel piglins och bybor, meddelas inte. Händelsen kommer också innan en mobb följer efter maten i en spelares hand, varje gång den letar efter en, vartannat tick, och innan en erfarenhetskula rör sig mot en spelare.
+En mobb ska just välja ett mål, eller ger upp det den har. Att avbryta låter det vara som förut, och en hanterare kan ge den ett annat. Mobbar som styrs av minnen, till exempel piglins och bybor, meddelas inte. Händelsen kommer också innan en mobb följer efter maten i en spelares hand, varje gång den letar efter en, vartannat tick eller, för en som styrs av minnen, vart tjugonde, och innan en erfarenhetskula rör sig mot en spelare och när den har tappat bort spelaren. En mobb med minnen som redan följer efter fortsätter när det avbryts, och andra stannar.
 
 | Id | Sedan | Omfång | Kan avbrytas | Funktion |
 | --- | --- | --- | --- | --- |

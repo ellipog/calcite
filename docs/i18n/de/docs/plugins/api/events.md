@@ -1935,7 +1935,7 @@ Ein Mob, ein Spieler, ein fallengelassener Gegenstand oder eine Erfahrungskugel 
 
 ## player_fish
 
-Ein Spieler wirft eine Angel aus oder holt sie ein, oder ein Fisch beißt an. Bricht man das Auswerfen ab, gelangt der Haken nicht in die Welt. Bricht man das Anbeißen ab, lässt der Fisch los. In allen anderen Fällen bleibt der Haken, wo er ist.
+Ein Spieler wirft eine Angel aus oder holt sie ein, oder ein Fisch kommt, beißt an oder entkommt. Bricht man das Auswerfen ab, gelangt der Haken nicht in die Welt. Bricht man das Anbeißen ab, verschwindet der Fisch, bevor ihn jemand sieht oder hört. In allen anderen Fällen bleibt der Haken, wo er ist. Dass ein Fisch kommt oder entkommt, lässt sich nicht abbrechen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -1945,7 +1945,7 @@ Ein Spieler wirft eine Angel aus oder holt sie ein, oder ein Fisch beißt an. Br
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
 | `hook` | [`handle:entity`](README.md#handles) | nein | Der Haken. |
-| `state` | `str` | nein | `fishing` beim Auswerfen, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` oder, wenn ein Fisch anbeißt, `bite`. |
+| `state` | `str` | nein | `fishing` beim Auswerfen, `caught_fish`, `caught_entity`, `in_ground`, `reel_in` oder, wenn ein Fisch anbeißt, `bite`, wenn einer kommt, `lured`, und wenn einer entkommen ist, `failed_attempt`. |
 | `caught` | [`handle:entity`](README.md#handles) | nein | Die herangezogene Entität oder der gefangene Gegenstand, der noch nicht in der Welt ist und geändert werden kann. Optional. |
 | `xp` | `i32` | ja | Die Erfahrung für einen Fang. Nicht unter 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die die Angel hält. |
@@ -4883,7 +4883,7 @@ Eine Entität hat ihre Welt verlassen: getötet, entfernt, despawnt, entladen od
 
 ## mob_target
 
-Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet. Das Ereignis kommt auch, bevor ein Mob dem Futter in der Hand eines Spielers folgt, und zwar jedes Mal, wenn er danach sucht, also jeden zweiten Tick, und bevor eine Erfahrungskugel zu einem Spieler schwebt.
+Ein Mob nimmt gleich ein Ziel ins Visier oder lässt von seinem bisherigen ab. Bei einem Abbruch bleibt es beim Alten, und ein Handler kann ihm ein anderes geben. Mobs, die sich nach Erinnerungen richten, etwa Piglins oder Dorfbewohner, werden nicht gemeldet. Das Ereignis kommt auch, bevor ein Mob dem Futter in der Hand eines Spielers folgt, und zwar jedes Mal, wenn er danach sucht, also jeden zweiten Tick oder, wenn er sich nach Erinnerungen richtet, jeden zwanzigsten, und bevor eine Erfahrungskugel zu einem Spieler schwebt und sobald sie ihn verloren hat. Ein Mob mit Erinnerungen, der schon folgt, macht bei einem Abbruch weiter, jeder andere bleibt stehen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

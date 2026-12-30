@@ -1935,7 +1935,7 @@ Uma criatura, um jogador, um item no chão ou um orbe de experiência pegou fogo
 
 ## player_fish
 
-Um jogador lança uma vara de pescar ou a recolhe, ou um peixe morde a isca. Cancelar um lançamento impede que o anzol entre no mundo, cancelar uma mordida faz o peixe se soltar, e cancelar o resto deixa o anzol onde está.
+Um jogador lança uma vara de pescar ou a recolhe, ou um peixe se aproxima, morde a isca ou escapa. Cancelar um lançamento impede que o anzol entre no mundo, cancelar uma mordida faz o peixe ir embora antes que alguém o veja ou ouça, e cancelar o resto deixa o anzol onde está. Que um peixe se aproxime ou escape não pode ser cancelado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -1945,7 +1945,7 @@ Um jogador lança uma vara de pescar ou a recolhe, ou um peixe morde a isca. Can
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | não | O jogador. |
 | `hook` | [`handle:entity`](README.md#handles) | não | O anzol. |
-| `state` | `str` | não | `fishing` ao lançar, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, ou `bite` quando um peixe morde a isca. |
+| `state` | `str` | não | `fishing` ao lançar, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, ou `bite` quando um peixe morde a isca, `lured` quando um se aproxima e `failed_attempt` quando um escapou. |
 | `caught` | [`handle:entity`](README.md#handles) | não | A entidade que ele puxa, ou o item que pescou, que ainda não está no mundo e pode ser mudado. Opcional. |
 | `xp` | `i32` | sim | A experiência que uma captura dá. Não menos que 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que segura a vara. |
@@ -4883,7 +4883,7 @@ Uma entidade saiu do mundo dela: morta, descartada, sumida, descarregada ou a ca
 
 ## mob_target
 
-Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões. Também vem antes de uma criatura seguir a comida na mão de um jogador, cada vez que ela procura, a cada dois ticks, e antes de um orbe de experiência ir até um jogador.
+Uma criatura está prestes a escolher um alvo ou desiste do que tem. Cancelar a deixa como estava, e um manipulador pode dar outro a ela. Não há aviso sobre criaturas que se guiam por memórias, como piglins e aldeões. Também vem antes de uma criatura seguir a comida na mão de um jogador, cada vez que ela procura, a cada dois ticks ou, se ela se guia por memórias, a cada vinte, e antes de um orbe de experiência ir até um jogador e quando ele o perdeu. Uma criatura com memórias que já está seguindo continua se isso for cancelado, e qualquer outra para.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

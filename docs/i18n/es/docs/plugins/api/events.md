@@ -1935,7 +1935,7 @@ Una criatura, un jugador, un objeto en el suelo o un orbe de experiencia ha empe
 
 ## player_fish
 
-Un jugador lanza una caña de pescar o la recoge, o un pez pica. Cancelar un lanzamiento impide que el anzuelo entre en el mundo, cancelar una picada hace que el pez se suelte, y cancelar lo demás deja el anzuelo donde está.
+Un jugador lanza una caña de pescar o la recoge, o un pez se acerca, pica o se escapa. Cancelar un lanzamiento impide que el anzuelo entre en el mundo, cancelar una picada hace que el pez se vaya antes de que nadie lo vea ni lo oiga, y cancelar lo demás deja el anzuelo donde está. Que un pez se acerque o se escape no se puede cancelar.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -1945,7 +1945,7 @@ Un jugador lanza una caña de pescar o la recoge, o un pez pica. Cancelar un lan
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | El jugador. |
 | `hook` | [`handle:entity`](README.md#handles) | no | El anzuelo. |
-| `state` | `str` | no | `fishing` al lanzar, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, o `bite` cuando pica un pez. |
+| `state` | `str` | no | `fishing` al lanzar, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, o `bite` cuando pica un pez, `lured` cuando se acerca uno y `failed_attempt` cuando uno se ha escapado. |
 | `caught` | [`handle:entity`](README.md#handles) | no | La entidad que arrastra, o el objeto que ha pescado, que aún no está en el mundo y se puede cambiar. Opcional. |
 | `xp` | `i32` | sí | La experiencia que da una captura. No menos de 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | La mano que sostiene la caña. |
@@ -4883,7 +4883,7 @@ Una entidad salió de su mundo: murió, se descartó, desapareció, se descargó
 
 ## mob_target
 
-Una criatura está a punto de tomar un objetivo o suelta el que tiene. Cancelar la deja como estaba, y un manejador puede darle otro. No se avisa de las criaturas que se guían por recuerdos, como los piglins o los aldeanos. También llega antes de que una criatura siga la comida que un jugador tiene en la mano, cada vez que la busca, un tick sí y otro no, y antes de que un orbe de experiencia vaya hacia un jugador.
+Una criatura está a punto de tomar un objetivo o suelta el que tiene. Cancelar la deja como estaba, y un manejador puede darle otro. No se avisa de las criaturas que se guían por recuerdos, como los piglins o los aldeanos. También llega antes de que una criatura siga la comida que un jugador tiene en la mano, cada vez que la busca, un tick sí y otro no o, si se guía por recuerdos, cada veinte, y antes de que un orbe de experiencia vaya hacia un jugador y cuando lo ha perdido. Una criatura con recuerdos que ya sigue continúa si se cancela, y cualquier otra se detiene.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

@@ -1935,7 +1935,7 @@ A mob, a player, a dropped item or an experience orb has been set on fire, befor
 
 ## player_fish
 
-A player casts a fishing rod or reels it in, or a fish bites at their hook. Cancelling a cast keeps the hook out of the world, cancelling a bite has the fish let go, and cancelling the rest leaves the hook where it is.
+A player casts a fishing rod or reels it in, or a fish comes, bites at their hook or gets away. Cancelling a cast keeps the hook out of the world, cancelling a bite has the fish go before anybody sees or hears it, and cancelling the rest leaves the hook where it is. That a fish comes or gets away can't be cancelled.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
@@ -1945,7 +1945,7 @@ A player casts a fishing rod or reels it in, or a fish bites at their hook. Canc
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | no | The player. |
 | `hook` | [`handle:entity`](README.md#handles) | no | The hook. |
-| `state` | `str` | no | `fishing` as they cast, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, or `bite` as a fish bites. |
+| `state` | `str` | no | `fishing` as they cast, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, or `bite` as a fish bites, `lured` as one comes and `failed_attempt` as one got away. |
 | `caught` | [`handle:entity`](README.md#handles) | no | The entity they pull in, or the item they caught, which isn't in the world yet and can be changed. Optional. |
 | `xp` | `i32` | yes | The experience a catch gives. Not below 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand that holds the rod. |
@@ -4883,7 +4883,7 @@ An entity went out of its world: killed, discarded, despawned, unloaded or off t
 
 ## mob_target
 
-A mob is about to take a target, or lets the one it has go. Cancelling leaves it as it was, and a handler can give it another one. Mobs that find their way by memories, such as piglins or villagers, aren't told of. It also comes before a mob follows the food in a player's hand, each time it looks for one, every other tick, and before an experience orb goes to a player.
+A mob is about to take a target, or lets the one it has go. Cancelling leaves it as it was, and a handler can give it another one. Mobs that find their way by memories, such as piglins or villagers, aren't told of. It also comes before a mob follows the food in a player's hand, each time it looks for one, every other tick or, for one that goes by memories, every twentieth, and before an experience orb goes to a player and once it has lost them. A mob with memories that follows already goes on where that's cancelled, and any other stops.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |

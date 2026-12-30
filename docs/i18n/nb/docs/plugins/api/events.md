@@ -1935,7 +1935,7 @@ En mob, en spiller, en gjenstand på bakken eller en erfaringskule har tatt fyr,
 
 ## player_fish
 
-En spiller kaster ut en fiskestang eller drar den inn, eller en fisk biter på kroken. Avbryter du et kast, kommer kroken ikke inn i verdenen, avbryter du et bitt, slipper fisken taket, og avbryter du resten, blir kroken der den er.
+En spiller kaster ut en fiskestang eller drar den inn, eller en fisk kommer, biter på kroken eller slipper unna. Avbryter du et kast, kommer kroken ikke inn i verdenen, avbryter du et bitt, forsvinner fisken før noen ser eller hører den, og avbryter du resten, blir kroken der den er. At en fisk kommer eller slipper unna, kan ikke avbrytes.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
@@ -1945,7 +1945,7 @@ En spiller kaster ut en fiskestang eller drar den inn, eller en fisk biter på k
 | --- | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | nei | Spilleren. |
 | `hook` | [`handle:entity`](README.md#handles) | nei | Kroken. |
-| `state` | `str` | nei | `fishing` når de kaster, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, eller `bite` når en fisk biter. |
+| `state` | `str` | nei | `fishing` når de kaster, `caught_fish`, `caught_entity`, `in_ground`, `reel_in`, eller `bite` når en fisk biter, `lured` når en kommer og `failed_attempt` når en slapp unna. |
 | `caught` | [`handle:entity`](README.md#handles) | nei | Entiteten de drar inn, eller gjenstanden de fikk, som ikke er i verdenen ennå og kan endres. Valgfritt. |
 | `xp` | `i32` | ja | Erfaringen en fangst gir. Ikke under 0. |
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden som holder stangen. |
@@ -4883,7 +4883,7 @@ En entitet gikk ut av verdenen: drept, forkastet, despawnet, lastet ut eller på
 
 ## mob_target
 
-En mob skal til å velge et mål, eller gir opp det den har. Avbryter du, blir det som før, og en behandler kan gi den et annet. Mober som styres av minner, som pigliner og landsbyboere, meldes det ikke om. Hendelsen kommer også før en mob følger etter maten en spiller har i hånden, hver gang den ser etter en, annethvert tick, og før en erfaringskule beveger seg mot en spiller.
+En mob skal til å velge et mål, eller gir opp det den har. Avbryter du, blir det som før, og en behandler kan gi den et annet. Mober som styres av minner, som pigliner og landsbyboere, meldes det ikke om. Hendelsen kommer også før en mob følger etter maten en spiller har i hånden, hver gang den ser etter en, annethvert tick eller, for en som styres av minner, hvert tjuende, og før en erfaringskule beveger seg mot en spiller og når den har mistet spilleren. En mob med minner som alt følger etter, fortsetter når det avbrytes, og andre stopper.
 
 | ID | Siden | Kontekster | Kan avbrytes | Funksjon |
 | --- | --- | --- | --- | --- |
