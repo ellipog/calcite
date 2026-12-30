@@ -50,7 +50,7 @@ Das Spielerinventar hat 41 Slots. Die Schnellzugriffsleiste belegt die Slots 0 b
 | `player_inventory(player)` | Das Inventar des Spielers. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Die Anzahl der Slots (41). | `stale_handle` bei einem Handle aus einem anderen Aufruf oder wenn der Spieler den Server verlassen hat. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Der Stapel im Slot als NBT oder eine leere Bytefolge bei einem leeren Slot. | `bad_argument` bei einer Slotnummer über 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Legt einen Stapel in den Slot oder leert ihn bei einer leeren Bytefolge. Benötigt `world_write`. | `bad_argument` bei einer Slotnummer über 40, wenn dem Stapel eine Zeichenkette als `id` fehlt oder Komponenten nicht zu ihren Codecs passen. `bad_layout`, wenn `item` keine gültigen NBT-Daten enthält. `conflict` nach `player_grant_items` oder `player_item_transaction` im selben Aufruf. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Legt einen Stapel in den Slot oder leert ihn bei einer leeren Bytefolge. Benötigt `world_write`. | `bad_argument` bei einer Slotnummer über 40, wenn dem Stapel eine Zeichenkette als `id` fehlt oder Komponenten nicht zu ihren Codecs passen. `bad_layout`, wenn `item` keine gültigen NBT-Daten enthält. `conflict` nach `player_drop_slot`, `player_drop_stack`, `player_grant_items` oder `player_item_transaction` im selben Aufruf. `stale_handle`, `out_of_region`. |
 
 Diese Aufrufe funktionieren auch mit anderen Inventaren. Das Inventar aus einem `"container_open"`-Handler kannst du ändern. Die Inventare aus `"inventory_click"`, `"virtual_menu"` und `"container_close"` kannst du nur lesen (Fehler `denied` bei `inventory_set`). Auf einen [virtuellen Behälter](#virtual-containers) kannst du während des Aufrufs zugreifen, der ihn geöffnet hat. Frag die jeweilige Größe mit `inventory_size` ab. Die Momentaufnahmen für `reserved_loot` sind schreibgeschützt.
 
@@ -556,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` nennt die Fehlmengen in der Reihenfolge der Kosten und überspringt die Belohnungen. `StorageQuote.Overflow` nennt die Restmengen in der Reihenfolge der Belohnungen. Beide behalten Nullen bei. `StorageQuote.Fits` umfasst frühere Änderungen und enthält `none`, wenn sich insgesamt nichts ändert.
 
 Die Prüfung lässt den Plan unverändert und reserviert nichts. Prüfe die Größe der Anfrage mit `build`. Sende sie für denselben Spieler und kontrolliere später `player_item_sequence`. Der Tausch kann noch scheitern, wenn sich ein Platz geändert hat oder eine Belohnung an jemand anderen gebunden ist.
+
+## Gegenstände per Befehl werfen {#dropping-items-from-a-command}
+
+Mit `world_write` kann ein gewöhnlicher Spielerbefehl einen einzelnen Wurf für den Spieler vormerken, der ihn ausführt. `drop_selected` verwendet `player_drop_slot` für den ausgewählten Slot der Schnellzugriffsleiste (0 bis 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Für andere Slots gibt es `drop_slot` und `drop_equipment`. Die Slots 9 bis 35 bilden das übrige Inventar, 36 bis 39 stehen für Füße, Beine, Brust und Kopf und 40 für die Nebenhand. `drop_stack` wirft über `player_drop_stack` einen vom Plugin bereitgestellten Stapel, ohne etwas aus dem Inventar zu entnehmen. Gebundene Gegenstände und Kisten, die solche Gegenstände enthalten, lassen sich nicht werfen.
+
+Ein erfolgreicher Aufruf merkt den Wurf nur vor. Schlägt der Befehl fehl, antwortet er mit einer Fehlermeldung oder ist er unbekannt, verfällt die Anfrage. Sowohl `item_drop` als auch `entity_spawn` müssen den Wurf zulassen. Bei einer Ablehnung oder einer Änderung am Quellslot wird für den Wurf nichts entnommen. Eine Änderung der vorgesehenen Anzahl wirkt sich nur darauf aus, wie viele Gegenstände in der Welt erscheinen.
+
+Abonniere `player_drop_result` in der Region mit `events` und `world_write`. Mit `DropResult.read(e)` liest du `.reason`, `.slot`, `.removed`, `.emitted` und `.entity`. Wähle für `request` eine positive Zahl, um das Ergebnis zuzuordnen. Wird das Plugin neu geladen oder endet die Sitzung des Spielers, kann das Ergebnis ausbleiben. Auch bei erschöpftem Ereignisbudget kann der Server die Meldung auslassen. Ein erneuter Versuch mit derselben Zahl kann einen zweiten Wurf auslösen.
 
 ## Ein komplettes Kit vergeben {#giving-a-whole-kit}
 

@@ -1967,3 +1967,21 @@ Wird einmal für die Entität ausgelöst, die das Portal durchquert. Nach `porta
 | `before` | `vec3` | nein | Die Bewegung, die in die Berechnung eingeht. Bei Spielern ist das die letzte dem Server bekannte Bewegung. Bei einem Fahrzeug kann es die des Fahrers sein. Sie kann von der gespeicherten Geschwindigkeit abweichen. |
 | `proposed` | `vec3` | nein | Die übliche absolute Geschwindigkeit nach einer Drehung oder einem Zurücksetzen, in Blöcken pro Tick. Sie kann außerhalb dessen liegen, was `velocity` annimmt. |
 | `velocity` | `vec3` | ja | Absolute Geschwindigkeit für diese Reise. Das Feld fehlt anfangs. Jede Komponente muss endlich sein und zwischen -10 und 10 Blöcken pro Tick liegen, beide Grenzen eingeschlossen. Auch beim Wert von `proposed` gilt die Geschwindigkeit als absolut. Entferne das Feld, um die üblichen relativen Flags beizubehalten. Optional. |
+
+## player_drop_result
+
+Das Ergebnis des vorgemerkten Wurfs. Erfordert `world_write`. Nur die anfragende Plugininstanz erhält das Ergebnis, solange sie und die Sitzung des Spielers noch aktiv sind. Schlägt der Befehl fehl, wird die Anfrage verworfen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler, der den Befehl ausgeführt hat. |
+| `request` | `i64` | nein | Die beim Aufruf übergebene Zahl. |
+| `slot` | `i32` | nein | Der Quellslot oder -1, wenn das Plugin den Stapel bereitgestellt hat. |
+| `removed` | `i32` | nein | Anzahl der aus dem Inventar entnommenen Gegenstände. Null bei Ablehnung oder wenn das Plugin den Stapel bereitgestellt hat. |
+| `emitted` | `i32` | nein | Anzahl der Gegenstände, die nach allen Änderungen in der Welt erschienen sind. Null bei Ablehnung. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die neue Gegenstandsentität, nur bei Erfolg. Optional. |
+| `reason` | `str` | nein | `dropped` bei Erfolg, `denied` bei Ablehnung oder `changed`, wenn die Voraussetzungen nicht mehr erfüllt sind. |

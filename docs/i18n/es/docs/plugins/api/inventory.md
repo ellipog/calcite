@@ -48,7 +48,7 @@ Resultado: `bytes`. La pila de objetos como NBT, vacía si la ranura está vací
 
 ## inventory_set
 
-Coloca una pila de objetos en una ranura. Devuelve `denied` para una instantánea de solo lectura, como la de `inventory_click`, y `conflict` para el inventario de un jugador después de `player_grant_items` o `player_item_transaction` en la misma llamada. También devuelve `conflict` para el inventario del jugador en `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` y `player_advancement_awarded`, incluidos los servicios y eventos personalizados que estos invoquen.
+Coloca una pila de objetos en una ranura. Devuelve `denied` para una instantánea de solo lectura, como la de `inventory_click`, y `conflict` para el inventario de un jugador después de `player_drop_slot`, `player_drop_stack`, `player_grant_items` o `player_item_transaction` en la misma llamada. También devuelve `conflict` para el inventario del jugador en `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` y `player_advancement_awarded`, incluidos los servicios y eventos personalizados que estos invoquen.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -471,3 +471,46 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
 | `item` | [`handle:registry_entry`](README.md#handles) | El tipo de objeto. |
 
 Resultado: `bytes`. Un compuesto NBT binario con los identificadores completos de los componentes como claves.
+
+## player_drop_slot
+
+Prepara un lanzamiento desde el inventario de quien ejecuta el comando. Devuelve `not_found` si la ranura está vacía. Un segundo lanzamiento, una entrega, una transacción de objetos o una escritura en el inventario del remitente producen `conflict` en la misma llamada, sin importar el orden. Aunque el comando tenga éxito, tanto `item_drop` como `entity_spawn` deben permitir el lanzamiento. Consulta `player_drop_result`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador que ejecuta este comando. |
+| `request` | `i64` | Un número positivo elegido por el plugin para asociar la solicitud con el resultado. Reutilizarlo no impide otro lanzamiento. |
+| `slot` | `u32` | Una ranura del inventario de 0 a 40, incluidas las de armadura y la mano secundaria. |
+| `amount` | `i32` | Cantidad que se retirará. Debe ser al menos uno y se limita a las unidades disponibles. Editar el objeto que se va a lanzar no cambia esta cantidad. |
+| `scatter` | `bool` | Con true, el objeto sale en una dirección aleatoria. Con false, sale en la dirección en la que mira el jugador. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_drop_stack
+
+Prepara una pila nueva para que la lance quien ejecuta el comando, sin sacarla de su inventario. Comparte el límite y las comprobaciones de `player_drop_slot`. Una llamada correcta solo pone la solicitud en cola.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador que ejecuta este comando. |
+| `request` | `i64` | Un número positivo elegido por el plugin para asociar la solicitud con el resultado. Reutilizarlo no impide otro lanzamiento. |
+| `stack` | `bytes` | Una etiqueta compuesta de objeto sin nombre, de hasta 262144 bytes. La cantidad debe respetar el límite de la pila. |
+| `scatter` | `bool` | Con true, el objeto sale en una dirección aleatoria. Con false, sale en la dirección en la que mira el jugador. |
+
+Devuelve 0 si la operación se completa correctamente.

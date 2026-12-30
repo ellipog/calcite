@@ -48,7 +48,7 @@ Resultado: `bytes`. A pilha de itens em NBT, vazia se o slot estiver vazio.
 
 ## inventory_set
 
-Coloca uma pilha de itens em um slot. Retorna `denied` para um instantâneo somente para leitura, como o de `inventory_click`, e `conflict` para o inventário de um jogador depois de `player_grant_items` ou `player_item_transaction` na mesma chamada. Também retorna `conflict` para o inventário do jogador em `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` e `player_advancement_awarded`, inclusive nos serviços e eventos personalizados que eles chamarem.
+Coloca uma pilha de itens em um slot. Retorna `denied` para um instantâneo somente para leitura, como o de `inventory_click`, e `conflict` para o inventário de um jogador depois de `player_drop_slot`, `player_drop_stack`, `player_grant_items` ou `player_item_transaction` na mesma chamada. Também retorna `conflict` para o inventário do jogador em `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` e `player_advancement_awarded`, inclusive nos serviços e eventos personalizados que eles chamarem.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -471,3 +471,46 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
 | `item` | [`handle:registry_entry`](README.md#handles) | O tipo de item. |
 
 Resultado: `bytes`. Um composto NBT binário com o ID completo de cada componente como chave.
+
+## player_drop_slot
+
+Prepara o arremesso de itens do inventário de quem executa o comando. Retorna `not_found` se o slot estiver vazio. Um segundo arremesso, uma entrega, uma transação de itens ou uma escrita no inventário do remetente na mesma chamada resulta em `conflict`, em qualquer ordem. Mesmo que o comando tenha êxito, tanto `item_drop` quanto `entity_spawn` precisam permitir o arremesso. Veja `player_drop_result`.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador que executa este comando. |
+| `request` | `i64` | Um número positivo escolhido pelo plugin para associar o pedido ao resultado. Reutilizar esse número não impede outro arremesso. |
+| `slot` | `u32` | Um slot do inventário de 0 a 40, incluindo os de armadura e o da mão secundária. |
+| `amount` | `i32` | Quantidade a retirar, de pelo menos uma unidade e limitada à quantidade disponível. Editar o item a ser arremessado não altera essa quantidade. |
+| `scatter` | `bool` | Com true, o item sai em uma direção aleatória. Com false, vai na direção em que o jogador olha. |
+
+Retorna 0 se a operação for bem-sucedida.
+
+## player_drop_stack
+
+Prepara uma pilha nova para que o remetente do comando a arremesse sem retirá-la do inventário. Compartilha o limite e as verificações de `player_drop_slot`. O sucesso da chamada apenas coloca o pedido na fila.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador que executa este comando. |
+| `request` | `i64` | Um número positivo escolhido pelo plugin para associar o pedido ao resultado. Reutilizar esse número não impede outro arremesso. |
+| `stack` | `bytes` | Uma tag composta de item sem nome, de até 262144 bytes. A quantidade precisa respeitar o limite da própria pilha. |
+| `scatter` | `bool` | Com true, o item sai em uma direção aleatória. Com false, vai na direção em que o jogador olha. |
+
+Retorna 0 se a operação for bem-sucedida.

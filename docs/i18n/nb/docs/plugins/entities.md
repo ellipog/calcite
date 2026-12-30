@@ -143,6 +143,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` kan være fra -32768 til 32767. Etter 6000 tikk forsvinner gjenstanden. `FROZEN_AGE` stanser aldringen. `pickup_delay` kan være fra 0 til 32767 tikk. Noen mobber sjekker også denne ventetiden. Med `NEVER_PICKUP` teller ventetiden ikke ned. Begge spesialverdiene hindrer sammenslåing. Sett det aktuelle feltet til 0 for å starte levetiden på nytt eller avslutte ventetiden. En live-instans kan endre tidene straks med `live_set_age` og `live_set_pickup_delay`.
 
+Bruk `DropEdit.spawn` for en nøyaktig posisjon med `Vec3` eller `DropEdit.scatter` for et tilfeldig punkt i blokken som `BlockPos` angir. Sistnevnte henter tre verdier fra pluginens strøm av tilfeldige tall med `random_float`, velger et punkt i den midtre halvdelen av hver akse og senker Y med 0.125 blokker, halve høyden på gjenstanden.
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+Angi `owner` og `thrower` etter behov. Du kan ikke bruke `clear_owner` eller `clear_thrower` når du oppretter gjenstanden. Som standard kan den plukkes opp etter 10 tikk.
+
+Begge kallene krever `world_write`. Før en ID reserveres, sjekker `world_drop_item` at stabelen kan lagres og at verken den eller innholdet er bundet. Reglene for beskyttelse og avbrudd i `entity_spawn` gjelder fortsatt. Du får derfor bare et foreløpig handle. Ingen spiller mister gjenstander, og det utstedes ingen kvittering. Verken `item_drop` eller `player_drop_result` utløses.
+
 ## Områdeskyer med effekter {#area-effect-clouds}
 
 Bruk `CloudState.read` på en eksisterende `minecraft:area_effect_cloud` i en region eller med `whole_world`. Kallet leser alle NBT-dataene til entiteten. Eierens UUID kan bare leses her. De lagrede effektene har varigheten fra før skalering. `custom_color` viser bare en farge som er satt eksplisitt.

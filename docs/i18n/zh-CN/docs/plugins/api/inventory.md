@@ -48,7 +48,7 @@ int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot
 
 ## inventory_set
 
-将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_grant_items` 或 `player_item_transaction` 时，对玩家的物品栏返回 `conflict`。在 `item_damage`、`item_mend`、`projectile_prepare`、`projectile_launch`、`projectile_fired` 和 `player_advancement_awarded` 中对该玩家的物品栏操作也会返回 `conflict`，包括这些事件调用的服务和自定义事件。
+将物品堆放入槽位。对只读快照（例如 `inventory_click` 的快照）返回 `denied`；同一次调用中已调用过 `player_drop_slot`、`player_drop_stack`、`player_grant_items` 或 `player_item_transaction` 时，对玩家的物品栏返回 `conflict`。在 `item_damage`、`item_mend`、`projectile_prepare`、`projectile_launch`、`projectile_fired` 和 `player_advancement_awarded` 中对该玩家的物品栏操作也会返回 `conflict`，包括这些事件调用的服务和自定义事件。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -471,3 +471,46 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
 | `item` | [`handle:registry_entry`](README.md#handles) | 物品类型。 |
 
 结果： `bytes`. 以完整组件 ID 为键的二进制 NBT 复合标签。
+
+## player_drop_slot
+
+暂存一次从命令发送者的物品栏丢出物品的请求。槽位为空时返回 `not_found`。同一次调用中再次请求丢出物品，或同时发放物品、执行物品事务或写入发送者的物品栏，无论先后顺序，都返回 `conflict`。即使命令执行成功，也要等 `item_drop` 和 `entity_spawn` 都允许后才会丢出物品。参见 `player_drop_result`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 执行此命令的玩家。 |
+| `request` | `i64` | 插件选定的正数，用于匹配结果。重复使用同一个数仍可能再次丢出物品。 |
+| `slot` | `u32` | 物品栏槽位编号，范围为 0 到 40，包含盔甲和副手槽位。 |
+| `amount` | `i32` | 要取出的数量，至少为一个，最多取出槽位中的现有数量。修改准备丢出的物品不会改变这个数量。 |
+| `scatter` | `bool` | 为 true 时向随机方向抛出物品。为 false 时朝玩家注视的方向抛出。 |
+
+成功时返回 0。
+
+## player_drop_stack
+
+暂存一次让命令发送者丢出新物品堆的请求，不从物品栏取出物品。与 `player_drop_slot` 共用次数限制，并接受相同的检查。调用成功只表示请求已排队。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 执行此命令的玩家。 |
+| `request` | `i64` | 插件选定的正数，用于匹配结果。重复使用同一个数仍可能再次丢出物品。 |
+| `stack` | `bytes` | 一个未命名的物品复合标签，最多 262144 字节。物品数量不能超过该物品的堆叠上限。 |
+| `scatter` | `bool` | 为 true 时向随机方向抛出物品。为 false 时朝玩家注视的方向抛出。 |
+
+成功时返回 0。

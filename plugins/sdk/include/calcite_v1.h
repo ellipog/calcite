@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 168u
-#define CALCITE_V1_ABI_VERSION 0x100a8u
-#define CALCITE_V1_FN_COUNT 582u
+#define CALCITE_V1_ABI_MINOR 169u
+#define CALCITE_V1_ABI_VERSION 0x100a9u
+#define CALCITE_V1_FN_COUNT 585u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -889,6 +889,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_TERRAIN_RESULT 120u
 #define CALCITE_V1_EVENT_PLAYER_PROFILE_RESULT 121u
 #define CALCITE_V1_EVENT_PORTAL_EXIT 122u
+#define CALCITE_V1_EVENT_PLAYER_DROP_RESULT 123u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2902,6 +2903,9 @@ typedef struct CalciteHostV1 {
     int32_t (*live_bee_timers)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_bee_timers_edit)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
     int32_t (*live_explode_at)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
+    int32_t (*player_drop_slot)(void* host, uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+    int32_t (*player_drop_stack)(void* host, uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+    int32_t (*world_drop_item)(void* host, uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -3165,10 +3169,11 @@ CALCITE_V1_IMPORT("inventory_size") int32_t calcite_v1_inventory_size(uint64_t c
 /* The item stack in a slot. (ID 69) */
 CALCITE_V1_IMPORT("inventory_get") int32_t calcite_v1_inventory_get(uint64_t ctx, uint64_t inventory, uint32_t slot, uint8_t* out_ptr, size_t out_cap);
 /* Puts an item stack in a slot. Returns `denied` for a read-only snapshot, such as
- * `inventory_click`'s, and `conflict` for a player's inventory after `player_grant_items` or
- * `player_item_transaction` in the same call. Also returns `conflict` for the player's inventory
- * in `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` and
- * `player_advancement_awarded`, including services and custom events they call. (ID 70)
+ * `inventory_click`'s, and `conflict` for a player's inventory after `player_drop_slot`,
+ * `player_drop_stack`, `player_grant_items` or `player_item_transaction` in the same call. Also
+ * returns `conflict` for the player's inventory in `item_damage`, `item_mend`,
+ * `projectile_prepare`, `projectile_launch`, `projectile_fired` and `player_advancement_awarded`,
+ * including services and custom events they call. (ID 70)
  */
 CALCITE_V1_IMPORT("inventory_set") int32_t calcite_v1_inventory_set(uint64_t ctx, uint64_t inventory, uint32_t slot, const uint8_t* item_ptr, size_t item_len);
 /* Queues a chest, anvil, or hopper screen without a backing block. Clicks emit `inventory_click`
@@ -3187,10 +3192,10 @@ CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t c
  * `missing_capability` without it: `action_audit` for `block_break_check`,
  * `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining`
  * for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and
- * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` and
- * `terrain_result` also need `world_write`. `plugin_broadcast` requires `broadcast_filter`.
- * Subscribing to `service_change` also needs `messaging`. `player_profile_result` also needs
- * `net_http`. (ID 74)
+ * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result`,
+ * `player_drop_result` and `terrain_result` also need `world_write`. `plugin_broadcast` requires
+ * `broadcast_filter`. Subscribing to `service_change` also needs `messaging`.
+ * `player_profile_result` also needs `net_http`. (ID 74)
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler
@@ -5780,6 +5785,21 @@ CALCITE_V1_IMPORT("live_bee_timers_edit") int32_t calcite_v1_live_bee_timers_edi
  * hit nothing. (ID 581)
  */
 CALCITE_V1_IMPORT("live_explode_at") int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
+/* Stage one drop from the command sender's inventory. Returns `not_found` for an empty slot. A
+ * second drop, grant, item transaction or write to the sender's inventory in either order returns
+ * `conflict`. A successful command still needs both `item_drop` and `entity_spawn` to allow the
+ * drop. See `player_drop_result`. (ID 582)
+ */
+CALCITE_V1_IMPORT("player_drop_slot") int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+/* Stage a new stack for the command sender to drop without taking it from their inventory. Shares
+ * the limit and checks of `player_drop_slot`. A successful call only queues the request. (ID 583)
+ */
+CALCITE_V1_IMPORT("player_drop_stack") int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+/* Queues a supplied stack as an item entity without touching an inventory. Checks bindings inside
+ * the stack and whether it can be saved before reserving an ID. Uses `entity_spawn` scope,
+ * protection and cancellation. No player drop events. (ID 584)
+ */
+CALCITE_V1_IMPORT("world_drop_item") int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

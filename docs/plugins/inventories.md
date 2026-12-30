@@ -50,7 +50,7 @@ A player's inventory has 41 slots: 0 to 8 the hotbar, 9 to 35 the rest, 36 to 39
 | `player_inventory(player)` | The player's inventory. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | The number of slots, 41. | `stale_handle` for a handle from another call or a player who left. `out_of_region`. |
 | `inventory_get(inventory, slot)` | The stack in a slot as NBT, or empty bytes for an empty slot. | `bad_argument` for a slot past 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_grant_items` or `player_item_transaction` in the same call. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Puts a stack in a slot, or clears it for empty bytes. Needs `world_write`. | `bad_argument` for a slot past 40, a stack without a string `id`, or components that don't match their codecs. `bad_layout` if `item` isn't NBT. `conflict` after `player_drop_slot`, `player_drop_stack`, `player_grant_items` or `player_item_transaction` in the same call. `stale_handle`, `out_of_region`. |
 
 These calls work on other inventories too: the one a `"container_open"` handler gets, which can be changed, the read-only ones `"inventory_click"`, `"virtual_menu"` and `"container_close"` give (`denied` for `inventory_set`), and a [virtual container](#virtual-containers) while the call that opened it runs. Those have their own sizes, so ask `inventory_size`. The snapshots for `reserved_loot` are read-only.
 
@@ -556,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` gives the unpaid amounts in cost order and skips rewards. `StorageQuote.Overflow` gives the leftovers in reward order. Both keep zeros. `StorageQuote.Fits` includes earlier edits, with `none` for no net change.
 
 The quote leaves the plan unchanged and reserves nothing. Call `build` to check the request size. Submit for the same player and confirm `player_item_sequence` later. A stale slot or a reward bound to someone else can still prevent the trade.
+
+## Dropping items from a command
+
+With `world_write`, an ordinary player command can queue one drop for the sender only. `drop_selected` uses `player_drop_slot` on the selected hotbar slot (0 to 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Use `drop_slot` or `drop_equipment` for other slots. Slots 9 to 35 hold the rest of the inventory, 36 to 39 cover feet, legs, chest and head, and 40 is the off hand. `drop_stack` uses `player_drop_stack` to throw a supplied stack without taking anything from the inventory. Soulbound items and boxes containing them cannot be dropped.
+
+A successful call only queues the drop. A failed command, a failure reply or an unknown command discards it. Both `item_drop` and `entity_spawn` must allow the drop. A veto or a change to the source prevents removal. Editing the offered count changes only how many items appear in the world.
+
+Subscribe to `player_drop_result` in the region with `events` and `world_write`. Use `DropResult.read(e)` to check `.reason`, `.slot`, `.removed`, `.emitted` and `.entity`. Choose a positive `request` number to match the result. A plugin reload or a lost player session can prevent delivery. The server can also skip the result when the event budget runs out. Retrying with the same number can drop items twice.
 
 ## Giving a whole kit
 

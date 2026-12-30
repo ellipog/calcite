@@ -1,0 +1,548 @@
+/// Run real command drops through both event decisions. The slot, item on
+/// the ground, sender's packets and requester's result must agree.
+module test.plugin_player_drops
+
+import plugin.loader.{Notice}
+import protocol.play.{ClientboundContainerSetSlot}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, stopped}
+import test.support.plugin_fixture.{
+    build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data,
+    run_child_on, typed,
+}
+
+const TOSS: str = #"
+import calcite.{AbiError, BlockPos, CALL_KIND_COMMAND, COMMAND_ANSWER_UNKNOWN, Entity, GlobalCtx, LOG_LEVEL_INFO,
+    Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND,
+    STATUS_STALE_HANDLE, Uuid, Vec3, World}
+import calcite.attrs.{on, plugin}
+import calcite.dropped_items.{DropEdit, DropState, FROZEN_AGE, NEVER_PICKUP}
+import calcite.items.{edit_item, new_item}
+import calcite.kit.{CommandInput, Event, Part, Text, arg_spec, arg_text, command_spec, from_bytes, reply, to_bytes}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "toss", api: "1.169")
+pub struct Toss {
+    offer: Offer
+    receipt: Receipt
+}
+
+fn supplied() -> List<u8> {
+    let apple = "\{id:'minecraft:apple',count:5,components:\{'minecraft:custom_data':\{parcel:91\}\}\}"
+    return to_bytes(parse_snbt(apple)!)
+}
+
+fn invalid_world(ctx: RegionCtx, world: World, at: Vec3) ! AbiError {
+    let err(stack) = ctx.world_drop_item(world, at, [10u8], []) else panic("truncated stack")
+    let err(patch) = ctx.world_drop_item(world, at, supplied(), [10u8]) else panic("truncated settings")
+    assert(stack.code == STATUS_BAD_LAYOUT and patch.code == STATUS_BAD_LAYOUT)
+    for bad in ["\{Item:\{id:'minecraft:diamond',count:1\}\}", "\{Owner:[I;1,2,3]\}", "\{PickupDelay:-1s\}", "\{Health:1\}"] {
+        let err(e) = ctx.world_drop_item(world, at, supplied(), to_bytes(parse_snbt(String(bad))!)) else panic("accepted {bad}")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    var apple = try new_item("apple")
+    try apple.bind_to(ctx, Uuid { least: 7 })
+    var bundle = try new_item("bundle")
+    try bundle.set("bundle_contents", Tag.List([try from_bytes(try apple.build(ctx))]))
+    let nested = try bundle.build(ctx)
+    let err(bound) = ctx.world_drop_item(world, at, nested, []) else panic("dropped a bound item inside a bundle")
+    assert(bound.code == STATUS_DENIED)
+}
+
+fn parcel_owner() -> Uuid { return Uuid { most: 0x8123456789abcdefu64, least: 17 } }
+
+fn place(ctx: RegionCtx, p: Player, x: i64) -> String ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let at = Vec3 { x: f64.nearest(x) + 0.125, y: -57.25, z: 5.875 }
+    if x == 0 {
+        try invalid_world(ctx, world, at)
+        return String("rejected.")
+    }
+    let item = try edit_item(ctx, supplied())
+    let drop = if x == 8 {
+        try (DropEdit {}).scatter(ctx, world, BlockPos { x: 8, y: -57, z: 5 }, item)
+    } else {
+        let edit = DropEdit { health: some(11), age: some(FROZEN_AGE), pickup_delay: some(NEVER_PICKUP),
+            owner: some(parcel_owner()), thrower: some(try ctx.player_uuid(p)) }
+        try edit.spawn(ctx, world, at, item)
+    }
+    let err(early) = ctx.entity_snapshot(drop) else panic("item visible before commit")
+    assert(drop.raw != 0 and early.code == STATUS_STALE_HANDLE)
+    return "reserved {drop.raw}."
+}
+
+fn landed(ctx: RegionCtx, p: Player, mode: String, entity: Entity) ! AbiError {
+    if mode == "veto" {
+        let err(e) = ctx.entity_snapshot(entity) else panic("cancelled item still present")
+        assert(e.code == STATUS_STALE_HANDLE)
+        return
+    }
+    let state = try DropState.read(ctx, entity)
+    if mode == "exact" {
+        assert(state.health == 11 and state.age == FROZEN_AGE and state.pickup_delay == NEVER_PICKUP)
+        assert(state.owner == some(parcel_owner()) and state.thrower == some(try ctx.player_uuid(p)))
+    } else {
+        assert(state.health == 5 and state.owner == none and state.thrower == none)
+        // Each tick since insertion has counted down one tick of the default delay.
+        assert(state.age >= 0 and state.pickup_delay > 0 and state.age + state.pickup_delay == 10)
+    }
+}
+
+fn invalid(ctx: RegionCtx, p: Player) {
+    for (request, slot, amount) in [
+        (0i64, 7u32, 2), (-1i64, 7u32, 2), (1i64, 41u32, 1), (1i64, 7u32, 0), (1i64, 7u32, -1),
+    ] {
+        let err(e) = ctx.player_drop_slot(p, request, slot, amount, false) else panic("accepted invalid drop")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+    let err(empty) = ctx.player_drop_slot(p, 1, 35, 1, false) else panic("empty slot")
+    assert(empty.code == STATUS_NOT_FOUND)
+    let err(zero) = ctx.player_drop_stack(p, 0, supplied(), false) else panic("zero request")
+    assert(zero.code == STATUS_BAD_ARGUMENT)
+    let over = to_bytes(parse_snbt("\{id:'minecraft:diamond_sword',count:2\}")!)
+    let err(_) = ctx.player_drop_stack(p, 1, over, true) else panic("overstacked sword")
+    let alex = ctx.player_by_name("Alex")!
+    let err(_) = ctx.player_drop_slot(alex, 1, 7, 1, false) else panic("someone else's inventory")
+    let err(_) = ctx.player_drop_stack(alex, 1, supplied(), false) else panic("someone else's throw")
+}
+
+fn competing(ctx: RegionCtx, p: Player, mode: String) ! AbiError {
+    if mode == "grant" {
+        let stacks = to_bytes(parse_snbt("[\{id:'minecraft:brick',count:2\}]")!)
+        try ctx.player_grant_items(p, 1, stacks)
+    } else if mode == "trade" {
+        let change = to_bytes(parse_snbt("\{give:[\{id:'minecraft:brick',count:2\}]\}")!)
+        try ctx.player_item_transaction(p, 1, change)
+    } else {
+        let bag = try ctx.player_inventory(p)
+        try ctx.inventory_set(bag, 7, try ctx.inventory_get(bag, 7))
+    }
+}
+
+// A raw command can stage a request and still return COMMAND_ANSWER_UNKNOWN.
+pub struct Offer {}
+
+impl Part for Offer {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        let mode = arg_spec("mode", "word", LinkedMap<String, Tag>(), false)
+        let number = arg_spec("number", "word", LinkedMap<String, Tag>(), false)
+        _ = try ctx.command_register(command_spec(["offer"], [mode, number], -1, "", "region"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_COMMAND { return none }
+        let cmd = CommandInput.read(data)!
+        if cmd.command != "offer" or cmd.suggest != none { return none }
+        let p = cmd.sender.player()!
+        let mode = arg_text(cmd, "mode")!!
+        let n = i64.parse(arg_text(cmd, "number")!!)!
+        let ctx = RegionCtx { token: token }
+        if mode == "world" {
+            reply(ctx, Text.plain(place(ctx, p, n)!), false)!
+            return some(0)
+        }
+        if mode == "exact" or mode == "scatter" or mode == "veto" {
+            landed(ctx, p, mode, Entity { raw: u64.wrap(n) })!
+            reply(ctx, Text.plain("checked."), false)!
+            return some(0)
+        }
+        if mode == "invalid" {
+            invalid(ctx, p)
+        } else if mode == "grant" or mode == "trade" or mode == "write" {
+            competing(ctx, p, mode.copy())!
+            let err(e) = ctx.player_drop_slot(p, n, 7, 2, false) else panic("dropped after {mode}")
+            assert(e.code == STATUS_CONFLICT)
+        } else if mode == "service" {
+            let write = ctx.service_lookup("watch", "rewrite", "1")!
+            assert(ctx.service_call(write, 0, [0u8])! == [0u8])
+            let err(e) = ctx.player_drop_stack(p, n, supplied(), false) else panic("drop after service write")
+            assert(e.code == STATUS_CONFLICT)
+        } else if mode == "again" {
+            ctx.player_drop_slot(p, n, 7, 2, false)!
+            let err(slot) = ctx.player_drop_slot(p, n + 1, 0, 1, false) else panic("two slots")
+            let err(item) = ctx.player_drop_stack(p, n + 2, supplied(), true) else panic("second stack")
+            assert(slot.code == STATUS_CONFLICT and item.code == STATUS_CONFLICT)
+            let write = ctx.service_lookup("watch", "rewrite", "1")!
+            assert(ctx.service_call(write, 0, [0u8])! == [1u8])
+            assert(ctx.service_call(write, 0, [1u8])! == [0u8])
+            for op in ["grant", "trade", "write"] {
+                let err(e) = competing(ctx, p, String(op)) else panic("{op} after drop")
+                assert(e.code == STATUS_CONFLICT)
+            }
+        } else {
+            if mode == "supplied" or mode == "ignored" {
+                ctx.player_drop_stack(p, n, supplied(), true)!
+            } else {
+                let slot = if mode == "held" { 0u32 } else if mode == "off" { 40u32 } else { 7u32 }
+                ctx.player_drop_slot(p, n, slot, if mode == "held" { 99 } else { 2 }, false)!
+            }
+            if mode == "ignored" {
+                ctx.log(LOG_LEVEL_INFO, "ignored {n}")!
+                return some(i32.wrap(COMMAND_ANSWER_UNKNOWN))
+            }
+            if mode != "failed" {
+                reply(ctx, Text.plain("staged {n}."), false)!
+                return some(0)
+            }
+        }
+        // Discard any earlier offer, grant or transaction in this call.
+        reply(ctx, Text.plain("declined {mode}."), true)!
+        return some(0)
+    }
+}
+
+@on("player_drop_result")
+pub fn receipt(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player")!
+    assert((try ctx.player_name(player)) == "Steve")
+    let Tag.Long(n) = e.fields["request"] else fail AbiError { code: -1 }
+    let Tag.Int(slot) = e.fields["slot"] else fail AbiError { code: -2 }
+    let Tag.Int(removed) = e.fields["removed"] else fail AbiError { code: -3 }
+    let Tag.Int(emitted) = e.fields["emitted"] else fail AbiError { code: -4 }
+    let Tag.String(reason) = e.fields["reason"] else fail AbiError { code: -5 }
+    assert(e.fields.contains("entity") == (reason == "dropped"))
+    let id = if reason == "dropped" { e.entity("entity")!.raw } else { 0u64 }
+    try ctx.log(LOG_LEVEL_INFO, "{n} {slot} {removed} {emitted} {reason} {id}")
+}
+"#
+
+const WATCH: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, SPAWN_REASON_PLUGIN, STATUS_CONFLICT}
+import calcite.attrs.{export_service, on, plugin}
+import calcite.kit.{Event, from_bytes, to_bytes}
+import calcite.world_tools.{CAUSE_PLUGIN, Guard, mask_of, set_guards}
+import std.nbt.{Tag, parse_snbt}
+
+@plugin(id: "watch", api: "1.169")
+pub struct Watch {
+    offered: Offered
+    arriving: Arriving
+    leaked: Leaked
+    rewrite: Rewrite
+}
+
+@export_service("rewrite")
+pub fn rewrite(ctx: RegionCtx, input: List<u8>) -> List<u8> ! AbiError {
+    let player = try ctx.player_by_name(if input[0] == 0 { "Steve" } else { "Alex" })
+    let bag = try ctx.player_inventory(player)
+    let stack = try ctx.inventory_get(bag, 7)
+    if let err(e) = ctx.inventory_set(bag, 8, stack) {
+        if e.code == STATUS_CONFLICT { return [1u8] }
+        fail e
+    }
+    return [0u8]
+}
+
+@on("item_drop")
+pub fn offered(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.Compound(stack) = e.fields["item"] else fail AbiError { code: -1 }
+    let Tag.String(id) = stack["id"] else fail AbiError { code: -2 }
+    let Tag.Int(count) = stack["count"] else fail AbiError { code: -3 }
+    try ctx.log(LOG_LEVEL_INFO, "offer {id} {count}")
+    if id == "minecraft:stone" {
+        try Event.cancel(ctx, true)
+    } else if id == "minecraft:flint" {
+        // The source is the offhand. A write to the selected slot can stand.
+        let bag = try ctx.player_inventory(e.player("player")!)
+        try ctx.inventory_set(bag, 0, to_bytes(parse_snbt("\{id:'minecraft:feather',count:8\}")!))
+    } else if id == "minecraft:diamond" {
+        try ctx.event_set_field("item", to_bytes(parse_snbt("\{id:'minecraft:emerald',count:3\}")!))
+    } else if id == "minecraft:copper_ingot" or id == "minecraft:prismarine_shard" {
+        let bag = try ctx.player_inventory(e.player("player")!)
+        if id == "minecraft:copper_ingot" {
+            try ctx.inventory_set(bag, 7, to_bytes(parse_snbt("\{id:'minecraft:bread',count:5\}")!))
+        } else {
+            try ctx.inventory_set(bag, 7, try ctx.inventory_get(bag, 7))
+        }
+    }
+}
+
+@on("entity_spawn")
+pub fn arriving(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.entity("entity")!
+    let at = try ctx.entity_snapshot(entity)
+    if (try ctx.id_name(RegistryEntry { raw: at.kind })) != "minecraft:item" { return }
+    // Check the supplied position before the first tick can move the item.
+    if at.x >= 6.0 {
+        assert(u32.wrap(e.get<i32>("reason")!) == SPAWN_REASON_PLUGIN)
+        if at.x == 6.125 {
+            assert(at.y == -57.25 and at.z == 5.875)
+            let cell = BlockPos { x: 10, y: -58, z: 5 }
+            let guard = Guard { min: cell, max: cell, deny: mask_of([CAUSE_PLUGIN]) }
+            try set_guards(ctx, try ctx.world_by_name("minecraft:overworld"), [guard])
+            try ctx.log(LOG_LEVEL_INFO, "exact {entity.raw}")
+        } else if at.x == 9.125 {
+            try Event.cancel(ctx, true)
+            try ctx.log(LOG_LEVEL_INFO, "veto {entity.raw}")
+        } else {
+            assert(at.x >= 8.25 and at.x < 8.75 and at.z >= 5.25 and at.z < 5.75)
+            assert(at.y >= -56.875 and at.y < -56.375)
+            try ctx.log(LOG_LEVEL_INFO, "scatter {entity.raw}")
+        }
+        return
+    }
+    try ctx.log(LOG_LEVEL_INFO, "spawn {entity.raw}")
+    // This callback still sees the full source. Its write waits for the
+    // deferred inventory queue even if the drop itself is refused.
+    let bag = try ctx.player_inventory(try ctx.player_by_name("Steve"))
+    let Tag.Compound(stack) = try from_bytes(try ctx.inventory_get(bag, 7)) else fail AbiError { code: -4 }
+    if stack["id"] == Tag.String("minecraft:coal") {
+        assert(stack["count"] == Tag.Int(4))
+        try Event.cancel(ctx, true)
+    } else if stack["id"] == Tag.String("minecraft:quartz") {
+        assert(stack["count"] == Tag.Int(4))
+        try ctx.inventory_set(bag, 7, to_bytes(parse_snbt("\{id:'minecraft:bread',count:6\}")!))
+    }
+}
+
+@on("player_drop_result")
+pub fn leaked(ctx: RegionCtx, e: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "other plugin received {e.fields.len()} fields")
+}
+"#
+
+fn heard(rig: mut Rig) -> List<String> {
+    let d = mut rig.server.driver.value else panic("no plugin host")
+    var messages = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => messages.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler} failed with {f.message}"),
+            _ => {},
+        }
+    }
+    return messages
+}
+
+fn count_items(rig: Rig) -> usize {
+    return rig.server.entity_turns(0).filter(|row| row.0.kind == "minecraft:item").len()
+}
+
+fn seventh(rig: mut Rig, id: str, count: i32) {
+    let got = answer(mut rig, "data get entity Steve Inventory[\{Slot:7b\}]")
+    assert(got.contains("minecraft:{id}") and got.contains("count: {count}"), "slot 7 held {got}")
+}
+
+fn ask(rig: mut Rig, steve: usize, mode: str, number: i64) -> (String, List<String>) {
+    let text = typed(mut rig, steve, "toss:offer {mode} {number}")
+    rig.tick_n(2)
+    return (text, heard(mut rig))
+}
+
+fn declined(rig: mut Rig, steve: usize) {
+    var bag = answer(mut rig, "data get entity Steve Inventory")
+    var other = answer(mut rig, "data get entity Alex Inventory")
+    for mode in ["invalid", "grant", "trade", "write", "service", "again", "failed", "ignored"] {
+        let (reply, notes) = ask(mut rig, steve, mode, 37)
+        if mode == "ignored" {
+            assert(not reply.contains("staged") and notes == ["ignored 37"], "{reply} {notes}")
+        } else {
+            assert(reply.contains("declined {mode}.") and notes.is_empty(), "{mode} got {reply} {notes}")
+        }
+        assert(count_items(rig) == 0, "an item escaped during {mode}")
+        // A failure reply discards the drop. It doesn't roll back another
+        // player's write, or the service write that ruled out a drop.
+        if mode == "service" or mode == "again" {
+            let name = if mode == "service" { "Steve" } else { "Alex" }
+            let kept = answer(mut rig, "data get entity {name} Inventory[\{Slot:8b\}]")
+            assert(kept.contains("minecraft:gold_ingot") and kept.contains("count: 4"), kept)
+            seventh(mut rig, "gold_ingot", 4)
+            if mode == "service" { bag = answer(mut rig, "data get entity Steve Inventory") }
+            if mode == "again" { other = answer(mut rig, "data get entity Alex Inventory") }
+        }
+        assert(answer(mut rig, "data get entity Steve Inventory") == bag, "inventory changed during {mode}")
+        assert(answer(mut rig, "data get entity Alex Inventory") == other, "other inventory changed during {mode}")
+    }
+}
+
+fn refused(rig: mut Rig, steve: usize, n: i64, id: str, spawn: bool, reason: str) {
+    rig.console("item replace entity Steve hotbar.7 with minecraft:{id} 4")
+    rig.tick()
+    let (reply, notes) = ask(mut rig, steve, "slot", n)
+    assert(not reply.contains("staged"), "success for {id} after veto")
+    assert(notes.len() == (if spawn { 3 } else { 2 }), "{id} got {notes}")
+    assert(notes[0] == "offer minecraft:{id} 2", "{id} got {notes}")
+    if spawn { assert(notes[1].starts_with("spawn "), "{id} got {notes}") }
+    let last = notes[notes.len() - 1].copy()
+    if reason == "write" {
+        assert(last == "{n} 7 0 0 denied 0" or last == "{n} 7 0 0 changed 0", last)
+    } else {
+        assert(last == "{n} 7 0 0 {reason} 0", last)
+    }
+    assert(count_items(rig) == 0, "item escaped for {id}")
+}
+
+fn dropped(rig: mut Rig, steve: usize, mode: str, n: i64, slot: i32, offered: str, removed: i32, emitted: i32) {
+    let (reply, notes) = ask(mut rig, steve, mode, n)
+    assert(reply.contains("staged {n}."), "{mode} got {reply} {notes}")
+    assert(notes.len() == 3 and notes[0] == "offer minecraft:{offered}", "{mode} got {notes}")
+    assert(notes[1].starts_with("spawn ") and notes[1] != "spawn 0", "{mode} got {notes}")
+    let entity = notes[1][6..].copy()
+    assert(notes[2] == "{n} {slot} {removed} {emitted} dropped {entity}", "{mode} got {notes}")
+    assert(count_items(rig) == 1, "expected a single item entity for {mode}")
+}
+
+fn ground(rig: mut Rig, id: str, count: i32) {
+    let stack = answer(mut rig, "data get entity @e[type=minecraft:item,limit=1] Item")
+    assert(stack.contains("minecraft:{id}") and stack.contains("count: {count}"), stack)
+    if id == "apple" { assert(stack.contains("parcel: 91"), stack) }
+    rig.console("kill @e[type=minecraft:item]")
+    rig.tick()
+    assert(count_items(rig) == 0)
+}
+
+fn sent_slot(rig: Rig, steve: usize, slot: i16, count: i32) {
+    var found = 0
+    for (id, body) in rig.clients[steve].play_bytes.copy()! {
+        if id != ClientboundContainerSetSlot.id(State.Play) { continue }
+        var r = Reader.new(body.copy())
+        let menu = r.varint()!
+        _ = r.varint()!
+        let index = r.i16()!
+        if menu == 0 and index == slot {
+            assert(r.varint()! == count, "wrong client count on slot {slot}")
+            found += 1
+        }
+    }
+    assert(found == 1, "slot {slot} sent {found} times")
+}
+
+fn world_drops(rig: mut Rig, steve: usize) {
+    let (bad, rejected) = ask(mut rig, steve, "world", 0)
+    assert(bad.contains("rejected.") and rejected.is_empty() and count_items(rig) == 0, "{bad} {rejected}")
+    for (x, mode) in [(6i64, "exact"), (8i64, "scatter"), (9i64, "veto")] {
+        let (reply, notes) = ask(mut rig, steve, "world", x)
+        // Only entity_spawn. Neither item_drop nor a player receipt belongs to a world drop.
+        assert(notes.len() == 1 and notes[0].starts_with("{mode} "), "{mode} got {reply} {notes}")
+        let raw = i64.parse(notes[0][mode.len() + 1..].copy())!
+        assert(raw > 0 and reply.contains("reserved {raw}."), reply)
+        let (read, extra) = ask(mut rig, steve, mode, raw)
+        assert(read.contains("checked.") and extra.is_empty(), "{mode} got {read} {extra}")
+        if mode == "veto" {
+            assert(count_items(rig) == 0)
+        } else {
+            assert(count_items(rig) == 1)
+            ground(mut rig, "apple", 5)
+        }
+    }
+    // The other plugin's guard at x 10 runs before entity_spawn.
+    let (guarded, notes) = ask(mut rig, steve, "world", 10)
+    assert(guarded.contains("reserved ") and notes.is_empty() and count_items(rig) == 0, "{guarded} {notes}")
+}
+
+fn scene(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    rig.console("op Steve")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.console("tp Alex 3.5 -60 0.5")
+    rig.tick()
+    rig.accept_pending(steve)
+    rig.accept_pending(alex)
+    rig.console("item replace entity Steve hotbar.0 with minecraft:stick 4")
+    rig.console("item replace entity Steve hotbar.7 with minecraft:gold_ingot 4")
+    rig.console("item replace entity Alex hotbar.7 with minecraft:gold_ingot 4")
+    rig.tick_n(2)
+    _ = heard(mut rig)
+    declined(mut rig, steve)
+
+    refused(mut rig, steve, 41, "stone", false, "denied")
+    seventh(mut rig, "stone", 4)
+    refused(mut rig, steve, 42, "coal", true, "denied")
+    seventh(mut rig, "coal", 4)
+
+    // Even an equal replacement invalidates a debit from this unselected slot.
+    refused(mut rig, steve, 43, "prismarine_shard", false, "write")
+    seventh(mut rig, "prismarine_shard", 4)
+    refused(mut rig, steve, 44, "copper_ingot", false, "write")
+    seventh(mut rig, "bread", 5)
+    refused(mut rig, steve, 45, "quartz", true, "changed")
+    seventh(mut rig, "bread", 6)
+
+    // Two diamonds pay for one edited stack of three emeralds.
+    rig.console("item replace entity Steve hotbar.7 with minecraft:diamond 6")
+    rig.tick_n(2)
+    rig.clients[steve].play_bytes = some([])
+    dropped(mut rig, steve, "slot", 4294967301i64, 7, "diamond 2", 2, 3)
+    sent_slot(rig, steve, 43i16, 4)
+    seventh(mut rig, "diamond", 4)
+    ground(mut rig, "emerald", 3)
+
+    // The client hasn't predicted a drop on its selected slot.
+    rig.clients[steve].play_bytes = some([])
+    dropped(mut rig, steve, "held", 47, 0, "stick 4", 4, 4)
+    sent_slot(rig, steve, 36i16, 0)
+    rig.clients[steve].play_bytes = none
+    assert(not answer(mut rig, "data get entity Steve Inventory").contains("minecraft:stick"))
+    ground(mut rig, "stick", 4)
+
+    rig.console("item replace entity Steve weapon.offhand with minecraft:flint 5")
+    rig.tick()
+    dropped(mut rig, steve, "off", 48, 40, "flint 2", 2, 2)
+    let gear = answer(mut rig, "data get entity Steve equipment")
+    assert(gear.contains("minecraft:flint") and gear.contains("count: 3"), gear)
+    ground(mut rig, "flint", 2)
+    let selected = answer(mut rig, "data get entity Steve Inventory[\{Slot:0b\}]")
+    assert(selected.contains("minecraft:feather") and selected.contains("count: 8"), selected)
+
+    let bag = answer(mut rig, "data get entity Steve Inventory")
+    // Correlation numbers don't suppress a later command with the same number.
+    for _ in 0..2 {
+        dropped(mut rig, steve, "supplied", 49, -1, "apple 5", 0, 5)
+        ground(mut rig, "apple", 5)
+    }
+    world_drops(mut rig, steve)
+    assert(answer(mut rig, "data get entity Steve Inventory") == bag)
+    assert(answer(mut rig, "data get entity Steve equipment") == gear)
+    assert(heard(mut rig).is_empty(), "late or duplicate result")
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_PLAYER_DROP_RECORD") {
+        set_workers(case_workers())
+        let wasm = exists("{dir}/plugins/toss.wasm")
+        let (start, _) = recorded_with_data(dir.copy(), ["toss", "watch"], join(dir.copy(), "world"), wasm)
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_PLAYER_DROP_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        let wasm = exists("{dir}/plugins/toss.wasm")
+        var server = replayed_with_data(dir.copy(), ["toss", "watch"], join(dir.copy(), "world-{workers}"), wasm)
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_PLAYER_DROP_FIXTURES")
+    let publish = "CALCITE_BUILD_PLAYER_DROP_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["toss", "watch"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            let wasm = runtime == "wasm"
+            let caps = "\"commands\", \"events\", \"world_write\", \"messaging\""
+            assert(build_plugin(dir.copy(), "toss", String(TOSS), caps, wasm, "1.169"))
+            assert(build_plugin(dir.copy(), "watch", String(WATCH), "\"events\", \"world_write\", \"messaging\"", wasm, "1.169"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_player_drops", "CALCITE_PLAYER_DROP_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_player_drops", "CALCITE_PLAYER_DROP_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} player drop commands and 1 and 4 worker replay")
+    }
+    println("ok")
+}

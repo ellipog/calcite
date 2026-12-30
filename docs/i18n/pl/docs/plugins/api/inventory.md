@@ -48,7 +48,7 @@ Wynik: `bytes`. Stos przedmiotów w formacie NBT. Dla pustego slotu wynik jest p
 
 ## inventory_set
 
-Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. Zwraca też `conflict` dla ekwipunku gracza w `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` i `player_advancement_awarded`, również w wywoływanych przez nie usługach i własnych zdarzeniach.
+Umieszcza stos przedmiotów w slocie. Zwraca `denied` dla migawki tylko do odczytu, np. ze zdarzenia `inventory_click`, oraz `conflict` dla ekwipunku gracza po użyciu `player_drop_slot`, `player_drop_stack`, `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. Zwraca też `conflict` dla ekwipunku gracza w `item_damage`, `item_mend`, `projectile_prepare`, `projectile_launch`, `projectile_fired` i `player_advancement_awarded`, również w wywoływanych przez nie usługach i własnych zdarzeniach.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -471,3 +471,46 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
 | `item` | [`handle:registry_entry`](README.md#handles) | Typ przedmiotu. |
 
 Wynik: `bytes`. Binarny znacznik NBT typu compound z pełnymi identyfikatorami komponentów jako kluczami.
+
+## player_drop_slot
+
+Zleca jeden wyrzut z ekwipunku gracza, który wykonuje polecenie. Dla pustego slotu zwraca `not_found`. Kolejny wyrzut, przyznanie przedmiotów, transakcja przedmiotami lub zapis do ekwipunku tego gracza w tym samym wywołaniu powoduje `conflict` niezależnie od kolejności. Nawet jeśli polecenie się powiedzie, na wyrzut muszą zezwolić zarówno `item_drop`, jak i `entity_spawn`. Zobacz `player_drop_result`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 582 | 1.169 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz wykonujący to polecenie. |
+| `request` | `i64` | Liczba dodatnia wybrana przez wtyczkę do powiązania żądania z wynikiem. Ponowne użycie tej liczby nie zapobiega kolejnemu wyrzutowi. |
+| `slot` | `u32` | Slot ekwipunku od 0 do 40, w tym sloty zbroi i drugiej ręki. |
+| `amount` | `i32` | Liczba przedmiotów do pobrania. Podaj co najmniej jeden. Serwer pobierze najwyżej tyle, ile jest dostępnych. Zmiana wyrzucanego przedmiotu nie wpływa na tę liczbę. |
+| `scatter` | `bool` | Wartość true oznacza wyrzut w losowym kierunku, a false w kierunku, w którym patrzy gracz. |
+
+W razie powodzenia zwraca 0.
+
+## player_drop_stack
+
+Zleca graczowi wykonującemu polecenie wyrzucenie nowego stosu bez pobierania go z ekwipunku. Współdzieli limit z `player_drop_slot` i podlega tym samym kontrolom. Udane wywołanie jedynie dodaje żądanie do kolejki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 583 | 1.169 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz wykonujący to polecenie. |
+| `request` | `i64` | Liczba dodatnia wybrana przez wtyczkę do powiązania żądania z wynikiem. Ponowne użycie tej liczby nie zapobiega kolejnemu wyrzutowi. |
+| `stack` | `bytes` | Jeden bezimienny tag złożony opisujący przedmiot, do 262144 bajtów. Liczba przedmiotów nie może przekroczyć limitu stosu. |
+| `scatter` | `bool` | Wartość true oznacza wyrzut w losowym kierunku, a false w kierunku, w którym patrzy gracz. |
+
+W razie powodzenia zwraca 0.

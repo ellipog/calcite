@@ -900,3 +900,24 @@ int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_
 | `max_z` | `i32` | チャンクの最大Z座標。 |
 
 結果: `bool`. サーバースコープの場合、または一時的に借りたものも含めてリージョンが全チャンクを所有している場合は真です。グローバル呼び出しとライブ呼び出しでは偽です。
+
+## world_drop_item
+
+渡したスタックをアイテムエンティティとして出現させる処理をキューに入れます。インベントリは変更しません。ID を予約する前に、スタックとその中身の紐付けを確認し、保存できるかを調べます。スコープ、保護、キャンセルの規則は `entity_spawn` と同じです。プレイヤーがアイテムを投げるイベントは発生しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 呼び出し元のリージョン内の位置。 |
+| `stack` | `bytes` | 空でないスタックの NBT。最大 262144 バイトです。 |
+| `settings` | `bytes` | 省略可能な NBT コンパウンド。最大 1024 バイトです。`Health`、`Age`、`PickupDelay` は short 型、`Owner` と `Thrower` は UUID で指定します。拾えるまでの待ち時間は既定で十ティックです。 |
+
+結果: [`handle:entity`](README.md#handles). 予約したエンティティです。後で出現が拒否されると、このハンドルは無効になることがあります。
