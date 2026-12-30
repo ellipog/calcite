@@ -550,3 +550,21 @@ int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const 
 | `filter` | [`handle:filter`](README.md#handles) | 本插件注册的过滤器。 |
 
 结果： [`layouts:EntitySnapshot`](types.md#entitysnapshot). 按查询顺序返回匹配的快照。
+
+## entity_active_item
+
+读取上次更新时正在使用的物品。回调必须能访问当前区域内的该实体。尚未生效的槽位改动不影响本次读取。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 玩家、有生命的生物或盔甲架。 |
+
+结果： `bytes`. 无名 NBT 复合标签，最多 1 MiB。未使用物品或没有可用物品堆时为空。否则包含 `hand`（Int，0 为主手，1 为副手）、`item`（Compound）、`duration` 和 `remaining`（Int），还可能包含 `block_delay`（Int，仅玩家）。时间以有符号的游戏刻数表示。`remaining` 可以为负。

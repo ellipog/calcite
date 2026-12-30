@@ -93,6 +93,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 
 普通箭和光灵箭分别保存发射武器和拾取物品。`saved_launcher()` 根据保存的 ID 识别弓或弩，其他 ID 则保留为 `SavedLauncher.Other(id)`。命令可以设置该堆栈，命中时武器可能耗尽耐久。仅凭 ID 无法判断箭的实际发射方式。三叉戟、雪球和冰球使用各自的物品堆栈。SDK 会将未知来源保留为 `WeaponSource.Other(name)`。烟花火箭没有武器槽。
 
+## 使用中的物品 {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` 读取玩家、生物或盔甲架在上次更新时正在使用的物品。`ActiveUse.player(ctx, player)` 通过 `player_entity` 查找实体。两者都在 `RegionCtx` 或 `ServerCtx` 中调用 `entity_active_item`。回调必须能访问本地实体，无需额外授权。在 `LiveCtx` 中，`ActiveUse.live(ctx, entity)` 通过 `live` 权限调用 `live_entity_active_item`。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+读取不会改变状态，也不会反映尚未生效的槽位改动。未使用物品或没有可用物品堆时，空的无名 NBT 复合标签对应 `none`。否则，`hand` 为 Int（`HAND_MAIN` = 0，`HAND_OFF` = 1），`item` 为 Compound，读为独立的 `ItemEdit` 副本。可用 `item_id()` 和 `amount()` 读取物品 ID 和数量。
+
+`duration`、`remaining` 和可选的 `block_delay` 都是以游戏刻为单位的有符号 Int。只有 `remaining` 可以为负数。`elapsed()` 用 `i64` 计算 `duration` 减去 `remaining` 的差。只有玩家可能有格挡延迟，计算时会考虑默认值、覆盖和移除。存在延迟且已达到该时长时，`blocking()` 返回 true。它无法预测是否命中或造成多少伤害。玩家的 `duration` 是开始使用时确定的时长。生物的则根据当前使用的物品堆计算。
+
+句柄失效、实体没有生命、回调缺少相应绑定、实体位于其他区域或返回数据超过 1 MiB 时，读取失败。在 `entity_land` 和 `mob_item_damage` 中，无法读取事件本身的生物，会返回 `wrong_phase`。
+
+## 实体控制输入 {#actor-controls}
+
+在 `LiveCtx` 中，`calcite.actor_controls` 的 `ActorControls.read(ctx, entity)` 通过 `live` 权限调用 `live_actor_controls`。结果始终包含 `horizontal_collision` 和 `vertical_collision`。缺少地形或方块数据时，`climbing` 为 `none`。读取不会请求区块。
+
+对于玩家，`source` 为 `ControlSource.Player`，`PlayerKeys` 表示客户端上次报告的按键状态。`forward()`（1）、`backward()`（2）、`left()`（4）、`right()`（8）、`jump()`（16）、`sneak()`（32）和 `sprint()`（64）分别对应 `input_flags` 的各位。`sideways_axis()` 向左为正，`forward_axis()` 向前为正，相反的按键相互抵消。读取不会推断玩家的偏航角或向上输入。
+
+对于生物和盔甲架，`ControlSource.Mob` 中的 `MobControls` 提供 `body_yaw`、`sideways`、`upward`、`forward` 和 `jumping`。这些输入不表示位移，也不预测移动。句柄失效、实体在远端或不属于生物实体、返回数据超过 1024 字节时，读取失败。
+
 ## 掉落物 {#dropped-items}
 
 在区域内或使用 `whole_world` 时，可以通过 `calcite.dropped_items` 操作 `minecraft:item`。两个可选 UUID 各有用途。`owner` 限定只有指定玩家可以拾取，`thrower` 记录丢出物品的人。`ready_for` 只检查所有者和拾取延迟。物品堆的绑定、保护规则、事件以及物品栏剩余空间也会影响拾取。漏斗会忽略所有者和拾取延迟，生物会忽略所有者。

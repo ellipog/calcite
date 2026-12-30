@@ -550,3 +550,21 @@ int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const 
 | `filter` | [`handle:filter`](README.md#handles) | Ein von diesem Plugin registrierter Filter. |
 
 Ergebnis: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Passende Momentaufnahmen in Abfragereihenfolge.
+
+## entity_active_item
+
+Liest den bei der letzten Aktualisierung verwendeten Gegenstand. Der Callback muss Zugriff auf die lokale Entität haben. Ausstehende Änderungen an Slots beeinflussen die Abfrage nicht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, ein lebender Mob oder ein Rüstungsständer. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit höchstens 1 MiB. Es ist leer, wenn gerade kein Gegenstand benutzt wird oder kein nutzbarer Stapel vorliegt. Sonst enthält es `hand` (Int, 0 für die Haupthand oder 1 für die Nebenhand), `item` (Compound), `duration` und `remaining` (Int) sowie optional `block_delay` (Int, nur bei Spielern). Alle Zeiten sind Tickzahlen mit Vorzeichen. `remaining` kann negativ sein.

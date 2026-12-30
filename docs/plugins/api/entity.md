@@ -550,3 +550,21 @@ int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const 
 | `filter` | [`handle:filter`](README.md#handles) | A filter registered by this plugin. |
 
 Result: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Matching snapshots, in query order.
+
+## entity_active_item
+
+Reads the item in use at the last update. The callback must have access to the local entity. Pending slot edits have no effect on this read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, living mob or armor stand. |
+
+Result: `bytes`. An unnamed NBT compound, at most 1 MiB. Empty when idle or without a usable stack. Otherwise it holds `hand` (Int, 0 main or 1 off), `item` (Compound), `duration` and `remaining` (Int), and optionally `block_delay` (Int, players only). Times are signed ticks. `remaining` can be negative.

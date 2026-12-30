@@ -550,3 +550,21 @@ int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const 
 | `filter` | [`handle:filter`](README.md#handles) | Filtr zarejestrowany przez tę wtyczkę. |
 
 Wynik: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Pasujące migawki w kolejności zapytania.
+
+## entity_active_item
+
+Odczytuje przedmiot używany w chwili ostatniej aktualizacji. Funkcja zwrotna musi mieć dostęp do lokalnego bytu. Oczekujące zmiany w slotach nie wpływają na odczyt.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, żywy mob lub stojak na zbroję. |
+
+Wynik: `bytes`. Bezimienny znacznik NBT typu Compound o rozmiarze do 1 MiB. Jest pusty, gdy byt niczego nie używa lub brakuje stosu, którego można użyć. W pozostałych przypadkach zawiera `hand` (Int, 0 dla głównej ręki lub 1 dla drugiej), `item` (Compound), `duration` i `remaining` (Int) oraz opcjonalnie `block_delay` (Int, tylko dla graczy). Czas jest podany w tickach ze znakiem. `remaining` może być ujemne.

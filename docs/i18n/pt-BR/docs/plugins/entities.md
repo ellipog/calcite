@@ -93,6 +93,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 
 Flechas comuns e espectrais guardam a arma separadamente do item que pode ser coletado. `saved_launcher()` identifica o arco ou a besta pelo ID salvo e preserva os demais IDs como `SavedLauncher.Other(id)`. Um comando pode definir essa pilha e os impactos podem desgastar a arma até quebrá-la. Só o ID não revela como a flecha foi disparada. Tridentes, bolas de neve e bolas de gelo usam a própria pilha. O SDK preserva uma origem desconhecida como `WeaponSource.Other(name)`. Foguetes de artifício não têm espaço para arma.
 
+## Item em uso {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` lê o item que um jogador, uma criatura viva ou um suporte de armaduras usava na última atualização. `ActiveUse.player(ctx, player)` busca a entidade com `player_entity`. Ambos usam `entity_active_item` em `RegionCtx` ou `ServerCtx`. O callback precisa ter acesso à entidade local. Não é preciso conceder outra permissão. Em `LiveCtx`, `ActiveUse.live(ctx, entity)` usa `live_entity_active_item` com a permissão `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+A leitura não muda nada e ignora alterações de slot pendentes. Se não houver item em uso ou pilha utilizável, o composto NBT sem nome vem vazio e o resultado é `none`. Nos demais casos, `hand` é um Int (`HAND_MAIN` = 0 ou `HAND_OFF` = 1) e `item` é um Compound lido como uma cópia do tipo `ItemEdit`. Consulte a pilha com `item_id()` e `amount()`.
+
+`duration`, `remaining` e o campo opcional `block_delay` são valores Int com sinal em ticks. Só `remaining` pode ser negativo. `elapsed()` subtrai `remaining` de `duration` em `i64`. Só jogadores podem ter um tempo de espera para bloquear. O cálculo considera valores padrão, substituições e remoções. `blocking()` retorna true quando esse tempo existe e já passou. A leitura não prevê acertos nem danos. Nos jogadores, `duration` é a duração com que o uso começou. Nos mobs, ela é calculada a partir da pilha que eles usam agora.
+
+A leitura falha se o identificador estiver desatualizado, a entidade não for viva, faltar o vínculo com a entidade, a região estiver errada ou a resposta passar de 1 MiB. Em `entity_land` e `mob_item_damage`, o mob do próprio evento não pode ser lido e o resultado é `wrong_phase`.
+
+## Controles da entidade {#actor-controls}
+
+Em `LiveCtx`, `ActorControls.read(ctx, entity)` de `calcite.actor_controls` chama `live_actor_controls` com a permissão `live`. A leitura sempre retorna `horizontal_collision` e `vertical_collision`. Se faltarem dados do terreno ou dos blocos, `climbing` será `none`. A leitura nunca solicita chunks.
+
+Para jogadores, `source` é `ControlSource.Player` com as últimas teclas recebidas em `PlayerKeys`. Os bits de `input_flags` correspondem a `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) e `sprint()` (64). A esquerda é positiva em `sideways_axis()` e o avanço em `forward_axis()`. Teclas opostas se anulam. A leitura não deduz o ângulo de rotação do jogador nem se ele tenta subir.
+
+Para criaturas e suportes de armaduras, `ControlSource.Mob` contém um `MobControls` com `body_yaw`, `sideways`, `upward`, `forward` e `jumping`. A leitura não mede o deslocamento nem prevê o movimento. Ela falha se o identificador estiver desatualizado, se a entidade for remota ou não for viva ou se a resposta passar de 1024 bytes.
+
 ## Itens soltos {#dropped-items}
 
 Use `calcite.dropped_items` com um `minecraft:item` em uma região ou com `whole_world`. Os dois UUIDs opcionais têm funções diferentes. `owner` restringe a coleta a um jogador. `thrower` registra quem lançou o item. `ready_for` verifica apenas o dono e o tempo de espera. O vínculo da pilha, a proteção, os eventos e o espaço no inventário também influenciam a coleta. Funis ignoram o dono e o tempo de espera, e as criaturas ignoram o dono.

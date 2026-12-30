@@ -93,6 +93,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 
 Vanliga pilar och spektralpilar sparar vapnet separat från föremålet som kan plockas upp. `saved_launcher()` känner igen båge och armborst på sparat ID och bevarar andra ID:n som `SavedLauncher.Other(id)`. Ett kommando kan ange stapeln och träffar kan slita ut vapnet. Enbart ID:t visar inte hur pilen avfyrades. Treuddar, snöbollar och isklot använder sin egen stapel. SDK:t bevarar en okänd källa som `WeaponSource.Other(name)`. Fyrverkeriraketer saknar vapenplats.
 
+## Föremål som används {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` läser föremålet som en spelare, levande varelse eller ett rustningsställ använde vid den senaste uppdateringen. `ActiveUse.player(ctx, player)` hämtar entiteten med `player_entity`. Båda använder `entity_active_item` i `RegionCtx` eller `ServerCtx`. Återanropet måste ha tillgång till den lokala entiteten. Ingen extra behörighet behövs. I `LiveCtx` använder `ActiveUse.live(ctx, entity)` anropet `live_entity_active_item` med behörigheten `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+Avläsningen ändrar ingenting och bortser från väntande ändringar av inventarieplatser. Om inget föremål används eller det saknas en användbar stack är den namnlösa NBT-taggen av typen Compound tom och resultatet blir `none`. Annars är `hand` en Int (`HAND_MAIN` = 0 eller `HAND_OFF` = 1) och `item` en Compound som läses som en separat `ItemEdit`. Använd `item_id()` och `amount()` på stacken.
+
+`duration`, `remaining` och det valfria fältet `block_delay` är värden av typen Int som anger antal tick med tecken. Bara `remaining` kan vara negativt. `elapsed()` drar av `remaining` från `duration` i `i64`. Bara spelare kan ha en fördröjning före blockering. Beräkningen tar hänsyn till standardvärden, åsidosättningar och borttagningar. `blocking()` ger true om fördröjningen finns och har löpt ut. Det förutsäger varken träff eller skada. För spelare är `duration` den tid som användningen började med. För mobbar räknas den ut från stapeln de använder nu.
+
+Avläsningen misslyckas om handtaget är inaktuellt, entiteten inte är levande, bindningen saknas, regionen är fel eller svaret överstiger 1 MiB. I `entity_land` och `mob_item_damage` kan händelsens egen mob inte läsas och ger `wrong_phase`.
+
+## Styrning av entiteter {#actor-controls}
+
+I en `LiveCtx` använder `ActorControls.read(ctx, entity)` från `calcite.actor_controls` anropet `live_actor_controls` med behörigheten `live`. Du får alltid `horizontal_collision` och `vertical_collision`. Om det saknas uppgifter om terrängen eller blocken är `climbing` lika med `none`. Anropet begär aldrig chunkar.
+
+För spelare är `source` en `ControlSource.Player` med den senaste tangentstatusen i `PlayerKeys`. Bitarna i `input_flags` motsvarar `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) och `sprint()` (64). Vänster ger ett positivt värde på `sideways_axis()` och framåt på `forward_axis()`. Motsatta riktningar tar ut varandra. Anropet uppskattar varken spelarens vridvinkel eller styrsignal uppåt.
+
+För mobbar och rustningsställ innehåller `ControlSource.Mob` en `MobControls` med `body_yaw`, `sideways`, `upward`, `forward` och `jumping`. Anropet mäter ingen förflyttning och förutser ingen rörelse. Det misslyckas om handtaget är inaktuellt, entiteten är en fjärrentitet eller inte är levande, eller svaret överstiger 1024 byte.
+
 ## Tappade föremål {#dropped-items}
 
 Använd `calcite.dropped_items` för ett `minecraft:item` i en region eller med `whole_world`. De två valfria UUID:na har olika roller. `owner` gör att bara en viss spelare kan plocka upp föremålet. `thrower` anger vem som kastade det. `ready_for` kontrollerar bara ägaren och väntetiden. Stapelns bindning, skydd, händelser och plats i förrådet spelar också roll. Trattar bryr sig varken om ägaren eller väntetiden, och mobbar bryr sig inte om ägaren.

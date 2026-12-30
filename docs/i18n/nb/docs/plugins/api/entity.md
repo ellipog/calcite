@@ -550,3 +550,21 @@ int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const 
 | `filter` | [`handle:filter`](README.md#handles) | Et filter som denne pluginen har registrert. |
 
 Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Samsvarende øyeblikksbilder i spørringens rekkefølge.
+
+## entity_active_item
+
+Leser gjenstanden som var i bruk ved siste oppdatering. Tilbakekallet må ha tilgang til den lokale entiteten. Ventende endringer i plasser påvirker ikke avlesningen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spiller, en levende mob eller et rustningsstativ. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1 MiB. Den er tom når ingen gjenstand er i bruk eller det mangler en brukbar stabel. Ellers inneholder den `hand` (Int, 0 for hovedhånden eller 1 for den andre hånden), `item` (Compound), `duration` og `remaining` (Int) og eventuelt `block_delay` (Int, bare for spillere). Tidene er antall tikk med fortegn. `remaining` kan være negativ.

@@ -3211,3 +3211,39 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
 | `z` | `i32` | Z. |
 
 Wynik: `bytes`. Nienazwany związek NBT do 1 MiB. Każdy tryb podaje obowiązujące ustawienia, źródło i ewentualny zapisany klucz. Zawiera też `target_cooldown_length`, `required_player_range` i `can_spawn`. Źródło to `named`, `inline`, `default` lub `missing`. Późniejsze wersje mogą dodać inne.
+
+## live_entity_active_item
+
+Odczytuje przedmiot używany w chwili ostatniej aktualizacji instancji na żywo. Oczekujące zmiany w slotach nie wpływają na odczyt.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 560 | 1.161 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, żywy mob lub stojak na zbroję. |
+
+Wynik: `bytes`. Bezimienny znacznik NBT typu Compound o rozmiarze do 1 MiB. Jest pusty, gdy byt niczego nie używa lub brakuje stosu, którego można użyć. W pozostałych przypadkach zawiera `hand` (Int, 0 dla głównej ręki lub 1 dla drugiej), `item` (Compound), `duration` i `remaining` (Int) oraz opcjonalnie `block_delay` (Int, tylko dla graczy). Czas jest podany w tickach ze znakiem. `remaining` może być ujemne.
+
+## live_actor_controls
+
+Odczytuje bieżące sygnały sterowania i flagi kolizji z uprawnieniem `live`. Pomija `climbing`, gdy brakuje danych. Nie żąda wczytania chunków.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 561 | 1.161 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Gracz, żywy mob lub stojak na zbroję. |
+
+Wynik: `bytes`. Bezimienny znacznik NBT typu Compound o rozmiarze do 1024 bajtów. `horizontal_collision`, `vertical_collision` i opcjonalne pole `climbing` mają typ Byte (0 lub 1). Gracze mają `input_flags` (Int, 0–127). Moby i stojaki na zbroję mają `body_yaw`, `sideways`, `upward`, `forward` (Float) i `jumping` (Byte, 0 lub 1).

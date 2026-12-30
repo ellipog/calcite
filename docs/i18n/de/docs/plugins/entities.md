@@ -93,6 +93,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 
 Pfeile und Spektralpfeile speichern die Waffe getrennt vom aufhebbaren Gegenstand. `saved_launcher()` erkennt Bogen und Armbrust an der gespeicherten ID und behält andere IDs als `SavedLauncher.Other(id)` bei. Ein Befehl kann den Stapel setzen und Treffer können die Waffe verschleißen, bis sie zerbricht. Die ID allein verrät nicht, wie der Pfeil abgeschossen wurde. Dreizack, Schneeball und Eiskugel verwenden jeweils ihren eigenen Stapel. Das SDK behält unbekannte Quellen als `WeaponSource.Other(name)` bei. Feuerwerksraketen haben keinen Waffenplatz.
 
+## Gegenstand in Benutzung {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` liest den Gegenstand, den ein Spieler, ein lebender Mob oder ein Rüstungsständer bei der letzten Aktualisierung benutzt hat. `ActiveUse.player(ctx, player)` ermittelt die Entität über `player_entity`. Beide rufen `entity_active_item` in einem `RegionCtx` oder `ServerCtx` auf. Der Callback braucht Zugriff auf die lokale Entität. Eine weitere Berechtigung ist nicht nötig. In einem `LiveCtx` nutzt `ActiveUse.live(ctx, entity)` den Aufruf `live_entity_active_item` mit der Berechtigung `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+Die Abfrage ändert nichts und lässt ausstehende Änderungen an Slots außer Acht. Ist kein Gegenstand in Benutzung oder kein nutzbarer Stapel vorhanden, ist das unbenannte NBT-Compound leer und das Ergebnis lautet `none`. Sonst ist `hand` ein Int (`HAND_MAIN` = 0 oder `HAND_OFF` = 1) und `item` ein Compound, das als eigene `ItemEdit`-Kopie gelesen wird. Am Stapel kannst du `item_id()` und `amount()` abfragen.
+
+`duration`, `remaining` und das optionale Feld `block_delay` geben die Zeit in Ticks als Int mit Vorzeichen an. Nur `remaining` darf negativ sein. `elapsed()` berechnet die Differenz von `duration` und `remaining` in `i64`. Nur Spieler können eine Verzögerung vor dem Blocken haben. Die Berechnung berücksichtigt Standardwerte, Überschreibungen und entfernte Komponenten. `blocking()` liefert true, wenn die Verzögerung vorliegt und abgelaufen ist. Treffer oder Schaden lassen sich daraus nicht vorhersagen. Bei Spielern ist `duration` die Dauer vom Beginn der Benutzung. Bei Mobs wird sie aus dem Stapel berechnet, den sie gerade benutzen.
+
+Die Abfrage schlägt fehl, wenn das Handle veraltet ist, die Entität nicht zu den Lebewesen gehört, die Bindung fehlt, die Region falsch ist oder die Antwort 1 MiB überschreitet. In `entity_land` und `mob_item_damage` lässt sich der Mob des Ereignisses selbst nicht abfragen, das ergibt `wrong_phase`.
+
+## Steuerung von Entitäten {#actor-controls}
+
+In einem `LiveCtx` ruft `ActorControls.read(ctx, entity)` aus `calcite.actor_controls` mit der Berechtigung `live` die Funktion `live_actor_controls` auf. Das Ergebnis enthält immer `horizontal_collision` und `vertical_collision`. Fehlen Gelände- oder Blockdaten, ist `climbing` gleich `none`. Die Abfrage fordert keine Chunks an.
+
+Bei Spielern enthält `source` die Variante `ControlSource.Player` mit den zuletzt gemeldeten Tasten in `PlayerKeys`. Die Bits in `input_flags` entsprechen `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) und `sprint()` (64). Links zählt bei `sideways_axis()` positiv, vorwärts bei `forward_axis()`. Gegenrichtungen heben sich auf. Die Abfrage leitet für Spieler weder den Drehwinkel noch eine Eingabe nach oben ab.
+
+Bei Mobs und Rüstungsständern liefert `ControlSource.Mob` ein `MobControls` mit `body_yaw`, `sideways`, `upward`, `forward` und `jumping`. Die Abfrage misst keine Wegstrecke und sagt keine Bewegung voraus. Sie schlägt fehl, wenn das Handle veraltet ist, die Entität nicht lokal verfügbar ist oder kein Lebewesen ist oder die Antwort 1024 Byte überschreitet.
+
 ## Fallengelassene Gegenstände {#dropped-items}
 
 Verwende `calcite.dropped_items` für ein `minecraft:item` in einer Region oder mit `whole_world`. Die beiden optionalen UUIDs haben unterschiedliche Aufgaben. `owner` beschränkt das Aufheben auf einen Spieler. `thrower` hält fest, wer den Gegenstand geworfen hat. `ready_for` prüft nur Besitzer und Wartezeit. Auch die Bindung des Stapels, Schutzregeln, Ereignisse und Platz im Inventar spielen eine Rolle. Trichter ignorieren Besitzer und Wartezeit, Mobs ignorieren den Besitzer.

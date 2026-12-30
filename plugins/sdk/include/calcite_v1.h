@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 160u
-#define CALCITE_V1_ABI_VERSION 0x100a0u
-#define CALCITE_V1_FN_COUNT 559u
+#define CALCITE_V1_ABI_MINOR 161u
+#define CALCITE_V1_ABI_VERSION 0x100a1u
+#define CALCITE_V1_FN_COUNT 562u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2730,6 +2730,9 @@ typedef struct CalciteHostV1 {
     int32_t (*task_schedule_until_leave)(void* host, uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
     int32_t (*player_profile_by_name)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
     int32_t (*player_profile_by_uuid)(void* host, uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+    int32_t (*entity_active_item)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_entity_active_item)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_actor_controls)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5526,6 +5529,18 @@ CALCITE_V1_IMPORT("player_profile_by_name") int32_t calcite_v1_player_profile_by
  * during `server_stopping` and unload. (ID 558)
  */
 CALCITE_V1_IMPORT("player_profile_by_uuid") int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);
+/* Reads the item in use at the last update. The callback must have access to the local entity.
+ * Pending slot edits have no effect on this read. (ID 559)
+ */
+CALCITE_V1_IMPORT("entity_active_item") int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Reads the item in use at the last update in the live instance. Pending slot edits have no effect
+ * on this read. (ID 560)
+ */
+CALCITE_V1_IMPORT("live_entity_active_item") int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Reads current controls and collision flags with the `live` grant. Omits `climbing` when data is
+ * missing. Never requests chunks. (ID 561)
+ */
+CALCITE_V1_IMPORT("live_actor_controls") int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

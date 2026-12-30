@@ -550,3 +550,21 @@ int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const 
 | `filter` | [`handle:filter`](README.md#handles) | Um filtro registrado por este plugin. |
 
 Resultado: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Instantâneos correspondentes, na ordem da consulta.
+
+## entity_active_item
+
+Lê o item em uso na última atualização. O callback precisa ter acesso à entidade local. Mudanças de slot pendentes não afetam a leitura.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 559 | 1.161 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um jogador, uma criatura viva ou um suporte de armaduras. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 1 MiB. Fica vazio se nenhum item estiver em uso ou se não houver uma pilha utilizável. Caso contrário, contém `hand` (Int, 0 para a mão principal ou 1 para a secundária), `item` (Compound), `duration` e `remaining` (Int) e, às vezes, `block_delay` (Int, só para jogadores). Os tempos são ticks com sinal. `remaining` pode ser negativo.

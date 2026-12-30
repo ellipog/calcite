@@ -3211,3 +3211,39 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Cada modo indica los ajustes efectivos, el origen y la clave guardada si existe. También incluye `target_cooldown_length`, `required_player_range` y `can_spawn`. El origen es `named`, `inline`, `default` o `missing`. Versiones posteriores pueden añadir otros.
+
+## live_entity_active_item
+
+Lee el objeto en uso en la última actualización de la instancia en vivo. Los cambios de ranura pendientes no afectan a la lectura.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 560 | 1.161 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un jugador, una criatura viva o un soporte para armaduras. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Está vacío si no se usa ningún objeto o si no hay una pila utilizable. En los demás casos contiene `hand` (Int, 0 para la mano principal o 1 para la secundaria), `item` (Compound), `duration` y `remaining` (Int) y, a veces, `block_delay` (Int, solo para jugadores). Los tiempos son ticks con signo. `remaining` puede ser negativo.
+
+## live_actor_controls
+
+Lee los controles actuales y los indicadores de colisión con el permiso `live`. Omite `climbing` si faltan datos. No solicita chunks.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 561 | 1.161 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un jugador, una criatura viva o un soporte para armaduras. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1024 bytes. `horizontal_collision`, `vertical_collision` y el campo opcional `climbing` son Byte (0 o 1). Los jugadores tienen `input_flags` (Int, 0–127). Las criaturas y los soportes para armaduras tienen `body_yaw`, `sideways`, `upward`, `forward` (Float) y `jumping` (Byte, 0 o 1).

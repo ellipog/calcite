@@ -93,6 +93,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 
 矢と光の矢は発射に使う武器と拾えるアイテムを別々に保持します。`saved_launcher()` は保存された ID で弓とクロスボウを識別し、その他の ID は `SavedLauncher.Other(id)` として保持します。コマンドでスタックを指定でき、命中で武器が壊れることもあります。ID だけでは実際の発射方法はわかりません。トライデント、雪玉、氷玉はそれぞれ自身のスタックを使います。SDK は未知の取得元を `WeaponSource.Other(name)` として保持します。ロケット花火には武器スロットがありません。
 
+## 使用中のアイテム {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` は、プレイヤー、モブ、防具立てが前回の更新時に使っていたアイテムを読み取ります。`ActiveUse.player(ctx, player)` は `player_entity` でエンティティを取得します。どちらも `RegionCtx` または `ServerCtx` で `entity_active_item` を呼び出します。コールバックからローカルの対象エンティティにアクセスできれば、追加の権限は不要です。`LiveCtx` では `ActiveUse.live(ctx, entity)` が `live` 権限で `live_entity_active_item` を呼び出します。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+読み取りは状態を変更せず、保留中のスロット変更も反映しません。アイテムを使っていない場合や使用できるスタックがない場合は、空の無名 NBT 複合タグを `none` として返します。それ以外では `hand` は Int（`HAND_MAIN` = 0、`HAND_OFF` = 1）です。`item` は Compound で、独立した `ItemEdit` として読み取れます。スタックの ID と個数は `item_id()` と `amount()` で取得します。
+
+`duration`、`remaining`、省略可能な `block_delay` は符号付き Int のティック数です。負の値を取れるのは `remaining` だけです。`elapsed()` は `i64` で `duration` から `remaining` を引きます。防御開始までの遅延はプレイヤーだけにあり、既定値、上書き、削除を反映します。遅延の値があり、その時間が経過すると `blocking()` が true になります。命中やダメージの予測はできません。プレイヤーの `duration` は使用を始めたときの長さです。モブの場合は、いま使っているスタックから計算されます。
+
+ハンドルが古い場合、生物以外のエンティティを指定した場合、必要なバインドがない場合、リージョンが違う場合、または応答が 1 MiB を超える場合は読み取りに失敗します。`entity_land` と `mob_item_damage` では、イベントの対象になっているモブ自身は読み取れず、`wrong_phase` になります。
+
+## エンティティの操作入力 {#actor-controls}
+
+`LiveCtx` では、`calcite.actor_controls` の `ActorControls.read(ctx, entity)` が `live` 権限で `live_actor_controls` を呼び出します。`horizontal_collision` と `vertical_collision` は常に取得できます。地形やブロックの情報が足りない場合、`climbing` は `none` です。チャンクは要求しません。
+
+プレイヤーの `source` は 最後に報告された `PlayerKeys` を持つ `ControlSource.Player` です。`input_flags` の各ビットは `forward()`（1）、`backward()`（2）、`left()`（4）、`right()`（8）、`jump()`（16）、`sneak()`（32）、`sprint()`（64）に対応します。`sideways_axis()` は左、`forward_axis()` は前が正です。逆方向のキーは互いに打ち消し合います。プレイヤーのヨー角や上方向の入力は推定しません。
+
+モブと防具立てでは、`ControlSource.Mob` の `MobControls` に `body_yaw`、`sideways`、`upward`、`forward`、`jumping` が入ります。移動量や移動予測は含まれません。ハンドルが古い場合、対象がリモートまたは生物以外のエンティティの場合、応答が 1024 バイトを超える場合は読み取りに失敗します。
+
 ## ドロップしたアイテム {#dropped-items}
 
 リージョン内の `minecraft:item` に対して、または `whole_world` を使って `calcite.dropped_items` を呼び出します。省略可能な 2 つの UUID は役割が異なります。`owner` は拾えるプレイヤーを 1 人に限定し、`thrower` は投げた人を記録します。`ready_for` が確認するのは所有者と待ち時間だけです。スタックの紐付け、保護、イベント、インベントリの空きも影響します。ホッパーは所有者も待ち時間も無視し、モブは所有者を無視します。

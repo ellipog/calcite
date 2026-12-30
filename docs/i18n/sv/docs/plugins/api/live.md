@@ -3211,3 +3211,39 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
 | `z` | `i32` | Z. |
 
 Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. Varje läge anger gällande inställningar, källa och eventuell sparad nyckel. Innehåller också `target_cooldown_length`, `required_player_range` och `can_spawn`. Källan är `named`, `inline`, `default` eller `missing`. Senare versioner kan lägga till fler.
+
+## live_entity_active_item
+
+Läser föremålet som användes vid den senaste uppdateringen i liveinstansen. Väntande ändringar av platser påverkar inte avläsningen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 560 | 1.161 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spelare, en levande mobb eller ett rustningsställ. |
+
+Resultat: `bytes`. En namnlös NBT-tagg av typen Compound på högst 1 MiB. Den är tom om inget föremål används eller om det saknas en användbar stack. Annars innehåller den `hand` (Int, 0 för huvudhanden eller 1 för den andra handen), `item` (Compound), `duration` och `remaining` (Int) samt ibland `block_delay` (Int, endast för spelare). Tiderna är antal tick med tecken. `remaining` kan vara negativt.
+
+## live_actor_controls
+
+Läser aktuella styrsignaler och kollisionsflaggor med behörigheten `live`. Utelämnar `climbing` om uppgifter saknas. Begär aldrig chunkar.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 561 | 1.161 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spelare, en levande mobb eller ett rustningsställ. |
+
+Resultat: `bytes`. En namnlös NBT-tagg av typen Compound på högst 1024 byte. `horizontal_collision`, `vertical_collision` och det valfria fältet `climbing` har typen Byte (0 eller 1). Spelare har `input_flags` (Int, 0–127). Mobbar och rustningsställ har `body_yaw`, `sideways`, `upward`, `forward` (Float) och `jumping` (Byte, 0 eller 1).
