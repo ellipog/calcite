@@ -426,7 +426,7 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`、1 `save`、2 `flush` | チャンク全体を扱う古いストレージ操作。取得はできません。プラグインがワールドのストレージを提供するには、代わりに `storage_claim` を使います。そのストア内のファイルには `storage_file_read_at`、`storage_file_write_at`、`storage_file_size` を使えます。`storage_current_handle` は、どのストレージ呼び出しでもストアハンドルを返します。[チャンクストレージ](../../../../../docs/plugins/STORAGE.md)を参照してください。 |
 | `"mob_ai"` | `providers` | 0 `sense`、1 `act`、2 `goal` | モブの種類ごとの AI。読み取り専用のフェーズと、変更を行うフェーズに分かれます。プラグインが追加するゴールも含みます。 |
 | `"pathfinding"` | `providers` | 0 `find_path`、1 `node_cost` | モブの経路探索とノードのコスト。 |
-| `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | 自然スポーンと特殊スポーン。 |
+| `"spawning"` | `providers` | 0 `natural`、1 `special`、2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | 自然スポーンと特殊スポーン。 |
 | `"combat"` | `providers` | 0 `damage`、1 `attack_strength`、2 `invulnerability`、3 `knockback`, 4 `shield`、5 `sweep` | ダメージ、防具、エンチャント、ノックバック、なぎ払い攻撃、盾、ダメージクールダウン。[戦闘](#combat)を参照してください。 |
 | `"physics"` | `providers` | 0 `move` | プロバイダーがクレームしたサーバー制御の Mob の、衝突判定前の移動。 |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`、1 `random_tick`、2 `redstone_power` | カスタムブロックとバニラのブロックの挙動。[ブロックのルール](#block-rules)を参照してください。 |
@@ -443,7 +443,9 @@ pub fn lamps(_ctx: RegionCtx, _op: u32, _input: List<u8>) -> List<u8> ! AbiError
 
 現在ルーティングされるもの：`"auth"`、`"block_rules"`、`"combat"`、`"feature"`、`"fluid_rules"`、`"loot"`、`"mob_ai"`、`"pathfinding"`、`"permissions"`、`"physics"`、`"spawning"`、`"trades"`、`"worldgen"`。ほかのプロバイダーの取得は `unsupported` で失敗するため、それに対する `@override` を持つプラグインは読み込まれません。これらのプロバイダーの操作はすべて呼び出されます。`stages:` なしで行った `"worldgen"` の取得は、`terrain` ステージだけを対象にします。
 
-`natural` は `minecraft:monster` などのモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。`provider_claim_ops` で `caps` を有効にすると、分類ごとの全体、リージョン、ローカルの上限を上書きできます。`minecraft:spawner` または `minecraft:trial_spawner` を対象に、周期や試行を委譲、スキップ、または SpawnData を置換できます。トロッコとチャンク生成時のスポーンは対象外です。
+`natural` は `minecraft:monster` などのモブ分類を、`special` は `minecraft:phantom`、`minecraft:patrol`、`minecraft:cat`、`minecraft:zombie_siege`、`minecraft:wandering_trader` を対象にします。両操作はバイナリ NBT リスト（空なら抑制）か、バニラに任せるバイト `0` を返します。`provider_claim_ops` で `caps` を有効にすると、分類ごとの全体、リージョン、ローカルの上限を上書きできます。`minecraft:spawner` または `minecraft:trial_spawner` を対象に、周期や試行を委譲、スキップ、または SpawnData を置換できます。チャンク生成時のスポーンは対象外です。
+
+`spawner_minecart`（操作 6、API 1.126）を使うには `minecraft:spawner_minecart` を個別に登録します。サーバーは周期が来ると `SpawnCount` 回の試行を始める前に一度だけ問い合わせます。`cart` は同じブロック内のトロッコも区別できる、この呼び出し用のハンドルです。エンティティへのアクセス権は付与されません。保存しないでください。`world` はディメンション、`pos` はトロッコがあるブロックを示します。バイト `0` は `spawn_data` を使い、`1` は待ち時間をリセットせず全試行をスキップします。SpawnData 複合タグを返すとその周期だけ置き換えます。応答が不正な場合や種類が不明またはプレイヤーの場合は元のデータを使います。
 
 `raid_wave` は `minecraft:raid` を対象にします。選んだブロックで構成を抽選する前に一度呼ばれます。委譲はモブではなくバニラのマーカーを返します。スキップは一ウェーブとして数え、通常のカウントダウンを維持します。追加して騎乗させる騎手も含め、種類、難易度、ウェーブ、ボーナスごとの上限でリスト全体を検証します。選んだブロック内で高さはバニラのままです。襲撃状態、ボスバー、不吉な予感、隊長、襲撃者とウェーブの管理はサーバーに残ります。
 

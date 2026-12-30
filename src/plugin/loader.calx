@@ -41,10 +41,10 @@ import plugin.abi_v1.{BlockPos, EVENT_BLOCK_BREAK_CHECK}
 import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE, EVENT_PHANTOM_SPAWN}
 import plugin.abi_v1.{PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
-import plugin.abi_v1.{CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
+import plugin.abi_v1.{CAP_PAUSE_HOLD, PAUSE_HOLD_RELEASE, PAUSE_HOLD_UNTIL_RELEASED, CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
 import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
-import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_CLIENT_TICK_END, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
+import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_CLIENT_TICK_END, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
 import plugin.abi_v1.{EVENT_EXPERIENCE_ORB_RULES, EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
 import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
@@ -114,6 +114,7 @@ import plugin.manifest.{Manifest, Version, id_problem, reserved_namespace}
 import plugin.native.{MappedLib, NativeInput, NativeLib, OpenError, peek, run_call, run_entry}
 import plugin.net_hooks.{ConnHooks, NetActions, NetPlugins, OutCall}
 import plugin.source_compiler.{Request, calx_version, compile}
+import server.build_info.{BUILD_CPU}
 import nbt.tag.{Accounter, Tag, read_any}
 import plugin.wasm.{EXPORT_ON_CALL, WasmCompiler, WasmConfig, WasmError, WasmInstance, WasmLimits, WasmModule, WasmPlugin, WasmRuntime, WasmStores}
 import plugin.wasm_bridge.{EndpointCall, FaultKind as WasmFault, PluginFault}
@@ -455,6 +456,12 @@ pub enum Notice {
     LootReservationConflict(String, String, String)
     /// A reservation owner with no handler that can answer container_open.
     MissingLootListener(String)
+    /// A plugin's game event, by both IDs, has a `notification` that does nothing, as the plugin is
+    /// made for an API before `GAME_EVENT_PROFILES_MINOR`.
+    IdleNotification(String, String)
+    /// A plugin keeps an empty server ticking from now on, for so many ticks or till it lets go.
+    PauseHeld(String, u32)
+    PauseReleased(String)
     /// `[block_rules]` in `plugins/overrides.toml` is invalid or names a plugin without that
     /// claim.
     InvalidBlockRulesOverride
@@ -4325,6 +4332,9 @@ pub struct Trip {
 /// The plugins, loaded or not, and everything else the host keeps about them.
 @handle
 pub struct PluginHost {
+    // Load-order slots stay put. A replacement must ask for its own hold.
+    // The value is how many server ticks are left, or `PAUSE_HOLD_UNTIL_RELEASED`.
+    pause_holds: Map<usize, u32> = Map<usize, u32>()
     pub world_open_requests: List<OpenRequest> = []
     pub world_changes: List<(u64, WorldChange)> = []
     pub ban_changes: List<BanChange> = []
@@ -4876,6 +4886,9 @@ impl PluginHost {
         host.resolve_trades()
         host.resolve_loot()
         host.reserve_loot()
+        for (plugin, event) in host.bindings.custom.value.idle_notifications() {
+            host.notices.push(Notice.IdleNotification(host.plugins[usize(plugin)].manifest.id.copy(), event.copy()))
+        }
         host.deferred.push(Work.PruneCache)
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         host.notices.push(Notice.Summary(host.load_order.len(), refused, took))
@@ -5265,6 +5278,7 @@ impl PluginHost {
             }
             self.fold_carried(id)
             self.load_order.push(id.copy())
+            if let s = mut self.services { s.value.plugin_started(id, p.manifest.version) }
         } else {
             p.guard.disable()
             self.drop_services(id)
@@ -5278,6 +5292,10 @@ impl PluginHost {
             }
         }
         self.plugins.push(p)
+        if ok_load and out.effects.pause_hold != none {
+            let newest = self.plugins.len() - 1
+            self.set_pause_hold(newest, 0, out.effects.pause_hold!)
+        }
         return ok_load
     }
 
@@ -7686,8 +7704,41 @@ impl PluginHost {
         }
     }
 
+    /// Whether a plugin is keeping an empty server ticking.
+    pub fn has_pause_hold(self) -> bool {
+        return not self.pause_holds.is_empty()
+    }
+
+    /// A command can lose its owner before its other changes commit.
+    pub fn set_pause_hold(mut self, i: usize, epoch: u64, ticks: u32) {
+        if i >= self.plugins.len() or self.plugins[i].reload_epoch != epoch { return }
+        if ticks != PAUSE_HOLD_RELEASE and self.plugins[i].enabled and not self.plugins[i].guard.disabled and
+            self.plugins[i].granted & (1u64 << CAP_PAUSE_HOLD) != 0 {
+            if self.pause_holds.get(i) == none { self.notices.push(Notice.PauseHeld(self.plugins[i].manifest.id.copy(), ticks)) }
+            self.pause_holds.insert(i, ticks)
+        } else {
+            self.end_pause_hold(i)
+        }
+    }
+
+    fn end_pause_hold(mut self, i: usize) {
+        if self.pause_holds.remove(i) != none { self.notices.push(Notice.PauseReleased(self.plugins[i].manifest.id.copy())) }
+    }
+
+    /// One server tick less for each hold with an end. The server calls this right after it has
+    /// decided whether to pause, so a hold of 1 keeps one tick going.
+    pub fn count_pause_holds(mut self) {
+        if self.pause_holds.is_empty() { return }
+        for i in 0..self.plugins.len() {
+            let left = self.pause_holds.get(i) ?? PAUSE_HOLD_UNTIL_RELEASED
+            if left == PAUSE_HOLD_UNTIL_RELEASED { continue }
+            if left <= 1 { self.end_pause_hold(i) } else { self.pause_holds.insert(i, left - 1) }
+        }
+    }
+
     // Disable only after callbacks have released the slot.
     fn disable_plugin(mut self, i: usize) {
+        self.end_pause_hold(i)
         if self.plugins[i].enabled {
             let change = if self.plugins[i].guard.budget_trip { PluginChange.Budget } else { PluginChange.Faults }
             self.queue_change(i, change)
@@ -8272,7 +8323,9 @@ impl PluginHost {
                 }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
                     outcome.skip(plugin, bit)
-                    if budget == Budget.Client and info.cancellable and cancellable and not observe { unjudged = true }
+                    // A swing nobody was asked about still shows (D2817), and a block still acts on the
+                    // player who touches it (D2838).
+                    if budget == Budget.Client and info.cancellable and cancellable and not observe and event != EVENT_PLAYER_SWING and event != EVENT_PLAYER_BLOCK_CONTACT { unjudged = true }
                 }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
@@ -9083,6 +9136,7 @@ impl PluginHost {
                 self.drain_logs(mut p)
                 self.plugins.insert(i, p)
                 if final_stop {
+                    if let s = mut self.services { s.value.plugin_stopped(id) }
                     self.queue_change(i, PluginChange.Unload)
                     self.publish_changes(true, some(i))
                 }
@@ -9125,6 +9179,7 @@ impl PluginHost {
 
     pub fn shutdown(mut self) {
         self.run_unloads(true)
+        self.pause_holds.clear()
         // Recording or replaying, what's not settled by the last tick stays out of the log, as
         // a replay settles nothing past its log's last tick (CAL-1689).
         if not self.settings.terrain_inputs { self.drain_terrain(true) }
@@ -9207,6 +9262,10 @@ impl PluginHost {
         // failed to open. In that case the link alone reports a live server.
         let live = tape.allows_live_services() and not self.settings.terrain_inputs
         var services = ServiceHost.new(self.settings.universe.copy(), self.settings.dir.copy(), 0, replay, Snapshot {}, live_services: live)
+        // Plugins on another runtime may have started before the first built-in runtime.
+        for p in self.plugins {
+            if p.enabled { services.plugin_started(p.manifest.id, p.manifest.version) }
+        }
         services.use_recovered_data(self.settings.recovered_data.copy())
         if self.settings.require_trusted { services.permissions.keep_from_untrusted() }
         if let kept = self.idle.take() { services.store = kept }
@@ -10254,7 +10313,15 @@ impl PluginHost {
         }
         if not bound { return true }
         let scope = if f.follows == Follows.Global { SCOPE_GLOBAL } else { SCOPE_REGION }
+        if scope == SCOPE_GLOBAL { self.bindings.pause_owner = some(u32.wrap(i)) }
         let out = self.call(i, "task", scope, Budget.Tick, CALL_KIND_TASK, u64(f.callback), f.captures, tick_limited: not overdue, task_id: f.id)
+        self.bindings.pause_owner = none
+        if let ticks = out.effects.pause_hold {
+            if out.fault == none and out.status != none and out.code() >= 0 {
+                let epoch = self.plugins[i].reload_epoch
+                self.set_pause_hold(i, epoch, ticks)
+            }
+        }
         self.clear_region()
         return not self.out_of_time(i, out)
     }
@@ -10630,6 +10697,7 @@ fn build(c: mut Candidate, s: Settings, calx_text: String, dir: String) -> Nativ
         calx_version: calx_text.copy(),
         sdk: join(s.dir.copy(), "sdk"),
         cache: s.cache.copy(),
+        cpu: String(BUILD_CPU),
     }
     return match compile(r) {
         ok(got) => {
@@ -10847,7 +10915,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
     let live = p.keeps_live(scope, kind)
     return match mut p.backend {
         Backend.Native(lib) => {
-            let state = lib.attach(bindings, p.reload_epoch, p.manifest.api_minor < ENCHANTMENT_STACKS_MINOR)
+            let state = lib.attach(bindings, p.reload_epoch, p.manifest.api_minor)
             let token = lib.begin(scope, load, input.copy()).raw
             let n = u32.wrap(input.len())
             let out = match entry {
@@ -10888,7 +10956,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             let cap_fuel = if not serving or bindings.service_fuel < 0 { 0u64 } else if u64.wrap(bindings.service_fuel) > u64.MAX / wasm.limits.fuel_per_ms { u64.MAX } else { u64.wrap(bindings.service_fuel) * wasm.limits.fuel_per_ms / u64.wrap(FUEL_PER_MS) }
             let cap_ns = if serving { bindings.service_cap_ns } else { 0u64 }
             let capped = not bindings.service_own and ((cap_fuel > 0 and bindings.service_fuel < ms * FUEL_PER_MS) or (cap_ns > 0 and cap_ns < u64.wrap(ms) * 1000000))
-            let state = host.attach(bindings, p.reload_epoch, p.manifest.api_minor < ENCHANTMENT_STACKS_MINOR)
+            let state = host.attach(bindings, p.reload_epoch, p.manifest.api_minor)
             let ctx = host.begin(scope, load, input)
             var api: (dyn HostV1)? = some(host.wasm_host())
             push_plugin_context(p.manifest.id, handler)
@@ -11931,6 +11999,9 @@ impl PluginHost {
         if let Backend.Native(lib) = mut old.backend { _ = lib.update_batch(0, MineUpdate.Clear) }
         self.retire(old.backend)
         self.plugins.insert(i, fresh)
+        let epoch = self.plugins[i].reload_epoch
+        self.set_pause_hold(i, epoch, out.effects.pause_hold ?? PAUSE_HOLD_RELEASE)
+        if let s = mut self.services { s.value.plugin_started(id, self.plugins[i].manifest.version) }
         self.reserve_loot(some(i))
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
         // and the ones it adds are heard.
@@ -12172,6 +12243,8 @@ pub struct Driver {
     pub physics_time: i64 = -1
     pub physics_count: u64 = 0
     pub pathfinding_time: i64 = -1
+    pub damage_serial: u32 = 0
+    pub damage_context: (u32, String, Tag)? = none
     pub pathfinding_count: u64 = 0
 }
 

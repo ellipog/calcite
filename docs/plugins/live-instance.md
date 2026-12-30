@@ -296,6 +296,7 @@ Positions are three `i32`s after the world's handle. Worlds come with most calls
 | `live_signal`, `live_signal_set` | Read a redstone signal, and set those one of the plugin's blocks gives. |
 | `live_tick_schedule`, `live_fluid_tick` | Schedule a tick of the block or fluid at a place, a block's at most 72,000 ticks ahead. |
 | `live_block_entity_read`, `live_block_entity_write`, `live_block_entity_client` | A block entity's saved data, and what clients get of it. |
+| `live_sign_editor`, `live_sign_editor_set` | Read, reserve or release a loaded sign for editing. A reservation opens no screen and lasts in memory only. Submitting text still goes through the server's checks. The editor opens when the player clicks the sign, or when the plugin sends the packet with `raw_packets`. |
 | `live_chunk_state`, `live_chunk_watchers` | How far a chunk is loaded, and who sees it. |
 | `live_chunk_pause` | Has a chunk stand still, or go on. |
 | `live_drops`, `live_tree` | What a block would drop, and what a sapling would grow into. |
@@ -372,7 +373,7 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 | `live_player` | Position, reach, game mode, selected slot, food, levels and flags, as a `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Their inventory, slots 0 to 40. |
 | `live_player_cooldown`, `live_player_using` | An item's cooldown, and holding down use. |
-| `live_player_stack_cooldown` | The stack’s `use_cooldown` group, or its item ID when it has no group. |
+| `live_player_stack_cooldown` | The stack's `use_cooldown` group, or its item ID when it has no group. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection, the world border and other plugins' guards let them, or someone who isn't online, change a block, and whether their game mode does. |
 | `live_guarded` | Whether other plugins' guards let the plugin itself change what's at a position. |
@@ -381,7 +382,7 @@ A player has two handles: their own, which `live_player` takes, and that of thei
 
 A plugin that moves something takes it in one call and gives it in another, and only the first may be refused: a machine at the edge of a guarded place would copy a chest there with all it holds, or an item lying there every tick. So ask `live_guarded` about each position before anything is taken or given, and treat what's guarded as not there. It gives 2 where the plugin may change nothing, 1 where only other positions are guarded, and 0 where nothing in the world is, so one question is enough then.
 
-Of other plugins' events, only `"entity_damage"` and `"entity_heal"` fire during a live call, and their handlers can change or cancel what it does to a player or a mob. When they cancel a hit, `live_entity_hurt` gives false, and there's no push, no `entity_hit` and no drops. Guards come first: a hit they refuse asks nobody. The plugin's own handlers of the two events don't run during its live calls, and neither do those of a plugin whose service the call is in, or whose handler of an event it fired. An entity of a plugin's type never fires them, and gets its `hurt` callback as always. What the handlers change applies after the live call, except what they give the player being hit. They can't load chunks or create worlds then, and their time counts as the live call's.
+Of other plugins' events, `"entity_damage"` and `"entity_heal"` fire during a live call, and their handlers can change or cancel what it does to a player or a mob. When they cancel a hit, `live_entity_hurt` gives false, and there's no push, no `entity_hit` and no drops. Guards come first: a hit they refuse asks nobody. The plugin's own handlers of the two events don't run during its live calls, and neither do those of a plugin whose service the call is in, or whose handler of an event it fired. An entity of a plugin's type never fires them, and gets its `hurt` callback as always. What the handlers change applies after the live call, except what they give the player being hit. They can't load chunks or create worlds then, and their time counts as the live call's. `"explosion"` fires during a live call for `live_explode_with_source` only, and the same goes for its handlers: the plugin's own don't run, and their time counts as the live call's.
 
 The click calls come before the server has done anything with the click. Answering 1 means it's done: no block is used, no item is placed, and no other plugin's live instance is asked. Answer it only for clicks that are yours.
 
@@ -414,7 +415,8 @@ A stack is its item's runtime ID as a little-endian `u32`, the count as a little
 | `live_container_side`, `live_container_may` | The slots a side reaches, and whether a stack may go in or out. |
 | `live_storage_read`, `live_storage_move` | Another plugin's resource storage behind a side, as Fabric's Transfer API's `Storage<T>` reads it: item, fluid or energy views, and inserting or extracting up to an amount, or only finding how much would move. |
 | `live_stack_encode`, `live_stack_decode`, `live_stack_json` | A stack as packets write it, read from a packet, or read from a recipe's JSON. |
-| `live_item`, `live_burn_time` | An item's default components, and how long it burns. |
+| `live_item`, `live_item_info`, `live_burn_time` | An item's default components, the block it places and whether it goes in container items, and how long it burns. |
+| `live_fluid_info` | What a fluid is like in a world, as `calcite.fluids.FluidInfo`: its translation key, block, bucket, flow and physics. |
 | `live_craft` | What a crafting grid makes. |
 | `live_craft_preview` | Pass a flat list of live stacks in row order to `calcite.crafting.preview(ctx, world, width, height, grid)`. It returns `recipe`, `result`, the `matrix` after one craft and `overflow` for items that did not fit, each with its `slot`. It moves nothing and runs no player events. It's a craft in a player's grid or a crafting table: a crafter ejects everything a recipe returns, and never makes a recipe marked `player_only`. |
 | `live_act`, `live_dispense` | Use a stack as a player would without a player, or as a dispenser would. |
@@ -485,11 +487,15 @@ Both need `modded_clients`. It goes out once the call ends. If the call removes 
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Sounds, particles, level events and cracks, for the players near. |
 | `live_game_event`, `live_explode` | Tell sculk sensors, set off an explosion. |
 | `live_minecart_explode` | Sets off a TNT minecart. The damage is credited to `igniter`, or with `none` to whoever lit the cart. `speed` is in blocks per tick, or `-1.0` for the cart's own horizontal speed. With `tnt_explodes` off, the call returns false and removes only primed carts. Damage handlers can run, but the call does not fire a nested `explosion` event. |
+| `live_explode_with_source` | Like `live_explode`, with a required source. With `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` in `flags` the blast can hurt and push that entity too. Either way, other plugins can change the power, spare blocks or cancel the blast in `explosion`. The event's `entities` lists the source if the blast can hit it, but no other players. Returns false if the blast didn't go off, usually because it was cancelled. `live_explode` spares the source and doesn't fire `explosion` during the call. |
 | `live_loot` | Rolls a loot table. |
 | `live_portal_exit` | Where a nether portal leads. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Scoreboard objectives. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Check or allow one use of `/trigger`. Unlocking creates a missing score at zero. The value, display name and number format of an existing score stay the same. A successful command locks the score again. |
 | `live_text_resolve` | Fills in the scores, selectors and NBT in a text. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | A map's place and scale, and the plugin's marks on it. |
+
+From API 1.97 on, a vibration from `live_particles` can follow a moving entity. Set `destination` to `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` with its UUID, and give `arrival_in_ticks` a positive integer. It goes to the target's feet. Set `y_offset` in the destination for a point above them, such as 1.62 for a standing player's eyes. The target must be in this world. Only players tracking it and the target player can see the particle, even with `far` or `only`.
 
 `live_portal_exit` may have to load chunks, which can't happen during a call. The first time it gives `conflict`, and the same call gives the answer from the end of that tick on, for 100 ticks. So keep the wish, and ask again next tick.
 

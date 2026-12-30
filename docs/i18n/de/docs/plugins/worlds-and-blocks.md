@@ -333,6 +333,12 @@ Die Form ist die des Blocks selbst, ohne Rücksicht auf seine Umgebung. In der W
 
 Beim ersten dieser Aufrufe berechnet der Server einmalig alle Zustände. Diese Zeit zählt nicht zum Tick-Budget des Plugins.
 
+### Orte von Interesse {#points-of-interest}
+
+Seit API 1.120 liefert `point_of_interest(ctx, state)` aus `calcite.blocks` ein `PointOfInterest` oder `none`. Am Kopfende eines roten Betts ist `kind` gleich `minecraft:home`. Das Fußende und ein Strohbett haben keinen solchen Ort. Der Block eines Plugins hat derzeit keinen, egal was seine Vorlage hat. Spätere Versionen können das ändern.
+
+Bei einer Glocke ist `kind` gleich `minecraft:meeting`, `max_tickets` ist 32 und `valid_range` beträgt 6 Blöcke. Die Grenze bleibt gleich, wenn Mobs Tickets belegen. Ein Bienenstock ist ein solcher Ort mit einer Grenze von null. Die Funktion übersetzt `not_found` von `block_poi(state)` in `none` und reicht andere Fehler weiter. Wie `block_info` braucht sie weder Welt noch Berechtigung.
+
 ### Flüssigkeitshöhe {#fluid-height}
 
 `FluidState.of(info)` liest ein `BlockInfo` ohne Serveraufruf aus. Bei einem trockenen Block ist `entry` gleich `none` und `amount` gleich 0. Sowohl eine Quelle (`source`) als auch eine fallende Flüssigkeit haben die Menge 8. Mit `is_falling()` prüfst du, ob die Flüssigkeit fällt.
@@ -351,6 +357,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Strömung einer Flüssigkeit {#fluid-current}
+
+Seit API 1.119 gibt `block_fluid_current(world, pos, state)` an, in welche Richtung eine Flüssigkeit an einer Stelle fließt und Entitäten dort schiebt. Das Ergebnis ist ein Vektor der Länge 1 oder null bei einem trockenen Block oder ruhender Flüssigkeit. Es sagt nichts über die Stärke des Schubs aus. Übergib das Ergebnis von `block_get` für die jetzige Strömung oder einen anderen Zustand, um ihn auszuprobieren. Eine Kante kann die Strömung seitwärts lenken und eine Wand fallendes Wasser nach unten.
+
+Nur bereits übernommene Nachbarblöcke zählen. Im Server-Bereich zeigt `block_get` einen Block, den der Aufruf gerade gesetzt hat. Die Strömung ist aber noch die von vorher.
+
+Die Funktion gibt `bad_argument` bei ungültigem Zustand oder ungültiger Höhe zurück, `out_of_region` an einer Regionsgrenze, `not_found`, wenn ein benachbarter Chunk nicht geladen ist oder gerade entladen wird, und `wrong_phase` im Aufruf eines Providers oder bei einer Berechtigungsprüfung.
 
 ## Lagerfeuer {#campfires}
 
@@ -400,6 +414,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 ```
 
 Beim Spawner beträgt `target_cooldown_length` standardmäßig 36.000 Ticks und `required_player_range` 14 Blöcke (1–128). Beim Tresor gelten für `activation_range` und `deactivation_range` standardmäßig 4 und 4,5 Blöcke. Verwende für `decode(state, bytes)` passende `BlockData` und den vollständigen gespeicherten Tag aus demselben Tick bis 1 MiB. Unterschiedliche Typen ergeben `bad_argument`, ungültige Zeiten oder Reichweiten `bad_layout`.
+
+### Spawner-Einstellungen {#spawner-settings}
+
+Mit `calcite.spawners` bearbeitest du eine Momentaufnahme. `SpawnerSettings.read` liest einen gewöhnlichen Kreaturen-Spawner. `decode(bytes)` erwartet den vollständigen gespeicherten Tag mit der ID `minecraft:mob_spawner`. Eine Verzögerung von `-1` fordert eine neue Ziehung an. Bei einer Spielerreichweite von `0` bleibt der Spawner inaktiv. Negative Werte schalten die Entfernungsprüfung ab.
+
+`TrialSettings.read` hält `normal` und `ominous` getrennt. `TrialConfig.Named` behält den Registrierungsschlüssel bei. `TrialConfig.Inline` enthält Spawn-Regeln und gewichtete Belohnungen. `targets(additional_players)` zählt die zusätzlichen Spieler nach dem ersten hinzu und rundet erst dann ab. Das Beispiel bereitet die Änderung nur für eine direkt angegebene ominöse Konfiguration vor.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Beim Lesen werden die Feldtypen geprüft, damit du auch ungewöhnliche gespeicherte Werte korrigieren kannst. `patch()` prüft und liefert nur Felder, die vom ursprünglich gelesenen Stand abweichen. Ohne Änderungen erhältst du einen leeren Verbund-Tag. Eine geänderte Liste ersetzt die gesamte Liste. Zusätzliche Felder übernommener Einträge bleiben erhalten.
+
+Rufe `block_entity_nbt_merge` im selben Callback für den gelesenen Block auf. Damit reihst du die Änderung ein. Dafür brauchst du `world_write` und `console`. Der Server prüft den Block und wendet seine eigenen Speicherregeln an. Lies den Block nach jedem Zusammenführen erneut, bevor du ihn weiter bearbeitest.
+
+Bei beiden Spawner-Arten bleibt die bereits ausgewählte Kreatur erhalten, wenn du `potentials` änderst. Beim Zusammenführen lassen sich keine Schlüssel löschen. Würden beim Ersetzen von `next_spawn` eines gewöhnlichen Spawners Regeln, Ausrüstung oder andere Daten verloren gehen, liefert `patch()` den Fehler `bad_argument`. Ersetze stattdessen `potentials` und setze `delay = -1`, damit bei der Aktivierung neu gezogen wird. `SpawnPotential.of` prüft die Schreibweise der ID, ohne die Kreatur nachzuschlagen. Bei Prüfungs-Spawnern kannst du die Abklingzeit und die Spielerreichweite nur lesen.
 
 ## Änderungen rückgängig machen {#restoring-changes}
 

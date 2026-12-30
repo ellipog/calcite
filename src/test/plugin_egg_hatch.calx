@@ -1,0 +1,339 @@
+/// One egg decision per impact, with a no-listener control and replays on one and four workers.
+module test.plugin_egg_hatch
+
+import plugin.abi_v1.{EVENT_THROWN_EGG_HATCH}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped, use_item}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+
+// No world writes granted. A veto is still allowed.
+const WATCH: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, STATUS_MISSING_CAPABILITY}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "watch", api: "1.127")
+pub struct Watch {
+    guard: Guard
+}
+
+@on("thrown_egg_hatch", priority: Priority.Early)
+pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(e.entity("projectile")!)
+    if at.x >= 8.0 { return }
+    let err(refused) = ctx.event_set_field("count", to_bytes(Tag.Int(1))) else fail AbiError { code: -1 }
+    assert(refused.code == STATUS_MISSING_CAPABILITY)
+    let err(kind) = ctx.event_set_field("kind", to_bytes(e.fields["kind"].copy())) else fail AbiError { code: -2 }
+    assert(kind.code == STATUS_MISSING_CAPABILITY)
+    if at.z.floor() == 13.0 {
+        try Event.cancel(ctx, true)
+        try ctx.log(LOG_LEVEL_INFO, "veto")
+    }
+}
+"#
+
+const NEST: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, SPAWN_REASON_OTHER, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_UNSUPPORTED}
+import calcite.attrs.{Priority, on, plugin}
+import calcite.kit.{Event, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "nest", api: "1.127")
+pub struct Nest {
+    plan: Plan
+    seen: Seen
+    born: Born
+    hit: Hit
+}
+
+fn name(ctx: RegionCtx, raw: u64) -> String ! AbiError {
+    return (try ctx.id_name(RegistryEntry { raw: raw })).replace("minecraft:", "")
+}
+
+fn reject(ctx: RegionCtx, field: str, value: Tag, code: i32) ! AbiError {
+    let err(problem) = ctx.event_set_field(String(field), to_bytes(value)) else fail AbiError { code: -3 }
+    assert(problem.code == code)
+}
+
+fn kind(ctx: RegionCtx, path: str) -> Tag ! AbiError {
+    let entry = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:{path}")
+    return Tag.Long(i64.wrap(entry.raw))
+}
+
+@on("thrown_egg_hatch")
+pub fn plan(ctx: RegionCtx, e: Event) ! AbiError {
+    let egg = e.entity("projectile") else fail AbiError { code: -4 }
+    let at = try ctx.entity_snapshot(egg)
+    assert(at.entity == egg.raw and (try name(ctx, at.kind)) == "egg")
+    assert(e.get<u64>("world")! == (try ctx.world_by_name("minecraft:overworld")).raw)
+    let n = e.get<i32>("count")!
+    assert(n == 0 or n == 1 or n == 4)
+    assert(e.get<i32>("rolled")! == n)
+    assert((try name(ctx, e.get<u64>("kind")!)) == "chicken")
+    let Tag.Compound(item) = e.fields["item"] else fail AbiError { code: -5 }
+    if at.x >= 8.0 {
+        try ctx.log(LOG_LEVEL_INFO, "roll {n}")
+        return
+    }
+    let lane = i32.saturate(at.z.floor())
+    if lane == 1 {
+        let owner = try ctx.entity_snapshot(e.entity("shooter")!)
+        assert((try name(ctx, owner.kind)) == "player")
+        assert(item["id"] == Tag.String(String("minecraft:blue_egg")))
+        try reject(ctx, "count", Tag.Int(-1), STATUS_BAD_ARGUMENT)
+        try reject(ctx, "count", Tag.Int(5), STATUS_BAD_ARGUMENT)
+        try reject(ctx, "rolled", Tag.Int(1), STATUS_DENIED)
+        try reject(ctx, "kind", Tag.Long(i64.wrap(egg.raw)), STATUS_BAD_HANDLE)
+        try reject(ctx, "kind", try kind(ctx, "item"), STATUS_UNSUPPORTED)
+        try ctx.event_set_field("count", to_bytes(Tag.Int(1)))
+        return
+    }
+    assert(not e.fields.contains("shooter"))
+    if lane == 5 {
+        try ctx.event_set_field("kind", to_bytes(try kind(ctx, "pig")))
+        try ctx.event_set_field("count", to_bytes(Tag.Int(2)))
+    } else if lane == 9 {
+        try ctx.event_set_field("count", to_bytes(Tag.Int(4)))
+        try ctx.event_set_field("kind", to_bytes(try kind(ctx, "cow")))
+    } else if lane == 13 {
+        try ctx.event_set_field("count", to_bytes(Tag.Int(1)))
+    } else if lane == 17 {
+        try reject(ctx, "kind", try kind(ctx, "zombie"), STATUS_DENIED)
+        try ctx.event_set_field("count", to_bytes(Tag.Int(0)))
+    } else {
+        fail AbiError { code: -6 }
+    }
+}
+
+@on("thrown_egg_hatch", priority: Priority.Observe)
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(e.entity("projectile")!)
+    if at.x >= 8.0 { return }
+    try reject(ctx, "count", Tag.Int(0), STATUS_DENIED)
+    let err(refused) = Event.cancel(ctx, false) else fail AbiError { code: -7 }
+    assert(refused.code == STATUS_DENIED)
+    let what = try name(ctx, e.get<u64>("kind")!)
+    let count = e.get<i32>("count")!
+    try ctx.log(LOG_LEVEL_INFO, "final {what} {count} {try ctx.event_cancelled()}")
+}
+
+@on("entity_spawn")
+pub fn born(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(e.entity("entity")!)
+    let what = try name(ctx, at.kind)
+    if what != "chicken" and what != "pig" and what != "cow" { return }
+    assert(u32.wrap(e.get<i32>("reason")!) == SPAWN_REASON_OTHER)
+    if what == "cow" { try Event.cancel(ctx, true) }
+    try ctx.log(LOG_LEVEL_INFO, "spawn {what} {try ctx.event_cancelled()}")
+}
+
+@on("projectile_hit")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(e.entity("projectile")!)
+    if at.x < 8.0 and at.z.floor() == 21.0 {
+        try Event.cancel(ctx, true)
+        try ctx.log(LOG_LEVEL_INFO, "blocked")
+    }
+}
+"#
+
+fn notices(host: mut PluginHost) -> List<String> {
+    var lines = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("egg listener {f.handler}: {f.message}") }
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+    }
+    return lines
+}
+
+fn check(rig: mut Rig, conditions: String) {
+    let result = answer(mut rig, "execute {conditions}")
+    assert(result.contains("Test passed"), "{conditions} gave {result}")
+}
+
+fn events(rig: mut Rig) -> List<String> {
+    let driver = mut rig.server.driver.value else panic("missing hatch driver")
+    return notices(mut driver.host)
+}
+
+fn expect(rig: mut Rig, trace: mut List<String>, want: List<String>) {
+    let got = events(mut rig)
+    assert(got == want, "hatch events {got}, expected {want}")
+    trace.extend(got)
+}
+
+fn count(rig: mut Rig, who: String) -> i32 {
+    let got = answer(mut rig, "execute if entity {who}")
+    return if got.contains("Count: ") { i32.parse(got.split("Count: ")[1].trim())! } else { 0 }
+}
+
+fn baby(rig: mut Rig, kind: str) {
+    let got = answer(mut rig, "data get entity @e[type={kind},limit=1] Age")
+    let parts = got.split(": ")
+    let age = i32.parse(parts[parts.len() - 1].trim()) else panic("missing age in {got}")
+    assert(age >= -24000 and age < -23980, "age of {kind} was {age}")
+}
+
+fn drop(rig: mut Rig, z: i32) {
+    rig.console("summon egg 4.5 -58 {z}.5 \{Motion:[0.0,-1.0,0.0],Owner:[I;1,2,3,4]\}")
+    rig.tick_n(5)
+}
+
+fn scene(rig: mut Rig, active: bool, dir: String) -> List<String> {
+    rig.console("gamerule spawn_mobs false")
+    let start = rig.game_time() + 40
+    let steve = rig.join("Steve", some(start))
+    rig.console("gamemode survival Steve")
+    rig.console("tp Steve 1.5 -60 1.5")
+    rig.accept_pending(steve)
+    rig.tick_n(8)
+
+    // The same untouched rolls with and without listeners. Compare the actual
+    // hatchlings, including their IDs and positions, and the next ID and seed.
+    for x in 8..16 {
+        for z in 0..8 {
+            rig.console("summon egg {x}.5 -58 {z}.5 \{Motion:[0.0,-1.0,0.0]\}")
+        }
+    }
+    rig.tick_n(5)
+    let (last, seed) = rig.server.identity_counters()
+    let rows = rig.server.mob_snapshot_for_test(0)
+    let record = "{last} {seed} {rows}"
+    var trace = events(mut rig)
+    if not active {
+        assert(trace.is_empty())
+        write_text("{dir}/ordinary", record)!
+        return trace
+    }
+    assert(record == read_text("{dir}/ordinary")!!, "changed the ordinary hatchlings {record}")
+    var rolls = 0
+    var empty = 0
+    var chosen = 0
+    var born = 0
+    for line in trace {
+        if line == "spawn chicken false" {
+            born += 1
+        } else {
+            assert(line.starts_with("roll "), line)
+            let n = i32.parse(line[5..])!
+            rolls += 1
+            chosen += n
+            if n == 0 { empty += 1 }
+        }
+    }
+    assert(rolls == 64 and empty > 0 and chosen > 0 and born == chosen, "ordinary rolls {trace}")
+    assert(count(mut rig, "@e[type=chicken]") == chosen)
+    rig.console("kill @e[type=chicken]")
+    rig.tick_n(22)
+
+    // The thrower, the item, its variant and the ordinary spawn admission.
+    rig.console("item replace entity Steve hotbar.0 with minecraft:blue_egg 1")
+    rig.tick()
+    rig.send(steve, use_item(1, 0.0f32, 90.0f32))
+    rig.tick_n(6)
+    expect(mut rig, mut trace, ["final chicken 1 false", "spawn chicken false"])
+    check(mut rig, "if entity @e[type=chicken,nbt=\{variant:\"minecraft:cold\"\}] unless items entity Steve weapon.mainhand minecraft:blue_egg")
+    baby(mut rig, "chicken")
+
+    // The dispenser has no shooter. Its two replacement mobs start as babies.
+    rig.console("setblock 4 -57 5 dispenser[facing=down]\{Items:[\{Slot:0b,id:\"minecraft:egg\",count:1\}]\}")
+    rig.console("setblock 3 -57 5 redstone_block")
+    rig.tick_n(16)
+    expect(mut rig, mut trace, ["final pig 2 false", "spawn pig false", "spawn pig false"])
+    assert(count(mut rig, "@e[type=pig]") == 2)
+    baby(mut rig, "pig")
+
+    // A missing owner never suppresses a decision. Admission can veto each child.
+    drop(mut rig, 9)
+    expect(mut rig, mut trace, ["final cow 4 false", "spawn cow true", "spawn cow true", "spawn cow true", "spawn cow true"])
+    check(mut rig, "unless entity @e[type=cow]")
+    drop(mut rig, 13)
+    expect(mut rig, mut trace, ["veto", "final chicken 1 true"])
+    rig.console("difficulty peaceful")
+    drop(mut rig, 17)
+    expect(mut rig, mut trace, ["final chicken 0 false"])
+    drop(mut rig, 21)
+    expect(mut rig, mut trace, ["blocked"])
+    assert(count(mut rig, "@e[type=chicken]") == 1)
+    check(mut rig, "unless entity @e[type=egg]")
+    return trace
+}
+
+fn exercise(dir: String, active: bool, replay: bool) {
+    let workers = case_workers()
+    set_workers(workers)
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["nest", "watch"], wasm: some(WasmConfig { allow_download: true }) }
+    settings.budgets.tick_ms = 500
+    if not active { settings.quarantined = ["nest", "watch"] }
+    let (vanilla, host) = load_vanilla_data_for(PluginHost.start(settings, []))
+    assert(host.listens(EVENT_THROWN_EGG_HATCH) == active)
+    let net = Net.new()!
+    let link = if replay { Link.replay(read("{dir}/inputs")!)! } else { Link.record(net) }
+    var server = open_server_on(vanilla, link, "{dir}/world-{active}-{replay}-{workers}", true, not replay)
+    server.install_plugins(host)
+    server.seed_entities_from(2795)
+    server.reseed_levels(0, 2795)
+    if replay {
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        let driver = mut server.driver.value else panic("missing replay driver")
+        let got = notices(mut driver.host)
+        assert(got.len() > 64 and got.join("\n") == read_text("{dir}/events")!!, "hatch replay changed {got}")
+        driver.host.shutdown()
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let trace = scene(mut rig, active, dir.copy())
+    assert((trace.len() > 64) == active, "hatch events {trace}")
+    stopped(mut rig)
+    if active {
+        write_text("{dir}/events", trace.join("\n"))!
+        _ = rig.server.take_logs()
+        write("{dir}/inputs", rig.server.take_log())!
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_EGG_HATCH_CONTROL") {
+        exercise(dir, false, false)
+        return
+    }
+    if let dir = variable("CALCITE_EGG_HATCH_RECORD") {
+        exercise(dir, true, false)
+        return
+    }
+    if let dir = variable("CALCITE_EGG_HATCH_REPLAY") {
+        exercise(dir, true, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_EGG_HATCH_FIXTURES")
+    let publish = "CALCITE_BUILD_EGG_HATCH_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["nest", "watch"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "watch", String(WATCH), "\"events\"", runtime == "wasm", "1.127"))
+            assert(build_plugin(dir.copy(), "nest", String(NEST), "\"events\", \"world_write\"", runtime == "wasm", "1.127"))
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_egg_hatch", "CALCITE_EGG_HATCH_CONTROL", dir.copy(), true)
+            run_child("plugin_egg_hatch", "CALCITE_EGG_HATCH_RECORD", dir.copy(), true)
+            for workers in [1usize, 4usize] {
+                run_child_on("plugin_egg_hatch", "CALCITE_EGG_HATCH_REPLAY", dir.copy(), workers, true)
+            }
+            remove_dir_all(dir)!
+            println("{runtime} egg hatches and control, 1 and 4 worker replay passed")
+        }
+    }
+    println("ok")
+}
