@@ -613,6 +613,7 @@ Para trasladar un mundo, detén el servidor, haz una copia de seguridad e iníci
 - Esta versión tiene que haber abierto antes el mundo, y `rescue-journal` tiene que seguir activado.
 - El registro enumera y cuenta los registros dañados que el servidor omite. Si falla una lectura o no se puede abrir un archivo de región, la conversión se detiene.
 - Mientras un plugin guarda el mundo, un reinicio siempre es completo: los jugadores se desconectan, y el plugin tiene que estar presente para que el servidor inicie. Vanilla y las herramientas que leen archivos de región no ven los chunks hasta que los devuelvas.
+- Antes de volver a un Calcite más antiguo, detén el servidor de forma normal y comprueba que el registro no diga que quedan guardados en el diario de rescate. Si quedan, una versión anterior a la 1.2 puede detenerse al arrancar e indicar `truncated section value`. En ese caso no hay nada dañado. Conserva la carpeta `rescue/` e inicia de nuevo la versión más reciente.
 
 ## Suspensión profunda {#deep-sleep}
 

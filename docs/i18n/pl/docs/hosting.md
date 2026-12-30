@@ -613,6 +613,7 @@ Aby przenieść świat, zatrzymaj serwer, zrób kopię zapasową i uruchom go ra
 - Ta wersja musiała już wcześniej otworzyć ten świat, a `rescue-journal` musi pozostać włączone.
 - Uszkodzone rekordy serwer pomija, a log podaje, które to są i ile ich jest. Jeśli odczyt się nie powiedzie albo nie da się otworzyć pliku regionu, konwersja zostaje przerwana.
 - Dopóki świat przechowuje wtyczka, każdy restart jest pełny: gracze zostają rozłączeni, a serwer uruchamia się tylko z tą wtyczką. Vanilla i narzędzia czytające pliki regionów nie widzą chunków, dopóki nie przeniesiesz ich z powrotem.
+- Zanim wrócisz do starszego Calcite, zatrzymaj serwer w zwykły sposób i sprawdź, czy log nie informuje, że w dzienniku ratunkowym zostały jeszcze zapisy. Jeśli zostały, wersja sprzed 1.2 może zatrzymać się przy uruchamianiu i zgłosić `truncated section value`. Nic nie jest wtedy uszkodzone. Zachowaj folder `rescue/` i ponownie uruchom nowszą wersję.
 
 ## Głębokie uśpienie {#deep-sleep}
 

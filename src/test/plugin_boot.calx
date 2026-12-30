@@ -59,7 +59,7 @@ import storage.players.{PlayerFiles}
 import storage.pin.{pin_first, pin_read}
 import storage.region.{Compression}
 import storage.regions.{encode_tag}
-import storage.section_delta.{SectionState, read_section_state}
+import storage.section_delta.{SectionState, decode_section_entry, read_section_state}
 import storage.rescue.{Journal, JournalSetup, LiveJournal, LiveProviderJournal, ProviderMutation, Recovery, journal_files, preview_pinned_recovery, provider_record, read_journal, read_section_journal, recover_through, shared_provider_record, shared_section_record, spatial_key}
 import storage.world.{gzipped}
 import storage.store.{Checkpointed, DimensionStores, InstanceFactory, InstanceRead, RecordKind, RecordStore, Refused, StorageInstance, StoreId, StoreOwners, WorldId}
@@ -150,7 +150,9 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
         _ = abi.storage_file_read(ctx, handle, "opens", mut opens)
         opens.push(1)
         if abi.storage_file_replace(ctx, handle, "opens", opens) != 0 { return -89 }
-        if u32_le(input, input.len() - 12) == 10 { put_u32_le(mut out, 1) }
+        // Its format says what the test has it ask for: chunks by section, and patches with 11.
+        let format = u32_le(input, input.len() - 12)
+        if format == 10 { put_u32_le(mut out, 1) } else if format == 11 { put_u32_le(mut out, 17) }
     } else if op == 8 {
         let handle = current
         var bytes = List<u8>()
@@ -292,7 +294,8 @@ fn storage_callback(ctx: u64, target: u64, input: List<u8>) -> i32 {
     } else if op == 7 {
         out.extend([0, 0, 0, 0])
     } else if op == 1 {
-        if (target >> 32) & 1 != 0 { out = [3, 1, 4, 0, 0, 0, 110, 111, 112, 101] }
+        // The second of the claims.
+        if (target >> 32) & 3 == 1 { out = [3, 1, 4, 0, 0, 0, 110, 111, 112, 101] }
     } else {
         return -89
     }
@@ -523,6 +526,7 @@ fn on_load(ctx: u64) -> i32 {
         }
         if abi.storage_claim(ctx, "testmod:close-fails", 8, mut claim) != 0 { return -78 }
         if abi.storage_claim(ctx, "testmod:sections", 10, mut claim) != 0 { return -79 }
+        if abi.storage_claim(ctx, "testmod:patches", 11, mut claim) != 0 { return -76 }
         var recovered = List<u8>()
         let read = abi.data_read(ctx, 0, 0, 0, "Startup", mut recovered)
         if read > 0 {
@@ -1340,6 +1344,7 @@ fn local_identity_route() {
     write_text(join(src.copy(), "{id}.calx"), plugin_source(storage_format))!
     make_dir_all(join(src.copy(), "storage"))!
     copy("src/storage/section_delta.calx", join(src.copy(), "storage/section_delta.calx"))!
+    copy("src/storage/byte_patch.calx", join(src.copy(), "storage/byte_patch.calx"))!
     let ext = if wasm { "wasm" } else { native_ext() }
     let dest = join(dir.copy(), "plugins/{id}.{ext}")
     var args: List<String> = [String("build")]
@@ -2199,6 +2204,14 @@ impl WaitingDisk {
     }
 }
 
+// A folder of its own in memory on Linux, elsewhere in `dir`. A busy disk can hold a sync up for seconds,
+// longer than a call has soon after a fault (CAL-3812).
+fn memory_folder(dir: String) -> String {
+    let folder = if os() == "linux" and is_dir("/dev/shm") { "/dev/shm/calx-boot-{WorldId.mint()}" } else { "{dir}/waiting" }
+    make_dir_all(folder.copy())!
+    return folder
+}
+
 // A disk that takes its time is no fault of the plugin, whose storage calls have longer on the clock than
 // four times their budget. One that hangs is stopped all the same, and its instance replaced. For a while
 // after that fault, a call has no longer than others (CAL-3188).
@@ -2206,15 +2219,16 @@ fn waiting_disk(dir: String, settings: Settings, wasm: bool) {
     var config = isolated_settings(settings.copy(), "{dir}/waiting-plugins")
     config.fault_limit = 5
     var host = PluginHost.before_packs(config)
+    let folder = memory_folder(dir)
     var owners = StoreOwners.new()
-    let (slow_world, made) = disk_world("{dir}/disk-slow", mut host)
+    let (slow_world, made) = disk_world("{folder}/disk-slow", mut host)
     var quick = made
     quick.budgets.worldgen_ms = 100
-    var slow = WaitingDisk.open("{dir}/disk-slow", slow_world, quick, mut owners)
+    var slow = WaitingDisk.open("{folder}/disk-slow", slow_world, quick, mut owners)
     check(slow.keeps_its_instance(800), "a slow disk is the plugin's fault")
     slow.close()
 
-    let case = "{dir}/disk-hangs"
+    let case = "{folder}/disk-hangs"
     let (world, given) = disk_world(case, mut host)
     var factory = given
     factory.budgets.worldgen_ms = 500
@@ -2238,6 +2252,7 @@ fn waiting_disk(dir: String, settings: Settings, wasm: bool) {
     }
     hangs.close()
     host.shutdown()
+    remove_dir_all(folder)!
 }
 
 // A disk that fails as a record is synced, whose file it leaves as it was: the store isn't flushed till
@@ -2497,6 +2512,62 @@ fn pinned_wire(dir: String, settings: Settings, regs: Shared<Registries>, parity
         result => panic("wire section journal did not replay: {result}, {lines}"),
     }
     check(read("{root}/section")! == final_sections, "wire restart lost an unapplied section revision")
+    // A plugin that takes patches: a small change of a big section is sent and journaled as one, and a start gives
+    // it again, but not to a store that has something else.
+    let patch_folder = "{dir}/wire-patches"
+    make_dir_all(patch_folder.copy())!
+    write_bytes("{patch_folder}/level.dat", gzipped(parse_compound("\{Data:\{version:19133,Time:11L,LevelName:\"world\",DataVersion:{DATA_VERSION}\}\}")!))!
+    let patch_pin = pin_first(patch_folder.copy(), "testmod", 11)!
+    let patch_factory = host.pinned_storage_factory(patch_pin.provider, patch_pin.format)!
+    let patch_id = StoreId { world: patch_pin.world.to_string(), dimension: id.dimension.copy() }
+    let patch_rescue = "{dir}/wire-patch-rescue"
+    let patch_setup = JournalSetup { folder: patch_rescue.copy(), level: String("world"), provider_records: true, max_bytes: 1048576, id: String("0114"), started_ms: 1, prefix: String("entities-provider-patches") }
+    let patch_source = LiveJournal.new("world", patch_id.world)
+    let patch_journal = LiveProviderJournal.open(patch_setup, patch_folder, id.dimension, patch_source.copy(), mut lines)!
+    let patch_dimension = patch_factory.in_dimension(patch_folder, id.dimension)!
+    let patch_root = patch_dimension.root.copy()
+    var patch_stores = owners.open_pinned(patch_folder, patch_pin.world.copy(), id.dimension.copy(), patch_dimension, patch_journal)!
+    check(patch_stores.open_provider(mut lines) == none, "wire patch open")
+    var patch_checkpoint = patch_stores.checkpoint()!
+    var patch_state = SectionState()
+    var big = List<u8>()
+    for i in 0..4000usize { big.push(u8.wrap((i * i / 7) ^ (i >> 3))) }
+    patch_state.sections.insert(0, [1u8, 2, 3])
+    patch_state.sections.insert(1, big)
+    check(patch_checkpoint.write(RecordKind.Chunk, section_pos, Contents.Sections(patch_state.copy()), mut lines) == Checkpointed.Saved, "wire save before a patch: {lines}")
+    // The journal lets go of that one, so it has the patch alone.
+    check(patch_checkpoint.sync(mut lines) == none, "wire flush before a patch: {lines}")
+    let before_patch = read("{patch_root}/section")!
+    patch_state.sections[1][2000] = patch_state.sections[1][2000] ^ 5
+    check(patch_checkpoint.write(RecordKind.Chunk, section_pos, Contents.Sections(patch_state.copy()), mut lines) == Checkpointed.Saved, "wire patched save: {lines}")
+    let patch_sent = read("{patch_root}/section-delta")!
+    check(patch_sent.len() < 200 and decode_section_entry(patch_sent[63..].copy(), false)!.has_patches(), "a changed byte took {patch_sent.len()} on the wire")
+    let after_patch = read("{patch_root}/section")!
+    let patch_made = read_section_state(after_patch[20..].copy())!
+    check(patch_made.revision == 2 and patch_made.sections == patch_state.sections, "the plugin made something else of a patch")
+    // What a crash here leaves, as closing flushes the store and the journal lets go of it.
+    let crashed = "{dir}/wire-patch-crashed"
+    copy_dir_all(patch_rescue, crashed.copy())!
+    check(patch_stores.drain_rest().is_empty(), "wire patch provider close")
+    for kind in [RecordKind.Chunk, RecordKind.Entities, RecordKind.Poi] {
+        var remaining = patch_stores.take(kind)!
+        check(remaining.close() == none, "wire patch provider didn't release {kind}")
+    }
+    for misfit in [false, true] {
+        var had = before_patch.copy()
+        // In the big section's bytes, which end four before the record does.
+        if misfit { had[before_patch.len() - 100] = had[before_patch.len() - 100] ^ 1 }
+        write_bytes("{patch_root}/section", had.copy())!
+        let left = "{dir}/wire-patch-rescue-{misfit}"
+        copy_dir_all(crashed.copy(), left.copy())!
+        var patch_recovery = PinnedRecovery.new(patch_factory.copy(), patch_folder, patch_pin.world.copy())
+        match recover_through(left, patch_folder, "world", patch_pin.world.to_string(), "2026-12-30_05-00-01", none, Locale.En, mut patch_recovery, mut lines) {
+            Recovery.Done(_) => check(not misfit, "a start gave a patch to a store with something else"),
+            Recovery.Retry(reason) => check(misfit, "a patch in the journal did not replay: {reason}, {lines}"),
+            result => panic("wire patch journal: {result}, {lines}"),
+        }
+        check(read("{patch_root}/section")! == (if misfit { had.copy() } else { after_patch.copy() }), "a start with a patch left another section (misfit: {misfit})")
+    }
     let folder = "{dir}/startup-world"
     make_dir_all(folder.copy())!
     let pin = pin_first(folder.copy(), "testmod", 7)!

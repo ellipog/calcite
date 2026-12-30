@@ -613,6 +613,7 @@ Um eine Welt umzuziehen, stoppe den Server, lege ein Backup an und starte ihn ei
 - Diese Version muss die Welt schon einmal geöffnet haben, und `rescue-journal` muss aktiviert bleiben.
 - Beschädigte Datensätze lässt der Server aus. Welche und wie viele es sind, steht im Log. Schlägt ein Lesevorgang fehl oder lässt sich eine Regionsdatei nicht öffnen, bricht die Umwandlung ab.
 - Solange ein Plugin die Welt verwaltet, ist jeder Neustart vollständig: Die Verbindungen der Spieler werden getrennt, und der Server startet nur mit dem Plugin. Vanilla und Werkzeuge, die Regionsdateien lesen, sehen die Chunks erst wieder, wenn du die Welt zurückziehst.
+- Bevor du zu einem älteren Calcite zurückgehst, stoppe den Server normal und prüfe, dass das Log keine Speicherungen meldet, die noch im Rettungsjournal stehen. Sind welche übrig, kann eine Version vor 1.2 beim Start anhalten und `truncated section value` melden. Beschädigt ist dann nichts. Behalte den Ordner `rescue/` und starte die neuere Version erneut.
 
 ## Tiefschlaf {#deep-sleep}
 

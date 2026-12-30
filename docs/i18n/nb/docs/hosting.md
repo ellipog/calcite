@@ -613,6 +613,7 @@ For å flytte en verden stopper du serveren, tar en sikkerhetskopi og starter de
 - Denne versjonen må ha åpnet verdenen før, og `rescue-journal` må fortsatt være på.
 - Loggen viser hvilke skadede oppføringer serveren hopper over, og hvor mange det er. Konverteringen stopper hvis lesingen mislykkes eller en regionfil ikke kan åpnes.
 - Mens en plugin har verdenen, er en omstart alltid full: Spillerne kobles fra, og pluginen må være der for at serveren skal starte. Vanilla og verktøy som leser regionfiler, ser ikke chunkene før du flytter dem tilbake.
+- Før du går tilbake til en eldre Calcite, stopper du serveren på vanlig måte og sjekker at loggen ikke sier at det fortsatt er lagringer i redningsjournalen. Hvis det er det, kan en versjon før 1.2 stoppe under oppstart og melde `truncated section value`. Da er ingenting skadet. Behold mappen `rescue/` og start den nyere versjonen igjen.
 
 ## Dvale {#deep-sleep}
 

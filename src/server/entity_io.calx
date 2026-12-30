@@ -106,6 +106,9 @@ pub enum Ask {
     FlushAt(u64, bool, Sender<bool>)
     /// As `Flush`, then each region file open forced to the disk before status is sent back (CAL-1130).
     Sync(Sender<bool>)
+    /// As `Flush`, with a storage provider's store left to a sync that comes once all the threads that save
+    /// in it have handed it theirs.
+    Hand(Sender<bool>)
     /// What it holds to write written and the files closed, then `true` sent back, and nothing
     /// read or written after till `Unseal`, for a hot restart, whose new process has the files
     /// from here: each process keeps a region file's header as it last had it (CAL-1054).
@@ -898,15 +901,20 @@ impl EntityIoState {
     // long as one. Only for a full save, which waits for all of them, and with no read waiting. All else
     // goes a region at a time, so that what players wait for is read in between.
     fn goes_together(self, ask: Ask) -> bool {
-        let Ask.Sync(_) = ask else return false
-        return self.may_go_together()
+        return self.may_go_together() and match ask {
+            Ask.Sync(_) | Ask.Hand(_) => true,
+            _ => false,
+        }
     }
 
     // The same for writes that are due before what's been asked is taken up: a full save may be among that.
     fn due_together(self) -> bool {
         if not self.may_go_together() { return false }
         for ask in self.inbox {
-            if let Ask.Sync(_) = ask { return true }
+            match ask {
+                Ask.Sync(_) | Ask.Hand(_) => return true,
+                _ => {},
+            }
         }
         return false
     }
@@ -1051,6 +1059,11 @@ impl EntityIoState {
                 }
                 var reply = to
                 reply.send(wrote and self.seal_good())
+            },
+            Ask.Hand(to) => {
+                let good = wrote and self.failed_writes.is_empty() and not self.wal_failed
+                var reply = to
+                reply.send(good and (not self.gated or (self.gate_failed_from == 0 and self.writes.is_empty())))
             },
             Ask.Durable(_) => {
                 self.sync_instance()
@@ -1445,6 +1458,10 @@ impl EntityIoState {
                 var reply = to
                 reply.send(seal_good)
             },
+            Ask.Hand(to) => {
+                var reply = to
+                reply.send(seal_good)
+            },
             Ask.Recorded(to) => {
                 var reply = to
                 reply.send(List<(ChunkPos, Tag)>())
@@ -1494,7 +1511,7 @@ fn reads_pass(ask: Ask) -> bool {
     return match ask {
         Ask.Batched(_) | Ask.Stored(_, _) | Ask.Again(_) => true,
         Ask.Durable(_) | Ask.Failed(_) | Ask.Base(_) | Ask.Prune(_) => true,
-        Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _, _) | Ask.Sync(_) => true,
+        Ask.Flush(_) | Ask.FlushReady(_) | Ask.FlushAt(_, _, _) | Ask.Sync(_) | Ask.Hand(_) => true,
         _ => false,
     }
 }
@@ -1892,6 +1909,11 @@ pub fn step_entity_io(s: mut EntityIoState, asks: mut Receiver<Ask>, wait_for_as
             }
         },
         Ask.Sync(to) => s.finish(Ask.Sync(to)),
+        // Region files are its own to sync.
+        Ask.Hand(to) => {
+            let it = if s.storage.is_anvil() { Ask.Sync(to) } else { Ask.Hand(to) }
+            s.finish(it)
+        },
         Ask.Write(pos, tag, tick) => {
             if not s.closed {
                 let key = chunk_key(pos.x, pos.z)
@@ -2889,6 +2911,15 @@ impl EntityJobs {
         }
         let reply = Receiver<bool>()
         self.to_asks.send(Ask.Sync(reply.sender()))
+        return some(reply)
+    }
+
+    /// As `sync_probe`, with the store it saves in left to the chunks' `sync_probe` after it.
+    pub fn hand_probe(mut self) -> Receiver<bool>? {
+        self.flush_write_group()
+        if self.storage != none { return none }
+        let reply = Receiver<bool>()
+        self.to_asks.send(Ask.Hand(reply.sender()))
         return some(reply)
     }
 
