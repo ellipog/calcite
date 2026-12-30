@@ -465,3 +465,104 @@ int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t*
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | Blokkens posisjon i denne verdenen. |
 
 Resultat: [`layout:BlockConditions`](types.md#blockconditions). Forholdene ved denne blokken.
+
+## block_traits
+
+Det `block_info` utelater om en blokktilstand: lydene, hva annet sidene holder oppe, og hva blokken ber et stempel om. Leser ingen verden. Lydene kommer fra pakkene som ble lastet inn da serveren startet. Gir `bad_argument` for et tall som ikke er en tilstand, og `wrong_phase` der `block_info` gjør det, eller før datapakkene er lest. Støtten på en side gjelder bare formen. Plasseringsregler som `unstable_bottom_center` gjelder fortsatt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `state` | `u32` | Blokktilstandens kjøretids-ID. |
+
+Resultat: `bytes`. Et NBT-compound uten navn. `push` er det blokken ber et stempel om: `push_pull`, `push`, `popped`, `immoveable` eller `ignore_entity`. `BlockInfo.push` er det et stempel så gjør. `occludes` (Byte) er 1 hvis den kan skjule sidene på blokkene ved siden av. `center` og `rigid` (Int) har en bit for hver side som holder oppe en lykt eller en skinne, nummerert som i `BlockInfo.sturdy`. `sounds` er lydsettet, skrevet som i en datapakke. `sound_set` er nøkkelen til settet og er utelatt for spillets stille sett. Senere versjoner kan legge til nøkler og reaksjoner du ikke kjenner.
+
+## block_shape_at
+
+Boksene i formen til en tilstand slik de er på en posisjon, uten tanke på noen entitet. Blomster og bambus står ute av midten, en shulkerboks er like åpen som den som står der, og et stempel i bevegelse er der blokkentiteten har det. Alle tilstander kan prøves, uansett hva som står der. Laster aldri inn en chunk. Gir `bad_argument` for en tilstand, en type eller en høyde som ikke finnes, `not_found` når chunken ikke er helt innlastet eller er på vei ut, `out_of_region` utenfor regionen som kaller, og `wrong_phase` i en tilgangssjekk eller et `mob_ai`-kall.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i den verdenen. |
+| `state` | `u32` | Blokktilstandens kjøretids-ID, for eksempel den fra `block_get`. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Hvilken form. |
+
+Resultat: `bytes`. Bokser slik `block_shape` gir dem, i blokker fra blokkens minste hjørne. Ingenting for en tom form.
+
+## block_ray
+
+Hva en linje treffer av blokken på en posisjon, uansett hvor den ellers går. Blokker imellom stopper den ikke. Treffer den både blokken og væsken i den, får du begge, den nærmeste først og blokken først ved lik avstand. Laster aldri inn en chunk. Gir `bad_argument` for et punkt eller en høyde utenfor verdenen, `conflict` når en blokkendring fra dette serverkallet fortsatt venter der, og ellers det samme som `block_shape_at`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Den ene blokken som testes. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Hvor linjen starter. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Hvor den slutter. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Hvilken av blokkens former som teller. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Hvilke væsker som teller. |
+
+Resultat: [`layouts:LiveRayHit`](types.md#liverayhit). Én `LiveRayHit` per treff. En bom eller en linje uten lengde gir en tom liste.
+
+## block_signals
+
+Redstone-signalene på en posisjon. Redstonepulver peker dit blokkene rundt lar det, så alle chunker innen 3 blokker må være helt innlastet, ikke på vei ut og, i et regionkall, høre til regionen. Ellers får du `not_found` eller `out_of_region`, aldri en gjetning. Ventende endringer fra samme kall teller ikke ennå. Gir `conflict` hvis `block_rules` i en plugin bestemmer styrken til denne blokken eller en som er opptil 2 blokker unna, `unsupported` for en blokk med et signal serveren ikke kjenner, `bad_argument` for en høyde utenfor verdenen og `wrong_phase` i en tilgangssjekk eller et `mob_ai`-kall.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i den verdenen. |
+
+Resultat: [`layout:BlockSignals`](types.md#blocksignals). Signalene på de seks sidene.
+
+## block_check
+
+Om en blokktilstand kunne blitt stående på en posisjon, og om den ville kvalt noen der. Plasserer ingenting. Alle chunker innen 1 blokk må være helt innlastet og, i et regionkall, høre til regionen. Ventende endringer fra samme kall teller ikke ennå. Gir `unsupported` for en blokk med en regel serveren ikke kjenner, og ellers det samme som `block_shape_at`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Posisjonen i den verdenen. |
+| `state` | `u32` | Kjøretids-ID-en til blokktilstanden som prøves. |
+
+Resultat: `u32`. Bitene i `BlockCheck`.

@@ -180,6 +180,29 @@ Varje klient visar översatta namn på sitt eget språk. `translation_key()` ger
 
 Anpassade namn och beskrivningar är kursiva om inte texten säger något annat. `upright(ctx, text)` gör om en `Text` till en tagg utan kursiv stil, för `item.set("custom_name", tag)` eller `item.lore_line`. `shown_lore(ctx, item)` ger beskrivningen med verktygstipsets färg och kursiva stil.
 
+### Kompostering, spawnägg och läder {#composting-spawn-eggs-and-leather}
+
+`calcite.item_info` svarar på vad spelet vet om ett föremål. Det här exemplet säger hur bra en stack komposteras.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_info.{compost_chance}
+import calcite.items.{edit_item}
+
+pub fn compost_note(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let chance = try compost_chance(ctx, try edit_item(ctx, stack)) else return String("Doesn't compost")
+    return "Adds a layer {i32.saturate(chance * 100.0 + 0.5)}% of the time"
+}
+```
+
+`compost_chance(ctx, item, level)` är chansen, från 0 till 1, att ett föremål lägger till ett lager i en kompost med `level` lager. `none` betyder att komposter inte tar emot föremålet, och 0 att de tar emot det utan att någonsin få ett lager till. Utelämna `level` för att fråga om en kompost med ett lager: i vanilla får en tom alltid det första. Från 7 lager är chansen 0.
+
+Chansen följer stackens komponent `compostable` och de inlästa datapaketen, även efter `/reload`. Anropet misslyckas med `unsupported` om ett datapaket låter den bero på mer än komposten, till exempel en poäng. Det kräver API 1.176. Anropa [`item_compost_chance`](api/inventory.md#item_compost_chance) för att ange ett eget blocktillstånd.
+
+`spawn_egg(ctx, "minecraft:pig")` ger ID:t för en mobbs spawnägg, eller `none` om den inte har något. En plugins ägg hittas genom sitt ID, `brutes:brute_spawn_egg` för `brutes:brute`, och måste spawna den mobben som standard. `spawned_type(ctx, item)` läser vad en stack spawnar.
+
+`shown_color(ctx, item)` ger färgen på ett färgat föremål som RGB. Läderrustning från vanilla utan färg ger `LEATHER_COLOR`, och alla andra föremål utan färg ger `none`.
+
 ### Beskrivning per betraktare {#lore-per-viewer}
 
 `player_item_lore(player, rows)` visar en spelare en annan beskrivning (lore) på föremål, utan att ändra föremålen. I SDK:n fyller du en `ViewerLore` med `put(ctx, key, lines)` och skickar den med `send` från spelarens region. Varje sändning ersätter allt som pluginen visade den spelaren tidigare, och en tom tar bort alltihop. Den gäller tills spelaren kopplar från eller pluginen laddas om.

@@ -175,3 +175,21 @@ int32_t calcite_v1_potion_effects(uint64_t ctx, uint64_t potion, float scale, ui
 | `scale` | `f32` | Duration multiplier. Use 1 for the original durations. A negative value, NaN or infinity returns `bad_argument`. At 0 every positive duration becomes one tick. |
 
 Result: `bytes`. An NBT compound with an `effects` list, empty for water. Each effect has an `id`. A missing `duration`, in ticks with -1 for no end, or `amplifier` is 0, a missing `ambient` is false, `show_particles` true and `show_icon` the same as `show_particles`. `amplifier` is a byte to read as unsigned, from 0 to 255. Later versions can add keys.
+
+## id_translation_key
+
+The translation key for the name of a block, item or entity type, such as `block.minecraft.stone`. A torch, sign, head or banner on a wall has the key of the standing one. An item's comes from the default value of `item_name`. A plugin's entry has one in the plugin's namespace, which a resource pack can translate. Returns `not_found` for an item whose name is written out, `unsupported` for another registry, `bad_handle` for a handle that names nothing, and `wrong_phase` during the load.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 610 | 1.176 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_id_translation_key(uint64_t ctx, uint64_t entry, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entry` | [`handle:registry_entry`](README.md#handles) | The block, item or entity type. |
+
+Result: `str`. The key.

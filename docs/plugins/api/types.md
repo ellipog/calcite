@@ -1301,6 +1301,15 @@ What `live_raid_set` changes of a raid.
 | `omen` | 0 | Its raid omen level, 0 to 5. Over 1 it has a bonus wave, and once that has come it stays over 1. |
 | `waves` | 1 | How many waves it has before the bonus one, 1 to 32767, and no fewer than have come. A wave past the seventh has few raiders or none, and so does the bonus wave after it. |
 
+### BlockCheck
+
+How a block state would do at a position, as the bits of `block_check`. Test the bits you need, as later versions may set more. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `survives` | 1 | It can stay there, as a torch can on top of stone. Something else in the way doesn't count. |
+| `suffocates` | 2 | Someone with their head in it suffocates. A shulker box has to be shut. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.
@@ -2304,3 +2313,14 @@ A raid of a world. 64 bytes, aligned to 8.
 | `started` | `u32` | 52 | 1 once it has begun to spawn waves. |
 | `active` | `u32` | 56 | 1 while its center is loaded. |
 | `bonus` | `u32` | 60 | 1 if it has a bonus wave. |
+
+### BlockSignals
+
+The redstone signals at a block. Each field has 4 bits a side, 0 to 15: down in the lowest 4, then up, north, south, west and east. 16 bytes, aligned to 4.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | What the block on each side gives this one. |
+| `direct` | `u32` | 4 | What the block on each side powers this one with directly, as a repeater does the block in front of it. |
+| `given` | `u32` | 8 | What this block gives the block on each side. |
+| `dust` | `u32` | 12 | The power of the redstone dust on each side, 0 for any other block. |

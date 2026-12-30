@@ -1301,6 +1301,15 @@ Co `live_raid_set` zmienia w najeździe.
 | `omen` | 0 | Poziom omenu, od 0 do 5. Powyżej 1 najazd ma falę dodatkową, a gdy ta już nadeszła, poziom zostaje powyżej 1. |
 | `waves` | 1 | Ile fal ma przed falą dodatkową, od 1 do 32767 i nie mniej, niż już nadeszło. Fala po siódmej ma niewielu najeźdźców albo żadnego, tak samo jak fala dodatkowa po niej. |
 
+### BlockCheck
+
+Jak stan bloku sprawdziłby się na danej pozycji, jako bity z `block_check`. Sprawdzaj tylko potrzebne bity, bo późniejsze wersje mogą ustawiać kolejne. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `survives` | 1 | Może tam pozostać, jak pochodnia na kamieniu. To, że miejsce zajmuje coś innego, nie ma znaczenia. |
+| `suffocates` | 2 | Dusi tego, kto ma w nim głowę. Shulkerowa skrzynia musi być zamknięta. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.
@@ -2304,3 +2313,14 @@ Najazd w świecie. Rozmiar 64 B, wyrównanie do 8.
 | `started` | `u32` | 52 | 1, gdy zaczął już wysyłać fale. |
 | `active` | `u32` | 56 | 1, dopóki jego środek jest wczytany. |
 | `bonus` | `u32` | 60 | 1, jeśli ma falę dodatkową. |
+
+### BlockSignals
+
+Sygnały redstone przy bloku. Każde pole ma 4 bity na stronę, o wartości od 0 do 15: dół w 4 najniższych, potem góra, północ, południe, zachód i wschód. Rozmiar 16 B, wyrównanie do 4.
+
+| Pole | Typ | Przesunięcie | Znaczenie |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | Sygnał, który blok po danej stronie daje temu blokowi. |
+| `direct` | `u32` | 4 | Moc, którą blok po danej stronie bezpośrednio zasila ten blok, tak jak przekaźnik blok przed sobą. |
+| `given` | `u32` | 8 | Sygnał, który ten blok daje blokowi po danej stronie. |
+| `dust` | `u32` | 12 | Moc przewodu redstone po danej stronie, 0 dla każdego innego bloku. |

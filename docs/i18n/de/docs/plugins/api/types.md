@@ -1301,6 +1301,15 @@ Was `live_raid_set` an einem Überfall ändert.
 | `omen` | 0 | Seine Omenstufe, 0 bis 5. Über 1 gibt es eine Bonuswelle, und sobald sie gekommen ist, bleibt die Stufe über 1. |
 | `waves` | 1 | Wie viele Wellen er vor der Bonuswelle hat, 1 bis 32767 und nicht weniger, als schon gekommen sind. Eine Welle nach der siebten hat wenige oder keine Angreifer, ebenso die Bonuswelle danach. |
 
+### BlockCheck
+
+Wie sich ein Blockzustand an einer Position verhalten würde, als Bits von `block_check`. Prüfe nur die Bits, die du brauchst, denn spätere Versionen können weitere setzen. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `survives` | 1 | Er kann dort bestehen, so wie eine Fackel auf Stein. Ob dort etwas anderes im Weg ist, zählt nicht. |
+| `suffocates` | 2 | Wer mit dem Kopf darin steckt, erstickt. Eine Shulkerkiste muss dafür geschlossen sein. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.
@@ -2304,3 +2313,14 @@ Ein Überfall in einer Welt. 64 Byte, ausgerichtet auf 8.
 | `started` | `u32` | 52 | 1, sobald seine ersten Wellen kommen. |
 | `active` | `u32` | 56 | 1, solange sein Zentrum geladen ist. |
 | `bonus` | `u32` | 60 | 1, wenn er eine Bonuswelle hat. |
+
+### BlockSignals
+
+Die Redstone-Signale an einem Block. Jedes Feld hat 4 Bit je Seite mit Werten von 0 bis 15: unten in den niedrigsten 4, dann oben, Norden, Süden, Westen und Osten. 16 Byte, ausgerichtet auf 4.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | Was der Block auf der jeweiligen Seite diesem Block gibt. |
+| `direct` | `u32` | 4 | Womit der Block auf der jeweiligen Seite diesen direkt versorgt, so wie ein Verstärker den Block vor sich. |
+| `given` | `u32` | 8 | Was dieser Block dem Block auf der jeweiligen Seite gibt. |
+| `dust` | `u32` | 12 | Die Stärke des Redstone-Staubs auf der jeweiligen Seite, 0 bei jedem anderen Block. |

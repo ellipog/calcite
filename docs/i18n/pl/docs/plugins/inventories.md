@@ -180,6 +180,29 @@ Każdy klient wyświetla tłumaczone nazwy w swoim języku. `translation_key()` 
 
 Własne nazwy i opisy są wyświetlane kursywą, chyba że ich tekst stanowi inaczej. `upright(ctx, text)` zamienia `Text` na tag bez kursywy, do użycia w `item.set("custom_name", tag)` lub `item.lore_line`. `shown_lore(ctx, item)` podaje opis w takim kolorze i z taką kursywą jak w podpowiedzi.
 
+### Kompostowanie, jaja przywołujące i skóra {#composting-spawn-eggs-and-leather}
+
+`calcite.item_info` mówi, co gra wie o przedmiocie. Ten przykład podaje, jak dobrze stos nadaje się na kompost.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_info.{compost_chance}
+import calcite.items.{edit_item}
+
+pub fn compost_note(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let chance = try compost_chance(ctx, try edit_item(ctx, stack)) else return String("Doesn't compost")
+    return "Adds a layer {i32.saturate(chance * 100.0 + 0.5)}% of the time"
+}
+```
+
+`compost_chance(ctx, item, level)` to szansa od 0 do 1, że jedna sztuka przedmiotu doda warstwę do kompostownika, w którym jest `level` warstw. `none` oznacza, że kompostowniki nie przyjmują przedmiotu, a 0, że przyjmują go, ale nigdy nie zyskują warstwy. Pomiń `level`, aby zapytać o kompostownik z jedną warstwą: w vanilli pusty zawsze zyskuje pierwszą. Od 7 warstw szansa wynosi 0.
+
+Szansa zależy od komponentu `compostable` stosu i wczytanych paczek danych, także po `/reload`. Wywołanie kończy się błędem `unsupported`, jeśli paczka danych uzależnia ją od czegoś więcej niż kompostownik, na przykład od wyniku. Wymaga API 1.176. Aby podać własny stan bloku, wywołaj [`item_compost_chance`](api/inventory.md#item_compost_chance).
+
+`spawn_egg(ctx, "minecraft:pig")` zwraca ID jaja przywołującego moba lub `none`, jeśli mob go nie ma. Jajo wtyczki jest wyszukiwane po ID, `brutes:brute_spawn_egg` dla `brutes:brute`, i musi domyślnie przywoływać tego moba. `spawned_type(ctx, item)` odczytuje, co przywołuje stos.
+
+`shown_color(ctx, item)` zwraca kolor ufarbowanego przedmiotu jako RGB. Skórzana zbroja z vanilli bez barwnika daje `LEATHER_COLOR`, a każdy inny przedmiot bez barwnika `none`.
+
 ### Indywidualne opisy przedmiotów {#lore-per-viewer}
 
 Funkcja `player_item_lore(player, rows)` pozwala wyświetlić wybranemu graczowi inne opisy przedmiotów bez zmieniania samych przedmiotów. W SDK wypełnij strukturę `ViewerLore` za pomocą `put(ctx, key, lines)` i wyślij ją z regionu gracza funkcją `send`. Nowe opisy zastępują wszystkie opisy wyświetlane wcześniej temu graczowi przez wtyczkę. Wysłanie pustej struktury usuwa je wszystkie. Opisy pozostają widoczne do rozłączenia gracza lub przeładowania wtyczki.

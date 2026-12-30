@@ -514,3 +514,22 @@ int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t requ
 | `scatter` | `bool` | Med true kastes gjenstanden i en tilfeldig retning. Med false kastes den i retningen spilleren ser. |
 
 Returnerer 0 når kallet lykkes.
+
+## item_compost_chance
+
+Sjansen, fra 0 til 1, for at ett item fra en stabel legger et lag til en kompostbinge. Følger komponenten `compostable` på stabelen og de innlastede datapakkene. En kompostbinge med 7 eller flere lag tar ingenting, så der er sjansen 0. Returnerer `not_found` for en tom stabel eller et item kompostbinger ikke tar, `unsupported` hvis en datapakke lar sjansen avhenge av mer enn blokktilstanden til kompostbingen, `bad_argument` for en ugyldig stabel eller tilstand og `wrong_phase` under innlasting. Ugyldig NBT-format eller ekstra byte etter NBT-dataene gir `bad_layout`. Bare tilstander for kompostbinger er gyldige. Regneoperasjoner og regler som krever mer enn 256 leverandørtrinn, gir også `unsupported`. Det gjør også et navngitt predikat, en `uniform` eller `binomial` der grensene eller antall forsøk selv trekkes, og en `binomial` der `p` ikke er et vanlig tall.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `stack` | `bytes` | Itemstabelen som NBT. |
+| `state` | `u32` | Blokktilstanden til kompostbingen. I vanilla får en tom alltid det første laget. |
+
+Resultat: `f64`. Sjansen. 0 betyr også et item kompostbinger tar uten noen gang å få et lag til.
