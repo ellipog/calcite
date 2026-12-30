@@ -1,0 +1,121 @@
+/// `minecraft:give` and the like reach Minecraft's own command also where a plugin has a `/give`, however they're run, and a name with a
+/// plugin's prefix reaches that plugin's (CAL-2835).
+module test.plugin_java_minecrafts_names
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const OWNER: str = #"
+command give
+  log "own give"
+command tp
+  log "own tp"
+command kill
+  log "own kill"
+"#
+
+const RUNNER: str = #"
+command console
+  log "ran", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "minecraft:give Ann stone 1"), Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "minecraft:tp Ann 3.5 -60 4.5"), Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "minecraft:kill @e[type=minecraft:armor_stand]")
+command player
+  Player p = Bukkit.getPlayer("Ann")
+  log "ran", p.performCommand("minecraft:give Ann stone 1"), p.performCommand("minecraft:tp Ann 3.5 -60 4.5"), p.performCommand("minecraft:kill @e[type=minecraft:armor_stand]")
+command dispatched
+  Player p = Bukkit.getPlayer("Ann")
+  log "ran", Bukkit.dispatchCommand(p, "minecraft:give Ann stone 1"), Bukkit.dispatchCommand(p, "minecraft:tp Ann 3.5 -60 4.5"), Bukkit.dispatchCommand(p, "minecraft:kill @e[type=minecraft:armor_stand]")
+command chat
+  Player p = Bukkit.getPlayer("Ann")
+  p.chat("/minecraft:give Ann stone 1")
+  p.chat("/minecraft:tp Ann 3.5 -60 4.5")
+  p.chat("/minecraft:kill @e[type=minecraft:armor_stand]")
+command theirs
+  log "ran", Bukkit.dispatchCommand(sender, "owner:give"), Bukkit.dispatchCommand(sender, "owner:tp"), Bukkit.dispatchCommand(sender, "give")
+command help
+  log "helps", Bukkit.dispatchCommand(sender, "minecraft:help")
+command has
+  Player p = Bukkit.getPlayer("Ann")
+  log "has", p.getInventory().contains(Material.STONE), p.getLocation().getX(), p.getWorld().getEntitiesByClass(ArmorStand.class).size()
+"#
+
+fn logged(s: mut Server) -> List<String> {
+    s.listen()
+    let out = s.log.map(|l| if let (_, rest) = l.split_once("] ") { rest.copy() } else { l.copy() })
+    s.log.clear()
+    return out
+}
+
+// Ann at the beginning again: with nothing, where she was, beside an armor stand.
+fn anew(s: mut Server, ann: usize) {
+    for line in ["clear Ann", "teleport Ann 0.5 -60 0.5", "summon minecraft:armor_stand 2 -60 2"] { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.console("has")
+    let before = logged(mut s)
+    s.want(before == ["has false 0.5 1"], "before: {before}")
+}
+
+// Minecraft's three commands ran, and none of the plugin's.
+fn all_ran(s: mut Server, ann: usize, said: List<String>, how: str) {
+    s.rig.tick_n(3)
+    s.rig.accept_pending(ann)
+    s.rig.tick()
+    let ran = logged(mut s)
+    s.want(ran == said, "{how}: {ran[..ran.len().min(6)].join(" / ")}")
+    s.rig.console("has")
+    let has = logged(mut s)
+    s.want(has == ["has true 3.5 0"], "{how}, after it: {has}")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    for (name, text) in [("Owner", OWNER), ("Runner", RUNNER)] {
+        let jar = join(dir.copy(), "{name}.jar")
+        write(jar, plugin_jar(name, text))!
+        let told = convert(calx, [jar], join(plugins, "{name.to_lower_root()}.calcite"))
+        assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    }
+    var s = Server.start(dir.copy(), plugins: 2)
+    let ann = s.join("Ann")
+    s.rig.console("op Ann")
+    s.rig.tick_n(3)
+    _ = logged(mut s)
+    // As a plugin runs them: for the console, and for a player in three ways.
+    for (way, says) in [("console", true), ("player", true), ("dispatched", true), ("chat", false)] {
+        anew(mut s, ann)
+        s.rig.console(way)
+        all_ran(mut s, ann, if says { ["ran true true true"] } else { [] }, way)
+    }
+    // Typed by her, and into the console.
+    anew(mut s, ann)
+    for line in ["give Ann stone 1", "tp Ann 3.5 -60 4.5", "kill @e[type=minecraft:armor_stand]"] { _ = s.run(ann, "minecraft:{line}") }
+    all_ran(mut s, ann, [], "typed by a player")
+    anew(mut s, ann)
+    for line in ["give Ann stone 1", "tp Ann 3.5 -60 4.5", "kill @e[type=minecraft:armor_stand]"] { s.rig.console("minecraft:{line}") }
+    all_ran(mut s, ann, [], "typed into the console")
+    // The other way round: the plugin's own by its prefix and by the bare name.
+    s.rig.console("theirs")
+    s.rig.tick_n(3)
+    let theirs = logged(mut s)
+    s.want(theirs.contains(String("ran true true true")) and theirs.filter(|l| l.starts_with("own ")) == ["own give", "own tp", "own give"], "by the plugin's prefix: {theirs}")
+    _ = s.run(ann, String("owner:kill"))
+    let typed = logged(mut s)
+    s.want(typed == ["own kill"], "typed with the plugin's prefix: {typed}")
+    s.rig.console("help")
+    s.rig.tick_n(3)
+    let helps = logged(mut s)
+    s.want(helps.contains(String("helps true")), "Minecraft's help: {helps[..helps.len().min(4)].join(" / ")}")
+    s.stop()
+    s.all_well()
+    if let err(_) = remove_dir_all(dir) {}
+    println("ok")
+}
