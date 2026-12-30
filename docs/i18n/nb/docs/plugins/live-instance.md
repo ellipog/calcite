@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `block_entity_data` sier fra om det, med dataene etter 24 byte med verden, posisjon og tilstand. Det kommer etter `place`, men `/setblock` og `/fill` med `strict` utelater `place`, så ta imot en blokkentitet du ikke kjenner, her også.
+Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `block_entity_data` sier fra om det, med dataene etter 24 byte med verden, posisjon og tilstand. Det kommer etter `place`, men `/setblock` og `/fill` med `strict` utelater `place`, så ta imot en blokkentitet du ikke kjenner, her også. Fra og med API 1.173 gjelder det også en annen plugins `live_block_entity_write`, og dens `live_block_entity_read` spør først med `block_entity_read`. Slik tar en plugin som flytter blokker, med seg det du har i minnet.
 
 ### Skapningsgeneratorer {#spawners}
 
@@ -465,6 +465,7 @@ Bruk `ArrowEdit` på vanlige piler og spektralpiler. Angi minst ett felt. `picku
 | `live_player_cooldown`, `live_player_using` | Nedkjølingen for et item, og det å holde inne bruk. |
 | `live_player_stack_cooldown` | Gruppen fra `use_cooldown` i stabelen, eller gjenstandens ID hvis gruppen mangler. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Gir et kriterium i en advancement, legger til i en statistikk, leser en. |
+| `live_player_revoke` | Tar tilbake et kriterium i en advancement, eller alle. [`calcite.advancements`](players.md#advancements) leser dem med tidspunkter. |
 | `live_player_stat_edit` | Rett en statistikkverdi uten å endre poengene. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om beskyttelsen rundt spawn, verdensgrensen og andre plugins' vern lar spilleren, eller noen som ikke er pålogget, endre en blokk, og om spillmodusen gjør det. |
 | `live_guarded` | Om andre plugins' vern lar pluginen selv endre det som er på en posisjon. |
@@ -549,6 +550,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` er det som kom fram. `unconfirmed` er det ingen av endene svarer for: Feiler pluginen til målet, kan den ha lagret ressursen, så den legges ikke tilbake, for da kunne den blitt doblet. Ressursen går tapt når uttaket brukte opp nesten all tiden hengvakten gir, for da kan ingen av endene spørres igjen. Det er mest sannsynlig i `start` eller med en lav `crash-hang-seconds`. Den gir `conflict` når en annen plugin beskytter en av endene, før noe flyttes. Simulering alene sjekker ikke beskyttelsen, så spør `guarded` når du bruker `extract` og `insert` selv. `calcite.energy` gjør det samme for energi i samme form som Team Reborn Energy.
 
 `slot(n)` begrenser et lager til én av plassene eller tankene, telt fra 0 slik `views` lister dem: `tank.slot(1).move_to(...)`. Uten `calcite.transfer` er det `live_storage_slot_move`. Eieren svarer da også på `storage_slot_move`, eller med byten 0 når lageret ikke har plasser som kan nås. Da blir resultatet `unsupported`, og det blir det også ved simulering når eieren ikke svarer i det hele tatt. Det målet likevel ikke tar imot, går tilbake til samme plass, så hvis ingenting kan legges inn der, blir det stående i `unconfirmed`.
+
+Gjenstander kan også inneholde noe, for eksempel en tank eller et batteri. Da har definisjonen `storage: 1b`, og instansen svarer på `item_storage_read` og `item_storage_move`. En annen plugin bruker `HeldItems`, `HeldFluids` eller `HeldEnergy` fra `calcite.transfer` med en stabel på én: `fill_from(ctx, tank, ...)` fyller den fra lageret til en blokk, og `empty_into(ctx, tank, ...)` tømmer den dit. Når de er ferdige, er blokken allerede endret, men gjenstanden bare i `stack`. Bruk dem derfor bare med en gjenstand pluginen kan endre, og legg `stack` tilbake på plassen sin med en gang. Ellers finnes det som ble flyttet, to ganger, eller det går tapt. `stack` kan da være en annen gjenstand eller tom, så ha en plass til det som kommer tilbake. Gjenstandene i en større stabel behandles én for én. Dette finnes fra plugin-API 1.172.
 
 ## Menyer {#menus}
 
@@ -641,6 +644,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` sjekker alle oppføringene før noen flyttes. Oppgi 1 til 256 forskjellige oppføringer. Bruk `none` som kilde for oppføringer uten lag eller som mål for å forlate laget. Endret lagtilhørighet eller serienummer gir `conflict`.
 
+`LiveTeam.names(ctx)` lister alle lag med API 1.171. `LiveTeam.all(ctx)` leser lag med navn som ikke er tomme og er innenfor grensen på 128 byte i UTF-8 for `live_team`. `key.add(ctx, holders)` setter så mange oppføringer du vil på laget og tar dem av lagene de var på. Er en av dem på et lag med lengre navn, flyttes ingen, og du får `budget_exceeded`. `key.take_off(ctx, holders)` fjerner dem som er på laget og lar resten være. Begge returnerer hvor mange oppføringer som ble flyttet. De flytter opptil 256 om gangen, så ved en feil kan noen alt være flyttet. `key.all_members(ctx)` leser et lag av en hvilken som helst størrelse, også over grensene til `members`.
+
 Lagnavn kan ha opptil 128 byte i UTF-8 og hver oppføring opptil 1 024. Et øyeblikksbilde eller en endring kan bruke 256 KiB. Medlemslisten kan ha opptil 4 096 oppføringer. Hver liste kan bruke 1 MiB. Overskrides en grense, gir kallet `budget_exceeded`. Større lag kan fortsatt endres og få flere medlemmer så lenge navnet, innstillingene og medlemmene tar opptil 1 MiB til sammen.
 
 ### Blokkeffekter {#block-effects}
@@ -686,6 +691,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 De direkte kallene bruker navnløse NBT-sammensetninger. En manglende poengsum gir null byte. `serial`, `value` og `expected` har typen `Int`. `criterion` er en streng. `slots` lister navnene på visningsplassene i ID-rekkefølge. `hearts`, `auto_update`, `read_only` og `locked` er `Byte`-flagg med verdien 0 eller 1. `title` og `label` er tekstkomponenter i lagringsformatet. Feltet `type` i `format` kan være `minecraft:blank`, `minecraft:fixed` med en komponent i `value` eller `minecraft:styled` med stilfelter. Senere versjoner kan legge til felter, plasser og formater. SDK-en gir deg et format den ikke kjenner, i `other_format`.
 
 Sett `clear_label` eller `clear_format` til `Byte` 1 og utelat det tilsvarende feltet. Tomme endringer, ukjente eller gjentatte nøkler, motstridende felter og feil typer gir `bad_argument`. Navn på mål og oppføringer må ha innhold. Hvert navn kan ha opptil 32 767 UTF-16-enheter og 65 535 byte i modifisert UTF-8. Et NBT-svar eller en endring på over 256 KiB eller med mer enn 64 nivåer gir `budget_exceeded`.
+
+API 1.171 kan liste resultattavlen, endre hva visningsplassene viser og fjerne et mål. Dette viser poengene bare i spillerlisten, tømmer sidefeltet og fjerner målene fra forrige runde:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` og `LiveObjective.all` dekker alle mål, eller bare dem med ett kriterium, for eksempel det `Statistic.criterion()` gir. `shown_in` finner målet på en plass. `show` setter et mål på en plass i stedet for det som var der, og `show_only` tar det også bort fra de andre. `DisplaySlot.TeamSidebar(color)` er sidefeltet for spillere på et lag med den fargen. Disse kallene returnerer false hvis ingenting ble endret. `remove` fjerner også målets poengsummer. Spillet tillater et mål med tomt navn, men ingen andre kall kan lese det, så bare `names` tar det med.
+
+`score_entries` lister alle oppføringer, `scores_of` leser alle poengsummene til én og `reset_scores` fjerner oppføringen med alle sammen. En oppføring blir stående etter at det siste målet dens er fjernet, til den nullstilles. De direkte kallene er `live_scoreboard_names` og `live_team_page`, med opptil 4 096 navn per side, `live_display_slot`, `live_objective_remove` og `live_entry_reset`.
 
 ### Merker på kart {#marks-on-maps}
 
@@ -836,7 +861,7 @@ De fleste av disse dukket opp da Create-moden ble gjort om til en plugin.
 - **Det klienter kan få pluginen til å huske.** En payload kan oppgi en hvilken som helst posisjon, spiller eller et hvilket som helst tall. Begrens hvor mye som beholdes for hver spiller, og kast det ved `player_leave`.
 - **Et gammelt handle.** En entitet i en annen verden har et annet handle. Ta vare på UUID-er for det som skal vare, og slå dem opp med `live_entity_by_uuid`.
 - **Et svar på `craft` som avhenger av mer enn rutenettet.** Serveren beholder hvert svar.
-- **Oppskrifter med en `craft`-behandler.** Begge kallene bruker svar som serveren har lagret. `live_craft` hopper over ubesvarte oppskrifter. `live_craft_preview` stopper ved den første og gir `pending`. Vanlig crafting gir svaret, så det kan fortsette å være `pending` til noen prøver det rutenettet. Et live-kall kan ikke starte et annet. Av samme grunn kommer ikke `entity_save` og `block_entity_read` under et kall: `live_entity_read` gir det som sist ble tatt vare på.
+- **Oppskrifter med en `craft`-behandler.** Begge kallene bruker svar som serveren har lagret. `live_craft` hopper over ubesvarte oppskrifter. `live_craft_preview` stopper ved den første og gir `pending`. Vanlig crafting gir svaret, så det kan fortsette å være `pending` til noen prøver det rutenettet. Et live-kall kan ikke starte et annet. Av samme grunn kommer ikke `entity_save` under et kall: `live_entity_read` gir det som sist ble tatt vare på.
 - **Et debug-bygg i bruk.** Se [grenser](#limits).
 
 ## Testing {#testing}

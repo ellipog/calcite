@@ -1,0 +1,165 @@
+/// The names on the main scoreboard and the members of its teams, a page at a time for plugins. The
+/// maps they're kept in have no places to start from, so a page goes over the names before it, but
+/// copies none of them. Copying them all for each page would take the square of their number.
+module server.name_pages
+
+import nbt.tag.{Accounter, Tag, read_any}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_INTERNAL, STATUS_NOT_FOUND, STATUS_OK}
+import std.text.mutf8
+import world.scoreboard.{MAX_TEAM_MOVE_NAME_BYTES, Objective, Score, Scoreboard}
+
+const MAX_NAMES: usize = 4096
+const MAX_PAGE: usize = 1048576
+
+// The names at the places from `start` up to `end` of those that go by.
+struct Window {
+    start: usize
+    end: usize
+    at: usize = 0
+    names: List<String> = List<String>()
+}
+
+impl Window {
+    fn from(offset: u32) -> Window {
+        return Window { start: usize(offset), end: usize(offset) + MAX_NAMES }
+    }
+
+    // Lets the next name go by. False once the rest needn't.
+    fn pass(mut self, name: String) -> bool {
+        if self.at >= self.start and self.at < self.end { self.names.push(name.copy()) }
+        self.at += 1
+        return self.at < self.end
+    }
+}
+
+// `names` as one list, without those that would take it past `MAX_PAGE`. No bytes for none.
+fn write_names(names: List<String>, out: mut List<u8>) -> i32 {
+    out.clear()
+    var rows = List<Tag>()
+    // The list's own kind, its element's and its length, then each string's length before it.
+    var size = 6usize
+    for name in names {
+        let long = mutf8.encoded_len(name)
+        if long > 65535 { return STATUS_BUDGET_EXCEEDED }
+        size += long + 2
+        if size > MAX_PAGE { break }
+        rows.push(Tag.Str(name.copy()))
+    }
+    if rows.is_empty() { return STATUS_OK }
+    return match Tag.List(rows).write_any(mut out) {
+        ok => STATUS_OK,
+        err(_) => STATUS_INTERNAL,
+    }
+}
+
+/// One page of the objectives' names, `kind` 1, the teams', 2, or those of the holders of a score,
+/// 3, from the place `offset` on, each in the order the game lists them. No bytes at the end.
+pub fn board_names(board: Scoreboard, kind: u32, offset: u32, out: mut List<u8>) -> i32 {
+    var window = Window.from(offset)
+    match kind {
+        1 => {
+            for (name, _) in board.objectives {
+                if not window.pass(name) { break }
+            }
+        },
+        2 => {
+            for (name, _) in board.teams {
+                if not window.pass(name) { break }
+            }
+        },
+        3 => {
+            // As `Scoreboard.holders`, which goes over its map from the other end.
+            let left = board.scores.len().saturating_sub(window.start)
+            window = Window { start: left.saturating_sub(MAX_NAMES), end: left }
+            for (name, _) in board.scores {
+                if not window.pass(name) { break }
+            }
+            window.names.reverse()
+        },
+        _ => return STATUS_BAD_ARGUMENT,
+    }
+    return write_names(window.names, mut out)
+}
+
+/// One page of a team's members, in the order `live_teams.team_members` gives them all.
+pub fn team_page(board: Scoreboard, name: String, serial: i32, offset: u32, out: mut List<u8>) -> i32 {
+    if name.is_empty() or serial <= 0 { return STATUS_BAD_ARGUMENT }
+    if name.len() > MAX_TEAM_MOVE_NAME_BYTES { return STATUS_BUDGET_EXCEEDED }
+    let team = board.teams.find(name) else return STATUS_NOT_FOUND
+    if team.serial != serial { return STATUS_CONFLICT }
+    var window = Window.from(offset)
+    for member in team.players {
+        if not window.pass(member) { break }
+    }
+    return write_names(window.names, mut out)
+}
+
+// The names in a page, none for one without bytes.
+fn read_page(status: i32, bytes: List<u8>) -> List<String> {
+    assert(status == STATUS_OK and bytes.len() <= MAX_PAGE)
+    if bytes.is_empty() { return [] }
+    var at = 0usize
+    var limit = Accounter.unlimited()
+    let Tag.List(rows) = read_any(bytes, mut at, mut limit)! else panic("not a list")
+    assert(at == bytes.len() and not rows.is_empty())
+    return rows.map(|row| match row { Tag.Str(name) => name.copy(), _ => panic("not a name") })
+}
+
+@test
+fn pages_put_together_are_the_games_own_lists() {
+    var board = Scoreboard.fresh()
+    var bytes = List<u8>()
+    for kind in 1u32..4u32 { assert(read_page(board_names(board, kind, 0, mut bytes), bytes).is_empty()) }
+    assert(board_names(board, 0, 0, mut bytes) == STATUS_BAD_ARGUMENT and board_names(board, 4, 0, mut bytes) == STATUS_BAD_ARGUMENT)
+    board.create(Objective { name: String("kills"), criteria: String("dummy"), display_name: Tag.Str("Kills") })
+    for i in 0..MAX_NAMES + 2 {
+        board.add_team("t{i}")
+        _ = board.put_score("h{i}", "kills", Score { value: i32.wrap(i) })
+    }
+    for (kind, all) in [(1u32, board.objective_names()), (2u32, board.team_names()), (3u32, board.holders())] {
+        var got = List<String>()
+        var pages = 0
+        loop {
+            let page = read_page(board_names(board, kind, u32.wrap(got.len()), mut bytes), bytes)
+            if page.is_empty() { break }
+            got.extend(page)
+            pages += 1
+        }
+        assert(got == all and pages == (if kind == 1 { 1 } else { 2 }), "kind {kind}: {got.len()} in {pages} pages")
+        assert(read_page(board_names(board, kind, u32.MAX, mut bytes), bytes).is_empty())
+    }
+}
+
+@test
+fn a_team_of_any_size_is_read_in_pages() {
+    var board = Scoreboard.fresh()
+    board.add_team("crowd")
+    for i in 0..MAX_NAMES * 2 + 3 { _ = board.join_team("p{i}", "crowd") }
+    let serial = board.teams["crowd"].serial
+    var bytes = List<u8>()
+    var sizes = List<usize>()
+    var seen = Set<String>()
+    loop {
+        let page = read_page(team_page(board, "crowd", serial, u32.wrap(seen.len()), mut bytes), bytes)
+        if page.is_empty() { break }
+        sizes.push(page.len())
+        for name in page {
+            assert(not seen.contains(name), "{name} is on two pages")
+            seen.insert(name.copy())
+        }
+    }
+    assert(sizes == [MAX_NAMES, MAX_NAMES, 3usize] and seen.len() == board.teams["crowd"].players.len())
+    assert(team_page(board, "crowd", serial + 1, 0, mut bytes) == STATUS_CONFLICT and team_page(board, "gone", serial, 0, mut bytes) == STATUS_NOT_FOUND)
+    assert(team_page(board, "crowd", 0, 0, mut bytes) == STATUS_BAD_ARGUMENT and team_page(board, "", serial, 0, mut bytes) == STATUS_BAD_ARGUMENT)
+    assert(team_page(board, String("x").repeat(129), serial, 0, mut bytes) == STATUS_BUDGET_EXCEEDED)
+}
+
+@test
+fn long_names_end_a_page_early() {
+    var board = Scoreboard.fresh()
+    // Forty names of 30,000 bytes are over one page together, not each alone.
+    for i in 10..50 { board.add_team("{i}{String("x").repeat(29998)}") }
+    var bytes = List<u8>()
+    assert(read_page(board_names(board, 2, 0, mut bytes), bytes).len() == 34)
+    assert(read_page(board_names(board, 2, 34, mut bytes), bytes).len() == 6)
+}

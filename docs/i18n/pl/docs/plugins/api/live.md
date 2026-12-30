@@ -204,7 +204,7 @@ W razie powodzenia zwraca 0.
 
 ## live_block_entity_read
 
-Zapisane dane bytu blokowego na podanej pozycji. Jeśli nie ma tam bytu blokowego, funkcja zwraca `not_found`.
+Zapisane dane bytu blokowego na podanej pozycji. Jeśli nie ma tam bytu blokowego, funkcja zwraca `not_found`. Od wersji 1.173 inna wtyczka jest najpierw pytana przez `block_entity_read`, więc wynik obejmuje także to, co trzymała tylko w pamięci. Wtyczka w trakcie wywołania lub bez działającej instancji nie jest pytana. Żadna nie jest pytana, gdy inna wtyczka właśnie pyta tę: wtedy wynikiem jest to, co zapisano ostatnio. Gdy inne wtyczki zajęły w ticku tyle czasu, na ile pozwala watchdog, funkcja zwraca `budget_exceeded`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -225,7 +225,7 @@ Wynik: `bytes`. Złożony znacznik NBT bez nazwy w formacie binarnym.
 
 ## live_block_entity_write
 
-Ustawia dane bytu blokowego na podanej pozycji. Typ i pozycja bytu pozostają bez zmian. W przypadku bytu blokowego wtyczki parametr `client` określa dane, które klienci otrzymują teraz i wraz z chunkiem. W pozostałych przypadkach decydują zasady podstawowej wersji gry.
+Ustawia dane bytu blokowego na podanej pozycji. Typ i pozycja bytu pozostają bez zmian. W przypadku bytu blokowego wtyczki parametr `client` określa dane, które klienci otrzymują teraz i wraz z chunkiem. W pozostałych przypadkach decydują zasady podstawowej wersji gry. Od wersji 1.173 wtyczka będąca właścicielem cudzego bytu blokowego dowiaduje się o tym przez `block_entity_data`, po `place` bloku. Do tego czasu wywołania pojemnika i magazynu tego bloku zwracają `conflict`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3629,3 +3629,160 @@ int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t 
 | `simulate` | `bool` | Czy tylko podać, ile zostałoby przeniesione. |
 
 Wynik: `i64`. Ilość, która została przeniesiona lub, przy `simulate`, zostałaby przeniesiona: liczba przedmiotów, jednostki droplet płynu lub jednostki energii.
+
+## live_player_revoke
+
+Cofa graczowi zaliczenie kryterium postępu. Zwraca, czy gracz je miał. To, co dał postęp, pozostaje. Zwraca `bad_argument` dla błędnie sformatowanego identyfikatora i `not_found` dla nieznanego postępu lub kryterium.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 589 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_player_revoke(uint64_t ctx, uint64_t player, const uint8_t* advancement_ptr, size_t advancement_len, const uint8_t* criterion_ptr, size_t criterion_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Gracz. |
+| `advancement` | `str` | ID postępu. |
+| `criterion` | `str` | Kryterium. Pomiń, aby cofnąć wszystkie kryteria. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_scoreboard_names
+
+Podaje nazwy z głównej tablicy wyników w kolejności gry. Odczytaj wszystkie strony w jednym wywołaniu. Nieznany rodzaj powoduje błąd `bad_argument`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 590 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_scoreboard_names(uint64_t ctx, uint32_t kind, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `kind` | `u32` | 1 cele, 2 drużyny, 3 wpisy, dla których tablica przechowuje wyniki. |
+| `offset` | `u32` | Ile nazw pominąć. Zacznij od 0 i dodawaj długość każdej strony. |
+
+Wynik: `bytes`. Jedna nienazwana lista NBT zawierająca do 4 096 ciągów znaków i zajmująca do 1 MiB. Zero bajtów na końcu.
+
+## live_display_slot
+
+Pokazuje cel w miejscu wyświetlania lub czyści to miejsce. Zwraca true, jeśli miejsce się zmieniło. Nieznane miejsce powoduje błąd `bad_argument`, brak celu `not_found`, a zastąpiony cel `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 591 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_display_slot(uint64_t ctx, const uint8_t* slot_ptr, size_t slot_len, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `slot` | `str` | `list`, `sidebar`, `below_name` lub `sidebar.team.` z kolorem drużyny, na przykład `sidebar.team.red`. |
+| `objective` | `str` | Nazwa celu lub pusty ciąg znaków, aby wyczyścić miejsce. |
+| `serial` | `i32` | Numer seryjny z `live_objective` lub 0 dla pustej nazwy. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_objective_remove
+
+Usuwa cel wraz z wynikami i zabiera go ze wszystkich miejsc wyświetlania. Brak celu powoduje błąd `not_found`, a zastąpiony cel `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 592 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_objective_remove(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `objective` | `str` | Nazwa celu. |
+| `serial` | `i32` | Numer seryjny z `live_objective`. |
+
+W razie powodzenia zwraca 0.
+
+## live_team_page
+
+Odczytuje stronę członków drużyny, także takiej, która przekracza limity `live_team_members`. Brak drużyny powoduje błąd `not_found`, a inny numer seryjny `conflict`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 593 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_team_page(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint32_t offset, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `name` | `str` | Dokładna, niepusta nazwa drużyny. Przekroczenie 128 bajtów w UTF-8 powoduje błąd `budget_exceeded`. |
+| `serial` | `i32` | Dodatni numer seryjny z odczytanego stanu, ważny tylko do ponownego uruchomienia serwera. |
+| `offset` | `u32` | Ile nazw pominąć. Zacznij od 0 i dodawaj długość każdej strony. |
+
+Wynik: `bytes`. Jedna nienazwana lista NBT zawierająca do 4 096 ciągów znaków i zajmująca do 1 MiB. Zero bajtów na końcu.
+
+## live_entry_reset
+
+Usuwa wpis z głównej tablicy wyników wraz ze wszystkimi wynikami, także tylko do odczytu. Zwraca true, jeśli tablica miała ten wpis.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 594 | 1.171 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_entry_reset(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `holder` | `str` | Dokładna nazwa wpisu. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## live_item_storage_read
+
+Zawartość przedmiotu innej wtyczki, np. noszonego zbiornika lub baterii, tak jak odczytują ją `ItemStorage.ITEM` i podobne w Fabricu oraz capabilities przedmiotów w NeoForge i Forge. Definicja przedmiotu ma `storage: 1b`, a instancja jego wtyczki odpowiada na `item_storage_read`. Odpowiedź i błędy są takie jak w `live_storage_read`: `not_found` dla przedmiotów vanilla, przedmiotów własnej wtyczki i takich, które nie mają magazynu tego rodzaju. `bad_argument` dla stosu, który nie składa się z dokładnie jednego przedmiotu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 595 | 1.172 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_storage_read(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos z jednym przedmiotem. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+
+Wynik: `bytes`. Widoki w postaci, w jakiej zwraca je `live_storage_read`.
+
+## live_item_storage_move
+
+Czym stanie się przedmiot innej wtyczki po włożeniu lub wyjęciu zasobu. **Samo wywołanie niczego nie zmienia**: zwraca ilość, która zostałaby przeniesiona, i stos w nowej postaci. Wtyczka umieszcza go w miejscu starego albo odrzuca, a wtedy nic się nie stało. Dlatego nie ma tu `simulate`. Definicja przedmiotu ma `storage: 1b`, a instancja jego wtyczki odpowiada na `item_storage_move`. Błędy są takie jak w `live_storage_move`, ale nigdy `conflict`. Zwraca `not_found`, gdy jego wtyczka nic nie odpowie, oraz `bad_argument` dla stosu, który nie składa się z dokładnie jednego przedmiotu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 596 | 1.172 | live | `live` | `live` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_live_item_storage_move(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t kind, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos z jednym przedmiotem. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | Zawartość magazynu. |
+| `variant` | `bytes` | Wariant zasobu: pusty dla energii. Dla przedmiotu lub płynu to identyfikator z czasu działania jako `u32` w formacie little-endian, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
+| `amount` | `i64` | Największa ilość do przeniesienia: liczba przedmiotów, jednostki droplet płynu lub jednostki energii. |
+| `take` | `bool` | Czy zasób jest wyjmowany. W przeciwnym razie jest wkładany. |
+
+Wynik: `bytes`. Ilość jako `i64` w formacie little-endian, a następnie stos w nowej postaci, nic dla pustego.

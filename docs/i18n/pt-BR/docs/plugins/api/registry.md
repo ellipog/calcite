@@ -142,3 +142,39 @@ int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t
 | `flags` | `u32` | Flags de `LootAdd`. Com 0, uma tabela que vem de um dos pacotes de dados do mundo não é alterada, e com `data_packs` os grupos são adicionados ali também. |
 
 Retorna 0 se a operação for bem-sucedida.
+
+## advancement_list
+
+Lista os progressos que o servidor carregou, depois de aplicados todos os pacotes de dados. Leia todas as páginas em uma única chamada, pois um recarregamento pode mudar a lista. Retorna `bad_argument` se `after` for inválido, `not_found` se ele não estiver mais carregado e `unsupported` em uma chamada sem acesso aos dados do servidor.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 586 | 1.171 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_advancement_list(uint64_t ctx, const uint8_t* after_ptr, size_t after_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `after` | `str` | Comece com uma string vazia. Para obter a próxima página, passe o último ID retornado. A leitura começa depois dele. |
+
+Resultado: `str`. IDs completos na ordem do servidor, um por linha, até 1.024 deles e 1 MiB. Vazio no fim da lista.
+
+## advancement_info
+
+Lê um progresso carregado, depois de aplicados todos os pacotes de dados. Nunca lê um arquivo. Retorna `bad_argument` se o ID for inválido, `not_found` se o progresso não existir, `budget_exceeded` acima de 1 MiB e `unsupported` em uma chamada sem acesso aos dados do servidor.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 587 | 1.171 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_advancement_info(uint64_t ctx, const uint8_t* id_ptr, size_t id_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `id` | `str` | O ID do progresso. O espaço de nomes padrão é `minecraft`. |
+
+Resultado: `bytes`. Um composto NBT sem nome. `id`, `parent` e `root` são strings, `children` e `criteria` são listas de strings e `requirements` é uma lista dessas listas, em que basta um critério de cada uma. `name` é o componente de texto que o chat mostra. `display` é um composto com `title`, `description`, `icon`, `frame` (`task`, `goal` ou `challenge`), `background` e os indicadores do tipo byte `show_toast`, `announce_to_chat` e `hidden`. `parent` falta em uma raiz ou se o progresso superior não estiver carregado, `root` se algum ancestral não estiver carregado, `display` se o progresso nunca for mostrado e `background` se não houver um. Versões futuras podem acrescentar campos.
