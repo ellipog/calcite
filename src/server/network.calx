@@ -6020,6 +6020,11 @@ struct Player {
     // Cached sprinting attribute state (invalidated via `attributes.version()`).
     cached_sprinting: bool = false
     cached_sprinting_ver: u64 = u64.MAX
+    worn_inv_rev: u64 = 0u64
+    worn_selected: i32 = -1
+    main_hand_inv_rev: u64 = 0u64
+    main_hand_selected: i32 = -1
+    powder_snow_checked_ver: u64 = u64.MAX
     // Cached `"minecraft:tick"` simple-trigger all-muted state (invalidated via `advancements.muted_version()` + `cond_reqs_epoch`).
     tick_trig_muted_gen: u64 = 0u64
     tick_trig_muted_epoch: i64 = -1i64
@@ -8515,6 +8520,8 @@ struct LevelEntities {
     regions: Box<EntityRegions>? = none
     tracked: OpenHashMap<i32, bool> = OpenHashMap<i32, bool>()
     tracked_gen: u64 = 1
+    tracked_snap_gen: u64 = 0
+    tracked_snap: List<(i32, bool)> = List<(i32, bool)>()
     deferred_falling: bool = false
     has_tracked_falling: bool = false
     see_state: Box<TrackSeeState>? = none
@@ -11847,15 +11854,27 @@ impl FastSend {
         let bit = 1u64 << u64(slot % 64usize)
         var start = 0usize
         var size = 0usize
-        for (off, len, pid, lo, hi) in recs {
-            let mask = if slot < 64usize { lo } else { hi }
-            if (mask & bit) != 0u64 {
-                if size == 0usize { start = off }
-                size += len
-                self.last_pid = pid
-            } else if size > 0usize {
-                append_fast_raw_slice(mut self.raw_buf, self.gated, wire, start, size)
-                size = 0usize
+        if slot < 64usize {
+            for (off, len, pid, lo, _) in recs {
+                if (lo & bit) != 0u64 {
+                    if size == 0usize { start = off }
+                    size += len
+                    self.last_pid = pid
+                } else if size > 0usize {
+                    append_fast_raw_slice(mut self.raw_buf, self.gated, wire, start, size)
+                    size = 0usize
+                }
+            }
+        } else {
+            for (off, len, pid, _, hi) in recs {
+                if (hi & bit) != 0u64 {
+                    if size == 0usize { start = off }
+                    size += len
+                    self.last_pid = pid
+                } else if size > 0usize {
+                    append_fast_raw_slice(mut self.raw_buf, self.gated, wire, start, size)
+                    size = 0usize
+                }
             }
         }
         if size > 0usize {
@@ -29590,9 +29609,11 @@ impl Network {
         if d >= self.entities.len() or self.entities[d] == none {
             return
         }
+        var has_cf_peek = false
         if let cx_eb_17546 = self.entities[d] {
             let es_ref = cx_eb_17546.value else panic("empty es")
-            if es_ref.tracked.is_empty() and not es_ref.deferred_falling and not es_ref.list.has_compact_falling() {
+            has_cf_peek = es_ref.list.has_compact_falling()
+            if es_ref.tracked.is_empty() and not es_ref.deferred_falling and not has_cf_peek {
                 return
             }
         }
@@ -29650,7 +29671,7 @@ impl Network {
             }
             return
         }
-        let compact_online_ok = self.can_compact_falling_online(d)
+        let compact_online_ok = if has_cf_peek { self.can_compact_falling_online(d) } else { false }
         var es_opt: Box<LevelEntities?>? = some(self.take_entities_box(d))
         var order = self.ent_order_buf.take() ?? List<(i32, bool)>()
         order.clear()
@@ -29667,8 +29688,16 @@ impl Network {
                 if es.deferred_falling {
                     es.materialize_deferred_falling()
                 }
-                order.reserve(es.tracked.len())
-                for (id, player) in es.tracked {
+                if es.tracked_snap_gen != es.tracked_gen {
+                    es.tracked_snap.clear()
+                    es.tracked_snap.reserve(es.tracked.len())
+                    for (id, player) in es.tracked {
+                        es.tracked_snap.push((id, player))
+                    }
+                    es.tracked_snap_gen = es.tracked_gen
+                }
+                order.reserve(es.tracked_snap.len())
+                for (id, player) in es.tracked_snap {
                     if not player and (es.list.tnt_quiet(id) or es.list.non_player_hidden(id)) {
                         continue
                     }
@@ -29712,13 +29741,9 @@ impl Network {
                 }
             }
         }
-        var fast_pkt_buf = self.ent_pkt_buf.take() ?? List<u8>()
-        fast_pkt_buf.clear()
-        if fast_pkt_buf.capacity() < 64usize {
-            fast_pkt_buf.reserve(64usize)
-        }
         var fast_f_buf = self.fanout_buf.take() ?? List<u8>()
-        self.ent_batch_wire.clear()
+        var batch_wire = self.ent_pkt_buf.take() ?? List<u8>()
+        batch_wire.clear()
         self.ent_batch_recs.clear()
         var batch_b0 = 0u64
         var batch_b1 = 0u64
@@ -29774,19 +29799,25 @@ impl Network {
                     if let es_bx = mut es_opt {
                         if let es = mut es_bx.value {
                             if let tr = mut es.trackers.find(id) {
-                                let (lx, _, lz) = tr.section
-                                let lk = ChunkPos { x: lx, z: lz }.pack()
-                                let lslot = usize.wrap((lx.wrapping_mul(31) ^ lz) & 63)
-                                let ticking = if trk_keys[lslot] == lk {
-                                    trk_vals[lslot]
+                                let do_tick = if tr.section_changed {
+                                    true
                                 } else {
-                                    let t = self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz })
-                                    trk_keys[lslot] = lk
-                                    trk_vals[lslot] = t
-                                    t
+                                    let (lx, _, lz) = tr.section
+                                    let lk = ChunkPos { x: lx, z: lz }.pack()
+                                    let lslot = usize.wrap((lx.wrapping_mul(31) ^ lz) & 63)
+                                    if trk_keys[lslot] == lk {
+                                        trk_vals[lslot]
+                                    } else {
+                                        let t = self.levels[d].entities_tracked(ChunkPos { x: lx, z: lz })
+                                        trk_keys[lslot] = lk
+                                        trk_vals[lslot] = t
+                                        t
+                                    }
                                 }
-                                if tr.section_changed or ticking {
-                                    tr.apply_predicted(pred_x, pred_y, pred_z)
+                                if do_tick {
+                                    if pred_x != 0.0 or pred_y != 0.0 or pred_z != 0.0 {
+                                        tr.apply_predicted(pred_x, pred_y, pred_z)
+                                    }
                                     tr.send_living_state(px, py, pz, vx, vy, vz, yr, xr, yhr, og, false, ff, veh, List<i32>(), mut out)
                                     // fast_player already checked both the player's data and attributes
                                     if fast_ent_ok and not out.is_empty() { omit_empty_metadata(mut out) }
@@ -29814,27 +29845,21 @@ impl Network {
                     if not out.is_empty() {
                         var did_fast_p = false
                         if let (p_rb0, p_rb1) = p_viewers {
-                            var has_vel = false
-                            for s in out {
-                                if let Sent.Velocity(_, _, _) = s {
-                                    has_vel = true
-                                    break
-                                }
-                            }
-                            if not has_vel {
-                                let (last_pid, ret_pkt) = try_preframe_sent_list(id, out, fast_threshold, fast_pkt_buf, mut fast_f_buf)
-                                fast_pkt_buf = ret_pkt
-                                if last_pid >= 0 and not fast_f_buf.is_empty() {
-                                    self.queue_fast_ent(fast_f_buf, last_pid, p_rb0, p_rb1, mut batch_b0, mut batch_b1)
-                                    did_fast_p = true
-                                }
+                            let wire_off = batch_wire.len()
+                            let (last_pid, ret_wire) = try_preframe_sent_into_wire(id, out, fast_threshold, batch_wire)
+                            batch_wire = ret_wire
+                            let frame_len = batch_wire.len() - wire_off
+                            if last_pid >= 0 and frame_len > 0usize {
+                                self.record_fast_ent(wire_off, frame_len, last_pid, p_rb0, p_rb1, mut batch_b0, mut batch_b1)
+                                did_fast_p = true
                             }
                         }
                         if not did_fast_p {
                             if let es_bx = es_opt {
                                 if let es = es_bx.value {
                                     if let tr = es.trackers.find(id) {
-                                        self.flush_fast_ent_batch(mut batch_b0, mut batch_b1)
+                                        self.flush_fast_ent_batch_wire(batch_wire, mut batch_b0, mut batch_b1)
+                                        batch_wire.clear()
                                         if out.len() > 1 and has_player_viewers {
                                             var batch = List<List<u8>>()
                                             for s in out {
@@ -29882,7 +29907,8 @@ impl Network {
                     }
                     continue
                 }
-                self.flush_fast_ent_batch(mut batch_b0, mut batch_b1)
+                self.flush_fast_ent_batch_wire(batch_wire, mut batch_b0, mut batch_b1)
+                batch_wire.clear()
                 if let lf = lf_opt.take() {
                     self.living_facts = some(lf)
                 }
@@ -29908,17 +29934,21 @@ impl Network {
             if let es_bx = mut es_opt {
                 if let es = mut es_bx.value {
                     if let tr = mut es.trackers.find(id) {
-                        let (ox, _, oz) = tr.section
                         let tr_sec_changed = tr.section_changed
-                        let ok_k = ChunkPos { x: ox, z: oz }.pack()
-                        let oslot = usize.wrap((ox.wrapping_mul(31) ^ oz) & 63)
-                        let ticking = if trk_keys[oslot] == ok_k {
-                            trk_vals[oslot]
+                        let ticking = if tr_sec_changed {
+                            true
                         } else {
-                            let t = self.levels[d].entities_tracked(ChunkPos { x: ox, z: oz })
-                            trk_keys[oslot] = ok_k
-                            trk_vals[oslot] = t
-                            t
+                            let (ox, _, oz) = tr.section
+                            let ok_k = ChunkPos { x: ox, z: oz }.pack()
+                            let oslot = usize.wrap((ox.wrapping_mul(31) ^ oz) & 63)
+                            if trk_keys[oslot] == ok_k {
+                                trk_vals[oslot]
+                            } else {
+                                let t = self.levels[d].entities_tracked(ChunkPos { x: ox, z: oz })
+                                trk_keys[oslot] = ok_k
+                                trk_vals[oslot] = t
+                                t
+                            }
                         }
                         let (id_idle, id_handled, _, pk, at) = es.list.track_non_player_send(id, mut tr, lf_opt, ticking, tr_sec_changed, has_players, mut out)
                         idle = id_idle
@@ -29951,10 +29981,12 @@ impl Network {
                 if has_viewers {
                     var did_fast_e = false
                     if let (e_rb0, e_rb1) = e_viewers {
-                        let (last_pid, ret_pkt) = try_preframe_sent_list(id, out, fast_threshold, fast_pkt_buf, mut fast_f_buf)
-                        fast_pkt_buf = ret_pkt
-                        if last_pid >= 0 and not fast_f_buf.is_empty() {
-                            self.queue_fast_ent(fast_f_buf, last_pid, e_rb0, e_rb1, mut batch_b0, mut batch_b1)
+                        let wire_off = batch_wire.len()
+                        let (last_pid, ret_wire) = try_preframe_sent_into_wire(id, out, fast_threshold, batch_wire)
+                        batch_wire = ret_wire
+                        let frame_len = batch_wire.len() - wire_off
+                        if last_pid >= 0 and frame_len > 0usize {
+                            self.record_fast_ent(wire_off, frame_len, last_pid, e_rb0, e_rb1, mut batch_b0, mut batch_b1)
                             did_fast_e = true
                         }
                     }
@@ -29962,7 +29994,8 @@ impl Network {
                         if let es_bx = es_opt {
                             if let es = es_bx.value {
                                 if let tr = es.trackers.find(id) {
-                                    self.flush_fast_ent_batch(mut batch_b0, mut batch_b1)
+                                    self.flush_fast_ent_batch_wire(batch_wire, mut batch_b0, mut batch_b1)
+                                    batch_wire.clear()
                                     if out.len() > 1 and (tr.dirty_values_replay_check or (not self.link.recording() and not self.link.replaying())) {
                                         var batch = List<List<u8>>()
                                         for s in out {
@@ -30010,7 +30043,8 @@ impl Network {
                 }
                 continue
             }
-            self.flush_fast_ent_batch(mut batch_b0, mut batch_b1)
+            self.flush_fast_ent_batch_wire(batch_wire, mut batch_b0, mut batch_b1)
+            batch_wire.clear()
             if let lf = lf_opt.take() {
                 self.living_facts = some(lf)
             }
@@ -30019,7 +30053,8 @@ impl Network {
             }
             self.track_item(d, id, true)
         }
-        self.flush_fast_ent_batch(mut batch_b0, mut batch_b1)
+        self.flush_fast_ent_batch_wire(batch_wire, mut batch_b0, mut batch_b1)
+        batch_wire.clear()
         if has_compact_to_send {
             if es_opt == none {
                 es_opt = some(self.take_entities_box(d))
@@ -30033,8 +30068,7 @@ impl Network {
         self.fanout_buf = some(fast_f_buf)
         order.clear()
         self.ent_order_buf = some(order)
-        fast_pkt_buf.clear()
-        self.ent_pkt_buf = some(fast_pkt_buf)
+        self.ent_pkt_buf = some(batch_wire)
         out.clear()
         self.ent_out_buf = some(out)
         if let lf = lf_opt.take() {
@@ -30982,23 +31016,26 @@ impl Network {
         let updated = con.player.attributes.take_updated()
         // Their scale, as `onAttributeUpdated` of `SCALE` refreshes their size, read each tick so
         // one loaded with them is too (CAL-377).
-        con.player.scale = f32.nearest(con.player.attributes.value(attribute_id(String("scale")) ?? 0))
+        con.player.scale = f32.nearest(con.player.attributes.value(30u32))
+        if updated.is_empty() {
+            return
+        }
         // Their health and absorption no more than their most where that changed, as
         // `onAttributeUpdated` of `MAX_HEALTH` and `MAX_ABSORPTION` keeps them, `setHealth` and
         // `setAbsorptionAmount`; so one loaded or lowered by `/attribute` comes within it here
         // (CAL-1298).
         let (max_health, max_absorption) = player_maxes(con.player.attributes)
-        if updated.contains(attribute_id(String("max_health")) ?? 0) and con.player.entity_data.float(HEALTH) > max_health {
+        if updated.contains(23u32) and con.player.entity_data.float(HEALTH) > max_health {
             set_health(mut con.player.entity_data, max_health, max_health)
         }
-        if updated.contains(attribute_id(String("max_absorption")) ?? 0) and con.player.entity_data.float(ABSORPTION) > max_absorption {
+        if updated.contains(22u32) and con.player.entity_data.float(ABSORPTION) > max_absorption {
             con.player.entity_data.set(ABSORPTION, Value.Float(max_absorption.max(0.0f32)))
         }
         if con.player.removed {
             return
         }
-        let transmit = attribute_id(String("waypoint_transmit_range")) ?? 0
-        let receive = attribute_id(String("waypoint_receive_range")) ?? 0
+        let transmit = 38u32
+        let receive = 39u32
         if not updated.contains(transmit) and not updated.contains(receive) {
             return
         }
@@ -36904,22 +36941,69 @@ impl Network {
         return 1usize
     }
 
-    fn queue_fast_ent(mut self, frames: List<u8>, last_pid: i32, b0: u64, b1: u64, all_b0: mut u64, all_b1: mut u64) {
-        let off = self.ent_batch_wire.len()
-        append_fast_raw(mut self.ent_batch_wire, false, frames)
+    fn record_fast_ent(mut self, off: usize, frame_len: usize, last_pid: i32, b0: u64, b1: u64, all_b0: mut u64, all_b1: mut u64) {
         // Adjacent frames for exactly the same viewers are one contiguous copy per viewer.
         // Only the last packet ID of the run survives the flush.
         let n = self.ent_batch_recs.len()
         if n > 0usize {
             let (start, len, _, prev0, prev1) = self.ent_batch_recs[n - 1usize]
             if b0 == prev0 and b1 == prev1 {
-                self.ent_batch_recs[n - 1usize] = (start, len + frames.len(), last_pid, b0, b1)
+                self.ent_batch_recs[n - 1usize] = (start, len + frame_len, last_pid, b0, b1)
                 return
             }
         }
-        self.ent_batch_recs.push((off, frames.len(), last_pid, b0, b1))
+        self.ent_batch_recs.push((off, frame_len, last_pid, b0, b1))
         all_b0 |= b0
         all_b1 |= b1
+    }
+
+    fn queue_fast_ent(mut self, frames: List<u8>, last_pid: i32, b0: u64, b1: u64, all_b0: mut u64, all_b1: mut u64) {
+        let off = self.ent_batch_wire.len()
+        append_fast_raw(mut self.ent_batch_wire, false, frames)
+        self.record_fast_ent(off, frames.len(), last_pid, b0, b1, mut all_b0, mut all_b1)
+    }
+
+    fn flush_fast_ent_batch_wire(mut self, wire: List<u8>, all_b0: mut u64, all_b1: mut u64) {
+        if self.ent_batch_recs.is_empty() {
+            return
+        }
+        let n_recs = self.ent_batch_recs.len()
+        let b0 = all_b0
+        let b1 = all_b1
+        all_b0 = 0u64
+        all_b1 = 0u64
+        // Each viewer scans all the records. Small batches cost less than waking the pool.
+        let viewers = usize.wrap(b0.count_ones() + b1.count_ones())
+        let parallel_copy = viewers >= 8usize and n_recs * viewers >= 16384usize and unsafe { workers() } > 1usize
+        if parallel_copy {
+            // Only slots in the two viewer masks can have work, even on a larger server.
+            parallel for si in 0usize..self.fast_send.len().min(128usize) {
+                let mask = if si < 64usize { b0 } else { b1 }
+                if (mask & (1u64 << u64(si % 64usize))) != 0u64 {
+                    self.fast_send[si].append_entity_batch(wire, self.ent_batch_recs, si)
+                }
+            }
+        }
+        // Both paths list connections in slot order, including when a higher slot was queued first.
+        for word in 0usize..2usize {
+            var mask = if word == 0usize { b0 } else { b1 }
+            while mask != 0u64 {
+                let bit = usize.wrap(mask.trailing_zeros())
+                let si = word * 64usize + bit
+                if si >= self.fast_send.len() { break }
+                mask &= mask - 1u64
+                if not parallel_copy {
+                    self.fast_send[si].append_entity_batch(wire, self.ent_batch_recs, si)
+                }
+                if not self.fast_send[si].listed {
+                    self.fast_send[si].listed = true
+                    if let fc = self.fast_send[si].conn {
+                        self.to_flush.push(fc)
+                    }
+                }
+            }
+        }
+        self.ent_batch_recs.clear()
     }
 
     fn flush_fast_ent_batch(mut self, all_b0: mut u64, all_b1: mut u64) {
@@ -92217,20 +92301,44 @@ impl Network {
         self.forget_kept_players(d)
         var order = List<(u64, usize)>()
         let n = self.connections.len()
+        let hlen = self.player_hot.len()
         self.tick_followers_slot_idx.clear()
         self.tick_followers_slot_idx.reserve(n)
+        var prev_entered = 0u64
+        var need_sort = false
         for slot in 0..n {
             self.tick_followers_slot_idx.push(-1)
+            if slot < hlen {
+                let h = self.player_hot[slot]
+                if h.valid and self.connections[slot] != none {
+                    if h.in_world and h.dim == d and not h.removed {
+                        if h.entered < prev_entered {
+                            need_sort = true
+                        } else {
+                            prev_entered = h.entered
+                        }
+                        order.push((h.entered, slot))
+                    }
+                    continue
+                }
+            }
             if self.playing(slot) {
                 if let cx_cb_64226 = self.connections[slot] {
                     let c = cx_cb_64226.value else panic("empty conn")
                     if c.player.dim == d and not c.player.removed {
+                        if c.player.entered < prev_entered {
+                            need_sort = true
+                        } else {
+                            prev_entered = c.player.entered
+                        }
                         order.push((c.player.entered, slot))
                     }
                 }
             }
         }
-        order.sort()
+        if need_sort {
+            order.sort()
+        }
         let player_illager = if self.cached_player_illager_gen == self.entity_tag_gen and self.items != none {
             self.cached_player_illager
         } else {
@@ -92465,7 +92573,11 @@ impl Network {
             return out
         }
         out.reserve(order.len())
-        let player_illager = self.entity_is_illager_friend("minecraft:player", false)
+        let player_illager = if self.cached_player_illager_gen == self.entity_tag_gen and self.items != none {
+            self.cached_player_illager
+        } else {
+            self.entity_is_illager_friend("minecraft:player", false)
+        }
         for (_, slot) in order {
             let cx_cb_64462 = self.connections[slot] else continue
             let c = cx_cb_64462.value else panic("empty conn")
@@ -92502,44 +92614,106 @@ impl Network {
 
     // The player of `c` as a mob reads them, `followers`' (CAL-200).
     fn follower_of(self, c: Connection, lf: LivingFacts, f: Facts) -> Follower {
-        return self.follower_of_with(c, lf, f, self.entity_is_illager_friend("minecraft:player", false))
+        let player_illager = if self.cached_player_illager_gen == self.entity_tag_gen and self.items != none {
+            self.cached_player_illager
+        } else {
+            self.entity_is_illager_friend("minecraft:player", false)
+        }
+        return self.follower_of_with(c, lf, f, player_illager)
     }
 
     fn follower_of_with(self, c: Connection, lf: LivingFacts, f: Facts, player_illager: bool) -> Follower {
         let health = c.player.entity_data.float(HEALTH)
-        let (pw, ph) = size_of_player(c.player)
-        let pose_box = box_of(c.player, c.player.x, c.player.y, c.player.z)
+        let pose = c.player.entity_data.number(POSE_ID)
+        let (pw, ph) = size_in(c.player, pose)
+        let half = f64(pw / 2.0f32)
+        let px = c.player.x
+        let py = c.player.y
+        let pz = c.player.z
+        let pose_box = Aabb { min_x: px - half, min_y: py, min_z: pz - half, max_x: px + half, max_y: py + f64(ph), max_z: pz + half }
         let pushable = self.player_pushable_with(c, lf, f, health, pose_box)
         let eq_mask = c.player.inventory.equip_mask
         let it_mask = c.player.inventory.items_mask
-        let main_name = if it_mask == 0u64 { String() } else { c.player.inventory.selected_id(c.player.selected) }
-        let off_name = if (eq_mask & 2u32) == 0u32 { String() } else { c.player.inventory.equipment_id(1) }
-        let head_name = if (eq_mask & 32u32) == 0u32 { String() } else { c.player.inventory.equipment_id(5) }
-        let alive_enemy = c.player.mode != GameType.Spectator and health > 0.0f32 and not c.player.abilities.invulnerable and not invulnerable_entity(c.player)
+        let invuln = invulnerable_entity(c.player)
+        let alive_enemy = c.player.mode != GameType.Spectator and health > 0.0f32 and not c.player.abilities.invulnerable and not invuln
         let flags = i32(c.player.entity_data.byte(SHARED_FLAGS))
         var gold_safe = false
-        if (eq_mask & 124u32) != 0u32 {
-            let eq_len = c.player.inventory.equipment.len()
-            for slot in 2usize..7usize {
-                if slot < eq_len and c.player.inventory.equipment[slot] != none {
-                    let id_s = c.player.inventory.equipment_id(slot)
-                    if not id_s.is_empty() and lf.piglin_safe_armor.contains(id_s) {
-                        gold_safe = true
-                        break
+        var loved = false
+        var tempts = 0u64
+        var masks = List<Mask>()
+        var disguised = false
+        var rocket_left = c.information.main_hand == HumanoidArm.Left
+        var fishing_rod = false
+        var main_hand_hash = 0
+        var armor_cov = 0.0f32
+        var steers_pigs = false
+        var steers_striders = false
+        if it_mask != 0u64 or eq_mask != 0u32 {
+            let main_name = if it_mask == 0u64 { String() } else { c.player.inventory.selected_id(c.player.selected) }
+            let off_name = if (eq_mask & 2u32) == 0u32 { String() } else { c.player.inventory.equipment_id(1) }
+            let head_name = if (eq_mask & 32u32) == 0u32 { String() } else { c.player.inventory.equipment_id(5) }
+            if (eq_mask & 124u32) != 0u32 {
+                let eq_len = c.player.inventory.equipment.len()
+                for slot in 2usize..7usize {
+                    if slot < eq_len and c.player.inventory.equipment[slot] != none {
+                        let id_s = if slot == 5usize { head_name.copy() } else { c.player.inventory.equipment_id(slot) }
+                        if not id_s.is_empty() and lf.piglin_safe_armor.contains(id_s) {
+                            gold_safe = true
+                            break
+                        }
                     }
                 }
             }
+            loved = (not main_name.is_empty() and lf.piglin_loved.contains(main_name.copy())) or (not off_name.is_empty() and lf.piglin_loved.contains(off_name.copy()))
+            tempts = (if main_name.is_empty() { 0u64 } else { lf.tempting.of(main_name.copy()) }) | (if off_name.is_empty() { 0u64 } else { lf.tempting.of(off_name.copy()) })
+            masks = self.masks_of(c)
+            disguised = head_name == "minecraft:carved_pumpkin"
+            rocket_left = (c.information.main_hand == HumanoidArm.Left) != (off_name == "minecraft:firework_rocket" and main_name != "minecraft:firework_rocket")
+            fishing_rod = main_name == "minecraft:fishing_rod" or off_name == "minecraft:fishing_rod"
+            if not main_name.is_empty() {
+                main_hand_hash = string_hash(main_name)
+            }
+            if (eq_mask & 60u32) != 0u32 {
+                armor_cov = armor_cover(c)
+            }
+            steers_pigs = main_name == "minecraft:carrot_on_a_stick" or off_name == "minecraft:carrot_on_a_stick"
+            steers_striders = main_name == "minecraft:warped_fungus_on_a_stick" or off_name == "minecraft:warped_fungus_on_a_stick"
         }
-        let loved = (not main_name.is_empty() and lf.piglin_loved.contains(main_name.copy())) or (not off_name.is_empty() and lf.piglin_loved.contains(off_name.copy()))
         let hb: Aabb? = if c.player.vehicle != none { self.player_hitbox(c, pose_box) } else { none }
         let has_effects = not c.player.effects.list.is_empty()
+        let puuid: (i64, i64)? = match c.profile { some(p) => some((p.id.most, p.id.least)), none => none }
+        var team_serial: i32? = none
+        var ff = true
+        if not self.world.scoreboard.teams.is_empty() {
+            if let p = c.profile {
+                if let t = self.world.scoreboard.team_alone(p.name.copy()) {
+                    team_serial = some(t.serial)
+                    ff = t.friendly_fire
+                }
+            }
+        }
+        var extra = (0, 0, 0, 0)
+        if let rules = c.ally_rules {
+            for rule in rules.value {
+                if self.world.scoreboard.teams.contains(rule.team) {
+                    extra = (self.world.scoreboard.teams[rule.team].serial, extra.0, extra.1, extra.2)
+                }
+            }
+        }
+        let side = Allegiance {
+            allied_teams: extra,
+            uuid: puuid,
+            team: team_serial,
+            player: true,
+            illager_friend: player_illager,
+        }
         return Follower {
             id: c.player.entity_id,
-            invulnerable: invulnerable_entity(c.player),
-            x: c.player.x,
-            y: c.player.y,
-            z: c.player.z,
-            eyes: f32.nearest(eyes_of(c.player)),
+            invulnerable: invuln,
+            x: px,
+            y: py,
+            z: pz,
+            eyes: f32.nearest(eyes_in(c.player, pose)),
             height: f32.nearest(f64(ph)),
             spectator: c.player.mode == GameType.Spectator,
             dead: health <= 0.0f32,
@@ -92555,43 +92729,43 @@ impl Network {
             riding: c.player.vehicle != none,
             discrete: c.player.shift,
             unseen: c.player.unseen,
-            tempts: (if main_name.is_empty() { 0u64 } else { lf.tempting.of(main_name.copy()) }) | (if off_name.is_empty() { 0u64 } else { lf.tempting.of(off_name.copy()) }),
+            tempts: tempts,
             attacked: c.player.hurt_by_mob != none,
             hurt_by: match c.player.hurt_by_mob { some((by, _)) => some(by), none => none },
             hurt_by_stamp: c.player.hurt_by_mob_stamp,
             retaliated: match c.player.last_damage { some((kind, at)) => self.world.game_time - at <= 100 and not lf.damage.is(kind, NO_WOLF_RETALIATION), none => false },
             hurt_mob: c.player.hurt_mob,
             hurt_mob_stamp: c.player.hurt_mob_stamp,
-            uuid: match c.profile { some(p) => some((p.id.most, p.id.least)), none => none },
-            side: self.player_side_with(c, player_illager),
-            friendly_fire: self.friendly_fire_of(c),
+            uuid: puuid,
+            side: side,
+            friendly_fire: ff,
             enemy: alive_enemy and self.difficulty_in(c.player.dim) != Difficulty.Peaceful,
             seen_as_enemy: alive_enemy,
             creative: c.player.mode == GameType.Creative,
             bounds: some(pose_box),
-            masks: self.masks_of(c),
+            masks: masks,
             y_rot: c.player.y_head_rot,
             x_rot: c.player.x_rot,
-            disguised: head_name == "minecraft:carved_pumpkin",
+            disguised: disguised,
             vx: c.player.vx,
             vz: c.player.vz,
             vy: c.player.vy,
             gliding: gliding(c),
-            rocket_left: (c.information.main_hand == HumanoidArm.Left) != (off_name == "minecraft:firework_rocket" and main_name != "minecraft:firework_rocket"),
-            fishing_rod: main_name == "minecraft:fishing_rod" or off_name == "minecraft:fishing_rod",
+            rocket_left: rocket_left,
+            fishing_rod: fishing_rod,
             health: health,
             known_dx: c.player.known_x,
             known_dy: c.player.known_y,
             known_dz: c.player.known_z,
             sprinting: flags & SPRINTING_FLAG != 0,
             swimming: swimming(c),
-            main_hand: if main_name.is_empty() { 0 } else { string_hash(main_name) },
+            main_hand: main_hand_hash,
             hand_object: c.player.hand_object,
             hand_left: if c.player.hand_left.is_empty() { [(0i64, 0), (0i64, 0), (0i64, 0), (0i64, 0)] } else { left_hand(c.player.hand_left) },
             effects: if has_effects { effect_kinds(c.player.effects) } else { List<i32>() },
             hero: if has_effects { hero_of(c.player.effects) } else { none },
             invisible: flags & INVISIBLE_FLAG != 0,
-            armor_cover: if (eq_mask & 60u32) == 0u32 { 0.0 } else { armor_cover(c) },
+            armor_cover: armor_cov,
             in_water: c.player.in_water,
             object: c.player.joined,
             width: pw,
@@ -92604,8 +92778,8 @@ impl Network {
             shoulder_free: c.player.shoulder_left == none or c.player.shoulder_right == none,
             shoulders_free: (if c.player.shoulder_left == none { 1 } else { 0 }) + (if c.player.shoulder_right == none { 1 } else { 0 }),
             in_powder_snow: c.player.in_powder_snow,
-            steers_pigs: main_name == "minecraft:carrot_on_a_stick" or off_name == "minecraft:carrot_on_a_stick",
-            steers_striders: main_name == "minecraft:warped_fungus_on_a_stick" or off_name == "minecraft:warped_fungus_on_a_stick",
+            steers_pigs: steers_pigs,
+            steers_striders: steers_striders,
             // `isWearingSafeArmor` of `EquipmentSlotGroup.ARMOR`, feet to head and their body,
             // `isArmor` (CAL-1129).
             gold_safe: gold_safe,
@@ -111217,13 +111391,19 @@ impl Network {
             }
         }
         if self.items_ready() {
+            let eq_rev = con.player.inventory.revision
+            let eq_sel = con.player.selected
+            let eq_len = con.player.worn.len()
             var eq_changed = false
-            if not (con.player.worn_empty and con.player.inventory.items_mask == 0u64 and con.player.inventory.equip_mask == 0u32 and con.player.worn.len() > 0 and con.player.inventory.equipment.len() >= con.player.worn.len()) {
-                let eq_len = con.player.worn.len()
+            if con.player.worn_inv_rev == eq_rev and con.player.worn_selected == eq_sel and eq_len > 0 and con.player.inventory.equipment.len() >= eq_len {
+                eq_changed = false
+            } else if con.player.worn_empty and con.player.inventory.items_mask == 0u64 and con.player.inventory.equip_mask == 0u32 and eq_len > 0 and con.player.inventory.equipment.len() >= eq_len {
+                con.player.worn_inv_rev = eq_rev
+                con.player.worn_selected = eq_sel
+            } else {
                 if eq_len == 0 or con.player.inventory.equipment.len() < eq_len {
                     eq_changed = true
                 } else {
-                    let eq_sel = con.player.selected
                     let eq_main_same = if eq_sel >= 0 and eq_sel < 9 and usize.wrap(eq_sel) < con.player.inventory.items.len() {
                         (con.player.worn[0] == none and con.player.inventory.items[usize.wrap(eq_sel)] == none) or same_stack(con.player.worn[0], con.player.inventory.items[usize.wrap(eq_sel)])
                     } else {
@@ -111242,6 +111422,10 @@ impl Network {
                             }
                         }
                     }
+                }
+                if not eq_changed {
+                    con.player.worn_inv_rev = eq_rev
+                    con.player.worn_selected = eq_sel
                 }
             }
             if eq_changed {
@@ -111264,6 +111448,8 @@ impl Network {
                     }
                 }
                 con.player.worn_empty = all_unworn
+                con.player.worn_inv_rev = con.player.inventory.revision
+                con.player.worn_selected = con.player.selected
                 self.equipment_located(mut con, before)
                 self.equipment_changes(con, before, swapped)
             }
@@ -111322,7 +111508,7 @@ impl Network {
             if let lf = self.living_facts {
                 _ = con.player.attributes.instance(lf.movement_speed)
             } else {
-                _ = con.player.attributes.instance(attribute_id_str("movement_speed") ?? 0)
+                _ = con.player.attributes.instance(26u32)
             }
             self.spin_tick(mut con, travel_box)
             if self.tick_rate.runs {
@@ -111372,7 +111558,12 @@ impl Network {
         // main hand changed, `resetAttackStrengthTicker`, the stack kept where it changed at all.
         con.player.attack_ticker += 1
         let main_sel = con.player.selected
-        let main_same = if con.player.inventory.items_mask == 0u64 and con.player.last_main_hand == none {
+        let main_rev = con.player.inventory.revision
+        let main_same = if con.player.main_hand_inv_rev == main_rev and con.player.main_hand_selected == main_sel {
+            true
+        } else if con.player.inventory.items_mask == 0u64 and con.player.last_main_hand == none {
+            con.player.main_hand_inv_rev = main_rev
+            con.player.main_hand_selected = main_sel
             true
         } else if main_sel >= 0 and main_sel < 9 and usize.wrap(main_sel) < con.player.inventory.items.len() {
             same_stack(con.player.last_main_hand, con.player.inventory.items[usize.wrap(main_sel)])
@@ -111386,8 +111577,10 @@ impl Network {
             }
             con.player.last_main_hand = main
         }
+        con.player.main_hand_inv_rev = main_rev
+        con.player.main_hand_selected = main_sel
         // `Player.aiStep`'s `setSpeed`: their movement speed, a float (D417).
-        con.player.speed = f32.nearest(con.player.attributes.value(attribute_id_str("movement_speed") ?? 0))
+        con.player.speed = f32.nearest(con.player.attributes.value(26u32))
         // `Player.tick`'s `turtleHelmetTick` (CAL-701): with their eyes out of water and a turtle
         // helmet worn where its `equippable` puts it, `isEquipped`, water breathing for 200 ticks,
         // not ambient, no particles, its icon shown, from no entity, `addEffect` (CAL-755).
@@ -111923,8 +112116,12 @@ impl Network {
             return
         }
         if con.player.entity_data.number(TICKS_FROZEN) == 0 {
-            if let lf = self.living_facts {
-                con.player.attributes.take_off_minecraft(lf.movement_speed, "powder_snow")
+            let av = con.player.attributes.version()
+            if con.player.powder_snow_checked_ver != av {
+                if let lf = self.living_facts {
+                    con.player.attributes.take_off_minecraft(lf.movement_speed, "powder_snow")
+                }
+                con.player.powder_snow_checked_ver = con.player.attributes.version()
             }
             return
         }
@@ -124180,6 +124377,9 @@ impl Network {
     // gone, its cracks taken off.
     fn tick_game_mode(mut self, con: mut Connection) {
         con.player.digging.ticks += 1
+        if not con.player.digging.delayed and not con.player.digging.destroying {
+            return
+        }
         let d = con.player.dim
         let shared = self.levels[d].shared_env() else return
         let Env { facts: f, .. } = shared.value
@@ -135696,18 +135896,28 @@ impl Network {
 
     fn run_scheduled(mut self, now: u64, drain: bool = false) {
         let audit = self.weather_loan_audit and self.profiler.active
+        if self.scheduled.is_empty() and self.menu_wait.is_empty() and not audit {
+            self.clear_waypoint_defaults()
+            self.clear_player_sync()
+            if self.in_tick_now() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() {
+                self.flush_non_raw()
+            } else {
+                self.flush()
+            }
+            return
+        }
         let opened = if audit { some(unsafe { Instant.now() }) } else { none }
         var packet_count = [0usize; 5]
         var packet_work = [0u64; 5]
         self.clear_waypoint_defaults()
         var left = -1
         var reserved_start = 0u64
-        var spent = Map<u32, i32>()
-        var pending = Deque<Scheduled>()
-        var waiting = Set<u32>()
-        var served = Deque<Scheduled>()
+        var spent: Map<u32, i32>? = none
+        var pending: Deque<Scheduled>? = none
+        var waiting: Set<u32>? = none
+        var served: Deque<Scheduled>? = none
         let share = if self.menu_wait.len() > 16 { 3 } else { 8 }
-        var drained = Map<u32, i32>()
+        var drained: Map<u32, i32>? = none
         var replayed = 0
         // New listeners take effect at the plugin barrier. Recheck at dispatch in case
         // a listener was disabled while handling an earlier packet.
@@ -135733,24 +135943,35 @@ impl Network {
             if not active {
                 continue
             }
-            if not waiting.is_empty() and waiting.contains(id) {
-                // Do not walk a large click burst again on every tick. Only
-                // its head competes for time. Bound delayed, decoded input
-                // independently of the normal packet and frame limits.
-                if not self.menu_wait.contains(id) { self.menu_wait.insert(id, WaitingInput()) }
-                if self.menu_wait[id].tail.len() >= 4096 or s.wire_bytes > MOST_UNREAD_IN_PLAY.saturating_sub(self.menu_wait[id].bytes) {
-                    self.kick_slot(slot, Component.translatable("disconnect.exceeded_packet_rate", []), QUIT_CAUSE_SERVER)
-                } else {
-                    self.menu_wait[id].bytes += s.wire_bytes
-                    self.menu_wait[id].tail.push_last(s)
+            if let wset = waiting {
+                if not wset.is_empty() and wset.contains(id) {
+                    // Do not walk a large click burst again on every tick. Only
+                    // its head competes for time. Bound delayed, decoded input
+                    // independently of the normal packet and frame limits.
+                    if not self.menu_wait.contains(id) { self.menu_wait.insert(id, WaitingInput()) }
+                    if self.menu_wait[id].tail.len() >= 4096 or s.wire_bytes > MOST_UNREAD_IN_PLAY.saturating_sub(self.menu_wait[id].bytes) {
+                        self.kick_slot(slot, Component.translatable("disconnect.exceeded_packet_rate", []), QUIT_CAUSE_SERVER)
+                    } else {
+                        self.menu_wait[id].bytes += s.wire_bytes
+                        self.menu_wait[id].tail.push_last(s)
+                    }
+                    continue
                 }
-                continue
             }
             let delayed = not self.menu_wait.is_empty() and self.menu_wait.contains(id)
-            let prior = if delayed { drained.get(id) ?? 0 } else { 0 }
+            let prior = if delayed {
+                if let dm = drained { dm.get(id) ?? 0 } else { 0 }
+            } else { 0 }
             if delayed and not drain and (prior >= 64 or replayed >= 4096) {
-                waiting.insert(id)
-                if prior > 0 { served.push_last(s) } else { pending.push_last(s) }
+                if waiting == none { waiting = some(Set<u32>()) }
+                if let w = mut waiting { w.insert(id) }
+                if prior > 0 {
+                    if served == none { served = some(Deque<Scheduled>()) }
+                    if let q = mut served { q.push_last(s) }
+                } else {
+                    if pending == none { pending = some(Deque<Scheduled>()) }
+                    if let q = mut pending { q.push_last(s) }
+                }
                 continue
             }
             var from_menu = delayed
@@ -135763,7 +135984,7 @@ impl Network {
                         let local = self.inventory_actor_only(EVENT_CONTAINER_OPEN) and self.inventory_actor_only(EVENT_INVENTORY_CLICK) and self.inventory_actor_only(EVENT_VIRTUAL_MENU)
                         left = if local { 64 } else if self.players_online() > 384 { 40 } else { 48 }
                     }
-                    let used = spent.get(id) ?? 0
+                    let used = if let sm = spent { sm.get(id) ?? 0 } else { 0 }
                     var defer_input = cost > left or used + cost > share
                     // A late tick can defer a click for a few turns. After
                     // that, each waiting player can use their share, still
@@ -135778,18 +135999,27 @@ impl Network {
                         }
                     }
                     if not drain and defer_input {
-                        waiting.insert(id)
-                        if used > 0 { served.push_last(s) } else { pending.push_last(s) }
+                        if waiting == none { waiting = some(Set<u32>()) }
+                        if let w = mut waiting { w.insert(id) }
+                        if used > 0 {
+                            if served == none { served = some(Deque<Scheduled>()) }
+                            if let q = mut served { q.push_last(s) }
+                        } else {
+                            if pending == none { pending = some(Deque<Scheduled>()) }
+                            if let q = mut pending { q.push_last(s) }
+                        }
                         continue
                     }
-                    spent.insert(id, used + cost)
+                    if spent == none { spent = some(Map<u32, i32>()) }
+                    if let sm = mut spent { sm.insert(id, used + cost) }
                     left -= cost
                     from_menu = true
                 }
             }
             if from_menu {
                 if delayed {
-                    drained.insert(id, prior + 1)
+                    if drained == none { drained = some(Map<u32, i32>()) }
+                    if let dm = mut drained { dm.insert(id, prior + 1) }
                     replayed += 1
                     if let next = self.menu_wait[id].tail.pop_first() {
                         self.menu_wait[id].bytes = self.menu_wait[id].bytes.saturating_sub(next.wire_bytes)
@@ -135812,78 +136042,37 @@ impl Network {
                     if let con = mut kept.value { con.use_taken = still_ended }
                 }
             }
-            let is_fast_play = match s.packet {
-                ScheduledPacket.Other(bx) => match bx.value {
-                    Inbound.Play(_) => true,
-                    Inbound.Configuration(_) => false,
-                    Inbound.About(_) => false,
-                },
-                _ => true,
-            }
             if self.connections[slot]!.value!.registry_configuring {
+                let is_fast_play = match s.packet {
+                    ScheduledPacket.Other(bx) => match bx.value {
+                        Inbound.Play(_) => true,
+                        Inbound.Configuration(_) => false,
+                        Inbound.About(_) => false,
+                    },
+                    _ => true,
+                }
                 if is_fast_play { continue }
             }
             let packet_start = if audit { some(unsafe { Instant.now() }) } else { none }
             let packet_type = if audit { s.packet.audit_bucket() } else { 0 }
             // Both encodings need the player's region before the movement flags are cleared.
             let tell_tick_end = tick_ends and s.packet.ends_client_tick()
-            if not tell_tick_end and not self.has_pending_cleanup() {
+            if not tell_tick_end {
                 match s.packet {
                     ScheduledPacket.TickEnd => {
-                        var handled = false
-                        if let cx_cb_99603 = mut self.connections[slot] {
-                            if let con = mut cx_cb_99603.value {
-                                if not con.held and con.player.vehicle == none {
-                                    if not con.player.moved_this_tick {
-                                        con.player.known_x = 0.0
-                                        con.player.known_y = 0.0
-                                        con.player.known_z = 0.0
-                                    }
-                                    con.player.moved_this_tick = false
-                                    con.player.position_this_tick = false
-                                    handled = true
-                                }
-                            }
-                        }
-                        if handled {
-                            if self.world.settings.rig_gate {
-                                self.flush()
-                            }
-                            if let at = packet_start {
-                                packet_count[packet_type] += 1
-                                packet_work[packet_type] += unsafe { Instant.now() }.nanos_since(at)
-                            }
-                            continue
-                        }
-                    },
-                    ScheduledPacket.ChunkAck(desired) => {
-                        var handled = false
-                        if let cx_cb_99603 = mut self.connections[slot] {
-                            if let con = mut cx_cb_99603.value {
-                                if not con.held and con.phase == Phase.Play and not con.carried.reconfiguring {
-                                    con.player.sender.batch_received(desired)
-                                    handled = true
-                                }
-                            }
-                        }
-                        if handled {
-                            if self.world.settings.rig_gate {
-                                self.flush()
-                            }
-                            if let at = packet_start {
-                                packet_count[packet_type] += 1
-                                packet_work[packet_type] += unsafe { Instant.now() }.nanos_since(at)
-                            }
-                            continue
-                        }
-                    },
-                    ScheduledPacket.Other(bx) => {
-                        if let Inbound.Play(p) = bx.value {
+                        if not self.has_pending_cleanup() {
                             var handled = false
                             if let cx_cb_99603 = mut self.connections[slot] {
                                 if let con = mut cx_cb_99603.value {
-                                    if not con.held {
-                                        handled = Network.apply_simple_play_state(mut con, p)
+                                    if not con.held and con.player.vehicle == none {
+                                        if not con.player.moved_this_tick {
+                                            con.player.known_x = 0.0
+                                            con.player.known_y = 0.0
+                                            con.player.known_z = 0.0
+                                        }
+                                        con.player.moved_this_tick = false
+                                        con.player.position_this_tick = false
+                                        handled = true
                                     }
                                 }
                             }
@@ -135896,6 +136085,53 @@ impl Network {
                                     packet_work[packet_type] += unsafe { Instant.now() }.nanos_since(at)
                                 }
                                 continue
+                            }
+                        }
+                    },
+                    ScheduledPacket.ChunkAck(desired) => {
+                        if not self.has_pending_cleanup() {
+                            var handled = false
+                            if let cx_cb_99603 = mut self.connections[slot] {
+                                if let con = mut cx_cb_99603.value {
+                                    if not con.held and con.phase == Phase.Play and not con.carried.reconfiguring {
+                                        con.player.sender.batch_received(desired)
+                                        handled = true
+                                    }
+                                }
+                            }
+                            if handled {
+                                if self.world.settings.rig_gate {
+                                    self.flush()
+                                }
+                                if let at = packet_start {
+                                    packet_count[packet_type] += 1
+                                    packet_work[packet_type] += unsafe { Instant.now() }.nanos_since(at)
+                                }
+                                continue
+                            }
+                        }
+                    },
+                    ScheduledPacket.Other(bx) => {
+                        if let Inbound.Play(p) = bx.value {
+                            if not self.has_pending_cleanup() {
+                                var handled = false
+                                if let cx_cb_99603 = mut self.connections[slot] {
+                                    if let con = mut cx_cb_99603.value {
+                                        if not con.held {
+                                            handled = Network.apply_simple_play_state(mut con, p)
+                                        }
+                                    }
+                                }
+                                if handled {
+                                    if self.world.settings.rig_gate {
+                                        self.flush()
+                                    }
+                                    if let at = packet_start {
+                                        packet_count[packet_type] += 1
+                                        packet_work[packet_type] += unsafe { Instant.now() }.nanos_since(at)
+                                    }
+                                    continue
+                                }
                             }
                         }
                     },
@@ -136083,23 +136319,38 @@ impl Network {
             }
         }
         // Also end the allowance immediately when this queue drains.
-        for (id, _) in spent {
-            if waiting.contains(id) { continue }
-            let slot = Conn.from_id(id).slot()
-            if slot >= self.connections.len() { continue }
-            if let cell = mut self.connections[slot] {
-                if let con = mut cell.value {
-                    if con.conn.id() == id {
-                        if let menu = mut con.player.container { menu.reserved_shift = none }
+        if let spent_map = spent {
+            for (id, _) in spent_map {
+                if let wset = waiting {
+                    if wset.contains(id) { continue }
+                }
+                let slot = Conn.from_id(id).slot()
+                if slot >= self.connections.len() { continue }
+                if let cell = mut self.connections[slot] {
+                    if let con = mut cell.value {
+                        if con.conn.id() == id {
+                            if let menu = mut con.player.container { menu.reserved_shift = none }
+                        }
                     }
                 }
             }
         }
         // Give the next turn to players who have not yet had one. All
         // deferred packets from a connection stay together in input order.
-        while let s = served.pop_first() { pending.push_last(s) }
-        if not self.menu_wait.is_empty() or not waiting.is_empty() { self.keep_menu_wait(waiting) }
-        if not pending.is_empty() { self.scheduled = pending }
+        if let served_q = mut served {
+            if not served_q.is_empty() {
+                if pending == none { pending = some(Deque<Scheduled>()) }
+                if let pq = mut pending {
+                    while let s = served_q.pop_first() { pq.push_last(s) }
+                }
+            }
+        }
+        if not self.menu_wait.is_empty() or waiting != none {
+            self.keep_menu_wait(waiting ?? Set<u32>())
+        }
+        if let pending_q = pending {
+            if not pending_q.is_empty() { self.scheduled = pending_q }
+        }
         self.clear_waypoint_defaults()
         self.clear_player_sync()
         if self.in_tick_now() and not self.world.settings.rig_gate and not self.link.recording() and not self.link.replaying() {
@@ -164116,6 +164367,9 @@ impl Network {
     // `Enchantment.tick`, tested in their `entityContext` with the level's random, does what it
     // does where it holds.
     fn enchantment_ticks(mut self, con: mut Connection) {
+        if con.player.inventory.items_mask == 0u64 and con.player.inventory.equip_mask == 0u32 {
+            return
+        }
         let d = con.player.dim
         let shared = self.levels[d].world_loot() else return
         var any = false
@@ -180971,8 +181225,8 @@ fn saved_death(d: JavaHashMap<String, Tag>?) -> (i32, GlobalPos?) {
 
 // The player's most health and absorption, `getMaxHealth` and `getMaxAbsorption`, as floats.
 fn player_maxes(attributes: Attributes) -> (f32, f32) {
-    let health = attributes.value(attribute_id_str("max_health") ?? 0)
-    let absorption = attributes.value(attribute_id_str("max_absorption") ?? 0)
+    let health = attributes.value(23u32)
+    let absorption = attributes.value(22u32)
     return (f32.nearest(health), f32.nearest(absorption))
 }
 
@@ -188572,6 +188826,110 @@ fn omit_empty_metadata(out: mut List<Sent>) {
         Sent.Dirty => false,
         _ => true,
     })
+}
+
+fn try_preframe_sent_into_wire(id: i32, out: List<Sent>, threshold: i32, wire: own List<u8>) -> (i32, List<u8>) {
+    var buf = wire
+    let start_off = buf.len()
+    let zero_prefix = threshold >= 0
+    let hdr_len = if zero_prefix { 2usize } else { 1usize }
+    var last_pid: i32 = -1
+    for s in out {
+        let pkt_start = buf.len()
+        buf.push(0u8)
+        if zero_prefix {
+            buf.push(0u8)
+        }
+        var w = Writer.on(buf)
+        var pid: i32 = -1
+        match s {
+            Sent.Pos(a, b, c, ground) => {
+                pid = ClientboundMoveEntityPos.id(State.Play)
+                write_packet(ClientboundMoveEntityPos { entity_id: id, properties: if ground { 1 } else { 0 }, dx: a, dy: b, dz: c }, State.Play, mut w)
+            },
+            Sent.PosRot(a, b, c, yr, xr, ground) => {
+                pid = ClientboundMoveEntityPosRot.id(State.Play)
+                write_packet(ClientboundMoveEntityPosRot { entity_id: id, properties: if ground { 1 } else { 0 }, dx: a, dy: b, dz: c, y_rot: yr, x_rot: xr }, State.Play, mut w)
+            },
+            Sent.StepsPos(steps, immediate, ground) => {
+                pid = ClientboundMoveEntitySteps.id(State.Play)
+                write_packet(ClientboundMoveEntitySteps { entity_id: id, properties: steps_properties(steps.len(), ground), steps: [] }, State.Play, mut w)
+                write_delta(mut w, steps, immediate)
+            },
+            Sent.StepsPosRot(steps, immediate, yr, xr, ground) => {
+                pid = ClientboundMoveEntityStepsRot.id(State.Play)
+                write_packet(ClientboundMoveEntityStepsRot { entity_id: id, properties: steps_properties(steps.len(), ground), body: [] }, State.Play, mut w)
+                write_delta(mut w, steps, immediate)
+                w.i8(yr)
+                w.i8(xr)
+            },
+            Sent.StepsSync(path, immediate, yr, xr, yhr, ground) => {
+                pid = ClientboundEntityPathSync.id(State.Play)
+                write_packet(ClientboundEntityPathSync { entity_id: id, body: [] }, State.Play, mut w)
+                write_path_sync(mut w, path, immediate, yr, xr, yhr, ground)
+            },
+            Sent.Rot(yr, xr, ground) => {
+                pid = ClientboundMoveEntityRot.id(State.Play)
+                write_packet(ClientboundMoveEntityRot { entity_id: id, on_ground: ground, y_rot: yr, x_rot: xr }, State.Play, mut w)
+            },
+            Sent.Head(h) => {
+                pid = ClientboundRotateHead.id(State.Play)
+                write_packet(ClientboundRotateHead { entity_id: id, y_head_rot: h }, State.Play, mut w)
+            },
+            Sent.Motion(x, y, z) => pid = write_motion(mut w, id, x, y, z),
+            Sent.Velocity(x, y, z) => pid = write_motion(mut w, id, x, y, z),
+            Sent.Sync(x, y, z, yr, xr, yhr, ground) => {
+                pid = ClientboundEntityPositionSync.id(State.Play)
+                write_packet(ClientboundEntityPositionSync { entity_id: id, kind: 0, x: x, y: y, z: z, y_rot: yr, x_rot: xr, y_head_rot: yhr, on_ground: ground }, State.Play, mut w)
+            },
+            _ => {
+                buf = w.into_bytes()
+                buf.truncate(start_off)
+                return (-1, buf)
+            },
+        }
+        buf = w.into_bytes()
+        let blen = buf.len() - (pkt_start + hdr_len)
+        if threshold < 0 {
+            if blen > MAX_FRAME {
+                buf.truncate(start_off)
+                return (-1, buf)
+            }
+        } else if blen >= usize.wrap(threshold) or blen + 1usize > MAX_FRAME {
+            buf.truncate(start_off)
+            return (-1, buf)
+        }
+        let flen = if zero_prefix { blen + 1usize } else { blen }
+        if flen < 128usize {
+            buf[pkt_start] = u8.wrap(flen)
+        } else {
+            let u = u32.wrap(i32.wrap(flen))
+            let hlen: usize = if u < 0x4000u32 { 2usize } else { 3usize }
+            let extra = hlen - 1usize
+            for _ in 0usize..extra {
+                buf.push(0u8)
+            }
+            let src_off = pkt_start + hdr_len
+            var k = blen
+            while k > 0usize {
+                k -= 1usize
+                buf[src_off + extra + k] = buf[src_off + k]
+            }
+            if hlen == 2usize {
+                buf[pkt_start] = u8.wrap((u & 0x7Fu32) | 0x80u32)
+                buf[pkt_start + 1usize] = u8.wrap(u >> 7)
+            } else {
+                buf[pkt_start] = u8.wrap((u & 0x7Fu32) | 0x80u32)
+                buf[pkt_start + 1usize] = u8.wrap(((u >> 7) & 0x7Fu32) | 0x80u32)
+                buf[pkt_start + 2usize] = u8.wrap(u >> 14)
+            }
+            if zero_prefix {
+                buf[pkt_start + hlen] = 0u8
+            }
+        }
+        last_pid = pid
+    }
+    return (last_pid, buf)
 }
 
 fn try_preframe_sent_list(id: i32, out: List<Sent>, threshold: i32, pkt_buf: own List<u8>, f: mut List<u8>) -> (i32, List<u8>) {
