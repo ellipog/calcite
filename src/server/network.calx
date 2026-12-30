@@ -16,7 +16,7 @@ import world.menu.{transfer_crafting}
 import server.address_limit.{LatelyNamed, is_public, origin_key}
 import server.profile_cache.{ProfileCache}
 import auth.profile.{GameProfile, ProfileProperty, is_valid_name}
-import auth.services.{Asked, JoinCheck, KeySet, Looked, Services, named_answer, profile_answer}
+import auth.services.{Asked, JoinCheck, KeySet, Looked, Reply, Services, named_answer, named_reply, profile_answer, profile_reply}
 import auth.session.{Joined, SessionKeys, iv_pair, server_hash, x25519_public_der}
 import auth.velocity.{channel as velocity_channel, request, read}
 import chat.component.{Argument, ClickEvent, Component, Contents, DataSource as TextSource, HoverEvent, NbtText, ObjectInfo, ObjectText, Score as ScoreText, Style, TextColor, Translation, java_string, template_string}
@@ -1972,8 +1972,9 @@ fn trip_input(number: i64, landed: TripLanding) -> List<u8> {
     return input
 }
 
-// A miss includes service failure. Never truncate signed properties to fit a frame.
-fn profile_input(number: i64, cached: bool, profile: GameProfile?) -> List<u8> {
+// The result of the lookup `number`: `profile`, or `status` where there's none. Never truncate
+// signed properties to fit a frame.
+fn profile_input(number: i64, cached: bool, status: i32, profile: GameProfile?) -> List<u8> {
     var fields = JavaHashMap<String, Tag>()
     fields.insert(String("request"), Tag.Long(number))
     fields.insert(String("cached"), Tag.Byte(if cached { 1 } else { 0 }))
@@ -1984,7 +1985,7 @@ fn profile_input(number: i64, cached: bool, profile: GameProfile?) -> List<u8> {
         _ = fields.remove("profile")
         fields.insert(String("status"), Tag.Int(STATUS_BUDGET_EXCEEDED))
     } else {
-        fields.insert(String("status"), Tag.Int(STATUS_NOT_FOUND))
+        fields.insert(String("status"), Tag.Int(status))
     }
     let ok(input) = frame_event(fields) else panic("the fixed profile result must fit")
     return input
@@ -11993,10 +11994,51 @@ enum ProfileTarget {
     Discard,
 }
 
+// The lookups of plugins leave the account services alone for a while after the services said they
+// were asked too often, or failed several times in a row.
+struct ProfilePause {
+    until: i64 = 0
+    failures: u32 = 0
+}
+
+const PROFILE_LIMITED_MS: i64 = 60000
+const PROFILE_FAILED_MS: i64 = 30000
+const PROFILE_FAILURES: u32 = 3
+
+impl ProfilePause {
+    // A clock set back can't make it last longer than the longest pause.
+    fn on(self, now: i64) -> bool {
+        return now < self.until and self.until - now <= PROFILE_LIMITED_MS
+    }
+
+    fn answered(mut self) {
+        self.failures = 0
+    }
+
+    fn failed(mut self, limited: bool, now: i64) {
+        self.failures += 1
+        if not limited and self.failures < PROFILE_FAILURES { return }
+        self.failures = 0
+        self.until = now + if limited { PROFILE_LIMITED_MS } else { PROFILE_FAILED_MS }
+    }
+}
+
+// A UUID the server saved for a name, unless it's the one made for a player who joined offline,
+// which no account has.
+fn account_id(users: UserCache, name: String, now: i64) -> Uuid? {
+    let id = users.peek_id(name, now) else return none
+    if (id.most >> 12) & 15 == 3 { return none }
+    return some(id)
+}
+
+// `guessed` is a UUID from the saved users for a lookup by name. The name may have a new owner, so
+// an answer that doesn't fit has the name itself looked up.
 struct ProfileFetch {
     target: ProfileTarget
     cache_only: bool = false
     cached: bool = false
+    guessed: bool = false
+    status: i32 = STATUS_NOT_FOUND
     by_name: bool
     name: String
     id: Uuid? = none
@@ -12006,27 +12048,24 @@ struct ProfileFetch {
 }
 
 impl ProfileFetch {
-    // A name may have changed hands since a command filled the shared cache
-    // or a plugin started the request. A UUID lookup can outlive a rename.
-    fn accepts(self, id: Uuid, name: String, users: UserCache, now: i64) -> bool {
-        let ProfileTarget.Plugin(_, _, _) = self.target else return true
+    // Whether an account answers what was asked. The capitals of a name don't matter.
+    fn fits(self, id: Uuid, name: String) -> bool {
         if let requested = self.id {
             if requested != id { return false }
         }
-        if not self.by_name { return true }
-        if not equals_ignore_case(name, self.name) { return false }
-        if let known = users.peek_id(self.name, now) { return known == id }
-        if let current = users.peek_name(id, now) { return equals_ignore_case(current, self.name) }
-        return true
+        return not self.by_name or equals_ignore_case(name, self.name)
     }
 
-    fn accepts_profile(self, profile: GameProfile?, users: UserCache, now: i64) -> bool {
-        if let p = profile { return self.accepts(p.id, p.name, users, now) }
-        let ProfileTarget.Plugin(_, _, _) = self.target else return true
+    // Whether what the cache keeps still answers it. A name may have changed hands since the
+    // cache was filled, which the saved users can show.
+    fn fits_cached(self, profile: GameProfile?, users: UserCache, now: i64) -> bool {
+        let known = if self.by_name { account_id(users, self.name, now) } else { none }
+        let p = profile else return not self.by_name or known == self.id
+        if not self.fits(p.id, p.name) { return false }
         if not self.by_name { return true }
-        // A miss for an old owner must not hide the new owner's profile.
-        if let id = self.id { return self.accepts(id, self.name, users, now) }
-        return users.peek_id(self.name, now) == none
+        if let current = known { return current == p.id }
+        if let current = users.peek_name(p.id, now) { return equals_ignore_case(current, self.name) }
+        return true
     }
 }
 
@@ -13466,8 +13505,9 @@ pub struct Network {
     dynamic_handles: Map<usize, u64> = Map<usize, u64>()
     // The trace `debug function` writes as the queue runs, `ExecutionContext.tracer` (CAL-363).
     tracer: Trace? = none
-    // The `fetchprofile` lookups waiting on Mojang's services (CAL-363).
+    // The `fetchprofile` lookups waiting on Mojang's services (CAL-363), and plugins' lookups.
     fetches: List<ProfileFetch> = List<ProfileFetch>()
+    profile_pause: ProfilePause = ProfilePause()
     debug_any_active: bool = false
     respawn_told_levels: usize = 0
     // The text filter players' chat, signs and books go to, `ServerTextFilter`, where
@@ -23004,6 +23044,15 @@ impl Network {
     /// in a plugin's call, or as ever again.
     pub fn passes_give_up_for_test(mut self, ns: u64?) {
         self.plugin_waits = ns
+    }
+
+    /// For a test: `services` stand in for Mojang's, their discovery document fetched, and `known`
+    /// are among the players the server saved.
+    pub fn account_services_for_test(mut self, services: own Services, known: List<Named>) {
+        self.services = services
+        self.services.tick(self.now, mut self.logs, mut self.link)
+        self.services.settle(self.now, mut self.logs, mut self.link)
+        for n in known { self.users.add(Named { id: n.id, name: n.name.copy() }, self.clock.unix_ms) }
     }
 
     /// For a test: the level `d`'s chunks go to a storage provider from the rescue journal's batches,
@@ -122980,7 +123029,7 @@ impl Network {
         return d.host.profile_owner_live(owner, epoch)
     }
 
-    // Start only four lookups per tick. Even a cache hit goes through fetches_in and
+    // Take only four lookups per tick. Even a cache hit goes through fetches_in and
     // waits for a later tick. Keep admission charged until the last priority is done.
     fn requested_profiles(mut self) {
         var waiting = List<(usize, u64, List<u8>, u32?)>()
@@ -123017,9 +123066,149 @@ impl Network {
                 target: ProfileTarget.Plugin(owner, epoch, query.number), by_name: query.id == none,
                 name: query.name.copy(), id: query.id, cache_only: query.cache_only,
             }
-            self.start_fetch(mut f)
+            self.look_up_cached(mut f)
             self.fetches.push(f)
         }
+        self.ask_one_profile()
+    }
+
+    // A plugin's lookup as the cache answers it. What it doesn't know waits for a request, unless
+    // only the cache was asked. A plugin has no reason to reorder the players the server saves or
+    // to invent an offline account.
+    fn look_up_cached(mut self, f: mut ProfileFetch) {
+        let now = self.clock.unix_ms
+        if f.by_name {
+            let (hit, kept) = self.profiles.named(f.name, now)
+            if hit and f.fits_cached(kept, self.users, now) {
+                f.cached = true
+                f.found = kept
+                f.done = true
+                return
+            }
+            f.id = account_id(self.users, f.name, now)
+            f.guessed = f.id != none
+        }
+        if let id = f.id {
+            let (hit, kept) = self.profiles.by_id(id, now)
+            let matches = hit and f.fits_cached(kept, self.users, now)
+            if matches and (kept != none or not f.guessed) {
+                f.cached = true
+                f.found = kept
+                f.done = true
+                if f.by_name { self.profiles.keep_named(f.name.copy(), f.found.copy(), now) }
+                return
+            }
+            if hit {
+                f.cached = f.cache_only
+                // The saved UUID is known to be no use, so ask for the name at once.
+                if f.guessed {
+                    f.id = none
+                    f.guessed = false
+                }
+            }
+        }
+        f.done = f.cache_only
+    }
+
+    // Sends the request of the plugin lookup that has waited longest. Each request starts a
+    // process, so one a tick is the most a plugin can have the server start.
+    fn ask_one_profile(mut self) {
+        let at = self.fetches.position(|f| match f.target {
+            ProfileTarget.Plugin(_, _, _) => not f.done and f.asked.is_empty(),
+            _ => false,
+        }) else return
+        let ProfileTarget.Plugin(owner, epoch, _) = self.fetches[at].target else return
+        if not self.profile_owner_live(owner, epoch) { return }
+        var lines = List<Entry>()
+        var sent: Asked? = none
+        if not self.profile_pause.on(self.clock.unix_ms) {
+            sent = match self.fetches[at].id {
+                some(id) => self.services.ask_profile(id, mut lines, self.link),
+                none => self.services.ask_named(self.fetches[at].name, mut lines, self.link),
+            }
+        }
+        if let a = sent {
+            self.fetches[at].asked.push(a)
+        } else {
+            self.fetches[at].status = STATUS_IO_ERROR
+            self.fetches[at].done = true
+        }
+        for e in lines { self.logs.push(e.copy()) }
+    }
+
+    // The plugin lookup `f` moved on, where its request is answered. Whether it's done.
+    fn lookup_moved(mut self, f: mut ProfileFetch, live: bool) -> bool {
+        if f.done { return true }
+        if f.asked.is_empty() { return not live }
+        if not self.link.done(f.asked[0].call) { return false }
+        var asked = f.asked.pop()!
+        // Only collect the reply of a plugin that's gone. It gets no second request.
+        if not live {
+            match self.link.wait(mut asked.call) {
+                ok(_) => {},
+                err(_) => {},
+            }
+            return true
+        }
+        let now = self.clock.unix_ms
+        var lines = List<Entry>()
+        f.done = true
+        if let id = f.id {
+            match profile_reply(id, mut asked, mut lines, mut self.link) {
+                Reply.Found(p) => {
+                    self.profile_pause.answered()
+                    if p.id == id { self.profiles.keep_id(id, some(p.copy()), now) }
+                    if f.fits(p.id, p.name) {
+                        if f.by_name { self.profiles.keep_named(f.name.copy(), some(p.copy()), now) }
+                        f.found = some(p)
+                    } else if f.guessed {
+                        f.done = false
+                    }
+                },
+                Reply.Missing => {
+                    self.profile_pause.answered()
+                    self.profiles.keep_miss(if f.by_name and not f.guessed { some(f.name.copy()) } else { none }, some(id), now)
+                    if f.guessed { f.done = false }
+                },
+                Reply.Failed => {
+                    self.profile_pause.failed(false, now)
+                    f.status = STATUS_IO_ERROR
+                },
+                Reply.Limited => {
+                    self.profile_pause.failed(true, now)
+                    f.status = STATUS_IO_ERROR
+                },
+            }
+            if not f.done {
+                f.id = none
+                f.guessed = false
+            }
+        } else {
+            match named_reply(f.name, mut asked, mut lines, mut self.link) {
+                Reply.Found(got) => {
+                    self.profile_pause.answered()
+                    let (id, named) = got
+                    if f.fits(id, named) {
+                        f.id = some(id)
+                        f.done = false
+                    }
+                },
+                Reply.Missing => {
+                    self.profile_pause.answered()
+                    self.profiles.keep_miss(some(f.name.copy()), none, now)
+                },
+                Reply.Failed => {
+                    self.profile_pause.failed(false, now)
+                    f.status = STATUS_IO_ERROR
+                },
+                Reply.Limited => {
+                    self.profile_pause.failed(true, now)
+                    f.status = STATUS_IO_ERROR
+                },
+            }
+        }
+        for e in lines { self.logs.push(e.copy()) }
+        return f.done
     }
 
     // The restores the plugins' calls queued, each run as the tick starts and told to its plugin
@@ -142159,7 +142348,6 @@ impl Network {
     fn start_fetch(mut self, f: mut ProfileFetch) {
         var lines = List<Entry>()
         let now = self.clock.unix_ms
-        let plugin = if let ProfileTarget.Plugin(_, _, _) = f.target { true } else { false }
         if f.id == none {
             if not is_valid_name(f.name) {
                 f.done = true
@@ -142168,53 +142356,34 @@ impl Network {
             // What the cache keeps for the name, asked for within ten minutes, `profileCacheByName`
             // (CAL-374).
             let (hit, kept) = self.profiles.named(f.name, now)
-            if hit and f.accepts_profile(kept, self.users, now) {
-                f.cached = true
+            if hit {
                 f.found = kept
                 f.done = true
                 return
             }
-            // A plugin may reuse a known UUID but has no reason to reorder
-            // the players the server saves or invent an offline account.
-            if plugin {
-                f.id = self.users.peek_id(f.name, now)
-            } else if let known = self.users.cached(f.name, now) {
+            if let known = self.users.cached(f.name, now) {
                 f.id = some(known.id)
-            }
-            if f.id == none and f.cache_only {
+            } else if let a = self.services.ask_named(f.name, mut lines, self.link) {
+                f.asked.push(a)
+            } else if let r = self.user_resolved(f.name, none, now) {
+                f.id = some(r.id)
+            } else {
                 f.done = true
-            } else if f.id == none {
-                if let a = self.services.ask_named(f.name, mut lines, self.link) {
-                    f.asked.push(a)
-                } else if plugin {
-                    f.done = true
-                } else if let r = self.user_resolved(f.name, none, now) {
-                    f.id = some(r.id)
-                } else {
-                    f.done = true
-                }
             }
         }
         if f.asked.is_empty() and not f.done {
             if let id = f.id {
                 // What the cache keeps for the UUID, `profileCacheById` (CAL-374).
                 let (hit, kept) = self.profiles.by_id(id, now)
-                let matches = hit and f.accepts_profile(kept, self.users, now)
-                if matches or (hit and f.cache_only) {
-                    f.cached = true
+                if hit {
+                    f.found = kept.copy()
                     f.done = true
-                    if not matches { return }
-                    f.found = kept
                     if f.by_name {
-                        self.profiles.keep_named(f.name.copy(), f.found.copy(), now)
+                        self.profiles.keep_named(f.name.copy(), kept, now)
                     }
                     for e in lines {
                         self.logs.push(e.copy())
                     }
-                    return
-                }
-                if f.cache_only {
-                    f.done = true
                     return
                 }
                 match self.services.ask_profile(id, mut lines, self.link) {
@@ -142239,30 +142408,15 @@ impl Network {
             return false
         }
         var asked = f.asked.pop()!
-        // Only drain a completed call. Don't start a second request after a reload.
-        let discard = match f.target {
-            ProfileTarget.Discard => true,
-            ProfileTarget.Plugin(owner, epoch, _) => not self.profile_owner_live(owner, epoch),
-            ProfileTarget.Command(_, _) => false,
-        }
-        if discard {
-            match self.link.wait(mut asked.call) {
-                ok(_) => {},
-                err(_) => {},
-            }
-            return true
-        }
         var lines = List<Entry>()
         match f.id {
             none => {
                 var found: Named? = none
                 if let (id, named) = named_answer(f.name, mut asked, mut lines, mut self.link) {
-                    if not f.accepts(id, named, self.users, self.clock.unix_ms) { return true }
                     found = some(Named { id: id, name: named })
                 }
                 let now = self.clock.unix_ms
-                let resolved = if let ProfileTarget.Plugin(_, _, _) = f.target { found } else { self.user_resolved(f.name, found, now) }
-                match resolved {
+                match self.user_resolved(f.name, found, now) {
                     some(r) => {
                         f.id = some(r.id)
                         match self.services.ask_profile(r.id, mut lines, self.link) {
@@ -142273,31 +142427,18 @@ impl Network {
                     none => {
                         f.done = true
                         // No one by that name, kept as that (CAL-374).
-                        if let ProfileTarget.Plugin(_, _, _) = f.target {
-                            if f.accepts_profile(none, self.users, now) {
-                                self.profiles.keep_miss(some(f.name.copy()), none, now)
-                            }
-                        } else {
-                            self.profiles.keep_named(f.name.copy(), none, now)
-                        }
+                        self.profiles.keep_named(f.name.copy(), none, self.clock.unix_ms)
                     },
                 }
             },
             some(id) => {
-                let answer = profile_answer(id, mut asked, mut lines, mut self.link)
-                if not f.accepts_profile(answer, self.users, self.clock.unix_ms) { return true }
-                f.found = answer
+                f.found = profile_answer(id, mut asked, mut lines, mut self.link)
                 f.done = true
                 // What was found kept, by UUID, and by name where it was asked by name (CAL-374).
                 let now = self.clock.unix_ms
-                let plugin = if let ProfileTarget.Plugin(_, _, _) = f.target { true } else { false }
-                if plugin and f.found == none {
-                    self.profiles.keep_miss(if f.by_name { some(f.name.copy()) } else { none }, some(id), now)
-                } else {
-                    self.profiles.keep_id(id, f.found.copy(), now)
-                    if f.by_name {
-                        self.profiles.keep_named(f.name.copy(), f.found.copy(), now)
-                    }
+                self.profiles.keep_id(id, f.found.copy(), now)
+                if f.by_name {
+                    self.profiles.keep_named(f.name.copy(), f.found.copy(), now)
                 }
             },
         }
@@ -142318,17 +142459,18 @@ impl Network {
         var kept = List<ProfileFetch>()
         for _ in 0..n {
             var f = self.fetches.remove(0)
-            // Keep the request charged through an in-place reload until
-            // the service reply arrives, even if it can only be discarded.
-            if not self.fetch_moved(mut f) {
+            // Keep a plugin's request charged through a reload until the service has
+            // replied, even if the reply can only be discarded.
+            let live = if let ProfileTarget.Plugin(owner, epoch, _) = f.target { self.profile_owner_live(owner, epoch) } else { false }
+            let moved = if let ProfileTarget.Command(_, _) = f.target { self.fetch_moved(mut f) } else { self.lookup_moved(mut f, live) }
+            if not moved {
                 kept.push(f)
                 continue
             }
             if let ProfileTarget.Plugin(owner, epoch, number) = f.target {
-                if not f.accepts_profile(f.found, self.users, self.clock.unix_ms) { f.found = none }
                 if let d = mut self.driver.value {
                     if d.host.profile_owner_live(owner, epoch) {
-                        d.host.profile_results.push((owner, epoch, profile_input(number, f.cached, f.found), none))
+                        d.host.profile_results.push((owner, epoch, profile_input(number, f.cached, f.status, f.found), none))
                     } else {
                         d.host.profile_done(owner)
                     }
@@ -190060,7 +190202,7 @@ fn plugin_profile_cache_and_results_prevent_sleep_until_drained() {
     assert(not server.may_sleep())
     server.requested_profiles()
     assert(server.may_sleep())
-    if let d = mut server.driver.value { d.host.profile_results.push((0, 0, profile_input(1, false, none), none)) }
+    if let d = mut server.driver.value { d.host.profile_results.push((0, 0, profile_input(1, false, STATUS_NOT_FOUND, none), none)) }
     assert(not server.may_sleep())
     server.requested_profiles()
     assert(server.may_sleep())
@@ -190085,9 +190227,9 @@ fn plugin_profile_cache_and_results() {
             name: if by_name { String("Sky") } else { String() },
             id: if by_name { none } else { some(id) },
         }
-        server.start_fetch(mut f)
+        server.look_up_cached(mut f)
         assert(f.done and f.asked.is_empty() and f.cached)
-        let Tag.Compound(reply) = tag_of(profile_input(19, f.cached, f.found), DEFAULT_QUOTA)! else panic("result")
+        let Tag.Compound(reply) = tag_of(profile_input(19, f.cached, f.status, f.found), DEFAULT_QUOTA)! else panic("result")
         let Tag.Int(status) = reply.find("status") else panic("status")
         let Tag.Long(ticket) = reply.find("request") else panic("request")
         let Tag.Byte(cached) = reply.find("cached") else panic("cached")
@@ -190097,9 +190239,9 @@ fn plugin_profile_cache_and_results() {
     }
     for name in ["Absent", "Unknown"] {
         var f = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 20), by_name: true, name: String(name), cache_only: true }
-        server.start_fetch(mut f)
+        server.look_up_cached(mut f)
         assert(f.done and f.asked.is_empty() and f.found == none and f.cached == (name == "Absent"))
-        let Tag.Compound(reply) = tag_of(profile_input(20, f.cached, f.found), DEFAULT_QUOTA)! else panic("miss")
+        let Tag.Compound(reply) = tag_of(profile_input(20, f.cached, f.status, f.found), DEFAULT_QUOTA)! else panic("miss")
         let Tag.Int(status) = reply.find("status") else panic("status")
         let Tag.Byte(cached) = reply.find("cached") else panic("cached")
         assert(status == STATUS_NOT_FOUND and not reply.contains("profile") and (cached == 1) == f.cached)
@@ -190108,24 +190250,24 @@ fn plugin_profile_cache_and_results() {
     for _ in 0..17 {
         large.properties.push(ProfileProperty { name: "textures", value: "x".repeat(62000), signature: none })
     }
-    let Tag.Compound(reply) = tag_of(profile_input(21, false, some(large)), DEFAULT_QUOTA)! else panic("size")
+    let Tag.Compound(reply) = tag_of(profile_input(21, false, STATUS_NOT_FOUND, some(large)), DEFAULT_QUOTA)! else panic("size")
     let Tag.Int(status) = reply.find("status") else panic("status")
     assert(status == STATUS_BUDGET_EXCEEDED and not reply.contains("profile"))
 
-    // Offline lookup failures must not add synthetic names to usercache.json.
+    // A lookup must not add synthetic names to usercache.json.
     server.users = UserCache.empty()
     server.users.add(Named { id, name: "Sky" }, now)
     var missing = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 23), by_name: true, name: "NoSuchUser" }
-    server.start_fetch(mut missing)
-    assert(missing.done and missing.asked.is_empty() and missing.id == none and missing.found == none)
+    server.look_up_cached(mut missing)
+    assert(not missing.done and missing.asked.is_empty() and missing.id == none and missing.found == none)
     assert(server.users.known_count() == 1 and server.users.names() == [String("Sky")])
     var by_alias = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 24), by_name: true, name: "sKy", cache_only: true }
-    server.start_fetch(mut by_alias)
+    server.look_up_cached(mut by_alias)
     assert(by_alias.done and by_alias.cached and by_alias.asked.is_empty() and by_alias.found == some(player.copy()))
     let wrong = Uuid.new(8, 12)
     server.profiles.keep_id(wrong, some(player.copy()), now)
     var mismatch = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 25), by_name: false, name: String(), id: some(wrong), cache_only: true }
-    server.start_fetch(mut mismatch)
+    server.look_up_cached(mut mismatch)
     assert(mismatch.done and mismatch.cached and mismatch.found == none and mismatch.asked.is_empty())
 
     // An exact name hit can belong to someone else after a reassignment.
@@ -190134,38 +190276,59 @@ fn plugin_profile_cache_and_results() {
     server.users.add(Named { id: wrong, name: "Sky" }, now)
     server.profiles.keep_id(wrong, some(next_owner.copy()), now)
     var remapped = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 26), by_name: true, name: "Sky", cache_only: true }
-    assert(not remapped.accepts(id, "Sky", server.users, now))
-    assert(not remapped.accepts(wrong, "Other", server.users, now))
-    server.start_fetch(mut remapped)
+    assert(not remapped.fits_cached(some(player.copy()), server.users, now))
+    assert(remapped.fits(wrong, "sKY") and not remapped.fits(wrong, "Other"))
+    server.look_up_cached(mut remapped)
     assert(remapped.done and remapped.cached and remapped.found == some(next_owner.copy()))
     assert(remapped.asked.is_empty() and remapped.id == some(wrong))
 
     // A name response must match the question even without a known UUID.
     server.profiles.keep_named("Other", some(player.copy()), now)
     var other = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 27), by_name: true, name: "Other", cache_only: true }
-    server.start_fetch(mut other)
+    server.look_up_cached(mut other)
     assert(other.done and not other.cached and other.found == none and other.asked.is_empty())
-    assert(other.accepts(id, "OTHER", server.users, now))
-    assert(not other.accepts(id, "Sky", server.users, now))
+    assert(other.fits(id, "OTHER") and not other.fits(id, "Sky"))
 
     // A previous lookup must not turn a reassigned name into a cached miss.
     let late = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 28), by_name: true, name: "Sky", id: some(id) }
-    assert(not late.accepts_profile(none, server.users, now))
+    assert(not late.fits_cached(none, server.users, now))
     server.profiles.keep_named("Sky", none, now)
     var retry = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 29), by_name: true, name: "Sky", cache_only: true }
-    assert(not retry.accepts_profile(none, server.users, now))
-    server.start_fetch(mut retry)
+    assert(not retry.fits_cached(none, server.users, now))
+    server.look_up_cached(mut retry)
     assert(retry.done and retry.cached and retry.found == some(next_owner.copy()))
 
     // A rename leaves the old name in one index and in both profile caches.
     server.users.add(Named { id: wrong, name: "Moon" }, now)
     var old = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 30), by_name: true, name: "Sky", cache_only: true }
-    assert(not old.accepts(wrong, "Sky", server.users, now))
-    server.start_fetch(mut old)
+    assert(not old.fits_cached(some(next_owner.copy()), server.users, now))
+    server.look_up_cached(mut old)
     assert(old.done and not old.cached and old.id == none and old.found == none and old.asked.is_empty())
     var current = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 31), by_name: true, name: "Moon", cache_only: true }
-    server.start_fetch(mut current)
-    assert(current.done and current.id == some(wrong) and current.found == none)
+    server.look_up_cached(mut current)
+    assert(current.done and current.cached and current.found == none)
+
+    // The UUID of a player who joined offline is no account's, so it says nothing about the name.
+    let offline = GameProfile.offline(String("Cloud"))
+    server.users.add(Named { id: offline.id, name: "Cloud" }, now)
+    let cloud = GameProfile { id: Uuid.new(5, 6), name: "Cloud", properties: [] }
+    server.profiles.keep_named("Cloud", some(cloud.copy()), now)
+    var online = ProfileFetch { target: ProfileTarget.Plugin(0, 0, 32), by_name: true, name: "Cloud", cache_only: true }
+    server.look_up_cached(mut online)
+    assert(online.done and online.cached and online.found == some(cloud))
+
+    // Three failures in a row, or one refusal, leave the services alone for a while.
+    var pause = ProfilePause()
+    pause.failed(false, 0)
+    pause.failed(false, 0)
+    pause.answered()
+    pause.failed(false, 0)
+    pause.failed(false, 0)
+    assert(not pause.on(1))
+    pause.failed(false, 0)
+    assert(pause.on(1) and pause.on(29999) and not pause.on(30000))
+    pause.failed(true, 100000)
+    assert(pause.on(159999) and not pause.on(160000) and not pause.on(5))
 
     // A result for an unloaded plugin belongs to neither a command nor a new owner.
     server.fetches.push(ProfileFetch { target: ProfileTarget.Plugin(0, 0, 22), by_name: true, name: "Sky", done: true, found: some(player) })

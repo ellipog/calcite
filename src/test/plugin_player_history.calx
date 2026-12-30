@@ -1,11 +1,18 @@
-/// Check player history across a change of mode and spawn, then queue profile lookups with the account services offline.
+/// Check player history across a change of mode and spawn, then queue profile lookups with the account services offline,
+/// and with a web server standing in for them.
 module test.plugin_player_history
 
+import auth.profile.{GameProfile}
+import auth.services.{Environment, Services}
+import java.uuid.{Uuid}
 import plugin.loader.{Notice}
+import server.access.{Named}
 import std.env.{variable}
 import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Conn, Event as NetEvent, Net}
 import std.path.{join}
 import std.pool.{set_workers}
+import std.thread.{Task, sleep}
 import test.support.hostile.{Rig, answer, stopped}
 import test.support.plugin_fixture.{
     build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on, typed,
@@ -14,7 +21,7 @@ import test.support.plugin_fixture.{
 const CODE: str = #"
 import calcite.{
     AbiError, EVENT_PLAYER_PROFILE_RESULT, EVENT_TICK_START, GAME_MODE_CREATIVE, GlobalCtx, LOG_LEVEL_INFO,
-    RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_OK, STATUS_WRONG_PHASE, Uuid,
+    RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, STATUS_IO_ERROR, STATUS_NOT_FOUND, STATUS_OK, STATUS_WRONG_PHASE, Uuid,
 }
 import calcite.attrs.{command, on, plugin}
 import calcite.kit.{CommandInput, Event, Part, Source, Text, command_spec, one_tag}
@@ -28,6 +35,8 @@ pub struct History {
     unrecognized: Unrecognized
     inspect: Inspect
     lookups: Lookups
+    seek: Seek
+    seek_id: SeekId
     decline_lookup: DeclineLookup
     halted: Halted
     profile_arrived: ProfileArrived
@@ -169,8 +178,9 @@ fn samples() ! AbiError {
     assert(profile.properties[0].name == "textures" and profile.properties[0].value == "one")
     assert(profile.properties[0].signature == some(String("signed")))
     assert(profile.properties[1].value == "two" and profile.properties[1].signature == none)
-    e.fields.insert("status", Tag.Int(STATUS_NOT_FOUND))
-    malformed(e)
+    e.fields.insert("status", Tag.Int(STATUS_IO_ERROR))
+    let failed = try ProfileResult.read(e)
+    assert(failed.status == STATUS_IO_ERROR and failed.profile == none)
     e.id = EVENT_TICK_START
     let err(wrong) = ProfileResult.read(e) else panic("accepted another event")
     assert(wrong.code == STATUS_BAD_ARGUMENT)
@@ -212,13 +222,184 @@ pub fn lookups(ctx: GlobalCtx) -> Text ! Text {
     return Text.plain("queued eight")
 }
 
+@command("seek")
+pub fn seek(ctx: GlobalCtx, name: String) -> Text ! Text {
+    return Text.plain("queued {try ctx.player_profile_by_name(name, cache_only: false)}")
+}
+
+@command("seek_id")
+pub fn seek_id(ctx: GlobalCtx, n: i32) -> Text ! Text {
+    return Text.plain("queued {try ctx.player_profile_by_uuid(Uuid { most: 16384, least: u64.wrap(n) }, cache_only: false)}")
+}
+
 @on("player_profile_result")
 pub fn profile_arrived(ctx: GlobalCtx, e: Event) ! AbiError {
     let result = try ProfileResult.read(e)
-    assert(result.status == STATUS_NOT_FOUND and not result.cached and result.profile == none)
+    let name = if let p = result.profile { "{p.name} {p.id.least}" } else { String("none") }
     try ctx.log(LOG_LEVEL_INFO, "profile {result.request}")
+    try ctx.log(LOG_LEVEL_INFO, "answer {result.status} {result.cached} {name}")
 }
 "#
+
+// The profile service's web server, on a thread of its own. It answers by path, holds the lookup of
+// `slow` until the file `go` is in `dir`, and ends once `stop` is there, giving back each path asked.
+struct Web {
+    net: Net
+    port: u16
+    dir: String
+    seen: Sender<String>
+}
+
+fn respond(net: Net, c: Conn, status: i32, body: String) {
+    net.write(c, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}".to_bytes())
+    net.close(c)
+}
+
+fn account(n: i32, name: str) -> (i32, String) {
+    return (200, "\{\"id\":\"00000000000040000000000000000{n}\",\"name\":\"{name}\",\"properties\":[]\}")
+}
+
+fn reply_to(path: String, port: u16) -> (i32, String) {
+    let id = "/id/00000000000040000000000000000"
+    if path == "/discovery" {
+        let base = "http://127.0.0.1:{port}"
+        let names = "\"profiles\":\{\"endpoints\":\{\"getByName\":\{\"uri\":\"{base}/name/\{name\}\"\}\}\}"
+        let session = "\"session\":\{\"endpoints\":\{\"getProfileById\":\{\"uri\":\"{base}/id/\{profileId\}\"\}\}\}"
+        return (200, "\{\"environment\":\"test\",\"discovery\":\{{names},{session}\}\}")
+    }
+    if path == "/name/fresh" { return account(101, "Fresh") }
+    if path.starts_with("{id}101") { return account(101, "Fresh") }
+    // The saved UUID of Moved is 102, which another name has now.
+    if path.starts_with("{id}102") { return account(102, "Elsewhere") }
+    if path == "/name/moved" { return account(103, "Moved") }
+    if path.starts_with("{id}103") { return account(103, "Moved") }
+    if path == "/name/cloudy" { return account(104, "Cloudy") }
+    if path.starts_with("{id}104") { return account(104, "Cloudy") }
+    if path == "/name/slow" { return account(105, "Slow") }
+    if path.starts_with("{id}106") { return (204, String()) }
+    if path == "/name/broken" { return (500, String()) }
+    if path == "/name/limited" { return (429, String()) }
+    return (404, "\{\"path\":\"{path}\",\"errorMessage\":\"Couldn't find any profile\"\}")
+}
+
+impl Task for Web {
+    fn run(own self) {
+        var web = self
+        var heard = List<(Conn, List<u8>)>()
+        var held = List<Conn>()
+        while not exists("{web.dir}/stop") {
+            var events = List<NetEvent>()
+            web.net.poll(10, mut events)
+            for e in events {
+                let NetEvent.Received(c) = e else continue
+                if heard.position(|h| h.0 == c) == none { heard.push((c, List<u8>())) }
+                let i = heard.position(|h| h.0 == c)!
+                var got = List<u8>()
+                _ = web.net.read(c, mut got)
+                heard[i].1.extend(got)
+                let text = String.from_utf8(heard[i].1.copy()) ?? String()
+                if not text.contains("\r\n\r\n") { continue }
+                _ = heard.remove(i)
+                let path = text[text.find(" ")! + 1..text.find(" HTTP/")!]
+                web.seen.send(path.copy())
+                if path == "/name/slow" {
+                    held.push(c)
+                    continue
+                }
+                let (status, body) = reply_to(path, web.port)
+                respond(web.net, c, status, body)
+            }
+            if not held.is_empty() and exists("{web.dir}/go") {
+                let (status, body) = reply_to("/name/slow", web.port)
+                for c in held { respond(web.net, c, status, body) }
+                held.clear()
+            }
+        }
+        web.net.free()
+    }
+}
+
+// What the plugin logged of the results since the last look.
+fn answers(rig: mut Rig) -> List<String> {
+    var out = List<String>()
+    if let driver = mut rig.server.driver.value {
+        for n in driver.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("fault in {f.plugin}") }
+            if let Notice.Log(_, _, text) = n {
+                if text.starts_with("answer ") { out.push(text[7..]) }
+            }
+        }
+    }
+    return out
+}
+
+fn sought(rig: mut Rig, command: str, want: str) {
+    let queued = answer(mut rig, "history:{command}")
+    assert(queued.contains("queued "), queued)
+    var got = List<String>()
+    for _ in 0..1000 {
+        rig.tick()
+        got = answers(mut rig)
+        if not got.is_empty() { break }
+        unsafe { sleep(5000000) }
+    }
+    assert(got == [String(want)], "{command}: got {got}, want {want}")
+}
+
+// Lookups the services answer, with the server's own request limits, and a reload during one.
+fn with_services(rig: mut Rig, dir: String) {
+    let net = Net.new()!
+    let port = net.listen("127.0.0.1", 0)!
+    var seen = Receiver<String>()
+    let web = Web { net: net, port: port, dir: dir.copy(), seen: seen.sender() }
+    let thread = unsafe { Thread.spawn(web) }
+    let services = Services.new(Environment.from_properties(none, some("http://127.0.0.1:{port}/discovery")))
+    let known: List<Named> = [
+        Named { id: Uuid.new(16384, 258), name: "Moved" },
+        Named { id: GameProfile.offline(String("Cloudy")).id, name: "Cloudy" },
+    ]
+    rig.server.account_services_for_test(services, known)
+    sought(mut rig, "seek Fresh", "0 false Fresh 257")
+    sought(mut rig, "seek fresh", "0 true Fresh 257")
+    sought(mut rig, "seek_id 257", "0 true Fresh 257")
+    sought(mut rig, "seek Nobody", "-9 false none")
+    sought(mut rig, "seek Nobody", "-9 true none")
+    sought(mut rig, "seek_id 262", "-9 false none")
+    // A saved UUID that has another name by now, and one made for a player who joined offline.
+    sought(mut rig, "seek Moved", "0 false Moved 259")
+    sought(mut rig, "seek Cloudy", "0 false Cloudy 260")
+
+    // A reload gets nothing of what was asked before it, and the slot is free once it's answered.
+    let slow = answer(mut rig, "history:seek Slow")
+    assert(slow.contains("queued "), slow)
+    rig.tick_n(3)
+    let reloaded = answer(mut rig, "plugin reload history")
+    assert(not reloaded.contains("rror"), reloaded)
+    write_text("{dir}/go", "")!
+    for _ in 0..1000 {
+        rig.tick()
+        if rig.server.may_sleep() { break }
+        unsafe { sleep(5000000) }
+    }
+    assert(answers(mut rig).is_empty(), "a result from before the reload came")
+
+    // A failure is told as one and isn't kept. After a refusal the services are left alone.
+    sought(mut rig, "seek Broken", "-17 false none")
+    sought(mut rig, "seek Broken", "-17 false none")
+    sought(mut rig, "seek Limited", "-17 false none")
+    sought(mut rig, "seek Later", "-17 false none")
+    sought(mut rig, "seek Fresh", "0 true Fresh 257")
+    write_text("{dir}/stop", "")!
+    thread.join()
+    var paths = List<String>()
+    while let path = seen.next() { paths.push(if let q = path.find("?") { path[..q] } else { path.copy() }) }
+    let id = "/id/00000000000040000000000000000"
+    let want: List<String> = [
+        String("/discovery"), String("/name/fresh"), "{id}101", String("/name/nobody"), "{id}106", "{id}102", String("/name/moved"), "{id}103",
+        String("/name/cloudy"), "{id}104", String("/name/slow"), String("/name/broken"), String("/name/broken"), String("/name/limited"),
+    ]
+    assert(paths == want, "the services were asked {paths}")
+}
 
 // Match the request numbers returned to the command against the later callbacks.
 // Neither guest needs to retain memory between invocations.
@@ -232,6 +413,8 @@ fn profile_numbers(rig: mut Rig) -> List<String> {
                     assert(not lines.contains(text), "duplicate {text}")
                     lines.push(text.copy())
                 }
+                // The lookups that may ask the services find them offline.
+                if text.starts_with("answer ") { assert(text == "answer -9 false none" or text == "answer -17 false none", text) }
             }
         }
     }
@@ -288,6 +471,15 @@ pub fn main() {
         write(join(dir, "inputs"), rig.server.take_log())!
         return
     }
+    if let dir = variable("CALCITE_HISTORY_SERVICES") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["history"], join(dir.copy(), "world-services"), exists("{dir}/plugins/history.wasm"))
+        var rig = start
+        rig.server.server_started()
+        with_services(mut rig, dir)
+        stopped(mut rig)
+        return
+    }
     if let dir = variable("CALCITE_HISTORY_REPLAY") {
         let workers = case_workers()
         set_workers(workers)
@@ -312,8 +504,9 @@ pub fn main() {
         for workers in [1usize, 4usize] {
             run_child_on("plugin_player_history", "CALCITE_HISTORY_REPLAY", dir.copy(), workers, true)
         }
+        run_child_on("plugin_player_history", "CALCITE_HISTORY_SERVICES", dir.copy(), 1, true)
         remove_dir_all(dir)!
-        println("{runtime} player history, offline profiles and 1 and 4 worker replay")
+        println("{runtime} player history, profiles and 1 and 4 worker replay")
     }
     println("ok")
 }
