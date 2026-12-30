@@ -572,7 +572,7 @@ pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
 
 Use `drop_slot` or `drop_equipment` for other slots. Slots 9 to 35 hold the rest of the inventory, 36 to 39 cover feet, legs, chest and head, and 40 is the off hand. `drop_stack` uses `player_drop_stack` to throw a supplied stack without taking anything from the inventory. Soulbound items and boxes containing them cannot be dropped.
 
-A successful call only queues the drop. A failed command, a failure reply or an unknown command discards it. Both `item_drop` and `entity_spawn` must allow the drop. A veto or a change to the source prevents removal. Editing the offered count changes only how many items appear in the world.
+A successful call only queues the drop. A failed command, a failure reply or an unknown command discards it. Both `item_drop` and `entity_spawn` must allow the drop. A veto or a change to the source prevents removal. So does a sender who has moved, changed world, game mode or selected slot, or opened or closed a menu since the call, also where the same command did it. The sender of a command whose drop is refused sees that it failed and none of its replies, but its other changes stand. Editing the offered count changes only how many items appear in the world.
 
 Subscribe to `player_drop_result` in the region with `events` and `world_write`. Use `DropResult.read(e)` to check `.reason`, `.slot`, `.removed`, `.emitted` and `.entity`. Choose a positive `request` number to match the result. A plugin reload or a lost player session can prevent delivery. The server can also skip the result when the event budget runs out. Retrying with the same number can drop items twice.
 

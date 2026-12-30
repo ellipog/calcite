@@ -474,7 +474,7 @@ Ergebnis: `bytes`. Ein binäres NBT-Compound mit vollständigen Komponenten-IDs 
 
 ## player_drop_slot
 
-Merkt einen Wurf aus dem Inventar des Befehlsabsenders vor. Bei einem leeren Slot gibt der Aufruf `not_found` zurück. Ein zweiter Wurf, eine Vergabe, eine Gegenstandstransaktion oder ein Schreibzugriff auf das Inventar des Absenders führt im selben Aufruf unabhängig von der Reihenfolge zu `conflict`. Auch bei einem erfolgreichen Befehl müssen `item_drop` und `entity_spawn` den Wurf zulassen. Siehe `player_drop_result`.
+Merkt einen Wurf aus dem Inventar des Befehlsabsenders vor. Bei einem leeren Slot gibt der Aufruf `not_found` zurück. Ein zweiter Wurf, eine Vergabe, eine Gegenstandstransaktion oder ein Schreibzugriff auf das Inventar des Absenders führt im selben Aufruf unabhängig von der Reihenfolge zu `conflict`. `denied` kommt bei jedem anderen als dem Befehlsabsender und bei einem gebundenen Gegenstand, `wrong_phase`, wenn der Befehl innerhalb eines anderen Wurfs oder einer Inventaränderung läuft, `stale_handle` bei einem Spieler, der gerade geht, und `budget_exceeded` bei einem für den Aufruf zu großen Stapel. Auch bei einem erfolgreichen Befehl müssen `item_drop` und `entity_spawn` den Wurf zulassen. Er wird mit `changed` abgelehnt, wenn der Absender seit dem Aufruf seine Position, die Welt, den Spielmodus oder den ausgewählten Slot gewechselt oder ein Menü geöffnet oder geschlossen hat, auch durch den Befehl selbst. Siehe `player_drop_result`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

@@ -474,7 +474,7 @@ Resultat: `bytes`. En binær NBT-sammensetning med fullstendige komponent-ID-er 
 
 ## player_drop_slot
 
-Legger ett kast fra kommandosenderens inventar i kø. En tom plass gir `not_found`. Et nytt kast, en tildeling, en gjenstandstransaksjon eller en skriving til senderens inventar i samme kall gir `conflict` uansett rekkefølge. Selv om kommandoen lykkes, må både `item_drop` og `entity_spawn` tillate kastet. Se `player_drop_result`.
+Legger ett kast fra kommandosenderens inventar i kø. En tom plass gir `not_found`. Et nytt kast, en tildeling, en gjenstandstransaksjon eller en skriving til senderens inventar i samme kall gir `conflict` uansett rekkefølge. Gir `denied` for alle andre enn kommandosenderen og for en bundet gjenstand, `wrong_phase` når kommandoen kjører inne i et annet kast eller en inventarendring, `stale_handle` for en spiller som er på vei ut, og `budget_exceeded` for en stabel som er for stor for kallet. Selv om kommandoen lykkes, må både `item_drop` og `entity_spawn` tillate kastet. Det avvises med `changed` hvis senderen har flyttet seg, byttet verden, spillmodus eller valgt plass, eller åpnet eller lukket en meny siden kallet, også når kommandoen selv gjorde det. Se `player_drop_result`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

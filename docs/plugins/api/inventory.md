@@ -474,7 +474,7 @@ Result: `bytes`. A binary NBT compound keyed by full component ID.
 
 ## player_drop_slot
 
-Stage one drop from the command sender's inventory. Returns `not_found` for an empty slot. A second drop, grant, item transaction or write to the sender's inventory in either order returns `conflict`. A successful command still needs both `item_drop` and `entity_spawn` to allow the drop. See `player_drop_result`.
+Stage one drop from the command sender's inventory. Returns `not_found` for an empty slot. A second drop, grant, item transaction or write to the sender's inventory in either order returns `conflict`. Returns `denied` for anyone but the command's sender and for a bound item, `wrong_phase` where the command runs inside another drop or inventory change, `stale_handle` for a player who is leaving, and `budget_exceeded` for a stack too large for the call. A successful command still needs both `item_drop` and `entity_spawn` to allow the drop. It's refused as `changed` if the sender moved, changed world, game mode or selected slot, or opened or closed a menu since the call, also by the command itself. See `player_drop_result`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |

@@ -474,7 +474,7 @@ int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, 
 
 ## player_drop_slot
 
-暂存一次从命令发送者的物品栏丢出物品的请求。槽位为空时返回 `not_found`。同一次调用中再次请求丢出物品，或同时发放物品、执行物品事务或写入发送者的物品栏，无论先后顺序，都返回 `conflict`。即使命令执行成功，也要等 `item_drop` 和 `entity_spawn` 都允许后才会丢出物品。参见 `player_drop_result`。
+暂存一次从命令发送者的物品栏丢出物品的请求。槽位为空时返回 `not_found`。同一次调用中再次请求丢出物品，或同时发放物品、执行物品事务或写入发送者的物品栏，无论先后顺序，都返回 `conflict`。对命令发送者以外的玩家以及绑定的物品返回 `denied`；命令在另一次丢出或物品栏更改过程中运行时返回 `wrong_phase`；玩家正在离开时返回 `stale_handle`；物品堆对本次调用过大时返回 `budget_exceeded`。即使命令执行成功，也要等 `item_drop` 和 `entity_spawn` 都允许后才会丢出物品。如果调用之后发送者移动了位置，更换了世界、游戏模式或选中的槽位，或者打开或关闭了菜单，即使是命令自身造成的，也会以 `changed` 拒绝。参见 `player_drop_result`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

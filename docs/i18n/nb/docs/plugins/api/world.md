@@ -903,7 +903,7 @@ Resultat: `bool`. Sant i serveromfanget eller når regionen rår over alle chunk
 
 ## world_drop_item
 
-Legger den oppgitte stabelen i kø som en gjenstandsentitet uten å endre inventaret. Før en ID reserveres, sjekker tjeneren bindingene i stabelen og innholdet og om stabelen kan lagres. Reglene for virkeområde, beskyttelse og avbrudd er de samme som for `entity_spawn`. Ingen hendelser for gjenstander kastet av spillere utløses.
+Legger den oppgitte stabelen i kø som en gjenstandsentitet uten å endre inventaret. Før en ID reserveres, sjekker serveren bindingene i stabelen og innholdet og om stabelen kan lagres. Reglene for virkeområde, beskyttelse og avbrudd er de samme som for `entity_spawn`. Ingen hendelser for gjenstander kastet av spillere utløses.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |

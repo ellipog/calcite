@@ -5787,8 +5787,12 @@ CALCITE_V1_IMPORT("live_bee_timers_edit") int32_t calcite_v1_live_bee_timers_edi
 CALCITE_V1_IMPORT("live_explode_at") int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, const uint8_t* damage_ptr, size_t damage_len);
 /* Stage one drop from the command sender's inventory. Returns `not_found` for an empty slot. A
  * second drop, grant, item transaction or write to the sender's inventory in either order returns
- * `conflict`. A successful command still needs both `item_drop` and `entity_spawn` to allow the
- * drop. See `player_drop_result`. (ID 582)
+ * `conflict`. Returns `denied` for anyone but the command's sender and for a bound item,
+ * `wrong_phase` where the command runs inside another drop or inventory change, `stale_handle` for
+ * a player who is leaving, and `budget_exceeded` for a stack too large for the call. A successful
+ * command still needs both `item_drop` and `entity_spawn` to allow the drop. It's refused as
+ * `changed` if the sender moved, changed world, game mode or selected slot, or opened or closed a
+ * menu since the call, also by the command itself. See `player_drop_result`. (ID 582)
  */
 CALCITE_V1_IMPORT("player_drop_slot") int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter);
 /* Stage a new stack for the command sender to drop without taking it from their inventory. Shares

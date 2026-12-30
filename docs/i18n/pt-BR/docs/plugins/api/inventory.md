@@ -474,7 +474,7 @@ Resultado: `bytes`. Um composto NBT binário com o ID completo de cada component
 
 ## player_drop_slot
 
-Prepara o arremesso de itens do inventário de quem executa o comando. Retorna `not_found` se o slot estiver vazio. Um segundo arremesso, uma entrega, uma transação de itens ou uma escrita no inventário do remetente na mesma chamada resulta em `conflict`, em qualquer ordem. Mesmo que o comando tenha êxito, tanto `item_drop` quanto `entity_spawn` precisam permitir o arremesso. Veja `player_drop_result`.
+Prepara o arremesso de itens do inventário de quem executa o comando. Retorna `not_found` se o slot estiver vazio. Um segundo arremesso, uma entrega, uma transação de itens ou uma escrita no inventário do remetente na mesma chamada resulta em `conflict`, em qualquer ordem. Retorna `denied` para qualquer um que não seja o remetente do comando e para um item vinculado, `wrong_phase` quando o comando roda dentro de outro arremesso ou mudança de inventário, `stale_handle` para um jogador que está saindo e `budget_exceeded` para uma pilha grande demais para a chamada. Mesmo que o comando tenha êxito, tanto `item_drop` quanto `entity_spawn` precisam permitir o arremesso. Ele é recusado com `changed` se, desde a chamada, o remetente se moveu, mudou de mundo, de modo de jogo ou de slot selecionado, ou abriu ou fechou um menu, mesmo que pelo próprio comando. Veja `player_drop_result`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

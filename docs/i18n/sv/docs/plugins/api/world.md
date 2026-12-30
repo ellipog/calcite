@@ -903,7 +903,7 @@ Resultat: `bool`. Sant i serveromfånget eller när regionen råder över alla c
 
 ## world_drop_item
 
-Köar den angivna stapeln som en föremålsentitet utan att ändra förrådet. Innan ett ID reserveras kontrolleras bindningarna i stapeln och dess innehåll samt om stapeln går att spara. Reglerna för räckvidd, skydd och avbrott är desamma som för `entity_spawn`. Inga händelser för spelare som kastar föremål utlöses.
+Köar den angivna stapeln som en föremålsentitet utan att ändra inventariet. Innan ett ID reserveras kontrolleras bindningarna i stapeln och dess innehåll samt om stapeln går att spara. Reglerna för räckvidd, skydd och avbrott är desamma som för `entity_spawn`. Inga händelser för spelare som kastar föremål utlöses.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

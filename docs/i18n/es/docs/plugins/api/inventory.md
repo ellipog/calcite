@@ -474,7 +474,7 @@ Resultado: `bytes`. Un compuesto NBT binario con los identificadores completos d
 
 ## player_drop_slot
 
-Prepara un lanzamiento desde el inventario de quien ejecuta el comando. Devuelve `not_found` si la ranura está vacía. Un segundo lanzamiento, una entrega, una transacción de objetos o una escritura en el inventario del remitente producen `conflict` en la misma llamada, sin importar el orden. Aunque el comando tenga éxito, tanto `item_drop` como `entity_spawn` deben permitir el lanzamiento. Consulta `player_drop_result`.
+Prepara un lanzamiento desde el inventario de quien ejecuta el comando. Devuelve `not_found` si la ranura está vacía. Un segundo lanzamiento, una entrega, una transacción de objetos o una escritura en el inventario del remitente producen `conflict` en la misma llamada, sin importar el orden. Devuelve `denied` para cualquiera que no sea quien ejecuta el comando y para un objeto vinculado, `wrong_phase` si el comando se ejecuta dentro de otro lanzamiento o cambio de inventario, `stale_handle` para un jugador que se está yendo y `budget_exceeded` para una pila demasiado grande para la llamada. Aunque el comando tenga éxito, tanto `item_drop` como `entity_spawn` deben permitir el lanzamiento. Se rechaza con `changed` si, desde la llamada, el remitente se movió, cambió de mundo, de modo de juego o de ranura seleccionada, o abrió o cerró un menú, aunque lo hiciera el propio comando. Consulta `player_drop_result`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |

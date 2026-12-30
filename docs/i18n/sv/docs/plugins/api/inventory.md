@@ -474,7 +474,7 @@ Resultat: `bytes`. En binär NBT-tagg av typen compound med fullständiga kompon
 
 ## player_drop_slot
 
-Köar ett kast från kommandosändarens inventarium. En tom plats ger `not_found`. Ett andra kast, en tilldelning, en föremålstransaktion eller en skrivning till avsändarens inventarium i samma anrop ger `conflict` oavsett ordning. Även om kommandot lyckas måste både `item_drop` och `entity_spawn` tillåta kastet. Se `player_drop_result`.
+Köar ett kast från kommandosändarens inventarium. En tom plats ger `not_found`. Ett andra kast, en tilldelning, en föremålstransaktion eller en skrivning till avsändarens inventarium i samma anrop ger `conflict` oavsett ordning. Ger `denied` för alla utom kommandosändaren och för ett bundet föremål, `wrong_phase` när kommandot körs inuti ett annat kast eller en inventarieändring, `stale_handle` för en spelare som är på väg ut och `budget_exceeded` för en stapel som är för stor för anropet. Även om kommandot lyckas måste både `item_drop` och `entity_spawn` tillåta kastet. Det nekas med `changed` om avsändaren har flyttat sig, bytt värld, spelläge eller vald plats, eller öppnat eller stängt en meny sedan anropet, även när kommandot självt gjorde det. Se `player_drop_result`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

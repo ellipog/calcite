@@ -474,7 +474,7 @@ Wynik: `bytes`. Binarny znacznik NBT typu compound z pełnymi identyfikatorami k
 
 ## player_drop_slot
 
-Zleca jeden wyrzut z ekwipunku gracza, który wykonuje polecenie. Dla pustego slotu zwraca `not_found`. Kolejny wyrzut, przyznanie przedmiotów, transakcja przedmiotami lub zapis do ekwipunku tego gracza w tym samym wywołaniu powoduje `conflict` niezależnie od kolejności. Nawet jeśli polecenie się powiedzie, na wyrzut muszą zezwolić zarówno `item_drop`, jak i `entity_spawn`. Zobacz `player_drop_result`.
+Zleca jeden wyrzut z ekwipunku gracza, który wykonuje polecenie. Dla pustego slotu zwraca `not_found`. Kolejny wyrzut, przyznanie przedmiotów, transakcja przedmiotami lub zapis do ekwipunku tego gracza w tym samym wywołaniu powoduje `conflict` niezależnie od kolejności. Zwraca `denied` dla każdego poza graczem wykonującym polecenie oraz dla przypisanego przedmiotu, `wrong_phase`, gdy polecenie działa wewnątrz innego wyrzutu lub zmiany ekwipunku, `stale_handle` dla gracza, który właśnie wychodzi, i `budget_exceeded` dla stosu zbyt dużego dla wywołania. Nawet jeśli polecenie się powiedzie, na wyrzut muszą zezwolić zarówno `item_drop`, jak i `entity_spawn`. Wyrzut zostaje odrzucony jako `changed`, jeśli od wywołania gracz zmienił położenie, świat, tryb gry lub wybrany slot albo otworzył lub zamknął menu, także za sprawą samego polecenia. Zobacz `player_drop_result`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
