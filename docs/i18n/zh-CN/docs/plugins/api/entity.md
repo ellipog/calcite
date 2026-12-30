@@ -492,13 +492,34 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 
 成功时返回 0。
 
+## entity_damage_with
+
+将带有伤害来源和插件数据的一次命中加入队列。伤害规则由服务器决定。即使届时 `direct` 或 `attacker` 已不存在，命中仍然有效，例如雪球在自身命中之后。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 受伤的实体。 |
+| `amount` | `f32` | 护甲减免前的伤害，必须有限且非负。 |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | 只允许表示坐标的标志 512。指定攻击者时还需指定直接来源实体。两者都不能是玩家或有主人的动物。 |
+| `context` | `bytes` | 最多 4096 字节的网络 NBT 复合标签。解码配额为 16384 字节。空字节视为空的复合标签。 |
+
+成功时返回 0。
+
 ## entity_weapon
 
 读取当前攻击使用的物品堆栈。其他实体类型返回 `bad_argument`。视图受限时可能返回 `unsupported` 或 `wrong_phase`。响应超过 1 MiB 时返回 `budget_exceeded`。若该实体由其他线程处理，则返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 495 | 1.108 | region, server, live | 无 | `core` | 不绑定协议版本 |
+| 529 | 1.148 | region, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);

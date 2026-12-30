@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Pause screen dialogs
+
+`pause_dialog_set(dialog)` puts a button on players' Esc screen that opens a dialog of your plugin's, and `dialog_show(player, dialog)` shows a player one at once. Both take the dialog as a data pack has it, in NBT, and need `virtual`. The client does what the buttons say by itself, such as running a command as the player, so no `@on_dialog` handler is called.
+
+- `pause_dialog_set` is for players who join from then on. Call it in `"server_started"`, before anyone can join, and in `@on_reload`, as a live reload takes the dialog away. An empty one takes it away too.
+- The button's text is the dialog's `external_title`. Its `title` goes over the dialog.
+- Both return `bad_argument` for a dialog vanilla can't read. `pause_dialog_set` returns `wrong_phase` while the server starts.
+
+The [Servers sample](../../plugins/samples/README.md#servers) uses both.
+
 ## Camera and border
 
 The camera takes `world`, `pos` (three doubles) and optional `rotation` (yaw and pitch, two floats). It works in the viewer's world, in range and in a chunk already sent to the viewer. The border takes optional `center` (two doubles), `size` (double), `warning_blocks` and `warning_time` (nonnegative integers, time in seconds). Omitted fields use vanilla defaults. The highest handle wins; hiding it restores the next view or the game's own. The real border does not change.

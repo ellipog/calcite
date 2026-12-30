@@ -492,13 +492,34 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 
 Retorna 0 se a operação for bem-sucedida.
 
+## entity_damage_with
+
+Enfileira um golpe com uma origem e dados do plugin. O servidor determina as regras do dano. O golpe vale mesmo que `direct` ou `attacker` já não exista, como uma bola de neve depois do próprio impacto.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A entidade que recebe o dano. |
+| `amount` | `f32` | Dano finito e não negativo antes da armadura. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Só aceita o sinalizador 512 para a posição. O atacante requer uma entidade direta. Nenhum dos dois pode ser um jogador ou animal com dono. |
+| `context` | `bytes` | Um composto NBT de rede de até 4096 bytes. O decodificador tem uma cota de 16384 bytes. Bytes vazios contam como um composto vazio. |
+
+Retorna 0 se a operação for bem-sucedida.
+
 ## entity_weapon
 
 Lê a pilha de itens do ataque atual. Outros tipos de entidade retornam `bad_argument`. Uma visão restrita pode retornar `unsupported` ou `wrong_phase`. Respostas acima de 1 MiB retornam `budget_exceeded`. A chamada retorna `conflict` se outra thread estiver responsável pela entidade.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
-| 495 | 1.108 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
+| 529 | 1.148 | region, server, live | nenhuma | `core` | independente da versão do protocolo |
 
 ```c
 int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);

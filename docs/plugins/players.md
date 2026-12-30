@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Each result of `next()` has a world, X and Z. Its `key()` packs X in the low 32 bits and Z in the high 32. Use `rewind()` to start over. Returns `stale_handle` for a player who has left or who died and isn't in a world, `out_of_region` for one in another region, `wrong_phase` while their client is being reconfigured or they are changing worlds, `not_found` while their view is withheld during recording or replay, and `unsupported` in a call that can't reach their connection.
 
+## Recipe book
+
+Use `RecipeBook.read(ctx, player)` in a region, server or live call that can read the player's entity. It reads the whole compound once, subject to the 1 MiB limit of `entity_nbt_read`. If you already have it, use `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+A missing `recipeBook` gives `none`. An empty book has two empty sets. `known` holds the recipes the player has learned and `highlighted` those still marked for display. Each keeps the saved order of namespaced IDs. A reload can leave IDs for removed recipes in either set. Knowing a recipe doesn't mean the player can craft it.
+
+The `open` and `filtering` flags on `crafting`, `furnace`, `blast_furnace` and `smoker` tell you whether each tab is open and whether the player selected the filter for craftable recipes.
+
 ## Changing a player
 
 | Call | Does | Fails with |
@@ -123,6 +141,7 @@ Each result of `next()` has a world, X and Z. Its `key()` packs X in the low 32 
 | `player_set_abilities(player, abilities)` | Changes the abilities and sends them to the client. Needs `player_admin`. | `bad_argument` for flags above 15, flying without may fly, or a speed outside 0 to 1. |
 | `player_kick(player, reason)` | Disconnects the player with a reason, as `/kick` does. The disconnect is queued: once the handler or callback that made the call returns, `"player_kick"` fires as it does for `/kick`, and a cancel keeps the player here. The caller sees the outcome in its own `"player_kick"` handler. Needs `player_admin`. | `bad_argument` or `bad_layout` for a reason that isn't an NBT text component. `denied` in a `"player_kick"` or `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
 | `player_transfer(player, server, port)` | Sends the player to another server, as `/transfer` does. The send is queued: once the handler or callback that made the call returns, `"player_transfer"` fires as it does for `/transfer`, and a cancel drops the send. The caller sees the outcome in its own `"player_transfer"` handler. Needs `player_admin`. | `bad_argument` for an empty `server` or one over 32767 bytes, or a port outside 1 to 65535. `denied` in a `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
+| `player_change_server(player, server)` | Sends the player to another server of the [network](../guide/network.md), by its ID in `network.toml`, on the connection they have. The send is queued: once the handler or callback that made the call returns, `"player_change_server"` fires, and a cancel drops the send. The player plays on here until the other server has a place for them. If it has none, they stay and are told why in chat. Needs `player_admin`. | `not_found` for a server that isn't in the network. `bad_argument` for this one. `denied` in a `"player_change_server"` or `"player_transfer"` handler. `stale_handle` for a player who is leaving. |
 | `player_connection(player)` | The player's connection, for [custom payloads and raw packets](raw-packets.md). In `player_login` and `configuration_start` handlers, also the player the event is about, who isn't online yet. | `stale_handle` for a player who isn't online or is leaving. |
 | `connection_player(connection)` | The reverse, on the network thread: the player on the connection the current call is about, such as who sent a custom payload. | `wrong_phase` outside a net call, or before the connection is in play. |
 
@@ -232,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## Temporary allies
+
+From API 1.112, a plugin with `world_write` can give a player in its region a truce with a scoreboard team. For example, `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` lets a guest pass the guards. Mobs and armor stands on that team count as allies when the game checks for them, including target selection and sweep attacks. Most mobs already after the player give up. They don't hit back if the player hurts them, and the player's pets don't share the truce. The player's team, PvP and direct damage rules stay the same. A missing team matches nothing until a team with that name exists.
+
+Use a key in your plugin's namespace, up to 128 bytes. Reusing it replaces the rule. A player can have four rules at once, counting every plugin's. A fifth returns `budget_exceeded`. Later versions may allow more. `player_ally_rules(player)` returns your rules as a network NBT compound, such as `{"camp:visit": {team: "keepers"}}`, including pending edits in this call. Later versions may add fields. `player_remove_ally_rule(player, key)` removes one. A failed call discards its edits. Rules expire when the player disconnects, the plugin stops or reloads, or the server restarts.
 
 ## Titles, food and books
 

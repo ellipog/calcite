@@ -759,13 +759,31 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 是则返回 1，否则返回 0。
 
+## world_game_features
+
+列出已加载世界中启用的游戏特性。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： `bytes`. NBT 列表，每个特性 ID 是一个字符串。顺序可能变化。
+
 ## world_void_damage
 
 读取规则，包括本次调用已排队的更改。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 493 | 1.108 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+| 527 | 1.148 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -783,7 +801,7 @@ int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 494 | 1.108 | global, server, live | `world_write` | `core` | 不绑定协议版本 |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);

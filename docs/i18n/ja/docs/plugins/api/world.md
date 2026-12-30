@@ -759,13 +759,31 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 該当する場合は 1、そうでなければ 0 を返します。
 
+## world_game_features
+
+読み込んだワールドで有効なゲームの機能を列挙します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ロード済みワールド。 |
+
+結果: `bytes`. 機能 ID の文字列を格納した NBT リスト。順序は変わることがあります。
+
 ## world_void_damage
 
 この呼び出しで予約した変更を含めて設定を読み取ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 493 | 1.108 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 527 | 1.148 | region, global, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -783,7 +801,7 @@ int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 494 | 1.108 | global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);

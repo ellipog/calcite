@@ -759,13 +759,31 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Returnerer 1 for ja og 0 for nei.
 
+## world_game_features
+
+Lister spillfunksjonene som er slått på i en innlastet verden.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: `bytes`. En NBT-liste med funksjonenes ID-er som tekststrenger. Rekkefølgen kan endre seg.
+
 ## world_void_damage
 
 Leser regelen med endringene som er lagt i kø i dette kallet.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 493 | 1.108 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+| 527 | 1.148 | region, global, server, live | ingen | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -783,7 +801,7 @@ Legger regelen i kø til tickgrensen. Den gjelder til verdenen lastes ut. Negati
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 494 | 1.108 | global, server, live | `world_write` | `core` | versjonsuavhengig |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);

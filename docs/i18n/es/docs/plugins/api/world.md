@@ -759,13 +759,31 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Devuelve 1 si se cumple la condición y 0 si no.
 
+## world_game_features
+
+Enumera las funciones del juego activadas en un mundo cargado.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo cargado. |
+
+Resultado: `bytes`. Una lista NBT de los ID de las funciones como cadenas. El orden puede cambiar.
+
 ## world_void_damage
 
 Lee la regla con los cambios encolados durante esta llamada.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 493 | 1.108 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 527 | 1.148 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -783,7 +801,7 @@ Encola la regla para la barrera del tick. Dura hasta que se descarga el mundo. E
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 494 | 1.108 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);

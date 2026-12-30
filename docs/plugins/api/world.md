@@ -759,13 +759,31 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Returns 1 for yes and 0 for no.
 
+## world_game_features
+
+Lists the game features enabled in a loaded world.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The loaded world. |
+
+Result: `bytes`. An NBT list of feature IDs as strings. The order can change.
+
 ## world_void_damage
 
 Reads the rule with any changes queued by this call.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 493 | 1.108 | region, global, server, live | none | `core` | version-resilient |
+| 527 | 1.148 | region, global, server, live | none | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -783,7 +801,7 @@ Queues the rule at the tick barrier until this world unloads. Rejects negative d
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 494 | 1.108 | global, server, live | `world_write` | `core` | version-resilient |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);

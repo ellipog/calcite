@@ -759,13 +759,31 @@ int32_t calcite_v1_chunk_entities_loaded(uint64_t ctx, uint64_t world, int32_t c
 
 Gibt 1 für ja und 0 für nein zurück.
 
+## world_game_features
+
+Listet die in einer geladenen Welt aktivierten Spielfunktionen auf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.135 | region, global, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_game_features(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die geladene Welt. |
+
+Ergebnis: `bytes`. Eine NBT-Liste mit den IDs der Funktionen als Zeichenketten. Die Reihenfolge kann sich ändern.
+
 ## world_void_damage
 
 Liest die Regel einschließlich der in diesem Aufruf vorgemerkten Änderungen.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 493 | 1.108 | region, global, server, live | keine | `core` | versionsunabhängig |
+| 527 | 1.148 | region, global, server, live | keine | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_void_damage(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
@@ -783,7 +801,7 @@ Merkt die Regel für die Tick-Grenze vor. Sie gilt bis zum Entladen der Welt. Ne
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 494 | 1.108 | global, server, live | `world_write` | `core` | versionsunabhängig |
+| 528 | 1.148 | global, server, live | `world_write` | `core` | versionsunabhängig |
 
 ```c
 int32_t calcite_v1_world_set_void_damage(uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);

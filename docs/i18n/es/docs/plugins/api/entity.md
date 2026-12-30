@@ -492,13 +492,34 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 
 Devuelve 0 si la operación se completa correctamente.
 
+## entity_damage_with
+
+Pone en cola un golpe con su origen y los datos de un plugin. El servidor decide las reglas de daño. El golpe se aplica aunque `direct` o `attacker` ya no exista, como una bola de nieve tras su propio impacto.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | La entidad que recibe el daño. |
+| `amount` | `f32` | Daño finito y no negativo antes de la armadura. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Solo se acepta el indicador 512 para una posición. Un atacante requiere una entidad directa. Ninguno puede ser un jugador ni un animal con dueño. |
+| `context` | `bytes` | Un compuesto NBT de red de hasta 4096 bytes. El decodificador dispone de 16384 bytes de cuota. Los bytes vacíos cuentan como un compuesto vacío. |
+
+Devuelve 0 si la operación se completa correctamente.
+
 ## entity_weapon
 
 Lee la pila de objetos del ataque actual. Otros tipos de entidad devuelven `bad_argument`. Una vista restringida puede devolver `unsupported` o `wrong_phase`. Si la respuesta supera 1 MiB, devuelve `budget_exceeded`. Si otro hilo se encarga de la entidad, la llamada devuelve `conflict`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 495 | 1.108 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 529 | 1.148 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);

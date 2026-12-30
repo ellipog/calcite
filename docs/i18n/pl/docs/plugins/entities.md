@@ -89,6 +89,31 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` przyjmuje wartości od -32768 do 32767. Po 6000 tickach przedmiot znika. `FROZEN_AGE` zatrzymuje starzenie. `pickup_delay` przyjmuje od 0 do 32767 ticków. Niektóre moby też sprawdzają ten czas oczekiwania. `NEVER_PICKUP` zatrzymuje odliczanie. Obie wartości specjalne uniemożliwiają łączenie stosów. Ustaw odpowiednie pole na 0, aby od nowa liczyć czas życia lub zakończyć oczekiwanie. Instancja live może natychmiast zmienić te czasy za pomocą `live_set_age` i `live_set_pickup_delay`.
 
+## Chmury efektów obszarowych {#area-effect-clouds}
+
+Użyj `CloudState.read` dla istniejącej encji `minecraft:area_effect_cloud` w regionie lub z uprawnieniem `whole_world`. Wywołanie odczytuje pełne dane NBT encji. UUID właściciela jest tu tylko do odczytu. Czas trwania zapisanych efektów jest podany przed skalowaniem. `custom_color` zawiera tylko jawnie ustawiony kolor.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEffect}
+import calcite.potions.{CloudEdit, CloudState}
+
+pub fn slow_cloud(ctx: RegionCtx, cloud: Entity) ! AbiError {
+    let state = try CloudState.read(ctx, cloud)
+    var mix = state.contents.copy()
+    let dose = ItemEffect { id: "slowness", ticks: 80 }
+    if not (try mix.put_custom(dose)) { return }
+    let edit = CloudEdit { radius: some(2.0f32), custom_effects: some(mix.custom_effects.copy()) }
+    try edit.apply(ctx, cloud)
+}
+```
+
+`duration` liczy ticki po zakończeniu oczekiwania. `-1` wyłącza limit czasu. Zmiana zachowuje wiek chmury. Promień musi być liczbą skończoną od 0 do 32. Czas oczekiwania i odstęp między kolejnymi zastosowaniami nie mogą być ujemne. Używaj tylko wbudowanych mikstur i efektów. Kurcząca się chmura o promieniu poniżej `0.5` zniknie w następnym aktywnym ticku.
+
+`put_custom` domyślnie pomija istniejący typ. `replace: true` zastępuje pierwsze dopasowanie. `remove_custom` usuwa wszystkie dopasowania. `CloudEdit.apply` dodaje do kolejki jedno scalanie z uprawnieniem `world_write`. Pominięte pola pozostają bez zmian. `custom_effects` zastępuje całą listę, więc połącz zmiany przed zastosowaniem. Pusta lista usuwa wszystkie własne efekty. Sprawdź wynik w kolejnym wywołaniu zwrotnym.
+
+W `CloudEdit` wartość `none` pozostawia `base` lub `custom_color` bez zmian. Nie można w ten sposób usunąć żadnej z tych wartości. Gdy dwie wtyczki zmienią niezależnie tę samą wyjściową listę efektów, oba wywołania mogą się powieść, a druga lista zastąpi pierwszą.
+
 ## Plotki osadników {#villager-gossip}
 
 Odczytaj dane osadnika lub osadnika zombie w regionie albo z `whole_world`. W instancji na żywo użyj `VillagerGossip.live(ctx, entity)`. Oba wywołania odczytują cały złożony znacznik NBT bytu jeden raz. Zachowaj wynik, aby sprawdzić kilka UUID.
@@ -126,6 +151,7 @@ Każda funkcja, która przyjmuje uchwyt bytu, może też zwrócić `stale_handle
 | `entity_swing(entity, hand, kind, duration, to_self)` | Zleca wymach bez zerowania siły ataku. Główna ręka ma numer 0, druga 1. Rodzaj 0 bez animacji, 1 dla uderzenia, 2 dla pchnięcia. Czas w tickach. `to_self` pokazuje ruch również graczowi. W pierwszej połowie wcześniejszego wymachu, albo gdy przedmiot w ręce gracza na to nie pozwala, wywołanie kończy się powodzeniem bez wymachu. Wymachu nie można zakończyć wcześniej, więc długi przez połowę swojego czasu zasłania pozostałe wymachy bytu. | `bad_argument`, gdy byt nie jest żywą istotą, ręka lub rodzaj są nieznane albo czas jest ujemny. `out_of_region`. |
 | `projectile_hit_entity(projectile, target, use_point, at)` | Żąda trafienia pociskiem w inny byt. Przed `projectile_hit` serwer ponownie sprawdza oba byty, ich chunki, region i ochronę. Po anulowaniu pocisk mija cel. Nic się nie dzieje, gdy pocisk nie mógłby trafić celu w locie: przedmiotu lub znacznika, gracza, którego właściciel nie może zranić, albo gdy strzała tkwi w bloku lub trójząb zadał już obrażenia. Wskazany punkt ustala miejsce zdarzenia gry przy lądowaniu, bez przesuwania pocisku i bez dodatkowego taktu jego lotu. | `bad_argument`, gdy źródło nie jest pociskiem, trafia samo w siebie lub punkt jest nieprawidłowy. `out_of_region` dla różnych światów lub punktu poza regionem. |
 | `entity_damage(entity, amount, source, attacker)` | Zadaje obrażenia zgodnie z zasadami serwera, tak jak `/damage`. Parametr `source` określa typ obrażeń, a `attacker` wskazuje moba w tym regionie. Jeśli nie ma napastnika, przekaż uchwyt zerowy. Funkcja nie przypisuje obrażeń żadnemu graczowi. Jeśli jednak gracz zranił moba w ciągu ostatnich 100 ticków, zabicie moba nadal zalicza się temu graczowi. | `bad_argument`, jeśli wartość obrażeń jest ujemna lub nie jest liczbą skończoną, `source` nie wskazuje typu obrażeń albo napastnikiem jest gracz lub oswojone zwierzę mające właściciela. `out_of_region`. |
+| `entity_damage_with(entity, amount, source, context)` | Dodaje do kolejki trafienie z `DamageSource`. Ustaw `damage_type` na uchwyt typu obrażeń, `direct` na bezpośrednie źródło, a `attacker` na atakującego. Flaga 512 oznacza położenie. Pozostałe flagi i `reserved` muszą być zerowe. Przekaż złożony znacznik NBT w formacie sieciowym do 4096 bajtów. Trafienie zadziała, nawet jeśli `direct` lub `attacker` już nie istnieje, jak śnieżka po własnym trafieniu. API 1.128. | `bad_argument` dla błędnego źródła, wartości lub długości. `bad_layout` dla błędnego NBT. `out_of_region`. Niedostępne w turze samego moba. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Dodaje do kolejki widoczne trafienie bez obrażeń ani odrzutu. Wskaż jednego odbiorcę na wywołanie albo użyj `none` dla wszystkich graczy śledzących byt. Gracz nie śledzi samego siebie, więc włącz `to_self`, aby pokazać trafienie także trafionemu graczowi. `yaw` to kierunek, z którego pada cios, w stopniach od przodu zgodnie z ruchem wskazówek zegara. Przechyla kamerę trafionego gracza, a pozostali widzą tę samą animację przy każdym kącie. | `bad_argument`, gdy byt nie jest żywą istotą lub kąt nie jest skończony. `stale_handle` dla odbiorcy, który wyszedł lub nie żyje. `out_of_region`, gdy byt lub odbiorca jest poza regionem. |
 | `entity_heal(entity, amount)` | Przywraca podaną liczbę punktów zdrowia, nie przekraczając maksimum. | `bad_argument`, jeśli podana wartość jest ujemna lub nie jest liczbą skończoną. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Nakłada na byt efekt statusu. Parametr `duration` określa czas trwania w tickach, a -1 oznacza efekt bezterminowy. W polu `flags` wartość 1 oznacza efekt otoczenia, 2 włącza cząsteczki, a 4 włącza ikonę. | `bad_argument`, jeśli czas trwania wynosi 0 lub mniej niż -1, poziom wzmocnienia wykracza poza zakres od 0 do 255 lub ustawiono inną flagę. `out_of_region`. |
@@ -171,6 +197,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Wtyczka wymaga uprawnień `events` i `world_write`. Jeśli dzwon stoi blisko granicy regionu, sprawdzany obszar może poza nią wykraczać. Funkcja `entities_in_box` zwraca wtedy błąd `out_of_region`.
+
+## Szablony bytów {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` odczytuje do 64 KiB danych SNBT o maksymalnie 64 poziomach zagnieżdżenia. Jeśli masz już tag złożony, użyj `EntityTemplate.from_nbt(ctx, tag)`. Obie metody wyszukują typ bytu na podstawie tekstu w polu `id`. `id()` zwraca pełną nazwę, a `nbt()` nową kopię. Szablon można zachować między wywołaniami.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Podaj pozycję przy tworzeniu bytu. Szablony odrzucają `Pos`, `leash` i `RaidId` na najwyższym poziomie. Klucze `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` i `RootVehicle` są zarezerwowane na każdym poziomie, również w danych własnych. Inne odwołania, takie jak właściciel, drużyna czy wspomnienia mózgu, są kopiowane bez zmian.
+
+`spawn` ponownie wyszukuje nazwę i uruchamia `entity_spawn` w regionie albo na serwerze z `whole_world`. Wymaga uprawnienia `world_write`. Sam identyfikator zachowuje zwykłe wartości domyślne. Odczyt nie sprawdza, czy dany typ można przywołać. Każde przyjęte żądanie rezerwuje nowy uchwyt. Świat może jeszcze odrzucić utworzenie bytu po wywołaniu.
 
 ## Byty wyświetlające i interaktywne {#displays-and-interactions}
 
@@ -233,6 +277,66 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 Mob wykonuje polecenie raz, gdy następnym razem podejmuje decyzje. Jego własne cele lub Brain działają dalej i mogą potem zmienić ścieżkę albo cel ataku, więc wydaj polecenie ponownie, jeśli mob ma się go trzymać. Liczy się ostatnie polecenie każdego rodzaju. Jeśli [dostawca `"mob_ai"`](providers.md#mob-ai) zastępuje lub opakowuje dany typ, polecenia z jego `act` mają pierwszeństwo przed poleceniem tego samego rodzaju wydanym tutaj.
 
 Polecenie przepada, jeśli mob w swojej następnej turze nie podejmuje decyzji, np. z `NoAI`, lub jeśli jego chunk nie aktualizuje bytów. Czeka, dopóki działa `/tick freeze`. Byt, który nie jest mobem, zwraca `unsupported`, podobnie jak smok Endu i manekin. Mob w innym regionie zwraca `out_of_region`. To, jakie cele mob przyjmuje i co może trafić `mob_attack`, opisuje sekcja [Sztuczna inteligencja mobów](providers.md#mob-ai).
+
+## Wyposażenie mobów {#mob-equipment}
+
+`WornEquipment.read` odczytuje wyposażenie żywej istoty innej niż gracz, także stojaka na zbroję lub manekina. W instancji live użyj `live`. Przedmioty są niezależnymi kopiami. `ItemEquipment.read` uwzględnia zmiany stosu. Dla nowego przedmiotu użyj `ItemEquipment.defaults(ctx, id)`. Przy braku preferencji `preferred_slot()` wybiera główną rękę. Przykład zlicza pasujące modyfikatory, także ukryte. Liczba ta nie określa wartości pancerza. Lista pokazuje też modyfikatory, które nie zadziałają: późniejszy z tym samym atrybutem i ID zastępuje wcześniejszy, a zepsuty przedmiot nie stosuje żadnego.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
+Użyj `ModifierEdits`, aby zmienić kilka modyfikatorów w niezależnej kopii przedmiotu typu `ItemEdit`. Przykład usuwa poprzednią premię do pancerza, jeśli istnieje, i dodaje jeden punkt pancerza w slocie na buty. Operacja kończy się błędem, jeśli dla `armor` istnieje już `trail:boots`. Aby zmienić ekwipunek, zapisz przedmiot z powrotem w osobnym kroku.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+Każdy wpis identyfikuje para złożona z atrybutu i ID modyfikatora. Nazwy bez przestrzeni nazw oraz nazwy zaczynające się od `:` używają `minecraft`. Różne atrybuty mogą mieć ten sam identyfikator. `insert` dopisuje nowe wpisy na końcu w podanej kolejności. `update` wymaga istniejącej pary i zmienia wartość, działanie oraz slot, zachowując sposób wyświetlania i pozycję na liście. `ItemEdit.modifier` nadal pozwala dodać lub zaktualizować jeden wpis.
+
+`remove` przyjmuje pary. `remove_slots` usuwa w całości każdy wpis, który dotyczy przynajmniej jednego z wybranych slotów. `any` obejmuje wszystkie sloty, `hand` obie ręce, a `armor` uwzględnia tułów i pomija siodło. Kolejność pozostałych wpisów zostaje zachowana. Zmiany pojedynczych wpisów są odrzucane, jeśli pary się powtarzają, aktualizacja dotyczy wpisu usuwanego przez wybór slotu lub w oczekującym wpisie albo jego ustawieniach wyświetlania jest nieznane pole. Użyj samego `replace`, aby podać uporządkowaną listę, usunąć duplikaty lub wyczyścić wszystkie modyfikatory za pomocą `some([])`. Dostępne są tryby wyświetlania `Default`, `Hidden` i `Override(Tag)` z własnym tekstem i opcjonalnym stylem.
+
+`apply` najpierw sprawdza cały przedmiot po zmianach. W razie błędu poprzednie zmiany pozostają nienaruszone. Zwraca true tylko wtedy, gdy zmienia się wynikowa lista. Pusta zmiana, usuwanie bez dopasowań lub równoważna lista zwracają false i zachowują odziedziczone wartości oraz oczekujące zmiany.
+
+`MobEquipment.read(ctx, mob)` tworzy migawkę zapisanego wyposażenia moba i podstawowych szans na jego upuszczenie. Użyj `RegionCtx` lub `ServerCtx` z uprawnieniem `whole_world`. Dane bytu muszą zmieścić się w 1 MiB. To losowanie nie dotyczy graczy, stojaków na zbroję ani manekinów. `occupied()` wylicza zajęte miejsca w kolejności używanej przez grę, najpierw obie ręce, potem zbroję od stóp do głowy, pancerz tułowia i siodło. `item(ctx, slot)` zwraca niezależną kopię przedmiotu lub `none`.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{MobEquipment, Slot}
+
+pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
+    var gear = try MobEquipment.read(ctx, mob)
+    let hand = try gear.item(ctx, Slot.MainHand) else return
+    if hand.item_id() != "minecraft:iron_sword" { return }
+    try gear.set_drop_chance(Slot.MainHand, 2.0f32)
+    try gear.apply(ctx)
+}
+```
+
+Przy podstawowej szansie `0` gra pomija zwykłe losowanie wyposażenia. Dla wartości do `1` włącznie zabicie musi zostać przypisane graczowi, a przedmiot może ulec uszkodzeniu. Powyżej `1` udział gracza nie jest wymagany, a przedmiot zachowuje dotychczasowe uszkodzenia. Zaklęcia, klątwa znikania i własne reguły łupów moba nadal mogą wpływać na wynik. Ta szansa decyduje też o tym, czy mob upuści dotychczasowy przedmiot, gdy podniesie lepszy. Przy `0` stary przedmiot ulega zniszczeniu.
+
+Używaj skończonych wartości nieujemnych. `set_drop_chance(slot)` przywraca wartość domyślną `0.085`. Dla każdego miejsca liczy się ostatnia zmiana. `apply(ctx)` dodaje do kolejki jedną operację scalania z uprawnieniem `world_write`, obejmującą tylko zmienione szanse. Odczytaj wynik w późniejszym wywołaniu zwrotnym. Instancja na żywo używa `MobEquipment.live(ctx, mob)` i `apply_live(ctx)` do natychmiastowego wprowadzenia zmian.
+
+Oba wywołania ponownie odczytują dane moba. Jeśli w którymkolwiek edytowanym miejscu zmienił się przedmiot, liczba sztuk lub komponenty, cała operacja kończy się błędem `STATUS_CONFLICT`. W regionie wyposażenie może się jeszcze zmienić między sprawdzeniem a wykonaniem operacji scalania z kolejki.
 
 ## Stojaki na zbroję {#armor-stands}
 

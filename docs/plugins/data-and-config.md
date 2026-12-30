@@ -186,7 +186,80 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` lists the names in a section, and `paths()` the path of every key at every depth. `set_defaults` and `add_default` supply fallback values. `is_set` ignores them and `has` includes them. `section` returns a separate snapshot. `set` and `remove` edit a snapshot in memory. `encode()` produces checked TOML without comments or fallback values. During load, `write_defaults` adds the section's values, fallback values included, to `config.toml` where the file lacks them.
 
+Keep a `SectionPath` across reloads and pass the latest settings to `read` or `defaults`. Start at `SectionPath.root()` or parse a TOML path. `child` adds one literal key, so `north.east` names a single group here. Use `parent` to go up one level or `relative_to` to get the path below an ancestor. `install` puts a table with a copy of the explicit values at the path and replaces any local value there, even one that is not a table. It keeps the destination's defaults and leaves the file untouched.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` reads an array of booleans and `get_numbers` an array of integers or floats. A single value of the wrong type fails the read. Use `fill_defaults` to fill gaps in the current defaults, including inside tables. It keeps existing arrays whole. To layer defaults, call `set_defaults` with the ones that should win, then `fill_defaults` with the next. `get_defaults()` returns a separate copy of the defaults, even where a setting hides one.
+
+For a mixed array, `array(path)` selects the file’s whole array, even if empty. A missing key or a value of another type selects a default array if present, otherwise `none`. `array_or(path, fallback)` uses the supplied list instead of configured defaults. Omitting the fallback gives `[]`. `is_array(path)` checks the file value first and consults defaults only for a missing key. Invalid paths and paths through scalars still fail.
+
+The following example keeps wave sizes from 1 to 64. With `waves.sizes = [4, "8", false, 0, 4]` it returns `[4, 8, 4]`.
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+The methods on `ConfigArray` skip incompatible entries, keep order and duplicates and never retry defaults. `strings()` takes strings, numbers and booleans. `bools()` accepts booleans and the exact strings `"true"` and `"false"`. `sections()` takes only tables.
+
+`i8s()`, `i16s()`, `i32s()` and `i64s()` range-check decimal text, including digits in Unicode’s Basic Multilingual Plane (BMP). Narrowing an integer keeps the low bits. For `i8s()`, 128 becomes −128 and `"128"` is skipped. Floats truncate toward zero and clamp to the integer range. NaN gives zero. For 8 and 16 bits, convert floats to `i32` first and keep the low bits. `f32s()` and `f64s()` accept numeric text, NaN and infinities. Check finiteness if required.
+
+`utf16_units()` takes strings of exactly one UTF-16 unit and the low 16 bits of numbers converted to `i32`. Results are `u16` values. Edit the detached `items` list and write it back to the snapshot with `settings.set(path, Toml.Array(values.items))`.
+
+Use `get_rgb` for a 24-bit integer color. For a table with `x`, `y` and `z`, `get_block_pos` requires signed 32-bit integers and `get_vector` accepts finite numbers. `get_location` also requires a `world` name. Angles `yaw` and `pitch` are in degrees and default to zero. Defaults can supply individual fields. A missing setting gives `none`. An incomplete or mistyped setting is an error.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Save the full dimension ID in `world`. Lookup matches the name exactly. For the Overworld use `minecraft:overworld`. The short name `overworld` will not resolve. Use `NamedLocation.capture(ctx, at)` to record it and `resolve(ctx)` to find the loaded world when you need the location. The lookup never loads a world. The same snapshot supports `set_rgb`, `set_block_pos`, `set_vector` and `set_location`. Each replaces the whole setting in memory.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+Once the item registries are available, `settings.get_item(ctx, "reward")` reads a complete stack from one SNBT string. `settings.set_item(ctx, "reward", item)` checks that the stack survives a round trip before changing the snapshot. Both use the host's item checks and limit SNBT text to 2 MiB. Neither changes an inventory.
+
+A missing item gives `none`. Errors are `String` values naming the path and the parsing or validation problem. The limit of 64 nested containers counts the whole stack, including its root and components.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Server ore settings
 

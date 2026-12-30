@@ -5,6 +5,7 @@
 /// particles, level events and cracks, which reach the players near.
 module test.plugin_live_world
 
+import nbt.snbt.{parse_compound}
 import nbt.tag.{Tag}
 import plugin.abi_v1.{REGISTRY_ENTITY_TYPE}
 import protocol.ids.{DATA_PACK_MAJOR}
@@ -27,10 +28,13 @@ import test.support.plugin_fixture.{live_fixture, run_child}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "AbiError, BlockBox, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_ANY, LIVE_CLIP_FLUID_NONE, LIVE_CLIP_FLUID_WATER, LIVE_CLIP_OUTLINE, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LIVE_REMOVE_DISCARD, LIVE_SLOT_ITEM, Location, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, Vec3"
+const IMPORTS: str = "AbiError, BlockBox, BlockPos, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_ANY, LIVE_CLIP_FLUID_NONE, LIVE_CLIP_FLUID_WATER, LIVE_CLIP_OUTLINE, LIVE_ENTITIES_PLAYERS, LIVE_LIGHT_BLOCK, LIVE_LIGHT_BOTH, LIVE_LIGHT_SKY, LIVE_REMOVE_DISCARD, LIVE_SLOT_ITEM, Location, REGISTRY_BLOCK, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, REGISTRY_PARTICLE_TYPE, REGISTRY_SOUND_EVENT, Vec3"
 
 const CODE: str = #"
+import calcite.rays.{Ray, RayTarget}
+import calcite.environment.{Permission, at as rules_at, dimension}
 import calcite.pack_entries.{bad_entry, json_field, pack_files, pack_keys, pack_value}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
 import std.json.{Json}
 import calcite.sounds.{BlockSoundSet, Instrument, JukeboxSong, SoundEvent, register_sound}
 import std.bytes.{u64_le}
@@ -39,9 +43,12 @@ import calcite.artwork.{BannerPattern, DecoratedPotPattern, PaintingVariant, Tri
 import calcite.sulfur.{Archetype, DamageAmount, Items}
 import calcite.damage_types.{DamageEffect, DamageScaling, DamageType, DeathMessageType}
 import calcite.maps.{Canvas, filled_map, map_id}
+import calcite.{REGISTRY_BIOME, REGISTRY_DIMENSION, REGISTRY_LOOT_TABLE, REGISTRY_STRUCTURE, STATUS_BAD_ARGUMENT, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
+import calcite.registry_sets.{RegistrySet, RegistrySnapshot}
 
 struct Probe {
     calls: i32 = 0
+    saved: RegistrySnapshot? = none
 }
 
 fn register(ctx: GlobalCtx) ! AbiError {
@@ -49,8 +56,22 @@ fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:1f,height:1f\}"))
     _ = try ctx.entity_filter(nbt("\{type_tag:'probe:things'\}"))
     _ = try ctx.registry_register(REGISTRY_ITEM, "wrench", nbt("\{max_stack:1\}"))
+    _ = try ctx.registry_register(REGISTRY_ITEM, "old_wrench", nbt("\{retired:1b\}"))
     _ = try register_sound(ctx, "clank")
     _ = try ctx.registry_register(REGISTRY_PARTICLE_TYPE, "steam", nbt("\{\}"))
+}
+
+fn pack_dialog_lists(ctx: LiveCtx) ! AbiError {
+    let actions = try DialogList.live(ctx, "quick_actions")
+    if actions.dialogs != Dialogs.Tag("minecraft:quick_actions") or actions.columns != 1 or actions.button_width != 310 { fail bad_entry() }
+    let guide = try DialogList.live(ctx, "probe:routes")
+    if (try guide.json()) != (try pack_value(ctx, "dialog", "probe:routes")) { fail bad_entry() }
+    let Dialogs.Entries(links) = guide.dialogs else fail bad_entry()
+    if links.len() != 3 or links[0] != DialogRef.Named("minecraft:server_links") or links[2] != links[0] { fail bad_entry() }
+    let DialogRef.Inline(value) = links[1] else fail bad_entry()
+    let child = try DialogList.read(value)
+    if child.dialogs != Dialogs.Tag("probe:places") or child.columns != 2 or child.button_width != 150 { fail bad_entry() }
+    if let ok(_) = DialogList.live(ctx, "server_links") { fail bad_entry() }
 }
 
 fn damage_types(ctx: LiveCtx, world: World) ! AbiError {
@@ -115,6 +136,59 @@ fn damage_types(ctx: LiveCtx, world: World) ! AbiError {
     try ctx.live_entity_remove(pig, LIVE_REMOVE_DISCARD)
 }
 
+fn registry_sets(ctx: LiveCtx) ! AbiError {
+    let tools = try RegistrySet.tag(REGISTRY_ITEM, "probe:all_tools")
+    let items = try tools.snapshot(ctx)
+    if tools.names() != none or tools.tag_name() != some(String("probe:all_tools")) { fail bad_entry() }
+    if items.registry() != REGISTRY_ITEM or items.len() != 3 { fail bad_entry() }
+    if items.names() != ["minecraft:dirt", "probe:wrench", "minecraft:stone"] { fail bad_entry() }
+    let wrench = try ctx.id_resolve(REGISTRY_ITEM, "probe:wrench")
+    let stone = try ctx.id_resolve(REGISTRY_ITEM, "stone")
+    let handles = try items.entries(ctx)
+    if handles[1].raw != wrench.raw or handles[2].raw != stone.raw { fail bad_entry() }
+    if not (try items.contains(ctx, wrench)) or not (try items.contains_name("stone")) { fail bad_entry() }
+    let block = try ctx.id_resolve(REGISTRY_BLOCK, "stone")
+    let err(mixed) = items.contains(ctx, block) else fail bad_entry()
+    if mixed.code != STATUS_BAD_ARGUMENT { fail bad_entry() }
+    var selected = RegistrySet.empty(REGISTRY_ITEM)
+    _ = try selected.add_entry(ctx, stone)
+    _ = try selected.add(ctx, "stick")
+    let current = try selected.snapshot(ctx)
+    if (try items.intersection(current)).names() != ["minecraft:stone"] { fail bad_entry() }
+    if (try current.difference(items)).names() != ["minecraft:stick"] { fail bad_entry() }
+    if (try current.union(items)).names() != ["minecraft:stone", "minecraft:stick", "minecraft:dirt", "probe:wrench"] { fail bad_entry() }
+
+    // Both IDs are in the tag, but only stone still has a public name.
+    let raw = ids(try ctx.live_tag("minecraft:item", "probe:old_tools"))
+    if raw.len() != 2 or raw[0] == raw[1] or raw[1] != u32.wrap(stone.raw) { fail bad_entry() }
+    let err(retired) = ctx.id_resolve(REGISTRY_ITEM, "probe:old_wrench") else fail bad_entry()
+    if retired.code != STATUS_NOT_FOUND { fail bad_entry() }
+    let old = try RegistrySet.tag(REGISTRY_ITEM, "probe:old_tools")
+    if (try old.snapshot(ctx)).names() != ["minecraft:stone"] { fail bad_entry() }
+
+    let empty = try RegistrySet.tag(REGISTRY_ITEM, "probe:empty")
+    let vacant = try empty.snapshot(ctx)
+    if not vacant.is_empty() or not (try vacant.entries(ctx)).is_empty() { fail bad_entry() }
+    let blocks = try RegistrySet.tag(REGISTRY_BLOCK, "probe:all_tools")
+    let err(missing) = blocks.snapshot(ctx) else fail bad_entry()
+    if missing.code != STATUS_NOT_FOUND { fail bad_entry() }
+    for kind in [REGISTRY_LOOT_TABLE, REGISTRY_DIMENSION] {
+        let unnumbered = try RegistrySet.tag(kind, "probe:empty")
+        let err(e) = unnumbered.snapshot(ctx) else fail bad_entry()
+        if e.code != STATUS_UNSUPPORTED { fail bad_entry() }
+    }
+    let unknown = try RegistrySet.tag(u32.MAX, "probe:empty")
+    let err(bad) = unknown.snapshot(ctx) else fail bad_entry()
+    if bad.code != STATUS_BAD_ARGUMENT { fail bad_entry() }
+
+    // The same tag ID, in a synchronized registry and a world registry.
+    let biomes = try RegistrySet.tag(REGISTRY_BIOME, "probe:places")
+    let structures = try RegistrySet.tag(REGISTRY_STRUCTURE, "probe:places")
+    if (try biomes.snapshot(ctx)).names() != ["minecraft:plains"] { fail bad_entry() }
+    if (try structures.snapshot(ctx)).names() != ["minecraft:stronghold"] { fail bad_entry() }
+    say(ctx, "tools {items.names()}")
+}
+
 fn ids(bytes: List<u8>) -> List<u32> {
     var out: List<u32> = []
     var at = 0usize
@@ -131,7 +205,33 @@ fn vec(x: f64, y: f64, z: f64) -> Vec3 {
 
 fn line(ctx: LiveCtx, world: World, y: f64, blocks: u32, fluids: u32) ! AbiError {
     let hit = try ctx.live_clip(world, vec(4.5, y, 0.5), vec(9.5, y, 0.5), blocks, fluids)
+    let hits = try ctx.live_clip_hits(world, vec(4.5, y, 0.5), vec(9.5, y, 0.5), blocks, fluids)
+    if hit.hit == 0 {
+        assert(hits.is_empty())
+    } else {
+        let first = hits[0]
+        assert(first.x == hit.x and first.y == hit.y and first.z == hit.z and first.side == hit.side)
+        assert(first.block_x == hit.block_x and first.block_y == hit.block_y and first.block_z == hit.block_z and first.inside == hit.inside)
+    }
     say(ctx, "{hit.hit} at {hit.x} block {hit.block_x} {hit.block_y} {hit.block_z} side {hit.side} inside {hit.inside}")
+}
+
+fn waterlogged(ctx: LiveCtx, world: World) ! AbiError {
+    // The water reaches the cell edge. Rejecting it still finds the inset chest.
+    let ray = Ray { start: vec(5.5, -59.75, 3.5), end: vec(6.75, -59.75, 3.5), fluids: LIVE_CLIP_FLUID_WATER }
+    let hits = try ctx.live_clip_hits(world, ray.start, ray.end, ray.blocks, ray.fluids)
+    assert(hits.len() == 2 and hits[0].block_x == 6 and hits[1].block_x == 6)
+    assert(hits[0].fluid == 1 and hits[0].x == 6.0 and hits[1].fluid == 0 and hits[1].x > 6.0)
+    let single = try ctx.live_clip(world, ray.start, ray.end, ray.blocks, ray.fluids)
+    assert(single.hit == 1 and single.x == hits[0].x and single.side == hits[0].side)
+    assert((try ray.first_block(ctx, world, |b| b.fluid == 0)) == some(hits[1]))
+    let wet = try ray.first(ctx, world, LIVE_ENTITIES_PLAYERS, |_| true, |_| false) else panic("water")
+    assert(wet == RayTarget.Fluid(hits[0]) and wet.face() == some(hits[0].side) and wet.point().x == 6.0)
+    let dry = try ray.first(ctx, world, LIVE_ENTITIES_PLAYERS, |b| b.fluid == 0, |_| false) else panic("chest")
+    assert(dry == RayTarget.Block(hits[1]))
+    // The lower slab fills the cell at this height. On a tie, the block comes first.
+    let pair = try ctx.live_clip_hits(world, vec(5.5, -59.75, 5.5), vec(6.75, -59.75, 5.5), ray.blocks, ray.fluids)
+    assert(pair.len() == 2 and pair[0].x == pair[1].x and pair[0].fluid == 0 and pair[1].fluid == 1)
 }
 
 fn sound_sets(ctx: LiveCtx) ! AbiError {
@@ -198,12 +298,49 @@ impl Probe {
             try line(ctx, world, -59.25, LIVE_CLIP_OUTLINE, LIVE_CLIP_FLUID_NONE)
             try line(ctx, world, -59.25, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_WATER)
             try line(ctx, world, -58.5, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_ANY)
+            var sight = try Ray.directed(vec(4.5, -59.75, 0.5), vec(10.0, 0.0, 0.0), 5.0)
+            sight.fluids = LIVE_CLIP_FLUID_WATER
+            let hits = try ctx.live_clip_hits(world, sight.start, sight.end, sight.blocks, sight.fluids)
+            assert(hits.len() == 2 and hits[0].block_x == 6 and hits[1].block_x == 7)
+            assert((try sight.first_block(ctx, world, |b| b.block_x != 6)) == some(hits[1]))
+            assert((try sight.first_block(ctx, world, |_| false)) == none)
+            assert(hits[0].fluid == 0 and hits[1].fluid == 1)
+            try waterlogged(ctx, world)
+            let back = try ctx.live_clip_hits(world, sight.end, sight.start, sight.blocks, sight.fluids)
+            assert(back.len() == 2 and back[0].block_x == 7 and back[1].block_x == 6)
+            assert(back[1].side != hits[0].side)
+            let dry = try ctx.live_clip_hits(world, sight.start, sight.end, sight.blocks, LIVE_CLIP_FLUID_NONE)
+            assert(dry.len() == 1 and dry[0] == hits[0])
             let inside = try ctx.live_clip(world, vec(6.5, -59.75, 0.5), vec(6.5, -50.0, 0.5), LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_NONE)
+            let vertical = try ctx.live_clip_hits(world, vec(6.5, -59.75, 0.5), vec(6.5, -50.0, 0.5), LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_NONE)
+            assert(vertical.len() == 1 and vertical[0].inside == 1 and vertical[0].fluid == 0 and inside.inside == 1)
+            assert(vertical[0].y == inside.y and vertical[0].side == inside.side)
             say(ctx, "inside {inside.hit} {inside.inside} side {inside.side}")
             let p = vec(4.5, -58.5, 0.5)
             let still = try ctx.live_clip(world, p, p, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_NONE)
+            assert((try ctx.live_clip_hits(world, p, p, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_NONE)).is_empty())
+            if let ok(_) = ctx.live_clip_hits(world, p, p, 4, 0) { panic("bad shape") }
+            if let ok(_) = ctx.live_clip_hits(world, p, p, 0, 4) { panic("bad fluid") }
+            if let ok(_) = ctx.live_clip_hits(world, p, vec(f64.NAN, 0.0, 0.0), 0, 0) { panic("bad end") }
+            if let ok(_) = ctx.live_clip_hits(world, p, vec(4101.5, p.y, p.z), 0, 0) { panic("too far") }
+            _ = try ctx.live_clip_hits(world, p, vec(4100.5, p.y, p.z), 0, 0)
             say(ctx, "still {still.hit} side {still.side}")
         } else if n == 2 {
+            let whole = try dimension(ctx, world)
+            let here = try rules_at(ctx, world, BlockPos { x: 2, y: -59, z: 3 })
+            assert(whole.infiniburn == some(String("minecraft:infiniburn_overworld")))
+            assert(here.infiniburn == whole.infiniburn)
+            assert(not ids(try ctx.live_tag("block", here.infiniburn!)).is_empty())
+            assert(here.bed_rule.can_sleep == Permission.WhenDark and here.bed_rule.sleep_now == here.dark)
+            assert(here.bed_rule.can_set_spawn == Permission.Always and here.bed_rule.set_spawn_now)
+            assert(not here.bed_rule.destroy_on_use and not here.bed_rule.destroy_on_leave)
+            assert(here.straw_bed_rule.destroy_on_leave and not here.straw_bed_rule.set_spawn_now)
+            assert(whole.can_start_raid and here.piglins_zombify and not here.respawn_anchor_works)
+            assert(not here.fast_lava and not here.water_evaporates and here.turtle_egg_hatch_chance > 0.0f32)
+            if let err(e) = ctx.live_environment_at(world, 40000, 0, 0) { say(ctx, "rules: {e.name()}") }
+            if let err(e) = ctx.live_environment_at(world, i32.MAX, 0, 0) { say(ctx, "bounds: {e.name()}") }
+            if let err(e) = ctx.live_environment(World { raw: 1 }) { say(ctx, "rules: {e.name()}") }
+            if let err(e) = ctx.live_environment(World { raw: world.raw + 512u64 }) { say(ctx, "rules: {e.name()}") }
             let sky = try ctx.live_light(world, 2, -59, 3, LIVE_LIGHT_SKY)
             let block = try ctx.live_light(world, 12, -59, 0, LIVE_LIGHT_BLOCK)
             let both = try ctx.live_light(world, 12, -60, 1, LIVE_LIGHT_BOTH)
@@ -220,6 +357,17 @@ impl Probe {
             let entities = ids(try ctx.live_tag("entity_type", "probe:things"))
             say(ctx, "tags {blocks.contains(cog)} {blocks.len() > 100} {items == [wrench, 1]} {entities == [crate_]}")
             if let err(e) = ctx.live_tag("minecraft:item", "probe:nothing") { say(ctx, "no tag: {e.name()}") }
+        } else if n == 20 {
+            try registry_sets(ctx)
+        } else if n == 21 {
+            let things = try RegistrySet.tag(REGISTRY_ENTITY_TYPE, "probe:things")
+            let now = try things.snapshot(ctx)
+            if self.saved == none { self.saved = some(now.copy()) }
+            let saved = self.saved else fail bad_entry()
+            let prior = try saved.entries(ctx)
+            if prior.len() != 1 or (try ctx.id_name(prior[0])) != "probe:crate" { fail bad_entry() }
+            if (try things.contains(ctx, prior[0])) != (try now.contains(ctx, prior[0])) { fail bad_entry() }
+            say(ctx, "saved {saved.names()} current {now.names()}")
         } else if n == 4 {
             let files = String.from_utf8(try ctx.live_resources("recipe")) ?? "?"
             let names = files.split("\0")
@@ -228,6 +376,7 @@ impl Probe {
             say(ctx, "{(try ctx.live_resources("recipe/turning")).len()}")
             if let err(e) = ctx.live_resource("probe:recipe/none.json") { say(ctx, "no file: {e.name()}") }
         } else if n == 16 {
+            try pack_dialog_lists(ctx)
             let folder = String("pigment/tones")
             let files = try pack_files(ctx, folder)
             let keys = try pack_keys(ctx, folder)
@@ -319,6 +468,28 @@ impl Probe {
             say(ctx, "{picture.asset_id} {picture.width}x{picture.height} {picture.title != none} {picture.author != none}")
             if let err(e) = PaintingVariant.live(ctx, "probe:missing") { say(ctx, "missing: {e.name()}") }
             if let err(e) = BannerPattern.live(ctx, "probe:styles/../bad") { say(ctx, "path: {e.name()}") }
+        } else if n == 31 {
+            let normal = try dimension(ctx, world)
+            let plain = try rules_at(ctx, world, BlockPos { x: 2, y: -59, z: 3 })
+            let desert = try rules_at(ctx, world, BlockPos { x: 10, y: -59, z: 3 })
+            assert(normal.can_start_raid and plain.can_start_raid and not desert.can_start_raid)
+            assert(not plain.water_evaporates and not plain.respawn_anchor_works and plain.piglins_zombify)
+            assert(desert.water_evaporates and desert.respawn_anchor_works and not desert.piglins_zombify)
+            assert(desert.bed_rule.can_sleep == Permission.Always and desert.bed_rule.sleep_now)
+            assert(not desert.bed_rule.set_spawn_now and desert.bed_rule.destroy_on_use)
+            assert(desert.turtle_egg_hatch_chance == 0.5f32 and desert.surface_slime_spawn_chance == 0.75f32 and desert.cat_waking_up_gift_chance == 0.875f32)
+            // The timelines give the slimes up to 0.5 by the moon, and the cat 0.7 just after dawn.
+            assert(plain.surface_slime_spawn_chance <= 0.5f32 and plain.cat_waking_up_gift_chance < 0.75f32)
+            assert(plain.nether_portal_spawns_piglin and not plain.increased_fire_burnout and not plain.snow_golem_melts)
+            assert(not desert.nether_portal_spawns_piglin and desert.increased_fire_burnout and desert.snow_golem_melts)
+            // By day, when mobs burn.
+            assert(not plain.creaking_active and not plain.bees_stay_in_hive and plain.monsters_burn)
+            // Patrols wait for the first days to pass.
+            assert(not plain.can_pillager_patrol_spawn)
+            assert(desert.creaking_active and desert.bees_stay_in_hive and desert.monsters_burn)
+            let still = try dimension(ctx, world)
+            assert(still.can_start_raid and still.bed_rule.can_sleep == Permission.WhenDark)
+            say(ctx, "biome rules")
         } else if n == 10 {
             // Loading an item entity reads a saved stack inside this live call. A stack
             // sent straight to live_burn_time instead is a strict plugin copy.
@@ -523,6 +694,8 @@ pub fn main() {
         ("probe/pigment/tones/label.txt", "label"),
         ("probe/pigment/tones/label.txt.mcmeta", #"{}"#),
         ("probe/pigment/tones/night.json", #"{"from":"plugin"}"#),
+        ("probe/tags/dialog/places.json", #"{"values":["minecraft:server_links"]}"#),
+        ("probe/dialog/routes.json", ##"{"type":"minecraft:dialog_list","title":{"text":"Routes"},"dialogs":["minecraft:server_links",{"type":"minecraft:dialog_list","title":"More","dialogs":"#probe:places"},"minecraft:server_links"],"external_title":"Travel","can_close_with_escape":false,"pause":false,"after_action":"none","body":{"type":"minecraft:plain_message","contents":"Pick a route"},"inputs":[{"type":"minecraft:boolean","key":"compact","label":"Compact"}],"exit_action":{"label":"Back","action":{"type":"minecraft:show_dialog","dialog":"minecraft:server_links"}},"columns":1,"button_width":310}"##),
         ("probe/trim_pattern/styles/dusk.json", #"{"asset_id":"probe:trim","description":{"translate":"probe.dusk"},"decal":true}"#),
         ("probe/trim_material/styles/dusk.json", #"{"palette_id":"probe:trim/dusk","description":"Dusk"}"#),
         ("probe/banner_pattern/styles/dusk.json", #"{"asset_id":"probe:banner","translation_key":"block.probe.dusk"}"#),
@@ -530,6 +703,11 @@ pub fn main() {
         ("probe/painting_variant/styles/dusk.json", #"{"asset_id":"probe:sky","width":3,"height":2,"title":{"text":"Dusk"}}"#),
         ("minecraft/tags/block/mineable/pickaxe.json", #"{"values":["probe:cog"]}"#),
         ("probe/tags/item/tools.json", #"{"values":["probe:wrench","minecraft:stone"]}"#),
+        ("probe/tags/item/all_tools.json", "\{\"values\":[\"minecraft:dirt\",\"#probe:tools\",\"minecraft:stone\"]\}"),
+        ("probe/tags/item/old_tools.json", #"{"values":["probe:old_wrench","minecraft:stone"]}"#),
+        ("probe/tags/item/empty.json", #"{"values":[]}"#),
+        ("probe/tags/worldgen/biome/places.json", #"{"values":["minecraft:plains"]}"#),
+        ("probe/tags/worldgen/structure/places.json", #"{"values":["minecraft:stronghold"]}"#),
         ("probe/sulfur_cube_archetype/styles/tide.json", #"{"items":"minecraft:blue_wool","attribute_modifiers":[],"buoyant":true,"knockback_modifiers":{"horizontal_power":0.4,"vertical_power":0.2},"sound_settings":{"push_sound_impulse_threshold":0.2,"push_sound_cooldown":0.5},"contact_damage":{"damage_type":"minecraft:generic","amount":{"type":"minecraft:uniform","min_inclusive":1,"max_exclusive":2},"attribute_to_source":false}}"#),
         ("probe/tags/entity_type/things.json", #"{"values":["probe:crate"]}"#),
         ("minecraft/block_sound_set/amethyst_block.json", #"{"volume":0.75,"pitch":1.5,"break_sound":"minecraft:block.stone.break","step_sound":"minecraft:block.stone.step","place_sound":{"sound_id":"probe:clank","range":12.5},"hit_sound":"minecraft:block.stone.hit","fall_sound":{"sound_id":"probe:ring"}}"#),
@@ -546,7 +724,7 @@ pub fn main() {
     var got = List<String>()
     _ = lines(mut rig)
     let steve = joined(mut rig, "Steve")
-    for set in ["6 -60 0 minecraft:stone_slab", "7 -60 0 minecraft:water", "12 -60 0 minecraft:torch", "20 -60 0 minecraft:sculk_sensor"] {
+    for set in ["6 -60 0 minecraft:stone_slab", "7 -60 0 minecraft:water", "12 -60 0 minecraft:torch", "20 -60 0 minecraft:sculk_sensor", "6 -60 3 minecraft:chest[waterlogged=true]", "6 -60 5 minecraft:stone_slab[waterlogged=true]"] {
         rig.console("setblock {set}")
     }
     rig.tick_n(2)
@@ -576,13 +754,17 @@ pub fn main() {
     remove_file(join(data.copy(), "probe/pigment/tones/dusk.json.json"))!
     let tag = join(data, "probe/tags/entity_type/things.json")
     assert(crate_matches(rig), "a plugin type in its own tag")
+    says(mut rig, steve, 20, ["tools [minecraft:dirt, probe:wrench, minecraft:stone]"])
+    says(mut rig, steve, 21, ["saved [probe:crate] current [probe:crate]"])
     write_text(tag.copy(), String(#"{"values":["minecraft:pig"]}"#))!
     rig.console("reload")
     assert(not crate_matches(rig), "the old membership survived reload")
+    says(mut rig, steve, 21, ["saved [probe:crate] current [minecraft:pig]"])
     write_text(tag.copy(), String(#"{"values":["probe:crate"]}"#))!
     rig.console("reload")
     assert(crate_matches(rig), "the restored tag didn't match")
     got.push("{lines(mut rig)}")
+    says(mut rig, steve, 21, ["saved [probe:crate] current [probe:crate]"])
     says(mut rig, steve, 16, [
         "4 label [probe:ink.json/drop, probe:night, zinc:light] world",
         "nested true empty true", "folder: bad_argument",
@@ -599,6 +781,22 @@ pub fn main() {
     says(mut rig, steve, 9, ["carts 4096"])
     sign_editing(mut rig, steve)
 
+    // Give one biome different rules, then read both sides without changing dimensions.
+    let original = rig.server.mobs_for_test(0)
+    var changed = original.copy()
+    let names = rig.server.biome_names_for_test()
+    var layers = changed.attributes.value.copy()
+    for i in 0..names.len() {
+        if names[i] == "minecraft:desert" {
+            layers[i] = parse_compound(String(#"{"minecraft:gameplay/can_start_raid":0b,"minecraft:gameplay/piglins_zombify":0b,"minecraft:gameplay/respawn_anchor_works":1b,"minecraft:gameplay/water_evaporates":1b,"minecraft:gameplay/turtle_egg_hatch_chance":0.5f,"minecraft:gameplay/nether_portal_spawns_piglin":0b,"minecraft:gameplay/increased_fire_burnout":1b,"minecraft:gameplay/snow_golem_melts":1b,"minecraft:gameplay/creaking_active":1b,"minecraft:gameplay/bees_stay_in_hive":1b,"minecraft:gameplay/surface_slime_spawn_chance":0.75f,"minecraft:gameplay/cat_waking_up_gift_chance":0.875f,"minecraft:gameplay/bed_rule":{can_sleep:"always",can_set_spawn:"never",destroy_on_use:1b}}"#))!
+        }
+    }
+    changed.attributes = Shared(layers)
+    rig.server.lend_mobs_for_test(0, changed)
+    rig.console("fillbiome 8 -64 0 14 -56 7 minecraft:desert")
+    says(mut rig, steve, 31, ["biome rules"])
+    rig.server.lend_mobs_for_test(0, original)
+
     moving_particles(mut rig, steve)
 
     // A disabled plugin must not warn when a tag it used disappears.
@@ -614,7 +812,7 @@ pub fn main() {
     stopped(mut rig)
     went(got, [
         "1: [1 at 6.0 block 6 -60 0 side 4 inside 0, 0 at 9.5 block 9 -60 0 side 4 inside 0, 1 at 7.0 block 7 -60 0 side 4 inside 0, 0 at 9.5 block 9 -59 0 side 4 inside 0, inside 1 1 side 0, still 0 side 0] []",
-        "2: [light 15 13 15, biome minecraft:plains, survives true false, far: not_found] []",
+        "2: [rules: not_found, bounds: bad_argument, rules: bad_handle, rules: stale_handle, light 15 13 15, biome minecraft:plains, survives true false, far: not_found] []",
         "3: [tags true true true true, no tag: not_found] []",
         "4: [true true true, \{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\"],\"result\":\{\"id\":\"probe:wrench\"\}\}, 30, no file: not_found] []",
         "5: [true true, burns 1600 0 0, no item: bad_argument] []",
