@@ -642,7 +642,7 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` は重複のない 1 から 256 件のエントリーをすべて確認してから移動します。所属先がない場合は移動元に、チームから外す場合は移動先に `none` を渡します。所属先やシリアル番号が異なると `conflict` を返します。
 
-API 1.171 では `LiveTeam.names(ctx)` ですべてのチーム名を取得できます。`LiveTeam.all(ctx)` は名前が `live_team` の上限（UTF-8 で 128 バイト）に収まるチームを読み取ります。`key.add(ctx, holders)` は任意の数のエントリーをチームに入れ、それまでのチームから外します。`key.take_off(ctx, holders)` はそのチームにいるエントリーだけを外し、ほかはそのままにします。どちらも移動したエントリーの数を返します。一度に移動するのは最大 256 件なので、エラー時には一部がすでに移動していることがあります。`key.all_members(ctx)` は、`members` の上限を超えるチームでもすべて読み取ります。
+API 1.171 では `LiveTeam.names(ctx)` ですべてのチーム名を取得できます。`LiveTeam.all(ctx)` は、名前が空ではなく `live_team` の上限（UTF-8 で 128 バイト）に収まるチームを読み取ります。`key.add(ctx, holders)` は任意の数のエントリーをチームに入れ、それまでのチームから外します。上限より長い名前のチームにいるエントリーが 1 つでもあると、何も移動せず `budget_exceeded` を返します。`key.take_off(ctx, holders)` はそのチームにいるエントリーだけを外し、ほかはそのままにします。どちらも移動したエントリーの数を返します。一度に移動するのは最大 256 件なので、エラー時には一部がすでに移動していることがあります。`key.all_members(ctx)` は、`members` の上限を超えるチームでもすべて読み取ります。
 
 チーム名は UTF-8 で 128 バイト、各エントリーは 1,024 バイトまでです。スナップショットと変更データはそれぞれ 256 KiB までです。メンバー一覧は最大 4,096 件で、各リストは 1 MiB が上限です。上限を超えると `budget_exceeded` を返します。それより大きいチームも設定の変更はでき、名前、設定、メンバーの合計が 1 MiB 以内ならメンバーを追加できます。
 
@@ -706,7 +706,7 @@ pub fn end_round(ctx: LiveCtx) ! AbiError {
 }
 ```
 
-`LiveObjective.names` と `LiveObjective.all` は、すべての目的、または `Statistic.criterion()` が返すような 1 つの基準を持つ目的だけを対象にします。`shown_in` はスロットにある目的を探します。`show` はスロットにあったものの代わりに目的を表示し、`show_only` はさらにほかのスロットから外します。`DisplaySlot.TeamSidebar(color)` は、その色のチームにいるプレイヤーのサイドバーです。これらの呼び出しは、変更がなければ false を返します。`remove` は目的のスコアも削除します。
+`LiveObjective.names` と `LiveObjective.all` は、すべての目的、または `Statistic.criterion()` が返すような 1 つの基準を持つ目的だけを対象にします。`shown_in` はスロットにある目的を探します。`show` はスロットにあったものの代わりに目的を表示し、`show_only` はさらにほかのスロットから外します。`DisplaySlot.TeamSidebar(color)` は、その色のチームにいるプレイヤーのサイドバーです。これらの呼び出しは、変更がなければ false を返します。`remove` は目的のスコアも削除します。ゲームでは名前が空の目的も作れますが、ほかの呼び出しでは読み取れないため、`names` だけに含まれます。
 
 `score_entries` はすべてのエントリーを一覧し、`scores_of` は 1 つのエントリーのスコアをすべて読み取り、`reset_scores` はエントリーをすべてのスコアごと削除します。最後の目的が削除されたエントリーは、リセットされるまで一覧に残ります。元になる呼び出しは、1 ページ最大 4,096 件の `live_scoreboard_names` と `live_team_page`、`live_display_slot`、`live_objective_remove`、`live_entry_reset` です。
 

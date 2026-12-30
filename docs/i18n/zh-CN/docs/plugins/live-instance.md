@@ -642,7 +642,7 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` 在移动前检查全部条目。每次提供 1 到 256 个不同的条目。传入 `none` 作为源队伍时，条目必须未加入任何队伍。将其作为目标队伍时，条目会退出原队伍。所属队伍或序列号不符时返回 `conflict`。
 
-使用 API 1.171 时，`LiveTeam.names(ctx)` 列出所有队伍的名称。`LiveTeam.all(ctx)` 读取名称符合 `live_team` 上限（UTF-8 编码下 128 字节）的队伍。`key.add(ctx, holders)` 将任意数量的条目加入该队伍，并使其离开原队伍。`key.take_off(ctx, holders)` 移除属于该队伍的条目，其余不受影响。两者都返回移动的条目数。每次最多移动 256 个，因此出错时可能已有部分条目移动。`key.all_members(ctx)` 可读取任意大小的队伍，不受 `members` 的限制。
+使用 API 1.171 时，`LiveTeam.names(ctx)` 列出所有队伍的名称。`LiveTeam.all(ctx)` 读取名称非空且符合 `live_team` 上限（UTF-8 编码下 128 字节）的队伍。`key.add(ctx, holders)` 将任意数量的条目加入该队伍，并使其离开原队伍。如果其中某个条目所在队伍的名称超出上限，则不移动任何条目，并返回 `budget_exceeded`。`key.take_off(ctx, holders)` 移除属于该队伍的条目，其余不受影响。两者都返回移动的条目数。每次最多移动 256 个，因此出错时可能已有部分条目移动。`key.all_members(ctx)` 可读取任意大小的队伍，不受 `members` 的限制。
 
 按 UTF-8 编码计算，队名最多 128 字节，每个条目最多 1,024 字节。快照和修改数据各限 256 KiB。成员列表最多 4,096 项。每个列表最多 1 MiB。超出限制时返回 `budget_exceeded`。成员更多的队伍仍可修改设置，只要名称、设置和成员合计不超过 1 MiB，也能继续加入成员。
 
@@ -706,7 +706,7 @@ pub fn end_round(ctx: LiveCtx) ! AbiError {
 }
 ```
 
-`LiveObjective.names` 和 `LiveObjective.all` 涵盖所有目标，或仅涵盖使用某一准则的目标，例如 `Statistic.criterion()` 给出的准则。`shown_in` 查找某个位置上的目标。`show` 用目标替换该位置原有的内容，`show_only` 还会将它从其他位置移除。`DisplaySlot.TeamSidebar(color)` 是该颜色队伍的玩家看到的侧边栏。没有变化时，这些调用返回 false。`remove` 会一并移除目标的分数。
+`LiveObjective.names` 和 `LiveObjective.all` 涵盖所有目标，或仅涵盖使用某一准则的目标，例如 `Statistic.criterion()` 给出的准则。`shown_in` 查找某个位置上的目标。`show` 用目标替换该位置原有的内容，`show_only` 还会将它从其他位置移除。`DisplaySlot.TeamSidebar(color)` 是该颜色队伍的玩家看到的侧边栏。没有变化时，这些调用返回 false。`remove` 会一并移除目标的分数。游戏允许目标的名称为空，但其他调用无法读取这样的目标，因此只有 `names` 会包含它。
 
 `score_entries` 列出所有条目，`scores_of` 读取一个条目的所有分数，`reset_scores` 将该条目连同所有分数一并移除。最后一个目标被移除后，条目仍会留在列表中，直到被重置。底层调用为 `live_scoreboard_names` 和 `live_team_page`（每页最多 4,096 个名称）、`live_display_slot`、`live_objective_remove` 和 `live_entry_reset`。
 

@@ -642,7 +642,7 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` sprawdza wszystkie wpisy przed przeniesieniem. Podaj od 1 do 256 różnych wpisów. Użyj `none` jako źródła dla wpisów bez drużyny lub jako celu, aby opuścić drużynę. Zmiana przynależności lub numeru seryjnego powoduje błąd `conflict`.
 
-Od API 1.171 `LiveTeam.names(ctx)` podaje nazwy wszystkich drużyn. `LiveTeam.all(ctx)` odczytuje drużyny, których nazwy mieszczą się w limicie 128 bajtów UTF-8 dla `live_team`. `key.add(ctx, holders)` dodaje do drużyny dowolną liczbę wpisów i usuwa je z dotychczasowych drużyn. `key.take_off(ctx, holders)` usuwa te, które do niej należą, a pozostałe pomija. Obie funkcje zwracają liczbę przeniesionych wpisów. Przenoszą do 256 naraz, więc przy błędzie część może być już przeniesiona. `key.all_members(ctx)` odczytuje drużynę dowolnej wielkości, także ponad limity `members`.
+Od API 1.171 `LiveTeam.names(ctx)` podaje nazwy wszystkich drużyn. `LiveTeam.all(ctx)` odczytuje drużyny, których nazwy nie są puste i mieszczą się w limicie 128 bajtów UTF-8 dla `live_team`. `key.add(ctx, holders)` dodaje do drużyny dowolną liczbę wpisów i usuwa je z dotychczasowych drużyn. Jeśli któryś należy do drużyny o dłuższej nazwie, żaden nie jest przenoszony, a wynikiem jest `budget_exceeded`. `key.take_off(ctx, holders)` usuwa te, które do niej należą, a pozostałe pomija. Obie funkcje zwracają liczbę przeniesionych wpisów. Przenoszą do 256 naraz, więc przy błędzie część może być już przeniesiona. `key.all_members(ctx)` odczytuje drużynę dowolnej wielkości, także ponad limity `members`.
 
 W UTF-8 nazwa drużyny może zajmować do 128 bajtów, a wpis do 1 024. Stan drużyny lub zmiana ustawień może zajmować do 256 KiB. Lista członków może zawierać do 4 096 wpisów. Każda lista może zajmować do 1 MiB. Przekroczenie limitu powoduje błąd `budget_exceeded`. Większą drużynę nadal można zmieniać i dodawać do niej członków, dopóki jej nazwa, ustawienia i członkowie zajmują łącznie do 1 MiB.
 
@@ -706,7 +706,7 @@ pub fn end_round(ctx: LiveCtx) ! AbiError {
 }
 ```
 
-`LiveObjective.names` i `LiveObjective.all` obejmują wszystkie cele albo tylko te z jednym kryterium, na przykład podanym przez `Statistic.criterion()`. `shown_in` znajduje cel w danym miejscu. `show` umieszcza cel w miejscu zamiast poprzedniego, a `show_only` usuwa go też z pozostałych. `DisplaySlot.TeamSidebar(color)` to pasek boczny graczy z drużyny o tym kolorze. Te wywołania zwracają false, jeśli nic się nie zmieniło. `remove` usuwa też wyniki celu.
+`LiveObjective.names` i `LiveObjective.all` obejmują wszystkie cele albo tylko te z jednym kryterium, na przykład podanym przez `Statistic.criterion()`. `shown_in` znajduje cel w danym miejscu. `show` umieszcza cel w miejscu zamiast poprzedniego, a `show_only` usuwa go też z pozostałych. `DisplaySlot.TeamSidebar(color)` to pasek boczny graczy z drużyny o tym kolorze. Te wywołania zwracają false, jeśli nic się nie zmieniło. `remove` usuwa też wyniki celu. Gra pozwala na cel o pustej nazwie, ale żadne inne wywołanie nie może go odczytać, więc zawiera go tylko `names`.
 
 `score_entries` podaje wszystkie wpisy, `scores_of` odczytuje wszystkie wyniki jednego z nich, a `reset_scores` usuwa wpis wraz z nimi. Wpis, którego ostatni cel usunięto, pozostaje na liście, dopóki nie zostanie wyzerowany. Bezpośrednie wywołania to `live_scoreboard_names` i `live_team_page`, do 4 096 nazw na stronę, `live_display_slot`, `live_objective_remove` i `live_entry_reset`.
 

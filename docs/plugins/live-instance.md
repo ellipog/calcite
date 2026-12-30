@@ -642,7 +642,7 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` checks all 1 to 256 distinct entries before moving any. Pass `none` as the source for unassigned entries or as the destination to leave. A changed membership or serial gives `conflict`.
 
-`LiveTeam.names(ctx)` lists every team with API 1.171. `LiveTeam.all(ctx)` reads the teams whose names fit the 128-byte UTF-8 limit of `live_team`. `key.add(ctx, holders)` puts any number of entries on the team, off the teams they were on. `key.take_off(ctx, holders)` removes those who are on it and ignores the rest. Both return how many entries moved. They move up to 256 at a time, so an error can leave some moved. `key.all_members(ctx)` reads a team of any size, past the limits of `members`.
+`LiveTeam.names(ctx)` lists every team with API 1.171. `LiveTeam.all(ctx)` reads the teams whose names aren't empty and fit the 128-byte UTF-8 limit of `live_team`. `key.add(ctx, holders)` puts any number of entries on the team, off the teams they were on. If one of them is on a team with a longer name, it moves nobody and gives `budget_exceeded`. `key.take_off(ctx, holders)` removes those who are on it and ignores the rest. Both return how many entries moved. They move up to 256 at a time, so an error can leave some moved. `key.all_members(ctx)` reads a team of any size, past the limits of `members`.
 
 Names can use 128 UTF-8 bytes and entries 1,024 each. A snapshot or edit can use 256 KiB. A roster read returns up to 4,096 entries. Each list can use 1 MiB. Going over a limit gives `budget_exceeded`. A larger team can still be edited and take more members, up to 1 MiB for its name, settings and members together.
 
@@ -706,7 +706,7 @@ pub fn end_round(ctx: LiveCtx) ! AbiError {
 }
 ```
 
-`LiveObjective.names` and `LiveObjective.all` cover every objective, or only those with one criterion, such as the one `Statistic.criterion()` gives. `shown_in` finds the objective in a slot. `show` puts an objective in a slot in place of what was there, and `show_only` also takes it out of the others. `DisplaySlot.TeamSidebar(color)` is the sidebar for players on a team of that color. These calls return false if nothing changed. `remove` takes the objective's scores with it.
+`LiveObjective.names` and `LiveObjective.all` cover every objective, or only those with one criterion, such as the one `Statistic.criterion()` gives. `shown_in` finds the objective in a slot. `show` puts an objective in a slot in place of what was there, and `show_only` also takes it out of the others. `DisplaySlot.TeamSidebar(color)` is the sidebar for players on a team of that color. These calls return false if nothing changed. `remove` takes the objective's scores with it. The game allows an objective with an empty name, but no other call can read it, so only `names` includes it.
 
 `score_entries` lists every entry, `scores_of` reads all scores of one and `reset_scores` drops the entry with all of them. An entry whose last objective was removed stays listed until it's reset. The raw calls are `live_scoreboard_names` and `live_team_page`, with up to 4,096 names a page, `live_display_slot`, `live_objective_remove` and `live_entry_reset`.
 

@@ -642,7 +642,7 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` comprueba todas las entradas antes de moverlas. Admite entre 1 y 256 entradas distintas. Pasa `none` como origen para entradas sin equipo o como destino para salir del equipo. Si cambia la pertenencia o el número de serie, devuelve `conflict`.
 
-`LiveTeam.names(ctx)` enumera todos los equipos con la API 1.171. `LiveTeam.all(ctx)` lee los equipos cuyos nombres respetan el límite de 128 bytes UTF-8 de `live_team`. `key.add(ctx, holders)` pone cualquier número de entradas en el equipo y las saca de los que tenían. `key.take_off(ctx, holders)` quita las que están en él y no toca las demás. Ambas devuelven cuántas entradas se han movido. Mueven hasta 256 a la vez, así que un error puede dejar algunas ya movidas. `key.all_members(ctx)` lee un equipo de cualquier tamaño, más allá de los límites de `members`.
+`LiveTeam.names(ctx)` enumera todos los equipos con la API 1.171. `LiveTeam.all(ctx)` lee los equipos cuyos nombres no están vacíos y respetan el límite de 128 bytes UTF-8 de `live_team`. `key.add(ctx, holders)` pone cualquier número de entradas en el equipo y las saca de los que tenían. Si alguna está en un equipo con un nombre más largo, no mueve ninguna y devuelve `budget_exceeded`. `key.take_off(ctx, holders)` quita las que están en él y no toca las demás. Ambas devuelven cuántas entradas se han movido. Mueven hasta 256 a la vez, así que un error puede dejar algunas ya movidas. `key.all_members(ctx)` lee un equipo de cualquier tamaño, más allá de los límites de `members`.
 
 El nombre admite 128 bytes en UTF-8 y cada entrada 1.024. Una instantánea o modificación admite 256 KiB. La lista de miembros admite hasta 4.096 entradas. Cada lista admite 1 MiB. Superar un límite da `budget_exceeded`. Un equipo mayor se puede seguir modificando y admite más miembros mientras su nombre, sus ajustes y sus miembros no superen 1 MiB en total.
 
@@ -706,7 +706,7 @@ pub fn end_round(ctx: LiveCtx) ! AbiError {
 }
 ```
 
-`LiveObjective.names` y `LiveObjective.all` abarcan todos los objetivos o solo los de un criterio, como el que da `Statistic.criterion()`. `shown_in` busca el objetivo de una ranura. `show` pone un objetivo en una ranura en lugar del que había, y `show_only` además lo quita de las demás. `DisplaySlot.TeamSidebar(color)` es la barra lateral de los jugadores de un equipo de ese color. Estas llamadas devuelven false si nada ha cambiado. `remove` elimina también las puntuaciones del objetivo.
+`LiveObjective.names` y `LiveObjective.all` abarcan todos los objetivos o solo los de un criterio, como el que da `Statistic.criterion()`. `shown_in` busca el objetivo de una ranura. `show` pone un objetivo en una ranura en lugar del que había, y `show_only` además lo quita de las demás. `DisplaySlot.TeamSidebar(color)` es la barra lateral de los jugadores de un equipo de ese color. Estas llamadas devuelven false si nada ha cambiado. `remove` elimina también las puntuaciones del objetivo. El juego permite un objetivo con el nombre vacío, pero ninguna otra llamada puede leerlo, así que solo `names` lo incluye.
 
 `score_entries` enumera todas las entradas, `scores_of` lee todas las puntuaciones de una y `reset_scores` quita la entrada con todas ellas. Una entrada cuyo último objetivo se eliminó sigue en la lista hasta que se restablece. Las llamadas directas son `live_scoreboard_names` y `live_team_page`, con hasta 4.096 nombres por página, `live_display_slot`, `live_objective_remove` y `live_entry_reset`.
 

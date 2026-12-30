@@ -642,7 +642,7 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` sjekker alle oppføringene før noen flyttes. Oppgi 1 til 256 forskjellige oppføringer. Bruk `none` som kilde for oppføringer uten lag eller som mål for å forlate laget. Endret lagtilhørighet eller serienummer gir `conflict`.
 
-`LiveTeam.names(ctx)` lister alle lag med API 1.171. `LiveTeam.all(ctx)` leser lag med navn innenfor grensen på 128 byte i UTF-8 for `live_team`. `key.add(ctx, holders)` setter så mange oppføringer du vil på laget og tar dem av lagene de var på. `key.take_off(ctx, holders)` fjerner dem som er på laget og lar resten være. Begge returnerer hvor mange oppføringer som ble flyttet. De flytter opptil 256 om gangen, så ved en feil kan noen alt være flyttet. `key.all_members(ctx)` leser et lag av en hvilken som helst størrelse, også over grensene til `members`.
+`LiveTeam.names(ctx)` lister alle lag med API 1.171. `LiveTeam.all(ctx)` leser lag med navn som ikke er tomme og er innenfor grensen på 128 byte i UTF-8 for `live_team`. `key.add(ctx, holders)` setter så mange oppføringer du vil på laget og tar dem av lagene de var på. Er en av dem på et lag med lengre navn, flyttes ingen, og du får `budget_exceeded`. `key.take_off(ctx, holders)` fjerner dem som er på laget og lar resten være. Begge returnerer hvor mange oppføringer som ble flyttet. De flytter opptil 256 om gangen, så ved en feil kan noen alt være flyttet. `key.all_members(ctx)` leser et lag av en hvilken som helst størrelse, også over grensene til `members`.
 
 Lagnavn kan ha opptil 128 byte i UTF-8 og hver oppføring opptil 1 024. Et øyeblikksbilde eller en endring kan bruke 256 KiB. Medlemslisten kan ha opptil 4 096 oppføringer. Hver liste kan bruke 1 MiB. Overskrides en grense, gir kallet `budget_exceeded`. Større lag kan fortsatt endres og få flere medlemmer så lenge navnet, innstillingene og medlemmene tar opptil 1 MiB til sammen.
 
@@ -706,7 +706,7 @@ pub fn end_round(ctx: LiveCtx) ! AbiError {
 }
 ```
 
-`LiveObjective.names` og `LiveObjective.all` dekker alle mål, eller bare dem med ett kriterium, for eksempel det `Statistic.criterion()` gir. `shown_in` finner målet på en plass. `show` setter et mål på en plass i stedet for det som var der, og `show_only` tar det også bort fra de andre. `DisplaySlot.TeamSidebar(color)` er sidefeltet for spillere på et lag med den fargen. Disse kallene returnerer false hvis ingenting ble endret. `remove` fjerner også målets poengsummer.
+`LiveObjective.names` og `LiveObjective.all` dekker alle mål, eller bare dem med ett kriterium, for eksempel det `Statistic.criterion()` gir. `shown_in` finner målet på en plass. `show` setter et mål på en plass i stedet for det som var der, og `show_only` tar det også bort fra de andre. `DisplaySlot.TeamSidebar(color)` er sidefeltet for spillere på et lag med den fargen. Disse kallene returnerer false hvis ingenting ble endret. `remove` fjerner også målets poengsummer. Spillet tillater et mål med tomt navn, men ingen andre kall kan lese det, så bare `names` tar det med.
 
 `score_entries` lister alle oppføringer, `scores_of` leser alle poengsummene til én og `reset_scores` fjerner oppføringen med alle sammen. En oppføring blir stående etter at det siste målet dens er fjernet, til den nullstilles. De direkte kallene er `live_scoreboard_names` og `live_team_page`, med opptil 4 096 navn per side, `live_display_slot`, `live_objective_remove` og `live_entry_reset`.
 

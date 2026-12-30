@@ -12,6 +12,7 @@ import std.nbt.{Tag, parse_snbt}
 const MAX_METADATA: usize = 262144
 const MAX_LIST: usize = 1048576
 const MAX_TEAM_NAME: usize = 128
+const MAX_HOLDER: usize = 1024
 
 fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
 fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
@@ -122,7 +123,8 @@ impl TeamKey {
     }
 
     /// Put any number of holders on this team, off the teams they're on. Gives how many
-    /// moved. They go in groups of up to 256, so an error can leave some moved.
+    /// moved. They go in groups of up to 256, so an error can leave some moved. A holder on a
+    /// team whose name exceeds 128 UTF-8 bytes gives `budget_exceeded` before anyone moves.
     pub fn add(self, ctx: LiveCtx, holders: List<String>) -> i32 ! AbiError {
         return try move_all(ctx, holders, none, some(self.copy()))
     }
@@ -209,11 +211,11 @@ impl LiveTeam {
     }
 
     /// Snapshots for the names accepted by `live_team`. Use `names` to include
-    /// teams whose names exceed 128 UTF-8 bytes.
+    /// teams whose names are empty or exceed 128 UTF-8 bytes.
     pub fn all(ctx: LiveCtx) -> List<LiveTeam> ! AbiError {
         var out = List<LiveTeam>()
         for name in try LiveTeam.names(ctx) {
-            if name.len() <= MAX_TEAM_NAME { out.push(try LiveTeam.named(ctx, name)) }
+            if not name.is_empty() and name.len() <= MAX_TEAM_NAME { out.push(try LiveTeam.named(ctx, name)) }
         }
         return out
     }
@@ -229,7 +231,7 @@ impl LiveTeam {
     /// The team of a score holder, or `none` if unassigned. For an entity's
     /// scoreboard name, use `ctx.live_team_entry(entity)`.
     pub fn of(ctx: LiveCtx, holder: String) -> LiveTeam? ! AbiError {
-        try check_name(holder, 1024)
+        try check_name(holder, MAX_HOLDER)
         let bytes = try ctx.live_team_of(holder)
         if bytes.is_empty() { return none }
         return some(try LiveTeam.decode(bytes))
@@ -345,7 +347,18 @@ fn move_all(ctx: LiveCtx, holders: List<String>, source: TeamKey?, destination: 
         if seen.contains(name) { continue }
         seen.insert(name.copy())
         var from: TeamKey? = none
-        if let team = try LiveTeam.of(ctx, name) { from = some(team.key.copy()) }
+        match LiveTeam.of(ctx, name) {
+            ok(team) => {
+                if let t = team { from = some(t.key.copy()) }
+            },
+            err(e) => {
+                // Someone on a team too large to read isn't on `source`, if that one still reads.
+                let key = source else fail e
+                if e.code != STATUS_BUDGET_EXCEEDED or name.len() > MAX_HOLDER { fail e }
+                _ = try LiveTeam.named(ctx, key.name)
+                continue
+            },
+        }
         if from == destination or (source != none and from != source) { continue }
         var at = groups.len()
         for i in 0..groups.len() {

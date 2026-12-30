@@ -642,7 +642,7 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` kontrollerar alla poster innan någon flyttas. Ange 1 till 256 olika poster. Använd `none` som källa för poster utan lag eller som mål för att lämna laget. Ändrad lagtillhörighet eller ändrat serienummer ger `conflict`.
 
-`LiveTeam.names(ctx)` listar alla lag med API 1.171. `LiveTeam.all(ctx)` läser de lag vars namn ryms inom gränsen på 128 byte i UTF-8 för `live_team`. `key.add(ctx, holders)` lägger hur många poster som helst i laget och tar bort dem från lagen de var i. `key.take_off(ctx, holders)` tar bort dem som är i laget och lämnar resten i fred. Båda returnerar hur många poster som flyttades. De flyttar högst 256 åt gången, så vid ett fel kan några redan vara flyttade. `key.all_members(ctx)` läser ett lag av valfri storlek, även över gränserna för `members`.
+`LiveTeam.names(ctx)` listar alla lag med API 1.171. `LiveTeam.all(ctx)` läser de lag vars namn inte är tomma och ryms inom gränsen på 128 byte i UTF-8 för `live_team`. `key.add(ctx, holders)` lägger hur många poster som helst i laget och tar bort dem från lagen de var i. Om någon av dem är i ett lag med längre namn flyttas ingen, och du får `budget_exceeded`. `key.take_off(ctx, holders)` tar bort dem som är i laget och lämnar resten i fred. Båda returnerar hur många poster som flyttades. De flyttar högst 256 åt gången, så vid ett fel kan några redan vara flyttade. `key.all_members(ctx)` läser ett lag av valfri storlek, även över gränserna för `members`.
 
 Lagnamn får ta högst 128 byte i UTF-8 och varje post högst 1 024. En ögonblicksbild eller ändring får ta högst 256 KiB. Medlemslistan får innehålla högst 4 096 poster. Varje lista får ta högst 1 MiB. En överskriden gräns ger `budget_exceeded`. Ett större lag kan fortfarande ändras och få fler medlemmar så länge namnet, inställningarna och medlemmarna tar högst 1 MiB tillsammans.
 
@@ -706,7 +706,7 @@ pub fn end_round(ctx: LiveCtx) ! AbiError {
 }
 ```
 
-`LiveObjective.names` och `LiveObjective.all` omfattar alla mål, eller bara dem med ett visst kriterium, till exempel det som `Statistic.criterion()` ger. `shown_in` hittar målet på en plats. `show` sätter ett mål på en plats i stället för det som var där, och `show_only` tar även bort det från de andra. `DisplaySlot.TeamSidebar(color)` är sidofältet för spelare i ett lag med den färgen. De här anropen returnerar false om inget ändrades. `remove` tar även bort målets poäng.
+`LiveObjective.names` och `LiveObjective.all` omfattar alla mål, eller bara dem med ett visst kriterium, till exempel det som `Statistic.criterion()` ger. `shown_in` hittar målet på en plats. `show` sätter ett mål på en plats i stället för det som var där, och `show_only` tar även bort det från de andra. `DisplaySlot.TeamSidebar(color)` är sidofältet för spelare i ett lag med den färgen. De här anropen returnerar false om inget ändrades. `remove` tar även bort målets poäng. Spelet tillåter ett mål med tomt namn, men inga andra anrop kan läsa det, så bara `names` tar med det.
 
 `score_entries` listar alla poster, `scores_of` läser alla poäng för en och `reset_scores` tar bort posten med alla poängen. En post vars sista mål har tagits bort står kvar tills den nollställs. De direkta anropen är `live_scoreboard_names` och `live_team_page`, med högst 4 096 namn per sida, `live_display_slot`, `live_objective_remove` och `live_entry_reset`.
 
