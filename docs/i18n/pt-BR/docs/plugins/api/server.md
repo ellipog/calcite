@@ -245,3 +245,35 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## plugin_description
+
+Lê a descrição de um plugin ativo e verifica suas dependências em relação às versões ativas. Durante uma recarga, a descrição anterior permanece visível até a nova versão assumir. Um ID inválido gera `bad_argument`. Um plugin ausente ou desativado gera `not_found`. A descrição aceita até 128 dependências e 512 comparações de versão. O texto verificado e o resultado têm um limite de 64 KiB cada. Exceder um limite gera `budget_exceeded` e mantém `server_plugins` disponível.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | region, global, net, server, live | `messaging` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `plugin` | `str` | O ID exato do plugin. |
+
+Resultado: `bytes`. Um composto NBT sem nome. Strings `id`, `name`, `version`. Dois valores long `api_major`, `api_minor`. String opcional `mc_version`. Indicador de um byte `reloadable`. Lista de compostos ordenada por ID `dependencies` (`id`, `soft`, `state`). `state` (um de `absent`, `mismatch`, `matched`).
+
+## server_build
+
+Lê as versões do jogo, do protocolo e da API do servidor em execução e os dados públicos da versão incluídos na compilação. Uma compilação local pode omitir esses dados.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | region, global, worldgen, net, storage, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Um composto NBT sem nome. Strings `channel`, `game_version`, inteiros Int `protocol`, `api_major`, `api_minor` e strings opcionais `tag`, `commit`, `commit_time`, `base_time`.

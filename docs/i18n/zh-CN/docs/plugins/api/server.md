@@ -245,3 +245,35 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 是则返回 1，否则返回 0。
+
+## plugin_description
+
+读取已启用插件的说明，并根据当前启用的版本检查依赖项。重载时，旧说明会一直保留到新版本接管为止。 ID 无效时返回 `bad_argument`，插件不存在或未启用时返回 `not_found`。 最多支持 128 个依赖项和 512 次版本比较。检查的文本和结果各有 64 KiB 的上限。超出限制时返回 `budget_exceeded`，`server_plugins` 仍然可用。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | region, global, net, server, live | `messaging` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `plugin` | `str` | 插件的精确 ID。 |
+
+结果： `bytes`. 单个未命名的 NBT 复合标签。字符串 `id`, `name`, `version`。两个长整型值 `api_major`, `api_minor`。可选字符串 `mc_version`。字节标志 `reloadable`。按 ID 排序的复合标签列表 `dependencies` (`id`, `soft`, `state`)。`state` (取值为以下之一 `absent`, `mismatch`, `matched`)。
+
+## server_build
+
+读取当前服务器的游戏、协议和 API 版本，以及编译时写入的公开发布信息。本地构建可能没有这些信息。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+结果： `bytes`. 一个未命名的 NBT 复合标签。字符串 `channel`, `game_version`，整数 `protocol`, `api_major`, `api_minor`，可选字符串 `tag`, `commit`, `commit_time`, `base_time`。

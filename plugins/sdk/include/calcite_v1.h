@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 129u
-#define CALCITE_V1_ABI_VERSION 0x10081u
-#define CALCITE_V1_FN_COUNT 506u
+#define CALCITE_V1_ABI_MINOR 130u
+#define CALCITE_V1_ABI_VERSION 0x10082u
+#define CALCITE_V1_FN_COUNT 508u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2581,6 +2581,8 @@ typedef struct CalciteHostV1 {
     int32_t (*live_score_set_triggerable)(void* host, uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
     int32_t (*entity_damage_with)(void* host, uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
     int32_t (*live_player_stack_cooldown)(void* host, uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+    int32_t (*plugin_description)(void* host, uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*server_build)(void* host, uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5096,6 +5098,18 @@ CALCITE_V1_IMPORT("live_score_set_triggerable") int32_t calcite_v1_live_score_se
 CALCITE_V1_IMPORT("entity_damage_with") int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
 /* Reads or changes the player's cooldown for the group the stack uses. (ID 505) */
 CALCITE_V1_IMPORT("live_player_stack_cooldown") int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+/* Read an enabled plugin's description and check its dependencies against the enabled versions.
+ * During a reload the previous description stays visible until the replacement takes over. An
+ * invalid ID gives `bad_argument`. A missing or disabled plugin gives `not_found`. The description
+ * can include up to 128 dependencies and 512 version comparisons. The server checks up to 64 KiB
+ * of text and returns up to 64 KiB of data. Going over a limit gives `budget_exceeded` and leaves
+ * `server_plugins` available. (ID 506)
+ */
+CALCITE_V1_IMPORT("plugin_description") int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+/* Read the running server’s game, protocol and API versions and the public release stamps
+ * compiled into it. A local build may have no stamps. (ID 507)
+ */
+CALCITE_V1_IMPORT("server_build") int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

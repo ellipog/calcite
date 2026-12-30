@@ -245,3 +245,35 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 Devuelve 1 si se cumple la condición y 0 si no.
+
+## plugin_description
+
+Lee la descripción de un complemento habilitado y comprueba sus dependencias con las versiones activas. Durante una recarga, la descripción anterior sigue visible hasta que se activa la nueva versión. Un ID no válido da `bad_argument`. Un complemento ausente o deshabilitado da `not_found`. Se permiten hasta 128 dependencias y 512 comparaciones de versiones. El texto examinado y el resultado tienen un límite de 64 KiB cada uno. Superarlo da `budget_exceeded` y mantiene disponible `server_plugins`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | region, global, net, server, live | `messaging` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `plugin` | `str` | El ID exacto del complemento. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre. Cadenas `id`, `name`, `version`. Dos valores de tipo long `api_major`, `api_minor`. Cadena opcional `mc_version`. Indicador de un byte `reloadable`. Lista de compuestos ordenada por ID `dependencies` (`id`, `soft`, `state`). `state` (uno de `absent`, `mismatch`, `matched`).
+
+## server_build
+
+Lee las versiones del juego, el protocolo y la API del servidor en ejecución y los datos públicos de la publicación incluidos al compilar. Una compilación local puede omitirlos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Un compuesto NBT sin nombre. Cadenas `channel`, `game_version`, enteros Int `protocol`, `api_major`, `api_minor` y cadenas opcionales `tag`, `commit`, `commit_time`, `base_time`.

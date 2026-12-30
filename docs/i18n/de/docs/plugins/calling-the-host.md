@@ -66,7 +66,9 @@ Der Host initialisiert den Zufallszahlengenerator für `random_u64` mit einem de
 | `server_broadcast` | Sendet eine Systemnachricht an die Konsole und alle Spieler, die online sind, oder nur an Spieler mit einer bestimmten Berechtigung. Nur im regionalen und globalen Scope verfügbar. | `bad_argument`, wenn die Bytes keine Textkomponente bilden, die Nachricht über 1 MiB groß ist oder der Berechtigungsknoten ungültig ist. `budget_exceeded`, wenn dem Aufruf die Effektbytes ausgehen. |
 | `server_protocol` | Die vom Server verwendete Protokollversion. | |
 | `server_game_version` | Die Minecraft-Version, etwa `26.4.1`. | |
+| `server_build` | Lies den Veröffentlichungskanal, die Versionen und die verfügbaren Build-Angaben des Servers. | |
 | `server_plugins` | Aktivierte Plugins in Ladereihenfolge, pro Zeile ein Paar `id version` ohne Build-Metadaten. Außerhalb der Weltgenerierung. Benötigt `messaging`. | `budget_exceeded` bei mehr als 1 MiB. |
+| `plugin_description` | Mit `messaging` die deklarierte API-Version, den Anzeigenamen und die Abhängigkeiten lesen. | Eine ungültige ID ergibt `bad_argument`. Bei einem fehlenden oder deaktivierten Plugin ergibt sich `not_found`. |
 | `random_u64` | 64 Bit aus dem eigenen Zufallsdatenstrom des Plugins für diese Region, die globale Instanz oder diese Phase der Chunk-Generierung. Im Netzwerk-Scope nicht verfügbar. | |
 | `random_bytes` | `len` Bytes aus demselben Zufallsdatenstrom. Im Netzwerk-Scope nicht verfügbar. | `bad_argument` bei mehr als 65.536 Bytes. |
 
@@ -83,6 +85,25 @@ pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
 ```
 
 `[soft-dependencies]` legt die Reihenfolge für vorhandene kompatible Plugins fest. Ein aufgeführtes Plugin muss keinen Dienst anbieten. `plugin_services` zeigt die Versionen. Zum Aufrufen eines Dienstes holst du dir das Handle mit `service_lookup`.
+
+`PluginDescription.lookup` liefert eine Momentaufnahme. `reloadable` ist die Angabe im Manifest. Eine Abhängigkeit kann fehlen, in einer inkompatiblen Version vorliegen oder passen. Eine passende Version liefert kein Service-Handle. Nach einer Änderung die Beschreibung erneut abfragen.
+
+`ServerBuild.read` erfordert keine Berechtigung. `commit_time` und `base_time` geben die Zeitpunkte des Build-Commits und des letzten enthaltenen Commits von main an. `pins_match` prüft die angegebene API-Hauptversion und eine eventuell vorgegebene Minecraft-Version. Prüfe Berechtigungen und die Unterstützung einzelner Aufrufe gesondert.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{DependencyState, PluginDescription, ServerBuild}
+
+pub fn accepts_shop(ctx: GlobalCtx, id: String) -> bool ! AbiError {
+    let plugin = try PluginDescription.lookup(ctx, id)
+    let server = try ServerBuild.read(ctx)
+    if not plugin.pins_match(server) { return false }
+    let shop = plugin.dependency("shop") else return false
+    return shop.soft and shop.state == DependencyState.Matched
+}
+```
+
+Die Beschreibung erlaubt bis zu 128 Abhängigkeiten und 512 Versionsvergleiche. Für den geprüften Text und das Ergebnis gelten je 64 KiB. Eine Überschreitung ergibt `budget_exceeded`. `server_plugins` bleibt verfügbar.
 
 ## IDs und Text {#ids-and-text}
 

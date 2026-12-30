@@ -245,3 +245,35 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 Returns 1 for yes and 0 for no.
+
+## plugin_description
+
+Read an enabled plugin's description and check its dependencies against the enabled versions. During a reload the previous description stays visible until the replacement takes over. An invalid ID gives `bad_argument`. A missing or disabled plugin gives `not_found`. The description can include up to 128 dependencies and 512 version comparisons. The server checks up to 64 KiB of text and returns up to 64 KiB of data. Going over a limit gives `budget_exceeded` and leaves `server_plugins` available.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | region, global, net, server, live | `messaging` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `plugin` | `str` | The plugin's exact ID. |
+
+Result: `bytes`. An unnamed NBT compound with strings `id`, `name` and `version`, longs `api_major` and `api_minor`, an optional `mc_version` string and a `reloadable` byte. The `dependencies` list contains compounds in ID order. Each has an `id` string, a `soft` byte and a `state` string of `absent`, `mismatch` or `matched`. Flags are 0 or 1.
+
+## server_build
+
+Read the running server’s game, protocol and API versions and the public release stamps compiled into it. A local build may have no stamps.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Result: `bytes`. One unnamed NBT compound. Strings `channel`, `game_version`, Ints `protocol`, `api_major`, `api_minor`, optional strings `tag`, `commit`, `commit_time`, `base_time`.

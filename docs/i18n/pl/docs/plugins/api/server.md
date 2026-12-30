@@ -245,3 +245,35 @@ int32_t calcite_v1_server_paused(uint64_t ctx);
 ```
 
 Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## plugin_description
+
+Odczytuje opis aktywnej wtyczki i sprawdza jej zależności względem aktywnych wersji. Podczas przeładowania dotychczasowy opis pozostaje widoczny do chwili przejęcia pracy przez nową wersję. Nieprawidłowy identyfikator daje `bad_argument`. Brak wtyczki lub jej wyłączenie daje `not_found`. Opis może obejmować do 128 zależności i 512 porównań wersji. Sprawdzany tekst i wynik mają osobne limity po 64 KiB. Przekroczenie limitu daje `budget_exceeded` i pozostawia dostęp do `server_plugins`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.130 | region, global, net, server, live | `messaging` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `plugin` | `str` | Dokładny identyfikator wtyczki. |
+
+Wynik: `bytes`. Jeden nienazwany związek NBT. Napisy `id`, `name`, `version`. Dwie liczby typu long `api_major`, `api_minor`. Opcjonalny napis `mc_version`. Flaga bajtowa `reloadable`. Lista związków według identyfikatora `dependencies` (`id`, `soft`, `state`). `state` (jedna z wartości `absent`, `mismatch`, `matched`).
+
+## server_build
+
+Odczytaj wersje gry, protokołu i API działającego serwera oraz publiczne dane wydania zapisane przy kompilacji. Lokalna kompilacja może nie zawierać tych danych.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 507 | 1.130 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Wynik: `bytes`. Jeden nienazwany znacznik złożony NBT. Ciągi znaków `channel`, `game_version`, liczby typu Int `protocol`, `api_major`, `api_minor` i opcjonalne ciągi znaków `tag`, `commit`, `commit_time`, `base_time`.

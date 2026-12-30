@@ -73,7 +73,7 @@ const MIXED: str = #"
 import calcite.{AbiError, DATA_OWNER_GLOBAL, EVENT_FLAG_CANCELLABLE, GlobalCtx, LIFETIME_SAVED, LIFETIME_SESSION, LOG_LEVEL_INFO, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, RegionCtx, STATUS_BAD_HANDLE, STATUS_DENIED, STATUS_NOT_FOUND, World}
 import calcite.attrs.{Priority, on, plugin}
 import calcite.kit.{Event, to_bytes}
-import calcite.plugins.{PluginList}
+import calcite.plugins.{DependencyState, PluginDescription, PluginList, ServerBuild}
 import std.nbt.{Tag}
 
 @plugin(id: "zeta")
@@ -109,7 +109,33 @@ fn transition(ctx: GlobalCtx, e: Event, disabled: bool, first: bool) ! AbiError 
     if id == "alpha" { return }
     if id == "zeta" { fail AbiError { code: -1 } }
     let active = try PluginList.decode(try ctx.server_plugins())
+    let server = try ServerBuild.read(ctx)
+    let version = try ctx.abi_version()
+    if server.game_version != (try ctx.server_game_version()) or u32.wrap(server.protocol) != (try ctx.server_protocol()) { fail AbiError { code: -1 } }
+    if server.api_major != version >> 16 or server.api_minor != (version & 65535u32) { fail AbiError { code: -1 } }
     if active.version(try ctx.plugin_id()) != some(String("1.0.0")) or active.enabled("refused") { fail AbiError { code: -1 } }
+    // Only committed owners are visible, even for the first observer.
+    if active.enabled(id) {
+        let description = try PluginDescription.lookup(ctx, id)
+        if not description.pins_match(server) { fail AbiError { code: -1 } }
+        if description.id != id or active.version(id) != some(description.version.copy()) { fail AbiError { code: -1 } }
+        if id == "later" {
+            let required = description.dependency("probe") else fail AbiError { code: -1 }
+            let missing = description.dependency("missing") else fail AbiError { code: -1 }
+            let other = description.dependency("zeta") else fail AbiError { code: -1 }
+            if required.soft or required.state != DependencyState.Matched { fail AbiError { code: -1 } }
+            if not missing.soft or missing.state != DependencyState.Absent { fail AbiError { code: -1 } }
+            if not other.soft or other.state != DependencyState.Mismatch { fail AbiError { code: -1 } }
+        }
+    } else {
+        let err(gone) = ctx.plugin_description(id) else fail AbiError { code: -1 }
+        if gone.code != STATUS_NOT_FOUND { fail gone }
+        if id == "probe" and active.enabled("later") {
+            let later = try PluginDescription.lookup(ctx, "later")
+            let lost = later.dependency("probe") else fail AbiError { code: -1 }
+            if lost.state != DependencyState.Absent { fail AbiError { code: -1 } }
+        }
+    }
     let err(cancel) = Event.cancel(ctx, true) else fail AbiError { code: -1 }
     let err(edit) = ctx.event_set_field("plugin", to_bytes(Tag.String("another"))) else fail AbiError { code: -1 }
     if cancel.code != STATUS_DENIED or edit.code != STATUS_DENIED { fail AbiError { code: -1 } }
@@ -344,8 +370,8 @@ pub fn quit_watch(ctx: RegionCtx, e: Event) ! AbiError {
 
 const LEGACY: str = #"
 import calcite.abi
-import calcite.plugins.{PluginList}
-import calcite.{CALL_KIND_RELOAD, CALL_KIND_SERVICE, EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED, GlobalCtx}
+import calcite.plugins.{PluginDescription, PluginList, ServerBuild}
+import calcite.{CALL_KIND_RELOAD, CALL_KIND_SERVICE, EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED, GlobalCtx, STATUS_NOT_FOUND}
 import calcite.{CALL_KIND_EVENT, EVENT_PLAYER_KICK, EVENT_PLAYER_MOVE_BLOCK, LOG_LEVEL_INFO, PRIORITY_NORMAL}
 
 @export_c("calcite_v1_on_load")
@@ -360,8 +386,18 @@ fn load(ctx: u64) -> i32 {
     }
     if id == "trap" { return abi.event_subscribe(ctx, EVENT_PLUGIN_DISABLED, PRIORITY_NORMAL, mut handle) }
     if id == "later" or id == "subject" {
+        let host_build = ServerBuild.read(GlobalCtx { token: ctx })!
+        if host_build.game_version.is_empty() or host_build.channel.is_empty() { return -1 }
         let raw = GlobalCtx { token: ctx }.server_plugins()!
         let active = PluginList.decode(raw)!
+        // on_load sees the old owner until a replacement takes over.
+        match PluginDescription.lookup(GlobalCtx { token: ctx }, id) {
+            ok(previous) => {
+                if active.version(id) != some(previous.version.copy()) { return -1 }
+                if previous.api_major != 1 or previous.api_minor != 0 or previous.name != id { return -1 }
+            },
+            err(e) => { if e.code != STATUS_NOT_FOUND or active.enabled(id) { return -1 } },
+        }
         if id == "later" {
             // One enabled peer exports nothing. Neither a missing soft dependency nor
             // the plugin being loaded is an enabled peer.
@@ -390,7 +426,11 @@ fn load(ctx: u64) -> i32 {
 fn members(ctx: u64, what: str) -> i32 {
     let active = PluginList.decode(GlobalCtx { token: ctx }.server_plugins()!)!
     var names = List<String>()
-    for p in active.entries { names.push(p.id.copy()) }
+    for p in active.entries {
+        let current = PluginDescription.lookup(GlobalCtx { token: ctx }, p.id)!
+        if current.version != p.version { return -1 }
+        names.push(p.id.copy())
+    }
     return abi.log(ctx, LOG_LEVEL_INFO, "{what} {names.join(",")}")
 }
 
@@ -1563,7 +1603,7 @@ fn plugin_transitions(root: String, cascade: bool, handoff: bool = false) {
     for i in 1..ids.len() {
         let id = ids[i].copy()
         write("{plugins}/{id}.{ext}", plain.copy())!
-        let extra = if id == "later" { "[soft-dependencies]\nmissing = \"*\"\n" } else { "" }
+        let extra = if id == "later" { "[soft-dependencies]\nzeta = \"^2.0\"\nmissing = \"*\"\n" } else { "" }
         write_text("{plugins}/{id}.toml", "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.0\"\ncapabilities = [\"events\", \"messaging\"]\n[dependencies]\n{ids[i - 1]} = \"*\"\n{extra}")!
     }
     var settings = Settings { dir: plugins.copy(), cache: "{dir}/cache", reports: "{dir}/reports", universe: dir, trusted: ids, fault_limit: 1, wasm: some(WasmConfig { allow_download: variable("CI") != none }) }
