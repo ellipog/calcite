@@ -1780,6 +1780,8 @@ fn goal_kind_bit(g: Goal) -> u32 {
         Goal.Breed(_) => KIND_BREED,
         Goal.FollowParent(_) => KIND_FOLLOW_PARENT,
         Goal.Ranged(_) => KIND_RANGED | KIND_PINNED_PREY,
+        Goal.OcelotAttack(_) => KIND_PINNED_PREY,
+        Goal.Swell(_) => KIND_PINNED_PREY,
         Goal.Tempt(_) => KIND_TEMPT,
         Goal.Defend(_) => KIND_DEFEND,
         Goal.Melee(_) => KIND_MELEE,
@@ -1807,24 +1809,12 @@ fn goal_pinned_ids(g: Goal) -> (i32, i32) {
         Goal.OwnerHurt(o) => (o.chosen ?? -1, o.targeting.target_mob ?? -1),
         Goal.EnderLook(el) => (if el.target >= 0 { el.target } else { -1 }, el.targeting.target_mob ?? -1),
         Goal.Ranged(r) => (if r.target >= 0 { r.target } else { -1 }, -1),
+        // these goals can still follow their own target after the mob's target clears
+        Goal.OcelotAttack(o) => (o.target ?? -1, -1),
+        Goal.Swell(id) => (id, -1),
         Goal.FollowMob(fm) => (fm.following ?? -1, -1),
         Goal.Towards(t) => (t.target ?? -1, -1),
         _ => (-1, -1),
-    }
-}
-
-fn goal_has_pinned_prey(g: Goal) -> bool {
-    return match g {
-        Goal.Avoid(a) => a.to_avoid != none,
-        Goal.LookAtPlayer(l) => l.of != LOOK_PLAYERS and l.look_at != none,
-        Goal.Nearest(n) => n.found != none or n.targeting.target_mob != none,
-        Goal.HurtBy(h) => h.targeting.target_mob != none,
-        Goal.OwnerHurt(o) => o.chosen != none or o.targeting.target_mob != none,
-        Goal.EnderLook(el) => el.target >= 0 or el.targeting.target_mob != none,
-        Goal.Ranged(r) => r.target >= 0,
-        Goal.FollowMob(fm) => fm.following != none,
-        Goal.Towards(t) => t.target != none,
-        _ => false,
     }
 }
 
@@ -1845,6 +1835,7 @@ pub struct GoalSelector {
     // A slot that held a BreedGoal may keep its bit until a removal rebuilds the masks.
     // `breeds` still checks its kind and whether its goal is lent out.
     maybe_breed_mask: u64 = 0u64
+    maybe_panic_mask: u64 = 0u64
     edits: Shared<GoalEdits>? = none
     // Whether `removeAllGoals` took all its goals out and its type hasn't added them again since,
     // so plugins' edits coming add none of their goals (CAL-1853).
@@ -2268,9 +2259,20 @@ impl GoalSelector {
         if self.maybe_kinds & KIND_PANIC == 0 {
             return false
         }
-        for e in self.entries {
-            if e.running {
-                if let b = e.goal {
+        // a running slot can be lent out or hold a different goal after put
+        var left = self.running_mask & self.maybe_panic_mask
+        while left != 0u64 {
+            if let b = self.entries[usize.wrap(left.trailing_zeros())].goal {
+                if let Goal.Panic(_) = b.value {
+                    return true
+                }
+            }
+            left &= left - 1u64
+        }
+        if self.entries.len() <= 64usize { return false }
+        for i in 64usize..self.entries.len() {
+            if self.entries[i].running {
+                if let b = self.entries[i].goal {
                     if let Goal.Panic(_) = b.value {
                         return true
                     }
@@ -2335,7 +2337,8 @@ impl GoalSelector {
         }
         for e in self.entries {
             if let b = e.goal {
-                if goal_has_pinned_prey(b.value) {
+                let (p0, p1) = goal_pinned_ids(b.value)
+                if p0 >= 0 or p1 >= 0 {
                     return true
                 }
             }
@@ -2371,64 +2374,12 @@ impl GoalSelector {
         }
         for e in self.entries {
             if let b = e.goal {
-                match b.value {
-                    Goal.Avoid(a) => {
-                        if let id = a.to_avoid {
-                            out.push(id)
-                        }
-                    },
-                    Goal.LookAtPlayer(l) => {
-                        if l.of != LOOK_PLAYERS {
-                            if let id = l.look_at {
-                                out.push(id)
-                            }
-                        }
-                    },
-                    Goal.Nearest(n) => {
-                        if let id = n.found {
-                            out.push(id)
-                        }
-                        if let id = n.targeting.target_mob {
-                            out.push(id)
-                        }
-                    },
-                    Goal.HurtBy(h) => {
-                        if let id = h.targeting.target_mob {
-                            out.push(id)
-                        }
-                    },
-                    Goal.OwnerHurt(o) => {
-                        if let id = o.chosen {
-                            out.push(id)
-                        }
-                        if let id = o.targeting.target_mob {
-                            out.push(id)
-                        }
-                    },
-                    Goal.EnderLook(el) => {
-                        if el.target >= 0 {
-                            out.push(el.target)
-                        }
-                        if let id = el.targeting.target_mob {
-                            out.push(id)
-                        }
-                    },
-                    Goal.Ranged(r) => {
-                        if r.target >= 0 {
-                            out.push(r.target)
-                        }
-                    },
-                    Goal.FollowMob(fm) => {
-                        if let id = fm.following {
-                            out.push(id)
-                        }
-                    },
-                    Goal.Towards(t) => {
-                        if let id = t.target {
-                            out.push(id)
-                        }
-                    },
-                    _ => {},
+                let (p0, p1) = goal_pinned_ids(b.value)
+                if p0 >= 0 {
+                    out.push(p0)
+                }
+                if p1 >= 0 {
+                    out.push(p1)
                 }
             }
         }
@@ -2439,6 +2390,7 @@ impl GoalSelector {
         var rn: u64 = 0u64
         var pn: u64 = 0u64
         var breeds: u64 = 0u64
+        var panics: u64 = 0u64
         let n = self.entries.len().min(64usize)
         for i in 0..n {
             let bit = 1u64 << u64(i)
@@ -2450,6 +2402,9 @@ impl GoalSelector {
             }
             if self.entries[i].start_kind == START_BREED {
                 breeds |= bit
+            }
+            if self.entries[i].start_kind == START_PANIC {
+                panics |= bit
             }
             var p0 = -1
             var p1 = -1
@@ -2468,13 +2423,20 @@ impl GoalSelector {
         self.running_mask = rn
         self.pinned_mask = pn
         self.maybe_breed_mask = breeds
+        self.maybe_panic_mask = panics
         self.plain_slime_cache = 0u8
     }
 
     fn remember_kind(mut self, i: usize, kb: u32) {
         self.maybe_kinds |= kb
-        if kb & KIND_BREED != 0 and i < 64 {
-            self.maybe_breed_mask |= 1u64 << u64(i)
+        if i < 64 {
+            let bit = 1u64 << u64(i)
+            if kb & KIND_BREED != 0 {
+                self.maybe_breed_mask |= bit
+            }
+            if kb & KIND_PANIC != 0 {
+                self.maybe_panic_mask |= bit
+            }
         }
     }
 
@@ -3658,6 +3620,7 @@ impl GoalSelector {
         self.running_mask = 0u64
         self.pinned_mask = 0u64
         self.maybe_breed_mask = 0u64
+        self.maybe_panic_mask = 0u64
         self.emptied = true
         self.plain_slime_cache = 0u8
     }
