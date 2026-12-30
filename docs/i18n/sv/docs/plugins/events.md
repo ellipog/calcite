@@ -1134,7 +1134,7 @@ Sätt `duration` efter vanillas skalning, i positiva tickar eller `-1` för oän
 | `"portal_create"` | ja | `world`, `pos`, `reason`, `states`*, `source`, `actor`? |
 | `"sponge_absorb"` | ja | `world`, `pos`, `states`*, `source`, `actor`? |
 | `"cauldron_change"` | ja | `world`, `pos`, `was`, `state`*, `reason`, `source`, `actor`? |
-| `"tnt_prime"` | ja | `world`, `pos`, `reason`, `source`, `actor`?, `from`? |
+| `"tnt_prime"` | ja | `world`, `pos`, `reason`, `source`, `actor`?, `from`?, `direct`?, `gone`? |
 | `"redstone_change"` | nej | `world`, `pos`, `old_power`, `new_power`* |
 | `"redstone_switch"` | nej | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | ja | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |

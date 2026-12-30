@@ -3312,7 +3312,9 @@ Ein TNT-Block wird gleich gezündet. Bei einem Abbruch bleibt der Block. Ein Feu
 | `reason` | `str` | nein | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` oder `dispenser`. |
 | `source` | `str` | nein | Der Typ der Entität, die dahintersteckt, etwa `minecraft:player`, oder leer für keine. |
 | `actor` | `nbt` | nein | Wer dahintersteckt, als Compound mit der `uuid` als vier Ints. Optional. |
-| `from` | `block_pos` | nein | Der Werfer, der es gezündet hat, falls es einer war. Optional. |
+| `from` | `block_pos` | nein | Der Werfer oder das Feuer, von dem es gezündet wurde, falls es so war. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | nein | Die Entität, die es selbst gezündet hat, etwa ein Pfeil oder anderes TNT, das explodiert ist. Optional. |
+| `gone` | `nbt` | nein | Was das Ereignis nennt, aber schon verschwunden ist, etwa ein Schneeball nach dem Treffer oder explodiertes TNT. Eine Liste von Compounds mit den Handles `entity` und `world` sowie `body`, den gespeicherten Daten mit `id` und `UUID`. Optional. |
 
 ## chunk_view
 

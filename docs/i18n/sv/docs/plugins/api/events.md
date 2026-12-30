@@ -3312,7 +3312,9 @@ Ett TNT-block är på väg att tändas. Avbryts den blir blocket kvar. En eld br
 | `reason` | `str` | nej | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` eller `dispenser`. |
 | `source` | `str` | nej | Typen på entiteten bakom det, till exempel `minecraft:player`, eller tom utan någon. |
 | `actor` | `nbt` | nej | Den som ligger bakom, som en compound med `uuid` i fyra heltal. Valfritt. |
-| `from` | `block_pos` | nej | Dispensern som tände den, om en gjorde det. Valfritt. |
+| `from` | `block_pos` | nej | Dispensern eller elden som tände den, om det var någon av dem. Valfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nej | Entiteten som själv tände den, till exempel en pil eller annan TNT som small. Valfritt. |
+| `gone` | `nbt` | nej | Det händelsen nämner som redan är borta, till exempel en snöboll som träffade eller TNT som small. En lista med compounds: handtagen `entity` och `world`, och `body`, dess sparade data med `id` och `UUID`. Valfritt. |
 
 ## chunk_view
 

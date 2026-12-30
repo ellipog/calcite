@@ -1134,7 +1134,7 @@ API 1.164 以降、ネザーポータル、エンドポータル、エンドゲ�
 | `"portal_create"` | はい | `world`, `pos`, `reason`, `states`*, `source`, `actor`? |
 | `"sponge_absorb"` | はい | `world`, `pos`, `states`*, `source`, `actor`? |
 | `"cauldron_change"` | はい | `world`, `pos`, `was`, `state`*, `reason`, `source`, `actor`? |
-| `"tnt_prime"` | はい | `world`, `pos`, `reason`, `source`, `actor`?, `from`? |
+| `"tnt_prime"` | はい | `world`, `pos`, `reason`, `source`, `actor`?, `from`?, `direct`?, `gone`? |
 | `"redstone_change"` | いいえ | `world`, `pos`, `old_power`, `new_power`* |
 | `"redstone_switch"` | いいえ | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | はい | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |

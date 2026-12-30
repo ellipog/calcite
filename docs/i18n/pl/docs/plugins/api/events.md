@@ -3312,7 +3312,9 @@ Blok TNT ma zostać odpalony. Po anulowaniu blok pozostaje. Ogień obok próbuje
 | `reason` | `str` | nie | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` lub `dispenser`. |
 | `source` | `str` | nie | Typ bytu, który za tym stoi, np. `minecraft:player`, lub pusta wartość, jeśli go nie ma. |
 | `actor` | `nbt` | nie | Kto za tym stoi, jako złożony tag z `uuid` w postaci czterech wartości int. Opcjonalne. |
-| `from` | `block_pos` | nie | Dozownik, który je odpalił, jeśli to on. Opcjonalne. |
+| `from` | `block_pos` | nie | Dozownik lub ogień, który je odpalił, jeśli tak było. Opcjonalne. |
+| `direct` | [`handle:entity`](README.md#handles) | nie | Byt, który sam je odpalił, np. strzała lub inne TNT, które wybuchło. Opcjonalne. |
+| `gone` | `nbt` | nie | Byty wymienione w zdarzeniu, których już nie ma, na przykład śnieżka, która trafiła w cel, lub TNT, które wybuchło. Lista złożonych tagów z uchwytami `entity` i `world` oraz z `body`, czyli zapisanymi danymi bytu z `id` i `UUID`. Opcjonalne. |
 
 ## chunk_view
 

@@ -3312,7 +3312,9 @@ En TNT-blokk er i ferd med å tennes. Avbrytes den, blir blokken stående. En il
 | `reason` | `str` | nei | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` eller `dispenser`. |
 | `source` | `str` | nei | Typen til entiteten som står bak, for eksempel `minecraft:player`, eller tom uten noen. |
 | `actor` | `nbt` | nei | Den som står bak, som et compound med `uuid` i fire heltall. Valgfritt. |
-| `from` | `block_pos` | nei | Dispenseren som tente den, hvis en gjorde det. Valgfritt. |
+| `from` | `block_pos` | nei | Dispenseren eller ilden som tente den, hvis det var en. Valgfritt. |
+| `direct` | [`handle:entity`](README.md#handles) | nei | Entiteten som selv tente den, for eksempel en pil eller annen TNT som gikk av. Valgfritt. |
+| `gone` | `nbt` | nei | Det hendelsen nevner som er borte allerede, som en snøball som traff eller TNT som gikk av. En liste med compounds: handlene `entity` og `world`, og `body`, de lagrede dataene med `id` og `UUID`. Valgfritt. |
 
 ## chunk_view
 

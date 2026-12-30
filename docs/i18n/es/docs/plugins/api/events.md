@@ -3312,7 +3312,9 @@ Un bloque de TNT está a punto de encenderse. Cancelarlo deja el bloque. Un fueg
 | `reason` | `str` | no | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` o `dispenser`. |
 | `source` | `str` | no | El tipo de la entidad que lo causa, como `minecraft:player`, o vacío si no la hay. |
 | `actor` | `nbt` | no | Quien lo causa, como compuesto con el `uuid` en cuatro enteros. Opcional. |
-| `from` | `block_pos` | no | El dispensador que lo encendió, si fue uno. Opcional. |
+| `from` | `block_pos` | no | El dispensador o el fuego que lo encendió, si fue uno. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | La entidad que lo encendió directamente, como una flecha u otra TNT que estalló. Opcional. |
+| `gone` | `nbt` | no | Lo que nombra el evento y ya no está, como una bola de nieve que dio en algo o una TNT que estalló. Una lista de compounds: los handles `entity` y `world`, y `body`, sus datos guardados con `id` y `UUID`. Opcional. |
 
 ## chunk_view
 

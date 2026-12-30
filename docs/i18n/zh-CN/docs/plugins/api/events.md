@@ -3312,7 +3312,9 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `reason` | `str` | 否 | `fire`、`redstone`、`player`、`explosion`、`projectile`、`block_break` 或 `dispenser`。 |
 | `source` | `str` | 否 | 造成变化的实体的类型，例如 `minecraft:player`；没有实体时为空。 |
 | `actor` | `nbt` | 否 | 造成变化者，为一个复合标签，其中 `uuid` 为四个整数。 可选。 |
-| `from` | `block_pos` | 否 | 点燃它的发射器（如果有）。 可选。 |
+| `from` | `block_pos` | 否 | 点燃它的发射器或火（如果有）。 可选。 |
+| `direct` | [`handle:entity`](README.md#handles) | 否 | 直接点燃它的实体，例如箭或其他已爆炸的 TNT。 可选。 |
+| `gone` | `nbt` | 否 | 事件提到的、已经不在的东西，例如击中目标的雪球或已爆炸的 TNT。由 compound 组成的列表：句柄 `entity` 和 `world`，以及 `body`，即带有 `id` 和 `UUID` 的保存数据。 可选。 |
 
 ## chunk_view
 

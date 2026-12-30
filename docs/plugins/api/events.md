@@ -3312,7 +3312,9 @@ A block of TNT is about to be primed. Cancelling leaves the block. A fire beside
 | `reason` | `str` | no | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` or `dispenser`. |
 | `source` | `str` | no | The type of the entity behind it, such as `minecraft:player`, or empty for none. |
 | `actor` | `nbt` | no | Whoever is behind it, as a compound with the `uuid` as four ints. Optional. |
-| `from` | `block_pos` | no | The dispenser that lit it, if one did. Optional. |
+| `from` | `block_pos` | no | The dispenser or the fire that lit it, if one did. Optional. |
+| `direct` | [`handle:entity`](README.md#handles) | no | The entity that lit it itself, such as an arrow or other TNT that went off. Optional. |
+| `gone` | `nbt` | no | What the event names that has gone already, such as a snowball that hit or TNT that went off. A list of compounds: the handles `entity` and `world`, and `body`, its saved data with `id` and `UUID`. Optional. |
 
 ## chunk_view
 

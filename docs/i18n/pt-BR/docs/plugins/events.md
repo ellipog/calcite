@@ -1134,7 +1134,7 @@ Defina `duration` após o ajuste do jogo como um número positivo de ticks ou `-
 | `"portal_create"` | sim | `world`, `pos`, `reason`, `states`*, `source`, `actor`? |
 | `"sponge_absorb"` | sim | `world`, `pos`, `states`*, `source`, `actor`? |
 | `"cauldron_change"` | sim | `world`, `pos`, `was`, `state`*, `reason`, `source`, `actor`? |
-| `"tnt_prime"` | sim | `world`, `pos`, `reason`, `source`, `actor`?, `from`? |
+| `"tnt_prime"` | sim | `world`, `pos`, `reason`, `source`, `actor`?, `from`?, `direct`?, `gone`? |
 | `"redstone_change"` | não | `world`, `pos`, `old_power`, `new_power`* |
 | `"redstone_switch"` | não | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | sim | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |

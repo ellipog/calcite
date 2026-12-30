@@ -1134,7 +1134,7 @@ Set `duration` after vanilla scaling, in positive ticks or `-1` for infinite. Fo
 | `"portal_create"` | yes | `world`, `pos`, `reason`, `states`*, `source`, `actor`? |
 | `"sponge_absorb"` | yes | `world`, `pos`, `states`*, `source`, `actor`? |
 | `"cauldron_change"` | yes | `world`, `pos`, `was`, `state`*, `reason`, `source`, `actor`? |
-| `"tnt_prime"` | yes | `world`, `pos`, `reason`, `source`, `actor`?, `from`? |
+| `"tnt_prime"` | yes | `world`, `pos`, `reason`, `source`, `actor`?, `from`?, `direct`?, `gone`? |
 | `"redstone_change"` | no | `world`, `pos`, `old_power`, `new_power`* |
 | `"redstone_switch"` | no | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | yes | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |

@@ -1134,7 +1134,7 @@ Setze `duration` nach der Skalierung durch Vanilla auf eine positive Tickzahl od
 | `"portal_create"` | Ja | `world`, `pos`, `reason`, `states`*, `source`, `actor`? |
 | `"sponge_absorb"` | Ja | `world`, `pos`, `states`*, `source`, `actor`? |
 | `"cauldron_change"` | Ja | `world`, `pos`, `was`, `state`*, `reason`, `source`, `actor`? |
-| `"tnt_prime"` | Ja | `world`, `pos`, `reason`, `source`, `actor`?, `from`? |
+| `"tnt_prime"` | Ja | `world`, `pos`, `reason`, `source`, `actor`?, `from`?, `direct`?, `gone`? |
 | `"redstone_change"` | Nein | `world`, `pos`, `old_power`, `new_power`* |
 | `"redstone_switch"` | Nein | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | Ja | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |

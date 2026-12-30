@@ -3312,7 +3312,9 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `reason` | `str` | いいえ | `fire`、`redstone`、`player`、`explosion`、`projectile`、`block_break`、`dispenser` のいずれか。 |
 | `source` | `str` | いいえ | 起こしたエンティティの種類（`minecraft:player` など）。なければ空です。 |
 | `actor` | `nbt` | いいえ | 起こした者。`uuid` を4つの整数で持つコンパウンドです。 省略できます。 |
-| `from` | `block_pos` | いいえ | 着火したディスペンサー（ある場合）。 省略できます。 |
+| `from` | `block_pos` | いいえ | 着火したディスペンサーまたは火（ある場合）。 省略できます。 |
+| `direct` | [`handle:entity`](README.md#handles) | いいえ | 直接着火したエンティティ。矢や、爆発したほかの TNT など。 省略できます。 |
+| `gone` | `nbt` | いいえ | イベントが指すもののうち、すでにいないもの。当たった雪玉や爆発した TNT など。compound のリストで、ハンドルの `entity` と `world`、そして `id` と `UUID` を含む保存データの `body` を持ちます。 省略できます。 |
 
 ## chunk_view
 

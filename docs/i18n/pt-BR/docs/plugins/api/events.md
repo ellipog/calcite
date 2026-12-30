@@ -3312,7 +3312,9 @@ Um bloco de TNT está prestes a ser aceso. Cancelar deixa o bloco. Um fogo ao la
 | `reason` | `str` | não | `fire`, `redstone`, `player`, `explosion`, `projectile`, `block_break` ou `dispenser`. |
 | `source` | `str` | não | O tipo da entidade por trás disso, como `minecraft:player`, ou vazio se não houver. |
 | `actor` | `nbt` | não | Quem está por trás disso, como um composto com o `uuid` em quatro inteiros. Opcional. |
-| `from` | `block_pos` | não | O ejetor que o acendeu, se foi um. Opcional. |
+| `from` | `block_pos` | não | O ejetor ou o fogo que o acendeu, se foi um deles. Opcional. |
+| `direct` | [`handle:entity`](README.md#handles) | não | A entidade que o acendeu diretamente, como uma flecha ou outro TNT que explodiu. Opcional. |
+| `gone` | `nbt` | não | O que o evento cita e já não está lá, como uma bola de neve que acertou ou uma TNT que explodiu. Uma lista de compounds: os handles `entity` e `world`, e `body`, os dados salvos com `id` e `UUID`. Opcional. |
 
 ## chunk_view
 

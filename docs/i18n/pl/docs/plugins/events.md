@@ -1134,7 +1134,7 @@ Ustaw `duration` po uwzględnieniu standardowego skalowania w grze. Podaj dodatn
 | `"portal_create"` | Tak | `world`, `pos`, `reason`, `states`*, `source`, `actor`? |
 | `"sponge_absorb"` | Tak | `world`, `pos`, `states`*, `source`, `actor`? |
 | `"cauldron_change"` | Tak | `world`, `pos`, `was`, `state`*, `reason`, `source`, `actor`? |
-| `"tnt_prime"` | Tak | `world`, `pos`, `reason`, `source`, `actor`?, `from`? |
+| `"tnt_prime"` | Tak | `world`, `pos`, `reason`, `source`, `actor`?, `from`?, `direct`?, `gone`? |
 | `"redstone_change"` | Nie | `world`, `pos`, `old_power`, `new_power`* |
 | `"redstone_switch"` | Nie | `world`, `pos`, `old_power`, `new_power`* |
 | `"piston_move"` | Tak | `world`, `pos`, `extending`, `blocks`, `destroyed`, `affected` |

@@ -1,0 +1,136 @@
+/// What a converted plugin hears of TNT that's lit in five ways, by Bukkit's `TNTPrimeEvent` and by Paper's old one of the
+/// same name (CAL-2839), as a running Paper 26.4.1 had it. The old one only comes for fire, second. With that one alone
+/// refused, the TNT stays and both come again at the fire's next try. The block is still TNT when it's asked, but for an
+/// explosion: that has taken it by then here, and on Paper it hasn't.
+module test.plugin_java_old_tnt
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer_fast, use_on}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+const PLUGIN: str = #"
+field String off
+enable
+  off = "nothing"
+on com/destroystokyo/paper/event/block/TNTPrimeEvent NORMAL
+  e.setCancelled(off.equals("old"))
+on com/destroystokyo/paper/event/block/TNTPrimeEvent MONITOR
+  log "old", e.getReason(), e.getPrimerEntity(), e.getBlock().getType()
+on org/bukkit/event/block/TNTPrimeEvent MONITOR
+  log "new", e.getCause(), e.getPrimingEntity(), e.getPrimingBlock(), e.getBlock().getType()
+command offnothing
+  off = "nothing"
+command offold
+  off = "old"
+command shoot
+  World w = Bukkit.getWorlds().get(0) as World
+  Arrow a = w.spawn(new Location(w, 30.5, 102.0, 0.5), Arrow.class) as Arrow
+  a.setShooter(Bukkit.getPlayerExact("Ann"))
+  a.setFireTicks(200)
+  a.setVelocity(new Vector(0.0, -1.0, 0.0))
+"#
+
+/// How long a fire may take to burn the block beside it. It tries every 30 to 39 ticks, and one of three takes it.
+const PATIENCE: i32 = 3000
+
+fn is_there(s: mut Server, what: str) -> bool {
+    return answer_fast(mut s.rig, "execute if {what}").contains("passed")
+}
+
+// What the plugin has logged since the log was last cleared, once there are `wanted` lines or `most` ticks are over.
+fn heard(s: mut Server, wanted: usize, most: i32) -> List<String> {
+    var left = most
+    loop {
+        s.listen()
+        let lines = s.log.map(|l| l.trim_prefix("[oldtnt] ").copy())
+        if lines.len() >= wanted or left <= 0 { return lines }
+        s.rig.tick_n(5)
+        left -= 5
+    }
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "OldTnt.jar")
+    write(jar, plugin_jar("OldTnt", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "oldtnt.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it") and not told.contains("never calls either"), told)
+    var s = Server.start(dir.copy(), 1)
+    let ann = s.join("Ann")
+    let ready: List<str> = [
+        "gamemode creative Ann", "gamerule spawn_mobs false", "gamerule block_drops false", "fill 20 98 -10 40 99 14 obsidian",
+        "fill 20 100 -10 40 108 14 air", "tp Ann 30.5 100 -2.5 0 30", "item replace entity Ann weapon.mainhand with flint_and_steel",
+    ]
+    for line in ready { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.tick_n(2)
+
+    // How it's lit, Bukkit's cause, whoever Paper names, and whether that names the fire's block.
+    let ways: List<(str, str, str)> = [
+        ("flint", "PLAYER", "CraftPlayer"), ("arrow", "PROJECTILE", "CraftArrow"), ("redstone", "REDSTONE", "null"), ("fire", "FIRE", "null"),
+        ("explosion", "EXPLOSION", "CraftTNTPrimed"),
+    ]
+    var sequence = 1
+    for off in ["nothing", "old"] {
+        for (way, cause, who) in ways {
+            let fresh: List<str> = [
+                "offnothing", "fill 20 98 -10 40 99 14 obsidian", "fill 20 100 0 40 108 14 air", "kill @e[type=tnt]", "kill @e[type=arrow]",
+                "setblock 30 100 0 tnt",
+            ]
+            for line in fresh { s.rig.console(line) }
+            s.rig.console("off{off}")
+            s.rig.tick_n(2)
+            s.listen()
+            s.log.clear()
+            match way {
+                "flint" => {
+                    s.rig.send(ann, use_on(BlockPos { x: 30, y: 100, z: 0 }, sequence))
+                    sequence += 1
+                },
+                "arrow" => s.rig.console("shoot"),
+                "redstone" => s.rig.console("setblock 30 100 1 redstone_block"),
+                "fire" => {
+                    s.rig.console("setblock 30 99 1 netherrack")
+                    s.rig.console("setblock 30 100 1 fire")
+                },
+                _ => s.rig.console("summon tnt 30.5 100 2.5 \{fuse:1\}"),
+            }
+            let is_fire = way == "fire"
+            let stays = is_fire and off == "old"
+            let lines = heard(mut s, if stays { 4 } else if is_fire { 2 } else { 1 }, if is_fire { PATIENCE } else { 40 })
+            // Any more would come right after.
+            s.rig.tick_n(2)
+            let all = heard(mut s, 0, 0)
+            let what = "lit by {way} with {off} refused"
+            s.want(all.len() == lines.len(), "{what}: {all}")
+            s.want(lines.len() == (if stays { 4 } else if is_fire { 2 } else { 1 }), "{what}: {lines}")
+            for (i, line) in lines.enumerate() {
+                if is_fire and i % 2 == 1 {
+                    s.want(line == "old FIRE null TNT", "{what}, the old one: {line}")
+                } else {
+                    s.want(line.starts_with("new {cause} {who}") and (line.ends_with(" TNT") or way == "explosion"), "{what}, Bukkit's: {line}")
+                    s.want(line.contains("type=FIRE") == is_fire, "{what}, only fire is a block that lights it: {line}")
+                }
+            }
+            let is_left = is_there(mut s, "block 30 100 0 tnt")
+            let is_lit = is_there(mut s, "entity @e[type=tnt]")
+            s.want(is_left == stays and is_lit != stays, "{what}: the block is {if is_left { "there" } else { "gone" }}, and TNT is {if is_lit { "lit" } else { "not lit" }}")
+        }
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}
