@@ -79,7 +79,228 @@ fn layout_marker(state: SectionState) -> u8? {
     return none
 }
 
+// The light in a section of `keep_old_light`'s is of an earlier save, which no reader is to take for the
+// chunk's: a chunk whose light isn't on is given it anew.
+const OLD_LIGHT_KEY: str = "calcite:old_light"
+
+// A section's bytes as a provider has them, taken apart: all but its light, that light's entries, where
+// they go in the rest, and whether the rest is its height alone.
+struct SplitLight {
+    plain: List<u8>
+    sky: List<u8> = List<u8>()
+    block: List<u8> = List<u8>()
+    sky_at: usize = 0
+    block_at: usize = 0
+    height: i32 = 1000
+    height_alone: bool = true
+}
+
+// None where the bytes aren't a section as `write_section` writes it.
+fn split_light(section: List<u8>) -> SplitLight? {
+    var out = SplitLight { plain: List<u8>() }
+    out.plain.reserve(section.len())
+    var at = 0usize
+    var sky_placed = false
+    while at < section.len() and section[at] != 0 {
+        let start = at
+        let kind = section[at]
+        if section.len() - at < 3 { return none }
+        let name_at = at + 3
+        at = name_at + usize(section[start + 1]) * 256 + usize(section[start + 2])
+        if at > section.len() { return none }
+        let len = at - name_at
+        var acc = Accounter.unlimited()
+        if let err(_) = skip_tag(kind, section, mut at, mut acc) { return none }
+        if kind == 7 and eq_key(section, name_at, len, "SkyLight") {
+            if not out.sky.is_empty() { return none }
+            out.sky = section[start..at].copy()
+            continue
+        }
+        if kind == 7 and eq_key(section, name_at, len, "BlockLight") {
+            if not out.block.is_empty() { return none }
+            out.block = section[start..at].copy()
+            continue
+        }
+        if not sky_placed and (eq_key(section, name_at, len, "biomes") or eq_key(section, name_at, len, "Y")) {
+            out.sky_at = out.plain.len()
+            sky_placed = true
+        }
+        if kind == 1 and eq_key(section, name_at, len, "Y") {
+            out.block_at = out.plain.len()
+            out.height = i32(i8.wrap(section[at - 1]))
+        } else {
+            out.height_alone = false
+        }
+        out.plain.extend(section[start..at])
+    }
+    if at + 1 != section.len() or out.height == 1000 { return none }
+    out.plain.push(0)
+    return some(out)
+}
+
+/// A chunk's save without its light, `desired`, with the light that `from` has, the save before it, so that
+/// the next one with its light changes only what's new of it: a chunk is saved without it as the rescue
+/// journal asks for it, and with it a moment later. It's marked, and `join_chunk_sections` leaves such
+/// light out. Nothing is done where `desired` has light of its own, or `from` none.
+pub fn keep_old_light(from: SectionState, desired: mut SectionState) {
+    let on = String("isLightOn")
+    let mark = String(OLD_LIGHT_KEY)
+    if desired.metadata.contains(on) or desired.metadata.contains(mark) { return }
+    if not from.metadata.contains(on) and not from.metadata.contains(mark) { return }
+    // A slot is a section's place in the save. Where there's light below the world, that comes first, and each
+    // section of the world is one further on than in a save without it.
+    var on_by = 0u32
+    if let (lowest, first) = ends_of(from, desired) {
+        let below = split_light(lowest) else return
+        let bottom = split_light(first) else return
+        if below.height_alone and below.height + 1 == bottom.height { on_by = 1 }
+    }
+    var made = List<(u32, List<u8>)>()
+    var kept = false
+    for (at, now) in desired.sections {
+        let its = split_light(now) else return
+        if not its.sky.is_empty() or not its.block.is_empty() or its.height_alone { return }
+        let slot = at + on_by
+        let old = from.sections.find(slot) else {
+            if on_by != 0 { made.push((slot, now.copy())) }
+            continue
+        }
+        let before = split_light(old) else return
+        if before.sky.is_empty() and before.block.is_empty() {
+            if on_by != 0 { made.push((slot, now.copy())) }
+            continue
+        }
+        if before.height != its.height { return }
+        kept = true
+        if before.plain == now {
+            made.push((slot, old.copy()))
+            continue
+        }
+        var bytes = List<u8>()
+        bytes.reserve(now.len() + before.sky.len() + before.block.len())
+        bytes.extend(now[..its.sky_at])
+        bytes.extend(before.sky)
+        bytes.extend(now[its.sky_at..its.block_at])
+        bytes.extend(before.block)
+        bytes.extend(now[its.block_at..])
+        made.push((slot, bytes))
+    }
+    for (slot, old) in from.sections {
+        if slot >= on_by and desired.sections.contains(slot - on_by) { continue }
+        // Those above and below the world have light alone.
+        let before = split_light(old) else return
+        if not before.height_alone { return }
+        kept = true
+        made.push((slot, old.copy()))
+    }
+    if not kept { return }
+    if on_by != 0 { desired.sections.clear() }
+    while let (slot, bytes) = made.pop() { desired.sections.insert(slot, bytes) }
+    var field = List<u8>()
+    put_byte_entry(mut field, OLD_LIGHT_KEY, 1)
+    desired.metadata.insert(mark, field)
+}
+
+// The first section of each, where both have one.
+fn ends_of(from: SectionState, desired: SectionState) -> (List<u8>, List<u8>)? {
+    let lowest = from.sections.find(0) else return none
+    let first = desired.sections.find(0) else return none
+    return some((lowest.copy(), first.copy()))
+}
+
+/// Whether the light in `state` is an earlier save's, which `join_chunk_sections` leaves out.
+pub fn has_old_light(state: SectionState) -> bool { return state.metadata.contains(String(OLD_LIGHT_KEY)) }
+
+// `state` as it was before `keep_old_light`, but for the slots.
+fn without_old_light(state: SectionState) -> SectionState {
+    var out = SectionState { revision: state.revision }
+    for (slot, bytes) in state.sections {
+        if let its = split_light(bytes) {
+            if not its.height_alone { out.sections.insert(slot, its.plain) }
+        } else {
+            out.sections.insert(slot, bytes.copy())
+        }
+    }
+    for (name, value) in state.metadata {
+        if name != OLD_LIGHT_KEY { out.metadata.insert(name.copy(), value.copy()) }
+    }
+    return out
+}
+
+// A section as `write_section` orders it: its blocks, sky light, biomes, block light and height. What's
+// negative isn't there.
+fn put_test_section(y: i8, blocks: i32, sky: i32, biomes: i32, block: i32) -> List<u8> {
+    var out = List<u8>()
+    if blocks >= 0 { put_byte_entry(mut out, "block_states", i8.wrap(blocks)) }
+    if sky >= 0 { put_u8_array_entry(mut out, "SkyLight", [u8.wrap(sky); 2048].to_list()) }
+    if biomes >= 0 { put_byte_entry(mut out, "biomes", i8.wrap(biomes)) }
+    if block >= 0 { put_u8_array_entry(mut out, "BlockLight", [u8.wrap(block); 2048].to_list()) }
+    put_byte_entry(mut out, "Y", y)
+    put_end(mut out)
+    return out
+}
+
+@test
+fn a_save_without_its_light_keeps_the_last_ones_but_reads_without() ! String {
+    var on = List<u8>()
+    put_byte_entry(mut on, "isLightOn", 1)
+    var lit = SectionState { revision: 7 }
+    // Light alone below and above the world.
+    lit.sections.insert(0, put_test_section(-5, -1, -1, -1, 3))
+    lit.sections.insert(1, put_test_section(-4, 1, 4, 1, 5))
+    lit.sections.insert(2, put_test_section(-3, 2, 6, 1, -1))
+    lit.sections.insert(3, put_test_section(-2, 3, -1, 1, -1))
+    lit.sections.insert(4, put_test_section(-1, -1, 9, -1, -1))
+    lit.metadata.insert("isLightOn", on)
+    // Without it, and with a block changed in the first. Nothing is below the world here, so its slots begin
+    // with the world's.
+    var plain = SectionState { revision: 8 }
+    plain.sections.insert(0, put_test_section(-4, 9, -1, 1, -1))
+    plain.sections.insert(1, put_test_section(-3, 2, -1, 1, -1))
+    plain.sections.insert(2, put_test_section(-2, 3, -1, 1, -1))
+    var kept = plain.copy()
+    keep_old_light(lit, mut kept)
+    assert(kept.sections[1] == put_test_section(-4, 9, 4, 1, 5))
+    for slot in [0u32, 2, 3, 4] { assert(kept.sections[slot] == lit.sections[slot]) }
+    assert(kept.metadata.contains("calcite:old_light") and not kept.metadata.contains("isLightOn"))
+    // Nobody reads that light, not even after another such save.
+    assert(join_chunk_sections(kept) == join_chunk_sections(plain))
+    var again = plain.copy()
+    keep_old_light(kept, mut again)
+    assert(again == kept)
+    // With no light below the world, the slots are the same in both.
+    var above = SectionState { revision: 7, metadata: lit.metadata.copy() }
+    for slot in 1u32..5 { above.sections.insert(slot - 1, lit.sections[slot].copy()) }
+    var level = plain.copy()
+    keep_old_light(above, mut level)
+    assert(level.sections[0] == put_test_section(-4, 9, 4, 1, 5) and level.sections.len() == 4)
+    for slot in 1u32..4 { assert(level.sections[slot] == above.sections[slot]) }
+    assert(join_chunk_sections(level) == join_chunk_sections(plain))
+    // A save with its light is left alone, and so is one after a save that had none.
+    var whole = lit.copy()
+    keep_old_light(kept, mut whole)
+    assert(whole == lit)
+    var first = plain.copy()
+    keep_old_light(plain, mut first)
+    assert(first == plain)
+    // Where a slot has another height now, or its bytes aren't a section, nothing is kept.
+    var moved = plain.copy()
+    moved.sections[0] = put_test_section(-3, 9, -1, 1, -1)
+    let was = moved.copy()
+    keep_old_light(lit, mut moved)
+    assert(moved == was)
+    let good = plain.sections[0].copy()
+    for n in 0..good.len() {
+        var cut = plain.copy()
+        cut.sections[0] = good[..n].copy()
+        let before = cut.copy()
+        keep_old_light(lit, mut cut)
+        assert(cut == before)
+    }
+}
+
 pub fn join_chunk_sections(state: SectionState) -> List<u8> {
+    if has_old_light(state) { return join_chunk_sections(without_old_light(state)) }
     let before: List<str> = ["zPos", "calcite:provider_biomes", "block_entities", "yPos", "calcite:flat_noise", "LastUpdate", "structures", "InhabitedTime", "xPos", "blending_data", "Heightmaps"]
     let after: List<str> = ["isLightOn", "retrogen", "entities", "UpgradeData", "block_ticks", "PostProcessing", "DataVersion", "fluid_ticks", "status"]
     let layout = layout_marker(state)

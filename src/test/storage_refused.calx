@@ -444,6 +444,11 @@ impl StorageInstance for MemoryInstance {
     }
 
     fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        var ignored: SectionState? = none
+        return self.load_for_edit(kind, pos, mut ignored)
+    }
+
+    fn load_for_edit(mut self, kind: RecordKind, pos: ChunkPos, base: mut SectionState?) -> InstanceRead {
         self.read = none
         let got = self.load_revision(kind, pos)
         match got {
@@ -454,7 +459,11 @@ impl StorageInstance for MemoryInstance {
         }
         return match got {
             RevisionRead.Found(_, some(nbt)) => InstanceRead.Present(nbt.copy()),
-            RevisionRead.Sections(_, state) => InstanceRead.Present(join_chunk_sections(state)),
+            RevisionRead.Sections(_, state) => {
+                let bytes = join_chunk_sections(state)
+                base = some(state)
+                InstanceRead.Present(bytes)
+            },
             RevisionRead.Failed(_, why) => InstanceRead.Corrupt(why.copy()),
             _ => InstanceRead.Absent,
         }
@@ -1126,6 +1135,62 @@ fn saves_without_a_read(dir: String) {
     check(w.provider.calls().contains("read 4"), "a new instance wasn't asked what it has")
     check(events(w.lines).is_empty(), "saves on known revisions were refused: {events(w.lines)}")
     check(w.close() == none, "the store didn't close")
+}
+
+// A duplicate neither advances a revision nor retires the first save before the provider
+// flushes. A crash before that loses the provider's copy, not the journal's.
+fn duplicate_entity_save(dir: String) {
+    var w = open_world(dir, "duplicate-entity")
+    w.save(1, "same")
+    _ = w.provider.calls()
+    w.save(1, "same")
+    check(w.provider.calls().is_empty(), "a duplicate save went to the provider")
+    check(w.source.snapshot(w.id)!.len() == 1, "a duplicate changed the pending journal")
+    check(w.provider.after_a_crash().has(RecordKind.Entities, 1) == none, "the provider flushed too early")
+    check(w.entities.sync() == none, "the original save didn't flush")
+    check(w.provider.after_a_crash().has(RecordKind.Entities, 1) == some(nbt_of(at(1), "same")), "the flush skipped the original")
+    w.save(1, "other")
+    check(w.entities.write([(at(1), none)], 1, mut w.lines).all_written(), "a delete failed")
+    w.save(1, "other")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "other")), "a delete left an obsolete base")
+    check(w.close() == none, "the duplicate store didn't close")
+}
+
+// The first edit reads its base. The next one uses the accepted sections, but not after
+// the instance closed, even if the new process used the same revision number.
+fn edited_sections_without_a_read(dir: String) {
+    var w = open_world(dir, "edited-sections", by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    save_chunk(mut chunks, 3, 1, mut lines)
+    save_chunk(mut chunks, 3, 2, mut lines)
+    _ = w.provider.calls()
+    save_chunk(mut chunks, 3, 3, mut lines)
+    check(w.provider.calls() == calls_of(["save 3"]), "a chunk just edited was read again")
+    let edits = w.source.snapshot(w.id)!
+    check(edits.len() == 3 and edits[2].sections!.base == 2 and not edits[2].sections!.snapshot, "the next edit wasn't a delta on the accepted revision")
+    let lost = w.provider.after_a_crash()
+    check(lost.sections_of(3) == none, "the provider flushed before the crash")
+    check(w.entities.drain() == none and chunks.drain() == none and w.stores.drain_rest().is_empty(), "the edited store didn't drain")
+    var theirs = sections_with([(0, 3), (2, 9)])
+    theirs.revision = 3
+    w.provider.put_sections(3, theirs)
+    _ = w.provider.calls()
+    save_chunk(mut chunks, 3, 4, mut lines)
+    check(w.provider.calls().contains("read 3"), "the reopened store reused an old base")
+    holds_chunk(w.provider, 3, sections_with([(0, 4)]), "after a drain")
+    var loaded = sections_with([(0, 9), (1, 8)])
+    loaded.revision = 15
+    w.provider.put_sections(4, loaded)
+    _ = chunks.read_chunk(at(4), mut lines)
+    _ = w.provider.calls()
+    loaded.revision = 1
+    check(chunks.write([(at(4), some(loaded.encode_snapshot()!))], 1, mut lines).all_written(), "a duplicate IO save failed")
+    save_chunk(mut chunks, 4, 5, mut lines)
+    check(w.provider.calls() == calls_of(["save 4"]), "the first edit reread its loaded base")
+    holds_chunk(w.provider, 4, sections_with([(0, 5)]), "the first edit after a load")
+    check(w.provider.sections_of(4)!.revision == 16, "the first edit lost its revision fence")
+    check(chunks.close() == none and w.close() == none, "the edited store didn't close")
 }
 
 // A store let go of for a hot restart that's taken back asks again: the new process may have saved.
@@ -4636,6 +4701,8 @@ pub fn main() {
     changed_by_another(dir)
     chunk_changed_by_another(dir)
     saves_without_a_read(dir)
+    duplicate_entity_save(dir)
+    edited_sections_without_a_read(dir)
     changed_since_it_was_known(dir)
     first_saves_without_a_read(dir)
     first_saves_by_region(dir)

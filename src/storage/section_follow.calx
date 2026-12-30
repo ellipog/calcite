@@ -1,0 +1,157 @@
+/// What a chunk's save changed, found in the save's bytes. Apart from `storage.section_delta`, which plugins
+/// build into themselves and so has no unsafe code.
+module storage.section_follow
+
+import std.bytes.{u32_le, u64_le}
+import storage.section_delta.{CLEAR, SectionEntry, SectionState}
+
+extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32
+
+// Whether the value whose length is at `at` in `bytes`, all of which is there, is `value`. A full save goes
+// through all of every chunk here, and nearly all of it is the same.
+fn same_at(bytes: List<u8>, at: usize, value: List<u8>) -> bool {
+    if usize(u32_le(bytes, at)) != value.len() { return false }
+    return value.is_empty() or unsafe { memcmp(bytes.as_ptr().add(at + 4), value.as_ptr(), value.len()) == 0 }
+}
+
+/// What changes `state` into the snapshot `bytes`, as `change` gives it at `revision`, and `state` then is that
+/// snapshot. Only what's different is copied. None, with `state` as it was, where the snapshot isn't written
+/// with its slots and fields in order, as `encode_snapshot` does, or can't be read.
+pub fn follow(state: mut SectionState, bytes: List<u8>, revision: u64) -> SectionEntry? {
+    if state.revision == 0 or revision <= state.revision or bytes.len() < 24 or u64_le(bytes, 0) != 0 { return none }
+    var entry = SectionEntry { base: state.revision, revision: revision, snapshot: false, sections: [], metadata: [] }
+    // What `state` gets once all of `bytes` is read.
+    var values = List<(u32, List<u8>)>()
+    var fields_new = List<(String, List<u8>)>()
+    // How many of its own the snapshot has: the rest are gone.
+    var kept = 0usize
+    var slots = Set<u32>()
+    let count = u32_le(bytes, 16)
+    var at = 20usize
+    var last_slot = 0u32
+    for i in 0..count {
+        if bytes.len() - at < 8 { return none }
+        let slot = u32_le(bytes, at)
+        let size = u32_le(bytes, at + 4)
+        if (i != 0 and slot <= last_slot) or size == CLEAR or usize(size) > bytes.len() - at - 8 { return none }
+        last_slot = slot
+        var same = false
+        if let old = state.sections.find(slot) {
+            kept += 1
+            same = same_at(bytes, at + 4, old)
+        }
+        if not same {
+            let value = bytes[at + 8..at + 8 + usize(size)].copy()
+            entry.sections.push((slot, some(value.copy())))
+            values.push((slot, value))
+        }
+        slots.insert(slot)
+        at += 8 + usize(size)
+    }
+    if kept != state.sections.len() {
+        for (slot, _) in state.sections {
+            if not slots.contains(slot) { entry.sections.push((slot, none)) }
+        }
+    }
+    if bytes.len() - at < 4 { return none }
+    let fields = u32_le(bytes, at)
+    at += 4
+    kept = 0
+    var names = Set<String>()
+    var last = String()
+    for _ in 0..fields {
+        if bytes.len() - at < 4 { return none }
+        let n = usize(u32_le(bytes, at))
+        if n > bytes.len() - at - 4 { return none }
+        let name = String.from_utf8(bytes[at + 4..at + 4 + n].copy()) else return none
+        at += 4 + n
+        if name <= last or bytes.len() - at < 4 { return none }
+        let size = u32_le(bytes, at)
+        if size == CLEAR or usize(size) > bytes.len() - at - 4 { return none }
+        var same = false
+        if let old = state.metadata.find(name) {
+            kept += 1
+            same = same_at(bytes, at, old)
+        }
+        if not same {
+            let value = bytes[at + 4..at + 4 + usize(size)].copy()
+            entry.metadata.push((name.copy(), some(value.copy())))
+            fields_new.push((name.copy(), value))
+        }
+        at += 4 + usize(size)
+        names.insert(name.copy())
+        last = name
+    }
+    if at != bytes.len() { return none }
+    if kept != state.metadata.len() {
+        for (name, _) in state.metadata {
+            if not names.contains(name) { entry.metadata.push((name.copy(), none)) }
+        }
+    }
+    entry.sections.sort_by(|a, b| a.0.cmp(b.0))
+    entry.metadata.sort_by(|a, b| a.0.cmp(b.0))
+    if entry.is_empty() { return some(entry) }
+    for (slot, value) in entry.sections {
+        if value == none { _ = state.sections.remove(slot) }
+    }
+    for (name, value) in entry.metadata {
+        if value == none { _ = state.metadata.remove(name) }
+    }
+    while let (slot, value) = values.pop() { state.sections.insert(slot, value) }
+    while let (name, value) = fields_new.pop() { state.metadata.insert(name, value) }
+    state.revision = revision
+    return some(entry)
+}
+
+@test
+fn a_followed_snapshot_is_the_change_to_it() ! String {
+    var before = SectionState { revision: 41 }
+    for slot in 0..4u32 {
+        var value = List<u8>()
+        for i in 0..900usize { value.push(u8.wrap(i * (7 + usize(slot)) / 5)) }
+        before.sections.insert(slot, value)
+    }
+    before.sections.insert(4, [])
+    before.metadata.insert("block_entities", before.sections[0].copy())
+    before.metadata.insert("LastUpdate", [1u8, 2, 3])
+    before.metadata.insert("ticks", [1u8])
+    before.metadata.insert("é", [])
+    var after = before.copy()
+    after.sections[1][500] = 200
+    after.sections[2] = [9u8; 900].to_list()
+    after.sections.insert(9, [4u8])
+    after.metadata["block_entities"][7] = 200
+    after.metadata["LastUpdate"][0] = 2
+    _ = after.sections.remove(3)
+    _ = after.metadata.remove("ticks")
+    let want = try before.change(after, 42, false)
+    var first = after.copy()
+    first.revision = 1
+    let bytes = try first.encode_snapshot()
+    var state = before.copy()
+    let entry = follow(mut state, bytes, 42)!
+    assert(try entry.encode() == try want.encode())
+    assert(state.revision == 42 and state.sections == after.sections and state.metadata == after.metadata)
+    // The same again changes nothing.
+    assert(follow(mut state, bytes, 43)!.is_empty() and state.revision == 42)
+    // Every byte counts, and what isn't all there says nothing.
+    for i in 24..bytes.len() {
+        let kept = state.copy()
+        assert(follow(mut state, bytes[..i].copy(), 43) == none and state == kept)
+    }
+    for i in 16..bytes.len() {
+        var other = bytes.copy()
+        other[i] = other[i] ^ 1
+        var copy = state.copy()
+        if let change = follow(mut copy, other, 43) {
+            assert(not change.is_empty() and copy.revision == 43)
+            copy.revision = 1
+            assert(try copy.encode_snapshot() == other)
+        } else {
+            assert(copy == state)
+        }
+    }
+    // Slots out of their order are left to those that read it all.
+    let unsorted = SectionEntry { base: 0, revision: 1, snapshot: true, sections: [(4u32, some([1u8])), (0u32, some([1u8]))], metadata: [] }
+    assert(follow(mut before, try unsorted.encode(), 42) == none and before.revision == 41)
+}
