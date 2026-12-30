@@ -315,7 +315,7 @@ En tick utlöser högst 16 `"status_ping"`- och 16 `"pre_auth"`-händelser, så 
 | `"recipe_discover"` | ja | `player`, `recipe`, `notify`* |
 | `"inventory_slot_change"` | nej | `player`, `slot`, `raw_slot`, `old`?, `item`?, `triggers`* |
 | `"player_hide"` | nej | `player`, `uuid`, `hidden` |
-| `"player_bed"` | ja | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*?, `may_sleep`? |
+| `"player_bed"` | ja | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*?, `may_sleep`?, `sets_spawn`? |
 | `"player_fish"` | ja | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | ja | `player`, `food`*, `item`?, `why`, `whole` |
 | `"player_exhaustion"` | ja | `player`, `why`, `amount`* |

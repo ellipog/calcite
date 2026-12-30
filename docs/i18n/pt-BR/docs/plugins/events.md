@@ -315,7 +315,7 @@ Um tick dispara no máximo 16 eventos `"status_ping"` e 16 `"pre_auth"`, então 
 | `"recipe_discover"` | sim | `player`, `recipe`, `notify`* |
 | `"inventory_slot_change"` | não | `player`, `slot`, `raw_slot`, `old`?, `item`?, `triggers`* |
 | `"player_hide"` | não | `player`, `uuid`, `hidden` |
-| `"player_bed"` | sim | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*?, `may_sleep`? |
+| `"player_bed"` | sim | `player`, `world`, `pos`, `what`, `result`, `allows`*, `explodes`*?, `message`*?, `may_sleep`?, `sets_spawn`? |
 | `"player_fish"` | sim | `player`, `hook`, `state`, `caught`?, `xp`*, `hand` |
 | `"player_food"` | sim | `player`, `food`*, `item`?, `why`, `whole` |
 | `"player_exhaustion"` | sim | `player`, `why`, `amount`* |

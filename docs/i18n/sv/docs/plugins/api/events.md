@@ -1985,6 +1985,7 @@ En spelare ska just lägga sig i en säng, försökte lägga sig i en som inte g
 | `explodes` | `bool` | ja | Om sängen exploderar, eller en halmsäng går sönder. Saknas där den inte skulle göra det. Valfritt. |
 | `message` | `text` | ja | Vad de får veta om en säng som inte går att använda. Valfritt. |
 | `may_sleep` | `bool` | nej | Med `enter`: om det går att sova i en sådan säng där nu, vad som än är i vägen. En säng kan vara för långt bort även på dagen. Valfritt. |
+| `sets_spawn` | `str` | nej | Med `enter`: om sängen sätter återuppståndelsepunkten där nu. `yes`, `too_light` när det måste vara mörkt, eller `never`. Valfritt. |
 
 ## player_hide
 
