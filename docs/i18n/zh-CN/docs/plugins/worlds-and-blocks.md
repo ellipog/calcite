@@ -201,6 +201,8 @@ fn dark_and_dangerous(ctx: GlobalCtx, world: World) -> bool ! AbiError {
 | `world_set_difficulty(world, difficulty)` | 0 为和平，1 为简单，2 为普通，3 为困难。 | 其他数字返回 `bad_argument`。 |
 | `world_set_time(world, ticks)` | 设置该世界的默认时钟。此后该世界有自己的时间，在其中运行的 `/time` 也会改变它。 | 刻数为负时返回 `bad_argument`。世界没有时钟时返回 `unsupported`。 |
 | `world_set_weather(world, weather, ticks)` | 0 为晴天，1 为下雨，2 为雷暴，持续指定的时长。会触发 `"weather_change"`。 | 其他数字，或时长小于 1 时返回 `bad_argument`。世界没有天气时返回 `unsupported`。 |
+| `world_set_biome_remap(world, pairs)` | 按小端 `u32` `(from, to)` 键值对（最多 65,536 字节）在网络包层面重映射生物群系 ID，不修改磁盘区块，并向视野内的玩家广播更新。需要 `virtual`。 | 对未对齐、超长或越界的键值对返回 `bad_argument`。`stale_handle`。 |
+| `world_clear_biome_remap(world)` | 清除世界上当前生效的网络包生物群系重映射，并向玩家广播原始生物群系。需要 `virtual`。 | `stale_handle`。 |
 
 ### 虚空伤害 {#void-damage}
 
