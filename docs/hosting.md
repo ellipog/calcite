@@ -456,7 +456,7 @@ repairs the region, entity and POI files of the world in `<folder>`, the folder 
 
 **Where the backup is.** Before a rewrite that drops a chunk or removes an external file, the original region file and any removed `.mcc` file are copied, synced and kept in a dated folder under `repair-backups/`, and the command prints that folder's path. Changed region files are replaced in one step and keep their file mode.
 
-**Putting a backup back.** Stop the server. Copy the region file from `<folder>/repair-backups/<date>/` back to its old path in `<folder>` (for example, `dimensions/minecraft/overworld/region/r.0.0.mca`), and copy back any `.mcc` files from the same folder. Start the server again.
+**Putting a backup back.** Stop the server. Copy the region file from `<folder>/repair-backups/<date>/` back to its old path in `<folder>` (for example, `dimensions/minecraft/overworld/region/r.0.0.mca`), and copy back any `.mcc` files from the same folder. Putting a region file back also undoes everything built in that region since the repair. Start the server again.
 
 The command prints a line for each dropped or kept-with-warning chunk, removed file, skipped link, backup folder, repaired or compacted file and failure, then a summary that counts repaired and compacted files apart. It ends with status 1 if a file couldn't be read, listed or written, if a file isn't named `r.X.Z.mca`, if the folder isn't a world or is locked, or if a storage plugin keeps the world, and 0 otherwise.
 

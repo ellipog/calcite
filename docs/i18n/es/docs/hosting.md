@@ -456,7 +456,7 @@ repara los archivos de región, entidades y POI del mundo en `<folder>`, la carp
 
 **Dónde está la copia de seguridad.** Antes de una reescritura que descarte un chunk o elimine un archivo externo, el archivo de región original y cualquier archivo `.mcc` eliminado se copian, se sincronizan y se guardan en una carpeta con fecha dentro de `repair-backups/`, y el comando imprime la ruta de esa carpeta. Los archivos de región modificados se reemplazan en un paso y conservan su modo de archivo.
 
-**Cómo restaurar una copia de seguridad.** Detén el servidor. Copia el archivo de región de `<folder>/repair-backups/<date>/` a su ruta original en `<folder>` (por ejemplo, `dimensions/minecraft/overworld/region/r.0.0.mca`) y copia también los archivos `.mcc` de esa misma carpeta. Vuelve a iniciar el servidor.
+**Cómo restaurar una copia de seguridad.** Detén el servidor. Copia el archivo de región de `<folder>/repair-backups/<date>/` a su ruta original en `<folder>` (por ejemplo, `dimensions/minecraft/overworld/region/r.0.0.mca`) y copia también los archivos `.mcc` de esa misma carpeta. Restaurar un archivo de región también deshace todo lo construido en esa región desde la reparación. Vuelve a iniciar el servidor.
 
 El comando imprime una línea por cada chunk descartado o conservado con advertencia, archivo eliminado, enlace omitido, carpeta de copia de seguridad, archivo reparado o compactado y fallo, y luego un resumen que cuenta por separado los archivos reparados y compactados. Termina con código 1 si un archivo no se pudo leer, listar o escribir, si no se llama `r.X.Z.mca`, si la carpeta no es un mundo o está bloqueada o si un plugin de almacenamiento mantiene el mundo, y con 0 en caso contrario.
 

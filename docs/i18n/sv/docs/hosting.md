@@ -456,7 +456,7 @@ reparerar region-, entitets- och POI-filerna i världen i `<folder>`, mappen som
 
 **Var säkerhetskopian finns.** Före en omskrivning som slänger en chunk eller tar bort en extern fil kopieras den ursprungliga regionfilen och varje borttagen `.mcc`-fil, synkas och sparas i en daterad mapp under `repair-backups/`, och kommandot skriver ut mappens sökväg. Ändrade regionfiler ersätts i ett steg och behåller sitt filläge.
 
-**Så här lägger du tillbaka en säkerhetskopia.** Stoppa servern. Kopiera regionfilen från `<folder>/repair-backups/<date>/` tillbaka till dess gamla sökväg i `<folder>` (till exempel `dimensions/minecraft/overworld/region/r.0.0.mca`), och kopiera tillbaka eventuella `.mcc`-filer från samma mapp. Starta servern igen.
+**Så här lägger du tillbaka en säkerhetskopia.** Stoppa servern. Kopiera regionfilen från `<folder>/repair-backups/<date>/` tillbaka till dess gamla sökväg i `<folder>` (till exempel `dimensions/minecraft/overworld/region/r.0.0.mca`), och kopiera tillbaka eventuella `.mcc`-filer från samma mapp. Att lägga tillbaka en regionfil ångrar också allt som byggts i den regionen sedan reparationen. Starta servern igen.
 
 Kommandot skriver en rad för varje slängd eller med varning behållen chunk, borttagen fil, överhoppad länk, säkerhetskopieringsmapp, reparerad eller kompakterad fil och fel, och sedan en sammanfattning som räknar reparerade och kompakterade filer var för sig. Det avslutas med status 1 om en fil inte kunde läsas, listas eller skrivas, inte heter `r.X.Z.mca`, mappen inte är en värld eller är låst, eller ett lagringsplugin håller världen, annars 0.
 

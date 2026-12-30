@@ -446,7 +446,7 @@ Polecenie niczego nie zmienia i nie blokuje świata. Uruchom je przy zatrzymanym
 calcite --repair-world <folder>
 ```
 
-naprawia pliki regionów, bytów i punktów zainteresowania świata w folderze `<folder>`, zawierającym `level.dat` lub `level.dat_old`. Uruchom go przy zatrzymanym serwerze, jako użytkownik, który uruchamia serwer: zmienione pliki należą do tego, kto wykonuje polecenie.
+naprawia pliki regionów, bytów i punktów zainteresowania świata w folderze `<folder>`, zawierającym `level.dat` lub `level.dat_old`. Uruchom je przy zatrzymanym serwerze, jako użytkownik, który uruchamia serwer: zmienione pliki należą do tego, kto wykonuje polecenie.
 
 **Co robi.** Przez cały czas działania blokuje `session.lock` świata i zatrzymuje się, jeśli trzyma go inny serwer. Odrzuca folder bez `level.dat` ani `level.dat_old` oraz świat utrzymywany przez wtyczkę magazynującą, podając jej nazwę. Pomija `datapacks/`, `storage/`, `dimensions/<namespace>/<name>/storage/anvil/` (gdzie konwersja magazynu zachowuje stare pliki), własny folder `repair-backups/`, który `--check-world` też pomija, oraz linki do plików i folderów, wypisując wiersz dla każdego pominiętego linku. Zachowane chunki zachowują czas zapisu i są zapisywane od nowa od pierwszego sektora po nagłówku, co zagęszcza wspólne sektory i nieużywaną przestrzeń. Chunk, którego bajty są w pliku `c.X.Z.mcc`, zachowuje ten plik, a jego stub jest zapisywany od nowa; plik `c.X.Z.mcc` regionu, którego nie używa żaden zachowany chunk, jest usuwany.
 
@@ -456,7 +456,7 @@ naprawia pliki regionów, bytów i punktów zainteresowania świata w folderze `
 
 **Gdzie jest kopia zapasowa.** Przed zapisem, który usuwa chunk lub plik zewnętrzny, oryginalny plik regionu i każdy usuwany plik `.mcc` są kopiowane, synchronizowane i zapisywane w folderze z datą w `repair-backups/`, a polecenie wypisuje ścieżkę tego folderu. Zmienione pliki regionów są podmieniane w jednym kroku i zachowują tryb pliku.
 
-**Jak przywrócić kopię zapasową.** Zatrzymaj serwer. Skopiuj plik regionu z `<folder>/repair-backups/<date>/` z powrotem na jego dawną ścieżkę w `<folder>` (na przykład `dimensions/minecraft/overworld/region/r.0.0.mca`) i skopiuj z powrotem pliki `.mcc` z tego samego folderu. Następnie uruchom serwer ponownie.
+**Jak przywrócić kopię zapasową.** Zatrzymaj serwer. Skopiuj plik regionu z `<folder>/repair-backups/<date>/` z powrotem na jego dawną ścieżkę w `<folder>` (na przykład `dimensions/minecraft/overworld/region/r.0.0.mca`) i skopiuj z powrotem pliki `.mcc` z tego samego folderu. Przywrócenie pliku regionu cofa też wszystko, co zbudowano w tym regionie od naprawy. Następnie uruchom serwer ponownie.
 
 Polecenie wypisuje wiersz dla każdego usuniętego lub zachowanego z ostrzeżeniem chunka, usuniętego pliku, pominiętego linku, folderu kopii zapasowej, naprawionego lub zagęszczonego pliku i błędu, a potem podsumowanie liczące osobno pliki naprawione i zagęszczone. Kończy się kodem 1, jeśli pliku nie udało się odczytać, wylistować lub zapisać, nie nazywa się `r.X.Z.mca`, folder nie jest światem lub jest zablokowany albo wtyczka magazynująca utrzymuje świat, a w przeciwnym razie kodem 0.
 

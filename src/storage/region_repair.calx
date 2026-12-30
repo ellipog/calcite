@@ -8,11 +8,11 @@
 /// A region file is read through as `storage.check` reads it. Every header place that can't be
 /// right, every chunk that doesn't inflate, read as NBT or whose compression isn't known is
 /// dropped. Readable chunks whose position is wrong or missing are kept with a warning, and a
-/// wrong-position chunk is dropped only when the chunk it claims to be is also in the file. A
-/// chunk over 32 MiB is kept with a warning. Every kept chunk is written again into contiguous
-/// sectors from the third one, which compacts shared sectors and orphaned space. A file that
-/// stops before the end of a sector is padded again, and a file that stops inside its header is
-/// rewritten as an empty region. An external chunk's `.mcc` file is kept and its stub rewritten;
+/// wrong-position chunk is dropped only when the chunk it claims to be is also in the file with
+/// the same data. A chunk over 32 MiB is kept with a warning. Every kept chunk is written again
+/// into contiguous sectors from the third one, which compacts shared sectors and orphaned space.
+/// A file that stops before the end of a sector is padded again, and a file that stops inside its
+/// header is rewritten as an empty region. An external chunk's `.mcc` file is kept and its stub rewritten;
 /// an `.mcc` file of this region that no kept chunk uses is removed. Before a rewrite that drops
 /// a chunk or removes an external file, the original region file and removed `.mcc` files are
 /// copied to a dated folder under `repair-backups/` and synced before anything is replaced or
@@ -23,7 +23,7 @@ module storage.region_repair
 import nbt.tag.{Tag}
 import server.log.{Entry}
 import std.env.{os}
-import std.fs.{FsError, Kind, copy, exists, is_file, list, make_dir_all, metadata, open, open_read, read, remove_file, set_mode, walk}
+import std.fs.{FsError, Kind, copy, exists, is_file, list, make_dir_all, metadata, open, open_read, read, remove_file, rename_synced, set_mode, walk}
 import std.path
 import std.time.{Timestamp}
 import storage.check.{REPAIR_BACKUPS, RegionKind}
@@ -31,7 +31,7 @@ import storage.filefix.{sync_dir}
 import storage.pin.{pin_path, pin_read}
 import storage.region.{External, SECTOR, Stored, show, unpack_cut}
 import storage.regions.{read_root_cut}
-import storage.world.{file_date, replace_file, take_lock}
+import storage.world.{file_date, remove_quietly, replace_file, take_lock}
 import world.pos.{ChunkPos}
 
 // A region file's header: where each chunk is, then when it was saved, 1,024 ints each.
@@ -298,8 +298,6 @@ fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: 
                 return
             }
         }
-        out.chunks_dropped += dropped
-        for line in pending { out.notes.push(line.copy()) }
         var fresh = List<u8>()
         for _ in 0..HEADER {
             fresh.push(0u8)
@@ -313,6 +311,8 @@ fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: 
                 return
             },
         }
+        out.chunks_dropped += dropped
+        for line in pending { out.notes.push(line.copy()) }
         match set_mode(file.copy(), mode) {
             ok => {},
             err(e) => {
@@ -382,17 +382,16 @@ fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: 
             if let claimed = checked.said {
                 if (claimed.x >> 5) == rx and (claimed.z >> 5) == rz {
                     let index = usize.wrap((claimed.x - rx * 32) + (claimed.z - rz * 32) * 32)
-                    let other = checks[index].copy()
-                    if other.present and other.readable and not other.wrong {
+                    if checks[index].present and checks[index].readable and not checks[index].wrong {
                         duplicate = true
-                        other_data = other.data
+                        other_data = unpacked_again(checks[index].raw.copy(), claimed, folder.copy()) ?? List<u8>()
                     }
                 }
             }
             if duplicate {
                 if checked.data == other_data {
                     dropped += 1
-                    pending.push("{rel}: chunk {show(pos)}: dropped: {checked.warn} and that chunk is in this file")
+                    pending.push("{rel}: chunk {show(pos)}: dropped: {checked.warn} and that chunk is in this file with the same data")
                     continue
                 }
                 warn = "{checked.warn} and that chunk is in this file with other data"
@@ -477,11 +476,6 @@ fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: 
             return
         }
     }
-    out.chunks_kept += kept_count
-    out.chunks_dropped += dropped
-    for line in pending { out.notes.push(line.copy()) }
-
-    var counted = false
     if changed {
         match replace_file(file.copy(), fresh) {
             ok => {},
@@ -499,6 +493,12 @@ fn repair_file(world: String, file: String, rel: String, kind: RegionKind, out: 
                 out.notes.push("{rel}: can't keep its file mode: {e}")
             },
         }
+    }
+    out.chunks_kept += kept_count
+    out.chunks_dropped += dropped
+    for line in pending { out.notes.push(line.copy()) }
+    var counted = false
+    if changed {
         if loses {
             out.repaired += 1
             out.notes.push("{rel}: repaired ({bytes.len()} -> {new_len} bytes, {kept_count} chunks kept)")
@@ -576,11 +576,18 @@ fn backup_copy(from: String, to: String) -> String? {
     if let why = make_dirs_synced(parent.copy()) {
         return some(why)
     }
-    if let err(e) = copy(from.copy(), to.copy()) {
+    let part = "{to}.tmp"
+    if let err(e) = copy(from.copy(), part.copy()) {
+        remove_quietly(part.copy())
         return some("{e}")
     }
-    if let why = sync_file(to.copy()) {
+    if let why = sync_file(part.copy()) {
+        remove_quietly(part.copy())
         return some(why)
+    }
+    if let err(e) = rename_synced(part.copy(), to.copy()) {
+        remove_quietly(part.copy())
+        return some("{e}")
     }
     if not sync_dir(parent.copy()) {
         return some("{parent} may not be on the disk")
@@ -588,25 +595,27 @@ fn backup_copy(from: String, to: String) -> String? {
     return none
 }
 
-// Makes `target` and its missing parents, syncing each new folder before it returns.
+// Makes `target` and its missing parents, syncing each new folder's parent after it is made.
 fn make_dirs_synced(target: String) -> String? {
-    var missing = List<String>()
-    var at = target.copy()
-    while not exists(at.copy()) {
-        missing.push(at.copy())
-        let up = path.parent_dir(at.copy()) else break
-        if up == at {
-            break
+    if exists(target.copy()) {
+        if is_file(target.copy()) {
+            if let err(e) = make_dir_all(target.copy()) {
+                return some("{e}")
+            }
         }
-        at = up
+        return none
+    }
+    let up = path.parent_dir(target.copy()) ?? String(".")
+    if up != target and not exists(up.copy()) {
+        if let why = make_dirs_synced(up.copy()) {
+            return some(why)
+        }
     }
     if let err(e) = make_dir_all(target.copy()) {
         return some("{e}")
     }
-    for dir in missing {
-        if not sync_dir(dir.copy()) {
-            return some("{dir} may not be on the disk")
-        }
+    if not sync_dir(up.copy()) {
+        return some("{up} may not be on the disk")
     }
     return none
 }
@@ -802,7 +811,44 @@ fn chunk_problem(pos: ChunkPos, stored: Stored, kind: RegionKind) -> Verdict {
         },
         RegionKind.Poi => ready(),
     }
-    return Verdict { drop: verdict.drop, wrong: verdict.wrong, why: verdict.why, warn: verdict.warn, said: verdict.said, data: u.bytes }
+    var data = List<u8>()
+    if verdict.wrong {
+        data = u.bytes
+    }
+    return Verdict { drop: verdict.drop, wrong: verdict.wrong, why: verdict.why, warn: verdict.warn, said: verdict.said, data: data }
+}
+
+// Unpacks the readable copy at `pos` again, for comparing a wrong-position chunk with the chunk
+// it claims to be. `raw` is the stream of an inline chunk or the stub of an external one.
+fn unpacked_again(raw: own List<u8>, pos: ChunkPos, folder: String) -> List<u8>? {
+    if raw.len() < 5 {
+        return none
+    }
+    let id = raw[4]
+    if id & EXTERNAL_FLAG != 0 {
+        let sidecar = path.join(folder.copy(), "c.{pos.x}.{pos.z}.mcc")
+        let data = match read(sidecar.copy()) {
+            ok(b) => b,
+            err(_) => return none,
+        }
+        let stored = Stored { sectors: raw, length: SECTOR, external: External.Bytes(data) }
+        return unpacked_bytes(pos, stored)
+    }
+    let len = i64.wrap(raw.len())
+    let stored = Stored { sectors: raw, length: len, external: External.None }
+    return unpacked_bytes(pos, stored)
+}
+
+fn unpacked_bytes(pos: ChunkPos, stored: Stored) -> List<u8>? {
+    var logs = List<Entry>()
+    let u = match unpack_cut(pos, stored, mut logs) {
+        ok(some(u)) => u,
+        _ => return none,
+    }
+    if not logs.is_empty() {
+        return none
+    }
+    return some(u.bytes)
 }
 
 // The position a block chunk says it has, at the root or inside `Level` for chunks from before

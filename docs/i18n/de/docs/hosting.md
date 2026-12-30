@@ -456,7 +456,7 @@ repariert die Regions-, Entitäts- und POI-Dateien der Welt in `<folder>`, dem O
 
 **Wo die Sicherung liegt.** Vor dem Neuschreiben, das einen Chunk verwirft oder eine externe Datei entfernt, werden die ursprüngliche Regionsdatei und jede entfernte `.mcc`-Datei kopiert, synchronisiert und in einem datierten Ordner unter `repair-backups/` abgelegt, und der Befehl gibt dessen Pfad aus. Geänderte Regionsdateien werden in einem Schritt ersetzt und behalten ihren Dateimodus.
 
-**So spielst du eine Sicherung zurück.** Stoppe den Server. Kopiere die Regionsdatei aus `<folder>/repair-backups/<date>/` zurück an ihren alten Pfad in `<folder>` (zum Beispiel `dimensions/minecraft/overworld/region/r.0.0.mca`) und kopiere alle `.mcc`-Dateien aus demselben Ordner zurück. Starte den Server dann erneut.
+**So spielst du eine Sicherung zurück.** Stoppe den Server. Kopiere die Regionsdatei aus `<folder>/repair-backups/<date>/` zurück an ihren alten Pfad in `<folder>` (zum Beispiel `dimensions/minecraft/overworld/region/r.0.0.mca`) und kopiere alle `.mcc`-Dateien aus demselben Ordner zurück. Das Zurückspielen einer Regionsdatei macht auch alles rückgängig, was seit der Reparatur in dieser Region gebaut wurde. Starte den Server dann erneut.
 
 Der Befehl gibt für jeden verworfenen oder mit Warnung behaltenen Chunk, jede entfernte Datei, jeden übersprungenen Link, Backup-Ordner, reparierte oder kompaktierte Datei und jeden Fehler eine Zeile aus, dann eine Zusammenfassung, die reparierte und kompaktierte Dateien getrennt zählt. Er endet mit Status 1, wenn eine Datei nicht gelesen, aufgelistet oder geschrieben werden konnte, nicht `r.X.Z.mca` heißt, der Ordner keine Welt ist oder gesperrt ist oder ein Speicher-Plugin die Welt verwaltet, sonst mit 0.
 

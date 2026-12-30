@@ -456,7 +456,7 @@ repara os arquivos de região, entidades e POI do mundo em `<folder>`, a pasta q
 
 **Onde está o backup.** Antes de uma reescrita que descarta um chunk ou remove um arquivo externo, o arquivo de região original e cada arquivo `.mcc` removido são copiados, sincronizados e guardados em uma pasta com data em `repair-backups/`, e o comando imprime o caminho dessa pasta. Os arquivos de região alterados são substituídos em um passo e mantêm o modo do arquivo.
 
-**Como restaurar um backup.** Pare o servidor. Copie o arquivo de região de `<folder>/repair-backups/<date>/` de volta para o caminho antigo em `<folder>` (por exemplo, `dimensions/minecraft/overworld/region/r.0.0.mca`), e copie também os arquivos `.mcc` da mesma pasta. Inicie o servidor de novo.
+**Como restaurar um backup.** Pare o servidor. Copie o arquivo de região de `<folder>/repair-backups/<date>/` de volta para o caminho antigo em `<folder>` (por exemplo, `dimensions/minecraft/overworld/region/r.0.0.mca`), e copie também os arquivos `.mcc` da mesma pasta. Restaurar um arquivo de região também desfaz tudo o que foi construído nessa região desde o reparo. Inicie o servidor de novo.
 
 O comando imprime uma linha para cada chunk descartado ou mantido com aviso, arquivo removido, link pulado, pasta de backup, arquivo reparado ou compactado e falha, depois um resumo que conta arquivos reparados e compactados separadamente. Ele termina com status 1 se um arquivo não pôde ser lido, listado ou escrito, se não se chama `r.X.Z.mca`, se a pasta não é um mundo ou está bloqueada, ou se um plugin de armazenamento mantém o mundo, e 0 caso contrário.
 
