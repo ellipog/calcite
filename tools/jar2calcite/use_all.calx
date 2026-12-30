@@ -1,0 +1,133 @@
+module tools.jar2calcite.use_all
+
+import std.env.{args, variable}
+import std.fs.{write}
+import std.path
+import std.process.{Command, exit}
+import tools.jar2calcite.every.api.{Api, read_api}
+import tools.repo.{root}
+
+// Makes a plugin that uses every documented class, constructor, method and field once, so that the converter says which of
+// them the library hasn't got. Nobody runs it: its objects are all null.
+
+const HELP: str = #"
+usage: calx tools/jar2calcite/use_all.calx FACTS OUT.jar START[,START...] [LIBRARY.jar...]
+
+FACTS is what `every/facts.calx` wrote of the public Javadoc, and START what the names of the classes begin with, such as
+`org/bukkit/event/`. What the LIBRARY jars have that begins so is used too. Then
+
+  calx tools/jar2calcite.calx --no-downloads --inspect OUT.jar --table MISSING.tsv
+
+has in its fourth column what's missing. A constant of an enum or a registry is looked up as a plugin runs, so one of
+those that isn't there isn't said.
+"#
+
+/// What makes a jar of a text.
+const JAR: str = "src/test/support/java_text_jar.calx"
+
+/// How many members one method uses, and how many methods a class of the plugin has.
+const IN_A_METHOD: usize = 60
+const IN_A_CLASS: usize = 40
+
+fn main() {
+    let given = args()
+    if given.len() < 3 {
+        eprintln(HELP.trim())
+        exit(2)
+    }
+    if let err(e) = run(given) {
+        eprintln("use_all: {e}")
+        exit(1)
+    }
+}
+
+fn run(given: List<String>) ! Error {
+    let api = try read_api(given[0], given[3..].copy())
+    let starts = given[2].split(",")
+    var names: List<String> = []
+    for (name, _) in api.classes {
+        if starts.any(|s| name.starts_with(s)) and not api.classes[name].is_hidden { names.push(name.copy()) }
+    }
+    names.sort()
+    var uses: List<String> = []
+    for name in names {
+        uses.push("ldc class {name}\npop\n")
+        let c = api.classes[name].copy()
+        var members: List<String> = []
+        for m in c.has { if not c.hidden.contains(m) { members.push(m.copy()) } }
+        members.sort()
+        for m in members { if m != "<clinit>()V" { uses.push(use_of(api, name, m, c.statics.contains(m))) } }
+    }
+    let (text, classes) = plugin_text(uses)
+    let file = "{given[1]}.txt"
+    try write(file, text.to_bytes())
+    try Command.new(variable("CALX_BIN") ?? "calx").args(["run", "--release", path.join(root(), JAR), "--", file.copy(), given[1].copy()]).run()
+    println("{given[1]}: {uses.len()} uses of {names.len()} classes, in {classes} of its own")
+}
+
+// The plugin's classes, whose methods are all called as it's enabled.
+fn plugin_text(uses: List<String>) -> (String, usize) {
+    var out = String("file plugin.yml\nname: UseAll\nversion: 1\nmain: use/Main\napi-version: '1.21'\nendfile\n").replace("main: use/Main", "main: use.Main")
+    var calls = String()
+    var (classes, at) = (0usize, 0usize)
+    while at < uses.len() {
+        out.push_str("class use/Uses{classes} extends java/lang/Object\n")
+        for n in 0..IN_A_CLASS {
+            if at >= uses.len() { break }
+            let to = (at + IN_A_METHOD).min(uses.len())
+            out.push_str("method use{n} ()V public static\nstack 300 2\n{uses[at..to].join("")}return\nend\n")
+            calls.push_str("invokestatic use/Uses{classes}.use{n} ()V\n")
+            at = to
+        }
+        out.push_str("endclass\n")
+        classes += 1
+    }
+    out.push_str("class use/Main extends org/bukkit/plugin/java/JavaPlugin\nmethod <init> ()V public\naload_0\ninvokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V\nreturn\nend\nmethod onEnable ()V public\n{calls}return\nend\nendclass\n")
+    return (out, classes)
+}
+
+fn use_of(api: Api, owner: String, member: String, is_static: bool) -> String {
+    let open = member.find("(")
+    if open == none {
+        let (name, desc) = member.split_once(":") ?? (member.copy(), String("I"))
+        if is_static { return "getstatic {owner}.{name} {desc}\n{popped(desc)}" }
+        return "aconst_null\ncheckcast {owner}\ngetfield {owner}.{name} {desc}\n{popped(desc)}"
+    }
+    let name = member[..open!].copy()
+    let desc = member[open!..].copy()
+    let taken = pushed(desc)
+    let left = popped(desc[(desc.find(")") ?? 0) + 1..].copy())
+    if name == "<init>" { return "new {owner}\ndup\n{taken}invokespecial {owner}.<init> {desc}\npop\n" }
+    let is_interface = api.classes[owner].is_interface
+    if is_static { return "{taken}invokestatic {owner}.{name} {desc}{if is_interface { " interface" } else { "" }}\n{left}" }
+    return "aconst_null\ncheckcast {owner}\n{taken}{if is_interface { "invokeinterface" } else { "invokevirtual" }} {owner}.{name} {desc}\n{left}"
+}
+
+// Null or 0 for each thing a method takes.
+fn pushed(desc: String) -> String {
+    var out = String()
+    let all = desc.to_bytes()
+    var at: usize = 1
+    while at < all.len() and all[at] != b')' {
+        var is_array = false
+        while all[at] == b'[' {
+            is_array = true
+            at += 1
+        }
+        let kind = all[at]
+        if kind == b'L' { while all[at] != b';' { at += 1 } }
+        at += 1
+        out.push_str(if is_array { "aconst_null\n" } else { match kind {
+            b'L' => "aconst_null\n",
+            b'J' => "lconst_0\n",
+            b'F' => "fconst_0\n",
+            b'D' => "dconst_0\n",
+            _ => "iconst_0\n",
+        } })
+    }
+    return out
+}
+
+fn popped(desc: String) -> str {
+    return if desc == "V" { "" } else if desc == "J" or desc == "D" { "pop2\n" } else { "pop\n" }
+}

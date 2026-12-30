@@ -1985,6 +1985,7 @@ Un jugador está a punto de acostarse en una cama, lo intentó en una que no sir
 | `explodes` | `bool` | sí | Si la cama explota, o si una cama de paja se rompe. Falta donde no lo haría. Opcional. |
 | `message` | `text` | sí | Lo que se le dice de una cama que no sirve. Opcional. |
 | `may_sleep` | `bool` | no | Con `enter`, si ahora se puede dormir allí en una cama así, sin contar lo que lo impida. Una cama también puede estar demasiado lejos de día. Opcional. |
+| `sets_spawn` | `str` | no | Con `enter`, si la cama fija ahora allí el punto de reaparición: `yes`, `too_light` si tiene que estar oscuro o `never`. Opcional. |
 
 ## player_hide
 

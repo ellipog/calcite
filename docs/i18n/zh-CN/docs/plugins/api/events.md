@@ -1985,6 +1985,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `explodes` | `bool` | 是 | 床是否爆炸，或草床是否损坏。不会这样时缺少此字段。 可选。 |
 | `message` | `text` | 是 | 床不能用时告诉玩家的内容。 可选。 |
 | `may_sleep` | `bool` | 否 | `what` 为 `enter` 时，表示此刻在那里的这种床上能否睡觉，不考虑其他阻碍。白天床也可能太远。 可选。 |
+| `sets_spawn` | `str` | 否 | `what` 为 `enter` 时，表示床此刻能否在那里设置重生点：`yes`；需要天黑时为 `too_light`；或 `never`。 可选。 |
 
 ## player_hide
 

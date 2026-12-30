@@ -1985,6 +1985,7 @@ Ein Spieler legt sich gleich in ein Bett, hat es bei einem ungeeigneten versucht
 | `explodes` | `bool` | ja | Ob das Bett explodiert oder ein Strohbett kaputtgeht. Fehlt, wenn das nicht vorkommt. Optional. |
 | `message` | `text` | ja | Was er zu einem ungeeigneten Bett erfährt. Optional. |
 | `may_sleep` | `bool` | nein | Bei `enter`: ob man in einem solchen Bett dort gerade schlafen darf, egal, was sonst im Weg ist. Ein Bett kann auch tagsüber zu weit weg sein. Optional. |
+| `sets_spawn` | `str` | nein | Bei `enter`: ob das Bett dort gerade den Spawnpunkt setzt. `yes`, `too_light`, wenn es dafür dunkel sein muss, oder `never`. Optional. |
 
 ## player_hide
 

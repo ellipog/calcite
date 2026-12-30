@@ -1985,6 +1985,7 @@ Gracz ma się położyć do łóżka, próbował położyć się do nieodpowiedn
 | `explodes` | `bool` | tak | Czy łóżko wybucha albo łóżko ze słomy się rozpada. Pole nie występuje, jeśli by się to nie stało. Opcjonalne. |
 | `message` | `text` | tak | Komunikat o nieodpowiednim łóżku. Opcjonalne. |
 | `may_sleep` | `bool` | nie | Przy `enter`: czy w takim łóżku można tam teraz spać, bez względu na to, co przeszkadza. Łóżko może być za daleko także w dzień. Opcjonalne. |
+| `sets_spawn` | `str` | nie | Przy `enter`: czy łóżko ustawia tam teraz punkt odrodzenia. `yes`, `too_light`, gdy musi być ciemno, albo `never`. Opcjonalne. |
 
 ## player_hide
 

@@ -1985,6 +1985,7 @@ Um jogador está prestes a se deitar em uma cama, tentou se deitar em uma que n�
 | `explodes` | `bool` | sim | Se a cama explode, ou se uma cama de palha se quebra. Ausente onde não faria isso. Opcional. |
 | `message` | `text` | sim | O que ele fica sabendo sobre uma cama que não serve. Opcional. |
 | `may_sleep` | `bool` | não | Com `enter`, se agora dá para dormir ali em uma cama dessas, seja qual for o impedimento. Uma cama também pode estar longe demais de dia. Opcional. |
+| `sets_spawn` | `str` | não | Com `enter`, se a cama define agora o ponto de renascimento ali: `yes`, `too_light` se precisa estar escuro ou `never`. Opcional. |
 
 ## player_hide
 

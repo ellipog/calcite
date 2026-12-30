@@ -1,0 +1,538 @@
+module tools.jar2calcite.check_old_names
+
+import std.env.{args, variable}
+import std.fs.{read_text, write}
+import std.path
+import std.process.{Command, exit}
+import tools.jar2calcite.classfile.{signature}
+import tools.jar2calcite.jar.{PluginInfo}
+import tools.jar2calcite.library.{Lib, LibFn, VmUse, read_library, word_parts}
+import tools.jar2calcite.old_names.{class_now, names_for, type_now}
+import tools.repo.{root}
+
+// Holds what a converted plugin gets for the names older versions of the API had against what Paper gave when it was asked.
+
+const HELP: str = #"
+usage: calx tools/jar2calcite/check_old_names.calx OLD-NAMES.tsv LOOKUPS.tsv RUNTIME OUT [MISSING.tsv]
+
+The two tables are what a running Paper answered, a name a line for each range of `api-version` that answers alike. They
+aren't in the repository. RUNTIME is a folder that `jar2calcite.calx --runtime` has put the library in.
+
+Writes `test_zz_old_names.calx` into RUNTIME, which looks each constant up as a plugin's code does and prints what's
+different, and OUT.tsv, which that reads. A plugin for a version before 1.13 is counted apart, as Paper has it see the
+materials of then. And writes OUT.jar, a plugin that uses each class, method, constructor and field of an object once, for
+
+  calx tools/jar2calcite.calx --no-downloads --inspect OUT.jar --table MISSING.tsv
+
+With what that wrote the tool says in a second run which of those are there on one of the two only.
+"#
+
+/// What a plugin's use of a name is written as in the table for the program, besides the library's function.
+struct Asked {
+    /// Which function of the program's looks it up.
+    by: usize
+    name: String
+    /// `gives` or `throws`, then what: a key, a name, a place, or an exception and its message.
+    does: String
+    key: String
+    called: String
+    place: String
+    thrown: String
+    says: String
+    /// The row, to be told by.
+    row: String
+}
+
+struct Maker {
+    /// The class the constant is of, and how it's asked for.
+    owner: String
+    way: String
+    call: LibFn
+    by_name: bool
+}
+
+struct Use { code: String, id: String, classes: List<String>, throws: bool, row: String }
+
+struct Work {
+    lib: Lib
+    makers: List<Maker> = []
+    found: Map<String, usize> = Map()
+    asked: List<Asked> = []
+    told: List<String> = []
+    /// What the plugin in OUT.jar uses: how, and what the converter calls it.
+    uses: List<Use> = []
+}
+
+fn main() {
+    let given = args()
+    if given.len() != 4 and given.len() != 5 {
+        eprintln(HELP.trim())
+        exit(2)
+    }
+    if let err(e) = run(given) {
+        eprintln("check_old_names: {e}")
+        exit(1)
+    }
+}
+
+fn text_of(file: String) -> String ! Error {
+    let text = (try read_text(file)) else fail "{file} isn't UTF-8"
+    return text
+}
+
+fn run(given: List<String>) ! Error {
+    let library = path.join(root(), "tools/jar2calcite/runtime")
+    var w = Work { lib: try read_library(library.copy()) }
+    let table = try text_of(path.join(library, "jrt/old_names.calx"))
+    try constants(mut w, try text_of(given[0].copy()), table)
+    lookups(mut w, try text_of(given[1].copy()), table)
+    var rows = String()
+    for a in w.asked {
+        rows.push_str("{["{a.by}", a.name.copy(), a.does.copy(), a.key.copy(), a.called.copy(), a.place.copy(), a.thrown.copy(), a.says.copy(), a.row.copy()].join("\t")}\n")
+    }
+    try plugin(mut w, given)
+    let out = "{given[3]}.tsv"
+    try write(out.copy(), rows.to_bytes())
+    try write(path.join(given[2].copy(), "test_zz_old_names.calx"), program(w, out).to_bytes())
+    for line in w.told {
+        println(line)
+    }
+    println("{w.asked.len()} to look up by {w.makers.len()} functions")
+}
+
+fn info_for(version: String) -> PluginInfo {
+    let api = if version == "none" { String() } else { version.copy() }
+    return PluginInfo { file: "plugin.yml", name: "Old", version: "1", main: "old.Main", api_version: api, description: "", commands: [], needs: [], likes: [], before: [], provides: [], joins: [], is_early: false, libraries: [], extends_outside: "", differences: [], refused: "" }
+}
+
+// The constants and fields a plugin's code names, by what the converter has it name instead, and the methods.
+fn constants(w: mut Work, text: String, table: String) ! Error {
+    var names = Map<String, Map<String, String>>()
+    for (n, line) in text.lines().enumerate() {
+        let c = line.split("\t")
+        if n == 0 or c.len() < 12 or c[6] == "not tried" {
+            continue
+        }
+        let owner = c[1].replace(".", "/")
+        let what = c[0].copy()
+        let row = "{what} {c[1]}.{c[2]} {c[4]} to {c[5]}"
+        if what == "constant" or what == "field" {
+            if not names.contains(c[4]) {
+                names.insert(c[4].copy(), names_for(table, info_for(c[4])))
+            }
+            let now = if let newer = names[c[4]].find("{owner}.{c[2]}") { newer.copy() } else { c[2].copy() }
+            let whose = class_now(owner, c[4])
+            let kind = if whose == owner { c[3].copy() } else { c[3].replace("L{owner};", "L{whose};") }
+            ask_field(mut w, whose, now, kind, c, row)
+            continue
+        }
+        use_once(mut w, what, class_now(owner, c[4]), c, row)
+    }
+}
+
+// Null or 0 for each thing a method takes, and what is left of what it gives taken off.
+fn around(desc: String) -> (String, str) ! String {
+    let sig = try signature(desc)
+    var out = String()
+    for p in sig.params {
+        out.push_str(match p {
+            "J" => "lconst_0\n",
+            "F" => "fconst_0\n",
+            "D" => "dconst_0\n",
+            "Z" | "B" | "C" | "S" | "I" => "iconst_0\n",
+            _ => "aconst_null\n",
+        })
+    }
+    return (out, popped(sig.result))
+}
+
+fn popped(kind: String) -> str {
+    return match kind {
+        "V" => "",
+        "J" | "D" => "pop2\n",
+        _ => "pop\n",
+    }
+}
+
+// A line of the table for a class or something of an object, as code. Which methods are static the table only tells of
+// those that gave something.
+fn use_once(w: mut Work, what: String, owner: String, c: List<String>, row: String) {
+    let throws = c[6] == "throws"
+    let desc = type_now(c[3], c[4])
+    var (code, id) = (String(), String())
+    if what == "class" {
+        code = "ldc class {owner}\npop\n"
+        id = owner.copy()
+    } else if what == "field" {
+        code = "aconst_null\ncheckcast {owner}\ngetfield {owner}.{c[2]} {desc}\n{popped(desc)}"
+        id = "{owner}.{c[2]}"
+    } else {
+        let ok((taken, left)) = around(desc) else return
+        let is_interface = if let at = w.lib.by_name.get(owner) { w.lib.classes[at].is_interface } else { false }
+        if what == "new" {
+            code = "new {owner}\ndup\n{taken}invokespecial {owner}.<init> {desc}\npop\n"
+            id = "{owner}.<init>{desc}"
+        } else {
+            code = if c[6] == "gives" { "{taken}invokestatic {owner}.{c[2]} {desc}{if is_interface { " interface" } else { "" }}\n{left}" } else { "aconst_null\ncheckcast {owner}\n{taken}{if is_interface { "invokeinterface" } else { "invokevirtual" }} {owner}.{c[2]} {desc}\n{left}" }
+            id = "{owner}.{c[2]}{desc}"
+        }
+    }
+    var classes = [owner.copy()].to_list()
+    for part in desc.split("L") {
+        let (name, _) = part.split_once(";") ?? (String(), String())
+        if ["org/bukkit/", "io/papermc/", "com/destroystokyo/"].any(|start| name.starts_with(start)) {
+            classes.push(name.copy())
+        }
+    }
+    w.uses.push(Use { code: code, id: id, classes: classes, throws: throws, row: "{row}\t{c[3]}\t{c[11]}\t{c[7]}" })
+}
+
+/// How many uses one method of the plugin has.
+const IN_A_METHOD: usize = 60
+
+/// What makes a jar of a text.
+const JAR: str = "src/test/support/java_text_jar.calx"
+
+// Writes the plugin, or with what the converter said of it, tells what's there on one side only.
+fn plugin(w: mut Work, given: List<String>) ! Error {
+    if given.len() == 5 {
+        var missing = Set<String>()
+        for line in (try text_of(given[4].copy())).lines() {
+            let c = line.split("\t")
+            if c.len() > 3 {
+                missing.insert(c[3].copy())
+            }
+        }
+        var counts = SortedMap<String, usize>()
+        for u in w.uses {
+            // The converter says of a class it knows nothing of that Paper has none either, and leaves its members out.
+            let is_here = not missing.contains(u.id) and u.classes.all(|c| w.lib.by_name.contains(c))
+            let count: String = "{if u.throws { "gone" } else { "there" }} on Paper, {if is_here { "there" } else { "not there" }} here"
+            let so_far = counts.get(count) ?? 0
+            counts.insert(count, so_far + 1)
+            if is_here == u.throws {
+                w.told.push("{if is_here { "ONLY HERE" } else { "NOT HERE" }}\t{u.row}")
+            }
+        }
+        for (what, many) in counts {
+            w.told.push("{many} classes and members {what}")
+        }
+        return
+    }
+    var out = String("file plugin.yml\nname: OldNames\nversion: 1\nmain: use.Main\napi-version: '26.4'\nendfile\nclass use/Uses extends java/lang/Object\n")
+    var calls = String()
+    var at: usize = 0
+    var n = 0
+    while at < w.uses.len() {
+        let to = (at + IN_A_METHOD).min(w.uses.len())
+        out.push_str("method use{n} ()V public static\nstack 300 2\n{w.uses[at..to].map(|u| u.code.copy()).join("")}return\nend\n")
+        calls.push_str("invokestatic use/Uses.use{n} ()V\n")
+        at = to
+        n += 1
+    }
+    out.push_str("endclass\nclass use/Main extends org/bukkit/plugin/java/JavaPlugin\nmethod <init> ()V public\naload_0\ninvokespecial org/bukkit/plugin/java/JavaPlugin.<init> ()V\nreturn\nend\nmethod onEnable ()V public\n{calls}return\nend\nendclass\n")
+    let file = "{given[3]}.txt"
+    try write(file, out.to_bytes())
+    try Command.new(variable("CALX_BIN") ?? "calx").args(["run", "--release", path.join(root(), JAR), "--", file.copy(), "{given[3]}.jar"]).run()
+}
+
+fn ask_field(w: mut Work, owner: String, name: String, desc: String, c: List<String>, row: String) {
+    let throws = c[6] == "throws"
+    // The converter settles this one by itself.
+    if w.lib.has_fields(owner) and w.lib.lacks_field(owner, name) {
+        if not throws {
+            w.told.push("NOT HERE\t{row}\t{c[7]}")
+        }
+        return
+    }
+    let (call, by_name) = w.lib.find_static(owner, name, desc) else {
+        // The converter has the code throw. What it throws has a test of its own.
+        if not throws {
+            w.told.push("NOT HERE\t{row}\t{c[7]}")
+        }
+        return
+    }
+    if not by_name and throws {
+        w.told.push("ONLY HERE\t{row}\t{c[7]}")
+        return
+    }
+    let by = maker(mut w, owner, "static {if by_name { String("*") } else { name.copy() }}{desc} {call.name}", call, by_name)
+    w.asked.push(Asked { by: by, name: name.copy(), does: c[6].copy(), key: c[8].copy(), called: c[9].copy(), place: c[10].copy(), thrown: c[11].copy(), says: c[7].copy(), row: row.copy() })
+}
+
+fn maker(w: mut Work, owner: String, way: String, call: LibFn, by_name: bool) -> usize {
+    let id = "{owner} {way}"
+    if let had = w.found.get(id) {
+        return had
+    }
+    let at = w.makers.len()
+    w.makers.push(Maker { owner: owner.copy(), way: way.copy(), call: call.copy(), by_name: by_name })
+    w.found.insert(id, at)
+    return at
+}
+
+/// The method behind each way a name was looked up, its descriptor after its `(`, and how the name is given. An `*` is
+/// the class's own type.
+const WAYS: [(str, str, str, str); 13] = [
+    ("valueOf(name)", "valueOf", "Ljava/lang/String;)*", ""),
+    ("Enum.valueOf(class, name)", "valueOf", "Ljava/lang/String;)*", "enum"),
+    ("getMaterial(name)", "getMaterial", "Ljava/lang/String;)*", ""),
+    ("getMaterial(name in small letters)", "getMaterial", "Ljava/lang/String;)*", "small"),
+    ("getMaterial(name, true)", "getMaterial", "Ljava/lang/String;Z)*", "old"),
+    ("matchMaterial(name)", "matchMaterial", "Ljava/lang/String;)*", ""),
+    ("matchMaterial(name in small letters)", "matchMaterial", "Ljava/lang/String;)*", "small"),
+    ("matchMaterial(name, true)", "matchMaterial", "Ljava/lang/String;Z)*", "old"),
+    ("fromName(name)", "fromName", "Ljava/lang/String;)*", ""),
+    ("fromName(name in small letters)", "fromName", "Ljava/lang/String;)*", "small"),
+    ("getByName(name)", "getByName", "Ljava/lang/String;)*", ""),
+    ("getByName(name in small letters)", "getByName", "Ljava/lang/String;)*", "small"),
+    ("getByName(nameLikeThis)", "getByName", "Ljava/lang/String;)*", "like this"),
+]
+
+// `DO_FIRE_TICK` as `doFireTick`.
+fn like_this(name: String) -> String {
+    var out = String()
+    for (i, word) in name.to_lower_root().split("_").enumerate() {
+        if i == 0 or word.is_empty() {
+            out.push_str(word)
+        } else {
+            out.push_str("{word[..1].to_upper_root()}{word[1..]}")
+        }
+    }
+    return out
+}
+
+fn lookups(w: mut Work, text: String, table: String) {
+    var left = SortedMap<String, usize>()
+    for (n, line) in text.lines().enumerate() {
+        let c = line.split("\t")
+        if n == 0 or c.len() < 9 {
+            continue
+        }
+        let owner = c[0].replace(".", "/")
+        let known = WAYS.find(|x| x.0 == c[2]) else {
+            let so_far = left.get(c[2]) ?? 0
+            left.insert(c[2].copy(), so_far + 1)
+            continue
+        }
+        let (_, method, takes, how) = known
+        let desc = "({takes.replace("*", "L{owner};")}"
+        // A plugin's own call of `valueOf` has the name in capitals first where Paper does that, and one from before 1.20.5 has
+        // some names mean others.
+        let names = names_for(table, info_for(c[3]))
+        let then = ["DIAGONAL_RIGHT", "RED_MARKER"].any(|old| names.contains("{owner}.{old}"))
+        let called = if then { "${method}Then" } else { "${method}" }
+        let first = if how.is_empty() and w.lib.find(owner, called.copy(), desc.copy()) != none { called.copy() } else { String(method) }
+        let row = "{c[0]}.{c[2].replace("(name", "({c[1]}")} {c[3]} to {c[4]}"
+        let call = w.lib.find(owner, first, desc) else {
+            if how == "enum" {
+                // It has none of its own, as it isn't an enum here either.
+                let by = maker(mut w, owner, "no enum", LibFn { module_name: "lang", name: "enum_value_of", vm: VmUse.Changes, fails: true, word: none, takes: 2 }, true)
+                w.asked.push(answer(by, c[1].copy(), c, row))
+                continue
+            }
+            w.told.push("NOT HERE\t{row}")
+            continue
+        }
+        let by = maker(mut w, owner, "{first} {takes} {how}", call, true)
+        let name = match how {
+            "small" => c[1].to_lower_root(),
+            "like this" => like_this(c[1]),
+            _ => c[1].copy(),
+        }
+        w.asked.push(answer(by, name, c, row))
+    }
+    for (way, many) in left {
+        w.told.push("{many} by {way}, which it can't try")
+    }
+}
+
+fn answer(by: usize, name: String, c: List<String>, row: String) -> Asked {
+    let called = if c[6] == "(by its key)" { String("-") } else { c[6].copy() }
+    return Asked { by: by, name: name.copy(), does: c[5].copy(), key: c[7].copy(), called: called, place: "-", thrown: c[8].copy(), says: c[6].copy(), row: row.copy() }
+}
+
+// The program.
+
+// A call of the library's with these values after its own words.
+fn written(f: LibFn, values: List<String>) -> String {
+    var all: List<String> = []
+    match f.vm {
+        Changes => all.push("mut vm"),
+        Reads => all.push("vm"),
+        Unused => {},
+    }
+    let (class, text) = word_parts(f.word)
+    if let name = class {
+        all.push("vm.class_named(\"{name}\")")
+    }
+    if let words = text {
+        all.push("\"{words}\"")
+    }
+    all.extend(values)
+    return "x_{f.module_name}.{f.name}({all.join(", ")})"
+}
+
+// `let NAME = CALL`, with a class's number asked for before it, as `vm` can't be lent twice.
+fn bound(name: str, f: LibFn, values: List<String>) -> String {
+    let call = written(f, values)
+    var before = String()
+    var line = call.copy()
+    if let at = call.find("vm.class_named(") {
+        let end = at + call[at..].find(")")! + 1
+        before = "        let {name}_class = {call[at..end]}\n"
+        line = "{call[..at]}{name}_class{call[end..]}"
+    }
+    return "{before}        let {name} = {if f.fails { "try " } else { "" }}{line}\n"
+}
+
+fn program(w: Work, data: String) -> String {
+    var modules = SortedSet<String>()
+    modules.insert("lang")
+    var arms = String()
+    var body = String()
+    for (i, m) in w.makers.enumerate() {
+        modules.insert(m.call.module_name.copy())
+        arms.push_str("        {i} => try look{i}(mut vm, name),\n")
+        body.push_str("fn look{i}(vm: mut Vm, name: String) -> Found ! Thrown \{\n    touch(mut vm, name)\n")
+        if m.way == "no enum" {
+            body.push_str("    let class = vm.class_named(\"{m.owner}\")\n    let of = vm.class_object(class)\n    let text = vm.new_text(name.copy())\n    let o = try x_lang.enum_value_of(mut vm, of, text)\n")
+        } else if m.way.starts_with("static") {
+            body.push_str(bound("o", m.call, if m.by_name { [String("name.copy()")] } else { [] }).replace("        ", "    "))
+        } else {
+            body.push_str("    let text = vm.new_text(name.copy())\n")
+            var values: List<String> = ["text"]
+            if m.way.ends_with(" old") {
+                values.push("true")
+            }
+            if m.way.ends_with(" enum") {
+                body.push_str("    let class = vm.class_named(\"{m.owner}\")\n    try x_lang.need_enum(mut vm, class)\n")
+            }
+            body.push_str(bound(if m.way.ends_with(" enum") { "found" } else { "o" }, m.call, values).replace("        ", "    "))
+            if m.way.ends_with(" enum") {
+                body.push_str("    let o = try x_lang.by_own_name(mut vm, class, found, name)\n")
+            }
+        }
+        let gives_text = m.way.starts_with("static") and m.way.contains("Ljava/lang/String;")
+        if gives_text {
+            body.push_str("    return Found \{ key: \"-\", called: \"-\", place: \"-\", shown: vm.text(o)!.copy() \}\n\}\n\n")
+            continue
+        }
+        if m.way.starts_with("static") and not m.way.contains(";") {
+            body.push_str("    return Found \{ key: \"-\", called: \"-\", place: \"-\", shown: \"\{o\}\" \}\n\}\n\n")
+            continue
+        }
+        // What was an enum once has its key from the class of the server's own.
+        let keyed = keyed_by(w.lib, m)
+        body.push_str("    if o == NULL \{ return Found \{ key: \"-\", called: \"null\", place: \"-\", shown: \"null\" \} \}\n    var f = Found \{ key: \"-\", called: \"-\", place: \"-\", shown: vm.class_name(vm.class_at(o)) \}\n    f.key = String(\"-\")\n")
+        if let f = w.lib.find(keyed, "getKey", "()Lorg/bukkit/NamespacedKey;") {
+            modules.insert(f.module_name.copy())
+            body.push_str("    f.key = match key_of{i}(mut vm, o) \{ ok(k) => k, err(e) => said(mut vm, e) \}\n")
+        }
+        if let f = w.lib.find(m.owner, "name", "()Ljava/lang/String;") {
+            modules.insert(f.module_name.copy())
+            body.push_str("    \{\n{bound("n", f, ["o"])}        f.called = (try vm.text(n)).copy()\n    \}\n")
+        }
+        if let f = w.lib.find(m.owner, "ordinal", "()I") {
+            modules.insert(f.module_name.copy())
+            body.push_str("    f.place = match place_of{i}(mut vm, o) \{ ok(n) => \"\{n\}\", err(e) => words_of(said(mut vm, e)) \}\n")
+        }
+        body.push_str("    return f\n\}\n\n")
+        if let f = w.lib.find(m.owner, "ordinal", "()I") {
+            body.push_str("fn place_of{i}(vm: mut Vm, o: Ref) -> i32 ! Thrown \{\n    touch(mut vm, String())\n{bound("n", f, ["o"]).replace("        ", "    ")}    return n\n\}\n\n")
+        }
+        if let f = w.lib.find(keyed, "getKey", "()Lorg/bukkit/NamespacedKey;") {
+            body.push_str("fn key_of{i}(vm: mut Vm, o: Ref) -> String ! Thrown \{\n    touch(mut vm, String())\n{bound("k", f, ["o"]).replace("        ", "    ")}    return try whole_key(vm, k)\n\}\n\n")
+        }
+    }
+    var out = String("import code.\{start\}\nimport jrt.base.\{NULL, Ref, Thrown\}\nimport jrt.enums_bukkit.\{whole_key\}\nimport jrt.vm.\{MESSAGE, Vm\}\nimport std.fs.\{read_text\}\n")
+    for m in modules {
+        out.push_str("import jrt.{m} as x_{m}\n")
+    }
+    out.push_str("\nconst DATA: str = \"{data}\"\n{LOOKS}")
+    out.push_str("fn look(vm: mut Vm, by: i32, name: String) -> Found ! Thrown \{\n    return match by \{\n{arms}        _ => panic(\"no such function\"),\n    \}\n\}\n\n{body}")
+    return out
+}
+
+// The class whose `getKey` tells a constant's key. What was an enum once has the server's own class for it.
+fn keyed_by(lib: Lib, m: Maker) -> String {
+    if lib.find(m.owner, "getKey", "()Lorg/bukkit/NamespacedKey;") != none {
+        return m.owner.copy()
+    }
+    for c in lib.classes {
+        if c.interfaces.contains(m.owner) and lib.find(c.name, "getKey", "()Lorg/bukkit/NamespacedKey;") != none {
+            return c.name.copy()
+        }
+    }
+    return m.owner.copy()
+}
+
+// The part of the program that's always the same.
+const LOOKS: str = ##"
+struct Found { key: String, called: String, place: String, shown: String }
+
+// Some of these functions change nothing and take no name.
+fn touch(vm: mut Vm, _name: String) {
+    vm.defaults_old = vm.defaults_old
+}
+
+fn said(vm: mut Vm, e: Thrown) -> String {
+    let o = vm.caught(e)
+    let m = vm.peek_r(o, MESSAGE)
+    let class = vm.class_name(vm.class_at(o))
+    return if m == NULL { class } else { "{class}: {vm.text(m)!}" }
+}
+
+// What an exception says, without its class.
+fn words_of(all: String) -> String {
+    let (_, words) = all.split_once(": ") ?? (String(), all.copy())
+    return words
+}
+
+fn is_before(row: String) -> bool {
+    return [" to none", " to 1.2", " to 1.8", " to 1.12"].any(|end| row.ends_with(end))
+}
+
+fn main() {
+    var vm = start()
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    var right = 0
+    var wrong = 0
+    var before = 0
+    for line in read_text(DATA)!!.lines() {
+        let c = line.split("\t")
+        let trouble = match look(mut vm, i32.parse(c[0])!, c[1].copy()) {
+            ok(f) => if c[2] == "throws" {
+                "gives {f.called} {f.key}, and Paper throws {c[6]}: {c[7]}"
+            } else if c[7] == "null" or f.shown == "null" {
+                if c[7] == f.shown { String() } else { "gives {f.called} {f.key}, and Paper {c[4]} {c[3]}" }
+            } else if c[3] != "-" and not c[3].starts_with("getKey() threw") and f.key != c[3] {
+                "has the key {f.key}, and on Paper {c[3]}"
+            } else if c[4] != "-" and f.called != c[4] and not c[4].starts_with("§") {
+                "is called {f.called}, and on Paper {c[4]}"
+            } else if c[5] != "-" and f.place != c[5] {
+                "has the place {f.place}, and on Paper {c[5]}"
+            } else if c[3] == "-" and c[4] == "-" and f.shown != c[7] and not (c[7] == "§" and f.shown == "167") and f.called != c[7] and not c[7].starts_with("CraftRegistry") {
+                "is {f.shown}, and on Paper {c[7]}"
+            } else {
+                String()
+            },
+            err(e) => {
+                let words = said(mut vm, e)
+                if c[2] != "throws" { "throws {words}, and Paper gives {c[4]} {c[3]}" } else if words == "{c[6]}: {c[7]}" { String() } else { "throws {words}, and Paper {c[6]}: {c[7]}" }
+            },
+        }
+        if trouble.is_empty() {
+            right += 1
+        } else if is_before(c[8]) {
+            before += 1
+            println("BEFORE 1.13\t{c[8]}\t{trouble}")
+        } else {
+            wrong += 1
+            println("WRONG\t{c[8]}\t{trouble}")
+        }
+    }
+    println("{right} as on Paper, {wrong} not, and {before} not for a plugin from before 1.13")
+}
+
+"##

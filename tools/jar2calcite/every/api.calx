@@ -4,7 +4,7 @@ module tools.jar2calcite.every.api
 import std.fs.{read, read_text}
 import std.zip.{Zip}
 import tools.jar2calcite.bytecode.{GETFIELD, GETSTATIC, INVOKEINTERFACE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL, PUTFIELD, PUTSTATIC, decode}
-import tools.jar2calcite.classfile.{ClassFile, read_class}
+import tools.jar2calcite.classfile.{ACC_PUBLIC, ACC_STATIC, ClassFile, read_class}
 import tools.jar2calcite.every.javadoc.{top_level}
 
 /// Whose calls are looked at.
@@ -22,7 +22,23 @@ pub struct Linked {
     pub ups: List<String> = []
     /// `name(desc)result`, and `name:desc` for a field.
     pub has: Set<String> = Set()
+    /// Those of them that are static, and those that aren't for others: private, only for the package, or the compiler's.
+    pub statics: Set<String> = Set()
+    pub hidden: Set<String> = Set()
+    /// Whether the class itself isn't for others.
+    pub is_hidden: bool = false
 }
+
+impl Linked {
+    fn note(mut self, member: String, flags: u16) {
+        self.has.insert(member.copy())
+        if flags & ACC_STATIC != 0 { self.statics.insert(member.copy()) }
+        if flags & (ACC_PUBLIC | ACC_PROTECTED) == 0 or flags & ACC_SYNTHETIC != 0 { self.hidden.insert(member.copy()) }
+    }
+}
+
+const ACC_PROTECTED: u16 = 0x0004
+const ACC_SYNTHETIC: u16 = 0x1000
 
 pub struct Api {
     pub classes: Map<String, Linked> = Map()
@@ -61,7 +77,13 @@ pub fn read_api(facts: String, jars: List<String>) -> Api ! Error {
             var one = Linked { is_interface: p[2].contains("interface") }
             for up in if p[4].is_empty() { List<String>() } else { p[4].split(" ; ") } { one.ups.push(bare(up)) }
             if p[1] != "java/lang/Object" and one.ups.is_empty() { one.ups.push(String("java/lang/Object")) }
-            of_classes.insert(p[1].copy(), bounds(p[3]))
+            // A bound can be the class itself, which its own page calls by its last name alone.
+            var known = bounds(p[3])
+            let last = p[1][(p[1].find_last("$") ?? (p[1].find_last("/") ?? 0)) + 1..].copy()
+            var selves: List<String> = []
+            for (name, up) in known { if bare(up) == last { selves.push(name.copy()) } }
+            for name in selves { known.insert(name.copy(), p[1].copy()) }
+            of_classes.insert(p[1].copy(), known)
             out.classes.insert(p[1].copy(), one)
         }
     }
@@ -71,14 +93,19 @@ pub fn read_api(facts: String, jars: List<String>) -> Api ! Error {
         if p[0] == "C" or p.len() < 7 { continue }
         if not out.classes.contains(p[1]) { continue }
         let known = of_classes[p[1]].copy()
+        let is_static = p[4].split(" ").contains("static")
         if p[0] == "F" {
-            out.classes[p[1]].has.insert("{p[2]}:{erased(plain(p[6]), known, none_known)}")
+            let key = "{p[2]}:{erased(plain(p[6]), known, none_known)}"
+            if is_static { out.classes[p[1]].statics.insert(key.copy()) }
+            out.classes[p[1]].has.insert(key)
         } else if p.len() >= 8 {
             let own_ones = bounds(p[4][p[4].find("<") ?? p[4].len()..].copy())
             var desc = String("(")
             for t in if p[7].is_empty() { List<String>() } else { plain(p[7]).split(" ; ") } { desc.push_str(erased(t, known, own_ones)) }
             let result = if p[2] == "<init>" { String("V") } else { erased(plain(p[6]), known, own_ones) }
-            out.classes[p[1]].has.insert("{p[2]}{desc}){result}")
+            let key = "{p[2]}{desc}){result}"
+            if is_static { out.classes[p[1]].statics.insert(key.copy()) }
+            out.classes[p[1]].has.insert(key)
         }
     }
     for jar in jars {
@@ -157,7 +184,8 @@ fn erased(written: String, of_class: Map<String, String>, of_method: Map<String,
         }
         dims += 1
     }
-    let name = bare(t)
+    // `may` is left of a remark on what may be null.
+    let name = bare(t).trim_suffix(" may").trim().copy()
     let one = match name {
         "boolean" => String("Z"),
         "byte" => String("B"),
@@ -193,14 +221,14 @@ pub fn classes_in(bytes: own List<u8>, deep: usize) -> List<ClassFile> {
 
 impl Api {
     pub fn add(mut self, c: ClassFile) {
-        var one = Linked { is_interface: c.is_interface() }
+        var one = Linked { is_interface: c.is_interface(), is_hidden: c.flags & (ACC_PUBLIC | ACC_PROTECTED) == 0 or c.flags & ACC_SYNTHETIC != 0 }
         if not c.super_name.is_empty() { one.ups.push(c.super_name.copy()) }
         one.ups.extend(c.interfaces.copy())
         for m in c.methods {
             // A private one is found all the same, by the class it's in and those nested in it.
-            one.has.insert("{m.name}{m.desc}")
+            one.note("{m.name}{m.desc}", m.flags)
         }
-        for f in c.fields { one.has.insert("{f.name}:{f.desc}") }
+        for f in c.fields { one.note("{f.name}:{f.desc}", f.flags) }
         self.classes.insert(c.name.copy(), one)
     }
 

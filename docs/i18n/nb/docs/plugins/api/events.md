@@ -1985,6 +1985,7 @@ En spiller skal til å legge seg i en seng, prøvde å legge seg i en som ikke k
 | `explodes` | `bool` | ja | Om sengen eksploderer, eller en halmseng går i stykker. Mangler der den ikke ville gjort det. Valgfritt. |
 | `message` | `text` | ja | Det de får beskjed om når sengen ikke kan brukes. Valgfritt. |
 | `may_sleep` | `bool` | nei | Med `enter`: om det går an å sove i en slik seng der nå, uansett hva som er i veien. En seng kan være for langt unna om dagen også. Valgfritt. |
+| `sets_spawn` | `str` | nei | Med `enter`: om sengen setter gjenoppstandelsespunktet der nå. `yes`, `too_light` når det må være mørkt, eller `never`. Valgfritt. |
 
 ## player_hide
 

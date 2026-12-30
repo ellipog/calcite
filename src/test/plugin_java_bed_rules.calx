@@ -1,0 +1,100 @@
+/// What a converted plugin hears of beds where nobody ever sleeps, by the rule `minecraft:gameplay/bed_rule` there, as
+/// recorded on Paper 26.4.1 (CAL-2839, round 144): without a word to say, with one, one that sets the spawn all the same,
+/// and one that explodes. By day and by night it's the same. The rules are those of four biomes of a data pack.
+module test.plugin_java_bed_rules
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.hostile.{answer, use_on}
+import test.support.java_class.{jar_of}
+import test.support.java_lines.{class_text}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+import world.pos.{BlockPos}
+
+const MAIN: str = #"
+known io/papermc/paper/block/bed/BedEnterAction.canSleep()Lio/papermc/paper/block/bed/BedRuleResult;
+known io/papermc/paper/block/bed/BedEnterAction.canSetSpawn()Lio/papermc/paper/block/bed/BedRuleResult;
+known io/papermc/paper/block/bed/BedEnterAction.problem()Lio/papermc/paper/block/bed/BedEnterProblem;
+on PlayerBedEnterEvent
+  BedEnterAction a = e.enterAction()
+  log e.getBedEnterResult(), e.isCancelled(), e.useBed(), e.getBed().getX(), a.canSleep().success(), a.canSetSpawn().success()
+  log "problem", a.problem()
+  log "says", a.errorMessage()
+"#
+
+// Each biome's rule, with the bed's place along x, what the plugin sees of it, and what the player is told the first time.
+const RULES: [(str, str, i32, str, str); 4] = [
+    ("quiet", ##"{"can_sleep":"never","can_set_spawn":"never"}"##, 4, "NOT_POSSIBLE_HERE true DEFAULT 4 false false", ""),
+    ("told", ##"{"can_sleep":"never","can_set_spawn":"never","error_message":"Not in here"}"##, 20, "NOT_POSSIBLE_HERE true DEFAULT 20 false false", "Not in here"),
+    ("home", ##"{"can_sleep":"never","can_set_spawn":"always","error_message":"Only a home"}"##, 36, "NOT_POSSIBLE_HERE true DEFAULT 36 false true", "block.minecraft.set_spawn|Only a home"),
+    ("bursts", ##"{"can_sleep":"never","can_set_spawn":"never","destroy_on_use":true}"##, 52, "EXPLOSION true DEFAULT 52 false false", ""),
+]
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Beds.jar")
+    write(jar, jar_of(class_text("Beds", MAIN, "")))!
+    let converted = convert(calx, [jar], join(plugins, "beds.calcite"))
+    assert(not converted.contains("aren't there"), converted)
+    let biomes = join(dir.copy(), "datapacks/rules/data/rules/worldgen/biome")
+    make_dir_all(biomes)!
+    write(join(dir.copy(), "datapacks/rules/pack.mcmeta"), "\{\"pack\":\{\"description\":\"rules\",\"min_format\":129,\"max_format\":129\}\}".to_bytes())!
+    for (name, rule, _, _, _) in RULES {
+        let biome = "\{\"has_precipitation\":false,\"temperature\":0.8,\"downfall\":0.4,\"attributes\":\{\"minecraft:gameplay/bed_rule\":{rule}\},\"effects\":\{\"water_color\":\"#3f76e4\"\},\"carvers\":[],\"features\":[],\"spawners\":\{\},\"spawn_costs\":\{\}\}"
+        write(join(biomes.copy(), "{name}.json"), biome.to_bytes())!
+    }
+
+    var s = Server.start(dir.copy(), packs: true)
+    let ann = s.join("Ann")
+    s.rig.clients[ann].play_bytes = some(List<(i32, List<u8>)>())
+    for line in ["gamemode survival Ann", "effect give Ann resistance infinite 255 true", "forceload add 0 0 63 15"] { s.rig.console(line) }
+    s.rig.tick_n(20)
+    for (name, _, x, _, _) in RULES {
+        let filled = answer(mut s.rig, "fillbiome {x - 4} -64 0 {x + 7} -48 11 rules:{name}")
+        assert(filled.contains("set between"), "{name}: {filled}")
+    }
+    var turn = 1
+    for hour in ["noon", "midnight"] {
+        s.rig.console("time set {hour}")
+        for (name, _, x, sees, hears) in RULES {
+            // The head is at `x`, and it's the foot that's clicked.
+            for line in ["setblock {x} -60 3 red_bed[part=foot,facing=south]", "setblock {x} -60 4 red_bed[part=head,facing=south]", "tp Ann {x}.5 -60 1.5 0 0"] { s.rig.console(line) }
+            s.rig.tick_n(2)
+            s.rig.accept_pending(ann)
+            s.rig.tick_n(2)
+            s.listen()
+            s.log.clear()
+            _ = s.told(ann)
+            s.rig.send(ann, use_on(BlockPos { x: x, y: -60, z: 3 }, turn))
+            turn += 1
+            s.rig.tick_n(3)
+            s.listen()
+            let saw = s.log.map(|l| l.trim_prefix("[beds] ").copy())
+            s.want(saw.len() == 3 and saw[0] == sees, "{name} at {hour}: {saw}")
+            if saw.len() == 3 {
+                s.want(if name == "bursts" { saw[1].starts_with("problem BedEnterProblemImpl[") and saw[1].ends_with("errorMessage=null]") } else { saw[1] == "problem null" }, "{name}'s problem at {hour}: {saw[1]}")
+                let words = match name { "told" => "Not in here", "home" => "Only a home", _ => "says null" }
+                s.want(saw[2].starts_with("says ") and saw[2].contains(words), "{name}'s words at {hour}: {saw[2]}")
+            }
+            // It's the same spawn the second time, which nobody's told of again.
+            let told = s.told(ann)
+            var should: List<String> = []
+            if not hears.is_empty() { for word in hears.split("|") { if hour == "noon" or word != "block.minecraft.set_spawn" { should.push(word.copy()) } } }
+            var is_right = told.len() == should.len()
+            for (i, word) in should.enumerate() { is_right = is_right and i < told.len() and told[i].contains(word) }
+            s.want(is_right, "what Ann's told of {name} at {hour}: {told}")
+        }
+    }
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

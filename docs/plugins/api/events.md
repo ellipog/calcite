@@ -1985,6 +1985,7 @@ A player is about to lie down in a bed, tried to in one that won't do, or gets o
 | `explodes` | `bool` | yes | Whether the bed explodes, or a straw bed breaks. Missing where it wouldn't. Optional. |
 | `message` | `text` | yes | What they're told about a bed that won't do. Optional. |
 | `may_sleep` | `bool` | no | With `enter`, whether one may sleep in such a bed there now, whatever is in the way: a bed can be too far away by day too. Optional. |
+| `sets_spawn` | `str` | no | With `enter`, whether the bed sets their spawn there now: `yes`, `too_light` where it has to be dark for that, or `never`. Optional. |
 
 ## player_hide
 
