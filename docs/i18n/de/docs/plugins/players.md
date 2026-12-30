@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Jedes Ergebnis von `next()` hat eine Welt, X und Z. `key()` speichert X in den unteren und Z in den oberen 32 Bits. `rewind()` beginnt von vorn. Liefert `stale_handle` für einen Spieler, der gegangen ist oder nach seinem Tod in keiner Welt ist, `out_of_region` für einen in einer anderen Region, `wrong_phase`, solange der Client neu konfiguriert wird oder der Spieler die Welt wechselt, `not_found`, solange die Ansicht während der Aufzeichnung oder Wiedergabe zurückgehalten wird, und `unsupported` in einem Aufruf, der die Verbindung nicht erreicht.
 
+## Rezeptbuch {#recipe-book}
+
+Verwende `RecipeBook.read(ctx, player)` in einem Regions-, Server- oder Live-Aufruf mit Lesezugriff auf die Entität des Spielers. Der Aufruf liest einmal den gesamten Verbund. Dabei gilt die Grenze von 1 MiB für `entity_nbt_read`. Liegt der Verbund schon vor, verwende `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Fehlt `recipeBook`, ist das Ergebnis `none`. Ein leeres Buch enthält zwei leere Mengen. `known` enthält die erlernten Rezepte und `highlighted` die noch zur Anzeige markierten. Beide behalten die gespeicherte Reihenfolge der IDs mit Namensraum bei. Nach dem Neuladen können in beiden Mengen IDs entfernter Rezepte verbleiben. Ein bekanntes Rezept ist nicht unbedingt herstellbar.
+
+Bei `crafting`, `furnace`, `blast_furnace` und `smoker` geben `open` und `filtering` an, ob der jeweilige Reiter geöffnet ist und ob der Spieler den Filter für herstellbare Rezepte ausgewählt hat.
+
 ## Spielerzustand ändern und Aktionen auslösen {#changing-a-player}
 
 | Aufruf | Wirkung | Fehler |
@@ -233,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Fordert das Manifest `session_op` an, erhält das Plugin diese Berechtigung, sofern der Serverbetreiber sie nicht verweigert. Bei `require-trusted-plugins=true` ist ein ausdrücklicher `grant`-Eintrag in `plugins/capabilities.toml` erforderlich, auch für Plugins aus `trusted-plugins`. Siehe [Berechtigungen](capabilities-and-budgets.md#capabilities).
+
+## Vorübergehende Verbündete {#temporary-allies}
+
+Ab API 1.112 kann ein Plugin mit `world_write` für einen Spieler in seiner Region einen Waffenstillstand mit einem Team der Anzeigetafel einrichten. Mit `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` lassen etwa die Wachen einen Gast passieren. Kreaturen und Rüstungsständer des Teams gelten bei Bündnisprüfungen als Verbündete, etwa bei der Zielwahl und bei Schwungangriffen. Die meisten Mobs, die den Spieler schon verfolgen, geben auf. Sie schlagen nicht zurück, wenn der Spieler sie verletzt, und die Haustiere des Spielers sind nicht Teil des Waffenstillstands. Das Team des Spielers, PvP und die Regeln für direkten Schaden bleiben unverändert. Fehlt das Team, greift die Regel erst, wenn ein Team mit diesem Namen existiert.
+
+Verwende einen Schlüssel im Namensraum deines Plugins mit höchstens 128 Byte. Derselbe Schlüssel ersetzt die Regel. Ein Spieler kann vier Regeln gleichzeitig haben, die aller Plugins zusammengezählt. Eine fünfte ergibt `budget_exceeded`. Spätere Versionen können mehr erlauben. `player_ally_rules(player)` liefert deine Regeln als NBT-Compound im Netzwerkformat, zum Beispiel `{"camp:visit": {team: "keepers"}}`, einschließlich ausstehender Änderungen dieses Aufrufs. Spätere Versionen können Felder ergänzen. `player_remove_ally_rule(player, key)` entfernt eine Regel. Scheitert der Aufruf, werden seine Änderungen verworfen. Die Regeln verfallen, wenn der Spieler die Verbindung trennt, das Plugin gestoppt oder neu geladen wird oder der Server neu startet.
 
 ## Titel, Nahrung und Bücher {#titles-food-and-books}
 

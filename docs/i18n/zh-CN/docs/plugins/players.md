@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 `next()` 的每个结果含世界、X 和 Z。`key()` 把 X 放在低 32 位，Z 放在高 32 位。用 `rewind()` 从头开始。玩家已离开，或死亡后不在任何世界时返回 `stale_handle`；玩家在其他区域时返回 `out_of_region`；客户端正在重新配置或玩家正在切换世界时返回 `wrong_phase`；录制或回放期间隐藏视图时返回 `not_found`；调用无法访问其连接时返回 `unsupported`。
 
+## 配方书 {#recipe-book}
+
+在能够读取玩家实体的区域、服务器或实时调用中，使用 `RecipeBook.read(ctx, player)`。此方法一次读取整个复合标签，受 `entity_nbt_read` 的 1 MiB 限制。如果已有该标签，可以直接使用 `RecipeBook.from_nbt(tag)`。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+缺少 `recipeBook` 时返回 `none`。空配方书包含两个空集合。`known` 包含玩家已学会的配方，`highlighted` 包含仍标记为待显示的配方。两个集合分别保留带命名空间的 ID 的保存顺序。重新加载后，两个集合都可能保留已移除配方的 ID。学会配方并不表示玩家当前可以合成对应的物品。
+
+对于 `crafting`、`furnace`、`blast_furnace` 和 `smoker`，`open` 表示对应标签页是否打开，`filtering` 表示玩家是否选择了仅显示可合成配方的筛选选项。
+
 ## 更改玩家 {#changing-a-player}
 
 | 调用 | 作用 | 失败情况 |
@@ -233,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## 临时盟友 {#temporary-allies}
+
+从 API 1.112 起，拥有 `world_write` 的插件可让所在区域的玩家与记分板上的队伍暂时结盟。例如，`ctx.player_set_ally_rule(player, "camp:visit", "keepers")` 可以让守卫放行访客。游戏在选择目标、横扫攻击等需要判断盟友的场合，会把该队伍的生物和盔甲架视为盟友。大多数正在追击该玩家的生物会放弃追击。玩家攻击它们时，它们不会还手。玩家的宠物不享有停战。玩家的队伍、PvP 和直接伤害规则不变。若队伍不存在，规则要等到出现同名队伍后才生效。
+
+键必须位于插件的命名空间内，最长 128 字节。复用键会替换规则。每名玩家同时最多有四条规则，由所有插件共享，添加第五条会返回 `budget_exceeded`。以后的版本可能会放宽。`player_ally_rules(player)` 以网络格式的 NBT 复合标签返回本插件的规则，例如 `{"camp:visit": {team: "keepers"}}`，也包括本次调用中待提交的更改。以后的版本可能会增加字段。`player_remove_ally_rule(player, key)` 移除一条规则。调用失败时会丢弃本次更改。玩家断开连接、插件停止或重载、服务器重启时规则失效。
 
 ## 标题、饥饿值与成书 {#titles-food-and-books}
 

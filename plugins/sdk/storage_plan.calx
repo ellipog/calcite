@@ -15,15 +15,17 @@ const LIMIT: usize = 262144
 
 fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
 
+// Copies of a plan share the immutable keys and snapshots. Each copy
+// owns its counts and can replace a stack independently.
 struct Stack {
-    key: Tag
+    key: Shared<Tag>
     count: u32 = 0
 }
 
 // Ignore only the root count. Private data, component removals and inactive
 // enchantments all distinguish stacks. Keep nested counts too.
 fn read(bytes: List<u8>) -> Stack ! AbiError {
-    if bytes.is_empty() { return Stack { key: Tag.End } }
+    if bytes.is_empty() { return Stack { key: Shared(Tag.End) } }
     if bytes.len() > LIMIT { fail invalid() }
     let Tag.Compound(fields) = try one_tag(bytes) else fail invalid()
     let Tag.String(id) = fields.find("id") else fail invalid()
@@ -42,12 +44,12 @@ fn read(bytes: List<u8>) -> Stack ! AbiError {
         if n < 1 or n > 99 { fail invalid() }
         count = u32.wrap(n)
     }
-    return Stack { key: Tag.Compound(key), count }
+    return Stack { key: Shared(Tag.Compound(key)), count }
 }
 
 fn encode(stack: Stack) -> List<u8> ! AbiError {
     if stack.count == 0 { return [] }
-    let Tag.Compound(key) = stack.key else fail invalid()
+    let Tag.Compound(key) = stack.key.value else fail invalid()
     var root = key.copy()
     root.insert("count", Tag.Int(i32.wrap(stack.count)))
     return try item_bytes(Tag.Compound(root))
@@ -132,8 +134,28 @@ fn color(text: String) -> i32? {
 
 struct Cell {
     slot: u32
-    before: List<u8>
+    before: Shared<List<u8>>
     now: Stack
+}
+
+/// Stacks in selection order, including changes already planned.
+pub struct Stock {
+    /// Matching slot numbers paired with their current counts.
+    pub slots: List<(u32, u32)> = []
+    /// Just the slot numbers that also match the sample's count.
+    pub exact: List<u32> = []
+    /// Total across all matching stacks, regardless of the sample's count.
+    pub units: u32 = 0
+}
+
+/// A storage check only. It reserves no items or space.
+pub enum StorageQuote {
+    /// Unpaid amounts in cost order. Rewards were not tried.
+    Missing(List<u32>)
+    /// Amounts that did not fit, in reward order.
+    Overflow(List<u32>)
+    /// All changes since the original snapshots, or none for no net change.
+    Fits(ItemTransaction?)
 }
 
 pub struct StoragePlan {
@@ -153,9 +175,46 @@ impl StoragePlan {
             let bit = 1u64 << u64(slot)
             if (seen & bit) != 0 { fail AbiError { code: STATUS_CONFLICT } }
             seen |= bit
-            plan.cells.push(Cell { slot, before: before.copy(), now: try read(before) })
+            plan.cells.push(Cell { slot, before: Shared(before.copy()), now: try read(before) })
         }
         return plan
+    }
+
+    /// Find stacks that would merge with the sample. Only exact uses
+    /// the sample count. The slots and totals include prior edits.
+    pub fn stock<C: Ctx>(self, ctx: C, item: ItemEdit) -> Stock ! AbiError {
+        let sample = try read(try one_of(ctx, item))
+        var found = Stock {}
+        for cell in self.cells {
+            let count = cell.now.count
+            if count == 0 or not same_stack(cell.now.key.value, sample.key.value) { continue }
+            found.slots.push((cell.slot, count))
+            if i32.wrap(count) == item.amount() { found.exact.push(cell.slot) }
+            found.units += count
+        }
+        return found
+    }
+
+    /// Try up to 36 costs, then up to 36 rewards. Each pair supplies its
+    /// own quantity. Even a successful quote leaves this plan unchanged.
+    /// Build the transaction to check its size and submit for the same player.
+    pub fn quote<C: Ctx>(self, ctx: C, costs: List<(ItemEdit, u32)>, rewards: List<(ItemEdit, u32)>) -> StorageQuote ! AbiError {
+        if costs.len() > 36 or rewards.len() > 36 { fail invalid() }
+        var next = self.copy()
+        var missing = List<u32>()
+        for (item, wanted) in costs {
+            let taken = try next.remove(ctx, item, wanted)
+            missing.push(wanted - taken)
+        }
+        if missing.any(|n| n != 0) { return StorageQuote.Missing(missing) }
+
+        var overflow = List<u32>()
+        for (item, wanted) in rewards {
+            let placed = try next.insert(ctx, item, wanted)
+            overflow.push(wanted - placed)
+        }
+        if overflow.any(|n| n != 0) { return StorageQuote.Overflow(overflow) }
+        return StorageQuote.Fits(try next.transaction())
     }
 
     /// Fill matching stacks before empty slots, and return how many went in.
@@ -172,7 +231,7 @@ impl StoragePlan {
                 if left == 0 { break }
                 let here = cell.now.count
                 if (here == 0) != empty or here >= cap { continue }
-                if here > 0 and not same_stack(cell.now.key, sample.key) { continue }
+                if here > 0 and not same_stack(cell.now.key.value, sample.key.value) { continue }
                 let take = (cap - here).min(left)
                 fill.push((i, here + take))
                 left -= take
@@ -193,11 +252,11 @@ impl StoragePlan {
         for i in 0..self.cells.len() {
             if left == 0 { break }
             let here = self.cells[i].now.count
-            if here == 0 or not same_stack(self.cells[i].now.key, sample.key) { continue }
+            if here == 0 or not same_stack(self.cells[i].now.key.value, sample.key.value) { continue }
             let take = here.min(left)
             left -= take
             if take == here {
-                self.cells[i].now = Stack { key: Tag.End }
+                self.cells[i].now = Stack { key: Shared(Tag.End) }
             } else {
                 self.cells[i].now.count -= take
             }
@@ -219,9 +278,9 @@ impl StoragePlan {
         var plan = ItemTransaction.new()
         var changed = false
         for cell in self.cells {
-            let was = try read(cell.before)
-            if was.count == cell.now.count and same_item_tag(was.key, cell.now.key) { continue }
-            try plan.replace(cell.slot, cell.before, try encode(cell.now))
+            let was = try read(cell.before.value)
+            if was.count == cell.now.count and same_item_tag(was.key.value, cell.now.key.value) { continue }
+            try plan.replace(cell.slot, cell.before.value, try encode(cell.now))
             changed = true
         }
         return if changed { some(plan) } else { none }

@@ -66,8 +66,23 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | `bad_argument` om bytena inte är en textkomponent, meddelandet är över 1 MiB eller behörigheten inte är en giltig nod. `budget_exceeded` när anropet använder upp effektbytena. |
 | `server_protocol` | Protokollversionen som servern talar. | |
 | `server_game_version` | Minecraft-versionen, som `26.4.1`. | |
+| `server_plugins` | Aktiva pluginer i inläsningsordning, ett par `id version` per rad utan byggmetadata. Utanför världsgenereringen. Kräver `messaging`. | `budget_exceeded` över 1 MiB. |
 | `random_u64` | 64 bitar från pluginens egen ström i den här regionen, den globala instansen eller det här chunksteget. Inte i nätomfånget. | |
 | `random_bytes` | `len` byte från samma ström. Inte i nätomfånget. | `bad_argument` över 65 536 byte. |
+
+`PluginList` i `calcite.plugins` läser en ögonblicksbild. `entries` behåller ordningen, `enabled` söker efter ett exakt id och `version` ger `none` för en plugin som saknas. I `on_load` har pluginens eget id från `plugin_id` ännu ingen version, eller den gamla vid omladdning. Om bytet misslyckas fortsätter den gamla versionen att köras. Läs igen efter `plugin_enabled` eller `plugin_disabled`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.plugins.{PluginList}
+
+pub fn enabled_version(ctx: GlobalCtx, id: String) -> String? ! AbiError {
+    let active = try PluginList.decode(try ctx.server_plugins())
+    return active.version(id)
+}
+```
+
+`[soft-dependencies]` bestämmer ordningen för kompatibla pluginer som finns på plats. En plugin på listan behöver inte erbjuda en tjänst. Läs versionerna med `plugin_services`. Hämta ett handtag med `service_lookup` när du vill använda en tjänst.
 
 ## Id:n och text {#ids-and-text}
 

@@ -354,3 +354,21 @@ int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t
 | `item` | [`handle:registry_entry`](README.md#handles) | The ingredient's item registry entry. |
 
 Result: [`handle:registry_entry`](README.md#handles). The remaining item's registry entry.
+
+## item_potion
+
+Read a stack's potion contents, base effects before delivery and displayed color. This applies no effects.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `stack` | `bytes` | The stack as NBT. |
+
+Result: `bytes`. An NBT compound with the saved `contents`, the list `base_effects` and the 32-bit integer `color`. Each effect has an `id`. A missing `duration`, in ticks with -1 for no end, or `amplifier` is 0, a missing `ambient` is false, `show_particles` true and `show_icon` the same as `show_particles`. `amplifier` is a byte to read as unsigned, from 0 to 255. Empty bytes for a missing component or empty stack.

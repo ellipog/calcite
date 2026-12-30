@@ -63,7 +63,7 @@ int32_t calcite_v1_recipe_register(uint64_t ctx, const uint8_t* name_ptr, size_t
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `name` | `str` | Recept-id i den här pluginens namnrymd, upp till 256 byte. |
-| `definition` | `str` | JSON i datapaketsformat på upp till 8192 byte. Resultat och ingredienser i rutnätet kan använda inbyggda föremål eller vanilla-baserade föremål som den här pluginen redan har registrerat. I rutnätet matchar `{item, components}` varje angiven komponent i fullt omfång, inklusive föremålets standardvärden. Sådana recept visas inte i receptboken. Resultat och kontroller i rutnätet stöder namn, beskrivning, föremålsmodeller, egen modelldata, `minecraft:potion_contents` och `minecraft:potion_duration_scale` (flyttal 0–64). En brygd kan kombinera en inbyggd grundbrygd med upp till 32 egna effekter (1–1000000 tickar, förstärkare 0–255). Stationers indata använder vanilla-id:n eller icke-tomma listor med id:n. Tillagning och stenhuggning tar ett `ingredient`. Tillagning kräver `cookingtime` (1–32767 tickar). Valfri `experience` ligger mellan 0 och 32767 och måste vara 0 för lägereldar. Bryggning tar objekten `input` och `reagent` med `item` och ett valfritt `potion_contents.potions`-filter för grundbrygder. Varje matchande flaska ger ett `output`-föremål. Smide kräver `base`, godtar valfria `template` och `addition`, och ger ett `result`-föremål. Transmutation tar skilda vanilla-id:n eller listor för `input` och `material`. Den kopierar indatats komponentpatch till ett annat vanilla-`result` utan åsidosättningar. `material_count` är ett fast antal platser från 1 till 8 (standard 1). Bryggning kan också filtrera `potion_contents.effects` med `contains`, `count` och `size`. Varje test kopplar effekt-id:n till valfria intervall för `duration` och `amplifier`, plus booleska `ambient` och `visible`. Varje lista och test godtar 1 till 32 poster. Både `potions` och `effects` måste matcha om de anges. |
+| `definition` | `str` | JSON i datapaketsformat på upp till 8192 byte. Resultat och ingredienser i rutnätet kan använda inbyggda föremål eller vanilla-baserade föremål som den här pluginen redan har registrerat. Från och med 1.107 kan en ruta i rutnätet också vara en föremålstagg, till exempel `#minecraft:planks`. I rutnätet matchar `{item, components}` varje angiven komponent i fullt omfång, inklusive föremålets standardvärden. Sådana recept visas inte i receptboken. Resultat och kontroller i rutnätet stöder namn, beskrivning, föremålsmodeller, egen modelldata, `minecraft:potion_contents` och `minecraft:potion_duration_scale` (flyttal 0–64). En brygd kan kombinera en inbyggd grundbrygd med upp till 32 egna effekter (1–1000000 tickar, förstärkare 0–255). Stationers indata använder vanilla-id:n eller icke-tomma listor med id:n. Tillagning och stenhuggning tar ett `ingredient`. Tillagning kräver `cookingtime` (1–32767 tickar). Valfri `experience` ligger mellan 0 och 32767 och måste vara 0 för lägereldar. Bryggning tar objekten `input` och `reagent` med `item` och ett valfritt `potion_contents.potions`-filter för grundbrygder. Varje matchande flaska ger ett `output`-föremål. Smide kräver `base`, godtar valfria `template` och `addition`, och ger ett `result`-föremål. Transmutation tar skilda vanilla-id:n eller listor för `input` och `material`. Den kopierar indatats komponentpatch till ett annat vanilla-`result` utan åsidosättningar. `material_count` är ett fast antal platser från 1 till 8 (standard 1). Bryggning kan också filtrera `potion_contents.effects` med `contains`, `count` och `size`. Varje test kopplar effekt-id:n till valfria intervall för `duration` och `amplifier`, plus booleska `ambient` och `visible`. Varje lista och test godtar 1 till 32 poster. Både `potions` och `effects` måste matcha om de anges. |
 
 Returnerar 0 vid framgång.
 
@@ -103,3 +103,22 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | Första byte att läsa. Varje anrop ger högst 1 MiB. Gå fram med antalet mottagna byte tills resultatet är tomt, med övriga argument oförändrade. Läs allt i ett och samma återanrop, eftersom recepten kan ändras mellan två. |
 
 Resultat: `bytes`. Antal typer och deras register-ID:n som VarInt, följt av antalet recept som VarInt. Varje recept har sin identifierare, serialiserarens register-ID som VarInt och vanillas kodade receptdata.
+
+## data_pack_file
+
+Lägger till en fil i den här pluginens eget datapaket, `plugin/<id>`, som om pluginen hade den med sig. Använd det för filer som beror på pluginens konfiguration. Den går före en fil som pluginen har med sig på samma sökväg, och ett andra anrop för en sökväg ersätter det första. Filerna gäller bara den här starten, så lägg till dem varje gång pluginen laddas. Bara för en plugin som körs native, som med `data/` i ett paket. En WASM-plugin får `unsupported`. Med `require-trusted-plugins=true` utelämnas de om inte pluginen är betrodd. En plugin som lägger till filer kan inte laddas om medan servern körs.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filens sökväg i paketet, `data/<namespace>/` och mer, till exempel `data/kettle/recipe/infusion.json`, på högst 200 byte. Varje del har bara små bokstäver, siffror, `_`, `-` och `.`, högst 100 av dem, börjar eller slutar inte med `.` och är inte ett namn som Windows öppnar som en enhet, till exempel `con`. Allt annat ger `bad_argument`, liksom en fil där en annan tillagd fil behöver en mapp. |
+| `contents` | `bytes` | Filens byte. |
+
+Returnerar 0 vid framgång.

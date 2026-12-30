@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Każdy wynik `next()` zawiera świat, X i Z. `key()` zapisuje X w dolnych 32 bitach, a Z w górnych. `rewind()` wraca na początek. Zwraca `stale_handle` dla gracza, który wyszedł albo zginął i nie jest w żadnym świecie, `out_of_region` dla gracza w innym regionie, `wrong_phase`, gdy klient jest ponownie konfigurowany lub gracz zmienia świat, `not_found`, gdy widok jest ukryty podczas zapisu lub odtwarzania, oraz `unsupported` w wywołaniu, które nie ma dostępu do połączenia.
 
+## Książka receptur {#recipe-book}
+
+Użyj `RecipeBook.read(ctx, player)` w wywołaniu regionalnym, serwerowym lub na żywo, które pozwala odczytać encję gracza. Funkcja odczytuje cały tag złożony za jednym razem. Obowiązuje limit 1 MiB z `entity_nbt_read`. Jeśli masz już ten tag, użyj `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Gdy brakuje `recipeBook`, wynikiem jest `none`. Pusta książka zawiera dwa puste zbiory. `known` zawiera poznane receptury, a `highlighted` te nadal oznaczone do wyświetlenia. Każdy zbiór zachowuje zapisaną kolejność identyfikatorów z przestrzenią nazw. Po ponownym wczytaniu w obu zbiorach mogą pozostać identyfikatory usuniętych receptur. Znajomość receptury nie oznacza, że gracz może wytworzyć przedmiot.
+
+Dla `crafting`, `furnace`, `blast_furnace` i `smoker` pola `open` i `filtering` informują, czy dana karta jest otwarta i czy gracz włączył filtr receptur, z których może teraz skorzystać.
+
 ## Zmiana stanu gracza {#changing-a-player}
 
 | Wywołanie | Działanie | Możliwe błędy |
@@ -233,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Wtyczka otrzymuje uprawnienie `session_op`, jeśli poprosi o nie w manifeście, chyba że operator jej go odmówi. Przy ustawieniu `require-trusted-plugins=true` wymagany jest wpis `grant` w pliku `plugins/capabilities.toml`, nawet jeśli wtyczka jest na liście `trusted-plugins`. Więcej informacji znajdziesz w sekcji [Uprawnienia](capabilities-and-budgets.md#capabilities).
+
+## Tymczasowi sojusznicy {#temporary-allies}
+
+Od API 1.112 wtyczka z uprawnieniem `world_write` może zapewnić graczowi w swoim regionie rozejm z drużyną z tablicy wyników. Na przykład po wywołaniu `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` strażnicy przepuszczą gościa. Moby i stojaki na zbroję z tej drużyny są uznawane za sojuszników, gdy gra to sprawdza, między innymi przy wyborze celu i atakach zamaszystych. Większość mobów, które już ścigają gracza, odpuszcza. Nie oddają, gdy gracz je zrani, a zwierzęta gracza nie są objęte rozejmem. Drużyna gracza, PvP i zasady bezpośrednich obrażeń pozostają bez zmian. Jeśli brakuje drużyny, reguła zadziała dopiero po utworzeniu drużyny o tej nazwie.
+
+Użyj klucza z przestrzeni nazw swojej wtyczki o długości do 128 bajtów. Ten sam klucz zastępuje regułę. Gracz może mieć naraz cztery reguły, licząc ze wszystkich wtyczek. Piąta zwraca `budget_exceeded`. Kolejne wersje mogą pozwolić na więcej. `player_ally_rules(player)` zwraca reguły wtyczki jako tag złożony NBT w formacie sieciowym, na przykład `{"camp:visit": {team: "keepers"}}`, z uwzględnieniem oczekujących zmian z tego wywołania. Kolejne wersje mogą dodać pola. `player_remove_ally_rule(player, key)` usuwa jedną regułę. Nieudane wywołanie odrzuca własne zmiany. Reguły wygasają po rozłączeniu gracza, zatrzymaniu lub przeładowaniu wtyczki albo ponownym uruchomieniu serwera.
 
 ## Tytuły, jedzenie i książki {#titles-food-and-books}
 

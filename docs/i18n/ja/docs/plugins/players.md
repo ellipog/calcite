@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 `next()` の結果にはワールドと X、Z があります。`key()` は下位 32 ビットに X、上位 32 ビットに Z を格納します。`rewind()` で先頭に戻ります。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
 
+## レシピブック {#recipe-book}
+
+プレイヤーのエンティティを読み取れるリージョン、サーバー、ライブの各呼び出しで `RecipeBook.read(ctx, player)` を使えます。複合タグ全体を一度に読み取るので、`entity_nbt_read` の上限である 1 MiB が適用されます。すでにタグがある場合は `RecipeBook.from_nbt(tag)` を使います。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+`recipeBook` がなければ `none` が返ります。空のブックには空の集合が 2 つあります。`known` は習得済みのレシピ、`highlighted` はまだ表示対象としてマークされているレシピです。どちらも名前空間付き ID の保存順を保持します。リロードで削除されたレシピの ID がどちらの集合にも残ることがあります。習得済みでもその場でクラフトできるとは限りません。
+
+`crafting`、`furnace`、`blast_furnace`、`smoker` の `open` は各タブが開いているか、`filtering` はプレイヤーがクラフト可能なレシピだけを表示するフィルターを選んだかを示します。
+
 ## プレイヤーの変更 {#changing-a-player}
 
 | 呼び出し | 動作 | 失敗するステータス |
@@ -233,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## 一時的な同盟 {#temporary-allies}
+
+API 1.112 以降、`world_write` を持つプラグインは、同じリージョンにいるプレイヤーとスコアボードのチームを一時的に同盟関係にできます。たとえば `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` を呼ぶと、警備のモブが訪問者を通します。標的の選択や範囲攻撃などで味方を判定するとき、そのチームのモブと防具立ては味方として扱われます。すでにプレイヤーを追っているモブも、ほとんどが追跡をやめます。プレイヤーに攻撃されても反撃しません。プレイヤーのペットは休戦の対象になりません。プレイヤーの所属チーム、PvP、直接ダメージのルールは変わりません。チームが存在しない場合は、その名前のチームができるまで一致しません。
+
+キーは自分のプラグインの名前空間で 128 バイト以内にします。同じキーはルールを置き換えます。ルールは全プラグイン合わせてプレイヤーごとに 4 個までで、5 個目は `budget_exceeded` になります。今後のバージョンで増えることがあります。`player_ally_rules(player)` は、この呼び出しで保留中の変更を含む自分のルールを、`{"camp:visit": {team: "keepers"}}` のようなネットワーク形式の NBT コンパウンドで返します。今後のバージョンでフィールドが増えることがあります。`player_remove_ally_rule(player, key)` で 1 件削除できます。呼び出しに失敗すると変更は破棄されます。切断、プラグインの停止や再読み込み、サーバーの再起動でルールは失効します。
 
 ## タイトル、満腹度、本 {#titles-food-and-books}
 

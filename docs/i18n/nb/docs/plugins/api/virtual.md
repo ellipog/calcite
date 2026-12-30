@@ -109,7 +109,7 @@ Angir dialogen denne pluginen viser fra pauseskjermen for spillere som blir med 
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 485 | 1.97 | global, server, live | `virtual` | `virtual` | versjonsuavhengig |
+| 512 | 1.136 | global, server, live | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -127,7 +127,7 @@ Viser en spiller en dialog slik vanilla har dem, i stedet for en som allerede er
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
-| 486 | 1.97 | region, server, live | `virtual` | `virtual` | versjonsuavhengig |
+| 513 | 1.136 | region, server, live | `virtual` | `virtual` | versjonsuavhengig |
 
 ```c
 int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);

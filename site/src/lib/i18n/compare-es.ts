@@ -3,8 +3,8 @@ import type { CompareDict } from './compare';
 export const COMPARE_ES: CompareDict = {
 	title: 'Software para servidores de Minecraft',
 	full: 'Software para servidores de Minecraft: comparación de Paper, Fabric, Calcite y más',
-	description: 'Qué software elegir para tu servidor de Minecraft: Vanilla, Paper, Purpur, Folia, Fabric, NeoForge, Pumpkin o Calcite, y qué plugins y mods funcionan en cada uno.',
-	lead: 'Cuál te conviene depende de lo que quieras usar: plugins, mods o vanilla sin cambios. Estos son ocho servidores para Minecraft: Java Edition. Uno de ellos, Calcite, lo hacemos nosotros.',
+	description: 'Qué software elegir para tu servidor de Minecraft: Vanilla, Paper, Purpur, Folia, Fabric, NeoForge, Pumpkin, Basalt o Calcite, y qué plugins y mods funcionan en cada uno.',
+	lead: 'Cuál te conviene depende de lo que quieras usar: plugins, mods o vanilla sin cambios. Estos son nueve servidores para Minecraft: Java Edition. Uno de ellos, Calcite, lo hacemos nosotros.',
 	checked: 'Comprobado el {date}',
 	nav: 'Software de servidor',
 	picks: {
@@ -38,7 +38,7 @@ export const COMPARE_ES: CompareDict = {
 			{
 				want: 'Quieres jugadores de Java y de Bedrock en un mismo servidor',
 				pick: '[Paper](https://papermc.io/software/paper) o [Calcite](/plugins/bedrock)',
-				text: 'Los dos necesitan un plugin. Paper tiene [Geyser](https://geysermc.org/). Calcite tiene [Bedrock Bridge](/plugins/bedrock), que ejecuta Geyser dentro del servidor. Es una versión preliminar, necesita Java 21 y obliga a desactivar los reinicios que mantienen conectados a los jugadores.',
+				text: 'Los dos necesitan un plugin. Paper tiene [Geyser](https://geysermc.org/). Calcite tiene [Bedrock Bridge](/plugins/bedrock), que ejecuta Geyser dentro del servidor. Es una versión preliminar, necesita Java 21 y obliga a desactivar los reinicios que mantienen conectados a los jugadores. [Basalt](https://basaltmc.org/docs/server/compatibility) admite Bedrock de forma nativa, pero no verifica la identidad de sus jugadores. `/ban`, `/whitelist` y `max-players` no impiden que entren por Bedrock.',
 			},
 			{
 				want: 'Quieres Paper con más ajustes',
@@ -63,6 +63,7 @@ export const COMPARE_ES: CompareDict = {
 			['Fabric', 'No', 'Fabric', 'Sí, hasta que un mod lo cambie', 'Sí', 'Java 25', 'Apache-2.0'],
 			['NeoForge', 'No', 'NeoForge', 'Depende de los mods', 'Versiones beta', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', 'Los suyos y algunos de Paper', 'No', 'Sin terminar', 'Sí', 'No', 'GPL-3.0'],
+			['Basalt', 'Lua, Wasm, algunos plugins de Bukkit, Spigot y Paper mediante Shim', 'Fabric, NeoForge, Forge (mods de servidor)', 'Sin terminar', 'Sí', 'No', 'GPL-3.0'],
 			['Calcite', 'Los suyos', 'Ports, como Create', 'Sí', 'Sí', 'No', 'MIT'],
 		],
 	},
@@ -82,7 +83,7 @@ export const COMPARE_ES: CompareDict = {
 			},
 			{
 				q: '¿Se puede reiniciar un servidor de Minecraft sin expulsar a los jugadores?',
-				a: 'Con Calcite sí, en Linux y macOS. El proceso nuevo se hace cargo de las conexiones, así que los jugadores siguen en el mundo y solo notan una pausa corta. [Tardó 0,14 segundos](/docs/hosting#how-long-it-takes) con dos jugadores en un mundo pequeño, y tarda más cuando hay más que guardar. Con otros servidores, un proxy como [Velocity](https://papermc.io/software/velocity) puede pasar a los jugadores a otro servidor mientras uno se reinicia. La guía tiene [los pasos para cada caso](/docs/restart-without-kicking).',
+				a: 'Con Calcite sí, en Linux y macOS. El proceso nuevo se hace cargo de las conexiones, así que los jugadores siguen en el mundo y solo notan una pausa corta. [Tardó 0,14 segundos](/docs/hosting#how-long-it-takes) con dos jugadores en un mundo pequeño, y tarda más cuando hay más que guardar. [Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3) también puede mantener la conexión al reiniciar. Un proxy como [Velocity](https://papermc.io/software/velocity) puede pasar a los jugadores a otro servidor mientras uno se reinicia. La guía tiene [los pasos para cada caso](/docs/restart-without-kicking).',
 			},
 			{
 				q: '¿Un servidor puede tener el mod Create y plugins a la vez?',
@@ -94,15 +95,15 @@ export const COMPARE_ES: CompareDict = {
 			},
 			{
 				q: '¿Qué servidores de Minecraft funcionan sin Java?',
-				a: 'Calcite, escrito en Calx, y Pumpkin, escrito en Rust. Los otros seis de esta página necesitan Java 25 a partir de Minecraft 26.1.',
+				a: 'Calcite (Calx), Pumpkin (Rust) y Basalt (C++). Los otros seis de esta página necesitan Java 25 a partir de Minecraft 26.1.',
 			},
 			{
 				q: '¿Un mismo servidor puede usar plugins de Paper y mods?',
-				a: 'Paper no carga mods, y Fabric y NeoForge no cargan plugins de Paper. [Arclight](https://github.com/IzzelAliz/Arclight) es un proyecto aparte que añade a los cargadores de mods compatibilidad con plugins de Bukkit. Comprueba que sea compatible con tu versión de Minecraft.',
+				a: '[Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3) puede cargar algunos plugins de Paper junto con mods de servidor de Fabric, NeoForge y Forge. Comprueba cada plugin y mod antes de cambiar. Paper no carga mods, y Fabric y NeoForge no cargan plugins de Paper. [Arclight](https://github.com/IzzelAliz/Arclight) es un proyecto aparte que añade a los cargadores de mods compatibilidad con plugins de Bukkit. Comprueba que sea compatible con tu versión de Minecraft.',
 			},
 			{
 				q: '¿Pueden entrar jugadores de Bedrock?',
-				a: 'Sí, con un plugin: [Geyser](https://geysermc.org/) en Paper y [Bedrock Bridge](/plugins/bedrock) en Calcite. Bedrock Bridge necesita Java 21 y obliga a desactivar los reinicios que mantienen conectados a los jugadores. [Pumpkin](https://pumpkinmc.org/) los deja entrar sin plugin, pero su sitio web dice que no está terminado.',
+				a: 'Sí, con un plugin: [Geyser](https://geysermc.org/) en Paper y [Bedrock Bridge](/plugins/bedrock) en Calcite. Bedrock Bridge necesita Java 21 y obliga a desactivar los reinicios que mantienen conectados a los jugadores. [Pumpkin](https://pumpkinmc.org/) los deja entrar sin plugin, pero su sitio web dice que no está terminado. [Basalt](https://basaltmc.org/docs/server/compatibility) admite Bedrock de forma nativa, pero no verifica la identidad de sus jugadores. `/ban`, `/whitelist` y `max-players` no impiden que entren por Bedrock.',
 			},
 		],
 	},

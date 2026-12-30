@@ -100,6 +100,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Cada resultado de `next()` tem um mundo, X e Z. `key()` grava X nos 32 bits inferiores e Z nos superiores. Use `rewind()` para voltar ao começo. Devolve `stale_handle` para um jogador que saiu ou que morreu e não está em nenhum mundo, `out_of_region` para um em outra região, `wrong_phase` enquanto o cliente é reconfigurado ou o jogador muda de mundo, `not_found` enquanto a visão fica oculta durante a gravação ou reprodução, e `unsupported` em uma chamada que não alcança a conexão.
 
+## Livro de receitas {#recipe-book}
+
+Use `RecipeBook.read(ctx, player)` em uma chamada de região, de servidor ou ao vivo que possa ler a entidade do jogador. A função lê a tag composta inteira de uma vez, com o limite de 1 MiB de `entity_nbt_read`. Se já tiver a tag, use `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Se `recipeBook` estiver ausente, o resultado será `none`. Um livro vazio tem dois conjuntos vazios. `known` contém as receitas que o jogador aprendeu e `highlighted` as que ainda estão marcadas para exibição. Cada conjunto preserva a ordem salva dos IDs com namespace. Após uma recarga, ambos podem manter IDs de receitas removidas. Conhecer uma receita não significa que o jogador possa fabricar o item.
+
+Em `crafting`, `furnace`, `blast_furnace` e `smoker`, os campos `open` e `filtering` indicam se a aba está aberta e se o jogador selecionou o filtro de receitas que pode fabricar.
+
 ## Alterar um jogador {#changing-a-player}
 
 | Chamada | Faz | Falha com |
@@ -233,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## Aliados temporários {#temporary-allies}
+
+A partir da API 1.112, um plugin com `world_write` pode dar a um jogador da sua região uma trégua com um time do placar. Por exemplo, `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` permite que o visitante passe pelos guardas. As criaturas e os suportes de armadura desse time contam como aliados nas verificações do jogo, inclusive ao escolher alvos e em ataques de varredura. A maioria dos mobs que já perseguem o jogador desiste. Eles não revidam se o jogador os ferir, e os animais de estimação do jogador não participam da trégua. O time do jogador, o PvP e as regras de dano direto continuam iguais. Se o time não existir, a regra só terá efeito quando houver um time com esse nome.
+
+Use uma chave de até 128 bytes no espaço de nomes do plugin. Reutilizar a chave substitui a regra. Um jogador pode ter quatro regras ao mesmo tempo, somando as de todos os plugins. A quinta retorna `budget_exceeded`. Versões futuras podem permitir mais. `player_ally_rules(player)` retorna suas regras em um composto NBT no formato de rede, como `{"camp:visit": {team: "keepers"}}`, incluindo edições pendentes nesta chamada. Versões futuras podem acrescentar campos. `player_remove_ally_rule(player, key)` remove uma regra. Se a chamada falhar, as alterações serão descartadas. As regras expiram quando o jogador se desconecta, o plugin é desativado ou recarregado ou o servidor reinicia.
 
 ## Títulos, alimento e livros {#titles-food-and-books}
 

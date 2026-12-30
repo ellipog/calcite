@@ -109,7 +109,7 @@ Anger dialogen som den här pluginen visar från pausskärmen för spelare som a
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 485 | 1.97 | global, server, live | `virtual` | `virtual` | versionstålig |
+| 512 | 1.136 | global, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_pause_dialog_set(uint64_t ctx, const uint8_t* dialog_ptr, size_t dialog_len);
@@ -127,7 +127,7 @@ Visar en spelare en dialog så som vanilla har dem, i stället för en som redan
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 486 | 1.97 | region, server, live | `virtual` | `virtual` | versionstålig |
+| 513 | 1.136 | region, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_dialog_show(uint64_t ctx, uint64_t player, const uint8_t* dialog_ptr, size_t dialog_len);
