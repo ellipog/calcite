@@ -9,14 +9,15 @@ description: クライアントが送受信するパケットの傍受と、Mod 
 
 ## 例 {#example}
 
-ある Mod がチャンネル `hello_mod:version` を通知します。そのチャンネルを持つクライアントには、コンフィグレーション中にサーバー側の Mod のバージョンが送られます。
+`hello_mod:version` を通知したクライアントは、サーバーのバージョンを示す 1 バイトを同じチャンネルに送り返す必要があります。他のクライアントはすぐに参加できます。
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-プラグインは `plugin.toml` で `modded_clients` を要求します。`require-trusted-plugins=true` では、サーバー管理者が `plugins/capabilities.toml` でそれを付与する必要もあります。Mod を持つクライアントはサーバー側の Mod のバージョンを表す 1 バイトを受け取り、すべてのクライアントがそのままゲームに入ります。SDK にはまだ net の呼び出し用の属性がないため、部品は `Part` を手で実装しています。
+プラグインは `plugin.toml` で `modded_clients` を要求します。`require-trusted-plugins=true` では、サーバー管理者が `plugins/capabilities.toml` でそれを付与する必要もあります。
+
+`Part.part_call` に渡されたバイト列をそのまま `NetPayload.from_input(ctx, data)` に渡すか、`NetPayload.read(ctx)` でホストから読み取ります。同じバイト列がチャンネル一覧と応答のどちらも表すことがあります。`current_connection()` はネットワーク呼び出し中だけ使います。
 
 ## net スコープ {#the-net-scope}
 
@@ -77,7 +79,7 @@ net の呼び出しは、クライアントが送るパケットごとに実行�
 | 呼び出し | 権限 | 機能 |
 | --- | --- | --- |
 | `packet_intercept`、`packet_intercept_for`、`packet_read`、`packet_replace`、`packet_cancel`、`packet_send`、`handshake_read`、`handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`、`custom_payload_channel`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`、`custom_payload_channel`、`net_payload_kind`、`custom_payload_send`、`config_task_register`、`config_task_finish`、`registry_remap`、`pack_registry_send` | `modded_clients` | `modded_clients` |
 | `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` に権限は必要ありません。プロトコル変換プラグインが使う接続とフレームの各呼び出しに必要な権限は、[リファレンス](../../../../../docs/plugins/api/net.md)（英語）にあります。
@@ -189,19 +191,49 @@ net の呼び出しからの場合、呼び出し自身の接続に、接続の�
 
 ### 地図に描画する {#drawing-on-a-map}
 
-`calcite.maps` で指定した接続に長方形のピクセル領域を送信できます。送信には `raw_packets` とプロトコル 779 が必要です。装飾や保存済みの地図データは変わりません。次のサーバー更新で上書きされることがあります。`filled_map(id)` は既存の ID を使うアイテムを作り、`map_id(ctx, item)` はその ID を読み取ります。縮尺とロック状態はライブインスタンスの `live_map` で取得します。
+`calcite.maps` で指定した接続に長方形のピクセル領域を送信できます。送信には `raw_packets` とプロトコル 779 が必要です。`Patch.send` は常にマーカーを維持します。保存済みの地図データは変わりません。次のサーバー更新で上書きされることがあります。`filled_map(id)` は既存の ID を使うアイテムを作り、`map_id(ctx, item)` はその ID を読み取ります。縮尺とロック状態はライブインスタンスの `live_map` で取得します。
+
+マーカーだけを送るには `send_markers` を使います。ピクセルと同時に送るには `Patch.send_with_markers` に `markers: list` を渡します。どちらも、そのプレイヤーの地図上にあるすべてのマーカーをサーバーのものも含めて置き換えます。空のリストで全件を消去できます。後の地図更新で再び置き換わることがあります。地図に保存する印には `live_map_mark` を使います。
+
+`MarkerKind.named` は、`marker_names()` が `List<String>` として返すバニラの 40 個のキーを受け付けます。`Marker` の `x` と `y` は中心を基準とする半ピクセル単位の座標で、範囲は -128 から 127 です。`x` は右向き、`y` は下向きが正です。どちらの軸でも、キャンバスのピクセル座標 `p` に対応するマーカー座標は `2 * p - 128` です。`rotation` は 0 から 15 で、1 回転の 16 分の 1 刻みです。省略可能な `label` はプレーンテキストです。SDK の上限はマーカー 256 個、全ラベルの合計が修正 UTF-8 で 65,535 バイトです。入力が無効な場合は更新を一切送らず `bad_argument` を返します。
 
 表示ごとに別の `Canvas` を使います。`Canvas.new()` は透明な状態で始まります。`Canvas.new(base)` には行順に並べた 16,384 バイトを渡します。`put` と `fill` に `none` を渡すと背景が見えます。バイト値 0–3 は透明色で、248–255 は無効です。`draw` は入力全体を検証してから座標 0–127 に切り詰めます。`packed` はブロックの `map_color` と 0–3 の明るさを組み合わせます。`Palette.from_rgb` にはバイト値 4–247 の順に 244 色を渡します。`nearest` は最大 244 色を調べ、アルファ値が 128 未満なら 0 を返します。
 
+各基本色の明るい段階の色がある場合は、基本色 1 から 61 の順に `Palette.from_bases` に `0xRRGGBB` 形式の値を 61 個渡します。各色の明るさが 4 段階すべて求まります。`0xAARRGGBB` 形式のピクセルを扱う `nearest_argb`、`pack_argb`、`draw_argb` は、既定で `nearest` と同じ固定の RGB の重み（`ColorMatch.Fixed`）を使います。`ColorMatch.RedMean` を選ぶと、比較する 2 色の赤成分の平均に応じて赤と青の重みが変わります。距離が等しい場合は小さい方のバイト値を選びます。
+
+キャッシュを使っても、異なる色を多数含む 128 × 128 ピクセルの精細な画像を変換すると、プラグインの 1 ティック分の予算を超えることがあります。結果を保持できる場合は `on_load` で変換できます。画像を帯状に分割し、複数のティックに分けて変換する方法もあります。
+
+リストを扱う 2 つの操作では最大 16,384 ピクセルを指定できます。描画には正の幅と高さを指定し、キャンバスの外側も含めて各位置に 1 ピクセルずつ行順に渡します。アルファ値が 128 未満の場合はバイト値 0 で背景を隠します。`Palette.argb` と `Patch.argb` はバイト値 0–3 をゼロ、不透明色をアルファ値 255 で出力します。次のプレビューでは地図全体の中央に 8 × 8 のアイコンを置きます。
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 
@@ -215,12 +247,13 @@ pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 クライアントがプラグインのチャンネルで、そのチャンネルが開いている状態で送ったペイロードは、net スコープの `CALL_KIND_MESSAGE` 呼び出しとして、ペイロードを入力として届きます。プラグイン自身のコンフィグレーションタスクの実行中は、代わりにそのタスクに届きます（下記参照）。誰も登録していないチャンネルのペイロードは、バニラと同じように破棄されます。
 
-ログインでは、プラグインが送ったペイロードはログインクエリとして送られます。クライアントの応答は同じチャンネルのメッセージ呼び出しとして届き、クライアントがクエリを理解しなかった場合は入力が空になります。
+ログイン時にはサーバーがペイロードを問い合わせとして送ります。クライアントが拒否した場合は `NetPayload.LoginDeclined`、応答した場合は 0 バイトでも `NetPayload.LoginReply` になります。どちらにもチャンネル名が含まれます。
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `channel_register(channel, states)` | 読み込み時に、チャンネルを登録します。名前空間のない名前には `minecraft:` が付きます。同じチャンネルを同じ状態で再度登録しても何も起きません。 | 名前空間付き ID でない名前、状態がない場合、またはログイン、コンフィグレーション、プレイ以外の状態は `bad_argument`。ほかのプラグインのチャンネル、別の状態での同じチャンネル、`minecraft:register`、`minecraft:unregister`、`minecraft:brand`、`velocity:player_info` は `conflict`。読み込み後は `wrong_phase`。 |
 | `custom_payload_channel()` | 受信したペイロードの完全なチャンネル名を取得します。数値の宛先とバイト列は変わりません。 | 自分のチャンネルのネットワークメッセージ以外では `wrong_phase`。 |
+| `net_payload_kind()` | 入力を変えずに、タスク開始、タスクへの応答、ログイン時の問い合わせ結果、設定中またはプレイ中のメッセージを区別します。 | `wrong_phase` 自分のプラグイン宛てのタスクまたはメッセージ以外の呼び出し。 |
 | `custom_payload_send(connection, channel, payload)` | プラグインのチャンネルの 1 つでペイロードを送ります。net の呼び出しでは、呼び出しが戻った後に送られます。 | 1 MiB を超えると `bad_argument`。どのプラグインも登録していないチャンネルは `not_found`。ほかのプラグインのチャンネルは `denied`。net の呼び出しでは、接続の状態で開いていないチャンネルは `wrong_phase`、ほかの接続は `stale_handle`。 |
 | `connection_player(connection)` | プレイ中の現在の接続のプレイヤー（ペイロードを送ったプレイヤーなど）を返します。 | プレイ以外では `wrong_phase`。別の接続には `stale_handle`。 |
 

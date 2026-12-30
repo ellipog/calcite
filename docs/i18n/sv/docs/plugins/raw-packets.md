@@ -9,14 +9,15 @@ De här anropen arbetar med en klients anslutning före och utanför ticken: pak
 
 ## Exempel {#example}
 
-En mod annonserar kanalen `hello_mod:version`. Klienter som har den får serverns version av moden skickad medan de konfigureras.
+En klient som anmäler `hello_mod:version` måste skicka tillbaka serverns versionsbyte på samma kanal. Övriga klienter kan ansluta direkt.
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-Pluginen begär `modded_clients` i `plugin.toml`. Med `require-trusted-plugins=true` måste operatören också bevilja den i `plugins/capabilities.toml`. En klient med moden får en byte, serverns version av den, och varje klient går vidare in i spelet. SDK:n har inget attribut för nätanrop ännu, så delen implementerar `Part` för hand.
+Pluginen begär `modded_clients` i `plugin.toml`. Med `require-trusted-plugins=true` måste operatören också bevilja den i `plugins/capabilities.toml`.
+
+Skicka de ursprungliga byten från `Part.part_call` till `NetPayload.from_input(ctx, data)` eller läs dem från värden med `NetPayload.read(ctx)`. Samma byteföljd kan vara en kanallista eller ett svar. Använd bara `current_connection()` under nätverksanropet.
 
 ## Nätomfånget {#the-net-scope}
 
@@ -77,7 +79,7 @@ Ett nätanrop körs för varje paket som dess klient skickar. Det körs på plug
 | Anrop | Behörighet | Feature |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `net_payload_kind`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 | `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` kräver ingen behörighet. [Referensen](api/net.md) anger behörigheten för varje anslutnings- och ramanrop som en protokollöversättare använder.
@@ -189,19 +191,49 @@ Från ett nätanrop går det till anropets egen anslutning, i anslutningens aktu
 
 ### Rita på en karta {#drawing-on-a-map}
 
-Med `calcite.maps` kan du skicka en rektangel med pixlar till en anslutning. Det kräver `raw_packets` och protokoll 779. Kartans markeringar och sparade data bevaras. Senare uppdateringar från servern kan täcka teckningen. `filled_map(id)` skapar ett föremål för ett befintligt ID. `map_id(ctx, item)` läser det. Hämta skalan och låsstatusen med `live_map` i en liveinstans.
+Med `calcite.maps` kan du skicka en rektangel med pixlar till en anslutning. Det kräver `raw_packets` och protokoll 779. `Patch.send` behåller alltid markeringarna. Den sparade kartan förblir oförändrad. Senare uppdateringar från servern kan täcka teckningen. `filled_map(id)` skapar ett föremål för ett befintligt ID. `map_id(ctx, item)` läser det. Hämta skalan och låsstatusen med `live_map` i en liveinstans.
+
+Använd `send_markers` för att bara skicka markeringar. Om även pixlarna ska skickas i samma uppdatering anger du `markers: list` i `Patch.send_with_markers`. Båda listorna ersätter alla markeringar den här spelaren ser på kartan, även serverns. En tom lista tar bort dem. Senare kartuppdateringar kan ersätta dem igen. Använd `live_map_mark` för en sparad markering.
+
+`MarkerKind.named` godtar de 40 nycklar från grundspelet som `marker_names()` returnerar som en `List<String>`. Koordinaterna `x` och `y` för en `Marker` mäts i halva pixlar från mitten och går från -128 till 127. Positivt `x` pekar åt höger och positivt `y` nedåt. På varje axel motsvarar pixel `p` på ritytan markeringens koordinat `2 * p - 128`. `rotation` går från 0 till 15 i sextondels varv. Det valfria fältet `label` är vanlig text. SDK:n tillåter högst 256 markeringar och totalt 65 535 byte i modifierad UTF-8 för alla etiketter. Ogiltiga värden ger `bad_argument` innan någon del av uppdateringen skickas.
 
 Använd ett eget `Canvas` för varje vy som skiljer sig. `Canvas.new()` börjar genomskinlig. `Canvas.new(base)` tar 16 384 byte i radordning. `put` och `fill` visar bakgrunden när du anger `none`. Bytevärdena 0–3 ritar genomskinliga pixlar och 248–255 är ogiltiga. `draw` kontrollerar hela källan innan bilden beskärs till koordinaterna 0–127. `packed` kombinerar ett blocks `map_color` med en nyans från 0 till 3. Ge `Palette.from_rgb` dina 244 färger i ordning för bytevärdena 4–247. `nearest` kontrollerar högst 244 färger och returnerar 0 för alfa under 128.
 
+Om du har den ljusa nyansen av varje grundfärg ger du `Palette.from_bases` 61 värden i formatet `0xRRGGBB` i ordning från grundfärg 1 till 61. Då får du alla fyra nyanserna. För pixlar i formatet `0xAARRGGBB` använder `nearest_argb`, `pack_argb` och `draw_argb` som standard samma fasta RGB-vikter som `nearest` (`ColorMatch.Fixed`). Välj `ColorMatch.RedMean` för att anpassa vikterna för rött och blått efter det genomsnittliga rödvärdet i varje färgpar. Vid lika avstånd vinner det lägre bytevärdet.
+
+Även med cache kan omvandlingen av en detaljrik bild på 128 gånger 128 pixlar med många olika färger överskrida pluginens tickbudget. Omvandla bilden i `on_load` om du kan spara resultatet, eller dela upp bilden i remsor och omvandla dem under flera tick.
+
+Båda operationerna som tar listor godtar upp till 16 384 pixlar. För att rita krävs positiva mått och exakt en pixel per position i radordning, även utanför ritytan. Alfa under 128 döljer bakgrunden med bytevärdet 0. `Palette.argb` och `Patch.argb` exporterar bytevärdena 0–3 som noll och ogenomskinliga färger med alfa 255. Förhandsvisningen nedan placerar en ikon på 8 × 8 pixlar mitt på en hel karta.
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 
@@ -215,12 +247,13 @@ En rityta ligger kvar i minnet bara i en liveinstans eller i en `Global` i en Wa
 
 En payload som klienten skickar på pluginens kanal, i ett tillstånd som kanalen är öppen i, kommer som ett `CALL_KIND_MESSAGE`-anrop i nätomfånget med payloaden som indata. Medan pluginens egen konfigurationsuppgift körs går den till uppgiften i stället (se nedan). Payloads på kanaler som ingen registrerat kastas, som vanilla kastar dem.
 
-I inloggningen går en payload som pluginen skickar ut som en inloggningsfråga. Klientens svar kommer som ett meddelandeanrop på samma kanal, med tom indata när klienten inte förstod frågan.
+Vid inloggning skickar servern data som en fråga. Om klienten avböjer får du `NetPayload.LoginDeclined`. Ett svar ger `NetPayload.LoginReply` även om det innehåller noll byte. Båda innehåller kanalnamnet.
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registrerar en kanal, vid laddningen. Ett namn utan namnrymd får `minecraft:`. Att registrera samma kanal igen med samma tillstånd gör ingenting. | `bad_argument` för ett namn som inte är ett id med namnrymd, inga tillstånd, eller ett annat tillstånd än inloggning, konfiguration och spel. `conflict` för en annan plugins kanal, samma kanal med andra tillstånd, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` och `velocity:player_info`. `wrong_phase` efter laddningen. |
 | `custom_payload_channel()` | Läs det fullständiga kanalnamnet för den aktuella inkommande payloaden. Dess numeriska mål och bytes förblir oförändrade. | `wrong_phase` utanför ett nätverksmeddelande på den här pluginens egen kanal. |
+| `net_payload_kind()` | Skiljer mellan start och svar för en uppgift, svar vid inloggning och meddelanden under konfiguration eller spel utan att ändra indata. | `wrong_phase` utanför en uppgift eller ett meddelande för den egna pluginen. |
 | `custom_payload_send(connection, channel, payload)` | Skickar en payload på en av pluginens kanaler. I ett nätanrop går den ut när anropet returnerar. | `bad_argument` över 1 MiB. `not_found` för en kanal som ingen plugin registrerat. `denied` för en annan plugins kanal. I ett nätanrop, `wrong_phase` för en kanal som inte är öppen i anslutningens tillstånd, och `stale_handle` för en annan anslutning. |
 | `connection_player(connection)` | Spelaren på den aktuella anslutningen, i spelet, som den som skickade en payload. | `wrong_phase` utanför spelet. `stale_handle` för en annan anslutning. |
 

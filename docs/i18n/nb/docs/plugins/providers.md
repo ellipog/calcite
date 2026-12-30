@@ -426,7 +426,7 @@ Hver leverandør oppgir hvilken funksjon den krever. En plugin kan sjekke om fun
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | De eldre lagringsoperasjonene for hele chunker. Du kan ikke registrere deg for dem. En plugin bruker i stedet `storage_claim` for å tilby lagring av en verden. Lagerfilene støtter `storage_file_read_at`, `storage_file_write_at` og `storage_file_size`. `storage_current_handle` returnerer lagerhandlet i alle lagringskall. Se [lagring av chunker](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | AI-en til en mobtype, med én fase som bare leser og én som kan endre, samt mål lagt til av plugins. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Stisøk og nodekostnader for mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Naturlig spawning og spesielle spawnere. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Naturlig spawning og spesielle spawnere. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Skade, rustning, enchantments, knockback, sveip, skjold og ventetid mellom skader. Se [Kamp](#combat). |
 | `"physics"` | `providers` | 0 `move` | Bevegelse før kollisjon for serverstyrte mobs med registrert leverandør. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Oppførselen til både egendefinerte blokker og blokker i vanilla. Se [Blokkregler](#block-rules). |
@@ -443,7 +443,9 @@ I [referansen for leverandører](api/providers.md) finner du bytene hver operasj
 
 Rutes nå: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Registrering for andre leverandører gir feilen `unsupported`, så en plugin med `@override` for en av dem lastes ikke inn. Alle operasjonene til leverandørene som rutes, blir kalt. En `"worldgen"`-registrering uten `stages:` dekker bare trinnet `terrain`.
 
-Registrer `spawning` for en mobkategori med navnerom, som `minecraft:monster` for `natural`, eller for `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` for `special`. Begge operasjonene returnerer en binær NBT-liste (en tom liste hindrer spawning) eller byten `0` for vanilla. Bruk `provider_claim_ops` for å aktivere `caps` for en kategori og overstyre den globale, regionale eller lokale grensen. Registrer `minecraft:spawner` eller `minecraft:trial_spawner` for å delegere, hoppe over eller erstatte SpawnData for en syklus eller et forsøk som står for tur. Minecarts og spawning under generering av chunker rutes ikke.
+Registrer `spawning` for en mobkategori med navnerom, som `minecraft:monster` for `natural`, eller for `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` for `special`. Begge operasjonene returnerer en binær NBT-liste (en tom liste hindrer spawning) eller byten `0` for vanilla. Bruk `provider_claim_ops` for å aktivere `caps` for en kategori og overstyre den globale, regionale eller lokale grensen. Registrer `minecraft:spawner` eller `minecraft:trial_spawner` for å delegere, hoppe over eller erstatte SpawnData for en syklus eller et forsøk som står for tur. Spawning under generering av chunker rutes ikke.
+
+Registrer `minecraft:spawner_minecart` separat for `spawner_minecart` (operasjon 6, API 1.126). Serveren spør én gang før de `SpawnCount` forsøkene i hver syklus som står for tur. Bruk `cart` til å skille vognene under kallet, selv når de står i samme blokk. Håndtaket gir ingen tilgang til entiteten. Ikke lagre det. `world` angir dimensjonen og `pos` blokken vognen er i. Returner byte `0` for å bruke `spawn_data`, byte `1` for å hoppe over alle forsøkene uten å starte ventetiden på nytt, eller en ny SpawnData-compound for denne syklusen. Ved ugyldig svar, ukjent entitetstype eller spillertype brukes de opprinnelige dataene.
 
 Registrer `minecraft:raid` for `raid_wave`. Serveren kaller operasjonen én gang etter at den har valgt blokken for bølgen, men før den trekker hvilke mobs som blir med. Delegering returnerer markøren for vanilla uten å returnere mobene som trekkes. Hvis du hopper over bølgen, går telleren fram én bølge og den vanlige nedtellingen fortsetter. Serveren kontrollerer hele erstatningen mot grensene i vanilla for hver type, vanskelighetsgrad, bølge og bonusstatus. Kontrollen inkluderer de vanlige rytterne som serveren legger til og setter på ridedyr. Posisjonene holder seg innenfor den valgte blokken i samme høyde som i vanilla. Hosten styrer fortsatt tilstanden til raidet, bossbaren, varsler, kapteiner, sporing av angripere og telling av bølger.
 
@@ -488,6 +490,8 @@ Den spør ikke om disse trekningene:
 - En tabell som er skrevet direkte på stedet, og itemet en vault viser fram.
 - Det en [live-instans](live-instance.md) trekker eller dreper i sine egne kall.
 
+Bruk [`loot_table_add`](registries.md#loot-tables) for å legge puljer til en tabell, også disse.
+
 Registrering av en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` gir feilen `unsupported`, bortsett fra vault-belønningene `minecraft:chests/trial_chambers/reward` og `minecraft:chests/trial_chambers/reward_ominous`. Serveren kan ikke vite hvor en datapack trekker fra sine egne tabeller, så en registrering for en av dem lastes inn selv om serveren aldri spør om den.
 
 ## Handel {#trades}
@@ -515,5 +519,52 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` gir uavhengige kopier i den rekkefølgen tilbudene ble trukket. Hver `TradeItem` har et antall fra 1 til 99. Komponentene som er oppgitt for betalingen, må stemme nøyaktig. Bare i resultatet kan du fjerne en komponent med en tom sammensatt tagg under en nøkkel som begynner med `!`. `write_offers` kontrollerer de lagrede tallene og begrenser både kodet størrelse og beregnet minnebruk til 1 MiB hver. Serveren kontrollerer navnene på gjenstander og komponenter og beregner prisen for kunden.
+
+Her betaler kunden fire smaragder for et kompass med eget navn og fortryllelsesglans.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+Betalingen må samsvare med hver komponent du har angitt uttrykkelig, selv om verdien er den samme som gjenstandens standardverdi. Bruk `reset` for å utelate komponenten fra prisen. Bruk `item.edit(ctx)` for å få betalingen eller resultatet tilbake som en `ItemEdit`. Det feiler for en kostnad med et antall over stabelgrensen. En kostnad kan ikke fjerne komponenter. Etter `remove_data` må du også kalle `reset("custom_data")`. Konverteringene avviser `calcite:inactive_enchantments` på rotnivå og ekstra felt i de lagrede dataene.
+
+`TradeCosts.new()` starter med en tom liste. `offer.costs()` henter kostnadene fra et tilbud. `add` legger til en kostnad til slutt, og `replace` erstatter listen. `items()` gir en kopi i samme rekkefølge. `remove(0)` tar ut den første kostnaden og gir den tilbake. `costs.offer(sell)` og `offer.with_costs(costs)` krever én eller to kostnader.
+
+`offer.adjust_item(ctx, item)` kopierer en gyldig stabel og endrer bare antallet ut fra de lagrede vilkårene i tilbudet og grensen for den stabelen. Lager og kundedata forblir uendret. Kallet bruker `trade_price` fra API 1.140.
+
+Bruk `offer.adjusted_buy(ctx)` for den første kostnaden med den lagrede justeringen eller `offer.villager_buy(ctx, 10, some(0))` for en kunde med omdømme 10 og Landsbyens helt I. Utelat siste argument uten effekt. Begge gir en kopi som tar hensyn til etterspørselen og stabelgrensen. De endrer ikke den andre kostnaden, sjekker ikke lageret og åpner ingen meny. Begge kaller `trade_price` med ett tilbud.
+
+Sett `offer.keep_special_price = true` for å beholde `special_price` ved kundebytte og påfyll. Omdømme og Landsbyens helt gir da verken rabatt eller tillegg. Etterspørselen kan fortsatt endre prisen. Sett multiplikatoren til null for å se bort fra den også.
+
+Før du stoler på `keep_special_price` eller `trade_price`, må du sjekke at `ctx.abi_version()` returnerer minst `0x1008c` (API `1.140`). Eldre servere godtar en `api_version` med samme hovedversjon. De forkaster flagget allerede når de trekker tilbudet, slik at neste kunde kan endre spesialprisen uten varsel. Vanilla ignorerer også flagget.
+
+For å beregne en pris i en region sender du `i64`-verdien fra `weighted()` direkte til `villager_buy`. Eksemplet forutsetter at kunden ikke har effekten Landsbyens helt. Hvis det mangler sladder eller en oppføring for kunden, blir omdømmet null. Lesefeil sendes videre.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Referanse: [leverandør](api/provider.md), [leverandører](api/providers.md).

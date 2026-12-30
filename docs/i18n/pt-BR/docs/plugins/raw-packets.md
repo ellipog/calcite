@@ -9,14 +9,15 @@ Estas chamadas trabalham na conexão de um cliente antes do tick e fora dele: os
 
 ## Exemplo {#example}
 
-Um mod anuncia o canal `hello_mod:version`. Os clientes que o têm recebem a versão do mod do servidor durante a configuração.
+Um cliente que anuncia `hello_mod:version` deve devolver o byte de versão do servidor no mesmo canal. Os outros podem entrar diretamente.
 
 ```calx
-import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION}
 import calcite.attrs.{plugin}
 import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
 
-@plugin(id: "hello_mod", name: "Hello mod", version: "0.1.0")
+@plugin(id: "hello_mod", api: "1.150", name: "Hello mod", version: "0.1.0")
 pub struct HelloMod {
     hello: Hello
 }
@@ -29,38 +30,39 @@ impl Part for Hello {
         _ = try ctx.config_task_register(String("greet"))
     }
 
-    // Each connection runs the task once in configuration, after the registries are synced.
     fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
-        if kind != CALL_KIND_CONFIG_TASK {
-            return none
-        }
+        if kind != CALL_KIND_CONFIG_TASK { return none }
         let ctx = NetCtx { token: token }
-        let current = Connection { raw: 0x0900000000000000 }
-        if announced(data, "hello_mod:version") {
-            if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
-                return some(e.code)
-            }
+        let payload = match NetPayload.from_input(ctx, data) {
+            ok(step) => step,
+            err(e) => return some(e.code),
         }
-        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, true, []) {
+        let current = current_connection()
+        let accept = match payload {
+            NetPayload.TaskStart(names) => {
+                if names.any(|name| name == "hello_mod:version") {
+                    if let err(e) = ctx.custom_payload_send(current, String("hello_mod:version"), [1]) {
+                        return some(e.code)
+                    }
+                    // Leave the task open for the client's reply.
+                    return some(0)
+                }
+                true
+            },
+            NetPayload.TaskReply(channel, body) => channel == "hello_mod:version" and body == [1u8],
+            _ => return none,
+        }
+        if let err(e) = ctx.config_task_finish(current, ConfigTask { raw: target }, accept, []) {
             return some(e.code)
         }
         return some(0)
     }
 }
-
-// The task's input is the channels the client announced, joined by NUL bytes.
-fn announced(data: List<u8>, channel: str) -> bool {
-    let text = String.from_utf8(data.copy()) ?? String()
-    for c in text.split("\u{0}") {
-        if c == channel {
-            return true
-        }
-    }
-    return false
-}
 ```
 
-O plugin solicita `modded_clients` em `plugin.toml`. Com `require-trusted-plugins=true`, o operador também precisa concedê-la em `plugins/capabilities.toml`. Um cliente com o mod recebe um byte, a versão do mod no servidor, e todo cliente segue para o jogo. O SDK ainda não tem atributo para chamadas net, então a parte implementa `Part` à mão.
+O plugin solicita `modded_clients` em `plugin.toml`. Com `require-trusted-plugins=true`, o operador também precisa concedê-la em `plugins/capabilities.toml`.
+
+Passe os bytes originais de `Part.part_call` para `NetPayload.from_input(ctx, data)` ou leia os dados do host com `NetPayload.read(ctx)`. Os mesmos bytes podem representar uma lista de canais ou uma resposta. Use `current_connection()` apenas durante a chamada de rede.
 
 ## O escopo net {#the-net-scope}
 
@@ -77,7 +79,7 @@ Uma chamada net roda para cada pacote que o cliente dela envia. Ela usa o orçam
 | Chamadas | Capacidade | Recurso |
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
-| `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `channel_register`, `custom_payload_channel`, `net_payload_kind`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
 | `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` não precisa de capacidade. A [referência](../../../../../docs/plugins/api/net.md) (em inglês) indica a capacidade de cada chamada de conexão e de frame que um tradutor de protocolo usa.
@@ -189,19 +191,49 @@ Em uma chamada net, ele vai para a própria conexão da chamada, no estado atual
 
 ### Desenhar em um mapa {#drawing-on-a-map}
 
-Use `calcite.maps` para enviar um retângulo de pixels a uma conexão. O envio exige `raw_packets` e o protocolo 779. As decorações e os dados salvos do mapa ficam intactos. As próximas atualizações do servidor podem cobrir o desenho. `filled_map(id)` cria um item para um ID existente. `map_id(ctx, item)` lê esse ID. Obtenha a escala e o estado de bloqueio com `live_map` em uma instância ao vivo.
+Use `calcite.maps` para enviar um retângulo de pixels a uma conexão. O envio exige `raw_packets` e o protocolo 779. `Patch.send` sempre preserva os marcadores. O mapa salvo fica intacto. As próximas atualizações do servidor podem cobrir o desenho. `filled_map(id)` cria um item para um ID existente. `map_id(ctx, item)` lê esse ID. Obtenha a escala e o estado de bloqueio com `live_map` em uma instância ao vivo.
+
+Use `send_markers` para enviar apenas marcadores. Para enviar também os pixels na mesma atualização, passe `markers: list` a `Patch.send_with_markers`. As duas listas substituem todos os marcadores que esse jogador vê no mapa, inclusive os do servidor. Uma lista vazia apaga todos eles. Outra atualização do mapa pode substituí-los novamente. Use `live_map_mark` para salvar uma marca.
+
+`MarkerKind.named` aceita as 40 chaves do jogo original que `marker_names()` retorna como `List<String>`. As coordenadas `x` e `y` de um `Marker` vão de -128 a 127 em meios pixels a partir do centro. Valores positivos de `x` apontam para a direita e os de `y` para baixo. Em cada eixo, o pixel `p` do canvas corresponde à coordenada `2 * p - 128` do marcador. `rotation` vai de 0 a 15 em passos de um dezesseis avos de volta. O campo opcional `label` contém texto simples. O SDK aceita até 256 marcadores e um total de 65.535 bytes em UTF-8 modificado para todos os rótulos. Entradas inválidas retornam `bad_argument` sem enviar nenhuma parte da atualização.
 
 Mantenha um `Canvas` para cada visualização distinta. `Canvas.new()` começa transparente. `Canvas.new(base)` recebe 16.384 bytes em ordem de linhas. Em `put` e `fill`, `none` revela o fundo. Os bytes 0–3 desenham pixels transparentes e 248–255 são inválidos. `draw` verifica toda a origem antes de recortar nas coordenadas 0–127. `packed` combina o `map_color` de um bloco com um tom de 0 a 3. Forneça a `Palette.from_rgb` suas 244 cores na ordem dos bytes 4–247. `nearest` compara no máximo 244 cores e retorna 0 para alfa abaixo de 128.
 
+Se você tiver o tom claro de cada cor base, passe a `Palette.from_bases` 61 valores no formato `0xRRGGBB`, na ordem das cores base de 1 a 61. Assim você obtém os quatro tons. Para pixels no formato `0xAARRGGBB`, `nearest_argb`, `pack_argb` e `draw_argb` usam por padrão os mesmos pesos RGB fixos de `nearest` (`ColorMatch.Fixed`). Escolha `ColorMatch.RedMean` para ajustar os pesos do vermelho e do azul de acordo com o valor médio de vermelho em cada par de cores. Em caso de empate, vence o menor byte.
+
+Mesmo com o uso de cache, converter uma imagem detalhada de 128 por 128 pixels com muitas cores distintas pode exceder o orçamento do plugin para um tick. Converta a imagem em `on_load` se puder guardar o resultado ou divida a conversão em faixas ao longo de vários ticks.
+
+As duas operações com listas aceitam até 16.384 pixels. Para desenhar, use dimensões positivas e exatamente um pixel por posição em ordem de linhas, inclusive fora da tela. Um alfa abaixo de 128 oculta o fundo com o byte 0. `Palette.argb` e `Patch.argb` exportam os bytes 0–3 como zero e as cores opacas com alfa 255. A prévia abaixo coloca um ícone de 8 × 8 no centro de um mapa inteiro.
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 
@@ -215,12 +247,13 @@ Um canvas só permanece na memória em uma instância ao vivo ou em um `Global` 
 
 Um payload que o cliente envia no canal do plugin, em um estado em que o canal está aberto, chega como uma chamada `CALL_KIND_MESSAGE` no escopo net, com o payload como entrada. Enquanto a própria tarefa de configuração do plugin roda, ele vai para a tarefa (veja abaixo). Os payloads em canais que ninguém registrou são descartados, como o vanilla os descarta.
 
-No login, um payload que o plugin envia sai como uma consulta de login. A resposta do cliente chega como uma chamada de mensagem no mesmo canal, com uma entrada vazia quando o cliente não entendeu a consulta.
+No login, o servidor envia os dados como consulta. Se o cliente recusar, você recebe `NetPayload.LoginDeclined`. Uma resposta, mesmo com zero bytes, gera `NetPayload.LoginReply`. Ambos contêm o nome do canal.
 
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `channel_register(channel, states)` | Registra um canal, no carregamento. Um nome sem namespace recebe `minecraft:`. Registrar o mesmo canal de novo com os mesmos estados não faz nada. | `bad_argument` para um nome que não é um ID com namespace, nenhum estado, ou um estado que não seja login, configuração ou jogo. `conflict` para o canal de outro plugin, o mesmo canal com outros estados, `minecraft:register`, `minecraft:unregister`, `minecraft:brand` e `velocity:player_info`. `wrong_phase` depois do carregamento. |
 | `custom_payload_channel()` | Lê o nome completo do canal da mensagem recebida. O destino numérico e os bytes continuam iguais. | `wrong_phase` fora de uma mensagem de rede do próprio canal do plugin. |
+| `net_payload_kind()` | Identifica início ou resposta de tarefa, resultado de consulta de login ou mensagem de configuração ou jogo sem alterar a entrada. | `wrong_phase` fora de uma tarefa ou mensagem do próprio plugin. |
 | `custom_payload_send(connection, channel, payload)` | Envia um payload em um dos canais do plugin. Em uma chamada net, ele sai quando a chamada retorna. | `bad_argument` acima de 1 MiB. `not_found` para um canal que nenhum plugin registrou. `denied` para o canal de outro plugin. Em uma chamada net, `wrong_phase` para um canal que não está aberto no estado da conexão, e `stale_handle` para outra conexão. |
 | `connection_player(connection)` | Retorna o jogador da conexão atual durante o jogo, como quem enviou um payload. | `wrong_phase` fora do jogo. `stale_handle` para outra conexão. |
 

@@ -19,7 +19,7 @@ import world.world_causes.{ACT_PLAYER_HURT, CAUSE_PLUGIN, cause_bit}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "Aabb, AbiError, BlockBox, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_HEAL, Entity, EntityHurtCall, LIVE_ACT_KIND_ATTACK_ENTITY, LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_ENTITY, LIVE_CALL_ENTITY_HIT, LIVE_CALL_LIVING_DROPS, LIVE_ENTITIES_LIVING, LIVE_EXPLOSION_NONE, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_HEALTH, LiveAct, LiveEntity, PRIORITY_NORMAL, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegistryEntry, Vec3"
+const IMPORTS: str = "Aabb, AbiError, BlockBox, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_HEAL, EVENT_EXPLOSION, Entity, EntityHurtCall, LIVE_ACT_KIND_ATTACK_ENTITY, LIVE_ACT_KIND_EAT, LIVE_ACT_KIND_USE_ENTITY, LIVE_CALL_ENTITY_HIT, LIVE_CALL_LIVING_DROPS, LIVE_ENTITIES_LIVING, LIVE_EXPLODE_FLAG_INCLUDE_SOURCE, LIVE_EXPLODE_FLAG_REQUIRE_OWNER, LIVE_EXPLOSION_BLOCK, LIVE_EXPLOSION_NONE, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_HEALTH, LIVE_REMOVE_DISCARD, LiveAct, LiveEntity, Location, PRIORITY_NORMAL, REGISTRY_DAMAGE_TYPE, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, RegistryEntry, Vec3"
 
 const CODE: str = #"
 struct Probe {
@@ -28,8 +28,10 @@ struct Probe {
 
 fn register(ctx: GlobalCtx) ! AbiError {
     _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "dummy", nbt("\{template:'minecraft:interaction',width:1f,height:1f,no_gravity:1b,callbacks:['hurt']\}"))
+    _ = try ctx.registry_register(REGISTRY_DAMAGE_TYPE, "chill", nbt("\{message_id:'probe.chill',scaling:'never',exhaustion:0.25f,effects:'freezing'\}"))
     _ = try ctx.event_subscribe(EVENT_ENTITY_DAMAGE, PRIORITY_NORMAL)
     _ = try ctx.event_subscribe(EVENT_ENTITY_HEAL, PRIORITY_NORMAL)
+    _ = try ctx.event_subscribe(EVENT_EXPLOSION, PRIORITY_NORMAL)
 }
 
 fn item(ctx: LiveCtx, name: str) -> u32 {
@@ -56,6 +58,62 @@ fn hurt(ctx: LiveCtx, who: Entity, what: str, amount: f32, by: Entity?) ! AbiErr
     }
 }
 
+// One block to the east, so the impulse has a horizontal component.
+fn blast_at(who: LiveEntity) -> Vec3 {
+    return Vec3 { x: who.x + 1.0, y: who.y, z: who.z }
+}
+
+fn unchanged(ctx: LiveCtx, before: LiveEntity) -> bool ! AbiError {
+    let now = try ctx.live_entity(Entity { raw: before.entity })
+    return now.health == before.health and now.vx == before.vx and now.vy == before.vy and now.vz == before.vz
+}
+
+fn owner_id(who: LiveEntity) -> String {
+    let (m, l) = (who.uuid_most, who.uuid_least)
+    return "[I;{i32.wrap(m >> 32)},{i32.wrap(m)},{i32.wrap(l >> 32)},{i32.wrap(l)}]"
+}
+
+fn owned_blasts(ctx: LiveCtx, world: World, me: Entity) ! AbiError {
+    let tnt = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "tnt")
+    let pig = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "pig")
+    let spot = Location { x: 9.5, y: -60.0, z: 10.5 }
+    let victim = Location { x: 7.5, y: -60.0, z: 10.5 }
+    let place = Location { world: world.raw, x: 8.5, y: -60.0, z: 10.5 }
+    let at = Vec3 { x: place.x, y: place.y, z: place.z }
+    if let err(e) = explode(ctx, place, 1.0f32, LIVE_EXPLOSION_NONE, require_owner: true) { say(ctx, "no source {e.name()}") }
+    if let err(e) = ctx.live_explode_with_source(world, at, 1.0f32, false, LIVE_EXPLOSION_NONE, me, "", LIVE_EXPLODE_FLAG_REQUIRE_OWNER) { say(ctx, "player source {e.name()}") }
+    let loose = try ctx.live_entity_spawn(world, tnt, spot, [])
+    if let err(e) = explode(ctx, place, 1.0f32, LIVE_EXPLOSION_NONE, source: some(loose), require_owner: true) { say(ctx, "unowned {e.name()}") }
+    try ctx.live_entity_remove(loose, LIVE_REMOVE_DISCARD)
+
+    let previous = try ctx.live_entity_spawn(world, pig, victim, [])
+    let orphan = try ctx.live_entity_spawn(world, tnt, spot, nbt("\{owner:{owner_id(try ctx.live_entity(previous))}\}"))
+    try ctx.live_entity_remove(previous, LIVE_REMOVE_DISCARD)
+    if let err(e) = explode(ctx, place, 1.0f32, LIVE_EXPLOSION_NONE, source: some(orphan), require_owner: true) { say(ctx, "gone owner {e.name()}") }
+    try ctx.live_entity_remove(orphan, LIVE_REMOVE_DISCARD)
+
+    // Use the same primed TNT with and without owner credit.
+    let owner = owner_id(try ctx.live_entity(me))
+    let lit = try ctx.live_entity_spawn(world, tnt, spot, nbt("\{owner:{owner}\}"))
+    let before = try ctx.live_entity(lit)
+    let ordinary = try explode(ctx, place, 1.0f32, LIVE_EXPLOSION_NONE, source: some(lit))
+    say(ctx, "ordinary {ordinary and (try unchanged(ctx, before))}")
+    let target = try ctx.live_entity_spawn(world, pig, victim, [])
+    let seen = try ctx.live_entity(target)
+    let allowed = try explode(ctx, place, 1.25f32, LIVE_EXPLOSION_NONE, source: some(lit), require_owner: true)
+    say(ctx, "cancelled {not allowed and (try unchanged(ctx, before)) and (try unchanged(ctx, seen))}")
+    let fired = try explode(ctx, place, 1.0f32, LIVE_EXPLOSION_NONE, source: some(lit), include_source: true, require_owner: true)
+    say(ctx, "owned {fired} hurt {(try ctx.live_entity(target)).health < seen.health} pushed {(try ctx.live_entity(lit)).vx > before.vx}")
+    try ctx.live_entity_remove(target, LIVE_REMOVE_DISCARD)
+    try ctx.live_entity_remove(lit, LIVE_REMOVE_DISCARD)
+
+    // Arrows store the same UUID under a different key.
+    let arrow = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "arrow"), spot, nbt("\{Owner:{owner}\}"))
+    let shot = try explode(ctx, place, 1.0f32, LIVE_EXPLOSION_NONE, source: some(arrow), require_owner: true)
+    say(ctx, "arrow {shot}")
+    try ctx.live_entity_remove(arrow, LIVE_REMOVE_DISCARD)
+}
+
 impl Probe {
     fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
         self.calls += 1
@@ -63,7 +121,13 @@ impl Probe {
             say(ctx, "own handler")
         } else if what == 1000 {
             let c = EntityHurtCall.read(input, 4)
-            say(ctx, "own hurt {c.amount} {try ctx.id_name(RegistryEntry { raw: c.damage_type })}")
+            let kind = try ctx.id_name(RegistryEntry { raw: c.damage_type })
+            if kind == "minecraft:explosion" {
+                // Up in the air, out of reach of everyone. The blast that hurt this one is still going.
+                say(ctx, "inner {try ctx.live_explode_at(World { raw: c.world }, Vec3 { x: 50.5, y: -40.0, z: 6.5 }, 1.75f32, false, LIVE_EXPLOSION_NONE, "")}")
+                return true
+            }
+            say(ctx, "own hurt {c.amount} {kind}")
             return true
         } else if what == LIVE_CALL_LIVING_DROPS {
             say(ctx, "drops")
@@ -128,6 +192,9 @@ impl Probe {
             if let err(e) = ctx.live_entity_attacked(Entity { raw: (try there(ctx, world, 24)).entity }, none, none, "generic") { say(ctx, "attacked: {e.name()}") }
             try ctx.live_entity_set(me, LIVE_FIELD_DAMAGE_COOLDOWN, 0.0)
             say(ctx, "me: {try ctx.live_entity_hurt(me, "generic", 1.0f32, none, none)}")
+            let before = try ctx.live_entity(me)
+            let fired = try ctx.live_explode_with_source(world, blast_at(before), 1.0f32, false, LIVE_EXPLOSION_NONE, me, "", LIVE_EXPLODE_FLAG_INCLUDE_SOURCE)
+            say(ctx, "protected {fired and (try ctx.live_entity(me)).health == before.health}")
         } else if n == 11 {
             let golem = Entity { raw: (try there(ctx, world, 46)).entity }
             for _ in 0..5 {
@@ -138,6 +205,9 @@ impl Probe {
             try hurt(ctx, golem, "cactus", 1.0f32, none)
         } else if n == 12 {
             say(ctx, "{world.raw}")
+        } else if n == 14 {
+            // Freezing is the hurt effect. This type isn't in the no_knockback tag.
+            try hurt(ctx, Entity { raw: (try there(ctx, world, 18)).entity }, "probe:chill", 2.0f32, none)
         } else if n == 13 {
             // Off with what the totem gave.
             _ = try ctx.live_entity_effect(me, "", 0, 0, 0)
@@ -145,6 +215,81 @@ impl Probe {
             var strike = act(LIVE_ACT_KIND_ATTACK_ENTITY, 2)
             strike.entity = me.raw
             say(ctx, "strike {u32_le(try ctx.live_act(world, strike, stack(item(ctx, "stick"), 1, "")), 0)} health {(try ctx.live_entity(me)).health}")
+        } else if n == 15 {
+            try ctx.live_entity_set(me, LIVE_FIELD_DAMAGE_COOLDOWN, 0.0)
+            let before = try ctx.live_entity(me)
+            let at = blast_at(before)
+            // The original call neither hits the source nor asks about the explosion.
+            try ctx.live_explode(world, at, 1.0f32, false, LIVE_EXPLOSION_NONE, some(me), "")
+            say(ctx, "legacy {try unchanged(ctx, before)}")
+            let place = Location { world: world.raw, x: at.x, y: at.y, z: at.z }
+            let spared = try explode(ctx, place, 1.0f32, LIVE_EXPLOSION_NONE, source: some(me))
+            say(ctx, "spared {spared and (try unchanged(ctx, before))}")
+            // Cancel the whole blast, lower its power to zero, then cancel just the hurt.
+            for (power, damage) in [(1.25f32, ""), (1.5f32, ""), (1.0f32, "cactus")] {
+                let fired = try ctx.live_explode_with_source(world, at, power, false, LIVE_EXPLOSION_NONE, me, String(damage), LIVE_EXPLODE_FLAG_INCLUDE_SOURCE)
+                say(ctx, "fired {fired} unchanged {try unchanged(ctx, before)}")
+            }
+            let fired = try explode(ctx, place, 1.0f32, LIVE_EXPLOSION_NONE, source: some(me), include_source: true)
+            let after = try ctx.live_entity(me)
+            say(ctx, "hit {fired and after.health < before.health}")
+            try ctx.live_entity_motion(me, Vec3 { x: before.vx, y: before.vy, z: before.vz }, true)
+            try ctx.live_entity_set(me, LIVE_FIELD_HEALTH, f64(before.health))
+        } else if n == 16 {
+            // A living source can be hurt. Primed TNT takes the push on its own path.
+            for name in ["cow", "tnt"] {
+                let spot = Location { x: 54.5, y: -60.0, z: 6.5, yaw: 0.0f32, pitch: 0.0f32 }
+                let who = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, String(name)), spot, [])
+                let before = try ctx.live_entity(who)
+                let at = blast_at(before)
+                let skipped = try ctx.live_explode_with_source(world, at, 1.0f32, false, LIVE_EXPLOSION_NONE, who, "", 0)
+                say(ctx, "{name} spared {skipped and (try unchanged(ctx, before))}")
+                let fired = try ctx.live_explode_with_source(world, at, 1.0f32, false, LIVE_EXPLOSION_NONE, who, "", LIVE_EXPLODE_FLAG_INCLUDE_SOURCE)
+                let after = try ctx.live_entity(who)
+                say(ctx, "{name} fired {fired} hurt {after.health < before.health} pushed {after.vx < before.vx}")
+                try ctx.live_entity_remove(who, LIVE_REMOVE_DISCARD)
+                if let err(e) = ctx.live_explode_with_source(world, at, 1.0f32, false, LIVE_EXPLOSION_NONE, who, "", LIVE_EXPLODE_FLAG_INCLUDE_SOURCE) { say(ctx, "gone: {e.name()}") }
+            }
+            let at = blast_at(try ctx.live_entity(me))
+            if let err(e) = ctx.live_explode_with_source(world, at, 1.0f32, false, LIVE_EXPLOSION_NONE, Entity { raw: 0 }, "", LIVE_EXPLODE_FLAG_INCLUDE_SOURCE) { say(ctx, "missing: {e.name()}") }
+            if let err(e) = ctx.live_explode_with_source(world, at, 129.0f32, false, LIVE_EXPLOSION_NONE, me, "", LIVE_EXPLODE_FLAG_INCLUDE_SOURCE) { say(ctx, "power: {e.name()}") }
+            if let err(e) = ctx.live_explode_with_source(world, at, 1.0f32, false, LIVE_EXPLOSION_NONE, me, "", 4) { say(ctx, "flags: {e.name()}") }
+            if let err(e) = ctx.live_explode_with_source(world, at, 1.0f32, false, LIVE_EXPLOSION_NONE, me, "missing", LIVE_EXPLODE_FLAG_INCLUDE_SOURCE) { say(ctx, "kind: {e.name()}") }
+        } else if n == 17 {
+            let spot = Location { x: 54.5, y: -60.0, z: 6.5 }
+            let cow = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "cow"), spot, [])
+            let before = try ctx.live_entity(cow)
+            let at = blast_at(before)
+            let glass = try ctx.block_state_resolve("minecraft:glass")
+            _ = try ctx.live_block_set(world, 55, -61, 6, glass, 3)
+            let place = Location { world: world.raw, x: at.x, y: at.y, z: at.z }
+            // The ward cancels the first blast and sets the second one's power to zero.
+            for power in [1.25f32, 1.5f32] {
+                let fired = try explode(ctx, place, power, LIVE_EXPLOSION_BLOCK)
+                let kept = (try ctx.live_block_get(world, 55, -61, 6)) == glass
+                say(ctx, "fired {fired} glass {kept} unchanged {try unchanged(ctx, before)}")
+            }
+            // Sparing the glass still lets the blast reach the cow.
+            let fired = try ctx.live_explode_at(world, at, 1.0f32, false, LIVE_EXPLOSION_BLOCK, "")
+            let after = try ctx.live_entity(cow)
+            let kept = (try ctx.live_block_get(world, 55, -61, 6)) == glass
+            say(ctx, "fired {fired} glass {kept} hurt {after.health < before.health} pushed {after.vx < before.vx}")
+            try ctx.live_entity_remove(cow, LIVE_REMOVE_DISCARD)
+            let unfiltered = try ctx.live_explode_at(world, at, 1.125f32, false, LIVE_EXPLOSION_BLOCK, "")
+            let air = try ctx.block_state_resolve("minecraft:air")
+            say(ctx, "fired {unfiltered} air {(try ctx.live_block_get(world, 55, -61, 6)) == air}")
+            if let err(e) = explode(ctx, place, 1.0f32, LIVE_EXPLOSION_NONE, include_source: true) { say(ctx, "include {e.name()}") }
+            let far = Vec3 { x: 200000.5, y: -60.0, z: 6.5 }
+            if let err(e) = ctx.live_explode_at(world, far, 1.0f32, false, LIVE_EXPLOSION_NONE, "") { say(ctx, "unloaded {e.name()}") }
+            if let err(e) = ctx.live_explode_at(world, at, 129.0f32, false, LIVE_EXPLOSION_NONE, "") { say(ctx, "power {e.name()}") }
+            if let err(e) = ctx.live_explode_at(world, at, 1.0f32, false, LIVE_EXPLOSION_NONE, "missing") { say(ctx, "damage {e.name()}") }
+            let player_now = try ctx.live_player(player)
+            say(ctx, "caller {player_now.entity == me.raw and (try ctx.live_entity(me)).world == world.raw}")
+        } else if n == 18 {
+            let at = Vec3 { x: 55.5, y: -50.0, z: 6.5 }
+            say(ctx, "alone {try ctx.live_explode_at(world, at, 1.25f32, false, LIVE_EXPLOSION_NONE, "")}")
+        } else if n == 19 {
+            try owned_blasts(ctx, world, me)
         }
     }
 }
@@ -156,17 +301,85 @@ impl Probe {
 const WARD: str = #"
 import calcite.{AbiError, BlockPos, Entity, LOG_LEVEL_INFO, Player, RegionCtx, RegistryEntry}
 import calcite.attrs.{on, plugin}
+import calcite.explosions.{Blast as BlastInfo, spare_blocks}
 import calcite.kit.{Event, str_required, to_bytes}
+import calcite.world_tools.{CAUSE_EXPLOSION, CAUSE_TNT}
 import std.nbt.{Tag}
 
 @plugin(id: "ward", api: "1.10")
 pub struct Ward {
     hit: Hit
     mend: Mend
+    blast: Blast
 }
 
 fn name_of(ctx: RegionCtx, raw: u64) -> String ! AbiError {
     return (try ctx.id_name(RegistryEntry { raw: raw })).replace("minecraft:", "")
+}
+
+@on("explosion")
+pub fn blast(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.String(source) = e.fields["source"] else fail AbiError { code: -1 }
+    let Tag.List(targets) = e.fields["entities"] else fail AbiError { code: -1 }
+    if source == "minecraft:player" {
+        // The same player caused it, whether or not they're on the list.
+        let online = try ctx.server_players()
+        let p = online[0].copy()
+        let Tag.Compound(actor) = e.fields["actor"] else fail AbiError { code: -1 }
+        let Tag.IntArray(uuid) = actor["uuid"] else fail AbiError { code: -1 }
+        if uuid != [i32.wrap(p.uuid_most >> 32), i32.wrap(p.uuid_most), i32.wrap(p.uuid_least >> 32), i32.wrap(p.uuid_least)] { fail AbiError { code: -1 } }
+        if not targets.is_empty() {
+            let Tag.Long(raw) = targets[0] else fail AbiError { code: -1 }
+            let target = try ctx.entity_snapshot(Entity { raw: u64.wrap(raw) })
+            if target.uuid_most != p.uuid_most or target.uuid_least != p.uuid_least { fail AbiError { code: -1 } }
+        }
+    }
+    let power = e.get<f32>("power")!
+    if power == 1.75f32 {
+        try ctx.log(LOG_LEVEL_INFO, "inner source [{source}] cause {e.get<i32>("cause")! == CAUSE_EXPLOSION} actor {e.fields.contains("actor")}")
+        return
+    }
+    if source.is_empty() {
+        if e.get<i32>("cause") != some(CAUSE_EXPLOSION) or e.fields.contains("actor") { fail AbiError { code: -1 } }
+        let Tag.List(blocks) = e.fields["blocks"] else fail AbiError { code: -1 }
+        if not blocks.contains(Tag.IntArray([55, -61, 6])) { fail AbiError { code: -1 } }
+        if power == 1.0f32 {
+            var event = e.copy()
+            let glass = BlockPos { x: 55, y: -61, z: 6 }
+            assert((try spare_blocks(ctx, mut event, [glass, glass])) == 1)
+            assert((try spare_blocks(ctx, mut event, [glass])) == 0)
+        }
+        if power == 1.125f32 {
+            // The cow is gone. Only drops from the previous blast can be here.
+            for tag in targets {
+                let Tag.Long(raw) = tag else fail AbiError { code: -1 }
+                let target = try ctx.entity_snapshot(Entity { raw: u64.wrap(raw) })
+                assert((try name_of(ctx, target.kind)) == "item")
+            }
+            try ctx.log(LOG_LEVEL_INFO, "no cow")
+        } else {
+            assert(targets.len() == 1)
+            let Tag.Long(raw) = targets[0] else fail AbiError { code: -1 }
+            let target = try ctx.entity_snapshot(Entity { raw: u64.wrap(raw) })
+            assert((try name_of(ctx, target.kind)) == "cow")
+            try ctx.log(LOG_LEVEL_INFO, "blast without source")
+        }
+    } else if (source == "minecraft:tnt" or source == "minecraft:arrow") and e.fields.contains("actor") {
+        let info = try BlastInfo.read(e)
+        let actor = info.actor else fail AbiError { code: -1 }
+        let online = try ctx.server_players()
+        let p = online[0].copy()
+        let cause = if source == "minecraft:tnt" { CAUSE_TNT } else { CAUSE_EXPLOSION }
+        assert(info.source == some(source.copy()) and info.cause == some(cause))
+        assert(info.world.raw == p.world and info.power == power)
+        assert(info.center.x == 8.5 and info.center.y == -60.0 and info.center.z == 10.5)
+        assert(actor.most == p.uuid_most and actor.least == p.uuid_least)
+        try ctx.log(LOG_LEVEL_INFO, "credited {source} {targets.len()}")
+    } else {
+        try ctx.log(LOG_LEVEL_INFO, "blast {source} {targets.len()}")
+    }
+    if power == 1.25f32 { try Event.cancel(ctx, true) }
+    if power == 1.5f32 { try ctx.event_set_field("power", to_bytes(Tag.Float(0.0f32))) }
 }
 
 @on("entity_damage")
@@ -175,6 +388,13 @@ pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
     let kind = try name_of(ctx, at.kind)
     let source = try name_of(ctx, e.get<u64>("source")!)
     let amount = e.get<f32>("amount")!
+    if kind == "pig" and source == "player_explosion" {
+        let online = try ctx.server_players()
+        let player = try ctx.player_entity(Player { raw: online[0].player })
+        assert(e.get<u64>("attacker") == some(player.raw) and amount > 0.0f32)
+        try ctx.log(LOG_LEVEL_INFO, "pig hurt by owner")
+        return
+    }
     let online = if source == "player_attack" and kind == "player" { ", {(try ctx.server_players()).len()} online" } else { "" }
     try ctx.log(LOG_LEVEL_INFO, "ward {kind} {source} {i32.saturate(f64(amount) * 100.0)} of {at.health}{if e.get<u64>("attacker") == none { "" } else { " by someone" }}{online}")
     if source == "cactus" or (source == "player_attack" and kind == "pig") { try Event.cancel(ctx, true) }
@@ -245,12 +465,13 @@ fn struck_and_healed(rig: mut Rig, heard: mut List<String>) -> (usize, List<Stri
     rig.console("summon iron_golem 42.5 -60 6.5 \{NoAI:1b,Silent:1b,Health:20f\}")
     rig.console("summon iron_golem 46.5 -60 6.5 \{NoAI:1b,Silent:1b,Health:50f\}")
     rig.console("summon probe:dummy 50.5 -60 6.5")
+    rig.console("summon cow 18.5 -60 6.5 \{NoAI:1b,Silent:1b\}")
     rig.console("gamemode survival Steve")
     rig.console("gamerule natural_health_regeneration false")
     // Past the time a player who's just joined can't be hurt.
     rig.tick_n(80)
     _ = lines(mut rig)
-    for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13] {
+    for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14] {
         _ = hears(mut rig, steve)
         let said = step(mut rig, steve, n)
         heard.extend(said)
@@ -262,6 +483,55 @@ fn struck_and_healed(rig: mut Rig, heard: mut List<String>) -> (usize, List<Stri
         if not later.is_empty() { got.push("later {later}") }
         if n == 5 { got.push("gold {answer(mut rig, "execute if block 38 -62 6 gold_block")}") }
     }
+    for n in [15, 16, 17] {
+        _ = hears(mut rig, steve)
+        let said = step(mut rig, steve, n)
+        heard.extend(said)
+        var checked = List<String>()
+        for line in said {
+            // Leave the amount and the health to the existing hurt checks.
+            if line.starts_with("ward player cactus ") { checked.push("ward cancelled") }
+            else if line.starts_with("ward player player_explosion ") and line.ends_with(" by someone") { checked.push("ward self") }
+            else if line.starts_with("ward cow player_explosion ") { checked.push("ward cow") }
+            else if n == 17 and line.starts_with("ward cow explosion ") and not line.ends_with(" by someone") { checked.push("ward cow") }
+            else { checked.push(line.copy()) }
+        }
+        if n == 15 {
+            // A player reports their motion on a later packet. Only the last blast pushes Steve.
+            let packets = hears(mut rig, steve)
+            assert(packets.filter(|name| name == "add_entity_motion").len() == 1, "blast impulses: {packets}")
+            went(checked, [
+                "blast minecraft:player 0", "blast minecraft:player 1", "blast minecraft:player 1",
+                "blast minecraft:player 1", "ward cancelled", "blast minecraft:player 1", "ward self",
+                "legacy true", "spared true", "fired false unchanged true", "fired true unchanged true",
+                "fired true unchanged true", "hit true",
+            ])
+        } else if n == 16 {
+            went(checked, [
+                "blast minecraft:cow 0", "blast minecraft:cow 1", "ward cow",
+                "blast minecraft:tnt 0", "blast minecraft:tnt 1",
+                "cow spared true", "cow fired true hurt true pushed true", "gone: stale_handle",
+                "tnt spared true", "tnt fired true hurt false pushed true", "gone: stale_handle",
+                "missing: bad_handle", "power: bad_argument", "flags: bad_argument", "kind: not_found",
+            ])
+        } else {
+            went(checked, [
+                "blast without source", "blast without source", "blast without source",
+                "ward cow", "no cow",
+                "fired false glass true unchanged true", "fired true glass true unchanged true",
+                "fired true glass true hurt true pushed true", "fired true air true",
+                "include bad_argument", "unloaded not_found", "power bad_argument", "damage not_found", "caller true",
+            ])
+        }
+    }
+    let owned = step(mut rig, steve, 19)
+    heard.extend(owned)
+    went(owned, [
+        "blast minecraft:tnt 0", "credited minecraft:tnt 1", "credited minecraft:tnt 2",
+        "pig hurt by owner", "credited minecraft:arrow 0",
+        "no source bad_argument", "player source bad_argument", "unowned not_found", "gone owner not_found",
+        "ordinary true", "cancelled true", "owned true hurt true pushed true", "arrow true",
+    ])
     return (steve, got)
 }
 
@@ -302,7 +572,8 @@ pub fn main() {
     }
     if variable("CALCITE_LIVE_DAMAGE") == none {
         let caps = "\"live\", \"registries\", \"modded_clients\", \"events\""
-        let built = live_fixture("damage", ID, probe(IMPORTS, CODE), caps, [("ward", String(WARD), "\"events\", \"world_write\"")], native: true) else return
+        let code = "import calcite.explosions.\{explode\}\n{probe(IMPORTS, CODE)}"
+        let built = live_fixture("damage", ID, code, caps, [("ward", String(WARD), "\"events\", \"world_write\"")], native: true) else return
         run_child("plugin_live_damage", "CALCITE_LIVE_DAMAGE_RECORD", built, keep: true)
         run_child("plugin_live_damage", "CALCITE_LIVE_DAMAGE_REPLAY", built, keep: true)
         run_child("plugin_live_damage", "CALCITE_LIVE_DAMAGE", built)
@@ -326,6 +597,15 @@ pub fn main() {
     rig.console("damage @e[type=probe:dummy,limit=1] 3 cactus")
     rig.tick_n(1)
     got.push("dummy: {lines(mut rig)}")
+    // A blast set off while TNT hurts a plugin's entity has no source either.
+    // Near the player, where primed TNT ticks, but with too little power to reach them.
+    rig.console("summon probe:dummy 12.5 -60 12.5")
+    rig.console("summon tnt 13.5 -60 12.5 \{fuse:1,explosion_power:1f\}")
+    rig.tick_n(10)
+    got.push("inside: {lines(mut rig)}")
+    rig.console("kill @e[type=probe:dummy,x=12,y=-60,z=12,distance=..3]")
+    rig.tick_n(1)
+    _ = lines(mut rig)
     for kind in ["pig", "cow"] {
         rig.console("summon {kind} 3.5 -60 4.5 \{NoAI:1b,Silent:1b\}")
         rig.tick_n(3)
@@ -336,6 +616,13 @@ pub fn main() {
         _ = lines(mut rig)
     }
     got.push("faults: {step(mut rig, steve, 11)}")
+    // Now only the caller listens. Neither its own callback nor the disabled ward runs.
+    went(step(mut rig, steve, 16), [
+        "cow spared true", "cow fired true hurt true pushed true", "gone: stale_handle",
+        "tnt spared true", "tnt fired true hurt false pushed true", "gone: stale_handle",
+        "missing: bad_handle", "power: bad_argument", "flags: bad_argument", "kind: not_found",
+    ])
+    went(step(mut rig, steve, 18), ["alone true"])
     stopped(mut rig)
     went(got, [
         // By a player: as the ward leaves it, and with a push only where it's let through and has one.
@@ -357,9 +644,11 @@ pub fn main() {
         // Whoever `live_act` has act isn't anyone the ward knows.
         "9: [ward cow player_attack 100 of 10.0, strike 1 health 9.0]",
         "13: [ward player player_attack 100 of 12.0, 1 online, strike 1 health 11.0]",
-        "guarded: [cow: conflict, attacked: conflict, me: false]",
+        "14: [ward cow probe:chill 200 of 10.0, probe:chill true health 8.0 pushed true]",
+        "guarded: [blast minecraft:player 1, cow: conflict, attacked: conflict, me: false, protected true]",
         "damage: [own handler, ward cow generic 100 of 7.0]",
         "dummy: [own hurt 3.0 minecraft:cactus]",
+        "inside: [own handler, blast minecraft:tnt 1, inner source [] cause true actor false, inner true]",
         "a player hits a pig: [own handler, ward pig player_attack 100 of 10.0 by someone]",
         "a player hits a cow: [own handler, ward cow player_attack 100 of 10.0 by someone, hit]",
         // Its fifth fault, one of them in step 8, disables the ward in the middle of the call, which

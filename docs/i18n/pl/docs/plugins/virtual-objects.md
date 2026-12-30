@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Okna dialogowe na ekranie pauzy {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` dodaje na ekranie Esc graczy przycisk, który otwiera okno dialogowe twojej wtyczki, a `dialog_show(player, dialog)` od razu pokazuje graczowi okno. Obie przyjmują okno w takiej postaci, jaką ma w paczce danych, jako NBT, i wymagają `virtual`. Klient sam wykonuje to, co zapisano w przyciskach, na przykład polecenie jako gracz, więc żadna procedura `@on_dialog` nie jest wywoływana.
+
+- `pause_dialog_set` działa dla graczy, którzy dołączą od tej chwili. Wywołaj ją w `"server_started"`, zanim ktokolwiek może dołączyć, oraz w `@on_reload`, ponieważ przeładowanie na żywo usuwa okno. Pusta wartość też je usuwa.
+- Tekst przycisku to `external_title` okna. Jego `title` widnieje nad oknem.
+- Obie zwracają `bad_argument` dla okna, którego vanilla nie potrafi odczytać. `pause_dialog_set` zwraca `wrong_phase` podczas uruchamiania serwera.
+
+[Przykład Servers](../../plugins/samples/README.md#servers) używa obu.
+
 ## Kamera i granica świata {#camera-and-border}
 
 Dla kamery podaj `world`, `pos` (trzy liczby typu Double) i opcjonalnie `rotation` (obrót w poziomie i w pionie, dwie liczby typu Float). Kamera musi się znajdować w świecie gracza, w jego zasięgu i w chunku, który klient już otrzymał. Dla granicy świata możesz podać `center` (dwie liczby typu Double), `size` (Double), `warning_blocks` i `warning_time` (nieujemne liczby całkowite, czas w sekundach). Pominięte pola przyjmują domyślne wartości z podstawowej wersji gry. Pierwszeństwo ma obiekt o najwyższym uchwycie. Po jego ukryciu serwer przywraca widok z kolejnego obiektu lub domyślny widok gry. Rzeczywista granica świata pozostaje bez zmian.
@@ -133,7 +143,7 @@ Pola tekstowe przyjmują ciągi znaków lub komponenty tekstowe. Przy aktualizac
 
 - `VIRTUAL_KIND_BOSS_BAR` wymaga pola `title`. Pole `progress` przyjmuje liczbę typu Float od 0 do 1 (domyślnie 1). Pola całkowitoliczbowe `color`, `overlay` i `flags` mają domyślnie wartość 0 i przyjmują odpowiednio wartości od 0 do 6, od 0 do 4 i od 0 do 7.
 - `VIRTUAL_KIND_SCOREBOARD` w domyślnym trybie `mode: sidebar` przyjmuje `title` i do 15 wierszy tekstu w `lines`. W trybie `mode: team` podaj `title`, opcjonalne `prefix` i `suffix`, liczbę całkowitą `color` (-1 oznacza brak koloru, pozostałe dopuszczalne wartości to od 0 do 15) oraz w `members` do 64 różnych nazw uczestników tablicy wyników (do 40 bajtów każda). Tryby `mode: list` i `mode: below_name` przyjmują `title` i tag złożony `scores`, który przypisuje maksymalnie 64 nazwom uczestników (do 40 bajtów każda) liczby całkowite typu Int w NBT. Serwer wybiera obiekt o najwyższym uchwycie osobno dla każdego miejsca wyświetlania. Jego usunięcie przywraca obiekt o kolejnym najwyższym uchwycie lub aktualny cel tablicy wyników świata.
-- `VIRTUAL_KIND_TAB_LIST` wymaga pola `label`. Pola `latency` (w milisekundach) i `order` przyjmują nieujemne liczby całkowite, domyślnie 0. Tryb `mode: header_footer` przyjmuje `header` i `footer`. Pierwszeństwo ma obiekt o najwyższym uchwycie. Jego usunięcie przywraca obiekt o kolejnym najwyższym uchwycie lub czyści oba pola.
+- Przy tworzeniu wpisu (`mode: entry`) typu `VIRTUAL_KIND_TAB_LIST` wymagane jest pole `label`. Pola `latency` (w milisekundach) i `order` przyjmują nieujemne liczby całkowite, domyślnie 0. Wpisy z wyższym `order` są wyżej na liście. Tryb `mode: header_footer` przyjmuje `header` i `footer`. Pierwszeństwo ma obiekt o najwyższym uchwycie. Jego usunięcie przywraca obiekt o kolejnym najwyższym uchwycie lub czyści oba pola.
 
 W trybie `mode: sidebar` możesz też podać do 15 wpisów w `entries` zamiast `lines`. Każdy tag złożony zawiera etykietę tekstową `label`, wynik `score` typu Int w NBT (może być ujemny) i opcjonalne pole `number_format`. Wartość `{mode:"blank"}` ukrywa liczbę, `{mode:"styled",style:{bold:1b}}` nadaje jej styl, a `{mode:"fixed",text:"Points"}` zastępuje ją tekstem. Bez określonego formatu wynik jest wyświetlany jako zwykła liczba całkowita. Ustawienie `entries` przy aktualizacji zastępuje `lines` i na odwrót.
 
@@ -166,6 +176,35 @@ Przy aktualizacji pominięte pola zachowują swoje wartości. `progress` musi by
 Do tworzenia tablicy wyników służy `calcite.scoreboards`. Użyj `Sidebar.plain` do wyświetlenia prostych wierszy lub `SidebarRows.Entries`, aby ustawić wynik i format liczby dla każdego wpisu. Aby wyświetlić wyniki przy nazwach graczy, użyj `ScoreView` z `ScoreSlot.PlayerList` lub `ScoreSlot.BelowName`.
 
 Aby utworzyć drużynę, zacznij od `var team = TeamView.named("Blue")` i ustaw `team.members = some(["Alex"])`. Przekaż `VIRTUAL_KIND_SCOREBOARD` i `try team.spec()` do `virtual_create`. Pokaż drużynę graczowi za pomocą `virtual_show`. Aby ukryć nazwy nad głowami graczy, zdefiniuj `let patch = TeamView { name_tag_visibility: some(NameTagVisibility.Never) }` i przekaż uchwyt wraz z `try patch.spec()` do `virtual_update`. Jeśli pominiesz `members`, Alex pozostanie w drużynie. Ustawienie `members: some(List<String>())` usuwa wszystkich członków z wirtualnej drużyny.
+
+Mając uprawnienie `virtual`, możesz użyć `calcite.tab_list`, aby dostosować listę graczy widoczną dla jednej osoby. Dla każdego trybu utwórz osobny obiekt za pomocą `VIRTUAL_KIND_TAB_LIST` i `.spec()`. Użyj `TabEntry` dla wpisu, `TabHeader` dla nagłówka i stopki, a `HiddenPlayers` dla graczy, których chcesz ukryć. Podczas aktualizacji nie można zmienić trybu.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, Uuid, VIRTUAL_KIND_TAB_LIST, VirtualObject}
+import calcite.tab_list.{HiddenPlayers, TabEntry, TabHeader}
+import std.nbt.{Tag}
+
+pub fn show_tab_entry(ctx: RegionCtx, viewer: Player) -> VirtualObject ! AbiError {
+    var entry = TabEntry.named("Blue team")
+    entry.latency = some(35)
+    entry.order = some(2)
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_TAB_LIST, try entry.spec())
+    try ctx.virtual_show(handle, viewer)
+    return handle
+}
+
+pub fn clear_tab_footer(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = TabHeader { footer: some(Tag.String("")) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+
+pub fn set_hidden_players(ctx: RegionCtx, handle: VirtualObject, players: own List<Uuid>) ! AbiError {
+    let hidden = HiddenPlayers { players: players }
+    try ctx.virtual_update(handle, try hidden.spec())
+}
+```
+
+Przekaż do `clear_tab_footer` uchwyt obiektu `TabHeader`. Jeśli pominiesz `header`, nagłówek pozostanie bez zmian. Aby wyczyścić pole, ustaw jego wartość na `some(Tag.String(""))`. Do `set_hidden_players` przekaż uchwyt obiektu `HiddenPlayers` i do 64 różnych wartości `calcite.Uuid` (`most` i `least`). Każda aktualizacja zastępuje całą listę. Pusta lista przywraca widoczność graczy, których ukrywał tylko ten obiekt. `hidden.spec()` zapisuje każdy UUID jako ciąg znaków.
 
 Tryb `mode: hidden_players` przyjmuje w polu `players` listę maksymalnie 64 różnych identyfikatorów UUID graczy w postaci ciągów znaków. Gracz o danym UUID pozostaje ukryty na liście u odbiorcy, dopóki ukrywa go choć jeden widoczny dla odbiorcy obiekt. Dotyczy to również sytuacji, gdy ukryty gracz ponownie dołączy do gry. Ukrycie wpisu nie usuwa profilu ani nie wpływa na byt gracza czy jego skórkę. Ukrycie lub usunięcie ostatniego takiego obiektu albo przeładowanie jego wtyczki przywraca wpis. Po restarcie na gorąco wpisy ukryte przez załadowane wtyczki pozostają ukryte. Wracają te, które ukrywały wyłącznie wtyczki niezaładowane po restarcie.
 

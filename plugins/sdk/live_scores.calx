@@ -1,0 +1,341 @@
+/// The shared scoreboard, in a live instance. Read one objective or score
+/// and keep the value you read for the next edit. Requires API 1.163.
+module live_scores
+
+import calcite.{AbiError, LiveCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED}
+import item_nbt.{item_size}
+import kit.{one_tag, to_bytes}
+import pack_entries.{tag_component}
+import scoreboards.{ScoreFormat}
+import std.nbt.{Tag, parse_snbt}
+
+const MAX_DETAILS: usize = 262144
+
+fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+fn too_large() -> AbiError { return AbiError { code: STATUS_BUDGET_EXCEEDED } }
+
+/// One objective in the current server run. Removing an objective and adding another
+/// with the same name gives it a new serial.
+pub struct ObjectiveKey {
+    pub name: String
+    pub serial: i32
+}
+
+/// A snapshot. Its key reads and changes the objective and its scores.
+pub struct LiveObjective {
+    pub key: ObjectiveKey
+    pub criterion: String
+    pub title: Tag
+    pub hearts: bool
+    pub auto_update: bool
+    pub read_only: bool
+    pub format: ScoreFormat?
+    /// A format a later server added, as its compound. `format` is none then.
+    pub other_format: Tag?
+    /// Every display slot showing this objective, in slot order.
+    pub slots: List<String>
+}
+
+pub struct LiveScore {
+    pub value: i32
+    pub locked: bool
+    pub label: Tag?
+    /// This score's own override, or none to follow the objective.
+    pub format: ScoreFormat?
+    /// An override a later server added, as its compound. `format` is none then.
+    pub other_format: Tag?
+}
+
+/// Set only the fields to change. Clearing a format restores the default.
+pub struct ObjectiveEdit {
+    pub title: Tag? = none
+    pub hearts: bool? = none
+    pub auto_update: bool? = none
+    pub format: ScoreFormat? = none
+    pub clear_format: bool = false
+}
+
+/// Clear an override explicitly. Leaving a field out keeps it unchanged.
+pub struct ScoreEdit {
+    pub value: i32? = none
+    pub label: Tag? = none
+    pub clear_label: bool = false
+    pub format: ScoreFormat? = none
+    pub clear_format: bool = false
+}
+
+impl ObjectiveKey {
+    /// A missing score gives `none` without creating a score at zero.
+    pub fn score(self, ctx: LiveCtx, holder: String) -> LiveScore? ! AbiError {
+        return try LiveScore.decode(try ctx.live_score(self.name, self.serial, holder))
+    }
+
+    /// True if the settings changed. Read the objective again to see them.
+    pub fn edit(self, ctx: LiveCtx, changes: ObjectiveEdit) -> bool ! AbiError {
+        return try ctx.live_objective_edit(self.name, self.serial, try changes.spec())
+    }
+
+    /// Add a score the holder doesn't have yet. `look` can give its label and format, not
+    /// a value. `conflict` if there is a score already.
+    pub fn create_score(self, ctx: LiveCtx, holder: String, value: i32, look: ScoreEdit) -> bool ! AbiError {
+        if look.value != none { fail invalid() }
+        var made = look.copy()
+        made.value = some(value)
+        return try ctx.live_score_edit(self.name, self.serial, holder, try made.spec(none))
+    }
+
+    /// Change a score that is still `expected`, or give `conflict`. This compares neither
+    /// its label nor its lock or format.
+    pub fn edit_score(self, ctx: LiveCtx, holder: String, expected: i32, changes: ScoreEdit) -> bool ! AbiError {
+        return try ctx.live_score_edit(self.name, self.serial, holder, try changes.spec(some(expected)))
+    }
+
+    /// Remove this one score, a read-only one too. False if absent, `conflict` if
+    /// the objective was replaced or the value no longer matches.
+    pub fn reset(self, ctx: LiveCtx, holder: String, expected: i32) -> bool ! AbiError {
+        return try ctx.live_score_reset(self.name, self.serial, holder, expected)
+    }
+}
+
+impl LiveObjective {
+    /// Read an objective by name. A missing one gives `not_found`.
+    pub fn named(ctx: LiveCtx, name: String) -> LiveObjective ! AbiError {
+        return try LiveObjective.decode(name, try ctx.live_objective(name))
+    }
+
+    /// Read the reply to `live_objective` with the name used to ask for it.
+    pub fn decode(name: String, bytes: List<u8>) -> LiveObjective ! AbiError {
+        let fields = try details(bytes)
+        let serial = try number(fields, "serial")
+        if serial <= 0 or name.is_empty() { fail malformed() }
+        let Tag.String(criterion) = fields.find("criterion") else fail malformed()
+        let Tag.List(names) = fields.find("slots") else fail malformed()
+        var slots = List<String>()
+        for slot in names {
+            let Tag.String(key) = slot else fail malformed()
+            if key.is_empty() or slots.contains(key) { fail malformed() }
+            slots.push(key.copy())
+        }
+        let (format, other_format) = try read_format(fields)
+        return LiveObjective {
+            key: ObjectiveKey { name: name.copy(), serial: serial },
+            criterion: criterion.copy(),
+            title: try component(fields, "title"),
+            hearts: try flag(fields, "hearts"),
+            auto_update: try flag(fields, "auto_update"),
+            read_only: try flag(fields, "read_only"),
+            format: format,
+            other_format: other_format,
+            slots: slots,
+        }
+    }
+}
+
+impl LiveScore {
+    /// Read the reply to `live_score`, including the empty reply.
+    pub fn decode(bytes: List<u8>) -> LiveScore? ! AbiError {
+        if bytes.is_empty() { return none }
+        let fields = try details(bytes)
+        let (format, other_format) = try read_format(fields)
+        return some(LiveScore {
+            value: try number(fields, "value"),
+            locked: try flag(fields, "locked"),
+            label: if fields.contains("label") { some(try component(fields, "label")) } else { none },
+            format: format,
+            other_format: other_format,
+        })
+    }
+}
+
+fn details(bytes: List<u8>) -> LinkedMap<String, Tag> ! AbiError {
+    if bytes.len() > MAX_DETAILS { fail too_large() }
+    let Tag.Compound(fields) = try one_tag(bytes) else fail malformed()
+    return fields
+}
+
+fn number(fields: LinkedMap<String, Tag>, key: str) -> i32 ! AbiError {
+    let Tag.Int(n) = fields.find(String(key)) else fail malformed()
+    return n
+}
+
+fn flag(fields: LinkedMap<String, Tag>, key: str) -> bool ! AbiError {
+    let Tag.Byte(b) = fields.find(String(key)) else fail malformed()
+    if b != 0 and b != 1 { fail malformed() }
+    return b == 1
+}
+
+fn component(fields: LinkedMap<String, Tag>, key: str) -> Tag ! AbiError {
+    let tag = fields.find(String(key)) else fail malformed()
+    let ok(value) = tag_component(tag) else fail malformed()
+    return value
+}
+
+// The main scoreboard uses its saved number format. A style's fields
+// sit alongside the type. A fixed format has a text component as value.
+// The second is a format of a type this SDK doesn't know.
+fn read_format(fields: LinkedMap<String, Tag>) -> (ScoreFormat?, Tag?) ! AbiError {
+    let saved = fields.find("format") else return (none, none)
+    let Tag.Compound(format) = saved else fail malformed()
+    let Tag.String(kind) = format.find("type") else fail malformed()
+    match kind {
+        "minecraft:blank" | "blank" => return (some(ScoreFormat.Blank), none),
+        "minecraft:fixed" | "fixed" => return (some(ScoreFormat.Fixed(try component(format, "value"))), none),
+        "minecraft:styled" | "styled" => {
+            var style = format.copy()
+            _ = style.remove("type")
+            return (some(ScoreFormat.Styled(style)), none)
+        },
+        _ => return (none, some(saved.copy())),
+    }
+}
+
+fn text(tag: Tag) -> Tag ! AbiError {
+    if (try item_size(tag)) > MAX_DETAILS { fail too_large() }
+    return try tag_component(tag)
+}
+
+fn set_format(fields: mut LinkedMap<String, Tag>, value: ScoreFormat?, clear: bool) ! AbiError {
+    if clear {
+        if value != none { fail invalid() }
+        fields.insert("clear_format", Tag.Byte(1))
+        return
+    }
+    let format = value else return
+    var saved = LinkedMap<String, Tag>()
+    match format {
+        ScoreFormat.Blank => saved.insert("type", Tag.String("minecraft:blank")),
+        ScoreFormat.Fixed(label) => {
+            saved.insert("type", Tag.String("minecraft:fixed"))
+            saved.insert("value", try text(label))
+        },
+        ScoreFormat.Styled(style) => {
+            if style.contains("type") { fail invalid() }
+            saved = style.copy()
+            saved.insert("type", Tag.String("minecraft:styled"))
+        },
+    }
+    fields.insert("format", Tag.Compound(saved))
+}
+
+fn encode(fields: own LinkedMap<String, Tag>) -> List<u8> ! AbiError {
+    if fields.is_empty() { fail invalid() }
+    let tag = Tag.Compound(fields)
+    if (try item_size(tag)) > MAX_DETAILS { fail too_large() }
+    return to_bytes(tag)
+}
+
+impl ObjectiveEdit {
+    pub fn spec(self) -> List<u8> ! AbiError {
+        var fields = LinkedMap<String, Tag>()
+        if let title = self.title { fields.insert("title", try text(title)) }
+        if let on = self.hearts { fields.insert("hearts", Tag.Byte(if on { 1i8 } else { 0i8 })) }
+        if let on = self.auto_update { fields.insert("auto_update", Tag.Byte(if on { 1i8 } else { 0i8 })) }
+        try set_format(mut fields, self.format, self.clear_format)
+        return try encode(fields)
+    }
+}
+
+impl ScoreEdit {
+    pub fn spec(self, expected: i32?) -> List<u8> ! AbiError {
+        if expected == none and self.value == none { fail invalid() }
+        var fields = LinkedMap<String, Tag>()
+        if let n = self.value { fields.insert("value", Tag.Int(n)) }
+        if self.clear_label {
+            if self.label != none { fail invalid() }
+            fields.insert("clear_label", Tag.Byte(1))
+        } else if let label = self.label {
+            fields.insert("label", try text(label))
+        }
+        try set_format(mut fields, self.format, self.clear_format)
+        if fields.is_empty() { fail invalid() }
+        if let n = expected { fields.insert("expected", Tag.Int(n)) }
+        return try encode(fields)
+    }
+}
+
+@test
+fn objective_title_slots_and_style_round_trip() {
+    let data = parse_snbt(#"{serial:7,criterion:dummy,title:{text:Round,color:gold},hearts:0b,auto_update:1b,read_only:0b,slots:[list,sidebar,'sidebar.team.red'],format:{type:'minecraft:styled',color:red,bold:1b},extra:8}"#)!
+    let o = LiveObjective.decode("round", to_bytes(data))!
+    assert(o.key.serial == 7 and o.key.name == "round" and o.criterion == "dummy" and o.other_format == none)
+    assert(o.title == parse_snbt(#"{text:Round,color:gold}"#)! and o.auto_update and not o.read_only and not o.hearts)
+    assert(o.slots == [String("list"), String("sidebar"), String("sidebar.team.red")])
+    let ScoreFormat.Styled(style) = o.format else panic("missing style")
+    assert(style.len() == 2 and style["color"] == Tag.String("red"))
+    let edit = ObjectiveEdit { hearts: some(true), auto_update: some(false), format: o.format.copy() }
+    let Tag.Compound(m) = one_tag(edit.spec()!)! else panic("missing edit")
+    assert(m.len() == 3 and m["hearts"] == Tag.Byte(1) and m["auto_update"] == Tag.Byte(0))
+    let Tag.Compound(fmt) = m["format"] else panic("missing format")
+    assert(fmt.len() == 3 and fmt["type"] == Tag.String("minecraft:styled") and fmt["bold"] == Tag.Byte(1))
+}
+
+@test
+fn score_edits_distinguish_missing_and_zero() {
+    assert(LiveScore.decode([])! == none)
+    let data = parse_snbt(#"{value:0,locked:0b,label:'First',format:{type:fixed,value:{text:'7',color:blue}}}"#)!
+    let score = LiveScore.decode(to_bytes(data))!!
+    assert(score.value == 0 and not score.locked and score.label == some(Tag.String("First")))
+    let ScoreFormat.Fixed(label) = score.format else panic("missing fixed text")
+    assert(label == parse_snbt(#"{text:'7',color:blue}"#)!)
+    let create = ScoreEdit { value: some(0), format: some(ScoreFormat.Blank) }
+    let Tag.Compound(m) = one_tag(create.spec(none)!)! else panic("missing edit")
+    assert(m.len() == 2 and m["value"] == Tag.Int(0))
+    assert(m["format"] == parse_snbt(#"{type:'minecraft:blank'}"#)!)
+    let clear = ScoreEdit { clear_label: true, clear_format: true }
+    let Tag.Compound(fields) = one_tag(clear.spec(some(0))!)! else panic("missing edit")
+    assert(fields.len() == 3 and fields["expected"] == Tag.Int(0))
+    assert(fields["clear_label"] == Tag.Byte(1) and fields["clear_format"] == Tag.Byte(1))
+    let rename = ScoreEdit { value: some(i32.MIN), format: score.format.copy() }
+    let Tag.Compound(update) = one_tag(rename.spec(some(i32.MAX))!)! else panic("missing edit")
+    assert(update["value"] == Tag.Int(i32.MIN) and update["expected"] == Tag.Int(i32.MAX))
+    let Tag.Compound(fmt) = update["format"] else panic("missing format")
+    assert(fmt["value"] == label)
+}
+
+// What a later server adds to a reply doesn't take the serial or the value with it.
+@test
+fn later_slots_and_formats_are_read() {
+    var slots = List<Tag>()
+    for i in 0..25 { slots.push(Tag.String("slot{i}")) }
+    let odd = parse_snbt(#"{type:'minecraft:bars',width:3}"#)!
+    let Tag.Compound(fields) = parse_snbt(#"{serial:7,criterion:dummy,title:Score,hearts:0b,auto_update:1b,read_only:0b}"#)! else panic("not a compound")
+    var reply = fields.copy()
+    reply.insert("slots", Tag.List(slots))
+    reply.insert("format", odd.copy())
+    let o = LiveObjective.decode("score", to_bytes(Tag.Compound(reply)))!
+    assert(o.key.serial == 7 and o.slots.len() == 25 and o.format == none and o.other_format == some(odd.copy()))
+    let s = LiveScore.decode(to_bytes(parse_snbt(#"{value:1,locked:1b,format:{type:'minecraft:bars',width:3}}"#)!))!!
+    assert(s.value == 1 and s.format == none and s.other_format == some(odd))
+}
+
+@test
+fn reject_ambiguous_score_edits() {
+    let blank = ScoreFormat.Blank
+    var style = LinkedMap<String, Tag>()
+    style.insert("type", Tag.String("minecraft:fixed"))
+    let bad = |m: ScoreEdit| match m.spec(some(1)) { ok(_) => false, err(e) => e.code == STATUS_BAD_ARGUMENT }
+    assert(bad(ScoreEdit {}))
+    assert(bad(ScoreEdit { clear_label: true, label: some(Tag.String("a")) }))
+    assert(bad(ScoreEdit { clear_format: true, format: some(blank) }))
+    assert(bad(ScoreEdit { format: some(ScoreFormat.Styled(style)) }))
+    assert(bad(ScoreEdit { format: some(ScoreFormat.Fixed(Tag.Int(1))) }))
+    let only_label = ScoreEdit { label: some(Tag.String("A")) }
+    if let ok(_) = only_label.spec(none) { panic("created without a value") }
+    let empty = ObjectiveEdit {}
+    if let ok(_) = empty.spec() { panic("accepted an empty edit") }
+}
+
+@test
+fn reject_bad_score_replies() {
+    for input in [#"{value:1}"#, #"{value:1,locked:2b}"#, #"{value:1,locked:0b,label:5}"#, #"{value:1,locked:1b,format:{type:3}}"#, #"{value:1,locked:1b,format:{type:fixed}}"#] {
+        let err(e) = LiveScore.decode(to_bytes(parse_snbt(String(input))!)) else panic("accepted bad score")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    let data = parse_snbt(#"{serial:7,criterion:dummy,title:Score,hearts:0b,auto_update:1b,read_only:0b,slots:[sidebar,sidebar]}"#)!
+    let err(e) = LiveObjective.decode("score", to_bytes(data)) else panic("accepted duplicate slots")
+    assert(e.code == STATUS_BAD_LAYOUT)
+    var bytes = to_bytes(parse_snbt(#"{value:2,locked:1b}"#)!)
+    bytes.push(0)
+    if let ok(_) = LiveScore.decode(bytes) { panic("accepted trailing bytes") }
+}

@@ -426,7 +426,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | The older whole-chunk storage ops, which can't be claimed. A plugin offers a world's storage with `storage_claim` instead. Its store files support `storage_file_read_at`, `storage_file_write_at`, and `storage_file_size`. `storage_current_handle` returns the store handle on any storage call. See [chunk storage](STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A mob type's AI, in a read-only phase and a changing phase, and the goals plugins add. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Path searches and node costs for mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Natural and special spawners. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Natural and special spawners. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
 | `"physics"` | `providers` | 0 `move` | Pre-collision travel of claimed server-controlled mobs. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. See [Block rules](#block-rules). |
@@ -443,7 +443,9 @@ The [provider reference](api/providers.md) gives each op's input and output byte
 
 Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Every op of these providers is called. A `"worldgen"` claim made without `stages:` covers only the `terrain` stage.
 
-Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla. Use `provider_claim_ops` to enable `caps` on a category and override its global, region, or local limit. Claim `minecraft:spawner` or `minecraft:trial_spawner` to delegate, skip, or replace the SpawnData for a due cycle or attempt. Minecarts and chunk-generation spawning are not routed.
+Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla. Use `provider_claim_ops` to enable `caps` on a category and override its global, region, or local limit. Claim `minecraft:spawner` or `minecraft:trial_spawner` to delegate, skip, or replace the SpawnData for a due cycle or attempt. Chunk generation stays outside this provider.
+
+Claim `minecraft:spawner_minecart` separately for `spawner_minecart` (op 6, API 1.126). The server asks once before the `SpawnCount` tries of a due cycle. Use `cart` to identify the cart in this call, even if two share a block. The handle grants no entity access. Do not cache it. `world` identifies the dimension and `pos` is the block containing the cart. Return byte `0` to use `spawn_data`, byte `1` to skip all tries without resetting the delay, or a replacement SpawnData compound for this cycle only. A malformed reply or an unknown or player entity type leaves the original data in use.
 
 Claim `minecraft:raid` for `raid_wave`. The server calls it once after picking the wave block, before drawing the composition. Delegation returns the vanilla marker, not the drawn mobs. A skip advances one wave and keeps the usual countdown. The server validates the whole replacement against vanilla maxima for each type, difficulty, wave and bonus status, including the usual riders it adds and mounts. Positions stay inside the selected block at vanilla height. The host keeps raid state, bossbar, omen, captains, raider tracking and wave counting.
 
@@ -488,6 +490,8 @@ It doesn't ask about these rolls:
 - A table written inline, and the item a vault shows.
 - What a [live instance](live-instance.md) rolls or kills in its own calls.
 
+To add pools to a table, including one of these, use [`loot_table_add`](registries.md#loot-tables).
+
 Claiming a vanilla table under `blocks/`, `chests/`, `barrels/`, `dispensers/` or `pots/` fails with `unsupported`, except the vault rewards `minecraft:chests/trial_chambers/reward` and `minecraft:chests/trial_chambers/reward_ominous`. The server can't tell where a data pack rolls its own tables, so a claim on one loads even if it's never asked about.
 
 ## Trades
@@ -515,5 +519,52 @@ fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiErro
 ```
 
 `read_offers` returns independent copies in draw order. Each `TradeItem` has a count from 1 to 99. Costs match the listed components exactly. Only the result allows removal with an empty compound under a `!` key. `write_offers` checks the saved numbers and a 1 MiB limit on both encoded and accounted size. The server validates item and component names and calculates the customer’s price.
+
+Here the customer pays four emeralds for a compass with a custom name and an enchantment glint.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.trade_offers.{TradeCosts, TradeItem, TradeOffer}
+
+pub fn custom_trade(ctx: RegionCtx) -> TradeOffer ! AbiError {
+    var compass: ItemEdit = try new_item("minecraft:compass")
+    try compass.named("North Star")
+    try compass.glint(true)
+    let emeralds = try new_item("minecraft:emerald", 4)
+    var costs = TradeCosts.new()
+    try costs.add(try TradeItem.cost(ctx, emeralds))
+    return try costs.offer(try TradeItem.result(ctx, compass))
+}
+```
+
+A cost requires each component set explicitly, even a value equal to the item’s default. Use `reset` to leave that component out of the price. Use `item.edit(ctx)` to turn a cost or result back into an `ItemEdit`. It fails for a cost with a count above the stack limit. Costs can't remove components. After `remove_data`, call `reset("custom_data")` too. The conversions reject `calcite:inactive_enchantments` at the root and extra saved fields.
+
+Start with an empty draft from `TradeCosts.new()` or copy the costs with `offer.costs()`. Use `add` to append a cost and `replace` to replace the list. `items()` returns a copy in order. `remove(0)` removes and returns the first cost. `costs.offer(sell)` and `offer.with_costs(costs)` require one or two costs.
+
+`offer.adjust_item(ctx, item)` copies a valid stack and changes only the count, using the offer's saved terms and that stack's own limit. Stock and customer data stay the same. It calls `trade_price`, from API 1.140.
+
+Use `offer.adjusted_buy(ctx)` for the first cost with its saved adjustment, or `offer.villager_buy(ctx, 10, some(0))` for a customer with reputation 10 and Hero of the Village I. Omit the last argument for no effect. Both return a copy with demand and the stack limit applied. Neither changes the second cost, checks stock or opens a menu. Both call `trade_price` with one offer.
+
+Set `offer.keep_special_price = true` to keep `special_price` across customers and restocks. This skips reputation and Hero of the Village, including surcharges. Demand can still change the price. Use a zero multiplier to ignore demand too.
+
+Before relying on `keep_special_price` or `trade_price`, check that `ctx.abi_version()` returns at least `0x1008c` (API `1.140`). Older servers accept an `api_version` with the same major version. They discard the flag as soon as they draw the offer, so the next customer can silently change the special price. Vanilla also ignores the flag.
+
+To quote a price in a region, pass the `i64` value from `weighted()` directly to `villager_buy`. This example assumes no Hero of the Village effect. If the villager has no gossip or no entry for the customer, reputation defaults to zero. Read errors still propagate.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, STATUS_UNSUPPORTED, Uuid}
+import calcite.gossip.{VillagerGossip}
+import calcite.trade_offers.{TradeItem, TradeOffer}
+
+pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
+    var reputation: i64 = 0
+    if let saved = try VillagerGossip.read(ctx, villager) {
+        if let points = saved.by_target.get(customer) { reputation = points.weighted() }
+    }
+    return try offer.villager_buy(ctx, reputation)
+}
+```
 
 Reference: [provider](api/provider.md), [providers](api/providers.md).

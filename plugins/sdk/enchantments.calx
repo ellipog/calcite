@@ -1,9 +1,10 @@
 /// Define enchantments with the game's data pack fields and work with the levels on a stack.
 module enchantments
 
-import calcite.{AbiError, GlobalCtx, REGISTRY_ENCHANTMENT, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
+import abi
+import calcite.{AbiError, GlobalCtx, REGISTRY_ENCHANTMENT, REGISTRY_ITEM, RegistryEntry, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT}
 import items.{ItemEdit, edit_item, new_item}
-import kit.{Ctx, to_bytes}
+import kit.{Ctx, TickCtx, checked, one_tag, to_bytes}
 import std.nbt.{Tag}
 
 const BOOK: str = "minecraft:enchanted_book"
@@ -108,6 +109,56 @@ fn whole(id: String) -> String {
     return if id.contains(":") { id.copy() } else { "minecraft:{id}" }
 }
 
+// Keep names on the plugin side. Each call uses the current registries.
+fn resolve<C: TickCtx>(ctx: C, registry: u32, id: String) -> u64 ! AbiError {
+    var raw = 0u64
+    _ = try checked(abi.id_resolve(ctx.tick_token(), registry, id, mut raw))
+    return raw
+}
+
+/// Whether these enchantments exclude one another. An enchantment conflicts with itself.
+pub fn conflicts<C: TickCtx>(ctx: C, first: String, second: String) -> bool ! AbiError {
+    let a = try resolve(ctx, REGISTRY_ENCHANTMENT, first)
+    let b = try resolve(ctx, REGISTRY_ENCHANTMENT, second)
+    return try checked(abi.enchantment_conflicts(ctx.tick_token(), a, b)) != 0
+}
+
+/// Whether the enchantment goes on this item type. With `primary`, check that it is
+/// also a primary item for level-based selection.
+pub fn supports<C: TickCtx>(ctx: C, enchantment: String, item: String, primary: bool = false) -> bool ! AbiError {
+    let id = try resolve(ctx, REGISTRY_ENCHANTMENT, enchantment)
+    let kind = try resolve(ctx, REGISTRY_ITEM, item)
+    return try checked(abi.enchantment_supports(ctx.tick_token(), id, kind, primary)) != 0
+}
+
+/// The full IDs and levels in selection order, before a table removes one
+/// pick for a plain book with several picks. Existing levels are ignored.
+/// Use an empty tag name for all enchantments. The input stays as it was.
+pub fn preview<C: Ctx + TickCtx>(ctx: C, item: ItemEdit, cost: i32, seed: i64, tag: String = "minecraft:in_enchanting_table") -> List<(String, i32)> ! AbiError {
+    let stack = try item.build(ctx)
+    var bytes = List<u8>()
+    _ = try checked(abi.item_enchantment_preview(ctx.tick_token(), stack, cost, seed, tag, mut bytes))
+    let Tag.List(picks) = try one_tag(bytes) else fail unread()
+    var result = List<(String, i32)>()
+    for pick in picks {
+        let Tag.Compound(fields) = pick else fail unread()
+        let Tag.String(id) = fields.find("id") else fail unread()
+        let Tag.Int(level) = fields.find("level") else fail unread()
+        result.push((id.copy(), level))
+    }
+    return result
+}
+
+fn decoded(value: Tag, stored: bool) -> Levels ! AbiError {
+    let Tag.Compound(m) = value else fail unread()
+    var out = Levels { stored: stored }
+    for (id, level) in m {
+        let Tag.Int(n) = level else fail unread()
+        out.rows.insert(id.copy(), n)
+    }
+    return out
+}
+
 impl Levels {
     /// Those on an item, or those an enchanted book stores.
     pub fn of<C: Ctx>(ctx: C, item: ItemEdit) -> Levels ! AbiError {
@@ -116,14 +167,9 @@ impl Levels {
 
     /// Those at work on an item or stored in it, whichever it is.
     pub fn read<C: Ctx>(ctx: C, item: ItemEdit, stored: bool) -> Levels ! AbiError {
-        var out = Levels { stored: stored }
-        let value = try item.component(ctx, out.component()) else return out
-        let Tag.Compound(m) = value else fail unread()
-        for (id, level) in m {
-            let Tag.Int(n) = level else fail unread()
-            out.rows.insert(id.copy(), n)
-        }
-        return out
+        let empty = Levels { stored: stored }
+        let value = try item.component(ctx, empty.component()) else return empty
+        return try decoded(value, stored)
     }
 
     fn component(self) -> String {
@@ -132,6 +178,18 @@ impl Levels {
 
     pub fn level(self, id: String) -> i32 { return self.rows.get(whole(id)) ?? 0 }
     pub fn is_empty(self) -> bool { return self.rows.is_empty() }
+
+    /// Check all active or stored levels, including pending edits. A missing entry
+    /// is an error even when another entry already conflicts.
+    pub fn conflicts<C: TickCtx>(self, ctx: C, enchantment: String) -> bool ! AbiError {
+        let id = try resolve(ctx, REGISTRY_ENCHANTMENT, enchantment)
+        var found = false
+        for (key, _) in self.rows {
+            let other = try resolve(ctx, REGISTRY_ENCHANTMENT, key)
+            if (try checked(abi.enchantment_conflicts(ctx.tick_token(), id, other))) != 0 { found = true }
+        }
+        return found
+    }
 
     /// Every one with its level.
     pub fn all(self) -> List<(String, i32)> {

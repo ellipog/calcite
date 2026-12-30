@@ -414,7 +414,7 @@ export function InUse() {
 					{/* The game's server list is dark in the game, so this one mock is dark too. */}
 					<div className="bg-[#141519] px-3.5 py-[18px] font-mono">
 						<div className="grid grid-cols-[64px_minmax(0,1fr)] gap-2.5 bg-[#000]/50 p-1 outline-2 outline-[#9a9a9a] sm:grid-cols-[64px_minmax(0,1fr)_auto]">
-							<div className="grid size-16 place-items-center bg-paper text-ink">
+							<div className="grid light size-16 place-items-center bg-paper text-ink">
 								<Mark size={64} />
 							</div>
 							<div>
@@ -476,10 +476,10 @@ export function InUse() {
 
 export function Files() {
 	const FILES: { name: string; info: string; pv: React.ReactNode; blob: () => Blob | Promise<Blob> }[] = [
-		{ name: 'server-icon.png', info: '64 × 64 · 32 cells at 2 px, on paper · goes next to server.properties', pv: <div className="bg-paper outline outline-dotted outline-ink"><Mark size={64} /></div>, blob: () => pngBlob(markPNG(32, 2, PAPER)) },
+		{ name: 'server-icon.png', info: '64 × 64 · 32 cells at 2 px, on paper · goes next to server.properties', pv: <div className="light bg-paper text-ink outline outline-dotted outline-ink"><Mark size={64} /></div>, blob: () => pngBlob(markPNG(32, 2, PAPER)) },
 		{ name: 'calcite-mark.svg', info: 'the 64-cell master as vector squares · scale it by whole numbers', pv: <Mark size={80} cells={64} />, blob: () => new Blob([markSVG(64)], { type: 'image/svg+xml' }) },
 		{ name: 'calcite-mark-512.png', info: '512 × 512 · the master at 8 px a cell · transparent', pv: <Mark size={80} cells={64} />, blob: () => pngBlob(markPNG(64, 8)) },
-		{ name: 'favicon-32.png', info: '32 × 32 · 16 cells at 2 px, on paper', pv: <div className="bg-paper outline outline-dotted outline-ink"><Mark size={32} cells={16} /></div>, blob: () => pngBlob(markPNG(16, 2, PAPER)) },
+		{ name: 'favicon-32.png', info: '32 × 32 · 16 cells at 2 px, on paper', pv: <div className="light bg-paper text-ink outline outline-dotted outline-ink"><Mark size={32} cells={16} /></div>, blob: () => pngBlob(markPNG(16, 2, PAPER)) },
 		{ name: 'social-card.png', info: '1280 × 640 · GitHub’s social preview', pv: <span className="font-mono text-xs">made from the guide&apos;s world</span>, blob: () => pngBlob(socialCard()) },
 		{
 			name: 'calcite-tiles.css',
@@ -492,8 +492,11 @@ export function Files() {
 				</div>
 			),
 			blob: () => {
-				const cs = getComputedStyle(document.documentElement), names = ['solid', ...[6, 12, 25, 31, 38, 50, 62, 75, 88].map((p) => 't' + p), 'tp6', 'tp12', 'tp25', 'tp50', 'q6', 'q12', 'q25', 'q50', 'q75', 'qp25', 'qp50', 'qp75', 'u25', 'u50', 'u75', 'v25', 'v50', 'v75', 'edge', 'edge-p', 'edge-r', 'shine', 'ring', 'ring-p', 'check2', 'tail', 'chevron', 'plus', 'minus'];
-				return new Blob([`/* Calcite dither tiles: SVG, 2 px a cell. */\n:root {\n\t--color-ink: #1838D0;\n\t--color-paper: #F8F8F5;\n${names.map((n) => `\t--${n}: ${cs.getPropertyValue('--' + n).trim()};`).join('\n')}\n}\n`], { type: 'text/css' });
+				const el = document.body.appendChild(Object.assign(document.createElement('i'), { className: 'light' }));
+				const cs = getComputedStyle(el), names = ['solid', ...[6, 12, 25, 31, 38, 50, 62, 75, 88].map((p) => 't' + p), 'tp6', 'tp12', 'tp25', 'tp50', 'q6', 'q12', 'q25', 'q50', 'q75', 'qp25', 'qp50', 'qp75', 'u25', 'u50', 'u75', 'v25', 'v50', 'v75', 'edge', 'edge-p', 'edge-r', 'shine', 'ring', 'ring-p', 'check2', 'tail', 'chevron', 'plus', 'minus'];
+				const css = `/* Calcite dither tiles: SVG, 2 px a cell. */\n:root {\n\t--color-ink: #1838D0;\n\t--color-paper: #F8F8F5;\n${names.map((n) => `\t--${n}: ${cs.getPropertyValue('--' + n).trim()};`).join('\n')}\n}\n`;
+				el.remove();
+				return new Blob([css], { type: 'text/css' });
 			},
 		},
 	];

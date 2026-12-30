@@ -14,8 +14,8 @@ Die Befehle funktionieren im Chat und ohne `/` auch in der Konsole des Servers. 
 Führe `/tps` aus, während es laggt:
 
 ```text
-TPS (5s, 10s, 1m, 5m, 15m): 2.2, 2.6, 14.0, 14.8, 14.8
-MSPT (10s med/p95/max): 14.81 / 470.49 / 1388.99 ms  |  CPU 2.5%  |  RAM 939 MB / 42.75 GB
+TPS (5 s, 10 s, 1 min, 5 min, 15 min): 2,2, 2,6, 14,0, 14,8, 14,8
+MSPT (10 s Median/p95/max.): 14,81 / 470,49 / 1.388,99 ms  |  CPU 2,5 %  |  RAM 939 MB / 42,75 GB
 ```
 
 MSPT gibt an, wie viele Millisekunden ein Tick dauert.
@@ -51,11 +51,11 @@ Die Zahlen stammen aus einem Test mit 2.500 Dorfbewohnern in einem Gehege. Als s
 
 ### Trichter und andere Maschinen {#hoppers-and-other-machines}
 
-Unter „Ergebnisse“ steht ein Block, zum Beispiel `hopper`. `/profile entities` zählt auch diese Blöcke, und zwar unter „Top Block Entities“. Baue ab, was du nicht brauchst.
+Unter „Ergebnisse“ steht ein Block, zum Beispiel `hopper`. `/profile entities` zählt auch diese Blöcke, und zwar unter „Häufigste Blockentitäten“. Baue ab, was du nicht brauchst.
 
 ### Ein großer Teil der Welt läuft gleichzeitig {#much-of-the-world-running-at-once}
 
-Mobs, Pflanzen und Redstone laufen in den Chunks, die innerhalb der `simulation-distance` um jeden Spieler liegen. Sind die Spieler weit verteilt und fällt kein einzelner Mob oder Chunk auf, senke den Wert in `server.properties`, zum Beispiel von 10 auf 5, und führe `/restart` aus. Bei einem Spieler sank die Zahl der aktiven Chunks auf dem Testserver dadurch von 441 auf 121. `/health` zeigt sie als „ticking“ an. Farmen außerhalb dieser Entfernung stehen still, bis jemand näher kommt.
+Mobs, Pflanzen und Redstone laufen in den Chunks, die innerhalb der `simulation-distance` um jeden Spieler liegen. Sind die Spieler weit verteilt und fällt kein einzelner Mob oder Chunk auf, senke den Wert in `server.properties`, zum Beispiel von 10 auf 5, und führe `/restart` aus. Bei einem Spieler sank die Zahl der aktiven Chunks auf dem Testserver dadurch von 441 auf 121. `/health` zeigt sie als „aktiv“ an. Farmen außerhalb dieser Entfernung stehen still, bis jemand näher kommt.
 
 ### Spieler, die neue Gebiete erkunden {#players-going-to-new-places}
 

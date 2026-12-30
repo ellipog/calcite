@@ -53,7 +53,7 @@ Resultado: [`layouts:PlayerInfo`](types.md#playerinfo). Un registro por jugador 
 
 ## server_broadcast
 
-Envía un mensaje del sistema a todos los jugadores conectados o a los que tengan un permiso. Se distribuye en la barrera del mismo tick.
+Envía un mensaje del sistema a todos los jugadores conectados o a los que tengan un permiso. Se distribuye en la barrera del mismo tick. Devuelve `denied` durante `plugin_broadcast`, también en los servicios llamados por un manejador.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -199,3 +199,95 @@ int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap
 ```
 
 Resultado: `str`. Un par `id version` por línea, sin metadatos de compilación. Ignora lo que una fila tenga después, ya que versiones posteriores pueden añadir más. La lista está vacía si no hay plugins activos.
+
+## server_ticking_worlds
+
+Indica si esta llamada se ejecuta mientras el servidor está en medio del tick de un mundo, sea cual sea. Un tick congelado también cuenta. Las llamadas anidadas ven la misma fase. Tanto `tick_start` como `tick_end` se ejecutan fuera de ella.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## server_pause_hold
+
+Indica si este plugin impide la pausa del servidor vacío. Se admite en `on_load`, un comando global o una tarea global. En otros casos devuelve `wrong_phase`, también en un comando de un plugin `live`, que puede programar una tarea global. Solo se aplica la última petición de una llamada correcta. Un comando desconocido o que notifique un fallo no cambia nada. Al desactivar o reemplazar el plugin se retira su petición.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `ticks` | `u32` | Durante cuántos ticks del servidor se mantiene, o un valor de `PauseHold`. Reemplaza lo que quede de la petición anterior de este plugin y no afecta a las de otros. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## server_paused
+
+Indica la última decisión de pausa por falta de jugadores. La consulta no altera la cuenta atrás. Una solicitud surte efecto en la siguiente decisión. Este valor es independiente de `/tick freeze`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## network_servers
+
+Los servidores de la red a la que pertenece este servidor, incluido él mismo, en el orden de `network.toml`. Vacío para un servidor que no está en una red.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Una lista NBT sin nombre de compuestos, uno por servidor: las cadenas `id` y `name`, y los bytes `entry` y `here`, que valen 1 para el servidor al que llegan los jugadores nuevos y para este.
+
+## plugin_description
+
+Lee la descripción de un plugin habilitado y comprueba sus dependencias con las versiones activas. Durante una recarga, la descripción anterior sigue visible hasta que se activa la nueva versión. Un ID no válido da `bad_argument`. Un plugin ausente o deshabilitado da `not_found`. Se permiten hasta 128 dependencias y 512 comparaciones de versiones. El texto examinado y el resultado tienen un límite de 64 KiB cada uno. Superarlo da `budget_exceeded` y mantiene disponible `server_plugins`. Un plugin todavía no puede leer su propia descripción nueva en `on_load`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `plugin` | `str` | El ID exacto del complemento. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre. Cadenas `id`, `name`, `version`. Dos valores de tipo long `api_major`, `api_minor`. Cadena opcional `mc_version`. Indicador de un byte `reloadable`. Lista de compuestos ordenada por ID `dependencies` (`id`, `soft`, `state`). `state` (uno de `absent`, `mismatch`, `matched`). Las versiones posteriores pueden añadir más estados.
+
+## server_build
+
+Lee las versiones del juego, el protocolo y la API del servidor en ejecución y los datos públicos de la publicación incluidos al compilar. Una compilación local puede omitirlos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Un compuesto NBT sin nombre. Cadenas `channel` y `game_version`, el int `protocol`, los long `api_major` y `api_minor` y las cadenas opcionales `tag`, `commit`, `commit_time` y `base_time`. `channel` es `release`, `nightly`, `maintenance`, `custom` o `dev`, y las versiones posteriores pueden añadir más. `tag` es una etiqueta de publicación como `v1.1.0`, `commit` un hash de commit completo y las horas están en UTC, como `2026-12-25T03:27:28Z`.

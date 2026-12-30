@@ -21,8 +21,8 @@ import calcite.{
     DATA_OWNER_PLAYER, DATA_OWNER_WORLD, Entity, FILE_OP_APPEND, FILE_OP_DELETE, FILE_OP_ENTRIES, FILE_OP_LIST, FILE_OP_READ,
     FILE_OP_WRITE, Filter, GlobalCtx, LIFETIME_SESSION, LiveCtx as InstanceCtx, MESSAGE_TARGET_CHUNK, MESSAGE_TARGET_ENTITY, MESSAGE_TARGET_GLOBAL, MESSAGE_TARGET_PLAYER,
     NetCtx, PACK_SOURCE_BUNDLE, PACK_SOURCE_ENTRIES, PACK_SOURCE_FILE, PACK_SOURCE_FOLDER, PACK_SOURCE_ZIP, Player, RegionCtx, ServerCtx, SOCKET_KIND_TCP, Service, SOCKET_KIND_UDP, SOCKET_KIND_WEBSOCKET,
-    STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, VirtualObject,
-    TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
+    STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BAD_UTF8, STATUS_UNSUPPORTED, VirtualObject,
+    StorageCtx, TASK_OWNER_CHUNK, TASK_OWNER_ENTITY, TASK_OWNER_GLOBAL, TASK_OWNER_PLAYER, Task, Uuid, Vec3, World, WorldgenCtx,
 }
 import std.bytes.{i32_be, put_u32_le, u16_be}
 import std.nbt.{Tag, decode_any, decode_named, encode_any}
@@ -382,6 +382,12 @@ impl Ctx for NetCtx {
 }
 
 impl Ctx for InstanceCtx {
+    fn token_of(self) -> u64 {
+        return self.token
+    }
+}
+
+impl Ctx for StorageCtx {
     fn token_of(self) -> u64 {
         return self.token
     }
@@ -1635,8 +1641,9 @@ pub fn string_parser(reads: str) -> String {
 /// the first that's optional, the permission node, and the scope it runs in, `region` for
 /// players, `global` for the console, RCON and players alike, or `live` for the same in the
 /// plugin's live instance. With `replace`, for a plugin granted `whole_world`, it takes a name
-/// vanilla has, and vanilla's is `minecraft:<name>` then.
-pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, permission: String, scope: str, replace: bool = false) -> List<u8> {
+/// vanilla has, and vanilla's is `minecraft:<name>` then. Optional `help` is plain text for
+/// `/help`, up to eight lines and 2048 bytes.
+pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, permission: String, scope: str, replace: bool = false, help: String = "") -> List<u8> {
     var m = LinkedMap<String, Tag>()
     var p = List<Tag>()
     for w in path {
@@ -1651,6 +1658,7 @@ pub fn command_spec(path: List<String>, args: List<Tag>, first_optional: i32, pe
     m.insert(String("scope"), Tag.String(String(scope)))
     m.insert(String("console"), Tag.Byte(if scope == "region" { 0 } else { 1 }))
     if replace { m.insert(String("replace"), Tag.Byte(1)) }
+    if not help.is_empty() { m.insert(String("help"), Tag.String(help.copy())) }
     return to_bytes(Tag.Compound(m))
 }
 
@@ -1972,6 +1980,16 @@ pub fn schedule<C: TickCtx>(c: C, on: TaskOn, delay: u32, period: u32, callback:
     let (owner, key) = on.owner()
     var out: u64 = 0
     _ = try checked(abi.task_schedule(c.tick_token(), owner, key, delay, period, callback, captures, mut out))
+    return Task { raw: out }
+}
+
+/// Follow a player, entity or chunk. If it leaves while this task is still
+/// pending, the same handle runs on_leave once in global scope with the
+/// original captures. A cancellation also stops that last call.
+pub fn schedule_until_leave<C: TickCtx>(c: C, on: TaskOn, delay: u32, period: u32, callback: u32, on_leave: u32, captures: List<u8>) -> Task ! AbiError {
+    let (owner, key) = on.owner()
+    var out: u64 = 0
+    _ = try checked(abi.task_schedule_until_leave(c.tick_token(), owner, key, delay, period, callback, on_leave, captures, mut out))
     return Task { raw: out }
 }
 
@@ -2372,6 +2390,43 @@ fn read_packs(bytes: List<u8>) -> List<PackInfo> ! String {
     for row in rows {
         let m = try compound(row)
         out.push(PackInfo { name: try str_required(m, ["name"]), sha1: try str_required(m, ["sha1"]), file_name: try str_required(m, ["file_name"]), size: (try field(m, ["size"])) ?? 0 })
+    }
+    return out
+}
+
+/// A server of the network this server is in, as `servers` lists it.
+pub struct NetworkServer {
+    /// What `player_change_server` takes, and what players see it called.
+    pub id: String
+    pub name: String
+    /// Whether it's the one new players go to, and those another server is done with.
+    pub entry: bool
+    /// Whether it's this server.
+    pub here: bool
+}
+
+/// The servers of the network this server is in, itself among them, in the order `network.toml` has them.
+/// None for a server that isn't in one, and on a server older than API 1.97.
+pub fn servers<C: TickCtx>(c: C) -> List<NetworkServer> ! AbiError {
+    var out = List<u8>()
+    let status = abi.network_servers(c.tick_token(), mut out)
+    if status == STATUS_UNSUPPORTED { return [] }
+    _ = try checked(status)
+    return match read_servers(out) {
+        ok(list) => list,
+        err(_) => fail AbiError { code: STATUS_BAD_LAYOUT },
+    }
+}
+
+fn read_servers(bytes: List<u8>) -> List<NetworkServer> ! String {
+    let rows = match from_bytes(bytes) {
+        ok(Tag.List(l)) => l,
+        _ => fail "the servers aren't a list",
+    }
+    var out = List<NetworkServer>()
+    for row in rows {
+        let m = try compound(row)
+        out.push(NetworkServer { id: try str_required(m, ["id"]), name: try str_required(m, ["name"]), entry: (try field(m, ["entry"])) ?? false, here: (try field(m, ["here"])) ?? false })
     }
     return out
 }

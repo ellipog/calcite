@@ -647,3 +647,17 @@ int32_t calcite_v1_connection_resend_light(uint64_t ctx, uint64_t connection, in
 | `highest_section` | `i32` | 最も高いセクションの Y 座標。ワールドのすぐ上のセクションにも光があり、それより上は省かれます。 |
 
 成功時は 0 を返します。
+
+## net_payload_kind
+
+現在の `config_task` または `message` の入力の種類を返す。ターゲットと入力バイト列は変わらない。プラグイン自身のペイロードまたはタスクのコールバック以外では `wrong_phase` を返す。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 531 | 1.150 | net | `modded_clients` | `modded_clients` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
+```
+
+結果: [`enum:NetPayloadKind`](types.md#netpayloadkind). この呼び出しの入力の種類。

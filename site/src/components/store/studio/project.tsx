@@ -16,6 +16,7 @@ import { emptyDraft, labelOf, maintained, ownedByAnother, readsMedia, removalOf,
 import { useStore } from '../context';
 import { WorkHead } from '../workspace';
 import { CopyField } from '../parts';
+import { Credits } from './credits';
 import { DraftForm, TableOut } from './draft';
 import { MediaEditor, Preview } from './media';
 import { Mark, Prompt, StatusMark, UploadForm } from './parts';
@@ -265,6 +266,7 @@ function Overview({ p, draft }: { p: StudioProject; draft: Draft | null }) {
 						<Preview p={p} card />
 					</section>
 				)}
+				{p.live && !ownedByAnother(p) && <Credits key={p.id} id={p.id} />}
 				{draft && <TableOut draft={maintained(draft, publisher)} />}
 			</div>
 		</div>

@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez udziału wtyczki. Informuje o tym wywołanie `block_entity_data`, w którym po 24 bajtach opisujących świat, położenie i stan następują dane NBT. Zwykle wywołanie to następuje po `place`, ale polecenia `/setblock` i `/fill` z opcją `strict` pomijają `place`. Dlatego również tutaj obsłuż byt blokowy, którego instancja jeszcze nie zna.
 
+### Generatory mobów {#spawners}
+
+Od wersji API 1.158 możesz odczytać wczytany generator za pomocą `LiveSpawner.read` (`live_spawner`), a wczytany wagonik z generatorem za pomocą `read_cart` (`live_cart_spawner`). `player_in_range` sprawdza, czy jest gracz spełniający warunki. `spawner_blocks_work` osobno podaje wartość reguły gry. Przykład wydłuża krótkie odliczanie do 200 ticków i pozostawia oczekujący reset bez zmian.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Użyj `edit` (`live_spawner_edit`) lub `edit_cart` (`live_cart_spawner_edit`) dla tego samego celu. Obie metody wysyłają tylko zmienione wartości liczbowe i zwracają false, gdy nic się nie zmienia. Jeśli zmienisz `next_spawn` lub `potentials`, `edit` kończy się błędem `bad_argument`.
+
+`LiveSpawner.reset` (`live_spawner_reset`) i `reset_cart` (`live_cart_spawner_reset`) od razu ustawiają opóźnienie. Jeśli co najmniej jedna waga jest dodatnia, reset losuje następnego moba. Wysyła zdarzenie 1 bez próby utworzenia moba. Jeśli ochrona nie pozwala na zmianę lub reset, wywołanie zwraca `conflict`. Wagonik obsługiwany przez inny region też daje `conflict`, nawet przy samym odczycie. Cel, który nie jest wczytany lub nie jest generatorem, daje `not_found`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) służy tylko do odczytu generatora prób. Zarówno `normal`, jak i `ominous` zawierają obowiązujące reguły w `rules`, ich źródło w `source` i ewentualny zapisany klucz w `key`. `TrialSource.Missing` oznacza, że przeładowanie usunęło wpis, gdy blok był wczytany, więc obowiązują reguły zastępcze. Nazwa, która nie istniała przy wczytywaniu bloku, ma źródło `Default`. Późniejsze wersje mogą dodać źródła, które odczytasz jako `Other`. `can_spawn` sprawdza tylko poziom trudności i reguły gry. Wszystkie trzy odczyty dają `budget_exceeded` przy ponad 1 MiB danych.
+
 ## Byty {#entities}
 
 | Funkcja | Działanie |
@@ -332,13 +355,15 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_by_uuid`, `live_entity_numbered` | Wyszukiwanie bytu po UUID lub po identyfikatorze sieciowym z pakietu klienta. |
 | `live_player_hook`, `live_hook_pull` | Znajdź haczyk gracza i pociągnij żyłkę bez jej zwijania. Pusty haczyk daje false. |
 | `live_hook_retrieve` | Zwiń żyłkę wędką w ręce 0 lub 1. Wywołanie obsługuje zdobycz i zwraca koszt wytrzymałości. Samodzielnie zastosuj ewentualne zużycie. Wywołanie nigdy nie zarzuca wędki ponownie. Nie odtwarza dźwięku. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Odczytaj pocisk, zmień strzałę bezpośrednio lub sprawdź możliwy cel. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Dodawanie bytu, upuszczanie stosu przedmiotów i usuwanie bytu. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Umieszczanie bytu we wskazanym miejscu, przesuwanie go na tyle, na ile pozwalają bloki, ustawianie jego prędkości i przenoszenie go do innego świata. |
 | `live_entity_set` | Ustawia jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`, na przykład zdrowie w połówkach serca, czas palenia się w tickach lub odległość upadku w blokach. |
-| `live_entity_get` | Odczytuje jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`. Na razie jest to tylko `LIVE_FIELD_FISHING_MAX_DISTANCE`, czyli jak daleko od właściciela może być haczyk wędki. Większość pozostałych podają `live_entity` i `live_entity_read`. |
+| `live_entity_get` | Odczytuje `LIVE_FIELD_FISHING_MAX_DISTANCE` dla haczyka lub jedno z poniższych pól ruchu. Inne wartości udostępniają `live_entity` i `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Odczyt i scalanie zapisanych danych bytu tak jak w poleceniu `/data`. Te funkcje działają wolniej od pozostałych. |
 | `live_entity_kept`, `live_entity_keep` | Dostęp do własnych danych wtyczki przechowywanych w dowolnym bycie i zapisywanych razem z nim. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Zadawanie obrażeń, stosowanie skutków ataku, dodawanie lub usuwanie efektu, wysyłanie zdarzenia bytu do klientów i wykonywanie zamachu ręką. |
+| `live_entity_sounds` | `EntitySounds.read(ctx, who)` z `calcite.sounds` odczytuje ustawienia dźwięku nawet dla wyciszonego bytu. Podaj typ obrażeń jako ostatni argument, aby sprawdzić dźwięk zranienia. `fall(5)` wybiera dźwięk ciężkiego upadku. |
 | `live_entity_hurt_animation` | Natychmiast pokazuje trafienie bez obrażeń. Przyjmuje te same argumenty co `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Obsługa jazdy, sprawdzanie listy pasażerów i ustalanie miejsca, w którym siedzi pasażer. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Przed użyciem identyfikatora najazdu sprawdź `raid_status`. Przed dołączeniem do innego najazdu opuść obecny. Przekaż false do `live_raider_leave`, aby pobliski najazd nie odzyskał najeźdźcy. Ochrona na pozycji najeźdźcy lub w centrum najazdu może zablokować zmianę. |
@@ -347,7 +372,45 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dostęp do bryły ograniczającej bytu, bloku, przez który byt przechodzi, i efektów wywieranych na byt przez bloki, w których się znajduje. |
 | `live_entity_watch` | Zgłasza zapotrzebowanie na wywołania `entity_load`, `entity_unload` i `entity_tick` dla bytów określonego typu z podstawowej wersji gry lub na wywołanie `item_come`. |
 | `live_watchers` | Zwraca graczy, którzy widzą ten byt. |
-| `live_collide`, `live_clip` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
+
+`live_clip` nadal zwraca jeden `LiveHit`. `live_clip_hits` zwraca `LiveRayHit` dla każdego trafienia. Pole `fluid` ma wartość 0 dla bloku lub 1 dla płynu. W jednej komórce mogą wystąpić oba trafienia, zaczynając od bliższego. Przy dokładnie równych odległościach pierwsze jest trafienie bloku. Po wyłączeniu płynów trafienia bloków są takie jak wcześniej. Końce odcinka pozostają bez zmian, a niedostępne komórki są pomijane.
+
+`Ray.directed` przyjmuje początek, niezerowy kierunek i skończony zasięg w blokach. `Ray.first_block` przekazuje każde trafienie bloku lub płynu do filtra jako `LiveRayHit` i zwraca pierwsze pasujące trafienie jako `LiveRayHit?`. Przykład `first_water` pomija bloki, nawet ściany.
+
+`Ray.first` sprawdza też bryły zwrócone przez `live_entities` dla podanej maski. Obie listy są odczytywane przed filtrowaniem. Początek wewnątrz bryły bytu oznacza trafienie w punkcie początkowym bez ściany. Odcinek zerowej długości nie ma celu. `padding` od 0 do 4096 powiększa tylko bryły bytów.
+
+Wynikiem może być `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` lub `RayTarget.Entity`. Byt ma pierwszeństwo tylko wtedy, gdy jest bliżej niż zaakceptowane trafienie bloku lub płynu o więcej niż `1e-7` bloku. Jeśli promień wychodzi z oczu gracza, wyklucz tego gracza tak jak w `aim`.
+
+`inside` ma wartość 1, gdy punkt w jednej tysięcznej długości pierwotnego odcinka leży wewnątrz kształtu. Wynik zachowuje ten punkt. Tylko przy porównywaniu odległości `Ray.first` przyjmuje dla takiego trafienia odległość zero, jeśli początek leży w trafionej komórce. Komórka obejmuje dolne granice współrzędnych, ale nie górne.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
+
+`source` wskazuje regulator głośności z `SoundSource`. Zombie ma własny odgłos kroków w `step`. Jeśli brakuje `step`, sprawdź `step_from_block`. U gracza ma ono wartość `true`, więc dźwięk zależy od bloku pod stopami. U pszczoły ma wartość `false`, więc nie ma zwykłego odgłosu kroków. Tylko moby mają `volume` i `ambient_interval`. Odstęp mierzy się w tickach. Manekin nie ma żadnego z tych pól.
+
+`ambient` zależy od bieżącego stanu bytu. Utopiec w wodzie zwraca `minecraft:entity.drowned.ambient_water`. Gdy gra wybrałaby dźwięk losowo, odczyt zwraca zwykły odgłos. Nie zmienia stanu ani nie zużywa liczb losowych. Koń szkielet zwraca `minecraft:entity.skeleton_horse.swim` w polu `swim`. Prawidłowa część ciała smoka ma podstawowe dźwięki pływania i plusku bez odgłosów samego smoka.
+
+Od wersji API 1.130 wywołanie `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` podaje część prędkości pionowej zachowywaną w powietrzu. `LIVE_FIELD_DEFAULT_GRAVITY` podaje się w blokach na tick do kwadratu i obejmuje bieżące modyfikatory atrybutów. Wagonik ma 0,04, a w wodzie 0,005, natomiast kałamarnice zawsze mają 0,08. `LIVE_FIELD_GRAVITY` to ta sama liczba albo 0, gdy grawitacja jest wyłączona. Te pola tylko do odczytu opisują wartości przed efektami takimi jak powolne opadanie. Same nie wystarczą do przewidzenia następnej prędkości.
+
+Trzy pola są dostępne dla mobów, stojaków na zbroję, upuszczonych przedmiotów, kul doświadczenia, zapalonego TNT, spadających bloków, łodzi, wagoników, strzał, trójzębów i zwykłych pocisków miotanych, w tym śliny lamy. Inne byty, w tym gracze, kule ognia, rakiety, haczyki i własne typy, zwracają `unsupported`. Po usunięciu bytu sprawdź, czy zwrócono `stale_handle`.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` przyjmuje te same argumenty co `entity_swing` i działa od razu. W pierwszej połowie wymachu nie można rozpocząć kolejnego. Może go też zablokować przedmiot w ręce gracza. `live_entity_swing` nadal stosuje uderzenie trwające sześć ticków.
 
@@ -362,9 +425,36 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Uchwyt jest ważny, dopóki byt pozostaje w swoim świecie. Po przeniesieniu do innego świata powstaje tam nowy byt z nowym uchwytem, który zwraca `live_entity_level`. Gracze zachowują swoje uchwyty. Gdy byt zniknie, funkcje zwracają dla niego `not_found`. To normalna sytuacja, którą trzeba uwzględnić przy każdym wywołaniu.
+Uchwyt jest ważny, dopóki byt pozostaje w swoim świecie. Po przeniesieniu do innego świata powstaje tam nowy byt z nowym uchwytem, który zwraca `live_entity_level`. Gracze zachowują swoje uchwyty. Gdy byt zniknie, `live_entity` zwraca `not_found`, a `live_entity_get` zwraca `stale_handle`. To normalna sytuacja, którą trzeba uwzględnić przy każdym wywołaniu.
 
 Wywołanie `entity_dismount` pozwala wtyczce wybrać miejsce, w którym znajdzie się zsiadający pasażer. Zwróć `Vec3` lub pozostaw wybór serwerowi, nie zwracając niczego. Wywołanie `entity_seen` dotyczy tylko bytów, dla których w `live_entity_spawn_data` ustawiono opcję `when_seen`. W odpowiedzi zwróć dane przeznaczone dla danego gracza. Serwer wysyła klientom byt typu zdefiniowanego przez wtyczkę dopiero po jego `entity_load`. Dzięki temu klienci otrzymają na czas wszystko, co tam ustawisz, również dla bytu przywołanego poleceniem `/summon`.
+
+### Pociski {#projectiles}
+
+Użyj `calcite.projectiles` w natywnej instancji z uprawnieniem `live`. `ProjectileState.read` zwraca rodzinę, opcjonalny UUID właściciela i flagi lotu. Rodzina dodana przez późniejszy serwer przychodzi jako `Other` ze swoim numerem. UUID właściciela może składać się z samych zer. Pola, które nie dotyczą pocisku, mają wartość `none`. Liczniki ze znakiem zachowują zapisane wartości. Dla strzał i trójzębów `grounded_ticks` zlicza ticki do zniknięcia i może się wyzerować.
+
+Ten przykład wydłuża czas świecenia po trafieniu widmową strzałą do 120 ticków, jeżeli strzała może teraz trafić w cel. Zmiana pozostaje przypisana do strzały, nawet jeśli trafi ona w inny cel.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` sprawdza właściciela, pojazd, drużynę, wcześniejsze kontakty i części smoka. Nie powoduje trafienia, nie wywołuje zdarzenia ani nie nadaje uprawnień. Zasięg, ochrona i obrażenia podlegają osobnej ocenie. `projectile_hit_entity` nadal umieszcza żądanie trafienia w kolejce.
+
+Użyj `ArrowEdit` dla strzał zwykłych i widmowych. Ustaw co najmniej jedno pole. `pickup` przyjmuje 0 (nigdy), 1 (dozwolone) lub 2 (tylko w trybie kreatywnym). `critical` to wartość logiczna, `pierce` mieści się w zakresie od 0 do 127, a `base_damage` musi być liczbą skończoną od 0 do 2147483647 włącznie. Tylko widmowe strzały przyjmują `glow_ticks` o wartości co najmniej 0.
+
+`apply` sprawdza całą zmianę i zachowuje ruch oraz historię kontaktów. Zwraca true po zmianie, a false przy równoważnych wartościach. Późniejszy błąd wtyczki nie cofa zmiany. Nieprawidłowy uchwyt daje `bad_handle`, brak bytu `stale_handle`, a byt zdalny lub w innym świecie `out_of_region`. Zły typ lub nieprawidłowa zmiana daje `bad_argument`, a wstrzymana obsługa kontaktu `conflict`.
 
 ## Gracze {#players}
 
@@ -373,7 +463,9 @@ Wywołanie `entity_dismount` pozwala wtyczce wybrać miejsce, w którym znajdzie
 | `live_player` | Zwraca położenie, zasięg, tryb gry, wybrany slot, poziom głodu, poziomy doświadczenia i flagi w postaci struktury `LivePlayer`. |
 | `live_player_stack`, `live_player_stacks`, `live_player_stack_set`, `live_player_give` | Dostęp do ekwipunku gracza, od slotu 0 do 40. |
 | `live_player_cooldown`, `live_player_using` | Czas do ponownego użycia przedmiotu i stan przytrzymania przycisku użycia. |
+| `live_player_stack_cooldown` | Grupa stosu z `use_cooldown` lub identyfikator przedmiotu, jeśli nie ma grupy. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Zaliczanie kryterium postępu, zwiększanie wartości statystyki i jej odczyt. |
+| `live_player_stat_edit` | Poprawia statystykę bez zmiany punktów. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Sprawdzanie, czy ochrona miejsca odrodzenia, granica świata, zabezpieczenia innych wtyczek i tryb gry pozwalają graczowi zmienić blok. Można też sprawdzić gracza, który jest poza grą. |
 | `live_guarded` | Sprawdza, czy zabezpieczenia innych wtyczek pozwalają samej wtyczce wprowadzać zmiany w danym miejscu. |
 
@@ -381,7 +473,7 @@ Gracz ma dwa uchwyty. Jego własny uchwyt przyjmuje `live_player`, a uchwyt jego
 
 Gdy wtyczka coś przenosi, w jednym wywołaniu zabiera obiekt, a w drugim umieszcza go w nowym miejscu. Może się zdarzyć, że serwer odrzuci tylko pierwsze wywołanie. Maszyna na skraju chronionego obszaru mogłaby wtedy skopiować stojącą tam skrzynię wraz z zawartością albo co tick kopiować leżący tam przedmiot. Zanim więc cokolwiek zabierzesz lub umieścisz, sprawdź każdą pozycję za pomocą `live_guarded`. Traktuj obiekty w chronionych miejscach tak, jakby ich nie było. Wynik 2 oznacza, że wtyczka nie może nic zmienić w danym miejscu, 1 oznacza, że chronione są tylko inne miejsca, a 0 oznacza brak ochrony w całym świecie. W ostatnim przypadku wystarczy jedno sprawdzenie.
 
-Podczas wywołania live inne wtyczki otrzymują tylko zdarzenia `"entity_damage"` i `"entity_heal"`. Ich funkcje obsługi mogą zmienić lub anulować skutki działania wtyczki wobec gracza lub moba. Gdy anulują uderzenie, `live_entity_hurt` zwraca fałsz, nie dochodzi do odrzutu ani wywołania `entity_hit` i nie wypadają żadne przedmioty. Najpierw serwer sprawdza zabezpieczenia. Jeśli blokują uderzenie, nie pyta już żadnej wtyczki. Podczas własnych wywołań live wtyczka nie obsługuje tych dwóch zdarzeń. Serwer pomija również funkcje obsługi należące do wtyczki, której usługa jest właśnie wykonywana w ramach tego wywołania lub która obsługuje wywołane przez nie zdarzenie. Byt typu zdefiniowanego przez wtyczkę nigdy nie wywołuje tych zdarzeń. Jak zwykle otrzymuje wywołanie zwrotne `hurt`. Zmiany wprowadzone przez funkcje obsługi wchodzą w życie po zakończeniu wywołania live, z wyjątkiem tego, co funkcje te przekazują uderzonemu graczowi. W tym czasie nie mogą ładować chunków ani tworzyć światów, a ich czas wykonania wlicza się do czasu wywołania live.
+Podczas wywołania live inne wtyczki otrzymują zdarzenia `"entity_damage"` i `"entity_heal"`. Ich funkcje obsługi mogą zmienić lub anulować skutki działania wtyczki wobec gracza lub moba. Gdy anulują uderzenie, `live_entity_hurt` zwraca fałsz, nie dochodzi do odrzutu ani wywołania `entity_hit` i nie wypadają żadne przedmioty. Najpierw serwer sprawdza zabezpieczenia. Jeśli blokują uderzenie, nie pyta już żadnej wtyczki. Podczas własnych wywołań live wtyczka nie obsługuje tych dwóch zdarzeń. Serwer pomija również funkcje obsługi należące do wtyczki, której usługa jest właśnie wykonywana w ramach tego wywołania lub która obsługuje wywołane przez nie zdarzenie. Byt typu zdefiniowanego przez wtyczkę nigdy nie wywołuje tych zdarzeń. Jak zwykle otrzymuje wywołanie zwrotne `hurt`. Zmiany wprowadzone przez funkcje obsługi wchodzą w życie po zakończeniu wywołania live, z wyjątkiem tego, co funkcje te przekazują uderzonemu graczowi. W tym czasie nie mogą ładować chunków ani tworzyć światów, a ich czas wykonania wlicza się do czasu wywołania live. `live_explode_with_source` i `live_explode_at` wywołują `"explosion"` w trakcie wywołania live. Funkcje obsługi wtyczki wywołującej nie są uruchamiane. Czas pozostałych wlicza się do czasu wywołania live.
 
 Wywołania dotyczące kliknięcia trafiają do wtyczki, zanim serwer podejmie jakąkolwiek akcję. Odpowiedź 1 oznacza, że wtyczka obsłużyła kliknięcie. Serwer nie użyje wtedy bloku, nie umieści przedmiotu ani nie zapyta instancji live innych wtyczek. Odpowiadaj tak tylko wtedy, gdy twoja wtyczka rzeczywiście obsługuje dane kliknięcie.
 
@@ -404,6 +496,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 
 `award` domyślnie dodaje jeden. Zero lub liczba ujemna daje `bad_argument`. Serwer ogranicza wartość licznika do `2147483647` i jak zwykle aktualizuje powiązane cele na tablicy wyników.
 
+`set_count`, `increase` i `decrease` korygują licznik i zwracają nową wartość. Opcjonalna oczekiwana wartość obejmuje przyrosty uzyskane już w tym ticku. Różnica daje `conflict`. Dodawanie i odejmowanie wymagają dodatniej liczby. Wynik spoza zakresu od 0 do 2147483647 daje `bad_argument`. W obu przypadkach błędu licznik pozostaje bez zmian.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` tworzy cel na tablicy wyników dla wbudowanej statystyki. Podaj `none`, aby użyć domyślnego tytułu. Istniejący cel pozostaje bez zmian, a wywołanie zwraca `false`. Przyznawanie i zerowanie wpływają na punkty. Korekty zachowują wynik. Może on śledzić inną statystykę. Nowy cel pozostaje po usunięciu wtyczki, więc umieść w nazwie jej ID.
+
 ## Pojemniki i stosy przedmiotów {#containers-and-stacks}
 
 Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działania serwera, zapisanego jako `u32`, oraz liczby przedmiotów zapisanej jako `i32`. Obie liczby są w porządku little-endian. Dalej następują komponenty przedmiotu w postaci bezimiennego tagu NBT, o ile przedmiot je ma. Pusty ciąg bajtów oznacza pusty stos. Identyfikator przedmiotu to 32 najmniej znaczące bity uchwytu zwracanego przez `id_resolve(REGISTRY_ITEM, ...)`.
@@ -422,29 +528,25 @@ Zapis stosu zaczyna się od identyfikatora przedmiotu nadanego w czasie działan
 
 Aby leje, podajniki i wytwarzacze mogły korzystać z bloku wtyczki, dodaj `container: 1b` do jego definicji i obsłuż w instancji trzy wywołania. W odpowiedzi na `container_read` zwróć bajt o wartości 1 i sloty dostępne z danej strony. W odpowiedzi na `container_may` podaj, czy można włożyć lub wyjąć stos. Wywołanie `container_set` przekazuje nowy stos dla danego slotu. Obsłuż też `container_fits`, zwracając bajt o wartości 1 i wszystkie sloty, do których wolno włożyć dany stos i w których jest na niego miejsce. Jedno takie wywołanie dla wszystkich slotów zastępuje osobne wywołania `container_may` dla każdego z nich. To jedyne wywołanie, jakie wykonuje lej nad pełnym pojemnikiem. Instancja live innej wtyczki też do niego dotrze tylko wtedy, gdy definicja ma również `container_shared: 1b`; bez tego klucza jej wywołania zwracają `not_found`, a instancja nie jest pytana, choć leje nadal działają.
 
-Instancje innych wtyczek też mają dostęp do bloku przez funkcje `live_container`. Ich wywołania wyglądają jak wywołania leja, a gdy nie pytają przez żadną stronę, strona ma wartość 6. Podczas odpowiadania instancja nie może zaglądać do pojemników trzeciej wtyczki: wynikiem jest wtedy `not_found`, tak samo jak przy pojemniku należącym do samej wtyczki. Właściciele powinni najpierw sprawdzić, a na końcu zapisać: wywołujący nie może przyjąć `not_found` ze `live_container_set` za dowód, że stosu nie włożono, bo właściciel może go zapisać i potem zawieść. Dotarcie do pojemników innej wtyczki jest dostępne od API wtyczek 1.64; starszy serwer zwraca tam `not_found`, więc wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, że `ctx.abi_version()` wynosi co najmniej `0x10040` (1.64). `not_found` może też oznaczać, że czas dozwolony w tym ticku na pojemniki innych wtyczek został wyczerpany, więc spróbuj ponownie w późniejszym ticku.
+Instancje innych wtyczek też mają dostęp do bloku przez funkcje `live_container`. Ich wywołania wyglądają jak wywołania leja, a gdy nie pytają przez żadną stronę, strona ma wartość 6. Podczas odpowiadania instancja nie może zaglądać do pojemników trzeciej wtyczki: wynikiem jest wtedy `not_found`, tak samo jak przy pojemniku należącym do samej wtyczki. `budget_exceeded` oznacza, że wyczerpał się czas w ticku na inne wtyczki i właściciel nie został zapytany, więc spróbuj ponownie w późniejszym ticku. `service_failed` oznacza, że został zapytany i zawiódł. Wtyczka z `api_version` poniżej 1.138 w obu przypadkach otrzymuje `not_found`. Właściciele powinni najpierw sprawdzać, a zapisywać na końcu: po `service_failed` z `live_container_set` stos mógł mimo to zostać zapisany. Po wyczerpaniu czasu w ticku można jeszcze coś włożyć tylko do magazynów, a nie do pojemników. Dotarcie do pojemników innej wtyczki jest dostępne od API wtyczek 1.64; starszy serwer zwraca tam `not_found`, więc wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, że `ctx.abi_version()` wynosi co najmniej `0x10040` (1.64).
 
 Aby instancja innej wtyczki miała dostęp do magazynu zasobów tej wtyczki, definicja bloku musi mieć `storage: 1b`, a instancja musi odpowiadać na dwa wywołania, `storage_read` i `storage_move`, tak jak Transfer API Fabrica odczytuje `Storage<T>` oraz wkłada i wyjmuje zasoby. Rodzaj to `StorageKind`: przedmiot, płyn lub energia. Wariant jest pusty, gdy nie ma zasobu, a dla energii zawsze. W pozostałych przypadkach jest to identyfikator zasobu z czasu działania jako `u32`, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. Widok to długość wariantu jako `u32`, wariant oraz ilość i pojemność jako `i64`. Wszystkie liczby są w formacie little-endian. Ilości to liczba przedmiotów, jednostki droplet płynu (81000 na wiadro) lub jednostki energii. `storage_read` nie zwraca niczego, jeśli blok nie ma po tej stronie magazynu tego rodzaju. W przeciwnym razie zwraca bajt 1 i każdy widok dostępny przez tę stronę, poprzedzony jego długością jako `u32`. `storage_move` otrzymuje rodzaj, największą ilość, `take`, `simulate` i wariant, a zwraca ilość, która została przeniesiona lub zostałaby przeniesiona, jako `i64`. Przy `simulate` niczego nie zmienia. Blok bez `storage` daje `not_found` i nie jest pytany. Porównuj komponenty jako NBT, a nie bajt po bajcie, bo ich klucze mogą mieć dowolną kolejność. Bez komponentów nie ma znacznika złożonego, a pusty jest nieprawidłowy.
 
-Instancje innych wtyczek mają dostęp do magazynu przez `live_storage_read` i `live_storage_move`. Gdy nie podają strony, używają wartości 6, a rodzaj określają przez `StorageKind`. Rzeczywiste przeniesienie (`simulate` ma wartość false) w chronionym bloku daje `conflict`, zanim właściciel zostanie zapytany. Odczyt i symulacja nie. Podczas odpowiadania instancja nie może zaglądać do magazynu trzeciej wtyczki: wynikiem jest wtedy `not_found`, tak samo jak przy magazynie należącym do samej wtyczki. `not_found` może też oznaczać, że wyczerpał się czas w ticku na magazyny innych wtyczek, więc spróbuj ponownie w późniejszym ticku. Właściciele powinni najpierw sprawdzać, a zapisywać na końcu: wywołujący nie może uznać `not_found` z `live_storage_move` za dowód, że nic nie zostało przeniesione, bo właściciel może przenieść zasób, a potem zawieść, i żadna transakcja tego nie cofnie. Dostęp do magazynu innej wtyczki jest możliwy od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045` (1.69).
+Instancje innych wtyczek mają dostęp do magazynu przez `live_storage_read` i `live_storage_move`. Gdy nie podają strony, używają wartości 6, a rodzaj określają przez `StorageKind`. Rzeczywiste przeniesienie (`simulate` ma wartość false) w chronionym bloku daje `conflict`, zanim właściciel zostanie zapytany. Odczyt i symulacja nie. Podczas odpowiadania instancja nie może zaglądać do magazynu trzeciej wtyczki: wynikiem jest wtedy `not_found`, tak samo jak przy magazynie należącym do samej wtyczki. `budget_exceeded` oznacza, że wyczerpał się czas w ticku na inne wtyczki i właściciel nie został zapytany, więc spróbuj ponownie w późniejszym ticku. `service_failed` oznacza, że został zapytany i zawiódł. Właściciele powinni najpierw sprawdzać, a zapisywać na końcu: po `service_failed` z rzeczywistego przeniesienia przez `live_storage_move` zasób mógł mimo to zostać przeniesiony i żadna transakcja tego nie cofnie. Dostęp do magazynu innej wtyczki jest możliwy od API wtyczek 1.69. Wywołujący, który obsługuje starsze serwery, powinien najpierw sprawdzić, czy `abi_version()` wynosi co najmniej `0x10045` (1.69).
 
-Wtyczka, która korzysta z magazynu innej wtyczki, może użyć `calcite.transfer` zamiast bajtów. `ItemStorage`, `FluidStorage` i `EnergyStorage` wskazują blok i stronę, a `views`, `insert` i `extract` działają na wartościach z typem. Porównuj warianty przez `same`, bo ich komponenty przychodzą w dowolnej kolejności. Aby przenieść płyn z jednego zbiornika do drugiego, najpierw zasymuluj oba końce:
+Wtyczka, która korzysta z magazynu innej wtyczki, może użyć `calcite.transfer` zamiast bajtów. `ItemStorage`, `FluidStorage` i `EnergyStorage` wskazują blok i stronę, a `views`, `insert` i `extract` działają na wartościach z typem. Porównuj warianty przez `same`, bo ich komponenty przychodzą w dowolnej kolejności. Aby przenieść coś z jednego magazynu do drugiego, `move_to` najpierw próbuje na obu końcach, a to, czego drugi nie przyjmie, oddaje z powrotem:
 
 ```calx
 import calcite.{AbiError, LiveCtx}
 import calcite.transfer.{FluidStorage, FluidVariant}
 
 fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
-    let ready = try tank.extract(ctx, fluid, most, true)
-    let fits = try into.insert(ctx, fluid, ready, true)
-    if fits == 0 { return 0 }
-    if try into.guarded(ctx) { return 0 }
-    let taken = try tank.extract(ctx, fluid, fits, false)
-    return try into.insert(ctx, fluid, taken, false)
+    let moved = try tank.move_to(ctx, into, fluid, most)
+    return moved.amount
 }
 ```
 
-Symulacja nie sprawdza ochrony innych wtyczek, więc zanim coś wyjmiesz, zapytaj o `guarded`. Jeśli ostatnie `insert` przyjmie mniej, niż wyjęto, albo zawiedzie, wtyczka musi zwrócić resztę lub ją zachować. Dla energii robi to `calcite.energy`: `move(ctx, from, to, most)` zwraca `amount`, który dotarł, oraz `unconfirmed`, czyli ilość, której żaden koniec nie potwierdza. Oddaje energię do źródła tylko wtedy, gdy cel na pewno jej nie zapisał.
+`amount` to ilość, która dotarła. `unconfirmed` to ilość, której żaden koniec nie potwierdza: gdy zawiedzie wtyczka celu, mogła już zapisać zasób, więc nie jest on oddawany, bo mógłby się podwoić. Zasób przepada, gdy samo pobranie zużyło prawie cały czas, jaki zostawia watchdog zawieszeń, bo wtedy nie można już zapytać żadnego końca. Najłatwiej o to w `start` albo przy niskim `crash-hang-seconds`. Gdy inna wtyczka chroni któryś z końców, wynikiem jest `conflict`, zanim cokolwiek zostanie przeniesione. Sama symulacja nie sprawdza ochrony, więc zapytaj o `guarded`, jeśli samodzielnie używasz `extract` i `insert`. `calcite.energy` robi to samo dla energii w formie znanej z Team Reborn Energy.
 
 ## Menu {#menus}
 
@@ -483,18 +585,61 @@ Do odbierania i wysyłania danych potrzebujesz uprawnienia `modded_clients`. Ser
 | --- | --- |
 | `live_worlds`, `live_world` | Odczyt listy otwartych światów oraz czasu, pogody, wysokości, poziomu trudności i flag wybranego świata. |
 | `live_light`, `live_biome` | Odczyt poziomu oświetlenia i biomu w danym miejscu. |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. Odczytaj zasady wymiaru same lub z uwzględnieniem biomu bloku. Dla łóżka użyj pozycji wezgłowia. Sen i wybór punktu odrodzenia mogą mieć różne warunki. Odczyt nie losuje wartości ani nie wczytuje chunków. |
 | `live_sound`, `live_particles`, `live_level_event`, `live_destroy_progress` | Wysyłanie pobliskim graczom dźwięków, cząsteczek, zdarzeń świata i pęknięć na blokach. |
 | `live_game_event`, `live_explode` | Powiadamianie czujników sculku i wywoływanie eksplozji. |
 | `live_minecart_explode` | Detonuje wagonik z TNT. Obrażenia przypisuje się `igniter`, a przy `none` temu, kto podpalił lont. `speed` podaje się w blokach na tick, a `-1.0` oznacza własną prędkość poziomą wagonika. Przy wyłączonym `tnt_explodes` wywołanie zwraca false i usuwa tylko wagoniki z zapalonym lontem. Obsługa obrażeń może się wykonać, ale nie wystąpi zagnieżdżone zdarzenie `explosion`. |
+| `live_explode_with_source` | Wymaga podania bytu źródłowego i wczytania chunku ze środkiem eksplozji. Z `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` w `flags` eksplozja może zranić i odrzucić również źródło. W obu przypadkach inne wtyczki mogą w zdarzeniu `explosion` zmienić siłę, oszczędzić bloki lub anulować eksplozję. `entities` w zdarzeniu zawiera źródło, jeśli eksplozja może je trafić, ale nie innych graczy. Wywołanie zwraca false, jeśli nie doszło do eksplozji, zwykle dlatego, że ją anulowano. `live_explode` oszczędza źródło i nie wywołuje `explosion` w trakcie wywołania. |
+| `live_explode_at` | Wywołuje eksplozję bez bytu źródłowego. Chunk ze środkiem eksplozji musi być wczytany. W zdarzeniu `explosion` pole `source` jest pustym ciągiem znaków, a pola `actor` nie ma. Inne wtyczki mogą zmienić siłę wybuchu, oszczędzić bloki lub anulować eksplozję. Zwraca `false` po anulowaniu i `true`, jeśli doszło do eksplozji, nawet gdy wybuch niczego nie dosięgnął. |
 | `live_loot` | Losuje łup z tabeli łupów. |
 | `live_portal_exit` | Wskazuje, dokąd prowadzi portal do Netheru. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Obsługa celów tablicy wyników. |
+| `live_score_triggerable`, `live_score_set_triggerable` | Sprawdź lub zezwól na jednorazowe użycie `/trigger`. Odblokowanie tworzy brakujący wynik o wartości 0. Istniejący wynik zachowuje wartość, wyświetlaną nazwę i format liczby. Po pomyślnym wykonaniu polecenia wynik znów jest zablokowany. |
+| `live_team`, `live_team_of`, `live_team_entry` | Wyszukaj drużynę według nazwy lub wpisu albo pobierz wpis bytu. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | Wyświetl listę członków, zmień ustawienia lub przenieś kilka wpisów naraz. |
+| `live_objective`, `live_objective_edit` | Odczytuje lub zmienia jeden cel na głównej tablicy wyników. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Odczytuje, zmienia lub usuwa wynik jednego wpisu. |
 | `live_text_resolve` | Wstawia do tekstu wyniki, wartości selektorów i dane NBT. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Dostęp do położenia i skali mapy oraz znaczników umieszczonych na niej przez wtyczkę. |
+
+W wywołaniu live funkcja `calcite.explosions.explode(ctx, at, power, blocks)` przyjmuje `Location`, siłę od 0 do 128 jako `f32` i tryb `LIVE_EXPLOSION_*` jako `u32`. Zwraca informację, czy doszło do eksplozji. Pozostałe argumenty mają wartości domyślne `fire = false, source = none, include_source = false, damage = ""`. Podaj `some(entity)` jako `source`, aby użyć `live_explode_with_source`. Jeśli `include_source` ma wartość `true` i pominiesz źródło, otrzymasz `bad_argument`.
+
+W przypadku zapalonego TNT, strzały, pocisku miotanego lub kuli ognia podaj `require_owner: true` jako ostatni argument funkcji `explode`. Bieżący właściciel musi być nadal żywym graczem, mobem lub stojakiem na zbroję wczytanym w tym samym świecie. Obrażenia przypisuje się właścicielowi, a bezpośrednie źródło pozostaje bez zmian. Nieprawidłowy typ bytu lub świat powoduje błąd `bad_argument`, a gdy brakuje właściciela, funkcja zwraca `not_found`. W obu przypadkach eksplozja zostaje odrzucona bez szukania zastępstwa. Opcja `include_source` niezależnie określa, czy eksplozja może trafić źródło.
+
+W regionalnej funkcji obsługi zdarzenia `explosion` przekaż do `calcite.explosions.spare_blocks(ctx, mut event, spared)` listę `List<BlockPos>`. Funkcja usuwa pasujące pozycje z bieżącej listy `blocks` i zwraca ich liczbę jako `usize`. Zmiana `power` powoduje ponowne wyznaczenie bloków w zasięgu wybuchu i odrzucenie zmian na liście. Może to zrobić także inna wtyczka, przed twoją funkcją obsługi lub po niej, więc zwrócona liczba nie gwarantuje, że bloki ocaleją. Jeśli miejsce musi pozostać nienaruszone, użyj [`world_guards_set`](api/world.md#world_guards_set).
 
 Od wersji API 1.97 za pomocą `live_particles` można wysłać wibrację do poruszającej się istoty. W `destination` podaj `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` z jej UUID, a w `arrival_in_ticks` dodatnią liczbę całkowitą. Domyślnie trafia ona do stóp celu. W `destination` można podać `y_offset`, czyli wysokość od stóp, na przykład 1.62 dla oczu stojącego gracza. Cel musi być w tym świecie. Nawet z `far` lub `only` cząstkę widzą tylko gracze śledzący cel oraz sam gracz docelowy.
 
 Funkcja `live_portal_exit` może wymagać załadowania chunków, co jest niemożliwe w trakcie wywołania. Za pierwszym razem zwraca wtedy `conflict`. Od końca tego ticka przez 100 ticków to samo wywołanie zwraca już wynik. Zapamiętaj więc żądanie i ponów je w następnym ticku.
+
+### Drużyny na tablicy wyników {#scoreboard-teams}
+
+Wywołania na żywo dotyczą istniejących drużyn. Zmiany można odczytać od razu. Zwykłe wywołania tworzące, usuwające lub formatujące drużynę albo przypisujące gracza nadal trafiają do kolejki.
+
+`LiveTeam.named` wyszukuje dokładną nazwę. Dla wpisu bez drużyny `LiveTeam.of` zwraca `none`. Bezpośrednie wywołanie `live_team_of` zwraca wtedy zero bajtów. Klucz `key` łączy nazwę z dodatnim numerem seryjnym. Po ponownym uruchomieniu serwera lub odtworzeniu drużyny pobierz nowy klucz.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` odczytuje pełną listę członków. `key.edit` zachowuje pominięte ustawienia i zwraca true tylko w razie zmiany.
+
+`move_members` sprawdza wszystkie wpisy przed przeniesieniem. Podaj od 1 do 256 różnych wpisów. Użyj `none` jako źródła dla wpisów bez drużyny lub jako celu, aby opuścić drużynę. Zmiana przynależności lub numeru seryjnego powoduje błąd `conflict`.
+
+W UTF-8 nazwa drużyny może zajmować do 128 bajtów, a wpis do 1 024. Stan drużyny lub zmiana ustawień może zajmować do 256 KiB. Lista członków może zawierać do 4 096 wpisów. Każda lista może zajmować do 1 MiB. Przekroczenie limitu powoduje błąd `budget_exceeded`. Większą drużynę nadal można zmieniać i dodawać do niej członków, dopóki jej nazwa, ustawienia i członkowie zajmują łącznie do 1 MiB.
 
 ### Efekty bloków {#block-effects}
 
@@ -512,6 +657,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 Cząsteczki niszczonego bloku zobaczą wszyscy gracze w tym samym świecie oddaleni o mniej niż 64 bloki, z wyjątkiem `player`. Pomiń `silent`, aby odtworzyć również dźwięk. Pomiń `some(player)`, aby uwzględnić wszystkich w pobliżu. W ten sam sposób wyślesz `BlockCue.brush_complete(state)` i `BlockCue.bone_meal()`. Oba efekty mają też dźwięk. Cząsteczki mączki kostnej zależą od bloku, który klient ma w `pos`: musi to być woda albo blok, na który działa mączka kostna. Pakiet obsługuje wartości `pos.y` od -2048 do 2047.
+
+### Cele i wyniki {#objectives-and-scores}
+
+We wtyczce natywnej z uprawnieniem `live` użyj `calcite.live_scores` w kontekście `LiveCtx`, aby pracować z główną tablicą wyników zapisywaną na serwerze. `LiveObjective.named` zwraca migawkę, a jej `key` odczytuje i zmienia cel oraz jego wyniki. `score` odczytuje tylko jeden wpis i zwraca `none`, gdy wyniku nie ma. Aby zobaczyć zmiany, odczytaj dane ponownie. Dodatni numer seryjny `serial` obowiązuje tylko podczas bieżącego uruchomienia serwera. Brak celu powoduje błąd `not_found`, a zastąpienie go innym celem o tej samej nazwie powoduje błąd `conflict`.
+
+Ten przykład ukrywa liczbę dla celu `points`, w którym można zapisywać wyniki. `edit_score` najpierw porównuje wartość, a `create_score` wymaga, by wynik jeszcze nie istniał. Jeśli liczba jest już ukryta, przykład zwraca false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` przyjmuje `ObjectiveEdit`, a `edit_score` i `create_score` przyjmują `ScoreEdit`. Wszystkie te metody najpierw sprawdzają całą zmianę i zwracają true tylko wtedy, gdy coś się zmieniło. Zmiany obowiązują od razu i pozostają w mocy po późniejszym błędzie w tym samym wywołaniu zwrotnym. Pominięte pola zachowują swoje wartości. Każda zmiana śledzonego celu lub wyniku wysyła najwyżej jedną aktualizację. `reset` usuwa jeden wynik i zwraca false, gdy go nie ma. Z `expected` porównywana jest tylko wartość. Niezgodność lub próba zapisu wartości tylko do odczytu powoduje błąd `conflict`. Wynik tylko do odczytu można usunąć, tak jak robi to `/scoreboard players reset`. Nowy wynik nie ma etykiety, jeśli jej nie podasz. W celu z `auto_update` etykieta staje się nazwą wyświetlaną, gdy polecenie, wyzwalacz lub kryterium zmieni wynik. Nadal można zmieniać etykietę i format liczby dla istniejącego wyniku. Nowe wyniki są początkowo zablokowane. Zmiany wyglądu zachowują stan blokady `/trigger`.
+
+Bezpośrednie wywołania używają bezimiennych znaczników złożonych NBT. Brak wyniku oznacza zero bajtów. Pola `serial`, `value` i `expected` mają typ `Int`. `criterion` jest napisem. `slots` zawiera nazwy miejsc wyświetlania w kolejności identyfikatorów. `hearts`, `auto_update`, `read_only` i `locked` to flagi typu `Byte` o wartości 0 lub 1. `title` i `label` są komponentami tekstowymi w formacie zapisu. Pole `type` w `format` przyjmuje `minecraft:blank`, `minecraft:fixed` z komponentem w `value` albo `minecraft:styled` z polami stylu. Późniejsze wersje mogą dodać pola, miejsca i formaty. Format, którego SDK nie zna, znajdziesz w `other_format`.
+
+Ustaw `clear_label` lub `clear_format` na 1 typu `Byte` i pomiń odpowiadające mu pole. Puste zmiany, nieznane lub powtórzone klucze, sprzeczne pola i błędne typy powodują błąd `bad_argument`. Nazwy celu i wpisu muszą być niepuste. Każda może zajmować najwyżej 32 767 jednostek kodowych UTF-16 i 65 535 bajtów w zmodyfikowanym UTF-8. Odpowiedź lub zmiana NBT większa niż 256 KiB albo zagnieżdżona głębiej niż na 64 poziomy powoduje błąd `budget_exceeded`.
 
 ### Znaczniki na mapach {#marks-on-maps}
 
@@ -577,11 +749,12 @@ Aby określić naturalne pojawianie się zwierząt, dodaj wpisy `SpawnRule` do `
 
 Podczas wywołania live działają też funkcje zakresu regionalnego i globalnego, które nie zależą od konkretnego regionu. Są to między innymi `log`, `id_resolve`, `player_send`, `data_read` i `data_write`, `task_schedule`, `message_send`, `async_file` oraz `custom_payload_send`. Można ich użyć dla dowolnego gracza niezależnie od jego położenia. Wymagają tych samych uprawnień co w innych zakresach. Zmiany wchodzą w życie dopiero po pomyślnym zakończeniu wywołania. W razie błędu serwer je odrzuca.
 
-Poniższe funkcje nie działają w tym zakresie. Skorzystaj z ich odpowiedników w trybie live.
+Te zwykłe funkcje są niedostępne w wywołaniu live.
 
-| Niedostępne funkcje | Zwracany błąd | Odpowiedniki w trybie live |
+| Niedostępne funkcje | Zwracany błąd | Co zrobić |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Wywołaj ją w zakresie regionu lub serwera. |
 | `entity_spawn` i inne operacje na bytach w regionie | `wrong_phase` lub `unsupported` | `live_entity_spawn` i pozostałe funkcje tego rodzaju |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -627,7 +800,7 @@ Aby ten przykład działał, metoda `part_call` musi przekazywać wywołania `CA
 | Pamięć | Obowiązuje wartość `plugin-heap-mb` (domyślnie 256 MiB) lub ustawienie `heap-mb` danej wtyczki w pliku `plugins/capabilities.toml`, maksymalnie 1024 MiB. Limit obejmuje wszystkie dane, które instancja przechowuje w pamięci przez cały czas działania. |
 | Dziennik | 128 wierszy lub 64 KiB na wywołanie. |
 | `live_blocks_read` | 4096 bloków. |
-| `live_clip` | 4096 bloków wzdłuż każdej osi. |
+| `live_clip`, `live_clip_hits` | 4096 bloków wzdłuż każdej osi. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33 554 432 bloki w obszarze zajmowanym przez bryłę na całej trasie ruchu oraz przesunięcie do 1000 bloków wzdłuż każdej osi. |
 | `live_tick_schedule` | 72 000 ticków. |
 | Współrzędne | Od środka świata do 30 000 000 bloków wzdłuż osi x i z oraz do 20 000 000 wzdłuż osi y. |
