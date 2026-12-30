@@ -108,7 +108,7 @@ pub fn new_item_in(vm: mut Vm, stack: own Stack, inventory: Ref, slot: i32) -> R
     let o = vm.new_with(CRAFT_ITEM_STACK, Data.Item(Shared(stack)))
     vm.put_r(o, IN, inventory)
     vm.put_i(o, SLOT, slot)
-    if vm.peek_i(inventory, KIND) != CUSTOM { note_same(mut vm, o, inventory, slot) }
+    if not has_its_own(vm, inventory) { note_same(mut vm, o, inventory, slot) }
     return o
 }
 
@@ -119,7 +119,7 @@ pub fn catch_up(vm: mut Vm, o: Ref) {
     let turn = vm.host.bags.turn
     if o == NULL or vm.class_at(o) != CRAFT_ITEM_STACK or vm.peek_l(o, SAME) == 0 or vm.peek_l(o, LOOKED) == turn { return }
     let inventory = vm.peek_r(o, IN)
-    if inventory == NULL or vm.peek_i(inventory, KIND) == CUSTOM or not is_open(vm, inventory) { return }
+    if inventory == NULL or has_its_own(vm, inventory) or not is_open(vm, inventory) { return }
     vm.put_l(o, LOOKED, turn)
     let slot = vm.peek_i(o, SLOT)
     let there = outside_in(mut vm, inventory, slot) ?? Stack()
@@ -248,7 +248,7 @@ fn let_go_of(vm: mut Vm, from: Ref) {
 /// Changes the item in a slot where it lies, `was` as it is there: whoever has it from there sees that.
 pub fn change_in(vm: mut Vm, inventory: Ref, slot: i32, was: Stack, to: own Stack) {
     let now = Shared(to)
-    if vm.peek_i(inventory, KIND) == CUSTOM {
+    if has_its_own(vm, inventory) {
         refresh(mut vm, inventory)
         let there = held(vm, inventory, slot)
         if there != NULL { vm.set_data(there, Data.Item(now.copy())) }
@@ -267,7 +267,7 @@ pub fn change_in(vm: mut Vm, inventory: Ref, slot: i32, was: Stack, to: own Stac
 /// Has an item be out of the slot it's from, which keeps what it has, and be no other's any more.
 pub fn step_out(vm: mut Vm, o: Ref) {
     let inventory = vm.peek_r(o, IN)
-    if inventory != NULL and vm.peek_i(inventory, KIND) == CUSTOM {
+    if inventory != NULL and has_its_own(vm, inventory) {
         let slot = vm.peek_i(o, SLOT)
         refresh(mut vm, inventory)
         if held(vm, inventory, slot) == o {
@@ -310,7 +310,7 @@ pub fn set_stack(vm: mut Vm, o: Ref, to: own Stack) ! Thrown {
 
 // Whether the slot still has the item `o`. With much on it that's looked at where it lies: a copy costs a lot.
 fn still_has(vm: mut Vm, inventory: Ref, slot: i32, o: Ref) -> bool {
-    if vm.peek_i(inventory, KIND) == CUSTOM {
+    if has_its_own(vm, inventory) {
         refresh(mut vm, inventory)
         return held(vm, inventory, slot) == o
     }
@@ -354,8 +354,45 @@ fn uuid_in(vm: Vm, o: Ref) -> Uuid {
     return Uuid { most: vm.peek_l(o, 0), least: vm.peek_l(o, 1) }
 }
 
+// The inventory and the ender chest of a player who has left have their items themselves from then on. Their `NUMBER` is below 0, the slot
+// they had in hand less than -1.
+/// Whether an inventory has its items itself: a plugin's own, or that of a player who has left (CAL-2835).
+pub fn has_its_own(vm: Vm, inventory: Ref) -> bool {
+    let kind = vm.peek_i(inventory, KIND)
+    return kind == CUSTOM or ((kind == PLAYER or kind == ENDER) and vm.peek_l(inventory, NUMBER) < 0)
+}
+
+/// The slot in hand of a player who has left, by their inventory.
+pub fn left_hand(vm: Vm, inventory: Ref) -> i32 {
+    return i32.wrap(-1 - vm.peek_l(inventory, NUMBER))
+}
+
+pub fn put_left_hand(vm: mut Vm, inventory: Ref, slot: i32) {
+    vm.put_l(inventory, NUMBER, -1 - i64(slot))
+}
+
+/// Gives the inventory or the ender chest of a player who has left these items, and none where there's none for a slot.
+pub fn fill_left(vm: mut Vm, inventory: Ref, now: List<Stack?>) {
+    var slots: List<Ref> = []
+    for i in 0..usize.wrap(vm.peek_i(inventory, SIZE)) {
+        let there: Stack? = if i < now.len() { now[i].copy() } else { none }
+        slots.push(if let s = there { new_item_in(mut vm, s.copy(), inventory, i32.wrap(i)) } else { NULL })
+    }
+    vm.set_data(inventory, Data.Refs(slots))
+}
+
+/// Has the inventory or the ender chest of a player who leaves keep what's in it. On Paper the old object goes on having that, and
+/// what's put in it then, whether they're back or not.
+pub fn keep_as_left(vm: mut Vm, inventory: Ref, hand: i32 = 0) {
+    if has_its_own(vm, inventory) { return }
+    let now = stacks_in(mut vm, inventory)
+    put_left_hand(mut vm, inventory, hand)
+    fill_left(mut vm, inventory, now)
+}
+
 /// Where an inventory's slots are outside, or `none` for a plugin's own that nobody has open.
 pub fn bag_of(vm: Vm, inventory: Ref) -> Bag? {
+    if has_its_own(vm, inventory) and vm.peek_i(inventory, KIND) != CUSTOM { return none }
     let owner = vm.peek_r(inventory, OWNER)
     return match vm.peek_i(inventory, KIND) {
         CUSTOM => if vm.peek_l(inventory, NUMBER) == 0 { none } else { some(Bag.Container(vm.peek_l(inventory, NUMBER))) },
@@ -521,7 +558,7 @@ pub fn put_at(vm: mut Vm, bag: Bag, place: i32, stack: Stack?) {
 
 /// The item in a slot, or null for none. `slot` is one the inventory has.
 pub fn item_in(vm: mut Vm, inventory: Ref, slot: i32) -> Ref {
-    if vm.peek_i(inventory, KIND) == CUSTOM {
+    if has_its_own(vm, inventory) {
         refresh(mut vm, inventory)
         let number = vm.peek_l(inventory, NUMBER)
         if shows_other(vm, number, slot) {
@@ -558,7 +595,7 @@ pub fn items_in(vm: mut Vm, inventory: Ref) -> List<Ref> {
     let size = vm.peek_i(inventory, SIZE)
     var out: List<Ref> = []
     let bag = bag_of(vm, inventory)
-    if vm.peek_i(inventory, KIND) == CUSTOM or bag == none {
+    if has_its_own(vm, inventory) or bag == none {
         for slot in 0..size {
             out.push(item_in(mut vm, inventory, slot))
         }
@@ -578,7 +615,7 @@ pub fn items_in(vm: mut Vm, inventory: Ref) -> List<Ref> {
 pub fn stacks_in(vm: mut Vm, inventory: Ref) -> List<Stack?> {
     var out: List<Stack?> = []
     let size = usize.wrap(vm.peek_i(inventory, SIZE))
-    if vm.peek_i(inventory, KIND) == CUSTOM {
+    if has_its_own(vm, inventory) {
         refresh(mut vm, inventory)
         for i in 0..size {
             let o = held(vm, inventory, i32.wrap(i))
@@ -608,7 +645,7 @@ pub fn stacks_in(vm: mut Vm, inventory: Ref) -> List<Stack?> {
 /// Puts a copy of an item in a slot the inventory has, or empties it.
 pub fn put_in(vm: mut Vm, inventory: Ref, slot: i32, stack: Stack?) {
     let there = stack.copy() ?? Stack()
-    if vm.peek_i(inventory, KIND) == CUSTOM {
+    if has_its_own(vm, inventory) {
         refresh(mut vm, inventory)
         put_inside(mut vm, inventory, slot, there.copy())
     } else {

@@ -1,0 +1,86 @@
+module jrt.leavers
+
+import jrt.base.{Ref, Thrown}
+import jrt.bodies.{Unborn, merged, tag_of}
+import jrt.classes.{CRAFT_PLAYER}
+import jrt.entities.{known_as}
+import jrt.entity_host.{body, saved, saved_player}
+import jrt.inventories.{ender_inventory, player_inventory}
+import jrt.lost_entities.{keep_player}
+import jrt.not_built.{not_yet}
+import jrt.outside.{Uuid}
+import jrt.persistence.{keep_values}
+import jrt.players.{has_left, is_here, uuid_of}
+import jrt.slots.{fill_left, keep_as_left, put_left_hand}
+import jrt.stack.{Stack}
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+// Players who have left and whom a plugin holds still. On Paper the old object goes on answering with what they had as their quit event
+// ended, and has what's set on it later, for as long as anybody has it: also once they're back, which is another object then. Recorded on
+// Paper 26.4.1 (round 150). What's kept is beside the object, as `jrt.lost_entities` has it for any entity, and goes with it.
+
+/// Keeps what the server has of a player for their object, at the end of their quit event: a tick later it has nothing any more.
+pub fn keep_state(vm: mut Vm, player: Ref, who: Uuid) {
+    let at = vm.host.place_of(who) else return
+    var data = saved(vm.host, who, "") else return
+    // What a plugin set in the event is still on its way to the server here, which says so only where it's asked for that.
+    let (food, saturation) = vm.host.food(who)
+    let far = vm.host.experience(who)
+    let now: List<(str, Tag)> = [
+        ("foodLevel", Tag.Int(food)), ("foodSaturationLevel", Tag.Float(saturation)), ("playerGameType", Tag.Int(vm.host.game_mode(who))),
+        ("XpLevel", Tag.Int(far.level)), ("XpP", Tag.Float(far.progress)), ("XpTotal", Tag.Int(far.total)),
+    ]
+    for (key, value) in now { data = merged(data, tag_of(key, value.copy())) }
+    let b = body(vm.host, who) else return
+    keep_player(mut vm, player, who, Unborn { id: who, kind: "minecraft:player", world: at.world.copy(), tag: data, number: b.number, is_leaving: true, is_out: true, is_lost: true, box: some(b.box), eyes: b.eye_height, ticks: b.ticks_lived, words: b.words() })
+    keep_values(mut vm, player, who)
+    let carried = player_inventory(mut vm, player)
+    let hand = vm.host.bags.hand(who)
+    keep_as_left(mut vm, carried, hand)
+    let chest = ender_inventory(mut vm, player)
+    keep_as_left(mut vm, chest)
+}
+
+/// What `equipment` in a player's saved data calls the slots of their inventory from 36 on.
+const WORN: [str; 7] = ["feet", "legs", "chest", "head", "offhand", "body", "saddle"]
+const FIRST_WORN: usize = 36
+
+// The items under `key`, a list of them each with its `Slot`, in as many slots.
+fn items_in(data: Tag, key: str, slots: usize) -> List<Stack?> {
+    var out: List<Stack?> = []
+    for _ in 0..slots { out.push(none) }
+    if let List(all) = data.get(key) ?? Tag.End {
+        for one in all {
+            let at = usize.wrap((one.get("Slot") ?? Tag.End).as_int() ?? -1)
+            if at < slots { out[at] = some(Stack.from_nbt(one)) }
+        }
+    }
+    return out
+}
+
+/// Has the old object take what's saved of them, as recorded on Paper 26.4.1 (round 153): it's as offline and as dead as before, and neither
+/// the file nor whoever plays by now changes. The persistent data stays the object's, as that isn't in the file here. While they play the
+/// server has nothing older of them than what they are, so it stays as it is.
+//@ org/bukkit/entity/Player.loadData()V
+pub fn load_data(vm: mut Vm, this: Ref) ! Thrown {
+    try vm.not_null(this)
+    if not vm.is_a(this, CRAFT_PLAYER) or not has_left(vm, this) or (try is_here(vm, this)) { fail not_yet(mut vm, "read a player's file while they're playing") }
+    let who = try uuid_of(vm, this)
+    if vm.host.is_online(who) { return }
+    let id = (try known_as(mut vm, this)) else return
+    let data = saved_player(vm.host, who) else return
+    let at = vm.host.unborn.position(|u| u.id == id) else return
+    vm.host.unborn[at].tag = data.copy()
+    var carried = items_in(data, "Inventory", FIRST_WORN)
+    for name in WORN {
+        let worn = (data.get("equipment") ?? Tag.End).get(name)
+        carried.push(if let one = worn { some(Stack.from_nbt(one)) } else { none })
+    }
+    let pockets = player_inventory(mut vm, this)
+    fill_left(mut vm, pockets, carried)
+    put_left_hand(mut vm, pockets, i32.wrap((data.get("SelectedItemSlot") ?? Tag.End).as_int() ?? 0))
+    let chest = ender_inventory(mut vm, this)
+    let stored = items_in(data, "EnderItems", 27)
+    fill_left(mut vm, chest, stored)
+}

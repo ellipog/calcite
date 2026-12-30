@@ -1,0 +1,227 @@
+/// A player's object that a converted plugin holds after they've left: it goes on answering with what they had and keeps what's set on
+/// it, also once they're back as another object, as recorded on Paper 26.4.1 (round 150, CAL-2835).
+module test.plugin_java_left
+
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import test.support.java_lines.{plugin_jar}
+import test.support.java_server.{Server, convert}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx}
+
+const PLUGIN: str = #"
+field Player old
+field String mode
+command keep
+  mode = String.join(" ", Arrays.asList(args))
+  old = Bukkit.getPlayer("Ann")
+  old.getInventory().clear()
+  old.getEnderChest().clear()
+  old.removeScoreboardTag("late")
+  old.removePotionEffect(PotionEffectType.NIGHT_VISION)
+  old.getInventory().setItem(0, new ItemStack(Material.STONE, 3))
+  old.getEnderChest().setItem(0, new ItemStack(Material.DIAMOND_SWORD))
+  old.setHealth(14.0)
+  old.setFoodLevel(15)
+  old.setLevel(3)
+  old.addPotionEffect(new PotionEffect(PotionEffectType.NIGHT_VISION, 100000, 0))
+  old.addScoreboardTag("kept")
+  PersistentDataContainer box = old.getPersistentDataContainer() as PersistentDataContainer
+  box.set(new NamespacedKey("ask", "value"), PersistentDataType.STRING, "kept")
+  old.setHealthScale(30.0)
+  PlayerInventory pockets = old.getInventory() as PlayerInventory
+  pockets.setHeldItemSlot(4)
+  old.discoverRecipe(NamespacedKey.minecraft("stick"))
+command shown
+  PlayerInventory pockets = old.getInventory() as PlayerInventory
+  log "shown", old.getHealthScale(), old.isHealthScaled(), pockets.getHeldItemSlot(), old.hasDiscoveredRecipe(NamespacedKey.minecraft("stick"))
+command load
+  old.loadData()
+command change
+  old.getInventory().setItem(1, new ItemStack(Material.DIAMOND))
+  old.setHealth(9.0)
+  old.setLevel(7)
+  log "adds", old.addScoreboardTag("late")
+  PersistentDataContainer box = old.getPersistentDataContainer() as PersistentDataContainer
+  box.set(new NamespacedKey("ask", "value"), PersistentDataType.STRING, "late")
+command look
+  Player p = old
+  if Arrays.asList(args).contains("new")
+    p = Bukkit.getPlayer("Ann")
+  end
+  log "is", p.isOnline(), p.isConnected(), p.isValid(), p.isDead()
+  log "has", p.getHealth(), p.getMaxHealth(), p.getFoodLevel(), p.getLevel(), p.getGameMode()
+  log "at", p.getWorld().getName(), p.getLocation().getX(), p.getLocation().getZ()
+  log "carries", p.getInventory().getItem(0), p.getInventory().getItem(1), p.getInventory().getSize()
+  log "chest", p.getEnderChest().getItem(0), p.getEnderChest().getItem(1)
+  log "marks", p.getScoreboardTags().contains("kept"), p.getScoreboardTags().contains("late"), p.getPersistentDataContainer().get(new NamespacedKey("ask", "value"), PersistentDataType.STRING)
+  log "effects", p.getActivePotionEffects().size(), p.hasPotionEffect(PotionEffectType.NIGHT_VISION)
+  log "view", p.getOpenInventory().getType()
+command time
+  log "left", old.getPotionEffect(PotionEffectType.NIGHT_VISION).getDuration()
+command compare
+  Player p = Bukkit.getPlayer("Ann")
+  log "equal", p.equals(old), old.equals(p), Integer.valueOf(p.hashCode()).equals(Integer.valueOf(old.hashCode())), Integer.valueOf(p.getEntityId()).equals(Integer.valueOf(old.getEntityId())), Integer.valueOf(old.getPlayer().getEntityId()).equals(Integer.valueOf(old.getEntityId()))
+on PlayerQuitEvent
+  log "quits", e.getReason(), Integer.valueOf(e.getPlayer().getEntityId()).equals(Integer.valueOf(old.getEntityId()))
+  Bukkit.getScheduler().runTaskAsynchronously(this, () -> this.getLogger().info(String.join(" ", "async", String.valueOf(old.getHealth()), String.valueOf(old.getInventory().getItem(0)))))
+  log "asks", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "look old")
+  if mode.equals("event")
+    log "asks", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "change")
+    log "asks", Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "look old")
+  end
+"#
+
+const HAS: str = "has 14.0 20.0 15 3 SURVIVAL"
+const AT: str = "at world 5.5 5.5"
+const CARRIES: str = "carries ItemStack\{STONE x 3\} null 43"
+const CHEST: str = "chest ItemStack\{DIAMOND_SWORD x 1\} null"
+const MARKS: str = "marks true false kept"
+
+/// What `look` says while she's as `is`, with `has`, `carries` and `marks` as they are then.
+fn looks(is: str, has: str = HAS, carries: str = CARRIES, marks: str = MARKS) -> List<String> {
+    return ["is {is}", String(has), String(AT), String(carries), String(CHEST), String(marks), String("effects 1 true"), String("view CRAFTING")]
+}
+
+const CHANGED: [str; 3] = ["has 9.0 20.0 15 7 SURVIVAL", "carries ItemStack\{STONE x 3\} ItemStack\{DIAMOND x 1\} 43", "marks true true late"]
+
+/// What the plugin logged as the console ran `line`, or in a tick, without its name. What its thread says is asked for by itself.
+fn says(s: mut Server, line: String) -> List<String> {
+    s.log.clear()
+    if not line.is_empty() { s.rig.console(line) } else { s.rig.tick() }
+    s.listen()
+    return s.log.map(|l| l.trim_prefix("[left] ").copy()).filter(|l| not l.starts_with("async"))
+}
+
+fn wants(s: mut Server, line: str, wanted: List<String>, what: String) {
+    let got = says(mut s, String(line))
+    s.want(got == wanted, "{what}:\n  {got.join("\n  ")}\nand not\n  {wanted.join("\n  ")}")
+}
+
+// Ann joins and the plugin keeps her as `mode` says, with all she's to have.
+fn arrives(s: mut Server, mode: str) -> usize {
+    let ann = s.join("Ann")
+    for line in ["gamemode survival Ann", "tp Ann 5.5 -60 5.5"] { s.rig.console(line) }
+    s.rig.tick_n(2)
+    s.rig.accept_pending(ann)
+    s.rig.console("keep {mode}")
+    s.rig.tick_n(2)
+    wants(mut s, "look old", looks("true true true false"), "{mode}: while she's there")
+    return ann
+}
+
+// Her client closes the connection. What the plugin says in the quit event.
+fn leaves(s: mut Server, ann: usize) -> List<String> {
+    s.rig.net.close(s.rig.clients[ann].conn)
+    s.rig.clients[ann].closed = true
+    s.rig.settle()
+    return says(mut s, "")
+}
+
+fn joined(parts: List<List<String>>) -> List<String> {
+    var out = List<String>()
+    for p in parts { out.extend(p) }
+    return out
+}
+
+// Whoever only looks finds her as she was, in the event, after it and once she's back.
+fn only_looks(s: mut Server) {
+    let ann = arrives(mut s, "read")
+    let shown: List<String> = ["shown 30.0 true 4 true"]
+    wants(mut s, "shown", shown, "what her client is shown while she's there")
+    let event = leaves(mut s, ann)
+    let wanted = joined([["quits DISCONNECTED true"], looks("true false true false"), ["asks true"]])
+    s.want(event == wanted, "in the quit event: {event}")
+    let gone = looks("false false false true")
+    s.rig.tick()
+    s.listen()
+    let thread = s.whole.filter(|l| l.contains("async"))
+    s.want(thread == ["[left] async 14.0 ItemStack\{STONE x 3\}"], "a thread started in the event: {thread}")
+    wants(mut s, "look old", gone, "right after")
+    wants(mut s, "shown", shown, "what it was shown")
+    let time = says(mut s, "time")
+    s.rig.tick_n(20)
+    wants(mut s, "look old", gone, "20 ticks after")
+    let later = says(mut s, "time")
+    s.want(time.len() == 1 and time[0].starts_with("left 99") and later == time, "her effect's time stands still: {time}, {later}")
+    let back = s.join("Ann")
+    s.rig.tick_n(2)
+    wants(mut s, "look old", looks("true false false true"), "back, the old object")
+    wants(mut s, "look new", looks("true true true false"), "back, the new object")
+    wants(mut s, "compare", ["equal true true true false true"], "the old and the new object")
+    _ = leaves(mut s, back)
+}
+
+// What's changed in the event is hers once she's back, and what's changed later only the old object's.
+fn changes(s: mut Server, ann: usize, mode: str) {
+    let event = leaves(mut s, ann)
+    let is_later = mode == "later"
+    let asked = joined([["quits DISCONNECTED true"], looks("true false true false"), ["asks true"], if is_later { List<String>() } else { joined([["adds true", "asks true"], looks("true false true false", CHANGED[0], CHANGED[1], CHANGED[2]), ["asks true"]]) }])
+    s.want(event == asked, "{mode}, in the quit event: {event}")
+    if is_later { wants(mut s, "change", ["adds true"], "changes after the event") }
+    let old = looks("false false false true", CHANGED[0], CHANGED[1], CHANGED[2])
+    wants(mut s, "look old", old, "{mode}, the old object")
+    s.rig.tick_n(20)
+    wants(mut s, "look old", old, "{mode}, the old object 20 ticks after")
+    if is_later {
+        // Round 153: it takes what's saved, and is as gone as before. The persistent data is elsewhere here, and stays.
+        wants(mut s, "load", [], "loadData()")
+        wants(mut s, "look old", looks("false false false true", marks: "marks true false late"), "what's saved, in the old object")
+        wants(mut s, "change", ["adds true"], "the changes again")
+    }
+    let back = s.join("Ann")
+    s.rig.tick_n(2)
+    wants(mut s, "look old", looks("true false false true", CHANGED[0], CHANGED[1], CHANGED[2]), "{mode}, back, the old object")
+    wants(mut s, "look new", if is_later { looks("true true true false") } else { looks("true true true false", CHANGED[0], CHANGED[1], CHANGED[2]) }, "{mode}, back, the new object")
+    _ = leaves(mut s, back)
+}
+
+// Kicked, she leaves as anybody does, with another reason.
+fn is_kicked(s: mut Server) {
+    _ = arrives(mut s, "kicked")
+    let event = says(mut s, "kick Ann")
+    let more = says(mut s, "")
+    let wanted = joined([["quits KICKED true"], looks("true false true false"), ["asks true"]])
+    s.want(joined([event.copy(), more.copy()]) == wanted, "kicked, in the quit event: {event}, {more}")
+    wants(mut s, "look old", looks("false false false true"), "kicked, after it")
+}
+
+// On the death screen she has no health and no items any more, and the rest stays. She comes back dead.
+fn is_dead(s: mut Server) {
+    let ann = arrives(mut s, "dead")
+    s.rig.console("damage Ann 1000 minecraft:out_of_world")
+    s.rig.tick_n(3)
+    let (has, carries) = ("has 0.0 20.0 15 3 SURVIVAL", "carries null null 43")
+    let event = leaves(mut s, ann)
+    let wanted = joined([["quits DISCONNECTED true"], looks("true false false true", has, carries), ["asks true"]])
+    s.want(event == wanted, "dead, in the quit event: {event}")
+    wants(mut s, "look old", looks("false false false true", has, carries), "dead, after it")
+}
+
+pub fn main() {
+    let calx = test_calx() ?? String()
+    if calx.is_empty() or not has_wasm_ld() {
+        println("ok")
+        return
+    }
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins)!
+    let jar = join(dir.copy(), "Left.jar")
+    write(jar, plugin_jar("Left", PLUGIN))!
+    let told = convert(calx, [jar], join(plugins, "left.calcite"))
+    assert(not told.contains("aren't there") and not told.contains("never tells it"), told)
+    var s = Server.start(dir.copy())
+    s.keep_players(dir.copy())
+    s.rig.console("gamerule minecraft:natural_health_regeneration false")
+    only_looks(mut s)
+    for mode in ["event", "later"] {
+        let ann = arrives(mut s, mode)
+        changes(mut s, ann, mode)
+    }
+    is_kicked(mut s)
+    is_dead(mut s)
+    s.stop()
+    s.all_well()
+    remove_dir_all(dir)!
+    println("ok")
+}

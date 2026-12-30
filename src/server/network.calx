@@ -53091,7 +53091,7 @@ impl Network {
                 self.put_conn(slot, con)
                 continue
             }
-            let eligible = if let view = queued_open.tracked { not queued_open.failed and self.menu_owner_live(view) and player_id(con) == view.uuid } else { true }
+            let eligible = not con.gone and if let view = queued_open.tracked { not queued_open.failed and self.menu_owner_live(view) and player_id(con) == view.uuid } else { true }
             if eligible and player_alive(con) {
                 let kind = match queued_open.menu {
                     "minecraft:anvil" => ANVIL_MENU,
@@ -62400,7 +62400,7 @@ impl Network {
     fn try_trip(mut self, req: Trip) -> TripLanding? {
         let to = req.to
         let dim = self.plugin_world_slot(to.world) else return some(TripLanding.Unavailable)
-        let slot = self.plugin_teleport_slot(req.player) else return some(TripLanding.Unavailable)
+        let slot = self.plugin_later_slot(req.player) else return some(TripLanding.Unavailable)
         let bounds = {
             let c = self.connections[slot]!.value else return some(TripLanding.Unavailable)
             if c.player.waiting_for_respawn or not player_alive(c) { return some(TripLanding.Unavailable) }
@@ -62502,7 +62502,7 @@ impl Network {
         }
         for (owner, raw, to, epoch, fare, by) in pending {
             if not self.plugin_enabled(owner) { continue }
-            if fare != none and not self.travel_authorized(owner, epoch) { continue }
+            if fare != none and (self.plugin_later_slot(raw) == none or not self.travel_authorized(owner, epoch)) { continue }
             let name = self.plugin_named(owner)
             let there = self.moved_by(raw, to, by) else continue
             self.plugin_handoff(raw, there, if let f = fare { some((owner, epoch, f)) } else { none }, name, by)
@@ -62592,9 +62592,10 @@ impl Network {
         return some(slot)
     }
 
-    // Whom a plugin's request mines for. It was made in an earlier tick, so whoever has closed the connection since is offline
-    // to it, though they're there for plugins until they're told to have left.
-    fn plugin_mining_slot(self, raw: u64) -> usize? {
+    // Whom a plugin's request is about that waits for a later tick or costs something, such as mining, a teleport that waits for
+    // its chunks and one with a fare. Whoever has closed the connection since is offline to it, though they're there for plugins
+    // until they're told to have left (CAL-2835).
+    fn plugin_later_slot(self, raw: u64) -> usize? {
         let slot = self.plugin_teleport_slot(raw) else return none
         return if self.connections[slot]!.value!.gone { none } else { some(slot) }
     }
@@ -140837,7 +140838,7 @@ impl Network {
     }
 
     fn stale_batch_reason(self, req: MineRequest, paused: mut bool) -> (String, bool)? {
-        let slot = self.plugin_mining_slot(req.player) else return some((String("offline"), true))
+        let slot = self.plugin_later_slot(req.player) else return some((String("offline"), true))
         let d = self.plugin_world_slot(req.world) else return some((String("wrong_world"), false))
         let cell = self.connections[slot] else return some((String("offline"), true))
         let con = cell.value else return some((String("offline"), true))
@@ -141945,7 +141946,7 @@ impl Network {
     }
 
     fn requested_break(mut self, req: MineRequest, attempt: mut MiningAttempt) -> String {
-        let slot = self.plugin_mining_slot(req.player) else return String("offline")
+        let slot = self.plugin_later_slot(req.player) else return String("offline")
         let d = self.plugin_world_slot(req.world) else return String("wrong_world")
         if self.connections[slot]!.value!.player.dim != d { return String("wrong_world") }
         let (x, y, z) = (req.pos.x, req.pos.y, req.pos.z)
@@ -212360,6 +212361,28 @@ fn pickup_requires_a_deliverable_event() {
     assert(server.client_player_event(mut c, EVENT_ITEM_DROP, JavaHashMap<String, Tag>()).cancelled)
     assert(server.client_player_event(mut c, EVENT_CRAFT_ITEM, JavaHashMap<String, Tag>()).cancelled)
     assert(not server.client_player_event(mut c, EVENT_ITEM_CONSUMED, JavaHashMap<String, Tag>()).cancelled)
+}
+
+// A plugin's teleport that waited for its chunks doesn't move who has closed the connection meanwhile, though they're there for
+// plugins until they're told to have left (CAL-2835).
+@test
+fn a_trip_ends_with_the_connection() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: Uuid.new(1, 2), name: "Steve", properties: [] })
+    let raw = plugin_player(c)
+    server.put_conn(slot, c)
+    assert(server.plugin_slot(raw) == some(slot) and server.plugin_later_slot(raw) == some(slot), "they're there")
+    var gone = server.take_conn(slot)!
+    gone.gone = true
+    server.put_conn(slot, gone)
+    assert(server.plugin_slot(raw) == some(slot), "a plugin still finds them")
+    let to = PluginLocation { world: server.plugin_world_handle(0), x: 0.5, y: 64.0, z: 0.5, yaw: 0.0f32, pitch: 0.0f32 }
+    let landed = server.try_trip(Trip { owner: 0, epoch: 0, player: raw, to: to, request: 1 })
+    let is_refused = if let TripLanding.Unavailable = landed { true } else { false }
+    assert(is_refused and server.plugin_later_slot(raw) == none, "and nothing moves them any more")
 }
 
 @test
