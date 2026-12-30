@@ -144,11 +144,11 @@ jobs:
           calx functions.calx --accept-eula --limit 240
           calx failures.calx --accept-eula
 
-  # Temporary: 4 of 13 macOS machines stopped answering in the first test, and none of 16 that installed no
-  # lld and did a first run's work in steps. These do it at once, half of them with lld. What they see goes
-  # into a check of their own as they run, as a machine that stops takes its log with it.
+  # Temporary: 6 of 30 macOS machines stopped answering in the first test, as the plugin's build ended or
+  # just after. The watch runs as root, so it lives on if something ends all of the user's processes, and
+  # if the machine starts again it says why. What it sees goes into a check of its own.
   probe:
-    name: First run (macOS ${{ matrix.n }}, ${{ matrix.lld }})
+    name: First run (macOS ${{ matrix.n }})
     needs: release
     if: github.event_name == 'pull_request'
     runs-on: macos-15
@@ -159,8 +159,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
-        lld: [with lld, without lld]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -171,12 +170,7 @@ jobs:
           curl -fsSL --retry 5 https://calxlang.com/install.sh -o "$RUNNER_TEMP/install-calx.sh"
           sh "$RUNNER_TEMP/install-calx.sh"
           echo "$HOME/.calx/bin" >> "$GITHUB_PATH"
-      - name: Install lld
-        if: matrix.lld == 'with lld'
-        run: |
-          set -euo pipefail
-          brew install lld
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
       - name: Download Calcite
         env:
           GH_TOKEN: ${{ github.token }}
@@ -192,29 +186,58 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-          NAME: Seen on macOS ${{ matrix.n }}, ${{ matrix.lld }}
+          NAME: Seen on macOS ${{ matrix.n }}
         run: |
           set -euo pipefail
           id=$(gh api "repos/$GITHUB_REPOSITORY/check-runs" -f name="$NAME" -f head_sha="$HEAD" -f status=completed -f conclusion=neutral --jq .id)
           cat > "$RUNNER_TEMP/watch.sh" <<'WATCH'
-          for _ in $(seq 1 16); do
+          export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+          cd /var/root || exit 1
+          set -a
+          . /var/root/watch.env
+          set +a
+          send() {
+            tail -c 60000 seen.txt > send.txt
+            gh api -X PATCH "repos/$REPO/check-runs/$CHECK" -f 'output[title]=Seen' -f 'output[summary]=Seen' -F "output[text]=@send.txt" > /dev/null
+          }
+          if [ "$1" = boot ]; then
             {
+              echo "STARTED AGAIN"
               date -u +%T
-              sysctl -n vm.loadavg kern.memorystatus_vm_pressure_level vm.swapusage
-              vm_stat | head -8
-              df -m "$RUNNER_TEMP" | tail -1
-              ps -axo pid,ppid,rss,pcpu,state,etime,comm -r | head -15
-              ps -axo pid,ppid,rss,pcpu,state,etime,args | grep -E '[c]alx|[c]alcite|[w]elcome' | cut -c1-220
-              find "$TMPDIR" -name test-steps.txt -exec tail -n 3 {} + 2>/dev/null
-              find "$TMPDIR" -name console.txt -exec tail -n 5 {} + 2>/dev/null
-              echo
-            } >> "$RUNNER_TEMP/seen.txt" 2>&1
-            tail -c 60000 "$RUNNER_TEMP/seen.txt" > "$RUNNER_TEMP/send.txt"
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/check-runs/$1" -f 'output[title]=Seen' -f 'output[summary]=Seen' -F "output[text]=@$RUNNER_TEMP/send.txt" > /dev/null
-            sleep 4
+              sysctl -n kern.boottime
+              ls -l /Library/Logs/DiagnosticReports
+              find /Library/Logs/DiagnosticReports -name '*.panic' -exec head -c 12000 {} +
+            } >> seen.txt 2>&1
+            for _ in $(seq 1 20); do send && break; sleep 5; done
+            exit 0
+          fi
+          for n in $(seq 1 75); do
+            {
+              echo "$(date -u +%T) load $(sysctl -n vm.loadavg) pressure $(sysctl -n kern.memorystatus_vm_pressure_level), $(pgrep -u "$WHO" | wc -l) processes of the user"
+              ps -axo pid,ppid,pgid,rss,pcpu,state,args | grep -E '[c]alx|[c]alcite|[c]lang|[l]d64|[w]elcome|[R]unner[.]' | cut -c1-150
+              find "$USERTMP" -name test-steps.txt -exec tail -n 2 {} + 2>/dev/null
+              find "$USERTMP" -name console.txt -exec tail -n 3 {} + 2>/dev/null
+              if [ "$n" -gt 60 ]; then log show --last 30s --style compact --predicate 'process == "kernel"' | tail -n 30 | cut -c1-200; fi
+            } >> seen.txt 2>&1
+            if [ $((n % 3)) = 0 ] || [ "$n" -gt 60 ]; then send; fi
+            if [ "$n" -gt 60 ]; then sleep 20; else sleep 0.4; fi
           done
           WATCH
-          nohup bash "$RUNNER_TEMP/watch.sh" "$id" > "$RUNNER_TEMP/watch.txt" 2>&1 &
+          cat > "$RUNNER_TEMP/watch.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>Label</key><string>calcite.watch</string>
+          <key>ProgramArguments</key><array><string>/bin/bash</string><string>/var/root/watch.sh</string><string>boot</string></array>
+          <key>RunAtLoad</key><true/>
+          </dict></plist>
+          PLIST
+          plutil -lint "$RUNNER_TEMP/watch.plist"
+          printf 'GH_TOKEN=%s\nREPO=%s\nCHECK=%s\nWHO=%s\nUSERTMP=%s\n' "$GH_TOKEN" "$GITHUB_REPOSITORY" "$id" "$(id -un)" "$TMPDIR" > "$RUNNER_TEMP/watch.env"
+          sudo install -m 600 -o root -g wheel "$RUNNER_TEMP/watch.env" /var/root/watch.env
+          sudo install -m 600 -o root -g wheel "$RUNNER_TEMP/watch.sh" /var/root/watch.sh
+          sudo install -m 644 -o root -g wheel "$RUNNER_TEMP/watch.plist" /Library/LaunchDaemons/calcite.watch.plist
+          nohup sudo bash /var/root/watch.sh watch > "$RUNNER_TEMP/watch.txt" 2>&1 &
       - name: Run one test
         timeout-minutes: 4
         working-directory: plugins/samples/template
