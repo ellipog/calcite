@@ -24,10 +24,10 @@ module world.path_finder
 
 import random.source.{RandomSource}
 import world.collision.{Aabb, CollisionBlocks, PathCalls, PathSubject}
-import world.entity_facts.{COMPUTATION_LAND, COMPUTATION_WATER, PATH_BIG_MOBS_CLOSE_TO_DANGER, PATH_BLOCKED, PATH_BREACH, PATH_AVOID_IN_AIR, PATH_DAMAGING, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN, PATH_DOOR_WOOD_CLOSED, PATH_FENCE, PATH_FIRE, PATH_LAVA, PATH_OPEN, PATH_POWDER_SNOW, PATH_RAIL, PATH_STICKY, PATH_DROP_DOWN, PATH_UNPASSABLE_RAIL, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER, path_maluses}
+import world.entity_facts.{COMPUTATION_LAND, PATH_BIG_MOBS_CLOSE_TO_DANGER, PATH_BLOCKED, PATH_BREACH, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN, PATH_DOOR_WOOD_CLOSED, PATH_FENCE, PATH_OPEN, PATH_POWDER_SNOW, PATH_RAIL, PATH_STICKY, PATH_DROP_DOWN, PATH_UNPASSABLE_RAIL, PATH_WALKABLE, PATH_WALKABLE_DOOR, PATH_WATER, PATH_WATER_BORDER, path_maluses}
 import world.movement.{MovementStates, Mover, moved}
 import world.paths.{FloorSlot, HashSlot, HeapEntry, NodeInfo, PathSearchScratch, PathStates, PathTypeCache, STEP_CLOSED, STEP_DIAGONAL, STEP_RAISED, STEP_SHUT, STEP_SIDE, TypeSlot, TypedPlace, STEP_VERTICAL, state_at}
-import worldgen.facts.{BlockSet, EMPTY_FLUID, Facts}
+import worldgen.facts.{Facts}
 
 fn filled_hash(n: usize) -> List<HashSlot> {
     var out = List<HashSlot>()
@@ -313,6 +313,11 @@ fn float_of(v: i32) -> f32 {
     return f32.nearest(f64(v))
 }
 
+@inline
+fn table_hash(key: i64) -> usize {
+    return usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32)
+}
+
 // `Node.distanceTo`, in floats, with exact fast paths for unit/diagonal neighbor steps.
 @inline
 fn distance(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> f32 {
@@ -328,6 +333,9 @@ fn distance(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32) -> f32 {
     }
     if sq == 3 {
         return 1.7320508f32
+    }
+    if sq == 4 {
+        return 2.0f32
     }
     let xd = float_of(dx)
     let yd = float_of(dy)
@@ -487,10 +495,8 @@ struct Search {
     maluses: [f32; 27]
     scratch: PathSearchScratch
     size: usize
-    around: [usize; 26]
+    around: [u32; 26]
     around_len: usize
-    // A frog's `#frog_prefer_jump_to`, empty for any other (CAL-207).
-    prefer_jump: BlockSet
 }
 
 impl Search {
@@ -524,7 +530,6 @@ impl Search {
         let kept_on = scratch.kept.on
         let plain_walk = not mob.flying and not mob.frog and not mob.amphibious and mob.home == none
         let walkable_open_zero = maluses[usize(PATH_OPEN)] == 0.0f32 and maluses[usize(PATH_WALKABLE)] == 0.0f32
-        let prefer_jump = if mob.frog { p.frog_prefer_jump() } else { BlockSet.empty(0u32) }
         let home_mob_dist_sqr = if let (hx, hy, hz) = mob.home { dist_sqr(hx, hy, hz, mob_bx, mob_by, mob_bz) } else { 0.0 }
         return Search {
             mob: mob,
@@ -553,9 +558,8 @@ impl Search {
             maluses: maluses,
             scratch: scratch,
             size: 0,
-            around: [0usize; 26],
+            around: [0u32; 26],
             around_len: 0,
-            prefer_jump: prefer_jump,
         }
     }
 
@@ -611,7 +615,7 @@ impl Search {
         for i in 0..old_cap {
             let slot = self.scratch.type_slots[i]
             if slot.gen == gen {
-                var s = usize.wrap(u64.wrap(slot.key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+                var s = table_hash(slot.key) & mask
                 while new_slots[s].gen == gen {
                     s = (s + 1) & mask
                 }
@@ -630,7 +634,7 @@ impl Search {
         for i in 0..old_cap {
             let slot = self.scratch.floor_slots[i]
             if slot.gen == gen {
-                var s = usize.wrap(u64.wrap(slot.key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+                var s = table_hash(slot.key) & mask
                 while new_slots[s].gen == gen {
                     s = (s + 1) & mask
                 }
@@ -829,7 +833,7 @@ impl Search {
                 self.neighbours(p, m, blocks, mut cache, cur)
             }
             for k in 0..self.around_len {
-                let n = self.around[k]
+                let n = usize(self.around[k])
                 var ni = unsafe { self.scratch.node_info.as_ptr().add(n).read() }
                 let heap_at = unsafe { self.scratch.node_heap_at.as_ptr().add(n).read() }
                 let d = if across_only { distance_xz(cx, cz, ni.x, ni.z) } else { distance(cx, cy, cz, ni.x, ni.y, ni.z) }
@@ -976,7 +980,7 @@ impl Search {
             let cur_walked = cur_info.walked
             let cur_g = cur_info.g
             for k in 0..self.around_len {
-                let n = self.around[k]
+                let n = usize(self.around[k])
                 let ni = self.scratch.node_info[n]
                 let nx = ni.x
                 let ny = ni.y
@@ -1381,27 +1385,7 @@ impl Search {
     // anything but walkable, open or water and open over those; then a walkable or open one
     // `checkNeighbourBlocks`' (CAL-177).
     fn fly_type<B: CollisionBlocks>(self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> u8 {
-        var t = p.probe_plain(blocks, mut cache, x, y, z)
-        if t == PATH_OPEN and y >= self.min_y + 1 {
-            let below = p.probe_plain(blocks, mut cache, x, y - 1, z)
-            if below == PATH_FIRE or below == PATH_LAVA {
-                t = PATH_FIRE
-            } else if below == PATH_DAMAGING {
-                t = PATH_DAMAGING
-            } else if below == PATH_AVOID_IN_AIR {
-                t = PATH_AVOID_IN_AIR
-            } else if below == PATH_FENCE {
-                if (x, y - 1, z) != (self.mob_bx, self.mob_by, self.mob_bz) {
-                    t = PATH_FENCE
-                }
-            } else {
-                t = if below != PATH_WALKABLE and below != PATH_OPEN and below != PATH_WATER { PATH_WALKABLE } else { PATH_OPEN }
-            }
-        }
-        if t == PATH_WALKABLE or t == PATH_OPEN {
-            t = p.around_inited(blocks, mut cache, x, y, z, t)
-        }
-        return t
+        return p.fly_type_plain(blocks, mut cache, self.min_y, self.mob_bx, self.mob_by, self.mob_bz, x, y, z)
     }
 
     // `FlyNodeEvaluator.getNeighbors` (CAL-177): the six sides, south, west, east, north, up and
@@ -1445,12 +1429,60 @@ impl Search {
     // and it's open, `isOpen`; whether it was accepted, so has a malus it may take, `hasMalus`.
     // Accepted, it's looked at whether or not it's allowed, as vanilla finds each first.
     fn fly_open<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, allowed: bool) -> bool {
-        let t = self.cached_type(p, blocks, mut cache, x, y, z)
+        let key = pack(x, y, z)
+        let h = table_hash(key)
+        let gen = self.scratch.gen
+        let cap = self.scratch.type_slots.len()
+        let mask = cap - 1
+        var s = h & mask
+        var t = PATH_BLOCKED
+        var cached_node = 0u16
+        var found = false
+        unsafe {
+            let ptr = self.scratch.type_slots.as_ptr()
+            loop {
+                let cur = ptr.add(s).read()
+                if cur.gen != gen {
+                    break
+                }
+                if cur.key == key {
+                    t = cur.val
+                    cached_node = cur.at
+                    found = true
+                    break
+                }
+                s = (s + 1) & mask
+            }
+        }
+        if not found {
+            let (st, slot_out) = self.fly_type_miss(p, blocks, mut cache, key, h, s, x, y, z)
+            t = st
+            s = slot_out
+        }
         let cost = self.malus(t)
         if cost < 0.0f32 {
             return false
         }
-        let i = self.node(x, y, z)
+        if not self.kept_on and cached_node != 0u16 and t != PATH_WALKABLE {
+            if not allowed {
+                return true
+            }
+            let i = usize(cached_node) - 1
+            if unsafe { self.scratch.node_info.as_ptr().add(i).read().closed == 0u8 } {
+                self.around[self.around_len] = u32.wrap(i)
+                self.around_len += 1
+            }
+            return true
+        }
+        let i = if not self.kept_on and cached_node != 0u16 {
+            usize(cached_node) - 1
+        } else {
+            let ni = self.node(x, y, z)
+            if not self.kept_on and ni < usize(u16.MAX) {
+                unsafe { self.scratch.type_slots.as_mut_ptr().add(s).write(TypeSlot { key: key, gen: gen, at: u16.wrap(ni + 1), val: t }) }
+            }
+            ni
+        }
         let is_open = unsafe {
             let ip = self.scratch.node_info.as_mut_ptr().add(i)
             var info = ip.read()
@@ -1465,10 +1497,35 @@ impl Search {
             info.closed == 0u8
         }
         if allowed and is_open {
-            self.around[self.around_len] = i
+            self.around[self.around_len] = u32.wrap(i)
             self.around_len += 1
         }
         return true
+    }
+
+    @noinline
+    fn fly_type_miss<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, key: i64, h: usize, slot_in: usize, x: i32, y: i32, z: i32) -> (u8, usize) {
+        let gen = self.scratch.gen
+        var cap = self.scratch.type_slots.len()
+        var s = slot_in
+        let t = self.type_of_mob(p, blocks, mut cache, x, y, z)
+        if (self.scratch.type_len + 1) * 2 >= cap {
+            self.grow_types()
+            cap = self.scratch.type_slots.len()
+            let mask = cap - 1
+            s = h & mask
+            unsafe {
+                let ptr = self.scratch.type_slots.as_ptr()
+                while ptr.add(s).read().gen == gen {
+                    s = (s + 1) & mask
+                }
+            }
+        }
+        unsafe {
+            self.scratch.type_slots.as_mut_ptr().add(s).write(TypeSlot { key: key, gen: gen, at: 0u16, val: t })
+        }
+        self.scratch.type_len += 1
+        return (t, s)
     }
 
     // `SwimNodeEvaluator.getStart` (CAL-178): the node of its box's least corner, half a block up.
@@ -1512,15 +1569,17 @@ impl Search {
     // open. Whether it was accepted, `hasMalus`.
     fn swim_open<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> bool {
         let key = pack(x, y, z)
+        let h = table_hash(key)
         let gen = self.scratch.gen
-        var cap = self.scratch.type_slots.len()
-        var mask = cap - 1
-        var s = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+        let cap = self.scratch.type_slots.len()
+        let mask = cap - 1
+        var s = h & mask
         var found = false
         var t = PATH_BLOCKED
         var empty_fluid = 0u8
+        var cached_node = 0u16
         unsafe {
-            let ptr = self.scratch.type_slots.as_mut_ptr()
+            let ptr = self.scratch.type_slots.as_ptr()
             loop {
                 let cur = ptr.add(s).read()
                 if cur.gen != gen {
@@ -1529,6 +1588,7 @@ impl Search {
                 if cur.key == key {
                     t = cur.val
                     empty_fluid = cur.extra
+                    cached_node = cur.at
                     found = true
                     break
                 }
@@ -1536,25 +1596,10 @@ impl Search {
             }
         }
         if not found {
-            let (st, ef) = self.swim_type(p, blocks, mut cache, x, y, z)
+            let (st, ef, slot_out) = self.swim_type_miss(p, blocks, mut cache, key, h, s, x, y, z)
             t = st
             empty_fluid = ef
-            if (self.scratch.type_len + 1) * 2 >= cap {
-                self.grow_types()
-                cap = self.scratch.type_slots.len()
-                mask = cap - 1
-                s = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
-                unsafe {
-                    let ptr = self.scratch.type_slots.as_mut_ptr()
-                    while ptr.add(s).read().gen == gen {
-                        s = (s + 1) & mask
-                    }
-                }
-            }
-            unsafe {
-                self.scratch.type_slots.as_mut_ptr().add(s).write(TypeSlot { key: key, gen: gen, val: t, extra: empty_fluid })
-            }
-            self.scratch.type_len += 1
+            s = slot_out
         }
         // A dolphin's breaches too, `allowBreaching` (CAL-201).
         if t != PATH_WATER and not (self.mob.breaching and t == PATH_BREACH) {
@@ -1564,7 +1609,23 @@ impl Search {
         if cost < 0.0f32 {
             return false
         }
-        let i = self.node(x, y, z)
+        if not self.kept_on and cached_node != 0u16 and empty_fluid == 0u8 {
+            let i = usize(cached_node) - 1
+            if unsafe { self.scratch.node_info.as_ptr().add(i).read().closed == 0u8 } {
+                self.around[self.around_len] = u32.wrap(i)
+                self.around_len += 1
+            }
+            return true
+        }
+        let i = if not self.kept_on and cached_node != 0u16 {
+            usize(cached_node) - 1
+        } else {
+            let ni = self.node(x, y, z)
+            if not self.kept_on and ni < usize(u16.MAX) {
+                unsafe { self.scratch.type_slots.as_mut_ptr().add(s).write(TypeSlot { key: key, gen: gen, at: u16.wrap(ni + 1), val: t, extra: empty_fluid }) }
+            }
+            ni
+        }
         let is_open = unsafe {
             let ip = self.scratch.node_info.as_mut_ptr().add(i)
             var info = ip.read()
@@ -1579,49 +1640,42 @@ impl Search {
             info.closed == 0u8
         }
         if is_open {
-            self.around[self.around_len] = i
+            self.around[self.around_len] = u32.wrap(i)
             self.around_len += 1
         }
         return true
     }
 
-    // `SwimNodeEvaluator.getPathTypeOfMob` (CAL-178): each block the mob's box takes up from the
-    // place, by x, then y, then z, a breach where it's air with no fluid over one it may swim
-    // through, `isPathfindable(WATER)`, and blocked where its fluid isn't water; then water where
-    // the last of them may be swum through, else blocked. Also returns whether `(x, y, z)` itself
-    // has `EMPTY_FLUID` so `swim_open` avoids re-reading `(x, y, z)` on cache hits.
-    fn swim_type<B: CollisionBlocks>(self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> (u8, u8) {
-        var last = self.f.ids.air_state
-        var first_empty = 0u8
-        var first = true
-        for xx in x..x + self.wide {
-            for yy in y..y + self.tall {
-                for zz in z..z + self.wide {
-                    let state = cache.search_state(blocks, xx, yy, zz)
-                    last = state
-                    let is_empty = self.f.fluid(state) == EMPTY_FLUID
-                    if first {
-                        if is_empty { first_empty = 1u8 }
-                        first = false
-                    }
-                    if is_empty and self.f.is_air(state) and p.pathfindable(cache.search_state(blocks, xx, yy - 1, zz), COMPUTATION_WATER) {
-                        return (PATH_BREACH, first_empty)
-                    }
-                    if not self.f.in_water_tag(state) {
-                        return (PATH_BLOCKED, first_empty)
-                    }
+    @noinline
+    fn swim_type_miss<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, key: i64, h: usize, slot_in: usize, x: i32, y: i32, z: i32) -> (u8, u8, usize) {
+        let gen = self.scratch.gen
+        var cap = self.scratch.type_slots.len()
+        var s = slot_in
+        let (t, ef) = p.swim_type_fast(blocks, mut cache, x, y, z, self.wide, self.tall)
+        if (self.scratch.type_len + 1) * 2 >= cap {
+            self.grow_types()
+            cap = self.scratch.type_slots.len()
+            let mask = cap - 1
+            s = h & mask
+            unsafe {
+                let ptr = self.scratch.type_slots.as_ptr()
+                while ptr.add(s).read().gen == gen {
+                    s = (s + 1) & mask
                 }
             }
         }
-        return (if p.pathfindable(last, COMPUTATION_WATER) { PATH_WATER } else { PATH_BLOCKED }, first_empty)
+        unsafe {
+            self.scratch.type_slots.as_mut_ptr().add(s).write(TypeSlot { key: key, gen: gen, at: 0u16, val: t, extra: ef })
+        }
+        self.scratch.type_len += 1
+        return (t, ef, s)
     }
 
     // `getCachedPathType`: the place's type for the mob, worked out once a search.
     @inline
     fn cached_type<B: CollisionBlocks>(mut self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> u8 {
         let key = pack(x, y, z)
-        let h = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32)
-        return self.cached_type_hashed(p, blocks, mut cache, key, h, x, y, z)
+        return self.cached_type_hashed(p, blocks, mut cache, key, table_hash(key), x, y, z)
     }
 
     @inline
@@ -1672,7 +1726,7 @@ impl Search {
             self.grow_types()
             cap = self.scratch.type_slots.len()
             let mask = cap - 1
-            s = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+            s = table_hash(key) & mask
             unsafe {
                 let ptr = self.scratch.type_slots.as_mut_ptr()
                 while ptr.add(s).read().gen == gen {
@@ -1692,9 +1746,15 @@ impl Search {
     // would rather not most, which for a wide mob is only near danger where the place itself
     // costs less, and for another is open where the place is and the others cost nothing.
     fn type_of_mob<B: CollisionBlocks>(self, p: PathStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> u8 {
+        if self.wide == 1 and self.tall == 1 {
+            let raw0 = self.type_at(p, blocks, mut cache, x, y, z)
+            if raw0 != PATH_DOOR_WOOD_CLOSED and raw0 != PATH_DOOR_OPEN and raw0 != PATH_RAIL {
+                return raw0
+            }
+            return self.remap_box_type(p, blocks, mut cache, raw0)
+        }
         if self.plain_walk and self.wide == 1 and self.tall == 2 {
-            let raw0 = p.at_inited(blocks, mut cache, self.min_y, x, y, z)
-            let raw1 = p.at_inited(blocks, mut cache, self.min_y, x, y + 1, z)
+            let (raw0, raw1) = p.at_pair_inited(blocks, mut cache, self.min_y, x, y, z)
             if raw0 == PATH_WALKABLE and raw1 == PATH_OPEN and self.walkable_open_zero {
                 return PATH_WALKABLE
             }
@@ -1809,15 +1869,12 @@ impl Search {
         if self.mob.flying {
             return self.fly_type(p, blocks, mut cache, x, y, z)
         }
-        if self.mob.frog and self.f.in_set(cache.search_state(blocks, x, y - 1, z), self.prefer_jump) {
+        if self.mob.amphibious {
+            return p.amphibious_at_inited(blocks, mut cache, self.min_y, x, y, z, self.mob.frog)
+        }
+        if self.mob.frog and p.is_prefer_jump_at(blocks, mut cache, x, y - 1, z) {
             // `FrogNodeEvaluator.getPathType`: open over `#frog_prefer_jump_to` (CAL-207).
             return PATH_OPEN
-        }
-        if self.mob.amphibious {
-            let wt = p.amphibious_water_check(blocks, mut cache, x, y, z)
-            if wt != 255u8 {
-                return wt
-            }
         }
         return p.at_inited(blocks, mut cache, self.min_y, x, y, z)
     }
@@ -1832,8 +1889,7 @@ impl Search {
     @inline
     fn floor_slot<B: CollisionBlocks>(mut self, m: MovementStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> usize {
         let key = pack(x, y, z)
-        let h = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32)
-        return self.floor_slot_hashed(m, blocks, mut cache, key, h, x, y, z)
+        return self.floor_slot_hashed(m, blocks, mut cache, key, table_hash(key), x, y, z)
     }
 
     @inline
@@ -1908,7 +1964,7 @@ impl Search {
             self.grow_floors()
             cap = self.scratch.floor_slots.len()
             let mask = cap - 1
-            s = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32) & mask
+            s = table_hash(key) & mask
             unsafe {
                 let ptr = self.scratch.floor_slots.as_mut_ptr()
                 while ptr.add(s).read().gen == gen {
@@ -1944,10 +2000,15 @@ impl Search {
             // Preferring shallow water, each in water more than 10 under the sea level a step
             // dearer, each time it's found (CAL-207).
             let shallow_y = self.mob.sea_level - 10
-            for k in 0..self.around_len {
-                let i = self.around[k]
-                if self.scratch.node_info[i].kind == PATH_WATER and self.scratch.node_info[i].y < shallow_y {
-                    self.scratch.node_info[i].malus = self.scratch.node_info[i].malus + 1.0f32
+            unsafe {
+                let np = self.scratch.node_info.as_mut_ptr()
+                for k in 0..self.around_len {
+                    let ip = np.add(usize(self.around[k]))
+                    var info = ip.read()
+                    if info.kind == PATH_WATER and info.y < shallow_y {
+                        info.malus = info.malus + 1.0f32
+                        ip.write(info)
+                    }
                 }
             }
         }
@@ -1989,7 +2050,7 @@ impl Search {
                 self.vertical(cur, some(i))
             }
             if goes {
-                self.around[self.around_len] = i
+                self.around[self.around_len] = u32.wrap(i)
                 self.around_len += 1
             }
         }
@@ -2016,7 +2077,7 @@ impl Search {
         let cur_kind = ci.kind
         let cur_malus_neg = ci.malus < 0.0f32
         let above = self.cached_type(p, blocks, mut cache, cx, cy + 1, cz)
-        let here = if not self.kept_on and not self.node_mutated and not self.mob.frog and cur_kind != PATH_BLOCKED { cur_kind } else { self.cached_type(p, blocks, mut cache, cx, cy, cz) }
+        let here = if not self.kept_on and not self.node_mutated and cur_kind != PATH_BLOCKED { cur_kind } else { self.cached_type(p, blocks, mut cache, cx, cy, cz) }
         let jump = if self.malus(above) >= 0.0f32 and here != PATH_STICKY { self.max_jump } else { 0 }
         let height = self.floor_level(m, blocks, mut cache, cx, cy, cz)
         let from_partial = partial(here)
@@ -2032,45 +2093,45 @@ impl Search {
         if let i = self.accepted(p, m, blocks, mut cache, cx, cy, cz - 1, jump, height, 0, from_partial) {
             s0 = i32.wrap(i)
             if rec { self.scratch.kept.step(i, STEP_SIDE, 0, 0.0f32) }
-            if self.side_open(i, cur_malus_neg) { self.around[self.around_len] = i; self.around_len += 1 }
+            if self.side_open(i, cur_malus_neg) { self.around[self.around_len] = u32.wrap(i); self.around_len += 1 }
         }
         if let i = self.accepted(p, m, blocks, mut cache, cx + 1, cy, cz, jump, height, 1, from_partial) {
             s1 = i32.wrap(i)
             if rec { self.scratch.kept.step(i, STEP_SIDE, 0, 0.0f32) }
-            if self.side_open(i, cur_malus_neg) { self.around[self.around_len] = i; self.around_len += 1 }
+            if self.side_open(i, cur_malus_neg) { self.around[self.around_len] = u32.wrap(i); self.around_len += 1 }
         }
         if let i = self.accepted(p, m, blocks, mut cache, cx, cy, cz + 1, jump, height, 2, from_partial) {
             s2 = i32.wrap(i)
             if rec { self.scratch.kept.step(i, STEP_SIDE, 0, 0.0f32) }
-            if self.side_open(i, cur_malus_neg) { self.around[self.around_len] = i; self.around_len += 1 }
+            if self.side_open(i, cur_malus_neg) { self.around[self.around_len] = u32.wrap(i); self.around_len += 1 }
         }
         if let i = self.accepted(p, m, blocks, mut cache, cx - 1, cy, cz, jump, height, 3, from_partial) {
             s3 = i32.wrap(i)
             if rec { self.scratch.kept.step(i, STEP_SIDE, 0, 0.0f32) }
-            if self.side_open(i, cur_malus_neg) { self.around[self.around_len] = i; self.around_len += 1 }
+            if self.side_open(i, cur_malus_neg) { self.around[self.around_len] = u32.wrap(i); self.around_len += 1 }
         }
         if self.diagonal_between(cy, s0, s1) {
             if let i = self.accepted(p, m, blocks, mut cache, cx + 1, cy, cz - 1, jump, height, 0, from_partial) {
                 if rec { self.scratch.kept.step(i, STEP_DIAGONAL, 0, 0.0f32) }
-                if self.diagonal_open(i) { self.around[self.around_len] = i; self.around_len += 1 }
+                if self.diagonal_open(i) { self.around[self.around_len] = u32.wrap(i); self.around_len += 1 }
             }
         }
         if self.diagonal_between(cy, s1, s2) {
             if let i = self.accepted(p, m, blocks, mut cache, cx + 1, cy, cz + 1, jump, height, 1, from_partial) {
                 if rec { self.scratch.kept.step(i, STEP_DIAGONAL, 0, 0.0f32) }
-                if self.diagonal_open(i) { self.around[self.around_len] = i; self.around_len += 1 }
+                if self.diagonal_open(i) { self.around[self.around_len] = u32.wrap(i); self.around_len += 1 }
             }
         }
         if self.diagonal_between(cy, s2, s3) {
             if let i = self.accepted(p, m, blocks, mut cache, cx - 1, cy, cz + 1, jump, height, 2, from_partial) {
                 if rec { self.scratch.kept.step(i, STEP_DIAGONAL, 0, 0.0f32) }
-                if self.diagonal_open(i) { self.around[self.around_len] = i; self.around_len += 1 }
+                if self.diagonal_open(i) { self.around[self.around_len] = u32.wrap(i); self.around_len += 1 }
             }
         }
         if self.diagonal_between(cy, s3, s0) {
             if let i = self.accepted(p, m, blocks, mut cache, cx - 1, cy, cz - 1, jump, height, 3, from_partial) {
                 if rec { self.scratch.kept.step(i, STEP_DIAGONAL, 0, 0.0f32) }
-                if self.diagonal_open(i) { self.around[self.around_len] = i; self.around_len += 1 }
+                if self.diagonal_open(i) { self.around[self.around_len] = u32.wrap(i); self.around_len += 1 }
             }
         }
         if self.mob.amphibious {
@@ -2082,7 +2143,7 @@ impl Search {
             if let i = up {
                 if self.kept_on { self.scratch.kept.step(i, STEP_VERTICAL, 0, 0.0f32) }
                 if self.vertical(cur, up) {
-                    self.around[self.around_len] = i
+                    self.around[self.around_len] = u32.wrap(i)
                     self.around_len += 1
                 }
             }
@@ -2090,7 +2151,7 @@ impl Search {
                 if here != PATH_DROP_DOWN {
                     if self.kept_on { self.scratch.kept.step(i, STEP_VERTICAL, 0, 0.0f32) }
                     if self.vertical(cur, down) {
-                        self.around[self.around_len] = i
+                        self.around[self.around_len] = u32.wrap(i)
                         self.around_len += 1
                     }
                 }
@@ -2138,7 +2199,7 @@ impl Search {
     fn accepted<B: CollisionBlocks>(mut self, p: PathStates, m: MovementStates, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, jump: i32, height: f64, d: i32, from_partial: bool) -> usize? {
         var best: usize? = none
         let key = pack(x, y, z)
-        let h = usize.wrap(u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64) >> 32)
+        let h = table_hash(key)
         let slot = self.floor_slot_hashed(m, blocks, mut cache, key, h, x, y, z)
         var floor = unsafe { self.scratch.floor_slots.as_ptr().add(slot).read() }
         if floor.val - height > self.jump_height {
@@ -2149,7 +2210,7 @@ impl Search {
         if reusable and not from_partial {
             if floor.flags & 2u8 != 0u8 {
                 let n = usize(floor.walkable)
-                if not self.node_mutated and not self.mob.frog {
+                if not self.node_mutated {
                     return some(n)
                 }
                 let info = unsafe { self.scratch.node_info.as_ptr().add(n).read() }
@@ -2158,7 +2219,7 @@ impl Search {
                 }
             } else if floor.flags & 4u8 != 0u8 {
                 let alt_n = usize(floor.alt)
-                if not self.node_mutated and not self.mob.frog {
+                if not self.node_mutated {
                     return some(alt_n)
                 }
                 let open_n = usize(floor.walkable)
@@ -2269,6 +2330,49 @@ impl Search {
         let az = above_info.z
         let high = f64(self.mob.height) + self.floor_level(m, blocks, mut cache, ax, ay, az) - 0.002
         let grow = box_of(center_x - half, low, center_z - half, center_x + half, high, center_z + half)
+        if self.meets_border(grow) {
+            return none
+        }
+        if cache.sections_active() and self.mob.width > 0.0f32 and grow.min_y < grow.max_y and not blocks.has_moving() and not self.mob.walks_on_snow and not self.mob.on_lava and blocks.asks_nothing(prev_x - 1, prev_z - 1, prev_x + 1, prev_z + 1) {
+            let iy0 = floor_of(grow.min_y - 1.0e-7)
+            let iy1 = floor_of(grow.max_y + 1.0e-7)
+            var all_clear = true
+            for yy in iy0..=iy1 {
+                let st = cache.search_state(blocks, prev_x, yy, prev_z)
+                if m.is_whole(st) {
+                    if f64(yy + 1) > grow.min_y + 1.0e-7 and f64(yy) < grow.max_y - 1.0e-7 {
+                        return none
+                    }
+                } else if not m.is_plain_empty(self.f, st) {
+                    all_clear = false
+                    break
+                }
+            }
+            if all_clear {
+                // Check blocks directly below/above for protruding shapes (fences/walls, open shulker lids)
+                // and 4 horizontal face neighbors across `iy0..=iy1`.
+                let under = cache.search_state(blocks, prev_x, iy0 - 1, prev_z)
+                let over = cache.search_state(blocks, prev_x, iy1 + 1, prev_z)
+                if (not m.is_plain_empty(self.f, under) and not m.is_whole(under)) or (not m.is_plain_empty(self.f, over) and not m.is_whole(over)) {
+                    all_clear = false
+                }
+            }
+            if all_clear {
+                for yy in iy0..=iy1 {
+                    let s0 = cache.search_state(blocks, prev_x - 1, yy, prev_z)
+                    let s1 = cache.search_state(blocks, prev_x + 1, yy, prev_z)
+                    let s2 = cache.search_state(blocks, prev_x, yy, prev_z - 1)
+                    let s3 = cache.search_state(blocks, prev_x, yy, prev_z + 1)
+                    if not (m.is_plain_empty(self.f, s0) or m.is_whole(s0)) or not (m.is_plain_empty(self.f, s1) or m.is_whole(s1)) or not (m.is_plain_empty(self.f, s2) or m.is_whole(s2)) or not (m.is_plain_empty(self.f, s3) or m.is_whole(s3)) {
+                        all_clear = false
+                        break
+                    }
+                }
+            }
+            if all_clear {
+                return some(above)
+            }
+        }
         if self.collides(m, blocks, grow) {
             return none
         }

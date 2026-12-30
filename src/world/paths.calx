@@ -11,8 +11,8 @@ module world.paths
 
 import world.chunk.{AIR_STATE, Section, section_unpack}
 import world.collision.{CollisionBlocks}
-import world.entity_facts.{COMPUTATION_AIR, COMPUTATION_LAND, COMPUTATION_WATER, PATHFINDABLE_ALWAYS, PATHFINDABLE_IN_WATER, PATHFINDABLE_NOT_IN_LAVA, PATH_BLOCKED, PATH_AVOID_IN_AIR, PATH_DAMAGE_CAUTIOUS, PATH_DAMAGING, PATH_DAMAGING_IN_NEIGHBOR, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN, PATH_DOOR_WOOD_CLOSED, PATH_FENCE, PATH_FIRE, PATH_FIRE_IN_NEIGHBOR, PATH_KIND_DOOR_BY_HAND, PATH_KIND_DOOR_OPEN, PATH_KIND_DOOR_SHUT, PATH_KIND_GATE_SHUT, PATH_KIND_SHIFT, PATH_LAVA, PATH_LEAVES, PATH_ON_TOP_OF_POWDER_SNOW, PATH_ON_TOP_OF_DROP_DOWN, PATH_OPEN, PATH_POWDER_SNOW, PATH_RAIL, PATH_STICKY, PATH_DROP_DOWN, PATH_WALKABLE, PATH_WATER, PATH_WATER_BORDER, state_path_facts}
-import worldgen.facts.{BlockSet, DOOR_IRON, DOOR_WOODEN, Facts, LAVA_FLUID}
+import world.entity_facts.{COMPUTATION_AIR, COMPUTATION_LAND, COMPUTATION_WATER, PATHFINDABLE_ALWAYS, PATHFINDABLE_IN_WATER, PATHFINDABLE_NOT_IN_LAVA, PATH_BLOCKED, PATH_AVOID_IN_AIR, PATH_BREACH, PATH_DAMAGE_CAUTIOUS, PATH_DAMAGING, PATH_DAMAGING_IN_NEIGHBOR, PATH_DOOR_IRON_CLOSED, PATH_DOOR_OPEN, PATH_DOOR_WOOD_CLOSED, PATH_FENCE, PATH_FIRE, PATH_FIRE_IN_NEIGHBOR, PATH_KIND_DOOR_BY_HAND, PATH_KIND_DOOR_OPEN, PATH_KIND_DOOR_SHUT, PATH_KIND_GATE_SHUT, PATH_KIND_SHIFT, PATH_LAVA, PATH_LEAVES, PATH_ON_TOP_OF_POWDER_SNOW, PATH_ON_TOP_OF_DROP_DOWN, PATH_OPEN, PATH_POWDER_SNOW, PATH_RAIL, PATH_STICKY, PATH_DROP_DOWN, PATH_WALKABLE, PATH_WATER, PATH_WATER_BORDER, state_path_facts}
+import worldgen.facts.{BlockSet, DOOR_IRON, DOOR_WOODEN, EMPTY_FLUID, Facts, LAVA_FLUID}
 
 // A slot of `PathTypeCache` that holds no type.
 const NO_TYPE: u8 = 255
@@ -30,8 +30,14 @@ const BELOW_OPEN_MASK: u32 = (1u32 << u32(PATH_OPEN)) | (1u32 << u32(PATH_WATER)
 const BELOW_SELF_MASK: u32 = (1u32 << u32(PATH_FIRE)) | (1u32 << u32(PATH_DAMAGING)) | (1u32 << u32(PATH_STICKY)) | (1u32 << u32(PATH_DAMAGE_CAUTIOUS))
 const AROUND_SPECIAL_MASK: u32 = (1u32 << u32(PATH_DAMAGING)) | (1u32 << u32(PATH_FIRE)) | (1u32 << u32(PATH_LAVA)) | (1u32 << u32(PATH_WATER)) | (1u32 << u32(PATH_DAMAGE_CAUTIOUS))
 const FLAG_AROUND_SPECIAL: u8 = 1u8
+const FLAG_PREFER_JUMP: u8 = 2u8
+const FLAG_SWIM_EMPTY: u8 = 4u8
+const FLAG_SWIM_WATER: u8 = 8u8
+const FLAG_SWIM_AIR: u8 = 16u8
+const FLAG_SWIM_ABLE: u8 = 32u8
 const CACHE_HASH_MUL: u64 = 0x9E3779B97F4A7C15u64
 const CACHE_HASH_DZ: u64 = 0x1000u64.wrapping_mul(CACHE_HASH_MUL)
+const CACHE_HASH_DX: u64 = (1u64 << 38).wrapping_mul(CACHE_HASH_MUL)
 
 pub struct HashSlot {
     pub key: i32 = 0
@@ -277,6 +283,7 @@ struct PathSection {
     search: u32 = 0
     source: Shared<Section>? = none
     uniform: i32 = -2
+    prefer_jump_state: u8 = 0u8
     states: List<u32> = List<u32>()
     // 1 bit per 4x4x4 sub-cell: bit ((cy << 4) | (cz << 2) | cx) set if any block in that
     // sub-cell has `FLAG_AROUND_SPECIAL` under `danger_for`.
@@ -306,6 +313,41 @@ impl PathSection {
         self.source = section
         self.danger_for = none
         self.danger_cells = u64.MAX
+        self.prefer_jump_state = 0u8
+    }
+
+    @inline
+    fn has_prefer_jump(mut self, p: PathStates) -> bool {
+        if let df = self.danger_for {
+            if unsafe { addr_of(df.value) == addr_of(p.data.value) } and self.prefer_jump_state != 0u8 {
+                return self.prefer_jump_state == 2u8
+            }
+        }
+        return self.compute_prefer_jump(p)
+    }
+
+    @noinline
+    fn compute_prefer_jump(mut self, p: PathStates) -> bool {
+        if self.uniform == -2 {
+            return true
+        }
+        let same = if let df = self.danger_for {
+            unsafe { addr_of(df.value) == addr_of(p.data.value) }
+        } else {
+            false
+        }
+        if not same {
+            _ = self.compute_danger(p)
+        }
+        let has = if self.uniform >= 0 {
+            (p.data.value.flags[usize.wrap(self.uniform)] & FLAG_PREFER_JUMP) != 0u8
+        } else if let src = self.source {
+            src.value.palette_has(p.data.value.flags, FLAG_PREFER_JUMP) != some(false)
+        } else {
+            true
+        }
+        self.prefer_jump_state = if has { 2u8 } else { 1u8 }
+        return has
     }
 
     @inline
@@ -321,6 +363,7 @@ impl PathSection {
     @noinline
     fn compute_danger(mut self, p: PathStates) -> u64 {
         self.danger_for = some(p.data.copy())
+        self.prefer_jump_state = 0u8
         if self.uniform == -2 {
             self.danger_cells = u64.MAX
             return u64.MAX
@@ -439,19 +482,20 @@ impl PathSections {
     }
 
     @noinline
-    fn around_safe_y_boundary<B: CollisionBlocks>(mut self, blocks: B, p: PathStates, x: i32, y: i32, z: i32, lx: i32, lz: i32) -> (bool, usize, usize) {
+    fn around_safe_y_boundary<B: CollisionBlocks>(mut self, blocks: B, p: PathStates, x: i32, y: i32, z: i32, lx: i32, lz: i32) -> (u8, usize, usize) {
         // Common ground-surface Y-boundary (ly == 0 or ly == 15 with lx, lz in 1..14): only 2 sections touched.
+        // Returns status: 0 = missing section, 1 = both sections valid (has nearby special), 2 = both sections safe.
         let i0 = self.resolve_slot(blocks, x, y - 1, z)
-        if self.slots[i0].uniform == -2 { return (false, 0usize, 0usize) }
+        if self.slots[i0].uniform == -2 { return (0u8, 0usize, 0usize) }
         let i1 = self.resolve_slot(blocks, x, y + 1, z)
-        if self.slots[i1].uniform == -2 { return (false, 0usize, 0usize) }
+        if self.slots[i1].uniform == -2 { return (0u8, 0usize, 0usize) }
         let dm0 = self.slots[i0].danger_mask(p)
         let dm1 = self.slots[i1].danger_mask(p)
-        if (dm0 | dm1) == 0u64 { return (true, i0, i1) }
+        if (dm0 | dm1) == 0u64 { return (2u8, i0, i1) }
         let xm = (1u64 << u64.wrap((lx - 1) >> 2)) | (1u64 << u64.wrap((lx + 1) >> 2))
         let xzm = (xm << (u64.wrap((lz - 1) >> 2) << 2)) | (xm << (u64.wrap((lz + 1) >> 2) << 2))
         let safe = ((dm0 & (xzm << 48u64)) | (dm1 & xzm)) == 0u64
-        return (safe, i0, i1)
+        return (if safe { 2u8 } else { 1u8 }, i0, i1)
     }
 
     @noinline
@@ -551,6 +595,12 @@ impl PathTypeCache {
     /// `PathTypeCache()` makes its slots as it first keeps a type.
     pub fn new() -> PathTypeCache {
         return PathTypeCache { positions: empty_positions(), types: [NO_TYPE; CACHE_SLOTS] }
+    }
+
+    /// Whether `PathSections` is currently active for the ongoing search.
+    @inline
+    pub fn sections_active(self) -> bool {
+        return self.aside.value.sections.active
     }
 
     /// Moves `self` out into the returned value, leaving an empty uninitialized shell in `self`,
@@ -1287,13 +1337,20 @@ impl PathStates {
             computations[usize(state)] = u8.wrap(able)
             types[usize(state)] = from_state(f, r, state, bits, water or f.own_waters() & fluid != 0, lava_mask & fluid != 0, open)
         }
+        let frog_prefer_jump = f.tag_or_empty(String("minecraft:frog_prefer_jump_to"))
         var flags = List<u8>()
         flags.reserve(types.len())
-        for t in types {
-            flags.push(if AROUND_SPECIAL_MASK & (1u32 << u32(t)) != 0 { FLAG_AROUND_SPECIAL } else { 0u8 })
+        for s in 0usize..types.len() {
+            let st = u32.wrap(s)
+            var fl = if AROUND_SPECIAL_MASK & (1u32 << u32(types[s])) != 0 { FLAG_AROUND_SPECIAL } else { 0u8 }
+            if f.in_set(st, frog_prefer_jump) { fl |= FLAG_PREFER_JUMP }
+            if f.fluid(st) == EMPTY_FLUID { fl |= FLAG_SWIM_EMPTY }
+            if f.in_water_tag(st) { fl |= FLAG_SWIM_WATER }
+            if f.is_air(st) { fl |= FLAG_SWIM_AIR }
+            if u32(computations[s]) & (1u32 << COMPUTATION_WATER) != 0 { fl |= FLAG_SWIM_ABLE }
+            flags.push(fl)
         }
         let floatable = fluid_mask(f, "minecraft:entity_floatable")
-        let frog_prefer_jump = f.tag_or_empty(String("minecraft:frog_prefer_jump_to"))
         let water_block = named(f, "minecraft:water")
         return PathStates { data: Shared(PathStatesData { types: types, flags: flags, computations: computations, frog_prefer_jump: frog_prefer_jump, water_block: water_block }), floatable: floatable, floats_water: floatable & water_mask != 0, floats_lava: floatable & lava_mask != 0 }
     }
@@ -1311,7 +1368,8 @@ impl PathStates {
         for (state, t) in blocks {
             if usize(state) < types.len() {
                 types[usize(state)] = t
-                flags[usize(state)] = if AROUND_SPECIAL_MASK & (1u32 << u32(t)) != 0 { FLAG_AROUND_SPECIAL } else { 0u8 }
+                let sp = if AROUND_SPECIAL_MASK & (1u32 << u32(t)) != 0 { FLAG_AROUND_SPECIAL } else { 0u8 }
+                flags[usize(state)] = (flags[usize(state)] & ~FLAG_AROUND_SPECIAL) | sp
             }
         }
         let data = Shared(PathStatesData { types: types, flags: flags, computations: base.value.computations.copy(), frog_prefer_jump: base.value.frog_prefer_jump.copy(), water_block: base.value.water_block })
@@ -1343,6 +1401,118 @@ impl PathStates {
         return u32(self.data.value.computations[usize(state)]) & (1u32 << computation) != 0
     }
 
+    /// Fast `#frog_prefer_jump_to` check at `(x, y, z)` using per-section palette bit and
+    /// precomputed `FLAG_PREFER_JUMP` in `PathStatesData.flags`.
+    @inline
+    pub fn is_prefer_jump_at<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> bool {
+        if cache.aside.value.sections.active {
+            let sec_i = cache.aside.value.sections.resolve_slot(blocks, x, y, z)
+            let u = cache.aside.value.sections.slots[sec_i].uniform
+            if u != -2 {
+                if not cache.aside.value.sections.slots[sec_i].has_prefer_jump(self) {
+                    return false
+                }
+                let st = if u >= 0 {
+                    u32.wrap(u)
+                } else {
+                    unsafe { cache.aside.value.sections.slots[sec_i].states.as_ptr().add(usize.wrap(((y & 15) << 8) | ((z & 15) << 4) | (x & 15))).read() }
+                }
+                return unsafe { (self.data.value.flags.as_ptr().add(usize(st)).read() & FLAG_PREFER_JUMP) != 0u8 }
+            }
+        }
+        let st = cache.search_state(blocks, x, y, z)
+        return unsafe { (self.data.value.flags.as_ptr().add(usize(st)).read() & FLAG_PREFER_JUMP) != 0u8 }
+    }
+
+    /// Fast `SwimNodeEvaluator.getPathTypeOfMob` using precomputed `flags` bits and
+    /// single-section fast paths for uniform or interior boxes.
+    pub fn swim_type_fast<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, wide: i32, tall: i32) -> (u8, u8) {
+        unsafe {
+            let fp = self.data.value.flags.as_ptr()
+            if cache.aside.value.sections.active and (x >> 4) == ((x + wide - 1) >> 4) and (y >> 4) == ((y + tall - 1) >> 4) and (z >> 4) == ((z + wide - 1) >> 4) {
+                let sec_i = cache.aside.value.sections.resolve_slot(blocks, x, y, z)
+                let u = cache.aside.value.sections.slots[sec_i].uniform
+                if u >= 0 {
+                    let fl = fp.add(usize.wrap(u)).read()
+                    let first_empty = if (fl & FLAG_SWIM_EMPTY) != 0u8 { 1u8 } else { 0u8 }
+                    if (fl & (FLAG_SWIM_EMPTY | FLAG_SWIM_AIR)) == (FLAG_SWIM_EMPTY | FLAG_SWIM_AIR) {
+                        let below_fl = fp.add(usize(cache.search_state(blocks, x, y - 1, z))).read()
+                        if (below_fl & FLAG_SWIM_ABLE) != 0u8 {
+                            return (PATH_BREACH, first_empty)
+                        }
+                    }
+                    if (fl & FLAG_SWIM_WATER) == 0u8 {
+                        return (PATH_BLOCKED, first_empty)
+                    }
+                    return (if (fl & FLAG_SWIM_ABLE) != 0u8 { PATH_WATER } else { PATH_BLOCKED }, first_empty)
+                }
+                if u == -1 {
+                    let sp = cache.aside.value.sections.slots[sec_i].states.as_ptr()
+                    var last_fl = 0u8
+                    var first_empty = 0u8
+                    var first = true
+                    let lx0 = x & 15
+                    let ly0 = y & 15
+                    let lz0 = z & 15
+                    for dx in 0..wide {
+                        let lx = lx0 + dx
+                        for dy in 0..tall {
+                            let ly_sh = (ly0 + dy) << 8
+                            for dz in 0..wide {
+                                let st = sp.add(usize.wrap(ly_sh | ((lz0 + dz) << 4) | lx)).read()
+                                let fl = fp.add(usize(st)).read()
+                                last_fl = fl
+                                if first {
+                                    if (fl & FLAG_SWIM_EMPTY) != 0u8 { first_empty = 1u8 }
+                                    first = false
+                                }
+                                if (fl & (FLAG_SWIM_EMPTY | FLAG_SWIM_AIR)) == (FLAG_SWIM_EMPTY | FLAG_SWIM_AIR) {
+                                    let below_st = if ly0 + dy > 0 {
+                                        sp.add(usize.wrap(((ly0 + dy - 1) << 8) | ((lz0 + dz) << 4) | lx)).read()
+                                    } else {
+                                        cache.search_state(blocks, x + dx, y + dy - 1, z + dz)
+                                    }
+                                    if (fp.add(usize(below_st)).read() & FLAG_SWIM_ABLE) != 0u8 {
+                                        return (PATH_BREACH, first_empty)
+                                    }
+                                }
+                                if (fl & FLAG_SWIM_WATER) == 0u8 {
+                                    return (PATH_BLOCKED, first_empty)
+                                }
+                            }
+                        }
+                    }
+                    return (if (last_fl & FLAG_SWIM_ABLE) != 0u8 { PATH_WATER } else { PATH_BLOCKED }, first_empty)
+                }
+            }
+            var last_fl = 0u8
+            var first_empty = 0u8
+            var first = true
+            for xx in x..x + wide {
+                for yy in y..y + tall {
+                    for zz in z..z + wide {
+                        let st = cache.search_state(blocks, xx, yy, zz)
+                        let fl = fp.add(usize(st)).read()
+                        last_fl = fl
+                        if first {
+                            if (fl & FLAG_SWIM_EMPTY) != 0u8 { first_empty = 1u8 }
+                            first = false
+                        }
+                        if (fl & (FLAG_SWIM_EMPTY | FLAG_SWIM_AIR)) == (FLAG_SWIM_EMPTY | FLAG_SWIM_AIR) {
+                            if (fp.add(usize(cache.search_state(blocks, xx, yy - 1, zz))).read() & FLAG_SWIM_ABLE) != 0u8 {
+                                return (PATH_BREACH, first_empty)
+                            }
+                        }
+                        if (fl & FLAG_SWIM_WATER) == 0u8 {
+                            return (PATH_BLOCKED, first_empty)
+                        }
+                    }
+                }
+            }
+            return (if (last_fl & FLAG_SWIM_ABLE) != 0u8 { PATH_WATER } else { PATH_BLOCKED }, first_empty)
+        }
+    }
+
     /// Single-block path type lookup using `probe_direct` and `PathSections` when `cache.plain()`,
     /// assuming `cache.ensure_inited()` was already called by the search entrypoint.
     @inline
@@ -1356,49 +1526,216 @@ impl PathStates {
         return cache.get_or_compute(self, blocks, x, y, z)
     }
 
-    /// `AmphibiousNodeEvaluator.getPathType` water-border check when `(x, y, z)` may be water:
-    /// returns `PATH_WATER` / `PATH_WATER_BORDER` if center is water, or `255u8` otherwise.
-    pub fn amphibious_water_check<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32) -> u8 {
-        if cache.plain() and cache.aside.value.sections.active {
-            let lx = x & 15
-            let ly = y & 15
-            let lz = z & 15
-            if lx >= 1 and lx <= 14 and ly >= 1 and ly <= 14 and lz >= 1 and lz <= 14 {
-                let sec_i = cache.aside.value.sections.resolve_slot(blocks, x, y, z)
-                let u = cache.aside.value.sections.slots[sec_i].uniform
-                if u != -2 {
-                    unsafe {
-                        let pos_p = cache.positions.as_mut_ptr()
-                        let typ_p = cache.types.as_mut_ptr()
-                        let tp = self.data.value.types.as_ptr()
-                        let ut = if u >= 0 { tp.add(usize.wrap(u)).read() } else { 0u8 }
-                        let sec_sp = if u >= 0 { cache.aside.value.sections.slots[sec_i].states.as_ptr() } else { cache.aside.value.sections.slots[sec_i].states.as_ptr() }
-                        let k = pack(x, y, z)
-                        let c = probe_sec_slot(pos_p, typ_p, tp, sec_sp, u, ut, k, ((ly << 8) | (lz << 4) | lx), mut cache.gen)
-                        if c != PATH_WATER {
-                            return 255u8
-                        }
-                        if probe_sec_slot(pos_p, typ_p, tp, sec_sp, u, ut, pack(x, y - 1, z), (((ly - 1) << 8) | (lz << 4) | lx), mut cache.gen) == PATH_BLOCKED { return PATH_WATER_BORDER }
-                        if probe_sec_slot(pos_p, typ_p, tp, sec_sp, u, ut, pack(x, y + 1, z), (((ly + 1) << 8) | (lz << 4) | lx), mut cache.gen) == PATH_BLOCKED { return PATH_WATER_BORDER }
-                        if probe_sec_slot(pos_p, typ_p, tp, sec_sp, u, ut, pack(x, y, z - 1), ((ly << 8) | ((lz - 1) << 4) | lx), mut cache.gen) == PATH_BLOCKED { return PATH_WATER_BORDER }
-                        if probe_sec_slot(pos_p, typ_p, tp, sec_sp, u, ut, pack(x, y, z + 1), ((ly << 8) | ((lz + 1) << 4) | lx), mut cache.gen) == PATH_BLOCKED { return PATH_WATER_BORDER }
-                        if probe_sec_slot(pos_p, typ_p, tp, sec_sp, u, ut, pack(x - 1, y, z), ((ly << 8) | (lz << 4) | (lx - 1)), mut cache.gen) == PATH_BLOCKED { return PATH_WATER_BORDER }
-                        if probe_sec_slot(pos_p, typ_p, tp, sec_sp, u, ut, pack(x + 1, y, z), ((ly << 8) | (lz << 4) | (lx + 1)), mut cache.gen) == PATH_BLOCKED { return PATH_WATER_BORDER }
-                        return PATH_WATER
+    /// Cache-first `AmphibiousNodeEvaluator.getPathType` + `at_inited`: probes `(x, y, z)` once
+    /// using `PathTypeCache` first (no `resolve_slot` on cache hits) with constant-delta hashes,
+    /// checks the 6 water-border neighbors if water, and falls through to `at_inited` reusing `c`
+    /// without re-probing `(x, y, z)`.
+    pub fn amphibious_at_inited<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32, is_frog: bool) -> u8 {
+        if is_frog and self.is_prefer_jump_at(blocks, mut cache, x, y - 1, z) {
+            return PATH_OPEN
+        }
+        if cache.plain() {
+            let k0 = pack(x, y, z)
+            let h0 = u64.wrap(k0).wrapping_mul(CACHE_HASH_MUL)
+            let step_xyz = ((x - 1) & 0x3FFFFFF) <= 0x3FFFFFD and ((z - 1) & 0x3FFFFFF) <= 0x3FFFFFD and ((y - 1) & 0xFFF) <= 0xFFD
+            var d = false
+            let c = self.probe_direct_hashed(blocks, mut cache, k0, h0, x, y, z, mut d)
+            if d { cache.gen += 1u64 }
+            if c == PATH_WATER {
+                if step_xyz {
+                    d = false
+                    let b0 = self.probe_direct_hashed(blocks, mut cache, k0 - 1i64, h0.wrapping_sub(CACHE_HASH_MUL), x, y - 1, z, mut d)
+                    if d { cache.gen += 1u64 }
+                    if b0 == PATH_BLOCKED { return PATH_WATER_BORDER }
+                    d = false
+                    let b1 = self.probe_direct_hashed(blocks, mut cache, k0 + 1i64, h0.wrapping_add(CACHE_HASH_MUL), x, y + 1, z, mut d)
+                    if d { cache.gen += 1u64 }
+                    if b1 == PATH_BLOCKED { return PATH_WATER_BORDER }
+                    d = false
+                    let b2 = self.probe_direct_hashed(blocks, mut cache, k0 - 4096i64, h0.wrapping_sub(CACHE_HASH_DZ), x, y, z - 1, mut d)
+                    if d { cache.gen += 1u64 }
+                    if b2 == PATH_BLOCKED { return PATH_WATER_BORDER }
+                    d = false
+                    let b3 = self.probe_direct_hashed(blocks, mut cache, k0 + 4096i64, h0.wrapping_add(CACHE_HASH_DZ), x, y, z + 1, mut d)
+                    if d { cache.gen += 1u64 }
+                    if b3 == PATH_BLOCKED { return PATH_WATER_BORDER }
+                    d = false
+                    let b4 = self.probe_direct_hashed(blocks, mut cache, k0 - (1i64 << 38), h0.wrapping_sub(CACHE_HASH_DX), x - 1, y, z, mut d)
+                    if d { cache.gen += 1u64 }
+                    if b4 == PATH_BLOCKED { return PATH_WATER_BORDER }
+                    d = false
+                    let b5 = self.probe_direct_hashed(blocks, mut cache, k0 + (1i64 << 38), h0.wrapping_add(CACHE_HASH_DX), x + 1, y, z, mut d)
+                    if d { cache.gen += 1u64 }
+                    return if b5 == PATH_BLOCKED { PATH_WATER_BORDER } else { PATH_WATER }
+                }
+                if self.probe_plain(blocks, mut cache, x, y - 1, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
+                if self.probe_plain(blocks, mut cache, x, y + 1, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
+                if self.probe_plain(blocks, mut cache, x, y, z - 1) == PATH_BLOCKED { return PATH_WATER_BORDER }
+                if self.probe_plain(blocks, mut cache, x, y, z + 1) == PATH_BLOCKED { return PATH_WATER_BORDER }
+                if self.probe_plain(blocks, mut cache, x - 1, y, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
+                if self.probe_plain(blocks, mut cache, x + 1, y, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
+                return PATH_WATER
+            }
+            if c != PATH_OPEN or y < min_y + 1 {
+                return c
+            }
+            d = false
+            let below = if step_xyz {
+                self.probe_direct_hashed(blocks, mut cache, k0 - 1i64, h0.wrapping_sub(CACHE_HASH_MUL), x, y - 1, z, mut d)
+            } else {
+                self.probe_direct(blocks, mut cache, pack(x, y - 1, z), x, y - 1, z, mut d)
+            }
+            if d { cache.gen += 1u64 }
+            if below == PATH_BLOCKED {
+                return self.around_direct(blocks, mut cache, x, y, z, PATH_WALKABLE)
+            }
+            let bit = 1u32 << u32(below)
+            if BELOW_OPEN_MASK & bit != 0 { return PATH_OPEN }
+            if BELOW_SELF_MASK & bit != 0 { return below }
+            if below == PATH_POWDER_SNOW { return PATH_ON_TOP_OF_POWDER_SNOW }
+            if below == PATH_DROP_DOWN { return PATH_ON_TOP_OF_DROP_DOWN }
+            return self.around_direct(blocks, mut cache, x, y, z, PATH_WALKABLE)
+        }
+        if cache.get_or_compute(self, blocks, x, y, z) == PATH_WATER {
+            if cache.get_or_compute(self, blocks, x, y - 1, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
+            if cache.get_or_compute(self, blocks, x, y + 1, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
+            if cache.get_or_compute(self, blocks, x, y, z - 1) == PATH_BLOCKED { return PATH_WATER_BORDER }
+            if cache.get_or_compute(self, blocks, x, y, z + 1) == PATH_BLOCKED { return PATH_WATER_BORDER }
+            if cache.get_or_compute(self, blocks, x - 1, y, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
+            if cache.get_or_compute(self, blocks, x + 1, y, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
+            return PATH_WATER
+        }
+        return self.at_inited(blocks, mut cache, min_y, x, y, z)
+    }
+
+    /// Cache-first `FlyNodeEvaluator.getPathType` stepping `k0 - 1` / `h0 - CACHE_HASH_MUL`
+    /// without redundant `pack`/`mul` or premature `resolve_slot`.
+    pub fn fly_type_plain<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, mob_bx: i32, mob_by: i32, mob_bz: i32, x: i32, y: i32, z: i32) -> u8 {
+        if cache.plain() {
+            let k0 = pack(x, y, z)
+            let h0 = u64.wrap(k0).wrapping_mul(CACHE_HASH_MUL)
+            var d = false
+            var t = self.probe_direct_hashed(blocks, mut cache, k0, h0, x, y, z, mut d)
+            if d { cache.gen += 1u64 }
+            if t == PATH_OPEN and y >= min_y + 1 {
+                d = false
+                let y_wrap = (y & 0xFFF) == 0
+                let below = if y_wrap {
+                    self.probe_direct(blocks, mut cache, pack(x, y - 1, z), x, y - 1, z, mut d)
+                } else {
+                    self.probe_direct_hashed(blocks, mut cache, k0 - 1i64, h0.wrapping_sub(CACHE_HASH_MUL), x, y - 1, z, mut d)
+                }
+                if d { cache.gen += 1u64 }
+                if below == PATH_FIRE or below == PATH_LAVA {
+                    t = PATH_FIRE
+                } else if below == PATH_DAMAGING {
+                    t = PATH_DAMAGING
+                } else if below == PATH_AVOID_IN_AIR {
+                    t = PATH_AVOID_IN_AIR
+                } else if below == PATH_FENCE {
+                    if (x, y - 1, z) != (mob_bx, mob_by, mob_bz) {
+                        t = PATH_FENCE
                     }
+                } else {
+                    t = if below != PATH_WALKABLE and below != PATH_OPEN and below != PATH_WATER { PATH_WALKABLE } else { PATH_OPEN }
                 }
             }
+            if t == PATH_WALKABLE or t == PATH_OPEN {
+                t = self.around_direct(blocks, mut cache, x, y, z, t)
+            }
+            return t
         }
-        if self.probe_plain(blocks, mut cache, x, y, z) != PATH_WATER {
-            return 255u8
+        var t = cache.get_or_compute(self, blocks, x, y, z)
+        if t == PATH_OPEN and y >= min_y + 1 {
+            let below = cache.get_or_compute(self, blocks, x, y - 1, z)
+            if below == PATH_FIRE or below == PATH_LAVA {
+                t = PATH_FIRE
+            } else if below == PATH_DAMAGING {
+                t = PATH_DAMAGING
+            } else if below == PATH_AVOID_IN_AIR {
+                t = PATH_AVOID_IN_AIR
+            } else if below == PATH_FENCE {
+                if (x, y - 1, z) != (mob_bx, mob_by, mob_bz) {
+                    t = PATH_FENCE
+                }
+            } else {
+                t = if below != PATH_WALKABLE and below != PATH_OPEN and below != PATH_WATER { PATH_WALKABLE } else { PATH_OPEN }
+            }
         }
-        if self.probe_plain(blocks, mut cache, x, y - 1, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
-        if self.probe_plain(blocks, mut cache, x, y + 1, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
-        if self.probe_plain(blocks, mut cache, x, y, z - 1) == PATH_BLOCKED { return PATH_WATER_BORDER }
-        if self.probe_plain(blocks, mut cache, x, y, z + 1) == PATH_BLOCKED { return PATH_WATER_BORDER }
-        if self.probe_plain(blocks, mut cache, x - 1, y, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
-        if self.probe_plain(blocks, mut cache, x + 1, y, z) == PATH_BLOCKED { return PATH_WATER_BORDER }
-        return PATH_WATER
+        if t == PATH_WALKABLE or t == PATH_OPEN {
+            t = self.around(blocks, mut cache, x, y, z, t)
+        }
+        return t
+    }
+
+    /// Cache-first fused `at_inited(x, y, z)` + `at_inited(x, y + 1, z)` for `1x2 plain_walk` mobs:
+    /// shares `pack`/`mul` across `y - 1`, `y`, `y + 1` with zero `resolve_slot` on cache hits.
+    pub fn at_pair_inited<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, min_y: i32, x: i32, y: i32, z: i32) -> (u8, u8) {
+        if cache.plain() and ((y - 1) & 0xFFF) <= 0xFFD {
+            let k0 = pack(x, y, z)
+            let h0 = u64.wrap(k0).wrapping_mul(CACHE_HASH_MUL)
+            var d0 = false
+            let t0 = self.probe_direct_hashed(blocks, mut cache, k0, h0, x, y, z, mut d0)
+            var raw0 = t0
+            var around_ran = false
+            if t0 == PATH_OPEN and y >= min_y + 1 {
+                let below0 = self.probe_direct_hashed(blocks, mut cache, k0 - 1i64, h0.wrapping_sub(CACHE_HASH_MUL), x, y - 1, z, mut d0)
+                if d0 { cache.gen += 1u64 }
+                if below0 == PATH_BLOCKED {
+                    raw0 = self.around_direct(blocks, mut cache, x, y, z, PATH_WALKABLE)
+                    around_ran = true
+                } else {
+                    let bit = 1u32 << u32(below0)
+                    if BELOW_OPEN_MASK & bit != 0 {
+                        raw0 = PATH_OPEN
+                    } else if BELOW_SELF_MASK & bit != 0 {
+                        raw0 = below0
+                    } else if below0 == PATH_POWDER_SNOW {
+                        raw0 = PATH_ON_TOP_OF_POWDER_SNOW
+                    } else if below0 == PATH_DROP_DOWN {
+                        raw0 = PATH_ON_TOP_OF_DROP_DOWN
+                    } else {
+                        raw0 = self.around_direct(blocks, mut cache, x, y, z, PATH_WALKABLE)
+                        around_ran = true
+                    }
+                }
+            } else if d0 {
+                cache.gen += 1u64
+            }
+            var d1 = false
+            let t1 = self.probe_direct_hashed(blocks, mut cache, k0 + 1i64, h0.wrapping_add(CACHE_HASH_MUL), x, y + 1, z, mut d1)
+            if t1 != PATH_OPEN or y + 1 < min_y + 1 {
+                if d1 { cache.gen += 1u64 }
+                return (raw0, t1)
+            }
+            let below1 = if not around_ran and not d1 {
+                // `(x, y, z)` was just verified in `cache` and neither `around` nor `t1` evicted it.
+                t0
+            } else {
+                self.probe_direct_hashed(blocks, mut cache, k0, h0, x, y, z, mut d1)
+            }
+            if d1 { cache.gen += 1u64 }
+            if below1 == PATH_BLOCKED {
+                return (raw0, self.around_direct(blocks, mut cache, x, y + 1, z, PATH_WALKABLE))
+            }
+            let bit1 = 1u32 << u32(below1)
+            if BELOW_OPEN_MASK & bit1 != 0 {
+                return (raw0, PATH_OPEN)
+            }
+            if BELOW_SELF_MASK & bit1 != 0 {
+                return (raw0, below1)
+            }
+            if below1 == PATH_POWDER_SNOW {
+                return (raw0, PATH_ON_TOP_OF_POWDER_SNOW)
+            }
+            if below1 == PATH_DROP_DOWN {
+                return (raw0, PATH_ON_TOP_OF_DROP_DOWN)
+            }
+            return (raw0, self.around_direct(blocks, mut cache, x, y + 1, z, PATH_WALKABLE))
+        }
+        let raw0 = self.at_inited(blocks, mut cache, min_y, x, y, z)
+        let raw1 = self.at_inited(blocks, mut cache, min_y, x, y + 1, z)
+        return (raw0, raw1)
     }
 
     /// Like `around`, assuming `cache.ensure_init()` was already called by the search entrypoint.
@@ -1495,12 +1832,15 @@ impl PathStates {
 
     @inline
     fn probe_direct<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, key: i64, x: i32, y: i32, z: i32, dirty: mut bool) -> u8 {
-        // Hot hit path stays tiny so LLVM inlines it into `probe_neighbours` and hoists the
-        // buffer pointers; cold misses branch to `@noinline probe_miss`.
+        return self.probe_direct_hashed(blocks, mut cache, key, u64.wrap(key).wrapping_mul(CACHE_HASH_MUL), x, y, z, mut dirty)
+    }
+
+    @inline
+    fn probe_direct_hashed<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, key: i64, h: u64, x: i32, y: i32, z: i32, dirty: mut bool) -> u8 {
+        // Hot hit path stays tiny so LLVM inlines it and hoists the buffer pointers;
+        // cold misses branch to `@noinline probe_miss`.
         // Invariant: `positions[i] == key` implies `types[i] != NO_TYPE`.
-        let h = u64.wrap(key).wrapping_mul(0x9E3779B97F4A7C15u64)
-        let a = h ^ (h >> 32)
-        let i = usize.wrap(a ^ (a >> 16)) & (CACHE_SLOTS - 1)
+        let i = cache_slot(h)
         unsafe {
             if cache.positions.as_ptr().add(i).read() == key {
                 return cache.types.as_ptr().add(i).read()
@@ -1522,7 +1862,7 @@ impl PathStates {
         let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
         let z1 = (i64(z) & 0x3FFFFFF) << 12
         let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
-        let step_fast = ((z - 1) & 0x3FFFFFF) <= 0x3FFFFFD and ((y - 1) & 0xFFF) <= 0xFFD
+        let step_fast = ((x - 1) & 0x3FFFFFF) <= 0x3FFFFFD and ((z - 1) & 0x3FFFFFF) <= 0x3FFFFFD and ((y - 1) & 0xFFF) <= 0xFFD
         let u = cache.aside.value.sections.slots[sec_i].uniform
         unsafe {
             let pos_p = cache.positions.as_mut_ptr()
@@ -1530,19 +1870,33 @@ impl PathStates {
             if u >= 0 {
                 let ut = self.data.value.types[usize.wrap(u)]
                 if step_fast {
-                    let y0 = i64(y - 1) & 0xFFF
-                    for dx in -1..2 {
-                        let base_k = ((i64(x + dx) & 0x3FFFFFF) << 38) | z0 | y0
-                        var h_y = u64.wrap(base_k).wrapping_mul(CACHE_HASH_MUL)
-                        for dy in 0..3 {
-                            let k0 = base_k + i64(dy)
-                            fill_safe_slot_hashed(pos_p, typ_p, k0, h_y, ut, mut dirty)
-                            if dx != 0 {
-                                fill_safe_slot_hashed(pos_p, typ_p, k0 + 4096i64, h_y.wrapping_add(CACHE_HASH_DZ), ut, mut dirty)
-                            }
-                            fill_safe_slot_hashed(pos_p, typ_p, k0 + 8192i64, h_y.wrapping_add(CACHE_HASH_DZ.wrapping_add(CACHE_HASH_DZ)), ut, mut dirty)
-                            h_y = h_y.wrapping_add(CACHE_HASH_MUL)
-                        }
+                    let dz2 = CACHE_HASH_DZ.wrapping_add(CACHE_HASH_DZ)
+                    let base_xm = ((i64(x - 1) & 0x3FFFFFF) << 38) | z0 | (i64(y - 1) & 0xFFF)
+                    let h_xm = u64.wrap(base_xm).wrapping_mul(CACHE_HASH_MUL)
+                    var hy = h_xm
+                    for dy in 0..3 {
+                        let k0 = base_xm + i64(dy)
+                        fill_safe_slot_hashed(pos_p, typ_p, k0, hy, ut, mut dirty)
+                        fill_safe_slot_hashed(pos_p, typ_p, k0 + 4096i64, hy.wrapping_add(CACHE_HASH_DZ), ut, mut dirty)
+                        fill_safe_slot_hashed(pos_p, typ_p, k0 + 8192i64, hy.wrapping_add(dz2), ut, mut dirty)
+                        hy = hy.wrapping_add(CACHE_HASH_MUL)
+                    }
+                    let base_x0 = base_xm + (1i64 << 38)
+                    hy = h_xm.wrapping_add(CACHE_HASH_DX)
+                    for dy in 0..3 {
+                        let k0 = base_x0 + i64(dy)
+                        fill_safe_slot_hashed(pos_p, typ_p, k0, hy, ut, mut dirty)
+                        fill_safe_slot_hashed(pos_p, typ_p, k0 + 8192i64, hy.wrapping_add(dz2), ut, mut dirty)
+                        hy = hy.wrapping_add(CACHE_HASH_MUL)
+                    }
+                    let base_xp = base_x0 + (1i64 << 38)
+                    hy = h_xm.wrapping_add(CACHE_HASH_DX).wrapping_add(CACHE_HASH_DX)
+                    for dy in 0..3 {
+                        let k0 = base_xp + i64(dy)
+                        fill_safe_slot_hashed(pos_p, typ_p, k0, hy, ut, mut dirty)
+                        fill_safe_slot_hashed(pos_p, typ_p, k0 + 4096i64, hy.wrapping_add(CACHE_HASH_DZ), ut, mut dirty)
+                        fill_safe_slot_hashed(pos_p, typ_p, k0 + 8192i64, hy.wrapping_add(dz2), ut, mut dirty)
+                        hy = hy.wrapping_add(CACHE_HASH_MUL)
                     }
                     return
                 }
@@ -1565,42 +1919,68 @@ impl PathStates {
             let lz1 = lz << 4
             let lz2 = (lz + 1) << 4
             if step_fast {
-                let y0 = i64(y - 1) & 0xFFF
-                for dx in -1..2 {
-                    let base_k = ((i64(x + dx) & 0x3FFFFFF) << 38) | z0 | y0
-                    var h_y = u64.wrap(base_k).wrapping_mul(CACHE_HASH_MUL)
-                    let blx = lx + dx
-                    for dy in 0..3 {
-                        let k0 = base_k + i64(dy)
-                        let base_idx = ((ly + dy - 1) << 8) | blx
-                        let i0 = cache_slot(h_y)
-                        if pos_p.add(i0).read() != k0 {
-                            let t0 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz0)).read())).read()
-                            pos_p.add(i0).write(k0)
-                            typ_p.add(i0).write(t0)
-                            dirty = true
-                        }
-                        let h1 = h_y.wrapping_add(CACHE_HASH_DZ)
-                        if dx != 0 {
-                            let k1 = k0 + 4096i64
-                            let i1 = cache_slot(h1)
-                            if pos_p.add(i1).read() != k1 {
-                                let t1 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz1)).read())).read()
-                                pos_p.add(i1).write(k1)
-                                typ_p.add(i1).write(t1)
-                                dirty = true
-                            }
-                        }
-                        let k2 = k0 + 8192i64
-                        let i2 = cache_slot(h1.wrapping_add(CACHE_HASH_DZ))
-                        if pos_p.add(i2).read() != k2 {
-                            let t2 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz2)).read())).read()
-                            pos_p.add(i2).write(k2)
-                            typ_p.add(i2).write(t2)
-                            dirty = true
-                        }
-                        h_y = h_y.wrapping_add(CACHE_HASH_MUL)
+                let dz2 = CACHE_HASH_DZ.wrapping_add(CACHE_HASH_DZ)
+                let base_xm = ((i64(x - 1) & 0x3FFFFFF) << 38) | z0 | (i64(y - 1) & 0xFFF)
+                let h_xm = u64.wrap(base_xm).wrapping_mul(CACHE_HASH_MUL)
+                var hy = h_xm
+                for dy in 0..3 {
+                    let k0 = base_xm + i64(dy)
+                    let base_idx = ((ly + dy - 1) << 8) | (lx - 1)
+                    let i0 = cache_slot(hy)
+                    if pos_p.add(i0).read() != k0 {
+                        let t0 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz0)).read())).read()
+                        pos_p.add(i0).write(k0); typ_p.add(i0).write(t0); dirty = true
                     }
+                    let i1 = cache_slot(hy.wrapping_add(CACHE_HASH_DZ))
+                    if pos_p.add(i1).read() != k0 + 4096i64 {
+                        let t1 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz1)).read())).read()
+                        pos_p.add(i1).write(k0 + 4096i64); typ_p.add(i1).write(t1); dirty = true
+                    }
+                    let i2 = cache_slot(hy.wrapping_add(dz2))
+                    if pos_p.add(i2).read() != k0 + 8192i64 {
+                        let t2 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz2)).read())).read()
+                        pos_p.add(i2).write(k0 + 8192i64); typ_p.add(i2).write(t2); dirty = true
+                    }
+                    hy = hy.wrapping_add(CACHE_HASH_MUL)
+                }
+                let base_x0 = base_xm + (1i64 << 38)
+                hy = h_xm.wrapping_add(CACHE_HASH_DX)
+                for dy in 0..3 {
+                    let k0 = base_x0 + i64(dy)
+                    let base_idx = ((ly + dy - 1) << 8) | lx
+                    let i0 = cache_slot(hy)
+                    if pos_p.add(i0).read() != k0 {
+                        let t0 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz0)).read())).read()
+                        pos_p.add(i0).write(k0); typ_p.add(i0).write(t0); dirty = true
+                    }
+                    let i2 = cache_slot(hy.wrapping_add(dz2))
+                    if pos_p.add(i2).read() != k0 + 8192i64 {
+                        let t2 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz2)).read())).read()
+                        pos_p.add(i2).write(k0 + 8192i64); typ_p.add(i2).write(t2); dirty = true
+                    }
+                    hy = hy.wrapping_add(CACHE_HASH_MUL)
+                }
+                let base_xp = base_x0 + (1i64 << 38)
+                hy = h_xm.wrapping_add(CACHE_HASH_DX).wrapping_add(CACHE_HASH_DX)
+                for dy in 0..3 {
+                    let k0 = base_xp + i64(dy)
+                    let base_idx = ((ly + dy - 1) << 8) | (lx + 1)
+                    let i0 = cache_slot(hy)
+                    if pos_p.add(i0).read() != k0 {
+                        let t0 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz0)).read())).read()
+                        pos_p.add(i0).write(k0); typ_p.add(i0).write(t0); dirty = true
+                    }
+                    let i1 = cache_slot(hy.wrapping_add(CACHE_HASH_DZ))
+                    if pos_p.add(i1).read() != k0 + 4096i64 {
+                        let t1 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz1)).read())).read()
+                        pos_p.add(i1).write(k0 + 4096i64); typ_p.add(i1).write(t1); dirty = true
+                    }
+                    let i2 = cache_slot(hy.wrapping_add(dz2))
+                    if pos_p.add(i2).read() != k0 + 8192i64 {
+                        let t2 = tp.add(usize(sec_sp.add(usize.wrap(base_idx | lz2)).read())).read()
+                        pos_p.add(i2).write(k0 + 8192i64); typ_p.add(i2).write(t2); dirty = true
+                    }
+                    hy = hy.wrapping_add(CACHE_HASH_MUL)
                 }
                 return
             }
@@ -1874,6 +2254,89 @@ impl PathStates {
         }
     }
 
+    fn probe_neighbours_checked_y_boundary(self, cache: mut PathTypeCache, i_lo: usize, i_hi: usize, x: i32, y: i32, z: i32, lx: i32, ly: i32, lz: i32, otherwise: u8, dirty: mut bool) -> u8 {
+        let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
+        let z1 = (i64(z) & 0x3FFFFFF) << 12
+        let z2 = (i64(z + 1) & 0x3FFFFFF) << 12
+        let step_fast = ((z - 1) & 0x3FFFFFF) <= 0x3FFFFFD and ((y - 1) & 0xFFF) <= 0xFFD
+        let u_lo = cache.aside.value.sections.slots[i_lo].uniform
+        let u_hi = cache.aside.value.sections.slots[i_hi].uniform
+        let lz0 = (lz - 1) << 4
+        let lz1 = lz << 4
+        let lz2 = (lz + 1) << 4
+        let is_bot = ly == 0
+        unsafe {
+            let pos_p = cache.positions.as_mut_ptr()
+            let typ_p = cache.types.as_mut_ptr()
+            let tp = self.data.value.types.as_ptr()
+            let ut_lo = if u_lo >= 0 { tp.add(usize.wrap(u_lo)).read() } else { 0u8 }
+            let ut_hi = if u_hi >= 0 { tp.add(usize.wrap(u_hi)).read() } else { 0u8 }
+            let sp_lo = cache.aside.value.sections.slots[i_lo].states.as_ptr()
+            let sp_hi = cache.aside.value.sections.slots[i_hi].states.as_ptr()
+            if step_fast {
+                let y0 = i64(y - 1) & 0xFFF
+                for dx in -1..2 {
+                    let base_k = ((i64(x + dx) & 0x3FFFFFF) << 38) | z0 | y0
+                    var h_y = u64.wrap(base_k).wrapping_mul(CACHE_HASH_MUL)
+                    let blx = lx + dx
+                    for dy in 0..3 {
+                        let use_hi = if is_bot { dy >= 1 } else { dy == 2 }
+                        let bly = if is_bot {
+                            if dy == 0 { 15 } else { dy - 1 }
+                        } else {
+                            if dy == 2 { 0 } else { 14 + dy }
+                        }
+                        let base_idx = (bly << 8) | blx
+                        let u = if use_hi { u_hi } else { u_lo }
+                        let ut = if use_hi { ut_hi } else { ut_lo }
+                        let sp = if use_hi { sp_hi } else { sp_lo }
+                        let k0 = base_k + i64(dy)
+                        let t0 = probe_sec_hashed(pos_p, typ_p, tp, sp, u, ut, k0, h_y, base_idx | lz0, mut dirty)
+                        if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 { return special_around(t0) }
+                        let h1 = h_y.wrapping_add(CACHE_HASH_DZ)
+                        if dx != 0 {
+                            let t1 = probe_sec_hashed(pos_p, typ_p, tp, sp, u, ut, k0 + 4096i64, h1, base_idx | lz1, mut dirty)
+                            if AROUND_SPECIAL_MASK & (1u32 << u32(t1)) != 0 { return special_around(t1) }
+                        }
+                        let t2 = probe_sec_hashed(pos_p, typ_p, tp, sp, u, ut, k0 + 8192i64, h1.wrapping_add(CACHE_HASH_DZ), base_idx | lz2, mut dirty)
+                        if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 { return special_around(t2) }
+                        h_y = h_y.wrapping_add(CACHE_HASH_MUL)
+                    }
+                }
+                return otherwise
+            }
+            for dx in -1..2 {
+                let px = (i64(x + dx) & 0x3FFFFFF) << 38
+                let blx = lx + dx
+                for dy in 0..3 {
+                    let use_hi = if is_bot { dy >= 1 } else { dy == 2 }
+                    let bly = if is_bot {
+                        if dy == 0 { 15 } else { dy - 1 }
+                    } else {
+                        if dy == 2 { 0 } else { 14 + dy }
+                    }
+                    let base_idx = (bly << 8) | blx
+                    let u = if use_hi { u_hi } else { u_lo }
+                    let ut = if use_hi { ut_hi } else { ut_lo }
+                    let sp = if use_hi { sp_hi } else { sp_lo }
+                    let pxy = px | (i64(y + dy - 1) & 0xFFF)
+                    let k0 = pxy | z0
+                    let t0 = probe_sec_hashed(pos_p, typ_p, tp, sp, u, ut, k0, u64.wrap(k0).wrapping_mul(CACHE_HASH_MUL), base_idx | lz0, mut dirty)
+                    if AROUND_SPECIAL_MASK & (1u32 << u32(t0)) != 0 { return special_around(t0) }
+                    if dx != 0 {
+                        let k1 = pxy | z1
+                        let t1 = probe_sec_hashed(pos_p, typ_p, tp, sp, u, ut, k1, u64.wrap(k1).wrapping_mul(CACHE_HASH_MUL), base_idx | lz1, mut dirty)
+                        if AROUND_SPECIAL_MASK & (1u32 << u32(t1)) != 0 { return special_around(t1) }
+                    }
+                    let k2 = pxy | z2
+                    let t2 = probe_sec_hashed(pos_p, typ_p, tp, sp, u, ut, k2, u64.wrap(k2).wrapping_mul(CACHE_HASH_MUL), base_idx | lz2, mut dirty)
+                    if AROUND_SPECIAL_MASK & (1u32 << u32(t2)) != 0 { return special_around(t2) }
+                }
+            }
+        }
+        return otherwise
+    }
+
     fn probe_neighbours_safe_boundary<B: CollisionBlocks>(self, blocks: B, cache: mut PathTypeCache, x: i32, y: i32, z: i32, dirty: mut bool) {
         let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
         let z1 = (i64(z) & 0x3FFFFFF) << 12
@@ -1948,17 +2411,18 @@ impl PathStates {
                     }
                     return self.probe_neighbours_checked_interior(mut cache, sec_i, x, y, z, lx, ly, lz, otherwise, mut dirty)
                 }
-            } else if not cache.has_held_special {
-                if lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 {
-                    let (safe, i_lo, i_hi) = cache.aside.value.sections.around_safe_y_boundary(blocks, self, x, y, z, lx, lz)
-                    if safe {
-                        self.probe_neighbours_safe_y_boundary(mut cache, i_lo, i_hi, x, y, z, lx, ly, lz, mut dirty)
-                        return otherwise
-                    }
-                } else if cache.aside.value.sections.around_safe_boundary(blocks, self, x, y, z) {
-                    self.probe_neighbours_safe_boundary(blocks, mut cache, x, y, z, mut dirty)
+            } else if lx >= 1 and lx <= 14 and lz >= 1 and lz <= 14 {
+                let (st, i_lo, i_hi) = cache.aside.value.sections.around_safe_y_boundary(blocks, self, x, y, z, lx, lz)
+                if st == 2u8 and not cache.has_held_special {
+                    self.probe_neighbours_safe_y_boundary(mut cache, i_lo, i_hi, x, y, z, lx, ly, lz, mut dirty)
                     return otherwise
                 }
+                if st != 0u8 {
+                    return self.probe_neighbours_checked_y_boundary(mut cache, i_lo, i_hi, x, y, z, lx, ly, lz, otherwise, mut dirty)
+                }
+            } else if not cache.has_held_special and cache.aside.value.sections.around_safe_boundary(blocks, self, x, y, z) {
+                self.probe_neighbours_safe_boundary(blocks, mut cache, x, y, z, mut dirty)
+                return otherwise
             }
         }
         let z0 = (i64(z - 1) & 0x3FFFFFF) << 12
@@ -2027,8 +2491,8 @@ unsafe fn fill_safe_slot_hashed(pos_p: *i64, typ_p: *u8, key: i64, h: u64, t: u8
 }
 
 @inline
-unsafe fn probe_sec_slot(pos_p: *i64, typ_p: *u8, tp: *const u8, sec_sp: *const u32, u: i32, ut: u8, key: i64, sec_idx: i32, gen: mut u64) -> u8 {
-    let i = cache_slot(u64.wrap(key).wrapping_mul(CACHE_HASH_MUL))
+unsafe fn probe_sec_hashed(pos_p: *i64, typ_p: *u8, tp: *const u8, sec_sp: *const u32, u: i32, ut: u8, key: i64, h: u64, sec_idx: i32, dirty: mut bool) -> u8 {
+    let i = cache_slot(h)
     unsafe {
         if pos_p.add(i).read() == key {
             return typ_p.add(i).read()
@@ -2036,7 +2500,7 @@ unsafe fn probe_sec_slot(pos_p: *i64, typ_p: *u8, tp: *const u8, sec_sp: *const 
         let t = if u >= 0 { ut } else { tp.add(usize(sec_sp.add(usize.wrap(sec_idx)).read())).read() }
         pos_p.add(i).write(key)
         typ_p.add(i).write(t)
-        gen += 1u64
+        dirty = true
         return t
     }
 }
