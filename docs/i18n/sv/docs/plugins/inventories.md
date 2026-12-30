@@ -141,7 +141,7 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 }
 ```
 
-Anropa `item.tooltip(ctx)` och använd `.hides(name)` på resultatet för att se om en komponent finns i listan över dolda komponenter, oavsett hur `hide_tooltip` är inställt. Samma komponent får inte stå i både `hide` och `show`, även om du använder olika namn som `enchantments` och `minecraft:enchantments`.
+Anropa `item.current_tooltip(ctx)` och använd `.hides(name)` på resultatet för att se om en komponent finns i listan över dolda komponenter, oavsett hur `hide_tooltip` är inställt. Samma komponent får inte stå i både `hide` och `show`, även om du använder olika namn som `enchantments` och `minecraft:enchantments`.
 
 `item.current_model_data(ctx)` läser de modelldata som gäller. Bara de listor du anger ersätts. Använd `[]` för att tömma en kanal. De övriga kanalerna behåller sina värden i samma ordning. Ange nya färger som 24-bitars RGB. Om inga värden ändras förblir saknade, borttagna och ärvda komponenter oförändrade.
 

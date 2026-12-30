@@ -141,7 +141,7 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 }
 ```
 
-Wywołaj `item.tooltip(ctx)` i na wyniku użyj `.hides(name)`, aby sprawdzić, czy komponent jest na liście ukrytych komponentów. Wynik nie zależy od ustawienia `hide_tooltip`. Ten sam komponent nie może występować jednocześnie w `hide` i `show`, nawet pod różnymi nazwami, takimi jak `enchantments` i `minecraft:enchantments`.
+Wywołaj `item.current_tooltip(ctx)` i na wyniku użyj `.hides(name)`, aby sprawdzić, czy komponent jest na liście ukrytych komponentów. Wynik nie zależy od ustawienia `hide_tooltip`. Ten sam komponent nie może występować jednocześnie w `hide` i `show`, nawet pod różnymi nazwami, takimi jak `enchantments` i `minecraft:enchantments`.
 
 `item.current_model_data(ctx)` odczytuje obowiązujące dane modelu. Zastępowane są tylko podane listy. Użyj `[]`, aby opróżnić jeden kanał. Pozostałe kanały zachowują wartości i ich kolejność. Nowe kolory podawaj w formacie 24-bitowego RGB. Jeśli żadna wartość się nie zmieni, brakujące, usunięte i odziedziczone komponenty zachowają dotychczasowy stan.
 

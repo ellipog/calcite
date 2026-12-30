@@ -141,7 +141,7 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 }
 ```
 
-调用 `item.tooltip(ctx)` 后，用返回值的 `.hides(name)` 检查某个组件是否在隐藏列表中。结果不受 `hide_tooltip` 影响。同一组件不能同时出现在 `hide` 和 `show` 中，即使用 `enchantments` 和 `minecraft:enchantments` 这样的不同写法也不行。
+调用 `item.current_tooltip(ctx)` 后，用返回值的 `.hides(name)` 检查某个组件是否在隐藏列表中。结果不受 `hide_tooltip` 影响。同一组件不能同时出现在 `hide` 和 `show` 中，即使用 `enchantments` 和 `minecraft:enchantments` 这样的不同写法也不行。
 
 `item.current_model_data(ctx)` 读取实际生效的模型数据。只会替换你指定的列表。传入 `[]` 可清空对应的通道，其他通道的值和顺序保持不变。新颜色使用 24 位 RGB。若编辑没有改变任何值，原本不存在、已移除或从默认值继承的组件会保持原状。
 

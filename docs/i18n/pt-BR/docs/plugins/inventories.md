@@ -141,7 +141,7 @@ pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 }
 ```
 
-Chame `item.tooltip(ctx)` e use `.hides(name)` no resultado para saber se um componente está na lista de componentes ocultos, independentemente de `hide_tooltip`. Não inclua o mesmo componente em `hide` e `show`, mesmo com nomes diferentes como `enchantments` e `minecraft:enchantments`.
+Chame `item.current_tooltip(ctx)` e use `.hides(name)` no resultado para saber se um componente está na lista de componentes ocultos, independentemente de `hide_tooltip`. Não inclua o mesmo componente em `hide` e `show`, mesmo com nomes diferentes como `enchantments` e `minecraft:enchantments`.
 
 `item.current_model_data(ctx)` lê os dados do modelo em vigor. Só as listas que você informar serão substituídas. Use `[]` para esvaziar um canal. Os demais mantêm os valores na mesma ordem. Informe as novas cores em RGB de 24 bits. Se a edição não mudar nenhum valor, os componentes ausentes, removidos ou herdados ficam como estavam.
 

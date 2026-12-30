@@ -109,20 +109,30 @@ fn model_strings(values: List<String>) -> Tag {
     return Tag.List(out)
 }
 
-fn model_colors(values: List<i32>) -> Tag ! AbiError {
+// `known` are the item's own colors. The game stores one given as three numbers with its high byte
+// set, and what was read from an item can go back to it.
+fn model_colors(values: List<i32>, known: List<i32> = []) -> Tag ! AbiError {
     var out = List<Tag>()
     for value in values {
-        if value < 0 or value > 16777215 { fail invalid() }
+        if (value < 0 or value > 16777215) and not known.contains(value) { fail invalid() }
         out.push(Tag.Int(value))
     }
     return Tag.List(out)
 }
 
 impl ModelDataEdit {
-    fn replacements(self) -> LinkedMap<String, Tag> ! AbiError {
+    fn replacements(self, before: LinkedMap<String, Tag>) -> LinkedMap<String, Tag> ! AbiError {
         var fields = LinkedMap<String, Tag>()
         if let values = self.floats { fields.insert("floats", try model_numbers(values)) }
-        if let values = self.colors { fields.insert("colors", try model_colors(values)) }
+        if let values = self.colors {
+            var known = List<i32>()
+            if let Tag.List(colors) = before.find("colors") {
+                for color in colors {
+                    if let Tag.Int(value) = color { known.push(value) }
+                }
+            }
+            fields.insert("colors", try model_colors(values, known))
+        }
         if let values = self.flags { fields.insert("flags", model_flags(values)) }
         if let values = self.strings { fields.insert("strings", model_strings(values)) }
         return fields
@@ -560,18 +570,19 @@ impl ItemEdit {
     }
 
     /// Apply only the given lists. Floats must be finite and new colors
-    /// 24-bit RGB. A no-op keeps an inherited value or removal intact.
+    /// 24-bit RGB. Colors the item already has can stay as they were read.
+    /// A no-op keeps an inherited value or removal intact.
     pub fn edit_model_data<C: Ctx>(mut self, ctx: C, edit: ModelDataEdit) -> bool ! AbiError {
-        let changes = try edit.replacements()
-        if changes.is_empty() { return false }
+        if edit.floats == none and edit.flags == none and edit.strings == none and edit.colors == none { return false }
         var fields = try self.fields(ctx, "custom_model_data")
+        let changes = try edit.replacements(fields)
         if not replace_channels(mut fields, changes) { return false }
         try self.set("custom_model_data", Tag.Compound(fields))
         return true
     }
 
     /// Read the effective settings, including the item's defaults.
-    pub fn tooltip<C: Ctx>(self, ctx: C) -> TooltipDisplay ! AbiError {
+    pub fn current_tooltip<C: Ctx>(self, ctx: C) -> TooltipDisplay ! AbiError {
         return try TooltipDisplay.read(try self.fields(ctx, "tooltip_display"))
     }
 
@@ -859,22 +870,30 @@ fn model_lists_change_independently_and_preserve_the_original_color_bits() {
     fields.insert("colors", Tag.List([Tag.Int(-1)]))
     fields.insert("extra", Tag.Int(7))
     let first = ModelDataEdit { floats: some([1.25f32]), strings: some([String("blue")]), flags: some([true, false]) }
-    let changes = first.replacements()!
+    let changes = first.replacements(fields)!
     assert(replace_channels(mut fields, changes))
     assert(not replace_channels(mut fields, changes))
     let data = ModelData.read(fields)!
     assert(data.colors == [-1] and data.floats == [1.25f32] and data.flags == [true, false] and data.strings == [String("blue")])
     let clear = ModelDataEdit { flags: some([]), strings: some([]) }
-    assert(replace_channels(mut fields, clear.replacements()!))
+    let cleared = clear.replacements(fields)!
+    assert(replace_channels(mut fields, cleared))
     assert(not fields.contains("flags") and not fields.contains("strings") and fields["extra"] == Tag.Int(7))
-    assert(not replace_channels(mut fields, clear.replacements()!))
+    assert(not replace_channels(mut fields, cleared))
     assert(ModelData.read(fields)!.colors == [-1])
+    // A color read from the item goes back beside a new one. One it doesn't have has to be plain RGB.
+    let same = ModelDataEdit { colors: some([-1]) }.replacements(fields)!
+    assert(not replace_channels(mut fields, same))
+    let more = ModelDataEdit { colors: some([-1, 255]) }.replacements(fields)!
+    assert(replace_channels(mut fields, more) and ModelData.read(fields)!.colors == [-1, 255])
+    let err(unknown) = ModelDataEdit { colors: some([-2]) }.replacements(fields) else panic("accepted a new color outside RGB")
+    assert(unknown.code == STATUS_BAD_ARGUMENT)
 }
 
 @test
 fn model_edits_validate_all_the_supplied_lists() {
     let edit = ModelDataEdit { floats: some([1.0f32]), colors: some([0, 16777216]) }
-    let err(bad) = edit.replacements() else panic("accepted invalid RGB")
+    let err(bad) = edit.replacements(LinkedMap<String, Tag>()) else panic("accepted invalid RGB")
     assert(bad.code == STATUS_BAD_ARGUMENT)
     let err(nan) = model_numbers([f32.from_bits(0x7fc0_0000)]) else panic("accepted non-finite model data")
     assert(nan.code == STATUS_BAD_ARGUMENT)
