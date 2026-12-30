@@ -24,12 +24,12 @@ Mit `console-dashboard=bottom` oder `top` fixierst du eine Statusleiste am unter
 
 ```text
             ›  stop
-    calcite    20.0 TPS · 1.4 MSPT · 3.2% CPU · 214 MB / 16 GB RAM · 1/20 players · 441 chunks · up 12m 4s
+    calcite    20.0 TPS · 1.4 MSPT · 3.2% CPU · 214 MB / 16 GB RAM · 1/20 Spieler · 473 Chunks · Laufzeit 12m 4s
 ```
 
 - **TPS** gibt an, wie viele Ticks pro Sekunde der Server über die letzten 100 Ticks geschafft hat. **MSPT** zeigt, wie viele Millisekunden ein Tick im Schnitt gedauert hat. Die TPS-Anzeige wird unter 19,5 orange und unter 15 rot. Die MSPT-Anzeige wird über 40 orange und über 50 rot.
 - **CPU** zeigt, welchen Anteil der gesamten Prozessorleistung der Serverprozess in der letzten Sekunde genutzt hat. **RAM** zeigt den belegten und den verfügbaren Arbeitsspeicher. Die Obergrenze ist der Arbeitsspeicher des Rechners oder das Speicherlimit des Containers.
-- **players** zeigt die Spielerzahl, **chunks** die Anzahl der Chunks in Sichtweite der Spieler und **up** die Laufzeit des Servers.
+- **Spieler** zeigt die Spielerzahl und **Chunks** die Anzahl der Chunks in Sichtweite der Spieler. **Laufzeit** gibt an, wie lange der Server schon läuft.
 - Bei aktivierten Plugins siehst du ihre Anzahl und wie viele Millisekunden sie pro Tick brauchen. Ab 20 ms wird die Anzeige orange, ab 40 ms rot. Während `pregen` läuft, siehst du den Fortschritt und die Anzahl der Chunks pro Sekunde.
 
 Die CPU-Anzeige wird ab 80 % orange und ab 95 % rot. Die RAM-Anzeige wird bei 80 % Speicherauslastung orange und bei 90 % rot. Ist das Terminal zu schmal, verteilt sich die Leiste auf zwei Zeilen.
