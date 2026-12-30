@@ -613,6 +613,7 @@ To move a world, stop the server, make a backup and start it once with `--conver
 - The world has to be one this version has opened before, and `rescue-journal` has to stay on.
 - The log lists and counts damaged records that the server skips. If a read fails or a region file cannot be opened, the conversion stops.
 - While a plugin keeps the world, a restart is always a full one: players are disconnected, and the plugin has to be there for the server to start. Vanilla and tools that read region files don't see the chunks until you move them back.
+- Before you go back to an older Calcite, stop the server normally and check that the log doesn't say that saves are still in the rescue journal. If some are, a version before 1.2 may stop as it starts and report a `truncated section value`. Nothing is damaged then. Keep the `rescue/` folder and start the newer version again.
 
 ## Deep sleep
 
