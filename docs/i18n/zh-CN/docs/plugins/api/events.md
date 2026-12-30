@@ -5111,6 +5111,7 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `hand` | [`enum:Hand`](types.md#hand) | 否 | `placer` 使用的手。 可选。 |
 | `stack` | `item` | 否 | `placer` 手持的物品。 可选。 |
 | `made_of` | [`handle:entity`](README.md#handles) | 否 | 转变为它的原实体。`why` 说明转变方式：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis` 或 `sheared`。原实体此时仍在，取消后会留下来。 可选。 |
+| `old_goes` | `bool` | 是 | 取消后 `made_of` 是否仍会消失，即两者都不再存在。初始为 false，仅在有 `made_of` 时出现。 可选。 |
 | `dropper` | [`handle:entity`](README.md#handles) | 否 | 如果是物品，则为掉落它的实体。 可选。 |
 | `bolt` | [`handle:entity`](README.md#handles) | 否 | 使 `made_of` 转变为它的闪电。 可选。 |
 | `spawner` | `block_pos` | 否 | 如果来自方块，则为生成它的刷怪笼或试炼刷怪笼。 可选。 |

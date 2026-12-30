@@ -816,7 +816,7 @@ Serwer wywołuje `"container_close"` raz przy zamknięciu lub zastąpieniu otwar
 | `"player_natural_spawning"` | Tak | `player`, `world`, `radius`* |
 | `"entity_construct"` | Tak | `entity`, `world`, `blocks`, `states` |
 | `"entity_spawn"` | Tak | `entity`, `reason`, `parent`?, `orb_source`? |
-| `"entity_coming"` | Tak | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
+| `"entity_coming"` | Tak | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `old_goes`*?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | Nie | `entity`, `world` |
 | `"entity_shear"` | Tak | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | Tak | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |

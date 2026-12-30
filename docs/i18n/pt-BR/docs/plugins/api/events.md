@@ -5111,6 +5111,7 @@ Uma entidade está prestes a entrar no seu mundo. Cancelar impede isso, e remov�
 | `hand` | [`enum:Hand`](types.md#hand) | não | A mão que `placer` usa. Opcional. |
 | `stack` | `item` | não | O item que `placer` segura. Opcional. |
 | `made_of` | [`handle:entity`](README.md#handles) | não | A entidade que se transforma nesta. `why` diz como: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` ou `sheared`. Ela ainda está lá, e fica se isto for cancelado. Opcional. |
+| `old_goes` | `bool` | sim | Se `made_of` some mesmo que isto seja cancelado, de modo que não resta nenhuma das duas. No início é falso, e só existe junto com `made_of`. Opcional. |
 | `dropper` | [`handle:entity`](README.md#handles) | não | A entidade que o solta, para um item. Opcional. |
 | `bolt` | [`handle:entity`](README.md#handles) | não | O raio que faz `made_of` se transformar nesta. Opcional. |
 | `spawner` | `block_pos` | não | O gerador ou o gerador de desafio de onde ela vem, quando é um bloco. Opcional. |

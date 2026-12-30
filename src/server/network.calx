@@ -16788,6 +16788,8 @@ pub struct Network {
     answers_now: bool = false
     place_refused: bool = false
     turn_refused: bool = false
+    // And whether only what it turned into was refused, so that it has gone all the same.
+    turn_emptied: bool = false
     // Who throws what's added next, and whether plugins kept that from flying or from using one up; and
     // the spawner whose tries go on, with which kind it is.
     throw_asked: ThrowAsk? = none
@@ -109952,7 +109954,12 @@ impl Network {
             }
         }
         let new_id = c.living.body.id
-        if self.mob_turned(d, id, c, "sheared") { return }
+        var is_seen = false
+        if let held = self.entities[d] { if let es = held.value { is_seen = es.trackers.contains(id) and es.trackers[id].seen_by.contains(me) } }
+        if self.mob_turned(d, id, c, "sheared") {
+            if self.turn_emptied and is_seen { self.send_to_seen_with([me], encode_play(ClientboundRemoveEntities { entity_ids: [id] }), mut con) }
+            return
+        }
         self.item_sees(d, new_id, mut con)
         self.rode_in(d, rode, new_id)
         var riding = self.take_entities(d)
@@ -119841,7 +119848,11 @@ impl Network {
         let (old, dropper) = (self.turns_from, self.dropped_by)
         self.turns_from = -1
         self.dropped_by = -1
-        if old >= 0 and self.still_told(d, old) { fields.insert(String("made_of"), Tag.Long(i64.wrap(mob_handle(old)))) }
+        var is_emptied = false
+        if old >= 0 and self.still_told(d, old) {
+            fields.insert(String("made_of"), Tag.Long(i64.wrap(mob_handle(old))))
+            fields.insert(String("old_goes"), Tag.Byte(0))
+        }
         if dropper >= 0 and self.still_told(d, dropper) { fields.insert(String("dropper"), Tag.Long(i64.wrap(mob_handle(dropper)))) }
         let bolt = self.struck_by
         self.struck_by = -1
@@ -119866,6 +119877,7 @@ impl Network {
         if not refused and self.entity_present(d, id) and self.plugins_listen(EVENT_ENTITY_COMING) {
             let outcome = self.located_region_event(d, EVENT_ENTITY_COMING, fields, cx, cz, none, 0, [(cx >> 4, cz >> 4)])
             refused = outcome.cancelled
+            if let Tag.Byte(b) = outcome.field("old_goes") ?? Tag.End { is_emptied = refused and b != 0i8 }
             if thrown != none { self.throw_spends = if let Tag.Byte(b) = outcome.field("spends") ?? Tag.Byte(1i8) { b != 0i8 } else { true } }
         }
         self.launch_refused = refused
@@ -119877,7 +119889,10 @@ impl Network {
             es.list.refuse(id)
             if placed != none { self.place_refused = true }
             if thrown != none { self.throw_refused = true }
-            if old >= 0 { self.turn_refused = true }
+            if old >= 0 {
+                self.turn_refused = true
+                self.turn_emptied = is_emptied
+            }
         }
         self.put_entities(d, es)
         return left
@@ -119971,12 +119986,19 @@ impl Network {
     // the old one stays as it is, `Mob.stays`: whether it does (CAL-2835).
     fn mob_turned(mut self, d: usize, id: i32, m: own Mob, why: str) -> bool {
         self.turn_refused = false
+        self.turn_emptied = false
         self.turns_from = if self.plugins_listen(EVENT_ENTITY_COMING) { id } else { -1 }
         self.add_mob_as(d, m, why)
         self.turns_from = -1
-        if not self.turn_refused {
+        if not self.turn_refused or self.turn_emptied {
             if self.telling_ways { if let held = mut self.entities[d] { if let es = mut held.value { es.list.turned = id } } }
-            return false
+            if not self.turn_refused { return false }
+            // `convertTo` has it go whether what it made could be added or not, as recorded on Paper 26.4.1 of a mooshroom (round 154).
+            self.turn_refused = false
+            let after = self.take_entities(d)
+            let gone = self.gone_now(after, d, id)
+            self.put_entities(d, gone)
+            return true
         }
         self.turn_refused = false
         var es = self.take_entities(d)

@@ -816,7 +816,7 @@ Setze `inventory_events_actor_only = true` in der `plugin.toml` nur, wenn `conta
 | `"player_natural_spawning"` | Ja | `player`, `world`, `radius`* |
 | `"entity_construct"` | Ja | `entity`, `world`, `blocks`, `states` |
 | `"entity_spawn"` | Ja | `entity`, `reason`, `parent`?, `orb_source`? |
-| `"entity_coming"` | Ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
+| `"entity_coming"` | Ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `old_goes`*?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | Nein | `entity`, `world` |
 | `"entity_shear"` | Ja | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | Ja | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |

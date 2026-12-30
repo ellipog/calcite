@@ -5110,7 +5110,8 @@ An entity is about to come into its world. Cancelling keeps it out, and so does 
 | `face` | [`enum:Face`](types.md#face) | no | The side of that block. Hosts from 1.900 on send it. Optional. |
 | `hand` | [`enum:Hand`](types.md#hand) | no | The hand `placer` uses. Hosts from 1.900 on send it. Optional. |
 | `stack` | `item` | no | The item `placer` holds. Hosts from 1.900 on send it. Optional. |
-| `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled. Hosts from 1.900 on send it. Optional. |
+| `made_of` | [`handle:entity`](README.md#handles) | no | The entity that turns into it, which `why` says how: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` or `sheared`. It's still there, and stays if this is cancelled, unless `old_goes` says otherwise. Hosts from 1.900 on send it. Optional. |
+| `old_goes` | `bool` | yes | Whether `made_of` goes all the same if this is cancelled, so there's neither. It's false to begin with, and there only with `made_of`. Hosts from 1.900 on send it. Optional. |
 | `dropper` | [`handle:entity`](README.md#handles) | no | The entity that drops it, for an item. Hosts from 1.900 on send it. Optional. |
 | `bolt` | [`handle:entity`](README.md#handles) | no | The lightning that makes `made_of` turn into it. Hosts from 1.900 on send it. Optional. |
 | `spawner` | `block_pos` | no | The spawner or trial spawner it comes from, where that's a block. Hosts from 1.900 on send it. Optional. |

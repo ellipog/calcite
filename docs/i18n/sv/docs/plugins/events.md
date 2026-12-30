@@ -816,7 +816,7 @@ Ange `inventory_events_actor_only = true` i `plugin.toml` bara om `container_ope
 | `"player_natural_spawning"` | ja | `player`, `world`, `radius`* |
 | `"entity_construct"` | ja | `entity`, `world`, `blocks`, `states` |
 | `"entity_spawn"` | ja | `entity`, `reason`, `parent`?, `orb_source`? |
-| `"entity_coming"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
+| `"entity_coming"` | ja | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `old_goes`*?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | nej | `entity`, `world` |
 | `"entity_shear"` | ja | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | ja | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |

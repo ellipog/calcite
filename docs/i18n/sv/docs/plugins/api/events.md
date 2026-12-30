@@ -5111,6 +5111,7 @@ En entitet ska just komma in i sin värld. Att avbryta håller den utanför, och
 | `hand` | [`enum:Hand`](types.md#hand) | nej | Handen som `placer` använder. Valfritt. |
 | `stack` | `item` | nej | Föremålet som `placer` håller. Valfritt. |
 | `made_of` | [`handle:entity`](README.md#handles) | nej | Entiteten som förvandlas till den här. `why` säger hur: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den finns kvar, och blir kvar om detta avbryts. Valfritt. |
+| `old_goes` | `bool` | ja | Om `made_of` försvinner även om detta avbryts, så att det inte blir någon av dem. Falskt från början, och finns bara tillsammans med `made_of`. Valfritt. |
 | `dropper` | [`handle:entity`](README.md#handles) | nej | Entiteten som släpper det, för ett föremål. Valfritt. |
 | `bolt` | [`handle:entity`](README.md#handles) | nej | Blixten som förvandlar `made_of` till den här. Valfritt. |
 | `spawner` | `block_pos` | nej | Spawnern eller prövningsspawnern den kommer från, när det är ett block. Valfritt. |

@@ -816,7 +816,7 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 | `"player_natural_spawning"` | はい | `player`, `world`, `radius`* |
 | `"entity_construct"` | はい | `entity`, `world`, `blocks`, `states` |
 | `"entity_spawn"` | はい | `entity`, `reason`, `parent`?, `orb_source`? |
-| `"entity_coming"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
+| `"entity_coming"` | はい | `entity`, `reason`, `why`?, `kind`?, `world`?, `at`?, `placer`?, `on`?, `face`?, `hand`?, `stack`?, `made_of`?, `old_goes`*?, `dropper`?, `bolt`?, `spawner`?, `thrower`?, `spends`*?, `gone`? |
 | `"entity_add"` | いいえ | `entity`, `world` |
 | `"entity_shear"` | はい | `player`, `entity`, `item`, `hand`, `items`* |
 | `"entity_shoot"` | はい | `entity`, `projectile`, `world`, `weapon`, `ammo`, `hand`, `force` |

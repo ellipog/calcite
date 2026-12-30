@@ -5111,6 +5111,7 @@ Byt ma się pojawić w swoim świecie. Zapobiega temu anulowanie zdarzenia, a ta
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka, której używa `placer`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `stack` | `item` | nie | Przedmiot trzymany przez `placer`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `made_of` | [`handle:entity`](README.md#handles) | nie | Byt, który się w niego zmienia. Sposób określa `why`: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` lub `sheared`. Nadal istnieje i pozostaje, jeśli zdarzenie zostanie anulowane. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
+| `old_goes` | `bool` | tak | Czy `made_of` znika mimo anulowania zdarzenia, tak że nie zostaje żaden z nich. Początkowo fałsz; pole występuje tylko razem z `made_of`. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `dropper` | [`handle:entity`](README.md#handles) | nie | W przypadku przedmiotu byt, który go upuszcza. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `bolt` | [`handle:entity`](README.md#handles) | nie | Piorun, przez który `made_of` zmienia się w ten byt. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |
 | `spawner` | `block_pos` | nie | Spawner lub spawner prób, z którego pochodzi, jeśli jest to blok. Wysyłane przez hosty od wersji 1.900. Opcjonalne. |

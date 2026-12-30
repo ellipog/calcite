@@ -5111,6 +5111,7 @@ En entitet er i ferd med å komme inn i verdenen sin. Avbryter du, slipper den i
 | `hand` | [`enum:Hand`](types.md#hand) | nei | Hånden `placer` bruker. Valgfritt. |
 | `stack` | `item` | nei | Gjenstanden `placer` holder. Valgfritt. |
 | `made_of` | [`handle:entity`](README.md#handles) | nei | Entiteten som blir til denne. `why` sier hvordan: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` eller `sheared`. Den er der fortsatt, og blir hvis dette avbrytes. Valgfritt. |
+| `old_goes` | `bool` | ja | Om `made_of` forsvinner selv om dette avbrytes, så det ikke blir noen av dem. Usant til å begynne med, og bare med når `made_of` er det. Valgfritt. |
 | `dropper` | [`handle:entity`](README.md#handles) | nei | Entiteten som slipper den, for en gjenstand. Valgfritt. |
 | `bolt` | [`handle:entity`](README.md#handles) | nei | Lynet som gjør `made_of` til denne. Valgfritt. |
 | `spawner` | `block_pos` | nei | Spawneren eller prøvespawneren den kommer fra, når det er en blokk. Valgfritt. |

@@ -5111,6 +5111,7 @@ TNT ブロックに着火しようとしています。キャンセルすると�
 | `hand` | [`enum:Hand`](types.md#hand) | いいえ | `placer` が使う手。 省略できます。 |
 | `stack` | `item` | いいえ | `placer` が持つアイテム。 省略できます。 |
 | `made_of` | [`handle:entity`](README.md#handles) | いいえ | これに変わる元のエンティティ。どう変わるかは `why` が示します：`infection`、`cured`、`drowned`、`frozen`、`piglin_zombified`、`lightning`、`metamorphosis`、`sheared`。まだそこにいて、キャンセルするとそのまま残ります。 省略できます。 |
+| `old_goes` | `bool` | はい | キャンセルされても `made_of` が消えるかどうか。消える場合はどちらも残りません。最初は false で、`made_of` があるときだけ含まれます。 省略できます。 |
 | `dropper` | [`handle:entity`](README.md#handles) | いいえ | アイテムの場合、それを落とすエンティティ。 省略できます。 |
 | `bolt` | [`handle:entity`](README.md#handles) | いいえ | `made_of` をこれに変える雷。 省略できます。 |
 | `spawner` | `block_pos` | いいえ | ブロックから出てくる場合、そのスポナーまたはトライアルスポナー。 省略できます。 |

@@ -5111,6 +5111,7 @@ Eine Entität kommt gleich in ihre Welt. Ein Abbruch verhindert das, das Entfern
 | `hand` | [`enum:Hand`](types.md#hand) | nein | Die Hand, die `placer` benutzt. Hosts ab 1.900 senden es. Optional. |
 | `stack` | `item` | nein | Der Gegenstand, den `placer` hält. Hosts ab 1.900 senden es. Optional. |
 | `made_of` | [`handle:entity`](README.md#handles) | nein | Die Entität, die sich in sie verwandelt. `why` sagt, wie: `infection`, `cured`, `drowned`, `frozen`, `piglin_zombified`, `lightning`, `metamorphosis` oder `sheared`. Sie ist noch da und bleibt bei einem Abbruch. Hosts ab 1.900 senden es. Optional. |
+| `old_goes` | `bool` | ja | Ob `made_of` bei einem Abbruch trotzdem verschwindet, sodass es keine von beiden mehr gibt. Anfangs falsch und nur zusammen mit `made_of` vorhanden. Hosts ab 1.900 senden es. Optional. |
 | `dropper` | [`handle:entity`](README.md#handles) | nein | Die Entität, die ihn fallen lässt, bei einem Gegenstand. Hosts ab 1.900 senden es. Optional. |
 | `bolt` | [`handle:entity`](README.md#handles) | nein | Der Blitz, durch den sich `made_of` in sie verwandelt. Hosts ab 1.900 senden es. Optional. |
 | `spawner` | `block_pos` | nein | Der Spawner oder Prüfungsspawner, aus dem sie kommt, sofern das ein Block ist. Hosts ab 1.900 senden es. Optional. |
