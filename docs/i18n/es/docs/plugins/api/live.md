@@ -3074,7 +3074,7 @@ Devuelve la cantidad. El número de entradas que cambiaron de equipo.
 
 ## live_spawner
 
-Lee los valores actuales de un generador de criaturas normal.
+Lee los valores actuales de un generador de criaturas normal. Devuelve `not_found` si el chunk no está cargado o no hay ahí un generador de ese tipo. Una respuesta de más de 1 MiB da `budget_exceeded`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3095,7 +3095,7 @@ Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Los siete contad
 
 ## live_cart_spawner
 
-Lee los valores actuales de una vagoneta con generador.
+Lee los valores actuales de una vagoneta con generador. Devuelve `not_found` si no es una vagoneta con generador cargada y `conflict` mientras otra región la procesa. Una respuesta de más de 1 MiB da `budget_exceeded`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3113,7 +3113,7 @@ Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Los siete contad
 
 ## live_spawner_edit
 
-Edita un generador de criaturas normal. Devuelve true si hay cambios. Un rechazo deja todos los campos intactos. Si una protección impide el cambio, devuelve `conflict`.
+Edita un generador de criaturas normal. Devuelve true si hay cambios. Un rechazo deja todos los campos intactos. Si una protección impide el cambio, devuelve `conflict`. `Delay` puede bajar hasta -1, `RequiredPlayerRange` puede ser negativo y los demás empiezan en 0. Cualquier otra cosa, o una demora mínima mayor que la máxima, da `bad_argument`. Más de 512 bytes dan `budget_exceeded`. Devuelve `not_found` si el chunk no está cargado o no hay ahí un generador de ese tipo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3135,7 +3135,7 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## live_cart_spawner_edit
 
-Edita una vagoneta con generador. Devuelve true si hay cambios. Un rechazo deja todos los campos intactos. Si una protección impide el cambio, devuelve `conflict`.
+Edita una vagoneta con generador. Devuelve true si hay cambios. Un rechazo deja todos los campos intactos. Si una protección impide el cambio, devuelve `conflict`. `Delay` puede bajar hasta -1, `RequiredPlayerRange` puede ser negativo y los demás empiezan en 0. Cualquier otra cosa, o una demora mínima mayor que la máxima, da `bad_argument`. Más de 512 bytes dan `budget_exceeded`. Devuelve `not_found` si no es una vagoneta con generador cargada y `conflict` mientras otra región la procesa.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3154,7 +3154,7 @@ Devuelve 1 si se cumple la condición y 0 si no.
 
 ## live_spawner_reset
 
-Reinicia de inmediato un generador de criaturas normal. Establece la demora, elige el siguiente intento al azar si hay candidatos y envía el evento 1. No intenta generar criaturas. Si una protección impide el cambio, devuelve `conflict`.
+Reinicia de inmediato un generador de criaturas normal. Establece la demora, elige el siguiente intento al azar si hay candidatos y envía el evento 1. No intenta generar criaturas. Si una protección impide el cambio, devuelve `conflict`. Devuelve `bad_argument` si las demoras o los pesos son demasiado grandes para el sorteo. Devuelve `not_found` si el chunk no está cargado o no hay ahí un generador de ese tipo.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3175,7 +3175,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_cart_spawner_reset
 
-Reinicia de inmediato una vagoneta con generador. Establece la demora, elige el siguiente intento al azar si hay candidatos y envía el evento 1. No intenta generar criaturas. Si una protección impide el cambio, devuelve `conflict`.
+Reinicia de inmediato una vagoneta con generador. Establece la demora, elige el siguiente intento al azar si hay candidatos y envía el evento 1. No intenta generar criaturas. Si una protección impide el cambio, devuelve `conflict`. Devuelve `bad_argument` si las demoras o los pesos son demasiado grandes para el sorteo. Devuelve `not_found` si no es una vagoneta con generador cargada y `conflict` mientras otra región la procesa.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3193,7 +3193,7 @@ Devuelve 0 si la operación se completa correctamente.
 
 ## live_trial_spawner
 
-Lee las dos configuraciones del generador de pruebas con los paquetes de datos actuales de este mundo.
+Lee las dos configuraciones del generador de pruebas con los paquetes de datos actuales de este mundo. Devuelve `not_found` si el chunk no está cargado o no hay ahí un generador de ese tipo. Una respuesta de más de 1 MiB da `budget_exceeded`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3210,4 +3210,4 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
 | `y` | `i32` | Coordenada Y. |
 | `z` | `i32` | Coordenada Z. |
 
-Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Cada modo indica los ajustes efectivos, el origen y la clave guardada si existe. También incluye `cooldown_length`, `required_player_range` y `can_spawn`.
+Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Cada modo indica los ajustes efectivos, el origen y la clave guardada si existe. También incluye `target_cooldown_length`, `required_player_range` y `can_spawn`. El origen es `named`, `inline`, `default` o `missing`. Versiones posteriores pueden añadir otros.

@@ -3074,7 +3074,7 @@ Returnerer antallet. Antall oppføringer som endret lagtilhørighet.
 
 ## live_spawner
 
-Leser nåverdiene til en vanlig skapningsgenerator.
+Leser nåverdiene til en vanlig skapningsgenerator. Gir `not_found` hvis chunken ikke er lastet inn eller det ikke står en slik generator der. Et svar på over 1 MiB gir `budget_exceeded`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3095,7 +3095,7 @@ Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1 MiB. De sju teller
 
 ## live_cart_spawner
 
-Leser nåverdiene til en gruvevogn med generator.
+Leser nåverdiene til en gruvevogn med generator. Gir `not_found` hvis det ikke er en innlastet gruvevogn med generator, og `conflict` mens en annen region ticker den. Et svar på over 1 MiB gir `budget_exceeded`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3113,7 +3113,7 @@ Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1 MiB. De sju teller
 
 ## live_spawner_edit
 
-Endrer en vanlig skapningsgenerator. Gir true ved endring. Et avslag lar alle feltene stå urørt. Beskyttede endringer gir `conflict`.
+Endrer en vanlig skapningsgenerator. Gir true ved endring. Et avslag lar alle feltene stå urørt. Beskyttede endringer gir `conflict`. `Delay` kan gå ned til -1, `RequiredPlayerRange` kan være negativ, og de andre begynner på 0. Alt annet, eller en minste ventetid over den største, gir `bad_argument`. Mer enn 512 byte gir `budget_exceeded`. Gir `not_found` hvis chunken ikke er lastet inn eller det ikke står en slik generator der.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3135,7 +3135,7 @@ Returnerer 1 for ja og 0 for nei.
 
 ## live_cart_spawner_edit
 
-Endrer en gruvevogn med generator. Gir true ved endring. Et avslag lar alle feltene stå urørt. Beskyttede endringer gir `conflict`.
+Endrer en gruvevogn med generator. Gir true ved endring. Et avslag lar alle feltene stå urørt. Beskyttede endringer gir `conflict`. `Delay` kan gå ned til -1, `RequiredPlayerRange` kan være negativ, og de andre begynner på 0. Alt annet, eller en minste ventetid over den største, gir `bad_argument`. Mer enn 512 byte gir `budget_exceeded`. Gir `not_found` hvis det ikke er en innlastet gruvevogn med generator, og `conflict` mens en annen region ticker den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3154,7 +3154,7 @@ Returnerer 1 for ja og 0 for nei.
 
 ## live_spawner_reset
 
-Nullstiller en vanlig skapningsgenerator nå. Setter ventetiden, trekker neste skapning når det finnes valg og sender hendelse 1. Prøver ikke å skape en skapning. Beskyttede endringer gir `conflict`.
+Nullstiller en vanlig skapningsgenerator nå. Setter ventetiden, trekker neste skapning når det finnes valg og sender hendelse 1. Prøver ikke å skape en skapning. Beskyttede endringer gir `conflict`. Gir `bad_argument` hvis ventetidene eller vektene er for store til å trekke fra. Gir `not_found` hvis chunken ikke er lastet inn eller det ikke står en slik generator der.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3175,7 +3175,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_cart_spawner_reset
 
-Nullstiller en gruvevogn med generator nå. Setter ventetiden, trekker neste skapning når det finnes valg og sender hendelse 1. Prøver ikke å skape en skapning. Beskyttede endringer gir `conflict`.
+Nullstiller en gruvevogn med generator nå. Setter ventetiden, trekker neste skapning når det finnes valg og sender hendelse 1. Prøver ikke å skape en skapning. Beskyttede endringer gir `conflict`. Gir `bad_argument` hvis ventetidene eller vektene er for store til å trekke fra. Gir `not_found` hvis det ikke er en innlastet gruvevogn med generator, og `conflict` mens en annen region ticker den.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3193,7 +3193,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_trial_spawner
 
-Leser begge regelsettene for en prøvegenerator med de gjeldende datapakkene i denne verdenen.
+Leser begge regelsettene for en prøvegenerator med de gjeldende datapakkene i denne verdenen. Gir `not_found` hvis chunken ikke er lastet inn eller det ikke står en slik generator der. Et svar på over 1 MiB gir `budget_exceeded`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3210,4 +3210,4 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
 | `y` | `i32` | Y-koordinat. |
 | `z` | `i32` | Z-koordinat. |
 
-Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1 MiB. Hver modus oppgir gjeldende innstillinger, kilde og eventuell lagret nøkkel. Inneholder også `cooldown_length`, `required_player_range` og `can_spawn`.
+Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1 MiB. Hver modus oppgir gjeldende innstillinger, kilde og eventuell lagret nøkkel. Inneholder også `target_cooldown_length`, `required_player_range` og `can_spawn`. Kilden er `named`, `inline`, `default` eller `missing`. Senere versjoner kan legge til flere.

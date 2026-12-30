@@ -341,11 +341,11 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 }
 ```
 
-Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on the same target. Both send only changed numbers and return false if nothing changes.
+Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on the same target. Both send only changed numbers and return false if nothing changes. If you changed `next_spawn` or `potentials`, `edit` fails with `bad_argument`.
 
-`LiveSpawner.reset` (`live_spawner_reset`) and `reset_cart` (`live_cart_spawner_reset`) set the delay immediately. A reset draws the next spawn if any weight is positive and sends event 1 without trying to spawn. A guard can refuse an edit or reset with `conflict`.
+`LiveSpawner.reset` (`live_spawner_reset`) and `reset_cart` (`live_cart_spawner_reset`) set the delay immediately. A reset draws the next spawn if any weight is positive and sends event 1 without trying to spawn. A guard can refuse an edit or reset with `conflict`. A cart that another region ticks gives `conflict` too, even when you only read it. A target that isn't loaded or isn't a spawner gives `not_found`.
 
-`LiveTrialSpawner.read` (`live_trial_spawner`) is read-only. Both `normal` and `ominous` give the effective `rules`, their `source` and any saved `key`. `TrialSource.Missing` means the fallback rules apply. `can_spawn` checks only difficulty and game rules.
+`LiveTrialSpawner.read` (`live_trial_spawner`) is read-only. Both `normal` and `ominous` give the effective `rules`, their `source` and any saved `key`. `TrialSource.Missing` means a reload took the entry away while the block was loaded, so the fallback rules apply. A name that didn't exist when the block loaded reads as `Default`. A later version can add sources, which read as `Other`. `can_spawn` checks only difficulty and game rules. All three reads give `budget_exceeded` for more than 1 MiB of data.
 
 ## Entities
 

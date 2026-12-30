@@ -341,11 +341,11 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 }
 ```
 
-Verwende `edit` (`live_spawner_edit`) oder `edit_cart` (`live_cart_spawner_edit`) für dasselbe Ziel. Beide senden nur geänderte Zahlenwerte und geben false zurück, wenn sich nichts ändert.
+Verwende `edit` (`live_spawner_edit`) oder `edit_cart` (`live_cart_spawner_edit`) für dasselbe Ziel. Beide senden nur geänderte Zahlenwerte und geben false zurück, wenn sich nichts ändert. Hast du `next_spawn` oder `potentials` geändert, schlägt `edit` mit `bad_argument` fehl.
 
-`LiveSpawner.reset` (`live_spawner_reset`) und `reset_cart` (`live_cart_spawner_reset`) setzen die Wartezeit sofort. Bei mindestens einem positiven Gewicht wird der nächste Spawn ausgelost. Der Reset sendet Ereignis 1 ohne Spawnversuch. Verhindert ein Schutz die Änderung oder den Reset, liefert der Aufruf `conflict`.
+`LiveSpawner.reset` (`live_spawner_reset`) und `reset_cart` (`live_cart_spawner_reset`) setzen die Wartezeit sofort. Bei mindestens einem positiven Gewicht wird der nächste Spawn ausgelost. Der Reset sendet Ereignis 1 ohne Spawnversuch. Verhindert ein Schutz die Änderung oder den Reset, liefert der Aufruf `conflict`. Auch eine Lore, die eine andere Region tickt, liefert `conflict`, selbst beim Lesen. Ist das Ziel nicht geladen oder kein Spawner, kommt `not_found`.
 
-`LiveTrialSpawner.read` (`live_trial_spawner`) gibt nur Lesezugriff auf den Prüfungsspawner. `normal` und `ominous` enthalten jeweils die geltenden Regeln in `rules`, ihre Herkunft in `source` und den gegebenenfalls gespeicherten Schlüssel in `key`. Bei `TrialSource.Missing` gelten die Ersatzregeln. `can_spawn` prüft nur Schwierigkeitsgrad und Spielregeln.
+`LiveTrialSpawner.read` (`live_trial_spawner`) gibt nur Lesezugriff auf den Prüfungsspawner. `normal` und `ominous` enthalten jeweils die geltenden Regeln in `rules`, ihre Herkunft in `source` und den gegebenenfalls gespeicherten Schlüssel in `key`. Bei `TrialSource.Missing` hat ein Neuladen den Eintrag entfernt, während der Block geladen war, und es gelten die Ersatzregeln. Ein Name, den es beim Laden des Blocks nicht gab, erscheint als `Default`. Spätere Versionen können weitere Quellen hinzufügen, die als `Other` erscheinen. `can_spawn` prüft nur Schwierigkeitsgrad und Spielregeln. Alle drei Lesezugriffe ergeben bei mehr als 1 MiB Daten `budget_exceeded`.
 
 ## Entitäten {#entities}
 

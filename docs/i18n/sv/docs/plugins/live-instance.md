@@ -341,11 +341,11 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 }
 ```
 
-Använd `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`) på samma mål. Båda skickar bara de tal som ändrats och returnerar false om inget ändras.
+Använd `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`) på samma mål. Båda skickar bara de tal som ändrats och returnerar false om inget ändras. Om du har ändrat `next_spawn` eller `potentials` misslyckas `edit` med `bad_argument`.
 
-`LiveSpawner.reset` (`live_spawner_reset`) och `reset_cart` (`live_cart_spawner_reset`) ställer in väntetiden direkt. Om någon vikt är positiv lottas nästa varelse fram vid återställningen. Återställningen skickar händelse 1 utan att försöka skapa varelsen. Om ett skydd hindrar ändringen eller återställningen returneras `conflict`.
+`LiveSpawner.reset` (`live_spawner_reset`) och `reset_cart` (`live_cart_spawner_reset`) ställer in väntetiden direkt. Om någon vikt är positiv lottas nästa varelse fram vid återställningen. Återställningen skickar händelse 1 utan att försöka skapa varelsen. Om ett skydd hindrar ändringen eller återställningen returneras `conflict`. En vagn som en annan region tickar ger också `conflict`, även när du bara läser den. Ett mål som inte är inläst eller inte är en generator ger `not_found`.
 
-`LiveTrialSpawner.read` (`live_trial_spawner`) ger bara läsåtkomst till prövningsgeneratorn. Både `normal` och `ominous` anger gällande regler i `rules`, källan i `source` och en eventuell sparad nyckel i `key`. `TrialSource.Missing` betyder att reservreglerna gäller. `can_spawn` kontrollerar bara svårighetsgrad och spelregler.
+`LiveTrialSpawner.read` (`live_trial_spawner`) ger bara läsåtkomst till prövningsgeneratorn. Både `normal` och `ominous` anger gällande regler i `rules`, källan i `source` och en eventuell sparad nyckel i `key`. `TrialSource.Missing` betyder att en omladdning tog bort posten medan blocket var inläst, så reservreglerna gäller. Ett namn som inte fanns när blocket lästes in visas som `Default`. Senare versioner kan lägga till källor, som visas som `Other`. `can_spawn` kontrollerar bara svårighetsgrad och spelregler. Alla tre läsningarna ger `budget_exceeded` för mer än 1 MiB data.
 
 ## Entiteter {#entities}
 

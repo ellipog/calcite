@@ -3074,7 +3074,7 @@ Zwraca liczbę elementów. Liczba wpisów, których przynależność do drużyny
 
 ## live_spawner
 
-Odczytuje bieżące wartości zwykłego generatora mobów.
+Odczytuje bieżące wartości zwykłego generatora mobów. Zwraca `not_found`, jeśli chunk nie jest wczytany lub nie ma tam takiego generatora. Odpowiedź powyżej 1 MiB daje `budget_exceeded`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3095,7 +3095,7 @@ Wynik: `bytes`. Nienazwany związek NBT do 1 MiB. Siedem liczników ma typ int. 
 
 ## live_cart_spawner
 
-Odczytuje bieżące wartości wagonika z generatorem.
+Odczytuje bieżące wartości wagonika z generatorem. Zwraca `not_found`, jeśli to nie jest wczytany wagonik z generatorem, oraz `conflict`, gdy obsługuje go inny region. Odpowiedź powyżej 1 MiB daje `budget_exceeded`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3113,7 +3113,7 @@ Wynik: `bytes`. Nienazwany związek NBT do 1 MiB. Siedem liczników ma typ int. 
 
 ## live_spawner_edit
 
-Edytuje zwykły generator mobów. Zwraca true po zmianie. Odrzucona edycja pozostawia wszystkie pola bez zmian. Chroniona zmiana daje `conflict`.
+Edytuje zwykły generator mobów. Zwraca true po zmianie. Odrzucona edycja pozostawia wszystkie pola bez zmian. Chroniona zmiana daje `conflict`. `Delay` może wynosić co najmniej -1, `RequiredPlayerRange` może być ujemne, a pozostałe pola zaczynają się od 0. Wszystko inne lub minimalne opóźnienie większe od maksymalnego daje `bad_argument`. Ponad 512 bajtów daje `budget_exceeded`. Zwraca `not_found`, jeśli chunk nie jest wczytany lub nie ma tam takiego generatora.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3135,7 +3135,7 @@ Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
 
 ## live_cart_spawner_edit
 
-Edytuje wagonik z generatorem. Zwraca true po zmianie. Odrzucona edycja pozostawia wszystkie pola bez zmian. Chroniona zmiana daje `conflict`.
+Edytuje wagonik z generatorem. Zwraca true po zmianie. Odrzucona edycja pozostawia wszystkie pola bez zmian. Chroniona zmiana daje `conflict`. `Delay` może wynosić co najmniej -1, `RequiredPlayerRange` może być ujemne, a pozostałe pola zaczynają się od 0. Wszystko inne lub minimalne opóźnienie większe od maksymalnego daje `bad_argument`. Ponad 512 bajtów daje `budget_exceeded`. Zwraca `not_found`, jeśli to nie jest wczytany wagonik z generatorem, oraz `conflict`, gdy obsługuje go inny region.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3154,7 +3154,7 @@ Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
 
 ## live_spawner_reset
 
-Natychmiast resetuje zwykły generator mobów. Ustawia opóźnienie, losuje następnego moba, gdy są opcje, i wysyła zdarzenie 1. Nie próbuje tworzyć moba. Chroniona zmiana daje `conflict`.
+Natychmiast resetuje zwykły generator mobów. Ustawia opóźnienie, losuje następnego moba, gdy są opcje, i wysyła zdarzenie 1. Nie próbuje tworzyć moba. Chroniona zmiana daje `conflict`. Zwraca `bad_argument`, jeśli opóźnienia lub wagi są za duże do losowania. Zwraca `not_found`, jeśli chunk nie jest wczytany lub nie ma tam takiego generatora.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3175,7 +3175,7 @@ W razie powodzenia zwraca 0.
 
 ## live_cart_spawner_reset
 
-Natychmiast resetuje wagonik z generatorem. Ustawia opóźnienie, losuje następnego moba, gdy są opcje, i wysyła zdarzenie 1. Nie próbuje tworzyć moba. Chroniona zmiana daje `conflict`.
+Natychmiast resetuje wagonik z generatorem. Ustawia opóźnienie, losuje następnego moba, gdy są opcje, i wysyła zdarzenie 1. Nie próbuje tworzyć moba. Chroniona zmiana daje `conflict`. Zwraca `bad_argument`, jeśli opóźnienia lub wagi są za duże do losowania. Zwraca `not_found`, jeśli to nie jest wczytany wagonik z generatorem, oraz `conflict`, gdy obsługuje go inny region.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3193,7 +3193,7 @@ W razie powodzenia zwraca 0.
 
 ## live_trial_spawner
 
-Odczytuje oba zestawy reguł generatora prób z bieżącymi pakietami danych tego świata.
+Odczytuje oba zestawy reguł generatora prób z bieżącymi pakietami danych tego świata. Zwraca `not_found`, jeśli chunk nie jest wczytany lub nie ma tam takiego generatora. Odpowiedź powyżej 1 MiB daje `budget_exceeded`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3210,4 +3210,4 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
 
-Wynik: `bytes`. Nienazwany związek NBT do 1 MiB. Każdy tryb podaje obowiązujące ustawienia, źródło i ewentualny zapisany klucz. Zawiera też `cooldown_length`, `required_player_range` i `can_spawn`.
+Wynik: `bytes`. Nienazwany związek NBT do 1 MiB. Każdy tryb podaje obowiązujące ustawienia, źródło i ewentualny zapisany klucz. Zawiera też `target_cooldown_length`, `required_player_range` i `can_spawn`. Źródło to `named`, `inline`, `default` lub `missing`. Późniejsze wersje mogą dodać inne.

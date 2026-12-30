@@ -3074,7 +3074,7 @@ Returnerar antalet. Antalet poster vars lagtillhörighet ändrades.
 
 ## live_spawner
 
-Läser de aktuella värdena för en vanlig monstergenerator.
+Läser de aktuella värdena för en vanlig monstergenerator. Ger `not_found` om chunken inte är inläst eller om det inte finns någon sådan generator där. Ett svar på över 1 MiB ger `budget_exceeded`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3095,7 +3095,7 @@ Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. De sju räk
 
 ## live_cart_spawner
 
-Läser de aktuella värdena för en gruvvagn med generator.
+Läser de aktuella värdena för en gruvvagn med generator. Ger `not_found` om det inte är en inläst gruvvagn med generator och `conflict` medan en annan region tickar den. Ett svar på över 1 MiB ger `budget_exceeded`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3113,7 +3113,7 @@ Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. De sju räk
 
 ## live_spawner_edit
 
-Ändrar en vanlig monstergenerator. Ger true vid ändring. Ett avslag lämnar alla fält orörda. Skyddade ändringar ger `conflict`.
+Ändrar en vanlig monstergenerator. Ger true vid ändring. Ett avslag lämnar alla fält orörda. Skyddade ändringar ger `conflict`. `Delay` får gå ned till -1, `RequiredPlayerRange` får vara negativt och de övriga börjar på 0. Allt annat, eller en minsta väntetid över den största, ger `bad_argument`. Mer än 512 byte ger `budget_exceeded`. Ger `not_found` om chunken inte är inläst eller om det inte finns någon sådan generator där.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3135,7 +3135,7 @@ Returnerar 1 för ja och 0 för nej.
 
 ## live_cart_spawner_edit
 
-Ändrar en gruvvagn med generator. Ger true vid ändring. Ett avslag lämnar alla fält orörda. Skyddade ändringar ger `conflict`.
+Ändrar en gruvvagn med generator. Ger true vid ändring. Ett avslag lämnar alla fält orörda. Skyddade ändringar ger `conflict`. `Delay` får gå ned till -1, `RequiredPlayerRange` får vara negativt och de övriga börjar på 0. Allt annat, eller en minsta väntetid över den största, ger `bad_argument`. Mer än 512 byte ger `budget_exceeded`. Ger `not_found` om det inte är en inläst gruvvagn med generator och `conflict` medan en annan region tickar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3154,7 +3154,7 @@ Returnerar 1 för ja och 0 för nej.
 
 ## live_spawner_reset
 
-Återställer en vanlig monstergenerator direkt. Anger väntetiden, drar nästa varelse när det finns alternativ och skickar händelse 1. Försöker inte skapa någon varelse. Skyddade ändringar ger `conflict`.
+Återställer en vanlig monstergenerator direkt. Anger väntetiden, drar nästa varelse när det finns alternativ och skickar händelse 1. Försöker inte skapa någon varelse. Skyddade ändringar ger `conflict`. Ger `bad_argument` om väntetiderna eller vikterna är för stora för att lotta med. Ger `not_found` om chunken inte är inläst eller om det inte finns någon sådan generator där.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3175,7 +3175,7 @@ Returnerar 0 vid framgång.
 
 ## live_cart_spawner_reset
 
-Återställer en gruvvagn med generator direkt. Anger väntetiden, drar nästa varelse när det finns alternativ och skickar händelse 1. Försöker inte skapa någon varelse. Skyddade ändringar ger `conflict`.
+Återställer en gruvvagn med generator direkt. Anger väntetiden, drar nästa varelse när det finns alternativ och skickar händelse 1. Försöker inte skapa någon varelse. Skyddade ändringar ger `conflict`. Ger `bad_argument` om väntetiderna eller vikterna är för stora för att lotta med. Ger `not_found` om det inte är en inläst gruvvagn med generator och `conflict` medan en annan region tickar den.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3193,7 +3193,7 @@ Returnerar 0 vid framgång.
 
 ## live_trial_spawner
 
-Läser båda regeluppsättningarna för en prövningsgenerator med världens aktuella datapaket.
+Läser båda regeluppsättningarna för en prövningsgenerator med världens aktuella datapaket. Ger `not_found` om chunken inte är inläst eller om det inte finns någon sådan generator där. Ett svar på över 1 MiB ger `budget_exceeded`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3210,4 +3210,4 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
 
-Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. Varje läge anger gällande inställningar, källa och eventuell sparad nyckel. Innehåller också `cooldown_length`, `required_player_range` och `can_spawn`.
+Resultat: `bytes`. En namnlös NBT-sammansättning på högst 1 MiB. Varje läge anger gällande inställningar, källa och eventuell sparad nyckel. Innehåller också `target_cooldown_length`, `required_player_range` och `can_spawn`. Källan är `named`, `inline`, `default` eller `missing`. Senare versioner kan lägga till fler.

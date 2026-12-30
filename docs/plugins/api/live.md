@@ -3074,7 +3074,7 @@ Returns the count. The number of entries whose membership changed.
 
 ## live_spawner
 
-Read the current values of an ordinary mob spawner.
+Read the current values of an ordinary mob spawner. Gives `not_found` if the chunk isn't loaded or there's no such spawner. A reply over 1 MiB gives `budget_exceeded`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3095,7 +3095,7 @@ Result: `bytes`. An unnamed NBT compound up to 1 MiB. The seven counters are int
 
 ## live_cart_spawner
 
-Read the current values of a spawner minecart.
+Read the current values of a spawner minecart. Gives `not_found` if it isn't a loaded spawner minecart, and `conflict` while another region ticks it. A reply over 1 MiB gives `budget_exceeded`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3113,7 +3113,7 @@ Result: `bytes`. An unnamed NBT compound up to 1 MiB. The seven counters are int
 
 ## live_spawner_edit
 
-Edit an ordinary mob spawner. Return true for a change. A rejected edit leaves every field alone. A guarded change gives `conflict`.
+Edit an ordinary mob spawner. Return true for a change. A rejected edit leaves every field alone. A guarded change gives `conflict`. `Delay` goes down to -1, `RequiredPlayerRange` can be negative and the others start at 0. Anything else, or a minimum delay above the maximum, gives `bad_argument`. More than 512 bytes gives `budget_exceeded`. Gives `not_found` if the chunk isn't loaded or there's no such spawner.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3135,7 +3135,7 @@ Returns 1 for yes and 0 for no.
 
 ## live_cart_spawner_edit
 
-Edit a spawner minecart. Return true for a change. A rejected edit leaves every field alone. A guarded change gives `conflict`.
+Edit a spawner minecart. Return true for a change. A rejected edit leaves every field alone. A guarded change gives `conflict`. `Delay` goes down to -1, `RequiredPlayerRange` can be negative and the others start at 0. Anything else, or a minimum delay above the maximum, gives `bad_argument`. More than 512 bytes gives `budget_exceeded`. Gives `not_found` if it isn't a loaded spawner minecart, and `conflict` while another region ticks it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3154,7 +3154,7 @@ Returns 1 for yes and 0 for no.
 
 ## live_spawner_reset
 
-Reset an ordinary mob spawner now. Set the delay, draw the next spawn where there is a choice and send event 1. No spawn attempt. A guarded change gives `conflict`.
+Reset an ordinary mob spawner now. Set the delay, draw the next spawn where there is a choice and send event 1. No spawn attempt. A guarded change gives `conflict`. Gives `bad_argument` if its delays or weights are too large to draw from. Gives `not_found` if the chunk isn't loaded or there's no such spawner.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3175,7 +3175,7 @@ Returns 0 on success.
 
 ## live_cart_spawner_reset
 
-Reset a spawner minecart now. Set the delay, draw the next spawn where there is a choice and send event 1. No spawn attempt. A guarded change gives `conflict`.
+Reset a spawner minecart now. Set the delay, draw the next spawn where there is a choice and send event 1. No spawn attempt. A guarded change gives `conflict`. Gives `bad_argument` if its delays or weights are too large to draw from. Gives `not_found` if it isn't a loaded spawner minecart, and `conflict` while another region ticks it.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3193,7 +3193,7 @@ Returns 0 on success.
 
 ## live_trial_spawner
 
-Read both sets of trial spawner rules with this world's current data packs.
+Read both sets of trial spawner rules with this world's current data packs. Gives `not_found` if the chunk isn't loaded or there's no such spawner. A reply over 1 MiB gives `budget_exceeded`.
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3210,4 +3210,4 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
 
-Result: `bytes`. An unnamed NBT compound up to 1 MiB. Each mode gives its effective settings, the source and any saved key. Also includes `cooldown_length`, `required_player_range` and `can_spawn`.
+Result: `bytes`. An unnamed NBT compound up to 1 MiB. Each mode gives its effective settings, the source and any saved key. The source is `named`, `inline`, `default` or `missing`, and later versions can add others. Also includes `target_cooldown_length`, `required_player_range` and `can_spawn`.

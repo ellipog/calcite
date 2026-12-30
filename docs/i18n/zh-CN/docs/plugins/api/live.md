@@ -3074,7 +3074,7 @@ int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_
 
 ## live_spawner
 
-读取普通刷怪笼的当前值。
+读取普通刷怪笼的当前值。如果区块未加载，或该处没有这种刷怪笼，则返回 `not_found`。响应超过 1 MiB 时返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3095,7 +3095,7 @@ int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t
 
 ## live_cart_spawner
 
-读取刷怪笼矿车的当前值。
+读取刷怪笼矿车的当前值。如果它不是已加载的刷怪笼矿车，则返回 `not_found`。由其他区域处理时返回 `conflict`。响应超过 1 MiB 时返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3113,7 +3113,7 @@ int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_p
 
 ## live_spawner_edit
 
-编辑普通刷怪笼。 有变化时返回 true。编辑被拒绝时保留所有原值。 受保护的更改返回 `conflict`。
+编辑普通刷怪笼。有变化时返回 true。编辑被拒绝时保留所有原值。受保护的更改返回 `conflict`。`Delay` 最低为 -1，`RequiredPlayerRange` 可以为负，其余从 0 开始。其他值，或最小延迟大于最大延迟时，返回 `bad_argument`。超过 512 字节时返回 `budget_exceeded`。如果区块未加载，或该处没有这种刷怪笼，则返回 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3135,7 +3135,7 @@ int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, in
 
 ## live_cart_spawner_edit
 
-编辑刷怪笼矿车。 有变化时返回 true。编辑被拒绝时保留所有原值。 受保护的更改返回 `conflict`。
+编辑刷怪笼矿车。有变化时返回 true。编辑被拒绝时保留所有原值。受保护的更改返回 `conflict`。`Delay` 最低为 -1，`RequiredPlayerRange` 可以为负，其余从 0 开始。其他值，或最小延迟大于最大延迟时，返回 `bad_argument`。超过 512 字节时返回 `budget_exceeded`。如果它不是已加载的刷怪笼矿车，则返回 `not_found`。由其他区域处理时返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3154,7 +3154,7 @@ int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uin
 
 ## live_spawner_reset
 
-立即重置普通刷怪笼。 设置延迟，有候选项时抽取下次生成内容，并发送事件 1。不会尝试生成。 受保护的更改返回 `conflict`。
+立即重置普通刷怪笼。设置延迟，有候选项时抽取下次生成内容，并发送事件 1。不会尝试生成。受保护的更改返回 `conflict`。如果延迟或权重过大而无法抽取，则返回 `bad_argument`。如果区块未加载，或该处没有这种刷怪笼，则返回 `not_found`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3175,7 +3175,7 @@ int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, i
 
 ## live_cart_spawner_reset
 
-立即重置刷怪笼矿车。 设置延迟，有候选项时抽取下次生成内容，并发送事件 1。不会尝试生成。 受保护的更改返回 `conflict`。
+立即重置刷怪笼矿车。设置延迟，有候选项时抽取下次生成内容，并发送事件 1。不会尝试生成。受保护的更改返回 `conflict`。如果延迟或权重过大而无法抽取，则返回 `bad_argument`。如果它不是已加载的刷怪笼矿车，则返回 `not_found`。由其他区域处理时返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3193,7 +3193,7 @@ int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
 
 ## live_trial_spawner
 
-按该世界当前的数据包读取试炼刷怪笼的两套规则。
+按该世界当前的数据包读取试炼刷怪笼的两套规则。如果区块未加载，或该处没有这种刷怪笼，则返回 `not_found`。响应超过 1 MiB 时返回 `budget_exceeded`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3210,4 +3210,4 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
 | `y` | `i32` | Y 坐标。 |
 | `z` | `i32` | Z 坐标。 |
 
-结果： `bytes`. 最大 1 MiB 的未命名 NBT 复合标签。每种模式给出有效设置、来源和已保存的键（如有）。还包括 `cooldown_length`、`required_player_range` 和 `can_spawn`。
+结果： `bytes`. 最大 1 MiB 的未命名 NBT 复合标签。每种模式给出有效设置、来源和已保存的键（如有）。还包括 `target_cooldown_length`、`required_player_range` 和 `can_spawn`。来源为 `named`、`inline`、`default` 或 `missing`，后续版本可能增加其他来源。

@@ -341,11 +341,11 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 }
 ```
 
-同じ対象に `edit`（`live_spawner_edit`）または `edit_cart`（`live_cart_spawner_edit`）を使います。どちらも変更した数値だけを送り、変更がなければ false を返します。
+同じ対象に `edit`（`live_spawner_edit`）または `edit_cart`（`live_cart_spawner_edit`）を使います。どちらも変更した数値だけを送り、変更がなければ false を返します。`next_spawn` または `potentials` を変更していると、`edit` は `bad_argument` で失敗します。
 
-`LiveSpawner.reset`（`live_spawner_reset`）と `reset_cart`（`live_cart_spawner_reset`）は待ち時間をすぐに設定します。重みが正の候補があれば次のスポーンを抽選します。リセットはイベント 1 を送り、スポーンは試みません。保護によって編集やリセットが拒否されると `conflict` を返します。
+`LiveSpawner.reset`（`live_spawner_reset`）と `reset_cart`（`live_cart_spawner_reset`）は待ち時間をすぐに設定します。重みが正の候補があれば次のスポーンを抽選します。リセットはイベント 1 を送り、スポーンは試みません。保護によって編集やリセットが拒否されると `conflict` を返します。別のリージョンが処理しているトロッコも、読み取りだけの場合を含めて `conflict` を返します。対象が読み込まれていないか、スポナーでなければ `not_found` を返します。
 
-`LiveTrialSpawner.read`（`live_trial_spawner`）はトライアルスポナーの読み取り専用です。`normal` と `ominous` はそれぞれ有効なルール `rules`、その取得元 `source`、保存されていればキー `key` を返します。`TrialSource.Missing` の場合は代替のルールが適用されます。`can_spawn` は難易度とゲームルールだけを調べます。
+`LiveTrialSpawner.read`（`live_trial_spawner`）はトライアルスポナーの読み取り専用です。`normal` と `ominous` はそれぞれ有効なルール `rules`、その取得元 `source`、保存されていればキー `key` を返します。`TrialSource.Missing` は、ブロックが読み込まれている間にリロードで項目がなくなったことを示し、代替のルールが適用されます。ブロックの読み込み時に存在しなかった名前は `Default` になります。今後のバージョンで増えた取得元は `Other` になります。`can_spawn` は難易度とゲームルールだけを調べます。3 つの読み取りはいずれも、データが 1 MiB を超えると `budget_exceeded` を返します。
 
 ## エンティティ {#entities}
 

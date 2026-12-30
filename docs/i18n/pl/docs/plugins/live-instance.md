@@ -341,11 +341,11 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 }
 ```
 
-Użyj `edit` (`live_spawner_edit`) lub `edit_cart` (`live_cart_spawner_edit`) dla tego samego celu. Obie metody wysyłają tylko zmienione wartości liczbowe i zwracają false, gdy nic się nie zmienia.
+Użyj `edit` (`live_spawner_edit`) lub `edit_cart` (`live_cart_spawner_edit`) dla tego samego celu. Obie metody wysyłają tylko zmienione wartości liczbowe i zwracają false, gdy nic się nie zmienia. Jeśli zmienisz `next_spawn` lub `potentials`, `edit` kończy się błędem `bad_argument`.
 
-`LiveSpawner.reset` (`live_spawner_reset`) i `reset_cart` (`live_cart_spawner_reset`) od razu ustawiają opóźnienie. Jeśli co najmniej jedna waga jest dodatnia, reset losuje następnego moba. Wysyła zdarzenie 1 bez próby utworzenia moba. Jeśli ochrona nie pozwala na zmianę lub reset, wywołanie zwraca `conflict`.
+`LiveSpawner.reset` (`live_spawner_reset`) i `reset_cart` (`live_cart_spawner_reset`) od razu ustawiają opóźnienie. Jeśli co najmniej jedna waga jest dodatnia, reset losuje następnego moba. Wysyła zdarzenie 1 bez próby utworzenia moba. Jeśli ochrona nie pozwala na zmianę lub reset, wywołanie zwraca `conflict`. Wagonik obsługiwany przez inny region też daje `conflict`, nawet przy samym odczycie. Cel, który nie jest wczytany lub nie jest generatorem, daje `not_found`.
 
-`LiveTrialSpawner.read` (`live_trial_spawner`) służy tylko do odczytu generatora prób. Zarówno `normal`, jak i `ominous` zawierają obowiązujące reguły w `rules`, ich źródło w `source` i ewentualny zapisany klucz w `key`. `TrialSource.Missing` oznacza użycie reguł zastępczych. `can_spawn` sprawdza tylko poziom trudności i reguły gry.
+`LiveTrialSpawner.read` (`live_trial_spawner`) służy tylko do odczytu generatora prób. Zarówno `normal`, jak i `ominous` zawierają obowiązujące reguły w `rules`, ich źródło w `source` i ewentualny zapisany klucz w `key`. `TrialSource.Missing` oznacza, że przeładowanie usunęło wpis, gdy blok był wczytany, więc obowiązują reguły zastępcze. Nazwa, która nie istniała przy wczytywaniu bloku, ma źródło `Default`. Późniejsze wersje mogą dodać źródła, które odczytasz jako `Other`. `can_spawn` sprawdza tylko poziom trudności i reguły gry. Wszystkie trzy odczyty dają `budget_exceeded` przy ponad 1 MiB danych.
 
 ## Byty {#entities}
 

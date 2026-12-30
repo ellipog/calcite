@@ -341,11 +341,11 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 }
 ```
 
-Use `edit` (`live_spawner_edit`) ou `edit_cart` (`live_cart_spawner_edit`) no mesmo alvo. Ambos enviam apenas os números alterados e retornam false se nada mudar.
+Use `edit` (`live_spawner_edit`) ou `edit_cart` (`live_cart_spawner_edit`) no mesmo alvo. Ambos enviam apenas os números alterados e retornam false se nada mudar. Se você mudou `next_spawn` ou `potentials`, `edit` falha com `bad_argument`.
 
-`LiveSpawner.reset` (`live_spawner_reset`) e `reset_cart` (`live_cart_spawner_reset`) definem a espera na hora. Se algum peso for positivo, a reinicialização sorteia a próxima criatura. Ela envia o evento 1 sem tentar gerar a criatura. Se uma proteção impedir a edição ou a reinicialização, a chamada retorna `conflict`.
+`LiveSpawner.reset` (`live_spawner_reset`) e `reset_cart` (`live_cart_spawner_reset`) definem a espera na hora. Se algum peso for positivo, a reinicialização sorteia a próxima criatura. Ela envia o evento 1 sem tentar gerar a criatura. Se uma proteção impedir a edição ou a reinicialização, a chamada retorna `conflict`. Um carrinho que outra região processa também retorna `conflict`, mesmo só na leitura. Um alvo que não está carregado ou não é um gerador retorna `not_found`.
 
-`LiveTrialSpawner.read` (`live_trial_spawner`) só permite ler o gerador de desafios. Tanto `normal` quanto `ominous` fornecem as regras em vigor em `rules`, a origem em `source` e a chave salva em `key`, se houver. `TrialSource.Missing` indica que valem as regras alternativas. `can_spawn` verifica apenas a dificuldade e as regras de jogo.
+`LiveTrialSpawner.read` (`live_trial_spawner`) só permite ler o gerador de desafios. Tanto `normal` quanto `ominous` fornecem as regras em vigor em `rules`, a origem em `source` e a chave salva em `key`, se houver. `TrialSource.Missing` indica que um recarregamento removeu a entrada com o bloco carregado, então valem as regras alternativas. Um nome que não existia quando o bloco foi carregado aparece como `Default`. Versões futuras podem adicionar origens, que aparecem como `Other`. `can_spawn` verifica apenas a dificuldade e as regras de jogo. As três leituras retornam `budget_exceeded` com mais de 1 MiB de dados.
 
 ## Entidades {#entities}
 

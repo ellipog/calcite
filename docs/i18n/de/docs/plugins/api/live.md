@@ -3074,7 +3074,7 @@ Gibt die Anzahl zurück. Die Zahl der Einträge, deren Teamzugehörigkeit sich g
 
 ## live_spawner
 
-Liest die aktuellen Werte eines gewöhnlichen Monsterspawners.
+Liest die aktuellen Werte eines gewöhnlichen Monsterspawners. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht. Eine Antwort über 1 MiB ergibt `budget_exceeded`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3095,7 +3095,7 @@ Ergebnis: `bytes`. Ein unbenanntes NBT-Compound bis 1 MiB. Die sieben Zähler si
 
 ## live_cart_spawner
 
-Liest die aktuellen Werte einer Lore mit Spawner.
+Liest die aktuellen Werte einer Lore mit Spawner. Ergibt `not_found`, wenn es keine geladene Lore mit Spawner ist, und `conflict`, solange eine andere Region sie tickt. Eine Antwort über 1 MiB ergibt `budget_exceeded`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3113,7 +3113,7 @@ Ergebnis: `bytes`. Ein unbenanntes NBT-Compound bis 1 MiB. Die sieben Zähler si
 
 ## live_spawner_edit
 
-Ändert einen gewöhnlichen Monsterspawner. Liefert bei einer Änderung true. Bei Ablehnung bleiben alle Felder unverändert. Eine geschützte Änderung ergibt `conflict`.
+Ändert einen gewöhnlichen Monsterspawner. Liefert bei einer Änderung true. Bei Ablehnung bleiben alle Felder unverändert. Eine geschützte Änderung ergibt `conflict`. `Delay` reicht bis -1 hinunter, `RequiredPlayerRange` darf negativ sein und die übrigen Werte beginnen bei 0. Alles andere oder eine Mindestwartezeit über der Höchstwartezeit ergibt `bad_argument`. Mehr als 512 Byte ergeben `budget_exceeded`. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3135,7 +3135,7 @@ Gibt 1 für ja und 0 für nein zurück.
 
 ## live_cart_spawner_edit
 
-Ändert eine Lore mit Spawner. Liefert bei einer Änderung true. Bei Ablehnung bleiben alle Felder unverändert. Eine geschützte Änderung ergibt `conflict`.
+Ändert eine Lore mit Spawner. Liefert bei einer Änderung true. Bei Ablehnung bleiben alle Felder unverändert. Eine geschützte Änderung ergibt `conflict`. `Delay` reicht bis -1 hinunter, `RequiredPlayerRange` darf negativ sein und die übrigen Werte beginnen bei 0. Alles andere oder eine Mindestwartezeit über der Höchstwartezeit ergibt `bad_argument`. Mehr als 512 Byte ergeben `budget_exceeded`. Ergibt `not_found`, wenn es keine geladene Lore mit Spawner ist, und `conflict`, solange eine andere Region sie tickt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3154,7 +3154,7 @@ Gibt 1 für ja und 0 für nein zurück.
 
 ## live_spawner_reset
 
-Setzt einen gewöhnlichen Monsterspawner sofort zurück. Setzt die Wartezeit, zieht bei vorhandener Auswahl den nächsten Spawn und sendet Ereignis 1. Kein Spawnversuch. Eine geschützte Änderung ergibt `conflict`.
+Setzt einen gewöhnlichen Monsterspawner sofort zurück. Setzt die Wartezeit, zieht bei vorhandener Auswahl den nächsten Spawn und sendet Ereignis 1. Kein Spawnversuch. Eine geschützte Änderung ergibt `conflict`. Ergibt `bad_argument`, wenn die Wartezeiten oder Gewichte für eine Auslosung zu groß sind. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3175,7 +3175,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_cart_spawner_reset
 
-Setzt eine Lore mit Spawner sofort zurück. Setzt die Wartezeit, zieht bei vorhandener Auswahl den nächsten Spawn und sendet Ereignis 1. Kein Spawnversuch. Eine geschützte Änderung ergibt `conflict`.
+Setzt eine Lore mit Spawner sofort zurück. Setzt die Wartezeit, zieht bei vorhandener Auswahl den nächsten Spawn und sendet Ereignis 1. Kein Spawnversuch. Eine geschützte Änderung ergibt `conflict`. Ergibt `bad_argument`, wenn die Wartezeiten oder Gewichte für eine Auslosung zu groß sind. Ergibt `not_found`, wenn es keine geladene Lore mit Spawner ist, und `conflict`, solange eine andere Region sie tickt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3193,7 +3193,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_trial_spawner
 
-Liest beide Regelsätze eines Prüfungsspawners mit den aktuellen Datenpaketen dieser Welt.
+Liest beide Regelsätze eines Prüfungsspawners mit den aktuellen Datenpaketen dieser Welt. Ergibt `not_found`, wenn der Chunk nicht geladen ist oder dort kein solcher Spawner steht. Eine Antwort über 1 MiB ergibt `budget_exceeded`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -3210,4 +3210,4 @@ int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, i
 | `y` | `i32` | Y. |
 | `z` | `i32` | Z. |
 
-Ergebnis: `bytes`. Ein unbenanntes NBT-Compound bis 1 MiB. Jeder Modus liefert die wirksamen Einstellungen, die Quelle und gegebenenfalls den gespeicherten Schlüssel. Enthält auch `cooldown_length`, `required_player_range` und `can_spawn`.
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound bis 1 MiB. Jeder Modus liefert die wirksamen Einstellungen, die Quelle und gegebenenfalls den gespeicherten Schlüssel. Enthält auch `target_cooldown_length`, `required_player_range` und `can_spawn`. Die Quelle ist `named`, `inline`, `default` oder `missing`. Spätere Versionen können weitere hinzufügen.

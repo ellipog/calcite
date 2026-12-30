@@ -341,11 +341,11 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 }
 ```
 
-对同一个目标调用 `edit`（`live_spawner_edit`）或 `edit_cart`（`live_cart_spawner_edit`）。两者都只发送改过的数值。没有变化时返回 false。
+对同一个目标调用 `edit`（`live_spawner_edit`）或 `edit_cart`（`live_cart_spawner_edit`）。两者都只发送改过的数值。没有变化时返回 false。如果改动了 `next_spawn` 或 `potentials`，`edit` 会以 `bad_argument` 失败。
 
-`LiveSpawner.reset`（`live_spawner_reset`）和 `reset_cart`（`live_cart_spawner_reset`）会立即设置延迟。只要有候选项的权重大于零，重置时就会抽取下次生成的内容。重置会发送事件 1，不会尝试生成生物。如果保护规则拒绝修改或重置，调用会返回 `conflict`。
+`LiveSpawner.reset`（`live_spawner_reset`）和 `reset_cart`（`live_cart_spawner_reset`）会立即设置延迟。只要有候选项的权重大于零，重置时就会抽取下次生成的内容。重置会发送事件 1，不会尝试生成生物。如果保护规则拒绝修改或重置，调用会返回 `conflict`。由其他区域处理的矿车也会返回 `conflict`，只读取时也一样。目标未加载或不是刷怪笼时返回 `not_found`。
 
-`LiveTrialSpawner.read`（`live_trial_spawner`）只读取试炼刷怪笼。`normal` 和 `ominous` 分别给出当前生效的规则 `rules`、来源 `source` 和已保存的键 `key`（如有）。`TrialSource.Missing` 表示采用后备规则。`can_spawn` 只检查难度和游戏规则。
+`LiveTrialSpawner.read`（`live_trial_spawner`）只读取试炼刷怪笼。`normal` 和 `ominous` 分别给出当前生效的规则 `rules`、来源 `source` 和已保存的键 `key`（如有）。`TrialSource.Missing` 表示方块已加载时，重新加载移除了该条目，因此采用后备规则。方块加载时不存在的名称显示为 `Default`。后续版本可能增加来源，读取为 `Other`。`can_spawn` 只检查难度和游戏规则。三种读取在数据超过 1 MiB 时都返回 `budget_exceeded`。
 
 ## 实体 {#entities}
 

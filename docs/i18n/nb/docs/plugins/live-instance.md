@@ -341,11 +341,11 @@ pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiErro
 }
 ```
 
-Bruk `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`) på samme mål. Begge sender bare tallene som er endret, og gir false hvis ingenting endres.
+Bruk `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`) på samme mål. Begge sender bare tallene som er endret, og gir false hvis ingenting endres. Hvis du har endret `next_spawn` eller `potentials`, feiler `edit` med `bad_argument`.
 
-`LiveSpawner.reset` (`live_spawner_reset`) og `reset_cart` (`live_cart_spawner_reset`) setter ventetiden med en gang. Hvis minst én vekt er positiv, trekkes neste skapning ved nullstilling. Nullstillingen sender hendelse 1 uten å prøve å skape noe. Hvis en beskyttelse nekter endringen eller nullstillingen, gir kallet `conflict`.
+`LiveSpawner.reset` (`live_spawner_reset`) og `reset_cart` (`live_cart_spawner_reset`) setter ventetiden med en gang. Hvis minst én vekt er positiv, trekkes neste skapning ved nullstilling. Nullstillingen sender hendelse 1 uten å prøve å skape noe. Hvis en beskyttelse nekter endringen eller nullstillingen, gir kallet `conflict`. En vogn som en annen region ticker, gir også `conflict`, selv når du bare leser den. Et mål som ikke er lastet inn eller ikke er en generator, gir `not_found`.
 
-`LiveTrialSpawner.read` (`live_trial_spawner`) gir bare lesetilgang til prøvegeneratoren. Både `normal` og `ominous` viser gjeldende regler i `rules`, kilden i `source` og en eventuell lagret nøkkel i `key`. `TrialSource.Missing` betyr at reservereglene gjelder. `can_spawn` sjekker bare vanskelighetsgrad og spilleregler.
+`LiveTrialSpawner.read` (`live_trial_spawner`) gir bare lesetilgang til prøvegeneratoren. Både `normal` og `ominous` viser gjeldende regler i `rules`, kilden i `source` og en eventuell lagret nøkkel i `key`. `TrialSource.Missing` betyr at en omlasting fjernet oppføringen mens blokken var lastet inn, så reservereglene gjelder. Et navn som ikke fantes da blokken ble lastet inn, leses som `Default`. Senere versjoner kan legge til kilder, som leses som `Other`. `can_spawn` sjekker bare vanskelighetsgrad og spilleregler. Alle de tre lesekallene gir `budget_exceeded` for mer enn 1 MiB data.
 
 ## Entiteter {#entities}
 

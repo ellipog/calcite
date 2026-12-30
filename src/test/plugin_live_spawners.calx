@@ -1,12 +1,13 @@
 /// A live instance inspects and changes a spawner and a spawner minecart.
-/// Check immediate readback, the two reset events and the recorded session.
+/// Check immediate readback, the two reset events and the recorded session,
+/// then a cart another region owns and a spawner that waits to load.
 module test.plugin_live_spawners
 
 import protocol.play.{ClientboundBlockEvent, ClientboundEntityEvent, ServerboundMovePlayerPos}
 import protocol.state.{State}
 import protocol.wire.{Reader}
 import std.env.{variable}
-import std.fs.{read, write}
+import std.fs.{read, remove_dir_all, write}
 import std.path.{join}
 import std.pool.{set_workers}
 import test.support.hostile.{Rig, chunks_received, packet, stopped}
@@ -119,7 +120,7 @@ impl Probe {
             let named = t.normal.source == TrialSource.Named and t.normal.key == some(String("minecraft:trial_chamber/breeze/normal"))
             let filled = not t.normal.rules.potentials.is_empty()
             let inline = t.ominous.source == TrialSource.Inline and t.ominous.key == none
-            say(ctx, "trial {named} {filled} {inline} {t.ominous.rules.spawn_range} {t.ominous.rules.rewards.is_empty()} {t.cooldown_length} {t.required_player_range} {t.can_spawn}")
+            say(ctx, "trial {named} {filled} {inline} {t.ominous.rules.spawn_range} {t.ominous.rules.rewards.is_empty()} {t.target_cooldown_length} {t.required_player_range} {t.can_spawn}")
         } else if n == 2 or n == 7 {
             try refusals(ctx, world, pos, cart, n == 7)
         } else if n == 3 {
@@ -157,6 +158,88 @@ impl Probe {
     }
 }
 "#
+
+const APART: i32 = 1024
+const FAR_IMPORTS: str = "AbiError, BlockPos, ENTITY_CALLBACK_PHYSICS, Entity, Location, REGISTRY_ENTITY_TYPE, Vec3"
+
+// One entity of its own has its physics run in the west, and a spawner
+// minecart stands in the east.
+const FAR_CODE: str = #"
+import calcite.spawners.{LiveSpawner}
+
+struct Probe {
+    cart: u64 = 0
+    asks: bool = false
+}
+
+fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_ENTITY_TYPE, "crate", nbt("\{template:'minecraft:interaction',width:2f,height:1f,callbacks:['physics']\}"))
+}
+
+fn asked(ctx: LiveCtx, cart: Entity) -> String {
+    let read = match LiveSpawner.read_cart(ctx, cart) { ok(v) => "{v.settings.delay}", err(e) => String(e.name()) }
+    let edit = match ctx.live_cart_spawner_edit(cart, nbt("\{Delay:80s\}")) { ok(v) => "{v}", err(e) => String(e.name()) }
+    let reset = match LiveSpawner.reset_cart(ctx, cart) { ok => String("reset"), err(e) => String(e.name()) }
+    return "{read} {edit} {reset}"
+}
+
+impl Probe {
+    fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        if what != 1000 or u32_le(input, 0) != ENTITY_CALLBACK_PHYSICS { return false }
+        if self.asks {
+            self.asks = false
+            say(ctx, "apart {asked(ctx, Entity { raw: self.cart })}")
+        }
+        _ = abi.invocation_output(ctx.token, Vec3 { x: 0.0, y: 0.0, z: 0.0 }.encode())
+        return false
+    }
+
+    fn step(mut self, ctx: LiveCtx, n: i32, world: World, _player: Player) ! AbiError {
+        let pos = BlockPos { x: 7, y: -60, z: 3 }
+        if n == 0 {
+            _ = try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "probe:crate"), Location { x: 24.5, y: -60.0, z: 0.5 }, [])
+            let tag = nbt("\{NoGravity:1b,Delay:70s,RequiredPlayerRange:0s\}")
+            self.cart = (try ctx.live_entity_spawn(world, try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "spawner_minecart"), Location { x: 1048.5, y: -60.0, z: 0.5 }, tag)).raw
+        } else if n == 1 {
+            self.asks = true
+        } else if n == 2 {
+            let mine = try LiveSpawner.read_cart(ctx, Entity { raw: self.cart })
+            say(ctx, "cart {mine.settings.delay}")
+        } else if n == 3 {
+            let before = try LiveSpawner.read(ctx, world, pos)
+            try LiveSpawner.reset(ctx, world, pos)
+            let after = try LiveSpawner.read(ctx, world, pos)
+            say(ctx, "waited {before.settings.delay} {before.settings.next_spawn != none} {after.settings.delay} {after.settings.next_spawn != none}")
+        }
+    }
+}
+"#
+
+fn apart(dir: String) {
+    var rig = probe_server(dir, ID)
+    rig.server.split_entities_for_test()
+    rig.console("gamerule spawn_mobs false")
+    let west = joined(mut rig, "West")
+    let east = joined(mut rig, "East")
+    rig.console("tp East {APART + 2}.0 -60 3")
+    rig.accept_pending(east)
+    rig.tick_n(20)
+    assert(rig.server.chunk_owner_for_test(0, 0, 0) != rig.server.chunk_owner_for_test(0, APART >> 4, 0), "one region")
+    rig.console(#"setblock 7 -60 3 spawner{Delay:53s,MinSpawnDelay:13s,MaxSpawnDelay:13s,RequiredPlayerRange:0s,SpawnPotentials:[{data:{entity:{id:"minecraft:cow"}},weight:3}]}"#)
+    rig.tick_n(2)
+    _ = lines(mut rig)
+    says(mut rig, west, 0, [])
+    rig.tick_n(5)
+    _ = lines(mut rig)
+    var got = step(mut rig, west, 1)
+    rig.tick_n(2)
+    got.extend(lines(mut rig))
+    assert(got == ["apart conflict conflict conflict"], got.join("; "))
+    says(mut rig, west, 2, ["cart 70"])
+    assert(rig.server.have_wait_for_test(7, -60, 3), "nothing to wait")
+    says(mut rig, west, 3, ["waited 53 true 13 true"])
+    stopped(mut rig)
+}
 
 fn start(rig: mut Rig) -> (usize, u64, i32) {
     rig.console("gamerule spawn_mobs false")
@@ -259,7 +342,17 @@ pub fn main() {
         stopped(mut rig)
         return
     }
-    let built = live_fixture("spawners", ID, probe(IMPORTS, CODE), "\"live\"", native: true, api: "1.158") else return
+    if let dir = variable("CALCITE_LIVE_SPAWNERS_APART") {
+        apart(dir)
+        return
+    }
+    // Both are built before either is run, as CI builds them on their own.
+    let first = live_fixture("spawners", ID, probe(IMPORTS, CODE), "\"live\"", native: true, api: "1.158")
+    let second = live_fixture("spawners_apart", ID, probe(FAR_IMPORTS, FAR_CODE), "\"live\", \"registries\", \"modded_clients\"", native: true, api: "1.158")
+    let built = first else return
+    let far = second else return
+    for workers in [1usize, 4usize] { run_child_on("plugin_live_spawners", "CALCITE_LIVE_SPAWNERS_APART", far.copy(), workers, true) }
+    remove_dir_all(far)!
     run_child_on("plugin_live_spawners", "CALCITE_LIVE_SPAWNERS_RECORD", built, 1, true)
     for workers in [1usize, 4usize] { run_child_on("plugin_live_spawners", "CALCITE_LIVE_SPAWNERS_REPLAY", built, workers, true) }
     run_child("plugin_live_spawners", "CALCITE_LIVE_SPAWNERS_GUARD", built)
