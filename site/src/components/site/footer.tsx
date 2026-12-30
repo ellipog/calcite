@@ -3,6 +3,7 @@ import { AaenMark } from '@/components/aaen-mark';
 import { Mark } from '@/components/mark';
 import { Ground } from '@/components/site/ground';
 import { LangSwitcher } from '@/components/site/lang-switcher';
+import { BRAND, getBrandDict } from '@/lib/i18n/brand';
 import { getClientDict } from '@/lib/i18n/client';
 import { COMPARE, getCompareDict } from '@/lib/i18n/compare';
 import { DEFAULT_LOCALE, localePath, type Locale } from '@/lib/i18n/config';
@@ -28,6 +29,7 @@ export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 		{ href: localePath(locale, TOOLS.properties), label: tools.properties.title },
 		{ href: localePath(locale, TOOLS.pregen), label: tools.pregen.title },
 		{ href: localePath(locale, '/download'), label: c.nav.download },
+		{ href: localePath(locale, BRAND), label: getBrandDict(locale).title },
 	];
 	const out = [
 		{ href: SITE.github, label: 'GitHub' },
@@ -39,7 +41,7 @@ export function SiteFooter({ locale = DEFAULT_LOCALE }: { locale?: Locale }) {
 			<div className="wrap grid grid-cols-1 gap-10 py-14 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)] lg:gap-x-10">
 				<div className="flex items-start gap-5">
 					<Link href={localePath(locale, '/')} aria-label={c.nav.homeAria} className="shrink-0">
-						<Mark size={40} />
+						<Mark size={64} cells={32} />
 					</Link>
 					<div className="grid min-w-0 justify-items-start gap-3">
 						<p className="max-w-[34ch] text-[15px] leading-normal">{d.footer.blurb}</p>{' '}
