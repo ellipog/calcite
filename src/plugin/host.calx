@@ -33,7 +33,7 @@ import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANT
 import plugin.abi_v1.{EVENT_FLAG_CANCELLABLE, EVENT_FLAG_CANCELLED, EVENT_FLAG_WRITABLE, EVENT_PLAYER_EQUIPMENT_CHANGED, event_mutable_fields}
 import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_BREW, EVENT_BREW_START, EVENT_ENTITY_DAMAGE, EVENT_ENTITY_DEATH, EVENT_CRAFT_ITEM, EVENT_EFFECT_APPLY, EVENT_ENTITY_HEAL, EVENT_ENTITY_LAND, EVENT_ENTITY_SPAWN, EVENT_EXPERIENCE_ORB_RULES, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_KICK, EVENT_PLAYER_NATURAL_SPAWNING, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, EVENT_PLAYER_USE_ITEM, EVENT_PORTAL_EXIT, EVENT_PORTAL_USE, EVENT_PROJECTILE_LAUNCH, EVENT_THROWN_EGG_HATCH, event_field}
 import world.effects.{BENEFICIAL, HARMFUL, contents_color, contents_effects, effect_id as gear_effect_id, effect_names, own_effect, potion_effects}
-import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_NET_HTTP, EVENT_PLAYER_PROFILE_RESULT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_TELEPORT_RESULT, EVENT_TERRAIN_RESULT, EVENT_WORLD_RESTORE_RESULT}
+import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_NET_HTTP, EVENT_PLAYER_PROFILE_RESULT, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PLAYER_DROP_RESULT, EVENT_PLAYER_TELEPORT_RESULT, EVENT_TERRAIN_RESULT, EVENT_WORLD_RESTORE_RESULT}
 import plugin.abi_v1.{CAP_BROADCAST_FILTER, CAP_CONSOLE, CAP_WORLD_WRITE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_TELEPORT, EVENT_PLUGIN_BROADCAST, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, ExperienceStatus, FoodStatus, HANDLE_PLAYER, Merchant, SCOPE_LIVE, SCOPE_REGION, SCOPE_SERVER, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode, WorldInfo}
 import plugin.abi_v1.{ABI_MAJOR, ABI_MINOR, ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, CALL_KIND_PROVIDER, CtxToken, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FN_INVOCATION_INPUT, FN_LOG, FRAME_DIRECTION_ACCEPTED, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PARTICLE_FLAG_FORCE, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, REGISTRY_BLOCK, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_CONNECTION_HEAP, TRANSLATE_FLAG_LEGACY_LOGIN, TRANSLATE_FLAG_NOTIFY_ACCEPTED, TRANSLATE_FLAG_OWN_LOGIN, TRANSLATE_FLAG_RESUME, check_call, dispatch, event_info, fn_info, status_name}
@@ -1275,6 +1275,74 @@ pub struct InventoryGrant {
     bytes: usize
 }
 
+/// One command drop. Keep the whole source so the final debit can check
+/// exactly what the command saw. A supplied stack has no source slot.
+pub struct InventoryDrop {
+    pub player: u64
+    pub request: i64
+    pub slot: i32
+    pub stack: Tag
+    pub amount: i32
+    pub scatter: bool
+}
+
+// Reject bound contents and stacks that fit in a packet but not in an item entity on disk.
+fn supplied_drop(payload: List<u8>, codecs: Shared<ItemCodecs>, cost: mut usize) -> Tag ! i32 {
+    if payload.is_empty() or payload.len() > 262144 { fail STATUS_BAD_ARGUMENT }
+    let ok(raw) = component_tag(payload) else fail STATUS_BAD_LAYOUT
+    let made = try grant_stack(raw, codecs, mut cost)
+    if soulbound(made) { fail STATUS_DENIED }
+    if not codecs.value.fits_in_save(made, ENTITY_ITEM_DEPTH) { fail STATUS_BAD_ARGUMENT }
+    return made
+}
+
+// Accept only the fields a dropped item keeps. Never let the settings replace the item,
+// supply passengers or move the spawn away from the checked position.
+fn world_drop_tag(stack: List<u8>, settings: List<u8>, codecs: Shared<ItemCodecs>) -> List<u8> ! i32 {
+    if settings.len() > 1024 { fail STATUS_BAD_ARGUMENT }
+    var fields = JavaHashMap<String, Tag>()
+    if not settings.is_empty() {
+        let ok(tag) = component_tag(settings) else fail STATUS_BAD_LAYOUT
+        let Tag.Compound(options) = tag else fail STATUS_BAD_ARGUMENT
+        for (key, value) in options {
+            if key == "Owner" or key == "Thrower" {
+                let Tag.IntArray(id) = value else fail STATUS_BAD_ARGUMENT
+                if id.len() != 4 { fail STATUS_BAD_ARGUMENT }
+            } else if key == "Health" or key == "Age" or key == "PickupDelay" {
+                let Tag.Short(n) = value else fail STATUS_BAD_ARGUMENT
+                if (key == "Health" and n < 1) or (key == "PickupDelay" and n < 0) { fail STATUS_BAD_ARGUMENT }
+            } else {
+                fail STATUS_BAD_ARGUMENT
+            }
+            fields.insert(key.copy(), value.copy())
+        }
+    }
+    if not fields.contains("PickupDelay") { fields.insert("PickupDelay", Tag.Short(10i16)) }
+    var cost = 0usize
+    fields.insert("Item", try supplied_drop(stack, codecs, mut cost))
+    var encoded = List<u8>()
+    if let err(_) = Tag.Compound(fields).write_any(mut encoded) { fail STATUS_BAD_ARGUMENT }
+    return encoded
+}
+
+fn drop_plan(player: u64, request: i64, slot: i32, amount: i32, payload: List<u8>, scatter: bool, bindings: Bindings, cost: mut usize) -> InventoryDrop ! i32 {
+    let codecs = bindings.items else fail STATUS_WRONG_PHASE
+    if slot < 0 {
+        let made = try supplied_drop(payload, codecs, mut cost)
+        return InventoryDrop { player: player, request: request, slot: -1, amount: 0, stack: made, scatter: scatter }
+    }
+    let held = bindings.items_of(player) else fail STATUS_STALE_HANDLE
+    if held.slots.len() <= usize.wrap(slot) { fail STATUS_STALE_HANDLE }
+    let stack = held.slots[usize.wrap(slot)] else fail STATUS_NOT_FOUND
+    let count = count_of(some(stack.copy()))
+    if count <= 0 { fail STATUS_NOT_FOUND }
+    if soulbound(stack) { fail STATUS_DENIED }
+    var bytes = List<u8>()
+    if let err(_) = stack.write_any(mut bytes) { fail STATUS_BAD_ARGUMENT }
+    cost = bytes.len()
+    return InventoryDrop { player: player, request: request, slot: slot, amount: amount.min(count), stack: stack.copy(), scatter: scatter }
+}
+
 // Check once when the player's data loads. Keep the original compound so
 // one damaged entry can neither erase a payment nor block unrelated plugins.
 pub fn damaged_item_receipts(receipts: Tag) -> bool {
@@ -2033,6 +2101,7 @@ pub struct Effects {
     pub service_players: List<(usize, usize, PlayerChange)> = []
     pub inventory: List<InventoryChange> = []
     pub grant: InventoryGrant? = none
+    pub item_drop: InventoryDrop? = none
     /// Up to four validated settings, committed together if the command succeeds.
     pub ore_settings: List<(String, String)> = []
     /// The last request this call made to keep an empty server ticking, in ticks.
@@ -2698,6 +2767,9 @@ pub interface ServiceRouter {
 
     /// Refuses every later routed call in this outermost call with `budget_exceeded`.
     fn refuse_rest(mut self)
+
+    /// Later services and plugin events share the command's drop reservation.
+    fn reserve_drop(mut self, player: u64)
 }
 
 pub interface WorldgenContinuation {
@@ -2956,6 +3028,7 @@ pub struct Bindings {
     /// Where the players' inventories and NBT are read, as they are when the call asks.
     pub players: dyn LentPlayers? = none
     pub grant_command: (u32, i64)? = none
+    pub allow_drop: bool = false
     /// Only a command's own plugin can ask to change the next start's ore settings.
     pub ore_command: (u32, i32)? = none
     /// The global command or task that can change its own pause hold.
@@ -5197,6 +5270,29 @@ impl CoreHost {
         return (number, p.selected_slot)
     }
 
+    fn stage_drop(self, player: AbiHandle, request: i64, slot: i32, amount: i32, payload: List<u8>, scatter: bool) -> i32 {
+        if let err(status) = self.grant_access(player) { return status }
+        if request <= 0 { return STATUS_BAD_ARGUMENT }
+        var s = unsafe { state_at(self.state) }
+        var e = s.value.changes()
+        if e.value.grant != none or e.value.item_drop != none or e.value.inventory.position(|c| c.player == player.raw) != none {
+            return leave(s, e, STATUS_CONFLICT)
+        }
+        if not s.value.bindings!.allow_drop { return leave(s, e, STATUS_WRONG_PHASE) }
+        var cost = 0usize
+        let plan = match drop_plan(player.raw, request, slot, amount, payload, scatter, s.value.bindings!, mut cost) {
+            ok(item) => item,
+            err(status) => return leave(s, e, status),
+        }
+        if not s.value.reserve(cost) { return leave(s, e, STATUS_BUDGET_EXCEEDED) }
+        // A later routed call has its own effects. Reserve the sender there
+        // too, before a service could report a write that cannot stand.
+        var router = s.value.bindings!.router.copy()
+        if let r = mut router { r.reserve_drop(player.raw) }
+        e.value.item_drop = some(plan)
+        return leave(s, e, STATUS_OK)
+    }
+
     // A player command or the first handler to claim the player's own use.
     // Services and calls made on another plugin's behalf do not inherit that right.
     fn item_access(self, player: AbiHandle) -> (u32, u32?) ! i32 {
@@ -7140,7 +7236,7 @@ impl CoreHost {
             return STATUS_MISSING_CAPABILITY
         }
         if event == EVENT_PLAYER_PROFILE_RESULT and self.has_capability(ctx, CAP_NET_HTTP) == 0 { return STATUS_MISSING_CAPABILITY }
-        if (event == EVENT_PLAYER_TELEPORT_RESULT or event == EVENT_TERRAIN_RESULT) and self.has_capability(ctx, CAP_WORLD_WRITE) == 0 {
+        if (event == EVENT_PLAYER_DROP_RESULT or event == EVENT_PLAYER_TELEPORT_RESULT or event == EVENT_TERRAIN_RESULT) and self.has_capability(ctx, CAP_WORLD_WRITE) == 0 {
             return STATUS_MISSING_CAPABILITY
         }
         if event == EVENT_BLOCK_BREAK_CHECK or event == EVENT_BLOCK_BREAK_COMMITTED or event == EVENT_ITEM_PICKUP_COMMITTED or
@@ -7846,7 +7942,8 @@ impl HostV1 for CoreHost {
         // undo a repair or overwrite loot from an advancement.
         let reserved = if let b = s.value.bindings { b.reserved_player == player } else { false }
         let conflict = if let pending = e.value.grant { pending.player == player } else { false }
-        if reserved or conflict { return leave(s, e, STATUS_CONFLICT) }
+        let dropping = if let plan = e.value.item_drop { plan.player == player } else { false }
+        if reserved or conflict or dropping { return leave(s, e, STATUS_CONFLICT) }
         if let saved = stack {
             if not can_receive(s.value.bindings!, player, saved) { return leave(s, e, STATUS_BAD_ARGUMENT) }
         }
@@ -7915,7 +8012,7 @@ impl HostV1 for CoreHost {
         if used != none and (not e.value.touched.contains("handled") or e.value.cancelled == some(true)) {
             return leave(s, e, STATUS_WRONG_PHASE)
         }
-        if e.value.grant != none or e.value.inventory.position(|c| c.player == player.raw) != none {
+        if e.value.grant != none or e.value.item_drop != none or e.value.inventory.position(|c| c.player == player.raw) != none {
             return leave(s, e, STATUS_CONFLICT)
         }
         if s.value.bindings == none or s.value.bindings!.items == none { return leave(s, e, STATUS_WRONG_PHASE) }
@@ -7935,6 +8032,15 @@ impl HostV1 for CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    fn player_drop_slot(mut self, ctx: CtxToken, player: AbiHandle, request: i64, slot: u32, amount: i32, scatter: bool) -> i32 {
+        if slot >= PLAYER_SLOTS or amount <= 0 { return STATUS_BAD_ARGUMENT }
+        return self.stage_drop(player, request, i32.wrap(slot), amount, [], scatter)
+    }
+
+    fn player_drop_stack(mut self, ctx: CtxToken, player: AbiHandle, request: i64, stack: List<u8>, scatter: bool) -> i32 {
+        return self.stage_drop(player, request, -1, 0, stack, scatter)
+    }
+
     fn player_grant_sequence(mut self, ctx: CtxToken, player: AbiHandle, out: mut i64) -> i32 {
         let current = match self.grant_access(player) { ok(pair) => pair.0, err(e) => return e }
         out = current
@@ -7947,7 +8053,7 @@ impl HostV1 for CoreHost {
         if sequence - 1 != last { return STATUS_CONFLICT }
         var s = unsafe { state_at(self.state) }
         var e = s.value.changes()
-        if e.value.grant != none or e.value.inventory.position(|c| c.player == player.raw) != none {
+        if e.value.grant != none or e.value.item_drop != none or e.value.inventory.position(|c| c.player == player.raw) != none {
             return leave(s, e, STATUS_CONFLICT)
         }
         if s.value.bindings == none or s.value.bindings!.inventories == none { return leave(s, e, STATUS_WRONG_PHASE) }
@@ -9496,6 +9602,18 @@ impl HostV1 for CoreHost {
             return STATUS_OK
         }
         return STATUS_STALE_HANDLE
+    }
+
+    fn world_drop_item(mut self, ctx: CtxToken, world: AbiHandle, at: Vec3, stack: List<u8>, settings: List<u8>, out: mut AbiHandle) -> i32 {
+        let items = self.item_codecs() else return STATUS_WRONG_PHASE
+        let tag = match world_drop_tag(stack, settings, items) {
+            ok(bytes) => bytes,
+            err(e) => return e,
+        }
+        var kind = AbiHandle { raw: 0 }
+        let status = self.id_resolve(ctx, REGISTRY_ENTITY_TYPE, "minecraft:item", mut kind)
+        if status != STATUS_OK { return status }
+        return self.entity_spawn(ctx, world, kind, at, tag, mut out)
     }
 
     // A spawn as `/summon`'s (CAL-1592): checked here, its ID and then its seed drawn now from

@@ -50,7 +50,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_inventory(player)` | 玩家的物品栏。 | `out_of_region`、`stale_handle`。 |
 | `inventory_size(inventory)` | 槽位数，即 41。 | 句柄来自其他调用或玩家已离开时返回 `stale_handle`。`out_of_region`。 |
 | `inventory_get(inventory, slot)` | 槽位中的堆叠，格式为 NBT；空槽位为空字节。 | 槽位超过 40 时返回 `bad_argument`。`stale_handle`、`out_of_region`。 |
-| `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。在同一调用中 `player_grant_items` 或 `player_item_transaction` 之后返回 `conflict`。`stale_handle`、`out_of_region`。 |
+| `inventory_set(inventory, slot, item)` | 将堆叠放入槽位，传入空字节时清空该槽位。需要 `world_write`。 | 槽位超过 40、堆叠没有字符串类型的 `id`，或组件与其编解码器不匹配时返回 `bad_argument`。`item` 不是 NBT 时返回 `bad_layout`。在同一调用中 `player_drop_slot`、`player_drop_stack`、`player_grant_items` 或 `player_item_transaction` 之后返回 `conflict`。`stale_handle`、`out_of_region`。 |
 
 这些调用也适用于其他物品栏：`"container_open"` 处理函数得到的物品栏，可以更改；`"inventory_click"`、`"virtual_menu"` 和 `"container_close"` 给出的只读物品栏（`inventory_set` 返回 `denied`）；以及[虚拟容器](#virtual-containers)，仅在打开它的调用运行期间有效。它们的大小各不相同，请用 `inventory_size` 查询。`reserved_loot` 的快照为只读。
 
@@ -674,6 +674,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` 按费用顺序列出不足的数量，并跳过奖励。`StorageQuote.Overflow` 按奖励顺序列出放不下的数量。两者都保留零值。`StorageQuote.Fits` 包含之前计划的修改，如果没有净变化则返回 `none`。
 
 试算不会修改计划，也不会预留物品或空间。调用 `build` 检查请求大小。为同一名玩家提交后，稍后用 `player_item_sequence` 确认结果。如果槽位内容已变或奖励绑定了其他玩家，交易仍可能失败。
+
+## 通过命令丢出物品 {#dropping-items-from-a-command}
+
+有了 `world_write`，普通命令只能为执行该命令的玩家提交一次丢出请求。`drop_selected` 通过 `player_drop_slot` 丢出快捷栏当前选中槽位（0 到 8）中的物品。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+其他槽位可用 `drop_slot` 或 `drop_equipment`。9 到 35 是物品栏的其余槽位，36 到 39 依次对应脚、腿、胸和头，40 是副手。`drop_stack` 通过 `player_drop_stack` 丢出插件提供的物品堆，不扣除物品栏中的物品。绑定的物品和装有绑定物品的箱子都不能丢出。
+
+调用成功只表示请求已排队。命令执行失败、返回失败响应或未识别出命令时，请求会被丢弃。`item_drop` 和 `entity_spawn` 都必须允许丢出。任一事件否决或来源槽位发生变化时，本次操作不会扣除物品。调用之后，如果执行者移动了位置，更换了世界、游戏模式或选中的槽位，或者打开或关闭了菜单，即使是同一命令造成的，也不会扣除。丢出被拒绝时，执行者只会看到命令失败，看不到命令的任何回复，但命令的其他更改仍然有效。修改准备丢出的数量只会改变实际出现在世界中的数量。
+
+在区域内订阅 `player_drop_result`，需要 `events` 和 `world_write`。用 `DropResult.read(e)` 查看 `.reason`、`.slot`、`.removed`、`.emitted` 和 `.entity`。为 `request` 选择正数以匹配结果。插件重新加载或玩家会话结束后，可能收不到结果。事件预算耗尽时，服务器也可能跳过结果通知。使用同一编号重试可能导致重复丢出物品。
 
 ## 发放完整礼包 {#giving-a-whole-kit}
 

@@ -103,6 +103,43 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 `arg_` 系列辅助函数对未给出的参数返回 `none`，对无法按该类型读取的参数以 `Text` 失败。
 
+### 选择解析器 {#choosing-a-parser}
+
+在 `@command` 中，用 `parsers` 按参数名指定解析器。各组 `name=parser` 用逗号分隔。每个参数最多指定一次，类型须与下表一致。命令别名使用相同的解析器。
+
+```calx
+import calcite.{GlobalCtx}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{DoubleRange, IntRange, Text}
+
+@plugin(id: "surveyor")
+pub struct Surveyor {
+    measure: Measure
+}
+
+@command("measure", aliases: "sample", parsers: "delay=time, levels=int_range, size=float_range, anchor=entity_anchor")
+pub fn measure(_ctx: GlobalCtx, delay: i32, levels: IntRange, size: DoubleRange, anchor: String = "feet") -> Text {
+    return Text.plain("{delay} ticks {levels.contains(4)} {size.contains(1.125)} {anchor}")
+}
+```
+
+输入 `/measure 1.25s 2..4 1..2 eyes` 会收到 `25 ticks true true eyes`。使用别名 `/sample 0 4 ..1.125` 时，最后一个参数取默认值 `feet`。
+
+| 类型 | 解析器 | 输入与结果 |
+| --- | --- | --- |
+| `i32` | `time` | 带 `t` 或不带后缀表示游戏刻，`s` 表示秒（20 游戏刻），`d` 表示天（24000 游戏刻）。 |
+| `IntRange` | `int_range` | 整数范围，包含端点，端点类型为 `i32?`。 |
+| `DoubleRange` | `float_range` | 小数范围，包含端点，端点类型为 `f64?`。 |
+| `String` | `entity_anchor` | `feet`、`eyes` |
+| `String` | `heightmap` | `world_surface`、`ocean_floor`、`motion_blocking`、`motion_blocking_no_leaves` |
+| `String` | `template_mirror` | `none`、`left_right`、`front_back` |
+| `String` | `template_rotation` | `none`、`clockwise_90`、`180`、`counterclockwise_90` |
+| `String` | `objective_criteria` | 接受 `dummy` 等判据或 `minecraft.mined:minecraft.stone` 等有效统计项。 |
+| `i32` | `team_color` | 按 ID 从 0 到 15 排列的颜色名（`black`、`dark_blue`、`dark_green`、`dark_aqua`、`dark_red`、`dark_purple`、`gold`、`gray`、`dark_gray`、`blue`、`green`、`aqua`、`red`、`light_purple`、`yellow`、`white`） |
+| `i32` | `scoreboard_slot` | `list` 对应 0，`sidebar` 对应 1，`below_name` 对应 2。`sidebar.team.<color>` 的值为颜色 ID 加 3。例如 `sidebar.team.gold` 对应 9。 |
+
+在 `CommandInput.args` 中，`i32` 和 `String` 分别用 `Tag.Int` 和 `Tag.String` 表示。范围用 `Tag.Compound` 表示，字段 `min` 和 `max` 在整数范围中为 `Tag.Int`，在小数范围中为 `Tag.Double`。单个值同时指定上下限。`2..` 省略上限，`..4` 省略下限。省略的端点读作 `none`。两端都省略或下限大于上限时，解析失败。
+
 ### 规格 {#the-spec}
 
 可通过 NBT 复合标签为命令设置更精确的参数规则，例如数值范围。
@@ -119,11 +156,12 @@ pub fn ping(ctx: GlobalCtx, src: Source, target: Player?) -> Text ! Text {
 
 命令调用返回 `COMMAND_ANSWER_UNKNOWN` 时，表示对发送者来说没有这个命令，服务器会像对待未知命令那样回答。
 
-每个参数有 `name`、`parser` 和可选的 `props`；带有 `suggest: "ask_server"` 时，补全由插件给出。解析器是原版的：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`float`、`game_profile`、`gamemode`、`greedy_string`、`hex_color`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`pattern`、`quoted_string`、`resource`、`resource_location`、`rotation`、`swizzle`、`team`、`uuid`、`vec2`、`vec3` 和 `word`。
+每个参数有 `name`、`parser` 和可选的 `props`；带有 `suggest: "ask_server"` 时，补全由插件给出。解析器是原版的：`angle`、`block_pos`、`block_state`、`bool`、`column_pos`、`component`、`dimension`、`double`、`entity`、`entity_anchor`、`float`、`float_range`、`game_profile`、`gamemode`、`greedy_string`、`heightmap`、`hex_color`、`int_range`、`integer`、`item_stack`、`long`、`message`、`nbt_compound_tag`、`nbt_tag`、`objective`、`objective_criteria`、`pattern`、`quoted_string`、`resource`、`resource_location`、`rotation`、`scoreboard_slot`、`swizzle`、`team`、`team_color`、`template_mirror`、`template_rotation`、`time`、`uuid`、`vec2`、`vec3` 和 `word`。
 
 `props` 取决于解析器：
 
 - `integer`、`long`、`float` 和 `double` 接受 `min` 和 `max`，类型与解析器相同。两者都必须是有限值，且 `min` 不能大于 `max`。客户端会在发送之前拒绝超出范围的数字。
+- `time` 先换算成游戏刻，再取最接近的整数，恰好居中时取较大的整数。然后检查 `props` 中的有符号 `i32` 上下限 `min` 和 `max`，两端都包含在内。两者都必须在 `-2147483648..2147483647` 内。默认范围为 `0..2147483647`。要允许 −20 到 200 游戏刻，从 `calcite.kit` 导入 `time_arg`，将 `[time_arg("delay", -20, some(200))]` 作为 `args` 传给 `command_spec`。
 - `entity` 接受字节 `single`（只能匹配一个）和 `players`（仅限玩家）。
 - `resource` 接受 `registry`，即 ID 必须所在的注册表。
 - `pattern` 在客户端和服务器上检查 `props.pattern`。可选的 `props.error` 接受带标记的文本，最多为 256 个 UTF-8 字节。SDK 函数 `pattern_arg(name, pattern, error, ask_server)` 接受 `Text` 或 `none`，默认不请求补全建议。当参数开头没有任何内容匹配时，客户端和服务器会显示 `props.error`。如果只有前一部分匹配，例如 `vault:main!`，则显示 Minecraft 自带的缺少空格的提示。用 `arg_text` 读取匹配结果，或用 `arg_parsed<T>` 转换结果。请先响应补全请求，再解析尚未输完的内容。

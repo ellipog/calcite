@@ -50,7 +50,7 @@ En spelares inventarium har 41 platser: 0 till 8 snabbfältet, 9 till 35 resten,
 | `player_inventory(player)` | Spelarens inventarium. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Antalet platser, 41. | `stale_handle` för ett handtag från ett annat anrop eller en spelare som har lämnat. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Stacken på en plats som NBT, eller tomma bytes för en tom plats. | `bad_argument` för en plats efter 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `conflict` efter `player_grant_items` eller `player_item_transaction` i samma anrop. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Lägger en stack på en plats, eller tömmer den för tomma bytes. Kräver `world_write`. | `bad_argument` för en plats efter 40, en stack utan ett `id` som sträng, eller komponenter som inte matchar sina codecs. `bad_layout` om `item` inte är NBT. `conflict` efter `player_drop_slot`, `player_drop_stack`, `player_grant_items` eller `player_item_transaction` i samma anrop. `stale_handle`, `out_of_region`. |
 
 De här anropen fungerar också på andra inventarier: det som en `"container_open"`-hanterare får, som går att ändra, de skrivskyddade som `"inventory_click"`, `"virtual_menu"` och `"container_close"` ger (`denied` för `inventory_set`), och en [virtuell behållare](#virtual-containers) medan anropet som öppnade den körs. De har egna storlekar, så fråga `inventory_size`. Ögonblicksbilderna för `reserved_loot` är skrivskyddade.
 
@@ -674,6 +674,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` anger hur mycket som saknas för varje kostnad i ordning och hoppar över belöningarna. `StorageQuote.Overflow` anger hur mycket som inte fick plats i samma ordning som belöningarna. Båda behåller nollorna. `StorageQuote.Fits` inkluderar tidigare ändringar och innehåller `none` om ingen nettoändring återstår.
 
 Beräkningen lämnar planen oförändrad och reserverar ingenting. Anropa `build` för att kontrollera begärans storlek. Skicka den för samma spelare och kontrollera `player_item_sequence` senare. Bytet kan fortfarande misslyckas om innehållet på en plats har ändrats eller en belöning är bunden till någon annan.
+
+## Kasta föremål med ett kommando {#dropping-items-from-a-command}
+
+Med `world_write` kan ett vanligt spelarkommando köa ett enda kast åt den som kör kommandot. `drop_selected` använder `player_drop_slot` på den valda platsen i snabbfältet (0 till 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Använd `drop_slot` eller `drop_equipment` för andra platser. Platserna 9 till 35 är resten av inventariet, 36 till 39 är fötter, ben, bröst och huvud, och 40 är den andra handen. `drop_stack` använder `player_drop_stack` för att kasta en stapel som pluginen anger utan att ta något ur inventariet. Det går inte att kasta bundna föremål eller lådor som innehåller dem.
+
+Ett lyckat anrop lägger bara kastet i kö. Begäran förkastas om kommandot misslyckas, ger ett felsvar eller är okänt. Både `item_drop` och `entity_spawn` måste tillåta kastet. Om någon av dem nekar kastet eller om innehållet på källplatsen ändras tas inget ur inventariet. Detsamma gäller om spelaren har flyttat sig, bytt värld, spelläge eller vald plats, eller öppnat eller stängt en meny sedan anropet, även när samma kommando gjorde det. När kastet nekas ser spelaren att kommandot misslyckades och inget av dess svar, men kommandots andra ändringar står kvar. Ändrar du antalet som ska kastas påverkas bara hur många föremål som dyker upp i världen.
+
+Prenumerera på `player_drop_result` i regionen med `events` och `world_write`. Använd `DropResult.read(e)` för att läsa `.reason`, `.slot`, `.removed`, `.emitted` och `.entity`. Välj ett positivt tal för `request` så att du kan koppla resultatet till begäran. Om pluginen laddas om eller spelarens session avslutas kan resultatet utebli. Servern kan också hoppa över meddelandet när budgeten för händelser är slut. Ett nytt försök med samma tal kan leda till två kast.
 
 ## Ge ett helt paket {#giving-a-whole-kit}
 

@@ -900,3 +900,24 @@ int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_
 | `max_z` | `i32` | Z máxima de chunk. |
 
 Resultado: `bool`. Verdadero en el ámbito del servidor o si la región controla todos los chunks, incluidos los prestados temporalmente. Falso en llamadas globales y en vivo.
+
+## world_drop_item
+
+Pone en cola la creación de una entidad de objeto con la pila indicada sin modificar el inventario. Antes de reservar un ID, comprueba las vinculaciones de la pila y su contenido y si se puede guardar. Aplica las reglas de ámbito, protección y cancelación de `entity_spawn`. No se generan eventos de lanzamiento de objetos por parte de un jugador.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `at` | [`layout:Vec3`](types.md#vec3) | La posición dentro de la región de la llamada. |
+| `stack` | `bytes` | Una pila no vacía en NBT, de hasta 262144 bytes. |
+| `settings` | `bytes` | Un compuesto NBT opcional de hasta 1024 bytes. Acepta `Health`, `Age` y `PickupDelay` como enteros cortos y `Owner` y `Thrower` como UUID. La espera predeterminada antes de recoger el objeto es de diez ticks. |
+
+Resultado: [`handle:entity`](README.md#handles). La entidad reservada. Si más tarde se rechaza la creación, el handle puede quedar obsoleto.

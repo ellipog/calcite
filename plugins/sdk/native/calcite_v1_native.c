@@ -4696,4 +4696,36 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
     return t->live_explode_at(t->host, ctx, world, at_ptr, at_len, power, fire, blocks, damage_ptr, damage_len);
 }
 
+int32_t calcite_v1_player_drop_slot(uint64_t ctx, uint64_t player, int64_t request, uint32_t slot, int32_t amount, uint32_t scatter) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 582u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_drop_slot) + sizeof(t->player_drop_slot) || t->player_drop_slot == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_drop_slot(t->host, ctx, player, request, slot, amount, scatter);
+}
+
+int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t request, const uint8_t* stack_ptr, size_t stack_len, uint32_t scatter) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 583u || (size_t)t->struct_size < offsetof(CalciteHostV1, player_drop_stack) + sizeof(t->player_drop_stack) || t->player_drop_stack == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->player_drop_stack(t->host, ctx, player, request, stack_ptr, stack_len, scatter);
+}
+
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 584u || (size_t)t->struct_size < offsetof(CalciteHostV1, world_drop_item) + sizeof(t->world_drop_item) || t->world_drop_item == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->world_drop_item(t->host, ctx, world, at_ptr, at_len, stack_ptr, stack_len, settings_ptr, settings_len, out);
+}
+
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 585u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_storage_slot_move) + sizeof(t->live_storage_slot_move) || t->live_storage_slot_move == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_storage_slot_move(t->host, ctx, world, x, y, z, side, kind, slot, variant_ptr, variant_len, amount, take, simulate, out);
+}
+
 #endif

@@ -143,6 +143,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` erlaubt Werte von -32768 bis 32767. Nach 6000 Ticks verschwindet der Gegenstand. `FROZEN_AGE` hält die Alterung an. `pickup_delay` erlaubt 0 bis 32767 Ticks. Auch einige Mobs beachten diese Wartezeit. Mit `NEVER_PICKUP` läuft die Wartezeit nie ab. Beide Sonderwerte verhindern das Zusammenführen. Setze das jeweilige Feld auf 0, um die Lebensdauer neu zu starten oder die Wartezeit zu beenden. Eine Live-Instanz ändert die Zeiten mit `live_set_age` und `live_set_pickup_delay` sofort.
 
+Mit `DropEdit.spawn` gibst du die genaue Position als `Vec3` an. `DropEdit.scatter` wählt einen zufälligen Punkt in dem durch `BlockPos` angegebenen Block. Dazu zieht es mit `random_float` drei Werte aus dem Zufallsstrom des Plugins, wählt auf jeder Achse eine Koordinate in der mittleren Hälfte und senkt Y um 0.125 Blöcke ab, die halbe Höhe des Gegenstands.
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+Gib `owner` und `thrower` nach Bedarf an. `clear_owner` und `clear_thrower` sind beim Erzeugen ungültig. Die Wartezeit vor dem Aufheben beträgt standardmäßig 10 Ticks.
+
+Beide Aufrufe erfordern `world_write`. Vor der Reservierung einer ID prüft `world_drop_item`, ob sich der übergebene Stapel speichern lässt und ob weder er noch sein Inhalt gebunden sind. Die Schutz- und Abbruchregeln von `entity_spawn` gelten weiterhin. Das zurückgegebene Handle ist daher vorläufig. Kein Spieler verliert Gegenstände und es wird kein Beleg ausgestellt. Die Aufrufe lösen weder `item_drop` noch `player_drop_result` aus.
+
 ## Flächenwirkungswolken {#area-effect-clouds}
 
 Mit `CloudState.read` liest du eine vorhandene `minecraft:area_effect_cloud` in einer Region oder mit `whole_world`. Der Aufruf liest die vollständigen NBT-Daten der Entität. Die UUID des Besitzers ist hier schreibgeschützt. Die gespeicherten Effekte enthalten die Dauer vor der Skalierung. `custom_color` gibt nur eine ausdrücklich gesetzte Farbe an.

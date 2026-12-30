@@ -50,7 +50,7 @@ Ekwipunek gracza ma 41 slotów. Sloty od 0 do 8 tworzą pasek szybkiego dostępu
 | `player_inventory(player)` | Ekwipunek gracza. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Liczba slotów w ekwipunku gracza, czyli 41. | `stale_handle`, jeśli uchwyt pochodzi z innego wywołania lub gracz opuścił serwer. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Stos ze wskazanego slotu w formacie NBT lub pusty ciąg bajtów, jeśli slot jest pusty. | `bad_argument` dla numeru slotu powyżej 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Umieszcza stos w slocie lub opróżnia slot, jeśli przekażesz pusty ciąg bajtów. Wymaga `world_write`. | `bad_argument`, jeśli numer slotu przekracza 40, stos nie ma pola tekstowego `id` lub komponenty są niezgodne ze swoimi kodekami. `bad_layout`, jeśli `item` nie jest w formacie NBT. `conflict` po użyciu `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Umieszcza stos w slocie lub opróżnia slot, jeśli przekażesz pusty ciąg bajtów. Wymaga `world_write`. | `bad_argument`, jeśli numer slotu przekracza 40, stos nie ma pola tekstowego `id` lub komponenty są niezgodne ze swoimi kodekami. `bad_layout`, jeśli `item` nie jest w formacie NBT. `conflict` po użyciu `player_drop_slot`, `player_drop_stack`, `player_grant_items` lub `player_item_transaction` w tym samym wywołaniu. `stale_handle`, `out_of_region`. |
 
 Te funkcje działają też na innych ekwipunkach. Ekwipunek przekazany podczas obsługi `"container_open"` możesz zmieniać. Ekwipunki ze zdarzeń `"inventory_click"`, `"virtual_menu"` i `"container_close"` są tylko do odczytu (błąd `denied` przy próbie użycia `inventory_set`). Z [wirtualnego pojemnika](#virtual-containers) możesz korzystać do końca wywołania, w którym został otwarty. Każdy z tych ekwipunków może mieć inny rozmiar, więc sprawdź go za pomocą `inventory_size`. Migawki `reserved_loot` służą tylko do odczytu.
 
@@ -674,6 +674,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` zwraca braki w kolejności kosztów i pomija nagrody. `StorageQuote.Overflow` zwraca liczby przedmiotów, które się nie zmieściły, w kolejności nagród. Obie listy zachowują zera. `StorageQuote.Fits` uwzględnia wcześniejsze zmiany i zawiera `none`, jeśli plan nie wprowadza zmian netto.
 
 Sprawdzenie nie zmienia planu ani niczego nie rezerwuje. Wywołaj `build`, aby sprawdzić rozmiar żądania. Wyślij je dla tego samego gracza i później sprawdź `player_item_sequence`. Wymiana nadal może się nie udać, jeśli zawartość slotu się zmieniła lub nagroda jest przypisana do innego gracza.
+
+## Wyrzucanie przedmiotów za pomocą polecenia {#dropping-items-from-a-command}
+
+Z uprawnieniem `world_write` zwykłe polecenie gracza może zlecić jeden wyrzut wyłącznie dla gracza, który je wykonuje. `drop_selected` wywołuje `player_drop_slot` dla wybranego slotu na pasku szybkiego dostępu (od 0 do 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Do pozostałych slotów użyj `drop_slot` lub `drop_equipment`. Sloty od 9 do 35 mieszczą resztę ekwipunku, od 36 do 39 odpowiadają kolejno za buty, nogawice, napierśnik i hełm, a slot 40 za drugą rękę. `drop_stack` używa `player_drop_stack` do wyrzucenia stosu podanego przez wtyczkę bez pobierania przedmiotów z ekwipunku. Nie można wyrzucać przedmiotów przypisanych do gracza ani skrzynek, które je zawierają.
+
+Udane wywołanie jedynie dodaje wyrzut do kolejki. Jeśli polecenie się nie powiedzie, zwróci odpowiedź o błędzie lub jest nieznane, serwer odrzuci żądanie. Na wyrzut muszą zezwolić zarówno `item_drop`, jak i `entity_spawn`. W razie odmowy lub zmiany w slocie źródłowym serwer nie pobiera przedmiotów do wyrzucenia. Podobnie jest, gdy od wywołania gracz zmienił położenie, świat, tryb gry lub wybrany slot albo otworzył lub zamknął menu, także za sprawą tego samego polecenia. Gdy wyrzut zostanie odrzucony, gracz widzi, że polecenie się nie powiodło, i nie widzi żadnej z jego odpowiedzi, ale pozostałe zmiany polecenia pozostają. Zmiana liczby wyrzucanych przedmiotów wpływa jedynie na to, ile ich pojawi się w świecie.
+
+Subskrybuj `player_drop_result` w regionie z uprawnieniami `events` i `world_write`. Za pomocą `DropResult.read(e)` odczytaj `.reason`, `.slot`, `.removed`, `.emitted` i `.entity`. Podaj dodatnią liczbę w `request`, aby powiązać wynik z żądaniem. Po przeładowaniu wtyczki lub zakończeniu sesji gracza wynik może nie dotrzeć. Serwer może też pominąć powiadomienie po wyczerpaniu budżetu zdarzeń. Ponowienie próby z tym samym numerem może spowodować dwukrotny wyrzut.
 
 ## Przekazywanie całego zestawu {#giving-a-whole-kit}
 

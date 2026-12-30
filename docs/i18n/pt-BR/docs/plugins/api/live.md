@@ -3601,3 +3601,31 @@ int32_t calcite_v1_live_explode_at(uint64_t ctx, uint64_t world, const uint8_t* 
 | `damage` | `str` | O ID do tipo de dano, ou nada para o próprio de uma explosão. |
 
 Retorna 1 se a condição for verdadeira e 0 caso contrário.
+
+## live_storage_slot_move
+
+Coloca um recurso em um único slot ou tanque do armazenamento de outros plugins em uma posição, ou o retira dele, como `SlottedStorage.getSlot` do Fabric e os manipuladores de itens e fluidos do NeoForge e do Forge. Os slots são contados a partir de 0 na ordem em que `live_storage_read` lista as visualizações do mesmo lado. No resto é igual a `live_storage_move`, inclusive no que retorna. Dá `unsupported` quando o armazenamento não pode ser acessado por slot, e `0` para um slot que ele não tem. Com `simulate`, também dá `unsupported` quando o plugin do armazenamento não responde `storage_slot_move`, inclusive porque o bloco não tem armazenamento desse tipo nesse lado, o que `live_storage_read` mostra. Um movimento real sem resposta dá `service_failed`, pois pode ter acontecido, então simule primeiro.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 585 | 1.170 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_storage_slot_move(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint32_t side, uint32_t kind, uint32_t slot, const uint8_t* variant_ptr, size_t variant_len, int64_t amount, uint32_t take, uint32_t simulate, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+| `side` | `u32` | O lado: 0 baixo, 1 cima, 2 norte, 3 sul, 4 oeste, 5 leste, ou 6 para nenhum. |
+| `kind` | [`enum:StorageKind`](types.md#storagekind) | O que o armazenamento contém. |
+| `slot` | `u32` | O slot ou tanque, contado a partir de 0 como `live_storage_read` os lista para este lado. |
+| `variant` | `bytes` | A variante do recurso: vazia para energia; para um item ou fluido, o ID em tempo de execução como `u32` little-endian e, se houver componentes, um composto NBT binário sem nome. |
+| `amount` | `i64` | A quantidade máxima a mover: unidades de itens, droplets de fluido ou unidades de energia. |
+| `take` | `bool` | Se é retirado; caso contrário, é colocado. |
+| `simulate` | `bool` | Se apenas informa quanto seria movido. |
+
+Resultado: `i64`. A quantidade movida, ou que seria movida com `simulate`: unidades de itens, droplets de fluido ou unidades de energia.

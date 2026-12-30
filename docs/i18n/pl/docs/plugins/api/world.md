@@ -900,3 +900,24 @@ int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_
 | `max_z` | `i32` | Największe Z chunka. |
 
 Wynik: `bool`. Prawda w zakresie serwera lub gdy wszystkie chunki należą do regionu, także tymczasowo. Fałsz w wywołaniach globalnych i na żywo.
+
+## world_drop_item
+
+Umieszcza w kolejce utworzenie bytu przedmiotu z podanego stosu bez zmiany ekwipunku. Przed zarezerwowaniem ID sprawdza przypisania stosu i jego zawartości do graczy oraz możliwość zapisu stosu. Obowiązują te same reguły zakresu, ochrony i anulowania co w `entity_spawn`. Nie wywołuje zdarzeń wyrzucenia przedmiotu przez gracza.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Pozycja w regionie, z którego pochodzi wywołanie. |
+| `stack` | `bytes` | Niepusty stos w formacie NBT, maksymalnie 262144 bajty. |
+| `settings` | `bytes` | Opcjonalny tag złożony NBT o rozmiarze do 1024 bajtów. `Health`, `Age` i `PickupDelay` to krótkie liczby całkowite, a `Owner` i `Thrower` to identyfikatory UUID. Domyślnie przedmiot można podnieść po dziesięciu tickach. |
+
+Wynik: [`handle:entity`](README.md#handles). Zarezerwowany byt. Jeśli serwer później odmówi utworzenia bytu, uchwyt może utracić ważność.

@@ -900,3 +900,24 @@ int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_
 | `max_z` | `i32` | Största Z för chunkarna. |
 
 Resultat: `bool`. Sant i serveromfånget eller när regionen råder över alla chunkar, även tillfälligt lånade. Falskt i globala anrop och liveanrop.
+
+## world_drop_item
+
+Köar den angivna stapeln som en föremålsentitet utan att ändra inventariet. Innan ett ID reserveras kontrolleras bindningarna i stapeln och dess innehåll samt om stapeln går att spara. Reglerna för räckvidd, skydd och avbrott är desamma som för `entity_spawn`. Inga händelser för spelare som kastar föremål utlöses.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Positionen i regionen där anropet görs. |
+| `stack` | `bytes` | En stapel som inte är tom, i NBT-format, högst 262144 byte. |
+| `settings` | `bytes` | En valfri sammansatt NBT-tagg på högst 1024 byte. `Health`, `Age` och `PickupDelay` är korta heltal och `Owner` och `Thrower` är UUID:n. Väntetiden innan föremålet kan plockas upp är normalt tio tick. |
+
+Resultat: [`handle:entity`](README.md#handles). Den reserverade entiteten. Om den senare nekas kan handtaget bli ogiltigt.

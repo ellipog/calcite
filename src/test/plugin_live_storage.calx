@@ -337,12 +337,45 @@ impl Probe {
             let source = try read_energy(ctx, EnergyStorage.at(world, 17, -60, 6))
             let target = try read_energy(ctx, EnergyStorage.at(world, 14, -60, 6))
             say(ctx, "after half {source.amount} {target.amount} | nonsense {try read_text(ctx, world, 9, 6, item_kind)}")
+        } else if n == 39 {
+            // Answers for a slot that aren't right: none to reach, no leading 1, another byte there,
+            // less than nothing and more than asked. Then two that only go wrong once it's to move.
+            let graded = (try FluidVariant.of(try ctx.id_resolve(REGISTRY_FLUID, "minecraft:water"))).with_components(nbt("\{grade:1\}"))
+            let odd = FluidStorage.at(world, 10, -60, 6)
+            var said = String("odd")
+            for (slot, simulate) in [(1u32, true), (1u32, false), (2u32, true), (3u32, true), (4u32, true), (5u32, true), (5u32, false)] {
+                let one = match odd.slot(slot).insert(ctx, graded, 30, simulate) { ok(moved) => "{moved}", err(e) => String(e.name()) }
+                said = "{said} {one}"
+            }
+            let from = FluidStorage.at(world, 6, -60, 6).slot(1)
+            let before = (try from.views(ctx))[0].amount
+            let back = try from.move_to(ctx, odd.slot(6), graded, 30)
+            say(ctx, "{said} | back {back.amount}+{back.unconfirmed} {before - (try from.views(ctx))[0].amount}")
+        } else if n == 38 {
+            // One tank of the two by its number, and from one into the other.
+            let graded = (try FluidVariant.of(try ctx.id_resolve(REGISTRY_FLUID, "minecraft:water"))).with_components(nbt("\{grade:1\}"))
+            let whole = FluidStorage.at(world, 6, -60, 6)
+            var said = String("slots")
+            for v in try whole.slot(1).views(ctx) { said = "{said} [{v.variant.same(graded)} {v.amount}/{v.capacity}]" }
+            said = "{said} put {try whole.slot(1).insert(ctx, graded, 50, false)}"
+            let moved = try whole.slot(0).move_to(ctx, whole.slot(1), graded, 1000)
+            said = "{said} | move {moved.amount}+{moved.unconfirmed} {try read_text(ctx, world, 6, 6, fluid_kind)}"
+            let beyond = match whole.slot(5).views(ctx) { ok(_) => String("there"), err(e) => String(e.name()) }
+            said = "{said} | beyond {try whole.slot(5).insert(ctx, graded, 50, false)} {beyond}"
+            let rock = try ItemVariant.of(try ctx.id_resolve(REGISTRY_ITEM, "minecraft:stone"))
+            let chest = match ItemStorage.at(world, 6, -60, 6).slot(0).insert(ctx, rock, 1, true) { ok(_) => String("in"), err(e) => String(e.name()) }
+            // A slot of a slot stays there, and a real move without an answer isn't given back.
+            let inner = (try whole.slot(1).slot(0).views(ctx))[0].amount
+            let outer = match whole.slot(1).slot(1).views(ctx) { ok(_) => String("there"), err(e) => String(e.name()) }
+            let silent = try whole.slot(1).move_to(ctx, FluidStorage.at(world, 10, -60, 6).slot(0), graded, 30)
+            said = "{said} | inner {inner} {outer} | silent {silent.amount}+{silent.unconfirmed} none {try whole.slot(1).insert(ctx, graded, 0, false)} left {(try whole.slot(1).views(ctx))[0].amount}"
+            say(ctx, "{said} | item {chest}")
         }
     }
 }
 "#
 
-const TWIN_IMPORTS: str = "AbiError, LIVE_CALL_STORAGE_MOVE, LIVE_CALL_STORAGE_READ, PROVIDER_FEATURE, PROVIDER_MODE_REPLACE, REGISTRY_BLOCK, REGISTRY_FLUID, REGISTRY_ITEM, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM"
+const TWIN_IMPORTS: str = "AbiError, LIVE_CALL_STORAGE_MOVE, LIVE_CALL_STORAGE_READ, LIVE_CALL_STORAGE_SLOT_MOVE, PROVIDER_FEATURE, PROVIDER_MODE_REPLACE, REGISTRY_BLOCK, REGISTRY_FLUID, REGISTRY_ITEM, STORAGE_KIND_ENERGY, STORAGE_KIND_FLUID, STORAGE_KIND_ITEM"
 
 const TWIN: str = #"
 struct Slot {
@@ -457,6 +490,13 @@ fn put_energy_view(out: mut List<u8>, amount: i64, capacity: i64) {
     out.extend(one)
 }
 
+fn tell_moved(ctx: LiveCtx, by_slot: bool, moved: i64) {
+    var out = List<u8>()
+    if by_slot { out.push(1) }
+    put_long64(mut out, moved)
+    _ = abi.invocation_output(ctx.token, out)
+}
+
 fn tell(ctx: LiveCtx, moved: i64) {
     var out = List<u8>()
     put_long64(mut out, moved)
@@ -465,7 +505,8 @@ fn tell(ctx: LiveCtx, moved: i64) {
 
 impl Probe {
     fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
-        if what != LIVE_CALL_STORAGE_READ and what != LIVE_CALL_STORAGE_MOVE { return false }
+        let by_slot = what == LIVE_CALL_STORAGE_SLOT_MOVE
+        if what != LIVE_CALL_STORAGE_READ and what != LIVE_CALL_STORAGE_MOVE and not by_slot { return false }
         if input.len() < 32 { return false }
         let x = i32.wrap(u32_le(input, 8))
         let side = u32_le(input, 24)
@@ -546,24 +587,43 @@ impl Probe {
         let asked = long_le(input, 32)
         let take = u32_le(input, 40) == 1
         let simulate = u32_le(input, 44) == 1
-        let variant = input[48..].copy()
-        if asked <= 0 { tell(ctx, 0); return false }
+        // Only its tanks can be reached one by one.
+        if by_slot and (kind != STORAGE_KIND_FLUID or input.len() < 52) { return false }
+        let only = if by_slot { u32_le(input, 48) } else { 0u32 }
+        let variant = input[(if by_slot { 52 } else { 48 })..].copy()
+        if asked <= 0 { tell_moved(ctx, by_slot, 0); return false }
+        if by_slot and x == 10 and only > 0 {
+            var out = List<u8>()
+            if only == 6 and simulate { tell_moved(ctx, true, asked); return false }
+            if only == 1 or only == 6 { out.push(0) }
+            if only == 2 { put_long64(mut out, asked) }
+            if only == 3 { out.push(2); put_long64(mut out, asked) }
+            if only == 4 { out.push(1); put_long64(mut out, -1) }
+            if only == 5 { out.push(1); put_long64(mut out, asked + 1) }
+            _ = abi.invocation_output(ctx.token, out)
+            return false
+        }
+        // Says it would take it, and nothing once it was to.
+        if by_slot and x == 10 and not simulate { return false }
         if variant.is_empty() and kind != STORAGE_KIND_ENERGY {
             tell(ctx, 100)
             return false
         }
         if kind == STORAGE_KIND_FLUID {
-            if variant.len() < 4 { tell(ctx, 0); return false }
+            if variant.len() < 4 { tell_moved(ctx, by_slot, 0); return false }
             let given = u32_le(variant, 0)
-            if given != water { tell(ctx, 0); return false }
+            if given != water { tell_moved(ctx, by_slot, 0); return false }
             let comps = if variant.len() > 4 { variant[4..].copy() } else { List<u8>() }
             let has_a = not comps.is_empty()
-            if has_a and not same(comps, comp_a()) { tell(ctx, 0); return false }
+            if has_a and not same(comps, comp_a()) { tell_moved(ctx, by_slot, 0); return false }
             var left = i32.wrap(asked.min(i64(2000000)))
             var moved: i32 = 0
+            var nth: u32 = 0
             for i in 0usize..2 {
                 if left <= 0 { break }
                 if not side_has(side, i) { continue }
+                nth += 1
+                if by_slot and nth - 1 != only { continue }
                 var s = self.slots[i]
                 if take {
                     if s.filled and s.has_a == has_a and s.amount > 0 {
@@ -595,7 +655,7 @@ impl Probe {
                     }
                 }
             }
-            tell(ctx, i64(moved))
+            tell_moved(ctx, by_slot, i64(moved))
             return false
         }
         if kind == STORAGE_KIND_ITEM {
@@ -782,6 +842,8 @@ pub fn main() {
     got.push(step(mut rig, alex, 40).join(" "))
     if let d = mut rig.server.driver.value { d.host.stepped_for_test_ns = 0 }
     got.push(step(mut rig, alex, 41).join(" "))
+    got.push(step(mut rig, alex, 38).join(" "))
+    got.push(step(mut rig, alex, 39).join(" "))
     got.push(step(mut rig, alex, 25).join(" "))
     stopped(mut rig)
     went(got, [
@@ -823,6 +885,8 @@ pub fn main() {
         "after busy 499999990 3500000010",
         "busy half 25+0 then budget_exceeded",
         "after half 499999965 75 | nonsense service_failed",
+        "slots [true 380/1000] put 50 | move 120+0 [empty 0/1000][water 550/1000 \{grade:1\}] | beyond 0 not_found | inner 550 not_found | silent 0+30 none 0 left 520 | item unsupported",
+        "odd unsupported unsupported service_failed service_failed service_failed service_failed service_failed | back 0+0 0",
         "fault in live: broke trap service_failed | goes on 1",
     ])
 }
