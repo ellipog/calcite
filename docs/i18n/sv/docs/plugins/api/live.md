@@ -428,7 +428,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 | Parameter | Typ | Beskrivning |
 | --- | --- | --- |
 | `world` | [`handle:world`](README.md#handles) | Världen. |
-| `particle` | `bytes` | Partikeln som ett binärt NBT-compound utan namn: dess `type` och val, så som `/particle` läser dem. |
+| `particle` | `bytes` | Partikeln som ett binärt NBT-compound utan namn: dess `type` och val, så som `/particle` läser dem. Från API 1.97 kan `destination` för en vibration också vara en entitet. En äldre server nekar det med `bad_argument`. |
 | `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
 | `spread` | [`layout:Vec3`](types.md#vec3) | Spridningen längs varje axel. |
 | `speed` | `f32` | Deras hastighet. |
@@ -440,7 +440,7 @@ Returnerar 0 vid framgång.
 
 ## live_game_event
 
-Meddelar sculk-sensorer och andra lyssnare en spelhändelse.
+Meddelar sculk-sensorer och andra lyssnare en spelhändelse, spelets egen eller en plugins. Ger `not_found` för en händelse som servern inte känner till eller som saknar sådana inställningar, och `wrong_phase` innan världens blockdata är klara. Där chunken inte är inläst lyckas anropet utan att någon hör det.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -774,7 +774,7 @@ Returnerar 0 vid framgång.
 
 ## live_entity_set
 
-Sätter ett tal hos en entitet.
+Ställer in ett skrivbart talvärde för en entitet. Skrivning till ett skrivskyddat fält ger `unsupported`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spelaren. |
 | `item` | `u32` | Föremålets id vid körning. |
-| `ticks` | `i32` | Hur många tickar från nu, eller -1 för att lämna det som det är. |
+| `ticks` | `i32` | Hur många tickar från nu, eller -1 för att lämna det som det är. `bad_argument` om slutet ligger utanför klockans intervall. |
 
 Returnerar antalet. Tickarna som återstod före anropet.
 
@@ -1301,7 +1301,7 @@ Returnerar 0 vid framgång.
 
 ## live_container
 
-Behållaren i blocket på en position, till exempel en kista, med båda halvorna av en dubbel. Ger `not_found` när det inte finns någon. Gäller även ett block från en annan plugin vars definition har `container` och `container_shared`: den pluginens instans svarar, precis som den svarar en hopper. Ger antalet platser. Ger `not_found` för en av pluginens egna behållare, och för en annan plugins medan den här själv svarar på ett sådant anrop. Att nå en annan plugins behållare finns från plugin-API 1.64; en anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10040` (1.64).
+Behållaren i blocket på en position, till exempel en kista, med båda halvorna av en dubbel. Ger `not_found` när det inte finns någon. Gäller även ett block från en annan plugin vars definition har `container` och `container_shared`: den pluginens instans svarar, precis som den svarar en hopper. Ger antalet platser. Ger `not_found` för en av pluginens egna behållare, och för en annan plugins medan den här själv svarar på ett sådant anrop. Att nå en annan plugins behållare finns från plugin-API 1.64; en anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10040` (1.64). Det här och de andra anropen för behållare ger `budget_exceeded` när tiden i ticken för andra plugins är slut, så att den andra inte tillfrågades, och `service_failed` när den tillfrågades och misslyckades. En plugin med en `api_version` under 1.138 får `not_found` för båda.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1343,7 +1343,7 @@ Resultat: `bytes`. För varje plats med en stack: dess nummer och stackens läng
 
 ## live_container_set
 
-Sätter en plats i en behållare och meddelar det som bevakar den. `conflict` när en annan plugin skyddar den, eller någon av halvorna av en dubbelkista. Ger även `not_found` när pluginen som äger behållaren inte kunde ta emot stacken, men den kan redan ha lagrat den innan den misslyckades.
+Sätter en plats i en behållare och meddelar det som bevakar den. `conflict` när en annan plugin skyddar den, eller någon av halvorna av en dubbelkista. Ger `service_failed` när pluginen som äger behållaren inte kunde ta emot stacken, men den kan redan ha lagrat den innan den misslyckades.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2409,7 +2409,7 @@ Returnerar 0 vid framgång.
 
 ## live_storage_read
 
-Läser andra plugins resurslager på en position genom en sida, så som Fabrics Transfer API läser en `Storage<T>`. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_read`. Ger `not_found` när det inte finns ett lager av den typen där, när blockets instans inte svarar, när en tredje plugins lager skulle nås, när resurs-ID:na inte är kända eller när tiden i ticken för andra plugins lager är slut. Pluginens eget lager och vanilla-block ger också `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
+Läser andra plugins resurslager på en position genom en sida, så som Fabrics Transfer API läser en `Storage<T>`. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_read`. Ger `not_found` när det inte finns ett lager av den typen där eller när en tredje plugins lager skulle nås, `budget_exceeded` när tiden i ticken för andra plugins är slut, så att blockets instans inte tillfrågades, och `service_failed` när den tillfrågades och misslyckades eller svarade något omöjligt. Pluginens eget lager och vanilla-block ger också `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2432,7 +2432,7 @@ Resultat: `bytes`. Varje vy som sidan når, i ordning: dess längd som `u32`, va
 
 ## live_storage_move
 
-Lägger in en resurs i andra plugins lager på en position, eller tar ut den, så som `Storage.insert` och `Storage.extract` i Fabrics Transfer API gör. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_move`. Bara samma resurs med samma komponenter flyttas. När `simulate` är sant ändras ingenting, och svaret är bara hur mycket som skulle flyttas. Ger `bad_argument` för en negativ mängd, en sida över 6, en okänd typ eller resurs, en felaktigt formaterad variant eller en tom variant för ett föremål eller en vätska, `conflict` när en verklig flytt begärs och en annan plugin skyddar blocket, och `not_found` när det inte finns ett sådant lager, när blockets instans misslyckas, när en tredje plugins lager skulle nås eller när tiden i ticken är slut. En ägare kan flytta resursen och sedan misslyckas, och ingen transaktion ångrar det. Pluginens eget lager och vanilla-block ger `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
+Lägger in en resurs i andra plugins lager på en position, eller tar ut den, så som `Storage.insert` och `Storage.extract` i Fabrics Transfer API gör. Bara ett block vars definition har `storage: 1b` går att nå, och dess instans svarar på `storage_move`. Bara samma resurs med samma komponenter flyttas. När `simulate` är sant ändras ingenting, och svaret är bara hur mycket som skulle flyttas. Ger `bad_argument` för en negativ mängd, en sida över 6, en okänd typ eller resurs, en felaktigt formaterad variant eller en tom variant för ett föremål eller en vätska, `conflict` när en verklig flytt begärs och en annan plugin skyddar blocket, `not_found` när det inte finns ett sådant lager eller när en tredje plugins lager skulle nås, `budget_exceeded` när tiden i ticken för andra plugins är slut, så att inget flyttades, och `service_failed` när blockets instans tillfrågades och misslyckades: den kan ha flyttat resursen först, och ingen transaktion ångrar det. Efter ett anrop som tog ut något avvisas inte de två nästa som lägger in något på grund av tiden i ticken, så att det kan läggas någon annanstans eller tillbaka. Pluginens eget lager och vanilla-block ger `not_found`. Finns från plugin-API 1.69. En anropare som stöder äldre servrar bör först kontrollera att `abi_version()` är minst `0x10045`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Returnerar 0 vid framgång.
 
 ## live_entity_get
 
-Läser ett av de tal hos en entitet som `live_entity_set` sätter. Hittills är det bara `fishing_max_distance`, och alla andra ger `unsupported`. Ger `bad_argument` för en entitet som inte har talet och för ett tal som inte finns, och `stale_handle` för en entitet som är borta.
+Läser `fishing_max_distance`, `air_drag`, `default_gravity` eller `gravity`. Andra kända fält och rörelsevärden som saknas ger `unsupported`, okända fält och linlängd för annat än fiskekrokar ger `bad_argument` och en försvunnen entitet ger `stale_handle`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2595,3 +2595,301 @@ int32_t calcite_v1_live_raider_leave(uint64_t ctx, uint64_t entity, uint32_t may
 | `may_rejoin` | `bool` | Om den får rekryteras igen. Med true kan en räd i närheten ta tillbaka den inom en sekund. Gäller även en angripare utanför en räd. |
 
 Returnerar 1 för ja och 0 för nej.
+
+## live_player_hook
+
+Hittar spelarens fiskekrok i den här världen. Ger `not_found` om spelaren inte har kastat ut linan.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 476 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_hook(uint64_t ctx, uint64_t player, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Fiskaren. |
+
+Resultat: [`handle:entity`](README.md#handles). Kroken från det här kastet.
+
+## live_hook_pull
+
+Drar fångsten mot fiskaren utan att veva in linan. Ger false om kroken är tom. En lina som är längre än sin största längd ger `conflict`.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 477 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_pull(uint64_t ctx, uint64_t hook);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. En krok som är borta ger `stale_handle` och en annan entitet ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_hook_retrieve
+
+Vevar in kroken och ger kostnaden i hållbarhet utan att slita på spöet. Om spöet saknas blir svaret `conflict`. En lina som är längre än sin största längd slutar utan fångst och ger 0.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 478 | 1.87 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_hook_retrieve(uint64_t ctx, uint64_t hook, uint32_t hand);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | En aktiv krok som fortfarande tillhör fiskaren. Ett skydd eller en oåtkomlig fångst ger `conflict`. En krok som är borta ger `stale_handle` och en annan entitet ger `bad_argument`. |
+| `hand` | `u32` | Handen som håller spöet, 0 för huvudhanden eller 1 för den andra. |
+
+Returnerar antalet. Kostnaden i hållbarhetspoäng.
+
+## live_craft_preview
+
+Förhandsvisar en tillverkning i receptordning utan att ändra något inventarium. Ger `not_found` om inget tillverkas eller `pending` om ett tidigare recept väntar på svar från sin plugin. Inget återanrop körs. Det är en tillverkning i en spelares rutnät eller i ett arbetsbord, inte i en tillverkare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 481 | 1.92 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_craft_preview(uint64_t ctx, uint64_t world, uint32_t width, uint32_t height, const uint8_t* grid_ptr, size_t grid_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen vars kartor ett kartrecept läser. |
+| `width` | `u32` | Hur brett rutnätet är, 1 till 16. |
+| `height` | `u32` | Hur högt det är, 1 till 16. |
+| `grid` | `bytes` | Dess stackar rad för rad, var och en med längden före som en little-endian `u32`. |
+
+Resultat: `bytes`. Receptets ID i UTF-8, resultatstacken och en stack per ursprunglig ruta efter tillverkningen. Sedan hur många som inte fick plats, som ett `u32`-värde i little-endian-format, och för var och en dess ruta som ett `u32`-värde i little-endian-format och dess stack, i rutornas ordning. ID:t och varje stack börjar med sin längd i byte som ett `u32`-värde i little-endian-format. Senare versioner kan lägga till mer i slutet, så ignorera det som följer.
+
+## live_item_info
+
+Läser det som ett föremåls standardkomponenter inte säger, både för vanilla och plugins: blocket det placerar och om det kan ligga i behållarföremål. En shulkerlåda kan inte det, och inte heller ett pluginföremål vars definition säger det med `can_fit_inside_container` eller vars block har en shulkerlåda som `template`. `item_crafting_remainder` ger det som lämnas kvar vid tillverkning. Ger `bad_argument` för luft, `not_found` för ett okänt eller tillbakadraget föremål och `unsupported` medan servern inte är redo.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 485 | 1.101 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_item_info(uint64_t ctx, uint32_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | `u32` | Föremålets körtids-ID. |
+
+Resultat: `bytes`. En namnlös binär NBT-compound: `block` (Long), `registry_entry`-handtaget för blocket det placerar, utelämnat när det inte placerar något, och `can_fit_inside_container` (Byte, 0 eller 1), om det kan ligga i en shulkerlåda eller ett knyte. Senare versioner kan lägga till nycklar.
+
+## live_fluid_info
+
+Läser hur en vätska är: vatten, lava eller en plugins vätska. Med `world` är det så som vätskan rinner i den världen. Lava är snabbare och rinner längre där dimensionen har snabb lava, som i Nether, och spelregler avgör om två källor med vatten eller lava gör en tredje. Med 0 är det som i Overworld med standardreglerna. En plugins vätska är likadan i alla världar. Ger `bad_argument` för `minecraft:empty`, `not_found` för en okänd eller utgången vätska, `stale_handle` för en värld som inte är inläst och `unsupported` medan servern inte är redo.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 486 | 1.102 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_fluid_info(uint64_t ctx, uint64_t world, uint32_t fluid, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen den rinner i, eller 0 för standardvärdena. Kan vara nollhandtaget. |
+| `fluid` | `u32` | Vätskans runtime-ID. |
+
+Resultat: `bytes`. En namnlös binär sammansatt NBT-tagg: `translation_key` (String), nyckeln som klienten översätter till namnet; `block` och `bucket` (Long), `registry_entry`-handtagen för dess block och hink, utelämnade när den saknar dem; `tick_rate` (Int), tickarna mellan dess steg; `spread` (Int), hur många block den rinner på plan mark; `slope_distance` (Int), hur långt den letar efter en väg ner; `source_conversion` (Byte, 0 eller 1), om två källor gör en tredje; `physics` (String), `none`, `water` eller `lava`; och `fall_distance` (Float), andelen av ett fall som är kvar efter varje rörelse i den. Senare versioner kan lägga till nycklar och sorters `physics`.
+
+## live_sign_editor
+
+Spelaren som har tur att redigera en inläst skylt. Servern kontrollerar fortfarande texten som skickas in. Ger `not_found` om ingen redigerar eller skylten inte är inläst.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 490 | 1.105 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_sign_editor(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Skyltens värld. |
+| `x` | `i32` | Blockets X. |
+| `y` | `i32` | Blockets Y. |
+| `z` | `i32` | Blockets Z. |
+
+Resultat: [`layout:Uuid`](types.md#uuid). Redigerarens UUID.
+
+## live_sign_editor_set
+
+Reservera skylten för en spelare i närheten med byggrätt eller frigör den. För att reservera måste båda sidorna gå att redigera och vara utan vax. Skydd eller en annan redigerare ger `conflict`. Avslag ger `denied`. 0 frigör skylten oavsett vem som har den, så kontrollera först med `live_sign_editor` att det är din spelare.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 491 | 1.105 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint64_t player);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Skyltens värld. |
+| `x` | `i32` | Blockets X. |
+| `y` | `i32` | Blockets Y. |
+| `z` | `i32` | Blockets Z. |
+| `player` | [`handle:player`](README.md#handles) | En ansluten spelare i den här världen eller 0 för att frigöra skylten. Kan vara nollhandtaget. |
+
+Returnerar 0 vid framgång.
+
+## live_explode_with_source
+
+Utlöser en explosion med en källa. Andra pluginer kan avbryta den, ändra styrkan eller skona block. Chunken i mitten måste vara inläst. Ger true om explosionen gick av och false om den inte gjorde det, oftast för att den avbröts.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Mittpunkten. |
+| `power` | `f32` | Styrka från 0 till 128, 4 för TNT. |
+| `fire` | `bool` | Om den lämnar eld efter sig. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Vad den gör med block. |
+| `source` | [`handle:entity`](README.md#handles) | Entiteten som utlöste explosionen. |
+| `damage` | `str` | Skadetypens id, eller ingenting för en explosions egen. |
+| `flags` | `u32` | Bitar från `LiveExplodeFlag`. Alla andra bitar ger `bad_argument`. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_score_triggerable
+
+Kontrollerar om innehavaren kan använda `/trigger`. Ger false om poängposten saknas, är låst eller har ett annat kriterium. Ger `not_found` om målet saknas och `bad_argument` om innehavarens namn är tomt eller för långt för att skickas eller sparas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `holder` | `str` | Namnet på en spelare eller en annan poänginnehavare. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_score_set_triggerable
+
+Ger true om det ändrade ifall innehavaren kan använda `/trigger`. Saknas posten skapar upplåsning den med värdet 0, medan låsning inte gör något. Ger `conflict` om kriteriet inte är `trigger`, `not_found` om målet saknas och `bad_argument` om innehavarens namn är tomt eller för långt för att skickas eller sparas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `objective` | `str` | Målets namn. |
+| `holder` | `str` | Namnet på en spelare eller en annan poänginnehavare. |
+| `triggerable` | `bool` | Välj true för att tillåta en användning av `/trigger` eller false för att låsa poängposten. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## live_player_stack_cooldown
+
+Läser eller ändrar spelarens nedkylning för gruppen som stapeln använder.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spelaren. |
+| `stack` | `bytes` | En stapel som inte är tom, från liveinstansen. `bad_argument` om den är tom eller ogiltig. |
+| `ticks` | `i32` | Antal tick från nu, 0 för att ta bort nedkylningen eller -1 för att läsa den. `bad_argument` om slutet ligger utanför klockans intervall. |
+
+Returnerar antalet. Tickarna som återstod före anropet.
+
+## live_environment
+
+Läser dimensionens regler vid aktuell tid och väderlek innan biomen påverkar dem.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+
+Resultat: `bytes`. En NBT-struktur med flaggor som byte och sannolikheter som flyttal. `infiniburn` är namnet på en eventuell blocktagg. De två sängreglerna anger villkor för att sova, välja återfödelseplats och förstöra sängen. Flaggor: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Sannolikheter: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Sängregler: `bed_rule`, `straw_bed_rule`, var och en en struktur med strängarna `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) och byten `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Senare versioner kan lägga till nycklar och villkor, så hoppa över dem du inte känner till.
+
+## live_environment_at
+
+Tar med biomen vid blocket. Ger `not_found` utan en fullständig chunk. Laddar inga chunks.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den inlästa världen. |
+| `x` | `i32` | X. |
+| `y` | `i32` | Y. |
+| `z` | `i32` | Z. |
+
+Resultat: `bytes`. En struktur med samma nycklar som `live_environment` ger.
+
+## live_entity_sounds
+
+Läser ljuden även om entiteten är tyst. Uppslaget spelar inte upp något, ändrar inget tillstånd och förbrukar inga slumptal. `ambient` följer det aktuella tillståndet och ger det vanliga ljudet när valet annars skulle vara slumpmässigt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 521 | 1.143 | live | `live` | `live` | versionstålig |
+
+```c
+int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En aktiv entitet. |
+| `damage` | `str` | Skadetypen för spelarens skadeljud och kontrollen av vargens rustning. En okänd typ ger `not_found`. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg innehåller alltid `source` (Int, ett värde från `SoundSource`), `step_from_block` (Byte, 0 eller 1) och ljud-ID:na `swim`, `splash`, `fast_splash` (String). Valfria ID:n av typen String är `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Otillgängliga eller avstängda ljud utelämnas. När `step` saknas betyder 1 att blocket under fötterna avgör ljudet och 0 att det inte finns något vanligt stegljud. Bara mobbar har `volume` (Float) och `ambient_interval` (Int, i tick). En skyltdocka har inget av fälten. Ignorera okända nycklar som läggs till senare.

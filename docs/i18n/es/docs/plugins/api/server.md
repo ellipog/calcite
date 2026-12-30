@@ -185,3 +185,77 @@ int32_t calcite_v1_server_level_name(uint64_t ctx, uint8_t* out_ptr, size_t out_
 ```
 
 Resultado: `str`. El nombre, como `world`.
+
+## server_plugins
+
+Lista los plugins activos en orden de carga. Una versión nueva aparece cuando entra en servicio. Si la lista supera 1 MiB, devuelve `budget_exceeded`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 487 | 1.103 | region, global, net, server, live | `messaging` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_plugins(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `str`. Un par `id version` por línea, sin metadatos de compilación. Ignora lo que una fila tenga después, ya que versiones posteriores pueden añadir más. La lista está vacía si no hay plugins activos.
+
+## server_ticking_worlds
+
+Indica si esta llamada se ejecuta mientras el servidor está en medio del tick de un mundo, sea cual sea. Un tick congelado también cuenta. Las llamadas anidadas ven la misma fase. Tanto `tick_start` como `tick_end` se ejecutan fuera de ella.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 499 | 1.121 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_ticking_worlds(uint64_t ctx);
+```
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## server_pause_hold
+
+Indica si este plugin impide la pausa del servidor vacío. Se admite en `on_load`, un comando global o una tarea global. En otros casos devuelve `wrong_phase`, también en un comando de un plugin `live`, que puede programar una tarea global. Solo se aplica la última petición de una llamada correcta. Un comando desconocido o que notifique un fallo no cambia nada. Al desactivar o reemplazar el plugin se retira su petición.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 500 | 1.123 | global, server, live | `pause_hold` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_pause_hold(uint64_t ctx, uint32_t ticks);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `ticks` | `u32` | Durante cuántos ticks del servidor se mantiene, o un valor de `PauseHold`. Reemplaza lo que quede de la petición anterior de este plugin y no afecta a las de otros. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## server_paused
+
+Indica la última decisión de pausa por falta de jugadores. La consulta no altera la cuenta atrás. Una solicitud surte efecto en la siguiente decisión. Este valor es independiente de `/tick freeze`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 501 | 1.123 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_server_paused(uint64_t ctx);
+```
+
+Devuelve 1 si se cumple la condición y 0 si no.
+
+## network_servers
+
+Los servidores de la red a la que pertenece este servidor, incluido él mismo, en el orden de `network.toml`. Vacío para un servidor que no está en una red.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, global, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultado: `bytes`. Una lista NBT sin nombre de compuestos, uno por servidor: las cadenas `id` y `name`, y los bytes `entry` y `here`, que valen 1 para el servidor al que llegan los jugadores nuevos y para este.

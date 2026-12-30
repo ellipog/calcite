@@ -61,6 +61,7 @@ Registriere den Typ beim Laden mit der Berechtigung `registries`. Native Plugins
 ```calx
 import calcite.{AbiError, GlobalCtx, RegionCtx}
 import calcite.attrs.{plugin}
+import calcite.combat_items.{AttackRange, BlocksAttacks, DamageReduction}
 import calcite.item_types.{ItemType, register_private_component}
 import calcite.items.{edit_item, new_item}
 import calcite.kit.{Part}
@@ -99,11 +100,28 @@ pub fn spend(ctx: RegionCtx, stack: List<u8>) -> List<u8>? ! AbiError {
     try item.set("smith:charges", Tag.Int(n - 1))
     return some(try item.build(ctx))
 }
+
+pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    var reach = (try AttackRange.read(ctx, item)) ?? AttackRange()
+    var guard = (try BlocksAttacks.read(ctx, item)) ?? BlocksAttacks()
+    reach.max_reach = 4.0f32
+    guard.damage_reductions = [DamageReduction { factor: 0.5f32 }]
+    try reach.set(mut item)
+    try guard.set(mut item)
+    return try item.build(ctx)
+}
 ```
 
 Übergib innerhalb desselben Regions-Callbacks den aktuellen Slotinhalt aus `inventory_get` an `spend`. Rufe `inventory_set` nur auf, wenn das Ergebnis `some` ist. Mit `build` prüfst du den gesamten Stapel, ohne das Inventar zu ändern. Schreibe nie eine Momentaufnahme aus einem früheren Callback zurück.
 
 Mit `change` prüfst du die Änderungen am Stapel. `component` liest den tatsächlich geltenden Wert aus. `unset` blendet einen Standardwert aus, `reset` stellt ihn wieder her und `copy_component` überträgt einen einzelnen aufgelösten Wert. Mit `set` kannst du jede speicherbare Komponente auf einen Wert setzen, den ihr Codec akzeptiert. Die Regeln von `Tool` bestimmen Abbaugeschwindigkeit und Beute getrennt voneinander in der angegebenen Reihenfolge. `modifier` ersetzt den Eintrag für eine Kombination aus Attribut und ID. `on_consume` hängt einen Effekt an.
+
+Ab API 1.142 liefert `components(ctx)` ([`item_defaults`](api/inventory.md#item_defaults)) alle wirksamen Werte einschließlich der geerbten. `item_defaults` liefert `wrong_phase` in `on_load`, sowohl beim ersten Laden als auch beim erneuten Laden des Plugins. `changed_keys()` listet nur Änderungen auf, auch entfernte Komponenten. `overridden` prüft, ob der Wert vom Standard abweicht.
+
+`with_changes` kopiert die gewählten Änderungen in einen neuen Stapel und prüft das gesamte Ergebnis. Der Filter erhält vollständige IDs. Wählst du `minecraft:enchantments` oder `minecraft:stored_enchantments` aus, werden auch die inaktiven Verzauberungen der jeweiligen Komponente kopiert. `matches_without` ignoriert die aufgeführten Komponenten und bei `true` als letztem Argument auch die Anzahl. Enthält die Liste eine unbekannte Komponente, gibt `matches_without` den Fehler `not_found` zurück. Gegenstandstyp und inaktive Verzauberungen zählen immer.
+
+`parry` setzt die normale maximale Reichweite auf vier Blöcke und halbiert beim Blocken den Schaden von Treffern, die die Bedingungen erfüllen. Ein Gegenstand ohne `attack_range` nutzt die `entity_interaction_range` des Spielers. Nach `parry` gelten die Werte der Komponente, mit einem Rand von 0.3 um die Entität und einer Reichweite von 5 im Kreativmodus. `read` berücksichtigt geerbte Werte und gibt bei einer fehlenden Komponente `none` zurück. `set` ersetzt nur diese Komponente. Alle passenden Regeln in `damage_reductions` gelten der Reihe nach. Eine leere Liste blockt keinen Schaden. Verwende für `types` oder `bypassed_by` ein `RegistrySet` mit `REGISTRY_DAMAGE_TYPE`, für die Abnutzung des Gegenstands `BlockingWear` und für Geräusche `SoundEvent`.
 
 `put_data` und `put_tag` speichern für den Client sichtbare `custom_data` in einem Namensraum. Verlass dich bei Ladungen oder Eigentumsfragen nie auf diese Daten. Private Komponenten bleiben auf dem Server, können aber von anderen Server-Plugins gelesen werden.
 
@@ -122,6 +140,14 @@ Bei einem Schlüssel aus einem anderen Namensraum erhältst du `denied`. Der Auf
 ### Fähigkeiten von Gegenständen {#item-abilities}
 
 Mit `calcite.item_abilities` löst ein Klick mit einem Gegenstand genau eine Aktion aus. Abonniere mit `@on` die Ereignisse, die die Fähigkeit auslösen sollen: `"player_use_item"` (Rechtsklick), `"player_interact_block"`, `"player_interact_entity"` oder `"player_swing"`. `ability_input(ctx, e)` liest das Ereignis aus und liefert `none`, wenn die Hand leer ist oder ein anderer Handler den Klick bereits verarbeitet hat. `claim(ctx, rule)` prüft Gegenstand, Hand und Schleichstatus, kontrolliert den Slot erneut und markiert den Klick als verarbeitet. Rufe die Funktion daher vor jeder weiteren Aktion auf.
+
+Lies bei `player_interact_block` den Klick mit `BlockClick.read(e)` aus `calcite.item_abilities`. Mit `set_block(ctx, false)` überspringst du die Blockaktion und lässt den Gegenstand zum Zug kommen, etwa um einen Block an einem Fass zu platzieren. Mit `set_item(ctx, false)` bleibt die normale Aktion der Haupthand möglich, etwa das Öffnen des Fasses. Der Block nimmt dabei keinen Gegenstand an und der Gegenstand wird nicht platziert.
+
+Bei deaktiviertem Gegenstand führt der Block die Standardaktion der Haupthand nur aus, wenn der ursprüngliche Stapel normalerweise zu `TRY_WITH_EMPTY_HAND` führt. Eine zweite Blume lässt einen bepflanzten Topf unverändert. Ein Stock löst keinen geladenen Seelenanker aus, wenn die Zweithand Glowstone hält. Könnte man eine Kerze auf eine Torte stellen, passiert weder das noch wird von der Torte gegessen.
+
+Auch bei deaktiviertem Block erhält die Live-Instanz den Klick und kann ihr eigenes Menü öffnen. Auf älteren Servern nimmt `BlockClick.read` für jede fehlende Option `true` an.
+
+Beide Optionen beginnen für jede Hand mit `true`. Spätere Handler können sie ändern. Die üblichen Prüfungen für Schleichen, Berechtigungen und Abklingzeit bleiben bestehen. Ein Abbruch stoppt beide Aktionen. Über eine eigene Anfrage `player_use_item` wird gesondert entschieden.
 
 ```calx
 import calcite.{AbiError, RegionCtx}
@@ -145,7 +171,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks` (0 bis 72000) zeigt die Vanilla-Abklingzeit am Gegenstand an und funktioniert nur mit `"player_use_item"`. Eine Schlagbewegung lässt sich nicht abbrechen. Auch wenn du sie verarbeitest, findet der Angriff statt.
+- `cooldown_ticks` (0 bis 72000) zeigt die Vanilla-Abklingzeit am Gegenstand an und funktioniert nur mit `"player_use_item"`. Beim Beanspruchen eines Schwungs bleibt die Animation erhalten. Mit `Event.cancel` blendest du sie für andere Spieler aus. Der Angriff ist davon unabhängig.
 - Um mit Beginn der Abklingzeit eine Ladung zu verbrauchen, setze bei `player_use_item` in der `Ability`-Regel für `claim` das Feld `after_use: some(try item.build(ctx))`. Damit schlägst du eine Änderung vor. Lass den Platz bis zum Ende des Ereignisses unverändert. Mit `after_use: some([])` leerst du die Hand. Lass das Argument weg, um den Gegenstand zu behalten.
 - Ein Klick auf einen Block kann zusätzlich ein Ereignis für die Benutzung des Gegenstands auslösen. Mit einem eigenen `AbilityGate` pro Spieler lässt du dieselbe Fähigkeit höchstens einmal pro Tick auslösen.
 - Prüfe die ID des Gegenstands oder eine private Komponente. Name und Beschreibung lassen sich kopieren und eignen sich daher nicht zur Prüfung.
@@ -158,6 +184,26 @@ Für weitere Aufgaben stehen dir diese Module zur Verfügung:
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` liefert den Index der ersten Regel, die zu einem Ereignis passt. Kriterien sind etwa Gegenstand, Hand, Block, Welt und Berechtigung. Die Funktion führt selbst keine Aktion aus. |
 | `calcite.item_instances` | Verwaltet Einzelstücke. Jedes erhält eine Seriennummer und eine Revisionsnummer in privaten Komponenten sowie einen gespeicherten Datensatz. Kopien älterer Revisionen werden abgewiesen. Verwende das Modul nur in der globalen Instanz. Der Kommentar am Anfang des Moduls erklärt, wie du einen Gegenstand sicher übergibst. |
 | `calcite.item_models` | Erzeugt beim Build die Gegenstandsdefinitionen, Modelle, Texturen und Ausrüstungsdateien eines Ressourcenpakets (`ModelPack`). Lege die Dateien vor dem Packen im Plugin-Ordner ab. |
+
+### Bilddateien vor dem Packen prüfen {#check-image-files-before-packing}
+
+`TextureAsset.new` verknüpft eine ID mit ihrer PNG-Datei. `identifier()` liefert die ID, `texture_path()` den Ressourcenschlüssel und `file()` den Pfad ab dem Plugin-Verzeichnis. `TextureAsset.from_file` leitet die übliche ID ab. Ein zweiter Schlüssel beschreibt, wo der Client das Bild bereits sucht. Er ändert den Suchpfad des Clients nicht.
+
+Ein expliziter Pfad muss eine PNG-Datei unter `textures/` angeben, etwa `smith:textures/entity/ash.png`. Verwende für die Animation von Tiertexturen und getragener Ausrüstung `none`. Die Animationsdaten gelten für Sprites in einem Atlas, etwa für Block- und Gegenstandstexturen.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` listet jedes Bild einmal auf, die der erwachsenen Tiere zuerst. `EquipmentLayers.textures()` behält die Zeichenreihenfolge bei. Zwei Körperteile können dieselbe ID für verschiedene Dateien verwenden. `missing_textures` listet jede fehlende Datei aus diesem Namensraum einmal auf. Mit `include_external` auf `true` zählen auch andere Namensräume. Die Prüfung sieht nur die Dateien, die diesem Build hinzugefügt wurden.
 
 ### Ausrüstungssets und Werte {#equipment-sets-and-stats}
 
@@ -190,12 +236,61 @@ pub fn dress(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
+### Feuerwerkssterne und Raketen {#firework-stars-and-rockets}
+
+`copy_star` hängt den Effekt eines Sterns an die Effekte einer Rakete an. Beide Slots bleiben unverändert. Fehlt eine der Komponenten oder ist sie ausgeblendet, gibt die Funktion `none` zurück.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.fireworks.{FireworkExplosion, Fireworks}
+import calcite.items.{edit_item}
+
+pub fn copy_star(ctx: RegionCtx, star: List<u8>, rocket: List<u8>) -> List<u8>? ! AbiError {
+    if star.is_empty() or rocket.is_empty() { return none }
+    let source = try edit_item(ctx, star)
+    var target = try edit_item(ctx, rocket)
+    let effect = try FireworkExplosion.read(ctx, source) else return none
+    var show = try Fireworks.read(ctx, target) else return none
+    show.explosions.push(effect)
+    try show.set(mut target)
+    return some(try target.build(ctx))
+}
+```
+
+Erstelle einen Stern mit `FireworkExplosion` und einer `FireworkShape`. `colors` und `fade_colors` bewahren vorzeichenbehaftete Ganzzahlen, Wiederholungen und Reihenfolge. Lege `has_trail` und `has_twinkle` unabhängig voneinander fest. Eine Rakete kann bis zu 256 Effekte haben. Der Wert `flight_duration` liegt zwischen 0 und 255. Eine normale Rakete erbt 1. Eine leere `Fireworks`-Komponente verwendet 0.
+
+## Plätze eines Behälters speichern {#saving-container-slots}
+
+Übergib die `Items`-Liste einer einzelnen Blockentität an `ItemSlots.read_items`. Der Codec wandelt numerische Platzangaben in ganze Zahlen um. Fehlt `Slot`, gilt 0. Nur die unteren 8 Bit zählen, daher steht `-1b` für Platz 255. Für `minecraft:container` benötigt `ItemSlots.read_container` ein numerisches Feld `slot` und ein eingebettetes Feld `item`. Gib jedes Mal die Kapazität (0–256) an, damit leere Plätze am Ende erhalten bleiben. Beide Leser lehnen fehlerhafte Einträge, doppelte Plätze und Indizes außerhalb des Bereichs ab. Die gesamte Liste muss die Grenzen von 2 MiB für Gegenstands-NBT einhalten.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_slots.{ItemSlots}
+import calcite.items.{new_item}
+import std.nbt.{Tag}
+
+pub fn packed(ctx: RegionCtx, items: Tag) -> List<u8> ! AbiError {
+    let slots = try ItemSlots.read_items(ctx, 27, items)
+    var box = try new_item("shulker_box")
+    try box.set("container", try slots.container(ctx))
+    return try box.build(ctx)
+}
+```
+
+Beginne mit `ItemSlots.empty(size)` oder einer gespeicherten Liste. `get(slot)` liefert eine Kopie oder `none`. Beide Leser behalten gespeicherte Stückzahlen von 1 bis 99 bei, auch wenn die aktuelle Stapelgrenze des Gegenstandstyps niedriger ist. Prüfe einen Stapel vor dem Schreiben mit `build(ctx)`. `set(ctx, slot, stack)` prüft den neuen Stapel vor dem Ersetzen. Mit `none` leerst du den Platz. `items(ctx)` und `container(ctx)` prüfen jeden Stapel und geben nur belegte Plätze in aufsteigender Reihenfolge aus, ohne ins Inventar zu schreiben.
+
+`edit.with_type(ctx, "iron_pickaxe")` erstellt eine geprüfte Kopie mit gleicher Anzahl, explizit gesetzten Werten und zur Entfernung markierten Komponenten. Alle anderen Komponenten erben die Standardwerte des neuen Typs. Das Original bleibt selbst dann unverändert, wenn die Anzahl das neue Limit überschreitet.
+
 ## Stapel ohne SDK erstellen {#building-stacks-without-the-sdk}
 
 | Aufruf | Wirkung | Fehler |
 | --- | --- | --- |
 | `item_make(item, count, components)` | Erstellt einen Stapel mit der Anzahl `count` und dem Registereintrag `item` des Gegenstands. Für `components` übergibst du einen Compound mit Änderungen an Datenkomponenten wie im Feld `components` eines Stapels. Ein `!` vor der ID entfernt die Komponente. Eine leere Bytefolge bedeutet, dass es keine Änderungen gibt. Das Ergebnis ist ein NBT-Stapel für `inventory_set`. Wie bei einem Gegenstand aus einem Vanilla-Befehl prüft der Server jede Komponente anhand ihres Codecs und die Anzahl auf den Bereich von 1 bis zur maximalen Stapelgröße. | `bad_handle`, wenn der Eintrag kein Gegenstand ist. `bad_argument` bei Luft, einer unzulässigen Anzahl, einem unbekannten Komponententyp, einem vom Codec abgelehnten Wert, einer nur übertragenen und nie gespeicherten Plugin-Komponente, wenn `custom_data` den Schlüssel `"calcite:item"` setzt, bei mehr als 2 MiB NBT-Daten pro Stapel oder wenn `components` kein Compound ist. `bad_layout`, wenn `components` keine gültigen NBT-Daten enthält. `wrong_phase`, solange die Register der Welt fehlen, etwa in `on_load`. |
 | `item_component(stack, component)` | Liefert zum Registereintrag eines Komponententyps die Datenkomponente als NBT. Vorrang hat der Wert des Stapels, danach gilt der Standardwert des Gegenstands. Fehlen beide oder ist der Stapel leer, erhältst du eine leere Bytefolge. | `bad_handle`, wenn der Eintrag kein Komponententyp ist. `bad_argument`, wenn sich die Daten nicht als Stapel lesen lassen. `bad_layout`, wenn `stack` keine gültigen NBT-Daten enthält. `wrong_phase`, solange die Register der Welt fehlen. |
+| `item_potion(stack)` | Liest den Trankinhalt eines Stapels, die Grundeffekte vor der Anwendung und die angezeigte Farbe. Dabei wird kein Effekt angewendet. Ein NBT-Verbund mit den gespeicherten `contents`, der Liste `base_effects` und der 32-Bit-Ganzzahl `color`. Leere Bytefolge bei fehlender Komponente oder leerem Stapel. | `bad_argument`, `bad_layout`, `wrong_phase` |
+| `item_crafting_remainder(item)` | Gibt den Gegenstand zurück, der für eine verbrauchte Einheit der Zutat normalerweise im Handwerksfeld zurückbleibt. Es bleibt einer zurück, mit seinen Standardkomponenten. | `not_found`, wenn nichts zurückbleibt oder der verbleibende Gegenstand nicht verfügbar ist. `bad_handle` bei einem ungültigen Eintrag, einem stillgelegten Gegenstand oder einem anderen Register. `wrong_phase` beim Laden oder solange die Gegenstandsregister noch nicht bereit sind. |
+
+Ein Wassereimer hinterlässt einen leeren Eimer. Setze bei eigenen Gegenständen `ItemType.crafting_remainder` vor der Registrierung zum Beispiel auf `some(String("minecraft:bowl"))`. Ein Rezept kann selbst bestimmen, was zurückbleibt, etwa beim Kopieren eines Buches. Die Komponente `minecraft:use_remainder` gilt beim Benutzen eines Gegenstands.
 
 ```calx
 let sword = try ctx.id_resolve(REGISTRY_ITEM, "minecraft:diamond_sword")
@@ -204,6 +299,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+Beim Bearbeiten eines Tranks oder eines getränkten Pfeils bleiben die Grundeffekte getrennt. In der Liste eigener Effekte würden sie die Dosis verdoppeln. `effects()` führt beide Gruppen in Reihenfolge auf, bevor die Dauer skaliert wird.
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## Virtuelle Behälter {#virtual-containers}
@@ -336,6 +443,27 @@ Eine erfolgreiche Anfrage bereitet den Plan nur vor. Ein fehlgeschlagener Befehl
 
 Beginne mit `player_item_sequence(player)` plus eins. Halte pro Plugin und Spieler nur eine Anfrage offen. Prüfe die Nummer in einem späteren Aufruf und verwende bei einer Wiederholung derselben Anfrage dieselbe Nummer. Der Server speichert den Beleg zusammen mit dem Inventar. Ein Absturz vor dem Speichern oder das Einspielen einer Sicherung kann beides zurücksetzen. Vanilla verwirft die Belege beim Speichern. Plugindaten, Befehle und externe Zahlungen sind davon unabhängig.
 
+### Spielerausrüstung {#player-equipment}
+
+`PlayerEquipment.read` erfasst den gewählten Platz der Schnellleiste, die Nebenhand und vier Rüstungsplätze. Ändere einen Platz oder rufe `replace_armor` mit `ArmorContents` auf. Fehlende Teile werden entfernt. `clear_armor` lässt beide Hände unverändert. `clear_hands_and_armor` verwirft alle sechs Stapel. Das übrige Inventar bleibt erhalten. Prüfe vor dem Ersetzen, was auf den Platz passt.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.equipment.{PlayerEquipment, Slot}
+import calcite.items.{new_item}
+
+pub fn fit_armor(ctx: RegionCtx, player: Player, sequence: i64) -> bool ! AbiError {
+    var gear = try PlayerEquipment.read(ctx, player)
+    let armor = try gear.armor(ctx)
+    if armor.feet != none or armor.head != none { return false }
+    try gear.set(Slot.Feet, some(try new_item("minecraft:iron_boots")))
+    try gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    return try gear.stage(ctx, sequence)
+}
+```
+
+Rufe `stage` im selben Callback mit `world_write` und einer positiven Sequenznummer auf. Verwende das Beispiel im eigenen Befehl des Spielers. Übernimmt das Plugin die Benutzung eines Gegenstands, setze `handled` auf true und ändere vor dem Aufruf von `stage` auch den Inhalt der benutzten Hand in derselben Transaktion. Das Beispiel füllt zwei leere Plätze zusammen. Ohne Änderung erhältst du `false`. Prüfe nach der Annahme in einem späteren Aufruf mit `player_item_sequence`, ob die Transaktion ausgeführt wurde.
+
 ### Eine Teilmenge übertragen {#planning-a-partial-transfer}
 
 Übergib `StoragePlan.of` die unveränderten Ergebnisse von `inventory_get` für einen einzigen Spieler. Wähle aus den Plätzen 0 bis 35 jeden höchstens einmal und in der gewünschten Reihenfolge. Lass reservierte Plätze aus. Dieses Beispiel versucht, 80 Äpfel auf nur drei Plätzen unterzubringen.
@@ -361,6 +489,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` füllt zuerst passende Stapel auf und belegt dann leere Plätze. Es gilt der kleinere Wert aus `max_stack_size` des Gegenstands und dem optionalen Limit je Platz (1 bis 99, Vorgabe 99). `remove` entnimmt passende Gegenstände in der angegebenen Reihenfolge. Beide verwenden die angeforderte Menge, ignorieren die Anzahl im Muster und geben die übertragene Menge zurück. Private Daten, Mengen enthaltener Gegenstände und inaktive Verzauberungen müssen übereinstimmen. `stack(slot)` liest den geplanten Stapel.
 
 Der Plan ändert kein Inventar. Ohne Änderungen gibt `transaction()` den Wert `none` zurück. Erstelle andernfalls die Anfrage und übergib sie für denselben Spieler an `player_item_transaction`. Nur geänderte Plätze werden mit der Momentaufnahme verglichen. Jede Momentaufnahme darf höchstens 262144 Byte umfassen. Für die gesamte Anfrage gilt weiterhin das obige Limit.
+
+### Einen Tausch prüfen {#checking-a-trade}
+
+Mit `stock` fragst du den aktuellen Plan ab. Bei passenden Stapeln mit 5, 2 und 5 Smaragden führt `slots` die Platznummern und Mengen in der gewählten Reihenfolge auf. Bei einem Muster mit fünf Smaragden enthält `exact` die Nummern des ersten und dritten Platzes. `units` ergibt 12.
+
+Der Tausch kostet sieben Smaragde und einen Apfel. `quote` prüft zuerst bis zu 36 Kostenpositionen der Reihe nach und versucht dann, bis zu 36 Belohnungen unterzubringen. Jedes Paar gibt die Menge an. Bei null entfällt die Position.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` nennt die Fehlmengen in der Reihenfolge der Kosten und überspringt die Belohnungen. `StorageQuote.Overflow` nennt die Restmengen in der Reihenfolge der Belohnungen. Beide behalten Nullen bei. `StorageQuote.Fits` umfasst frühere Änderungen und enthält `none`, wenn sich insgesamt nichts ändert.
+
+Die Prüfung lässt den Plan unverändert und reserviert nichts. Prüfe die Größe der Anfrage mit `build`. Sende sie für denselben Spieler und kontrolliere später `player_item_sequence`. Der Tausch kann noch scheitern, wenn sich ein Platz geändert hat oder eine Belohnung an jemand anderen gebunden ist.
 
 ## Ein komplettes Kit vergeben {#giving-a-whole-kit}
 

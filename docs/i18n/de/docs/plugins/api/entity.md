@@ -472,3 +472,43 @@ int32_t calcite_v1_projectile_hit_entity(uint64_t ctx, uint64_t projectile, uint
 | `at` | [`layout:Vec3`](types.md#vec3) | Ein Punkt mit endlichen Koordinaten in der Welt. Wird ignoriert, wenn `use_point` falsch ist. |
 
 Gibt bei Erfolg 0 zurück.
+
+## entity_nbt_remove
+
+Entfernt beim Ausführen der Änderung ein NBT-Feld auf oberster Ebene. Fehlt das Feld, passiert nichts. Gibt für Spieler sowie für `id`, `UUID` und `Pos` `denied` zurück.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 483 | 1.98 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_t* name_ptr, size_t name_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität in dieser Region. |
+| `name` | `str` | Ein wörtlicher Feldname von 1 bis 65535 Byte. |
+
+Gibt bei Erfolg 0 zurück.
+
+## entity_damage_with
+
+Reiht einen Treffer mit Quelle und Plugin-Daten ein. Der Server legt die Schadensregeln fest. Der Treffer zählt auch, wenn `direct` oder `attacker` bis dahin verschwunden ist, etwa ein Schneeball nach seinem eigenen Treffer.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, die Schaden erleidet. |
+| `amount` | `f32` | Endlicher, nicht negativer Schaden vor der Rüstung. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Nur Flag 512 für eine Position ist erlaubt. Ein Angreifer braucht eine direkte Entität. Beide dürfen weder Spieler noch Tiere mit Besitzer sein. |
+| `context` | `bytes` | Ein Netzwerk-NBT-Compound von bis zu 4096 Byte. Der Decoder hat ein Kontingent von 16384 Byte. Leere Bytes gelten als leeres Compound. |
+
+Gibt bei Erfolg 0 zurück.

@@ -2,13 +2,14 @@
 /// (CAL-3331): a plugin refuses it, in the inventory's own grid and in a furnace, and nothing moves;
 /// one it allows is placed as ever; and no `inventory_click` comes for either. Another plugin's
 /// `crafting_transfer` asks it the same way, and tells its client whether it was done (CAL-3330).
+/// The handler also sees the player's learned recipes, highlights and tab settings.
 module test.plugin_recipe_book
 
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import protocol.common.{ServerboundCustomPayload}
-import protocol.play.{ServerboundPlaceRecipe}
+import protocol.play.{ServerboundPlaceRecipe, ServerboundRecipeBookChangeSettings, ServerboundRecipeBookSeenRecipe}
 import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
@@ -29,7 +30,8 @@ const LOCKER: str = #"
 import calcite.{AbiError, Inventory, LOG_LEVEL_INFO, RegionCtx}
 import calcite.attrs.{on, plugin}
 import calcite.kit.{Event}
-import std.nbt.{Tag}
+import calcite.recipe_book.{RecipeBook}
+import std.nbt.{Tag, parse_snbt}
 
 @plugin(id: "locker", api: "1.30")
 pub struct Locker {
@@ -37,13 +39,53 @@ pub struct Locker {
     click: Click
 }
 
+// Saved entries may outlive their recipes after a reload. The two lists are independent.
+fn saved_books() {
+    assert(RecipeBook.from_nbt(parse_snbt("\{\}")!)! == none)
+    let empty = RecipeBook.from_nbt(parse_snbt("\{recipeBook:\{recipes:[],toBeDisplayed:[]\}\}")!)! else panic("empty book missing")
+    assert(empty.known.len() == 0 and empty.highlighted.len() == 0)
+    assert(not empty.crafting.open and not empty.crafting.filtering)
+    let ids = "recipes:['test:retired/one','minecraft:stick','test:retired/one'],toBeDisplayed:['test:old']"
+    let flags = "isGuiOpen:1b,isFurnaceFilteringCraftable:1b,isBlastingFurnaceGuiOpen:1b,isBlastingFurnaceFilteringCraftable:1b"
+    let book = RecipeBook.from_nbt(parse_snbt("\{recipeBook:\{{ids},{flags}\}\}")!)! else panic("saved book missing")
+    var order = List<String>()
+    for id in book.known { order.push(id.copy()) }
+    assert(order == ["test:retired/one", "minecraft:stick"])
+    assert(book.highlighted.len() == 1 and book.highlighted.contains("test:old"))
+    assert(book.crafting.open and not book.crafting.filtering)
+    assert(not book.furnace.open and book.furnace.filtering)
+    assert(book.blast_furnace.open and book.blast_furnace.filtering)
+    assert(not book.smoker.open and not book.smoker.filtering)
+    let rest = "isFurnaceGuiOpen:1b,isSmokerGuiOpen:1b,isSmokerFilteringCraftable:1b"
+    let other = RecipeBook.from_nbt(parse_snbt("\{recipeBook:\{{ids},{rest}\}\}")!)! else panic("saved book missing")
+    assert(other.furnace.open and not other.furnace.filtering and other.smoker.open and other.smoker.filtering)
+    assert(not other.crafting.open and not other.blast_furnace.open and not other.blast_furnace.filtering)
+    for bad in [
+        "1",
+        "\{recipes:[]\}",
+        "\{recipes:[],toBeDisplayed:[1]\}",
+        "\{recipes:['test:Bad'],toBeDisplayed:[]\}",
+        "\{recipes:['stick'],toBeDisplayed:[]\}",
+        "\{recipes:[],toBeDisplayed:['test:old:id']\}",
+        "\{recipes:[],toBeDisplayed:[],isGuiOpen:1\}",
+    ] {
+        if let ok(_) = RecipeBook.from_nbt(parse_snbt("\{recipeBook:{bad}\}")!) { panic("accepted {bad}") }
+    }
+}
+
 @on("recipe_book_place")
 pub fn place(ctx: RegionCtx, e: Event) ! AbiError {
-    if e.player("player") == none { fail AbiError { code: -1 } }
+    let player = e.player("player") else fail AbiError { code: -1 }
     let Tag.String(recipe) = e.fields["recipe"] else fail AbiError { code: -2 }
     let all = e.get<bool>("all") else fail AbiError { code: -3 }
     let Tag.Long(raw) = e.fields["inventory"] else fail AbiError { code: -4 }
     let size = try ctx.inventory_size(Inventory { raw: u64.wrap(raw) })
+    let book = (try RecipeBook.read(ctx, player)) else fail AbiError { code: -5 }
+    assert(book.known.contains(recipe))
+    if book.crafting.open {
+        if all { saved_books() }
+        try ctx.log(LOG_LEVEL_INFO, "book highlighted={book.highlighted.contains(recipe)} filtering={book.crafting.filtering}")
+    }
     try ctx.log(LOG_LEVEL_INFO, "place {recipe} all={all} size={size}")
     if all { try Event.cancel(ctx, true) }
 }
@@ -176,6 +218,7 @@ fn exercise(dir: String, runtime: String) {
     rig.accept_pending(steve)
     rig.console("clear Steve")
     let sticks = given(mut rig, steve, "minecraft:stick")
+    rig.send(steve, packet(ServerboundRecipeBookChangeSettings { book_type: 0, is_open: true, is_filtering: true }, State.Play))
     rig.console("item replace entity Steve hotbar.0 with minecraft:oak_planks 4")
     rig.tick()
     _ = logged(mut rig)
@@ -185,16 +228,22 @@ fn exercise(dir: String, runtime: String) {
     let kept = answer(mut rig, "data get entity Steve Inventory")
     assert(kept.contains("count: 4"), "a refused recipe moved planks: {kept}")
     let first = logged(mut rig)
-    assert(first == ["place minecraft:stick all=true size=46"], "a refused recipe: {first}")
+    assert(first == ["book highlighted=true filtering=true", "place minecraft:stick all=true size=46"], "a refused recipe: {first}")
+
+    // Acknowledging the display removes the highlight. The recipe stays known.
+    rig.send(steve, packet(ServerboundRecipeBookSeenRecipe { recipe: sticks }, State.Play))
+    rig.send(steve, packet(ServerboundRecipeBookChangeSettings { book_type: 0, is_open: true, is_filtering: false }, State.Play))
+    rig.tick()
 
     // Allowed: 2 of them go into the grid.
     place(mut rig, steve, 0, sticks, false)
     let moved = answer(mut rig, "data get entity Steve Inventory")
     assert(moved.contains("count: 2") and not moved.contains("count: 4"), "an allowed recipe didn't move 2 planks: {moved}")
     let second = logged(mut rig)
-    assert(second == ["place minecraft:stick all=false size=46"], "an allowed recipe: {second}")
+    assert(second == ["book highlighted=false filtering=false", "place minecraft:stick all=false size=46"], "an allowed recipe: {second}")
 
     // At a crafting table, whose slots come before the player's.
+    rig.send(steve, packet(ServerboundRecipeBookChangeSettings { book_type: 0, is_open: false, is_filtering: false }, State.Play))
     rig.console("clear Steve")
     rig.console("item replace entity Steve hotbar.0 with minecraft:oak_planks 4")
     rig.console("setblock 2 -60 0 minecraft:crafting_table")

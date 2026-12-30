@@ -336,3 +336,138 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | En namnlös NBT-sammansättning på högst 262144 byte, inklusive både before och after. Listan changes innehåller 1 till 41 olika platser. Varje rad har en Int med namnet slot och de valfria staplarna before och after. En saknad stapel betyder tom plats. Den valfria listan give lägger till 1 till 36 staplar efter bytena. Ett kommando kan skicka enbart give. |
 
 Returnerar 0 vid framgång.
+
+## item_crafting_remainder
+
+Returnerar det föremål som normalt blir kvar i tillverkningsrutan när en enhet av ingrediensen förbrukas. Ett blir kvar, med sina standardkomponenter. `not_found` om inget blir kvar eller om föremålet som blir kvar inte är tillgängligt. `bad_handle` om posten är ogiltig, föremålet har tagits ur bruk eller posten hör till ett annat register. `wrong_phase` under inläsningen eller innan föremålsregistren är klara.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Ingrediensens post i föremålsregistret. |
+
+Resultat: [`handle:registry_entry`](README.md#handles). Registerposten för föremålet som blir kvar.
+
+## item_potion
+
+Läser en stapels brygdinnehåll, grundeffekterna före användning och färgen som visas. Inga effekter tillämpas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | Stapeln som NBT. |
+
+Resultat: `bytes`. En sammansatt NBT-tagg med sparade `contents`, listan `base_effects` och 32-bitarsheltalet `color`. Varje effekt har ett `id`. Saknas `duration`, i tickar och med -1 för utan slut, eller `amplifier` är värdet 0. Saknas `ambient` är den false, `show_particles` är true och `show_icon` är samma som `show_particles`. `amplifier` är en byte som läses utan tecken, från 0 till 255. Tom byteföljd om komponenten saknas eller stapeln är tom.
+
+## trade_price
+
+Beräknar den första kostnaden enligt samma regler som handelsmenyn. Ändrar varken erbjudandet, lagret eller spelaren. Ger `wrong_phase` under inläsning eller innan föremålsregistren är klara och `bad_argument` vid ogiltigt erbjudande eller ogiltig kund.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `offer` | `bytes` | En namnlös NBT-lista från en handelsleverantör med exakt ett erbjudande, högst 1 MiB. |
+| `villager` | `bool` | Räkna om specialpriset för en bybos kund. Med false används det sparade värdet. |
+| `reputation` | `i32` | Anseende hos den här bybon. Ange 0 för sparat pris. |
+| `hero` | `i32` | Förstärkare för Byns hjälte från 0 till 255 eller -1 utan effekt. Ange -1 för sparat pris. |
+
+Resultat: `i32`. Antal föremål för den första kostnaden från 1 till stapelgränsen.
+
+## enchantment_conflicts
+
+Om förtrollningarna är likadana eller om den ena utesluter den andra. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Den första förtrollningen. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Den andra förtrollningen. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## enchantment_supports
+
+Om förtrollningen kan användas på den här föremålstypen enligt nuvarande regler. Returnerar `wrong_phase` under inläsning.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Förtrollningen. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Föremålstypen. |
+| `primary` | `bool` | Kräv också att föremålet är ett av de primära vid nivåbaserat urval. |
+
+Returnerar 1 för ja och 0 för nej.
+
+## item_enchantment_preview
+
+Väljer förtrollningar utan att lägga till dem på föremålet eller använda spelarens frö. Bortser från befintliga nivåer. Returnerar `wrong_phase` under inläsning och `not_found` om taggen saknas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `stack` | `bytes` | En icke-tom föremålsstapel som NBT med eventuella ändringar i `enchantable`. |
+| `cost` | `i32` | Kostnaden i nivåer före slumpmässig justering, från 1 till 238609311. |
+| `seed` | `i64` | Fröet till en ny slumptalsgenerator av den äldre typen. |
+| `tag` | `str` | En förtrollningstagg utan `#` eller en tom sträng för alla förtrollningar. |
+
+Resultat: `bytes`. En NBT-lista i den ordning förtrollningarna valdes. Varje sammansättning innehåller strängen `id` och fältet `level` av typen Int. Listan är tom om ingen förtrollning uppfyller kraven.
+
+## item_defaults
+
+Föremålstypens registrerade standardvärden innan stacken ersätter eller tar bort värden. Returnerar `wrong_phase` i `on_load`, även när pluginen läses in på nytt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Föremålstypen. |
+
+Resultat: `bytes`. En binär NBT-tagg av typen compound med fullständiga komponent-ID:n som nycklar.

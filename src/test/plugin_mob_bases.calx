@@ -10,32 +10,37 @@ import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.notices.{why}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate}
+import protocol.chat.{ServerboundChatCommand}
 import protocol.ids.{packet_names}
-import protocol.play.{ClientboundSound}
+import protocol.play.{ClientboundSetEntityData, ClientboundSound, ClientboundSystemChat}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import registry.builtin.{builtin_entries, builtin_names}
 import server.i18n.{Locale}
 import server.link.{Link}
 import std.env.{variable}
-import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir}
+import std.fs.{copy_dir_all, current_dir, make_dir_all, remove_dir_all, temp_dir, write_text}
 import std.net.{Net}
 import std.path.{join}
 import std.process.{Command, current_exe}
-import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
+import test.plugin_data_pack.{pack_server}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, packet, stopped}
 import test.support.plugin_fixture.{build_plugin, fixture_runtimes}
+import world.entity_data.{Value, cat_data}
+import world.mob.{OWN}
 
 const ID: str = "zoo"
 const KINDS: [str; 6] = ["sheep", "chicken", "wolf", "creeper", "enderman", "iron_golem"]
 
 const ZOO: str = ##"
-import calcite.{AbiError, BlockPos, GlobalCtx, REGISTRY_ENTITY_TYPE, STATUS_BAD_ARGUMENT}
+import calcite.{AbiError, BlockBox, BlockPos, Entity, GlobalCtx, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, STATUS_BAD_ARGUMENT}
 import calcite.attrs.{command, entity, plugin}
 import calcite.kit.{Part, Text, to_bytes}
+import calcite.variants.{Animal, AnimalVariants, VariantEdit}
 import calcite.world_tools.{CAUSE_CREEPER, Guard, mask_of, set_guards}
 import std.nbt.{parse_snbt}
 
-@plugin(id: "zoo", name: "Zoo", version: "1.0.0", api: "1.20")
+@plugin(id: "zoo", name: "Zoo", version: "1.0.0", api: "1.106")
 pub struct Zoo {
     sheep: Sheep
     chicken: Chicken
@@ -47,6 +52,7 @@ pub struct Zoo {
     mute: Mute
     hound: Hound
     fence: Fence
+    coat: Coat
     wrong: Wrong
 }
 
@@ -102,6 +108,54 @@ fn fenced(ctx: GlobalCtx) ! AbiError {
 // Creepers break nothing on the ground from the next tick.
 @command("fence")
 pub fn fence(ctx: GlobalCtx) -> Text { return Text.plain(match fenced(ctx) { ok => String("fenced."), err(e) => "refused {e.code}." }) }
+
+fn select_variants(ctx: RegionCtx, stage: i32) ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let box = BlockBox { min_x: 2, min_y: -61, min_z: 4, max_x: 12, max_y: -57, max_z: 6 }
+    var seen = 0
+    for snapshot in try ctx.entities_in_box(world, box) {
+        let animal = Entity { raw: snapshot.entity }
+        let kind = try ctx.id_name(RegistryEntry { raw: snapshot.kind })
+        if stage != 0 and kind != "minecraft:cat" { continue }
+        seen += 1
+        if kind == "minecraft:sheep" {
+            let err(other) = AnimalVariants.read(ctx, animal) else panic("read a sheep as a cat")
+            assert(other.code == STATUS_BAD_ARGUMENT)
+            continue
+        }
+        let saved = try AnimalVariants.read(ctx, animal)
+        if saved.animal == Animal.Frog or saved.animal == Animal.ZombieNautilus {
+            assert(saved.sound == none)
+            let err(no_voice) = (VariantEdit { sound: some(String("classic")) }).apply(ctx, animal) else panic("gave a voice to {kind}")
+            assert(no_voice.code == STATUS_BAD_ARGUMENT)
+            continue
+        }
+        assert(saved.sound != none)
+        if saved.animal != Animal.Cat { continue }
+        if stage == 0 {
+            let err(empty) = (VariantEdit {}).apply(ctx, animal) else panic("queued an empty edit")
+            assert(empty.code == STATUS_BAD_ARGUMENT)
+            let wrong = VariantEdit { skin: some(String("zoo:ash")), sound: some(String("zoo:ash")) }
+            let err(bad) = wrong.apply(ctx, animal) else panic("took a skin as a sound")
+            assert(bad.name() == "not_found")
+        } else if stage == 1 {
+            // No part of the refused change reached the cat.
+            assert(saved.skin == "minecraft:black" and saved.sound == some(String("minecraft:classic")))
+            let both = VariantEdit { skin: some(String("zoo:ash")), sound: some(String("zoo:chirp")) }
+            try both.apply(ctx, animal)
+            assert((try AnimalVariants.read(ctx, animal)) == saved)
+        } else {
+            assert(saved.skin == "zoo:ash" and saved.sound == some(String("zoo:chirp")))
+            try (VariantEdit { skin: some(String("black")) }).apply(ctx, animal)
+        }
+    }
+    assert(seen == (if stage == 0 { 8 } else { 1 }))
+}
+
+@command("coat")
+pub fn coat(ctx: RegionCtx, stage: i32) -> Text {
+    return Text.plain(match select_variants(ctx, stage) { ok => "checked {stage}.", err(e) => "refused {e.name()}." })
+}
 
 pub struct Wrong {}
 
@@ -368,6 +422,83 @@ fn sounds_of_their_own(dir: String, wasm: bool) {
     stopped(mut rig)
 }
 
+fn coat(rig: mut Rig, player: usize, stage: i32) {
+    rig.clients[player].command_packets = some([])
+    rig.send(player, packet(ServerboundChatCommand { command: "zoo:coat {stage}" }, State.Play))
+    var reply = String()
+    for _ in 0..20 {
+        rig.tick()
+        if let packets = mut rig.clients[player].command_packets {
+            while let (name, body) = packets.pop() {
+                if name != "system_chat" { continue }
+                var r = Reader.new(body)
+                reply.push_str(ClientboundSystemChat.read(mut r)!.content.to_json())
+            }
+        }
+        if reply.contains("checked {stage}.") { break }
+    }
+    rig.clients[player].command_packets = none
+    check(reply.contains("checked {stage}."), "coat {stage}: {reply}")
+    rig.tick_n(3)
+}
+
+// Use the IDs the server bound from the pack, including where a vanilla update moves them.
+fn saw_coat(rig: Rig, player: usize) -> bool {
+    let regs = rig.server.driver.value!.host.bindings.vanilla.copy()!
+    let skin = regs.value.synced[regs.value.find("cat_variant")!].id_named("zoo:ash")!
+    let voice = regs.value.synced[regs.value.find("cat_sound_variant")!].id_named("zoo:chirp")!
+    var expected = cat_data(-1, -1)
+    expected.set(OWN + 2, Value.Number(skin))
+    expected.set(OWN + 6, Value.Number(voice))
+    let change = expected.pack_dirty()!
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for (id, body) in rig.clients[player].play_bytes! {
+        if names[usize.wrap(id)] != "set_entity_data" { continue }
+        var r = Reader.new(body.copy())
+        if ClientboundSetEntityData.read(mut r)!.items == change { return true }
+    }
+    return false
+}
+
+fn registered_variants(dir: String, wasm: bool) {
+    let root = join(dir.copy(), "plugins/{ID}/data/zoo")
+    for (folder, file, contents) in [
+        ("cat_variant", "ash", #"{"asset_id":"zoo:ash","baby_asset_id":"zoo:kitten","spawn_conditions":[]}"#),
+        ("cat_sound_variant", "chirp", #"{"adult_sounds":{"hurt_sound":"minecraft:entity.pig.hurt"},"baby_sounds":{}}"#),
+    ] {
+        let path = join(root.copy(), String(folder))
+        make_dir_all(path.copy())!
+        write_text(join(path, "{file}.json"), String(contents))!
+    }
+    let (opened, warnings) = pack_server(dir, [String(ID)], wasm)
+    check(warnings.is_empty(), "loading the variants: {warnings}")
+    var rig = opened
+    rig.console("gamerule spawn_mobs false")
+    let steve = rig.join(String("Steve"))
+    rig.console("op Steve")
+    rig.console("tp Steve 12.5 -60 8.5")
+    rig.tick_n(3)
+    rig.accept_pending(steve)
+    rig.console("summon cat 2.5 -60 5.5 \{NoAI:1b,Owner:[I;1,2,3,4],CollarColor:5b,variant:'minecraft:black',sound_variant:'minecraft:classic'\}")
+    let kinds = ["wolf", "cow", "pig", "chicken", "frog", "zombie_nautilus", "sheep"]
+    for i in 0..kinds.len() {
+        rig.console("summon {kinds[i]} {i + 4}.5 -60 5.5 \{NoAI:1b,Invulnerable:1b,PersistenceRequired:1b\}")
+    }
+    rig.tick_n(10)
+    coat(mut rig, steve, 0)
+    rig.clients[steve].play_bytes = some([])
+    coat(mut rig, steve, 1)
+    check(saw_coat(rig, steve), "the watcher missed the cat's new skin and sound")
+    coat(mut rig, steve, 2)
+    check(count(mut rig, "@e[type=cat,nbt=\{Owner:[I;1,2,3,4],CollarColor:5b,variant:'minecraft:black',sound_variant:'zoo:chirp'\}]") == 1, "changing just the skin lost the owner, collar or voice")
+    rig.clients[steve].play_bytes = some([])
+    rig.console("damage @e[type=cat,limit=1] 1")
+    rig.tick_n(3)
+    let said = heard(mut rig, steve)
+    check(said.any(|s| s == "entity.pig.hurt"), "the new sound didn't play: {said}")
+    stopped(mut rig)
+}
+
 fn exercise(dir: String, runtime: String) {
     let wasm = runtime == "wasm"
     if wasm and not wasmtime() {
@@ -375,7 +506,8 @@ fn exercise(dir: String, runtime: String) {
         return
     }
     sounds_of_their_own(dir.copy(), wasm)
-    beside_vanilla(dir, wasm)
+    beside_vanilla(dir.copy(), wasm)
+    registered_variants(dir, wasm)
     println("{runtime}: a plugin's mobs on six more bases, and their sounds")
 }
 
@@ -392,7 +524,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(ZOO), "\"commands\", \"registries\", \"world_write\"", runtime == "wasm", "1.20"), "building the plugin needs calx")
+            check(build_plugin(dir.copy(), ID, String(ZOO), "\"commands\", \"registries\", \"world_write\"", runtime == "wasm", "1.106"), "building the plugin needs calx")
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

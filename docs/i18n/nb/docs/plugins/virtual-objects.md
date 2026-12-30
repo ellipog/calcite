@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Dialoger på pauseskjermen {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` legger en knapp på Esc-skjermen til spillerne som åpner en dialog fra pluginen din, og `dialog_show(player, dialog)` viser en spiller en dialog med en gang. Begge tar dialogen slik den står i en datapakke, som NBT, og krever `virtual`. Klienten gjør selv det knappene sier, som å kjøre en kommando som spilleren, så ingen `@on_dialog`-håndterer blir kalt.
+
+- `pause_dialog_set` gjelder spillere som blir med fra da av. Kall den i `"server_started"`, før noen kan bli med, og i `@on_reload`, siden en direkte omlasting fjerner dialogen. En tom verdi fjerner den også.
+- Teksten på knappen er dialogens `external_title`. `title` står over dialogen.
+- Begge returnerer `bad_argument` for en dialog vanilla ikke kan lese. `pause_dialog_set` returnerer `wrong_phase` mens serveren starter.
+
+[Eksempelet Servers](../../plugins/samples/README.md#servers) bruker begge.
+
 ## Kamera og grense {#camera-and-border}
 
 Kameraet tar `world`, `pos` (tre double-verdier) og valgfritt `rotation` (horisontal og vertikal vinkel som to float-verdier). Det fungerer i spillerens verden innenfor rekkevidde og i en chunk som allerede er sendt til spilleren. Grensen har de valgfrie feltene `center` (to double-verdier), `size` (double), `warning_blocks` og `warning_time` (ikke-negative heltall, tid i sekunder). Utelatte felt får standardverdiene fra vanilla. Det høyeste handlet har forrang. Når objektet skjules, gjenopprettes neste visning eller spillets egen. Den faktiske grensen endres ikke.
@@ -138,6 +148,30 @@ Tekstfelt godtar strenger eller tekstkomponenter. Ved oppdateringer kan uendrede
 `mode: sidebar` godtar også opptil 15 oppføringer i `entries` i stedet for `lines`. Hver sammensatte verdi har tekstfeltet `label`, NBT-heltallet `score` (kan være negativt) og valgfritt `number_format`. `{mode:"blank"}` skjuler tallet, `{mode:"styled",style:{bold:1b}}` formaterer det og `{mode:"fixed",text:"Points"}` erstatter det med tekst. Uten formatering vises tallet som et vanlig heltall. En oppdatering som angir `entries`, erstatter `lines` og omvendt.
 
 `mode: team` godtar også `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) og de boolske NBT-byteverdiene `friendly_fire` og `see_friendly_invisibles` (`0b` eller `1b`). Standardverdiene er `always`, `always` og `0b` for begge flaggene. Innstillingene sendes bare til spilleren som ser objektet, og endrer ikke kollisjoner eller kamp på serveren.
+
+Med tillatelsen `virtual` kan du bruke `calcite.boss_bars` til å vise en bosslinje for utvalgte spillere. Angi tittelen med `BossBar.named` eller sett `title` til en tekstkomponent. Som standard er linjen full, rosa og uten inndelinger. Alle effektene er slått av.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Felter du utelater ved en oppdatering, beholder verdiene sine. `progress` må være et endelig tall fra og med 0 til og med 1. Når du angir `flags`, erstatter du `darken_screen`, `play_music` og `create_fog` samtidig. Bruk `some(BarFlags {})` for å slå av alle tre. `virtual_hide` skjuler linjen for én spiller, og `virtual_destroy` fjerner den for alle.
 
 Bygg en resultattavle med `calcite.scoreboards`. Bruk `Sidebar.plain` for enkle linjer eller `SidebarRows.Entries` for å angi poeng og tallformat for hver linje. Bruk `ScoreView` med `ScoreSlot.PlayerList` eller `ScoreSlot.BelowName` for å vise poeng ved spillernavnene.
 

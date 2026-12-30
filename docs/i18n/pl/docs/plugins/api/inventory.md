@@ -336,3 +336,138 @@ int32_t calcite_v1_player_item_transaction(uint64_t ctx, uint64_t player, int64_
 | `request` | `bytes` | Nienazwany złożony tag NBT o rozmiarze do 262144 bajtów, łącznie z before i after. Lista changes zawiera od 1 do 41 różnych pól. Każdy wpis zawiera liczbę Int o nazwie slot i opcjonalne stosy before i after. Brak stosu oznacza puste pole. Opcjonalna lista give dodaje od 1 do 36 stosów po zamianach. Polecenie może wysłać samo give. |
 
 W razie powodzenia zwraca 0.
+
+## item_crafting_remainder
+
+Zwraca przedmiot, który zwykle pozostaje w siatce wytwarzania po zużyciu jednej sztuki składnika. Pozostaje jedna sztuka z domyślnymi komponentami. `not_found`, gdy nic nie pozostaje lub pozostały przedmiot jest niedostępny. `bad_handle`, gdy wpis jest nieprawidłowy, przedmiot został wycofany lub wpis pochodzi z innego rejestru. `wrong_phase` podczas ładowania lub zanim rejestry przedmiotów będą gotowe.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 480 | 1.90 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_crafting_remainder(uint64_t ctx, uint64_t item, uint64_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Wpis składnika w rejestrze przedmiotów. |
+
+Wynik: [`handle:registry_entry`](README.md#handles). Wpis pozostałego przedmiotu w rejestrze.
+
+## item_potion
+
+Odczytuje zawartość mikstury w stosie, efekty bazowe przed użyciem i wyświetlany kolor. Nie nakłada efektów.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 489 | 1.104 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_potion(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Stos w formacie NBT. |
+
+Wynik: `bytes`. Złożony znacznik NBT z zapisaną wartością `contents`, listą `base_effects` i 32-bitową liczbą całkowitą `color`. Każdy efekt ma `id`. Brak `duration`, podanego w tickach, gdzie -1 oznacza brak końca, lub `amplifier` oznacza 0. Brak `ambient` oznacza false, brak `show_particles` true, a brak `show_icon` tę samą wartość co `show_particles`. `amplifier` to bajt odczytywany bez znaku, od 0 do 255. Brak bajtów, gdy brakuje komponentu lub stos jest pusty.
+
+## trade_price
+
+Oblicza pierwszy koszt według tych samych zasad co menu handlu. Nie zmienia oferty, zapasów ani gracza. Zwraca `wrong_phase` w czasie ładowania i zanim rejestry przedmiotów będą gotowe, a `bad_argument` dla nieprawidłowej oferty lub klienta.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 515 | 1.140 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_trade_price(uint64_t ctx, const uint8_t* offer_ptr, size_t offer_len, uint32_t villager, int32_t reputation, int32_t hero, int32_t* out);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `offer` | `bytes` | Nienazwana lista NBT dostawcy wymian z dokładnie jedną ofertą, do 1 MiB. |
+| `villager` | `bool` | Oblicza cenę specjalną dla klienta osadnika. Przy false używa zapisanej wartości. |
+| `reputation` | `i32` | Reputacja u tego osadnika. Dla zapisanej ceny podaj 0. |
+| `hero` | `i32` | Wzmacniacz efektu Bohater wioski od 0 do 255 albo -1 bez efektu. Dla zapisanej ceny podaj -1. |
+
+Wynik: `i32`. Liczba przedmiotów pierwszego kosztu od 1 do limitu stosu.
+
+## enchantment_conflicts
+
+Sprawdza, czy zaklęcia są identyczne lub jedno wyklucza drugie. Podczas wczytywania zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 517 | 1.142 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_enchantment_conflicts(uint64_t ctx, uint64_t first, uint64_t second);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `first` | [`handle:registry_entry`](README.md#handles) | Pierwsze zaklęcie. |
+| `second` | [`handle:registry_entry`](README.md#handles) | Drugie zaklęcie. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## enchantment_supports
+
+Sprawdza, czy bieżące reguły pozwalają nałożyć zaklęcie na ten typ przedmiotu. Podczas wczytywania zwraca `wrong_phase`.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 518 | 1.142 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_enchantment_supports(uint64_t ctx, uint64_t enchantment, uint64_t item, uint32_t primary);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `enchantment` | [`handle:registry_entry`](README.md#handles) | Zaklęcie. |
+| `item` | [`handle:registry_entry`](README.md#handles) | Typ przedmiotu. |
+| `primary` | `bool` | Wymaga też, by przedmiot należał do podstawowych przy wyborze według poziomów. |
+
+Zwraca 1 dla odpowiedzi twierdzącej i 0 dla przeczącej.
+
+## item_enchantment_preview
+
+Losuje zaklęcia bez nakładania ich na przedmiot i bez użycia ziarna gracza. Pomija istniejące poziomy. Zwraca `wrong_phase` podczas wczytywania i `not_found`, jeśli brakuje tagu.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 519 | 1.142 | region, global, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_enchantment_preview(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `stack` | `bytes` | Niepusty stos przedmiotów w formacie NBT z ewentualnymi zmianami `enchantable`. |
+| `cost` | `i32` | Koszt w poziomach przed losową korektą, od 1 do 238609311. |
+| `seed` | `i64` | Ziarno dla nowego generatora liczb losowych starszego typu. |
+| `tag` | `str` | Tag zaklęć bez `#` lub pusty ciąg znaków dla wszystkich zaklęć. |
+
+Wynik: `bytes`. Lista NBT w kolejności wyboru. Każdy tag złożony zawiera ciąg znaków `id` i pole `level` typu Int. Lista jest pusta, jeśli żadne zaklęcie nie spełnia warunków.
+
+## item_defaults
+
+Domyślne wartości zarejestrowane dla typu przedmiotu przed zastosowaniem nadpisań lub usunięć ze stosu. Zwraca `wrong_phase` w `on_load`, także przy ponownym wczytaniu wtyczki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 520 | 1.142 | region, global, worldgen, net, storage, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_item_defaults(uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `item` | [`handle:registry_entry`](README.md#handles) | Typ przedmiotu. |
+
+Wynik: `bytes`. Binarny znacznik NBT typu compound z pełnymi identyfikatorami komponentów jako kluczami.

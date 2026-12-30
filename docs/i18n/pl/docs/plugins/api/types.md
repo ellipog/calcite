@@ -380,7 +380,7 @@ Powody, dla których serwer wywołuje instancję live poza wywołaniami wspólny
 | `map_mark_check` | 46 | Na mapie trzymanej w ręce ponownie narysowano obszar, w którym znajduje się jeden ze znaczników wtyczki (`checkBanners`). Wtyczka może zmienić znacznik za pomocą `live_map_mark` lub usunąć go za pomocą `live_map_unmark`, jeśli oznaczonego obiektu już nie ma. Wywołanie następuje krótko po narysowaniu kolumny bloków, w której umieszczono znacznik. Dotyczy tylko niezablokowanych map w wymiarach bez stropu. Na wejściu wtyczka otrzymuje kolejno uchwyt świata jako `u64`, ID mapy jako `i32`, klucz znacznika poprzedzony jego długością jako `u32`, a następnie dane znacznika. Wszystkie liczby są zapisane w porządku little-endian. Bez odpowiedzi. |
 | `container_fits` | 60 | Odpowiednik `container_may` przy wkładaniu stosu, z jednym zapytaniem obejmującym wszystkie sloty. Wskaż, do których slotów zwróconych przez `container_read` można włożyć stos zgodnie z `canPlaceItem` i `canPlaceItemThroughFace`. Na wejściu wtyczka otrzymuje dane jak dla `container_read`, a następnie stos. Zwróć bajt o wartości 1, a po nim numery odpowiednich slotów jako `u32` w porządku little-endian, w dowolnej kolejności. Jeśli żaden slot nie pasuje, nie podawaj numerów. Pomiń sloty, w których obecnie nie ma miejsca na ten stos, bo i tak nic do nich nie trafi. Lej najpierw wysyła to zapytanie i odczytuje kontener tylko wtedy, gdy znajdzie się odpowiedni slot. Jeśli z danej strony blok nie udostępnia kontenera, zwróć sam bajt o wartości 1. Jeśli wtyczka nie zwróci nic lub zwróci 0, serwer będzie odtąd pytać o każdy slot osobno przez `container_may` aż do ponownego uruchomienia instancji. Dlatego obsługuj to zapytanie dla wszystkich kontenerów wtyczki albo dla żadnego. |
 | `storage_read` | 61 | Instancja innej wtyczki odczytuje za pomocą `live_storage_read` magazyn zasobów bloku tej wtyczki, którego definicja ma `storage`. Dane wejściowe: uchwyt świata jako `u64`, X, Y i Z jako `i32`, stan bloku jako `u32`, strona jako `u32` (6, gdy jej nie podano) i rodzaj zasobu jako `u32` (`StorageKind`), wszystkie w formacie little-endian. Nie zwracaj niczego, jeśli blok nie ma po tej stronie magazynu tego rodzaju. W przeciwnym razie zwróć bajt 1, a potem każdy widok poprzedzony jego długością jako `u32`: długość wariantu jako `u32`, wariant oraz ilość i pojemność jako `i64`. Wariant jest pusty, gdy nie ma zasobu, a dla energii zawsze. W pozostałych przypadkach jest to identyfikator zasobu z czasu działania jako `u32`, a po nim, jeśli zasób ma komponenty, nienazwany binarny znacznik złożony NBT. |
-| `storage_move` | 62 | Instancja innej wtyczki za pomocą `live_storage_move` wkłada zasób do bloku tej wtyczki, którego definicja ma `storage`, lub go z niego wyjmuje. Dane wejściowe jak w `storage_read`, a dalej największa ilość do przeniesienia jako `i64`, 1, aby wyjąć, lub 0, aby włożyć, jako `u32`, 1, aby tylko zasymulować, lub 0, aby przenieść, jako `u32`, oraz wariant. Wszystkie liczby są w formacie little-endian. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Zwróć ilość, która została przeniesiona lub zostałaby przeniesiona, jako `i64`. Podczas symulacji niczego nie zmieniaj. Najpierw sprawdzaj, a zapisuj na końcu: gdy to wywołanie się nie powiedzie, wywołujący otrzyma `not_found`, nawet jeśli zasób został już przeniesiony. Porównuj komponenty jako NBT, a nie bajt po bajcie, bo ich klucze mogą mieć dowolną kolejność. Bez komponentów nie ma znacznika złożonego, a pusty jest nieprawidłowy. |
+| `storage_move` | 62 | Instancja innej wtyczki za pomocą `live_storage_move` wkłada zasób do bloku tej wtyczki, którego definicja ma `storage`, lub go z niego wyjmuje. Dane wejściowe jak w `storage_read`, a dalej największa ilość do przeniesienia jako `i64`, 1, aby wyjąć, lub 0, aby włożyć, jako `u32`, 1, aby tylko zasymulować, lub 0, aby przenieść, jako `u32`, oraz wariant. Wszystkie liczby są w formacie little-endian. Przenoszony jest tylko ten sam zasób z tymi samymi komponentami. Zwróć ilość, która została przeniesiona lub zostałaby przeniesiona, jako `i64`. Podczas symulacji niczego nie zmieniaj. Najpierw sprawdzaj, a zapisuj na końcu: gdy to wywołanie się nie powiedzie, wywołujący otrzyma `service_failed`, nawet jeśli zasób został już przeniesiony. Porównuj komponenty jako NBT, a nie bajt po bajcie, bo ich klucze mogą mieć dowolną kolejność. Bez komponentów nie ma znacznika złożonego, a pusty jest nieprawidłowy. Odpowiedz 0, gdy nic nie zostaje przeniesione: brak odpowiedzi na rzeczywiste przeniesienie jest uznawany za niepowodzenie. |
 
 ### LiveWatch
 
@@ -541,6 +541,22 @@ Przyczyna ruchu gracza. Obecnie `player_move_block` zgłasza tylko `walk`.
 | `vehicle` | 2 | Ruch pojazdu, którym podróżuje gracz. |
 | `pushed` | 3 | Popchnięcie przez byt, tłok lub wodę. |
 
+### TeleportRelative
+
+Które składowe teleportacji są względne na początku zdarzenia. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `x` | 1 | Przesuń względem bieżącej współrzędnej X gracza. |
+| `y` | 2 | Przesuń względem bieżącej współrzędnej Y gracza. |
+| `z` | 4 | Przesuń względem bieżącej współrzędnej Z gracza. |
+| `yaw` | 8 | Obróć względem bieżącego kierunku patrzenia gracza w poziomie. |
+| `pitch` | 16 | Obróć względem bieżącego kąta patrzenia gracza w pionie. |
+| `velocity_x` | 32 | Zachowaj prędkość wzdłuż osi X. |
+| `velocity_y` | 64 | Zachowaj prędkość wzdłuż osi Y. |
+| `velocity_z` | 128 | Zachowaj prędkość wzdłuż osi Z. |
+| `rotate_velocity` | 256 | Przed zachowaniem składowych prędkości obróć jej wektor zgodnie ze zmianą kierunku patrzenia w poziomie i w pionie. |
+
 ### TeleportCause
 
 Przyczyna teleportacji gracza poza odrodzeniem.
@@ -650,6 +666,17 @@ Przyczyna pojawienia się bytu.
 | `conversion` | 8 | Przemiana innego bytu, np. wyleczenie osadnika zombie. |
 | `other` | 9 | Wszystko inne, np. upuszczony przedmiot, pocisk, spadający blok, zbudowany golem lub najazd. |
 
+### OrbSource
+
+Nagroda, która utworzyła kulę doświadczenia. W kolejnych wersjach mogą pojawić się inne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `bottle` | 0 | Rozbiła się butelka z doświadczeniem. |
+| `trade` | 1 | Kupiec przyznał nagrodę za wymianę. |
+| `breeding` | 2 | Zwierzęta się rozmnożyły. |
+| `fishing` | 3 | Gracz wyciągnął zdobycz na wędce. |
+
 ### WorldgenStage
 
 Etapy generowania chunka, które dostawca generatora świata może zastąpić lub otoczyć własną logiką.
@@ -662,6 +689,7 @@ Etapy generowania chunka, które dostawca generatora świata może zastąpić lu
 | `surface_and_carvers` | 3 | Stosuje połączone reguły kształtowania powierzchni i drąży jaskinie oraz wąwozy. Wartość 4 nie oznacza osobnego etapu. |
 | `features` | 5 | Rozmieszcza elementy terenu i części struktur. |
 | `initial_mobs` | 6 | Tworzy pierwsze moby w chunku. Funkcja opakowująca może zachować lub wyłączyć domyślne tworzenie mobów i dodać własne byty. Nie może sprawdzać ani modyfikować mobów tworzonych przez podstawową wersję gry. |
+| `complete` | 9 | Tworzy niezależny chunk z powietrza, wraz z biomami i elementami terenu. Calcite oblicza mapy wysokości. Narzędzia pomijają początkowe pojawianie się mobów z gry podstawowej i porównują byty przekazane przez generator. Tylko w narzędziach generatora. |
 
 ### PathType
 
@@ -939,7 +967,7 @@ Sposób przemieszczania bytu przez `live_entity_place`.
 
 ### LiveField
 
-Pole liczbowe bytu ustawiane przez `live_entity_set`. Pola logiczne przyjmują wartość 0 lub 1. Odległości podaje się w blokach.
+Pole liczbowe bytu. Flagi mają wartość 0 lub 1. Odległości podaje się w blokach.
 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
@@ -981,6 +1009,9 @@ Pole liczbowe bytu ustawiane przez `live_entity_set`. Pola logiczne przyjmują w
 | `damage_cooldown` | 80 | Liczba ticków pozostałych w liczniku, który ogranicza obrażenia żywego bytu do nadwyżki ponad ostatnio otrzymane obrażenia (`damageCooldownTime`). Ograniczenie obowiązuje, dopóki wartość licznika przekracza 10. |
 | `needs_sync` | 81 | Czy przy najbliższej aktualizacji bytu wysłać jego pozycję i ruch (`needsSync`), nawet jeśli zgodnie z harmonogramem nie trzeba jeszcze ich wysyłać. |
 | `fishing_max_distance` | 82 | Jak daleko od wędkarza może być ten haczyk, w blokach, powyżej 0 i do 512. Początkowo 32. Nowy limit jest sprawdzany w następnym ticku lub przy zwijaniu żyłki. |
+| `air_drag` | 83 | Tylko do odczytu. Część prędkości pionowej zachowywana w powietrzu, z uwzględnieniem bieżącego modyfikatora oporu u żywych bytów. |
+| `default_gravity` | 84 | Tylko do odczytu. Przyspieszenie grawitacyjne w blokach na tick do kwadratu, także gdy grawitacja jest wyłączona. Obejmuje bieżące modyfikatory atrybutów i mniejszą wartość dla wagonika w wodzie. |
+| `gravity` | 85 | Tylko do odczytu. Ta sama liczba albo 0, gdy grawitacja jest wyłączona. Nie obejmuje efektów takich jak powolne opadanie. |
 
 ### LiveSlot
 
@@ -996,7 +1027,7 @@ Miejsce, w którym byt przechowuje stos.
 | `head` | 5 | Głowa. |
 | `body` | 6 | Ciało, np. miejsce na zbroję konia. |
 | `saddle` | 7 | Siodło. |
-| `item` | 8 | Stos reprezentowany przez byt przedmiotu lub pierwsze pole `item` w sekcji `data` jednego z typów wtyczki. |
+| `item` | 8 | Upuszczony przedmiot, przedmiot na wyświetlaczu lub w ramce, stos podnoszony ze strzały lub trójzębu, stos małej lub dużej kuli ognia albo pierwsze pole `item` typu wtyczki. Przed 1.93 tylko upuszczony przedmiot i typ wtyczki: pozostałe dawały `bad_argument`. |
 
 ### LiveActKind
 
@@ -1064,6 +1095,16 @@ Co gracz zamierza zrobić z przedmiotem.
 | `load` | 0 | Załadować kuszę. |
 | `launch` | 1 | Oddać salwę lub wystrzelić pojedynczy pocisk. |
 
+### FishingHookState
+
+Stan haczyka wędki.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `flying` | 0 | Haczyk jest w locie. |
+| `hooked` | 1 | Haczyk zaczepił się o byt. |
+| `bobbing` | 2 | Haczyk unosi się na wodzie. |
+
 ### LiveRaidStatus
 
 Stan najazdu, w którym bierze udział najeźdźca.
@@ -1075,6 +1116,63 @@ Stan najazdu, w którym bierze udział najeźdźca.
 | `victory` | 2 | Wygrali gracze. |
 | `loss` | 3 | Wygrali najeźdźcy. |
 | `stopped` | 4 | Przerwany. |
+
+### QuitCause
+
+Dlaczego gracz opuścił serwer.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `disconnected` | 0 | Druga strona zamknęła połączenie lub dokładna przyczyna jest nieznana. |
+| `kicked` | 1 | Sesję zakończyło wyrzucenie gracza, blokada lub usunięcie z listy dozwolonych graczy. |
+| `timed_out` | 2 | Upłynął czas oczekiwania na odczyt lub odpowiedź na pakiet podtrzymujący połączenie. |
+| `fault` | 3 | Nie udało się odczytać, przetworzyć lub zakodować pakietu. |
+| `server` | 4 | Serwer zakończył sesję z innego powodu, na przykład zbyt wielu wiadomości. |
+| `transferred` | 5 | Brama zwolniła gracza, by mógł przejść na inny serwer. |
+| `replaced` | 6 | To samo konto zalogowało się ponownie, tutaj lub na innym serwerze sieci. |
+| `idle` | 7 | Gracz był nieaktywny dłużej, niż pozwala serwer. |
+
+### FishingHookProgress
+
+Zmiana podczas unoszenia się haczyka na wodzie. W kolejnych wersjach mogą pojawić się inne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `lured` | 0 | Ryba zaczyna się zbliżać do haczyka. |
+| `bite` | 1 | Ryba bierze. Gracz może ją wyciągnąć. |
+| `missed` | 2 | Ryba uciekła, zanim gracz zwinął żyłkę. |
+
+### HealSource
+
+Co przywraca zdrowie w zdarzeniu `entity_heal`. W kolejnych wersjach mogą pojawić się inne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `regeneration` | 0 | Efekt regeneracji przywraca zdrowie bytowi. |
+| `passive` | 1 | Mob sam odzyskuje zdrowie. |
+| `wither_spawn` | 2 | Wither odzyskuje zdrowie podczas pojawiania się. |
+| `instant_effect` | 3 | Natychmiastowy efekt przywraca zdrowie. |
+| `peaceful` | 4 | Gracz odzyskuje zdrowie dzięki pokojowemu poziomowi trudności. |
+| `food` | 5 | Gracz odzyskuje zdrowie dzięki jedzeniu lub nasyceniu. |
+| `interaction` | 6 | Gracz karmi lub naprawia moba. |
+| `wither_skull` | 7 | Czaszka withera zabija byt i leczy tego, kto ją wystrzelił. |
+
+### LiveExplodeFlag
+
+Z czego składa się `flags` w `live_explode_with_source`. Późniejsze wersje mogą dodać kolejne.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `include_source` | 1 | Eksplozja może zranić i odrzucić również swoje źródło. Obowiązują zwykłe zasady ochrony. |
+
+### PauseHold
+
+Dwie specjalne wartości `ticks` w `server_pause_hold`.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `release` | 0 | Wycofuje żądanie tej wtyczki. |
+| `until_released` | 4294967295 | Działa, dopóki wtyczka go nie wycofa. |
 
 ## Układy rekordów {#layouts}
 
@@ -1876,7 +1974,7 @@ Informacje uzyskane przez `data_folder_stat`. Rozmiar 24 B, wyrównanie do 8.
 
 ### GameEventInfo
 
-Sposób, w jaki serwer powiadamia odbiorców o wbudowanym zdarzeniu gry. Rozmiar 8 B, wyrównanie do 4.
+Jak serwer powiadamia odbiorców o zdarzeniu w grze. Rozmiar 8 B, wyrównanie do 4.
 
 | Pole | Typ | Przesunięcie | Znaczenie |
 | --- | --- | --- | --- |

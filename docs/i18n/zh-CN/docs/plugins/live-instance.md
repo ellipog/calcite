@@ -296,6 +296,7 @@ fn set_block(c: LiveCtx, world: World, x: i32, y: i32, z: i32, state: u32) ! Abi
 | `live_signal`、`live_signal_set` | 读取红石信号，以及设置插件的方块发出的信号。 |
 | `live_tick_schedule`、`live_fluid_tick` | 为某处的方块或流体安排一个刻，方块最多提前 72,000 刻。 |
 | `live_block_entity_read`、`live_block_entity_write`、`live_block_entity_client` | 方块实体的保存数据，以及客户端收到的内容。 |
+| `live_sign_editor`、`live_sign_editor_set` | 查询、设置或解除已加载告示牌的编辑预留。预留不会打开界面，只保存在内存中。服务器仍会检查提交的文本。玩家点击告示牌，或插件用 `raw_packets` 发送数据包时，会打开编辑界面。 |
 | `live_chunk_state`、`live_chunk_watchers` | 区块加载到什么程度，以及谁能看到它。 |
 | `live_chunk_pause` | 让一个区块停住，或继续运行。 |
 | `live_drops`、`live_tree` | 方块会掉落什么，以及树苗会长成什么。 |
@@ -329,22 +330,33 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | --- | --- |
 | `live_entities`、`live_entity` | 以 `LiveEntity` 给出盒子中的实体（按 `LIVE_ENTITIES_*` 种类）或单个实体。 |
 | `live_entity_by_uuid`、`live_entity_numbered` | 用 UUID 或客户端数据包中的网络 ID 查找实体。 |
+| `live_player_hook`, `live_hook_pull` | 查找玩家的浮漂并拉动钓线，但不收竿。未钩住实体时返回 false。 |
+| `live_hook_retrieve` | 用手 0 或 1 中的钓鱼竿收回本次抛出的浮漂。调用会处理渔获并返回耐久度消耗值。如需磨损，请自行扣除耐久度。此调用不会再次抛竿。此调用不会播放声音。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
 | `live_entity_set` | 按 `LIVE_FIELD_*` 设置它的一个数值：以半颗心计的生命值、以刻计的着火时间、以方块计的下落距离等。 |
-| `live_entity_get` | 按 `LIVE_FIELD_*` 读取它的一个数值。目前只有 `LIVE_FIELD_FISHING_MAX_DISTANCE`，即鱼钩最远可以离持有者多远。其余大多可由 `live_entity` 和 `live_entity_read` 得到。 |
+| `live_entity_get` | 读取鱼钩的 `LIVE_FIELD_FISHING_MAX_DISTANCE` 或下列运动字段之一。其他数值见 `live_entity` 和 `live_entity_read`。 |
 | `live_entity_read`、`live_entity_write` | 它的保存数据，像 `/data` 那样读取和合并。比其他函数慢。 |
 | `live_entity_kept`、`live_entity_keep` | 插件保存在任意实体上的自己的数据，随实体一起保存。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | 伤害它、执行攻击之后的动作、给予或移除效果、向客户端发送它的事件、挥动它的手臂。 |
+| `live_entity_sounds` | `calcite.sounds` 中的 `EntitySounds.read(ctx, who)` 也能读取静音实体的音效配置。最后一个参数可指定伤害类型以查询受伤音效。`fall(5)` 选择较重的摔落音效。 |
 | `live_entity_hurt_animation` | 立即显示受击动画，不造成伤害。参数与 `entity_hurt_animation` 相同。 |
 | `live_entity_ride`、`live_entity_riders`、`live_entity_seat`、`live_entity_held` | 骑乘、谁在骑乘、骑乘者坐在哪里。 |
 | `live_raider`、`live_raider_join`、`live_raider_leave` | 使用袭击 ID 前先检查 `raid_status`。加入另一场袭击前需先退出当前袭击。向 `live_raider_leave` 传入 false 可防止附近的袭击重新招募该袭击者。袭击者所在位置或袭击中心的保护规则可拒绝更改。 |
-| `live_entity_stack`、`live_entity_stack_set` | 按 `LIVE_SLOT_*` 给出它手持、穿戴或本身所是的物品堆。 |
+| `live_entity_stack`、`live_entity_stack_set` | 按 `LIVE_SLOT_*` 给出它手持、穿戴或本身所是的物品堆。 `LIVE_SLOT_ITEM` 读取或替换整个物品堆，包括其组件。物品展示框和大小火球只取一个物品。清空后，火球恢复为火焰弹，箭和三叉戟恢复默认的拾取物品。物品展示实体保留其他设置。这个槽位不会打开载具的物品栏。1.93 之前只支持掉落物和插件类型。其他实体返回 `bad_argument`，其他投掷物也是如此。飞行中的三叉戟保留投出时的忠诚和光效。 |
 | `live_entity_slot`、`live_entity_client`、`live_entity_spawn_data`、`live_entity_extra` | 告知客户端的内容：同步值、开始看到它时的数据、模组自己的生成数据包、不属于插件的实体上的同步值。 |
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 它的碰撞箱、它穿过的方块，以及它所在的方块对它的影响。 |
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
 | `live_watchers` | 能看到它的玩家。 |
 | `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
+
+`source` 指明使用 `SoundSource` 中的哪个音量控制项。僵尸在 `step` 中有自己的脚步声。若没有 `step`，请检查 `step_from_block`。玩家的值为 `true`，脚步声由脚下的方块决定。蜜蜂的值为 `false`，没有常规脚步声。仅生物有 `volume` 和 `ambient_interval`，间隔以游戏刻为单位。假人没有这两个字段。
+
+`ambient` 反映实体的当前状态。水中的溺尸返回 `minecraft:entity.drowned.ambient_water`。如果播放时需要随机选择，查询会返回通常使用的音效。查询不会改变状态或消耗随机数。骷髅马的 `swim` 为 `minecraft:entity.skeleton_horse.swim`。有效的末影龙部位只有基本的游泳声和溅水声，不含末影龙本身的叫声。
+
+从 API 1.130 起，`ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` 返回在空气中保留的竖直速度比例。`LIVE_FIELD_DEFAULT_GRAVITY` 的单位为方块每刻平方，包含当前的属性修饰符。矿车为 0.04，在水中为 0.005，鱿鱼始终为 0.08。`LIVE_FIELD_GRAVITY` 是同一个数，重力关闭时为 0。这些只读值均在缓降等效果生效前取得，仅凭这些值无法预测下一刻的速度。
+
+这三个字段适用于生物、盔甲架、掉落物、经验球、点燃的 TNT、下落的方块、船、矿车、箭、三叉戟和普通投掷物，包括羊驼的唾沫。其他实体（包括玩家、火球、烟花火箭、鱼钩和自定义类型）返回 `unsupported`。移除实体后请检查是否返回 `stale_handle`。
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` 接受与 `entity_swing` 相同的参数并立即生效。一次挥臂的前半段不能开始下一次挥臂。玩家手中的物品也可能禁止挥臂。`live_entity_swing` 仍使用持续 6 游戏刻的挥击。
 
@@ -359,7 +371,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-实体在其世界中时，句柄一直有效。前往另一个世界的实体在那里是另一个实体，有另一个句柄，由 `live_entity_level` 给出。玩家的句柄不变。实体离开后，这些函数对它返回 `not_found`。这不是错误，只是每次都要检查的情况。
+实体在其世界中时，句柄一直有效。前往另一个世界的实体在那里是另一个实体，有另一个句柄，由 `live_entity_level` 给出。玩家的句柄不变。实体移除后，`live_entity` 返回 `not_found`，`live_entity_get` 返回 `stale_handle`。这不是错误，只是每次都要检查的情况。
 
 `entity_dismount` 让插件决定把骑乘者放在哪里：用 `Vec3` 应答，或不应答而使用服务器的位置。`entity_seen` 只对其 `live_entity_spawn_data` 用 `when_seen` 请求过的实体到来，用发给该玩家的负载应答。插件类型的实体只在其 `entity_load` 之后才发送给客户端，因此在那里设置的内容能及时到达客户端，用 `/summon` 添加的实体也是如此。
 
@@ -370,6 +382,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_player` | 以 `LivePlayer` 给出位置、触及距离、游戏模式、选中的槽位、饱食度、等级和标志。 |
 | `live_player_stack`、`live_player_stacks`、`live_player_stack_set`、`live_player_give` | 其物品栏，槽位 0 到 40。 |
 | `live_player_cooldown`、`live_player_using` | 物品的冷却，以及按住使用。 |
+| `live_player_stack_cooldown` | 使用物品堆的 `use_cooldown` 组。没有组时使用物品 ID。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 授予进度的一个条件、增加统计数据、读取统计数据。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | 出生点保护、世界边界和其他插件的防护是否允许该玩家（或不在线的某人）更改方块，以及其游戏模式是否允许。 |
 | `live_guarded` | 其他插件的防护是否允许插件自己更改某位置的内容。 |
@@ -378,9 +391,28 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 移动东西的插件在一次调用中取走，在另一次调用中给出，而被拒绝的可能只有前一次：位于受保护区域边缘的机器会把那里的箱子连同其中的全部物品复制一份，或每个 tick 都复制一次掉落在那里的物品。因此，在取走或给出任何东西之前，请先用 `live_guarded` 询问每个位置，并把受保护的内容当作不存在。插件无法更改任何内容的位置返回 2，只有其他位置受保护时返回 1，世界中没有任何内容受保护时返回 0，此时询问一次就够了。
 
-在 live 调用期间，其他插件的事件中只有 `"entity_damage"` 和 `"entity_heal"` 会触发，其处理函数可以更改或取消这次调用对玩家或生物造成的伤害或治疗。攻击被取消时，`live_entity_hurt` 返回 false，也不会有推开、`entity_hit` 和掉落物。保护先于事件：被保护拒绝的攻击不会询问任何处理函数。插件自己的这两种处理函数不会在自己的 live 调用期间运行；这次调用正在使用其服务的插件，或正在处理这次调用所触发事件的插件，其处理函数也不会运行。插件类型的实体从不触发这两个事件，而是照常调用其 `hurt` 回调。处理函数的更改在 live 调用结束后应用，但给予受击玩家的物品除外。此时处理函数无法加载区块，也无法创建世界，其用时计入 live 调用。
+在 live 调用期间，其他插件会收到 `"entity_damage"` 和 `"entity_heal"` 事件，其处理函数可以更改或取消这次调用对玩家或生物造成的伤害或治疗。攻击被取消时，`live_entity_hurt` 返回 false，也不会有推开、`entity_hit` 和掉落物。保护先于事件：被保护拒绝的攻击不会询问任何处理函数。插件自己的这两种处理函数不会在自己的 live 调用期间运行；这次调用正在使用其服务的插件，或正在处理这次调用所触发事件的插件，其处理函数也不会运行。插件类型的实体从不触发这两个事件，而是照常调用其 `hurt` 回调。处理函数的更改在 live 调用结束后应用，但给予受击玩家的物品除外。此时处理函数无法加载区块，也无法创建世界，其用时计入 live 调用。在 live 调用期间，只有 `live_explode_with_source` 会触发 `"explosion"`，其处理函数遵循同样的规则：插件自己的处理函数不会运行，其他处理函数的用时计入 live 调用。
 
 点击调用在服务器处理点击之前到来。应答 1 表示已经处理：不会使用方块，不会放置物品，也不会询问其他插件的 live 实例。只对属于你的点击这样应答。
+
+### 玩家统计 {#player-statistics}
+
+`StatisticKind.Mined` 统计方块。`Crafted`、`Used`、`Broken`、`PickedUp` 和 `Dropped` 统计物品。`Killed` 和 `KilledBy` 统计实体类型。即使方块和物品同名，`from_entry` 也会检查注册表。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player, RegistryEntry}
+import calcite.statistics.{StatisticKind}
+
+pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! AbiError {
+    let uses = try StatisticKind.Used.from_entry(ctx, item)
+    try uses.award(ctx, player, 2)
+    return try uses.value(ctx, player)
+}
+```
+
+`named` 接受简短 ID 或带命名空间的 ID。内置计数器只能按名称选择，例如 `StatisticKind.Custom.named("jump")`。每次读取或增加数值时，服务器都会检查名称。未知名称会返回 `not_found`。已知统计项的初始值为零。
+
+`award` 默认加一。如果增量为零或负数，则返回 `bad_argument`。服务器将统计值限制在 `2147483647` 以内，并照常更新对应的记分板目标。
 
 ## 容器和物品堆 {#containers-and-stacks}
 
@@ -392,34 +424,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_container_side`、`live_container_may` | 某个侧面能访问的槽位，以及物品堆能否放入或取出。 |
 | `live_storage_read`、`live_storage_move` | 从某个面访问其他插件的资源存储，读取方式与 Fabric 的 Transfer API 的 `Storage<T>` 相同：物品、流体或能量的视图，放入或取出不超过指定数量的资源，或只查明会移动多少。 |
 | `live_stack_encode`、`live_stack_decode`、`live_stack_json` | 按数据包的写法写出物品堆，从数据包读取，或从配方的 JSON 读取。 |
-| `live_item`、`live_burn_time` | 物品的默认组件，以及它能燃烧多久。 |
+| `live_item`、`live_item_info`、`live_burn_time` | 物品的默认组件，它放置的方块和能否放入容器物品，以及它能燃烧多久。 |
+| `live_fluid_info` | 流体在某个世界中的特性，类型为 `calcite.fluids.FluidInfo`：翻译键、方块、桶、流动方式和物理行为。 |
 | `live_craft` | 合成格会产出什么。 |
+| `live_craft_preview` | 向 `calcite.crafting.preview(ctx, world, width, height, grid)` 传入按行排列的 live 物品堆，可获取 `recipe`、`result`、合成一次后的 `matrix` 和放不回原格的 `overflow`（每项带有其 `slot`）。不会移动物品或触发玩家事件。它模拟的是在玩家合成栏或工作台中的合成：合成器会弹出配方返还的所有物品，也从不制作标记为 `player_only` 的配方。 |
 | `live_act`、`live_dispense` | 在没有玩家的情况下像玩家一样使用物品堆，或像发射器一样使用。 |
 
 要让漏斗、投掷器和合成器访问插件自己的方块，其定义要有 `container: 1b`，并且实例要应答三个调用：`container_read` 用字节 1 和该侧面能访问的槽位应答，`container_may` 说明物品堆能否放入或取出，`container_set` 接收该槽位的新物品堆。也请应答 `container_fits`，用字节 1 和所有能放入该物品堆且有空间的槽位：这样所有槽位只需一次调用，而不是每个槽位一次 `container_may`，满容器上方的漏斗也只会发出这一次调用。另一个插件的 live 实例要访问它，定义还必须有 `container_shared: 1b`；没有这个键时，它的调用得到 `not_found` 且不会询问该实例，漏斗则照常工作。
 
-其他插件的实例也能通过 `live_container` 系列函数访问该方块，它们的调用与漏斗的调用相同，不经过任何侧面时侧面为 6。应答这些调用时不能再查看第三个插件的容器：那样会得到 `not_found`，查看插件自己的容器也一样。所有者应先检查、最后写入：调用方不能把 `live_container_set` 返回的 `not_found` 当作物品堆没有存入的证明，因为所有者可能先写入再失败。访问其他插件的容器从插件 API 1.64 开始提供；较旧的服务器在这里会返回 `not_found`，因此需要兼容旧服务器的调用方应先检查 `ctx.abi_version()` 至少为 `0x10040`（即 1.64）。`not_found` 也可能表示本刻中用于其他插件容器的时间已用完，请在之后的刻重试。
+其他插件的实例也能通过 `live_container` 系列函数访问该方块，它们的调用与漏斗的调用相同，不经过任何侧面时侧面为 6。应答这些调用时不能再查看第三个插件的容器：那样会得到 `not_found`，查看插件自己的容器也一样。`budget_exceeded` 表示本刻中用于其他插件的时间已用完，没有询问所有者，请在之后的刻重试。`service_failed` 表示询问了所有者但它失败了。`api_version` 低于 1.138 的插件在这两种情况下都得到 `not_found`。所有者应先检查、最后写入：`live_container_set` 返回 `service_failed` 时，物品堆仍可能已经存入。本刻时间用完后仍可放入的规则只适用于存储，不适用于容器。访问其他插件的容器从插件 API 1.64 开始提供；较旧的服务器在这里会返回 `not_found`，因此需要兼容旧服务器的调用方应先检查 `ctx.abi_version()` 至少为 `0x10040`（即 1.64）。
 
 要让其他插件的实例访问本插件的资源存储，方块的定义需要带有 `storage: 1b`，并由实例应答 `storage_read` 和 `storage_move` 两个调用，与 Fabric 的 Transfer API 读取 `Storage<T>` 以及放入、取出的方式相同。类型为 `StorageKind`：物品、流体或能量。没有资源时变体为空，能量的变体始终为空；否则为资源的运行时 ID（小端序 `u32`），有组件时后接无名的二进制 NBT 复合标签。视图由变体的长度（小端序 `u32`）、变体、数量和容量（小端序 `i64`）组成。数量为物品个数、流体 droplet 数（一桶为 81000）或能量单位。该面没有这种存储时，`storage_read` 不返回内容，否则返回字节 1，然后给出该面可访问的各个视图，每个视图前为其长度（小端序 `u32`）。`storage_move` 接收类型、最多移动的数量、`take`、`simulate` 和变体，返回已移动或将会移动的数量（小端序 `i64`）；带有 `simulate` 时不改变任何内容。没有 `storage` 的方块返回 `not_found`，并且不会被询问。请按 NBT 比较组件，不要按字节比较，因为键的顺序不固定。没有组件时后面不带复合标签，空的复合标签无效。
 
-其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问该存储，不指定面时面为 6，并给出 `StorageKind`。对受保护的方块进行实际移动（`simulate` 为假）时，会在询问所有者之前返回 `conflict`；读取和模拟则不会。应答时不能再查看第三个插件的存储：那样会得到 `not_found`，查看插件自己的存储也一样。`not_found` 也可能表示本刻中用于其他插件存储的时间已用完，请在之后的刻重试。所有者应先检查、最后写入：调用方不能把 `live_storage_move` 返回的 `not_found` 当作没有移动任何内容的证明，因为所有者可能先移动再失败，没有事务可以撤销。访问其他插件的存储从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`（即 1.69）。
+其他插件的实例通过 `live_storage_read` 和 `live_storage_move` 访问该存储，不指定面时面为 6，并给出 `StorageKind`。对受保护的方块进行实际移动（`simulate` 为假）时，会在询问所有者之前返回 `conflict`；读取和模拟则不会。应答时不能再查看第三个插件的存储：那样会得到 `not_found`，查看插件自己的存储也一样。`budget_exceeded` 表示本刻中用于其他插件的时间已用完，没有询问所有者，请在之后的刻重试。`service_failed` 表示询问了所有者但它失败了。所有者应先检查、最后写入：用 `live_storage_move` 实际移动得到 `service_failed` 时，资源仍可能已经移动，没有事务可以撤销。访问其他插件的存储从插件 API 1.69 开始提供；需要兼容旧服务器的调用方应先检查 `abi_version()` 至少为 `0x10045`（即 1.69）。
 
-访问其他插件存储的插件可以用 `calcite.transfer` 代替字节数据。`ItemStorage`、`FluidStorage` 和 `EnergyStorage` 指定方块和面，`views`、`insert` 和 `extract` 使用带类型的值。组件的顺序不固定，因此请用 `same` 比较变体。要把流体从一个储罐移到另一个，请先对两端进行模拟：
+访问其他插件存储的插件可以用 `calcite.transfer` 代替字节数据。`ItemStorage`、`FluidStorage` 和 `EnergyStorage` 指定方块和面，`views`、`insert` 和 `extract` 使用带类型的值。组件的顺序不固定，因此请用 `same` 比较变体。要把内容从一个存储移到另一个存储，`move_to` 会先在两端试算，并把另一端没有接收的部分放回：
 
 ```calx
 import calcite.{AbiError, LiveCtx}
 import calcite.transfer.{FluidStorage, FluidVariant}
 
 fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVariant, most: i64) -> i64 ! AbiError {
-    let ready = try tank.extract(ctx, fluid, most, true)
-    let fits = try into.insert(ctx, fluid, ready, true)
-    if fits == 0 { return 0 }
-    let taken = try tank.extract(ctx, fluid, fits, false)
-    return try into.insert(ctx, fluid, taken, false)
+    let moved = try tank.move_to(ctx, into, fluid, most)
+    return moved.amount
 }
 ```
 
-如果最后一次 `insert` 放入的量少于取出的量，或者失败，剩余部分由插件放回或保留。
+`amount` 是已到达的量。`unconfirmed` 是两端都没有确认的量：目标的插件失败时，它可能已经存入了资源，因此不会放回，否则资源可能翻倍。如果取出资源几乎用完了卡死看门狗留下的时间，资源就会丢失，因为这时两端都无法再被询问。这最可能发生在 `start` 中，或 `crash-hang-seconds` 较低时。任一端受其他插件保护时，会在移动任何内容之前返回 `conflict`。仅模拟不会检查保护，因此自行使用 `extract` 和 `insert` 时请先调用 `guarded`。`calcite.energy` 以 Team Reborn Energy 的形式为能量提供同样的功能。
 
 ## 菜单 {#menus}
 
@@ -458,16 +489,38 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | --- | --- |
 | `live_worlds`、`live_world` | 已打开的世界，以及某个世界的时间、天气、高度、难度和标志。 |
 | `live_light`、`live_biome` | 某位置的光照和生物群系。 |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. 读取维度规则，也可以计入方块所在生物群系的影响。床应取床头位置。睡眠和设置重生点的条件可能不同。读取不会进行随机判定或加载区块。 |
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 发给附近玩家的声音、粒子、世界事件和裂纹。 |
 | `live_game_event`、`live_explode` | 通知幽匿感测体、引发爆炸。 |
 | `live_minecart_explode` | 引爆 TNT 矿车。伤害归于 `igniter`，传入 `none` 则归于点燃矿车者。`speed` 以格每刻为单位，传入 `-1.0` 可使用矿车自身的水平速度。关闭 `tnt_explodes` 时调用返回 false，且只移除已点燃的矿车。伤害处理程序仍可运行，但不会触发嵌套的 `explosion` 事件。 |
+| `live_explode_with_source` | 与 `live_explode` 类似，但必须指定来源实体。在 `flags` 中设置 `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` 后，爆炸也能伤害和击退来源实体。无论该参数取何值，其他插件都可以在 `explosion` 事件中调整威力、保留部分方块或取消爆炸。如果爆炸能击中来源实体，事件的 `entities` 会列出它，但不会列出其他玩家。爆炸没有发生时返回 false，通常是因为被取消。`live_explode` 会排除来源实体，且在调用期间不会触发 `explosion`。 |
 | `live_loot` | 抽取战利品表。 |
 | `live_portal_exit` | 下界传送门通向哪里。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
+| `live_score_triggerable`、`live_score_set_triggerable` | 检查或授予一次使用 `/trigger` 的权限。解锁时，如果分数不存在，就会创建一条值为 0 的记录。已有分数的值、显示名称和数字格式保持不变。命令执行成功后会再次锁定。 |
 | `live_text_resolve` | 填入文本中的分数、选择器和 NBT。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地图的位置和比例，以及插件在上面的标记。 |
 
+从 API 1.97 起，使用 `live_particles` 可以让振动粒子跟随移动的实体。将 `destination` 设为 `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}`，代入实体的 UUID，并将 `arrival_in_ticks` 设为正整数。粒子默认飞向目标的脚底。可在 `destination` 中用 `y_offset` 指定从脚底算起的高度，例如站立玩家的眼睛高度为 1.62。目标必须位于当前世界。即使设置了 `far` 或 `only`，也只有正在跟踪目标的玩家和作为目标的玩家本人能看到粒子。
+
 `live_portal_exit` 可能需要加载区块，而这不能在调用期间进行。第一次会返回 `conflict`，从该刻结束起的 100 刻内，同样的调用会给出答案。因此请记住该请求，在下一刻再次查询。
+
+### 方块效果 {#block-effects}
+
+`BlockCue` 通过 `live_level_event` 显示效果，不会改变世界。指定的 `BlockData` 可以与 `pos` 处的方块状态不同。
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, Player, World}
+import calcite.block_cues.{BlockCue}
+import calcite.block_data.{BlockData}
+
+pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! AbiError {
+    let state = try BlockData.parse(ctx, "minecraft:oak_log[axis=x]")
+    try BlockCue.broken(state, silent: true).send(ctx, world, pos, some(player))
+}
+```
+
+同一世界内距离小于 64 格的玩家都能看到方块破坏粒子，`player` 除外。省略 `silent` 可同时播放声音。省略 `some(player)` 可让附近所有玩家看到效果。`BlockCue.brush_complete(state)` 和 `BlockCue.bone_meal()` 的发送方式相同。两者也会播放声音。骨粉的粒子取决于客户端在 `pos` 处的方块：必须是水或可以使用骨粉的方块。数据包中 `pos.y` 的取值范围是 -2048 到 2047。
 
 ### 地图上的标记 {#marks-on-maps}
 
@@ -540,6 +593,7 @@ pub fn pig_files() -> (Json, Json) ! AbiError {
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
 | `entity_spawn` 以及对区域内实体的其他调用 | `wrong_phase` 或 `unsupported` | `live_entity_spawn` 及其他函数 |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
+| `player_teleport_request` | `wrong_phase` | `live_entity_place` |
 
 `command_run_console` 执行的命令也在调用之后运行，因此不能在同一次调用中读取其效果。
 
@@ -616,7 +670,7 @@ impl Notes {
 - **客户端能让插件记住的内容。** 负载可以提到任何位置、玩家或数字。限制为每个玩家保存的数量，并在 `player_leave` 时丢弃。
 - **旧句柄。** 位于另一个世界的实体有另一个句柄。对需要长久保留的内容保存 UUID，并用 `live_entity_by_uuid` 查找。
 - **`craft` 的应答取决于合成格以外的内容。** 服务器会保留每个应答。
-- **对插件自己代码的配方使用 `live_craft`。** live 调用不能在另一个 live 调用中进行，因此 `live_craft` 不会询问 `craft`，也找不到 `recipe_serializer` 带有 `crafting` 的配方。自己进行合成的插件也要尝试这些配方。出于同样的原因，`entity_save` 和 `block_entity_read` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
+- **使用 `craft` 处理函数的配方。** 两个调用都会使用服务器已保存的答复。`live_craft` 会跳过尚无答复的配方，`live_craft_preview` 遇到第一个这样的配方就会返回 `pending`。正常合成会取得答复，因此在有人尝试该合成格之前，可能一直返回 `pending`。live 调用不能嵌套。出于同样的原因，`entity_save` 和 `block_entity_read` 不会在调用期间到来：`live_entity_read` 给出的是最后保存的内容。
 - **正式使用调试构建。** 见[限制](#limits)。
 
 ## 测试 {#testing}

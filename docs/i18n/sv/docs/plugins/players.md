@@ -100,12 +100,31 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 Varje resultat från `next()` har en värld, X och Z. `key()` lagrar X i de lägsta 32 bitarna och Z i de högsta. Börja om med `rewind()`. Ger `stale_handle` för en spelare som har lämnat eller som dog och inte är i någon värld, `out_of_region` för en i en annan region, `wrong_phase` medan klienten konfigureras om eller spelaren byter värld, `not_found` medan vyn hålls tillbaka vid inspelning eller uppspelning, och `unsupported` i ett anrop som inte når anslutningen.
 
+## Receptbok {#recipe-book}
+
+Använd `RecipeBook.read(ctx, player)` i ett region-, server- eller liveanrop som kan läsa spelarens entitet. Anropet läser hela den sammansatta taggen på en gång. Gränsen på 1 MiB för `entity_nbt_read` gäller. Har du redan taggen kan du använda `RecipeBook.from_nbt(tag)`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+Om `recipeBook` saknas blir resultatet `none`. En tom bok har två tomma mängder. `known` innehåller recepten som spelaren har lärt sig och `highlighted` de som fortfarande är markerade för visning. Båda bevarar den sparade ordningen på ID:n med namnrymd. Efter en omladdning kan båda innehålla ID:n för borttagna recept. Att spelaren kan ett recept innebär inte att spelaren kan tillverka föremålet.
+
+För `crafting`, `furnace`, `blast_furnace` och `smoker` visar `open` och `filtering` om fliken är öppen och om spelaren har valt att bara visa recept som går att använda nu.
+
 ## Ändra en spelare {#changing-a-player}
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `player_send(player, text, overlay)` | Skickar ett systemmeddelande, eller en rad ovanför snabbfältet när `overlay` är true. `text` är en NBT-textkomponent, som `Text.component` skapar. `tell` omsluter det. | `bad_layout` om `text` inte är NBT, `bad_argument` om det inte är en textkomponent eller är över 1 MiB. `stale_handle` för en spelare som håller på att lämna. |
 | `player_teleport(player, to)` | Flyttar spelaren till en `Location`. Inom regionen sker det direkt. Annars lämnas spelaren över till målets region efter att dess chunkar har lästs in. Kräver `world_write`. | `bad_argument` om en koordinat, yaw eller pitch inte är ändlig, om X eller Z inte är från -30 000 000 upp till men inte med 30 000 000, eller om Y inte är från -20 000 000 upp till men inte med 20 000 000. `bad_handle` om `to.world` inte är en värld. `stale_handle` för en värld som inte är inläst, eller för en spelare som är död, håller på att återuppstå eller lämnar. `denied` i en `"player_teleport"`-hanterare, där händelsens eget `to` ändras i stället. |
+| `player_teleport_request(player, to)` | Begär att en spelare teleporteras när målområdets chunkar är klara. Kräver en prenumeration på `player_teleport_result`. Begäran väntar på barriären även inom en region. Ger `wrong_phase` utanför det egna anropet eller utan prenumeration och `budget_exceeded` när 8 resor väntar för den här spelaren eller 256 på servern, alla pluginer inräknade. | Samma kontroll av spelare och mål som i `player_teleport`. Kräver `world_write`. |
 | `player_move_by(player, by)` | Flyttar spelaren en sträcka i världen de är i, som `/tp @s ~100 ~ ~` gör. Deras spel lägger till den där de är just då, så de fortsätter att gå och se sig omkring, vilket `player_teleport` avbryter. Använd den mellan två platser som ser likadana ut. Kräver `world_write`. | Samma fel som `player_teleport`, med `bad_argument` om någon del av sträckan inte är ändlig eller om den leder utanför de gränserna. |
 | `player_teleport_cost(player, to, levels)` | Ställer en förflyttning i kö för `levels` erfarenhetsnivåer. Kräver `world_write`. Noll fungerar som `player_teleport`. En betald förflyttning kontrollerar saldot igen och drar bara vid ankomst. Att ändra koordinater inom den begärda världen är tillåtet. Avbrott, omdirigering av värld, en oinläst målchunk eller för få nivåer vid förflyttningen kostar ingenting. | Felen från `player_teleport`, plus `bad_argument` för en negativ kostnad, `denied` för för få nivåer vid begäran och `wrong_phase` om erfarenhetens ögonblicksbild inte är tillgänglig. |
 | `player_teleport_cost_points(player, to, points)` | Ställer en förflyttning i kö för `points` erfarenhetspoäng, som är värda lika mycket på alla nivåer. Poängen upp till spelarens nivå och dem i mätaren räknas, inte `total`. I övrigt som `player_teleport_cost`: drar bara vid ankomst och kräver `world_write`. | Felen från `player_teleport_cost`, med `denied` för för få poäng vid begäran. |
@@ -122,6 +141,7 @@ Varje resultat från `next()` har en värld, X och Z. `key()` lagrar X i de läg
 | `player_set_abilities(player, abilities)` | Ändrar förmågorna och skickar dem till klienten. Kräver `player_admin`. | `bad_argument` för flaggor över 15, flygning utan får flyga, eller en hastighet utanför 0 till 1. |
 | `player_kick(player, reason)` | Kopplar från en spelare med en orsak, som `/kick` gör. Frånkopplingen ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `player_kick` som för `/kick`, och ett avbrott behåller spelaren här. Anroparen ser utfallet i sin egen hanterare för `player_kick`. Kräver `player_admin`. | `bad_argument` eller `bad_layout` om orsaken inte är en NBT-textkomponent. `denied` i en hanterare för `"player_kick"` eller `"player_transfer"`. `stale_handle` om spelaren är på väg ut. |
 | `player_transfer(player, server, port)` | Skickar spelaren till en annan server, som `/transfer` gör. Sändningen ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `"player_transfer"` som för `/transfer`, och ett avbrott kastar sändningen. Anroparen ser utfallet i sin egen `"player_transfer"`-hanterare. Kräver `player_admin`. | `bad_argument` för en tom `server` eller en över 32767 byte, eller en port utanför 1 till 65535. `denied` i en `"player_transfer"`-hanterare. `stale_handle` för en spelare som håller på att lämna. |
+| `player_change_server(player, server)` | Skickar spelaren till en annan server i [nätverket](../guide/network.md), med dess ID i `network.toml`, på anslutningen spelaren redan har. Flytten ställs i kö: när hanteraren eller återanropet som gjorde anropet returnerar utlöses `"player_change_server"`, och ett avbrott kastar flytten. Spelaren spelar vidare här tills den andra servern har plats. Har den inte det stannar spelaren och får veta varför i chatten. Kräver `player_admin`. | `not_found` för en server som inte ingår i nätverket. `bad_argument` för den här servern. `denied` i en `"player_change_server"`- eller `"player_transfer"`-hanterare. `stale_handle` för en spelare som håller på att lämna. |
 | `player_connection(player)` | Spelarens anslutning, för [egna payloads och råa paket](raw-packets.md). I hanterare för `player_login` och `configuration_start` även spelaren som händelsen gäller, som inte är inloggad ännu. | `stale_handle` för en spelare som inte är inloggad eller håller på att lämna. |
 | `connection_player(connection)` | Det omvända, på nätverkstråden: spelaren på anslutningen som det aktuella anropet gäller, till exempel den som skickade en egen payload. | `wrong_phase` utanför ett nätanrop, eller innan anslutningen är i spelet. |
 
@@ -231,6 +251,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## Tillfälliga allierade {#temporary-allies}
+
+Från API 1.112 kan en plugin med `world_write` ge en spelare i sin region vapenvila med ett lag på resultattavlan. Till exempel låter `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` en besökare passera vakterna. Lagets varelser och rustningsställ räknas som allierade när spelet kontrollerar det, bland annat vid val av mål och svepattacker. De flesta mobbar som redan är ute efter spelaren ger upp. De slår inte tillbaka om spelaren skadar dem, och spelarens husdjur omfattas inte av vapenvilan. Spelarens lag, PvP och reglerna för direkt skada är oförändrade. Saknas laget får regeln effekt först när det finns ett lag med det namnet.
+
+Använd en nyckel på högst 128 byte i pluginens namnrymd. Samma nyckel ersätter regeln. En spelare kan ha fyra regler samtidigt, alla plugins inräknade. En femte ger `budget_exceeded`. Senare versioner kan tillåta fler. `player_ally_rules(player)` returnerar dina regler i en sammansatt NBT-tagg i nätverksformat, till exempel `{"camp:visit": {team: "keepers"}}`, inklusive väntande ändringar i anropet. Senare versioner kan lägga till fält. `player_remove_ally_rule(player, key)` tar bort en regel. Ett misslyckat anrop förlorar sina ändringar. Reglerna upphör när spelaren kopplar från, pluginen stoppas eller läses in på nytt eller servern startas om.
 
 ## Titlar, mat och böcker {#titles-food-and-books}
 

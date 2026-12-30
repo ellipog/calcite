@@ -63,6 +63,8 @@ export interface HeroOptions {
 	/** A touch screen: at most 30 frames a second, and a rest after the last touch. */
 	touch: boolean;
 	seed: number;
+	/** The ink it draws in, as a little-endian RGBA word: a worker can't see the page's theme. */
+	ink: number;
 	/** Told how many chunks around the camera have loaded, when that changes. */
 	count?: (n: number) => void;
 	/** Asks for draw(seconds) at the next frame; returns a handle cancel takes. */
@@ -143,6 +145,13 @@ export class Hero {
 	}
 	/** A touch: a resting flight goes on. */
 	wake() {
+		this.woken = true;
+		this.kick();
+	}
+	/** Another ink, when the page's theme changes. */
+	tint(ink: number) {
+		this.o.ink = ink;
+		this.drawn = false;
 		this.woken = true;
 		this.kick();
 	}
@@ -239,7 +248,7 @@ export class Hero {
 		}
 
 		// the sky dissolves into the page above, and the land into it below
-		frame(this.px, this.cols, this.rows, { x: cam.x, y: cam.y, yaw: heading + this.look.yaw }, { ...LOOK, height: this.h, horizon: LOOK.horizon + this.look.hor, drift: t * 3 });
+		frame(this.px, this.cols, this.rows, { x: cam.x, y: cam.y, yaw: heading + this.look.yaw }, { ...LOOK, height: this.h, horizon: LOOK.horizon + this.look.hor, drift: t * 3, ink: o.ink });
 		this.cctx!.putImageData(this.img!, 0, 0);
 		this.ctx.imageSmoothingEnabled = false;
 		this.ctx.clearRect(0, 0, this.W, this.H);

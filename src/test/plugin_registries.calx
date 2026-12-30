@@ -10,11 +10,11 @@ module test.plugin_registries
 import chat.component.{Component}
 import nbt.snbt.{parse, parse_compound}
 import nbt.tag.{Tag}
-import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, GameEventInfo, REGISTRY_GAME_EVENT, STATUS_BUDGET_EXCEEDED, STATUS_UNSUPPORTED}
+import plugin.abi_v1.{CAP_REGISTRIES, FEATURES_ALL, GameEventInfo, REGISTRY_GAME_EVENT, SCOPE_GLOBAL, STATUS_BUDGET_EXCEEDED, STATUS_NOT_FOUND, STATUS_UNSUPPORTED}
 import plugin.crafting.{RecipeReader}
-import plugin.host.{Bindings, HostBox, collect_effects}
+import plugin.host.{Bindings, GAME_EVENT_PROFILES_MINOR, HostBox, collect_effects}
 import plugin.abi_v1.{AbiHandle, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, REGISTRY_COMMAND_ARGUMENT_TYPE, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_ITEM, REGISTRY_MAP_DECORATION_TYPE, REGISTRY_MENU, REGISTRY_MOB_EFFECT, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_SOUND_EVENT, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_OK, STATUS_WRONG_PHASE}
-import plugin.registries.{Def, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
+import plugin.registries.{Def, GAME_EVENT_ID_BYTES, PluginRegistries, REGISTRY_COUNT, RemapTable, entry_handle, entry_of}
 import plugin.value_codec.{Codec}
 import protocol.wire.{Reader, Writer}
 import registry.components.{ItemCodecs}
@@ -30,6 +30,7 @@ import world.block_flags.{BLOCK_ENTITY, LARGE_COLLISION, LIGHT_EMISSION_SHIFT}
 import world.blocks.{STATE_COUNT}
 import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, OCEAN_FLOOR}
 import world.collision.{CollisionStates}
+import world.crafting.{crafting_remainder}
 import world.digging.{destroy_progress}
 import world.drops.{loot_table_of}
 import world.explosion.{Calculator, resistance}
@@ -355,7 +356,7 @@ fn vanilla_names(regs: Registries) {
 // registry has a valid entry with the same numeric ID.
 fn game_events(regs: Registries) {
     var h = HostBox.new(String("testmod"), 1u64 << u64(CAP_REGISTRIES), FEATURES_ALL)
-    let state = h.attach(Bindings.empty(some(Shared(regs.copy()))))
+    let state = h.attach(Bindings.empty(some(Shared(regs.copy()))), api_minor: GAME_EVENT_PROFILES_MINOR)
     let ctx = h.begin_load()
     var host = h.wasm_host()
     var out = GameEventInfo()
@@ -374,8 +375,103 @@ fn game_events(regs: Registries) {
     yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "bell", def("\{\}"), mut event) == STATUS_OK, "a plugin's game event")
     yes(event.raw == next.raw, "the next registry entry")
     yes(host.game_event_info(ctx, event, mut out) == STATUS_UNSUPPORTED, "a plugin's event has no built-in settings")
-    _ = collect_effects(state, true)
+    for bad in [
+        "1", "\{\}", "\{radius:1\}", "\{frequency:4\}", "\{radius:1,frequency:4,extra:0\}",
+        "\{radius:-1,frequency:4\}", "\{radius:129,frequency:4\}", "\{radius:1.5d,frequency:4\}",
+        "\{radius:1,frequency:-1\}", "\{radius:1,frequency:16\}", "\{radius:1,frequency:4.5f\}",
+        "\{radius:'1',frequency:4\}", "\{radius:1,frequency:[4]\}",
+    ] {
+        yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "pulse", def("\{notification:{bad}\}"), mut event) == STATUS_BAD_ARGUMENT, "invalid settings {bad}")
+    }
+    let pulse = def("\{notification:\{radius:1,frequency:4\}\}")
+    yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "pulse", pulse, mut event) == STATUS_OK, "retry after invalid settings")
+    yes(event.index() == next.index() + 1, "invalid definitions consumed no IDs")
+    yes(host.game_event_info(ctx, event, mut out) == STATUS_OK and out.range == 1 and out.frequency == 4, "settings during load")
+    yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "quiet", def("\{notification:\{radius:0,frequency:0\}\}"), mut event) == STATUS_OK, "zero settings")
+    yes(host.game_event_info(ctx, event, mut out) == STATUS_OK and out.range == 0 and out.frequency == 0, "zero is distinct from absent")
+
+    var name = String("testmod:")
+    while name.len() < GAME_EVENT_ID_BYTES { name.push_str("a") }
+    let loud = def("\{notification:\{radius:128,frequency:15\}\}")
+    yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "{name}a", loud, mut event) == STATUS_BAD_ARGUMENT, "whole ID one byte too long")
+    yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, name, loud, mut event) == STATUS_OK, "maximum whole ID and settings")
+    yes(event.index() >= 64 and host.game_event_info(ctx, event, mut out) == STATUS_OK and out.range == 128 and out.frequency == 15, "settings beyond the built-in masks")
+    let far = event
+    yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "{name}a", def("\{\}"), mut event) == STATUS_OK, "opaque events keep the usual ID limit")
+    let effects = collect_effects(state, true)
     h.end()
+
+    var custom = effects.load!.custom.copy()
+    custom.freeze()
+    var bound = regs.copy()
+    custom.bind_tags(mut bound)
+    let snapshot = bound.copy()
+    let profiles = snapshot.custom_game_events else panic("missing game event settings")
+    yes(profiles.value.len() == 3 and not profiles.value.contains("testmod:bell"), "only events with settings in the map")
+    let profile = profiles.value.get(name) else panic("missing long name")
+    yes(profile.radius == 128 and profile.frequency == 15, "settings on the copied registry")
+    var bindings = Bindings.empty(some(Shared(bound)))
+    bindings.custom = Shared(custom)
+    let ready = h.attach(bindings)
+    let call = h.begin(SCOPE_GLOBAL, false, [])
+    var loaded = h.wasm_host()
+    yes(loaded.id_resolve(call, REGISTRY_GAME_EVENT, name, mut event) == STATUS_OK and event == far, "the frozen event ID")
+    yes(loaded.game_event_info(call, event, mut out) == STATUS_OK and out.range == 128 and out.frequency == 15, "settings after load")
+    yes(loaded.game_event_info(call, next, mut out) == STATUS_UNSUPPORTED, "still opaque after load")
+    _ = collect_effects(ready, true)
+    h.end()
+}
+
+// The same compound was opaque on older versions. Switching versions on a
+// reload must not activate or deactivate an existing entry behind its owner's back.
+fn game_event_versions(regs: Registries) {
+    let data = def("\{notification:\{radius:16,frequency:2\}\}")
+    // The same entry as plain data fits a smaller budget than its indexed profile.
+    var opaque = PluginRegistries.of(regs, STATE_COUNT)
+    var left = 65536usize
+    yes(opaque.register_budgeted(0, "testmod", REGISTRY_GAME_EVENT, "signal", data, mut left, none, game_event_profiles: false).0 == STATUS_OK, "budget for opaque data")
+    var profiled = PluginRegistries.of(regs, STATE_COUNT)
+    var budget = 65536usize - left
+    yes(profiled.register_budgeted(0, "testmod", REGISTRY_GAME_EVENT, "signal", data, mut budget, none).0 == STATUS_BUDGET_EXCEEDED, "charge the profile map")
+    yes(profiled.custom_count(REGISTRY_GAME_EVENT) == 0 and budget == 65536usize - left, "budget failure leaves no entry or charge")
+
+    for minor in [GAME_EVENT_PROFILES_MINOR - 1, GAME_EVENT_PROFILES_MINOR] {
+        let old = minor < GAME_EVENT_PROFILES_MINOR
+        var h = HostBox.new(String("testmod"), 1u64 << u64(CAP_REGISTRIES), FEATURES_ALL)
+        var bindings = Bindings.empty(some(Shared(regs.copy())))
+        let state = h.attach(bindings, api_minor: minor)
+        let ctx = h.begin_load()
+        var host = h.wasm_host()
+        var event = AbiHandle { raw: 0 }
+        var out = GameEventInfo()
+        yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "signal", data, mut event) == STATUS_OK, "declared on minor {minor}")
+        let expected = if old { STATUS_UNSUPPORTED } else { STATUS_OK }
+        yes(host.game_event_info(ctx, event, mut out) == expected, "metadata on minor {minor}")
+        if old {
+            yes(host.registry_register(ctx, REGISTRY_GAME_EVENT, "odd", def("\{notification:7\}"), mut event) == STATUS_OK, "older definitions can contain any notification")
+        }
+        let effects = collect_effects(state, true)
+        h.end()
+        var custom = effects.load!.custom.copy()
+        custom.freeze()
+        var bound = regs.copy()
+        custom.bind_tags(mut bound)
+        yes((bound.custom_game_events == none) == old, "only a new declaration installs settings")
+        yes(custom.idle_notifications() == (if old { [(0u32, String("testmod:signal"))] } else { [] }), "an older plugin's settings do nothing: {custom.idle_notifications()}")
+        var same = custom.copy()
+        same.check_reload()
+        var remaining = 0usize
+        yes(same.register_budgeted(0, "testmod", REGISTRY_GAME_EVENT, "signal", data, mut remaining, none, game_event_profiles: not old).0 == STATUS_OK, "same definition and API on reload")
+        bindings.custom = Shared(custom)
+        bindings.check_reload = true
+        let changed = if old { GAME_EVENT_PROFILES_MINOR } else { GAME_EVENT_PROFILES_MINOR - 1 }
+        let checking = h.attach(bindings, api_minor: changed)
+        let load = h.begin_load()
+        var reload = h.wasm_host()
+        yes(reload.registry_register(load, REGISTRY_GAME_EVENT, "signal", data, mut event) == STATUS_WRONG_PHASE, "changing the meaning requires a restart")
+        _ = collect_effects(checking, false)
+        h.end()
+    }
 }
 
 fn append_reload(regs: Registries) {
@@ -518,6 +614,33 @@ fn edit_item_defaults(regs: Registries) {
     yes(ItemCodecs.new(updated.copy()).component(stack, model) == some(Tag.Str(String("testmod:new"))), "a codec failure left the previous defaults installed")
 }
 
+// The querying plugin owns neither ingredient and needs no registry grant.
+fn check_remainders(regs: Shared<Registries>, custom: PluginRegistries, token: AbiHandle, other: AbiHandle, expected: i32) {
+    var bindings = Bindings.empty(some(regs.copy()))
+    bindings.custom = Shared(custom.copy())
+    bindings.items = some(Shared(ItemCodecs.new(regs.copy())))
+    var h = HostBox.new(String("observer"), 0, FEATURES_ALL)
+    let state = h.attach(bindings)
+    let ctx = h.begin(SCOPE_GLOBAL, false, [])
+    var host = h.wasm_host()
+    var out = AbiHandle { raw: 0 }
+    yes(host.item_crafting_remainder(ctx, token, mut out) == expected, "read the current declaration")
+    if expected == STATUS_OK {
+        var name = String()
+        yes(host.id_name(ctx, out, mut name) == STATUS_OK and name == "minecraft:bowl", "resolve a vanilla remainder")
+    }
+    if expected == STATUS_BAD_HANDLE {
+        yes(host.item_crafting_remainder(ctx, other, mut out) == STATUS_NOT_FOUND, "a retired remainder has no active handle")
+    } else {
+        yes(host.item_crafting_remainder(ctx, other, mut out) == STATUS_OK and out == token, "resolve a custom remainder by its current name")
+    }
+    yes(host.item_crafting_remainder(ctx, AbiHandle { raw: 0 }, mut out) == STATUS_BAD_HANDLE, "reject a null handle")
+    let unknown = entry_handle(REGISTRY_ITEM, 0xffffffffu32)
+    yes(host.item_crafting_remainder(ctx, unknown, mut out) == STATUS_BAD_HANDLE, "reject an unknown slot")
+    _ = collect_effects(state, true)
+    h.end()
+}
+
 // A plugin can adopt a previously fixed item, change it, retire it and
 // bring it back. Neither its stack bytes nor another plugin's slot moves.
 fn reloadable_items(regs: Registries) {
@@ -527,11 +650,15 @@ fn reloadable_items(regs: Registries) {
     let edited = #"{base:'minecraft:paper',reloadable:1b,max_stack:4,creative:false,callbacks:['use_tick'],use_duration:9,components:{custom_data:{v:2}}}"#
     var first = PluginRegistries.of(regs, STATE_COUNT)
     let id = register(mut first, REGISTRY_ITEM, "token", fixed)
-    let (status, neighbour) = first.register(8, "other", REGISTRY_ITEM, "other:tool", def(#"{base:'minecraft:stick',reloadable:1b,block:'testmod:wall'}"#))
+    let (status, neighbour) = first.register(8, "other", REGISTRY_ITEM, "other:tool", def(#"{base:'minecraft:stick',reloadable:1b,block:'testmod:wall',crafting_remainder:'testmod:token'}"#))
     yes(status == STATUS_OK, "register a second plugin's item")
     first.freeze()
     let installed = first.with_items(Shared(regs.copy()))!
+    check_remainders(installed, first, id, neighbour, STATUS_OK)
     let old = ItemCodecs.new(installed.copy())
+    yes(crafting_remainder(some(stack.copy()), old) == some(parse(#"{id:'minecraft:bowl',count:1}"#)!), "crafting leaves one bowl")
+    let tool = parse(#"{id:'other:tool',count:1}"#)!
+    yes(crafting_remainder(some(tool.copy()), old) == some(parse(#"{id:'testmod:token',count:1}"#)!), "the other plugin's item leaves the token")
     yes(old.custom_block_item("testmod:wall") == some(name.copy()) and old.custom_dispensed(stack), "original placement and dispense")
     var next = first.copy()
     next.check_reload()
@@ -551,8 +678,10 @@ fn reloadable_items(regs: Registries) {
     yes(next.crafting.add(reader, 7, "testmod", "fits", recipe.replace("5", "4"), true) == STATUS_OK, "rebind a recipe after the edit")
     yes(next.reload_matches(7) and next.finish_reload(), "full replacement")
     let changed = next.append_items(installed, first)!
+    check_remainders(changed, next, id, neighbour, STATUS_NOT_FOUND)
     let items = ItemCodecs.new(changed.copy())
     yes(items.max_stack_size(stack) == 4 and old.max_stack_size(stack) == 16, "existing stacks use new defaults, previous snapshot intact")
+    yes(crafting_remainder(some(stack.copy()), items) == none, "the declaration was cleared for crafting too")
     yes(items.holds_uncreative(stack) and not items.custom_dispensed(stack) and items.custom_remainder(name.copy()) == none, "clear old metadata")
     yes(not items.custom_places(name.copy()) and items.custom_block_item("testmod:wall") == some(String("other:tool")), "next placer takes over")
     yes(next.items_call_back() != first.items_call_back() and next.caller(REGISTRY_ITEM, id.index()) != none, "update callback mask")
@@ -564,6 +693,8 @@ fn reloadable_items(regs: Registries) {
     removed.crafting.replace(7)
     yes(removed.reload_matches(7) and removed.finish_reload(), "omission retires the item")
     let inactive = removed.append_items(changed, next)!
+    check_remainders(inactive, removed, id, neighbour, STATUS_BAD_HANDLE)
+    yes(crafting_remainder(some(tool), ItemCodecs.new(inactive.copy())) == none, "a retired remainder is left by nothing")
     yes(removed.resolve(REGISTRY_ITEM, name.copy()) == none and removed.entry(REGISTRY_ITEM, id.index()) == none, "retire both plugin lookups")
     yes(removed.items_call_back() == 0 and removed.caller(REGISTRY_ITEM, id.index()) == none, "no stale callbacks")
     yes(removed.is_custom(REGISTRY_ITEM, name.copy()) and ItemCodecs.new(inactive.copy()).saved_stack(stack) == some(stack.copy()), "still readable from saves")
@@ -578,6 +709,7 @@ fn reloadable_items(regs: Registries) {
     yes(register(mut back, REGISTRY_ITEM, "token", edited) == id, "restore in place")
     yes(back.reload_matches(7) and back.finish_reload(), "restore a retired item")
     let restored = back.append_items(inactive, removed)!
+    check_remainders(restored, back, id, neighbour, STATUS_NOT_FOUND)
     yes(ItemCodecs.new(restored).max_stack_size(stack) == 4 and back.named(REGISTRY_ITEM, name)!.id == id.index(), "restore defaults and name")
     var restart = PluginRegistries.of(regs, STATE_COUNT)
     _ = register(mut restart, REGISTRY_ITEM, "token", #"{retired:1b}"#)
@@ -751,6 +883,7 @@ pub fn main() {
     vanilla_names(regs)
     vanilla_paths(regs)
     game_events(regs)
+    game_event_versions(regs)
     append_reload(regs)
     reload_mobs(regs)
     append_item_registries(regs)
@@ -1171,7 +1304,7 @@ fn placed_states(regs: Registries) {
     yes(placement.placement_class(block) == placement.placement_class(f.ids.stone) and placement.replace_class(block) == placement.replace_class(f.ids.stone), "placement classes")
     var maps = Maps()
     let colors = maps.map_colors(f)
-    yes(colors[usize(frost)] == colors[usize(frozen)] and colors[usize(open)] == colors[1], "template map colors")
+    yes(colors.value[usize(frost)] == colors.value[usize(frozen)] and colors.value[usize(open)] == colors.value[1], "template map colors")
     yes(loot_table_of(f, block) == some(String("minecraft:blocks/stone")), "ordinary template loot")
     yes(loot_table_of(f, sconce) == some(String("minecraft:blocks/torch")) and f.unbreakable(sconce), "template loot alias and unbreakable override")
     yes(f.own_loot_table(block) == some(String("testmod:blocks/panel")) and f.own_loot_table(f.ids.stone) == none, "a loot table of its own ID, where a pack has it")
@@ -1196,7 +1329,7 @@ fn placed_states(regs: Registries) {
         yes(movement.outline_boxes(f, s, 0, 5) == old_movement.outline_boxes(vanilla, s, 0, 5), "vanilla outline {s}")
     }
     for s in 0..STATE_COUNT {
-        if light.emission(s) != old_light.emission(s) or light.dampening(s) != old_light.dampening(s) or f.sound_index(s) != vanilla.sound_index(s) or colors[usize(s)] != old_colors[usize(s)] {
+        if light.emission(s) != old_light.emission(s) or light.dampening(s) != old_light.dampening(s) or f.sound_index(s) != vanilla.sound_index(s) or colors.value[usize(s)] != old_colors.value[usize(s)] {
             panic("vanilla light, sound or color changed for {s}")
         }
     }

@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Standardmäßig (`require-trusted-plugins=false`) erteilt Calcite die bekannten Berechtigungen aus `plugin.toml` mit Ausnahme von [`ore_settings`](data-and-config.md#server-ore-settings) und den Einträgen unter `deny` in `plugins/capabilities.toml`. Der Serverbetreiber muss `ore_settings` auch vertrauenswürdigen Plugins ausdrücklich erteilen. Für diese Berechtigung hat `deny` Vorrang vor `grant`. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
+Standardmäßig (`require-trusted-plugins=false`) erteilt Calcite die bekannten Berechtigungen aus `plugin.toml` mit Ausnahme von [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` und den Einträgen unter `deny` in `plugins/capabilities.toml`. Der Serverbetreiber muss `ore_settings` und `pause_hold` auch vertrauenswürdigen Plugins ausdrücklich erteilen. Für beide Berechtigungen hat `deny` Vorrang vor `grant`. Erteilt Calcite beim Start automatisch Berechtigungen, die über die neun Basisberechtigungen hinausgehen und die du noch nicht selbst erteilt hast, führt es sie im Protokoll auf.
 
-Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 35 Berechtigungen auf Anfrage. Die übrigen 26 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
+Mit `require-trusted-plugins=true` in `calcite.properties` aktivierst du den strengen Modus. Dann erhält ein Plugin 9 der 36 Berechtigungen auf Anfrage. Die übrigen 27 musst du in `plugins/capabilities.toml` selbst erteilen. Mit `deny` entziehst du eine Berechtigung.
 
 ```toml
 [plugins.notes]
@@ -28,11 +28,28 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-Steht die ID eines Plugins in `trusted-plugins`, erhält es auch im strengen Modus alle angeforderten Berechtigungen mit zehn Ausnahmen. `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` und `protect_mining` musst du immer noch ausdrücklich erteilen. Das Berechtigungssystem bietet keine Sandbox für nativen Code. In der [Referenz](api/README.md#capabilities) siehst du, welche Berechtigungen Plugins auf Anfrage erhalten. Bei `require-trusted-plugins=true` kann ein Berechtigungsanbieter einen Minecraft-Befehl nur erlauben, wenn das Plugin selbst `session_op` hat. Verbietet er den Befehl, gilt das immer.
+Steht die ID eines Plugins in `trusted-plugins`, erhält es auch im strengen Modus alle angeforderten Berechtigungen mit elf Ausnahmen. `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player` und `protect_mining` musst du immer noch ausdrücklich erteilen. Das Berechtigungssystem bietet keine Sandbox für nativen Code. In der [Referenz](api/README.md#capabilities) siehst du, welche Berechtigungen Plugins auf Anfrage erhalten. Bei `require-trusted-plugins=true` kann ein Berechtigungsanbieter einen Minecraft-Befehl nur erlauben, wenn das Plugin selbst `session_op` hat. Verbietet er den Befehl, gilt das immer.
 
 Auch wenn einem Plugin eine angeforderte Berechtigung fehlt, lädt der Server es. In der Konsole siehst du, welche Berechtigungen fehlen. Für sie liefert `has_capability` den Wert false. Jede Funktion, die eine solche Berechtigung braucht, gibt `missing_capability` zurück. Würde die neue Version andere Berechtigungen erhalten, lehnt der Server das [Neuladen](reloading.md) ab. Dann musst du ihn neu starten.
 
 Deaktiviert ein Fehler ein Plugin, gelten dessen `reserved_loot`-Regeln weiter. Fehlt das Plugin oder die Freigabe oder scheitert das Laden, bleiben die Behälter ungeschützt.
+
+### Einen leeren Server weiterticken lassen {#keeping-an-empty-server-ticking}
+
+Fordere `pause_hold` an und bitte den Betreiber um die Freigabe in `plugins/capabilities.toml`. Soll ein Auftrag weiterlaufen, nachdem alle Spieler gegangen sind, rufe `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` in `on_load`, einem globalen Befehl oder einer globalen Aufgabe auf. Rufe zum Abschluss `server_pause_hold(PAUSE_HOLD_RELEASE)` auf. Eine Wiederholung zählt nicht doppelt. War der Server bereits pausiert, laufen die Welten ab dem nächsten Tick weiter. Sobald die letzte Anforderung entfällt und niemand spielt, beginnt die Wartezeit aus `pause-when-empty-seconds` von vorn.
+
+Statt `PAUSE_HOLD_UNTIL_RELEASED` kannst du eine Anzahl Server-Ticks angeben. Die Anforderung endet dann von selbst. Ein Plugin hat nur eine Anforderung, jeder Aufruf ersetzt also den Rest der vorigen. Der Server protokolliert Beginn und Ende. All das braucht API 1.123.
+
+Für eine Welt ohne Spieler gilt weiterhin die Regel des Spiels: Nach 300 Ticks stehen ihre Entitäten und Blockentitäten still und `level_tick` bleibt aus. Braucht dein Auftrag sie, halte mit `/forceload` einen Chunk dieser Welt geladen.
+
+`server_paused()` liest die letzte Entscheidung zur Pause bei leerem Server. Die Abfrage lässt den Countdown unverändert. Eine Anforderung wirkt bei der nächsten Entscheidung. `/tick freeze` ist davon unabhängig.
+
+```toml
+[plugins.nightwatch]
+grant = ["pause_hold"]
+```
+
+Wird ein Plugin deaktiviert, entfällt seine Anforderung. Nach erfolgreichem Neuladen oder einem Neustart muss das Plugin sie erneut stellen. Schlägt das Neuladen fehl, bleibt die alte Version aktiv. Änderungen der Freigaben erfordern einen Neustart. Die Anforderung hebt `/tick freeze` nicht auf und verhindert kein Herunterfahren. Solange sie gilt, geht der Server nicht in den [Tiefschlaf](../hosting.md#deep-sleep).
 
 ## Zeitbudgets {#budgets}
 
@@ -53,11 +70,12 @@ Sobald das Tick-Budget eines Plugins aufgebraucht ist, überspringt der Server d
 
 Für den Tick selbst setzt der Server unabhängig vom Plugin-Budget eine Frist. Befehle über die Konsole oder RCON laufen auch dann, wenn der Tick schon im Verzug ist. Bricht der Host wegen dieser Frist einen Aufruf ab, bevor das Plugin sein Budget ausgeschöpft hat, verwirft er die ausstehenden Änderungen des Aufrufs. Der Abbruch zählt nicht als Fehler und deaktiviert das Plugin auch nicht. Bei der Wiedergabe endet der Aufruf an der aufgezeichneten Stelle. Auf einem Server, der nicht hinterherkommt, bleibt Plugins trotzdem das erste Zehntel jedes Ticks, also 5 ms bei 20 Ticks pro Sekunde. Für Handler eines Ereignisses, das sie abbrechen können, gilt die Frist nicht. Der Server ruft sie auch in einem verspäteten Tick auf, `Observe`-Handler dagegen nicht. Das eigene Budget des Plugins zählt weiterhin. Ist es aufgebraucht, werden seine Handler übersprungen. Was sie hätten abbrechen können, geschieht dann, außer ein Paket eines Spielers hat es ausgelöst.
 
-Die Standardwerte legst du mit `plugin-tick-budget-ms` (1 bis 1000) und `plugin-worldgen-budget-ms` (1 bis 60000) in `calcite.properties` fest. Für einzelne Plugins kannst du in `plugins/capabilities.toml` mit `tick-budget-ms` bis zu 60000 ms und mit `worldgen-budget-ms` bis zu 600000 ms einstellen.
+Die Standardwerte legst du mit `plugin-tick-budget-ms` (1 bis 1000), `plugin-call-wait-ms` (50 bis 10000) und `plugin-worldgen-budget-ms` (1 bis 60000) in `calcite.properties` fest. Für einzelne Plugins kannst du in `plugins/capabilities.toml` mit `tick-budget-ms` bis zu 60000 ms, mit `wait-ms` 50 bis 10000 ms und mit `worldgen-budget-ms` bis zu 600000 ms einstellen.
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
+wait-ms = 250
 worldgen-budget-ms = 1000
 heap-mb = 512
 ```
@@ -74,7 +92,7 @@ Bei `require-trusted-plugins=true` musst du `hold_tick` ausdrücklich erteilen o
 
 ### Welche Zeit zum Budget zählt {#what-a-budget-measures}
 
-Das Budget erfasst die CPU-Zeit, die der Plugin-Thread für den Aufruf einschließlich der aufgerufenen Host-Funktionen benötigt. Wartezeiten, bis der Thread wieder laufen kann, etwa bei Überlastung oder Speicherauslagerung, zählen nicht dazu. Zusätzlich gilt eine Grenze für die tatsächlich verstrichene Zeit. Dauert ein Aufruf länger als das Vierfache seines Budgets und mindestens 50 ms, gilt das Budget unabhängig von der CPU-Zeit als überschritten. So können auch schlafende Threads oder Wartezeiten auf Sperren oder Ein- und Ausgabe den Tick nicht dauerhaft blockieren. Unter Linux und Windows wird die Zeit abgezogen, in der das System dem Thread keine CPU-Zeit zugeteilt hat, etwa weil alle Prozessoren ausgelastet waren oder das CPU-Limit eines Containers erreicht war. Unter Windows zählt diese Zeit mit, wenn der Thread ungefähr zeitgleich auch geschlafen oder auf etwas gewartet hat. Unter macOS zählt sie immer mit. In diesen Fällen meldet das Betriebssystem die Dauer der Verzögerung nicht. Für jeden Frame hat ein Protokollübersetzer mindestens 1 Sekunde Echtzeit, weil jede Überschreitung die Verbindung eines Spielers trennt. Aufrufe für den [Datenordner](data-and-config.md#the-data-folder) zählen weder zur CPU-Zeit noch zur Echtzeit.
+Das Budget erfasst die CPU-Zeit, die der Plugin-Thread für den Aufruf einschließlich der aufgerufenen Host-Funktionen benötigt. Wartezeiten, bis der Thread wieder laufen kann, etwa bei Überlastung oder Speicherauslagerung, zählen nicht dazu. Zusätzlich gilt eine Grenze für die tatsächlich verstrichene Zeit. Dauert ein Aufruf länger als das Vierfache seines Budgets und mindestens so lange wie seine Wartezeit-Grenze, gilt das Budget unabhängig von der CPU-Zeit als überschritten. Schlafende Threads oder Wartezeiten auf Sperren oder Ein- und Ausgabe können den Tick daher bis zu ihrer Wartezeit-Grenze aufhalten, aber nicht länger. Die Grenze beträgt standardmäßig eine Sekunde; `plugin-call-wait-ms` (50 bis 10000 ms) in `calcite.properties` und `wait-ms` unter `[plugins.<id>]` in `plugins/capabilities.toml` legen sie fest. Die Wartezeit-Grenze kann länger sein als `crash-hang-seconds` oder `max-tick-time`; der Neustart bei einem Hänger stoppt den Server trotzdem zuerst. Plugins, die den Tick aufhalten dürfen, und Live-Instanzen behalten ihre längere Grenze von anderthalbmal dem Budget. Unter Linux und Windows wird die Zeit abgezogen, in der das System dem Thread keine CPU-Zeit zugeteilt hat, etwa weil alle Prozessoren ausgelastet waren oder das CPU-Limit eines Containers erreicht war. Unter Windows zählt diese Zeit mit, wenn der Thread ungefähr zeitgleich auch geschlafen oder auf etwas gewartet hat. Unter macOS zählt sie immer mit. In diesen Fällen meldet das Betriebssystem die Dauer der Verzögerung nicht. Für jeden Frame hat ein Protokollübersetzer mindestens 1 Sekunde Echtzeit, weil jede Überschreitung die Verbindung eines Spielers trennt. Aufrufe für den [Datenordner](data-and-config.md#the-data-folder) zählen weder zur CPU-Zeit noch zur Echtzeit.
 
 Für Aufrufe, die seine Welt betreffen, erhält ein Speicher-Plugin mindestens 10 Sekunden Echtzeit, weil es auf den Datenträger warten muss. Nach einem Fehler des Plugins gilt für die in `plugin-fault-window-seconds` festgelegte Dauer wieder das Vierfache des Budgets. So blockiert ein Plugin, das bei jedem Aufruf hängen bleibt, `save-all flush` nur kurz.
 

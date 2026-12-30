@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Okna dialogowe na ekranie pauzy {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` dodaje na ekranie Esc graczy przycisk, który otwiera okno dialogowe twojej wtyczki, a `dialog_show(player, dialog)` od razu pokazuje graczowi okno. Obie przyjmują okno w takiej postaci, jaką ma w paczce danych, jako NBT, i wymagają `virtual`. Klient sam wykonuje to, co zapisano w przyciskach, na przykład polecenie jako gracz, więc żadna procedura `@on_dialog` nie jest wywoływana.
+
+- `pause_dialog_set` działa dla graczy, którzy dołączą od tej chwili. Wywołaj ją w `"server_started"`, zanim ktokolwiek może dołączyć, oraz w `@on_reload`, ponieważ przeładowanie na żywo usuwa okno. Pusta wartość też je usuwa.
+- Tekst przycisku to `external_title` okna. Jego `title` widnieje nad oknem.
+- Obie zwracają `bad_argument` dla okna, którego vanilla nie potrafi odczytać. `pause_dialog_set` zwraca `wrong_phase` podczas uruchamiania serwera.
+
+[Przykład Servers](../../plugins/samples/README.md#servers) używa obu.
+
 ## Kamera i granica świata {#camera-and-border}
 
 Dla kamery podaj `world`, `pos` (trzy liczby typu Double) i opcjonalnie `rotation` (obrót w poziomie i w pionie, dwie liczby typu Float). Kamera musi się znajdować w świecie gracza, w jego zasięgu i w chunku, który klient już otrzymał. Dla granicy świata możesz podać `center` (dwie liczby typu Double), `size` (Double), `warning_blocks` i `warning_time` (nieujemne liczby całkowite, czas w sekundach). Pominięte pola przyjmują domyślne wartości z podstawowej wersji gry. Pierwszeństwo ma obiekt o najwyższym uchwycie. Po jego ukryciu serwer przywraca widok z kolejnego obiektu lub domyślny widok gry. Rzeczywista granica świata pozostaje bez zmian.
@@ -138,6 +148,30 @@ Pola tekstowe przyjmują ciągi znaków lub komponenty tekstowe. Przy aktualizac
 W trybie `mode: sidebar` możesz też podać do 15 wpisów w `entries` zamiast `lines`. Każdy tag złożony zawiera etykietę tekstową `label`, wynik `score` typu Int w NBT (może być ujemny) i opcjonalne pole `number_format`. Wartość `{mode:"blank"}` ukrywa liczbę, `{mode:"styled",style:{bold:1b}}` nadaje jej styl, a `{mode:"fixed",text:"Points"}` zastępuje ją tekstem. Bez określonego formatu wynik jest wyświetlany jako zwykła liczba całkowita. Ustawienie `entries` przy aktualizacji zastępuje `lines` i na odwrót.
 
 Tryb `mode: team` obsługuje też pola `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`) i `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`) oraz flagi `friendly_fire` i `see_friendly_invisibles` zapisane jako bajty NBT (`0b` lub `1b`). Domyślne wartości to odpowiednio `always`, `always` i `0b` dla obu flag. Ustawienia te trafiają tylko do gracza, który widzi obiekt. Nie wpływają na obsługę kolizji ani walki po stronie serwera.
+
+Z uprawnieniem `virtual` możesz użyć `calcite.boss_bars`, aby wyświetlić pasek bossa wybranym graczom. Podaj tytuł za pomocą `BossBar.named` lub przypisz komponent tekstowy do `title`. Domyślnie pasek jest pełny, różowy i bez podziałek, a wszystkie efekty są wyłączone.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+Przy aktualizacji pominięte pola zachowują swoje wartości. `progress` musi być liczbą skończoną z przedziału od 0 do 1 włącznie. Podanie `flags` zastępuje jednocześnie `darken_screen`, `play_music` i `create_fog`. Aby wyłączyć wszystkie trzy efekty, użyj `some(BarFlags {})`. `virtual_hide` ukrywa pasek przed jednym graczem, a `virtual_destroy` usuwa go wszystkim.
 
 Do tworzenia tablicy wyników służy `calcite.scoreboards`. Użyj `Sidebar.plain` do wyświetlenia prostych wierszy lub `SidebarRows.Entries`, aby ustawić wynik i format liczby dla każdego wpisu. Aby wyświetlić wyniki przy nazwach graczy, użyj `ScoreView` z `ScoreSlot.PlayerList` lub `ScoreSlot.BelowName`.
 

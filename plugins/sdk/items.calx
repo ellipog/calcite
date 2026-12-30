@@ -4,7 +4,7 @@ module items
 
 import abi
 import calcite.{AbiError, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, Uuid}
-import item_nbt.{item_bytes}
+import item_nbt.{item_bytes, same_component, same_stack}
 import kit.{Ctx, Nbt, checked, one_tag, plugin_id}
 import std.nbt.{Tag}
 
@@ -115,15 +115,25 @@ pub struct ItemEffect {
     pub amplifier: i32 = 0
     pub particles: bool = true
     pub icon: bool = true
+    pub ambient: bool = false
 }
 
 impl ItemEffect {
+    /// A dose for a consumable.
     fn as_tag(self) -> Tag ! AbiError {
-        if self.ticks < -1 or self.amplifier < 0 or self.amplifier > 255 { fail invalid() }
+        if self.ticks < -1 { fail invalid() }
+        return try self.saved()
+    }
+
+    /// A dose as a potion saves it. The game keeps any duration there, so one that was read can be
+    /// written back.
+    pub fn saved(self) -> Tag ! AbiError {
+        if self.amplifier < 0 or self.amplifier > 255 { fail invalid() }
         var m = LinkedMap<String, Tag>()
         m.insert("id", Tag.String(try qualified(self.id.copy())))
         m.insert("duration", Tag.Int(self.ticks))
         m.insert("amplifier", Tag.Int(self.amplifier))
+        if self.ambient { m.insert("ambient", Tag.Byte(1i8)) }
         m.insert("show_particles", Tag.Byte(if self.particles { 1 } else { 0 }))
         m.insert("show_icon", Tag.Byte(if self.icon { 1 } else { 0 }))
         return Tag.Compound(m)
@@ -163,7 +173,7 @@ pub struct ItemEdit {
     id: String
     count: i32
     patch: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
-    inactive: Tag? = none
+    inactive: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
 }
 
 /// Begin with the registered defaults. The host checks the final count
@@ -183,7 +193,9 @@ fn unpack(bytes: List<u8>) -> ItemEdit ! AbiError {
             let Tag.Int(n) = value else fail invalid()
             edit.count = n
         } else if key == "calcite:inactive_enchantments" {
-            edit.inactive = some(value.copy())
+            let Tag.Compound(groups) = value else fail invalid()
+            if groups.is_empty() { fail invalid() }
+            edit.inactive = groups.copy()
         } else if key == "components" {
             let Tag.Compound(parts) = value else fail invalid()
             for (name, part) in parts {
@@ -217,6 +229,15 @@ impl ItemEdit {
     pub fn item_id(self) -> String { return self.id.copy() }
     pub fn amount(self) -> i32 { return self.count }
     pub fn set_amount(mut self, count: i32) { self.count = count }
+
+    /// Keep the count and explicit patch, inheriting defaults from the new type.
+    /// Validate the result before returning a detached copy.
+    pub fn with_type<C: Ctx>(self, ctx: C, id: String) -> ItemEdit ! AbiError {
+        var next = self.copy()
+        next.id = try qualified(id)
+        _ = try next.build(ctx)
+        return next
+    }
 
     /// Inspect a pending change without expanding the item's default.
     pub fn change(self, name: String) -> Change ! AbiError {
@@ -254,12 +275,12 @@ impl ItemEdit {
         let parts = try item_bytes(Tag.Compound(self.patch.copy()))
         var out = List<u8>()
         _ = try checked(abi.item_make(ctx.token_of(), raw, self.count, parts, mut out))
-        let inactive = self.inactive else return out
+        if self.inactive.is_empty() { return out }
         // item_make takes only a patch. Reattach the stack's inactive levels and
         // have the strict host reader check the whole result before returning it.
         let Tag.Compound(fields) = try one_tag(out) else fail invalid()
         var root = fields.copy()
-        root.insert("calcite:inactive_enchantments", inactive.copy())
+        root.insert("calcite:inactive_enchantments", Tag.Compound(self.inactive.copy()))
         let made = try item_bytes(Tag.Compound(root))
         let component = try handle(ctx, REGISTRY_DATA_COMPONENT_TYPE, "minecraft:enchantments")
         var checked_levels = List<u8>()
@@ -276,6 +297,106 @@ impl ItemEdit {
         _ = try checked(abi.item_component(ctx.token_of(), bytes, raw, mut out))
         if out.is_empty() { return none }
         return some(try one_tag(out))
+    }
+
+    /// The component IDs in the patch, including removals. Use change to
+    /// distinguish the two. A pending value may still equal its default.
+    pub fn changed_keys(self) -> List<String> {
+        var keys = List<String>()
+        for (name, _) in self.patch { keys.push(name.trim_prefix("!").copy()) }
+        return keys
+    }
+
+    fn defaults<C: Ctx>(self, ctx: C) -> LinkedMap<String, Tag> ! AbiError {
+        let item = try handle(ctx, REGISTRY_ITEM, self.id.copy())
+        var out = List<u8>()
+        _ = try checked(abi.item_defaults(ctx.token_of(), item, mut out))
+        let Tag.Compound(fields) = try one_tag(out) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return fields
+    }
+
+    fn apply_changes(self, values: mut LinkedMap<String, Tag>) {
+        for (key, value) in self.patch {
+            if key.starts_with("!") {
+                _ = values.remove(key[1..].copy())
+            } else {
+                values.insert(key.copy(), value.copy())
+            }
+        }
+    }
+
+    /// Snapshot the effective components of the finished stack in one map.
+    pub fn components<C: Ctx>(self, ctx: C) -> LinkedMap<String, Tag> ! AbiError {
+        let saved = try unpack(try self.build(ctx))
+        var values = try saved.defaults(ctx)
+        saved.apply_changes(mut values)
+        return values
+    }
+
+    /// Is the effective value different from the registered default?
+    pub fn overridden<C: Ctx>(self, ctx: C, name: String) -> bool ! AbiError {
+        let key = try qualified(name)
+        let current = try self.component(ctx, key.copy())
+        let defaults = try self.defaults(ctx)
+        let before = defaults.find(key) else return current != none
+        let after = current else return true
+        return not same_component(key, before, after)
+    }
+
+    /// Copy selected overrides, removals and inactive levels. Inherited
+    /// defaults stay with the item type. Check the whole result.
+    pub fn with_changes<C: Ctx>(self, ctx: C, other: ItemEdit, take: FnMut(String) -> bool) -> ItemEdit ! AbiError {
+        let saved = try unpack(try other.build(ctx))
+        var next = self.copy()
+        // Inactive levels live outside the patch. An absent provider can
+        // leave only that part of a component. Ask the filter once either way.
+        var keys = saved.changed_keys()
+        for (key, _) in saved.inactive {
+            if not keys.contains(key) { keys.push(key.copy()) }
+        }
+        for key in keys {
+            if not take(key.copy()) { continue }
+            _ = next.inactive.remove(key.copy())
+            if saved.patch.contains("!{key}") {
+                try next.unset(key)
+                continue
+            }
+            if let value = saved.patch.find(key) {
+                try next.set(key, value)
+            } else {
+                // A previous removal would suppress these levels on reload.
+                _ = next.patch.remove("!{key}")
+            }
+            if let levels = saved.inactive.find(key) {
+                next.inactive.insert(key.copy(), levels.copy())
+            }
+        }
+        return try unpack(try next.build(ctx))
+    }
+
+    /// Compare effective values, leaving both inputs untouched. Inactive
+    /// enchantments are saved outside the component patch and always count.
+    pub fn matches_without<C: Ctx>(self, ctx: C, other: ItemEdit, except: List<String>, ignore_count: bool = false) -> bool ! AbiError {
+        var ignored = Set<String>()
+        for name in except {
+            let key = try qualified(name)
+            if ignored.contains(key) { continue }
+            _ = try handle(ctx, REGISTRY_DATA_COMPONENT_TYPE, key)
+            ignored.insert(key)
+        }
+        let left = try unpack(try self.build(ctx))
+        let right = try unpack(try other.build(ctx))
+        if left.id != right.id or (not ignore_count and left.count != right.count) { return false }
+        var a = try left.defaults(ctx)
+        var b = a.copy()
+        left.apply_changes(mut a)
+        right.apply_changes(mut b)
+        if left.inactive != right.inactive { return false }
+        for key in ignored {
+            _ = a.remove(key.copy())
+            _ = b.remove(key.copy())
+        }
+        return same_stack(Tag.Compound(a), Tag.Compound(b))
     }
 
     /// Copy one resolved value. Absence also overrides the destination's default.

@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### Pause screen dialogs
+
+`pause_dialog_set(dialog)` puts a button on players' Esc screen that opens a dialog of your plugin's, and `dialog_show(player, dialog)` shows a player one at once. Both take the dialog as a data pack has it, in NBT, and need `virtual`. The client does what the buttons say by itself, such as running a command as the player, so no `@on_dialog` handler is called.
+
+- `pause_dialog_set` is for players who join from then on. Call it in `"server_started"`, before anyone can join, and in `@on_reload`, as a live reload takes the dialog away. An empty one takes it away too.
+- The button's text is the dialog's `external_title`. Its `title` goes over the dialog.
+- Both return `bad_argument` for a dialog vanilla can't read. `pause_dialog_set` returns `wrong_phase` while the server starts.
+
+The [Servers sample](../../plugins/samples/README.md#servers) uses both.
+
 ## Camera and border
 
 The camera takes `world`, `pos` (three doubles) and optional `rotation` (yaw and pitch, two floats). It works in the viewer's world, in range and in a chunk already sent to the viewer. The border takes optional `center` (two doubles), `size` (double), `warning_blocks` and `warning_time` (nonnegative integers, time in seconds). Omitted fields use vanilla defaults. The highest handle wins; hiding it restores the next view or the game's own. The real border does not change.
@@ -138,6 +148,30 @@ Text fields take strings or text components. Updates can omit unchanged fields b
 `mode: sidebar` also accepts up to 15 `entries` instead of `lines`. Each compound has a text `label`, an NBT int `score` (negative values allowed), and an optional `number_format`: `{mode:"blank"}` hides the number, `{mode:"styled",style:{bold:1b}}` styles it, and `{mode:"fixed",text:"Points"}` replaces it with text. Without a format the number is shown as a plain integer. An update that sets `entries` replaces `lines`, and vice versa.
 
 `mode: team` also accepts `name_tag_visibility` (`always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`), `collision_rule` (`always`, `never`, `pushOtherTeams`, `pushOwnTeam`), and the NBT byte booleans `friendly_fire` and `see_friendly_invisibles` (`0b` or `1b`). The defaults are `always`, `always`, and `0b` for both flags. These settings are sent to the viewer only and do not change server-side collisions or combat.
+
+With the `virtual` grant, use `calcite.boss_bars` to show a boss bar to selected players. Supply a title with `BossBar.named` or set `title` to a text component. The default bar is full, pink and unsegmented, with all flags off.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+An update keeps omitted fields. `progress` must be finite and between 0 and 1 inclusive. Supplying `flags` replaces `darken_screen`, `play_music` and `create_fog` together. Use `some(BarFlags {})` to clear all three. Use `virtual_hide` to hide the bar from one player and `virtual_destroy` to remove it for everyone.
 
 Use `calcite.scoreboards` to build a scoreboard. Start with `Sidebar.plain` for simple lines or `SidebarRows.Entries` for individual scores and number formats. Use `ScoreView` with `ScoreSlot.PlayerList` or `ScoreSlot.BelowName` for scores next to player names.
 

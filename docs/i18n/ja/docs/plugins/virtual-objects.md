@@ -121,6 +121,16 @@ form.number("count", "How many", 1.0, 64.0, step: 1.0)
 form.checkbox("gift", "Wrap it")
 ```
 
+### ポーズ画面のダイアログ {#pause-screen-dialogs}
+
+`pause_dialog_set(dialog)` は、プラグインのダイアログを開くボタンをプレイヤーの Esc の画面に付けます。`dialog_show(player, dialog)` は、ダイアログをその場でプレイヤーに表示します。どちらもデータパックと同じ形のダイアログを NBT で受け取り、`virtual` が必要です。プレイヤーとしてコマンドを実行するなど、ボタンの動作はクライアントが自分で行うため、`@on_dialog` ハンドラーは呼ばれません。
+
+- `pause_dialog_set` は、それ以降に参加するプレイヤーに効きます。誰も参加できないうちに `"server_started"` で呼び出し、ライブリロードで取り消されるため `@on_reload` でも呼び出してください。空を渡しても取り消されます。
+- ボタンの文字はダイアログの `external_title` です。`title` はダイアログの上に表示されます。
+- バニラが読めないダイアログには、どちらも `bad_argument` を返します。サーバーの起動中は、`pause_dialog_set` は `wrong_phase` を返します。
+
+[Servers サンプル](../../plugins/samples/README.md#servers)は両方を使っています。
+
 ## カメラとボーダー {#camera-and-border}
 
 カメラには `world`、`pos`（double 3 個）、任意の `rotation`（ヨーとピッチ、float 2 個）を指定します。同じワールドの送信済みチャンクで、範囲内の場合に有効です。ボーダーには `center`（double 2 個）、`size`（double）、`warning_blocks`、`warning_time`（非負整数、時間は秒）を指定でき、省略時はバニラの既定値を使います。ハンドルが最大のものが優先され、非表示にすると次の表示かゲーム本来の表示に戻ります。実際のボーダーは変わりません。
@@ -138,6 +148,30 @@ form.checkbox("gift", "Wrap it")
 `mode: sidebar` では `lines` の代わりに最大15個の `entries` を指定できます。各コンパウンドにはテキストの `label`、NBT int の `score`（負の値も可）、省略可能な `number_format` を指定します。`{mode:"blank"}` は数値を隠し、`{mode:"styled",style:{bold:1b}}` は数値にスタイルを適用し、`{mode:"fixed",text:"Points"}` は数値をテキストに置き換えます。書式を省略すると整数をそのまま表示します。更新で `entries` を指定すると既存の `lines` が置き換わり、逆も同様です。
 
 `mode: team` には `name_tag_visibility`（`always`、`never`、`hideForOtherTeams`、`hideForOwnTeam`）、`collision_rule`（`always`、`never`、`pushOtherTeams`、`pushOwnTeam`）、NBT byte の真偽値 `friendly_fire` と `see_friendly_invisibles`（`0b` または `1b`）も指定できます。既定値は両ルールが `always`、両フラグが `0b` です。設定はその閲覧者だけに送られ、サーバー上の衝突や戦闘には影響しません。
+
+`virtual` 権限があれば、`calcite.boss_bars` で指定したプレイヤーにボスバーを表示できます。タイトルは `BossBar.named` で指定するか、`title` にテキストコンポーネントを設定します。既定ではピンク色で満タンのバーが表示され、目盛りはなく、すべての効果がオフです。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx, VIRTUAL_KIND_BOSS_BAR, VirtualObject}
+import calcite.boss_bars.{BarColor, BarFlags, BarOverlay, BossBar}
+
+pub fn charge(ctx: RegionCtx, player: Player) -> VirtualObject ! AbiError {
+    var bar = BossBar.named("Charge")
+    bar.color = some(BarColor.Blue)
+    bar.overlay = some(BarOverlay.Notched10)
+    bar.flags = some(BarFlags { darken_screen: true })
+    let handle = try ctx.virtual_create(VIRTUAL_KIND_BOSS_BAR, try bar.spec())
+    try ctx.virtual_show(handle, player)
+    return handle
+}
+
+pub fn halfway(ctx: RegionCtx, handle: VirtualObject) ! AbiError {
+    let patch = BossBar { progress: some(0.5f32) }
+    try ctx.virtual_update(handle, try patch.spec())
+}
+```
+
+更新時に省略したフィールドは元の値を保ちます。`progress` には 0 以上 1 以下の有限値を指定してください。`flags` を指定すると `darken_screen`、`play_music`、`create_fog` がまとめて置き換わります。3 つともオフにするには `some(BarFlags {})` を使います。`virtual_hide` は特定のプレイヤーに対してバーを非表示にし、`virtual_destroy` は全員のバーを削除します。
 
 `calcite.scoreboards` でスコアボードを作成できます。単純な行には `Sidebar.plain`、行ごとにスコアと数値の書式を指定する場合は `SidebarRows.Entries` を使います。プレイヤー名のそばにスコアを表示するには `ScoreView` で `ScoreSlot.PlayerList` または `ScoreSlot.BelowName` を指定します。
 
