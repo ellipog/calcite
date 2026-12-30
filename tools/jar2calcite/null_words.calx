@@ -1,0 +1,373 @@
+module tools.jar2calcite.null_words
+
+import tools.jar2calcite.bytecode.{
+    ACONST_NULL, ALOAD, ANEWARRAY, ARRAYLENGTH, ASTORE, ATHROW, CHECKCAST, DCMPG, DCONST, DUP, DUP2, DUP2_X2, DUP_X1, DUP_X2, GETFIELD, GETSTATIC, GOTO, I2L, I2S,
+    IADD, IALOAD, IASTORE, ICONST, IFEQ, IFLE, IFNONNULL, IFNULL, IF_ACMPNE, IF_ICMPEQ, IINC, ILOAD, INEG, INSTANCEOF, INVOKEDYNAMIC, INVOKEINTERFACE, INVOKESTATIC, INVOKEVIRTUAL, IRETURN,
+    ISHL, ISTORE, Ins, LCMP, LCONST, LDC, LOOKUPSWITCH, LXOR, MONITORENTER, MONITOREXIT, MULTIANEWARRAY, NEW, NEWARRAY, POP, POP2, PUTFIELD, PUTSTATIC, RETURN, SALOAD, SASTORE, SWAP,
+    TABLESWITCH, decode, jumps, leaves,
+}
+import tools.jar2calcite.classfile.{ClassFile, LocalName, Member, Method, signature}
+
+// What Java says of a null that a plugin's own code meets: `Cannot invoke "org.bukkit.block.Block.getLocation()" because
+// the return value of "org.bukkit.entity.Player.getTargetBlockExact(int)" is null`. The first half is the instruction that
+// met it. For the second it's followed back which instruction put the null on the stack, and that's said as it would be
+// written in Java. Where that can be two different ones, nobody can say, and there's only the first half.
+//
+// All of it is by what Paper's log has said (JEP 358 is what Java calls it): of 77 small cases, each compiled with the names
+// of its variables and without. What none of them shows has no words at all.
+
+/// What a null is said to be the reason for, or where it came from.
+pub struct Words {
+    /// The first half, by its place in the library's `HALVES` (runtime/jrt/null_places.calx), and the name in quotes after
+    /// it, if there's one.
+    pub what: u8
+    pub of: String
+    /// Whether what gave the null is a method, and its name, or how it's written in Java. Nothing where it can't be said.
+    pub returned: bool
+    pub why: String
+}
+
+/// How many parts of `a.b[c].d` are written, from the last one back.
+const MOST_PARTS: i32 = 5
+
+// A value on the stack: the place of the instruction that put it there, or -1 where it can be one of several, and whether it's a
+// `long` or a `double`.
+struct Entry {
+    by: i32
+    wide: bool
+}
+
+const NOWHERE: i32 = -1
+
+/// A method's instructions, and for each what it takes from the stack that counts here.
+pub struct Trail {
+    code: List<Ins>
+    /// The object a call, a field or an array access is on, and an array access's index.
+    on: List<i32>
+    index: List<i32>
+    names: List<LocalName>
+    is_static: bool
+    /// The locals its parameters are in, but for `this`.
+    params: List<i32>
+    places: Map<i32, usize>
+}
+
+fn width(desc: String) -> bool {
+    return desc == "J" or desc == "D"
+}
+
+/// Follows a method's stack.
+pub fn trail(class: ClassFile, m: Method) -> Trail ! String {
+    let code = m.code else fail "it has no code"
+    let all = try decode(code.bytes)
+    var t = Trail { code: all, on: [], index: [], names: code.names.copy(), is_static: m.is_static(), params: [], places: Map() }
+    for (i, ins) in t.code.enumerate() {
+        t.places.insert(ins.at, i)
+        t.on.push(NOWHERE)
+        t.index.push(NOWHERE)
+    }
+    var slot = if t.is_static { 0 } else { 1 }
+    for p in (try signature(m.desc)).params {
+        t.params.push(slot)
+        slot += if width(p) { 2 } else { 1 }
+    }
+    // The stack as each instruction starts that something jumps to, once anything has.
+    var there: Map<usize, List<Entry>> = Map()
+    var next: List<usize> = [0]
+    there.insert(0, [])
+    for h in code.handlers {
+        let at = t.places.get(h.target) else continue
+        there.insert(at, [Entry { by: NOWHERE, wide: false }])
+        next.push(at)
+    }
+    var steps = 0usize
+    while let from = next.pop() {
+        var stack: List<Entry> = []
+        if let known = there.find(from) { stack = known.copy() }
+        var i = from
+        loop {
+            // Each place is gone over at most a few times more than its stack is deep.
+            steps += 1
+            if steps > t.code.len() * 64 { fail "its jumps go round for too long" }
+            let ins = t.code[i].copy()
+            if ins.op == INVOKEDYNAMIC or (ins.op >= GETSTATIC and ins.op <= INVOKEINTERFACE) { try t.member(class, i, ins, mut stack) } else { try t.step(class, i, ins, mut stack) }
+            if jumps(ins.op) {
+                try t.reach(ins.a, stack, mut there, mut next)
+                for (_, to) in ins.cases { try t.reach(to, stack, mut there, mut next) }
+            }
+            if leaves(ins.op) { break }
+            i += 1
+            if i >= t.code.len() { fail "it runs past its end" }
+            if there.contains(i) {
+                try t.reach(t.code[i].at, stack, mut there, mut next)
+                break
+            }
+        }
+    }
+    return t
+}
+
+fn take(stack: mut List<Entry>) -> Entry ! String {
+    let v = stack.pop() else fail "it takes from an empty stack"
+    return v
+}
+
+impl Trail {
+    // Something goes on at `to` with this stack. What was there already keeps only what's the same.
+    fn reach(self, to: i32, stack: List<Entry>, there: mut Map<usize, List<Entry>>, next: mut List<usize>) ! String {
+        let at = self.places.get(to) else fail "it jumps into an instruction"
+        if not there.contains(at) {
+            there.insert(at, stack.copy())
+            next.push(at)
+            return
+        }
+        var merged: List<Entry> = []
+        if let had = there.find(at) { merged = had.copy() }
+        if merged.len() != stack.len() { fail "its stack isn't as deep each time it gets to {to}" }
+        var is_new = false
+        for i in 0..stack.len() {
+            if merged[i].by != stack[i].by and merged[i].by != NOWHERE {
+                merged[i].by = NOWHERE
+                is_new = true
+            }
+        }
+        if is_new {
+            there.insert(at, merged)
+            next.push(at)
+        }
+    }
+
+    // Fields and calls.
+    fn member(mut self, class: ClassFile, i: usize, ins: Ins, stack: mut List<Entry>) ! String {
+        let me = i32.wrap(i)
+        if ins.op == INVOKEDYNAMIC {
+            let desc = try class.call_site_type(usize.wrap(ins.a))
+            let sig = try signature(desc)
+            for _ in sig.params { _ = try take(mut stack) }
+            if sig.result != "V" { stack.push(Entry { by: me, wide: width(sig.result) }) }
+            return
+        }
+        let m = try class.member(usize.wrap(ins.a))
+        if ins.op >= INVOKEVIRTUAL {
+            let sig = try signature(m.desc)
+            for _ in sig.params { _ = try take(mut stack) }
+            if ins.op != INVOKESTATIC { self.on[i] = (try take(mut stack)).by }
+            if sig.result != "V" { stack.push(Entry { by: me, wide: width(sig.result) }) }
+            return
+        }
+        if ins.op == PUTSTATIC or ins.op == PUTFIELD { _ = try take(mut stack) }
+        if ins.op == GETFIELD or ins.op == PUTFIELD { self.on[i] = (try take(mut stack)).by }
+        if ins.op == GETSTATIC or ins.op == GETFIELD { stack.push(Entry { by: me, wide: width(m.desc) }) }
+    }
+
+    fn step(mut self, class: ClassFile, i: usize, ins: Ins, stack: mut List<Entry>) ! String {
+        let me = i32.wrap(i)
+        let op = ins.op
+        match op {
+            0 | IINC | GOTO | RETURN => {},
+            ACONST_NULL..=DCONST => stack.push(Entry { by: me, wide: op == LCONST or op >= DCONST }),
+            LDC => stack.push(Entry { by: me, wide: class.is_wide_constant(usize.wrap(ins.a)) }),
+            // `iload`, `lload`, `fload`, `dload` and `aload`, and so on for the arrays.
+            ILOAD..=ALOAD => stack.push(Entry { by: me, wide: (op - ILOAD) % 2 == 1 and op < ALOAD }),
+            IALOAD..=SALOAD => {
+                self.index[i] = (try take(mut stack)).by
+                self.on[i] = (try take(mut stack)).by
+                stack.push(Entry { by: me, wide: op == IALOAD + 1 or op == IALOAD + 3 })
+            },
+            ISTORE..=ASTORE | POP | IFEQ..=IFLE | IFNULL..=IFNONNULL | TABLESWITCH..=LOOKUPSWITCH => _ = try take(mut stack),
+            IRETURN..RETURN => _ = try take(mut stack),
+            IASTORE..=SASTORE => {
+                _ = try take(mut stack)
+                self.index[i] = (try take(mut stack)).by
+                self.on[i] = (try take(mut stack)).by
+            },
+            POP2 => if not (try take(mut stack)).wide { _ = try take(mut stack) },
+            DUP..=SWAP => try shuffle(op, mut stack),
+            IADD..=LXOR => {
+                let right = try take(mut stack)
+                if op >= INEG and op < ISHL {
+                    stack.push(Entry { by: me, wide: right.wide })
+                } else {
+                    let left = try take(mut stack)
+                    stack.push(Entry { by: me, wide: left.wide })
+                }
+            },
+            I2L..=I2S => {
+                _ = try take(mut stack)
+                stack.push(Entry { by: me, wide: [133u8, 135, 138, 140, 141, 143].contains(op) })
+            },
+            LCMP..=DCMPG => {
+                _ = try take(mut stack)
+                _ = try take(mut stack)
+                stack.push(Entry { by: me, wide: false })
+            },
+            IF_ICMPEQ..=IF_ACMPNE => {
+                _ = try take(mut stack)
+                _ = try take(mut stack)
+            },
+            NEW => stack.push(Entry { by: me, wide: false }),
+            NEWARRAY | ANEWARRAY | INSTANCEOF => {
+                _ = try take(mut stack)
+                stack.push(Entry { by: me, wide: false })
+            },
+            // It leaves what's there, so where that came from stays.
+            CHECKCAST => {},
+            MULTIANEWARRAY => {
+                for _ in 0..ins.b { _ = try take(mut stack) }
+                stack.push(Entry { by: me, wide: false })
+            },
+            ARRAYLENGTH => {
+                self.on[i] = (try take(mut stack)).by
+                stack.push(Entry { by: me, wide: false })
+            },
+            ATHROW | MONITORENTER | MONITOREXIT => self.on[i] = (try take(mut stack)).by,
+            _ => fail "instruction {op}, which Java stopped using in version 7",
+        }
+    }
+
+    /// What Java says of the null that the instruction at `at` meets, or `none` where it's of a kind nobody has seen yet.
+    pub fn said(self, class: ClassFile, at: i32) -> Words? {
+        return if let ok(w) = self.words(class, at) { w } else { none }
+    }
+
+    fn words(self, class: ClassFile, at: i32) -> Words? ! String {
+        let i = self.places.get(at) else return none
+        let ins = self.code[i].copy()
+        let what = what_of(ins.op) else return none
+        var of = String()
+        if ins.op >= INVOKEVIRTUAL and ins.op <= INVOKEINTERFACE {
+            let m = try class.member(usize.wrap(ins.a))
+            // Such as `clone()` of an array.
+            if m.owner.starts_with("[") { return none }
+            of = try method_name(m)
+        } else if ins.op == GETFIELD or ins.op == PUTFIELD {
+            of = (try class.member(usize.wrap(ins.a))).name.copy()
+        }
+        let source = self.on[i]
+        if source < 0 { return some(Words { what: what, of: of, returned: false, why: "" }) }
+        let by = self.code[usize.wrap(source)].copy()
+        let returned = by.op >= INVOKEVIRTUAL and by.op <= INVOKEINTERFACE
+        return some(Words { what: what, of: of, returned: returned, why: (try self.written(class, source, MOST_PARTS)) ?? String() })
+    }
+
+    // What gives a value, as it's written in Java, with so many parts at the most, or `none` where it can't be written.
+    fn written(self, class: ClassFile, from: i32, parts: i32) -> String? ! String {
+        if from < 0 or parts == 0 { return none }
+        let i = usize.wrap(from)
+        let ins = self.code[i].copy()
+        match ins.op {
+            ACONST_NULL => return some(String("null")),
+            ICONST => return some("{ins.a}"),
+            ILOAD..=ALOAD => return some(try self.local(class, ins)),
+            GETSTATIC => {
+                let m = try class.member(usize.wrap(ins.a))
+                return some("{dotted(m.owner)}.{m.name}")
+            },
+            GETFIELD => {
+                let m = try class.member(usize.wrap(ins.a))
+                let of = (try self.written(class, self.on[i], parts - 1)) else return some(m.name.copy())
+                return some("{of}.{m.name}")
+            },
+            INVOKEVIRTUAL..=INVOKEINTERFACE => return some(try method_name(try class.member(usize.wrap(ins.a)))),
+            IALOAD..=SALOAD => {
+                let of = (try self.written(class, self.on[i], parts - 1)) ?? String("<array>")
+                let index = self.index[i]
+                // A number is written also where there'd be no part left for it.
+                let is_number = index >= 0 and self.code[usize.wrap(index)].op == ICONST
+                if parts == 1 and not is_number { fail "nobody has seen what Java writes here" }
+                let place = (try self.written(class, index, if is_number { 1 } else { parts - 1 })) ?? String("...")
+                return some("{of}[{place}]")
+            },
+            _ => return none,
+        }
+    }
+
+    // A local by its name. Without one it's a parameter by its place among them, or another by its number.
+    fn local(self, class: ClassFile, ins: Ins) -> String ! String {
+        if let n = self.names.find(|n| n.slot == ins.a and n.start <= ins.at and ins.at < n.end) { return try class.utf8(n.name) }
+        if ins.a == 0 and not self.is_static { return "this" }
+        return if let k = self.params.position(|p| p == ins.a) { "<parameter{k + 1}>" } else { "<local{ins.a}>" }
+    }
+}
+
+fn shuffle(op: u8, stack: mut List<Entry>) ! String {
+    let top = try take(mut stack)
+    match op {
+        SWAP => {
+            let under = try take(mut stack)
+            stack.push(top)
+            stack.push(under)
+        },
+        DUP | DUP_X1 | DUP_X2 => {
+            var under: List<Entry> = []
+            if op != DUP {
+                let one = try take(mut stack)
+                if op == DUP_X2 and not one.wide { under.push(try take(mut stack)) }
+                under.push(one)
+            }
+            stack.push(top)
+            stack.extend(under)
+            stack.push(top)
+        },
+        _ => {
+            var pair = [top].to_list()
+            if not top.wide { pair.insert(0, try take(mut stack)) }
+            var under: List<Entry> = []
+            if op != DUP2 {
+                let one = try take(mut stack)
+                if op == DUP2_X2 and not one.wide { under.push(try take(mut stack)) }
+                under.push(one)
+            }
+            stack.extend(pair)
+            stack.extend(under)
+            stack.extend(pair)
+        },
+    }
+}
+
+// The first half.
+fn what_of(op: u8) -> u8? {
+    return match op {
+        INVOKEVIRTUAL | 183 | INVOKEINTERFACE => some(0),
+        GETFIELD => some(1),
+        PUTFIELD => some(2),
+        ARRAYLENGTH => some(3),
+        ATHROW => some(4),
+        MONITORENTER => some(5),
+        // Eight kinds of arrays to load from, and as many to store to.
+        IALOAD..=SALOAD => some(6 + op - IALOAD),
+        IASTORE..=SASTORE => some(14 + op - IASTORE),
+        _ => none,
+    }
+}
+
+fn dotted(name: String) -> String {
+    return name.replace("/", ".")
+}
+
+// A type as Java writes it there: `String` and `Object` without their package, and all others with it.
+fn type_name(desc: String) -> String {
+    var deep = 0usize
+    while deep < desc.len() and desc.byte_at(deep) == b'[' { deep += 1 }
+    let bare = desc[deep..]
+    let name = match bare {
+        "Z" => String("boolean"),
+        "B" => String("byte"),
+        "C" => String("char"),
+        "S" => String("short"),
+        "I" => String("int"),
+        "J" => String("long"),
+        "F" => String("float"),
+        "D" => String("double"),
+        "Ljava/lang/String;" => String("String"),
+        "Ljava/lang/Object;" => String("Object"),
+        _ => dotted(bare[1..bare.len() - 1].copy()),
+    }
+    return "{name}{"[]".repeat(deep)}"
+}
+
+fn method_name(m: Member) -> String ! String {
+    let sig = try signature(m.desc)
+    let owner = if m.owner.starts_with("[") { type_name(m.owner) } else { type_name("L{m.owner};") }
+    return "{owner}.{m.name}({sig.params.map(|p| type_name(p)).join(", ")})"
+}
