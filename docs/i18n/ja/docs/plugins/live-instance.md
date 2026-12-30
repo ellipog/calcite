@@ -499,7 +499,7 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 
 live 呼び出しでは、`calcite.explosions.explode(ctx, at, power, blocks)` に `Location`、0 から 128 までの威力（`f32`）、`u32` の `LIVE_EXPLOSION_*` モードを渡します。戻り値は爆発が起きたかどうかです。残りの引数の既定値は順に `fire = false, source = none, include_source = false, damage = ""` です。`source` に `some(entity)` を渡すと `live_explode_with_source` を呼び出します。`include_source` が `true` のときに発生元を省くと `bad_argument` になります。
 
-`explosion` のリージョンハンドラーでは、`calcite.explosions.spare_blocks(ctx, mut event, spared)` に `List<BlockPos>` を渡します。現在の `blocks` から一致する位置を取り除き、その数を `usize` で返します。`power` を変えると、爆発が届くブロックを計算し直し、リストへの変更を破棄します。
+`explosion` のリージョンハンドラーでは、`calcite.explosions.spare_blocks(ctx, mut event, spared)` に `List<BlockPos>` を渡します。現在の `blocks` から一致する位置を取り除き、その数を `usize` で返します。`power` を変えると、爆発が届くブロックを計算し直し、リストへの変更を破棄します。ほかのプラグインがハンドラーの前後に変えることもあるため、返された数だけブロックが残るとは限りません。必ず守りたい場所には [`world_guards_set`](api/world.md#world_guards_set) を使ってください。
 
 API 1.97 以降、`live_particles` の振動パーティクルは移動中のエンティティを追跡できます。`destination` に対象の UUID を使った `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` を、`arrival_in_ticks` に正の整数を指定します。既定では対象の足元に向かいます。送信先の `y_offset` で足元からの高さを指定できます。立っているプレイヤーの目の高さなら 1.62 です。対象は同じワールドにいる必要があります。`far` や `only` を使っても、対象を追跡中のプレイヤーと対象のプレイヤー本人にしか見えません。
 
