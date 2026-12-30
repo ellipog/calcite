@@ -2427,14 +2427,20 @@ fn break_snapshot(f: Facts, pos: BlockPos, state: u32, before: own Tag?, op: i64
 }
 
 // What dropped from a block that a plugin had a player break in its call, held back till the plugin's listeners have heard of it (CAL-2839). `from`
-// is where the break's own begin in the level's queue.
+// is where the break's own begin in the level's queue. So is the wear of the tool, before its enchantments, where the plugin `wears` it: 0 where it
+// takes none or has taken it.
 struct HeldBreak {
     number: i32
     plugin: String
+    player: u64
     world: u64
     pos: BlockPos
     from: usize
     drops: List<Dropped> = List<Dropped>()
+    wears: bool = false
+    wear: i32 = 0
+    // Whether its drops have fallen, and only its wear is held.
+    has_fallen: bool = false
 }
 
 struct BreakRewards {
@@ -14347,6 +14353,8 @@ enum PlayerTask {
     Joined
     /// To write on the sign at x, y and z of their world, its front or its back.
     Sign(i32, i32, i32, bool)
+    /// To have the tool they mined with wear so much, or what the plugin's own listeners left of the second number (CAL-2839).
+    Wear(i32, i32, String?)
 }
 
 // A command as it's read: the command, or why there's none.
@@ -27491,7 +27499,10 @@ impl Network {
     pub fn tick(mut self, now: u64, budget: (Instant, u64)? = none) {
         self.profiler.start_tick(now)
         // No plugin's call runs now, so nothing's held any more, even where one ended in a way that nobody foresaw.
-        if let h = self.holding.take() { self.falls(h) }
+        if let h = self.holding.take() {
+            self.falls(h)
+            self.wears_after(h)
+        }
         self.let_fall(none)
         let cutoff = if self.link.replaying() { 0u64 } else if let d = self.driver.value {
             if d.host.plugins.is_empty() { 0u64 } else if let (origin, deadline) = budget {
@@ -62326,13 +62337,14 @@ impl Network {
                 let d = con.player.dim
                 // `drops` and `xp` are what they made of the break itself.
                 let holds = int_or(m, "holds", 0) != 0
+                let wears = int_or(m, "wears", 0) != 0
                 let left = left_of(m)
                 if not self.answers_now {
                     if holds { self.break_owner = some(plugin.copy()) }
                     self.owner_left = left.copy()
-                } else if holds or left != none {
+                } else if holds or wears or left != none {
                     self.last_held = self.last_held.wrapping_add(1).max(1)
-                    self.holding = some(HeldBreak { number: self.last_held, plugin: plugin.copy(), world: self.plugin_world_handle(d), pos: BlockPos { x: x, y: y, z: z }, from: self.levels[d].dropped.len() })
+                    self.holding = some(HeldBreak { number: self.last_held, plugin: plugin.copy(), player: plugin_player(con), wears: wears, world: self.plugin_world_handle(d), pos: BlockPos { x: x, y: y, z: z }, from: self.levels[d].dropped.len() })
                 }
                 let broke = self.destroy_block(mut con, x, y, z, mut is_cancelled, is_freed: int_or(m, "freed", 0) != 0)
                 self.heard_by_all()
@@ -62349,15 +62361,21 @@ impl Network {
                         self.falls_as_left(h, m)
                         h.drops = self.levels[d].hold_rewards(from)
                     }
-                    if broke and holds {
+                    if not (broke and holds) {
+                        self.falls(h)
+                        h.drops = []
+                    }
+                    if broke and holds { out.insert(String("drops"), Tag.List(held_stacks(h.drops, self.items))) }
+                    if h.wear > 0 { out.insert(String("wear"), Tag.Int(h.wear)) }
+                    if (broke and holds) or h.wear > 0 {
                         out.insert(String("held"), Tag.Int(h.number))
-                        out.insert(String("drops"), Tag.List(held_stacks(h.drops, self.items)))
                         self.held_breaks.push(h)
-                    } else { self.falls(h) }
+                    }
                 }
                 answer = LiveAnswer.Done(Tag.Compound(out))
             },
             "drop_held" => answer = self.drop_left(m, plugin),
+            "wear_held" => answer = self.wear_left(mut con, m, plugin),
             // How far they're sent chunks, up to the server's own distance, which 0 goes back to.
             "view_distance" => {
                 let n = int_or(m, "chunks", 0)
@@ -79223,15 +79241,50 @@ impl Network {
         if self.held_breaks.is_empty() { return }
         let all = self.held_breaks.copy()
         self.held_breaks.clear()
-        for h in all { if plugin == none or plugin == some(h.plugin.copy()) { self.falls(h) } else { self.held_breaks.push(h.copy()) } }
+        for h in all {
+            if plugin == none or plugin == some(h.plugin.copy()) {
+                self.falls(h)
+                self.wears_after(h)
+            } else { self.held_breaks.push(h.copy()) }
+        }
+    }
+
+    // The wear that's still held of `h` comes once no call runs, as after any break, if its player's still there.
+    fn wears_after(mut self, h: HeldBreak) {
+        if h.wear <= 0 { return }
+        let slot = self.plugin_slot(h.player) else return
+        let con = self.take_conn(slot) else return
+        self.queued.push_last(Queued.ForPlugin(con.conn, PlayerTask.Wear(h.wear, h.wear, none)))
+        self.put_conn(slot, con)
+    }
+
+    // The plugin's own listeners have heard of the wear held by the number in `m`, and `amount` is left of what was `asked`. It comes at once, or as
+    // the call ends where others are to be asked.
+    fn wear_left(mut self, con: mut Connection, m: JavaHashMap<String, Tag>, plugin: String) -> LiveAnswer {
+        let number = int_or(m, "held", 0)
+        let at = self.held_breaks.position(|h| h.number == number and h.plugin == plugin and h.wear > 0) else return LiveAnswer.Refused(STATUS_NOT_FOUND, "no wear is held by that number")
+        let asked = self.held_breaks[at].wear
+        self.held_breaks[at].wear = 0
+        let amount = int_or(m, "amount", 0)
+        if amount <= 0 { return LiveAnswer.Done(Tag.End) }
+        if self.others_listen(EVENT_ITEM_DAMAGE, plugin) or self.others_listen(EVENT_ITEM_BREAK, plugin) {
+            self.queued.push_last(Queued.ForPlugin(con.conn, PlayerTask.Wear(amount, asked, some(plugin.copy()))))
+        } else { self.wear_told(mut con, 0, amount, asked, plugin) }
+        return LiveAnswer.Done(Tag.End)
     }
 
     // What the plugin's listeners left of the drops it was told of, `m`, which come now: those it had, each with what they made of it, or others.
     fn drop_left(mut self, m: JavaHashMap<String, Tag>, plugin: String) -> LiveAnswer {
         let number = int_or(m, "held", 0)
-        let at = self.held_breaks.position(|h| h.number == number and h.plugin == plugin) else return LiveAnswer.Refused(STATUS_NOT_FOUND, "nothing is held by that number")
-        let h = self.held_breaks.remove(at)
+        let at = self.held_breaks.position(|h| h.number == number and h.plugin == plugin and not h.has_fallen) else return LiveAnswer.Refused(STATUS_NOT_FOUND, "nothing is held by that number")
+        var h = self.held_breaks.remove(at)
         self.falls_as_left(h, m)
+        // Its wear is held till it's spoken of too, or till the call ends.
+        if h.wear > 0 {
+            h.drops = []
+            h.has_fallen = true
+            self.held_breaks.push(h)
+        }
         return LiveAnswer.Done(Tag.End)
     }
 
@@ -146761,6 +146814,15 @@ impl Network {
     }
 
     fn mine_block(mut self, con: mut Connection, f: Facts, state: u32) {
+        // A plugin that had them break it tells its own listeners of the wear in its call, so that waits (CAL-2839). It counts as used all the same.
+        if self.dry == none and (if let h = self.holding { h.wears } else { false }) {
+            let tool = con.player.inventory.menu_slot(usize.wrap(36 + con.player.selected))
+            let damage = if let items = self.items { mining_damage(tool, f, state, items) } else { none }
+            let amount = damage else return
+            if let h = mut self.holding { h.wear = amount }
+            con.player.stats.award(String("minecraft:used"), stack_item(tool), 1)
+            return
+        }
         let mining = self.mining(mut con, f, state)
         if let wear = mining.wear {
             self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
@@ -158256,6 +158318,15 @@ impl Network {
                 },
                 PlayerTask.Commands => self.send_commands(mut con),
                 PlayerTask.Save => self.save_player_as(con, con.player.stats),
+                PlayerTask.Wear(amount, asked, owner) => {
+                    if let by = owner { self.wear_told(mut con, 0, amount, asked, by) } else {
+                        let hand = usize.wrap(36 + con.player.selected)
+                        if let wear = self.roll_wear(mut con, hand, 0, amount, true) {
+                            self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
+                            _ = self.apply_wear(mut con, wear, 0, true)
+                        }
+                    }
+                },
                 PlayerTask.Joined => if self.has_live() { self.live_player_tells(mut con, LIVE_CALL_PLAYER_JOIN) },
                 PlayerTask.Sign(x, y, z, front) => {
                     let d = con.player.dim
