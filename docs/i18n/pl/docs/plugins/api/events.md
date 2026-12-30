@@ -1783,3 +1783,56 @@ Z gotowego wzoru ma powstać golem lub wither. Anulowanie pozostawia wzór bez z
 | `world` | [`handle:world`](README.md#handles) | nie | Świat zawierający wzór. |
 | `blocks` | `list:block_pos` | nie | Pozycje wzoru w kolejności usuwania, w tym miejsca, w których musi być powietrze. |
 | `states` | `nbt` | nie | Tablica liczb całkowitych z identyfikatorami stanów bloków w czasie działania, w kolejności `blocks`. |
+
+## sulfur_cube_swallow
+
+Kostka siarki przyjęła blok z ręki gracza. Anulowanie pozostawia oba stosy na miejscu. Zmiana proponowanego przedmiotu wymaga `world_write` i pozostawia stos gracza bez zmian.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Kostka siarki. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
+| `old` | `item` | nie | Blok, który kostka by wypluła, jeśli go ma. Opcjonalne. |
+| `item` | `item` | tak | Jeden blok do połknięcia. Ostateczny blok musi nadawać się do połknięcia i być innego typu od poprzedniego. |
+
+## sulfur_launch
+
+Gejzer silnej siarki nadał bytowi prędkość skierowaną w górę. Zdarzenie zgłasza każdy nadany impuls, także w przypadku graczy. Filtr wybiera wyrzucony byt. Wywołanie jest pomijane, jeśli wtyczkom nie został już czas w tym ticku.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok silnej siarki. |
+| `source` | `block_pos` | nie | Miejsce, w którym gejzer wytryskuje ponad wodę. |
+| `velocity` | `vec3` | nie | Prędkość dodana przez impuls w blokach na tick. |
+| `motion` | `vec3` | nie | Prędkość tuż po impulsie w blokach na tick. |
+
+## dragon_cloud
+
+Smoczy oddech lub smocza kula ognia zaraz utworzy chmurę. Anulowanie zapobiega powstaniu chmury, a w przypadku kuli także efektowi cząsteczkowemu przy trafieniu. Późniejsze zdarzenie `entity_spawn` nadal może odrzucić chmurę.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Chmura przed utworzeniem. Odczytaj jej środek za pomocą `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | nie | Smok lub kula ognia. Nawet jeśli kula już zniknęła, można ją dopasować do pola `projectile` w zdarzeniu `projectile_hit`. |
+| `cause` | `str` | nie | `breath` oznacza oddech siedzącego smoka, a `fireball` trafienie kulą ognia. |
+| `radius` | `f32` | nie | Początkowy promień w blokach. |
+| `wait_ticks` | `i32` | nie | Liczba ticków, po której chmura zacznie nakładać efekty. |
+| `duration` | `i32` | nie | Liczba ticków działania po odczekaniu, o ile chmura nie zniknie wcześniej. |
+| `targets` | [`list:handle:entity`](README.md#handles) | nie | Dla kuli ognia do 1024 kandydatów do wyznaczenia środka w kolejności wyszukiwania. Lista może być pusta. Obecność na niej nie oznacza trafienia. Opcjonalne. |
+| `more` | `bool` | nie | Dla kuli ognia wartość prawdziwa, gdy pominięto któregoś z kandydatów. Opcjonalne. |

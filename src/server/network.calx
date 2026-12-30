@@ -6,6 +6,7 @@
 /// `ServerGamePacketListenerImpl` and `PlayerList` do, with players' chat as they handle it.
 module server.network
 
+import plugin.abi_v1.{EVENT_DRAGON_CLOUD, EVENT_SULFUR_CUBE_SWALLOW, EVENT_SULFUR_LAUNCH}
 import plugin.abi_v1.{EVENT_THROWN_EGG_HATCH, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE}
 import plugin.abi_v1.{CAP_MODDED_CLIENTS}
 import plugin.net_hooks.{CraftingTransfer, MAX_PAYLOAD}
@@ -375,7 +376,7 @@ import world.chunk.{BlockStates, Chunk, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAV
 import world.brain.{BrainTable, MEMORY_ATTACK_TARGET, MEMORY_BREEZE_JUMP_TARGET, Near, PLAYER, Told as MobTold}
 import world.collision.{Aabb, CollisionBlocks, CollisionStates, EntityCollision, counted_ground, eyes_at, scaled_eye_height, scaled_pose_size}
 import world.push_ups.{lift_by, shape_bounds}
-import world.entities.{AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
+import world.entities.{GEYSER_LIFT, GeyserLaunch, AreaEffect, FallShare, AreaPlayer, AreaTargets, NearTnt, Blasted, Blow, BOATS, PROPS, worn_masks, GhastSync, body_looted, snapshot_looted, stand_asked, CARTS, HANGING, Hit, Impact, Redirect, Related, Entities, EntityMail, ShooterEffect, RideEvent, forced_turn, FreeChicken, Picking, NO_CONTROLS, PearlOwner, PortalDue, Reached, RiderTaken, MobAttack, Stabber, Steered, ThrownPicked, Unseat, mob_asked, tag_change}
 import world.body.{BLOCKS_SOURCE, Body, BodyFacts, EntitySound, HORSE_TYPES, HOSTILE_SOURCE, NEUTRAL_SOURCE, PLAYERS_SOURCE, TAMABLE_TYPES, among, across_enough, angles_set, bool_or, death_loot_table_problem, entity_base_problems, FieldErrors, insecure_uuid, int_or, living_base_problems, load_problems, loaded_angles, loaded_motion, player_problems, uuid_problem, on_pos_of, push_between, rotated_delta, short_or, splash_draws, stood_on_at, support_of, tag_bits}
 import world.uuids.{uuid_of, uuid_tag, whole_uuid_of}
 import world.item_binding.{allowed as binding_allows, bound as soulbound}
@@ -510,7 +511,7 @@ import world.slots.{Pick, Provider, SlotRef, SlotSet, range_slots}
 import world.crafting.{Input as CraftInput, RecipeCache, find as find_crafting, look as look_crafting, made_by, remaining_by, result as crafted, wanted as wanted_craft}
 import world.brain_dump.{Names, brain_dump, held_ids}
 import world.goal_names.{debug_goals, edit_name}
-import world.goals.{Bred, GoalSelector, GoalTable, Grazed, PluginGoal, sees as line_of_sight}
+import world.goals.{TEMPT_SULFUR_SWALLOWABLE, Bred, GoalSelector, GoalTable, Grazed, PluginGoal, sees as line_of_sight}
 import world.mob.{GOAL_PHASE_START, GoalAnswer, GoalCalls, takes_orders, follows_paths}
 import world.enchanting_table.{Offers, bookshelves, enchantable, enchanted_with, table_offers, table_picks}
 import world.anvil.{ANVIL_LIMIT, Anvil, anvil_result, anvil_work, remove_component_named, repairs, valid_name}
@@ -28735,9 +28736,10 @@ impl Network {
             }
         }
         let not_affected = self.not_affected_by_geysers()
+        var lifted: List<GeyserLaunch>? = if self.dry == none and self.plugins_listen(EVENT_SULFUR_LAUNCH) { some(List<GeyserLaunch>()) } else { none }
         var all = self.take_entities(d)
         let found = all.list.in_box_order(b)
-        all.list.geyser_launch(b, f64(0.3f32) + f64(water) * 0.1, steerers, carried, not_affected)
+        all.list.geyser_launch(b, f64(0.3f32) + f64(water) * 0.1, steerers, carried, not_affected, mut lifted)
         self.put_entities(d, all)
         // A player there, no spectator and alive, has their fall back to 1 where it's past that
         // and they go down slower than half a block a tick, `checkFallDistanceAccumulation`; then,
@@ -28755,11 +28757,37 @@ impl Network {
                         c.player.fall = 1.0
                     }
                     if not c.player.abilities.flying and c.player.vehicle == none and not player_immune and c.player.vy < below {
-                        c.player.vy = c.player.vy + f64(0.2f32)
+                        c.player.vy = c.player.vy + f64(GEYSER_LIFT)
+                        if let rows = mut lifted {
+                            rows.push(GeyserLaunch { id: id, x: c.player.x, z: c.player.z, motion: (c.player.vx, c.player.vy, c.player.vz) })
+                        }
                     }
                 }
             }
             self.put_conn(slot, c)
+        }
+        if let rows = lifted {
+            if not rows.is_empty() { self.tell_sulfur_launches(d, p, rows) }
+        }
+    }
+
+    // Finish the whole pulse before calling out. Report precisely the impulses
+    // the level applied, in that order, with one directory for the column.
+    fn tell_sulfur_launches(mut self, d: usize, p: BeaconPulse, rows: List<GeyserLaunch>) {
+        let frame = self.region_frame()
+        for row in rows {
+            let handle = self.entity_interact_handle(row.id) else continue
+            let (vx, vy, vz) = row.motion
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("entity"), Tag.Long(i64.wrap(handle)))
+            fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+            fields.insert(String("pos"), Tag.IntArray([p.x, p.y, p.z]))
+            fields.insert(String("source"), Tag.IntArray([p.x, p.top, p.z]))
+            fields.insert(String("velocity"), Tag.List([Tag.Double(0.0), Tag.Double(f64(GEYSER_LIFT)), Tag.Double(0.0)]))
+            fields.insert(String("motion"), Tag.List([Tag.Double(vx), Tag.Double(vy), Tag.Double(vz)]))
+            let ok(input) = frame_event(fields, EVENT_SULFUR_LAUNCH) else continue
+            let (x, z) = (mth_floor(row.x), mth_floor(row.z))
+            _ = self.framed_region_event(frame.copy(), d, EVENT_SULFUR_LAUNCH, input, x, z, none, 0, [(x >> 4, z >> 4)])
         }
     }
 
@@ -45485,7 +45513,7 @@ impl Network {
         let draws: EntityDraws? = if defers_writes(event) and event != EVENT_ENTITY_DAMAGE and self.ticking_entities { none } else { some(self.lend_draws()) }
         // A hit can have a mob out of its level even outside its tick. Keep chunks in place
         // through wear and repairs too, until the action has spent its durability or experience.
-        let busy = event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or (event == EVENT_ENTITY_DAMAGE and (self.ticking_entities or striker != none)) or self.driver_out()
+        let busy = event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or (event == EVENT_ENTITY_DAMAGE and (self.ticking_entities or striker != none)) or self.driver_out()
         var drawn: EntityDraws? = none
         self.lend_players()
         var outcome = missed
@@ -46248,7 +46276,7 @@ impl Network {
             let asked = driver.host.asked_so_far()
             outcome = driver.host.dispatch_fields(event, SCOPE_REGION, input, target)
             driver.host.bindings.in_level = busy
-            if event == EVENT_ENTITY_SPAWN { driver.host.chain_asked(asked) }
+            if event == EVENT_ENTITY_SPAWN or event == EVENT_DRAGON_CLOUD { driver.host.chain_asked(asked) }
             driver.host.clear_region()
             driver.host.bindings.region_entities = none
             drawn = driver.host.bindings.draws.take()
@@ -70239,16 +70267,24 @@ impl Network {
         self.send_level_events(d)
         let cloud_id = self.take_entity_id()
         let seed = self.entity_seed(cloud_id)
-        if let lent = es.list.lend_mob(id) {
-            var mob = lent
-            mob.set_dragon_flame(cloud_id)
-            es.list.give_back_mob(mob)
-        }
         let (x, y, z) = at
         let cloud = EffectCloud.breathed(cloud_id, seed, x, y, z, owner)
         self.put_entities(d, es)
+        if self.dry == none and self.plugins_listen(EVENT_DRAGON_CLOUD) and not self.dragon_cloud_let(d, cloud, id, none, false) {
+            return self.take_entities(d)
+        }
         self.add_cloud(d, cloud)
-        return self.take_entities(d)
+        // A later `entity_spawn` or UUID check can still refuse it. Only remember a flame
+        // the dragon will have to put out when the phase ends.
+        var all = self.take_entities(d)
+        if all.list.is_cloud(cloud_id) {
+            if let lent = all.list.lend_mob(id) {
+                var mob = lent
+                mob.set_dragon_flame(cloud_id)
+                all.list.give_back_mob(mob)
+            }
+        }
+        return all
     }
 
     // `show_one`'s `Shown.Quenched`, in a function of its own, so its locals aren't in a debug
@@ -86026,6 +86062,36 @@ impl Network {
         return (self.take_entities(d), player_hurt)
     }
 
+    // The dragon or fireball `source` has a cloud ready, still outside the level. Only a
+    // fireball has `targets`, even where it met no living thing. As for `entity_spawn`,
+    // lend the pending snapshot in its own region and queue writes behind the hit.
+    fn dragon_cloud_let(mut self, d: usize, cloud: EffectCloud, source: i32, targets: own List<Tag>?, more: bool) -> bool {
+        let sight = sight_of_entity(Entity.Cloud(cloud.copy()))
+        let kind = self.sight_kind(sight) else return true
+        let entity = entity_snapshot(cloud.body.id, kind, sight.body, sight.health, sight.on_fire, sight.shared)
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(d))))
+        fields.insert(String("entity"), Tag.Long(i64.wrap(entity.entity)))
+        fields.insert(String("source"), Tag.Long(i64.wrap(mob_handle(source))))
+        fields.insert(String("radius"), Tag.Float(cloud.radius()))
+        fields.insert(String("wait_ticks"), Tag.Int(cloud.wait_time))
+        fields.insert(String("duration"), Tag.Int(cloud.duration))
+        if let rows = targets {
+            fields.insert(String("cause"), Tag.Str(String("fireball")))
+            fields.insert(String("targets"), Tag.List(rows))
+            fields.insert(String("more"), Tag.Byte(if more { 1i8 } else { 0i8 }))
+        } else {
+            fields.insert(String("cause"), Tag.Str(String("breath")))
+        }
+        let ok(input) = frame_event(fields) else return true
+        let queued = self.levels[d].queue.len()
+        let frame = self.spawn_frame(d)
+        let (x, z) = (mth_floor(entity.x), mth_floor(entity.z))
+        let outcome = self.framed_region_event(frame, d, EVENT_DRAGON_CLOUD, input, x, z, some(entity), 0, [(x >> 4, z >> 4)])
+        self.after_hit(d, queued)
+        return not outcome.cancelled
+    }
+
     // `DragonFireball.onHit` of what the dragon fireball `s` struck in the level `d` (D618): a
     // cloud of dragon's breath with the next ID where it is, owned by its owner where they're a
     // living thing in any level, `getOwner`, `EffectCloud.fireballed`, but where the first living
@@ -86040,6 +86106,9 @@ impl Network {
         var at: (f64, f64, f64)? = none
         var remote = Map<i32, ((i64, i64), Reached)>()
         let ids = all.list.breath_targets(area, mut remote)
+        let watching = self.dry == none and self.plugins_listen(EVENT_DRAGON_CLOUD)
+        var targets: List<Tag>? = if watching { some(List<Tag>()) } else { none }
+        var more = false
         for id in ids {
             var place: (f64, f64, f64)? = none
             if let (_, r) = remote.find(id) {
@@ -86067,11 +86136,24 @@ impl Network {
                 }
             }
             let (px, py, pz) = place else continue
-            let (dx, dy, dz) = (px - s.x, py - s.y, pz - s.z)
-            if dx * dx + dy * dy + dz * dz < 16.0 {
-                at = some((px, py, pz))
-                break
+            // Collect from the same search, with the same owner cut. Never let the
+            // limit on reported candidates change which one centers the cloud.
+            if let rows = mut targets {
+                if not more {
+                    if rows.len() == 1024 {
+                        more = true
+                    } else if let handle = self.entity_interact_handle(id) {
+                        rows.push(Tag.Long(i64.wrap(handle)))
+                    } else {
+                        more = true
+                    }
+                }
             }
+            if at == none {
+                let (dx, dy, dz) = (px - s.x, py - s.y, pz - s.z)
+                if dx * dx + dy * dy + dz * dz < 16.0 { at = some((px, py, pz)) }
+            }
+            if at != none and (not watching or more) { break }
         }
         var owner: (i64, i64)? = none
         match self.shooter_of(d, all.list, s.owner) {
@@ -86082,6 +86164,12 @@ impl Network {
         let seed = self.entity_seed(id)
         let (x, y, z) = at ?? (s.x, s.y, s.z)
         let cloud = EffectCloud.fireballed(id, seed, x, y, z, owner)
+        if watching {
+            self.put_entities(d, all)
+            let allowed = self.dragon_cloud_let(d, cloud, s.id, targets, more)
+            all = self.take_entities(d)
+            if not allowed { return all }
+        }
         let (bx, by, bz) = (i32.saturate(s.x.floor()), i32.saturate(s.y.floor()), i32.saturate(s.z.floor()))
         self.levels[d].mob_level_event(FIREBALL_SPLASH, bx, by, bz, if s.silent { -1 } else { 1 })
         self.send_level_events(d)
@@ -132688,6 +132776,50 @@ impl Network {
         return some(interaction_event_entity(es, dim, self.plugin_world_handle(dim), id, owners, body, health, on_fire, shared, kind))
     }
 
+    // The cube has accepted a distinct block, but neither stack has moved.
+    // Keep the mob out of the level and lend just its snapshot to the handler.
+    // A replacement supplies its own block. A no-op still costs the original.
+    fn sulfur_offer(mut self, con: mut Connection, mob: Mob, hand: i32, held: Tag?, depth: i32) -> (bool, Tag?) {
+        let marked = held else return (false, none)
+        let offered = with_count(bundle_unmarked(marked).0, 1) else return (false, none)
+        let player = plugin_player(con)
+        let serial = con.player.serial
+        let dim = con.player.dim
+        let here = (con.player.x, con.player.y, con.player.z)
+        let teleport = con.player.teleport_id
+        let mode = con.player.mode
+        let menu = menu_identity(con)
+        let selected = con.player.selected
+        let slot = if hand == 0 { selected } else { 40 }
+        let epoch = if hand == 0 { con.player.inventory.watch_hand(selected) } else { 0u64 }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("player"), Tag.Long(i64.wrap(player)))
+        fields.insert(String("entity"), Tag.Long(i64.wrap(mob_handle(mob.living.body.id))))
+        fields.insert(String("hand"), Tag.Int(hand))
+        fields.insert(String("item"), offered.copy())
+        if let before = mob.living.equipment[BODY_SLOT] {
+            fields.insert(String("old"), bundle_unmarked(before).0)
+        }
+        let cube = Striker { seen: mob.living.victim(), sight: some(sight_of(mob)), at: mob.address() }
+        let lent = self.lend_player(con)
+        if not lent { return (false, none) }
+        let outcome = self.slot_event_with_inventory(con.conn.slot(), EVENT_SULFUR_CUBE_SWALLOW, fields, true, none, drop_slots: 1u64 << u64.wrap(slot), striker: some(cube))
+        self.take_lent(mut con, lent)
+        if outcome.cancelled or con.gone or con.closing or con.player.awaiting or not in_world(con) or not player_alive(con) { return (false, none) }
+        if plugin_player(con) != player or con.player.serial != serial or con.player.dim != dim or con.player.teleport_id != teleport or con.player.mode != mode { return (false, none) }
+        if here != (con.player.x, con.player.y, con.player.z) or con.player.selected != selected or menu_identity(con) != menu { return (false, none) }
+        if (hand == 0 and con.player.inventory.hand_epoch != epoch) or held_marked(con, hand) != held or not owns_hand(con, hand) { return (false, none) }
+        if not outcome.changed("item") { return (true, none) }
+        let edited = outcome.field("item") else return (false, none)
+        if edited.java_equals(offered) { return (true, none) }
+        let facts = self.living_facts else return (false, none)
+        let items = self.packet_items else return (false, none)
+        let name = stack_item(some(edited.copy()))
+        if facts.tempting.of(name.copy()) & TEMPT_SULFUR_SWALLOWABLE == 0u64 or name == stack_item(mob.living.equipment[BODY_SLOT].copy()) { return (false, none) }
+        if soulbound(edited) or not items.fits_equipment(edited, depth) { return (false, none) }
+        return (true, some(edited))
+    }
+
     fn entity_interact_event(mut self, con: mut Connection, id: i32, hand: i32) -> EventOutcome {
         let target = self.entity_interact_handle(id) else return EventOutcome {}
         let lent = self.lend_player(con)
@@ -133500,6 +133632,32 @@ impl Network {
         let shown_before = mob.living.shown.len()
         var done = if let name = tag_name { mob.named_by(lf, name) } else if hatched != none { Interaction { result: INTERACT_SERVER, used: true } } else if hatch_missing != none { Interaction { result: INTERACT_PASS, used: false } } else if let l = leash_done.take() { l } else if sheared_off != none { Interaction { result: INTERACT_SUCCESS, used: false, wear: 1 } } else if let e = camel_equipped.take() { e } else if let c = copper_done.take() { c } else { mob.interact(lf, item.copy(), held.copy(), food, (who.most, who.least), (con.player.x, con.player.y, con.player.z), 0, hand == 0, secondary, dandelion) }
         self.living_facts = some(lf)
+        var sulfur_replacement: Tag? = none
+        if done.swallowed and self.dry == none and self.plugins_listen(EVENT_SULFUR_CUBE_SWALLOW) {
+            // The other entities near the cube, for the handler to find.
+            self.levels[d].entities_out = entities_address(es)
+            let (allowed, replacement) = self.sulfur_offer(mut con, mob, hand, held, es.list.passenger_depth(mob.living.body.vehicle))
+            self.levels[d].entities_out = 0
+            if not allowed {
+                // `interact` queued the cube's game event. The sound and the
+                // ejected block are still local to `done`.
+                while mob.living.shown.len() > shown_before {
+                    _ = mob.living.shown.pop()
+                    _ = mob.living.shown_after.pop()
+                }
+                es.list.give_back_mob(mob)
+                self.put_entities(d, es)
+                self.holding_drops = false
+                if not con.gone and not con.closing { self.send_inventory(mut con) }
+                return true
+            }
+            if replacement != none {
+                done.used = false
+                sulfur_replacement = replacement
+                // The client has already taken one off its stack.
+                self.send_inventory(mut con)
+            }
+        }
         // What it ate heals it, once plugins have heard of it: cancelled, it's eaten all the same
         // (CAL-2822).
         if done.heals > 0.0f32 {
@@ -133829,7 +133987,8 @@ impl Network {
         // A sulfur cube's block swallowed, `SulfurCube.equipItem` (CAL-402, CAL-1463, CAL-1521).
         var sulfur_swapped: (Tag?, Tag?)? = none
         if done.swallowed {
-            if let s = held.copy() {
+            let swallowed = if sulfur_replacement != none { sulfur_replacement.take() } else { held.copy() }
+            if let s = swallowed {
                 let previous = mob.living.equipment[BODY_SLOT].copy()
                 mob.swallow(s)
                 if previous != none {
@@ -180600,7 +180759,7 @@ fn defers_writes(event: u32) -> bool {
     if event == EVENT_PLAYER_BLOCK_CONTACT { return true }
     // A dye, ink sac or honeycomb can still be spent after the sign's commands.
     if event == EVENT_PLAYER_SIGN_COMMAND { return true }
-    return event == EVENT_EFFECT_APPLY or event == EVENT_ENTITY_EFFECT_TICK or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_ENTITY_LAND or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED or event == EVENT_FISHING_HOOK_STATE or event == EVENT_FISHING_HOOK_PROGRESS or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or event == EVENT_MOB_ITEM_DAMAGE
+    return event == EVENT_EFFECT_APPLY or event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_SULFUR_LAUNCH or event == EVENT_ENTITY_EFFECT_TICK or event == EVENT_ENTITY_DAMAGE or event == EVENT_ENTITY_HEAL or event == EVENT_ENTITY_LAND or event == EVENT_PLAYER_EXPERIENCE_GAIN or event == EVENT_PLAYER_ADVANCEMENT_AWARDED or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_PROJECTILE_FIRED or event == EVENT_FISHING_HOOK_STATE or event == EVENT_FISHING_HOOK_PROGRESS or event == EVENT_ITEM_DAMAGE or event == EVENT_ITEM_MEND or event == EVENT_MOB_ITEM_DAMAGE
 }
 
 // `owners` with one region for those of `chunks` of the dimension `d` that none owns: that of the
@@ -180636,7 +180795,7 @@ fn missed_durability(event: u32) -> EventOutcome? {
 fn missed_player_event(event: u32) -> EventOutcome {
     if event == EVENT_PLAYER_SIGN_COMMAND { return EventOutcome { cancelled: true, skipped: true } }
     if let change = missed_durability(event) { return change }
-    let transfer = event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_ANVIL_PREPARE or event == EVENT_GRINDSTONE_PREPARE or event == EVENT_SMITHING_PREPARE or event == EVENT_ENCHANTING_PREPARE or event == EVENT_ENCHANTING_APPLY
+    let transfer = event == EVENT_SULFUR_CUBE_SWALLOW or event == EVENT_ITEM_PICKUP or event == EVENT_ITEM_DROP or event == EVENT_CRAFT_ITEM or event == EVENT_PROJECTILE_LAUNCH or event == EVENT_PROJECTILE_PREPARE or event == EVENT_ANVIL_PREPARE or event == EVENT_GRINDSTONE_PREPARE or event == EVENT_SMITHING_PREPARE or event == EVENT_ENCHANTING_PREPARE or event == EVENT_ENCHANTING_APPLY
     return EventOutcome { cancelled: transfer, skipped: transfer }
 }
 
@@ -190812,6 +190971,8 @@ fn missed_kick_still_disconnects() {
     let outcome = missed_player_event(EVENT_PLAYER_KICK)
     assert(not outcome.cancelled and not outcome.skipped)
     assert(missed_player_event(EVENT_ITEM_DROP).cancelled)
+    let swallow = missed_player_event(EVENT_SULFUR_CUBE_SWALLOW)
+    assert(swallow.cancelled and swallow.skipped)
 }
 
 @test

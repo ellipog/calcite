@@ -1783,3 +1783,56 @@ Aus einem vollständigen Muster soll ein Golem oder ein Wither entstehen. Ein Ab
 | `world` | [`handle:world`](README.md#handles) | nein | Die Welt, in der das Muster steht. |
 | `blocks` | `list:block_pos` | nein | Positionen des Musters in der Reihenfolge der Entfernung, einschließlich der Stellen, an denen Luft sein muss. |
 | `states` | `nbt` | nein | Ganzzahlarray der Laufzeit-IDs der Blockzustände in derselben Reihenfolge wie `blocks`. |
+
+## sulfur_cube_swallow
+
+Ein Schwefelwürfel hat einen Block aus der Hand eines Spielers angenommen. Bei Abbruch bleiben beide Stapel an ihrem Platz. Eine Änderung des vorgeschlagenen Gegenstands erfordert `world_write` und lässt den Stapel des Spielers unverändert.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nein | Der Spieler. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Der Schwefelwürfel. |
+| `hand` | [`enum:Hand`](types.md#hand) | nein | Die verwendete Hand. |
+| `old` | `item` | nein | Der Block, den der Würfel gegebenenfalls auswerfen würde. Optional. |
+| `item` | `item` | ja | Ein zu verschluckender Block. Der endgültige Block muss zulässig sein und einen anderen Typ als der bisherige haben. |
+
+## sulfur_launch
+
+Ein Geysir aus potentem Schwefel hat einer Entität Auftrieb gegeben. Jeder angewandte Impuls wird gemeldet, auch bei Spielern. Ein Filter wählt die hochgeschleuderte Entität aus. Der Aufruf entfällt, wenn Plugins in diesem Tick keine Zeit mehr haben.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | nein | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die Entität. |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `pos` | `block_pos` | nein | Der Block aus potentem Schwefel. |
+| `source` | `block_pos` | nein | Die Austrittsstelle des Geysirs über dem Wasser. |
+| `velocity` | `vec3` | nein | Die durch den Impuls hinzugefügte Geschwindigkeit in Blöcken pro Tick. |
+| `motion` | `vec3` | nein | Die Geschwindigkeit unmittelbar nach dem Impuls in Blöcken pro Tick. |
+
+## dragon_cloud
+
+Der Atem eines Drachen oder ein Drachenfeuerball erzeugt gleich eine Wolke. Abbrechen verhindert die Wolke und bei einem Feuerball auch den Partikeleffekt beim Aufprall. Das nachfolgende `entity_spawn` kann die Wolke noch ablehnen.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nein | Die Welt. |
+| `entity` | [`handle:entity`](README.md#handles) | nein | Die geplante Wolke. Lies ihren Mittelpunkt mit `entity_snapshot` aus. |
+| `source` | [`handle:entity`](README.md#handles) | nein | Der Drache oder der Feuerball. Gleiche den Feuerball auch nach seinem Verschwinden mit `projectile` aus `projectile_hit` ab. |
+| `cause` | `str` | nein | `breath` beim Atem eines sitzenden Drachen, `fireball` beim Aufprall eines Feuerballs. |
+| `radius` | `f32` | nein | Anfangsradius in Blöcken. |
+| `wait_ticks` | `i32` | nein | Anzahl der Ticks, bis die Wolke Effekte anwendet. |
+| `duration` | `i32` | nein | Aktive Ticks nach der Wartezeit, sofern die Wolke nicht früher entfernt wird. |
+| `targets` | [`list:handle:entity`](README.md#handles) | nein | Bei einem Feuerball bis zu 1024 Kandidaten für den Mittelpunkt in Suchreihenfolge. Die Liste kann leer sein. Die Kandidaten werden nicht unbedingt getroffen. Optional. |
+| `more` | `bool` | nein | Bei einem Feuerball wahr, wenn Kandidaten fehlen. Optional. |

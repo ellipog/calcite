@@ -1783,3 +1783,56 @@ An intact pattern is about to become a golem or a wither. Cancelling leaves the 
 | `world` | [`handle:world`](README.md#handles) | no | The world containing the pattern. |
 | `blocks` | `list:block_pos` | no | Matched positions in clearing order, including required air. |
 | `states` | `nbt` | no | Int array of runtime block state IDs in the same order as `blocks`. |
+
+## sulfur_cube_swallow
+
+A sulfur cube has accepted a block from a player's hand. Cancel to leave both stacks in place. Changing the proposed item needs `world_write` and leaves the player's stack untouched.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The sulfur cube. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `old` | `item` | no | The block the cube would eject, if any. Optional. |
+| `item` | `item` | yes | One block to swallow. The final block must be eligible and differ in type from the previous one. |
+
+## sulfur_launch
+
+A potent sulfur geyser added upward motion to an entity. Reports each applied impulse, including those on players. A filter selects the launched entity. The call is skipped if plugins have no time left in that tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The potent sulfur block. |
+| `source` | `block_pos` | no | Where the geyser emerges above the water. |
+| `velocity` | `vec3` | no | Velocity added by the pulse, in blocks per tick. |
+| `motion` | `vec3` | no | Velocity immediately after the impulse, in blocks per tick. |
+
+## dragon_cloud
+
+A dragon's breath or a dragon fireball is about to create a cloud. Cancel to prevent the cloud and, for a fireball, its splash. A later `entity_spawn` can still refuse the cloud.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The pending cloud. Read its center with `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | no | The dragon or the fireball. Match the latter to `projectile` in `projectile_hit` even if it has already gone. |
+| `cause` | `str` | no | `breath` for a sitting dragon, `fireball` for an impact. |
+| `radius` | `f32` | no | Initial radius in blocks. |
+| `wait_ticks` | `i32` | no | Ticks before the cloud starts applying effects. |
+| `duration` | `i32` | no | Active ticks after the wait, unless removed earlier. |
+| `targets` | [`list:handle:entity`](README.md#handles) | no | For a fireball, up to 1024 candidates for the center in search order. Can be empty. These are not necessarily hit. Optional. |
+| `more` | `bool` | no | For a fireball, true if any candidates were omitted. Optional. |

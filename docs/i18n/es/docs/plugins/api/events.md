@@ -1783,3 +1783,56 @@ Un patrón completo está a punto de convertirse en un gólem o un wither. Al ca
 | `world` | [`handle:world`](README.md#handles) | no | El mundo que contiene el patrón. |
 | `blocks` | `list:block_pos` | no | Posiciones del patrón en orden de eliminación, incluidos los espacios que deben ser aire. |
 | `states` | `nbt` | no | Matriz de enteros con los identificadores de estado de bloque en tiempo de ejecución, en el orden de `blocks`. |
+
+## sulfur_cube_swallow
+
+Un cubo de azufre ha aceptado un bloque de la mano de un jugador. Al cancelar, ambas pilas quedan en su sitio. Cambiar el objeto propuesto requiere `world_write` y deja intacta la pila del jugador.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | El jugador. |
+| `entity` | [`handle:entity`](README.md#handles) | no | El cubo de azufre. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | La mano que se usó. |
+| `old` | `item` | no | El bloque que expulsaría el cubo, si lo hay. Opcional. |
+| `item` | `item` | sí | Un bloque para tragar. El bloque final debe ser válido y de un tipo distinto al anterior. |
+
+## sulfur_launch
+
+Un géiser de azufre potente ha impulsado a una entidad hacia arriba. Se informa de cada impulso aplicado, incluidos los de los jugadores. El filtro selecciona la entidad impulsada. La llamada se omite si a los plugins no les queda tiempo en ese tick.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | no | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | La entidad. |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `pos` | `block_pos` | no | El bloque de azufre potente. |
+| `source` | `block_pos` | no | El punto donde el géiser emerge sobre el agua. |
+| `velocity` | `vec3` | no | Velocidad añadida por el impulso en bloques por tick. |
+| `motion` | `vec3` | no | Velocidad justo después del impulso en bloques por tick. |
+
+## dragon_cloud
+
+El aliento del dragón o una bola de fuego de dragón está a punto de crear una nube. Cancelar impide que se forme y, si se trata de una bola de fuego, evita el efecto visual del impacto. El evento `entity_spawn` aún puede rechazar la nube después.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | El mundo. |
+| `entity` | [`handle:entity`](README.md#handles) | no | La nube antes de que se forme. Consulta su centro con `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | no | El dragón o la bola de fuego. Puedes comparar esta última con `projectile` en `projectile_hit` aunque ya haya desaparecido. |
+| `cause` | `str` | no | `breath` para el aliento de un dragón posado, `fireball` para el impacto de una bola de fuego. |
+| `radius` | `f32` | no | Radio inicial en bloques. |
+| `wait_ticks` | `i32` | no | Tiempo en ticks hasta que la nube empieza a aplicar efectos. |
+| `duration` | `i32` | no | Duración en ticks después de la espera, salvo que la nube se retire antes. |
+| `targets` | [`list:handle:entity`](README.md#handles) | no | Para una bola de fuego, hasta 1024 candidatos al centro en orden de búsqueda. La lista puede estar vacía. Los candidatos no tienen por qué recibir daño. Opcional. |
+| `more` | `bool` | no | Para una bola de fuego, verdadero si se omitió algún candidato. Opcional. |
