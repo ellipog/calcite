@@ -689,6 +689,7 @@ Las etapas de generación de chunks que un proveedor de generación del mundo pu
 | `surface_and_carvers` | 3 | Aplica las reglas de superficie combinadas y excava cuevas y cañones. El valor 4 no representa una etapa independiente. |
 | `features` | 5 | Coloca elementos del terreno y piezas de estructuras. |
 | `initial_mobs` | 6 | Genera las primeras criaturas del chunk. Un envoltorio puede conservar o suprimir la aparición de criaturas de vanilla y añadir entidades, pero no puede inspeccionar ni modificar las criaturas de vanilla. |
+| `complete` | 9 | Genera un chunk independiente a partir de aire, con sus biomas y elementos del terreno. Calcite calcula los mapas de altura. Las herramientas omiten la aparición inicial de mobs de vanilla y comparan las entidades que proporciona el generador. Solo en las herramientas del generador. |
 
 ### PathType
 

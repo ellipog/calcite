@@ -689,6 +689,7 @@ Phasen der Chunk-Generierung, die ein Provider für die Weltgenerierung ersetzen
 | `surface_and_carvers` | 3 | Wendet die zusammengefassten Oberflächenregeln an und formt Höhlen und Schluchten. Der Wert 4 bezeichnet keine eigene Phase. |
 | `features` | 5 | Platziert Features und Teile von Bauwerken. |
 | `initial_mobs` | 6 | Erzeugt die ersten Mobs des Chunks. Ein Wrapper kann das Spawnen durch Vanilla zulassen oder unterdrücken und Entitäten hinzufügen. Die von Vanilla erzeugten Mobs kann er weder untersuchen noch ändern. |
+| `complete` | 9 | Erzeugt einen unabhängigen Chunk mit Biomen und Oberflächenmerkmalen aus Luft. Calcite berechnet die Höhenkarten. Die Werkzeuge überspringen das anfängliche Spawnen von Vanilla und vergleichen die vom Generator gelieferten Entitäten. Nur in den Generatorwerkzeugen. |
 
 ### PathType
 

@@ -689,6 +689,7 @@ Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte 
 | `surface_and_carvers` | 3 | Bruker de sammenslåtte overflatereglene og graver ut huler og raviner. Verdien 4 er ikke et eget trinn. |
 | `features` | 5 | Plasserer features og strukturdeler. |
 | `initial_mobs` | 6 | Spawner de første mobene i chunken. Et lag kan beholde eller stanse vanillas spawning og legge til entiteter, men kan verken lese eller endre mobene fra vanilla. |
+| `complete` | 9 | Lager en uavhengig chunk fra luft, med biomer og terrengdetaljer. Calcite beregner høydekart. Verktøyene hopper over den første spawningen i vanilla og sammenligner entitetene fra generatoren. Bare i generatorverktøyene. |
 
 ### PathType
 

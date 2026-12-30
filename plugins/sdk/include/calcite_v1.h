@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 131u
-#define CALCITE_V1_ABI_VERSION 0x10083u
+#define CALCITE_V1_ABI_MINOR 132u
+#define CALCITE_V1_ABI_VERSION 0x10084u
 #define CALCITE_V1_FN_COUNT 506u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -127,6 +127,7 @@ extern "C" {
 #define CALCITE_V1_FEATURE_STORAGE_JOBS 17u
 #define CALCITE_V1_FEATURE_DATA_FOLDER 13u
 #define CALCITE_V1_FEATURE_WEB 16u
+#define CALCITE_V1_FEATURE_COMPLETE_WORLDGEN 18u
 
 #define CALCITE_V1_CAP_EVENTS 0u
 #define CALCITE_V1_CAP_COMMANDS 1u
@@ -506,6 +507,7 @@ extern "C" {
 #define CALCITE_V1_WORLDGEN_STAGE_SURFACE_AND_CARVERS 3u
 #define CALCITE_V1_WORLDGEN_STAGE_FEATURES 5u
 #define CALCITE_V1_WORLDGEN_STAGE_INITIAL_MOBS 6u
+#define CALCITE_V1_WORLDGEN_STAGE_COMPLETE 9u
 #define CALCITE_V1_PATH_TYPE_BLOCKED 0u
 #define CALCITE_V1_PATH_TYPE_OPEN 1u
 #define CALCITE_V1_PATH_TYPE_WALKABLE 2u
@@ -2996,7 +2998,9 @@ CALCITE_V1_IMPORT("worldgen_seed") int32_t calcite_v1_worldgen_seed(uint64_t ctx
 CALCITE_V1_IMPORT("worldgen_section_read") int32_t calcite_v1_worldgen_section_read(uint64_t ctx, int32_t section_y, uint8_t* out_ptr, size_t out_cap);
 /* Replaces a section of the chunk being generated. (ID 105) */
 CALCITE_V1_IMPORT("worldgen_section_write") int32_t calcite_v1_worldgen_section_write(uint64_t ctx, int32_t section_y, const uint8_t* section_ptr, size_t section_len);
-/* Replaces one of the chunk's heightmaps, for generators that know their heights. (ID 106) */
+/* Replaces one of the chunk's heightmaps, for generators that know their heights. Returns
+ * `wrong_phase` during `complete` and `initial_mobs`. (ID 106)
+ */
 CALCITE_V1_IMPORT("worldgen_heightmap_write") int32_t calcite_v1_worldgen_heightmap_write(uint64_t ctx, uint32_t heightmap, const uint8_t* heights_ptr, size_t heights_len);
 /* Adds an entity to the chunk being generated. (ID 107) */
 CALCITE_V1_IMPORT("worldgen_add_entity") int32_t calcite_v1_worldgen_add_entity(uint64_t ctx, uint64_t kind, const uint8_t* at_ptr, size_t at_len, const uint8_t* nbt_ptr, size_t nbt_len);
@@ -3322,7 +3326,10 @@ CALCITE_V1_IMPORT("player_particles") int32_t calcite_v1_player_particles(uint64
 /* Wraps or replaces selected chunk stages for a dimension. Spawn position and structure lookup are
  * replace-only; a wrap mask containing either operation returns `bad_argument`. Use the same mask
  * for a whole generator across dimensions, with an empty target or `*`. A legacy worldgen claim
- * only covers terrain. (ID 168)
+ * only covers terrain. `complete` requires the `complete_worldgen` feature (otherwise
+ * `unsupported`), replacement mode, a single named dimension and no other bits. It conflicts with
+ * claims of other chunk stages on that dimension, including wildcards, and with feature types. (ID
+ * 168)
  */
 CALCITE_V1_IMPORT("worldgen_claim") int32_t calcite_v1_worldgen_claim(uint64_t ctx, const uint8_t* target_ptr, size_t target_len, uint32_t mode, int32_t priority, uint32_t stages, uint64_t* out);
 /* Offers negotiated storage for a named target. The host refuses an empty target and the reserved

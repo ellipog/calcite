@@ -7,7 +7,7 @@ description: So funktioniert die Plugin-API von Calcite. Hier findest du die Auf
 
 Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
 
-Version 1.131, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.132, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins greifen über die an `calcite_v1_bind` übergebene Host-Tabelle darauf zu. WASM-Plugins importieren dieselben Funktionen aus dem Modul `calcite_v1`. Als Argumente dienen ausschließlich einfache C- und WASM-Werte: Ganzzahlen, Gleitkommazahlen, 64-Bit-Handles, ein Kontexttoken sowie Paare aus Zeiger und Länge für den eigenen Speicher des Plugins.
 
@@ -153,6 +153,7 @@ Ein Handle ist ein `u64`. Bits 0 bis 31 enthalten den Slotindex, Bits 32 bis 55 
 | `storage_jobs` | 17 | 1.44 | Aufträge für einen `storage_claim`-Provider: Der Server teilt ihm mit, welche Datensätze er bald liest, führt die vom Provider vergebene Arbeit in anderen Threads aus und fragt nach Wartungsarbeiten, solange sonst nichts ansteht. Die Operationen stehen im Leitfaden für Speicherprovider. |
 | `data_folder` | 13 | 1.20 | Ein Ordner unter `plugins/`, den das Plugin synchron liest und beschreibt, etwa sein bisheriger Ordner als Java-Plugin. |
 | `web` | 16 | 1.28 | Webseiten über den Port des Servers oder einen vom Betreiber festgelegten Port, die ein Programm auf diesem Rechner beantwortet. Ein Host mit `plugin-web=false` hat das Merkmal nicht. |
+| `complete_worldgen` | 18 | 1.132 | Nur --render-generator und --check-generator mit einem Plugin bieten diese Stufe an. Auf einem Server ist sie nicht verfügbar. |
 
 ## Berechtigungen {#capabilities}
 
