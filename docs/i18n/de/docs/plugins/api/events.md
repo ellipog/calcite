@@ -1904,3 +1904,18 @@ Eine Systemnachricht eines Plugins steht an der Barriere bereit. Erfordert `broa
 | `players` | [`list:handle:player`](README.md#handles) | nein | Berechtigte Spieler in der Reihenfolge ihres Beitritts. Handler können keine Spieler hinzufügen. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Diese Spieler auslassen. Eine neue Liste ersetzt alle bisherigen Ausschlüsse. Unbekannte oder doppelte Handles wirken sich nicht aus. Optional. |
 | `console` | `bool` | ja | Ob die Konsole eine Kopie erhält. Anfangs wahr. |
+
+## service_change
+
+Ein anderes Plugin hat einen Dienst bereitgestellt oder zurückgezogen. Erfordert `events` und `messaging`.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nein | `services` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | Die ID des Plugins, das den Dienst bereitstellt. |
+| `name` | `str` | nein | Der öffentliche Name des Dienstes ohne das Präfix `live:`. |
+| `version` | `str` | nein | Die exportierte Version ohne Build-Metadaten. |
+| `reason` | `str` | nein | `export` meldet eine Registrierung an. `reload`, `unload`, `faults` oder `budget` melden sie ab. |

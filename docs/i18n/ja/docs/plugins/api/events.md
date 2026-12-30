@@ -1904,3 +1904,18 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `players` | [`list:handle:player`](README.md#handles) | いいえ | 権限を持つオンラインプレイヤーを参加順に並べた一覧です。ハンドラーは宛先を追加できません。 |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | はい | 配信から除外するプレイヤーです。新しいリストは以前の除外設定を置き換えます。無効なハンドルや重複は無視します。 省略できます。 |
 | `console` | `bool` | はい | コンソールにも送るかどうかです。初期値は true です。 |
+
+## service_change
+
+別のプラグインがサービスの公開を開始または終了しました。`events` と `messaging` が必要です。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | いいえ | `services` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | いいえ | サービスを公開するプラグインの ID。 |
+| `name` | `str` | いいえ | 接頭辞 `live:` を除いたサービスの公開名。 |
+| `version` | `str` | いいえ | ビルドメタデータを除いた公開バージョン。 |
+| `reason` | `str` | いいえ | `export` は登録を表し、`reload`、`unload`、`faults`、`budget` は登録解除を表します。 |

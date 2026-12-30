@@ -1904,3 +1904,18 @@ A plugin's system message is ready at the barrier. Requires `broadcast_filter`. 
 | `players` | [`list:handle:player`](README.md#handles) | no | Eligible online players, in join order. No handler can add a player. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | yes | Skip these players. Replacing the list replaces prior exclusions. Unknown and duplicate handles have no effect. Optional. |
 | `console` | `bool` | yes | Whether to send a copy to the console. Starts true. |
+
+## service_change
+
+Another plugin started or stopped exporting a service. Requires `events` and `messaging`.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | no | `services` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | The exporting plugin's ID. |
+| `name` | `str` | no | The public service name, without the `live:` prefix. |
+| `version` | `str` | no | The exported version, without build metadata. |
+| `reason` | `str` | no | An `export` adds a registration. A `reload`, `unload`, `faults` or `budget` notice retires one. |

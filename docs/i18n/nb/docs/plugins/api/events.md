@@ -1904,3 +1904,18 @@ En systemmelding fra et programtillegg er klar ved barrieren. Krever `broadcast_
 | `players` | [`list:handle:player`](README.md#handles) | nei | Tilkoblede spillere med rettigheten, i rekkefølgen de ble med. Ingen behandler kan legge til spillere. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hopp over disse spillerne. Den nye listen erstatter tidligere unntak. Ukjente og gjentatte håndtak har ingen virkning. Valgfritt. |
 | `console` | `bool` | ja | Om konsollen skal få en kopi. Starter som sann. |
+
+## service_change
+
+En annen plugin begynte eller sluttet å eksportere en tjeneste. Krever `events` og `messaging`.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nei | `services` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nei | ID-en til pluginen som eksporterer tjenesten. |
+| `name` | `str` | nei | Tjenestens offentlige navn uten prefikset `live:`. |
+| `version` | `str` | nei | Den eksporterte versjonen uten byggmetadata. |
+| `reason` | `str` | nei | `export` legger til en registrering. Varslene `reload`, `unload`, `faults` og `budget` fjerner en registrering. |

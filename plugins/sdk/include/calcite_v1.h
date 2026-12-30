@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 148u
-#define CALCITE_V1_ABI_VERSION 0x10094u
+#define CALCITE_V1_ABI_MINOR 149u
+#define CALCITE_V1_ABI_VERSION 0x10095u
 #define CALCITE_V1_FN_COUNT 531u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -871,6 +871,7 @@ extern "C" {
 #define CALCITE_V1_EVENT_MOB_BLOCK_CONTACT 116u
 #define CALCITE_V1_EVENT_STRUCTURE_PLACED 117u
 #define CALCITE_V1_EVENT_PLUGIN_BROADCAST 118u
+#define CALCITE_V1_EVENT_SERVICE_CHANGE 119u
 
 #define CALCITE_V1_PROVIDER_WORLDGEN 0u
 #define CALCITE_V1_PROVIDER_WORLDGEN_OP_STAGE 0u
@@ -2959,7 +2960,8 @@ CALCITE_V1_IMPORT("item_component") int32_t calcite_v1_item_component(uint64_t c
  * `block_break_committed`, `item_pickup_committed` and `world_restore_result`, `protect_mining`
  * for `player_break_check` below `observe`, `mine_as_player` for `player_mined` and
  * `player_break_result`, and `virtual` for `virtual_menu`. `player_teleport_result` also needs
- * `world_write`. `plugin_broadcast` requires `broadcast_filter`. (ID 74)
+ * `world_write`. `plugin_broadcast` requires `broadcast_filter`. Subscribing to `service_change`
+ * also needs `messaging`. (ID 74)
  */
 CALCITE_V1_IMPORT("event_subscribe") int32_t calcite_v1_event_subscribe(uint64_t ctx, uint32_t event, uint32_t priority, uint64_t* out);
 /* Cancels or uncancels the current event. A cancelled event stays cancelled unless a later handler

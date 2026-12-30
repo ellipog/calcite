@@ -1904,3 +1904,18 @@ Ett tilläggs systemmeddelande är klart vid barriären. Kräver `broadcast_filt
 | `players` | [`list:handle:player`](README.md#handles) | nej | Anslutna spelare med behörighet i den ordning de anslöt. Ingen hanterare kan lägga till spelare. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hoppa över dessa spelare. Den nya listan ersätter tidigare undantag. Okända eller upprepade handtag har ingen effekt. Valfritt. |
 | `console` | `bool` | ja | Om konsolen ska få en kopia. Startvärdet är sant. |
+
+## service_change
+
+Ett annat plugin började eller slutade exportera en tjänst. Kräver `events` och `messaging`.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nej | `services` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nej | Id för det plugin som exporterar tjänsten. |
+| `name` | `str` | nej | Tjänstens publika namn utan prefixet `live:`. |
+| `version` | `str` | nej | Den exporterade versionen utan metadata om bygget. |
+| `reason` | `str` | nej | `export` lägger till en registrering. Aviseringarna `reload`, `unload`, `faults` och `budget` tar bort en registrering. |

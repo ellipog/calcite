@@ -11,7 +11,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## event_subscribe
 
-プラグインをイベントに登録します。ホストはプラグインが購読したイベントだけを配信するので、未購読のイベントにはコストがかかりません。一部のイベントには `events` のほかにも権限が必要で、なければ `missing_capability` を返します。`block_break_check`、`block_break_committed`、`item_pickup_committed`、`world_restore_result` には `action_audit`、`observe` より前の優先度の `player_break_check` には `protect_mining`、`player_mined` と `player_break_result` には `mine_as_player`、`virtual_menu` には `virtual` が必要です。 `player_teleport_result` には `world_write` も必要です。`plugin_broadcast` には `broadcast_filter` が必要です。
+プラグインをイベントに登録します。ホストはプラグインが購読したイベントだけを配信するので、未購読のイベントにはコストがかかりません。一部のイベントには `events` のほかにも権限が必要で、なければ `missing_capability` を返します。`block_break_check`、`block_break_committed`、`item_pickup_committed`、`world_restore_result` には `action_audit`、`observe` より前の優先度の `player_break_check` には `protect_mining`、`player_mined` と `player_break_result` には `mine_as_player`、`virtual_menu` には `virtual` が必要です。 `player_teleport_result` には `world_write` も必要です。`plugin_broadcast` には `broadcast_filter` が必要です。`service_change` の購読には `messaging` も必要です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

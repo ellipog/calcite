@@ -11,7 +11,7 @@ description: 订阅服务器事件，更改或取消事件，并定义插件自�
 
 ## event_subscribe
 
-让插件订阅事件。宿主只分发有插件订阅的事件，因此没有订阅者的事件不产生开销。有些事件除 `events` 外还需要另一项能力，没有时返回 `missing_capability`：`block_break_check`、`block_break_committed`、`item_pickup_committed` 和 `world_restore_result` 需要 `action_audit`，以 `observe` 之前的优先级订阅 `player_break_check` 需要 `protect_mining`，`player_mined` 和 `player_break_result` 需要 `mine_as_player`，`virtual_menu` 需要 `virtual`。 `player_teleport_result` 还需要 `world_write`。`plugin_broadcast` 需要 `broadcast_filter`。
+让插件订阅事件。宿主只分发有插件订阅的事件，因此没有订阅者的事件不产生开销。有些事件除 `events` 外还需要另一项能力，没有时返回 `missing_capability`：`block_break_check`、`block_break_committed`、`item_pickup_committed` 和 `world_restore_result` 需要 `action_audit`，以 `observe` 之前的优先级订阅 `player_break_check` 需要 `protect_mining`，`player_mined` 和 `player_break_result` 需要 `mine_as_player`，`virtual_menu` 需要 `virtual`。 `player_teleport_result` 还需要 `world_write`。`plugin_broadcast` 需要 `broadcast_filter`。订阅 `service_change` 还需 `messaging`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |

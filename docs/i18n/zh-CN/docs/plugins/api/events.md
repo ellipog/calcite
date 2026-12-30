@@ -1904,3 +1904,18 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `players` | [`list:handle:player`](README.md#handles) | 否 | 按加入顺序排列的有权接收消息的在线玩家。处理器不能添加玩家。 |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | 是 | 跳过这些玩家。新列表会替换此前的排除列表。未知或重复的句柄无效。 可选。 |
 | `console` | `bool` | 是 | 是否向控制台发送副本。初始值为 true。 |
+
+## service_change
+
+另一个插件开始或停止导出某项服务。需要 `events` 和 `messaging`。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | 否 | `services` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `plugin` | `str` | 否 | 导出服务的插件 ID。 |
+| `name` | `str` | 否 | 服务的公开名称，不含 `live:` 前缀。 |
+| `version` | `str` | 否 | 导出的版本号，不含构建元数据。 |
+| `reason` | `str` | 否 | `export` 表示注册服务。`reload`、`unload`、`faults` 或 `budget` 表示注销服务。 |

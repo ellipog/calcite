@@ -43,7 +43,7 @@ import plugin.abi_v1.{EVENT_JUKEBOX_PLAYLIST_ADVANCE, EVENT_PHANTOM_SPAWN}
 import plugin.abi_v1.{PERMISSION_DEFAULT_EVERYONE, PERMISSION_DEFAULT_NOBODY, PERMISSION_DEFAULT_NOT_OP, PERMISSION_DEFAULT_OP_LEVEL_4}
 import plugin.abi_v1.{EVENT_BLOCK_PHYSICS, EVENT_BLOCK_PLACE, EVENT_BREW, EVENT_BREW_START, EVENT_ITEM_CONSUMED, EVENT_ITEM_DROP, EVENT_ITEM_PICKUP, EVENT_ITEM_PICKUP_COMMITTED, EVENT_PISTON_MOVE, EVENT_PLAYER_CRAFTED, EVENT_PLAYER_EFFECT_REMOVED, EVENT_PLAYER_MOVE, EVENT_PLAYER_MOVE_BLOCK, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TELEPORT, EVENT_PLAYER_USE_ITEM, EVENT_REDSTONE_CHANGE}
 import plugin.abi_v1.{CAP_PAUSE_HOLD, PAUSE_HOLD_RELEASE, PAUSE_HOLD_UNTIL_RELEASED, CAP_RESERVED_LOOT, EVENT_CHUNK_LOAD, EVENT_CHUNK_UNLOAD, EVENT_CONTAINER_OPEN, EVENT_ENTITY_REMOVE}
-import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED}
+import plugin.abi_v1.{EVENT_PLUGIN_DISABLED, EVENT_PLUGIN_ENABLED, EVENT_SERVICE_CHANGE}
 import plugin.abi_v1.{EVENT_ANVIL_PREPARE, EVENT_ENCHANTING_APPLY, EVENT_ENCHANTING_PREPARE, EVENT_GRINDSTONE_PREPARE, EVENT_SMITHING_PREPARE}
 import plugin.abi_v1.{EVENT_AUTOSAVE, EVENT_COMMAND_PREPROCESS, EVENT_CONFIGURATION_START, EVENT_CRAFT_ITEM, EVENT_DATAPACK_RELOAD, EVENT_INVENTORY_CLICK, EVENT_RECIPE_BOOK_PLACE, EVENT_PLAYER_CHAT, EVENT_PLAYER_ATTACK_BLOCK, EVENT_PLAYER_BLOCK_CONTACT, EVENT_PLAYER_INTERACT_BLOCK, EVENT_PLAYER_INTERACT_ENTITY, EVENT_PLAYER_LOGIN, EVENT_PLAYER_CLIENT_TICK_END, EVENT_PLAYER_SIGN_COMMAND, EVENT_PLAYER_SLOT_CHANGE, EVENT_PLAYER_SWING}
 import plugin.abi_v1.{EVENT_EXPERIENCE_ORB_RULES, EVENT_PRE_AUTH, EVENT_RESOURCE_PACK_STATUS, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_STATUS_PING, EVENT_TICK_END, EVENT_TICK_START, EVENT_VIRTUAL_INTERACT, EVENT_WEATHER_CHANGE}
@@ -3544,7 +3544,7 @@ pub struct EventOutcome {
     pub check_failed: bool = false
     /// The priorities whose skipped handlers those were, one bit each, `1 << priority`.
     pub skipped_priorities: u32 = 0
-    /// The same for each plugin with one, for an event told to all of them that none may miss.
+    /// Missed priorities by plugin. Service notices keep each callback in dispatch order.
     pub skipped_by: List<(usize, u32)> = []
     pub suggestion_plugin: String? = none
     pub container_slots: List<(usize, Tag?)> = []
@@ -3557,13 +3557,15 @@ impl EventOutcome {
     }
 
     // The handlers of `plugin` at the priority `bit` were skipped.
-    fn skip(mut self, plugin: usize, bit: u32) {
+    fn skip(mut self, plugin: usize, bit: u32, ordered: bool) {
         self.skipped = true
         self.skipped_priorities = self.skipped_priorities | bit
-        for i in 0..self.skipped_by.len() {
-            if self.skipped_by[i].0 == plugin {
-                self.skipped_by[i].1 = self.skipped_by[i].1 | bit
-                return
+        if not ordered {
+            for i in 0..self.skipped_by.len() {
+                if self.skipped_by[i].0 == plugin {
+                    self.skipped_by[i].1 = self.skipped_by[i].1 | bit
+                    return
+                }
             }
         }
         self.skipped_by.push((plugin, bit))
@@ -4089,6 +4091,16 @@ struct PluginNotice {
     loading: bool
 }
 
+// A skipped listener gets the original export, even if the provider
+// changes again. Its replacement must never inherit that subscription.
+struct LateService {
+    subject: usize
+    listener: usize
+    epoch: u64
+    priority_bit: u32
+    input: Shared<List<u8>>
+}
+
 enum PluginChange {
     Enabled
     Unload
@@ -4442,7 +4454,8 @@ pub struct PluginHost {
     terrain_scratch: TerrainScratch? = none
     // Plugin index and priority mask in successful load order, per built-in event, at its ID.
     events: List<List<(usize, u32)>> = []
-    plugin_changes: Deque<(usize, PluginChange)> = Deque<(usize, PluginChange)>()
+    plugin_changes: Deque<(usize, PluginChange, List<(String, String)>)> = Deque<(usize, PluginChange, List<(String, String)>)>()
+    late_services: Deque<LateService> = Deque<LateService>()
     next_snapshot: u64 = 0
     // The high 47 bits of a view number count eligible calls across plugin reloads.
     // The low 16 bits distinguish menus opened in the same call.
@@ -4691,7 +4704,7 @@ fn seal_safe_event(event: u32) -> bool {
         // What went as entities ticked is told once they have (CAL-2896).
         EVENT_ENTITY_REMOVE => true,
         EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_PLAYER_TELEPORT_RESULT | EVENT_WORLD_RESTORE_RESULT => true,
-        EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE | EVENT_PLUGIN_BROADCAST => true,
+        EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE | EVENT_PLUGIN_BROADCAST | EVENT_SERVICE_CHANGE => true,
         _ => false,
     }
 }
@@ -7739,44 +7752,82 @@ impl PluginHost {
     // listeners here. The owner and every borrowed plugin must be back first.
     fn queue_change(mut self, i: usize, change: PluginChange) {
         let event = if change == PluginChange.Enabled { EVENT_PLUGIN_ENABLED } else { EVENT_PLUGIN_DISABLED }
-        if self.hooks.has(event) { self.plugin_changes.push_last((i, change)) }
+        var exports = List<(String, String)>()
+        if self.hooks.has(EVENT_SERVICE_CHANGE) {
+            if let s = self.services {
+                exports = s.value.service_exports(self.plugins[i].manifest.id, change == PluginChange.Reload)
+            }
+        }
+        if self.hooks.has(event) or not exports.is_empty() { self.plugin_changes.push_last((i, change, exports)) }
     }
 
     // Only called between callbacks. A listener that trips its guard appends to
     // the same queue, behind the remaining priorities and any paired reload.
     fn publish_changes(mut self, loading: bool, before: usize? = none) {
-        if self.plugin_changes.is_empty() or self.bindings.event != none or self.bindings.service_ctx != 0 { return }
+        if self.plugin_changes.is_empty() and self.late_services.is_empty() { return }
+        if self.bindings.event != none or self.bindings.service_ctx != 0 { return }
         let saved = self.bindings.plugin
         let client = self.client
         let unrouted = self.bindings.unrouted
         self.client = 0
         if self.unload_prepared { self.bindings.unrouted = true }
-        while let (subject, change) = self.plugin_changes.pop_first() {
-            let end = before ?? self.plugins.len()
-            self.plugin_change(subject, change, end, loading)
+        let end = before ?? self.plugins.len()
+        // Try each missed delivery once before dispatching newer changes. A
+        // listener can be out of time for just its later priorities.
+        for _ in 0..self.late_services.len() {
+            let late = self.late_services.pop_first()!
+            if late.listener >= end or self.plugins[late.listener].reload_epoch != late.epoch { continue }
+            let notice = some(PluginNotice { subject: late.subject, before: end, loading: loading })
+            let out = self.dispatch_without_tape(EVENT_SERVICE_CHANGE, SCOPE_GLOBAL, late.input.value, none, false, none, only: some(late.listener), notice: notice, retry: some(late.priority_bit))
+            if out.skipped { self.late_services.push_last(late) }
+        }
+        while let (subject, change, exports) = self.plugin_changes.pop_first() {
+            self.plugin_change(subject, change, exports, end, loading)
         }
         self.bindings.unrouted = unrouted
         self.bindings.plugin = saved
         self.client = client
     }
 
-    fn plugin_change(mut self, subject: usize, change: PluginChange, before: usize, loading: bool) {
-        var fields = JavaHashMap<String, Tag>()
-        fields.insert(String("plugin"), Tag.Str(self.plugins[subject].manifest.id.copy()))
+    fn plugin_change(mut self, subject: usize, change: PluginChange, exports: List<(String, String)>, before: usize, loading: bool) {
+        let plugin = self.plugins[subject].manifest.id.copy()
         let reason = match change {
-            PluginChange.Enabled => "",
+            PluginChange.Enabled => "export",
             PluginChange.Unload => "unload",
             PluginChange.Reload => "reload",
             PluginChange.Faults => "faults",
             PluginChange.Budget => "budget",
         }
-        if change != PluginChange.Enabled { fields.insert(String("reason"), Tag.Str(String(reason))) }
-        let ok(input) = frame_event(fields) else return
         let notice = some(PluginNotice { subject: subject, before: before, loading: loading })
-        if change == PluginChange.Enabled {
-            _ = self.dispatch_without_tape(EVENT_PLUGIN_ENABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
-        } else {
-            _ = self.dispatch_without_tape(EVENT_PLUGIN_DISABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
+        let event = if change == PluginChange.Enabled { EVENT_PLUGIN_ENABLED } else { EVENT_PLUGIN_DISABLED }
+        if self.hooks.has(event) {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("plugin"), Tag.Str(plugin.copy()))
+            if change != PluginChange.Enabled { fields.insert(String("reason"), Tag.Str(String(reason))) }
+            if let ok(input) = frame_event(fields) {
+                if change == PluginChange.Enabled {
+                    _ = self.dispatch_without_tape(EVENT_PLUGIN_ENABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
+                } else {
+                    _ = self.dispatch_without_tape(EVENT_PLUGIN_DISABLED, SCOPE_GLOBAL, input, none, false, none, notice: notice)
+                }
+            }
+        }
+        for (name, version) in exports {
+            if not self.hooks.has(EVENT_SERVICE_CHANGE) { break }
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("plugin"), Tag.Str(plugin.copy()))
+            fields.insert(String("name"), Tag.Str(name.copy()))
+            fields.insert(String("version"), Tag.Str(version.copy()))
+            fields.insert(String("reason"), Tag.Str(String(reason)))
+            if let ok(input) = frame_event(fields) {
+                let out = self.dispatch_without_tape(EVENT_SERVICE_CHANGE, SCOPE_GLOBAL, input, none, false, none, notice: notice)
+                if out.skipped {
+                    let bytes = Shared(input.copy())
+                    for (listener, bit) in out.skipped_by {
+                        self.late_services.push_last(LateService { subject: subject, listener: listener, epoch: self.plugins[listener].reload_epoch, priority_bit: bit, input: bytes.copy() })
+                    }
+                }
+            }
         }
     }
 
@@ -8401,7 +8452,7 @@ impl PluginHost {
                     if mining_check(event) { outcome.check_failed = true }
                 }
                 if out.status == none and out.fault == none and self.calls_run(plugin) {
-                    outcome.skip(plugin, bit)
+                    outcome.skip(plugin, bit, ordered: event == EVENT_SERVICE_CHANGE)
                     // A swing nobody was asked about still shows (D2817), and a block still acts on the
                     // player who touches it (D2838).
                     if budget == Budget.Client and info.cancellable and cancellable and not observe and event != EVENT_PLAYER_SWING and event != EVENT_PLAYER_BLOCK_CONTACT { unjudged = true }
@@ -9230,6 +9281,7 @@ impl PluginHost {
                 if final_stop {
                     if let s = mut self.services { s.value.plugin_stopped(id) }
                     self.queue_change(i, PluginChange.Unload)
+                    if let s = mut self.services { s.value.retire_exports(id) }
                     self.publish_changes(true, some(i))
                 }
             }
@@ -9305,6 +9357,7 @@ impl PluginHost {
         }
         self.load_order.clear()
         self.plugin_changes.clear()
+        self.late_services.clear()
         self.replay_choices.clear()
         self.generation_policy = Selection()
         self.stage_claims.clear()
@@ -12119,6 +12172,10 @@ impl PluginHost {
         // The events the old version heard and the new one doesn't go as if no plugin heard them,
         // and the ones it adds are heard.
         self.rebuild_hooks()
+        // The swap has committed. Snapshot both sets of exports before let_go
+        // releases the old registrations. Delivery waits until swap_in returns.
+        self.queue_change(i, PluginChange.Reload)
+        self.queue_change(i, PluginChange.Enabled)
         if let s = mut self.services { s.value.let_go(id.copy(), held) }
         if was_provider and not claims_now { self.drop_permissions() }
         if claimed or claims_now { self.select_permissions() }
@@ -12132,9 +12189,6 @@ impl PluginHost {
         let took = unsafe { Instant.now() }.nanos_since(began) / 1000
         if r.bad_mining_radius { self.notices.push(Notice.BadMiningRadius(id.copy())) }
         self.notices.push(Notice.Reloaded(id.copy(), from.copy(), to, runtime, took))
-        // The old version is only gone now, after the replacement committed.
-        self.queue_change(i, PluginChange.Reload)
-        self.queue_change(i, PluginChange.Enabled)
         // A later plugin in the batch can change a recipe or the defaults of
         // the item it makes. Even global readers need the final stream.
         if self.plugins[i].whole() or (checking.append_reload and self.plugins[i].granted & (1u64 << CAP_MODDED_CLIENTS) != 0) {

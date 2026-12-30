@@ -1904,3 +1904,18 @@ Un mensaje del sistema de un plugin está listo en la barrera. Requiere `broadca
 | `players` | [`list:handle:player`](README.md#handles) | no | Jugadores conectados con permiso en orden de entrada. Ningún manejador puede añadir jugadores. |
 | `excluded_recipients` | [`list:handle:player`](README.md#handles) | sí | Omite a estos jugadores. La lista nueva sustituye las exclusiones anteriores. Los identificadores desconocidos o duplicados no tienen efecto. Opcional. |
 | `console` | `bool` | sí | Indica si la consola recibe una copia. El valor inicial es verdadero. |
+
+## service_change
+
+Otro plugin empezó o dejó de exportar un servicio. Requiere `events` y `messaging`.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | no | `services` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | El ID del plugin que exporta el servicio. |
+| `name` | `str` | no | El nombre público del servicio, sin el prefijo `live:`. |
+| `version` | `str` | no | La versión exportada, sin metadatos de compilación. |
+| `reason` | `str` | no | `export` da de alta un registro. Los avisos `reload`, `unload`, `faults` y `budget` lo dan de baja. |
