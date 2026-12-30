@@ -137,6 +137,14 @@ It fails with `denied` for a key in another namespace, and `bad_argument` past 3
 
 `calcite.item_abilities` turns a click with an item into one action. Subscribe to the events the ability starts from with `@on`: `"player_use_item"` (a right click), `"player_interact_block"`, `"player_interact_entity"` or `"player_swing"`. `ability_input(ctx, e)` reads the event, and gives `none` for an empty hand or a click another handler already took. `claim(ctx, rule)` checks the item, the hand and sneaking, looks at the slot again, and marks the click as handled, so call it before doing anything.
 
+On `player_interact_block`, read `BlockClick.read(e)` from `calcite.item_abilities`. Call `set_block(ctx, false)` to skip the block and let the item try, for example to place a block against a barrel. Call `set_item(ctx, false)` to keep the normal main-hand action, such as opening the barrel, without letting the block take the item or the item place itself.
+
+With the item disabled, the block gets its default main-hand action only if the original stack would normally lead to `TRY_WITH_EMPTY_HAND`. A second flower leaves a full pot alone. A stick with glowstone in the other hand does not set off a charged respawn anchor. Neither adding a candle to a cake nor eating it happens when the candle would have been placed.
+
+Disabling the block leaves the live instance hook in place. It can still open its own menu. On older hosts, `BlockClick.read` treats each missing choice as `true`.
+
+Both choices start at `true` for each hand. A later handler can change either one. The usual checks for sneaking, permission and cooldown still apply. Cancelling stops both parts. A separate `player_use_item` request has its own decision.
+
 ```calx
 import calcite.{AbiError, RegionCtx}
 import calcite.attrs.{on, plugin}
@@ -159,7 +167,7 @@ pub fn mend(ctx: RegionCtx, e: Event) ! AbiError {
 }
 ```
 
-- `cooldown_ticks` (0 to 72000) shows vanilla's cooldown on the item, and works only with `"player_use_item"`. A swing can't be cancelled, so claiming one doesn't stop the attack.
+- `cooldown_ticks` (0 to 72000) shows vanilla's cooldown on the item, and works only with `"player_use_item"`. Claiming a swing keeps the animation. Use `Event.cancel` to hide it from other players. The attack is separate.
 - To spend a charge with the cooldown, set `after_use: some(try item.build(ctx))` on the `Ability` rule you pass to `claim` on `player_use_item`. This proposes an edit. Leave the slot alone until the event ends. Use `after_use: some([])` to empty the hand. Omit it to keep the item.
 - A click on a block can also send a use. `AbilityGate`, kept per player, lets one ability run once a tick at most.
 - Match on the item's ID or a private component, never on its name or lore, which a player can copy.
@@ -172,6 +180,26 @@ Other modules help with the rest:
 | `calcite.item_triggers` | `first_trigger(ctx, e, rules)` gives the index of the first rule that matches an event, by item, hand, block, world, permission and so on. It doesn't run anything. |
 | `calcite.item_instances` | One-of-a-kind items. Each gets a serial number and a revision in private components and a saved record, and a copy of an old revision is refused. Call it from the global instance only. The module's header explains how to deliver an item safely. |
 | `calcite.item_models` | For a build tool: makes the item definitions, models, textures and equipment files of a resource pack (`ModelPack`), which go in the plugin's folder before it's packed. |
+
+### Check image files before packing
+
+`TextureAsset.new` pairs an ID with its PNG. `identifier()` gives the ID, `texture_path()` gives the resource key and `file()` gives the path under the plugin root. `TextureAsset.from_file` infers the usual ID. An explicit second key describes where the client already looks for the image. It cannot redirect the client.
+
+An explicit path must name a PNG under `textures/`, such as `smith:textures/entity/ash.png`. Pass `none` for animation on animal skins and worn equipment. Animation metadata applies to atlas sprites, such as block and item textures.
+
+```calx
+import calcite.{AbiError}
+import calcite.item_models.{ModelPack, TextureAsset}
+import calcite.variants.{SkinVariant}
+
+pub fn check_skin(pack: mut ModelPack, skin: SkinVariant, png: List<u8>) -> List<String> ! AbiError {
+    let ash = try TextureAsset.new("smith:entity/wolf/ash")
+    try pack.add_texture(ash, png, none)
+    return try pack.missing_textures(try skin.textures())
+}
+```
+
+`SkinVariant.textures()` lists each image once, adults first. `EquipmentLayers.textures()` keeps drawing order. Two body parts can use the same ID with different files. `missing_textures` checks each file once in this namespace. Set `include_external` to `true` to list other namespaces too. The check only sees the files added to this build.
 
 ### Equipment sets and stats
 
@@ -233,6 +261,7 @@ Create a star with `FireworkExplosion` and a `FireworkShape`. Its `colors` and `
 | --- | --- | --- |
 | `item_make(item, count, components)` | Builds a stack of `count` of `item`, an item's registry entry, with `components`: a compound of data component patches, as a stack's `components` holds them, where `!` before an ID takes that component away, or empty bytes for none. Returns the stack as NBT, as `inventory_set` takes it. The stack is checked as vanilla checks one made from a command's item argument: each component against its codec, and the count from 1 to the item's stack size. | `bad_handle` for an entry that isn't an item. `bad_argument` for air, a count outside 1 to the stack size, a component type there's none of, a value its codec doesn't take, a plugin component that's sent but never saved, a `custom_data` that sets `"calcite:item"`, a stack that comes to more than 2 MiB of NBT, or `components` that isn't a compound. `bad_layout` if `components` isn't NBT. `wrong_phase` before the world has its registries, as in `on_load`. |
 | `item_component(stack, component)` | One data component of a stack as NBT, given the component type's registry entry: the stack's own value, or else its item's default. Empty bytes where neither has it, or for an empty stack. | `bad_handle` for an entry that isn't a component type. `bad_argument` for a stack that doesn't read as one. `bad_layout` if `stack` isn't NBT. `wrong_phase` before the world has its registries. |
+| `item_potion(stack)` | Read a stack's potion contents, base effects before delivery and displayed color. This applies no effects. An NBT compound with the saved `contents`, the list `base_effects` and the 32-bit integer `color`. Empty bytes for a missing component or empty stack. | `bad_argument`, `bad_layout`, `wrong_phase` |
 | `item_crafting_remainder(item)` | Returns the item one ingredient normally leaves in the crafting grid. One of it is left, with its default components. | `not_found` for no remainder or an unavailable one. `bad_handle` for an invalid or retired item or a different registry. `wrong_phase` during load or before the item registries are ready. |
 
 A water bucket leaves an empty bucket. To have a custom item leave a bowl, set `ItemType.crafting_remainder` to `some(String("minecraft:bowl"))` before registration. A recipe can decide what to keep, as when copying a book. The `minecraft:use_remainder` component applies when using an item.
@@ -244,6 +273,18 @@ var patch = List<u8>()
 encode_any(parse_snbt("\{'minecraft:damage': 5, 'minecraft:custom_name': 'Edge'\}")!, mut patch)
 let edge = try ctx.item_make(sword, 1, patch)
 let worn = try ctx.item_component(edge, damage)    // 5, as NBT
+```
+
+Keep the base effects separate when editing a potion or a tipped arrow. Adding them to the custom list would give the same dose twice. `effects()` lists both in order, before any duration scaling.
+
+```calx
+import calcite.potions.{potion_of}
+
+if let info = try potion_of(ctx, stack) {
+    var contents = info.contents.copy()
+    contents.custom_color = some(0x3366cc)
+    try contents.apply(mut edit)
+}
 ```
 
 ## Virtual containers
@@ -401,6 +442,30 @@ pub fn pack_apples(ctx: RegionCtx, player: Player) -> (u32, ItemTransaction?) ! 
 `insert` fills matching stacks before empty slots. The lower of the item's `max_stack_size` and the optional slot limit (1 to 99, default 99) wins. `remove` takes matching items in slot order. Both use the requested quantity, ignore the sample's count and return how many they moved. Private data, nested counts and inactive enchantments must match. `stack(slot)` reads the planned result.
 
 The plan changes no inventory. `transaction()` returns `none` if nothing changed. Otherwise, build the request and submit it with `player_item_transaction` for the same player. Only changed slots are checked against the snapshot. Each snapshot can have up to 262144 bytes. The complete request must still fit the limit above.
+
+### Checking a trade
+
+Use `stock` on the current plan. For matching stacks of 5, 2 and 5 emeralds, `slots` lists the three slot numbers and counts in selection order. With a sample of five, `exact` lists the first and third slot numbers. `units` is 12.
+
+This trade costs seven emeralds and one apple. `quote` tries up to 36 costs in order before fitting up to 36 rewards. Quantities come from the pairs. Zero skips a line.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.items.{ItemEdit, new_item}
+import calcite.storage_plan.{Stock, StoragePlan, StorageQuote}
+
+pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiError {
+    let gems = try new_item("emerald", 5)
+    let stock = try plan.stock(ctx, gems)
+    let costs: List<(ItemEdit, u32)> = [(gems, 7u32), (try new_item("apple"), 1u32)]
+    let rewards: List<(ItemEdit, u32)> = [(try new_item("bread"), 4u32), (try new_item("carrot"), 2u32)]
+    return (stock, try plan.quote(ctx, costs, rewards))
+}
+```
+
+`StorageQuote.Missing` gives the unpaid amounts in cost order and skips rewards. `StorageQuote.Overflow` gives the leftovers in reward order. Both keep zeros. `StorageQuote.Fits` includes earlier edits, with `none` for no net change.
+
+The quote leaves the plan unchanged and reserves nothing. Call `build` to check the request size. Submit for the same player and confirm `player_item_sequence` later. A stale slot or a reward bound to someone else can still prevent the trade.
 
 ## Giving a whole kit
 

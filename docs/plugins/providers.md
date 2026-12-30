@@ -426,7 +426,7 @@ Each provider names the feature it needs. A plugin can check a feature with `has
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | The older whole-chunk storage ops, which can't be claimed. A plugin offers a world's storage with `storage_claim` instead. Its store files support `storage_file_read_at`, `storage_file_write_at`, and `storage_file_size`. `storage_current_handle` returns the store handle on any storage call. See [chunk storage](STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | A mob type's AI, in a read-only phase and a changing phase, and the goals plugins add. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Path searches and node costs for mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Natural and special spawners. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Natural and special spawners. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Damage, armor, enchantments, knockback, sweeps, shields and the damage cooldown. See [Combat](#combat). |
 | `"physics"` | `providers` | 0 `move` | Pre-collision travel of claimed server-controlled mobs. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Block behavior, for custom and vanilla blocks. See [Block rules](#block-rules). |
@@ -443,7 +443,9 @@ The [provider reference](api/providers.md) gives each op's input and output byte
 
 Routed today: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Claiming any other provider fails with `unsupported`, so a plugin with an `@override` for it doesn't load. Every op of these providers is called. A `"worldgen"` claim made without `stages:` covers only the `terrain` stage.
 
-Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla. Use `provider_claim_ops` to enable `caps` on a category and override its global, region, or local limit. Claim `minecraft:spawner` or `minecraft:trial_spawner` to delegate, skip, or replace the SpawnData for a due cycle or attempt. Minecarts and chunk-generation spawning are not routed.
+Claim `spawning` on a namespaced mob category such as `minecraft:monster` for `natural`, or on `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` or `minecraft:wandering_trader` for `special`. Both ops return a binary NBT list (empty to suppress) or byte `0` for vanilla. Use `provider_claim_ops` to enable `caps` on a category and override its global, region, or local limit. Claim `minecraft:spawner` or `minecraft:trial_spawner` to delegate, skip, or replace the SpawnData for a due cycle or attempt. Chunk generation stays outside this provider.
+
+Claim `minecraft:spawner_minecart` separately for `spawner_minecart` (op 6, API 1.126). The server asks once before the `SpawnCount` tries of a due cycle. Use `cart` to identify the cart in this call, even if two share a block. The handle grants no entity access. Do not cache it. `world` identifies the dimension and `pos` is the block containing the cart. Return byte `0` to use `spawn_data`, byte `1` to skip all tries without resetting the delay, or a replacement SpawnData compound for this cycle only. A malformed reply or an unknown or player entity type leaves the original data in use.
 
 Claim `minecraft:raid` for `raid_wave`. The server calls it once after picking the wave block, before drawing the composition. Delegation returns the vanilla marker, not the drawn mobs. A skip advances one wave and keeps the usual countdown. The server validates the whole replacement against vanilla maxima for each type, difficulty, wave and bonus status, including the usual riders it adds and mounts. Positions stay inside the selected block at vanilla height. The host keeps raid state, bossbar, omen, captains, raider tracking and wave counting.
 
@@ -520,7 +522,7 @@ Use `offer.adjusted_buy(ctx)` for the first cost with its saved adjustment, or `
 
 Set `offer.keep_special_price = true` to keep `special_price` across customers and restocks. This skips reputation and Hero of the Village, including surcharges. Demand can still change the price. Use a zero multiplier to ignore demand too.
 
-Before relying on `keep_special_price` or `trade_price`, check that `ctx.abi_version()` returns at least `0x10064` (API `1.100`). Older servers accept an `api_version` with the same major version. They discard the flag as soon as they draw the offer, so the next customer can silently change the special price. Vanilla also ignores the flag.
+Before relying on `keep_special_price` or `trade_price`, check that `ctx.abi_version()` returns at least `0x1008c` (API `1.140`). Older servers accept an `api_version` with the same major version. They discard the flag as soon as they draw the offer, so the next customer can silently change the special price. Vanilla also ignores the flag.
 
 To quote a price in a region, pass the `i64` value from `weighted()` directly to `villager_buy`. This example assumes no Hero of the Village effect. If the villager has no gossip or no entry for the customer, reputation defaults to zero. Read errors still propagate.
 
@@ -530,7 +532,7 @@ import calcite.gossip.{VillagerGossip}
 import calcite.trade_offers.{TradeItem, TradeOffer}
 
 pub fn customer_quote(ctx: RegionCtx, villager: Entity, customer: Uuid, offer: TradeOffer) -> TradeItem ! AbiError {
-    if (try ctx.abi_version()) < 0x10064 { fail AbiError { code: STATUS_UNSUPPORTED } }
+    if (try ctx.abi_version()) < 0x1008c { fail AbiError { code: STATUS_UNSUPPORTED } }
     var reputation: i64 = 0
     if let saved = try VillagerGossip.read(ctx, villager) {
         if let points = saved.by_target.get(customer) { reputation = points.weighted() }

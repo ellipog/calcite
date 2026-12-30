@@ -355,14 +355,16 @@ These print their results, or write them where they're told. None is recorded in
 | [`boot.calx`](boot.calx) | Starting with a folder datapack of about 40 MiB of JSON, with a warm cache and a cold one. `--base PATH` compares two builds |
 | [`scoreboard_journal_bench.calx`](../src/rig/scoreboard_journal_bench.calx) | Five server ticks with a rescue journal, with and without a score change before each batch |
 | [`scoreboard_cmd_bench.calx`](../src/rig/scoreboard_cmd_bench.calx) | Silent datapack loops of 2,000 `/scoreboard players add` and `/scoreboard players operation` commands |
+| [`join_scoreboard_bench.calx`](../src/rig/join_scoreboard_bench.calx) | Joining 10 players to a server whose scoreboard holds 5,000 tracked score entries and 1 displayed sidebar |
 | [`if_blocks_bench.calx`](../src/rig/if_blocks_bench.calx) | `/execute if blocks` (`all` and `masked`) over 32×32×32 (32,768-block) matching regions |
 | [`hoppers.calx`](hoppers.calx) | A 100×100 field of 1 to 10 layers of barrels and hoppers, on Calcite or a Java server. `--mixed` adds furnaces, mobs, items and minecarts |
 | [`technical.calx`](technical.calx) | Hopper chains, item sorters, furnace arrays, redstone, pistons and hopper minecarts, on Calcite or a Java server |
 | [`grant_bench.calx`](../src/rig/grant_bench.calx) | Time to grant and revoke all advancements and unlock every recipe for one player |
 | [`tnt.calx`](tnt.calx) | TNT chain reactions, on Calcite or a Java server |
 | [`wide_states.calx`](wide_states.calx) | Vanilla's own worldgen on one build or two, in passes that alternate |
-| [`dispenser_bench.calx`](../src/rig/dispenser_bench.calx) | The tick with dispensers on clocks or 500 full droppers on one signal, with up to 5,000 mobs elsewhere in the level; `volley` runs only the droppers |
+| [`dispenser_bench.calx`](../src/rig/dispenser_bench.calx) | The tick with dispensers on clocks or 50 to 500 full droppers on one signal, with up to 5,000 mobs elsewhere in the level; `volley` runs only the droppers |
 | [`chest_unload_bench.calx`](../src/rig/chest_unload_bench.calx) | The slowest tick as 16 chunks with up to 16,384 full chests unload, unchanged or with a block changed in each, and as they load again |
+| [`entity_save_bench.calx`](../src/rig/entity_save_bench.calx) | Time for `save-all flush` with a crowded chunk and a digest of the entities read back from disk |
 | [`channel_crowd_bench.calx`](../src/rig/channel_crowd_bench.calx) | The tick as a crowd watches cows wander, without a plugin and with one that only opens a network channel |
 | [`golem_chests_bench.calx`](../src/rig/golem_chests_bench.calx) | The tick as 1 or 10 copper golems look for chests among 4,096 full ones, as placed and as loaded from disk |
 | [`hopper_shulker_bench.calx`](../src/rig/hopper_shulker_bench.calx) | Server ticks as 64 hoppers pull from 64 double chests filled with plain stone stacks or full shulker boxes |
@@ -370,6 +372,7 @@ These print their results, or write them where they're told. None is recorded in
 | [`macro_bench.calx`](../src/rig/macro_bench.calx) | Repeated calls to a 20-line macro function rotating four argument sets, beside a plain function doing the same |
 | [`storage_loop_bench.calx`](../src/rig/storage_loop_bench.calx) | A datapack function interleaving 200 `data modify storage` and `scoreboard players add` commands with 0 to 500 storage entries |
 | [`map_fluid_bench.calx`](../src/rig/map_fluid_bench.calx) | 40 ticks of flowing water with 0 and 1,000 loaded maps in the world |
+| [`loot_chest_maps_bench.calx`](../src/rig/loot_chest_maps_bench.calx) | Opening a chest whose loot isn't made yet, with 0, 100 and 1,000 loaded maps |
 | [`selector_predicate_bench.calx`](../src/rig/selector_predicate_bench.calx) | `@e[predicate=...]` over 500 cows with 1 and 30 players on the server, beside `@e[type=cow]` without a predicate |
 | [`villager_gossip_bench.calx`](../src/rig/villager_gossip_bench.calx) | Server ticks in a 200-villager trading hall where each villager holds 0, 1, or 20 gossip entries |
 | [`poi_query_bench.calx`](../src/rig/poi_query_bench.calx) | `Pois.in_range` spatial queries (radius 48 and 128) across an 81-chunk village area |
@@ -385,10 +388,12 @@ These print their results, or write them where they're told. None is recorded in
 | [`clone_bench.calx`](../src/rig/clone_bench.calx) | `/clone` of 4,096 and 16,384 block volumes with 0 and 100 wandering mobs loaded |
 | [`inv_adv_bench.calx`](../src/rig/inv_adv_bench.calx) | `inventory_changed` advancement checks across 20 players with warm plans, 20 distinct first-time items, and after a revoked advancement |
 | [`if_items_bench.calx`](../src/rig/if_items_bench.calx) | `/execute if items` across a full 27-slot chest and a 36-slot player inventory |
+| [`loot_cache_bench.calx`](../src/rig/loot_cache_bench.calx) | 100 `/loot replace block` rolls of `chests/simple_dungeon` and `chests/end_city_treasure` |
 | [`gate_cost.calx`](../src/rig/gate_cost.calx) | What passing connections through the supervisor costs, for `crash-keep-players` |
 | [`item_level_bench.calx`](../src/rig/item_level_bench.calx), [`item_ticks_bench.calx`](../src/rig/item_ticks_bench.calx) | Item entities' collisions and ticks |
 | [`mass_teleport_bench.calx`](../src/rig/mass_teleport_bench.calx) | Time to show a crowd in enchanted armour to each other after a teleport, with and without shared spawn packets |
 | [`registry_load_bench.calx`](../src/rig/registry_load_bench.calx) | Loading the registries |
 | [`entity_tick_bench.calx`](../src/rig/entity_tick_bench.calx) | Server ticks with 1,000 entities of one kind, including orbs, displays and mobs with waypoints |
+| [`entity_updates_bench.calx`](../src/rig/entity_updates_bench.calx) | Time to tick a server when falling items send their positions to 48 players |
 
 `hoppers.calx`, `technical.calx` and `tnt.calx` take `--server` (a Calcite binary or a server jar), `--dir` (a new folder) and `--eula-file` (an `eula.txt` you've accepted).
