@@ -1,0 +1,317 @@
+/// A plugin can change a mob's next tick without saving and loading the mob.
+/// Keep the counters in their usual units. Only a new cure has anything to
+/// send before the next tick.
+module world.mob_timers
+
+import plugin.abi_v1.{LiveBeeEdit, LiveBeeTimers, LiveConversion, LiveConversionEdit, LiveCreeperEdit, LiveCreeperFuse, LiveMobTimer}
+import world.body.{EntitySound}
+import world.entity_data.{Value}
+import world.living.{LivingFacts}
+import world.mob.{ALLAY, BEE, BEE_NECTAR, BEE_ROLLING, BEE_STUNG, CREEPER, ENDERMITE, HOGLIN, MONSTER_OWN, Mob, MobLight, OWN, PIGLIN, PIGLIN_BRUTE, SKELETON, VEX, ZOMBIE_VILLAGER}
+import world.uuids.{uuid_of}
+
+pub enum MobTimerEdit {
+    Conversion((u32, LiveConversionEdit))
+    Counter((u32, i32))
+    Fuse(LiveCreeperEdit)
+    Bee(LiveBeeEdit)
+}
+
+pub struct TimerEffects {
+    pub sounds: List<EntitySound> = []
+    pub tell_cure: bool = false
+}
+
+impl MobTimerEdit {
+    /// None rejects the whole edit. A valid edit reports whether it changed the mob.
+    pub fn apply<B: MobLight>(self, m: mut Mob, lf: LivingFacts, blocks: B, now: i64, effects: mut TimerEffects) -> bool? {
+        return match self {
+            MobTimerEdit.Conversion((track, patch)) => {
+                let before = conversion_state(m, lf, blocks, track) else return none
+                change_conversion(mut m, lf, track, before, patch, mut effects)
+            },
+            MobTimerEdit.Counter((timer, ticks)) => set_timer(mut m, timer, ticks),
+            MobTimerEdit.Fuse(patch) => change_fuse(mut m, patch),
+            MobTimerEdit.Bee(patch) => change_bee(mut m, now, patch),
+        }
+    }
+}
+
+pub fn mob_timer(m: Mob, timer: u32) -> LiveMobTimer? {
+    var state = LiveMobTimer { flags: 1 }
+    match timer {
+        1 => {
+            if m.species != VEX { return none }
+            if let left = m.vex_life { state.ticks = left } else { state.flags = 0 }
+        },
+        2 => {
+            if m.species != ENDERMITE { return none }
+            state.ticks = m.life
+        },
+        3 => {
+            if m.species != ALLAY { return none }
+            state.ticks = i32.wrap(m.duplication_cooldown)
+            if m.living.data.flag(MONSTER_OWN + 1) { state.flags |= 4 }
+        },
+        _ => return none,
+    }
+    if m.persistence_required { state.flags |= 2 }
+    if m.no_ai() { state.flags |= 8 }
+    return some(state)
+}
+
+fn set_timer(m: mut Mob, timer: u32, ticks: i32) -> bool? {
+    if ticks < -1 { return none }
+    match timer {
+        1 => {
+            if m.species != VEX { return none }
+            let life: i32? = if ticks == -1 { none } else { some(ticks) }
+            if m.vex_life == life { return some(false) }
+            m.vex_life = life
+        },
+        2 => {
+            if m.species != ENDERMITE or ticks < 0 or ticks > 2400 { return none }
+            if m.life == ticks { return some(false) }
+            m.life = ticks
+        },
+        3 => {
+            if m.species != ALLAY { return none }
+            // The saved cooldown is a long, but the reader accepts an int.
+            if m.duplication_cooldown == i64(ticks) and m.living.data.flag(MONSTER_OWN + 1) == (ticks == 0) { return some(false) }
+            m.set_duplication_cooldown(i64(ticks))
+        },
+        _ => return none,
+    }
+    return some(true)
+}
+
+pub fn creeper_fuse(m: Mob) -> LiveCreeperFuse? {
+    if m.species != CREEPER { return none }
+    var state = LiveCreeperFuse {
+        elapsed: m.swell, duration: m.max_swell, radius: m.explosion_radius,
+        direction: m.living.data.number(MONSTER_OWN),
+    }
+    if m.living.data.flag(MONSTER_OWN + 2) { state.flags |= 1 }
+    if m.living.data.flag(MONSTER_OWN + 1) { state.flags |= 2 }
+    if m.no_ai() { state.flags |= 4 }
+    return some(state)
+}
+
+fn change_fuse(m: mut Mob, patch: LiveCreeperEdit) -> bool? {
+    let old = creeper_fuse(m) else return none
+    let fields = patch.fields
+    if fields == 0 or fields > 127 { return none }
+    if fields & 8 == 0 and fields & 16 != 0 { return none }
+    if fields & 32 == 0 and fields & 64 != 0 { return none }
+    if fields & 1 == 0 and patch.elapsed != 0 { return none }
+    if fields & 2 == 0 and patch.duration != 0 { return none }
+    if fields & 4 == 0 and patch.radius != 0 { return none }
+    let elapsed = if fields & 1 != 0 { patch.elapsed } else { old.elapsed }
+    let duration = if fields & 2 != 0 { patch.duration } else { old.duration }
+    let radius = if fields & 4 != 0 { patch.radius } else { old.radius }
+    let ignited = if fields & 8 != 0 { fields & 16 != 0 } else { old.flags & 1 != 0 }
+    let powered = if fields & 32 != 0 { fields & 64 != 0 } else { old.flags & 2 != 0 }
+    // The duration and elapsed time are a pair. Shortening a running
+    // fuse may require setting both. A charged creeper doubles the radius.
+    if patch.elapsed < 0 or duration < 1 or duration > 32767 or elapsed > duration { return none }
+    let disarm = fields & 8 != 0 and not ignited
+    // A saved radius can exceed the live limit. Still allow defusing
+    // that creeper without making the plugin overwrite its radius.
+    if radius < 0 or radius > 64 {
+        if not disarm or fields & 4 != 0 or fields & 64 != 0 or patch.elapsed != 0 or duration < old.duration { return none }
+    }
+    let defuse = disarm and old.direction != -1
+    if not defuse and elapsed == old.elapsed and duration == old.duration and radius == old.radius and
+        ignited == (old.flags & 1 != 0) and powered == (old.flags & 2 != 0) { return some(false) }
+    m.swell = elapsed
+    m.max_swell = duration
+    m.explosion_radius = radius
+    if fields & 8 != 0 {
+        m.living.data.set(MONSTER_OWN + 2, Value.Bool(ignited))
+        // Without AI no goal would turn a rising fuse around.
+        if defuse { m.living.data.set(MONSTER_OWN, Value.Number(-1)) }
+    }
+    if fields & 32 != 0 { m.living.data.set(MONSTER_OWN + 1, Value.Bool(powered)) }
+    return some(true)
+}
+
+pub fn bee_timers(m: Mob, now: i64) -> LiveBeeTimers? {
+    if m.species != BEE { return none }
+    let end = m.anger_end()
+    var state = LiveBeeTimers {
+        without_nectar: m.bee.without_nectar, hive_delay: m.bee.stay_out,
+        crops: m.bee.crops_grown, since_sting: m.bee.since_sting,
+        anger_ticks: if end <= 0 or end <= now { 0 } else if now < end - i64(i32.MAX) { i32.MAX } else { i32.wrap(end - now) },
+    }
+    if m.bee_flag(BEE_NECTAR) { state.flags |= 1 }
+    if m.bee_flag(BEE_STUNG) { state.flags |= 2 }
+    if m.bee_flag(BEE_ROLLING) { state.flags |= 4 }
+    if m.bee.pollinating { state.flags |= 8 }
+    if m.no_ai() { state.flags |= 16 }
+    return some(state)
+}
+
+fn change_bee(m: mut Mob, now: i64, patch: LiveBeeEdit) -> bool? {
+    let old = bee_timers(m, now) else return none
+    let fields = patch.fields
+    if fields == 0 or fields > 511 { return none }
+    if fields & 32 == 0 and fields & 64 != 0 { return none }
+    if fields & 128 == 0 and fields & 256 != 0 { return none }
+    if fields & 1 == 0 and patch.without_nectar != 0 { return none }
+    if fields & 2 == 0 and patch.hive_delay != 0 { return none }
+    if fields & 4 == 0 and patch.crops != 0 { return none }
+    if fields & 8 == 0 and patch.since_sting != 0 { return none }
+    if fields & 16 == 0 and patch.anger_ticks != 0 { return none }
+    if patch.without_nectar < 0 or patch.hive_delay < 0 or patch.crops < 0 or
+        patch.since_sting < 0 or patch.since_sting > 1200 or patch.anger_ticks < 0 { return none }
+    let nectar = if fields & 32 != 0 { fields & 64 != 0 } else { old.flags & 1 != 0 }
+    if nectar and patch.without_nectar > 0 { return none }
+    // Only a positive deadline represents anger, even when the saved game time is negative.
+    let anger = i64(patch.anger_ticks)
+    if anger > 0 and (now <= -anger or now > i64.MAX - anger) { return none }
+    var changed = false
+    if fields & 32 != 0 and (nectar != (old.flags & 1 != 0) or (nectar and old.without_nectar != 0)) {
+        m.set_bee_flag(BEE_NECTAR, nectar)
+        changed = true
+    }
+    if fields & 128 != 0 and (fields & 256 != 0) != (old.flags & 2 != 0) {
+        // A flag change isn't an attack. Keep its target and retaliation state.
+        m.set_bee_flag(BEE_STUNG, fields & 256 != 0)
+        changed = true
+    }
+    if fields & 1 != 0 and old.without_nectar != patch.without_nectar {
+        m.bee.without_nectar = patch.without_nectar
+        changed = true
+    }
+    if fields & 2 != 0 and old.hive_delay != patch.hive_delay {
+        m.bee.stay_out = patch.hive_delay
+        changed = true
+    }
+    if fields & 4 != 0 and old.crops != patch.crops {
+        m.bee.crops_grown = patch.crops
+        changed = true
+    }
+    if fields & 8 != 0 and old.since_sting != patch.since_sting {
+        m.bee.since_sting = patch.since_sting
+        changed = true
+    }
+    if fields & 16 != 0 {
+        let end = if anger == 0 { -1i64 } else { now + anger }
+        if m.anger_end() != end {
+            m.set_anger_end(end)
+            changed = true
+        }
+    }
+    return some(changed)
+}
+
+// One running countdown can be at zero. In particular, a zombie has
+// independent water and snow trackers with separate flags and counters.
+pub fn conversion_state<B: MobLight>(m: Mob, lf: LivingFacts, blocks: B, track: u32) -> LiveConversion? {
+    var state = LiveConversion { remaining: -1 }
+    if m.no_ai() { state.flags |= 4 }
+    match track {
+        1 => {
+            if not m.converts_in_water() { return none }
+            if m.living.body.water_eyes { state.flags |= 16 }
+            state.elapsed = m.affliction_time
+            if m.living.data.flag(MONSTER_OWN + 2) { state.remaining = m.conversion_time }
+        },
+        2 => {
+            if m.species == SKELETON {
+                state.elapsed = m.affliction_time
+                if m.living.data.flag(MONSTER_OWN) { state.remaining = m.conversion_time }
+            } else if m.converts_when_freezing() {
+                state.elapsed = m.freeze_affliction_time
+                if m.living.data.flag(MONSTER_OWN + 3) { state.remaining = m.freeze_conversion_time }
+            } else { return none }
+            if m.living.body.in_powder_snow and not m.living.wearing_freeze_immune(lf) { state.flags |= 16 }
+        },
+        3 => {
+            if m.species != ZOMBIE_VILLAGER { return none }
+            if m.living.data.flag(MONSTER_OWN + 4) {
+                state.remaining = m.cure_time
+                if let (most, least) = uuid_of(m.kept, "ConversionPlayer") {
+                    state.flags |= 8
+                    state.player_most = u64.wrap(most)
+                    state.player_least = u64.wrap(least)
+                }
+            }
+        },
+        4 => {
+            if m.species != PIGLIN and m.species != PIGLIN_BRUTE and m.species != HOGLIN { return none }
+            state.elapsed = m.time_in_overworld
+            if m.zombification_immune() { state.flags |= 2 }
+            let (x, y, z) = m.block_position()
+            if blocks.zombifies(x, y, z) {
+                state.flags |= 16
+                if not m.zombification_immune() and not m.no_ai() { state.flags |= 1 }
+            }
+        },
+        _ => return none,
+    }
+    if state.remaining != -1 { state.flags |= 1 }
+    return some(state)
+}
+
+// Reject unselected values too. Validate the entire request before
+// invalidating the hot row, taking effects or changing the cure player.
+fn conversion_changes(track: u32, state: LiveConversion, patch: LiveConversionEdit) -> bool? {
+    let fields = patch.fields
+    let timer = fields & 1 != 0
+    let credit = fields & 2 != 0
+    let player = fields & 4 != 0
+    let immunity = fields & 8 != 0
+    let immune = fields & 16 != 0
+    let quiet = fields & 32 != 0
+    if fields == 0 or fields > 63 or patch.ticks < -1 or (not timer and patch.ticks != 0) { return none }
+    if (player and not credit) or (immune and not immunity) { return none }
+    if not player and (patch.player_most != 0 or patch.player_least != 0) { return none }
+    if track == 4 {
+        if credit or quiet or patch.ticks < 0 or patch.ticks > 300 { return none }
+        return some((timer and patch.ticks != state.elapsed) or (immunity and immune != (state.flags & 2 != 0)))
+    }
+    if immunity { return none }
+    let retimed = timer and patch.ticks != state.remaining
+    if track == 1 or track == 2 {
+        if fields != 1 { return none }
+        return some(retimed or (patch.ticks == -1 and state.elapsed != -1))
+    }
+    if track != 3 or (not timer and (quiet or state.remaining == -1)) { return none }
+    if patch.ticks == -1 and (credit or quiet) { return none }
+    let changed = player != (state.flags & 8 != 0) or patch.player_most != state.player_most or patch.player_least != state.player_least
+    return some(retimed or (credit and changed))
+}
+
+fn change_conversion(m: mut Mob, lf: LivingFacts, track: u32, state: LiveConversion, patch: LiveConversionEdit, effects: mut TimerEffects) -> bool? {
+    let changed = conversion_changes(track, state, patch) else return none
+    if not changed { return some(false) }
+    let time = patch.ticks
+    if track == 1 or (track == 2 and m.species == SKELETON) {
+        let at = if track == 1 { MONSTER_OWN + 2 } else { MONSTER_OWN }
+        m.living.data.set(at, Value.Bool(time != -1))
+        m.conversion_time = time
+        if time == -1 { m.affliction_time = -1 }
+    } else if track == 2 {
+        m.living.data.set(MONSTER_OWN + 3, Value.Bool(time != -1))
+        m.freeze_conversion_time = time
+        if time == -1 { m.freeze_affliction_time = -1 }
+    } else if track == 3 {
+        var player: (i64, i64)? = none
+        if patch.fields & 4 != 0 {
+            player = some((i64.wrap(patch.player_most), i64.wrap(patch.player_least)))
+        } else if patch.fields & 2 == 0 and state.flags & 8 != 0 {
+            player = some((i64.wrap(state.player_most), i64.wrap(state.player_least)))
+        }
+        let remaining = if patch.fields & 1 != 0 { time } else { state.remaining }
+        effects.tell_cure = state.remaining == -1 and patch.fields & 32 == 0
+        m.change_cure(lf, remaining, player, mut effects.sounds)
+    } else {
+        if patch.fields & 1 != 0 { m.time_in_overworld = time }
+        if patch.fields & 8 != 0 {
+            let at = if m.species == HOGLIN { OWN } else { MONSTER_OWN }
+            m.living.data.set(at, Value.Bool(patch.fields & 16 != 0))
+        }
+    }
+    return some(true)
+}

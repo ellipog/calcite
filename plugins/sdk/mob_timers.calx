@@ -1,0 +1,295 @@
+/// Timer edits on a local mob take effect immediately and return whether anything
+/// changed. The mob's next ticks handle damage, expiry and explosions.
+module mob_timers
+
+import calcite.{
+    AbiError, Entity, LiveBeeEdit, LiveBeeTimers, LiveCreeperEdit, LiveCreeperFuse, LiveCtx, LiveMobTimer,
+    STATUS_BAD_ARGUMENT,
+}
+
+const VEX: u32 = 1
+const ENDERMITE: u32 = 2
+const ALLAY: u32 = 3
+
+fn checked(value: i32, low: i32, high: i32) -> i32 ! AbiError {
+    if value < low or value > high { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    return value
+}
+
+fn timer_ticks(timer: u32, ticks: i32?) -> i32 ! AbiError {
+    if timer == VEX and ticks == none { return -1 }
+    let n = ticks else fail AbiError { code: STATUS_BAD_ARGUMENT }
+    let low = if timer == ALLAY { -1 } else { 0 }
+    let high = if timer == ENDERMITE { 2400 } else { i32.MAX }
+    return try checked(n, low, high)
+}
+
+fn vex_limit(raw: LiveMobTimer) -> i32? {
+    return if raw.flags & 1 != 0 { some(raw.ticks) } else { none }
+}
+
+pub struct MobTimer {}
+
+impl MobTimer {
+    /// Remaining ticks until the vex tries to take starvation damage, or none for unlimited life.
+    pub fn vex(ctx: LiveCtx, entity: Entity) -> i32? ! AbiError {
+        return vex_limit(try ctx.live_mob_timer(entity, VEX))
+    }
+
+    /// Both zero and one are due next tick. Pass none to remove the limit.
+    pub fn limit_vex(ctx: LiveCtx, entity: Entity, ticks: i32?) -> bool ! AbiError {
+        return try ctx.live_mob_timer_set(entity, VEX, try timer_ticks(VEX, ticks))
+    }
+
+    /// Elapsed lifetime ticks. Persistence pauses the increment.
+    pub fn endermite(ctx: LiveCtx, entity: Entity) -> i32 ! AbiError {
+        return (try ctx.live_mob_timer(entity, ENDERMITE)).ticks
+    }
+
+    /// Set the lifetime from zero through 2400. At 2400 the next lifetime check discards the mob.
+    pub fn age_endermite(ctx: LiveCtx, entity: Entity, ticks: i32) -> bool ! AbiError {
+        return try ctx.live_mob_timer_set(entity, ENDERMITE, try timer_ticks(ENDERMITE, some(ticks)))
+    }
+
+    /// An allay is ready at zero. A negative cooldown stays on hold.
+    pub fn allay(ctx: LiveCtx, entity: Entity) -> i32 ! AbiError {
+        return (try ctx.live_mob_timer(entity, ALLAY)).ticks
+    }
+
+    /// Set the duplication cooldown in ticks. Use -1 to hold it.
+    pub fn cooldown_allay(ctx: LiveCtx, entity: Entity, ticks: i32) -> bool ! AbiError {
+        return try ctx.live_mob_timer_set(entity, ALLAY, try timer_ticks(ALLAY, some(ticks)))
+    }
+
+    /// Restore the cooldown an allay gets after duplicating.
+    pub fn reset_allay(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+        return try MobTimer.cooldown_allay(ctx, entity, 6000)
+    }
+}
+
+pub struct CreeperFuse {
+    /// A fall can leave this negative on a short fuse.
+    pub elapsed: i32
+    pub duration: i32
+    /// Base radius before power doubles it.
+    pub radius: i32
+    pub direction: i32
+    pub ignited: bool
+    pub powered: bool
+    pub no_ai: bool
+}
+
+impl CreeperFuse {
+    pub fn read(ctx: LiveCtx, entity: Entity) -> CreeperFuse ! AbiError {
+        return CreeperFuse.from_raw(try ctx.live_creeper_fuse(entity))
+    }
+
+    fn from_raw(raw: LiveCreeperFuse) -> CreeperFuse {
+        return CreeperFuse {
+            elapsed: raw.elapsed, duration: raw.duration, radius: raw.radius, direction: raw.direction,
+            ignited: raw.flags & 1 != 0, powered: raw.flags & 2 != 0, no_ai: raw.flags & 4 != 0,
+        }
+    }
+}
+
+/// Select at least one field. Elapsed ticks must fit the resulting duration.
+pub struct FuseEdit {
+    pub elapsed: i32? = none
+    pub duration: i32? = none
+    pub radius: i32? = none
+    /// False starts defusing. The creeper can prime again.
+    pub ignited: bool? = none
+    pub powered: bool? = none
+}
+
+impl FuseEdit {
+    pub fn apply(self, ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+        return try ctx.live_creeper_fuse_edit(entity, try self.patch())
+    }
+
+    fn patch(self) -> LiveCreeperEdit ! AbiError {
+        var out = LiveCreeperEdit {}
+        if let n = self.elapsed {
+            out.elapsed = try checked(n, 0, self.duration ?? 32767)
+            out.fields |= 1
+        }
+        if let n = self.duration {
+            out.duration = try checked(n, 1, 32767)
+            out.fields |= 2
+        }
+        if let n = self.radius {
+            out.radius = try checked(n, 0, 64)
+            out.fields |= 4
+        }
+        if let on = self.ignited {
+            out.fields |= 8
+            if on { out.fields |= 16 }
+        }
+        if let on = self.powered {
+            out.fields |= 32
+            if on { out.fields |= 64 }
+        }
+        if out.fields == 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return out
+    }
+}
+
+pub struct BeeTimers {
+    pub without_nectar: i32
+    pub hive_delay: i32
+    pub crops: i32
+    pub since_sting: i32
+    pub anger_ticks: i32
+    pub nectar: bool
+    pub stung: bool
+    pub rolling: bool
+    pub pollinating: bool
+    pub no_ai: bool
+}
+
+impl BeeTimers {
+    pub fn read(ctx: LiveCtx, entity: Entity) -> BeeTimers ! AbiError {
+        return BeeTimers.from_raw(try ctx.live_bee_timers(entity))
+    }
+
+    fn from_raw(raw: LiveBeeTimers) -> BeeTimers {
+        return BeeTimers {
+            without_nectar: raw.without_nectar, hive_delay: raw.hive_delay, crops: raw.crops,
+            since_sting: raw.since_sting, anger_ticks: raw.anger_ticks,
+            nectar: raw.flags & 1 != 0, stung: raw.flags & 2 != 0, rolling: raw.flags & 4 != 0,
+            pollinating: raw.flags & 8 != 0, no_ai: raw.flags & 16 != 0,
+        }
+    }
+}
+
+/// Choose one or more fields to change together.
+pub struct BeeEdit {
+    pub without_nectar: i32? = none
+    pub hive_delay: i32? = none
+    pub crops: i32? = none
+    pub since_sting: i32? = none
+    /// Zero ends the anger. A bee with AI drops its target on its next tick.
+    pub anger_ticks: i32? = none
+    /// Giving nectar resets the time without it, even if the bee already has nectar.
+    pub nectar: bool? = none
+    pub stung: bool? = none
+}
+
+impl BeeEdit {
+    pub fn apply(self, ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+        return try ctx.live_bee_timers_edit(entity, try self.patch())
+    }
+
+    fn patch(self) -> LiveBeeEdit ! AbiError {
+        var out = LiveBeeEdit {}
+        if let n = self.without_nectar {
+            if n > 0 and self.nectar == some(true) { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+            out.without_nectar = try checked(n, 0, i32.MAX)
+            out.fields |= 1
+        }
+        if let n = self.hive_delay {
+            out.hive_delay = try checked(n, 0, i32.MAX)
+            out.fields |= 2
+        }
+        if let n = self.crops {
+            out.crops = try checked(n, 0, i32.MAX)
+            out.fields |= 4
+        }
+        if let n = self.since_sting {
+            out.since_sting = try checked(n, 0, 1200)
+            out.fields |= 8
+        }
+        if let n = self.anger_ticks {
+            out.anger_ticks = try checked(n, 0, i32.MAX)
+            out.fields |= 16
+        }
+        if let on = self.nectar {
+            out.fields |= 32
+            if on { out.fields |= 64 }
+        }
+        if let on = self.stung {
+            out.fields |= 128
+            if on { out.fields |= 256 }
+        }
+        if out.fields == 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        return out
+    }
+}
+
+@test
+fn mob_timer_ranges() {
+    assert(vex_limit(LiveMobTimer { flags: 8 }) == none)
+    assert(vex_limit(LiveMobTimer { flags: 9 }) == some(0))
+    assert(timer_ticks(VEX, none)! == -1 and timer_ticks(VEX, some(i32.MAX))! == i32.MAX)
+    assert(timer_ticks(ENDERMITE, some(0))! == 0 and timer_ticks(ENDERMITE, some(2400))! == 2400)
+    assert(timer_ticks(ALLAY, some(-1))! == -1 and timer_ticks(ALLAY, some(i32.MAX))! == i32.MAX)
+    for (kind, n) in [(VEX, -1), (ENDERMITE, -1), (ENDERMITE, 2401), (ALLAY, -2)] {
+        let err(e) = timer_ticks(kind, some(n)) else panic("accepted an invalid timer")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn mob_timer_flags() {
+    for bits in 0..8 {
+        let fuse = CreeperFuse.from_raw(LiveCreeperFuse {
+            elapsed: -4, duration: 1, radius: 64, direction: -1, flags: u32.wrap(bits),
+        })
+        assert(fuse.elapsed == -4 and fuse.duration == 1 and fuse.radius == 64 and fuse.direction == -1)
+        assert(fuse.ignited == (bits % 2 == 1) and fuse.powered == (bits / 2 % 2 == 1))
+        assert(fuse.no_ai == (bits / 4 == 1))
+    }
+    for bits in 0..32 {
+        let bee = BeeTimers.from_raw(LiveBeeTimers {
+            without_nectar: 1, hive_delay: 2, crops: 3, since_sting: 4, anger_ticks: 5, flags: u32.wrap(bits),
+        })
+        assert(bee.without_nectar == 1 and bee.hive_delay == 2 and bee.crops == 3)
+        assert(bee.since_sting == 4 and bee.anger_ticks == 5)
+        assert(bee.nectar == (bits % 2 == 1) and bee.stung == (bits / 2 % 2 == 1))
+        assert(bee.rolling == (bits / 4 % 2 == 1) and bee.pollinating == (bits / 8 % 2 == 1))
+        assert(bee.no_ai == (bits / 16 == 1))
+    }
+}
+
+@test
+fn creeper_fuse_edits() {
+    let short = FuseEdit { duration: some(1) }.patch()!
+    assert(short.fields == 2 and short.elapsed == 0 and short.duration == 1 and short.radius == 0)
+    let clear = FuseEdit { elapsed: some(0), radius: some(0), ignited: some(false), powered: some(false) }.patch()!
+    assert(clear.fields == 45 and clear.elapsed == 0 and clear.duration == 0 and clear.radius == 0)
+    let large = FuseEdit { elapsed: some(32767), duration: some(32767), radius: some(64), powered: some(true) }.patch()!
+    assert(large.fields == 103 and large.elapsed == 32767 and large.duration == 32767 and large.radius == 64)
+    assert(FuseEdit { ignited: some(true) }.patch()!.fields == 24)
+    for edit in [
+        FuseEdit {}, FuseEdit { elapsed: some(-1) }, FuseEdit { elapsed: some(2), duration: some(1) },
+        FuseEdit { duration: some(0) }, FuseEdit { duration: some(32768) },
+        FuseEdit { radius: some(-1) }, FuseEdit { radius: some(65) },
+    ] {
+        let err(e) = edit.patch() else panic("accepted an invalid fuse")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn bee_timer_edits() {
+    let clear = BeeEdit {
+        without_nectar: some(0), hive_delay: some(0), crops: some(0), since_sting: some(0),
+        anger_ticks: some(0), nectar: some(false), stung: some(false),
+    }.patch()!
+    assert(clear.fields == 191 and clear.without_nectar == 0 and clear.hive_delay == 0 and clear.crops == 0)
+    assert(clear.since_sting == 0 and clear.anger_ticks == 0)
+    let full = BeeEdit { nectar: some(true), stung: some(true) }.patch()!
+    assert(full.fields == 480 and full.without_nectar == 0 and full.since_sting == 0)
+    let delay = BeeEdit { hive_delay: some(i32.MAX), anger_ticks: some(1) }.patch()!
+    assert(delay.fields == 18 and delay.hive_delay == i32.MAX and delay.anger_ticks == 1)
+    let sting = BeeEdit { since_sting: some(1200), nectar: some(false), without_nectar: some(3) }.patch()!
+    assert(sting.fields == 41 and sting.since_sting == 1200 and sting.without_nectar == 3)
+    for edit in [
+        BeeEdit {}, BeeEdit { without_nectar: some(1), nectar: some(true) }, BeeEdit { without_nectar: some(-1) },
+        BeeEdit { hive_delay: some(-1) }, BeeEdit { crops: some(-1) }, BeeEdit { anger_ticks: some(-1) },
+        BeeEdit { since_sting: some(-1) }, BeeEdit { since_sting: some(1201) },
+    ] {
+        let err(e) = edit.patch() else panic("accepted an invalid bee edit")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}

@@ -1,0 +1,74 @@
+/// A plugin call that only waited gets a whole second of wall time by default, whatever its
+/// budget, while its CPU limit, fuel, tick cutoff and the longer hold and live allowances stay.
+module test.plugin_wait_budget
+
+import java.properties.{Properties}
+import plugin.capabilities.{Budgets, Policy}
+import plugin.isolation.{Budget, CALL_WAIT_NS, FRAME_BACKSTOP_NS, FaultKind, Guard, Outcome, backstop_ns}
+import server.config.{CalciteConfig, default_text}
+
+// Settles a call on `budget` of `g` that waited `ns` on the wall with no CPU time, and says what
+// came back.
+fn waited(g: mut Guard, budget: Budget, ns: u64) -> Outcome {
+    if budget == Budget.Tick or budget == Budget.Outbound { g.new_tick(0) }
+    g.client = 1
+    let ms = g.call_ms(budget)
+    let start = g.begin_call(budget)
+    return g.settle(String("call"), budget, true, ms, some(0), none, ns, some(start))
+}
+
+pub fn main() {
+    assert(backstop_ns(10000000) == CALL_WAIT_NS, "the default backstop is {backstop_ns(10000000)}")
+    var g = Guard.new(String("waited"), Budgets {}, 5, 60, native: false)!
+    g.defer_report = true
+    for budget in [Budget.Tick, Budget.Packet, Budget.Client, Budget.Outbound] {
+        let out = waited(mut g, budget, 900000000)
+        assert(out.fault == none, "a {budget} call that waited 900 ms faulted: {out.fault!.message}")
+        let exact = waited(mut g, budget, CALL_WAIT_NS)
+        assert(exact.fault == none, "a {budget} call that waited exactly 1 s faulted: {exact.fault!.message}")
+        let late = waited(mut g, budget, CALL_WAIT_NS + 1000000)
+        assert(late.fault != none and late.fault!.kind == FaultKind.OverBudget, "a {budget} call that waited over 1 s didn't fault for its budget")
+    }
+    assert(g.backstop_left_ns(Budget.Packet) == CALL_WAIT_NS, "the default packet backstop is {g.backstop_left_ns(Budget.Packet)}")
+
+    // A server setting changes the allowance, and a plugin's own `wait-ms` overrides it.
+    var quick = Guard.new(String("quick"), Budgets { wait_ms: 250 }, 5, 60, native: false)!
+    quick.defer_report = true
+    assert(quick.backstop_left_ns(Budget.Tick) == 250000000 and quick.wait_backstop_ns(10000000) == 250000000, "a 250 ms allowance")
+    assert(waited(mut quick, Budget.Tick, 200000000).fault == none, "a 200 ms wait under a 250 ms allowance faulted")
+    let over = waited(mut quick, Budget.Tick, 300000000)
+    assert(over.fault != none, "a 300 ms wait under a 250 ms allowance did not fault")
+    assert(over.fault!.message.contains("/ 250 ms"), "a 300 ms wait under a 250 ms allowance: {over.fault!.message}")
+    // The CPU budget still stops a call inside the wall allowance.
+    let cpu = quick.settle(String("call"), Budget.Packet, true, 10, some(0), none, 11000000, none)
+    assert(cpu.fault != none and cpu.fault!.kind == FaultKind.OverBudget, "a call over its CPU budget inside the wall allowance didn't fault")
+
+    // Longer allowances for plugins that may hold the tick and live instances stay as they were.
+    let hold = Guard.new("hold", Budgets { tick_ms: 5000, holds: true, wait_ms: 250 }, 5, 60, native: false)!
+    assert(hold.backstop_left_ns(Budget.Tick) == 7500000000, "a hold_tick call may wait {hold.backstop_left_ns(Budget.Tick)} ns")
+    let live = Guard.new("live", Budgets { live_ms: 600, wait_ms: 250 }, 5, 60, native: false)!
+    assert(live.backstop_left_ns(Budget.Live) == 900000000, "a live call may wait {live.backstop_left_ns(Budget.Live)} ns")
+
+    // A translator frame keeps at least a second even when the server or plugin allows less.
+    var frame = Guard.new("frame", Budgets { frame_ms: some(20), wait_ms: 50 }, 5, 60, native: false)!
+    frame.defer_report = true
+    assert(frame.backstop_left_ns(Budget.Frame) == FRAME_BACKSTOP_NS, "a frame backstop fell to {frame.backstop_left_ns(Budget.Frame)} ns")
+    assert(waited(mut frame, Budget.Frame, 900000000).fault == none, "a frame that waited 900 ms under a 50 ms allowance faulted")
+    assert(waited(mut frame, Budget.Frame, FRAME_BACKSTOP_NS + 1000000).fault != none, "a frame that waited over 1 s did not fault")
+
+    let defaults = CalciteConfig.defaults()
+    assert(defaults.plugin_call_wait_ms == 1000 and CalciteConfig.from(Properties.parse(default_text())!).plugin_call_wait_ms == 1000)
+    assert(CalciteConfig.from(Properties.parse("plugin-call-wait-ms=250")!).plugin_call_wait_ms == 250)
+    assert(CalciteConfig.from(Properties.parse("plugin-call-wait-ms=20")!).plugin_call_wait_ms == 50)
+    assert(CalciteConfig.from(Properties.parse("plugin-call-wait-ms=90000")!).plugin_call_wait_ms == 10000)
+    assert(CalciteConfig.from(Properties.parse("plugin-call-wait-ms=hurry")!).plugin_call_wait_ms == 1000)
+    let policy = Policy.parse(String("[plugins.homes]\nwait-ms = 250\n[plugins.plain]\n"), [], Budgets { wait_ms: 1000 })!
+    assert(policy.budgets("homes").wait_ms == 250 and policy.budgets("plain").wait_ms == 1000, "per-plugin wait-ms")
+    for bad in ["wait-ms = 49", "wait-ms = 10001"] {
+        match Policy.parse("[plugins.homes]\n{bad}\n", [], Budgets {}) {
+            err(e) => assert(e.contains("wait-ms"), "bad wait-ms says {e}"),
+            ok(_) => panic("bad wait-ms accepted: {bad}"),
+        }
+    }
+    println("ok")
+}

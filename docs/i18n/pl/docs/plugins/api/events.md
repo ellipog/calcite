@@ -201,6 +201,8 @@ Gracz użył przedmiotu na bloku lub kliknął blok pustą ręką.
 | `face` | [`enum:Face`](types.md#face) | nie | Kliknięta ściana bloku. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
 | `item` | `item` | nie | Przedmiot w tej ręce. Pole pomijane, gdy ręka jest pusta. Opcjonalne. |
+| `use_block` | `bool` | tak | Pozwala klikniętemu blokowi zareagować, w tym otworzyć menu. Domyślnie `true`. Jeśli obsługa kliknięcia trwa dalej, aktywna instancja nadal może je obsłużyć i otworzyć własne menu. |
+| `use_item` | `bool` | tak | Pozwala blokowi użyć trzymanego przedmiotu, a przedmiotowi zadziałać lub dać się postawić. Domyślnie `true`. |
 
 ## player_interact_entity
 
@@ -215,6 +217,7 @@ Gracz użył przedmiotu na bycie lub kliknął byt pustą ręką.
 | `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
+| `drop_leads` | `bool` | tak | Czy smycze odpięte tym kliknięciem wypadają jako przedmioty. Domyślnie `true`. Ustaw `false`, aby temu zapobiec bez anulowania kliknięcia. Od 1.110. |
 
 ## block_break
 
@@ -373,6 +376,7 @@ Byt ma się pojawić w świecie, niezależnie od przyczyny. Anulowanie temu zapo
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | nie | Przyczyna pojawienia się bytu. |
 | `parent` | [`handle:entity`](README.md#handles) | nie | Ustawione przy podziale shulkera: pierwotny shulker, który już się teleportował. Anulowanie zapobiega powstaniu kopii i pozostawia oryginał w miejscu docelowym. Późniejsze wersje mogą ustawiać je także dla innych bytów, więc sprawdź typ bytu. Opcjonalne. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | nie | Za co przyznano tę nową kulę doświadczenia, jeśli wiadomo. Od wersji 1.114. Kolejne wersje mogą ustawiać je dla innych kul, więc jego brak traktuj jako nieznane pochodzenie. Opcjonalne. |
 
 ## entity_remove
 
@@ -402,6 +406,8 @@ Gracz lub mob ma otrzymać obrażenia. Anulowanie cofa skutki trafienia, jakby d
 | `attacker` | [`handle:entity`](README.md#handles) | nie | Atakujący byt, jeśli istnieje. Opcjonalne. |
 | `amount` | `f32` | tak | Obrażenia przed uwzględnieniem tarczy i zbroi. W okresie ochrony po trafieniu liczy się tylko nadwyżka względem poprzedniego trafienia. Wartość musi być skończona i wynosić co najmniej 0. |
 | `knockback` | `f64` | tak | Siła odrzutu towarzyszącego obrażeniom. Wartość musi być skończona i wynosić co najmniej 0. |
+| `context_owner` | `str` | nie | Identyfikator wtyczki, która podała kontekst. Opcjonalne. |
+| `context` | `nbt` | nie | Znacznik złożony dostarczony przez wtyczkę dla tego trafienia. Opcjonalne. |
 
 ## entity_death
 
@@ -435,6 +441,7 @@ Gracz lub mob ma odzyskać zdrowie.
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `amount` | `f32` | tak | Liczba punktów zdrowia. Musi być skończona i wynosić co najmniej 0. |
 | `reason` | `str` | nie | Przyczyną jest `eating`, `peaceful`, `regen`, `magic` lub `wither`. |
+| `source` | [`enum:HealSource`](types.md#healsource) | nie | Co przywraca zdrowie. Od wersji 1.111. Starsze hosty podają przyczynę tylko w polu `reason`. Opcjonalne. |
 
 ## effect_apply
 
@@ -520,6 +527,10 @@ Gracz lub inny byt ma przejść przez portal. Zdarzenie występuje przed utworze
 | `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
 | `from` | [`handle:world`](README.md#handles) | nie | Świat, który byt opuszcza. |
 | `to` | [`handle:world`](README.md#handles) | nie | Świat, do którego byt przechodzi. |
+| `entry` | `block_pos` | nie | Blok portalu w świecie `from`, który rozpoczął podróż. W przypadku widza jest to kliknięty blok. Od 1.115. |
+| `gateway_exact` | `bool` | nie | Tylko dla bramy Endu. Określa, czy brama używa dokładnie wskazanego bloku. Opcjonalne. |
+| `gateway_link` | `block_pos` | nie | Zapisany blok wyjściowy, jeśli istnieje. Wyszukiwanie może wskazać inne miejsce lądowania. Opcjonalne. |
+| `gateway_destination` | `vec3` | tak | Dokładne miejsce lądowania dla tej podróży w tym samym świecie. Wymaga `world_write`. Opcjonalne. |
 
 ## chunk_load
 
@@ -808,11 +819,11 @@ Gracz zginął. Zdarzenie występuje po zniknięciu przedmiotów z Klątwą znik
 
 ## player_swing
 
-Klient zgłosił zamach ręką. Zdarzenie występuje przed obsługą zamachu przez serwer. Pakiet nie określa ręki, więc serwer używa ręki głównej.
+Klient zażądał zamachu główną ręką. Po anulowaniu inni gracze go nie widzą. Siła ataku nadal się zeruje. Można je anulować od 1.113.
 
 | ID | Od wersji | Zakresy | Można anulować | Funkcja |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | nie | `core` |
+| 54 | 1.1 | region | tak | `core` |
 
 | Pole | Typ | Można zmienić | Opis |
 | --- | --- | --- | --- |
@@ -1138,6 +1149,10 @@ Zatwierdzona akcja w grze. To zdarzenie służy do obserwacji i nie pozwala anul
 | `slot` | `str` | nie | Slot wyposażenia z naprawionym przedmiotem. Opcjonalne. |
 | `amount` | `i32` | nie | Liczba punktów wytrzymałości odzyskanych podczas tej naprawy. Opcjonalne. |
 | `block` | `block_pos` | nie | Blok docelowy, jeśli akcja go dotyczy. Opcjonalne. |
+| `mend_slot` | `i32` | nie | Indeks przedmiotu w ekwipunku w chwili naprawy lub -1 poza ekwipunkiem. Tylko przy `mending`. Opcjonalne. |
+| `xp_spent` | `i32` | nie | Doświadczenie zużyte w tym kroku `mending`. Przy darmowej naprawie wynosi zero. Opcjonalne. |
+| `xp_left` | `i32` | nie | Doświadczenie pozostałe tuż po tym kroku `mending`, przed następną naprawą lub zdarzeniem uzyskania doświadczenia. Opcjonalne. |
+| `xp_source` | `str` | nie | Źródło doświadczenia dla `mending`, czyli `orb` lub `mining`. Opcjonalne. |
 
 ## block_placed
 
@@ -1697,3 +1712,258 @@ Aktywny efekt ma zaraz zadziałać. Anulowanie pomija tylko to działanie. Czas 
 | `amplifier` | `i32` | nie | Poziom efektu pomniejszony o jeden. |
 | `flags` | `u32` | nie | Dodaj 1 dla efektu otoczenia, 2 dla cząsteczek i 4 dla ikony. |
 | `player` | [`handle:player`](README.md#handles) | nie | Pole występuje tylko wtedy, gdy efekt działa na gracza. Opcjonalne. |
+
+## fishing_hook_progress
+
+Ryba zaczęła się zbliżać, chwyciła przynętę lub uciekła. Tego powiadomienia nie można anulować.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 107 | 1.109 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `hook` | [`handle:entity`](README.md#handles) | nie | Haczyk wędki. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym jest haczyk. |
+| `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | nie | Co właśnie stało się przy haczyku. |
+| `ticks` | `i32` | nie | Nowa wartość licznika zbliżania się ryby lub brania, a po utracie ryby zero. Deszcz i zadaszenie wpływają na tempo zbliżania się ryby. |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz łowiący ryby, jeśli nadal jest w tym świecie. Opcjonalne. |
+
+## player_block_contact
+
+Gracz dotyka jednego z wbudowanych bloków wymienionych w przewodniku po zdarzeniach, na przykład ognia lub pajęczyny. Późniejsze wersje mogą dodać kolejne. Anulowanie pomija tylko reakcję tego bloku na ten kontakt. Ten sam blok może zapytać ponownie w następnym ticku.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok dotknięty przez gracza. |
+| `state` | `u32` | nie | Identyfikator stanu bloku w czasie działania. |
+
+## player_spin_contact
+
+Tuż przed uderzeniem gracza, moba lub stojaka na zbroję przez obracającego się gracza. Anulowanie pomija ten cel. W tym samym ticku można trafić następny. Dozwolone trafienie jak zwykle kończy obrót i odwraca ruch gracza. Klient może nadal przewidzieć odbicie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Atakowany byt, którym może być też gracz. |
+
+## thrown_egg_hatch
+
+Rzucone jajko w coś trafiło. Po anulowaniu nic się z niego nie wykluje. Nie obejmuje jaj, które wykluwają się jako bloki, na przykład żółwich.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | nie | Jajko w chwili uderzenia. Jego stan można odczytać podczas tego wywołania. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym doszło do uderzenia. |
+| `item` | `item` | nie | Stos przedmiotów przenoszony przez jajko. |
+| `shooter` | [`handle:entity`](README.md#handles) | nie | Żywa istota, która rzuciła jajkiem, jeśli nadal jest dostępna w tym świecie. Opcjonalne. |
+| `rolled` | `i32` | nie | Ile kurczaków wylosowało jajko, od 0 do 4. Zmiana `count` na to nie wpływa. |
+| `count` | `i32` | tak | Ile mobów serwer spróbuje wykluć, od 0 do 4. Zmiana wymaga `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | tak | Typ moba, którego można przywołać, początkowo `minecraft:chicken`. Zmiana wymaga `world_write`. |
+
+## entity_construct
+
+Z gotowego wzoru ma powstać golem lub wither. Anulowanie pozostawia wzór bez zmian.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Proponowany byt. Jego stan można odczytać podczas tego wywołania. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat zawierający wzór. |
+| `blocks` | `list:block_pos` | nie | Pozycje wzoru w kolejności usuwania, w tym miejsca, w których musi być powietrze. |
+| `states` | `nbt` | nie | Tablica liczb całkowitych z identyfikatorami stanów bloków w czasie działania, w kolejności `blocks`. |
+
+## sulfur_cube_swallow
+
+Kostka siarki przyjęła blok z ręki gracza. Anulowanie pozostawia oba stosy na miejscu. Zmiana proponowanego przedmiotu wymaga `world_write` i pozostawia stos gracza bez zmian.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Kostka siarki. |
+| `hand` | [`enum:Hand`](types.md#hand) | nie | Ręka użyta do wykonania akcji. |
+| `old` | `item` | nie | Blok, który kostka by wypluła, jeśli go ma. Opcjonalne. |
+| `item` | `item` | tak | Jeden blok do połknięcia. Ostateczny blok musi nadawać się do połknięcia i być innego typu od poprzedniego. |
+
+## sulfur_launch
+
+Gejzer silnej siarki nadał bytowi prędkość skierowaną w górę. Zdarzenie zgłasza każdy nadany impuls, także w przypadku graczy. Filtr wybiera wyrzucony byt. Wywołanie jest pomijane, jeśli wtyczkom nie został już czas w tym ticku.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Byt. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok silnej siarki. |
+| `source` | `block_pos` | nie | Miejsce, w którym gejzer wytryskuje ponad wodę. |
+| `velocity` | `vec3` | nie | Prędkość dodana przez impuls w blokach na tick. |
+| `motion` | `vec3` | nie | Prędkość tuż po impulsie w blokach na tick. |
+
+## dragon_cloud
+
+Smoczy oddech lub smocza kula ognia zaraz utworzy chmurę. Anulowanie zapobiega powstaniu chmury, a w przypadku kuli także efektowi cząsteczkowemu przy trafieniu. Późniejsze zdarzenie `entity_spawn` nadal może odrzucić chmurę.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Chmura przed utworzeniem. Odczytaj jej środek za pomocą `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | nie | Smok lub kula ognia. Nawet jeśli kula już zniknęła, można ją dopasować do pola `projectile` w zdarzeniu `projectile_hit`. |
+| `cause` | `str` | nie | `breath` oznacza oddech siedzącego smoka, a `fireball` trafienie kulą ognia. |
+| `radius` | `f32` | nie | Początkowy promień w blokach. |
+| `wait_ticks` | `i32` | nie | Liczba ticków, po której chmura zacznie nakładać efekty. |
+| `duration` | `i32` | nie | Liczba ticków działania po odczekaniu, o ile chmura nie zniknie wcześniej. |
+| `targets` | [`list:handle:entity`](README.md#handles) | nie | Dla kuli ognia do 1024 kandydatów do wyznaczenia środka w kolejności wyszukiwania. Lista może być pusta. Obecność na niej nie oznacza trafienia. Opcjonalne. |
+| `more` | `bool` | nie | Dla kuli ognia wartość prawdziwa, gdy pominięto któregoś z kandydatów. Opcjonalne. |
+
+## player_change_server
+
+Gracz ma zostać przeniesiony na inny serwer sieci za pomocą `player_change_server`. Po anulowaniu pozostaje tutaj. Zdarzenie nie jest wywoływane, gdy sieć odsyła gracza na serwer wejściowy, na przykład po wyrzuceniu.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 115 | 1.136 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | nie | Gracz. |
+| `server` | `str` | tak | ID drugiego serwera. Jeśli nie jest to inny serwer sieci, zostaje poprzednia wartość. |
+
+## mob_block_contact
+
+Mob dotknął bloku, który może na niego zadziałać. Anuluj zdarzenie, aby tym razem pominąć działanie tego bloku. Pozostałe bloki i płyny nadal działają. Filtr wybiera moba.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 116 | 1.139 | region | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Mob. |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat. |
+| `pos` | `block_pos` | nie | Blok, którego dotknął mob. |
+| `state` | `u32` | nie | Identyfikator stanu bloku odczytany w chwili kontaktu. |
+
+## structure_placed
+
+Polecenie `/place structure` zakończyło umieszczanie struktury we wszystkich chunkach bez błędów. Zdarzenie występuje raz w regionie podanej pozycji. Nie obejmuje naturalnego generowania ani innych poleceń umieszczania.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 117 | 1.141 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, w którym wykonano polecenie. |
+| `structure` | `str` | nie | Identyfikator struktury z przestrzenią nazw. |
+| `pos` | `block_pos` | nie | Podana pozycja bloku. |
+| `min` | `block_pos` | nie | Najmniejsze współrzędne części po umieszczeniu, włącznie. |
+| `max` | `block_pos` | nie | Największe współrzędne części po umieszczeniu, włącznie. |
+| `piece_count` | `i32` | nie | Liczba części w końcowym początku struktury. |
+
+## plugin_broadcast
+
+Wiadomość systemowa wtyczki czeka na wysłanie przy barierze. Wymaga `broadcast_filter`. Anulowanie zatrzymuje wysyłkę do graczy i konsoli.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | tak | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nie | Identyfikator wtyczki, która wysłała ogłoszenie. Wtyczka otrzymuje też własne ogłoszenia. |
+| `message` | `text` | tak | Komponent tekstowy do wysłania. |
+| `permission` | `str` | nie | Pierwotny węzeł uprawnień lub pusty ciąg dla wszystkich. |
+| `players` | [`list:handle:player`](README.md#handles) | nie | Uprawnieni gracze online w kolejności dołączenia. Żadna procedura obsługi nie może dodać gracza. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | tak | Pomiń tych graczy. Nowa lista zastępuje poprzednie wykluczenia. Nieznane lub powtórzone uchwyty nie mają wpływu. Opcjonalne. |
+| `console` | `bool` | tak | Czy konsola otrzyma kopię. Początkowo prawda. |
+
+## service_change
+
+Inna wtyczka zaczęła lub przestała udostępniać usługę. Wymaga `events` i `messaging`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 119 | 1.149 | global | nie | `services` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nie | Identyfikator wtyczki udostępniającej usługę. |
+| `name` | `str` | nie | Publiczna nazwa usługi bez przedrostka `live:`. |
+| `version` | `str` | nie | Udostępniana wersja bez metadanych kompilacji. |
+| `reason` | `str` | nie | `export` oznacza rejestrację usługi. Powiadomienia `reload`, `unload`, `faults` i `budget` oznaczają jej wyrejestrowanie. |
+
+## terrain_result
+
+Wysyła wyniki do instancji wtyczki, która o nie poprosiła. Każdy wiersz opisuje wcześniejszą kontrolę. Przed użyciem sprawdź chunk ponownie.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Dodatni numer zwrócony przez `terrain_request_batch`. |
+| `world` | [`handle:world`](README.md#handles) | nie | Żądany świat. Jego uchwyt mógł wygasnąć. |
+| `chunks` | `nbt` | nie | W kolejności żądania, z powtórzeniami. Każdy znacznik złożony zawiera współrzędne chunka `x` i `z`, `tick` serwera oraz `status` o wartości `ready`, `expired` lub `closed`. `tick` to czas sprawdzenia, taki jaki podaje `server_tick`. Późniejsze wersje mogą dodać kolejne stany. |
+
+## player_profile_result
+
+Wynik dla instancji wtyczki, która wysłała zapytanie. Wymaga `net_http`. Przeładowanie lub wyłączenie wtyczki kończy dostarczanie wyników. Trwające wywołania usług zajmują miejsca do chwili odebrania odpowiedzi przez serwer.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `request` | `i64` | nie | Dodatni numer zwrócony przez zapytanie. Jeśli polecenie odpowie błędem, serwer odrzuci zapytania dodane przez nie do kolejki. |
+| `cached` | `bool` | nie | Trafienie we wspólnej pamięci podręcznej profili o ograniczonej pojemności. Dotyczy też zapisanych odpowiedzi negatywnych. |
+| `status` | `i32` | nie | `ok` po znalezieniu profilu, `not_found`, gdy żadne konto nie pasuje lub zapytanie tylko do pamięci podręcznej nic nie znalazło, `io_error`, gdy usługi kont zawiodły lub mają przerwę po błędach, `budget_exceeded` przy zbyt dużym profilu. |
+| `profile` | `nbt` | nie | UUID, nazwa i właściwości z opcjonalnymi podpisami. Serwer może grupować właściwości według nazwy podczas tworzenia zdarzenia. Opcjonalne. |
+
+## portal_exit
+
+Zdarzenie występuje raz dla bytu przechodzącego przez portal, gdy znane są już miejsce lądowania i prędkość, po `portal_use` i zmianach w `player_teleport`. Filtr wybiera ten byt. Podróż może się jeszcze nie udać. Ustawienie lub usunięcie `velocity` wymaga `world_write`. Tego zdarzenia nie można anulować. Aby zatrzymać podróż, anuluj `portal_use`.
+
+| ID | Od wersji | Zakresy | Można anulować | Funkcja |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | nie | `core` |
+
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | nie | Podróżujący byt w świecie początkowym. Jeśli to nie gracz, odczytaj go przez `entity_snapshot`. Jego NBT nie da się tu odczytać, a w drodze do innego świata pozostałe wywołania zwracają `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | nie | Świat, który byt opuszcza. |
+| `to` | [`handle:world`](README.md#handles) | nie | Świat docelowy po uwzględnieniu zmian. |
+| `portal` | `str` | nie | Pierwotna droga przez portal, `nether`, `end` lub `gateway`. |
+| `destination` | `vec3` | nie | Ostateczne współrzędne lądowania w `to`. |
+| `before` | `vec3` | nie | Ruch użyty do obliczeń. Dla gracza jest to ostatni ruch znany serwerowi. W przypadku pojazdu może to być ruch kierującego. Może się różnić od zapisanej prędkości. |
+| `proposed` | `vec3` | nie | Domyślna prędkość bezwzględna po ewentualnym obrocie lub wyzerowaniu, w blokach na tick. Może wykraczać poza zakres, który przyjmuje `velocity`. |
+| `velocity` | `vec3` | tak | Prędkość bezwzględna na tę podróż. Początkowo pole jest nieobecne. Każda składowa musi być liczbą skończoną od -10 do 10 bloków na tick włącznie. Nawet wpisanie wartości z `proposed` ustawia prędkość bezwzględną. Usuń pole, aby zachować zwykłe flagi względne. Opcjonalne. |

@@ -103,3 +103,42 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | Pierwszy bajt do odczytania. Każde wywołanie zwraca najwyżej 1 MiB. Zwiększaj wartość o długość wyniku, aż będzie pusty, bez zmiany pozostałych argumentów. Odczytaj całość w jednym wywołaniu funkcji obsługi, bo między wywołaniami receptury mogą się zmienić. |
 
 Wynik: `bytes`. Liczba typów receptur jako VarInt i ich ID w rejestrze jako VarInt, a następnie liczba receptur jako VarInt. Każda receptura ma swój identyfikator, ID serializatora w rejestrze jako VarInt i dane z kodeka strumieniowego vanilli.
+
+## data_pack_file
+
+Dodaje plik do własnej paczki danych tej wtyczki, `plugin/<id>`, tak jakby wtyczka go dostarczała. Służy do plików zależnych od konfiguracji wtyczki. Ma pierwszeństwo przed plikiem dostarczanym przez wtyczkę pod tą samą ścieżką, a drugie wywołanie dla danej ścieżki zastępuje pierwsze. Pliki obowiązują tylko podczas tego uruchomienia, więc dodawaj je przy każdym ładowaniu wtyczki. Tylko dla wtyczki działającej w trybie natywnym, tak jak `data/` w pakiecie. Wtyczka WASM otrzymuje `unsupported`. Przy `require-trusted-plugins=true` są pomijane, chyba że wtyczka jest zaufana. Wtyczki dodającej pliki nie można przeładować w trakcie działania serwera.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, tylko w fazie wczytywania | `registries` | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `path` | `str` | Ścieżka pliku w paczce, `data/<namespace>/` i dalej, na przykład `data/kettle/recipe/infusion.json`, do 200 bajtów. Każda część zawiera tylko małe litery, cyfry, `_`, `-` i `.`, najwyżej 100 znaków, nie zaczyna się ani nie kończy znakiem `.` i nie jest nazwą, którą Windows otwiera jako urządzenie, na przykład `con`. Wszystko inne zwraca `bad_argument`, podobnie jak plik w miejscu, w którym inny dodany plik potrzebuje folderu. |
+| `contents` | `bytes` | Bajty pliku. |
+
+W razie powodzenia zwraca 0.
+
+## loot_table_add
+
+Dodaje pule do tabeli łupów podczas ładowania. Są losowane po pulach tabeli, w kolejności ładowania wtyczek, i dodawane ponownie przy każdym wczytaniu paczek danych. Podczas losowania nie działa żaden kod wtyczki. Serwer zapisuje w logu dodatek, którego nie może użyć, i wczytuje tabelę bez niego. Domyślnie zmiany wymagają ponownego uruchomienia serwera. Przy ustawieniu `plugin-reload-registry-policy=reconfigure` przeładowanie zastępuje całą listę tej wtyczki, a tabele zmieniają się przy następnym `/reload`. Limity wynoszą 256 dodatków na wtyczkę i 1024 łącznie.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, tylko w fazie wczytywania | `registries` | `custom_registries` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `table` | `str` | Identyfikator tabeli, na przykład `minecraft:chests/simple_dungeon` lub `minecraft:blocks/stone`, do 256 bajtów. |
+| `definition` | `str` | JSON paczki danych do 8192 bajtów: obiekt zawierający tylko `pools`, niepustą listę pul łupów. |
+| `flags` | `u32` | Flagi `LootAdd`. 0 nie zmienia tabeli z paczki danych świata, a `data_packs` dodaje pule także tam. |
+
+W razie powodzenia zwraca 0.

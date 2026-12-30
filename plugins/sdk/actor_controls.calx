@@ -1,0 +1,193 @@
+/// A living entity's controls and collision flags at the time of a live read.
+module actor_controls
+
+import calcite.{AbiError, Entity, LiveCtx, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED}
+import kit.{one_tag, to_bytes}
+import std.nbt.{Tag}
+
+/// The last keys reported by the client. A key can be down even when the player cannot move.
+pub struct PlayerKeys {
+    pub flags: u32
+}
+
+impl PlayerKeys {
+    pub fn forward(self) -> bool { return self.flags & 1 != 0 }
+    pub fn backward(self) -> bool { return self.flags & 2 != 0 }
+    pub fn left(self) -> bool { return self.flags & 4 != 0 }
+    pub fn right(self) -> bool { return self.flags & 8 != 0 }
+    pub fn jump(self) -> bool { return self.flags & 16 != 0 }
+    pub fn sneak(self) -> bool { return self.flags & 32 != 0 }
+    pub fn sprint(self) -> bool { return self.flags & 64 != 0 }
+
+    /// Left is positive. Holding both directions gives zero.
+    pub fn sideways_axis(self) -> i32 { return axis(self.left(), self.right()) }
+
+    /// Forward is positive. Holding both directions gives zero.
+    pub fn forward_axis(self) -> i32 { return axis(self.forward(), self.backward()) }
+}
+
+fn axis(positive: bool, negative: bool) -> i32 {
+    return if positive == negative { 0 } else if positive { 1 } else { -1 }
+}
+
+/// Body yaw in degrees and the local controls of a mob or armor stand.
+pub struct MobControls {
+    pub body_yaw: f32
+    pub sideways: f32
+    pub upward: f32
+    pub forward: f32
+    pub jumping: bool
+}
+
+pub enum ControlSource {
+    Player(PlayerKeys)
+    Mob(MobControls)
+}
+
+pub struct ActorControls {
+    pub horizontal_collision: bool
+    pub vertical_collision: bool
+    /// `none` when the server lacks the terrain or block information to decide.
+    pub climbing: bool?
+    pub source: ControlSource
+}
+
+impl ActorControls {
+    pub fn read(ctx: LiveCtx, entity: Entity) -> ActorControls ! AbiError {
+        return try decode(try ctx.live_actor_controls(entity))
+    }
+}
+
+fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
+
+fn flag(fields: LinkedMap<String, Tag>, key: str) -> bool ! AbiError {
+    let Tag.Byte(b) = fields.find(String(key)) else fail malformed()
+    if b != 0 and b != 1 { fail malformed() }
+    return b == 1
+}
+
+fn control(fields: LinkedMap<String, Tag>, key: str) -> f32 ! AbiError {
+    let Tag.Float(v) = fields.find(String(key)) else fail malformed()
+    if not v.is_finite() { fail malformed() }
+    return v
+}
+
+fn read_source(fields: LinkedMap<String, Tag>) -> ControlSource ! AbiError {
+    if let input = fields.find("input_flags") {
+        let Tag.Int(bits) = input else fail malformed()
+        // A later server may add keys, or say more about a player.
+        return ControlSource.Player(PlayerKeys { flags: u32.wrap(bits) })
+    }
+    return ControlSource.Mob(MobControls {
+        body_yaw: try control(fields, "body_yaw"),
+        sideways: try control(fields, "sideways"),
+        upward: try control(fields, "upward"),
+        forward: try control(fields, "forward"),
+        jumping: try flag(fields, "jumping"),
+    })
+}
+
+fn decode(bytes: List<u8>) -> ActorControls ! AbiError {
+    if bytes.len() > 1024 { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+    let Tag.Compound(fields) = try one_tag(bytes) else fail malformed()
+    var climbing: bool? = none
+    if fields.contains("climbing") { climbing = some(try flag(fields, "climbing")) }
+    return ActorControls {
+        horizontal_collision: try flag(fields, "horizontal_collision"),
+        vertical_collision: try flag(fields, "vertical_collision"),
+        climbing,
+        source: try read_source(fields),
+    }
+}
+
+@test
+fn all_player_keys() {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("horizontal_collision", Tag.Byte(1i8))
+    fields.insert("vertical_collision", Tag.Byte(0i8))
+    fields.insert("extra", Tag.String("future"))
+    let directions = [0, 1, -1, 0]
+    for bits in 0..128 {
+        fields.insert("input_flags", Tag.Int(bits))
+        let state = decode(to_bytes(Tag.Compound(fields.copy())))!
+        assert(state.horizontal_collision and not state.vertical_collision and state.climbing == none)
+        let ControlSource.Player(keys) = state.source else panic("expected player controls")
+        assert(keys.flags == u32.wrap(bits))
+        assert(keys.forward() == (bits % 2 == 1))
+        assert(keys.backward() == (bits / 2 % 2 == 1))
+        assert(keys.left() == (bits / 4 % 2 == 1))
+        assert(keys.right() == (bits / 8 % 2 == 1))
+        assert(keys.jump() == (bits / 16 % 2 == 1))
+        assert(keys.sneak() == (bits / 32 % 2 == 1))
+        assert(keys.sprint() == (bits / 64 == 1))
+        assert(keys.forward_axis() == directions[usize.wrap(bits % 4)])
+        assert(keys.sideways_axis() == directions[usize.wrap(bits / 4 % 4)])
+    }
+}
+
+@test
+fn mob_controls_and_mixed_replies() {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("horizontal_collision", Tag.Byte(0i8))
+    fields.insert("vertical_collision", Tag.Byte(1i8))
+    fields.insert("climbing", Tag.Byte(1i8))
+    fields.insert("body_yaw", Tag.Float(-35.5f32))
+    fields.insert("sideways", Tag.Float(-0.5f32))
+    fields.insert("upward", Tag.Float(0.25f32))
+    fields.insert("forward", Tag.Float(1.0f32))
+    fields.insert("jumping", Tag.Byte(0i8))
+    let state = decode(to_bytes(Tag.Compound(fields.copy())))!
+    assert(not state.horizontal_collision and state.vertical_collision and state.climbing == some(true))
+    let ControlSource.Mob(mob) = state.source else panic("expected mob controls")
+    assert(mob.body_yaw == -35.5f32 and mob.sideways == -0.5f32)
+    assert(mob.upward == 0.25f32 and mob.forward == 1.0f32 and not mob.jumping)
+
+    for key in ["horizontal_collision", "vertical_collision", "body_yaw", "sideways", "upward", "forward", "jumping"] {
+        var missing = fields.copy()
+        _ = missing.remove(String(key))
+        let err(e) = decode(to_bytes(Tag.Compound(missing))) else panic("accepted a missing field")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    for (key, value) in [
+        ("horizontal_collision", Tag.Byte(-1i8)), ("vertical_collision", Tag.Int(1)), ("climbing", Tag.Byte(2i8)),
+        ("body_yaw", Tag.Double(0.0)), ("sideways", Tag.Float(f32.NAN)), ("upward", Tag.Float(f32.INFINITY)),
+        ("forward", Tag.Int(0)), ("jumping", Tag.Byte(2i8)), ("input_flags", Tag.Byte(0i8)),
+    ] {
+        var broken = fields.copy()
+        broken.insert(String(key), value.copy())
+        let err(e) = decode(to_bytes(Tag.Compound(broken))) else panic("accepted an invalid or mixed reply")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+}
+
+@test
+fn player_controls_wire_limits() {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("horizontal_collision", Tag.Byte(0i8))
+    fields.insert("vertical_collision", Tag.Byte(0i8))
+    fields.insert("climbing", Tag.Byte(0i8))
+    let err(missing) = decode(to_bytes(Tag.Compound(fields.copy()))) else panic("accepted missing controls")
+    assert(missing.code == STATUS_BAD_LAYOUT)
+    // What a later server adds doesn't stop the read.
+    for key in ["body_yaw", "sideways", "upward", "forward", "jumping"] {
+        var more = fields.copy()
+        more.insert("input_flags", Tag.Int(129))
+        more.insert(String(key), Tag.Int(0))
+        let ControlSource.Player(keys) = decode(to_bytes(Tag.Compound(more)))!.source else panic("expected player controls")
+        assert(keys.flags == 129 and keys.forward() and not keys.sprint())
+    }
+    fields.insert("input_flags", Tag.Int(0))
+    let err(truncated) = decode([10u8]) else panic("accepted a truncated compound")
+    assert(truncated.code == STATUS_BAD_LAYOUT)
+    var extra = to_bytes(Tag.Compound(fields.copy()))
+    extra.push(0u8)
+    let err(trailing) = decode(extra) else panic("accepted trailing data")
+    assert(trailing.code == STATUS_BAD_LAYOUT)
+    fields.insert("pad", Tag.ByteArray([]))
+    let room = 1024usize - to_bytes(Tag.Compound(fields.copy())).len()
+    fields.insert("pad", Tag.ByteArray([0i8; room]))
+    assert(decode(to_bytes(Tag.Compound(fields.copy())))!.climbing == some(false))
+    fields.insert("pad", Tag.ByteArray([0i8; room + 1]))
+    let err(large) = decode(to_bytes(Tag.Compound(fields))) else panic("accepted an oversized reply")
+    assert(large.code == STATUS_BUDGET_EXCEEDED)
+}

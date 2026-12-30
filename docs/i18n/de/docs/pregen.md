@@ -14,11 +14,11 @@ pregen radius 5000
 pregen start
 ```
 
-Damit generierst du alle Chunks in einem Quadrat mit einem Radius von 5.000 Blöcken um 0, 0. Im Spiel gilt das für die Dimension, in der du dich befindest, in der Konsole für die Oberwelt. Die Konsole meldet alle 5 Sekunden den Fortschritt. Das Dashboard zeigt Fortschritt und Geschwindigkeit. So sieht die Konsolenausgabe auf Englisch aus:
+Damit generierst du alle Chunks in einem Quadrat mit einem Radius von 5.000 Blöcken um 0, 0. Im Spiel gilt das für die Dimension, in der du dich befindest, in der Konsole für die Oberwelt. Die Konsole meldet alle 5 Sekunden den Fortschritt. Das Dashboard zeigt Fortschritt und Geschwindigkeit. Bei einem Radius von 2.000 Blöcken sieht die deutsche Konsolenausgabe zum Beispiel so aus:
 
 ```
-Pregen minecraft:overworld: 36466 of 62500 chunks (58.35%), 2071 a second, 19 s spent, 13 s left, at 63, 30
-Pregen minecraft:overworld done: 62500 chunks in 31 s, 1956 a second
+Vorgenerierung in minecraft:overworld: 36.466 von 62.500 Chunks (58,35 %), 2.071 pro Sekunde, 19 s vergangen, noch 13 s, bei 63, 30
+Vorgenerierung in minecraft:overworld abgeschlossen: 62.500 Chunks in 31 s, 1.956 pro Sekunde
 ```
 
 ## Gebiet auswählen {#choosing-what-to-generate}
@@ -60,7 +60,7 @@ Aufgaben überstehen Neustarts und Abstürze. Calcite speichert den Fortschritt 
 
 Wird ein Plugin deaktiviert, das die Chunks einer Dimension generiert, pausiert die Aufgabe dort und meldet das. Repariere das Plugin, starte den Server neu und führe `pregen continue` aus.
 
-Spieler haben Vorrang. Während in der Dimension Chunks für einen Spieler geladen werden, etwa beim Beitritt oder beim Erkunden neuer Gebiete, beginnt die Aufgabe keine neuen Chunks. In der englischen Fortschrittsanzeige steht dann `giving way to players`. Sobald die Chunks des Spielers geladen sind, geht es weiter. Auf unserem Testrechner hatte ein echter Client mit Sichtweite 32 beim Beitritt ohne Vorgenerierung nach 2,8 s bereits 90 % seiner Chunks erhalten. Mit laufender Vorgenerierung dauerte es 3,5 bis 3,7 s.
+Spieler haben Vorrang. Während in der Dimension Chunks für einen Spieler geladen werden, etwa beim Beitritt oder beim Erkunden neuer Gebiete, beginnt die Aufgabe keine neuen Chunks. In der deutschen Fortschrittsmeldung steht dann `Spieler haben Vorrang`. Sobald die Chunks des Spielers geladen sind, geht es weiter. Auf unserem Testrechner hatte ein echter Client mit Sichtweite 32 beim Beitritt ohne Vorgenerierung nach 2,8 s bereits 90 % seiner Chunks erhalten. Mit laufender Vorgenerierung dauerte es 3,5 bis 3,7 s.
 
 Ein vorgenerierter Chunk ist der Chunk, der beim Erkunden durch einen Spieler entstanden wäre, abgesehen von Einzelheiten wie Erzen und Granitflecken. Diese hängen wie bei Vanilla von der Reihenfolge ab, in der Chunks generiert werden. Sie können sich dort unterscheiden, wo zwei Vorgenerierungen aneinandergrenzen oder eine neu gestartet wurde.
 

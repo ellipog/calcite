@@ -1,0 +1,195 @@
+/// Read and change one conversion on a local mob. Edits take effect immediately
+/// and return whether anything changed. The mob's own tick decides when it converts.
+module conversions
+
+import calcite.{AbiError, Entity, LiveConversion, LiveConversionEdit, LiveCtx, STATUS_BAD_ARGUMENT, Uuid}
+
+pub enum ConversionTrack {
+    Water
+    PowderSnow
+    Cure
+    Zombification
+}
+
+impl ConversionTrack {
+    fn id(self) -> u32 {
+        return match self {
+            ConversionTrack.Water => 1u32,
+            ConversionTrack.PowderSnow => 2u32,
+            ConversionTrack.Cure => 3u32,
+            ConversionTrack.Zombification => 4u32,
+        }
+    }
+}
+
+pub struct Conversion {
+    /// Exposure ticks, which can be -1 when clear. A cure reports zero.
+    pub elapsed: i32
+    /// Zero is due on the next qualifying tick. Idle tracks and zombification have no countdown.
+    pub remaining: i32?
+    /// For zombification this means the mob currently qualifies at its position.
+    pub running: bool
+    pub immune: bool
+    pub no_ai: bool
+    pub exposed: bool
+    /// Credit for a cure. An all-zero UUID is a valid selection.
+    pub player: Uuid?
+}
+
+fn snapshot(raw: LiveConversion) -> Conversion {
+    var player: Uuid? = none
+    if raw.flags & 8 != 0 {
+        player = some(Uuid { most: raw.player_most, least: raw.player_least })
+    }
+    return Conversion {
+        elapsed: raw.elapsed,
+        remaining: if raw.remaining < 0 { none } else { some(raw.remaining) },
+        running: raw.flags & 1 != 0,
+        immune: raw.flags & 2 != 0,
+        no_ai: raw.flags & 4 != 0,
+        exposed: raw.flags & 16 != 0,
+        player,
+    }
+}
+
+fn countdown(ticks: i32?) -> LiveConversionEdit ! AbiError {
+    if let value = ticks {
+        if value < 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    }
+    return LiveConversionEdit { ticks: ticks ?? -1, fields: 1 }
+}
+
+fn cure_credit(player: Uuid?, ticks: i32? = none, quiet: bool = false) -> LiveConversionEdit ! AbiError {
+    var patch = LiveConversionEdit {}
+    if ticks != none {
+        patch = try countdown(ticks)
+        if quiet { patch.fields |= 32 }
+    }
+    patch.fields |= 2
+    if let who = player {
+        patch.fields |= 4
+        patch.player_most = who.most
+        patch.player_least = who.least
+    }
+    return patch
+}
+
+fn zombification_edit(elapsed: i32?, immune: bool?) -> LiveConversionEdit ! AbiError {
+    var patch = LiveConversionEdit {}
+    if let ticks = elapsed {
+        if ticks < 0 or ticks > 300 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+        patch.fields |= 1
+        patch.ticks = ticks
+    }
+    if let value = immune {
+        patch.fields |= 8
+        if value { patch.fields |= 16 }
+    }
+    if patch.fields == 0 { fail AbiError { code: STATUS_BAD_ARGUMENT } }
+    return patch
+}
+
+impl Conversion {
+    pub fn read(ctx: LiveCtx, entity: Entity, track: ConversionTrack) -> Conversion ! AbiError {
+        return snapshot(try ctx.live_conversion_state(entity, track.id()))
+    }
+
+    /// Set the water countdown, or pass none to stop it and clear water exposure.
+    pub fn water(ctx: LiveCtx, entity: Entity, ticks: i32?) -> bool ! AbiError {
+        return try ctx.live_conversion_edit(entity, ConversionTrack.Water.id(), try countdown(ticks))
+    }
+
+    /// Set the powder snow countdown, or pass none to stop it and clear snow exposure.
+    pub fn powder_snow(ctx: LiveCtx, entity: Entity, ticks: i32?) -> bool ! AbiError {
+        return try ctx.live_conversion_edit(entity, ConversionTrack.PowderSnow.id(), try countdown(ticks))
+    }
+
+    /// Start or retime a cure. Pass none to clear credit. Quiet suppresses the start event.
+    pub fn cure(ctx: LiveCtx, entity: Entity, ticks: i32, player: Uuid?, quiet: bool = false) -> bool ! AbiError {
+        let patch = try cure_credit(player, some(ticks), quiet)
+        return try ctx.live_conversion_edit(entity, ConversionTrack.Cure.id(), patch)
+    }
+
+    /// Keep current credit, or start a new cure without a player.
+    pub fn retime_cure(ctx: LiveCtx, entity: Entity, ticks: i32) -> bool ! AbiError {
+        return try ctx.live_conversion_edit(entity, ConversionTrack.Cure.id(), try countdown(some(ticks)))
+    }
+
+    /// Stop the cure and clear credit. Strength keeps its own duration.
+    pub fn stop_cure(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
+        return try ctx.live_conversion_edit(entity, ConversionTrack.Cure.id(), try countdown(none))
+    }
+
+    /// Replace or clear the player credited for an active cure without changing its timer.
+    pub fn credit(ctx: LiveCtx, entity: Entity, player: Uuid?) -> bool ! AbiError {
+        return try ctx.live_conversion_edit(entity, ConversionTrack.Cure.id(), try cure_credit(player))
+    }
+
+    /// Set exposure from zero through 300 ticks, immunity, or both. Omitted fields keep their values.
+    pub fn zombification(ctx: LiveCtx, entity: Entity, elapsed: i32?, immune: bool?) -> bool ! AbiError {
+        let patch = try zombification_edit(elapsed, immune)
+        return try ctx.live_conversion_edit(entity, ConversionTrack.Zombification.id(), patch)
+    }
+}
+
+@test
+fn conversion_timers() {
+    assert(ConversionTrack.Water.id() == 1 and ConversionTrack.PowderSnow.id() == 2)
+    assert(ConversionTrack.Cure.id() == 3 and ConversionTrack.Zombification.id() == 4)
+    let idle = snapshot(LiveConversion { elapsed: -1, remaining: -1 })
+    assert(idle.elapsed == -1 and idle.remaining == none and not idle.running and idle.player == none)
+    let due = snapshot(LiveConversion { remaining: 0, flags: 1 })
+    assert(due.remaining == some(0) and due.running and due.player == none)
+    let stop = countdown(none)!
+    assert(stop.fields == 1 and stop.ticks == -1)
+    for ticks in [0, i32.MAX] {
+        let patch = countdown(some(ticks))!
+        assert(patch.fields == 1 and patch.ticks == ticks and patch.player_most == 0 and patch.player_least == 0)
+    }
+    for ticks in [i32.MIN, -1] {
+        let err(e) = countdown(some(ticks)) else panic("accepted negative ticks")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
+
+@test
+fn conversion_cure_player() {
+    let due = snapshot(LiveConversion { remaining: 0, flags: 9 })
+    let player = due.player else panic("lost cure credit")
+    assert(player.most == 0 and player.least == 0 and due.running and due.remaining == some(0))
+    let clear = cure_credit(none)!
+    assert(clear.fields == 2 and clear.ticks == 0 and clear.player_most == 0 and clear.player_least == 0)
+    let zero = cure_credit(some(Uuid {}))!
+    assert(zero.fields == 6 and zero.ticks == 0 and zero.player_most == 0 and zero.player_least == 0)
+    assert(cure_credit(some(Uuid {}), some(0))!.fields == 7)
+    assert(cure_credit(none, some(0))!.fields == 3)
+    let quiet = cure_credit(some(Uuid { most: u64.MAX, least: 7 }), some(i32.MAX), true)!
+    assert(quiet.fields == 39 and quiet.ticks == i32.MAX and quiet.player_most == u64.MAX and quiet.player_least == 7)
+    let saved = snapshot(LiveConversion { player_most: u64.MAX, player_least: 7, remaining: i32.MAX, flags: 13 })
+    assert(saved.running and saved.no_ai and not saved.immune and not saved.exposed)
+    assert(saved.remaining == some(i32.MAX) and saved.player!.most == u64.MAX and saved.player!.least == 7)
+    let err(e) = cure_credit(none, some(-1)) else panic("accepted a negative cure time")
+    assert(e.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn conversion_zombification() {
+    let active = snapshot(LiveConversion { elapsed: 300, remaining: -1, flags: 17 })
+    assert(active.running and active.exposed and not active.immune and not active.no_ai)
+    assert(active.elapsed == 300 and active.remaining == none)
+    let paused = snapshot(LiveConversion { remaining: -1, flags: 18 })
+    assert(paused.immune and not paused.no_ai and paused.exposed and not paused.running)
+    assert(zombification_edit(some(0), none)!.fields == 1)
+    assert(zombification_edit(none, some(false))!.fields == 8)
+    let immunity = zombification_edit(none, some(true))!
+    assert(immunity.fields == 24 and immunity.ticks == 0)
+    let both = zombification_edit(some(300), some(true))!
+    assert(both.fields == 25 and both.ticks == 300)
+    assert(zombification_edit(some(0), some(false))!.fields == 9)
+    let err(empty) = zombification_edit(none, none) else panic("accepted an empty edit")
+    assert(empty.code == STATUS_BAD_ARGUMENT)
+    for ticks in [-1, 301] {
+        let err(e) = zombification_edit(some(ticks), some(false)) else panic("accepted invalid exposure")
+        assert(e.code == STATUS_BAD_ARGUMENT)
+    }
+}
