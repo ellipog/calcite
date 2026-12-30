@@ -104,3 +104,5 @@ calx src/try_hello.calx
 hello: Hello from Calx!
 Loaded hello 0.1.0
 ```
+
+実際のサーバーでプラグインをテストするには、`plugins/samples/template` を出発点にして[プラグインのテスト](testing.md)に従ってください。

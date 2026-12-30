@@ -841,7 +841,7 @@ De flesta av de här dök upp när Create-modden gjordes om till en plugin.
 
 ## Testning {#testing}
 
-En liveinstans behöver en server med världar, så [ett test av bara värden](testing.md) räcker inte. Starta en testserver på en egen världsmapp, aldrig på en som du bryr dig om, och kontrollera med kommandon: `/setblock`, `/data get block`, `/execute if block`, `/tick step` och `/forceload`. Det som `data get block` visar är det som sparas, så det testar också `block_entity_read`.
+En liveinstans behöver en server med världar, så [ett test av bara värden](testing.md#test-the-host-alone) räcker inte. Starta en testserver på en egen världsmapp, aldrig på en som du bryr dig om, och kontrollera med kommandon: `/setblock`, `/data get block`, `/execute if block`, `/tick step` och `/forceload`. Det som `data get block` visar är det som sparas, så det testar också `block_entity_read`.
 
 Tester som är värda att ha för varje blockentitet:
 

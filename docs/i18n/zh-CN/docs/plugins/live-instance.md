@@ -841,7 +841,7 @@ impl Notes {
 
 ## 测试 {#testing}
 
-live 实例需要带有世界的服务器，因此[只测试宿主](testing.md)是不够的。请在单独的世界文件夹上启动测试服务器，绝不要用你在意的世界，并通过命令检查：`/setblock`、`/data get block`、`/execute if block`、`/tick step` 和 `/forceload`。`data get block` 显示的就是保存的内容，因此它也测试了 `block_entity_read`。
+live 实例需要带有世界的服务器，因此[只测试宿主](testing.md#test-the-host-alone)是不够的。请在单独的世界文件夹上启动测试服务器，绝不要用你在意的世界，并通过命令检查：`/setblock`、`/data get block`、`/execute if block`、`/tick step` 和 `/forceload`。`data get block` 显示的就是保存的内容，因此它也测试了 `block_entity_read`。
 
 每个方块实体都值得进行的测试：
 
