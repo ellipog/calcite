@@ -57,7 +57,7 @@ import std.json.{Json, parse as parse_json}
 import calcite.attrs.{Owner, on, plugin, save}
 import calcite.item_types.{ItemType, register_private_component, retire_item}
 import calcite.item_nbt.{item_bytes}
-import calcite.items.{Change, ItemEffect, ModelData, Modifier, Tool, ToolRule, ViewerLore, edit_item, new_item}
+import calcite.items.{Change, ItemEdit, ItemEffect, ModelData, ModelDataEdit, Modifier, Tool, ToolRule, TooltipDisplay, TooltipEdit, ViewerLore, edit_item, new_item}
 import calcite.potions.{PotionContents, potion_of}
 import calcite.kit.{Event, Part, Per, decode_record, encode_record, from_bytes, to_bytes}
 import calcite.persistent_data.{DataKind, PersistentData}
@@ -123,8 +123,128 @@ impl Part for Content {
         held.insert("custom_effects", Tag.List([try ItemEffect { id: "speed", ticks: 100, amplifier: 200 }.saved()]))
         dosed.components.insert("minecraft:potion_contents", Tag.Compound(held))
         _ = try dosed.register(ctx, "dosed")
+        var card = ItemType { base: "minecraft:name_tag", creative: false }
+        card.components.insert("smith:charges", Tag.Int(9))
+        let display = nbt("\{split_lines:0b,hide_tooltip:1b,hidden_components:['minecraft:enchantments','smith:charges']\}")
+        let model = nbt("\{floats:[1.5f,-0.25f],flags:[1b,0b],strings:['oak','ash'],colors:[42,16711935]\}")
+        card.components.insert("minecraft:tooltip_display", try from_bytes(display))
+        card.components.insert("minecraft:custom_model_data", try from_bytes(model))
+        _ = try card.register(ctx, "badge_card")
         try ctx.log(LOG_LEVEL_INFO, "item definitions ok")
     }
+}
+
+fn exercise_card_model(ctx: RegionCtx, card: mut ItemEdit) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    let initial = try card.current_model_data(ctx) else fail bad
+    assert(initial.floats == [1.5f32, -0.25f32] and initial.flags == [true, false])
+    assert(initial.strings == [String("oak"), String("ash")] and initial.colors == [42, 16711935])
+    assert(not (try card.edit_model_data(ctx, ModelDataEdit { flags: some([true, false]) })))
+    let Change.Inherit = try card.change("custom_model_data") else fail bad
+
+    let before = try card.build(ctx)
+    for invalid in [
+        ModelDataEdit { floats: some([f32.NAN]) },
+        ModelDataEdit { flags: some([]), colors: some([42, -1]) },
+        ModelDataEdit { strings: some([]), colors: some([16777216]) },
+    ] {
+        let err(e) = card.edit_model_data(ctx, invalid) else fail bad
+        assert(e.code == STATUS_BAD_ARGUMENT and (try card.build(ctx)) == before)
+        let Change.Inherit = try card.change("custom_model_data") else fail bad
+    }
+
+    // An empty channel clears it. Omitted channels keep the last value, even after a second edit.
+    assert(try card.edit_model_data(ctx, ModelDataEdit { flags: some([]), strings: some([String("etched")]) }))
+    let first = try card.current_model_data(ctx) else fail bad
+    assert(first.floats == initial.floats and first.colors == initial.colors)
+    assert(first.flags.is_empty() and first.strings == [String("etched")])
+    assert(try card.edit_model_data(ctx, ModelDataEdit { floats: some([2.5f32]), colors: some([0, 16777215]) }))
+    let saved = try edit_item(ctx, try card.build(ctx))
+    let last = try saved.current_model_data(ctx) else fail bad
+    assert(last.floats == [2.5f32] and last.colors == [0, 16777215])
+    assert(last.flags.is_empty() and last.strings == first.strings)
+}
+
+fn exercise_card(ctx: RegionCtx) ! AbiError {
+    let bad = AbiError { code: STATUS_BAD_ARGUMENT }
+    var card = try new_item("smith:badge_card")
+    try card.named("Badge")
+    try card.lore(["Smith"])
+    try card.glint(true)
+    try card.set("tooltip_style", Tag.String("smith:card"))
+    let before = try card.build(ctx)
+    var inherited: TooltipDisplay = try card.tooltip(ctx)
+    assert(not inherited.split_lines and inherited.hide_tooltip)
+    assert(inherited.hidden_components == [String("minecraft:enchantments"), String("smith:charges")])
+    assert((try inherited.hides(":enchantments")) and (try inherited.hides("smith:charges")))
+    assert(not (try inherited.hides("stored_enchantments")))
+    let err(invalid) = inherited.hides("!trim") else fail bad
+    assert(invalid.code == STATUS_BAD_ARGUMENT)
+    inherited.hidden_components.clear()
+    assert((try card.tooltip(ctx)).hidden_components.len() == 2)
+
+    // A no-op must leave both inheritance and an explicit removal intact.
+    assert(not (try card.edit_tooltip(ctx, TooltipEdit { hide: ["enchantments", ":enchantments"], show: ["trim"] })))
+    let Change.Inherit = try card.change("tooltip_display") else fail bad
+    try card.unset("tooltip_display")
+    try card.unset("custom_model_data")
+    assert(not (try card.edit_tooltip(ctx, TooltipEdit { hide_tooltip: some(false), show: ["smith:charges"] })))
+    assert(not (try card.edit_model_data(ctx, ModelDataEdit {})))
+    let Change.Removed = try card.change("tooltip_display") else fail bad
+    let Change.Removed = try card.change("custom_model_data") else fail bad
+    let masked = try edit_item(ctx, try card.build(ctx))
+    let visible = try masked.tooltip(ctx)
+    assert(visible.split_lines and not visible.hide_tooltip and visible.hidden_components.is_empty())
+    assert((try masked.current_model_data(ctx)) == none)
+    try card.reset("tooltip_display")
+    try card.reset("custom_model_data")
+
+    var broken_card = try new_item("stone")
+    try broken_card.set("tooltip_display", Tag.Int(1))
+    if let ok(_) = broken_card.tooltip(ctx) { fail bad }
+    if let ok(_) = broken_card.edit_tooltip(ctx, TooltipEdit { hide: ["lore"] }) { fail bad }
+    let Change.Value(kept) = try broken_card.change("tooltip_display") else fail bad
+    assert(kept == Tag.Int(1))
+
+    // A late unknown key, even one being shown, rejects the whole edit.
+    let err(missing) = card.edit_tooltip(ctx, TooltipEdit { split_lines: some(true), hide: ["trim", "smith:missing"] }) else fail bad
+    assert(missing.code == STATUS_NOT_FOUND and (try card.build(ctx)) == before)
+    let err(absent) = card.edit_tooltip(ctx, TooltipEdit { hide: ["trim"], show: ["smith:charges", "smith:missing"] }) else fail bad
+    assert(absent.code == STATUS_NOT_FOUND and (try card.build(ctx)) == before)
+    let opposite = TooltipEdit { hide_tooltip: some(false), hide: [":trim"], show: ["minecraft:trim"] }
+    let err(both) = card.edit_tooltip(ctx, opposite) else fail bad
+    assert(both.code == STATUS_BAD_ARGUMENT and (try card.build(ctx)) == before)
+    let Change.Inherit = try card.change("tooltip_display") else fail bad
+
+    let mixed = TooltipEdit {
+        split_lines: some(true),
+        hide: ["stored_enchantments", "trim", "minecraft:stored_enchantments", "smith:charges"],
+        show: ["enchantments", ":enchantments"],
+    }
+    assert(try card.edit_tooltip(ctx, mixed))
+    let changed = try edit_item(ctx, try card.build(ctx))
+    let display = try changed.tooltip(ctx)
+    assert(display.split_lines and display.hide_tooltip)
+    assert(display.hidden_components == [String("smith:charges"), String("minecraft:stored_enchantments"), String("minecraft:trim")])
+    assert(not (try card.edit_tooltip(ctx, mixed)))
+    assert(try card.edit_tooltip(ctx, TooltipEdit { hide_tooltip: some(false), show: ["trim", "stored_enchantments"] }))
+    let last = try card.tooltip(ctx)
+    assert(last.split_lines and not last.hide_tooltip and last.hidden_components == [String("smith:charges")])
+
+    // Showing the last inherited key needs an explicit empty override.
+    assert(try card.edit_tooltip(ctx, TooltipEdit { show: ["smith:charges"] }))
+    try exercise_card_model(ctx, mut card)
+    let bytes = try card.build(ctx)
+    try ctx.log(LOG_LEVEL_INFO, "card {shown(bytes.copy())}")
+    var saved = try edit_item(ctx, bytes)
+    let Change.Value(value) = try saved.change("tooltip_display") else fail bad
+    assert(value == Tag.Compound(LinkedMap<String, Tag>()))
+    let cleared = try saved.tooltip(ctx)
+    assert(cleared.split_lines and not cleared.hide_tooltip and cleared.hidden_components.is_empty())
+    assert((try saved.component(ctx, "smith:charges")) == some(Tag.Int(9)))
+    try saved.reset("tooltip_display")
+    try saved.reset("custom_model_data")
+    assert((try saved.build(ctx)) == before)
 }
 
 // Potions held by a plugin's own items, which keep the defaults as they were given, and a duration
@@ -1295,6 +1415,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
     try exercise_combat(ctx, edge)
     try combat_defaults(ctx)
     try exercise_editor(ctx, edge)
+    try exercise_card(ctx)
     try exercise_potions(ctx)
     try exercise_sounds(ctx)
     try custom_equipment(ctx)
@@ -1604,6 +1725,10 @@ fn exercise(dir: String, runtime: String) {
     assert(line(all.copy(), "validation") == "ok")
     assert(line(all.copy(), "pair") == expected, "{runtime} {expected}: {all}")
     assert(line(all.copy(), "private") == "charges 7 3")
+    let card = parse(line(all.copy(), "card"))!
+    let Tag.Compound(card_display) = items.component(card, "minecraft:tooltip_display") else panic("no tooltip override")
+    let Tag.Compound(card_model) = items.component(card, "minecraft:custom_model_data") else panic("no model data")
+    assert(card_display.is_empty() and card_model["strings"] == parse("['etched']")!, card.to_snbt())
     let equipment = line(all.copy(), "equipment")
     assert(equipment.contains("smith:steps") and equipment.contains("swift") and equipment.contains("16711935"), equipment)
     let drink = line(all.copy(), "drink")

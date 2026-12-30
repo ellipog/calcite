@@ -125,6 +125,26 @@ Vincula una pila con `edit.bind_to(ctx, owner)`, donde `owner` es el UUID del ju
 
 El dueño puede mover y equipar el objeto, pero no tirarlo ni guardarlo en un cofre. Un bloque vinculado no se puede colocar. Una barca, una vagoneta, un soporte para armaduras o un cuadro vinculados sí, y al romperlos dejan un objeto normal. Lo conserva al morir, incluso con la maldición de desaparición. La restricción se extiende a los sacos y cajas que lo contienen. Las tolvas no pueden moverlo. El objeto se puede gastar o consumir. Los operadores y los plugins con acceso de escritura pueden sustituirlo o eliminarlo.
 
+### Información emergente y datos del modelo {#tooltips-and-model-data}
+
+Este ejemplo oculta los encantamientos en la información emergente y deja `reward` como único valor de `strings`. Para que cambie el aspecto del objeto, el paquete de recursos debe usar ese valor. `mark_reward` devuelve una pila independiente sin modificar el inventario.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Llama a `item.tooltip(ctx)` y usa `.hides(name)` en el resultado para ver si un componente figura en la lista de ocultos, independientemente de `hide_tooltip`. No puedes incluir el mismo componente en `hide` y `show`, ni siquiera con nombres distintos como `enchantments` y `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` lee los datos efectivos del modelo. Solo se sustituyen las listas que indiques. Usa `[]` para vaciar un canal. Los demás conservan sus valores y su orden. Indica los colores nuevos en RGB de 24 bits. Si la edición no cambia ningún valor, los componentes ausentes, eliminados o heredados se mantienen como estaban.
+
 ### Descripción por jugador {#lore-per-viewer}
 
 `player_item_lore(player, rows)` muestra a un jugador una descripción distinta en los objetos, sin cambiar los objetos. En el SDK, llena un `ViewerLore` con `put(ctx, key, lines)` y envíalo con `send` desde la región del jugador. Cada envío reemplaza todo lo que el plugin le mostraba antes a ese jugador, y uno vacío lo quita todo. Dura hasta que el jugador se desconecta o el plugin se recarga.

@@ -125,6 +125,26 @@ Przypisz stos do gracza za pomocą `edit.bind_to(ctx, owner)`, gdzie `owner` to 
 
 Właściciel może przenosić i zakładać przedmiot, ale nie może go wyrzucić ani włożyć do skrzyni. Przypisanego bloku nie można postawić. Przypisaną łódkę, wagonik, stojak na zbroję lub obraz można, a po zniszczeniu zostaje z nich zwykły przedmiot. Zachowuje go po śmierci nawet z klątwą znikania. Ograniczenia obejmują też zawierające go sakwy i skrzynie. Leje nie mogą go przenosić. Przedmiot nadal się zużywa i można go spożyć. Operatorzy i wtyczki z prawem zapisu mogą go zastąpić lub usunąć.
 
+### Podpowiedzi i dane modelu {#tooltips-and-model-data}
+
+Ten przykład ukrywa zaklęcia w podpowiedzi i zastępuje `strings` listą, która zawiera tylko `reward`. Aby wygląd przedmiotu się zmienił, pakiet zasobów musi korzystać z tej wartości. Funkcja `mark_reward` zwraca osobny stos bez zmiany ekwipunku.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Wywołaj `item.tooltip(ctx)` i na wyniku użyj `.hides(name)`, aby sprawdzić, czy komponent jest na liście ukrytych komponentów. Wynik nie zależy od ustawienia `hide_tooltip`. Ten sam komponent nie może występować jednocześnie w `hide` i `show`, nawet pod różnymi nazwami, takimi jak `enchantments` i `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` odczytuje obowiązujące dane modelu. Zastępowane są tylko podane listy. Użyj `[]`, aby opróżnić jeden kanał. Pozostałe kanały zachowują wartości i ich kolejność. Nowe kolory podawaj w formacie 24-bitowego RGB. Jeśli żadna wartość się nie zmieni, brakujące, usunięte i odziedziczone komponenty zachowają dotychczasowy stan.
+
 ### Indywidualne opisy przedmiotów {#lore-per-viewer}
 
 Funkcja `player_item_lore(player, rows)` pozwala wyświetlić wybranemu graczowi inne opisy przedmiotów bez zmieniania samych przedmiotów. W SDK wypełnij strukturę `ViewerLore` za pomocą `put(ctx, key, lines)` i wyślij ją z regionu gracza funkcją `send`. Nowe opisy zastępują wszystkie opisy wyświetlane wcześniej temu graczowi przez wtyczkę. Wysłanie pustej struktury usuwa je wszystkie. Opisy pozostają widoczne do rozłączenia gracza lub przeładowania wtyczki.

@@ -125,6 +125,26 @@ pub fn parry(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
 
 所有者はアイテムを移動したり装備したりできますが、捨てたりチェストに預けたりはできません。バインドしたブロックは設置できません。ボート、トロッコ、防具立て、絵画はバインドしていても設置でき、壊すと普通のアイテムになります。消滅の呪いがあっても死亡時に保持されます。中に入れたバンドルや箱にも制限がかかり、ホッパーでも移動できません。消費や耐久値の減少は防ぎません。管理者や書き込み権限のあるプラグインは交換や削除が可能です。
 
+### ツールチップとモデルデータ {#tooltips-and-model-data}
+
+この例ではツールチップのエンチャント表示を隠し、`strings` を `reward` だけのリストに置き換えます。アイテムの見た目を変えるには、リソースパック側でこの値を使う必要があります。`mark_reward` は別のスタックを返し、インベントリは変更しません。
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+`item.tooltip(ctx)` の戻り値で `.hides(name)` を呼ぶと、指定したコンポーネントが非表示の一覧にあるかを `hide_tooltip` の設定に関係なく確認できます。`enchantments` と `minecraft:enchantments` のように表記を変えても、同じコンポーネントを `hide` と `show` の両方には指定できません。
+
+`item.current_model_data(ctx)` は実際に適用されるモデルデータを読み取ります。指定したリストだけが置き換わります。`[]` を渡すとそのチャンネルが空になり、ほかのチャンネルの値と順序は変わりません。新しい色は 24 ビット RGB で指定します。値が変わらなければ、コンポーネントが未指定、削除済み、継承のいずれであっても、その状態を保ちます。
+
 ### プレイヤーごとの説明文 {#lore-per-viewer}
 
 `player_item_lore(player, rows)` は、アイテムを変更せずに、1 人のプレイヤーにだけ別の説明文を表示します。SDK では、`put(ctx, key, lines)` で `ViewerLore` に内容を入れ、プレイヤーのリージョンから `send` で送ります。送るたびに、そのプラグインがそのプレイヤーに表示していたものがすべて置き換わり、空のものを送るとすべて消えます。プレイヤーが切断するか、プラグインがリロードされるまで有効です。

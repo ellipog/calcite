@@ -125,6 +125,26 @@ Bind an individual stack with `edit.bind_to(ctx, owner)`, where `owner` is the p
 
 The owner can move and equip the item, but cannot drop it or store it in a chest. A bound block cannot be placed. A bound boat, minecart, armor stand or painting can, and becomes an ordinary item when broken. It stays on death, even with Curse of Vanishing. A bundle or box containing it is also restricted. Hoppers cannot move it. Binding does not prevent wear or consumption. Operators and plugins with write access can still replace or remove it.
 
+### Tooltips and model data
+
+This example hides enchantments in the tooltip and replaces `strings` with a list containing only `reward`. The resource pack must use that value to change how the item looks. `mark_reward` returns a separate stack and leaves the inventory untouched.
+
+```calx
+import calcite.{RegionCtx, AbiError}
+import calcite.items.{edit_item, TooltipEdit, ModelDataEdit}
+
+pub fn mark_reward(ctx: RegionCtx, stack: List<u8>) -> List<u8> ! AbiError {
+    var item = try edit_item(ctx, stack)
+    _ = try item.edit_tooltip(ctx, TooltipEdit { hide: [String("enchantments")] })
+    _ = try item.edit_model_data(ctx, ModelDataEdit { strings: some([String("reward")]) })
+    return try item.build(ctx)
+}
+```
+
+Call `item.tooltip(ctx)` and use `.hides(name)` on the result to check the list of hidden components, regardless of `hide_tooltip`. A component cannot appear in both `hide` and `show`, even under different names such as `enchantments` and `minecraft:enchantments`.
+
+`item.current_model_data(ctx)` reads the effective model data. Only the lists you supply are replaced. Use `[]` to clear one channel. The other channels keep their values in order. New colors use 24-bit RGB. If an edit changes nothing, an absent, removed or inherited component stays that way.
+
 ### Lore per viewer
 
 `player_item_lore(player, rows)` shows one player different lore on items, without changing the items. In the SDK, fill a `ViewerLore` with `put(ctx, key, lines)` and `send` it from the player's region. Each send replaces everything the plugin showed that player before, and an empty one takes it all away. It lasts until the player disconnects or the plugin reloads.
