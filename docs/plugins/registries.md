@@ -233,7 +233,7 @@ To show a list with [`dialog_show`](virtual-objects.md#pause-screen-dialogs) or 
 | `REGISTRY_SOUND_EVENT` | `range`, the fixed distance it's heard at. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, a vanilla argument type (default `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` or `neutral`; `color`, `0xRRGGBB`; `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` or `neutral`; `color`, `0xRRGGBB`; `instant`; `modifiers`, a list of what it changes while it lasts, each with `attribute`, one of vanilla's and in the list once, `amount`, how much for each level, and `operation`, `add_value` (default), `add_multiplied_base` or `add_multiplied_total`. Anything else it does is up to the plugin. Players and mobs keep it when they're saved, and `/effect` gives it by its ID. A client is only told of it where a remapping gives it. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, its sprite in the client's `map_decorations` atlas (default its own ID); `show_on_item_frame`, whether it's drawn on a map in a frame (default false); `track_count`, whether it counts toward the 256 decorations over which a map takes no more banners (default false). Marks of it are put on maps with [`live_map_mark`](live-instance.md#marks-on-maps). A client without it isn't sent them. |
 
 Keys an entry doesn't have take their defaults, and keys the host doesn't know are kept. Blocks and entity types also take `callbacks`, the methods their plugin handles for them, below. Biomes and damage types keep the definition as given. The host checks [enchantments](#enchantments) with the same codec as a data pack.

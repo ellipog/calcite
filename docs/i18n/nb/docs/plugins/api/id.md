@@ -155,7 +155,7 @@ int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier,
 | `effect` | [`handle:registry_entry`](README.md#handles) | En innebygd `mob_effect`-oppføring eller en som en plugin har registrert. |
 | `amplifier` | `i32` | Forsterker fra 0 til 255, der 0 er første nivå. |
 
-Resultat: `bytes`. En sammensatt NBT-verdi med `id` og `category` (strenger), `color` (int), `instant` (byte) og listen `modifiers`. Hver endring er en sammensatt verdi med `id`, `attribute` og `operation` (strenger) og `amount` (double). Listen er tom hvis ingen attributter endres. Innebygde effekter kan også ha `particle` (streng) med `tinted` (byte) og `sound` (streng). Senere versjoner kan legge til nøkler.
+Resultat: `bytes`. En sammensatt NBT-verdi med `id` og `category` (strenger), `color` (int), `instant` (byte) og listen `modifiers`. Hver endring er en sammensatt verdi med `id`, `attribute` og `operation` (strenger) og `amount` (double). Listen er tom hvis ingen attributter endres. En effekt kan også ha `particle` (streng) med `tinted` (byte) og `sound` (streng). Senere versjoner kan legge til nøkler.
 
 ## potion_effects
 

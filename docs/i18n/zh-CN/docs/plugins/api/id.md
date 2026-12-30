@@ -155,7 +155,7 @@ int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier,
 | `effect` | [`handle:registry_entry`](README.md#handles) | 内置或插件注册的 `mob_effect` 条目。 |
 | `amplifier` | `i32` | 从零开始的增幅等级，范围为 0 到 255。 |
 
-结果： `bytes`. NBT 复合标签，包含 `id` 和 `category`（字符串）、`color`（int）、`instant`（byte）以及 `modifiers` 列表。每个修饰符都是复合标签，包含 `id`、`attribute`、`operation`（字符串）和 `amount`（double）。没有修饰符时列表为空。内置效果还可能包含成对出现的 `particle`（字符串）和 `tinted`（byte），以及 `sound`（字符串）。后续版本可能会增加新键。
+结果： `bytes`. NBT 复合标签，包含 `id` 和 `category`（字符串）、`color`（int）、`instant`（byte）以及 `modifiers` 列表。每个修饰符都是复合标签，包含 `id`、`attribute`、`operation`（字符串）和 `amount`（double）。没有修饰符时列表为空。效果还可能包含成对出现的 `particle`（字符串）和 `tinted`（byte），以及 `sound`（字符串）。后续版本可能会增加新键。
 
 ## potion_effects
 

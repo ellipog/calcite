@@ -233,7 +233,7 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 | `REGISTRY_SOUND_EVENT` | `range`（聞こえる固定の距離）。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`、`fallback`（バニラの引数の種類、既定値 `brigadier:string`）。 |
-| `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。 |
+| `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。`modifiers` は効果が続く間の変更のリストです。各項目の `attribute` はバニラの属性で、同じものは一度しか指定できません。`amount` はレベルごとの量、`operation` は `add_value`（既定）、`add_multiplied_base`、`add_multiplied_total` のいずれかです。それ以外の働きはプラグインが行います。プレイヤーとモブは保存後も効果を保ち、`/effect` では ID で付与できます。クライアントには、再マッピングに含まれる場合だけ伝えられます。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
 エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。

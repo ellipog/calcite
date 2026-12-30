@@ -155,7 +155,7 @@ int32_t calcite_v1_effect_info(uint64_t ctx, uint64_t effect, int32_t amplifier,
 | `effect` | [`handle:registry_entry`](README.md#handles) | Wbudowany wpis `mob_effect` lub wpis zarejestrowany przez wtyczkę. |
 | `amplifier` | `i32` | Wzmocnienie od 0 do 255. Pierwszy poziom ma wartość 0. |
 
-Wynik: `bytes`. Złożony znacznik NBT z polami `id` i `category` (ciągi znaków), `color` (int), `instant` (byte) i listą `modifiers`. Każdy modyfikator jest złożonym znacznikiem z polami `id`, `attribute` i `operation` (ciągi znaków) oraz `amount` (double). Gdy nie ma modyfikatorów, lista jest pusta. Wbudowane efekty mogą też mieć `particle` (ciąg znaków) z `tinted` (byte) oraz `sound` (ciąg znaków). W późniejszych wersjach mogą pojawić się nowe klucze.
+Wynik: `bytes`. Złożony znacznik NBT z polami `id` i `category` (ciągi znaków), `color` (int), `instant` (byte) i listą `modifiers`. Każdy modyfikator jest złożonym znacznikiem z polami `id`, `attribute` i `operation` (ciągi znaków) oraz `amount` (double). Gdy nie ma modyfikatorów, lista jest pusta. Efekt może też mieć `particle` (ciąg znaków) z `tinted` (byte) oraz `sound` (ciąg znaków). W późniejszych wersjach mogą pojawić się nowe klucze.
 
 ## potion_effects
 

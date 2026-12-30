@@ -233,7 +233,7 @@ Para mostrar uma lista com [`dialog_show`](virtual-objects.md#pause-screen-dialo
 | `REGISTRY_SOUND_EVENT` | `range`, a distância fixa em que é ouvido. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, um tipo de argumento do vanilla (padrão `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` ou `neutral`; `color`, `0xRRGGBB`; `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` ou `neutral`; `color`, `0xRRGGBB`; `instant`. `modifiers`, uma lista do que ele altera enquanto dura, cada item com `attribute`, um atributo do vanilla que só pode aparecer uma vez, `amount`, quanto por nível, e `operation`, `add_value` (padrão), `add_multiplied_base` ou `add_multiplied_total`. Todo o resto que ele faz fica a cargo do plugin. Jogadores e mobs o mantêm ao serem salvos, e `/effect` o aplica pelo ID. Um cliente só é informado dele quando um remapeamento o inclui. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, o sprite dele no atlas `map_decorations` do cliente (padrão: o próprio ID); `show_on_item_frame`, se ele é desenhado em um mapa numa moldura (padrão false); `track_count`, se ele conta para as 256 decorações acima das quais um mapa não aceita mais estandartes (padrão false). As marcas dele são colocadas nos mapas com [`live_map_mark`](live-instance.md#marks-on-maps). Um cliente sem ele não as recebe. |
 
 As chaves que uma entrada não tem ficam com o padrão, e as chaves que o host não conhece são mantidas. Blocos e tipos de entidade também aceitam `callbacks`, os métodos que o plugin trata por eles, abaixo. Biomas e tipos de dano mantêm a definição recebida. O host verifica os [encantamentos](#enchantments) com o mesmo codec de um data pack.
