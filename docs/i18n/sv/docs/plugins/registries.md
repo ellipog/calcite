@@ -573,6 +573,27 @@ Med `plugin-reload-registry-policy=reconfigure` anger du hela listan i `on_load`
 
 Anropet misslyckas med `bad_argument` för en definition som inte går att läsa eller är över 8192 byte, eller ett namn över 256 byte eller i en annan namnrymd, `conflict` för ett namn som redan används, `budget_exceeded` efter 256 recept för pluginen eller 1024 för alla pluginer, och `wrong_phase` efter laddningen.
 
+## Ändra vanillas recept {#changing-vanilla-recipes}
+
+En plugins [datapaket](#in-a-data-pack) kan ändra eller ta bort vanillas recept helt utan kod. För att ändra ett tar du med en fil med samma sökväg. Till exempel ersätter `data/minecraft/recipe/torch.json` receptet på fackla, och spelarna låser fortfarande upp det som förut.
+
+För att ta bort ett lägger du till ett `filter` i `pack.mcmeta` bredvid `data/`. Dölj också framsteget som låser upp receptet. Det anger receptet, och servern startar inte om ett framsteg anger ett recept som inte finns.
+
+```json
+{
+  "pack": {"description": "No torches", "min_format": 129, "max_format": 129},
+  "calcite": {"below_world": true},
+  "filter": {
+    "block": [
+      {"namespace": "^minecraft$", "path": "^recipe/torch\\.json$"},
+      {"namespace": "^minecraft$", "path": "^advancement/recipes/decorations/torch\\.json$"}
+    ]
+  }
+}
+```
+
+`namespace` och `path` är reguljära uttryck som kan matcha vilken del av texten som helst, så `^` och `$` hindrar dem från att dölja andra filer. Filtret döljer matchande filer i alla paket som laddas före pluginens. Med `below_world` laddas världens paket efter det, så en serverägare kan få tillbaka receptet med ett datapaket. Servern läser `pack.mcmeta` bara om pluginen har en `data/`-mapp.
+
 ## Instrument och jukeboxlåtar {#instruments-and-jukebox-songs}
 
 Använd `calcite.sounds` för att skapa JSON för ett datapaket. Spara resultatet av `song_file()` som `data/bells/jukebox_song/chime.json` innan du packar det. För ett instrument skickar du ett `Instrument<Json>` till `Instrument.json` och använder `data/bells/instrument/chime.json`. Tider anges i sekunder. Med `registries` registrerar `register_sound` en ljudhändelse vid inläsning.

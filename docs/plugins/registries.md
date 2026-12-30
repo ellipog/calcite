@@ -573,6 +573,27 @@ With `plugin-reload-registry-policy=reconfigure`, declare the full list in `on_l
 
 It fails with `bad_argument` for a definition that doesn't read or is over 8192 bytes, or a name over 256 bytes or in another namespace, `conflict` for a name already used, `budget_exceeded` past 256 recipes for the plugin or 1024 for all plugins, and `wrong_phase` after load.
 
+## Changing vanilla recipes
+
+A plugin's [data pack](#in-a-data-pack) can change or remove vanilla's recipes without any code. To change one, ship a file at the same path. For example, `data/minecraft/recipe/torch.json` replaces the torch recipe, and players still unlock it as before.
+
+To remove one, add a `filter` to the `pack.mcmeta` beside `data/`. Hide the advancement that unlocks the recipe too. It names the recipe, and the server doesn't start if an advancement names a recipe that isn't there.
+
+```json
+{
+  "pack": {"description": "No torches", "min_format": 129, "max_format": 129},
+  "calcite": {"below_world": true},
+  "filter": {
+    "block": [
+      {"namespace": "^minecraft$", "path": "^recipe/torch\\.json$"},
+      {"namespace": "^minecraft$", "path": "^advancement/recipes/decorations/torch\\.json$"}
+    ]
+  }
+}
+```
+
+`namespace` and `path` are regular expressions that can match any part of the text, so `^` and `$` keep them from hiding other files. The filter hides matching files in every pack that loads before the plugin's. With `below_world`, the world's packs load after it, so a server owner can bring the recipe back with a data pack. The server reads `pack.mcmeta` only if the plugin has a `data/` folder.
+
 ## Instruments and jukebox songs
 
 Use `calcite.sounds` to build the JSON for a data pack. Save the result of `song_file()` as `data/bells/jukebox_song/chime.json` before packaging. For an instrument, pass an `Instrument<Json>` to `Instrument.json` and use `data/bells/instrument/chime.json`. Durations are in seconds. `register_sound` registers a sound event at load with `registries`.

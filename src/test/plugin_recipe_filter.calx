@@ -1,0 +1,103 @@
+/// A plugin's data pack changes and removes vanilla's recipes, as docs/plugins/registries.md says:
+/// a file of its own replaces one, and the filter in its `pack.mcmeta` hides one along with the
+/// advancement that unlocks it. A filter that hides only the recipe stops the load. With
+/// `below_world`, the world's packs can bring the recipe back.
+module test.plugin_recipe_filter
+
+import pack.repository.{PluginPack, Setup, discover}
+import pack.vanilla.{vanilla_jar}
+import protocol.ids.{DATA_PACK_MAJOR}
+import registry.load.{load_with_plugins}
+import registry.registries.{Registries}
+import server.log.{Entry}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import std.path.{join, parent_dir}
+import std.uuid.{Uuid}
+import storage.level.{DataPacks, VANILLA_FEATURES}
+import storage.symlinks.{AllowList}
+
+const DIRT_TORCH: str = ##"{"type":"minecraft:crafting_shapeless","category":"misc","ingredients":["minecraft:dirt"],"result":{"count":1,"id":"minecraft:torch"}}"##
+const RECIPE: str = ##"{"namespace":"^minecraft$","path":"^recipe/torch\\.json$"}"##
+const UNLOCK: str = ##"{"namespace":"^minecraft$","path":"^advancement/recipes/decorations/torch\\.json$"}"##
+const NAME: str = "minecraft:torch"
+const UNLOCK_NAME: str = "minecraft:recipes/decorations/torch"
+
+fn check(okay: bool, reason: String) {
+    if not okay { panic(reason) }
+}
+
+fn put(root: String, path: str, text: String) {
+    let at = join(root.copy(), path)
+    make_dir_all(parent_dir(at.copy())!)!
+    write_text(at, text)!
+}
+
+fn meta(more: String) -> String {
+    return "\{\"pack\":\{\"description\":\"Test\",\"min_format\":{DATA_PACK_MAJOR},\"max_format\":{DATA_PACK_MAJOR}\}{more}\}"
+}
+
+// The registries with a plugin's pack that filters `blocks` and has the dirt torch where
+// `replaces`, and a world's pack with the dirt torch where `world`; what was logged where they
+// don't load.
+fn loaded(blocks: List<str>, replaces: bool = false, world: bool = false, below: bool = false) -> Registries ! String {
+    let dir = join(temp_dir()!, "calcite-recipe-filter-{Uuid.random().simple()}")
+    let root = join(dir.copy(), "plugins/sample")
+    let datapacks = join(dir.copy(), "datapacks")
+    make_dir_all(join(root.copy(), "data/sample"))!
+    make_dir_all(datapacks.copy())!
+    var more = String()
+    if not blocks.is_empty() { more.push_str(",\"filter\":\{\"block\":[{blocks.join(",")}]\}") }
+    if below { more.push_str(",\"calcite\":\{\"below_world\":true\}") }
+    put(root, "pack.mcmeta", meta(more))
+    if replaces { put(root, "data/minecraft/recipe/torch.json", String(DIRT_TORCH)) }
+    if world {
+        put(datapacks, "mine/pack.mcmeta", meta(String()))
+        put(datapacks, "mine/data/minecraft/recipe/torch.json", String(DIRT_TORCH))
+    }
+    let setup = Setup { datapacks: datapacks, make: true, safe: false, init: true, features: VANILLA_FEATURES, config: DataPacks { enabled: ["vanilla"], disabled: [] }, plugins: [PluginPack { plugin: "sample", root: root }] }
+    var logs = List<Entry>()
+    var allow = AllowList.nothing()
+    let repository = discover(vanilla_jar("oracle/jars/server-26.4.1.jar")!, setup, mut allow, mut logs)
+    let selection = repository.select(setup, mut logs)
+    var resources = repository.open(selection, mut logs)
+    let registries = load_with_plugins(mut resources, none, mut logs, none)
+    remove_dir_all(dir)!
+    if let r = registries { return r }
+    fail logs.map(|e| e.message.copy()).join("\n")
+}
+
+// The entry's contents, `none` where it isn't there.
+fn entry(r: Registries, registry: str, name: str) -> String? {
+    let list = r.reloadable[r.find_reloadable(String(registry))!].copy()
+    for i in 0..list.entries.len() {
+        if list.entries[i].to_string() == name { return some(String.from_utf8(list.contents[i].copy()) ?? "") }
+    }
+    return none
+}
+
+fn main() {
+    let plain = loaded([])!
+    check(entry(plain, "recipe", NAME)!.contains("minecraft:coal"), String("vanilla's torch isn't made with coal"))
+    check(entry(plain, "advancement", UNLOCK_NAME) != none, String("vanilla has no advancement for the torch"))
+
+    let replaced = loaded([], replaces: true)!
+    let torch = entry(replaced, "recipe", NAME)!
+    check(torch.contains("minecraft:dirt") and not torch.contains("minecraft:coal"), String("the plugin's torch isn't used"))
+    check(entry(replaced, "advancement", UNLOCK_NAME) != none, String("replacing the torch lost its advancement"))
+
+    let removed = loaded([RECIPE, UNLOCK])!
+    check(entry(removed, "recipe", NAME) == none, String("the torch is still there"))
+    check(entry(removed, "advancement", UNLOCK_NAME) == none, String("the torch's advancement is still there"))
+    check(entry(removed, "recipe", "minecraft:soul_torch") != none, String("the filter took the soul torch too"))
+
+    match loaded([RECIPE]) {
+        ok(_) => panic("an advancement names a recipe that isn't there"),
+        err(said) => check(said.contains("minecraft:recipe]: [minecraft:torch]"), "it said: {said}"),
+    }
+
+    // The filter hides the world's file too, unless the plugin's pack lies below the world's.
+    check(entry(loaded([RECIPE, UNLOCK], world: true)!, "recipe", NAME) == none, String("the world's torch is still there"))
+    let back = entry(loaded([RECIPE, UNLOCK], world: true, below: true)!, "recipe", NAME)
+    check(back != none and back!.contains("minecraft:dirt"), String("the world's pack didn't bring the torch back"))
+    println("ok")
+}

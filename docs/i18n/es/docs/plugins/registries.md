@@ -573,6 +573,27 @@ Con `plugin-reload-registry-policy=reconfigure`, declara la lista completa en `o
 
 Falla con `bad_argument` para una definición que no se puede leer o de más de 8192 bytes, o un nombre de más de 256 bytes o de otro espacio de nombres; con `conflict` para un nombre ya usado; con `budget_exceeded` al pasar de 256 recetas para el plugin o 1024 para todos los plugins, y con `wrong_phase` después de la carga.
 
+## Cambiar recetas de vanilla {#changing-vanilla-recipes}
+
+El [paquete de datos](#in-a-data-pack) de un plugin puede cambiar o quitar recetas de vanilla sin nada de código. Para cambiar una, incluye un archivo en la misma ruta. Por ejemplo, `data/minecraft/recipe/torch.json` reemplaza la receta de la antorcha, y los jugadores la siguen desbloqueando como antes.
+
+Para quitar una, añade un `filter` al `pack.mcmeta` que está junto a `data/`. Oculta también el avance que desbloquea la receta. Ese avance nombra la receta, y el servidor no arranca si un avance nombra una receta que no existe.
+
+```json
+{
+  "pack": {"description": "No torches", "min_format": 129, "max_format": 129},
+  "calcite": {"below_world": true},
+  "filter": {
+    "block": [
+      {"namespace": "^minecraft$", "path": "^recipe/torch\\.json$"},
+      {"namespace": "^minecraft$", "path": "^advancement/recipes/decorations/torch\\.json$"}
+    ]
+  }
+}
+```
+
+`namespace` y `path` son expresiones regulares que pueden coincidir con cualquier parte del texto, así que `^` y `$` evitan que oculten otros archivos. El filtro oculta los archivos que coinciden en todos los paquetes que se cargan antes que el del plugin. Con `below_world`, los paquetes del mundo se cargan después, así que el dueño del servidor puede recuperar la receta con un paquete de datos. El servidor solo lee `pack.mcmeta` si el plugin tiene una carpeta `data/`.
+
 ## Instrumentos y canciones de la caja de música {#instruments-and-jukebox-songs}
 
 Usa `calcite.sounds` para crear el JSON de un paquete de datos. Antes de empaquetarlo, guarda el resultado de `song_file()` en `data/bells/jukebox_song/chime.json`. Para un instrumento, pasa un `Instrument<Json>` a `Instrument.json` y usa `data/bells/instrument/chime.json`. Las duraciones se indican en segundos. Con `registries`, `register_sound` registra un evento de sonido durante la carga.

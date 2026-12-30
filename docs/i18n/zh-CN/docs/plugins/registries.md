@@ -573,6 +573,27 @@ impl Part for Recipes {
 
 定义无法读取或超过 8192 字节，或者名称超过 256 字节或位于其他命名空间时，返回 `bad_argument`；名称已被使用时返回 `conflict`；插件的配方超过 256 个，或所有插件的配方合计超过 1024 个时，返回 `budget_exceeded`；加载之后调用返回 `wrong_phase`。
 
+## 更改原版配方 {#changing-vanilla-recipes}
+
+插件的[数据包](#in-a-data-pack)无需任何代码就能更改或移除原版配方。要更改配方，请在相同路径放一个文件。例如，`data/minecraft/recipe/torch.json` 会替换火把的配方，玩家解锁它的方式不变。
+
+要移除配方，请在 `data/` 旁边的 `pack.mcmeta` 中加入 `filter`，并把解锁该配方的进度一起隐藏。该进度引用了这个配方，如果有进度引用了不存在的配方，服务器就无法启动。
+
+```json
+{
+  "pack": {"description": "No torches", "min_format": 129, "max_format": 129},
+  "calcite": {"below_world": true},
+  "filter": {
+    "block": [
+      {"namespace": "^minecraft$", "path": "^recipe/torch\\.json$"},
+      {"namespace": "^minecraft$", "path": "^advancement/recipes/decorations/torch\\.json$"}
+    ]
+  }
+}
+```
+
+`namespace` 和 `path` 是正则表达式，可以匹配文本的任意部分，因此要用 `^` 和 `$` 避免隐藏其他文件。过滤器会隐藏在插件数据包之前加载的所有数据包中匹配的文件。使用 `below_world` 时，世界的数据包在它之后加载，因此服主可以用数据包恢复该配方。只有插件带有 `data/` 文件夹时，服务器才会读取 `pack.mcmeta`。
+
 ## 乐器和唱片机曲目 {#instruments-and-jukebox-songs}
 
 用 `calcite.sounds` 构建数据包的 JSON。打包前，将 `song_file()` 的结果保存为 `data/bells/jukebox_song/chime.json`。对于乐器，将 `Instrument<Json>` 传给 `Instrument.json`，并将结果保存为 `data/bells/instrument/chime.json`。时长以秒为单位。具备 `registries` 权限时，可在加载期间用 `register_sound` 注册声音事件。
