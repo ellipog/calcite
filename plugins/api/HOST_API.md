@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 By default a plugin gets the capabilities it requests except `ore_settings` and those listed under `deny` in `plugins/capabilities.toml`. The owner must explicitly grant `ore_settings` even to a trusted plugin. For this capability `deny` wins over `grant`.
 
-With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 36 capabilities are granted on request, such as `files`. The other 27, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
+With `require-trusted-plugins=true` in `calcite.properties`, only 9 of the 37 capabilities are granted on request, such as `files`. The other 27, such as `providers`, `console` or `net_http`, also need the operator to grant them in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.notes]

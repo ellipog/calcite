@@ -87,7 +87,7 @@ capabilities = ["files", "net_http"]
 
 デフォルトでは、`ore_settings` と `plugins/capabilities.toml` の `deny` に指定した権限を除き、プラグインが要求した権限が付与されます。信頼されたプラグインでも `ore_settings` はサーバー所有者が明示的に付与する必要があります。この権限では `grant` より `deny` が優先されます。
 
-`calcite.properties` で `require-trusted-plugins=true` を設定すると、36 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 27 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
+`calcite.properties` で `require-trusted-plugins=true` を設定すると、37 個の権限のうち、`files` のように要求するだけで付与されるのは 9 個だけになります。`providers`、`console`、`net_http` などの残り 27 個は、さらにサーバー管理者が `plugins/capabilities.toml` で付与する必要があります。
 
 ```toml
 [plugins.notes]
