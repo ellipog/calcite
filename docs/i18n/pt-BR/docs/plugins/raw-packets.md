@@ -258,6 +258,38 @@ Em uma região ou na instância global, sucesso significa que o payload entrou n
 
 Uma chamada de rede não pode mexer no mundo. Para agir no jogo a partir de um payload, o handler obtém quem o enviou com `connection_player` e manda uma mensagem para a região desse jogador com `message_send` (veja [Tarefas e mensagens](tasks-and-messages.md)). A mensagem só sai se a chamada tiver sucesso, e a região a recebe na próxima barreira. O NBT e o canal de uma struct `@message` servem como payload: `ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`.
 
+### Ler e escrever campos {#reading-and-writing-fields}
+
+`calcite.payloads` lê e escreve os campos de um payload como o `FriendlyByteBuf` do Minecraft e o `PacketByteBuf` do Fabric, para que um plugin possa se comunicar com a parte cliente de um mod. Use os campos na mesma ordem do codec do mod.
+
+```calx
+import calcite.{AbiError}
+import calcite.payloads.{PayloadReader, PayloadWriter}
+
+// Reads what the client's mod sent: a mode, a name and a list of numbers.
+fn read_settings(data: own List<u8>) -> (i32, String, List<i32>) ! AbiError {
+    var r = PayloadReader.new(data)
+    let mode = try r.var_int()
+    let name = try r.text(64)
+    var numbers = List<i32>()
+    for _ in 0..try r.count() {
+        numbers.push(try r.var_int())
+    }
+    try r.finish()
+    return (mode, name, numbers)
+}
+
+// Makes the answer: whether it was accepted, and why.
+fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
+    var w = PayloadWriter.new()
+    w.bool(accepted)
+    try w.text(why)
+    return w.bytes
+}
+```
+
+Um campo ausente ou malformado falha com `bad_layout`, e um texto que não é UTF-8, com `bad_utf8`. `count` recusa uma lista maior do que caberia nos bytes restantes; passe o mínimo de bytes que um elemento ocupa, como `count(8)` para valores long. `finish` falha se sobrarem bytes. As chamadas seguintes de uma tarefa de configuração começam com o nome do canal, que `text` lê. Não há leitura de pilhas de itens, componentes de texto nem entradas de registro aqui.
+
 ## Tarefas de configuração {#configuration-tasks}
 
 `config_task_register(name)` registra uma tarefa no carregamento. No login, a conexão executa todas as tarefas na ordem de registro após sincronizar os registros e aguarda a conclusão de cada uma.

@@ -258,6 +258,38 @@ pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 ネット呼び出しはワールドに触れられません。ペイロードに応じてゲーム内で何かをするには、ハンドラーが `connection_player` で送信者を取得し、`message_send` でそのプレイヤーのリージョンにメッセージを送ります（[タスクとメッセージ](tasks-and-messages.md)を参照）。メッセージは呼び出しが成功したときにだけ送られ、リージョンは次のバリアでそれを受け取ります。`@message` 構造体の NBT とチャンネルをそのままペイロードに使えます：`ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`。
 
+### フィールドの読み書き {#reading-and-writing-fields}
+
+`calcite.payloads` は、Minecraft の `FriendlyByteBuf` や Fabric の `PacketByteBuf` と同じ形式でペイロードのフィールドを読み書きします。これにより、プラグインは Mod のクライアント側と通信できます。フィールドは Mod のコーデックと同じ順序で扱ってください。
+
+```calx
+import calcite.{AbiError}
+import calcite.payloads.{PayloadReader, PayloadWriter}
+
+// Reads what the client's mod sent: a mode, a name and a list of numbers.
+fn read_settings(data: own List<u8>) -> (i32, String, List<i32>) ! AbiError {
+    var r = PayloadReader.new(data)
+    let mode = try r.var_int()
+    let name = try r.text(64)
+    var numbers = List<i32>()
+    for _ in 0..try r.count() {
+        numbers.push(try r.var_int())
+    }
+    try r.finish()
+    return (mode, name, numbers)
+}
+
+// Makes the answer: whether it was accepted, and why.
+fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
+    var w = PayloadWriter.new()
+    w.bool(accepted)
+    try w.text(why)
+    return w.bytes
+}
+```
+
+フィールドがない場合や不正な場合は `bad_layout`、テキストが UTF-8 でない場合は `bad_utf8` で失敗します。`count` は、残りのバイトに収まらない長さのリストを拒否します。long なら `count(8)` のように、1 要素の最小バイト数を渡してください。バイトが残っていると `finish` は失敗します。コンフィグレーションタスクの 2 回目以降の呼び出しはチャンネル名で始まり、`text` で読めます。アイテムスタック、テキストコンポーネント、レジストリエントリを読む機能はありません。
+
 ## コンフィグレーションタスク {#configuration-tasks}
 
 `config_task_register(name)` は読み込み時にタスクを登録します。ログイン時にはレジストリ同期後にすべてのタスクを登録順に実行し、それぞれの完了を待ちます。

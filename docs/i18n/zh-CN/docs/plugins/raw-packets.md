@@ -258,6 +258,38 @@ pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: m
 
 网络调用不能操作世界。要根据负载在游戏中做事，处理器先用 `connection_player` 取得发送者，再用 `message_send` 向该玩家所在的区域发送消息（参见[任务与消息](tasks-and-messages.md)）。只有调用成功时消息才会发出，区域会在下一个屏障处收到它。`@message` 结构体的 NBT 和通道可以直接作为负载：`ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, M.channel(), to_bytes(m.to_nbt()), 0)`。
 
+### 读写字段 {#reading-and-writing-fields}
+
+`calcite.payloads` 按照 Minecraft 的 `FriendlyByteBuf` 和 Fabric 的 `PacketByteBuf` 的方式读写负载的字段，因此插件可以与模组的客户端部分通信。请按模组编解码器中的顺序使用这些字段。
+
+```calx
+import calcite.{AbiError}
+import calcite.payloads.{PayloadReader, PayloadWriter}
+
+// Reads what the client's mod sent: a mode, a name and a list of numbers.
+fn read_settings(data: own List<u8>) -> (i32, String, List<i32>) ! AbiError {
+    var r = PayloadReader.new(data)
+    let mode = try r.var_int()
+    let name = try r.text(64)
+    var numbers = List<i32>()
+    for _ in 0..try r.count() {
+        numbers.push(try r.var_int())
+    }
+    try r.finish()
+    return (mode, name, numbers)
+}
+
+// Makes the answer: whether it was accepted, and why.
+fn answer(accepted: bool, why: String) -> List<u8> ! AbiError {
+    var w = PayloadWriter.new()
+    w.bool(accepted)
+    try w.text(why)
+    return w.bytes
+}
+```
+
+字段缺失或格式错误时以 `bad_layout` 失败，文本不是 UTF-8 时以 `bad_utf8` 失败。`count` 会拒绝剩余字节装不下的列表；请传入每个元素最少占用的字节数，例如 long 用 `count(8)`。如果还有剩余字节，`finish` 会失败。配置任务的后续调用以通道名开头，可用 `text` 读取。这里没有物品堆、文本组件和注册表条目的读取方法。
+
 ## 配置任务 {#configuration-tasks}
 
 `config_task_register(name)` 在加载时注册任务。登录时，连接会在注册表同步后按注册顺序执行所有任务，并等待每个任务完成。
