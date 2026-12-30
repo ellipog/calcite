@@ -440,7 +440,7 @@ int32_t calcite_v1_live_particles(uint64_t ctx, uint64_t world, const uint8_t* p
 
 ## live_game_event
 
-把游戏事件通知幽匿感测体和其他监听者。
+把游戏或插件的游戏事件通知幽匿感测体和其他监听者。事件不为服务器所知或没有通知设置时返回 `not_found`，世界的方块数据就绪之前返回 `wrong_phase`。所在区块未加载时调用成功，但没有监听者能听到。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -774,7 +774,7 @@ int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8
 
 ## live_entity_set
 
-设置实体的一个数值。
+设置实体的可写数值。写入只读字段会返回 `unsupported`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | 玩家。 |
 | `item` | `u32` | 物品的运行时 ID。 |
-| `ticks` | `i32` | 从现在起多少刻，-1 为保持不变。 |
+| `ticks` | `i32` | 从现在起多少刻，-1 为保持不变。如果结束时间超出时钟范围，返回 `bad_argument`。 |
 
 返回数量。 调用前剩余的刻数。
 
@@ -2481,7 +2481,7 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 ## live_entity_get
 
-读取 `live_entity_set` 所设置的一个实体数值。目前只有 `fishing_max_distance`，其他数值返回 `unsupported`。实体没有该数值或数值不存在时返回 `bad_argument`，实体已不在时返回 `stale_handle`。
+读取 `fishing_max_distance`、`air_drag`、`default_gravity` 或 `gravity`。其他已知字段或无法获取的运动值返回 `unsupported`，未知字段或对鱼钩以外的实体查询鱼线长度限制返回 `bad_argument`，实体已不存在时返回 `stale_handle`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2751,3 +2751,126 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | 此世界中的在线玩家，传入 0 解除预留。 可以是空句柄。 |
 
 成功时返回 0。
+
+## live_explode_with_source
+
+指定来源实体并引发爆炸。其他插件可以取消爆炸、调整威力或保留部分方块。爆心所在的区块必须已加载。爆炸发生时返回 true，没有发生时返回 false，通常是因为被取消。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 世界。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 中心位置。 |
+| `power` | `f32` | 威力范围为 0 至 128，TNT 的威力为 4。 |
+| `fire` | `bool` | 是否留下火焰。 |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | 对方块的作用。 |
+| `source` | [`handle:entity`](README.md#handles) | 引发爆炸的实体。 |
+| `damage` | `str` | 伤害类型的 ID；没有内容则为爆炸自身的类型。 |
+| `flags` | `u32` | `LiveExplodeFlag` 的位。其他任何位都返回 `bad_argument`。 |
+
+是则返回 1，否则返回 0。
+
+## live_score_triggerable
+
+检查分数持有者能否使用 `/trigger`。如果分数不存在、已锁定或目标采用其他准则，则返回 false。目标不存在时返回 `not_found`。持有者名称为空或过长而无法发送或保存时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `holder` | `str` | 玩家或其他分数持有者的名称。 |
+
+是则返回 1，否则返回 0。
+
+## live_score_set_triggerable
+
+持有者能否使用 `/trigger` 因此发生变化时返回 true。如果分数不存在，解锁会创建一条值为 0 的记录，锁定则不做任何事。目标准则不是 `trigger` 时返回 `conflict`，目标不存在时返回 `not_found`，持有者名称为空或过长而无法发送或保存时返回 `bad_argument`。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `objective` | `str` | 目标的名称。 |
+| `holder` | `str` | 玩家或其他分数持有者的名称。 |
+| `triggerable` | `bool` | 设为 true 允许使用一次 `/trigger`，设为 false 锁定该分数。 |
+
+是则返回 1，否则返回 0。
+
+## live_player_stack_cooldown
+
+读取或更改玩家对该物品堆所用组的冷却时间。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | 玩家。 |
+| `stack` | `bytes` | 非空的实时物品堆。为空或无效时返回 `bad_argument`。 |
+| `ticks` | `i32` | 从现在起的刻数，0 表示清除，-1 表示只读。如果结束时间超出时钟范围，返回 `bad_argument`。 |
+
+返回数量。 调用前剩余的刻数。
+
+## live_environment
+
+按维度当前的时间和天气读取游戏规则，不含生物群系的覆盖值。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+
+结果： `bytes`. NBT 复合标签。标志为字节，概率为浮点数，`infiniburn` 是可选的方块标签名。两种床的规则分别给出睡眠、设置重生点和损坏条件。标志：`dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`。概率：`surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`。床规则：`bed_rule`, `straw_bed_rule`，各为一个复合标签，含字符串 `can_sleep`, `can_set_spawn`（`always`, `when_dark`, `never`）和字节 `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`。以后的版本可能会增加键和条件，请跳过不认识的内容。
+
+## live_environment_at
+
+读取应用此方块所在生物群系后的规则。若没有完整区块则返回 `not_found`。调用不会加载区块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 已加载的世界。 |
+| `x` | `i32` | X 坐标。 |
+| `y` | `i32` | Y 坐标。 |
+| `z` | `i32` | Z 坐标。 |
+
+结果： `bytes`. 键与 `live_environment` 返回的相同的复合标签。

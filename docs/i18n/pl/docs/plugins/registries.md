@@ -125,7 +125,19 @@ Pominięte pola zachowują wartości. Udane wywołanie oznacza, że zmiana trafi
 
 W dowolnym zakresie wywołaj `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")`, aby uzyskać uchwyt zdarzenia kroku. Przekaż go do `ctx.game_event_info`, aby odczytać zasięg (`range`) 16 bloków i częstotliwość (`frequency`) 1. Odczyt nie wymaga dodatkowych uprawnień. Wtyczka z instancją live może wysłać zdarzenie przez `live_game_event`.
 
-Zasięg określa, które sekcje chunków przeszuka serwer. Każdy odbiorca sprawdza też odległość od źródła. Użyj `id_in_tag`, aby sprawdzić aktualne tagi pakietów danych. Częstotliwość 0 oznacza, że zdarzenie nie ma częstotliwości wibracji. Dla zdarzenia wtyczki wywołanie zwraca `unsupported`.
+Zasięg określa, które sekcje chunków przeszuka serwer. Każdy odbiorca sprawdza też odległość od źródła. Użyj `id_in_tag`, aby sprawdzić aktualne tagi pakietów danych. Częstotliwość 0 oznacza, że zdarzenie nie ma częstotliwości wibracji.
+
+Od wersji API 1.122 wtyczka może określić zasięg i częstotliwość własnych zdarzeń. Przy ładowaniu przekaż do `registry_register` rejestr `REGISTRY_GAME_EVENT`, nazwę `bell` i poniższy złożony tag NBT.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+W przestrzeni nazw `camp` identyfikator to `camp:bell`. Aby czujniki słyszały dzwon, dodaj ten identyfikator do `data/minecraft/tags/game_event/vibrations.json` w paczce danych. Wtyczka w trybie live może wtedy wywołać `live_game_event` z tym identyfikatorem. Po przeładowaniu obowiązują tagi z nowych paczek.
+
+`radius` równy 16 wystarcza dla każdego odbiorcy w grze. Sculkowy czujnik słyszy z odległości do 8 bloków, a kalibrowany czujnik, warden i allay do 16. Większa wartość daje serwerowi tylko więcej sekcji chunków do przeszukania. We wtyczce dla starszego API takie `notification` pozostaje zwykłymi danymi, a serwer zapisuje ostrzeżenie w logu.
+
+Starsze wersje API i definicje bez `notification` rezerwują tylko nazwę. Odczyt ustawień zwraca `unsupported`, a wysłanie zdarzenia zwraca `not_found`.
 
 ## Pliki tagów {#tag-files}
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block` wskazuje blok reprezentujący płyn. Jego właściwość `level` określa poziom płynu. Wartość 0 oznacza źródło, od 1 do 7 coraz niższy poziom, a 8 spadający płyn. Bez bloku płyn się nie rozlewa. `bucket` wskazuje wiadro, które gracze i dozowniki mogą napełniać i opróżniać. `tick_rate` to liczba ticków między kolejnymi krokami symulacji (domyślnie 5). `spread` określa zasięg przepływu po płaskim podłożu od 1 do 8 (domyślnie 4). Reguły podstawowej gry nie przewidują odległości od 4 do 6, więc dają one zasięg 3. Dla wody zasięg wynosi 7. `slope_distance` określa, jak daleko płyn szuka drogi w dół, od 1 do 8 (domyślnie 4). `source_conversion` określa, czy dwa źródła tworzą trzecie (domyślnie tak). `turns_lava` zawiera dwa stany bloków, na przykład `minecraft:oak_log[axis=x]`, w które przy kontakcie z płynem zamieniają się odpowiednio źródło lawy i płynąca lawa. `physics` określa zasady ruchu w płynie. Wartość `none` oznacza ruch jak w powietrzu (domyślnie), `water` pozwala pływać, unosić się i tonąć jak w wodzie, a `lava` spowalnia ruch jak w płytkiej lawie, ale nie podpala bytów i sprawia, że przedmioty toną. `translation_key` to klucz, który klient tłumaczy na nazwę (domyślnie klucz bloku, `block.<namespace>.<path>`). `fall_distance` określa w skali od 0 do 1, jaka część przebytej drogi spadania pozostaje po każdym ruchu w płynie (domyślnie 0 dla `water`, 0,5 dla `lava` i 1 dla `none`). Inny płyn może zająć jego miejsce tylko wtedy, gdy paczka danych wtyczki doda jego blok do tagu `minecraft:washed_away_by_fluids`, do którego należą też woda i lawa. Wszystkie wtyczki mogą dodać łącznie do 29 płynów. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Opcjonalny tag `notification` zawiera dokładnie dwie liczby całkowite, `radius` od 0 do 128 oraz `frequency` od 0 do 15. Przy tych ustawieniach pełny identyfikator może mieć do 256 bajtów. |
 | `REGISTRY_SOUND_EVENT` | `range` określa stały zasięg słyszalności dźwięku. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` oraz `fallback`, czyli zastępczy typ argumentu z podstawowej gry (domyślnie `brigadier:string`). |
@@ -612,6 +625,10 @@ Z uprawnieniem `live` metoda `BlockSoundSet.live` odczytuje plik o najwyższym p
 Pliki w katalogu `data/` wtyczki oraz w każdej innej paczce danych mogą odwoływać się do bloków, przedmiotów, komponentów, płynów i typów bytów wtyczki za pomocą ich identyfikatorów. Możesz ich używać w recepturach, tagach, tabelach łupów, postępach, zaklęciach i przekształceniach bloków.
 
 Paczka danych wtyczki ładuje się po paczkach świata, więc jej pliki mają pierwszeństwo. Aby paczki świata mogły zmieniać lub usuwać zawartość dostarczaną przez wtyczkę, tak jak w przypadku moda na platformie Fabric, umieść plik `pack.mcmeta` obok folderu `data/` w katalogu `plugins/<id>/` lub w głównym katalogu pakietu `.calcite`. W pliku obok klucza `pack` dodaj `"calcite": {"below_world": true}`. Paczka wtyczki załaduje się wtedy zaraz po paczce podstawowej gry.
+
+Plik zależny od konfiguracji wtyczki można utworzyć podczas jej ładowania: `data_pack_file(path, contents)` dodaje go do paczki danych wtyczki na czas tego uruchomienia, z pierwszeństwem przed plikiem dostarczanym przez wtyczkę pod tą samą ścieżką. Pliki zmieniające generowanie świata twórz na podstawie tego, co zwraca `worldgen_config_offer`. To konfiguracja, którą świat zachowuje, więc jego nowe chunki pasują do starych także po zmianie ustawień.
+
+Świat zachowuje konfigurację zaproponowaną dla wymiaru podanego z nazwy, na przykład `minecraft:overworld`, ale nie tę dla `*`. Wtyczka liczy się wtedy jako generująca ten wymiar: serwer nie uruchomi się z tym światem, jeśli wtyczki brakuje albo jeśli aktualizacja nie wymienia starszej wersji w [`continues`](worldgen.md). Pliki może dodawać tylko wtyczka działająca w trybie natywnym. Jeśli jej własna paczka zawiera dowiązanie albo folder w miejscu, w którym wtyczka dodaje plik, informuje o tym dziennik, a cała paczka jest pomijana. Świat, który zachowuje taką konfigurację, też się wtedy nie uruchomi.
 
 Pole `type` receptury może wskazywać `recipe_serializer` zarejestrowany przez wtyczkę. Serwer sprawdza tylko, czy plik zawiera obiekt znanego typu. Receptura nie pojawia się w żadnej książce receptur, ale mogą się do niej odwoływać postępy i tagi receptur. Wtyczka sama odczytuje plik za pomocą `live_resource` ze swojej [instancji live](live-instance.md#data-packs).
 

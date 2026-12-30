@@ -163,6 +163,12 @@ Disse kallene kjører i den globale instansen på en hvilken som helst innlastet
 
 I motsetning til [den virtuelle grensen](virtual-objects.md#camera-and-border) stopper og skader den faktiske grensen spillere.
 
+## Spillfunksjoner {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Lister spillfunksjonene som er slått på i en innlastet verden. Bruk `calcite.worlds.game_features(ctx, world)` for å sjekke om et eksperiment som `minecraft:minecart_improvements` er slått på. `has_feature` sjekker hva verten støtter. Kallet har samme virkeområder og feil som `world_state`.
+
 ## Regler, tid og vær {#rules-time-and-weather}
 
 Disse leser en hvilken som helst innlastet verden, fra en region eller den globale instansen, og krever ingen kapabilitet. De kom med API 1.23.
@@ -333,6 +339,12 @@ Formen er blokkens egen, uten hensyn til det som er rundt. I verdenen står blom
 
 Det første av disse kallene får serveren til å regne ut alle tilstandene, én gang. Den tiden teller ikke i tick-budsjettet til en plugin.
 
+### Interessepunkter {#points-of-interest}
+
+Fra API 1.120 gir `point_of_interest(ctx, state)` i `calcite.blocks` et `PointOfInterest` eller `none`. Hodeenden av en rød seng har `kind` lik `minecraft:home`. Fotenden og en halmseng har ikke noe interessepunkt. En blokk fra en plugin har ikke noe i dag, uansett hva malen har. Senere versjoner kan gi den et.
+
+For en klokke er `kind` lik `minecraft:meeting`, `max_tickets` er 32 og `valid_range` er 6 blokker. Grensen er den samme når skapninger tar plasser. En bikube har et interessepunkt med grense null. Funksjonen gjør `not_found` fra `block_poi(state)` om til `none` og sender andre feil videre. Som `block_info` krever den verken verden eller tillatelse.
+
 ### Væskehøyde {#fluid-height}
 
 `FluidState.of(info)` leser en `BlockInfo` uten å kalle opp serveren. I en tørr blokk er `entry` lik `none` og `amount` lik 0. Både en kilde (`source`) og en fallende væske har mengden 8. Bruk `is_falling()` for å sjekke om væsken faller.
@@ -351,6 +363,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Strøm i en væske {#fluid-current}
+
+Siden API 1.119 gir `block_fluid_current(world, pos, state)` retningen en væske strømmer i på ett sted, som er den veien den skyver entiteter. Det er en vektor med lengde 1, eller null for en tørr blokk eller stillestående væske, og den sier ingenting om hvor hardt væsken skyver. Bruk resultatet av `block_get` for strømmen som er der nå, eller en annen tilstand for å prøve den ut. En kant kan lede strømmen til siden og en vegg føre fallende vann nedover.
+
+Bare utførte endringer hos naboene teller. I serveromfanget viser `block_get` en blokk kallet nettopp har satt, men strømmen er fortsatt den fra før.
+
+Funksjonen gir `bad_argument` for ugyldig tilstand eller høyde, `out_of_region` over en regiongrense, `not_found` hvis en nabochunk ikke er lastet eller er i ferd med å lastes ut, og `wrong_phase` i kallet til en leverandør eller i en tillatelsessjekk.
 
 ## Bål {#campfires}
 
@@ -520,7 +540,7 @@ Noen av flaggene en regionplugin gjerne har, som bokser:
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-En boks blir spurt om blokken en spiller bryter eller setter ned, med den andre halvdelen, og ikke om det som følger med den. En som tar vare på skilt, fakler eller skinner, lar noen grave ut blokken de står på, så de faller av, og en som tar vare på kort gress, snø eller vann, lar noen bygge inn i dem. Nevn det de står på også, eller avbryt `"block_break"` og `"block_place"`. Det blir ikke spurt på nytt om det en annen plugin gjør en blokk til i `"block_place"`. Å tenne på en creeper er `ACT_USE_ENTITY`, om creeperen, så `lighter` stopper det ikke.
+En boks blir spurt om blokken en spiller bryter eller setter ned, med den andre halvdelen, og ikke om det som følger med den. En som tar vare på skilt, fakler eller skinner, lar noen grave ut blokken de står på, så de faller av, og en som tar vare på kort gress, snø eller vann, lar noen bygge inn i dem. Nevn det de står på også, eller avbryt `"block_break"` og `"block_place"`. Det blir ikke spurt på nytt om det en annen plugin gjør en blokk til i `"block_place"`. Å tenne på en creeper er `ACT_USE_ENTITY`, om creeperen, så `lighter` stopper det ikke. Golemer og withere er unntaket: Hvis en boks nekter endring av én blokk i mønsteret, eller kista en kobbergolem etterlater, bygges ingenting og alle blokkene blir stående.
 
 Å sette en gjenstand i en ramme og å dreie den der er den samme handlingen, og det er også å ri en mob og å mate den. En boks som hindrer `#minecraft:logs` i å vokse, etterlater et tre uten stamme, så nevn spiren for å stoppe hele treet. Senger og livsankre eksploderer uten noen entitet bak seg, så bare en boks med `all_but` eller uten `types` stopper dem.
 

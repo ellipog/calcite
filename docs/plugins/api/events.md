@@ -374,6 +374,7 @@ An entity is about to come into a world, whatever brings it. Cancelling keeps it
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `reason` | [`enum:SpawnReason`](types.md#spawnreason) | no | Why it spawns. |
 | `parent` | [`handle:entity`](README.md#handles) | no | Set for a shulker duplicate: the original shulker, which has already teleported. Cancelling keeps the duplicate out and leaves the parent where it went. Later versions may set it for other spawns, so check the entity's type. Optional. |
+| `orb_source` | [`enum:OrbSource`](types.md#orbsource) | no | What awarded this new experience orb, when known. Since 1.114. Later versions may set it for other orbs, so treat a missing one as unknown. Optional. |
 
 ## entity_remove
 
@@ -403,6 +404,8 @@ A player or a mob is about to be hurt. Cancelling it undoes the hit as if it nev
 | `attacker` | [`handle:entity`](README.md#handles) | no | The attacking entity, if any. Optional. |
 | `amount` | `f32` | yes | The damage before a shield and armor, and during the damage cooldown only what's past the last hit. Finite and at least 0. |
 | `knockback` | `f64` | yes | The strength of the push that comes with the damage. Finite and at least 0. |
+| `context_owner` | `str` | no | ID of the plugin that supplied the context. Optional. |
+| `context` | `nbt` | no | The compound that plugin supplied for this hit. Optional. |
 
 ## entity_death
 
@@ -522,6 +525,10 @@ A player or another entity is about to go through a portal, before the way out i
 | `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
 | `from` | [`handle:world`](README.md#handles) | no | The world it leaves. |
 | `to` | [`handle:world`](README.md#handles) | no | The world it goes to. |
+| `entry` | `block_pos` | no | The portal block in `from` that started the trip. For a spectator, the block they clicked. Since 1.115. |
+| `gateway_exact` | `bool` | no | Only for an End gateway. Whether its link uses the exact block. Optional. |
+| `gateway_link` | `block_pos` | no | The block stored as the gateway's exit, if it has one. A search can land elsewhere. Optional. |
+| `gateway_destination` | `vec3` | yes | An exact landing for this trip in the same world. Requires `world_write`. Optional. |
 
 ## chunk_load
 
@@ -810,11 +817,11 @@ A player died, after Curse of Vanishing items are gone and before anything drops
 
 ## player_swing
 
-A client requested a swing, before the server handles it. The packet supplies no hand; the server uses the main hand.
+The client requested a main-hand swing. Cancelling hides it from other players. Attack strength still resets. Cancellable since 1.113.
 
 | ID | Since | Scopes | Cancellable | Feature |
 | --- | --- | --- | --- | --- |
-| 54 | 1.1 | region | no | `core` |
+| 54 | 1.1 | region | yes | `core` |
 
 | Field | Type | Mutable | Description |
 | --- | --- | --- | --- |
@@ -1715,3 +1722,117 @@ A fish has started approaching, bitten or escaped. This notice cannot be cancell
 | `phase` | [`enum:FishingHookProgress`](types.md#fishinghookprogress) | no | What just happened at the hook. |
 | `ticks` | `i32` | no | The new approach or bite counter, zero for a missed bite. Rain and cover affect how fast the approach counts down. |
 | `player` | [`handle:player`](README.md#handles) | no | The angler, if still in this world. Optional. |
+
+## player_block_contact
+
+A player touches one of the built-in blocks listed in the events guide, such as fire or a cobweb. Later versions may add more. Cancel to skip just this block's reaction for this contact. The same block can ask again next tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 108 | 1.116 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The block the player touched. |
+| `state` | `u32` | no | The block state's runtime ID. |
+
+## player_spin_contact
+
+Before a spinning player strikes a player, mob or armor stand. Cancel to skip that target. The spin can reach the next one in the same tick. An accepted hit ends the spin and reverses the player's motion as usual. A client can still predict a bounce.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 109 | 1.117 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity, a player among them. |
+
+## thrown_egg_hatch
+
+A thrown egg has landed. Cancelling stops all hatching from this egg. Eggs that hatch as blocks, such as turtle eggs, aren't part of it.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 110 | 1.127 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | no | The egg at impact. Read its snapshot during this call. |
+| `world` | [`handle:world`](README.md#handles) | no | The world where it landed. |
+| `item` | `item` | no | The stack the egg carried. |
+| `shooter` | [`handle:entity`](README.md#handles) | no | The living shooter, if still available in this world. Optional. |
+| `rolled` | `i32` | no | How many chickens the egg rolled, from 0 to 4. Changing `count` leaves it alone. |
+| `count` | `i32` | yes | How many mobs to try to hatch, from 0 to 4. Changes require `world_write`. |
+| `kind` | [`handle:registry_entry`](README.md#handles) | yes | The summonable mob type, initially `minecraft:chicken`. Changes require `world_write`. |
+
+## entity_construct
+
+An intact pattern is about to become a golem or a wither. Cancelling leaves the pattern in place.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 111 | 1.131 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The proposed entity. Read its snapshot during this call. |
+| `world` | [`handle:world`](README.md#handles) | no | The world containing the pattern. |
+| `blocks` | `list:block_pos` | no | Matched positions in clearing order, including required air. |
+| `states` | `nbt` | no | Int array of runtime block state IDs in the same order as `blocks`. |
+
+## sulfur_cube_swallow
+
+A sulfur cube has accepted a block from a player's hand. Cancel to leave both stacks in place. Changing the proposed item needs `world_write` and leaves the player's stack untouched.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 112 | 1.133 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The sulfur cube. |
+| `hand` | [`enum:Hand`](types.md#hand) | no | The hand used. |
+| `old` | `item` | no | The block the cube would eject, if any. Optional. |
+| `item` | `item` | yes | One block to swallow. The final block must be eligible and differ in type from the previous one. |
+
+## sulfur_launch
+
+A potent sulfur geyser added upward motion to an entity. Reports each applied impulse, including those on players. A filter selects the launched entity. The call is skipped if plugins have no time left in that tick.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 113 | 1.133 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | no | The entity. |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `pos` | `block_pos` | no | The potent sulfur block. |
+| `source` | `block_pos` | no | Where the geyser emerges above the water. |
+| `velocity` | `vec3` | no | Velocity added by the pulse, in blocks per tick. |
+| `motion` | `vec3` | no | Velocity immediately after the impulse, in blocks per tick. |
+
+## dragon_cloud
+
+A dragon's breath or a dragon fireball is about to create a cloud. Cancel to prevent the cloud and, for a fireball, its splash. A later `entity_spawn` can still refuse the cloud.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 114 | 1.133 | region | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | no | The world. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The pending cloud. Read its center with `entity_snapshot`. |
+| `source` | [`handle:entity`](README.md#handles) | no | The dragon or the fireball. Match the latter to `projectile` in `projectile_hit` even if it has already gone. |
+| `cause` | `str` | no | `breath` for a sitting dragon, `fireball` for an impact. |
+| `radius` | `f32` | no | Initial radius in blocks. |
+| `wait_ticks` | `i32` | no | Ticks before the cloud starts applying effects. |
+| `duration` | `i32` | no | Active ticks after the wait, unless removed earlier. |
+| `targets` | [`list:handle:entity`](README.md#handles) | no | For a fireball, up to 1024 candidates for the center in search order. Can be empty. These are not necessarily hit. Optional. |
+| `more` | `bool` | no | For a fireball, true if any candidates were omitted. Optional. |

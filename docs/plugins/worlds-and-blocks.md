@@ -163,6 +163,12 @@ These run in the global instance on any loaded world, and change that world only
 
 Unlike the [virtual border](virtual-objects.md#camera-and-border), the real one stops and hurts players.
 
+## Game features
+
+`world_game_features(world)` (API 1.135)
+
+Lists the game features enabled in a loaded world. Use `calcite.worlds.game_features(ctx, world)` to check for an experiment such as `minecraft:minecart_improvements`. `has_feature` checks host capabilities. This call has the same scopes and errors as `world_state`.
+
 ## Rules, time and weather
 
 These read any loaded world, from a region or the global instance, and need no capability. They came with API 1.23.
@@ -333,6 +339,12 @@ The shape is the block's own, before anything around it counts. In the world, fl
 
 The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
 
+### Points of interest
+
+Since API 1.120, `point_of_interest(ctx, state)` in `calcite.blocks` returns a `PointOfInterest` or `none`. The head of a red bed has `kind` equal to `minecraft:home`. Its foot and a straw bed have no point. A plugin's block has no point today, whatever its template has. Later versions may let it have one.
+
+For a bell, `kind` is `minecraft:meeting`, `max_tickets` is 32 and `valid_range` is 6 blocks. The limit stays the same as mobs claim tickets. A beehive has a point with a limit of zero. The helper maps `not_found` from `block_poi(state)` to `none` and passes through other errors. Like `block_info`, it needs no world or capability.
+
 ### Fluid height
 
 `FluidState.of(info)` reads a `BlockInfo` without calling the server. In a dry block, `entry` is `none` and `amount` is 0. A source and a falling fluid both have an amount of 8. Check `source` or `is_falling()` to tell them apart.
@@ -351,6 +363,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Fluid current
+
+Since API 1.119, `block_fluid_current(world, pos, state)` gives the direction a fluid flows in at one place, the way it pushes entities there. It's a vector of length 1, or zero for a dry block or still fluid, and says nothing about how hard the push is. Pass the result of `block_get` for the current there now, or another state to try it out. A ledge can pull a stream sideways and a wall can turn falling water down.
+
+Only committed neighbors count. In the server scope `block_get` shows a block the call has just set, but the current is still the one from before.
+
+It returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
 
 ## Campfires
 
@@ -520,7 +540,7 @@ Some of the flags a region plugin usually has, as boxes:
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-A box is asked about the block a player breaks or puts down, with its other half, and not about what goes with it. One that keeps signs, torches or rails lets someone dig the block they're on, which drops them, and one that keeps short grass, snow or water lets them build into it. Name what they stand on as well, or cancel `"block_break"` and `"block_place"`. What another plugin makes of a block in `"block_place"` isn't asked about again. Lighting a creeper is `ACT_USE_ENTITY`, about the creeper, so `lighter` doesn't stop it.
+A box is asked about the block a player breaks or puts down, with its other half, and not about what goes with it. One that keeps signs, torches or rails lets someone dig the block they're on, which drops them, and one that keeps short grass, snow or water lets them build into it. Name what they stand on as well, or cancel `"block_break"` and `"block_place"`. What another plugin makes of a block in `"block_place"` isn't asked about again. Lighting a creeper is `ACT_USE_ENTITY`, about the creeper, so `lighter` doesn't stop it. A golem or a wither is the exception: if a box refuses a change to one block of the pattern, or the chest a copper golem leaves, nothing is built and every block stays.
 
 An item put in a frame and one turned there are the same act, and so are riding a mob and feeding it. A box that keeps `#minecraft:logs` from growing leaves a tree without a trunk, so name the sapling to stop it whole. Beds and respawn anchors blow up with no entity behind them, so only a box with `all_but` or without `types` stops them.
 

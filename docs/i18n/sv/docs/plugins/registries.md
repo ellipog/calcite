@@ -125,7 +125,19 @@ Utelämnade fält behåller sina värden. Ett lyckat anrop innebär att ändring
 
 Använd `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i valfritt anropssammanhang för att hämta handtaget för ett steg. Skicka det till `ctx.game_event_info` för att läsa räckvidden (`range`) på 16 block och frekvensen (`frequency`) på 1. Det kräver ingen extra behörighet. Ett insticksprogram med en live-instans kan skicka händelsen med `live_game_event`.
 
-Räckvidden avgör vilka chunksektioner servern söker i. Varje lyssnare kontrollerar också sitt eget avstånd. Använd `id_in_tag` för att kontrollera datapaketens aktuella taggar. Frekvensen 0 betyder att händelsen saknar vibrationsfrekvens. Ett insticksprograms egen händelse ger `unsupported`.
+Räckvidden avgör vilka chunksektioner servern söker i. Varje lyssnare kontrollerar också sitt eget avstånd. Använd `id_in_tag` för att kontrollera datapaketens aktuella taggar. Frekvensen 0 betyder att händelsen saknar vibrationsfrekvens.
+
+Från API 1.122 kan en plugin ange räckvidd och frekvens för egna händelser. Skicka registret `REGISTRY_GAME_EVENT`, namnet `bell` och följande NBT-sammansättning till `registry_register` vid inläsningen.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+I namnrymden `camp` blir ID:t `camp:bell`. Lägg till detta ID i `data/minecraft/tags/game_event/vibrations.json` i ett datapaket så att sensorerna hör klockan. En live-plugin kan sedan anropa `live_game_event` med detta ID. Efter omladdning gäller taggarna i de nya paketen.
+
+En `radius` på 16 räcker för alla lyssnare i spelet. En sculk-sensor hör upp till 8 block bort, och en kalibrerad sensor, en warden eller en allay upp till 16. En större ger bara servern fler chunk-sektioner att söka igenom. Hos en plugin gjord för ett äldre API blir en sådan `notification` kvar som vanliga data, och servern loggar en varning.
+
+Äldre API-versioner och definitioner utan `notification` reserverar bara namnet. Att läsa inställningarna ger `unsupported` och att skicka händelsen ger `not_found`.
 
 ## Taggfiler {#tag-files}
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block`, dess vätskeblock, vars egenskap `level` säger hur mycket det är av den, 0 för en källa, 1 till 7 allt mindre och 8 för fallande (utan den rinner den inte); `bucket`, dess hink, som spelare och dispensrar tömmer och fyller; `tick_rate`, tickarna mellan dess steg (standard 5); `spread`, hur långt den rinner på plan mark, 1 till 8 (standard 4; av avstånden från 4 till 6 har vanillas regler inget, så de blir 3; vattnets är 7); `slope_distance`, hur långt den letar efter en väg ner, 1 till 8 (standard 4); `source_conversion`, om två källor gör en tredje (standard true); `turns_lava`, två blocktillstånd, som `minecraft:oak_log[axis=x]`, som en lavakälla och rinnande lava bredvid den blir; `physics`, hur det som är i den rör sig: `none`, som i luft (standard), `water`, så att det simmar, flyter och drunknar som i vatten, eller `lava`, så att det bromsas som i grund lava och inte brinner, och föremål sjunker; `translation_key`, nyckeln som klienten översätter till namnet (standard blockets, `block.<namespace>.<path>`); och `fall_distance`, andelen av ett fall som är kvar efter varje rörelse i den, 0 till 1 (standard 0 för `water`, 0.5 för `lava`, 1 för `none`). En annan vätska rinner bara in på dess plats om dess block är i blocktaggen `minecraft:washed_away_by_fluids`, som vatten och lava är, vilket pluginens datapaket lägger till. Det finns plats för 29 vätskor, alla pluginers tillsammans. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Valfri `notification` med exakt två heltal, `radius` från 0 till 128 och `frequency` från 0 till 15. Med dessa inställningar får hela ID:t vara högst 256 byte. |
 | `REGISTRY_SOUND_EVENT` | `range`, det fasta avståndet som det hörs på. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, en vanilla-argumenttyp (standard `brigadier:string`). |
@@ -612,6 +625,10 @@ Med `live` läser `BlockSoundSet.live` filen med högst prioritet för en nyckel
 Filerna i en plugins `data/`, och i alla andra datapaket, kan ange pluginens block, föremål, komponenter, vätskor och entitetstyper med deras id, i recept, taggar, loot tables, framsteg, förtrollningar och blocktransformerare.
 
 En plugins datapaket laddas efter världens paket, så dess filer vinner över deras. För att låta en världs paket ändra eller ta bort det som pluginen har med sig, som med en Fabric-mod, lägg en `pack.mcmeta` bredvid dess `data/`, i `plugins/<id>/` eller överst i `.calcite`-paketet, med `"calcite": {"below_world": true}` bredvid `pack`. Paketet laddas då direkt efter vanillas.
+
+En fil som beror på pluginens konfiguration kan skapas medan pluginen laddas: `data_pack_file(path, contents)` lägger till den i pluginens datapaket för den här starten, före en fil som pluginen har med sig på samma sökväg. Skapa filer som ändrar världsgenereringen utifrån det som `worldgen_config_offer` returnerar. Det är konfigurationen som världen behåller, så dess nya chunkar passar ihop med de gamla även efter att någon ändrat inställningarna.
+
+Världen behåller en konfiguration som erbjudits för en dimension med dess namn, till exempel `minecraft:overworld`, men inte en för `*`. Pluginen räknas då som en som genererar dimensionen: servern startar inte med världen om pluginen saknas eller om en uppdatering inte nämner den äldre versionen i [`continues`](worldgen.md). Bara en plugin som körs native kan lägga till filer. Om dess eget paket har en länk i sig, eller en mapp där pluginen lägger till en fil, står det i loggen och hela paketet utelämnas. En värld som behåller en sådan konfiguration startar då inte heller.
 
 Ett recepts `type` kan vara en `recipe_serializer` som en plugin har registrerat. Servern kontrollerar bara att filen är ett objekt med en typ som den känner till. Ingen receptbok visar receptet, men framsteg och recepttaggar kan ange det. Pluginen läser själv filen med `live_resource`, från sin [liveinstans](live-instance.md#data-packs).
 

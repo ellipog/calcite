@@ -125,7 +125,19 @@ Felt du utelater, beholder verdien. Et vellykket kall legger endringen i kø. Le
 
 Bruk `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` i et hvilket som helst virkefelt for å få håndtaket til et skritt. Send det til `ctx.game_event_info` for å lese rekkevidden (`range`) på 16 blokker og frekvensen (`frequency`) på 1. Dette krever ingen ekstra rettigheter. En live-plugin kan sende hendelsen med `live_game_event`.
 
-Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens. En plugins egen hendelse gir `unsupported`.
+Rekkevidden avgjør hvilke chunkseksjoner serveren søker i. Hver lytter sjekker også sin egen avstand. Bruk `id_in_tag` for å sjekke gjeldende tagger fra datapakkene. Frekvens 0 betyr at hendelsen ikke har noen vibrasjonsfrekvens.
+
+Fra API 1.122 kan en plugin angi rekkevidde og frekvens for egne hendelser. Ved innlasting sender du registeret `REGISTRY_GAME_EVENT`, navnet `bell` og denne NBT-forbindelsen til `registry_register`.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+I navnerommet `camp` blir ID-en `camp:bell`. Legg den til i `data/minecraft/tags/game_event/vibrations.json` i en datapakke slik at sensorene hører bjellen. En live-plugin kan så kalle `live_game_event` med denne ID-en. Etter en ny innlasting gjelder taggene i de nye pakkene.
+
+En `radius` på 16 er nok for alle lyttere i spillet. En sculk-sensor hører opptil 8 blokker unna, og en kalibrert sensor, en warden eller en allay opptil 16. En større gir bare serveren flere chunk-seksjoner å lete i. Hos en plugin laget for et eldre API blir en slik `notification` liggende som rene data, og serveren logger en advarsel.
+
+Tidligere API-versjoner og definisjoner uten `notification` reserverer bare navnet. Lesing av innstillingene gir `unsupported` og sending av hendelsen gir `not_found`.
 
 ## Taggfiler {#tag-files}
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block` er væskeblokken, der egenskapen `level` sier hvor mye det er av den, 0 for en kilde, 1–7 stadig mindre og 8 for fallende (uten den renner væsken ikke). `bucket` er bøtta, som spillere og dispensere tømmer og fyller. `tick_rate` er antall tick mellom stegene (standard 5). `spread` er hvor langt den renner på flat mark, 1–8 (standard 4; vanilla-reglene har ingen av avstandene 4–6, så de gir 3; vann har 7). `slope_distance` er hvor langt den leter etter en vei ned, 1–8 (standard 4). `source_conversion` avgjør om to kilder lager en tredje (standard true). `turns_lava` er to blokktilstander, for eksempel `minecraft:oak_log[axis=x]`, som en lavakilde og rennende lava ved siden av blir til. `physics` er hvordan det som er i den beveger seg: `none` som i luft (standard), `water` slik at det svømmer, flyter og drukner som i vann, eller `lava` slik at det bremses som i grunn lava uten å brenne, og items synker. `translation_key` er nøkkelen klienten oversetter til navnet (standard blokkens, `block.<namespace>.<path>`). `fall_distance` er andelen av et fall som er igjen etter hver bevegelse i den, 0–1 (standard 0 for `water`, 0.5 for `lava`, 1 for `none`). En annen væske renner bare inn på plassen dens hvis blokken er i blokk-taggen `minecraft:washed_away_by_fluids`, slik vann og lava er. Datapacken til pluginen legger den til der. Det er plass til 29 væsker for alle plugins til sammen. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Valgfri `notification` med nøyaktig to heltall, `radius` fra 0 til 128 og `frequency` fra 0 til 15. Med disse innstillingene kan hele ID-en være opptil 256 byte. |
 | `REGISTRY_SOUND_EVENT` | `range` angir den faste avstanden lyden høres på. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` og `fallback`, en vanilla-argumenttype (standard `brigadier:string`). |
@@ -612,6 +625,10 @@ Med `live` leser `BlockSoundSet.live` filen med høyest prioritet for en nøkkel
 Filene i `data/` til en plugin, og i alle andre datapacks, kan bruke ID-ene til pluginens blokker, items, komponenter, væsker og entitetstyper i oppskrifter, tagger, loot tables, advancements, enchantments og blokktransformatorer.
 
 Datapacken til en plugin lastes etter verdenens datapacks, så filene dens går foran deres. For at verdenens datapacks skal kunne endre eller fjerne det pluginen har med seg, som med en Fabric-mod, legger du en `pack.mcmeta` ved siden av `data/`, i `plugins/<id>/` eller øverst i `.calcite`-pakken, med `"calcite": {"below_world": true}` ved siden av `pack`. Da lastes datapacken rett etter vanilla sin.
+
+En fil som avhenger av pluginens konfigurasjon, kan lages mens pluginen lastes: `data_pack_file(path, contents)` legger den til i pluginens datapack for denne oppstarten, foran en fil pluginen har med seg på samme sti. Lag filer som endrer verdensgenereringen, ut fra det `worldgen_config_offer` returnerer. Det er konfigurasjonen verdenen beholder, så de nye chunkene passer til de gamle også etter at noen endrer innstillingene.
+
+Verdenen beholder en konfigurasjon som er tilbudt for en dimensjon med navnet, for eksempel `minecraft:overworld`, men ikke en for `*`. Pluginen regnes da som en som genererer dimensjonen: Serveren starter ikke med verdenen hvis pluginen mangler, eller hvis en oppdatering ikke nevner den eldre versjonen i [`continues`](worldgen.md). Bare en plugin som kjører native, kan legge til filer. Hvis dens egen pakke har en lenke i seg, eller en mappe der pluginen legger til en fil, står det i loggen, og hele pakken utelates. En verden som beholder en slik konfigurasjon, starter da heller ikke.
 
 En oppskrifts `type` kan være en `recipe_serializer` som en plugin har registrert. Serveren kontrollerer bare at filen er et objekt med en type den kjenner. Ingen oppskriftsbok viser oppskriften, men advancements og oppskriftstagger kan vise til den. Pluginen leser filen selv med `live_resource` fra [live-instansen](live-instance.md#data-packs) sin.
 

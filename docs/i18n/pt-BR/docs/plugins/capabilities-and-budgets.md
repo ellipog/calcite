@@ -18,9 +18,9 @@ api_version = "1.0"
 capabilities = ["files", "net_http"]
 ```
 
-Por padrão (`require-trusted-plugins=false`), o Calcite concede as capacidades conhecidas de `plugin.toml`, exceto [`ore_settings`](data-and-config.md#server-ore-settings) e as listadas em `deny` de `plugins/capabilities.toml`. O proprietário precisa conceder `ore_settings` explicitamente até para plugins confiáveis. Para essa capacidade, `deny` prevalece sobre `grant`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
+Por padrão (`require-trusted-plugins=false`), o Calcite concede as capacidades conhecidas de `plugin.toml`, exceto [`ore_settings`](data-and-config.md#server-ore-settings), `pause_hold` e as listadas em `deny` de `plugins/capabilities.toml`. O proprietário precisa conceder `ore_settings` e `pause_hold` explicitamente até para plugins confiáveis. Para as duas capacidades, `deny` prevalece sobre `grant`. Quando um plugin recebe automaticamente capacidades elevadas (fora das 9 básicas e sem concessão explícita), o Calcite registra essas capacidades na inicialização.
 
-Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 35 capacidades são concedidas só por pedir e as outras 26 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
+Defina `require-trusted-plugins=true` em `calcite.properties` para o modo estrito. No modo estrito, 9 das 36 capacidades são concedidas só por pedir e as outras 27 exigem que o operador as conceda em `plugins/capabilities.toml`, onde `deny` revoga uma capacidade:
 
 ```toml
 [plugins.notes]
@@ -28,11 +28,28 @@ grant = ["net_http"]
 deny = ["files"]
 ```
 
-No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir. Com `require-trusted-plugins=true`, o sim de um provedor de permissões a um comando do Minecraft só conta se o plugin também tiver `session_op`, e o não sempre conta.
+No modo estrito, um plugin cujo ID está em `trusted-plugins` recebe todas as capacidades que pede, exceto `session_op`, `action_audit`, `udp_listen`, `mine_from_origin`, `mining_observer`, `visibility_control`, `reserved_loot`, `ore_settings`, `pause_hold`, `mine_as_player` e `protect_mining`, que continuam exigindo `grant`. Essas concessões não isolam o código nativo. A [referência](../../../../../docs/plugins/api/README.md#capabilities) indica quais capacidades são concedidas por pedir. Com `require-trusted-plugins=true`, o sim de um provedor de permissões a um comando do Minecraft só conta se o plugin também tiver `session_op`, e o não sempre conta.
 
 Um plugin que pede uma capacidade que não recebe carrega mesmo assim. O console cita o que não foi concedido, `has_capability` retorna false para isso, e cada função que precisa disso retorna `missing_capability`. Uma [recarga](reloading.md) cuja nova versão receberia outras capacidades é recusada, então a mudança exige reiniciar.
 
 Se uma falha desativar um plugin, as regras de `reserved_loot` continuam valendo. Se o plugin estiver ausente, falhar ao carregar ou não tiver permissão, os contêineres ficam desprotegidos.
+
+### Manter o servidor ativo sem jogadores {#keeping-an-empty-server-ticking}
+
+Solicite `pause_hold` e peça ao proprietário que conceda a capacidade em `plugins/capabilities.toml`. Para continuar um trabalho depois que todos saírem, chame `server_pause_hold(PAUSE_HOLD_UNTIL_RELEASED)` em `on_load`, em um comando global ou em uma tarefa global. Ao terminar, chame `server_pause_hold(PAUSE_HOLD_RELEASE)`. Repetir o pedido não o duplica. Se o servidor já estiver pausado, os mundos voltam a funcionar no tick seguinte. Quando o último pedido é retirado e ninguém está jogando, a contagem de `pause-when-empty-seconds` recomeça.
+
+Em vez de `PAUSE_HOLD_UNTIL_RELEASED`, você pode passar um número de ticks do servidor. O pedido então termina sozinho. Cada plugin tem um só pedido, então cada chamada substitui o que resta do anterior. O servidor registra quando ele começa e termina. Tudo isso exige a API 1.123.
+
+Um mundo sem jogadores continua seguindo a regra do próprio jogo. Depois de 300 ticks, as entidades e entidades de bloco dele param e ele não recebe `level_tick`. Se o trabalho precisar delas, mantenha um chunk desse mundo carregado com `/forceload`.
+
+`server_paused()` indica a última decisão de pausa por falta de jogadores. A leitura mantém a contagem regressiva. Um pedido entra em vigor na próxima decisão. O valor independe de `/tick freeze`.
+
+```toml
+[plugins.nightwatch]
+grant = ["pause_hold"]
+```
+
+Desativar um plugin remove o pedido dele. Após uma recarga bem-sucedida ou uma reinicialização, o plugin precisa pedir de novo. Se a recarga falhar, a versão anterior continua ativa. Reinicie o servidor para alterar as permissões. O pedido não cancela `/tick freeze` nem impede o desligamento. Enquanto ele vale, o servidor não entra em [sono profundo](../hosting.md#deep-sleep).
 
 ## Orçamentos {#budgets}
 
@@ -53,11 +70,12 @@ Quando as chamadas de um plugin em um tick já gastaram o orçamento de tick del
 
 O prazo do tick do servidor é independente do orçamento do plugin. Ele não vale para um comando dado no console ou por RCON, que é executado mesmo em um tick atrasado. Se o prazo interromper uma chamada antes que o plugin esgote seu orçamento, o servidor descarta os efeitos pendentes da chamada. A interrupção não conta como falha nem desativa o plugin, e a reprodução interrompe a chamada no ponto registrado. Em um servidor que não dá conta, os plugins ainda têm o primeiro décimo de cada tick, 5 ms a 20 ticks por segundo. O prazo não vale para um handler de um evento que ele pode cancelar, que é chamado também em um tick atrasado, mas vale para um handler `Observe`. O orçamento do próprio plugin continua valendo: depois de gasto, os handlers dele são pulados e o que poderiam ter cancelado acontece, a menos que um pacote de um jogador o tenha causado.
 
-O operador define os padrões com `plugin-tick-budget-ms` (de 1 a 1000) e `plugin-worldgen-budget-ms` (de 1 a 60000) em `calcite.properties`, e os de um plugin em `plugins/capabilities.toml`, onde `tick-budget-ms` vai até 60000 e `worldgen-budget-ms` até 600000:
+O operador define os padrões com `plugin-tick-budget-ms` (de 1 a 1000), `plugin-call-wait-ms` (de 50 a 10000) e `plugin-worldgen-budget-ms` (de 1 a 60000) em `calcite.properties`, e os de um plugin em `plugins/capabilities.toml`, onde `tick-budget-ms` vai até 60000, `wait-ms` vai de 50 a 10000 e `worldgen-budget-ms` até 600000:
 
 ```toml
 [plugins.notes]
 tick-budget-ms = 20
+wait-ms = 250
 worldgen-budget-ms = 1000
 heap-mb = 512
 ```
@@ -74,7 +92,7 @@ Com `require-trusted-plugins=true`, `hold_tick` precisa da sua concessão ou de 
 
 ### O que um orçamento mede {#what-a-budget-measures}
 
-Um orçamento conta o tempo de CPU que a thread do plugin gasta na chamada, incluindo as funções do host que ela chama. O tempo que a thread passa esperando para rodar, como quando a máquina está sobrecarregada ou usando swap, não conta. Uma chamada que leva mais que o quádruplo do orçamento em tempo real, e pelo menos 50 ms, estoura o orçamento seja qual for o tempo de CPU, então uma que dorme ou espera um lock ou E/S também não consegue segurar o tick. No Linux e no Windows, esse tempo real não inclui o tempo em que a máquina segurou a thread, como quando todos os processadores estão ocupados ou o limite de CPU de um contêiner acabou. No Windows ele conta se a thread também dormiu ou esperou por algo mais ou menos nesse momento, e no macOS conta sempre, porque eles não dizem quanto foi. Um quadro de um tradutor tem pelo menos 1 segundo de tempo real, porque cada um que estoura o orçamento desconecta um jogador. O tempo gasto nas chamadas da [pasta de dados](data-and-config.md#the-data-folder) não conta para nenhum dos dois limites.
+Um orçamento conta o tempo de CPU que a thread do plugin gasta na chamada, incluindo as funções do host que ela chama. O tempo que a thread passa esperando para rodar, como quando a máquina está sobrecarregada ou usando swap, não conta. Uma chamada que leva mais que o quádruplo do orçamento em tempo real, e pelo menos a margem de espera, estoura o orçamento seja qual for o tempo de CPU. Assim, uma que dorme ou espera um lock ou E/S pode segurar o tick até a margem de espera, mas não por mais tempo. A margem de espera é de um segundo por padrão: `plugin-call-wait-ms` (de 50 a 10000 ms) em `calcite.properties` e `wait-ms` sob `[plugins.<id>]` em `plugins/capabilities.toml` a definem. A margem de espera pode ser maior que `crash-hang-seconds` ou `max-tick-time`; a reinicialização por travamento ainda para o servidor primeiro. Plugins que podem segurar o tick e instâncias live mantêm a margem maior de uma vez e meia o orçamento. No Linux e no Windows, esse tempo real não inclui o tempo em que a máquina segurou a thread, como quando todos os processadores estão ocupados ou o limite de CPU de um contêiner acabou. No Windows ele conta se a thread também dormiu ou esperou por algo mais ou menos nesse momento, e no macOS conta sempre, porque eles não dizem quanto foi. Um quadro de um tradutor tem pelo menos 1 segundo de tempo real, porque cada um que estoura o orçamento desconecta um jogador. O tempo gasto nas chamadas da [pasta de dados](data-and-config.md#the-data-folder) não conta para nenhum dos dois limites.
 
 A chamada a um plugin de armazenamento pelo mundo que ele guarda tem pelo menos 10 segundos de tempo real, porque espera o disco. Durante os `plugin-fault-window-seconds` segundos depois de uma falha do plugin, o limite volta a ser o quádruplo do orçamento, então um que trava toda vez não segura o `save-all flush` por muito tempo.
 

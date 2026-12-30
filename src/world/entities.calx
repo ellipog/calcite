@@ -70,7 +70,7 @@ import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FL
 import plugin.filters.{KindSet}
 import plugin.abi_v1.{LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_MOVER_PISTON, LIVE_MOVER_SHULKER_BOX, LiveEntity}
 import plugin.abi_v1.{LIVE_FIELD_CLOSED, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_XXA, LIVE_FIELD_ZZA}
-import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_BODY_YAW, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
+import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_AIR_DRAG, LIVE_FIELD_BODY_YAW, LIVE_FIELD_DEFAULT_GRAVITY, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_GRAVITY, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
 import world.refs.{EntityRefs}
 import world.scoreboard.{Allegiance, RULE_ALWAYS, same_team, team_pushes}
 import world.effects.{ActiveEffect, Details, HERO_OF_THE_VILLAGE, SPEED, effect_id}
@@ -687,6 +687,17 @@ pub struct NearTnt {
     pub idx: u32
     pub id: i32
 }
+
+// Only a launch that changed motion has an observer record. The coordinator
+// delivers these once the level and all connections are back in place.
+pub struct GeyserLaunch {
+    pub id: i32
+    pub x: f64
+    pub z: f64
+    pub motion: (f64, f64, f64)
+}
+
+pub const GEYSER_LIFT: f32 = 0.2f32
 
 // Connections stay with the coordinator. Keep the same cut for section
 // queries and area effects, even if a player moves before the source ticks.
@@ -6965,6 +6976,39 @@ impl Entities {
             return self.hopper_world_near_per_position(positions, limit)
         }
         return self.hopper_world_near_swept(positions, candidates != none and limit <= 8)
+    }
+
+    /// `hopper_world_near` without its items, for droppers and crafters, which only ever put things in
+    /// a container entity: every shot has it made again, so nothing is looked through where no cart
+    /// or boat is within `reach`, the box about what all `positions` reach, `hopper_reach_of`.
+    pub fn container_world_near(self, positions: List<BlockPos>, reach: Aabb?) -> HopperWorld {
+        if self.hopper_candidate_count() != none {
+            var any = false
+            if let area = reach {
+                for id in self.cart_ids {
+                    any = any or self.holds_within(self.at.get(id), area)
+                }
+                for id in self.collider_ids {
+                    any = any or self.holds_within(self.at.get(id), area)
+                }
+            }
+            if not any {
+                var w = HopperWorld()
+                w.noting = self.noting
+                w.noting_held = self.noting_held
+                return w
+            }
+        }
+        var w = self.hopper_world_near(positions)
+        w.items.clear()
+        return w
+    }
+
+    // Whether the row at `row` is a cart or boat with a container that meets `area`.
+    fn holds_within(self, row: usize?, area: Aabb) -> bool {
+        var bounds: Aabb? = none
+        self.include_hopper_row(row, mut bounds)
+        return if let b = bounds { b.intersects(area.min_x, area.min_y, area.min_z, area.max_x, area.max_y, area.max_z) } else { false }
     }
 
     pub fn hopper_world_near_reference(self, positions: List<BlockPos>) -> HopperWorld {
@@ -18944,7 +18988,7 @@ impl Entities {
     /// the network keeps, `sulfur_launch` launches (CAL-1159).
     /// `carried` are the players whose client moves nothing they steer, `server_steers`, so the
     /// server does.
-    pub fn geyser_launch(mut self, b: Aabb, below: f64, steerers: List<(i32, bool, bool)>, carried: List<i32>, not_affected: List<String>?) {
+    pub fn geyser_launch(mut self, b: Aabb, below: f64, steerers: List<(i32, bool, bool)>, carried: List<i32>, not_affected: List<String>?, lifted: mut List<GeyserLaunch>?) {
         for id in self.in_box_order(b) {
             if self.players_in.contains(id) or not self.at.contains(id) {
                 continue
@@ -18996,7 +19040,10 @@ impl Entities {
                 body.fall = 1.0
             }
             if not steered and vehicle == none and not geyser_immune and not body.still and body.vy < below {
-                body.vy = body.vy + f64(0.2f32)
+                body.vy = body.vy + f64(GEYSER_LIFT)
+                if let rows = mut lifted {
+                    rows.push(GeyserLaunch { id: id, x: body.x, z: body.z, motion: (body.vx, body.vy, body.vz) })
+                }
             }
             self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(with_body(e, body)))
         }
@@ -27686,7 +27733,7 @@ impl Entities {
                 let count = p.hatched()
                 var h = landed
                 h.land = land
-                shown = some(Shown.Egged((h, count, p.body.y_rot, p.item.copy())))
+                shown = some(Shown.Egged((h, count, (p.body.y_rot, p.body.x_rot, i32(p.data.byte(SHARED_FLAGS))))))
             }
         } else if p.xp_bottle {
             // A bottle o' enchanting's (CAL-214): what it hit as a snowball's, then the experience
@@ -40392,6 +40439,47 @@ impl Entities {
         return out
     }
 
+    /// One of the read-only motion fields. None if gone, false where there is no such number.
+    pub fn live_force(self, id: i32, lf: LivingFacts?, what: u32, out: mut f64) -> bool? {
+        let i = self.at.get(id) else return none
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let e = slot.value else return none
+        if removed_of(e) { return none }
+        if not live_force_field(what) { return some(false) }
+        let value = match e {
+            Entity.Mob(held) => {
+                let m = held.value else return none
+                let facts = lf else return some(false)
+                // `Squid.getDefaultGravity` leaves out the attribute.
+                if squid_kind(m.species) and what != LIVE_FIELD_AIR_DRAG {
+                    if what == LIVE_FIELD_GRAVITY and m.living.body.no_gravity { 0.0 } else { 0.08 }
+                } else {
+                    living_force(m.living, facts, what)
+                }
+            },
+            Entity.Stand(held) => {
+                let a = held.value else return none
+                let facts = lf else return some(false)
+                living_force(a.living, facts, what)
+            },
+            Entity.Item(t) => body_force(t.body, what),
+            Entity.Orb(t) => body_force(t.body, what),
+            Entity.Tnt(t) => body_force(t.body, what),
+            Entity.Falling(t) => body_force(t.body, what),
+            Entity.Boat(t) => body_force(t.body, what),
+            Entity.Cart(t) => if what == LIVE_FIELD_GRAVITY { t.gravity() } else if what == LIVE_FIELD_DEFAULT_GRAVITY { t.default_gravity() } else { body_force(t.body, what) },
+            Entity.Arrow(t) => body_force(t.body, what),
+            Entity.Thrown(t) => {
+                if t.bobber or t.rocket { return some(false) }
+                body_force(t.body, what)
+            },
+            _ => return some(false),
+        }
+        if not value.is_finite() { return some(false) }
+        out = value
+        return some(true)
+    }
+
     /// The entity `id` as a live instance reads it, written to `out` but for its handles, and what's
     /// left to write; none where it isn't here or is gone.
     pub fn live_look<B: CollisionBlocks>(self, id: i32, lf: LivingFacts?, f: Facts, blocks: B, out: mut LiveEntity) -> LiveSeen? {
@@ -40548,6 +40636,23 @@ impl Entities {
         self.move_section(id, now)
         return some(done)
     }
+}
+
+/// Whether a live field selects a read-only motion value.
+pub fn live_force_field(what: u32) -> bool {
+    return what == LIVE_FIELD_AIR_DRAG or what == LIVE_FIELD_DEFAULT_GRAVITY or what == LIVE_FIELD_GRAVITY
+}
+
+fn body_force(b: Body, what: u32) -> f64 {
+    if what == LIVE_FIELD_AIR_DRAG { return f64(b.air_drag) }
+    return if what == LIVE_FIELD_GRAVITY { b.gravity_now() } else { b.gravity }
+}
+
+// Changes since the last body refresh already count. Reading must leave the cache alone.
+fn living_force(l: Living, lf: LivingFacts, what: u32) -> f64 {
+    if what == LIVE_FIELD_AIR_DRAG { return f64(l.air_drag(lf)) }
+    if what == LIVE_FIELD_GRAVITY and l.body.no_gravity { return 0.0 }
+    return l.attributes.value(lf.gravity)
 }
 
 // What a live instance reads of any entity's body, `shared` its shared flags. The flags its own
@@ -41899,6 +42004,18 @@ fn section_key(x: f64, y: f64, z: f64) -> i64 {
 
 fn hopper_column_key(x: i32, z: i32) -> i64 {
     return (i64(x) << 32) | (i64(z) & 4294967295i64)
+}
+
+/// The box about all that hoppers, droppers or crafters at `positions` reach, as
+/// `Entities.hopper_world_near` looks for it; none for none.
+pub fn hopper_reach_of(positions: List<BlockPos>) -> Aabb? {
+    var out: Aabb? = none
+    for p in positions {
+        let (x, y, z) = (f64(p.x), f64(p.y), f64(p.z))
+        let box = Aabb { min_x: x - 2.0, min_y: y - 2.0, min_z: z - 2.0, max_x: x + 3.0, max_y: y + 3.0, max_z: z + 3.0 }
+        out = some((out ?? box).minmax(box))
+    }
+    return out
 }
 
 /// Where the dispensers about to tick are, for `Entities.dispenser_finds` and for the server to pass

@@ -1,0 +1,326 @@
+/// Matched block patterns in both orientations, before a spawn can take their blocks.
+module test.plugin_entity_construct
+
+import plugin.abi_v1.{EVENT_ENTITY_CONSTRUCT, EVENT_ENTITY_SPAWN}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped, use_on}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+import world.pos.{BlockPos}
+
+const MASON: str = #"
+import calcite.{AbiError, BlockPos, GlobalCtx, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_DENIED, STATUS_OUT_OF_REGION}
+import calcite.attrs.{Priority, command, on, plugin}
+import calcite.kit.{Event, Text, to_bytes}
+import calcite.world_tools.{ACT_BUILD, CAUSE_COMMAND, CAUSE_DISPENSER, Guard, mask_of, set_guards}
+import std.nbt.{Tag}
+
+@plugin(id: "mason", api: "1.131")
+pub struct Mason {
+    matched: Matched
+    seen: Seen
+    protect: Protect
+}
+
+fn material(kind: String, column: i32, down: i32) -> str {
+    if kind == "snow_golem" { return if down == 0 { "carved_pumpkin" } else { "snow_block" } }
+    if kind == "copper_golem" { return if down == 0 { "jack_o_lantern" } else { "waxed_oxidized_copper" } }
+    if down == 0 and kind == "wither" { return "wither_skeleton_skull" }
+    if down != 1 and column != 1 { return "air" }
+    if down == 0 { return "carved_pumpkin" }
+    return if kind == "wither" { "soul_sand" } else { "iron_block" }
+}
+
+@on("entity_construct")
+pub fn matched(ctx: RegionCtx, e: Event) ! AbiError {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    assert(e.get<u64>("world")! == world.raw)
+    let who = e.entity("entity")!
+    let at = try ctx.entity_snapshot(who)
+    let kind = (try ctx.id_name(RegistryEntry { raw: at.kind })).replace("minecraft:", "")
+    let Tag.List(positions) = e.fields["blocks"] else fail AbiError { code: -1 }
+    let Tag.IntArray(states) = e.fields["states"] else fail AbiError { code: -2 }
+    let wide = kind == "iron_golem" or kind == "wither"
+    let height = if kind == "copper_golem" { 2 } else { 3 }
+    let width = if wide { 3 } else { 1 }
+    let z = i32.saturate(at.z.floor())
+    let along_z = wide and z == 18
+    assert(at.entity == who.raw and at.x == 15.5 and at.z == f64(z) + 0.5)
+    assert(at.health == (if kind == "snow_golem" { 4.0f32 } else if kind == "copper_golem" { 12.0f32 } else { 100.0f32 }))
+    assert(at.y.floor() == (if height == 2 { -59.0 } else { -60.0 }))
+    assert(at.yaw == (if kind == "wither" and not along_z { 90.0f32 } else { 0.0f32 }))
+    assert(positions.len() == usize.wrap(width * height) and states.len() == positions.len())
+    let Tag.IntArray(first) = positions[0] else fail AbiError { code: -3 }
+    let (dx, dz) = (first[0] - 15, first[2] - z)
+    assert(dx.abs() == (if wide and not along_z { 1 } else { 0 }))
+    assert(dz.abs() == (if along_z { 1 } else { 0 }))
+    for (i, position) in positions.enumerate() {
+        let Tag.IntArray(p) = position else fail AbiError { code: -4 }
+        let (column, down) = (i32.wrap(i) / height, i32.wrap(i) % height)
+        assert(p == [15 + (1 - column) * dx, -61 + height - down, z + (1 - column) * dz])
+        let state = u32.wrap(states[i])
+        let name = try ctx.block_state_name(state)
+        assert(name.split("[")[0] == "minecraft:{material(kind, column, down)}", name)
+        let pos = BlockPos { x: p[0], y: p[1], z: p[2] }
+        match ctx.block_get(world, pos) {
+            ok(current) => assert(state == current),
+            err(no) => assert(no.code == STATUS_OUT_OF_REGION and ((p[0] >> 4) != 0 or (p[2] >> 4) != (z >> 4))),
+        }
+    }
+    let err(immutable) = ctx.event_set_field("states", to_bytes(Tag.IntArray(states.copy()))) else fail AbiError { code: -5 }
+    assert(immutable.code == STATUS_DENIED)
+    if z == 9 { try Event.cancel(ctx, true) }
+}
+
+@on("entity_construct", priority: Priority.Observe)
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(e.entity("entity")!)
+    let kind = (try ctx.id_name(RegistryEntry { raw: at.kind })).replace("minecraft:", "")
+    let err(no) = Event.cancel(ctx, false) else fail AbiError { code: -6 }
+    assert(no.code == STATUS_DENIED)
+    try ctx.log(LOG_LEVEL_INFO, "pattern {try ctx.event_cancelled()} {kind} {at.entity} {at.uuid_most} {at.uuid_least}")
+}
+
+@command("guardpattern")
+pub fn protect(ctx: GlobalCtx, x: i32, y: i32, only: String) -> Text ! Text {
+    let world = try ctx.world_by_name("minecraft:overworld")
+    let pos = BlockPos { x: x, y: y, z: 15 }
+    var guards = List<Guard>()
+    if x != 0 { guards.push(Guard { min: pos, max: pos, deny: if only == "any" { mask_of([CAUSE_COMMAND, CAUSE_DISPENSER, ACT_BUILD]) } else { mask_of([ACT_BUILD]) }, types: if only == "any" { none } else { some([only.copy()]) } }) }
+    try set_guards(ctx, world, guards)
+    return Text.plain("guard ready")
+}
+"#
+
+const ADMIT: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, SPAWN_REASON_OTHER}
+import calcite.attrs.{on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "admit", api: "1.131")
+pub struct Admit {
+    check_spawn: CheckSpawn
+}
+
+@on("entity_spawn")
+pub fn check_spawn(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = try ctx.entity_snapshot(e.entity("entity")!)
+    let kind = (try ctx.id_name(RegistryEntry { raw: at.kind })).replace("minecraft:", "")
+    if not kind.contains("_golem") and kind != "wither" { return }
+    assert(u32.wrap(e.get<i32>("reason")!) == SPAWN_REASON_OTHER)
+    if at.z.floor() == 12.0 { try Event.cancel(ctx, true) }
+    try ctx.log(LOG_LEVEL_INFO, "spawn {try ctx.event_cancelled()} {kind} {at.entity} {at.uuid_most} {at.uuid_least}")
+}
+"#
+
+fn notices(host: mut PluginHost) -> List<String> {
+    var lines = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("construction listener {f.handler}: {f.message}") }
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+    }
+    return lines
+}
+
+fn passes(rig: mut Rig, condition: String) {
+    let got = answer(mut rig, "execute {condition}")
+    assert(got.contains("Test passed"), "{condition} gave {got}")
+}
+
+fn heard(rig: mut Rig) -> List<String> {
+    let driver = mut rig.server.driver.value else panic("missing construction driver")
+    return notices(mut driver.host)
+}
+
+fn guard(rig: mut Rig, x: i32, y: i32, only: str) {
+    let got = answer(mut rig, "guardpattern {x} {y} {only}")
+    assert(got.contains("guard ready"), got)
+    rig.tick()
+}
+
+fn place(rig: mut Rig, kind: str, z: i32, gate: bool, only: str, steve: usize, trace: mut List<String>) {
+    let copper = kind == "copper_golem"
+    let boss = kind == "wither"
+    let wide = kind == "iron_golem" or boss
+    let base = if boss { "soul_sand" } else if wide { "iron_block" } else if copper { "waxed_oxidized_copper" } else { "snow_block" }
+    let head = if boss { "wither_skeleton_skull" } else if copper { "jack_o_lantern" } else { "carved_pumpkin" }
+    let head_y = if copper { -59 } else { -58 }
+    var pattern: List<(i32, i32, i32, str)> = [(15, -60, z, base)]
+    if not copper { pattern.push((15, -59, z, base)) }
+    if wide {
+        for side in [-1, 1] {
+            let (x, other_z) = if z == 18 { (15, z + side) } else { (15 + side, z) }
+            pattern.push((x, -59, other_z, base))
+            if boss { pattern.push((x, -58, other_z, head)) }
+        }
+    }
+    for (x, y, pz, block) in pattern { rig.console("setblock {x} {y} {pz} {block}") }
+    if kind == "snow_golem" { rig.console("setblock 15 -60 {z - 1} wall_torch[facing=north]") }
+    // Protect one of the source blocks, never the pumpkin or final skull.
+    if z == 15 { guard(mut rig, if wide { 16 } else { 15 }, if wide { -59 } else { -60 }, only) }
+    if boss {
+        rig.console("setblock 15 -57 {z} dispenser[facing=down]\{Items:[\{Slot:0b,id:\"minecraft:wither_skeleton_skull\",count:1\}]\}")
+        rig.console("setblock 15 -56 {z} redstone_block")
+    } else if only != "any" {
+        // A box with types can't name commands, so a player places it.
+        rig.console("gamemode creative Steve")
+        rig.console("item replace entity Steve weapon.mainhand with {head}")
+        rig.tick_n(2)
+        rig.send(steve, use_on(BlockPos { x: 15, y: head_y - 1, z: z }, 1))
+        rig.tick_n(2)
+        rig.console("gamemode spectator Steve")
+    } else {
+        rig.console("setblock 15 {head_y} {z} {head}")
+    }
+    pattern.push((15, head_y, z, head))
+    rig.tick_n(10)
+    let log = heard(mut rig)
+    let made = z == 6 or z == 18
+    if z == 15 {
+        assert(log.is_empty(), "guarded {kind} had a partial build: {log}")
+        guard(mut rig, 0, 0, "any")
+    } else {
+        let admission = gate and z != 9
+        assert(log.len() == (if admission { 2usize } else { 1usize }), "{kind} in lane {z}: {log}")
+        assert(log[0].starts_with("pattern {z == 9} {kind} "), "{log}")
+        let shown = log[0].split(" ")
+        let (most, least) = (u64.parse(shown[4])!, u64.parse(shown[5])!)
+        if admission {
+            assert(log[1] == "spawn {z == 12} {kind} {shown[3]} {most} {least}", "{log}")
+        }
+        if made {
+            let parts = [most >> 32, most, least >> 32, least].map(|n| "{i32.wrap(n)}")
+            let uuid = answer(mut rig, "data get entity @e[type={kind},limit=1] UUID")
+            assert(uuid.ends_with(": [I; {parts.join(", ")}]"), uuid)
+        }
+        trace.extend(log)
+    }
+    let selector = "@e[type={kind}]"
+    if made {
+        let result = answer(mut rig, "execute if entity {selector}")
+        assert(result.contains("Count: ") and i32.parse(result.split("Count: ")[1].trim()) == some(1), result)
+    } else {
+        passes(mut rig, "unless entity {selector}")
+    }
+    for (x, y, pz, block) in pattern {
+        let want = if not made { block } else if copper and y == -60 { "waxed_oxidized_copper_chest" } else { "air" }
+        passes(mut rig, "if block {x} {y} {pz} {want}")
+    }
+    if kind == "snow_golem" {
+        let support = if made { "air" } else { "wall_torch" }
+        passes(mut rig, "if block 15 -60 {z - 1} {support}")
+    }
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+    rig.console("fill 13 -60 3 17 -55 20 air")
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(3)
+    let extra = heard(mut rig)
+    assert(extra.is_empty(), "{extra}")
+}
+
+fn scene(rig: mut Rig, gate: bool) -> List<String> {
+    for c in ["gamerule spawn_mobs false", "gamerule random_tick_speed 0", "difficulty normal"] { rig.console(String(c)) }
+    let steve = rig.join("Steve")
+    rig.console("gamemode spectator Steve")
+    rig.console("tp Steve 12 -59 12")
+    rig.accept_pending(steve)
+    rig.tick_n(12)
+    var trace = List<String>()
+    // No decision for an incomplete match.
+    rig.console("setblock 15 -59 6 snow_block")
+    rig.console("setblock 15 -58 6 carved_pumpkin")
+    rig.tick_n(2)
+    assert(heard(mut rig).is_empty())
+    rig.console("fill 15 -59 6 15 -58 6 air")
+    for kind in ["snow_golem", "iron_golem", "copper_golem", "wither"] {
+        // Keep the new snow golem from laying a trail over the cleared pattern.
+        rig.console("gamerule mob_griefing {kind != "snow_golem"}")
+        for z in [6, 9, 12, 15] {
+            if not gate and z > 9 { continue }
+            place(mut rig, kind, z, gate, "any", steve, mut trace)
+        }
+        if not gate { break }
+        if kind == "iron_golem" or kind == "wither" { place(mut rig, kind, 18, gate, "any", steve, mut trace) }
+        // A box about the chest alone, which only comes with the golem.
+        if kind == "copper_golem" { place(mut rig, kind, 15, gate, "waxed_oxidized_copper_chest", steve, mut trace) }
+    }
+    return trace
+}
+
+fn exercise(dir: String, active: bool, replay: bool) {
+    let workers = case_workers()
+    set_workers(workers)
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["mason", "admit"], wasm: some(WasmConfig { allow_download: true }) }
+    settings.budgets.tick_ms = 500
+    if not active { settings.quarantined = ["admit"] }
+    let (vanilla, host) = load_vanilla_data_for(PluginHost.start(settings, []))
+    assert(host.listens(EVENT_ENTITY_CONSTRUCT) and host.listens(EVENT_ENTITY_SPAWN) == active)
+    let net = Net.new()!
+    let link = if replay { Link.replay(read("{dir}/inputs")!)! } else { Link.record(net) }
+    var server = open_server_on(vanilla, link, "{dir}/world-{active}-{replay}-{workers}", true, not replay)
+    server.install_plugins(host)
+    server.seed_entities_from(2799)
+    server.reseed_levels(0, 2799)
+    if replay {
+        let report = server.replay_all()
+        assert(report.same(), report.to_string())
+        let driver = mut server.driver.value else panic("missing replay driver")
+        let got = notices(mut driver.host)
+        assert(got.len() == 24 and got.join("\n") == read_text("{dir}/events")!!, "construction replay changed {got}")
+        driver.host.shutdown()
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let trace = scene(mut rig, active)
+    assert(trace.len() == (if active { 24usize } else { 2usize }), "construction events {trace}")
+    stopped(mut rig)
+    if active {
+        write_text("{dir}/events", trace.join("\n"))!
+        _ = rig.server.take_logs()
+        write("{dir}/inputs", rig.server.take_log())!
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ENTITY_CONSTRUCT_CONTROL") {
+        exercise(dir, false, false)
+        return
+    }
+    if let dir = variable("CALCITE_ENTITY_CONSTRUCT_RECORD") {
+        exercise(dir, true, false)
+        return
+    }
+    if let dir = variable("CALCITE_ENTITY_CONSTRUCT_REPLAY") {
+        exercise(dir, true, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_ENTITY_CONSTRUCT_FIXTURES")
+    let publish = "CALCITE_BUILD_ENTITY_CONSTRUCT_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["mason", "admit"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "admit", String(ADMIT), "\"events\"", runtime == "wasm", "1.131"))
+            assert(build_plugin(dir.copy(), "mason", String(MASON), "\"events\", \"commands\", \"world_write\"", runtime == "wasm", "1.131"))
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_entity_construct", "CALCITE_ENTITY_CONSTRUCT_CONTROL", dir.copy(), true)
+            run_child("plugin_entity_construct", "CALCITE_ENTITY_CONSTRUCT_RECORD", dir.copy(), true)
+            for workers in [1usize, 4usize] {
+                run_child_on("plugin_entity_construct", "CALCITE_ENTITY_CONSTRUCT_REPLAY", dir.copy(), workers, true)
+            }
+            remove_dir_all(dir)!
+            println("{runtime} block constructions with and without spawn handlers, 1 and 4 worker replay passed")
+        }
+    }
+    println("ok")
+}

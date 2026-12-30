@@ -1499,3 +1499,60 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | Una tarea de configuración registrada por este plugin. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## player_ally_rules
+
+Lee las reglas temporales de alianza de este plugin para un jugador, incluidos los cambios de esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: `bytes`. Un compuesto NBT en formato de red con un compuesto por cada clave de regla, que contiene su `team`. Versiones posteriores pueden añadir campos.
+
+## player_set_ally_rule
+
+Añade o sustituye una regla para un jugador. Mientras exista el equipo indicado, las comprobaciones de alianza incluyen a sus criaturas y soportes para armaduras. La pertenencia al equipo y el PvP siguen igual. Una quinta clave entre todos los plugins devuelve `budget_exceeded`. Versiones posteriores pueden permitir más. Las reglas caducan al desconectarse, desactivar o recargar el plugin o reiniciar el servidor.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `key` | `str` | Una clave del espacio de nombres de este plugin, de hasta 128 bytes. |
+| `team` | `str` | El nombre del equipo, de hasta 128 bytes: letras ASCII, dígitos, puntos, guiones bajos, guiones o signos más, como en `/team add`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_remove_ally_rule
+
+Elimina una regla de este plugin para el jugador. Si la clave no existe, no cambia nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `key` | `str` | Una clave del espacio de nombres de este plugin, de hasta 128 bytes. |
+
+Devuelve 0 si la operación se completa correctamente.

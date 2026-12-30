@@ -666,6 +666,17 @@ Grund für das Erscheinen einer Entität.
 | `conversion` | 8 | Umwandlung einer anderen Entität, etwa bei der Heilung eines Zombiedorfbewohners. |
 | `other` | 9 | Alles andere, etwa ein fallen gelassener Gegenstand, ein Projektil, ein fallender Block, ein gebauter Golem oder ein Überfall. |
 
+### OrbSource
+
+Der Anlass für eine neue Erfahrungskugel. In späteren Versionen können weitere hinzukommen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `bottle` | 0 | Ein Erfahrungsfläschchen ist zerbrochen. |
+| `trade` | 1 | Ein Händler hat einen Handel belohnt. |
+| `breeding` | 2 | Tiere haben sich gepaart. |
+| `fishing` | 3 | Ein Spieler hat einen Fang eingeholt. |
+
 ### WorldgenStage
 
 Phasen der Chunk-Generierung, die ein Provider für die Weltgenerierung ersetzen oder um eigene Logik erweitern kann.
@@ -678,6 +689,7 @@ Phasen der Chunk-Generierung, die ein Provider für die Weltgenerierung ersetzen
 | `surface_and_carvers` | 3 | Wendet die zusammengefassten Oberflächenregeln an und formt Höhlen und Schluchten. Der Wert 4 bezeichnet keine eigene Phase. |
 | `features` | 5 | Platziert Features und Teile von Bauwerken. |
 | `initial_mobs` | 6 | Erzeugt die ersten Mobs des Chunks. Ein Wrapper kann das Spawnen durch Vanilla zulassen oder unterdrücken und Entitäten hinzufügen. Die von Vanilla erzeugten Mobs kann er weder untersuchen noch ändern. |
+| `complete` | 9 | Erzeugt einen unabhängigen Chunk mit Biomen und Oberflächenmerkmalen aus Luft. Calcite berechnet die Höhenkarten. Die Werkzeuge überspringen das anfängliche Spawnen von Vanilla und vergleichen die vom Generator gelieferten Entitäten. Nur in den Generatorwerkzeugen. |
 
 ### PathType
 
@@ -955,7 +967,7 @@ Was eine Entität bewegt, `MoverType`.
 
 ### LiveField
 
-Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 oder 1. Entfernungen werden in Blöcken angegeben.
+Zahlenwert einer Entität. Schalter haben den Wert 0 oder 1. Entfernungen werden in Blöcken angegeben.
 
 | Wert | Zahl | Bedeutung |
 | --- | --- | --- |
@@ -997,6 +1009,9 @@ Zahlenwert einer Entität, den `live_entity_set` setzt. Wahrheitswerte sind 0 od
 | `damage_cooldown` | 80 | Verbleibende Ticks, in denen eine lebende Entität nur den Schaden erleidet, der den letzten Schaden übersteigt. Dies gilt, solange `damageCooldownTime` über 10 liegt. |
 | `needs_sync` | 81 | Ob Position und Bewegung beim nächsten Update übertragen werden (`needsSync`), auch wenn noch kein Update fällig ist. |
 | `fishing_max_distance` | 82 | Wie weit sich dieser Angelhaken vom Angler entfernen darf, in Blöcken, über 0 und bis 512. Anfangs 32. Die neue Grenze gilt beim nächsten Tick oder Einholen. |
+| `air_drag` | 83 | Nur lesbar. Anteil der vertikalen Geschwindigkeit, der in der Luft erhalten bleibt, bei Lebewesen einschließlich des aktuellen Widerstandsmodifikators. |
+| `default_gravity` | 84 | Nur lesbar. Schwerkraft in Blöcken pro Tick zum Quadrat, auch wenn sie abgeschaltet ist. Aktuelle Attributmodifikatoren und die geringere Schwerkraft einer Lore im Wasser zählen mit. |
+| `gravity` | 85 | Nur lesbar. Dieselbe Zahl oder 0, solange die Schwerkraft abgeschaltet ist. Effekte wie sanfter Fall zählen nicht mit. |
 
 ### LiveSlot
 
@@ -1141,6 +1156,23 @@ Was bei `entity_heal` die Gesundheit wiederherstellt. In späteren Versionen kö
 | `food` | 5 | Ein Spieler heilt sich durch Nahrung oder Sättigung. |
 | `interaction` | 6 | Ein Spieler füttert oder repariert einen Mob. |
 | `wither_skull` | 7 | Ein Witherschädel tötet eine Entität und heilt den Schützen. |
+
+### LiveExplodeFlag
+
+Woraus `flags` bei `live_explode_with_source` besteht. Spätere Versionen können weitere ergänzen.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `include_source` | 1 | Die Explosion kann auch den Verursacher verletzen und wegstoßen. Die üblichen Schutzregeln gelten. |
+
+### PauseHold
+
+Die zwei besonderen Werte für `ticks` bei `server_pause_hold`.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `release` | 0 | Beendet die Anforderung dieses Plugins. |
+| `until_released` | 4294967295 | Gilt, bis das Plugin sie aufhebt. |
 
 ## Layouts {#layouts}
 
@@ -1942,7 +1974,7 @@ Ergebnis von `data_folder_stat`. 24 Byte, ausgerichtet auf 8.
 
 ### GameEventInfo
 
-Wie der Server Empfänger über ein eingebautes Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
+Wie der Server Empfänger über ein Spielereignis benachrichtigt. 8 Byte, ausgerichtet auf 4.
 
 | Feld | Typ | Offset | Bedeutung |
 | --- | --- | --- | --- |

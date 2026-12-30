@@ -163,6 +163,12 @@ Poniższe funkcje działają w instancji globalnej i dotyczą tylko wskazanego, 
 
 W odróżnieniu od [granicy wirtualnej](virtual-objects.md#camera-and-border) rzeczywista granica świata zatrzymuje graczy i zadaje im obrażenia.
 
+## Funkcje gry {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Wylicza funkcje gry włączone we wczytanym świecie. Użyj `calcite.worlds.game_features(ctx, world)`, aby sprawdzić, czy eksperyment taki jak `minecraft:minecart_improvements` jest włączony. `has_feature` sprawdza możliwości hosta. Zakresy wywołania i błędy są takie same jak w `world_state`.
+
 ## Reguły, czas i pogoda {#rules-time-and-weather}
 
 Poniższe funkcje odczytują dane dowolnego wczytanego świata. Możesz je wywołać z regionu lub z instancji globalnej bez dodatkowych uprawnień. Są dostępne od wersji 1.23 API.
@@ -333,6 +339,12 @@ Funkcja zwraca kształt samego bloku, bez uwzględniania otoczenia. W świecie k
 
 Przy pierwszym z tych wywołań serwer jednorazowo oblicza dane wszystkich stanów. Ten czas nie obciąża budżetu wtyczki na tick.
 
+### Punkty zainteresowania {#points-of-interest}
+
+Od API 1.120 funkcja `point_of_interest(ctx, state)` z modułu `calcite.blocks` zwraca `PointOfInterest` lub `none`. Przy wezgłowiu czerwonego łóżka `kind` ma wartość `minecraft:home`. Druga połowa łóżka i łóżko ze słomy nie mają punktu. Blok wtyczki na razie nie ma punktu, bez względu na to, co ma jego szablon. Późniejsze wersje mogą na to pozwolić.
+
+Dla dzwonu `kind` ma wartość `minecraft:meeting`, `max_tickets` wynosi 32, a `valid_range` to 6 bloków. Limit pozostaje stały, gdy moby zajmują miejsca. Ul ma punkt o limicie zero. Funkcja zamienia `not_found` z `block_poi(state)` na `none` i przekazuje pozostałe błędy. Podobnie jak `block_info`, nie wymaga świata ani uprawnień.
+
 ### Wysokość płynu {#fluid-height}
 
 `FluidState.of(info)` odczytuje `BlockInfo` bez wywołania serwera. W suchym bloku `entry` ma wartość `none`, a `amount` wynosi 0. Zarówno źródło (`source`), jak i spadający płyn mają ilość równą 8. Funkcja `is_falling()` pozwala sprawdzić, czy płyn spada.
@@ -351,6 +363,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Prąd płynu {#fluid-current}
+
+Od API 1.119 `block_fluid_current(world, pos, state)` podaje kierunek, w którym płyn płynie w danym miejscu, czyli dokąd popycha tam byty. To wektor o długości 1 albo zerowy, jeśli blok jest suchy lub płyn stoi, i nie mówi nic o sile popychania. Przekaż wynik `block_get`, aby poznać obecny prąd, albo inny stan, aby go wypróbować. Krawędź może skierować nurt w bok, a ściana skierować spadającą wodę w dół.
+
+Liczą się tylko zastosowane zmiany u sąsiadów. W zakresie serwera `block_get` pokazuje blok, który wywołanie właśnie ustawiło, ale prąd jest jeszcze taki jak wcześniej.
+
+Funkcja zwraca `bad_argument` dla błędnego stanu lub wysokości, `out_of_region` po przekroczeniu granicy regionu, `not_found`, gdy sąsiedni chunk nie jest wczytany lub jest właśnie wyładowywany, oraz `wrong_phase` w wywołaniu dostawcy lub podczas sprawdzania uprawnień.
 
 ## Ogniska {#campfires}
 
@@ -520,7 +540,7 @@ Poniższa tabela pokazuje, jak odtworzyć niektóre flagi typowe dla wtyczek chr
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-Serwer sprawdza w obszarze blok, który gracz niszczy lub stawia, wraz z jego drugą połową, ale nie to, co znika razem z nim. Obszar chroniący tabliczki, pochodnie lub tory pozwala wykopać blok, na którym się znajdują, przez co odpadną. Obszar chroniący niską trawę, śnieg lub wodę pozwala postawić blok w ich miejscu. Podaj więc również to, na czym stoją, lub anuluj `"block_break"` i `"block_place"`. Serwer nie sprawdza ponownie bloku, który inna wtyczka zmieniła podczas obsługi `"block_place"`. Podpalenie creepera to `ACT_USE_ENTITY` dotyczące creepera, więc `lighter` go nie zablokuje.
+Serwer sprawdza w obszarze blok, który gracz niszczy lub stawia, wraz z jego drugą połową, ale nie to, co znika razem z nim. Obszar chroniący tabliczki, pochodnie lub tory pozwala wykopać blok, na którym się znajdują, przez co odpadną. Obszar chroniący niską trawę, śnieg lub wodę pozwala postawić blok w ich miejscu. Podaj więc również to, na czym stoją, lub anuluj `"block_break"` i `"block_place"`. Serwer nie sprawdza ponownie bloku, który inna wtyczka zmieniła podczas obsługi `"block_place"`. Podpalenie creepera to `ACT_USE_ENTITY` dotyczące creepera, więc `lighter` go nie zablokuje. Wyjątkiem są golemy i withery: jeśli obszar odmówi zmiany jednego bloku wzoru albo skrzyni, którą zostawia miedziany golem, nic nie powstanie i wszystkie bloki zostaną.
 
 Włożenie przedmiotu do ramki i jego obrócenie to ta sama czynność, podobnie jak dosiadanie moba i karmienie go. Obszar, który nie pozwala rosnąć `#minecraft:logs`, pozostawi drzewo bez pnia, więc aby całkowicie zatrzymać wzrost, podaj sadzonkę. Za wybuchem łóżka lub kotwicy odrodzenia nie stoi żaden byt, więc zatrzyma go tylko obszar z `all_but` lub bez `types`.
 

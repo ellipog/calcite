@@ -1,0 +1,335 @@
+/// Vanilla's placement-modifier XZ domain validation at registry load, as 26.4's
+/// `PlacementModifier.modifyXzDomain` and `Biome.validateRegistry` do it.
+///
+/// `Biome.validateRegistry` walks each biome's generation steps in registry order and each
+/// placed feature in a step's holder set, once across all biomes, applying each placement
+/// modifier's `modifyXzDomain` to the chunk-relative XZ range [0, 0]. A feature whose range is
+/// not within [-16, 31] stops the registry load with `Placement(s) cover too large domain in XZ
+/// plane...`.
+///
+/// Calcite reads a biome's features with its network codec and reads placed features only when
+/// worldgen starts, so this module reads the packs' JSON here for the validator alone: it follows
+/// only the fields `modifyXzDomain` uses, with the same `IntProvider` range code, and skips a
+/// file that doesn't read rather than making a problem of its own.
+module worldgen.placement_domain
+
+import json.tree.{Json, parse}
+import pack.resources.{Resource, Resources}
+import registry.registries.{Registries}
+import resources.identifier.{Identifier}
+import server.log.{Entry}
+import std.text.utf8.{decode_lossy}
+import worldgen.codec.{field, int_of, map_of, type_of}
+import worldgen.providers.{int_provider_field}
+
+/// `Biome.ALLOWED_FEATURE_DOMAIN_XZ`: `InclusiveRange(-16, 31)`.
+const MIN_XZ: i32 = -16
+const MAX_XZ: i32 = 31
+
+/// A chunk-relative XZ range, inclusive at both ends, as `InclusiveRange<Integer>` holds one.
+pub struct Domain {
+    pub min: i32
+    pub max: i32
+}
+
+impl Domain {
+    /// `Biome.ALLOWED_FEATURE_DOMAIN_XZ.contains(domain)`.
+    pub fn allowed(self) -> bool {
+        return self.min >= MIN_XZ and self.max <= MAX_XZ
+    }
+}
+
+/// Why a biome's placement modifiers cover too large an XZ domain.
+pub struct DomainProblem {
+    pub biome: Identifier
+    pub exception: String
+}
+
+/// The chunk-relative XZ domain of a placed feature's JSON, as `PlacementModifier.modifyXzDomain`
+/// composes its `placement` modifiers from [0, 0].
+pub fn read_placement_domain(value: Json) -> Domain ! String {
+    let m = try map_of(value)
+    let p = field(m, "placement") else fail "No key placement"
+    return try read_placement_list(p)
+}
+
+/// One modifier `value` applied to `incoming`, or why its domain can't be read.
+fn modify(value: Json, incoming: Domain) -> Domain ! String {
+    let m = try map_of(value)
+    let kind = try type_of(m)
+    if kind == "minecraft:in_square" or kind == "minecraft:count_on_every_layer" {
+        return Domain { min: incoming.min, max: incoming.max + 15 }
+    }
+    if kind == "minecraft:cuboid" {
+        let xz = try int_provider_field(m, "xz_size", 1, 16)
+        return Domain { min: incoming.min, max: incoming.max + xz.max() - 1 }
+    }
+    if kind == "minecraft:offset" {
+        let x = try int_provider_field(m, "x", -16, 16)
+        let z = try int_provider_field(m, "z", -16, 16)
+        return Domain {
+            min: incoming.min + x.min().min(z.min()),
+            max: incoming.max + x.max().max(z.max()),
+        }
+    }
+    if kind == "minecraft:fixed_placement" {
+        let p = field(m, "positions") else fail "No key positions"
+        let positions = try list_json(p)
+        if positions.is_empty() {
+            fail "List must have contents"
+        }
+        // `SectionPos.sectionToBlockCoord(SectionPos.blockToSectionCoord(coord))`: floor to the
+        // 16-block chunk boundary on which the incoming domain's ends lie.
+        let base_min = (incoming.min >> 4) << 4
+        let base_max = (incoming.max >> 4) << 4
+        var lo = i32.MAX
+        var hi = i32.MIN
+        for item in positions {
+            let coords = try list_json(item)
+            if coords.len() != 3 {
+                fail "Input is not a list of 3 ints"
+            }
+            let x = try int_of(coords[0])
+            let _y = try int_of(coords[1])
+            let z = try int_of(coords[2])
+            let sx = x & 15
+            let sz = z & 15
+            lo = lo.min(base_min + sx.min(sz))
+            hi = hi.max(base_max + sx.max(sz))
+        }
+        return Domain { min: lo, max: hi }
+    }
+    if kind == "minecraft:randomly_selected" {
+        let p = field(m, "placements") else fail "No key placements"
+        let placements = try list_json(p)
+        if placements.is_empty() {
+            fail "List must have contents"
+        }
+        var lo = i32.MAX
+        var hi = i32.MIN
+        for item in placements {
+            let d = try modify(item, incoming)
+            lo = lo.min(d.min)
+            hi = hi.max(d.max)
+        }
+        return Domain { min: lo, max: hi }
+    }
+    if unchanged(kind) {
+        return incoming
+    }
+    fail "Unknown placement modifier type: {kind}"
+}
+
+// The placement modifier types whose `modifyXzDomain` returns its domain unchanged.
+fn unchanged(kind: String) -> bool {
+    for k in [
+        "minecraft:biome",
+        "minecraft:block_predicate_filter",
+        "minecraft:count",
+        "minecraft:environment_scan",
+        "minecraft:height_range",
+        "minecraft:heightmap",
+        "minecraft:noise_based_count",
+        "minecraft:noise_threshold_count",
+        "minecraft:random_chance",
+        "minecraft:rarity_filter",
+        "minecraft:surface_relative_threshold_filter",
+        "minecraft:surface_water_depth_filter",
+    ] {
+        if kind == String(k) {
+            return true
+        }
+    }
+    return false
+}
+
+fn read_placement_list(value: Json) -> Domain ! String {
+    let items = try list_json(value)
+    var d = Domain { min: 0, max: 0 }
+    for item in items {
+        d = try modify(item, d)
+    }
+    return d
+}
+
+fn list_json(value: Json) -> List<Json> ! String {
+    return match value {
+        Json.Array(a) => a.copy(),
+        _ => fail "Not a list: {value}",
+    }
+}
+
+/// Walks the biome registry in entry order as `Biome.validateRegistry` walks it and gives the
+/// problem of each biome whose features don't fit `[-16, 31]`, with the exception text vanilla
+/// puts in its loading errors. `resources` supplies the biome and placed feature JSON; the world
+/// registry of `worldgen/placed_feature` supplies its tags. A file or modifier that doesn't read
+/// is skipped, leaving its error to worldgen.
+pub fn check_biomes(resources: Resources, registries: Registries) -> List<DomainProblem> ! String {
+    var out = List<DomainProblem>()
+    let biome_at = registries.find(String("worldgen/biome")) else return out
+    let biomes = registries.synced[biome_at].copy()
+    if biomes.entries.is_empty() {
+        return out
+    }
+    let placed_at = registries.find_world(String("worldgen/placed_feature"))
+    var ignored = List<Entry>()
+    var biome_resources = List<Resource>()
+    var biome_files = JavaHashMap<String, usize>()
+    for f in try resources.list(String("worldgen/biome"), String(".json"), mut ignored) {
+        let id = file_entry(f, String("worldgen/biome"))
+        biome_resources.push(f.copy())
+        biome_files.insert(id.to_string(), biome_resources.len() - 1)
+    }
+    var placed_resources = List<Resource>()
+    var placed_files = JavaHashMap<String, usize>()
+    if placed_at != none {
+        for f in try resources.list(String("worldgen/placed_feature"), String(".json"), mut ignored) {
+            let id = file_entry(f, String("worldgen/placed_feature"))
+            placed_resources.push(f.copy())
+            placed_files.insert(id.to_string(), placed_resources.len() - 1)
+        }
+    }
+    // Across all biomes, one set of the placed features already checked, as vanilla's
+    // `ObjectOpenHashSet` holds every `Holder<PlacedFeature>` it has seen. Named holders are
+    // shared by their ID; an inline holder is checked each time it appears.
+    var seen = Set<String>()
+    for biome in biomes.entries {
+        let f_at = biome_files.get(biome.to_string()) else continue
+        let json = read_json(resources, biome_resources[f_at].copy()) else continue
+        let m = match map_of(json) {
+            ok(m) => m,
+            err(_) => continue,
+        }
+        let value = field(m, "features") else continue
+        let raw_steps = match value {
+            Json.Array(a) => a.copy(),
+            _ => continue,
+        }
+        var errors = List<String>()
+        var step_index: i32 = 0
+        for raw_step in raw_steps {
+            let holders = step_holders(raw_step, registries, placed_at) else continue
+            var feature_index: i32 = 0
+            for holder in holders {
+                match holder.name {
+                    some(name) => {
+                        if not seen.contains(name) {
+                            seen.insert(name.copy())
+                            if let d = named_domain(resources, placed_files, placed_resources, name) {
+                                if not d.allowed() {
+                                    errors.push("{name} (features[{step_index}][{feature_index}]) has [{d.min}, {d.max}]")
+                                }
+                            }
+                        }
+                    },
+                    none => {
+                        if let inline = holder.inline {
+                            match read_placement_domain(inline) {
+                                ok(d) => {
+                                    if not d.allowed() {
+                                        errors.push("[unregistered] (features[{step_index}][{feature_index}]) has [{d.min}, {d.max}]")
+                                    }
+                                },
+                                err(_) => {},
+                            }
+                        }
+                    },
+                }
+                feature_index += 1
+            }
+            step_index += 1
+        }
+        if not errors.is_empty() {
+            var joined = String()
+            for i in 0..errors.len() {
+                if i > 0 {
+                    joined.push_str(", ")
+                }
+                joined.push_str(errors[i].copy())
+            }
+            out.push(DomainProblem {
+                biome: biome.copy(),
+                exception: "java.lang.IllegalStateException: Placement(s) cover too large domain in XZ plane, must be at most [-16, 31]: {joined}",
+            })
+        }
+    }
+    return out
+}
+
+// A holder in a biome's step: a placed feature's registered name, or the JSON of an inline one.
+struct Holder {
+    name: String? = none
+    inline: Json? = none
+}
+
+// The holders of `step`, as the biome's codec keeps them after `promotePartial`: `none` when the
+// step doesn't read and is dropped (moving every step after it down one), and an array step keeps
+// only the holders in it that read. A tag string expands in the world registry's tag order.
+fn step_holders(step: Json, registries: Registries, placed_at: usize?) -> List<Holder>? {
+    match step {
+        Json.Array(items) => {
+            var out = List<Holder>()
+            for item in items {
+                match item {
+                    Json.Str(text) => {
+                        let id = parsed_identifier(text)
+                        if let i = id {
+                            out.push(Holder { name: some(i.to_string()) })
+                        }
+                    },
+                    Json.Object(_) => out.push(Holder { inline: some(item.copy()) }),
+                    _ => {},
+                }
+            }
+            return some(out)
+        },
+        Json.Str(token) => {
+            if not token.starts_with("#") {
+                return none
+            }
+            let tag_id = parsed_identifier(token[1..]) else return none
+            var out = List<Holder>()
+            let at = placed_at else return some(out)
+            for index in registries.world[at].tag_ids(tag_id) {
+                if index >= 0 and usize.wrap(index) < registries.world[at].entries.len() {
+                    out.push(Holder { name: some(registries.world[at].entries[usize.wrap(index)].to_string()) })
+                }
+            }
+            return some(out)
+        },
+        _ => return none,
+    }
+}
+
+fn parsed_identifier(text: String) -> Identifier? {
+    return match Identifier.parse(text) {
+        ok(id) => some(id),
+        err(_) => none,
+    }
+}
+
+fn named_domain(resources: Resources, files: JavaHashMap<String, usize>, file_list: List<Resource>, name: String) -> Domain? {
+    let at = files.get(name) else return none
+    let json = read_json(resources, file_list[at].copy()) else return none
+    return match read_placement_domain(json) {
+        ok(d) => some(d),
+        err(_) => none,
+    }
+}
+
+fn read_json(resources: Resources, f: Resource) -> Json? {
+    let bytes = match resources.read_shared(f) {
+        ok(b) => b,
+        err(_) => return none,
+    }
+    let text = decode_lossy(bytes.value, 0, bytes.value.len())
+    return parse(text)
+}
+
+fn file_entry(f: Resource, directory: String) -> Identifier {
+    let prefix = directory.len() + 1
+    return Identifier {
+        namespace: f.id.namespace.copy(),
+        path: f.id.path[prefix..f.id.path.len() - 5],
+    }
+}

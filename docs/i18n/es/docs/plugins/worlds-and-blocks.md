@@ -163,6 +163,12 @@ Estas llamadas se ejecutan en la instancia global sobre cualquier mundo cargado,
 
 A diferencia del [borde virtual](virtual-objects.md#camera-and-border), el real detiene a los jugadores y les hace daño.
 
+## Funciones del juego {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+Enumera las funciones del juego activadas en un mundo cargado. Usa `calcite.worlds.game_features(ctx, world)` para comprobar si está activo un experimento como `minecraft:minecart_improvements`. `has_feature` consulta las capacidades del host. Los ámbitos y errores son los mismos que los de `world_state`.
+
 ## Reglas, hora y clima {#rules-time-and-weather}
 
 Estas leen cualquier mundo cargado, desde una región o la instancia global, y no requieren ninguna capacidad. Llegaron con la API 1.23.
@@ -333,6 +339,12 @@ La forma es la del propio bloque, sin contar nada de lo que lo rodea. En el mund
 
 La primera de estas llamadas hace que el servidor calcule todos los estados, una sola vez. Ese tiempo no cuenta para el presupuesto de tick de ningún plugin.
 
+### Puntos de interés {#points-of-interest}
+
+Desde la API 1.120, `point_of_interest(ctx, state)` de `calcite.blocks` devuelve un `PointOfInterest` o `none`. En la cabecera de una cama roja, `kind` vale `minecraft:home`. Los pies de la cama y las camas de paja carecen de punto de interés. El bloque de un plugin no tiene ninguno por ahora, tenga lo que tenga su plantilla. Las versiones posteriores pueden permitirlo.
+
+Para una campana, `kind` vale `minecraft:meeting`, `max_tickets` vale 32 y `valid_range` es de 6 bloques. El límite se mantiene aunque las criaturas ocupen plazas. Una colmena tiene un punto de interés con límite cero. La función convierte `not_found` de `block_poi(state)` en `none` y propaga los demás errores. Como `block_info`, no requiere un mundo ni permisos.
+
 ### Altura del fluido {#fluid-height}
 
 `FluidState.of(info)` lee un `BlockInfo` sin llamar al servidor. En un bloque seco, `entry` vale `none` y `amount` vale 0. Tanto una fuente (`source`) como un fluido que cae tienen una cantidad de 8. Usa `is_falling()` para comprobar si el fluido cae.
@@ -351,6 +363,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Corriente de un fluido {#fluid-current}
+
+Desde la API 1.119, `block_fluid_current(world, pos, state)` da la dirección en la que fluye un fluido en un lugar, que es hacia donde empuja a las entidades. Es un vector de longitud 1, o cero si el bloque está seco o el fluido está quieto, y no dice nada de la fuerza del empuje. Pasa el resultado de `block_get` para la corriente actual, u otro estado para probarlo. Un borde puede desviar la corriente y una pared puede dirigir hacia abajo el agua que cae.
+
+Solo cuentan los vecinos cuyos cambios ya se aplicaron. En el ámbito del servidor, `block_get` muestra un bloque que la llamada acaba de poner, pero la corriente sigue siendo la de antes.
+
+Devuelve `bad_argument` para un estado o una altura no válidos, `out_of_region` si se cruza el límite de una región, `not_found` si un chunk vecino no está cargado o se está descargando, y `wrong_phase` en la llamada de un proveedor o en una comprobación de permisos.
 
 ## Hogueras {#campfires}
 
@@ -520,7 +540,7 @@ Algunas de las flags que suele tener un plugin de regiones, como cajas:
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-A una caja se le pregunta por el bloque que un jugador rompe o coloca, con su otra mitad, y no por lo que va con él. Una que conserva carteles, antorchas o raíles deja que alguien pique el bloque en el que están, lo que los suelta, y una que conserva la hierba corta, la nieve o el agua deja construir en ellas. Nombra también aquello sobre lo que están, o cancela `"block_break"` y `"block_place"`. No se vuelve a preguntar por lo que otro plugin haga de un bloque en `"block_place"`. Encender un creeper es `ACT_USE_ENTITY`, sobre el creeper, así que `lighter` no lo impide.
+A una caja se le pregunta por el bloque que un jugador rompe o coloca, con su otra mitad, y no por lo que va con él. Una que conserva carteles, antorchas o raíles deja que alguien pique el bloque en el que están, lo que los suelta, y una que conserva la hierba corta, la nieve o el agua deja construir en ellas. Nombra también aquello sobre lo que están, o cancela `"block_break"` y `"block_place"`. No se vuelve a preguntar por lo que otro plugin haga de un bloque en `"block_place"`. Encender un creeper es `ACT_USE_ENTITY`, sobre el creeper, así que `lighter` no lo impide. Los gólems y los withers son la excepción: si una caja rechaza el cambio de un bloque del patrón, o el cofre que deja un gólem de cobre, no se construye nada y todos los bloques se quedan.
 
 Poner un objeto en un marco y girarlo allí son la misma acción, y también lo son montar un mob y darle de comer. Una caja que impide que crezca `#minecraft:logs` deja un árbol sin tronco, así que nombra el brote para impedirlo entero. Las camas y los nexos de reaparición explotan sin una entidad detrás, así que solo los detiene una caja con `all_but` o sin `types`.
 

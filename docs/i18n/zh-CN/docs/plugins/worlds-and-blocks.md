@@ -163,6 +163,12 @@ pub fn watch(ctx: GlobalCtx) ! AbiError {
 
 与[虚拟边界](virtual-objects.md#camera-and-border)不同，真实边界会阻挡玩家并对其造成伤害。
 
+## 游戏特性 {#game-features}
+
+`world_game_features(world)` (API 1.135)
+
+列出已加载世界中启用的游戏特性。 用 `calcite.worlds.game_features(ctx, world)` 检查 `minecraft:minecart_improvements` 等实验性特性。`has_feature` 检查宿主的功能。 其调用范围和错误与 `world_state` 相同。
+
 ## 规则、时间和天气 {#rules-time-and-weather}
 
 以下调用可从区域或全局实例读取任何已加载的世界，不需要任何能力。它们随 API 1.23 加入。
@@ -333,6 +339,12 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 
 首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
 
+### 兴趣点 {#points-of-interest}
+
+从 API 1.120 起，`calcite.blocks` 中的 `point_of_interest(ctx, state)` 返回 `PointOfInterest` 或 `none`。红色床的床头对应的 `kind` 为 `minecraft:home`。床尾和稻草床没有兴趣点。无论模板有没有兴趣点，插件的方块目前都没有。以后的版本可能会允许它拥有兴趣点。
+
+钟的 `kind` 为 `minecraft:meeting`，`max_tickets` 为 32，`valid_range` 为 6 格。生物占用名额后，上限保持不变。蜂箱是上限为零的兴趣点。此函数将 `block_poi(state)` 返回的 `not_found` 转为 `none`，其他错误照常传递。与 `block_info` 一样，它无需指定世界或申请权限。
+
 ### 流体高度 {#fluid-height}
 
 `FluidState.of(info)` 直接读取 `BlockInfo`，无需调用服务器。在不含流体的方块中，`entry` 为 `none`，`amount` 为 0。流体源（`source`）和下落中的流体的量都是 8。可以用 `is_falling()` 判断流体是否正在下落。
@@ -351,6 +363,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### 流体的流向 {#fluid-current}
+
+从 API 1.119 起，`block_fluid_current(world, pos, state)` 给出流体在某处的流动方向，也就是它在那里推动实体的方向。结果是长度为 1 的向量，方块没有流体或流体静止时为零向量。它不表示推力的大小。传入 `block_get` 的结果可获取该处当前的流向，也可以传入其他状态来试算。落差会使水流偏向一侧，墙壁会使下落的水沿墙向下流动。
+
+相邻方块只计入已生效的变化。在服务器作用域中，`block_get` 能看到本次调用刚放置的方块，但流向仍是放置之前的。
+
+状态或高度无效时返回 `bad_argument`，跨越区域边界时返回 `out_of_region`，相邻区块未加载或正在卸载时返回 `not_found`，在提供者的调用或权限检查中返回 `wrong_phase`。
 
 ## 营火 {#campfires}
 
@@ -520,7 +540,7 @@ API 1.11 为区域保护、更改记录和大规模编辑提供了专门的调�
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-区域框判断的是玩家破坏或放下的方块及其另一半，而不是随之变化的东西。保护告示牌、火把或铁轨的区域框，仍允许挖掉它们所附着的方块，从而使它们掉落；保护矮草丛、雪或水的区域框，仍允许在其中建造。请把它们所依附的方块也列出来，或取消 `"block_break"` 和 `"block_place"`。其他插件在 `"block_place"` 中把方块改成的东西不会再次判断。点燃苦力怕是针对苦力怕的 `ACT_USE_ENTITY`，因此 `lighter` 无法阻止。
+区域框判断的是玩家破坏或放下的方块及其另一半，而不是随之变化的东西。保护告示牌、火把或铁轨的区域框，仍允许挖掉它们所附着的方块，从而使它们掉落；保护矮草丛、雪或水的区域框，仍允许在其中建造。请把它们所依附的方块也列出来，或取消 `"block_break"` 和 `"block_place"`。其他插件在 `"block_place"` 中把方块改成的东西不会再次判断。点燃苦力怕是针对苦力怕的 `ACT_USE_ENTITY`，因此 `lighter` 无法阻止。傀儡和凋灵是例外：如果区域框拒绝更改结构中的任一方块，或拒绝铜傀儡留下的箱子，则不会生成任何东西，所有方块保持原样。
 
 把物品放入展示框和在其中转动它是同一种行为，骑乘生物和喂食它也是如此。阻止 `#minecraft:logs` 生长的区域框会留下没有树干的树，因此请列出树苗以阻止整棵树。床和重生锚爆炸时背后没有实体，因此只有使用 `all_but` 或没有 `types` 的区域框才能阻止它们。
 

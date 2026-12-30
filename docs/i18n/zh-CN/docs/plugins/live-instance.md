@@ -335,7 +335,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | 添加实体、掉落物品堆、移除实体。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | 把它放到某处、在方块允许的范围内移动它、设置它的速度、把它带到另一个世界。 |
 | `live_entity_set` | 按 `LIVE_FIELD_*` 设置它的一个数值：以半颗心计的生命值、以刻计的着火时间、以方块计的下落距离等。 |
-| `live_entity_get` | 按 `LIVE_FIELD_*` 读取它的一个数值。目前只有 `LIVE_FIELD_FISHING_MAX_DISTANCE`，即鱼钩最远可以离持有者多远。其余大多可由 `live_entity` 和 `live_entity_read` 得到。 |
+| `live_entity_get` | 读取鱼钩的 `LIVE_FIELD_FISHING_MAX_DISTANCE` 或下列运动字段之一。其他数值见 `live_entity` 和 `live_entity_read`。 |
 | `live_entity_read`、`live_entity_write` | 它的保存数据，像 `/data` 那样读取和合并。比其他函数慢。 |
 | `live_entity_kept`、`live_entity_keep` | 插件保存在任意实体上的自己的数据，随实体一起保存。 |
 | `live_entity_hurt`、`live_entity_attacked`、`live_entity_effect`、`live_entity_event`、`live_entity_swing` | 伤害它、执行攻击之后的动作、给予或移除效果、向客户端发送它的事件、挥动它的手臂。 |
@@ -348,6 +348,10 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
 | `live_watchers` | 能看到它的玩家。 |
 | `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
+
+从 API 1.130 起，`ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` 返回在空气中保留的竖直速度比例。`LIVE_FIELD_DEFAULT_GRAVITY` 的单位为方块每刻平方，包含当前的属性修饰符。矿车为 0.04，在水中为 0.005，鱿鱼始终为 0.08。`LIVE_FIELD_GRAVITY` 是同一个数，重力关闭时为 0。这些只读值均在缓降等效果生效前取得，仅凭这些值无法预测下一刻的速度。
+
+这三个字段适用于生物、盔甲架、掉落物、经验球、点燃的 TNT、下落的方块、船、矿车、箭、三叉戟和普通投掷物，包括羊驼的唾沫。其他实体（包括玩家、火球、烟花火箭、鱼钩和自定义类型）返回 `unsupported`。移除实体后请检查是否返回 `stale_handle`。
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` 接受与 `entity_swing` 相同的参数并立即生效。一次挥臂的前半段不能开始下一次挥臂。玩家手中的物品也可能禁止挥臂。`live_entity_swing` 仍使用持续 6 游戏刻的挥击。
 
@@ -362,7 +366,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-实体在其世界中时，句柄一直有效。前往另一个世界的实体在那里是另一个实体，有另一个句柄，由 `live_entity_level` 给出。玩家的句柄不变。实体离开后，这些函数对它返回 `not_found`。这不是错误，只是每次都要检查的情况。
+实体在其世界中时，句柄一直有效。前往另一个世界的实体在那里是另一个实体，有另一个句柄，由 `live_entity_level` 给出。玩家的句柄不变。实体移除后，`live_entity` 返回 `not_found`，`live_entity_get` 返回 `stale_handle`。这不是错误，只是每次都要检查的情况。
 
 `entity_dismount` 让插件决定把骑乘者放在哪里：用 `Vec3` 应答，或不应答而使用服务器的位置。`entity_seen` 只对其 `live_entity_spawn_data` 用 `when_seen` 请求过的实体到来，用发给该玩家的负载应答。插件类型的实体只在其 `entity_load` 之后才发送给客户端，因此在那里设置的内容能及时到达客户端，用 `/summon` 添加的实体也是如此。
 
@@ -373,6 +377,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_player` | 以 `LivePlayer` 给出位置、触及距离、游戏模式、选中的槽位、饱食度、等级和标志。 |
 | `live_player_stack`、`live_player_stacks`、`live_player_stack_set`、`live_player_give` | 其物品栏，槽位 0 到 40。 |
 | `live_player_cooldown`、`live_player_using` | 物品的冷却，以及按住使用。 |
+| `live_player_stack_cooldown` | 使用物品堆的 `use_cooldown` 组。没有组时使用物品 ID。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 授予进度的一个条件、增加统计数据、读取统计数据。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | 出生点保护、世界边界和其他插件的防护是否允许该玩家（或不在线的某人）更改方块，以及其游戏模式是否允许。 |
 | `live_guarded` | 其他插件的防护是否允许插件自己更改某位置的内容。 |
@@ -381,7 +386,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 移动东西的插件在一次调用中取走，在另一次调用中给出，而被拒绝的可能只有前一次：位于受保护区域边缘的机器会把那里的箱子连同其中的全部物品复制一份，或每个 tick 都复制一次掉落在那里的物品。因此，在取走或给出任何东西之前，请先用 `live_guarded` 询问每个位置，并把受保护的内容当作不存在。插件无法更改任何内容的位置返回 2，只有其他位置受保护时返回 1，世界中没有任何内容受保护时返回 0，此时询问一次就够了。
 
-在 live 调用期间，其他插件的事件中只有 `"entity_damage"` 和 `"entity_heal"` 会触发，其处理函数可以更改或取消这次调用对玩家或生物造成的伤害或治疗。攻击被取消时，`live_entity_hurt` 返回 false，也不会有推开、`entity_hit` 和掉落物。保护先于事件：被保护拒绝的攻击不会询问任何处理函数。插件自己的这两种处理函数不会在自己的 live 调用期间运行；这次调用正在使用其服务的插件，或正在处理这次调用所触发事件的插件，其处理函数也不会运行。插件类型的实体从不触发这两个事件，而是照常调用其 `hurt` 回调。处理函数的更改在 live 调用结束后应用，但给予受击玩家的物品除外。此时处理函数无法加载区块，也无法创建世界，其用时计入 live 调用。
+在 live 调用期间，其他插件会收到 `"entity_damage"` 和 `"entity_heal"` 事件，其处理函数可以更改或取消这次调用对玩家或生物造成的伤害或治疗。攻击被取消时，`live_entity_hurt` 返回 false，也不会有推开、`entity_hit` 和掉落物。保护先于事件：被保护拒绝的攻击不会询问任何处理函数。插件自己的这两种处理函数不会在自己的 live 调用期间运行；这次调用正在使用其服务的插件，或正在处理这次调用所触发事件的插件，其处理函数也不会运行。插件类型的实体从不触发这两个事件，而是照常调用其 `hurt` 回调。处理函数的更改在 live 调用结束后应用，但给予受击玩家的物品除外。此时处理函数无法加载区块，也无法创建世界，其用时计入 live 调用。在 live 调用期间，只有 `live_explode_with_source` 会触发 `"explosion"`，其处理函数遵循同样的规则：插件自己的处理函数不会运行，其他处理函数的用时计入 live 调用。
 
 点击调用在服务器处理点击之前到来。应答 1 表示已经处理：不会使用方块，不会放置物品，也不会询问其他插件的 live 实例。只对属于你的点击这样应答。
 
@@ -483,12 +488,15 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | --- | --- |
 | `live_worlds`、`live_world` | 已打开的世界，以及某个世界的时间、天气、高度、难度和标志。 |
 | `live_light`、`live_biome` | 某位置的光照和生物群系。 |
+| `live_environment`, `live_environment_at` | `calcite.environment.dimension(ctx, world)`, `calcite.environment.at(ctx, world, pos)`. 读取维度规则，也可以计入方块所在生物群系的影响。床应取床头位置。睡眠和设置重生点的条件可能不同。读取不会进行随机判定或加载区块。 |
 | `live_sound`、`live_particles`、`live_level_event`、`live_destroy_progress` | 发给附近玩家的声音、粒子、世界事件和裂纹。 |
 | `live_game_event`、`live_explode` | 通知幽匿感测体、引发爆炸。 |
 | `live_minecart_explode` | 引爆 TNT 矿车。伤害归于 `igniter`，传入 `none` 则归于点燃矿车者。`speed` 以格每刻为单位，传入 `-1.0` 可使用矿车自身的水平速度。关闭 `tnt_explodes` 时调用返回 false，且只移除已点燃的矿车。伤害处理程序仍可运行，但不会触发嵌套的 `explosion` 事件。 |
+| `live_explode_with_source` | 与 `live_explode` 类似，但必须指定来源实体。在 `flags` 中设置 `LIVE_EXPLODE_FLAG_INCLUDE_SOURCE` 后，爆炸也能伤害和击退来源实体。无论该参数取何值，其他插件都可以在 `explosion` 事件中调整威力、保留部分方块或取消爆炸。如果爆炸能击中来源实体，事件的 `entities` 会列出它，但不会列出其他玩家。爆炸没有发生时返回 false，通常是因为被取消。`live_explode` 会排除来源实体，且在调用期间不会触发 `explosion`。 |
 | `live_loot` | 抽取战利品表。 |
 | `live_portal_exit` | 下界传送门通向哪里。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | 记分板目标。 |
+| `live_score_triggerable`、`live_score_set_triggerable` | 检查或授予一次使用 `/trigger` 的权限。解锁时，如果分数不存在，就会创建一条值为 0 的记录。已有分数的值、显示名称和数字格式保持不变。命令执行成功后会再次锁定。 |
 | `live_text_resolve` | 填入文本中的分数、选择器和 NBT。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地图的位置和比例，以及插件在上面的标记。 |
 

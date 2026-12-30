@@ -125,7 +125,19 @@ An omitted field keeps its value. A successful call means the change was queued.
 
 In any scope, use `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` to get a step's handle. Pass it to `ctx.game_event_info` to read its `range` of 16 blocks and its `frequency` of 1. Reading these values needs no extra capability. To send the event, a live plugin can call `live_game_event`.
 
-The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency. A plugin's own event returns `unsupported`.
+The range tells the server which chunk sections to search. Each listener also checks its own distance. Use `id_in_tag` to check the current data pack tags. A frequency of 0 means the event has no vibration frequency.
+
+From API 1.122 a plugin can give its own events a range and frequency. During load, pass `registry_register` the registry `REGISTRY_GAME_EVENT`, the name `bell` and this NBT compound.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+With the namespace `camp` the ID is `camp:bell`. To let sensors hear the bell, add that ID to `data/minecraft/tags/game_event/vibrations.json` in a data pack. A live plugin can then call `live_game_event` with that ID. The tag still applies after a pack reload only if the new packs include it.
+
+A `radius` of 16 is enough for every listener in the game. A sculk sensor hears up to 8 blocks away, and a calibrated sensor, warden or allay up to 16. A larger one only gives the server more chunk sections to search. A plugin made for an older API keeps such a `notification` as plain data, and the server logs a warning.
+
+Earlier API versions and definitions without `notification` keep a name only. Reading its settings returns `unsupported` and sending it returns `not_found`.
 
 ## Tag files
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block`, its fluid block, whose `level` property says how much of it there is, 0 for a source, 1 to 7 less and less and 8 for falling (without one it doesn't flow); `bucket`, its bucket item, which players and dispensers empty and fill; `tick_rate`, the ticks between its steps (default 5); `spread`, how far it flows on flat ground, 1 to 8 (default 4; of the distances from 4 to 6 vanilla's rules have none, so they come to 3; water's is 7); `slope_distance`, how far it looks for a way down, 1 to 8 (default 4); `source_conversion`, whether two sources make a third (default true); `turns_lava`, two block states, such as `minecraft:oak_log[axis=x]`, that a source of lava and flowing lava beside it turn to; `physics`, how what's in it moves: `none`, as in air (default), `water`, so it swims, floats and drowns as in water, or `lava`, so it's slowed as in shallow lava and doesn't burn, and items sink; `translation_key`, the key a client translates for its name (default its block's, `block.<namespace>.<path>`); and `fall_distance`, the share of a fall that's left after each move in it, 0 to 1 (default 0 for `water`, 0.5 for `lava`, 1 for `none`). Another fluid flows into its place only where its block is in the block tag `minecraft:washed_away_by_fluids`, as water and lava are, which the plugin's data pack adds. There's room for 29 fluids, all plugins' together. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Optional `notification` with exactly two integers, `radius` from 0 to 128 and `frequency` from 0 to 15. With settings, the full ID can use up to 256 bytes. |
 | `REGISTRY_SOUND_EVENT` | `range`, the fixed distance it's heard at. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, a vanilla argument type (default `brigadier:string`). |
@@ -612,6 +625,10 @@ With `live`, `BlockSoundSet.live` reads the highest-priority file for a key. A m
 The files in a plugin's `data/`, and in any other data pack, can name the plugin's blocks, items, components, fluids and entity types by their IDs, in recipes, tags, loot tables, advancements, enchantments and block transformers.
 
 A plugin's data pack loads after the world's packs, so its files win over theirs. To let a world's packs change or remove what the plugin ships, as with a Fabric mod, put a `pack.mcmeta` beside its `data/`, in `plugins/<id>/` or at the top of the `.calcite` bundle, with `"calcite": {"below_world": true}` next to `pack`. The pack then loads right after vanilla's.
+
+A file that depends on the plugin's config can be made as the plugin loads: `data_pack_file(path, contents)` adds it to the plugin's data pack for this start, over a file the plugin ships at the same path. For files that change how the world generates, build them from what `worldgen_config_offer` returns. That's the config the world keeps, so its new chunks fit the old ones after someone edits the settings.
+
+The world keeps a config offered for a dimension by its name, such as `minecraft:overworld`, but not one offered for `*`. The plugin then counts as one that generates that dimension: the server doesn't start with the world if the plugin is missing or an update doesn't name the older version in [`continues`](worldgen.md). Only a plugin running native can add files. If its own pack has a link in it, or a folder where the plugin adds a file, the log says so and the whole pack is left out. A world that keeps such a config then doesn't start either.
 
 A recipe's `type` can be a `recipe_serializer` a plugin registered. The server checks only that the file is an object with a type it knows. No recipe book shows the recipe, but advancements and recipe tags can name it. The plugin reads the file itself with `live_resource`, from its [live instance](live-instance.md#data-packs).
 

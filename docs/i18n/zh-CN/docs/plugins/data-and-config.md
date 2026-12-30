@@ -186,6 +186,19 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` 列出分节中的名称，`paths()` 列出所有层级中每个键的路径。`set_defaults` 和 `add_default` 设置备用值。`is_set` 会忽略这些值，`has` 则会将其计入。`section` 返回独立的副本。`set` 和 `remove` 只修改内存中的副本。`encode()` 生成经过验证的 TOML，不包含注释和备用值。在加载阶段，`write_defaults` 会将分节中的值（包括备用值）补充到 `config.toml` 中缺少它们的位置。
 
+重新加载时可以保留 `SectionPath`，再将最新设置传给 `read` 或 `defaults`。可以从 `SectionPath.root()` 开始，也可以解析 TOML 路径。`child` 把整个字符串作为一个键添加，所以示例中的 `north.east` 是一个组名。用 `parent` 返回上一级，或用 `relative_to` 获取相对于上级分节的路径。`install` 在该路径放入一个表，内容是显式设置的值的副本，并替换那里已有的任何本地值，即使它不是表。它会保留目标位置的默认值，也不会更改文件。
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` 读取布尔值数组，`get_numbers` 读取整数或浮点数数组。只要有一个值类型错误，读取就会失败。`fill_defaults` 补齐现有默认值中缺少的项，包括表内的项，并完整保留已有数组。要叠加多层默认值，请先用优先的一层调用 `set_defaults`，再用下一层调用 `fill_defaults`。`get_defaults()` 返回默认值的独立副本，其中也包括被当前设置覆盖的值。
 
 用 `get_rgb` 读取 24 位整数颜色。对于含有 `x`、`y` 和 `z` 的表，`get_block_pos` 要求值为 32 位有符号整数，`get_vector` 则接受有限数值。`get_location` 还要求 `world` 字段提供世界名称。角度 `yaw` 和 `pitch` 以度为单位，默认为零。默认值可以补全各个字段。整个设置缺失时返回 `none`。字段不全或类型错误时会报错。

@@ -103,7 +103,7 @@ Ergebnis: `str`. Der Blockzustand, etwa `minecraft:chest[facing=north,type=singl
 
 ## game_event_info
 
-Liest die Reichweite und die Schwingungsfrequenz eines eingebauten Spielereignisses. Bei einem Ereignis eines Plugins ist das Ergebnis `unsupported`, bei einem unbekannten Eintrag oder einem Eintrag aus einer anderen Registry `bad_handle`.
+Liest Reichweite und Schwingungsfrequenz. Ein registriertes Ereignis ohne Benachrichtigungseinstellungen liefert `unsupported`. Ein unbekannter Eintrag oder ein Eintrag aus einer anderen Registry liefert `bad_handle`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

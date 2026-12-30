@@ -440,7 +440,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_game_event
 
-Varsler sculk-sensorer og andre lyttere om en spillhendelse.
+Varsler sculk-sensorer og andre lyttere om en spillhendelse, spillets egen eller en plugins. Gir `not_found` for en hendelse serveren ikke kjenner eller som ikke har slike innstillinger, og `wrong_phase` før verdenens blokkdata er klare. Der chunken ikke er lastet, lykkes kallet uten at noen hører det.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -774,7 +774,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_entity_set
 
-Setter ett tall på en entitet.
+Setter en skrivbar tallverdi for en entitet. Skriving til et skrivebeskyttet felt gir `unsupported`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1136,7 +1136,7 @@ int32_t calcite_v1_live_player_cooldown(uint64_t ctx, uint64_t player, uint32_t 
 | --- | --- | --- |
 | `player` | [`handle:player`](README.md#handles) | Spilleren. |
 | `item` | `u32` | Itemets kjøretids-ID. |
-| `ticks` | `i32` | Hvor mange tick fra nå, eller -1 for å la det være som det er. |
+| `ticks` | `i32` | Hvor mange tick fra nå, eller -1 for å la det være som det er. `bad_argument` hvis slutten er utenfor klokkens område. |
 
 Returnerer antallet. Tickene som gjensto før kallet.
 
@@ -2481,7 +2481,7 @@ Returnerer 0 når kallet lykkes.
 
 ## live_entity_get
 
-Leser ett av tallene på en entitet som `live_entity_set` setter. Foreløpig er det bare `fishing_max_distance`, og alle andre gir `unsupported`. Gir `bad_argument` for en entitet som ikke har tallet og for et tall som ikke finnes, og `stale_handle` for en entitet som er borte.
+Leser `fishing_max_distance`, `air_drag`, `default_gravity` eller `gravity`. Andre kjente felt og utilgjengelige bevegelsesverdier gir `unsupported`, ukjente felt og snørelengde for annet enn fiskekroker gir `bad_argument`, og en manglende entitet gir `stale_handle`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2751,3 +2751,126 @@ int32_t calcite_v1_live_sign_editor_set(uint64_t ctx, uint64_t world, int32_t x,
 | `player` | [`handle:player`](README.md#handles) | En pålogget spiller i denne verdenen, eller 0 for å frigjøre skiltet. Nullhandlet er tillatt. |
 
 Returnerer 0 når kallet lykkes.
+
+## live_explode_with_source
+
+Utløser en eksplosjon med en kilde. Andre plugins kan avbryte den, endre styrken eller skåne blokker. Chunken i sentrum må være lastet inn. Gir true hvis det smalt, false hvis ikke, som oftest fordi eksplosjonen ble avbrutt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 496 | 1.118 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_explode_with_source(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, float power, uint32_t fire, uint32_t blocks, uint64_t source, const uint8_t* damage_ptr, size_t damage_len, uint32_t flags);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Midtpunktet. |
+| `power` | `f32` | Styrke fra 0 til 128, 4 for TNT. |
+| `fire` | `bool` | Om den etterlater ild. |
+| `blocks` | [`enum:LiveExplosion`](types.md#liveexplosion) | Hva den gjør med blokker. |
+| `source` | [`handle:entity`](README.md#handles) | Enheten som utløste eksplosjonen. |
+| `damage` | `str` | Skadetypens ID, eller ingenting for den en eksplosjon har selv. |
+| `flags` | `u32` | Biter fra `LiveExplodeFlag`. Alle andre biter gir `bad_argument`. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_score_triggerable
+
+Sjekker om innehaveren kan bruke `/trigger`. Gir false hvis poengsummen mangler eller er låst, eller hvis kriteriet er et annet. Gir `not_found` hvis målet mangler og `bad_argument` hvis navnet på innehaveren er tomt eller for langt til å sendes eller lagres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 502 | 1.124 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_score_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `holder` | `str` | Navnet på en spiller eller en annen innehaver av poengsummen. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_score_set_triggerable
+
+Gir true hvis det endret om innehaveren kan bruke `/trigger`. Mangler poengsummen, oppretter opplåsing den med verdien 0, mens låsing ikke gjør noe. Gir `conflict` hvis kriteriet ikke er `trigger`, `not_found` hvis målet mangler og `bad_argument` hvis navnet på innehaveren er tomt eller for langt til å sendes eller lagres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 503 | 1.124 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_score_set_triggerable(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, const uint8_t* holder_ptr, size_t holder_len, uint32_t triggerable);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `objective` | `str` | Målets navn. |
+| `holder` | `str` | Navnet på en spiller eller en annen innehaver av poengsummen. |
+| `triggerable` | `bool` | Bruk true for å tillate én bruk av `/trigger` eller false for å låse poengsummen. |
+
+Returnerer 1 for ja og 0 for nei.
+
+## live_player_stack_cooldown
+
+Leser eller endrer spillerens nedkjøling for gruppen som stabelen bruker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 505 | 1.129 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_player_stack_cooldown(uint64_t ctx, uint64_t player, const uint8_t* stack_ptr, size_t stack_len, int32_t ticks);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren. |
+| `stack` | `bytes` | En stabel som ikke er tom, fra live-instansen. `bad_argument` hvis den er tom eller ugyldig. |
+| `ticks` | `i32` | Antall tick fra nå, 0 for å fjerne nedkjølingen eller -1 for å lese den. `bad_argument` hvis slutten er utenfor klokkens område. |
+
+Returnerer antallet. Tickene som gjensto før kallet.
+
+## live_environment
+
+Leser reglene i dimensjonen ved gjeldende tid og vær før biomet endrer dem.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 508 | 1.135 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_environment(uint64_t ctx, uint64_t world, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+
+Resultat: `bytes`. En NBT-sammensetning med flagg som byte og sannsynligheter som flyttall. `infiniburn` er navnet på en eventuell blokktagg. De to sengereglene angir vilkårene for å sove, sette startsted og ødelegge sengen. Flagg: `dark`, `can_start_raid`, `water_evaporates`, `respawn_anchor_works`, `nether_portal_spawns_piglin`, `fast_lava`, `increased_fire_burnout`, `piglins_zombify`, `snow_golem_melts`, `creaking_active`, `bees_stay_in_hive`, `monsters_burn`, `can_pillager_patrol_spawn`. Sannsynligheter: `surface_slime_spawn_chance`, `turtle_egg_hatch_chance`, `cat_waking_up_gift_chance`. Sengeregler: `bed_rule`, `straw_bed_rule`, hver en sammensetning med tekststrengene `can_sleep`, `can_set_spawn` (`always`, `when_dark`, `never`) og bytene `sleep_now`, `set_spawn_now`, `destroy_on_use`, `destroy_on_leave`. Senere versjoner kan legge til nøkler og vilkår, så hopp over dem du ikke kjenner.
+
+## live_environment_at
+
+Tar med biomet ved blokken. Gir `not_found` uten en fullstendig chunk. Laster ingen chunk.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 509 | 1.135 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Den innlastede verdenen. |
+| `x` | `i32` | X-koordinat. |
+| `y` | `i32` | Y-koordinat. |
+| `z` | `i32` | Z-koordinat. |
+
+Resultat: `bytes`. En sammensetning med de samme nøklene som `live_environment` gir.

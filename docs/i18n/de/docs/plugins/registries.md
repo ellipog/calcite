@@ -125,7 +125,19 @@ Ausgelassene Felder behalten ihren Wert. Ein erfolgreicher Aufruf stellt die Än
 
 In jedem Gültigkeitsbereich erhältst du mit `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` das Handle eines Schritts. Übergebe es an `ctx.game_event_info`, um die Reichweite (`range`) von 16 Blöcken und die Frequenz (`frequency`) von 1 zu lesen. Dafür brauchst du keine zusätzliche Berechtigung. Ein Live-Plugin kann das Ereignis mit `live_game_event` senden.
 
-Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz. Für ein eigenes Ereignis eines Plugins liefert der Aufruf `unsupported`.
+Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz.
+
+Ab API 1.122 kann ein Plugin für eigene Ereignisse Reichweite und Frequenz festlegen. Übergib beim Laden die Registry `REGISTRY_GAME_EVENT`, den Namen `bell` und dieses NBT-Compound an `registry_register`.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+Im Namensraum `camp` lautet die ID `camp:bell`. Damit Sensoren die Glocke hören, trage die ID in `data/minecraft/tags/game_event/vibrations.json` in einem Datenpaket ein. Ein Live-Plugin kann dann `live_game_event` mit dieser ID aufrufen. Nach dem Neuladen gelten die Tags der neuen Pakete.
+
+Ein `radius` von 16 reicht für jeden Empfänger im Spiel. Ein Sculk-Sensor hört bis zu 8 Blöcke weit, ein kalibrierter Sensor, ein Wärter oder ein Hilfsgeist bis zu 16. Ein größerer Wert gibt dem Server nur mehr Chunk-Abschnitte zu durchsuchen. Bei einem Plugin für eine ältere API bleibt ein solches `notification` reine Daten und der Server schreibt eine Warnung ins Log.
+
+Ältere API-Versionen und Definitionen ohne `notification` reservieren nur den Namen. Das Lesen der Einstellungen liefert `unsupported`, das Senden des Ereignisses `not_found`.
 
 ## Tag-Dateien {#tag-files}
 
@@ -163,6 +175,7 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block` ist der Flüssigkeitsblock. Seine Eigenschaft `level` steht mit 0 für eine Quelle, 1 bis 7 für abnehmende Füllstände und 8 für fallende Flüssigkeit. Ohne Block fließt die Flüssigkeit nicht. `bucket` ist der Eimer, den Spieler und Werfer füllen und leeren können. `tick_rate` bestimmt den Abstand zwischen Schritten in Ticks (Standardwert 5). `spread` gibt die Reichweite auf ebenem Boden von 1 bis 8 an (Standardwert 4). Da die Vanilla-Regeln keine Distanzen von 4 bis 6 vorsehen, ergeben diese 3. Wasser hat eine Reichweite von 7. `slope_distance` bestimmt den Suchradius für einen Weg nach unten von 1 bis 8 (Standardwert 4). `source_conversion` lässt zwei Quellen eine dritte bilden (standardmäßig aktiv). `turns_lava` enthält zwei Blockzustände, etwa `minecraft:oak_log[axis=x]`, für die Umwandlung benachbarter Lavaquellen und fließender Lava. `physics` regelt die Bewegung. `none` entspricht Luft (Standardwert), `water` erlaubt Schwimmen, Treiben und Ertrinken wie in Wasser, `lava` bremst wie flache Lava, verursacht aber keinen Brandschaden und lässt Gegenstände sinken. `translation_key` ist der Schlüssel, den der Client für den Namen übersetzt (standardmäßig der des Blocks, `block.<namespace>.<path>`). `fall_distance` bestimmt den verbleibenden Anteil der Fallstrecke nach jeder Bewegung zwischen 0 und 1 (Standardwerte 0 für `water`, 0,5 für `lava` und 1 für `none`). Andere Flüssigkeiten verdrängen diese Flüssigkeit nur, wenn das Datenpaket des Plugins ihren Block wie Wasser und Lava dem Block-Tag `minecraft:washed_away_by_fluids` zuordnet. Alle Plugins zusammen können 29 Flüssigkeiten registrieren. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Optionales `notification` mit genau zwei Ganzzahlen, `radius` von 0 bis 128 und `frequency` von 0 bis 15. Mit diesen Einstellungen darf die vollständige ID bis zu 256 Byte lang sein. |
 | `REGISTRY_SOUND_EVENT` | `range` ist die feste Hörweite. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` sowie `fallback` als Vanilla-Argumenttyp (Standardwert `brigadier:string`). |
@@ -612,6 +625,10 @@ Mit `live` liest `BlockSoundSet.live` die Datei mit der höchsten Priorität fü
 Dateien im Ordner `data/` eines Plugins und in anderen Datenpaketen können dessen Blöcke, Gegenstände, Komponenten, Flüssigkeiten und Entitätstypen anhand ihrer IDs verwenden. Dies gilt für Rezepte, Tags, Beutetabellen, Fortschritte, Verzauberungen und Blocktransformationen.
 
 Das Datenpaket eines Plugins lädt nach den Paketen der Welt und hat damit Vorrang. Sollen die Pakete der Welt die mitgelieferten Inhalte wie bei einer Fabric-Mod ändern oder entfernen können, lege eine `pack.mcmeta` neben `data/` ab, entweder in `plugins/<id>/` oder auf der obersten Ebene des `.calcite`-Pakets. Ergänze neben `pack` den Eintrag `"calcite": {"below_world": true}`. Das Paket lädt dann direkt nach dem Vanilla-Paket.
+
+Eine Datei, die von der Konfiguration des Plugins abhängt, kann beim Laden des Plugins entstehen: `data_pack_file(path, contents)` fügt sie für diesen Start dem Datenpaket des Plugins hinzu, vor einer mitgelieferten Datei unter demselben Pfad. Baue Dateien, die die Weltgenerierung ändern, aus der Rückgabe von `worldgen_config_offer`. Das ist die Konfiguration, die die Welt behält. So passen ihre neuen Chunks auch dann zu den alten, wenn jemand die Einstellungen ändert.
+
+Die Welt behält eine Konfiguration, die für eine Dimension mit ihrem Namen angeboten wurde, etwa `minecraft:overworld`, aber keine für `*`. Das Plugin zählt dann als eines, das diese Dimension generiert: Der Server startet nicht mit der Welt, wenn das Plugin fehlt oder ein Update die ältere Version nicht in [`continues`](worldgen.md) nennt. Nur nativ laufende Plugins können Dateien hinzufügen. Enthält das eigene Paket des Plugins einen Link oder einen Ordner, wo es eine Datei hinzufügt, steht das im Log und das ganze Paket wird ausgelassen. Eine Welt, die eine solche Konfiguration behält, startet dann auch nicht.
 
 Der `type` eines Rezepts kann ein vom Plugin registrierter `recipe_serializer` sein. Der Server prüft lediglich, ob die Datei ein Objekt mit bekanntem Typ enthält. Das Rezept erscheint in keinem Rezeptbuch, kann aber in Fortschritten und Rezept-Tags verwendet werden. Die [Live-Instanz](live-instance.md#data-packs) des Plugins liest die Datei selbst mit `live_resource`.
 

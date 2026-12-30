@@ -491,3 +491,24 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | Ett bokstavligt fältnamn på 1 till 65535 byte. |
 
 Returnerar 0 vid framgång.
+
+## entity_damage_with
+
+Köar en träff med källa och data från en plugin. Servern bestämmer skadereglerna. Träffen räknas även om `direct` eller `attacker` är borta då, som en snöboll efter sin egen träff.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Entiteten som tar skada. |
+| `amount` | `f32` | Ändlig skada på minst noll före rustning. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Endast flagga 512 för en position tillåts. En angripare kräver en direkt entitet. Ingen av dem får vara en spelare eller ett djur med ägare. |
+| `context` | `bytes` | En sammansatt NBT-tagg i nätverksformat på högst 4096 byte. Avkodaren har en kvot på 16384 byte. Tomma byte räknas som en tom sammansatt tagg. |
+
+Returnerar 0 vid framgång.

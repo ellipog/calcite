@@ -37,7 +37,7 @@ import plugin.bundle.{Artifact, ExtractError, Kind, ReadError, discover, extract
 import plugin.abi_v1.{CAP_ACTION_AUDIT, CAP_UDP_LISTEN, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.capabilities.{Budgets, CAPABILITY_NAMES, Policy, capability_bit, capability_names, parse_trusted}
 import plugin.abi_v1.{EVENT_PLAYER_BREAK_CHECK, EVENT_PLAYER_BREAK_RESULT, EVENT_PLAYER_MINED, FN_EVENT_SUBSCRIBE, FN_TRY_BREAK_AS_PLAYER, PRIORITY_NORMAL, PRIORITY_OBSERVE}
-import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_ORE_SETTINGS, CAP_RESERVED_LOOT, CAP_VISIBILITY_CONTROL, CAP_WEB, CAP_WHOLE_WORLD, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE, FN_PLAYER_SET_SUFFIX}
+import plugin.abi_v1.{CAP_MANAGEMENT_RPC, CAP_MINE_AS_PLAYER, CAP_MINE_FROM_ORIGIN, CAP_MINING_OBSERVER, CAP_ORE_SETTINGS, CAP_PAUSE_HOLD, CAP_RESERVED_LOOT, CAP_VISIBILITY_CONTROL, CAP_WEB, CAP_WHOLE_WORLD, CAP_MODERATION, CAP_PROTECT_MINING, CAP_SESSION_OP, FN_PLAYER_CLEAR_OP_LEVEL, FN_PLAYER_SET_OP_LEVEL, FN_PLAYER_SET_PREFIX, FN_TEAM_CREATE, PAUSE_HOLD_RELEASE, PAUSE_HOLD_UNTIL_RELEASED, HANDLE_PLAYER, PlayerInfo, STATUS_MISSING_CAPABILITY, STATUS_STALE_HANDLE, FN_PLAYER_SET_SUFFIX}
 import registry.components.{ItemCodecs}
 import registry.registries.{Registries, builtin_registries}
 import std.bytes.{u64_le}
@@ -50,15 +50,16 @@ import plugin.service_host.{LiveInputs, Snapshot}
 import plugin.wasm.{WasmConfig}
 import plugin.wasm_sidecar.{locate, pin_for, this_target}
 import world.chunk.{BlockStates, Chunk}
-import plugin.abi_v1.{CAP_WORLD_WRITE, EVENT_PLAYER_USE_ITEM, FN_PLAYER_MOVE_BY, FN_PLAYER_TELEPORT, Vec3}
+import plugin.abi_v1.{EVENT_SULFUR_CUBE_SWALLOW}
+import plugin.abi_v1.{CAP_WORLD_WRITE, EVENT_PLAYER_USE_ITEM, FN_PLAYER_ALLY_RULES, FN_PLAYER_MOVE_BY, FN_PLAYER_REMOVE_ALLY_RULE, FN_PLAYER_SET_ALLY_RULE, FN_PLAYER_TELEPORT, Vec3}
 import plugin.abi_v1.{CAP_PLAYER_ADMIN, FN_PLAYER_RECONFIGURE, FN_PLAYER_SET_GAME_MODE, STATUS_WRONG_SCOPE}
 import world.modes.{GameType}
-import plugin.host.{Bindings, EFFECT_BYTES, Fare, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
+import plugin.host.{AllyRule, Bindings, EFFECT_BYTES, Fare, HostBox, InventoryChange, LOG_BYTES, LOG_LINES, MobCall, MobView, NetCall, NetSubject, OnlinePlayer, PermissionSubject, PlayerChange, PlayerItems, collect_effects, route}
 import plugin.text.{component_bytes}
 import chat.component.{Component}
 import plugin.net_hooks.{CLIENTBOUND_PLAY_PACKETS, Declarations, MAX_PAYLOAD, packet_bytes}
 import plugin.abi_v1.{FEATURE_RAW_PACKETS, FN_PACKET_INTERCEPT, FN_PACKET_SEND, FN_PLAYER_CONNECTION, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, STATUS_DENIED}
-import plugin.host.{Post}
+import plugin.host.{GAME_EVENT_PROFILES_MINOR, Post}
 import protocol.ids.{packet_names}
 import protocol.play.{ClientboundSetPlayerTeam}
 import protocol.state.{Bound, State}
@@ -245,7 +246,7 @@ fn capabilities() {
     check(capability_bit(String("events")) == some(CAP_EVENTS) and capability_bit(String("commands")) == some(CAP_COMMANDS), "the first capability bits")
     check(capability_bit(String("files")) == some(CAP_FILES) and capability_bit(String("registries")) == some(CAP_REGISTRIES), "the middle capability bits")
     check(capability_bit(String("console")) == some(CAP_CONSOLE) and capability_bit(String("net_http")) == some(CAP_NET_HTTP), "the operator's capability bits")
-    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 35, "the session and management RPC capability bits")
+    check(capability_bit(String("session_op")) == some(CAP_SESSION_OP) and capability_bit(String("management_rpc")) == some(CAP_MANAGEMENT_RPC) and CAPABILITY_NAMES.len() == 36, "the session and management RPC capability bits")
     check(capability_bit(String("moderation")) == some(CAP_MODERATION), "the moderation capability bit")
     let policy = Policy.parse("[plugins.staff]\ngrant = [\"session_op\", \"management_rpc\"]", ["trusted"], Budgets {}, true)!
     check(policy.decide("trusted", ["session_op"]).granted == 0, "even trusted plugins must opt in")
@@ -295,6 +296,18 @@ fn capabilities() {
     check(pages.decide("other", ["web"]).granted == 0, "strict mode needs a grant for web pages")
     check(pages.decide("allow", ["web"]).granted == 1u64 << u64(CAP_WEB) and pages.decide("trusted", ["web"]).granted == 1u64 << u64(CAP_WEB), "a grant or trust gives web pages")
     check(capability_bit(String("visibility_control")) == some(CAP_VISIBILITY_CONTROL), "the visibility control bit")
+    let pause_bit = 1u64 << u64(CAP_PAUSE_HOLD)
+    check(capability_bit(String("pause_hold")) == some(CAP_PAUSE_HOLD) and CAPS_GRANTED & pause_bit == 0, "the empty-server pause bit")
+    for strict in [false, true] {
+        let pauses = Policy.parse("[plugins.allow]\ngrant = [\"pause_hold\"]\n[plugins.block]\ngrant = [\"pause_hold\"]\ndeny = [\"pause_hold\"]", ["trusted", "block"], Budgets {}, strict)!
+        for id in ["other", "trusted", "block"] {
+            let denied = pauses.decide(String(id), ["pause_hold"])
+            check(denied.granted == 0 and denied.denied == ["pause_hold"] and denied.auto_elevated.is_empty(), "{id} needs a pause grant in strict mode {strict}")
+        }
+        let allowed = pauses.decide("allow", ["pause_hold"])
+        check(allowed.granted == pause_bit and allowed.denied.is_empty() and allowed.auto_elevated.is_empty(), "the owner can grant pause_hold in either mode")
+        check(pauses.decide("allow", ["commands"]).granted == 1u64 << u64(CAP_COMMANDS), "a grant alone does not enable pause_hold")
+    }
     let ore_bit = 1u64 << u64(CAP_ORE_SETTINGS)
     check(capability_bit(String("ore_settings")) == some(CAP_ORE_SETTINGS) and CAPS_GRANTED & ore_bit == 0, "the ore settings bit")
     for strict in [false, true] {
@@ -341,6 +354,7 @@ fn capabilities() {
     mining_grants()
     player_effects()
     inventory_effects()
+    player_ally_rules()
     player_lookups()
     player_teleports()
     player_moves_by()
@@ -348,6 +362,7 @@ fn capabilities() {
     player_messages()
     event_fields()
     after_use_fields()
+    sulfur_fields()
     event_entity_snapshot()
     check(capability_names(CAPS_GRANTED).len() == 9, "nine capabilities are granted on request")
     check(parse_trusted(String(" a, b c,,a ")) == [String("a"), String("b"), String("c")], "trusted-plugins")
@@ -1168,6 +1183,83 @@ fn inventory_effects() {
     reader.end()
 }
 
+fn player_ally_rules() {
+    let p = AbiHandle.make(HANDLE_PLAYER, 1, 2)
+    let other = AbiHandle.make(HANDLE_PLAYER, 2, 1)
+    let world = AbiHandle.make(HANDLE_WORLD, 0, 1).raw
+    var bindings = Bindings.empty(none)
+    bindings.plugin = 3
+    bindings.region = 1
+    bindings.region_world = world
+    let foreign = AllyRule { owner: 2, epoch: 4, key: "guard:camp", team: "dogs" }
+    bindings.online = some(Shared([
+        OnlinePlayer { info: PlayerInfo { player: p.raw, world: world }, name: "Steve", region: 1, ally_rules: some(Shared([foreign.copy()])) },
+        OnlinePlayer { info: PlayerInfo { player: other.raw, world: world }, name: "Alex", region: 2 },
+    ]))
+    var denied = HostBox.new("homes", 0, FEATURES_ALL)
+    _ = denied.attach(bindings)
+    let early = denied.begin(SCOPE_REGION, false, [])
+    check(denied.dispatch(FN_PLAYER_SET_ALLY_RULE, early, [p.raw, 0, 0, 0, 0]) == STATUS_MISSING_CAPABILITY, "adding allies needs world_write")
+    check(denied.dispatch(FN_PLAYER_REMOVE_ALLY_RULE, early, [p.raw, 0, 0]) == STATUS_MISSING_CAPABILITY, "removing allies needs world_write")
+    check(denied.dispatch(FN_PLAYER_ALLY_RULES, early, [p.raw, 0, 0]) == STATUS_MISSING_CAPABILITY, "reading allies needs world_write")
+    denied.end()
+    var h = HostBox.new("homes", 1u64 << u64(CAP_WORLD_WRITE), FEATURES_ALL)
+    let state = h.attach(bindings, 7)
+    let ctx = h.begin(SCOPE_REGION, false, [])
+    var host = h.wasm_host()
+    var empty = List<u8>()
+    check(host.player_ally_rules(ctx, p, mut empty) == STATUS_OK and empty == [10u8, 0u8], "the other owner's rules are private")
+    check(host.player_set_ally_rule(ctx, other, "homes:gate", "red") == STATUS_OUT_OF_REGION, "another region")
+    check(host.player_remove_ally_rule(ctx, AbiHandle.make(HANDLE_PLAYER, 1, 1), "homes:gate") == STATUS_STALE_HANDLE, "an old session")
+    check(host.player_remove_ally_rule(ctx, p, "guard:camp") == STATUS_DENIED, "another owner's key")
+    check(host.player_set_ally_rule(ctx, p, "guard:camp", "red") == STATUS_DENIED, "another owner's namespace")
+    for bad in ["gate", "homes:", "homes:C", "homes:gate:1"] {
+        check(host.player_set_ally_rule(ctx, p, String(bad), "red") == STATUS_BAD_ARGUMENT, "invalid key {bad}")
+    }
+    for bad in [String(), "has spaces", "a".repeat(129)] {
+        check(host.player_set_ally_rule(ctx, p, "homes:gate", bad) == STATUS_BAD_ARGUMENT, "invalid team {bad}")
+    }
+    check(host.player_set_ally_rule(ctx, p, "homes:gate", "red") == STATUS_OK, "a new key")
+    check(host.player_set_ally_rule(ctx, p, "homes:gate", "blue") == STATUS_OK, "replace the key")
+    var seen = List<u8>()
+    var fields = JavaHashMap<String, Tag>()
+    var rule_of = JavaHashMap<String, Tag>()
+    rule_of.insert(String("team"), Tag.Str("blue"))
+    fields.insert(String("homes:gate"), Tag.Compound(rule_of))
+    check(host.player_ally_rules(ctx, p, mut seen) == STATUS_OK and seen == nbt_of(Tag.Compound(fields)), "the projected replacement")
+    let longest = "homes:{"a".repeat(122)}"
+    check(host.player_set_ally_rule(ctx, p, "{longest}x", "red") == STATUS_BAD_ARGUMENT, "key over 128 bytes")
+    check(host.player_set_ally_rule(ctx, p, longest, "{"a".repeat(127)}+") == STATUS_OK, "longest key and team")
+    check(host.player_set_ally_rule(ctx, p, "homes:keep", "red") == STATUS_OK, "four total")
+    check(host.player_set_ally_rule(ctx, p, "homes:extra", "pink") == STATUS_BUDGET_EXCEEDED, "a fifth key")
+    check(host.player_set_ally_rule(ctx, p, "homes:gate", "green") == STATUS_OK, "replacement at the limit")
+    check(host.player_remove_ally_rule(ctx, p, "homes:gate") == STATUS_OK, "remove")
+    check(host.player_set_ally_rule(ctx, p, "homes:extra", "pink") == STATUS_OK, "a released slot")
+    let edits = collect_effects(state, true).players
+    check(edits.len() == 7, "only valid edits")
+    var rules: Shared<List<AllyRule>>? = some(Shared([foreign.copy()]))
+    for edit in edits {
+        let PlayerChange.Ally(raw, rule) = edit else panic("not a rule")
+        check(raw == p.raw and rule.owner == 3 and rule.epoch == 7, "the original player and plugin")
+        rule.apply(mut rules)
+    }
+    check(rules!.value.len() == 4 and rules!.value[0] == foreign and rules!.value[3].team == "pink", "other keys survive")
+    h.end()
+    _ = h.attach(bindings, 7)
+    let failed = h.begin(SCOPE_REGION, false, [])
+    check(host.player_set_ally_rule(failed, p, "homes:gate", "red") == STATUS_OK, "a provisional ally")
+    check(collect_effects(state, false).players.is_empty(), "a fault discards the edit")
+    h.end()
+    bindings.online = some(Shared([OnlinePlayer { info: PlayerInfo { player: p.raw, world: world }, name: "Steve", region: 1, removed: true, waiting_for_respawn: true }]))
+    _ = h.attach(bindings, 7)
+    let dead = h.begin(SCOPE_REGION, false, [])
+    check(host.player_set_ally_rule(dead, p, "homes:gate", "red") == STATUS_OK, "a rule on the death screen")
+    var kept = List<u8>()
+    check(host.player_ally_rules(dead, p, mut kept) == STATUS_OK and kept.len() > 2, "read on the death screen")
+    check(collect_effects(state, true).players.len() == 1, "the edit on the death screen")
+    h.end()
+}
+
 fn player_lookups() {
     let steve = AbiHandle.make(HANDLE_PLAYER, 1, 2).raw
     let alex = AbiHandle.make(HANDLE_PLAYER, 3, 1).raw
@@ -1550,6 +1642,34 @@ fn after_use_fields() {
             check(restored == before, "withdrawing the charge restores the original event")
         }
         check(collect_effects(state, true).touched.contains("after_use") == allowed, "charge was staged only with permission")
+        h.end()
+    }
+}
+
+fn sulfur_fields() {
+    let before = message_nbt(#"{item:{id:"minecraft:oak_planks",count:1}}"#)
+    let dirt = message_nbt(#"{id:"minecraft:dirt",count:1}"#)
+    let bound = message_nbt(#"{id:"minecraft:dirt",count:1,components:{"minecraft:custom_data":{"calcite:soulbound":[I;1,2,3,4]}}}"#)
+    for (writer, editable, commit) in [(false, true, true), (true, false, true), (true, true, false), (true, true, true)] {
+        var bindings = Bindings.empty(none)
+        bindings.prepare_text()
+        bindings.event = some(EventCall { event: EVENT_SULFUR_CUBE_SWALLOW, mutable: editable, writable: editable, cancelled: false })
+        let caps = if writer { CAPS_GRANTED } else { CAPS_GRANTED & ~(1u64 << u64(CAP_WORLD_WRITE)) }
+        var h = HostBox.new("cube", caps, FEATURES_ALL)
+        let state = h.attach(bindings)
+        let ctx = h.begin(SCOPE_REGION, false, before.copy())
+        var host = h.wasm_host()
+        if writer and editable {
+            check(host.event_set_field(ctx, "item", bound.copy()) == STATUS_BAD_ARGUMENT, "a cube cannot take a bound block")
+            check(host.event_set_field(ctx, "item", padded_message(MAX_PAYLOAD + 1)) == STATUS_BAD_ARGUMENT, "the proposed block must fit the event")
+        }
+        let status = host.event_set_field(ctx, "item", dirt.copy())
+        let expected = if not writer { STATUS_MISSING_CAPABILITY } else if not editable { STATUS_DENIED } else { STATUS_OK }
+        check(status == expected, "only a writer making the decision can supply a block: {status}")
+        var now = List<u8>()
+        _ = host.invocation_input(ctx, mut now)
+        check((now != before) == (writer and editable), "a refused edit leaves the original offer")
+        check(collect_effects(state, commit).touched.contains("item") == (writer and editable and commit), "only a successful call can replace the block")
         h.end()
     }
 }
@@ -2188,6 +2308,17 @@ fn notice_texts() {
                 check(text.contains("container_open"), "{loc.code()}: names the missing listener")
             }
         }
+        let idle = Notice.IdleNotification(String("demo"), String("demo:bell"))
+        let said = entries(idle.copy(), loc, 60)
+        check(said.len() == 1 and said[0].level == Level.Warn and ops_chat(idle, loc, 60)!.contains("demo:bell"), "{loc.code()}: one warning for an idle notification")
+        for part in [String("demo:bell"), String("notification"), "api_version 1.{GAME_EVENT_PROFILES_MINOR}"] {
+            check(said[0].message.contains(part), "{loc.code()}: an idle notification: {said[0].message}")
+        }
+        let forever = entries(Notice.PauseHeld(String("demo"), PAUSE_HOLD_UNTIL_RELEASED), loc, 60)
+        let timed = entries(Notice.PauseHeld(String("demo"), 73), loc, 60)
+        let over = entries(Notice.PauseReleased(String("demo")), loc, 60)
+        check(forever.len() == 1 and forever[0].message.contains("demo") and not forever[0].message.contains("4294967295"), "{loc.code()}: a hold without an end")
+        check(timed.len() == 1 and timed[0].message.contains("73") and over.len() == 1 and over[0].level == Level.Info, "{loc.code()}: a hold with an end, and its end")
         let radius = entries(Notice.BadMiningRadius(String("demo")), loc, 60)
         check(radius.len() == 1 and radius[0].level == Level.Warn, "{loc.code()}: one warning for a bad mining radius")
         for part in ["demo", "mining-origin-radius", "64", "16"] {
@@ -2578,6 +2709,41 @@ fn policy_fail_closed(scratch: String) {
     check(wasmy_policy and src_policy, "every plugin is refused with Problem.Policy")
     check(summary_of(ns) == some((0usize, 2usize)), "summary counts both policy refusals")
     check(drain_events(mut rx).is_empty(), "no runtime calls happen when policy fails")
+}
+
+fn pause_owners(scratch: String) {
+    let dir = join(scratch.copy(), "pause-owners")
+    make_dir_all(dir.copy())!
+    write_text(join(dir.copy(), "capabilities.toml"), "[plugins.first]\ngrant = [\"pause_hold\"]\n[plugins.second]\ngrant = [\"pause_hold\"]\n")!
+    for id in ["first", "second", "denied"] {
+        write(join(dir.copy(), "{id}.wasm"), [0u8, 97, 115, 109])!
+        write_text(join(dir.copy(), "{id}.toml"), "id = \"{id}\"\nversion = \"1.0.0\"\napi_version = \"1.123\"\ncapabilities = [\"pause_hold\"]\n")!
+    }
+    let rx = Receiver<String>()
+    var host = PluginHost.start(Settings { dir: dir, cache: join(scratch.copy(), "pause-cache") }, [FakeRuntime { log: rx.sender() }])
+    let first = host.find("first")!
+    let second = host.find("second")!
+    let denied = host.find("denied")!
+    host.set_pause_hold(denied, 0, PAUSE_HOLD_UNTIL_RELEASED)
+    check(not host.has_pause_hold(), "a denied owner cannot acquire a hold")
+    host.set_pause_hold(first, 0, PAUSE_HOLD_UNTIL_RELEASED)
+    host.set_pause_hold(first, 0, PAUSE_HOLD_UNTIL_RELEASED)
+    host.set_pause_hold(second, 0, PAUSE_HOLD_UNTIL_RELEASED)
+    host.set_pause_hold(first, 0, PAUSE_HOLD_RELEASE)
+    host.set_pause_hold(second, 1, PAUSE_HOLD_RELEASE)
+    check(host.has_pause_hold(), "another plugin and a stale request cannot release the second hold")
+    host.set_pause_hold(second, 0, PAUSE_HOLD_RELEASE)
+    check(not host.has_pause_hold(), "two requests from the same plugin take just one hold")
+    host.set_pause_hold(first, 0, 2)
+    host.set_pause_hold(second, 0, PAUSE_HOLD_UNTIL_RELEASED)
+    host.count_pause_holds()
+    host.set_pause_hold(second, 0, PAUSE_HOLD_RELEASE)
+    check(host.has_pause_hold(), "a hold of two ticks lasts past the first")
+    host.count_pause_holds()
+    check(not host.has_pause_hold(), "and ends with the second")
+    host.set_pause_hold(first, 0, PAUSE_HOLD_UNTIL_RELEASED)
+    host.shutdown()
+    check(not host.has_pause_hold(), "shutdown drops every hold")
 }
 
 // The foreign runtime loads without registering any listeners.
@@ -4500,6 +4666,7 @@ pub fn main() {
     cache_cleanup(scratch.copy())
     source_hashes(scratch.copy())
     policy_fail_closed(scratch.copy())
+    pause_owners(scratch.copy())
     loot_reservations(scratch.copy())
     summary_refusals(scratch.copy())
     foreign_runtime(scratch.copy())

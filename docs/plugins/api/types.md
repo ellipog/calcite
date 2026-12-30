@@ -666,6 +666,17 @@ Why an entity spawned.
 | `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
 | `other` | 9 | Anything else, such as a drop, a projectile, a falling block, a golem that's built or a raid. |
 
+### OrbSource
+
+The award that created an experience orb. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `bottle` | 0 | An experience bottle broke. |
+| `trade` | 1 | A merchant rewarded a trade. |
+| `breeding` | 2 | Animals bred. |
+| `fishing` | 3 | A player reeled in a catch. |
+
 ### WorldgenStage
 
 The chunk generation stages a worldgen provider can replace or wrap.
@@ -678,6 +689,7 @@ The chunk generation stages a worldgen provider can replace or wrap.
 | `surface_and_carvers` | 3 | Applies the fused surface rules and carves caves and canyons. Value 4 is not a separate stage. |
 | `features` | 5 | Places features and structure pieces. |
 | `initial_mobs` | 6 | Spawns the chunk's first mobs. A wrapper can keep or suppress vanilla spawning and add entities, but cannot inspect or rewrite vanilla's mobs. |
+| `complete` | 9 | Makes one independent chunk on air, including its biomes and features. Only in the fresh worlds of the generator tools with the `complete_worldgen` feature. Calcite computes heightmaps. The tools skip vanilla initial spawning and compare entities supplied by the generator. |
 
 ### PathType
 
@@ -955,7 +967,7 @@ What moves an entity, `MoverType`.
 
 ### LiveField
 
-A number of an entity's that `live_entity_set` sets. One that says whether something is so is 0 or 1. Distances are in blocks.
+A numeric field of an entity. Flags are 0 or 1. Distances are in blocks.
 
 | Value | Number | Means |
 | --- | --- | --- |
@@ -997,6 +1009,9 @@ A number of an entity's that `live_entity_set` sets. One that says whether somet
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
 | `fishing_max_distance` | 82 | How far this fishing hook may be from its owner, in blocks, above 0 and up to 512. It starts at 32. The next tick or reel checks the new limit. |
+| `air_drag` | 83 | Read only. The fraction of vertical velocity kept in air, including the current drag modifier for living entities. |
+| `default_gravity` | 84 | Read only. Gravity in blocks per tick squared, whether or not it's turned off. Includes current attribute modifiers and a minecart's lower gravity in water. |
+| `gravity` | 85 | Read only. The same number, or 0 while gravity is turned off. Effects such as slow falling aren't included. |
 
 ### LiveSlot
 
@@ -1141,6 +1156,23 @@ What restores health in `entity_heal`. Later versions may add more.
 | `food` | 5 | A player heals from food or saturation. |
 | `interaction` | 6 | A player feeds or repairs a mob. |
 | `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
+
+### LiveExplodeFlag
+
+What the `flags` of `live_explode_with_source` are made of. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `include_source` | 1 | The blast can hurt and push its source too. The usual protections apply. |
+
+### PauseHold
+
+The two special values for `ticks` in `server_pause_hold`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `release` | 0 | Ends this plugin's hold. |
+| `until_released` | 4294967295 | Holds until the plugin releases it. |
 
 ## Layouts
 
@@ -1942,7 +1974,7 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 
 ### GameEventInfo
 
-How the server notifies listeners of a built-in game event. 8 bytes, aligned to 4.
+How the server notifies listeners of a game event. 8 bytes, aligned to 4.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |
