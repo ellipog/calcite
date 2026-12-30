@@ -1,0 +1,404 @@
+// What a thread is in the middle of changing where players look at it, against the stand-in host: a plugin's own menu,
+// a board, a boss bar and the texts of the list of players. The threads here have no time at all in a tick, so they step
+// aside after every few changes, as one does on a server that has much to do.
+import code.{start}
+import jrt.bags.{Bag}
+import jrt.base.{NULL, Ref, Thrown}
+import jrt.board_parts
+import jrt.board_views
+import jrt.boss_bars
+import jrt.classes.{BAR_COLOR, BAR_STYLE, DISPLAY_SLOT, EVENT_PRIORITY, INVENTORY_CLICK_EVENT, JAVA_PLUGIN, OBJECT, PACKAGE, THREAD}
+import jrt.clicks as clicked
+import jrt.enums_bukkit.{known}
+import jrt.events
+import jrt.happenings.{Happening, Reply}
+import jrt.inventories
+import jrt.jobs
+import jrt.menu_events
+import jrt.menus
+import jrt.player_list
+import jrt.players.{player_ref}
+import jrt.plugins
+import jrt.scoreboards
+import jrt.slots.{new_item, stack_of}
+import jrt.stack.{Stack}
+import jrt.threads
+import jrt.vm.{Vm}
+import std.nbt.{Tag}
+
+const PLUGIN_YML: str = ##"
+    name: Unfinished
+    version: '1.0'
+    main: a.Main
+    "##
+
+// Which of the threads here an object is: a `Package` with a number for that and one for how far it has come.
+const MENU: i32 = 1
+const BOARD: i32 = 2
+const BAR: i32 = 3
+const TEXTS: i32 = 4
+const ENDLESS: i32 = 5
+const SLEEPS: i32 = 6
+
+fn main() {
+    a_menu()
+    a_click_in_between()
+    a_click_that_counts()
+    without_a_listener()
+    one_that_never_ends()
+    one_that_says_it_is_done()
+    a_board()
+    a_bar()
+    the_list()
+    println("unfinished: all passed")
+}
+
+fn server() -> (Vm, Ref) {
+    var vm = start()
+    vm.classes[usize.wrap(PACKAGE)].refs = 2
+    vm.classes[usize.wrap(PACKAGE)].prims = 2
+    vm.hooks.run = run
+    vm.hooks.execute_event = on_click
+    vm.pausable = vm.hooks
+    vm.host.busy = 0
+    vm.resources.insert("plugin.yml", String(PLUGIN_YML).to_bytes())
+    vm.host.add_world("minecraft:overworld", -64, 384)
+    let ann = vm.host.add_player("Ann", 1.5, 64.0, -2.5)
+    let made = vm.new_object(JAVA_PLUGIN)
+    plugins.init(mut vm, made)!
+    plugins.load(mut vm, made)
+    assert(plugins.enable(mut vm, made), "the plugin is enabled")
+    let a = player_ref(mut vm, ann)
+    _ = done(mut vm)
+    return (vm, a)
+}
+
+fn listen(vm: mut Vm) {
+    let kind = vm.class_object(INVENTORY_CLICK_EVENT)
+    let listener = vm.new_object(OBJECT)
+    let executor = vm.new_object(OBJECT)
+    let priority = known(mut vm, EVENT_PRIORITY, "NORMAL")
+    let name = vm.new_text("Unfinished")
+    let plugin = plugins.plugin_named(mut vm, NULL, name)!
+    events.register_event(mut vm, NULL, kind, listener, priority, executor, plugin)!
+}
+
+// Notes what's clicked, and stops a click in any slot but the last of the menu.
+fn on_click(vm: mut Vm, _executor: Ref, _listener: Ref, event: Ref) ! Thrown {
+    let item = try clicked.get_current_item(mut vm, event)
+    let top = try clicked.get_clicked_inventory(mut vm, event)
+    let slot = vm.peek_i(event, 3)
+    let same = try inventories.get_item(mut vm, top, slot)
+    vm.host.done.push("clicked {name_of(vm, item)} and {name_of(vm, same)}")
+    if slot != 8 {
+        try clicked.set_cancelled(mut vm, event, true)
+    }
+}
+
+fn name_of(vm: Vm, item: Ref) -> String {
+    return if item == NULL { "nothing" } else if let ok(s) = stack_of(vm, item) { "{s.id.trim_prefix("minecraft:")}*{s.count}" } else { "?" }
+}
+
+// A thread that begins with the next tick, about `on` and `more`.
+fn begin(vm: mut Vm, what: i32, on: Ref, more: Ref) -> Ref {
+    let work = vm.new_object(PACKAGE)
+    vm.put_i(work, 0, what)
+    vm.put_r(work, 0, on)
+    vm.put_r(work, 1, more)
+    let t = vm.new_object(THREAD)
+    threads.thread_init_work(mut vm, t, work)
+    threads.thread_start(mut vm, t)!
+    return work
+}
+
+// One part of a thread's work after another. It steps aside after each, and goes on with the next.
+fn run(vm: mut Vm, o: Ref) ! Thrown {
+    if vm.is_a(o, THREAD) {
+        try threads.thread_run(mut vm, o)
+        return
+    }
+    loop {
+        let part = vm.peek_i(o, 1)
+        vm.put_i(o, 1, part + 1)
+        let (what, on, more) = (vm.peek_i(o, 0), vm.peek_r(o, 0), vm.peek_r(o, 1))
+        if not (try does(mut vm, what, part, on, more)) { return }
+        if vm.tires_after(1000000) { fail Thrown.Waiting }
+    }
+}
+
+// Whether there's more to do.
+fn does(vm: mut Vm, what: i32, part: i32, on: Ref, more: Ref) -> bool ! Thrown {
+    match what {
+        // Three times over: the menu is emptied, and filled three slots at a time.
+        MENU | SLEEPS => {
+            // After its last sleep it comes here once more.
+            if part > 11 { return false }
+            let (round, at) = (part / 4, part % 4)
+            if at == 0 {
+                try inventories.clear(mut vm, on)
+            } else {
+                for slot in (at - 1) * 3..at * 3 {
+                    let item = new_item(mut vm, Stack.new("minecraft:paper", round + 2))
+                    try inventories.set_item(mut vm, on, slot, item)
+                }
+            }
+            if what == SLEEPS and at == 3 {
+                try jobs.sleep(mut vm, 1000000)
+            }
+            return part < 11
+        },
+        // Emptied, and never filled again.
+        ENDLESS => {
+            if part == 0 { try inventories.clear(mut vm, on) }
+            return true
+        },
+        BOARD => {
+            if part == 0 {
+                let title = vm.new_text("New")
+                try board_parts.set_objective_title_text(mut vm, on, title)
+                return true
+            }
+            let line = vm.new_text("line {part}")
+            let score = try board_parts.get_score(mut vm, on, line)
+            try board_parts.set_score(mut vm, score, part)
+            return part < 5
+        },
+        BAR => {
+            if part == 0 { try boss_bars.remove_all(mut vm, on) }
+            if part == 1 { try boss_bars.set_progress(mut vm, on, 0.5) }
+            if part == 2 { try boss_bars.add_player(mut vm, on, more) }
+            return part < 3
+        },
+        TEXTS => {
+            let text = vm.new_text("part {part}")
+            try player_list.set_one(mut vm, if part % 2 == 0 { "0" } else { "1" }, on, text)
+            return part < 5
+        },
+        _ => return false,
+    }
+}
+
+// A tick, with the end of the server's call. What went out in it.
+fn tick(vm: mut Vm) -> List<String> {
+    vm.host.clock += 50
+    plugins.tick(mut vm)
+    ends(mut vm)
+    return done(mut vm)
+}
+
+fn ends(vm: mut Vm) {
+    for i in 0..vm.enders.len() {
+        let end = vm.enders[i]
+        end(mut vm)
+    }
+}
+
+fn done(vm: mut Vm) -> List<String> {
+    var all = vm.host.done.copy()
+    all.extend(vm.host.bags.done)
+    vm.host.done.clear()
+    vm.host.bags.done.clear()
+    return all
+}
+
+// A menu that Ann has open, with nine papers in it.
+fn menu(vm: mut Vm, ann: Ref) -> Ref {
+    let box = inventories.create(mut vm, NULL, 9)!
+    for slot in 0..9 {
+        let item = new_item(mut vm, Stack.new("minecraft:paper", 1))
+        inventories.set_item(mut vm, box, slot, item)!
+    }
+    _ = menus.open_inventory(mut vm, ann, box)!
+    ends(mut vm)
+    _ = done(mut vm)
+    return box
+}
+
+// What the server has in Ann's menu.
+fn there(vm: mut Vm) -> String {
+    var out: List<String> = []
+    for s in vm.host.bags.slots(Bag.Container(1)) {
+        out.push(if let one = s { "{one.count}" } else { "-" })
+    }
+    return out.join("")
+}
+
+fn click(vm: mut Vm, slot: i32) -> Reply {
+    var fields = LinkedMap<String, Tag>()
+    for (name, value) in [("player", Tag.Long(1)), ("slot", Tag.Int(slot)), ("button", Tag.Int(0)), ("action", Tag.Int(0)), ("accepts", Tag.Byte(1)), ("gives", Tag.Byte(1)), ("most", Tag.Int(64))] {
+        fields.insert(String(name), value.copy())
+    }
+    var reply = Reply()
+    menu_events.clicked(mut vm, Happening { fields: fields }, mut reply)
+    ends(mut vm)
+    return reply
+}
+
+// Whoever looks at a menu sees none of what a thread makes of it until that's done, and then all.
+fn a_menu() {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm)
+    let box = menu(mut vm, ann)
+    _ = begin(mut vm, MENU, box, NULL)
+    var ticks = 0
+    while there(mut vm) == "111111111" {
+        let sent = tick(mut vm)
+        ticks += 1
+        assert(ticks < 20, "it's never done")
+        if there(mut vm) == "111111111" {
+            assert(sent.is_empty(), "nothing goes out in between: {sent}")
+        } else {
+            assert(sent.len() == 9, "each slot once: {sent}")
+        }
+    }
+    assert(there(mut vm) == "444444444", "what the last round made: {there(mut vm)}")
+    assert(ticks > 8, "it did step aside: {ticks}")
+    // The same with a sleep after each round, where a round is all there. Then that's shown.
+    _ = begin(mut vm, SLEEPS, box, NULL)
+    var seen: List<String> = []
+    for _ in 0..30 {
+        _ = tick(mut vm)
+        let now = there(mut vm)
+        if seen.is_empty() or seen[seen.len() - 1] != now { seen.push(now) }
+    }
+    assert(seen == ["444444444", "222222222", "333333333", "444444444"], "{seen}")
+}
+
+// A click finds the menu as the client sees it, whatever the thread has done by then.
+fn a_click_in_between() {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm)
+    let box = menu(mut vm, ann)
+    let work = begin(mut vm, MENU, box, NULL)
+    _ = tick(mut vm)
+    assert(vm.peek_i(work, 1) >= 1 and there(mut vm) == "111111111", "it's at it")
+    assert(inventories.get_item(mut vm, box, 7)! == NULL, "to the plugin the menu's empty")
+    assert(click(mut vm, 7).cancelled == some(true), "a click a listener stops")
+    assert(done(mut vm) == ["clicked paper*1 and paper*1"], "what's clicked")
+    assert(there(mut vm) == "111111111" and inventories.get_item(mut vm, box, 7)! == NULL, "and neither has changed by that")
+    // What the server's thread puts there goes out at once, and the rest is kept.
+    let stone = new_item(mut vm, Stack.new("minecraft:stone", 9))
+    inventories.set_item(mut vm, box, 7, stone)!
+    ends(mut vm)
+    assert(there(mut vm) == "111111191", "{there(mut vm)}")
+}
+
+// One that nobody stops takes what's there, so the thread's part has to be there before.
+fn a_click_that_counts() {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm)
+    let box = menu(mut vm, ann)
+    _ = begin(mut vm, MENU, box, NULL)
+    _ = tick(mut vm)
+    assert(there(mut vm) == "111111111", "nothing's out")
+    // One in the player's own part changes nothing in the menu.
+    _ = click(mut vm, 20)
+    assert(there(mut vm) == "111111111", "still nothing")
+    assert(click(mut vm, 8).cancelled == none, "one it lets through")
+    let now = there(mut vm)
+    assert(now.contains("-"), "all the thread has done: {now}")
+}
+
+// Where nobody hears of clicks, players take things out of the menu, and the server is told at once.
+fn without_a_listener() {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    let box = menu(mut vm, ann)
+    _ = begin(mut vm, MENU, box, NULL)
+    _ = tick(mut vm)
+    assert(there(mut vm) != "111111111", "it's told in the same tick")
+}
+
+// A thread that never waits and never ends keeps what it did for a second.
+fn one_that_never_ends() {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm)
+    let box = menu(mut vm, ann)
+    _ = begin(mut vm, ENDLESS, box, NULL)
+    var ticks = 0
+    while there(mut vm) == "111111111" {
+        _ = tick(mut vm)
+        ticks += 1
+        assert(ticks < 40, "it's never shown")
+    }
+    assert(there(mut vm) == "---------" and ticks >= 20 and ticks <= 22, "after a second: {ticks}")
+}
+
+// `updateInventory` says that the menu is as it's to be seen.
+fn one_that_says_it_is_done() {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    listen(mut vm)
+    let box = menu(mut vm, ann)
+    _ = begin(mut vm, ENDLESS, box, NULL)
+    _ = tick(mut vm)
+    assert(there(mut vm) == "111111111", "nothing's out")
+    menus.update_inventory(mut vm, ann)!
+    assert(there(mut vm) == "---------", "then all is")
+}
+
+fn a_board() {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    let manager = scoreboards.manager(mut vm, NULL)
+    let board = scoreboards.fresh_board(mut vm, manager)
+    let (name, dummy, title) = (vm.new_text("side"), vm.new_text("dummy"), vm.new_text("Old"))
+    let side = scoreboards.register_text(mut vm, board, name, dummy, title)!
+    let slot = known(mut vm, DISPLAY_SLOT, "SIDEBAR")
+    board_parts.set_display_slot(mut vm, side, slot)!
+    board_views.set_scoreboard(mut vm, ann, board)!
+    _ = tick(mut vm)
+    _ = begin(mut vm, BOARD, side, NULL)
+    var sent: List<String> = []
+    var ticks = 0
+    while sent.is_empty() {
+        sent = tick(mut vm)
+        ticks += 1
+        assert(ticks < 20, "it's never shown")
+    }
+    assert(ticks > 4, "it did step aside: {ticks}")
+    assert(sent.len() == 1 and sent[0].contains("New") and sent[0].contains("line 1") and sent[0].contains("line 5"), "all of it at once: {sent}")
+}
+
+fn a_bar() {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    let title = vm.new_text("Bar")
+    let (color, style) = (known(mut vm, BAR_COLOR, "RED"), known(mut vm, BAR_STYLE, "SOLID"))
+    let flag_array = vm.class_named("[Lorg/bukkit/boss/BarFlag;")
+    let flags = vm.new_array_of(flag_array, [])
+    let bar = boss_bars.create(mut vm, NULL, title, color, style, flags)!
+    boss_bars.add_player(mut vm, bar, ann)!
+    _ = tick(mut vm)
+    _ = begin(mut vm, BAR, bar, ann)
+    var sent: List<String> = []
+    var ticks = 0
+    while sent.is_empty() {
+        sent = tick(mut vm)
+        ticks += 1
+        assert(ticks < 20, "it's never shown")
+    }
+    assert(ticks > 2 and sent.len() == 1 and sent[0].contains("0.5") and not sent[0].contains("gone"), "it doesn't go away in between: {ticks} {sent}")
+}
+
+fn the_list() {
+    let (made_vm, ann) = server()
+    var vm = made_vm
+    let (over, under) = (vm.new_text("over"), vm.new_text("under"))
+    player_list.set_both(mut vm, ann, over, under)!
+    assert(done(mut vm).len() == 2, "at once on the server's thread")
+    _ = begin(mut vm, TEXTS, ann, NULL)
+    var sent: List<String> = []
+    var ticks = 0
+    while sent.is_empty() {
+        sent = tick(mut vm)
+        ticks += 1
+        assert(ticks < 20, "it's never shown")
+    }
+    assert(ticks > 4 and sent.len() == 1 and sent[0].contains("part 4") and sent[0].contains("part 5"), "the last of each: {ticks} {sent}")
+    assert(tick(mut vm).is_empty(), "and once")
+}

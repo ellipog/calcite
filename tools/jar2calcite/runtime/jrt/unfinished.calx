@@ -1,0 +1,137 @@
+module jrt.unfinished
+
+import jrt.bags.{Bag}
+import jrt.base.{Ref}
+import jrt.stack.{Stack}
+import jrt.vm.{KeptSlot, Painted, Vm}
+
+// What a thread is in the middle of changing where players look at it: the slots of a plugin's own menu, a board, a
+// boss bar, the texts over and under the list of players.
+//
+// On Paper a thread that paints a menu anew, emptying and filling it, is done within a tick or two. Here it steps aside
+// when its share of a tick is over (D3014), and whoever has the menu open would see it half painted: its slots go
+// empty and come back. So nobody's shown any of it until the thread waits, is over or gives way by itself. One that
+// goes on for longer than a second without any of that shows how far it is.
+//
+// The thread itself, and all others, find what's there in the plugin's own objects as always. Only the server has it
+// later. So a click is one in the menu that the client sees, too.
+
+/// How many ticks what isn't finished is kept at the most.
+const MOST_KEPT: i64 = 20
+
+// Has the end of each call send what's finished, and each tick look at what has been kept for too long.
+fn begins(vm: mut Vm) {
+    if vm.keeps_unfinished { return }
+    vm.keeps_unfinished = true
+    vm.tickers.push(give_up)
+    vm.enders.push(send_finished)
+}
+
+/// Keeps what the thread that runs puts in a slot of a plugin's own menu, by the inventory's number. False where it goes
+/// to the server at once: on the server's thread, and for a plugin that doesn't hear of clicks. Such a menu is there to
+/// take things from, and what's taken out of it may not come back with what a thread knew before.
+pub fn keep_slot(vm: mut Vm, number: i64, slot: i32, stack: Shared<Stack>) -> bool {
+    if vm.waits.stint == 0 or not vm.hears_clicks {
+        _ = vm.kept_slots.remove((number, slot))
+        return false
+    }
+    begins(mut vm)
+    let since = if let had = vm.kept_slots.find((number, slot)) { had.since } else { vm.host.current_tick() }
+    vm.kept_slots.insert((number, slot), KeptSlot { stack: stack.copy(), stint: vm.waits.stint, since: since })
+    return true
+}
+
+/// Notes that the thread that runs has changed what `o` shows to somebody.
+pub fn paint(vm: mut Vm, o: Ref) {
+    let stint = vm.waits.stint
+    if stint == 0 { return }
+    begins(mut vm)
+    if let had = vm.painted.find(o.id) {
+        if had.stint == stint or is_at_it(vm, had.stint) { return }
+    }
+    vm.painted.insert(o.id, Painted { stint: stint, since: vm.host.current_tick() })
+}
+
+/// Whether a thread is still in the middle of what `o` shows, so that it's shown later.
+pub fn is_unfinished(vm: mut Vm, o: Ref) -> bool {
+    let p = vm.painted.get(o.id) else return false
+    if is_at_it(vm, p.stint) and vm.host.current_tick() - p.since < MOST_KEPT { return true }
+    _ = vm.painted.remove(o.id)
+    return false
+}
+
+// Whether a thread has only stepped aside in that stretch of its work. The one that runs is at it too.
+fn is_at_it(vm: Vm, stint: i64) -> bool {
+    if stint == 0 or stint == vm.waits.stint { return stint != 0 }
+    for s in vm.stopped.values() {
+        if s.want.is_busy and s.stint == stint { return true }
+    }
+    return false
+}
+
+// What has been kept for too long goes out as it is, all of its menu together.
+fn give_up(vm: mut Vm) {
+    if vm.kept_slots.is_empty() { return }
+    let tick = vm.host.current_tick()
+    var late: List<i64> = []
+    for ((number, _), k) in vm.kept_slots {
+        if tick - k.since >= MOST_KEPT and not late.contains(number) { late.push(number) }
+    }
+    for number in late { send_kept(mut vm, number) }
+}
+
+/// Sends what's finished by now. A call about a packet can't do that, but the next one can.
+pub fn send_finished(vm: mut Vm) {
+    if vm.host.in_packet or (vm.kept_slots.is_empty() and vm.painted.is_empty()) { return }
+    var at_it: List<i64> = []
+    for s in vm.stopped.values() {
+        if s.want.is_busy { at_it.push(s.stint) }
+    }
+    var done: List<u32> = []
+    for (id, p) in vm.painted {
+        if not at_it.contains(p.stint) { done.push(id) }
+    }
+    for id in done { _ = vm.painted.remove(id) }
+    send(mut vm, |_, stint| not at_it.contains(stint))
+}
+
+/// Sends all that's kept of one menu, finished or not.
+pub fn send_kept(vm: mut Vm, number: i64) {
+    send(mut vm, |n, _| n == number)
+}
+
+fn send<F: Fn(i64, i64) -> bool>(vm: mut Vm, goes: F) {
+    var out: List<(i64, i32)> = []
+    for ((number, slot), k) in vm.kept_slots {
+        if goes(number, k.stint) { out.push((number, slot)) }
+    }
+    for (number, slot) in out {
+        if let k = vm.kept_slots.remove((number, slot)) {
+            vm.host.bags.put_shared(Bag.Container(number), slot, k.stack)
+        }
+    }
+}
+
+/// Lets go of what's kept of a menu nobody has open any more. The plugin has it.
+pub fn forget_kept(vm: mut Vm, number: i64) {
+    var out: List<(i64, i32)> = []
+    for (at, _) in vm.kept_slots {
+        if at.0 == number { out.push(at) }
+    }
+    for at in out { _ = vm.kept_slots.remove(at) }
+}
+
+/// Puts what's kept of a menu over the slots the server has of it.
+pub fn lay_over(vm: Vm, number: i64, slots: mut List<Stack?>) {
+    for ((n, slot), k) in vm.kept_slots {
+        if n == number and slot >= 0 and usize.wrap(slot) < slots.len() {
+            slots[usize.wrap(slot)] = if k.stack.value.is_empty() { none } else { some(k.stack.value.copy()) }
+        }
+    }
+}
+
+/// Whether a slot shows something else than the plugin has there, to the server's thread while it hears of a click in
+/// that menu: a thread is in the middle of changing it.
+pub fn shows_other(vm: Vm, number: i64, slot: i32) -> bool {
+    return number != 0 and vm.clicked == number and vm.waits.stint == 0 and vm.kept_slots.contains((number, slot))
+}

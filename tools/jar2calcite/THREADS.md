@@ -111,6 +111,18 @@ These still run to their end:
 - A loop where all that's long is in the library, such as one that sorts large lists.
 - A loop in a method with a monitor, in a plugin that keeps no note of them (`has_monitors`).
 
+### What it's in the middle of showing
+
+On Paper a thread that paints a menu anew, emptying it and filling it again, is done within a tick or two. Here it steps aside in the middle of that, and whoever has the menu open would see slots go empty and come back. So what a thread changes where players look at it is only shown once the thread waits, is over or gives way by itself ([D3122](../../docs/decisions/D3122.md)). `jrt.unfinished` does that for the slots of a menu the plugin made itself, a board of the plugin's own, a boss bar, and the header and footer of the player list.
+
+A thread's work has stretches, each with a number (`Waits.stint`): one ends where the thread waits, and stepping aside doesn't end it. What it changes is noted with that number, and isn't shown as long as a thread that has stepped aside is in the same stretch.
+
+- **To the plugin** it's there at once, for the thread itself and for all others. Only the server gets it later.
+- **A click in between** is one in the menu that the client sees: `getCurrentItem` and `getItem` give what's shown while the plugin hears of the click. If it counts and changes something in the menu, the thread's part goes out before the server does that.
+- **After 20 ticks** it's shown as it is, and so it is when somebody calls `updateInventory`.
+- **A plugin that doesn't listen to clicks** has menus to take things from. Their slots go out at once, or something that a player took could come back.
+- **What the server's thread puts there** goes out with its call, as always.
+
 ### When a new thread begins
 
 `Thread.start()` only puts the thread in the queue, and its starter goes on. The new one begins once its starter waits, or once the task is over if that was one on the server's thread, still in the same tick. What an event, a command or another thread that ended without a wait started begins in the queue's next turn. [D2961](../../docs/decisions/D2961.md) says why, and what Paper does.
