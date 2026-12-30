@@ -1919,3 +1919,17 @@ Outro plugin começou ou deixou de exportar um serviço. Requer `events` e `mess
 | `name` | `str` | não | O nome público do serviço, sem o prefixo `live:`. |
 | `version` | `str` | não | A versão exportada, sem metadados de compilação. |
 | `reason` | `str` | não | `export` adiciona um registro. Os avisos `reload`, `unload`, `faults` e `budget` removem um registro. |
+
+## terrain_result
+
+Envia os resultados à instância do plugin que os solicitou. Cada linha descreve uma verificação anterior. Verifique o chunk novamente antes de usá-lo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número positivo que `terrain_request_batch` retorna. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo solicitado. O identificador pode ter expirado. |
+| `chunks` | `nbt` | não | Na ordem do pedido, incluindo duplicatas. Cada composto contém as coordenadas de chunk `x` e `z`, o `tick` do servidor e um `status` de `ready`, `expired` ou `closed`. `tick` é o momento da verificação, como `server_tick` informa. Versões futuras podem adicionar mais estados. |

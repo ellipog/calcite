@@ -1919,3 +1919,17 @@ description: 插件可以处理的所有事件，例如玩家加入或方块被�
 | `name` | `str` | 否 | 服务的公开名称，不含 `live:` 前缀。 |
 | `version` | `str` | 否 | 导出的版本号，不含构建元数据。 |
 | `reason` | `str` | 否 | `export` 表示注册服务。`reload`、`unload`、`faults` 或 `budget` 表示注销服务。 |
+
+## terrain_result
+
+只向发出请求的插件实例发送结果。每一行记录的是检查时的状态，使用区块前请再次检查。
+
+| ID | 引入版本 | 作用域 | 可取消 | 特性 |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | 否 | `core` |
+
+| 字段 | 类型 | 可更改 | 说明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | 否 | `terrain_request_batch` 返回的正数编号。 |
+| `world` | [`handle:world`](README.md#handles) | 否 | 请求的世界。其句柄可能已失效。 |
+| `chunks` | `nbt` | 否 | 按请求顺序排列，保留重复项。每个复合标签包含区块坐标 `x` 和 `z`、服务器 `tick` 和 `status`。状态值为 `ready`、`expired` 或 `closed`。`tick` 是检查的时刻，与 `server_tick` 的值一致。以后的版本可能增加新的状态。 |

@@ -268,10 +268,26 @@ Funkcja `block_get` widzi tylko region wywołania. Poniższe funkcje pozwalają 
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | Zleca serwerowi wczytanie chunka zawierającego blok o współrzędnych `x`, `z` po pomyślnym zakończeniu wywołania. Nikogo nie przenosi. Ponowne zgłoszenie tego samego chunka nic nie kosztuje. Wymaga uprawnienia `world_write`. | `budget_exceeded`, gdy łączna liczba chunków utrzymywanych przez wtyczki osiągnie limit `plugin-terrain-tickets` (domyślnie 16). `wrong_phase` podczas wczytywania wtyczki lub w wywołaniu usługi. |
+| `terrain_request_batch(world, chunks)` | Zleca wczytanie od 1 do 16 chunków, licząc powtórzenia. Serwer przyjmuje całą partię albo ją odrzuca. Wczytywanie może spowodować wygenerowanie terenu. | `bad_argument` przy nieprawidłowej liczbie chunków lub współrzędnej. `budget_exceeded`, jeśli nowe bilety lub partia przekroczyłyby limit. |
 | `terrain_top_y(world, x, z, heightmap)` | Zwraca współrzędną Y tuż nad najwyższym blokiem w kolumnie. | `pending` do pełnego wczytania chunka. `bad_argument` dla dwóch map wysokości dostępnych tylko w trakcie generowania chunka. |
 | `terrain_block_get(world, pos)` | Zwraca stan bloku w podanym miejscu. | `pending` do pełnego wczytania chunka. `bad_argument` dla pozycji powyżej lub poniżej świata. |
 
 Zleć wczytanie w jednym ticku, a dane odczytaj w jednym z kolejnych. Nigdy nie czekaj wewnątrz wywołania. Serwer zwalnia chunk po upływie `plugin-terrain-ready-ticks` ticków od jego wczytania (domyślnie 100). Oba ustawienia znajdziesz w pliku `calcite.properties`. Współrzędne X i Z muszą być większe lub równe −30 000 000 i mniejsze niż 30 000 000.
+
+Od API 1.154 zadeklaruj `world_write` i `events`. Najpierw zasubskrybuj [`"terrain_result"`](events.md#world). Wyślij żądanie w trakcie ticka z wywołania regionalnego, globalnego lub serwerowego. Na obu osiach podawaj **współrzędne chunków** od `-1875000` do `1874999` włącznie. W module `calcite.terrain` funkcja `request` przyjmuje listę par współrzędnych typu `TerrainChunk`. Funkcja `request_area` uwzględnia oba narożniki. Przechodzi każdy wiersz w kolejności rosnącego X, po czym zwiększa Z. Tak zlecisz wczytanie dziewięciu chunków wokół początku układu współrzędnych.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+Zachowaj dodatni numer żądania. Obowiązuje wspólny limit biletów z `terrain_request`. Dla nowego biletu serwer sprawdza teren do 101 razy. Gdy świat jest wstrzymany, kolejne kontrole mogą mieć ten sam numer ticka. Ponowne zgłoszenie tego samego chunka wykorzystuje pozostały czas biletu. Na dostarczenie wyniku może czekać do 8 partii na wtyczkę i do 256 na całym serwerze. Podczas otwierania świata wywołanie zwraca `pending`. Gdy otwarcie się nie powiodło, zwraca `io_error`. Limit biletów dotyczy całego serwera, więc jedna wtyczka może go wyczerpać. Zlecaj po kilka chunków naraz i spróbuj ponownie po `budget_exceeded`. Gotowy chunk pozostaje wczytany do dostarczenia wyniku i zwykle jeszcze przez 20 ticków. Jeśli wtyczka zostanie wcześniej przeładowana, wynik nie nadejdzie i trzeba poprosić ponownie.
+
+Bez subskrypcji, podczas wczytywania i zamykania oraz w wywołaniach na żywo, dostawców, usług i podpowiedzi otrzymasz `wrong_phase`. Jeśli polecenie zgłosi niepowodzenie, serwer odrzuci partię nawet wtedy, gdy żądanie zwróciło już numer.
 
 ## Bloki {#blocks}
 

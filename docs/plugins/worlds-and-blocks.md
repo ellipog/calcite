@@ -268,10 +268,26 @@ Use `PlayerSky.read(ctx, player)` (ABI `player_sky`) in `RegionCtx` for a local 
 | Call | Does | Fails with |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | Asks the server to load the chunk with block `x`, `z`, once the call succeeds. Nobody moves. Asking for the same chunk again costs nothing. Needs `world_write`. | `budget_exceeded` once plugins hold `plugin-terrain-tickets` chunks between them (16 by default). `wrong_phase` during load or in a service call. |
+| `terrain_request_batch(world, chunks)` | Requests 1 to 16 chunks, counting repeats. The server accepts the whole batch or none of it. Loading can generate terrain. | `bad_argument` for an invalid count or coordinate. `budget_exceeded` if the new tickets or the batch would exceed a limit. |
 | `terrain_top_y(world, x, z, heightmap)` | The Y above the highest block in the column. | `pending` until the chunk is fully loaded. `bad_argument` for the two heightmaps only a generating chunk has. |
 | `terrain_block_get(world, pos)` | The block state there. | `pending` until the chunk is fully loaded. `bad_argument` above or below the world. |
 
 Ask on one tick and read on a later one. Never wait inside a call. The server lets a chunk go `plugin-terrain-ready-ticks` ticks after it's loaded (100 by default). Both settings are in `calcite.properties`. X and Z go from -30,000,000 up to but not including 30,000,000.
+
+With API 1.154, declare `world_write` and `events`. Subscribe to [`"terrain_result"`](events.md#world) first. Make the request in a region, global or server tick call. Use **chunk coordinates** from `-1875000` through `1874999` on both axes. In `calcite.terrain`, `request` takes a list of `TerrainChunk` values. `request_area` includes both corners and visits each row in increasing X before advancing Z. This asks for nine chunks around the origin.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+Keep the positive request number. Tickets share the limit with `terrain_request`. For a new ticket the server checks the terrain up to 101 times. While the world is paused, successive checks can have the same tick number. Asking again uses the time left on the existing ticket. Up to 8 batches per plugin and 256 across the server can await delivery. A world still opening gives `pending`. If it failed to open, the call gives `io_error`. The ticket limit is for the whole server, so one plugin can use it up. Ask for few chunks at a time and try again after `budget_exceeded`. A chunk that is ready stays loaded until the result is delivered and normally for 20 ticks after it. If the plugin reloads first, no result comes, so ask again.
+
+Without the subscription you get `wrong_phase`. The same applies during load and shutdown and in live, provider, service and suggestion calls. A command that reports failure discards the batch even if the request returned a number.
 
 ## Blocks
 

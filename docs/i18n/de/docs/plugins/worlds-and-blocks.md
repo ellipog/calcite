@@ -268,10 +268,26 @@ Verwende `PlayerSky.read(ctx, player)` (ABI `player_sky`) in `RegionCtx` für ei
 | Aufruf | Funktion | Fehler |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | Fordert den Server auf, nach erfolgreichem Aufruf den Chunk an den Blockkoordinaten `x`, `z` zu laden. Dabei wird niemand bewegt. Eine erneute Anfrage für denselben Chunk kostet nichts. Erfordert `world_write`. | `budget_exceeded`, sobald alle Plugins zusammen so viele Chunks halten, wie `plugin-terrain-tickets` erlaubt (Standardwert 16). `wrong_phase` beim Laden des Plugins oder in einem Dienstaufruf. |
+| `terrain_request_batch(world, chunks)` | Fordert 1 bis 16 Chunks an. Doppelte Einträge zählen mit. Der Server nimmt die gesamte Anfrage an oder lehnt sie ab. Beim Laden kann neues Gelände entstehen. | `bad_argument` bei ungültiger Anzahl oder Koordinate. `budget_exceeded`, wenn neue Tickets oder die Anfrage ein Limit überschreiten würden. |
 | `terrain_top_y(world, x, z, heightmap)` | Die Y-Koordinate direkt über dem höchsten Block der Spalte. | `pending`, bis der Chunk vollständig geladen ist. `bad_argument` für die beiden Höhenkarten, die nur während der Chunk-Generierung vorliegen. |
 | `terrain_block_get(world, pos)` | Der Blockzustand an der angegebenen Position. | `pending`, bis der Chunk vollständig geladen ist. `bad_argument` oberhalb oder unterhalb der Welt. |
 
 Fordere den Chunk in einem Tick an und lies ihn in einem späteren Tick aus. Warte nie innerhalb eines Aufrufs. Der Server gibt den Chunk `plugin-terrain-ready-ticks` Ticks nach dem Laden wieder frei (standardmäßig 100). Beide Einstellungen findest du in `calcite.properties`. Für X und Z gilt jeweils der Bereich von −30.000.000 einschließlich bis 30.000.000 ausschließlich.
+
+Ab API 1.154 brauchst du `world_write` und `events`. Abonniere zuerst [`"terrain_result"`](events.md#world). Stelle die Anfrage während eines Ticks in einem regionalen, globalen oder serverweiten Aufruf. Verwende auf beiden Achsen **Chunkkoordinaten** von `-1875000` bis einschließlich `1874999`. In `calcite.terrain` nimmt `request` eine Liste von Koordinatenpaaren vom Typ `TerrainChunk` entgegen. `request_area` schließt beide Ecken ein. Die Funktion geht jede Zeile in aufsteigender X-Richtung durch und erhöht dann Z. So forderst du neun Chunks um den Ursprung an.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+Merke dir die positive Anfragenummer. Für die Tickets gilt dasselbe Limit wie für `terrain_request`. Bei einem neuen Ticket prüft der Server das Gelände bis zu 101 Mal. In einer pausierten Welt können mehrere Prüfungen dieselbe Ticknummer haben. Bei einer erneuten Anfrage bleibt nur die Restzeit des vorhandenen Tickets. Bis zur Zustellung dürfen pro Plugin 8 und auf dem gesamten Server 256 Sammelanfragen offen sein. Solange sich eine Welt öffnet, liefert der Aufruf `pending`. Konnte sie nicht geöffnet werden, liefert er `io_error`. Das Ticketlimit gilt für den ganzen Server, ein einzelnes Plugin kann es also aufbrauchen. Fordere wenige Chunks auf einmal an und versuche es nach `budget_exceeded` erneut. Ein bereiter Chunk bleibt geladen, bis das Ergebnis zugestellt ist, und normalerweise noch 20 Ticks danach. Lädt das Plugin vorher neu, kommt kein Ergebnis. Frage dann erneut an.
+
+Ohne Abonnement, beim Laden und Herunterfahren sowie in Live-, Provider-, Dienst- und Vorschlagsaufrufen erhältst du `wrong_phase`. Meldet ein Befehl einen Fehler, verwirft der Server die Sammelanfrage auch dann, wenn sie schon eine Nummer hat.
 
 ## Blöcke {#blocks}
 

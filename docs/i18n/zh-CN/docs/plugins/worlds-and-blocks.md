@@ -268,10 +268,26 @@ pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiEr
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | 请求服务器在调用成功后加载方块 `x`、`z` 所在的区块。不会移动任何人。再次请求同一区块没有额外开销。需要 `world_write`。 | 所有插件合计持有的区块达到 `plugin-terrain-tickets`（默认 16）个后返回 `budget_exceeded`。在加载期间或服务调用中返回 `wrong_phase`。 |
+| `terrain_request_batch(world, chunks)` | 一次请求 1 到 16 个区块，重复项也计入总数。服务器要么接受整批请求，要么全部拒绝。加载时可能会生成地形。 | 数量或坐标无效时返回 `bad_argument`。新增区块票或批次会超出上限时返回 `budget_exceeded`。 |
 | `terrain_top_y(world, x, z, heightmap)` | 该列中最高方块上方的 Y。 | 区块完全加载之前返回 `pending`。对于只有正在生成的区块才有的两种高度图，返回 `bad_argument`。 |
 | `terrain_block_get(world, pos)` | 该位置的方块状态。 | 区块完全加载之前返回 `pending`。位置在世界上方或下方时返回 `bad_argument`。 |
 
 请在一个游戏刻请求，在之后的游戏刻读取。切勿在调用中等待。区块加载完成 `plugin-terrain-ready-ticks` 刻（默认 100）后，服务器会释放它。这两项设置都在 `calcite.properties` 中。X 和 Z 的范围从 -30,000,000 到 30,000,000，不包括 30,000,000。
+
+从 API 1.154 起，请声明 `world_write` 和 `events`，并先订阅 [`"terrain_result"`](events.md#world)。在游戏刻内，通过区域、全局或服务器调用发出请求。两个轴都使用**区块坐标**，范围为 `-1875000` 到 `1874999`，含两端。`calcite.terrain` 中的 `request` 接受由 `TerrainChunk` 坐标对组成的列表。`request_area` 包含两个角所在的区块，逐行按 X 递增的顺序遍历，每行结束后再递增 Z。下面的示例请求以原点为中心的 9 个区块。
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+保存返回的正数请求编号。区块票与 `terrain_request` 共用额度。对于新票，服务器最多检查地形 101 次。世界暂停时，连续检查可能具有相同的刻数。再次请求同一区块时，只能使用原有票的剩余时间。等待投递结果的批次每个插件最多 8 个，整个服务器最多 256 个。世界正在打开时返回 `pending`，打开失败时返回 `io_error`。区块票上限由整个服务器共用，一个插件就可能用完。每次请求少量区块，返回 `budget_exceeded` 后稍后再试。已就绪的区块会保持加载，直到结果送达，之后通常再保留 20 个游戏刻。如果插件在此之前重新加载，就不会收到结果，需要重新请求。
+
+未订阅、加载或关闭期间，以及在实时调用、提供者调用、服务调用或补全建议调用中请求时，都会返回 `wrong_phase`。如果命令报告失败，即使请求已经返回编号，服务器也会丢弃整批请求。
 
 ## 方块 {#blocks}
 

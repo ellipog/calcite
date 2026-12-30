@@ -1919,3 +1919,17 @@ En annen plugin begynte eller sluttet å eksportere en tjeneste. Krever `events`
 | `name` | `str` | nei | Tjenestens offentlige navn uten prefikset `live:`. |
 | `version` | `str` | nei | Den eksporterte versjonen uten byggmetadata. |
 | `reason` | `str` | nei | `export` legger til en registrering. Varslene `reload`, `unload`, `faults` og `budget` fjerner en registrering. |
+
+## terrain_result
+
+Sender resultatene til plugininstansen som ba om dem. Hver rad beskriver en tidligere sjekk. Sjekk chunken på nytt før bruk.
+
+| ID | Siden | Kontekster | Kan avbrytes | Funksjon |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | nei | `core` |
+
+| Felt | Type | Kan endres | Beskrivelse |
+| --- | --- | --- | --- |
+| `request` | `i64` | nei | Det positive nummeret `terrain_request_batch` returnerer. |
+| `world` | [`handle:world`](README.md#handles) | nei | Verdenen det ble spurt om. Håndtaket kan ha utløpt. |
+| `chunks` | `nbt` | nei | I samme rekkefølge som i forespørselen, med duplikater. Hver sammensatte tagg inneholder chunkkoordinatene `x` og `z`, serverens `tick` og en `status` som er `ready`, `expired` eller `closed`. `tick` er tidspunktet for sjekken slik `server_tick` oppgir det. Senere versjoner kan legge til flere statuser. |

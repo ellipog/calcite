@@ -47,6 +47,32 @@ Eventos regionais, tarefas que acompanham um jogador e comandos regionais podem 
 
 A chamada falha com `stale_handle` para uma entidade que não encontra e com `out_of_region` para uma em outra região.
 
+## Acesso a chunks e consultas de entidades {#chunk-access-and-entity-queries}
+
+A partir da API 1.154, `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` verifica todos os chunks entre os dois cantos, inclusive os das extremidades. Limites invertidos, mais de 1024 chunks ou um chunk fora da faixa `i32` das coordenadas de bloco resultam em `bad_argument`. Um identificador de mundo desatualizado resulta em `stale_handle`.
+
+Uma região só retorna verdadeiro se todos os chunks pertencerem a ela. Os emprestados a esta chamada também contam. Para uma área válida, o escopo de servidor com `whole_world` retorna verdadeiro. Os escopos global e ao vivo retornam falso. O resultado não identifica o proprietário nem garante que os chunks estejam carregados, que haja permissão de escrita ou que o acesso continue na próxima chamada.
+
+Em `calcite.regions`, `owns_chunk`, `owns_block` e `owns_location` verificam um quadrado com raio de 0 a 15 chunks. O padrão é 0. `owns_entity` retorna falso em caso de `out_of_region` e propaga os outros erros.
+
+`ctx.entities_in_box_filtered(world, box, filter)` recebe uma `BlockBox` e um `Filter` que o plugin registrou no carregamento atual. Mantém o teste de posição, o snapshot e a ordem de `entities_in_box` sem ampliar o acesso.
+
+As funções `entities` e `nearest` do SDK aceitam um filtro opcional. Elas verificam as posições exatas em uma `Aabb`, incluindo os limites inferiores e excluindo os superiores. `nearest` recebe um ponto `Vec3` e escolhe a primeira entidade em caso de empate na distância. Use um comprimento positivo em cada eixo e um ponto com coordenadas finitas.
+
+`count_in_block` retorna `none` fora da região e `some(0)` para um bloco acessível sem entidades correspondentes.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## Armas de ataque {#attack-weapons}
 
 Use `AttackWeapon.read(ctx, entity)` em uma região ou com `whole_world`. Para um jogador, passe o resultado de `ctx.player_entity(player)`. Em uma instância ao vivo, use `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). A leitura mostra a pilha atual. Alterações na fila entram em vigor após a confirmação.

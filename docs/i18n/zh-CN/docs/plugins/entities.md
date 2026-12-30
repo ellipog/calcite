@@ -47,6 +47,32 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 找不到实体时，它以 `stale_handle` 失败；实体位于其他区域时，以 `out_of_region` 失败。
 
+## 区块访问与实体查询 {#chunk-access-and-entity-queries}
+
+从 API 1.154 起，`ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` 检查两个角之间的所有区块，包含两端。上下界颠倒、超过 1024 个区块，或有区块的方块坐标超出 `i32` 范围时，返回 `bad_argument`。世界句柄已失效时返回 `stale_handle`。
+
+在区域作用域中，只有该区域拥有全部区块时才返回真，临时借给本次回调的区块也算在内。对于有效区域，拥有 `whole_world` 的服务器作用域返回真，全局作用域和实时作用域返回假。结果不指明所有者，也不保证区块已加载、有写入权限或下次调用仍可访问。
+
+`calcite.regions` 中的 `owns_chunk`、`owns_block` 和 `owns_location` 检查半径为 0 到 15 个区块的正方形区域，默认半径为 0。`owns_entity` 遇到 `out_of_region` 时返回假，其他错误照常传递。
+
+`ctx.entities_in_box_filtered(world, box, filter)` 接受一个 `BlockBox` 和本插件在本次加载期间注册的 `Filter`。位置判定、快照和顺序均与 `entities_in_box` 相同，过滤器不会扩大访问范围。
+
+SDK 中的 `entities` 和 `nearest` 都接受可选的过滤器。它们按精确位置判断实体是否在 `Aabb` 内，包含下界，不包含上界。`nearest` 接受一个 `Vec3` 点，距离相同时选取第一个匹配的实体。各轴的跨度必须为正，点的坐标必须是有限值。
+
+`count_in_block` 在区域外返回 `none`，在可访问但没有匹配实体的方块内返回 `some(0)`。
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## 攻击武器 {#attack-weapons}
 
 在区域内或拥有 `whole_world` 时使用 `AttackWeapon.read(ctx, entity)`。读取玩家时传入 `ctx.player_entity(player)` 的结果。实时实例使用 `AttackWeapon.live(ctx, entity)`（`live_entity_weapon`）。读取的是当前堆栈，排队的更改提交后才会生效。

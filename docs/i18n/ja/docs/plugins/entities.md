@@ -47,6 +47,32 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 見つからないエンティティに対しては `stale_handle`、ほかのリージョンのエンティティに対しては `out_of_region` で失敗します。
 
+## チャンクへのアクセスとエンティティの検索 {#chunk-access-and-entity-queries}
+
+API 1.154 以降では、`ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` で二つの角で囲まれた範囲の全チャンクを両端も含めて調べます。上下限が逆の場合、1024 チャンクを超える場合、ブロック座標が `i32` の範囲を外れるチャンクがある場合は `bad_argument`、ワールドのハンドルが古い場合は `stale_handle` になります。
+
+リージョンスコープでは、リージョンがすべてのチャンクを所有している場合に限り真になります。このコールバックに一時的に貸し出されたチャンクも対象です。有効な範囲なら、`whole_world` を持つサーバースコープでは真、グローバルスコープとライブスコープでは偽になります。所有者は分かりません。チャンクの読み込み、書き込み権限、次回のアクセスも保証されません。
+
+`calcite.regions` の `owns_chunk`、`owns_block`、`owns_location` は半径 0～15 チャンクの正方形を調べます。既定値は 0 です。`owns_entity` は `out_of_region` なら偽を返し、他のエラーはそのまま返します。
+
+`ctx.entities_in_box_filtered(world, box, filter)` には `BlockBox` と、このプラグインが今回のロード時に登録した `Filter` を渡します。位置の判定、スナップショット、順序は `entities_in_box` と同じで、アクセス範囲は広がりません。
+
+SDK の `entities` と `nearest` ではフィルターを省略できます。`Aabb` の下限を含み上限を含まない範囲で、正確な位置を判定します。`nearest` は `Vec3` の点を受け取り、同じ距離なら最初に一致したエンティティを選びます。各軸の幅は正にし、点の座標には有限の値を使います。
+
+`count_in_block` はリージョン外では `none`、アクセスできるブロックに該当するエンティティがいなければ `some(0)` を返します。
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## 攻撃に使う武器 {#attack-weapons}
 
 リージョン内または `whole_world` がある場合は `AttackWeapon.read(ctx, entity)` を使います。プレイヤーの場合は `ctx.player_entity(player)` の結果を渡します。ライブインスタンスでは `AttackWeapon.live(ctx, entity)`（`live_entity_weapon`） を使います。取得できるのは現在のスタックです。待機中の変更はコミット後に反映されます。

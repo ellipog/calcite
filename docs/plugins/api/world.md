@@ -858,3 +858,45 @@ int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name
 | `name` | `str` | A `world_clock` key or the empty string for the default. |
 
 Result: `bytes`. An NBT compound with `name` (string), `ticks` (long), `fraction` and configured `rate` (floats), and the byte flags `paused`, `advance_time`, `is_default` and `own_clocks`. Empty when the world has no default and none was named.
+
+## terrain_request_batch
+
+Requests temporary loading tickets for all the chunks or none. Loading can generate terrain. Subscribe to `terrain_result` first. Shares the ticket limit of the whole server with `terrain_request`. A ready chunk stays loaded until the result is delivered. A reload of the plugin drops the result.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The destination world. |
+| `chunks` | `bytes` | One to sixteen pairs of chunk coordinates. Each pair is X then Z as little-endian `i32` values from -1875000 through 1874999. |
+| `flags` | `u32` | 0. Other bits return `bad_argument`. |
+
+Result: `i64`. A positive number for this request, which its `terrain_result` repeats.
+
+## region_owns_chunks
+
+Check the current call’s ownership of a rectangle of chunks, including both corners. The bounds must be ordered, fit in signed 32-bit block coordinates and cover at most 1,024 chunks. This neither loads chunks nor reserves them.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | none | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `min_x` | `i32` | Lowest chunk X. |
+| `min_z` | `i32` | Lowest chunk Z. |
+| `max_x` | `i32` | Highest chunk X. |
+| `max_z` | `i32` | Highest chunk Z. |
+
+Result: `bool`. True for the whole server scope or when the region owns every chunk, including temporary loans. False in global and live calls.

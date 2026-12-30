@@ -530,3 +530,23 @@ int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 | `entity` | [`handle:entity`](README.md#handles) | Byt w tym regionie lub dowolny wczytany byt z uprawnieniem `whole_world`. |
 
 Wynik: `bytes`. Nienazwany znacznik złożony NBT zawierający ciąg `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` lub `ice_ball`) i opcjonalny stos `item`. `AttackWeapon.read` sprawdza poprawność stosu.
+
+## entities_in_box_filtered
+
+Odczytuje te same pozycje w tej samej kolejności co `entities_in_box` i zachowuje tylko byty spełniające zarejestrowany filtr. Filtr sprawdza bezpośrednio migawki.
+
+| ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | brak | `core` | odporne na zmiany wersji |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parametr | Typ | Opis |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Świat. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Granice bloków włącznie. |
+| `filter` | [`handle:filter`](README.md#handles) | Filtr zarejestrowany przez tę wtyczkę. |
+
+Wynik: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Pasujące migawki w kolejności zapytania.

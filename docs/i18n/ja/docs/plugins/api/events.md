@@ -1919,3 +1919,17 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `name` | `str` | いいえ | 接頭辞 `live:` を除いたサービスの公開名。 |
 | `version` | `str` | いいえ | ビルドメタデータを除いた公開バージョン。 |
 | `reason` | `str` | いいえ | `export` は登録を表し、`reload`、`unload`、`faults`、`budget` は登録解除を表します。 |
+
+## terrain_result
+
+要求したプラグインのインスタンスだけに結果を送ります。各行は確認時点の記録です。チャンクを使う前にもう一度確認してください。
+
+| ID | 導入バージョン | スコープ | キャンセル可能 | 機能 |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | いいえ | `core` |
+
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `request` | `i64` | いいえ | `terrain_request_batch` が返した正の番号。 |
+| `world` | [`handle:world`](README.md#handles) | いいえ | 要求したワールド。ハンドルは無効になっている場合があります。 |
+| `chunks` | `nbt` | いいえ | 重複も含めた要求順のリスト。各コンパウンドにはチャンク座標 `x` と `z`、サーバーの `tick`、および `ready`、`expired`、`closed` のいずれかの `status` が入ります。`tick` は確認した時刻で、`server_tick` と同じ値です。今後のバージョンで状態が増えることがあります。 |

@@ -858,3 +858,45 @@ int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name
 | `name` | `str` | En nøkkel i `world_clock` eller en tom streng for standardklokken. |
 
 Resultat: `bytes`. En NBT-sammensetning med `name` (streng), `ticks` (long), `fraction` og innstilt `rate` (float) og byteflaggene `paused`, `advance_time`, `is_default` og `own_clocks`. Tom hvis ingen klokke er angitt og verdenen mangler standardklokke.
+
+## terrain_request_batch
+
+Ber om midlertidige lastebilletter for alle chunkene eller ingen. Lasting kan generere terreng. Abonner først på `terrain_result`. Deler billettgrense med `terrain_request`. Grensen gjelder hele serveren. En klar chunk blir værende innlastet til resultatet er levert. Lastes pluginen inn på nytt, faller resultatet bort.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Målverdenen. |
+| `chunks` | `bytes` | Ett til seksten par chunkkoordinater. Hvert par er X fulgt av Z som `i32` i little-endian-rekkefølge fra og med -1875000 til og med 1874999. |
+| `flags` | `u32` | 0. Andre biter gir `bad_argument`. |
+
+Resultat: `i64`. Et positivt nummer for denne forespørselen, som også står i `terrain_result`.
+
+## region_owns_chunks
+
+Sjekker om kallet rår over et rektangel av chunker, med begge hjørnene. Grensene må stå i riktig rekkefølge, få plass i 32-bits blokkkoordinater med fortegn og dekke høyst 1 024 chunker. Ingen chunker lastes eller reserveres.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `min_x` | `i32` | Minste X for chunkene. |
+| `min_z` | `i32` | Minste Z for chunkene. |
+| `max_x` | `i32` | Største X for chunkene. |
+| `max_z` | `i32` | Største Z for chunkene. |
+
+Resultat: `bool`. Sant i serveromfanget eller når regionen rår over alle chunkene, også dem den låner midlertidig. Usant i globale kall og livekall.

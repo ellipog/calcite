@@ -47,6 +47,32 @@ Normal region events, player-following tasks and region commands can query local
 
 It fails with `stale_handle` for an entity it can't find, and `out_of_region` for one in another region.
 
+## Chunk access and entity queries
+
+In API 1.154, `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` checks every chunk between the two corners, including both ends. Reversed bounds, more than 1024 chunks or a chunk outside the `i32` block range give `bad_argument`. A stale world gives `stale_handle`.
+
+In a region, the result is true when the region owns every chunk. Chunks lent to this callback count too. For a valid area, server scope with `whole_world` returns true. Global and live scopes return false. The result doesn't identify the owner or guarantee that chunks are loaded, that you can write or that a later call will have access.
+
+In `calcite.regions`, `owns_chunk`, `owns_block` and `owns_location` check a square with a radius of 0 to 15 chunks. The default is 0. `owns_entity` converts `out_of_region` to false and propagates other errors.
+
+`ctx.entities_in_box_filtered(world, box, filter)` uses a `BlockBox` and a `Filter` registered by this plugin during its current load. It keeps the position test, snapshot and order of `entities_in_box` without extending access.
+
+The SDK helpers `entities` and `nearest` take an optional filter. They test exact positions inside an `Aabb`, including lower bounds and excluding upper bounds. `nearest` takes a `Vec3` point and keeps the first match on a tie. Use a positive span on each axis and a finite point.
+
+`count_in_block` returns `none` outside the region and `some(0)` for an accessible block with no matches.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## Attack weapons
 
 Use `AttackWeapon.read(ctx, entity)` in a region or with `whole_world`. For a player, pass the result of `ctx.player_entity(player)`. A live instance uses `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). The read sees the current stack. Queued changes take effect after they commit.

@@ -268,10 +268,26 @@ pub fn next_market_open(ctx: RegionCtx, world: World, file: Json) -> i64 ! AbiEr
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | 呼び出しが成功した後、ブロック `x`、`z` のあるチャンクの読み込みをサーバーに要求します。誰も移動しません。同じチャンクをもう一度要求しても、追加の負担はありません。`world_write` が必要です。 | プラグイン全体で `plugin-terrain-tickets` 個（既定値 16）のチャンクを保持していると `budget_exceeded`。読み込み中とサービスの呼び出しの中では `wrong_phase`。 |
+| `terrain_request_batch(world, chunks)` | 重複を含めて 1～16 個のチャンクをまとめて要求します。サーバーは全件を受け付けるか、全件を拒否します。読み込み時に地形を生成することがあります。 | 個数や座標が不正なら `bad_argument`。新しいチケットやバッチが上限を超えると `budget_exceeded`。 |
 | `terrain_top_y(world, x, z, heightmap)` | 列内で最も高いブロックの 1 つ上の Y。 | チャンクが完全に読み込まれるまでは `pending`。生成中のチャンクだけが持つ 2 つのハイトマップは `bad_argument`。 |
 | `terrain_block_get(world, pos)` | その位置のブロックステート。 | チャンクが完全に読み込まれるまでは `pending`。ワールドの上下は `bad_argument`。 |
 
 あるティックで要求し、後のティックで読み取ってください。呼び出しの中で待ってはいけません。サーバーは、チャンクの読み込みから `plugin-terrain-ready-ticks` ティック（既定値 100）後にチャンクを手放します。どちらの設定も `calcite.properties` にあります。X と Z の範囲は -30,000,000 以上 30,000,000 未満です。
+
+API 1.154 以降では、`world_write` と `events` を宣言し、先に [`"terrain_result"`](events.md#world) を購読してください。ティック中にリージョン、グローバル、サーバーのいずれかのスコープから要求します。両軸とも `-1875000` 以上 `1874999` 以下の**チャンク座標**を使います。`calcite.terrain` の `request` には座標の組を表す `TerrainChunk` のリストを渡します。`request_area` は両端のチャンクを含み、各行を X の昇順にたどってから Z を 1 つ進めます。次の例では原点を中心に 9 個のチャンクを要求します。
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+返された正の要求番号を保存してください。チケットの上限は `terrain_request` と共通です。新しいチケットでは、サーバーが最大 101 回地形を確認します。ワールドの一時停止中は、続けて確認してもティック番号が同じことがあります。同じチャンクを再度要求しても、既存のチケットの残り時間だけが使われます。結果の配信待ちにできるバッチはプラグインごとに 8 件、サーバー全体で 256 件までです。ワールドを開いている間は `pending`、開けなかった場合は `io_error` が返ります。チケットの上限はサーバー全体のものなので、1 つのプラグインが使い切ることもあります。一度に要求するチャンクは少なめにし、`budget_exceeded` が返ったら後でもう一度試してください。準備ができたチャンクは、結果が届くまでと、通常はその後 20 ティックの間、読み込まれたままです。結果が届く前にプラグインを再読み込みすると結果は届かないので、もう一度要求してください。
+
+未購読の場合、読み込み中や終了処理中、ライブ、プロバイダー、サービス、入力候補の呼び出しでは `wrong_phase` が返ります。要求番号を受け取った後でも、コマンドが失敗を報告するとバッチは破棄されます。
 
 ## ブロック {#blocks}
 

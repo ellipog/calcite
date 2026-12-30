@@ -858,3 +858,45 @@ int32_t calcite_v1_world_clock(uint64_t ctx, uint64_t world, const uint8_t* name
 | `name` | `str` | Uma chave de `world_clock` ou uma string vazia para o relógio padrão. |
 
 Resultado: `bytes`. Um composto NBT com `name` (string), `ticks` (long), `fraction` e a `rate` configurada (float), além dos indicadores de um byte `paused`, `advance_time`, `is_default` e `own_clocks`. Vazio se nenhum relógio foi especificado e o mundo não tem relógio padrão.
+
+## terrain_request_batch
+
+Solicita tickets de carregamento temporários para todos os chunks ou nenhum. O carregamento pode gerar terreno. Inscreva-se primeiro em `terrain_result`. O limite de tickets é compartilhado com `terrain_request`. O limite é do servidor inteiro. Um chunk pronto continua carregado até o resultado ser entregue. Se o plugin for recarregado, o resultado é descartado.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 537 | 1.154 | region, global, server, live | `world_write` | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_terrain_request_batch(uint64_t ctx, uint64_t world, const uint8_t* chunks_ptr, size_t chunks_len, uint32_t flags, int64_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo de destino. |
+| `chunks` | `bytes` | De um a dezesseis pares de coordenadas de chunk. Cada par contém X e depois Z como `i32` em ordem little-endian de -1875000 a 1874999, inclusive. |
+| `flags` | `u32` | 0. Outros bits retornam `bad_argument`. |
+
+Resultado: `i64`. Um número positivo para este pedido, que o `terrain_result` dele repete.
+
+## region_owns_chunks
+
+Verifica se a chamada atual controla um retângulo de chunks, incluindo os dois cantos. Os limites devem estar ordenados, caber em coordenadas de bloco de 32 bits com sinal e abranger no máximo 1.024 chunks. Não carrega nem reserva chunks.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 538 | 1.154 | region, global, server, live | nenhuma | `core` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_x, int32_t min_z, int32_t max_x, int32_t max_z, uint32_t* out);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `min_x` | `i32` | Menor X de chunk. |
+| `min_z` | `i32` | Menor Z de chunk. |
+| `max_x` | `i32` | Maior X de chunk. |
+| `max_z` | `i32` | Maior Z de chunk. |
+
+Resultado: `bool`. Verdadeiro no escopo do servidor ou quando a região controla todos os chunks, incluindo os emprestados temporariamente. Falso em chamadas globais e ao vivo.

@@ -530,3 +530,23 @@ int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 | `entity` | [`handle:entity`](README.md#handles) | En enhet i denne regionen eller, med `whole_world`, en hvilken som helst innlastet enhet. |
 
 Resultat: `bytes`. En navnløs NBT-sammensetning med strengen `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` eller `ice_ball`) og en valgfri stabel `item`. `AttackWeapon.read` kontrollerer stabelen.
+
+## entities_in_box_filtered
+
+Leser de samme posisjonene i samme rekkefølge som `entities_in_box` og beholder bare entiteter som passer et registrert filter. Filteret bruker selve øyeblikksbildene.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Blokkgrensene, begge medregnet. |
+| `filter` | [`handle:filter`](README.md#handles) | Et filter som denne pluginen har registrert. |
+
+Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Samsvarende øyeblikksbilder i spørringens rekkefølge.

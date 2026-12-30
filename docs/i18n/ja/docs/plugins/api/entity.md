@@ -530,3 +530,23 @@ int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 | `entity` | [`handle:entity`](README.md#handles) | このリージョンのエンティティ。`whole_world` があれば読み込み済みのすべてのエンティティが対象です。 |
 
 結果: `bytes`. 文字列 `source`（`main_hand`、`off_hand`、`spin`、`arrow`、`spectral_arrow`、`trident`、`snowball`、`ice_ball` のいずれか）と、任意のスタック `item` を持つ無名の NBT 複合タグです。`AttackWeapon.read` がスタックを検証します。
+
+## entities_in_box_filtered
+
+`entities_in_box` と同じ位置を同じ順序で読み取り、登録済みフィルターに一致するエンティティだけを残します。判定にはスナップショット自体を使います。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 対象のワールド。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 両端のブロックを含む範囲。 |
+| `filter` | [`handle:filter`](README.md#handles) | このプラグインが登録したフィルター。 |
+
+結果: [`layouts:EntitySnapshot`](types.md#entitysnapshot). 一致したスナップショットを問い合わせ順で返します。

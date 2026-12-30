@@ -530,3 +530,23 @@ int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 | `entity` | [`handle:entity`](README.md#handles) | 本区域的实体，或拥有 `whole_world` 时任意已加载的实体。 |
 
 结果： `bytes`. 无名 NBT 复合标签，包含字符串 `source`（`main_hand`、`off_hand`、`spin`、`arrow`、`spectral_arrow`、`trident`、`snowball` 或 `ice_ball`）和可选的物品堆栈 `item`。`AttackWeapon.read` 会校验堆栈。
+
+## entities_in_box_filtered
+
+按与 `entities_in_box` 相同的顺序读取相同的位置，只保留符合已注册过滤器的实体。过滤器直接检查快照。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 目标世界。 |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | 方块范围，含两端。 |
+| `filter` | [`handle:filter`](README.md#handles) | 本插件注册的过滤器。 |
+
+结果： [`layouts:EntitySnapshot`](types.md#entitysnapshot). 按查询顺序返回匹配的快照。

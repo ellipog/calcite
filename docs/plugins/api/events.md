@@ -1919,3 +1919,17 @@ Another plugin started or stopped exporting a service. Requires `events` and `me
 | `name` | `str` | no | The public service name, without the `live:` prefix. |
 | `version` | `str` | no | The exported version, without build metadata. |
 | `reason` | `str` | no | An `export` adds a registration. A `reload`, `unload`, `faults` or `budget` notice retires one. |
+
+## terrain_result
+
+Reports a batch to the plugin instance that requested it. Each row describes a past check, so check again before using the chunk.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `request` | `i64` | no | The positive number returned by `terrain_request_batch`. |
+| `world` | [`handle:world`](README.md#handles) | no | The requested world. Its handle may have expired. |
+| `chunks` | `nbt` | no | In request order, including duplicates. Each compound has chunk `x` and `z`, the `tick` of the check as `server_tick` gives it and a `status` of `ready`, `expired` or `closed`. Later versions can add statuses. |

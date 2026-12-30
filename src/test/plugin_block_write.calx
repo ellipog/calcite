@@ -53,17 +53,18 @@ const BUILDER: str = #"
 import calcite.{AbiError, BlockBox, BlockPos, Chunk, ChunkSection, DATA_OWNER_GLOBAL, HEIGHTMAP_WORLD_SURFACE, HEIGHTMAP_WORLD_SURFACE_WG, LIFETIME_SESSION, Player, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BUDGET_EXCEEDED, STATUS_OUT_OF_REGION, TASK_OWNER_CHUNK, World}
 import calcite.{BLOCK_MIRROR_FRONT_BACK, BLOCK_MIRROR_LEFT_RIGHT, BLOCK_MIRROR_NONE, BLOCK_MIRROR_UPSIDE_DOWN, BLOCK_MIRROR_UPSIDE_DOWN_FRONT_BACK, BLOCK_MIRROR_UPSIDE_DOWN_LEFT_RIGHT, BLOCK_ROTATION_CLOCKWISE_90, BLOCK_ROTATION_COUNTERCLOCKWISE_90, BLOCK_ROTATION_NONE}
 import calcite.attrs.{command, on, plugin, task}
-import calcite.{STATUS_BAD_LAYOUT, STATUS_NOT_FOUND}
+import calcite.{GlobalCtx, LOG_LEVEL_INFO, STATUS_BAD_LAYOUT, STATUS_NOT_FOUND}
 import calcite.campfires.{Campfire}
 import calcite.machines.{FurnaceKind, Machine}
 import calcite.chunk_view.{ChunkView}
+import calcite.terrain.{TerrainChunk, TerrainResult, TerrainStatus, request, request_area}
 import calcite.kit.{to_bytes}
 import calcite.kit.{Event, Phrase, Source, TaskOn, Text, schedule}
 import calcite.artwork.{BannerLayer, BannerPattern, BannerPatternRef, placed_banner_layers, set_placed_banner_layers}
 import std.bytes.{put_u32_le, u32_le}
 import std.nbt.{Tag, decode_any, decode_named, encode_any, parse_snbt}
 
-@plugin(id: "builder", name: "Builder", version: "1.0.0", api: "1.19")
+@plugin(id: "builder", name: "Builder", version: "1.0.0", api: "1.154")
 pub struct Builder {
     put: Put
     look: Look
@@ -72,6 +73,9 @@ pub struct Builder {
     put_look: PutLook
     top: Top
     terrain: Terrain
+    batch: Batch
+    join_batch: JoinBatch
+    batch_done: BatchDone
     cooking: Cooking
     inspect_machines: InspectMachines
     scan: Scan
@@ -400,6 +404,50 @@ fn remote(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> String ! AbiErro
 @command("bterrain")
 pub fn terrain(ctx: RegionCtx, mode: i32, x: i32, y: i32, z: i32) -> Text {
     return Text.plain(match remote(ctx, mode, x, y, z) { ok(s) => s, err(e) => "status {e.code}." })
+}
+
+// One shared cold ticket and room for only one more distinct chunk.
+@command("bbatch")
+pub fn batch(ctx: RegionCtx, src: Source) -> Text ! Text {
+    let player = src.player() else fail Text.plain("players only")
+    let world = try overworld(ctx)
+    let cold = TerrainChunk { x: 768, z: -2 }
+    let home = TerrainChunk { x: 0, z: 0 }
+    try ctx.terrain_request(world, cold.x * 16, cold.z * 16)
+    let err(full) = request_area(ctx, world, 1, 0, 2, 0) else fail Text.plain("over the ticket limit")
+    assert(full.code == STATUS_BUDGET_EXCEEDED)
+    let n = try request(ctx, world, [cold, home, home])
+    try ctx.log(LOG_LEVEL_INFO, "terrain {n}")
+    _ = try schedule(ctx, TaskOn.Player(player), 40, 0, JoinBatch.callback(), [])
+    return Text.plain("batch queued.")
+}
+
+@task
+pub fn join_batch(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    _ = captures
+    let world = try overworld(ctx)
+    // The limit is now zero. Only chunks that still have a ticket take a request.
+    let err(full) = request_area(ctx, world, 2, 0, 2, 0) else panic("new ticket after lowering the limit")
+    assert(full.code == STATUS_BUDGET_EXCEEDED)
+    let n = try request_area(ctx, world, 768, -2, 768, -2)
+    try ctx.log(LOG_LEVEL_INFO, "terrain {n}")
+}
+
+@on("terrain_result")
+pub fn batch_done(ctx: GlobalCtx, e: Event) ! AbiError {
+    let result = try TerrainResult.read(e)
+    assert(result.world.raw == (try ctx.world_by_name(String("minecraft:overworld"))).raw)
+    let cold = result.chunks[0].copy()
+    assert(cold.x == 768 and cold.z == -2 and cold.status == TerrainStatus.Expired)
+    if result.chunks.len() == 3 {
+        let home = result.chunks[1].copy()
+        let again = result.chunks[2].copy()
+        assert(home.x == 0 and home.z == 0 and home.status == TerrainStatus.Ready)
+        assert(again.x == 0 and again.z == 0 and again.status == TerrainStatus.Ready)
+        assert(home.tick == again.tick and cold.tick == home.tick + 100)
+    }
+    try ctx.log(LOG_LEVEL_INFO, "terrain {result.request} {result.chunks.len()}")
+    try ctx.log(LOG_LEVEL_INFO, "expiry {cold.tick}")
 }
 
 fn sample_machine(text: String) -> Machine ! AbiError {
@@ -1282,6 +1330,56 @@ fn single_ticket_left(rig: Rig, context: str) -> u64 {
     return tickets[0].left
 }
 
+fn batch_logs(rig: mut Rig) -> List<String> {
+    let driver = mut rig.server.driver.value else panic("no plugins")
+    var heard = List<String>()
+    for n in driver.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => {
+                if text.starts_with("terrain ") or text.starts_with("expiry ") { heard.push(text.copy()) }
+            },
+            Notice.Faulted(f) => panic("{f.handler} failed with {f.message}"),
+            _ => {},
+        }
+    }
+    return heard
+}
+
+fn terrain_batches(rig: mut Rig, steve: usize) {
+    check(not rig.server.chunk_full_for_test(0, 768, -2) and rig.server.chunk_full_for_test(0, 0, 0), String("need one cold and one warm chunk"))
+    if let driver = mut rig.server.driver.value {
+        driver.host.settings.terrain_ticket_limit = 2
+        driver.host.settings.terrain_ready_ticks = 1
+    }
+    rig.clients[steve].command_packets = some([])
+    rig.send(steve, packet(ServerboundChatCommand { command: String("bbatch") }, State.Play))
+    var stall = rig.server.stall_chunk_io_for_test(0) else panic("overworld chunk IO did not start")
+    tick_raw(mut rig)
+    let reply = read_reply(mut rig, steve, String("bbatch"))
+    check(reply.contains("batch queued."), "bbatch: {reply}")
+    if rig.server.driver.value!.host.terrain_tickets.is_empty() { tick_raw(mut rig) }
+    check(rig.server.driver.value!.host.terrain_tickets.len() == 2, String("the refused rectangle or duplicate changed the ticket count"))
+    if let driver = mut rig.server.driver.value { driver.host.settings.terrain_ticket_limit = 0 }
+    for _ in 0..99 { tick_raw(mut rig) }
+    // The warm chunk's own ticket would be gone after a tick. The batch keeps it until the cold one settles.
+    let waiting = rig.server.driver.value!.host.terrain_tickets.copy()
+    check(waiting.len() == 2, "the batch kept {waiting.len()} tickets while it waited")
+    for t in waiting {
+        if t.request.cx == 768 { check(t.left == 1 and t.kept == 0, "joining reset the cold ticket: {t.left}") }
+        else { check(t.request.cx == 0 and t.left == 20, "the warm chunk has {t.left} ticks left") }
+    }
+    let asked = batch_logs(mut rig)
+    check(asked.len() == 2 and asked[0] != asked[1], "expected two requests and no early result: {asked}")
+    tick_raw(mut rig)
+    let settled = rig.server.driver.value!.host.terrain_tickets.copy()
+    check(settled.len() == 1 and settled[0].request.cx == 0 and settled[0].left == 20 and not rig.server.chunk_full_for_test(0, 768, -2), String("the cold ticket did not expire, or the warm one went with it"))
+    stall.send(true)
+    rig.tick_n(2)
+    check(rig.server.driver.value!.host.terrain_tickets.is_empty(), String("the warm ticket stayed after the answer"))
+    let done = batch_logs(mut rig)
+    check(done.len() == 4 and done[0] == "{asked[0]} 3" and done[2] == "{asked[1]} 1" and done[1] == done[3], "wrong rows, order or expiry for {asked}: {done}")
+}
+
 fn terrain_ticket_limits(rig: mut Rig, steve: usize) {
     _ = expect(mut rig, steve, "bterrain 3 14 -61 14", "budget -15.")
     _ = expect(mut rig, steve, "bterrain 1 4096 -61 0", "status -15.")
@@ -1320,6 +1418,8 @@ fn terrain_ticket_limits(rig: mut Rig, steve: usize) {
     if let driver = mut rig.server.driver.value { driver.host.settings.terrain_ready_ticks = 1 }
     rig.tick()
     check(rig.server.driver.value!.host.terrain_tickets.is_empty(), String("ready_ticks = 1 did not release full chunk on the next tick"))
+
+    terrain_batches(mut rig, steve)
 
     // While a requested chunk is not yet full, `terrain_ready_ticks = 1` does not shorten its
     // 100-tick wait; once it becomes full with `left < ready_ticks`, its deadline is not extended.
@@ -2049,7 +2149,7 @@ pub fn main() {
         if let root = prebuilt {
             copy_dir_all(join(root, String(runtime)), plugins.copy())!
         } else {
-            check(build_plugin(dir.copy(), ID, String(BUILDER), CAPABILITIES, runtime == "wasm", "1.19"), String("building builder needs calx"))
+            check(build_plugin(dir.copy(), ID, String(BUILDER), CAPABILITIES, runtime == "wasm", "1.154"), String("building builder needs calx"))
         }
         if let root = variable(publish) {
             make_dir_all(root.copy())!

@@ -530,3 +530,23 @@ int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr
 | `entity` | [`handle:entity`](README.md#handles) | En entitet i regionen eller, med `whole_world`, valfri inläst entitet. |
 
 Resultat: `bytes`. En namnlös sammansatt NBT-tagg med strängen `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` eller `ice_ball`) och den valfria stapeln `item`. `AttackWeapon.read` kontrollerar stapeln.
+
+## entities_in_box_filtered
+
+Läser samma positioner i samma ordning som `entities_in_box` och behåller bara entiteter som matchar ett registrerat filter. Filtret använder själva ögonblicksbilderna.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Blockgränserna, båda inräknade. |
+| `filter` | [`handle:filter`](README.md#handles) | Ett filter som detta insticksprogram har registrerat. |
+
+Resultat: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Matchande ögonblicksbilder i frågans ordning.

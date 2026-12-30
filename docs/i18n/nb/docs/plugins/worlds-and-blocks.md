@@ -268,10 +268,26 @@ Bruk `PlayerSky.read(ctx, player)` (ABI `player_sky`) i `RegionCtx` for en spill
 | Kall | Virkning | Mulige feil |
 | --- | --- | --- |
 | `terrain_request(world, x, z)` | Ber serveren laste inn chunken med blokken `x`, `z` når kallet har lyktes. Ingen flyttes. Det koster ingenting å be om samme chunk igjen. Krever `world_write`. | `budget_exceeded` når pluginene til sammen holder på `plugin-terrain-tickets` chunker (16 som standard). `wrong_phase` under innlasting eller i et tjenestekall. |
+| `terrain_request_batch(world, chunks)` | Ber om 1 til 16 chunker, medregnet gjentakelser. Serveren godtar hele forespørselen eller avviser den. Innlastingen kan generere terreng. | `bad_argument` ved ugyldig antall eller koordinat. `budget_exceeded` hvis de nye billettene eller forespørselen ville overskride grensen. |
 | `terrain_top_y(world, x, z, heightmap)` | Y-koordinaten over den høyeste blokken i kolonnen. | `pending` til chunken er helt innlastet. `bad_argument` for de to høydekartene som bare finnes mens en chunk genereres. |
 | `terrain_block_get(world, pos)` | Blokktilstanden der. | `pending` til chunken er helt innlastet. `bad_argument` over eller under verdenen. |
 
 Be om chunken i én tick og les den i en senere. Vent aldri inne i et kall. Serveren slipper chunken `plugin-terrain-ready-ticks` tick etter at den er lastet inn (100 som standard). Begge innstillingene står i `calcite.properties`. X og Z kan være fra og med −30 000 000 og opp til, men ikke lik, 30 000 000.
+
+Fra API 1.154 må du oppgi `world_write` og `events` og først abonnere på [`"terrain_result"`](events.md#world). Send forespørselen i et regionalt, globalt eller serveromfattende kall under en tick. Bruk **chunkkoordinater** fra og med `-1875000` til og med `1874999` på begge aksene. I `calcite.terrain` tar `request` en liste med koordinatpar av typen `TerrainChunk`. `request_area` tar med begge hjørnene og går gjennom hver rad i stigende X-rekkefølge før Z økes. Slik ber du om ni chunker rundt origo.
+
+```calx
+import calcite.{AbiError, RegionCtx, World}
+import calcite.terrain.{request_area}
+
+pub fn request_square(ctx: RegionCtx, world: World) -> i64 ! AbiError {
+    return try request_area(ctx, world, -1, -1, 1, 1)
+}
+```
+
+Ta vare på det positive forespørselsnummeret. Billettene deler grense med `terrain_request`. For en ny billett sjekker serveren terrenget opptil 101 ganger. Når verdenen er satt på pause, kan flere kontroller få samme ticknummer. Ber du om samme chunk igjen, får du tiden som gjenstår på billetten. Opptil 8 samleforespørsler per plugin og 256 på hele serveren kan vente på levering av resultatet. En verden som fortsatt åpnes, gir `pending`. Mislyktes åpningen, gir kallet `io_error`. Billettgrensen gjelder hele serveren, så én plugin kan bruke den opp. Be om få chunker om gangen, og prøv igjen etter `budget_exceeded`. En klar chunk blir værende innlastet til resultatet er levert, og vanligvis i 20 tick etterpå. Lastes pluginen inn på nytt før det, kommer det ikke noe resultat. Be da om chunkene på nytt.
+
+Du får `wrong_phase` uten abonnement, under innlasting og avslutning og i livekall eller kall til leverandører, tjenester eller forslagsfunksjoner. Hvis en kommando melder at den mislyktes, forkastes hele forespørselen selv om du allerede har fått et nummer.
 
 ## Blokker {#blocks}
 
