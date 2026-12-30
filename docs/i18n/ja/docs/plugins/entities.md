@@ -386,7 +386,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `stop_sound` | 音を止めます。 | `sound` と `category`。 |
 | `game_event` | 雨などのゲームイベント。 | `event` と `param`。 |
 
-`world_act` で何かを行うものは `explode` と `save` の2つです。`explode` は `at`、128 までの `power`、`fire`、0 ならブロックを壊さない `breaks`、`source` を受け取ります。`source` がなければ、壊れたブロックはすべてドロップします。あれば、TNT またはモブのゲームルールで決まり、`hurts_source` が 1 でない限り `source` は爆発のダメージを受けません。もう1つの `save` は `save-all flush` と同じくすべてのワールドを保存し、呼び出しが終わった時点でファイルは書き終わっています。 `forget_uuid` は、開いていないワールドの `name` を受け取り、Paper がそのフォルダーに保存した UUID を削除します。これには `whole_world` も必要です。
+`world_act` で何かを行うものは `explode` と `save` の2つです。`explode` は `at`、128 までの `power`、`fire`、0 ならブロックを壊さない `breaks`、`source` を受け取ります。`source` がなければ、壊れたブロックはすべてドロップします。あれば、TNT またはモブのゲームルールで決まり、`hurts_source` が 1 でない限り `source` は爆発のダメージを受けません。もう1つの `save` は `save-all flush` と同じくすべてのワールドを保存し、呼び出しが終わった時点でファイルは書き終わっています。 `forget_uuid` は、開いていないワールドの `name` を受け取り、Paper がそのフォルダーに保存した UUID を削除します。これには `whole_world` も必要です。 `put_player` は、UUID の `player` と、`get_saved` が返すものすべてである `data` を受け取り、オンラインでないプレイヤーのデータとして保存します。退出時の保存がまだ残っていれば、その後に書き込まれます。オンラインまたは参加中のプレイヤーなら `conflict`、一度も来たことがなければ `not_found`、データが別のプレイヤーのものか、ログイン時に読み込めないものなら `bad_argument` で失敗します。これには `player_admin` も必要です。
 
 ### 参照 {#looks}
 
@@ -427,7 +427,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_left` | ワールドから消えたときのエンティティの状態。保存されていた `data`、`box`、目の高さ `eyes`、存在していた `ticks`。残っていないものは空です。サーバーが残すのは、プラグインが問い合わせたもののうち最近の数千件で、Paper に従うプラグインが動いている間だけです。 | 持っていたハンドルの `entity`。 |
 | `get_synced_type` | ある種類のモブが作られた時点でクライアントが持つ値 `values`。形は `get_synced` と同じです。 | 種類の ID の `of`。 |
 | `get_path_type` | 歩くモブにとってその場所が何かを表す `type`。`walkable` のような、Minecraft での名前の小文字です。 | `pos`。 |
-| `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、前回退出した時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。 | `uuid` と、`kind` と `value`、または `times`。 |
+| `get_saved` | プレイヤーの保存された `data`、統計の `count`、または最初に来た時刻、前回退出した時刻、最後にログインした時刻、最後に見られた時刻。オンラインでなくてもかまいません。`stored` が 1 なら、`data` はオンラインのプレイヤーについても現在の状態ではなくファイルの内容で、まだ書き込み中の保存も含みます。 | `uuid` と、`kind` と `value`、または `times`。 |
 | `get_player_entity` | プレイヤーの `entity`。`player_entity` と違い、死亡してまだリスポーンしていないプレイヤーについても答え、その属性とデータを読み取れます。 | `player`。 |
 
 ### 状態の語 {#states}

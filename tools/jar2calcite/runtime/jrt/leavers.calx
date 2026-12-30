@@ -3,15 +3,16 @@ module jrt.leavers
 import jrt.base.{Ref, Thrown}
 import jrt.bodies.{Unborn, merged, tag_of}
 import jrt.classes.{CRAFT_PLAYER}
-import jrt.entities.{known_as}
-import jrt.entity_host.{body, saved, saved_player}
+import jrt.entities.{known_as, note_place}
+import jrt.entity_host.{act, body, put_player, saved, stored_player}
+import jrt.entity_values.{take_name}
 import jrt.inventories.{ender_inventory, player_inventory}
 import jrt.lost_entities.{keep_player}
 import jrt.not_built.{not_yet}
-import jrt.outside.{Uuid}
-import jrt.persistence.{keep_values}
+import jrt.outside.{Place, Uuid}
+import jrt.persistence.{hold_values, keep_values, left_data}
 import jrt.players.{has_left, is_here, uuid_of}
-import jrt.slots.{fill_left, keep_as_left, put_left_hand}
+import jrt.slots.{fill_left, keep_as_left, left_hand, put_left_hand, stacks_in}
 import jrt.stack.{Stack}
 import jrt.vm.{Vm}
 import std.nbt.{Tag}
@@ -59,19 +60,29 @@ fn items_in(data: Tag, key: str, slots: usize) -> List<Stack?> {
     return out
 }
 
-/// Has the old object take what's saved of them, as recorded on Paper 26.4.1 (round 153): it's as offline and as dead as before, and neither
-/// the file nor whoever plays by now changes. The persistent data stays the object's, as that isn't in the file here. While they play the
-/// server has nothing older of them than what they are, so it stays as it is.
+// Has the object of a player who has left be where `data` has them.
+fn stands(vm: mut Vm, player: Ref, data: Tag) {
+    let (List(at), List(turned)) = (data.get("Pos") ?? Tag.End, data.get("Rotation") ?? Tag.End) else return
+    let world = (data.get("Dimension") ?? Tag.End).as_str() else return
+    if at.len() != 3 or turned.len() != 2 { return }
+    let (n, way) = (at.map(|t| t.as_float() ?? 0.0), turned.map(|t| t.as_float() ?? 0.0))
+    note_place(mut vm, player, Place { world: world.copy(), x: n[0], y: n[1], z: n[2], yaw: f32.nearest(way[0]), pitch: f32.nearest(way[1]) })
+}
+
+/// Has the old object take what's in their file, as recorded on Paper 26.4.1 (round 153): it's as offline and as dead as before, and neither
+/// the file nor whoever plays by now changes. Once they play again it's what was last saved of them. Persistent data under a key that isn't
+/// in the file stays, and so does the name chat shows, which isn't in it (round 156).
 //@ org/bukkit/entity/Player.loadData()V
 pub fn load_data(vm: mut Vm, this: Ref) ! Thrown {
     try vm.not_null(this)
     if not vm.is_a(this, CRAFT_PLAYER) or not has_left(vm, this) or (try is_here(vm, this)) { fail not_yet(mut vm, "read a player's file while they're playing") }
     let who = try uuid_of(vm, this)
-    if vm.host.is_online(who) { return }
     let id = (try known_as(mut vm, this)) else return
-    let data = saved_player(vm.host, who) else return
+    let data = stored_player(vm.host, who) else return
     let at = vm.host.unborn.position(|u| u.id == id) else return
     vm.host.unborn[at].tag = data.copy()
+    stands(mut vm, this, data)
+    take_name(mut vm, this, data)
     var carried = items_in(data, "Inventory", FIRST_WORN)
     for name in WORN {
         let worn = (data.get("equipment") ?? Tag.End).get(name)
@@ -83,4 +94,55 @@ pub fn load_data(vm: mut Vm, this: Ref) ! Thrown {
     let chest = ender_inventory(mut vm, this)
     let stored = items_in(data, "EnderItems", 27)
     fill_left(mut vm, chest, stored)
+    var values = try left_data(vm, this)
+    for (key, value) in vm.host.bags.kept_saved(who) { values.insert(key.copy(), value.copy()) }
+    hold_values(mut vm, this, values)
+}
+
+// The items of `now` from `first` to before `last`, as a player's saved data lists them.
+fn listed(now: List<Stack?>, first: usize, last: usize) -> Tag {
+    var out: List<Tag> = []
+    for i in first..last.min(now.len()) {
+        let there = now[i].copy() else continue
+        let Compound(item) = there.to_nbt() ?? Tag.End else continue
+        var one = item.copy()
+        one.insert("Slot", Tag.Byte(i8.wrap(i)))
+        out.push(Tag.Compound(one))
+    }
+    return Tag.List(out)
+}
+
+/// Saves a player. One who has left is saved with what their old object has by now, so what a plugin changed in it is theirs once they're
+/// back, as recorded on Paper 26.4.1 (round 150). While they play Paper writes the old one's state over their file too, which loses what
+/// they have by then if the server stops hard (round 153). Here that does nothing.
+//@ org/bukkit/entity/Player.saveData()V
+pub fn save_data(vm: mut Vm, this: Ref) ! Thrown {
+    let who = try uuid_of(vm, this)
+    if try is_here(vm, this) {
+        _ = act(mut vm.host, who, "save", [])
+        return
+    }
+    if vm.host.is_online(who) { return }
+    let id = (try known_as(mut vm, this)) else return
+    let at = vm.host.unborn.position(|u| u.id == id) else return
+    var data = vm.host.unborn[at].tag.copy()
+    let pockets = player_inventory(mut vm, this)
+    let carried = stacks_in(mut vm, pockets)
+    var worn = LinkedMap<String, Tag>()
+    for (i, name) in WORN.enumerate() {
+        let there: Stack? = if FIRST_WORN + i < carried.len() { carried[FIRST_WORN + i].copy() } else { none }
+        if let s = there { if let item = s.to_nbt() { worn.insert(String(name), item) } }
+    }
+    let chest = ender_inventory(mut vm, this)
+    let stored = stacks_in(mut vm, chest)
+    let now: List<(str, Tag)> = [
+        ("Inventory", listed(carried, 0, FIRST_WORN)), ("equipment", Tag.Compound(worn)), ("EnderItems", listed(stored, 0, stored.len())),
+        ("SelectedItemSlot", Tag.Int(left_hand(vm, pockets))),
+    ]
+    // Merging would leave what's gone since of a compound.
+    for (key, value) in now { data = merged(merged(data, tag_of(key, Tag.End)), tag_of(key, value.copy())) }
+    if put_player(mut vm.host, who, data) {
+        let values = try left_data(vm, this)
+        vm.host.bags.keep_saved(who, values)
+    }
 }

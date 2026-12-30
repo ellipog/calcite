@@ -386,7 +386,7 @@ And these only change what a player's client shows, until the server next sends 
 | `stop_sound` | Stops sounds. | `sound` and `category`. |
 | `game_event` | A game event, such as rain. | `event` and `param`. |
 
-`world_act` has two that do something: `explode`, with `at`, `power`, up to 128, `fire`, `breaks`, 0 to leave blocks alone, and `source`. Without a `source` every block it breaks drops. With one, the game rules for TNT or for mobs decide, and the blast doesn't hurt it unless `hurts_source` is 1. The other, `save`, saves every world as `save-all flush` does, with the files complete when the call returns. `forget_uuid`, with the `name` of a world that isn't open, removes the UUID that Paper kept in its folder. It needs `whole_world` too.
+`world_act` has two that do something: `explode`, with `at`, `power`, up to 128, `fire`, `breaks`, 0 to leave blocks alone, and `source`. Without a `source` every block it breaks drops. With one, the game rules for TNT or for mobs decide, and the blast doesn't hurt it unless `hurts_source` is 1. The other, `save`, saves every world as `save-all flush` does, with the files complete when the call returns. `forget_uuid`, with the `name` of a world that isn't open, removes the UUID that Paper kept in its folder. It needs `whole_world` too. `put_player`, with `player`, a UUID, and `data`, all that `get_saved` gives, saves that for a player who isn't online. It comes after whatever their leave still saves. It fails with `conflict` for one who is online or joining, with `not_found` for one who has never been here, and with `bad_argument` if the data is another player's or a login couldn't read it. It needs `player_admin` too.
 
 ### Looks
 
@@ -427,7 +427,7 @@ And of a world, with `world_act`:
 | `get_left` | What an entity was as it went out of the world: what it saved as `data`, its `box`, how high its `eyes` are and for how many `ticks` it was there. Nothing for one that is not kept: the server keeps the last few thousand that a plugin asked about, and only while a plugin that follows Paper runs. | `entity`, the handle it had. |
 | `get_synced_type` | `values`, what clients have of a mob of a type as it's made, as `get_synced` has them. | `of`, the type's ID. |
 | `get_path_type` | What a place is to a mob that walks, `type`: Minecraft's name for it in small letters, such as `walkable`. | `pos`. |
-| `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, left the time before, last logged in and were last seen. They needn't be online. | `uuid`, and `kind` and `value`, or `times`. |
+| `get_saved` | A player's saved `data`, a statistic's `count`, or when they first came, left the time before, last logged in and were last seen. They needn't be online. With `stored` 1 `data` is what's in the file of one who's online too, with any save still on its way, and not what they have now. | `uuid`, and `kind` and `value`, or `times`. |
 | `get_player_entity` | A player's `entity`. Unlike `player_entity`, it answers for one who died and hasn't respawned yet, whose attributes and data can still be read. | `player`. |
 
 ### States

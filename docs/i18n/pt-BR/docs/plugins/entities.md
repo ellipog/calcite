@@ -386,7 +386,7 @@ E estas só mudam o que o cliente de um jogador mostra, até o servidor enviar d
 | `stop_sound` | Para sons. | `sound` e `category`. |
 | `game_event` | Um evento de jogo, como a chuva. | `event` e `param`. |
 
-`world_act` tem duas que fazem algo: `explode`, com `at`, `power`, até 128, `fire`, `breaks`, 0 para não mexer nos blocos, e `source`. Sem `source`, todos os blocos que ela quebra soltam algo. Com um, decidem as regras do jogo da TNT ou das criaturas, e a explosão não o fere, a menos que `hurts_source` seja 1. A outra, `save`, salva todos os mundos como `save-all flush`, e os arquivos estão completos quando a chamada termina. `forget_uuid`, com o `name` de um mundo que não está aberto, remove o UUID que o Paper guardou na pasta dele. Também precisa de `whole_world`.
+`world_act` tem duas que fazem algo: `explode`, com `at`, `power`, até 128, `fire`, `breaks`, 0 para não mexer nos blocos, e `source`. Sem `source`, todos os blocos que ela quebra soltam algo. Com um, decidem as regras do jogo da TNT ou das criaturas, e a explosão não o fere, a menos que `hurts_source` seja 1. A outra, `save`, salva todos os mundos como `save-all flush`, e os arquivos estão completos quando a chamada termina. `forget_uuid`, com o `name` de um mundo que não está aberto, remove o UUID que o Paper guardou na pasta dele. Também precisa de `whole_world`. `put_player`, com `player`, um UUID, e `data`, tudo o que `get_saved` dá, salva isso para um jogador que não está online. Vem depois do que a saída dele ainda estiver salvando. Falha com `conflict` se ele está online ou entrando, com `not_found` se nunca esteve aqui, e com `bad_argument` se os dados são de outro jogador ou se um login não conseguiria lê-los. Também precisa de `player_admin`.
 
 ### Consultas {#looks}
 
@@ -427,7 +427,7 @@ E de um mundo, com `world_act`:
 | `get_left` | O que uma entidade era ao sair do mundo: o que salvava em `data`, sua `box`, a altura dos `eyes` e por quantos `ticks` esteve lá. Nada para uma que não foi guardada: o servidor guarda os últimos milhares sobre os quais um plugin perguntou, e só enquanto roda um plugin que segue o Paper. | `entity`, o identificador que ela tinha. |
 | `get_synced_type` | `values`, o que os clientes têm de um mob de um tipo assim que é criado, como em `get_synced`. | `of`, o ID do tipo. |
 | `get_path_type` | O que um lugar é para um mob que anda, `type`: o nome que o Minecraft lhe dá em minúsculas, como `walkable`. | `pos`. |
-| `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, saiu da vez anterior, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. | `uuid`, e `kind` e `value`, ou `times`. |
+| `get_saved` | Os `data` salvos de um jogador, o `count` de uma estatística, ou quando ele chegou pela primeira vez, saiu da vez anterior, entrou pela última vez e foi visto pela última vez. Ele não precisa estar conectado. Com `stored` 1, `data` é, também para quem está online, o que está no arquivo dele, com o que ainda estiver sendo salvo, e não o que ele tem agora. | `uuid`, e `kind` e `value`, ou `times`. |
 | `get_player_entity` | O `entity` de um jogador. Ao contrário de `player_entity`, responde também por quem morreu e ainda não renasceu, cujos atributos e dados ainda podem ser lidos. | `player`. |
 
 ### Estados {#states}

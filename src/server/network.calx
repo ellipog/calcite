@@ -427,7 +427,7 @@ import plugin.abi_v1.{FEATURE_DYNAMIC_WORLDS, STATUS_BUDGET_EXCEEDED, STATUS_CON
 import std.fs.{disk_usage, is_dir, is_file, list as list_dir, make_dir, make_dir_all, read_text, remove_dir_all, remove_file, temp_dir, write as write_bytes}
 import std.path.{parent_dir}
 import std.zip.{Writer as ZipWriter, Zip}
-import storage.world.{FirstLevel, file_date, join as join_path, read_compressed, write_compressed}
+import storage.world.{FirstLevel, file_date, gzipped, join as join_path, read_compressed, write_compressed}
 import storage.world_gen.{WorldGenSettings, stem_type, world_gen_id}
 import server.i18n.{log_world_is_copy, log_older_world_brought, log_older_world_brings, log_older_world_fallback, log_older_world_kind, log_older_world_no_level, log_older_world_rules, log_older_world_unused, log_world_folder_slow, rule_everywhere}
 import server.watchdog.{Watch as WatchdogNote}
@@ -25143,6 +25143,13 @@ impl Network {
     /// a message comes on what this gives, or it's dropped (CAL-1974).
     pub fn stall_chunk_io_for_test(mut self, d: usize) -> Sender<bool>? {
         return self.levels[d].stall_chunk_io_for_test()
+    }
+
+    /// For a test: the saver writes no file more till a message comes on what this gives, or it's dropped, as on a slow disk
+    /// (CAL-2835).
+    pub fn stall_files_for_test(mut self) -> Sender<bool>? {
+        let saving = mut self.saving else return none
+        return some(saving.pause_files())
     }
 
     /// For a test: the generators that haven't started leave the tick thread `room` in place of what
@@ -60456,6 +60463,70 @@ impl Network {
         return LiveAnswer.Done(Tag.Compound(out))
     }
 
+    // Whether the player of the UUID `id` is here, or on their way in from their login on.
+    fn is_expected(self, id: Uuid) -> bool {
+        if self.seats.any(|s| s.0 == id) { return true }
+        for slot in 0..self.connections.len() {
+            let held = self.connections[slot] else continue
+            let c = held.value else continue
+            if c.handled { continue }
+            if let p = c.profile { if p.id == id { return true } }
+        }
+        // One who's being told of, such as in their own quit event.
+        for at in self.out_conns {
+            let con = unsafe { conn_at(at) }
+            let theirs = if let p = con.value.profile { p.id == id } else { false }
+            unsafe { _ = con.into_ptr() }
+            if theirs { return true }
+        }
+        return false
+    }
+
+    // Saves `data` in `m` as what the player of the UUID in `player` has, for a plugin that holds their object after they've left:
+    // then it's theirs as they come back (CAL-2835). It goes the way of a leave's own save and comes after that, so whoever logs in
+    // next reads this. Nobody who's here, or is on their way in, is touched, and nobody who has never been here gets a file.
+    fn player_put(mut self, m: JavaHashMap<String, Tag>) -> LiveAnswer {
+        let id = uuid_field(m, "player") else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no player")
+        var data = compound_in(m, "data")
+        if data.is_empty() { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no data") }
+        if data.contains("UUID") and uuid_field(data, "UUID") != some(id) { return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "the data is another player's") }
+        if self.link.recording() or self.link.replaying() { return LiveAnswer.Refused(STATUS_UNSUPPORTED, "not with recorded input") }
+        if self.is_expected(id) { return LiveAnswer.Refused(STATUS_CONFLICT, "the player is here or on their way in") }
+        let name = "a player who isn't here"
+        // This waits for what their leave saves.
+        let had = match self.player_data_saved(GameProfile { id: id, name: String(name), properties: List<ProfileProperty>() }) {
+            ok(some(found)) => found,
+            ok(none) => return LiveAnswer.Refused(STATUS_NOT_FOUND, "nobody of that UUID has been here"),
+            err(why) => return LiveAnswer.Refused(STATUS_IO_ERROR, why),
+        }
+        // What the server keeps there for itself stays, such as items it has yet to give back, and when they first came.
+        for (key, value) in had {
+            if not data.contains(key) and (key.starts_with("calcite:") or ["bukkit", "Paper", "BukkitValues"].any(|k| key == k)) { data.insert(key.copy(), value.copy()) }
+        }
+        data.insert(String("UUID"), Tag.IntArray(id.ints()))
+        if not data.contains("DataVersion") { data.insert(String("DataVersion"), Tag.Int(DATA_VERSION)) }
+        // Read as a login reads it, before anything is written.
+        var is_kept = false
+        var lines = List<Entry>()
+        let now = self.clock.date_time(unsafe { self.clock.local_offset() })
+        if let files = self.players {
+            is_kept = true
+            if let err(why) = files.load(id, String(name), now, mut lines, gzipped(Tag.Compound(data.copy()))) {
+                return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "nobody could log in with that: {why}")
+            }
+        }
+        if not is_kept or self.saving == none { return LiveAnswer.Refused(STATUS_UNSUPPORTED, "players aren't saved here") }
+        let save = Save.Player(id, String(name), Shared(Tag.Compound(data)))
+        if self.journal_every > 0 {
+            self.journal_snapshot_with([], [save], true, false)
+        } else {
+            var saving = self.saving.take()!
+            saving.save(save, leaves: true)
+            self.saving = some(saving)
+        }
+        return LiveAnswer.Done(Tag.Byte(1))
+    }
+
     // What the player of the UUID in `m` has saved, `data`, or how much of the statistic in `kind` and
     // `value` where it has those, `count`. They needn't be here: it's what their files say then, and
     // nothing for who has none (CAL-2835).
@@ -60504,9 +60575,12 @@ impl Network {
             for e in lines { self.logs.push(e.copy()) }
             return LiveAnswer.Done(Tag.Compound(out))
         }
-        if let slot = here {
-            out.insert(String("data"), self.player_data_tag(slot))
-            return LiveAnswer.Done(Tag.Compound(out))
+        // With `stored` it's what the file has, or gets with a save that's on its way, also of one who's here.
+        if int_or(m, "stored", 0) == 0 {
+            if let slot = here {
+                out.insert(String("data"), self.player_data_tag(slot))
+                return LiveAnswer.Done(Tag.Compound(out))
+            }
         }
         match self.player_data_saved(GameProfile { id: id, name: String("a player who isn't here"), properties: List<ProfileProperty>() }) {
             ok(some(data)) => out.insert(String("data"), Tag.Compound(data)),
@@ -60975,6 +61049,7 @@ impl Network {
     fn plugin_world_act(mut self, d: usize, what: String, m: JavaHashMap<String, Tag>, plugin: String) -> LiveAnswer {
         match what {
             "add_player" => return self.player_added(d, m, plugin),
+            "put_player" => return self.player_put(m),
             "explode" => {
                 let (x, y, z) = point_field(m, "at") else return LiveAnswer.Refused(STATUS_BAD_ARGUMENT, "no place")
                 // The rays of a stronger one take minutes.
@@ -212383,6 +212458,65 @@ fn a_trip_ends_with_the_connection() {
     let landed = server.try_trip(Trip { owner: 0, epoch: 0, player: raw, to: to, request: 1 })
     let is_refused = if let TripLanding.Unavailable = landed { true } else { false }
     assert(is_refused and server.plugin_later_slot(raw) == none, "and nothing moves them any more")
+}
+
+// What `put_player` is asked to save, `data` as SNBT, for the player `id`.
+fn put_ask(id: Uuid, data: String) -> JavaHashMap<String, Tag> {
+    var m = JavaHashMap<String, Tag>()
+    m.insert(String("player"), Tag.IntArray(id.ints()))
+    m.insert(String("data"), parse_snbt(data)!)
+    return m
+}
+
+// A plugin saves who has left, and nobody else, and nothing a login couldn't read (CAL-2835).
+@test
+fn a_plugin_saves_who_has_left() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    let dir = temp_dir()!
+    let folder = join_path(dir.copy(), "players/data")
+    make_dir_all(folder)!
+    let files = PlayerFiles { folder: folder }
+    server.open_saving(files.copy(), dir.copy())
+    server.players = some(files.copy())
+    let (here, left, never) = (Uuid.new(1, 2), Uuid.new(3, 4), Uuid.new(5, 6))
+    var c = server.take_conn(slot)!
+    c.profile = some(GameProfile { id: here, name: "Steve", properties: [] })
+    server.put_conn(slot, c)
+    var lines = List<Entry>()
+    for id in [here, left] {
+        files.save(id, "a player", parse_snbt("\{DataVersion:{DATA_VERSION},XpLevel:3,\"calcite:pending_returns\":[\{id:\"minecraft:stone\",count:1\}]\}")!, mut lines)
+    }
+    // The frog's kind was a word by then.
+    let unreadable = #"{DataVersion:3086,UUID:[I;0,3,0,4],RootVehicle:{Attach:[I;1,2,3,4],Entity:{id:"minecraft:frog",Variant:7}}}"#
+    let asks = [
+        (JavaHashMap<String, Tag>(), STATUS_BAD_ARGUMENT, "for nobody"),
+        (put_ask(left, "\{\}"), STATUS_BAD_ARGUMENT, "nothing"),
+        (put_ask(left, "\{XpLevel:7,UUID:[I;0,1,0,2]\}"), STATUS_BAD_ARGUMENT, "somebody else's"),
+        (put_ask(here, "\{XpLevel:7\}"), STATUS_CONFLICT, "for one who's here"),
+        (put_ask(never, "\{XpLevel:7\}"), STATUS_NOT_FOUND, "for one who has never been here"),
+        (put_ask(left, unreadable), STATUS_BAD_ARGUMENT, "what no login could read"),
+    ]
+    for (m, wanted, what) in asks {
+        let LiveAnswer.Refused(status, why) = server.player_put(m) else panic("{what} is saved")
+        assert(status == wanted, "{what}: {status}, {why}")
+    }
+    for (id, wanted) in [(here, 3), (left, 3)] {
+        let had = saved_by(mut server, id)
+        assert(int_or(had, "XpLevel", 0) == wanted, "nothing of that is saved")
+    }
+    let LiveAnswer.Done(_) = server.player_put(put_ask(left, "\{XpLevel:7\}")) else panic("what somebody had isn't saved")
+    let now = saved_by(mut server, left)
+    assert(int_or(now, "XpLevel", 0) == 7 and int_or(now, "DataVersion", 0) == DATA_VERSION, "it's what a login reads next")
+    assert(now.contains("calcite:pending_returns"), "with what the server has yet to give back")
+    // The saver may be writing it just now.
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+// What a login of the player `id` would read just now.
+fn saved_by(server: mut Network, id: Uuid) -> JavaHashMap<String, Tag> {
+    return server.player_data_saved(GameProfile { id: id, name: "a player", properties: [] })!!
 }
 
 @test

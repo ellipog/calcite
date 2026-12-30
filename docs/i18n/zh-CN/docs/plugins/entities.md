@@ -386,7 +386,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `stop_sound` | 停止声音。 | `sound` 和 `category`。 |
 | `game_event` | 游戏事件，例如下雨。 | `event` 和 `param`。 |
 
-`world_act` 有两个执行更改的操作：`explode`，接受 `at`、最大为 128 的 `power`、`fire`、为 0 时不破坏方块的 `breaks`，以及 `source`。没有 `source` 时，被破坏的方块全部掉落；有 `source` 时，由 TNT 或生物的游戏规则决定，并且除非 `hurts_source` 为 1，爆炸不会伤害它。另一个 `save` 像 `save-all flush` 一样保存所有世界，调用返回时文件已经写完。`forget_uuid` 接受一个未打开世界的 `name`，移除 Paper 保存在其文件夹中的 UUID。它还需要 `whole_world`。
+`world_act` 有两个执行更改的操作：`explode`，接受 `at`、最大为 128 的 `power`、`fire`、为 0 时不破坏方块的 `breaks`，以及 `source`。没有 `source` 时，被破坏的方块全部掉落；有 `source` 时，由 TNT 或生物的游戏规则决定，并且除非 `hurts_source` 为 1，爆炸不会伤害它。另一个 `save` 像 `save-all flush` 一样保存所有世界，调用返回时文件已经写完。`forget_uuid` 接受一个未打开世界的 `name`，移除 Paper 保存在其文件夹中的 UUID。它还需要 `whole_world`。`put_player` 接受 `player`（一个 UUID）和 `data`（`get_saved` 给出的全部内容），为不在线的玩家保存这些数据。它在该玩家离开时仍未写完的保存之后进行。玩家在线或正在加入时以 `conflict` 失败，从未来过时以 `not_found` 失败，数据属于其他玩家或登录时无法读取时以 `bad_argument` 失败。它还需要 `player_admin`。
 
 ### 查询 {#looks}
 
@@ -427,7 +427,7 @@ pub fn strike(ctx: ServerCtx, src: Source, target: Player) -> Text ! Text {
 | `get_left` | 实体离开世界时的样子：它保存的 `data`、它的 `box`、眼睛高度 `eyes`，以及它存在了多少 `ticks`。没有保留的则为空：服务器只保留插件询问过的最近几千个，而且只在有遵循 Paper 的插件运行时保留。 | 它当时的句柄 `entity`。 |
 | `get_synced_type` | `values`，某类生物刚生成时客户端拥有的值，写法与 `get_synced` 相同。 | `of`，类型的 ID。 |
 | `get_path_type` | 某处对行走的生物来说是什么，`type`：Minecraft 所用名称的小写，如 `walkable`。 | `pos`。 |
-| `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上一次离开、上次登录和上次出现的时间。玩家不必在线。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
+| `get_saved` | 玩家保存的 `data`、一项统计的 `count`，或其首次到来、上一次离开、上次登录和上次出现的时间。玩家不必在线。`stored` 为 1 时，即使玩家在线，`data` 也是其文件中的内容（包括仍在写入的保存），而不是玩家当前的状态。 | `uuid`，以及 `kind` 和 `value`，或 `times`。 |
 | `get_player_entity` | 玩家的 `entity`。与 `player_entity` 不同，它对已死亡但尚未重生的玩家也有答复，其属性和数据仍可读取。 | `player`。 |
 
 ### 状态词 {#states}

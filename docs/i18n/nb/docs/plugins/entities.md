@@ -386,7 +386,7 @@ Og disse endrer bare hva spillerens klient viser, til serveren neste gang sender
 | `stop_sound` | Stopper lyder. | `sound` og `category`. |
 | `game_event` | En spillhendelse, for eksempel regn. | `event` og `param`. |
 
-`world_act` har to handlinger som gjør noe: `explode`, med `at`, `power`, opptil 128, `fire`, `breaks`, 0 for å la blokkene være, og `source`. Uten `source` slipper hver blokk som ødelegges noe. Med en avgjør spillreglene for TNT eller for mobber, og eksplosjonen skader den ikke med mindre `hurts_source` er 1. Den andre, `save`, lagrer alle verdener slik `save-all flush` gjør, og filene er ferdig skrevet når kallet er over. `forget_uuid`, med `name` til en verden som ikke er åpen, fjerner UUID-en Paper lagret i mappen dens. Den krever også `whole_world`.
+`world_act` har to handlinger som gjør noe: `explode`, med `at`, `power`, opptil 128, `fire`, `breaks`, 0 for å la blokkene være, og `source`. Uten `source` slipper hver blokk som ødelegges noe. Med en avgjør spillreglene for TNT eller for mobber, og eksplosjonen skader den ikke med mindre `hurts_source` er 1. Den andre, `save`, lagrer alle verdener slik `save-all flush` gjør, og filene er ferdig skrevet når kallet er over. `forget_uuid`, med `name` til en verden som ikke er åpen, fjerner UUID-en Paper lagret i mappen dens. Den krever også `whole_world`. `put_player`, med `player`, en UUID, og `data`, alt det `get_saved` gir, lagrer det for en spiller som ikke er pålogget. Det kommer etter det som fortsatt lagres fra da spilleren forlot serveren. Den feiler med `conflict` for en som er pålogget eller på vei inn, med `not_found` for en som aldri har vært her, og med `bad_argument` hvis dataene er en annen spillers eller en innlogging ikke kunne lest dem. Den krever også `player_admin`.
 
 ### Oppslag {#looks}
 
@@ -427,7 +427,7 @@ Og for en verden, med `world_act`:
 | `get_left` | Hva en entitet var da den forsvant fra verdenen: det den lagret som `data`, `box`, hvor høyt `eyes` sitter, og hvor mange `ticks` den var der. Ingenting for en som ikke er tatt vare på: serveren tar vare på de siste få tusen som en plugin har spurt om, og bare mens en plugin som følger Paper kjører. | `entity`, håndtaket den hadde. |
 | `get_synced_type` | `values`, det klientene har av en mob av en type idet den lages, slik `get_synced` har dem. | `of`, typens ID. |
 | `get_path_type` | Hva et sted er for en mob som går, `type`: navnet Minecraft har på det, med små bokstaver, som `walkable`. | `pos`. |
-| `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, gikk forrige gang, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. | `uuid`, og `kind` og `value`, eller `times`. |
+| `get_saved` | De lagrede dataene til en spiller, `data`, tallet i en statistikk, `count`, eller når spilleren først kom, gikk forrige gang, sist logget inn og sist ble sett. Spilleren trenger ikke å være logget inn. Med `stored` 1 er `data` det som står i filen også for en som er pålogget, med lagringer som fortsatt er på vei, og ikke det spilleren har nå. | `uuid`, og `kind` og `value`, eller `times`. |
 | `get_player_entity` | `entity` for en spiller. I motsetning til `player_entity` svarer det også for en som er død og ikke har kommet tilbake ennå. Attributtene og dataene kan fortsatt leses. | `player`. |
 
 ### Tilstander {#states}
