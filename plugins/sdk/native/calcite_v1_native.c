@@ -4288,4 +4288,12 @@ int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* ou
     return t->live_entity_weapon(t->host, ctx, entity, out_ptr, out_cap);
 }
 
+int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 531u || (size_t)t->struct_size < offsetof(CalciteHostV1, net_payload_kind) + sizeof(t->net_payload_kind) || t->net_payload_kind == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->net_payload_kind(t->host, ctx, out);
+}
+
 #endif

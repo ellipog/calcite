@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 149u
-#define CALCITE_V1_ABI_VERSION 0x10095u
-#define CALCITE_V1_FN_COUNT 531u
+#define CALCITE_V1_ABI_MINOR 150u
+#define CALCITE_V1_ABI_VERSION 0x10096u
+#define CALCITE_V1_FN_COUNT 532u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -751,6 +751,12 @@ extern "C" {
 #define CALCITE_V1_LIVE_EXPLODE_FLAG_INCLUDE_SOURCE 1u
 #define CALCITE_V1_PAUSE_HOLD_RELEASE 0u
 #define CALCITE_V1_PAUSE_HOLD_UNTIL_RELEASED 4294967295u
+#define CALCITE_V1_NET_PAYLOAD_KIND_TASK_START 1u
+#define CALCITE_V1_NET_PAYLOAD_KIND_TASK_REPLY 2u
+#define CALCITE_V1_NET_PAYLOAD_KIND_LOGIN_DECLINED 3u
+#define CALCITE_V1_NET_PAYLOAD_KIND_LOGIN_REPLY 4u
+#define CALCITE_V1_NET_PAYLOAD_KIND_CONFIG_PAYLOAD 5u
+#define CALCITE_V1_NET_PAYLOAD_KIND_PLAY_PAYLOAD 6u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -2674,6 +2680,7 @@ typedef struct CalciteHostV1 {
     int32_t (*world_set_void_damage)(void* host, uint64_t ctx, uint64_t world, uint32_t enabled, float amount, double offset);
     int32_t (*entity_weapon)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_weapon)(void* host, uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*net_payload_kind)(void* host, uint64_t ctx, uint32_t* out);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5325,6 +5332,11 @@ CALCITE_V1_IMPORT("entity_weapon") int32_t calcite_v1_entity_weapon(uint64_t ctx
  * Returns `conflict` if another worker owns the entity. (ID 530)
  */
 CALCITE_V1_IMPORT("live_entity_weapon") int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+/* Identifies the input of the current `config_task` or `message` callback. Leaves the target and
+ * input bytes unchanged. Returns `wrong_phase` outside the plugin's own payload or task callback.
+ * (ID 531)
+ */
+CALCITE_V1_IMPORT("net_payload_kind") int32_t calcite_v1_net_payload_kind(uint64_t ctx, uint32_t* out);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

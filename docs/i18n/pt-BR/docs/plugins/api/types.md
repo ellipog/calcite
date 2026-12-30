@@ -1174,6 +1174,19 @@ Os dois valores especiais de `ticks` em `server_pause_hold`.
 | `release` | 0 | Retira o pedido deste plugin. |
 | `until_released` | 4294967295 | Vale até o plugin retirar o pedido. |
 
+### NetPayloadKind
+
+Origem da chamada de rede. Versões futuras podem incluir mais casos, mas uma entrada que já tem um deles o mantém.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `task_start` | 1 | Uma tarefa de configuração começa. A entrada lista os canais anunciados pelo cliente, separados por bytes NUL. |
+| `task_reply` | 2 | Uma tarefa de configuração recebe o canal como uma string do protocolo seguida pelos dados. |
+| `login_declined` | 3 | O cliente recusou uma consulta de login. A entrada está vazia. |
+| `login_reply` | 4 | O cliente respondeu a uma consulta de login. A resposta pode estar vazia. |
+| `config_payload` | 5 | Um canal recebeu dados na configuração fora da tarefa em andamento do seu proprietário. |
+| `play_payload` | 6 | Um canal recebeu dados durante o jogo. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

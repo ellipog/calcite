@@ -1174,6 +1174,19 @@ Los dos valores especiales de `ticks` en `server_pause_hold`.
 | `release` | 0 | Retira la petición de este plugin. |
 | `until_released` | 4294967295 | Se mantiene hasta que el plugin la retire. |
 
+### NetPayloadKind
+
+Motivo de la llamada de red. Las versiones posteriores pueden añadir más casos, pero una entrada que ya tiene uno de ellos lo conserva.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `task_start` | 1 | Empieza una tarea de configuración. La entrada enumera los canales anunciados por el cliente, separados por bytes NUL. |
+| `task_reply` | 2 | Una tarea de configuración recibe el canal como cadena del protocolo seguida de los datos. |
+| `login_declined` | 3 | El cliente rechazó una consulta de inicio de sesión. La entrada está vacía. |
+| `login_reply` | 4 | El cliente respondió a una consulta de inicio de sesión. La respuesta puede estar vacía. |
+| `config_payload` | 5 | Un canal recibió datos durante la configuración fuera de la tarea en curso de su propietario. |
+| `play_payload` | 6 | Un canal recibió datos durante el juego. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.
