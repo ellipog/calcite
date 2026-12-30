@@ -122,3 +122,23 @@ int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t 
 | `contents` | `bytes` | Los bytes del archivo. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## loot_table_add
+
+Añade grupos a una tabla de botín durante la carga. Se tiran después de los de la tabla, en el orden de carga de los plugins, y se vuelven a añadir cada vez que se cargan los paquetes de datos. No se ejecuta código del plugin al tirar la tabla. El servidor registra una adición que no puede usar y carga la tabla sin ella. De forma predeterminada, los cambios requieren reiniciar el servidor. Con `plugin-reload-registry-policy=reconfigure`, una recarga sustituye toda la lista de este plugin y las tablas cambian en el siguiente `/reload`. Máximo de 256 adiciones por plugin y 1024 en total.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, solo durante la carga | `registries` | `custom_registries` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `table` | `str` | El ID de la tabla, como `minecraft:chests/simple_dungeon` o `minecraft:blocks/stone`, de hasta 256 bytes. |
+| `definition` | `str` | JSON de paquete de datos de hasta 8192 bytes: un objeto que solo contiene `pools`, una lista no vacía de grupos de botín. |
+| `flags` | `u32` | Indicadores de `LootAdd`. Con 0 no se toca una tabla que viene de uno de los paquetes de datos del mundo, y con `data_packs` se añaden los grupos también ahí. |
+
+Devuelve 0 si la operación se completa correctamente.

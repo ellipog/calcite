@@ -15,13 +15,13 @@ pub const ABI_NAME: str = "calcite_v1"
 /// The ABI's major version. A plugin built for another major version is refused at load (D35).
 pub const ABI_MAJOR: u32 = 1
 /// The ABI's minor version. Minor versions only append.
-pub const ABI_MINOR: u32 = 156
+pub const ABI_MINOR: u32 = 157
 /// The version as `major << 16 | minor`, as `abi_version` and `calcite_v1_plugin_abi` give it.
-pub const ABI_VERSION: u32 = 0x1009c
+pub const ABI_VERSION: u32 = 0x1009d
 /// The first ID `event_define` gives a plugin event.
 pub const PLUGIN_EVENT_BASE: u32 = 65536
 /// How many functions the ABI has, which is also the native host table's slot count.
-pub const FN_COUNT: u32 = 548
+pub const FN_COUNT: u32 = 549
 /// How many events the ABI defines.
 pub const EVENT_COUNT: u32 = 121
 /// How many providers the ABI defines.
@@ -1849,6 +1849,8 @@ pub const STATISTIC_EDIT_SET: u32 = 1
 pub const STATISTIC_EDIT_INCREASE: u32 = 2
 /// `StatisticEdit.decrease`: Subtract a positive amount.
 pub const STATISTIC_EDIT_DECREASE: u32 = 3
+/// `LootAdd.data_packs`: Also add the pools where one of the world's data packs supplies the table.
+pub const LOOT_ADD_DATA_PACKS: u32 = 1
 
 /// The `status_ping` event. A client pinged the server list. Changing the fields changes the reply.
 pub const EVENT_STATUS_PING: u32 = 0
@@ -3648,6 +3650,8 @@ pub const FN_LIVE_TEAM_MEMBERS: u32 = 545
 pub const FN_LIVE_TEAM_EDIT: u32 = 546
 /// The `live_team_move` function's ID.
 pub const FN_LIVE_TEAM_MOVE: u32 = 547
+/// The `loot_table_add` function's ID.
+pub const FN_LOOT_TABLE_ADD: u32 = 548
 
 /// The size of a `Uuid` record, in bytes.
 pub const UUID_SIZE: usize = 16
@@ -9115,6 +9119,11 @@ pub fn valid_statistic_edit(v: u64) -> bool {
     return v == 1 or v == 2 or v == 3
 }
 
+/// Whether `v` is a `LootAdd` value this version defines, or a set of them.
+pub fn valid_loot_add(v: u64) -> bool {
+    return (v & ~0x1) == 0
+}
+
 /// Whether `v` is an event this version defines or a plugin event's ID.
 pub fn valid_event(v: u64) -> bool {
     return v < u64(EVENT_COUNT) or (v >= u64(PLUGIN_EVENT_BASE) and v <= 0xFFFFFFFF)
@@ -9703,6 +9712,7 @@ pub fn fn_info(id: u32) -> FnInfo? {
         545 => some(FnInfo { id: 545, name: "live_team_members", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 156, protocol: false, arity: 5, wire: "u64 cptr len i32 mptr len" }),
         546 => some(FnInfo { id: 546, name: "live_team_edit", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 156, protocol: false, arity: 5, wire: "u64 cptr len i32 cptr len" }),
         547 => some(FnInfo { id: 547, name: "live_team_move", group: "live", scopes: 64, load_only: false, feature: 14, capability: 31, since_minor: 156, protocol: false, arity: 8, wire: "u64 cptr len i32 cptr len i32 cptr len" }),
+        548 => some(FnInfo { id: 548, name: "loot_table_add", group: "registry", scopes: 2, load_only: true, feature: 3, capability: 9, since_minor: 157, protocol: false, arity: 5, wire: "u64 cptr len cptr len u32" }),
         _ => none,
     }
 }
@@ -10258,6 +10268,7 @@ pub fn fn_by_name(name: String) -> u32? {
         "live_team_members" => some(545),
         "live_team_edit" => some(546),
         "live_team_move" => some(547),
+        "loot_table_add" => some(548),
         _ => none,
     }
 }
@@ -15571,6 +15582,16 @@ pub interface HostV1 {
     fn live_team_move(mut self, ctx: CtxToken, source: String, source_serial: i32, destination: String, destination_serial: i32, entries: List<u8>) -> i32 {
         return STATUS_UNSUPPORTED
     }
+
+    /// Adds pools to a loot table during load. They roll after the table's own, in the plugins'
+    /// load order, and are put in again each time the data packs load. No plugin code runs when the
+    /// table is rolled. The server logs an addition it can't use and loads the table without it.
+    /// Changes require a restart by default. With `plugin-reload-registry-policy=reconfigure`, a
+    /// reload replaces this plugin's whole list, and the tables follow at the next `/reload`.
+    /// Limits are 256 additions per plugin and 1024 total.
+    fn loot_table_add(mut self, ctx: CtxToken, table: String, definition: String, flags: u32) -> i32 {
+        return STATUS_UNSUPPORTED
+    }
 }
 
 fn wire_bool(v: u64) -> bool? {
@@ -16193,6 +16214,7 @@ pub fn dispatch(host: mut dyn HostV1, mem: mut dyn Memory, id: u32, ctx: CtxToke
         545 => call_live_team_members(mut host, mut mem, ctx, args),
         546 => call_live_team_edit(mut host, mem, ctx, args),
         547 => call_live_team_move(mut host, mem, ctx, args),
+        548 => call_loot_table_add(mut host, mem, ctx, args),
         _ => STATUS_UNSUPPORTED,
     }
 }
@@ -23594,4 +23616,13 @@ fn call_live_team_move(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, arg
     let destination_serial = i32.wrap(args[5])
     let entries = mem.read(args[6], args[7]) else return STATUS_BAD_ARGUMENT
     return host.live_team_move(ctx, source, source_serial, destination, destination_serial, entries)
+}
+
+fn call_loot_table_add(host: mut dyn HostV1, mem: dyn Memory, ctx: CtxToken, args: List<u64>) -> i32 {
+    let table_bytes = mem.read(args[0], args[1]) else return STATUS_BAD_ARGUMENT
+    let table = String.from_utf8(table_bytes) else return STATUS_BAD_UTF8
+    let definition_bytes = mem.read(args[2], args[3]) else return STATUS_BAD_ARGUMENT
+    let definition = String.from_utf8(definition_bytes) else return STATUS_BAD_UTF8
+    let flags = u32.wrap(args[4])
+    return host.loot_table_add(ctx, table, definition, flags)
 }

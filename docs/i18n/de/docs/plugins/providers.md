@@ -490,6 +490,8 @@ In den folgenden Fällen entfällt die Abfrage.
 - Direkt eingebettete Tabellen und der im Tresor angezeigte Gegenstand.
 - Ziehungen und Tötungen durch eigene Aufrufe einer [Live-Instanz](live-instance.md).
 
+Mit [`loot_table_add`](registries.md#loot-tables) kannst du Tabellen Pools hinzufügen, auch den hier genannten.
+
 Die Registrierung von Vanilla-Tabellen unter `blocks/`, `chests/`, `barrels/`, `dispensers/` oder `pots/` ergibt `unsupported`. Ausnahmen sind die Tresorbelohnungen `minecraft:chests/trial_chambers/reward` und `minecraft:chests/trial_chambers/reward_ominous`. Der Server kann nicht erkennen, wo ein Datenpaket seine eigenen Tabellen auswertet. Eine solche Registrierung wird daher auch geladen, wenn der Server die Tabelle nie abfragt.
 
 ## Handel {#trades}

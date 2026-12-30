@@ -1207,6 +1207,14 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `increase` | 2 | 正の値を加算する。 |
 | `decrease` | 3 | 正の値を減算する。 |
 
+### LootAdd
+
+`loot_table_add` の `flags` に指定する値。 ビット集合です。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `data_packs` | 1 | ワールドのデータパックが提供するテーブルにもプールを追加します。 |
+
 ## レイアウト {#layouts}
 
 レイアウトは固定のリトルエンディアンレコードで、C、Calx、WASM で共通です。オフセットとサイズの単位はバイトです。

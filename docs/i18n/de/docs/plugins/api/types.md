@@ -1207,6 +1207,14 @@ Direkte Änderung einer Spielerstatistik.
 | `increase` | 2 | Einen positiven Betrag addieren. |
 | `decrease` | 3 | Einen positiven Betrag abziehen. |
 
+### LootAdd
+
+Woraus `flags` von `loot_table_add` besteht. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `data_packs` | 1 | Fügt die Pools auch dort hinzu, wo ein Datenpaket der Welt die Tabelle liefert. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.

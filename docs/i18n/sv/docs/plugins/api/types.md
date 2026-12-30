@@ -1207,6 +1207,14 @@ En direkt ändring av en spelares statistik.
 | `increase` | 2 | Lägg till ett positivt belopp. |
 | `decrease` | 3 | Dra av ett positivt belopp. |
 
+### LootAdd
+
+Vad `flags` i `loot_table_add` består av. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `data_packs` | 1 | Lägg till poolerna även där ett av världens datapaket har tabellen. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

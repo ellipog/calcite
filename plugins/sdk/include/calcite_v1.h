@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 156u
-#define CALCITE_V1_ABI_VERSION 0x1009cu
-#define CALCITE_V1_FN_COUNT 548u
+#define CALCITE_V1_ABI_MINOR 157u
+#define CALCITE_V1_ABI_VERSION 0x1009du
+#define CALCITE_V1_FN_COUNT 549u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -763,6 +763,7 @@ extern "C" {
 #define CALCITE_V1_STATISTIC_EDIT_SET 1u
 #define CALCITE_V1_STATISTIC_EDIT_INCREASE 2u
 #define CALCITE_V1_STATISTIC_EDIT_DECREASE 3u
+#define CALCITE_V1_LOOT_ADD_DATA_PACKS 1u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -2717,6 +2718,7 @@ typedef struct CalciteHostV1 {
     int32_t (*live_team_members)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_team_edit)(void* host, uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
     int32_t (*live_team_move)(void* host, uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+    int32_t (*loot_table_add)(void* host, uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5446,6 +5448,14 @@ CALCITE_V1_IMPORT("live_team_edit") int32_t calcite_v1_live_team_edit(uint64_t c
  * (ID 547)
  */
 CALCITE_V1_IMPORT("live_team_move") int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+/* Adds pools to a loot table during load. They roll after the table's own, in the plugins' load
+ * order, and are put in again each time the data packs load. No plugin code runs when the table is
+ * rolled. The server logs an addition it can't use and loads the table without it. Changes require
+ * a restart by default. With `plugin-reload-registry-policy=reconfigure`, a reload replaces this
+ * plugin's whole list, and the tables follow at the next `/reload`. Limits are 256 additions per
+ * plugin and 1024 total. (ID 548)
+ */
+CALCITE_V1_IMPORT("loot_table_add") int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

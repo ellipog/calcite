@@ -490,6 +490,8 @@ Den spør ikke om disse trekningene:
 - En tabell som er skrevet direkte på stedet, og itemet en vault viser fram.
 - Det en [live-instans](live-instance.md) trekker eller dreper i sine egne kall.
 
+Bruk [`loot_table_add`](registries.md#loot-tables) for å legge puljer til en tabell, også disse.
+
 Registrering av en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `dispensers/` eller `pots/` gir feilen `unsupported`, bortsett fra vault-belønningene `minecraft:chests/trial_chambers/reward` og `minecraft:chests/trial_chambers/reward_ominous`. Serveren kan ikke vite hvor en datapack trekker fra sine egne tabeller, så en registrering for en av dem lastes inn selv om serveren aldri spør om den.
 
 ## Handel {#trades}

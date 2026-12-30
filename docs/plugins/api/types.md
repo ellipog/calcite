@@ -1207,6 +1207,14 @@ A direct change to a player's statistic.
 | `increase` | 2 | Add a positive amount. |
 | `decrease` | 3 | Subtract a positive amount. |
 
+### LootAdd
+
+What `flags` of `loot_table_add` is made of. A bit set.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `data_packs` | 1 | Also add the pools where one of the world's data packs supplies the table. |
+
 ## Layouts
 
 Layouts are fixed little-endian records, the same in C, Calx and WASM. Offsets and sizes are in bytes.

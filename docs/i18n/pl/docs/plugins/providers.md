@@ -490,6 +490,8 @@ W poniższych przypadkach serwer nie wywołuje dostawcy.
 - Tabela zdefiniowana bezpośrednio w miejscu użycia i przedmiot wyświetlany przez skarbiec.
 - Łupy wylosowane przez [instancję live](live-instance.md) lub pochodzące z bytów, które zabiła w ramach własnych wywołań.
 
+Aby dodać pule do tabeli, także jednej z powyższych, użyj [`loot_table_add`](registries.md#loot-tables).
+
 Próba rejestracji dla tabeli z wersji Vanilla w `blocks/`, `chests/`, `barrels/`, `dispensers/` lub `pots/` zwraca `unsupported`. Wyjątkiem są nagrody ze skarbców `minecraft:chests/trial_chambers/reward` i `minecraft:chests/trial_chambers/reward_ominous`. Serwer nie wie, gdzie paczka danych korzysta z własnych tabel, więc rejestracja dla takiej tabeli powiedzie się, nawet jeśli serwer nigdy nie zapyta o nią dostawcy.
 
 ## Handel {#trades}

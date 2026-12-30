@@ -490,6 +490,8 @@ No pregunta por estas tiradas:
 - Una tabla escrita en línea y el objeto que muestra una bóveda.
 - Lo que una [instancia live](live-instance.md) tira o mata en sus propias llamadas.
 
+Para añadir grupos a una tabla, incluidas estas, usa [`loot_table_add`](registries.md#loot-tables).
+
 Reclamar una tabla de vanilla de `blocks/`, `chests/`, `barrels/`, `dispensers/` o `pots/` falla con `unsupported`, salvo las recompensas de bóveda `minecraft:chests/trial_chambers/reward` y `minecraft:chests/trial_chambers/reward_ominous`. El servidor no puede saber dónde tira un paquete de datos sus propias tablas, así que una reclamación sobre una de ellas carga aunque nunca se pregunte por ella.
 
 ## Comercio {#trades}

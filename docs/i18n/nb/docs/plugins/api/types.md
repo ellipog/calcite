@@ -1207,6 +1207,14 @@ En direkte endring av en spillers statistikk.
 | `increase` | 2 | Legg til en positiv verdi. |
 | `decrease` | 3 | Trekk fra en positiv verdi. |
 
+### LootAdd
+
+Det `flags` i `loot_table_add` består av. Et sett med bitflagg.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `data_packs` | 1 | Legg til puljene også der en av verdenens datapakker leverer tabellen. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

@@ -1207,6 +1207,14 @@ Bezpośrednia zmiana statystyki gracza.
 | `increase` | 2 | Dodaje wartość dodatnią. |
 | `decrease` | 3 | Odejmuje wartość dodatnią. |
 
+### LootAdd
+
+Z czego składa się `flags` w `loot_table_add`. Zbiór bitów.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `data_packs` | 1 | Dodaj pule także tam, gdzie tabelę dostarcza paczka danych świata. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

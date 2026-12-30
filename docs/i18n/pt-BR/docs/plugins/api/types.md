@@ -1207,6 +1207,14 @@ Alteração direta de uma estatística do jogador.
 | `increase` | 2 | Soma um valor positivo. |
 | `decrease` | 3 | Subtrai um valor positivo. |
 
+### LootAdd
+
+De que se compõe `flags` em `loot_table_add`. Um conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `data_packs` | 1 | Adiciona os grupos também onde a tabela vem de um dos pacotes de dados do mundo. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

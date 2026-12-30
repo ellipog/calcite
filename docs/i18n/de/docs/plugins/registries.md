@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Aufrufe {#calls}
 
-Diese Aufrufe sind nur in der globalen Instanz während des Ladens verfügbar. Für `recipe_register` gibt es einen [eigenen Abschnitt](#recipes).
+Diese Aufrufe sind nur in der globalen Instanz während des Ladens verfügbar. Für `recipe_register` und `loot_table_add` gibt es eigene Abschnitte: [Rezepte](#recipes) und [Beutetabellen](#loot-tables).
 
 | Aufruf | Wirkung | Mögliche Fehler |
 | --- | --- | --- |
@@ -650,6 +650,50 @@ Ein gleichnamiges Datenpaketrezept hat Vorrang. Standardmäßig muss das Plugin 
 Mit `plugin-reload-registry-policy=reconfigure` gibst du in `on_load` die vollständige Liste an. Behalte den Namen bei, um ein Rezept zu ändern, wähle für ein neues Rezept einen neuen Namen oder lass ein Rezept weg, um es zu entfernen. Bei erfolgreichem Neuladen bleibt die Reihenfolge der Plugins erhalten. Der Server aktualisiert die Rezeptbücher und die Vorschau in geöffneten Herstellungsfenstern. Lehnt er das Neuladen ab, gelten die bisherigen Rezepte weiter.
 
 Der Aufruf liefert `bad_argument` bei einer unlesbaren oder über 8.192 Byte großen Definition sowie bei einem Namen mit mehr als 256 Byte oder einem fremden Namensraum. Ein bereits vergebener Name führt zu `conflict`. Bei mehr als 256 Rezepten für ein Plugin oder insgesamt mehr als 1.024 Rezepten folgt `budget_exceeded`. Nach dem Laden erhältst du `wrong_phase`.
+
+## Beutetabellen {#loot-tables}
+
+`loot_table_add(table, definition, flags)` fügt einer Beutetabelle beim Laden des Plugins Pools hinzu. Die Tabelle kann aus Vanilla, einem Datenpaket oder dem Plugin selbst stammen. Der Aufruf benötigt `registries` und API 1.157.
+
+`definition` ist JSON-Text, der nur `pools` enthält, geschrieben wie in der Tabelle eines Datenpakets. Die Pools werden nach denen der Tabelle ausgewertet, in der Ladereihenfolge der Plugins. Der Server fügt sie beim Laden der Datenpakete ein, also beim Start und bei jedem `/reload`. Beim Auswerten der Tabelle läuft daher kein Plugin-Code.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+Mit `flags` 0 bleibt eine Tabelle aus einem Datenpaket der Welt so, wie das Paket sie vorgibt. Übergib `LOOT_ADD_DATA_PACKS`, um die Pools auch dort hinzuzufügen.
+
+Kann der Server eine Ergänzung nicht verwenden, lässt er sie weg und protokolliert den Grund mit dem Namen des Plugins: Die Tabelle fehlt, die Pools sind nicht lesbar oder sie verweisen auf etwas, das es nicht gibt. Würden die Pools eines Plugins das Laden der Datenpakete verhindern, etwa durch eine Tabelle, die sich selbst enthält, entfallen alle Ergänzungen dieses Plugins.
+
+Standardmäßig muss das Plugin beim Neuladen dieselben Ergänzungen in derselben Reihenfolge anmelden. Mit `plugin-reload-registry-policy=reconfigure` ersetzt die neue Liste die alte, und die Tabellen ändern sich beim nächsten `/reload`.
+
+Ein Server mit Ergänzungen nutzt den Startcache nicht und startet deshalb langsamer. Eine lange Kette von Tabellen, die jeweils die nächste mehrfach nennen, kann das Laden stark verlangsamen. Pools, mit denen die Tabelle über 512 Ebenen tief würde, werden ausgelassen. Nach dem nächsten `/reload` sind die Pools eines deaktivierten Plugins weg.
+
+Der Aufruf liefert `bad_argument`, wenn die Tabelle keine ID oder über 256 Byte lang ist, wenn die Definition über 8192 Byte groß ist oder etwas anderes als eine nicht leere Liste `pools` enthält, und bei anderen Flags. Bei mehr als 256 Ergänzungen für ein Plugin oder insgesamt mehr als 1024 folgt `budget_exceeded`. Nach dem Laden erhältst du `wrong_phase`.
 
 ## Instrumente und Jukebox-Titel {#instruments-and-jukebox-songs}
 

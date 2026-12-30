@@ -1207,6 +1207,14 @@ Cambio directo de una estadística de un jugador.
 | `increase` | 2 | Suma una cantidad positiva. |
 | `decrease` | 3 | Resta una cantidad positiva. |
 
+### LootAdd
+
+De qué se compone `flags` en `loot_table_add`. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `data_packs` | 1 | Añade los grupos también donde la tabla viene de uno de los paquetes de datos del mundo. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## 调用 {#calls}
 
-这些调用都只能在插件加载期间、在全局实例中使用。`recipe_register` 有[单独的一节](#recipes)。
+这些调用都只能在插件加载期间、在全局实例中使用。`recipe_register` 和 `loot_table_add` 各有单独的一节：[配方](#recipes)和[战利品表](#loot-tables)。
 
 | 调用 | 作用 | 失败情况 |
 | --- | --- | --- |
@@ -650,6 +650,50 @@ impl Part for Recipes {
 设置 `plugin-reload-registry-policy=reconfigure` 后，请在 `on_load` 中声明完整的配方列表。要修改配方，请保留原名。要新增配方，请使用新名称。要删除配方，请省略该配方。重载成功后，插件顺序保持不变，服务器会更新配方书和已打开的合成界面中的结果预览。如果服务器拒绝重载，原有配方会继续生效。
 
 定义无法读取或超过 8192 字节，或者名称超过 256 字节或位于其他命名空间时，返回 `bad_argument`；名称已被使用时返回 `conflict`；插件的配方超过 256 个，或所有插件的配方合计超过 1024 个时，返回 `budget_exceeded`；加载之后调用返回 `wrong_phase`。
+
+## 战利品表 {#loot-tables}
+
+`loot_table_add(table, definition, flags)` 在插件加载时向战利品表添加随机池。该表可以来自原版、数据包或插件自身。需要 `registries` 和 API 1.157。
+
+`definition` 是只包含 `pools` 的 JSON 文本，写法与数据包的战利品表相同。这些随机池在表自身的随机池之后抽取，顺序为插件的加载顺序。服务器在启动时和每次 `/reload` 加载数据包时添加它们，因此抽取战利品时不会运行插件代码。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+`flags` 为 0 时，由世界的数据包提供的表保持该数据包中的原样。传入 `LOOT_ADD_DATA_PACKS` 则也向这些表添加。
+
+对于无法使用的添加项，服务器会将其略过，并在日志中记录原因和插件名称：表不存在、随机池无法读取，或引用了不存在的内容。如果某个插件的随机池会导致数据包无法加载（例如表包含自身），则略过该插件的所有添加项。
+
+默认情况下，插件重载时必须按相同顺序声明相同的添加项。设置 `plugin-reload-registry-policy=reconfigure` 后，新列表会替换旧列表，战利品表在下一次 `/reload` 时更新。
+
+有添加项的服务器不使用启动缓存，因此启动时间更长。如果一长串表中每个表都多次引用下一个表，加载可能会非常慢。会使表超过 512 层的随机池会被忽略。已停用插件的随机池在下一次 `/reload` 后消失。
+
+如果表不是有效 ID 或超过 256 字节、定义超过 8192 字节或包含非空 `pools` 列表以外的内容，或使用了其他标志，则返回 `bad_argument`。单个插件超过 256 项或所有插件合计超过 1024 项时返回 `budget_exceeded`，加载结束后调用返回 `wrong_phase`。
 
 ## 乐器和唱片机曲目 {#instruments-and-jukebox-songs}
 

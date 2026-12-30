@@ -490,6 +490,8 @@ Ele não pergunta sobre estes sorteios:
 - Uma tabela escrita diretamente no local e o item que um cofre mostra.
 - O que uma [instância live](live-instance.md) sorteia ou mata nas próprias chamadas.
 
+Para adicionar grupos a uma tabela, inclusive estas, use [`loot_table_add`](registries.md#loot-tables).
+
 Reivindicar uma tabela da vanilla em `blocks/`, `chests/`, `barrels/`, `dispensers/` ou `pots/` falha com `unsupported`, exceto as recompensas de cofre `minecraft:chests/trial_chambers/reward` e `minecraft:chests/trial_chambers/reward_ominous`. O servidor não tem como saber onde um pacote de dados sorteia as próprias tabelas, então uma reivindicação sobre uma delas carrega mesmo que o servidor nunca pergunte sobre ela.
 
 ## Comércio {#trades}

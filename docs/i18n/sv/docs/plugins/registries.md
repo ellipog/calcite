@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Anrop {#calls}
 
-De här anropen fungerar bara i den globala instansen medan pluginen laddas. `recipe_register` har ett [eget avsnitt](#recipes).
+De här anropen fungerar bara i den globala instansen medan pluginen laddas. `recipe_register` och `loot_table_add` har egna avsnitt: [recept](#recipes) och [loot-tabeller](#loot-tables).
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
@@ -650,6 +650,50 @@ Ett recept med samma namn i ett datapaket har företräde. Som standard måste e
 Med `plugin-reload-registry-policy=reconfigure` anger du hela listan i `on_load`. Behåll namnet för att ändra ett recept, välj ett nytt namn för att lägga till ett recept eller utelämna receptet för att ta bort det. Vid en lyckad omladdning behålls pluginernas ordning och servern uppdaterar receptböckerna och förhandsvisningarna i öppna tillverkningsfönster. Om servern nekar omladdningen gäller de gamla recepten fortfarande.
 
 Anropet misslyckas med `bad_argument` för en definition som inte går att läsa eller är över 8192 byte, eller ett namn över 256 byte eller i en annan namnrymd, `conflict` för ett namn som redan används, `budget_exceeded` efter 256 recept för pluginen eller 1024 för alla pluginer, och `wrong_phase` efter laddningen.
+
+## Loot-tabeller {#loot-tables}
+
+`loot_table_add(table, definition, flags)` lägger till pooler i en loot-tabell medan pluginen laddas. Tabellen kan komma från vanilla, ett datapaket eller pluginen själv. Anropet kräver `registries` och API 1.157.
+
+`definition` är JSON-text som bara innehåller `pools`, skriven som i ett datapakets tabell. Poolerna slås efter tabellens egna, i den ordning pluginerna laddas. Servern lägger till dem när den laddar datapaketen, vid start och vid varje `/reload`, så ingen pluginkod körs när tabellen slås.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+Med `flags` 0 förblir en tabell från ett av världens datapaket som paketet har den. Ange `LOOT_ADD_DATA_PACKS` för att lägga till poolerna även där.
+
+Servern utelämnar ett tillägg som den inte kan använda och loggar varför, med pluginens namn: tabellen finns inte, poolerna går inte att läsa eller så anger de något som saknas. Om en plugins pooler skulle hindra datapaketen från att laddas, till exempel med en tabell som innehåller sig själv, utelämnas alla tillägg från den pluginen.
+
+Som standard måste en omladdad plugin deklarera samma tillägg i samma ordning. Med `plugin-reload-registry-policy=reconfigure` ersätter den nya listan den gamla, och tabellerna ändras vid nästa `/reload`.
+
+En server med tillägg använder inte startcachen och tar därför längre tid att starta. En lång kedja av tabeller där var och en nämner nästa flera gånger kan göra laddningen mycket långsam. Pooler som skulle göra tabellen djupare än 512 nivåer utelämnas. Efter nästa `/reload` är en inaktiverad plugins pooler borta.
+
+Anropet ger `bad_argument` om tabellen inte är ett id eller är över 256 byte, om definitionen är över 8192 byte eller innehåller något annat än en lista `pools` som inte är tom, och vid andra flaggor. Det ger `budget_exceeded` vid fler än 256 tillägg för pluginen eller 1024 för alla, och `wrong_phase` efter laddningen.
 
 ## Instrument och jukeboxlåtar {#instruments-and-jukebox-songs}
 
