@@ -4,7 +4,8 @@
 /// stream on, compressed and encrypted, so a client reads the gate's own packets after the
 /// server's; a resume's blob and the gate's lines through and back; and a client through the
 /// gate: logged in, encrypted and compressed, the server killed, asked back to configuration and
-/// held, then carried on by a new server, a frame it had half sent finished there.
+/// held, then carried on by a new server, a frame it had half sent finished there. The same client
+/// too where another program takes the gate over at each of those points, with what it wrote down.
 module test.proxy
 
 import auth.profile.{GameProfile}
@@ -22,7 +23,7 @@ import protocol.status.{ClientboundStatusResponse, ServerboundStatusRequest}
 import protocol.wire.{Reader, Writer}
 import chat.component.{Component}
 import server.i18n.{Locale, log_proxy_translated}
-import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, Inbound, MOST_RECORD, Member, Offer, Outbound, PHASE, PROFILE, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, RESUME_MAGIC, Records, Resume, Said, ScratchBuf, THRESHOLD, TRANSLATED, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, supervisor_hello, threshold_body}
+import server.proxy.{CIPHER, CLOSE, DATA, DATA_SPLIT, Enveloped, GateState, Inbound, MOST_RECORD, Member, Offer, Outbound, PHASE, PROFILE, Parting, Proxy, RECORDS_KEEP_CAP, RECORDS_SHRINK_DRAINS, RECORDS_SHRINK_MS, RESUME_MAGIC, Records, Resume, Said, ScratchBuf, THRESHOLD, TRANSLATED, gate_hello, offer_of, packet_bytes, phase_byte, record, split_offers, supervisor_hello, threshold_body}
 import server.supervisor.{ALLOC_CLOSE_MS, ALLOC_IDLE_MS, TrimAction, TrimDispatcher, TrimSchedule}
 import std.bytes.{put_u32_be}
 import std.crypto.{random_bytes}
@@ -622,6 +623,9 @@ struct Run {
     got_bodies: List<List<u8>> = List<List<u8>>()
     state: State = State.Login
     pending_threshold: i32 = -1
+    // Whether another gate takes over at each point there is.
+    goes_over: bool = false
+    overs: u8 = 0
     gate_client_reads: u64 = 0
     gate_local_reads: u64 = 0
     closed: bool = false
@@ -686,6 +690,44 @@ impl Run {
             }
         }
         panic("{what}")
+    }
+
+    // Another gate goes on from what this one writes down, as the next program in its process does, where
+    // that's to be. The first one is left as it is, but does nothing more.
+    // Gives how many bytes that was.
+    fn over(mut self) -> usize {
+        if not self.goes_over { return 0 }
+        self.step(1)
+        let name = self.gate.local.copy()
+        var to = Parting.new(self.gate.net, true)
+        self.gate.write_to(mut to)
+        // The first one still has the local socket, which an ended program hasn't: the name after the listener
+        // and its length is made another.
+        var bytes = to.bytes()
+        check(String.from_utf8(bytes[9..9 + name.len()]) ?? String(), name, "where the local socket's name is")
+        bytes[8 + name.len()] = 103u8 + self.overs
+        self.overs += 1
+        let size = bytes.len()
+        var r = Reader.new(bytes)
+        self.gate = Proxy.from_state(Net.new()!, GateState.read_from(mut r)!)!
+        check("{r.left()} {self.gate.port != 0}", String("0 true"), "what's read of what was written down")
+        return size
+    }
+
+    // Has the gate take `bytes` from the server on `conn`, while the client takes nothing: `other` isn't polled,
+    // so a piece is no more than a socket has room for.
+    fn stuck(mut self, conn: Conn, bytes: List<u8>) {
+        var events = List<Event>()
+        var at: usize = 0
+        while at < bytes.len() {
+            let end = (at + 4096).min(bytes.len())
+            self.other.write(conn, bytes[at..end])
+            self.other.flush()
+            assert(self.other.queued(conn) == 0, "the gate didn't take what the server sent")
+            self.gate.net.poll(1000, mut events)
+            for e in events { _ = self.gate.handle(e) }
+            at = end
+        }
     }
 
     // A server that takes the client the gate offers next.
@@ -794,17 +836,20 @@ impl Run {
 
 // A client through the gate: it logs in, encrypted and compressed, the server dies, the gate asks
 // it back to configuration and holds it, and a new server carries it on.
-fn through() {
+fn through(goes_over: bool) {
     let gate_net = Net.new()!
     var gate = Proxy.open(gate_net, String("127.0.0.1"), 0)!
     gate.members[0].up = true
     let other = Net.new()!
     let client = other.connect(String("127.0.0.1"), gate.port)!
-    var run = Run { gate: gate, other: other, client: client, codec: Codec.new() }
+    var run = Run { gate: gate, other: other, client: client, codec: Codec.new(), goes_over: goes_over }
     let secret = random_bytes(16)
     let iv = random_bytes(16)
     run.send(packet_bytes(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: 25565, intention: ClientIntent.Login }, State.Handshake))
     run.send(packet_bytes(ServerboundHello { name: "Alice", profile_id: Uuid.new(1, 2) }, State.Login))
+    // Offered to a server that hasn't come for it, and offered again from here.
+    if goes_over { _ = run.wait_offer(String("the first gate offered no client")) }
+    _ = run.over()
     run.send(packet_bytes(ServerboundKey { client_key: [1, 2, 3], signature: KeySignature { bytes: [0u8; 32] } }, State.Login))
     run.send(packet_bytes(ServerboundOptionsApplied {}, State.Login))
     run.codec.start_encryption(secret.copy(), iv.copy(), secret.copy(), iv.copy())
@@ -821,6 +866,7 @@ fn through() {
     var server = Server { conn: conn, decoder: Decoder.new(), encoder: Encoder.new() }
     run.wait_server(mut server, State.Login, 4, String("server login packets before key"))
     check("{server.read}", "[0, {ServerboundHello.id(State.Login)}, {ServerboundKey.id(State.Login)}, {ServerboundOptionsApplied.id(State.Login)}]", "what the server read before the key")
+    _ = run.over()
     // Encryption, deferred compression, the login's end and configuration's.
     server.decoder.start_encryption(secret.copy(), iv.copy())
     server.record(other, CIPHER, cipher_record(secret.copy(), iv.copy(), secret.copy(), iv.copy()))
@@ -834,6 +880,7 @@ fn through() {
     server.record(other, PHASE, [phase_byte(State.Configuration)])
     run.wait_got(2, String("client login compression and finished"))
     check("{run.pending_threshold}", "64", "deferred compression threshold")
+    _ = run.over()
     run.send(packet_bytes(ServerboundLoginAcknowledged {}, State.Login))
     run.codec.start_compression(run.pending_threshold)
     run.state = State.Configuration
@@ -849,6 +896,35 @@ fn through() {
     run.wait_got(4, String("client system chat"))
     run.wait_server(mut server, State.Configuration, 6, String("server finish configuration"))
     check("{run.got}", "[{ClientboundSetupCompression.id(State.Login)}, {ClientboundLoginFinished.id(State.Login)}, {ClientboundFinishConfiguration.id(State.Configuration)}, {ClientboundSystemChat.id(State.Play)}]", "the client's login, configuration and play")
+    if goes_over {
+        // Half a record from the server and half a packet from the client, whose ends come to the next gate.
+        // The first has more for the client than that takes, and that's gone on with too, in its place.
+        var e = Enveloped.new(true)
+        e.frames(server.encoder.encode(packet_bytes(ClientboundSystemChat { content: Component.literal("before"), overlay: false }, State.Play))!)
+        let halves = e.finish()
+        run.send_local_bytes_exact(conn, halves[..7], String("half a record"))
+        let frame_of = run.codec.encode(packet_bytes(ServerboundKeepAlive { challenge: 9 }, State.Play))!
+        run.send_client_bytes_exact(frame_of[..3], String("half a packet"))
+        _ = run.over()
+        other.write(conn, halves[7..])
+        other.write(client, frame_of[3..])
+        var burst = List<u8>()
+        for i in 0u32..60 {
+            var chat = Enveloped.new(true)
+            chat.frames(server.encoder.encode(packet_bytes(ClientboundSystemChat { content: Component.literal(incompressible_text(60000, i + 1)), overlay: false }, State.Play))!)
+            burst.extend(chat.finish())
+        }
+        run.stuck(conn, burst)
+        assert(run.over() > 1000000, "the client had taken all it was sent")
+        run.wait_got(65, String("all that the client was sent"))
+        for i in 0usize..60 {
+            var body = Reader.new(run.got_bodies[5 + i].copy())
+            _ = body.varint()!
+            assert(ClientboundSystemChat.read(mut body)!.content == Component.literal(incompressible_text(60000, u32.wrap(i + 1))), "chat {i} isn't what the server sent")
+        }
+        run.wait_server(mut server, State.Play, 7, String("the packet in two halves"))
+        check("{server.keep_alives}", String("[9]"), "the packet in two halves")
+    }
     // The server dies, with half a record sent.
     run.send_local_bytes_exact(conn, [0u8, 0, 1, 0, DATA, 1, 2], String("partial record before server death"))
     other.close(conn)
@@ -857,14 +933,20 @@ fn through() {
     run.got_bodies.clear()
     run.wait_got(1, String("asked back to configuration"))
     check("{run.got}", "[{ClientboundStartConfiguration.id(State.Play)}]", "asked back to configuration")
+    _ = run.over()
     let ack_wire = run.codec.encode(packet_bytes(ServerboundConfigurationAcknowledged {}, State.Play))!
     run.send_client_bytes_exact(ack_wire, String("configuration acknowledged"))
     check("{run.gate.counts()}", String("(1, 1)"), "held")
     // Half a keep-alive answer, before a new server.
     let half = run.codec.encode(packet_bytes(ServerboundKeepAlive { challenge: 77 }, State.Configuration))!
     run.send_client_bytes_exact(half[..2], String("half keep-alive before resume"))
+    _ = run.over()
     run.gate.server_up()
     run.gate.tick()
+    if goes_over {
+        _ = run.wait_offer(String("the gate before this one offered no resume"))
+        _ = run.over()
+    }
     let (rid, rtoken, blob) = match run.wait_offer(String("the gate offered no resume")) {
         Offer.Resume { id: i, token: t, blob: b } => (i, t, b),
         _ => panic("the gate offered no resume"),
@@ -885,6 +967,12 @@ fn through() {
     check("{run.got}", "[{ClientboundStartConfiguration.id(State.Play)}, {ClientboundKeepAlive.id(State.Configuration)}, {ClientboundSystemChat.id(State.Play)}]", "the client reads the new server")
     check("{server2.keep_alives}", String("[77, 5]"), "the new server reads the client, the half-sent frame finished")
     check("{run.gate.counts()}", String("(1, 0)"), "carried on")
+    _ = run.over()
+    check("{run.gate.counts()}", String("(1, 0)"), "carried on by the next gate")
+    server2.data(other, packet_bytes(ClientboundKeepAlive { challenge: 6 }, State.Configuration))
+    run.send(packet_bytes(ServerboundKeepAlive { challenge: 6 }, State.Configuration))
+    run.wait_got(4, String("the client reads the server once more"))
+    run.wait_server(mut server2, State.Configuration, 3, String("the server reads the client once more"))
 }
 
 // Two servers behind one gate. Alice is with the first, Bob with the second, and Carol was offered to
@@ -1868,7 +1956,8 @@ pub fn main() {
     inbound()
     outbound()
     lines()
-    through()
+    through(false)
+    through(true)
     two_servers()
     supervisors_come()
     another_version()

@@ -19,6 +19,14 @@
 /// - **The console** has every server's lines, each after `[ID]`. What's typed is for the network, `help`
 ///   says what there is, until `use ID` has it go to a server. What the network says itself is in the
 ///   `logs/latest.log` beside `network.toml` too.
+/// - **`update`** goes to one server, which puts the new program there for all of them and restarts for it.
+///   Once it runs, the others restart too, one after another, whichever way that one was asked. If it
+///   doesn't start, they stay as they are.
+/// - **This process goes over to the new program last**, once that can't be undone any more and every server
+///   that runs is up (`Host.go_over`). It's put in this process's place (`Command.exec`), which keeps its ID,
+///   its terminal, the port, the servers and every player's connection. What else there is to know it reads
+///   from a file with no name (`State`), and it's asked first whether it can: if not, this one goes on, and
+///   says so.
 /// - **SIGUSR2** does what `restart` does. SIGUSR1 does nothing, as with a server on its own.
 /// - **It ends** once every server has, but for one that's asleep. SIGTERM, SIGINT and SIGHUP stop them
 ///   all, and so does this process's own end, however it comes.
@@ -27,28 +35,32 @@ module server.network_host
 import java.date.{to_string, zone_name}
 import java.properties.{Properties}
 import nbt.tag.{Tag}
+import protocol.wire.{DecodeError, Reader}
+import server.build_info.{BUILD_TAG, build_label, short_commit}
 import server.config.{CalciteConfig, with_setting}
 import server.console.{ConsoleInput, ConsoleReader, StopNote, is_stop}
 import server.eula.{EULA_LINK, agreed, read_eula}
-import server.i18n.{Locale, NetworkNeed, NetworkState, console_eula_hint, log_network_all_stopped, log_network_crashed, log_network_ended, log_network_entry_down, log_network_help, log_network_no_server, log_network_not_restarted, log_network_not_running, log_network_not_started, log_network_not_told, log_network_own_plugin, log_network_own_server, log_network_ready, log_network_restarted, log_network_running_already, log_network_slept, log_network_starting, log_network_stays_stopped, log_network_stopped, log_network_typing_back, log_network_typing_here, log_network_typing_to, log_network_up, log_network_waking, network_file_bad_port, network_file_cant_be_on, network_file_icon_size, network_file_no_apply, network_file_no_proxy, network_file_not_utf8, network_file_not_written, network_file_one_servers, network_file_port_networks, network_file_port_servers, network_file_system, network_file_unchanged, network_need, network_state}
+import server.i18n.{Locale, NetworkNeed, NetworkState, console_eula_hint, log_network_all_stopped, log_network_crashed, log_network_ended, log_network_entry_down, log_network_goes_on, log_network_help, log_network_no_server, log_network_not_restarted, log_network_not_running, log_network_not_started, log_network_not_told, log_network_one_server, log_network_own_plugin, log_network_own_server, log_network_ready, log_network_restarted, log_network_running_already, log_network_slept, log_network_starting, log_network_stays_old, log_network_stays_stopped, log_network_stopped, log_network_typing_back, log_network_typing_here, log_network_typing_to, log_network_up, log_network_update_waits, log_network_updated, log_network_waking, network_file_bad_port, network_file_cant_be_on, network_file_icon_size, network_file_no_apply, network_file_no_proxy, network_file_not_utf8, network_file_not_written, network_file_one_servers, network_file_port_networks, network_file_port_servers, network_file_system, network_file_unchanged, network_need, network_state}
 import server.log.{Level, Log, Look}
 import server.network_file.{NETWORK_FILE, NETWORK_ITSELF, NetworkPlan, Planned, language_in, read_plan}
 import server.network_plugins.{Given, PLUGINS, given_in, put_plugins}
 import server.options.{parse, split}
 import server.properties.{boolean, decoded, int}
-import server.proxy.{Member, Proxy, Said}
+import server.proxy.{GateState, Line, Member, Parting, Proxy, Said}
 import server.restart.{GATE_PAGES, GATE_PARTS, GATE_SENDS, SUPERVISOR_SLEEP}
 import server.sleep.{Slept, slept_of}
 import server.status.{check_icon}
-import server.supervisor.{NETWORKED, NETWORK_KEY, supervisor_locale}
+import server.supervisor.{NETWORKED, NETWORK_CONSOLE, NETWORK_KEY, supervisor_locale}
 import world.game_rule_map.{rule_is_number}
 import std.bytes.{hex}
+import std.crypto.{random_bytes}
 import std.env.{os}
-import std.fs.{absolute, is_file, make_dir_all, read, write}
+import std.fs.{File, FsError, absolute, create_new, is_file, make_dir_all, metadata, open_read, read, remove_file, write}
 import std.io.{flush}
-import std.net.{Conn, Event, Net}
-import std.process.{Child, Command, Status, Stdio, exit}
-import std.signal.{Signal, handle, take}
+import std.net.{Conn, Event, Net, close_socket}
+import std.process.{Child, Command, Status, Stdio, exit, reap}
+import std.signal.{Signal, handle, hold, pending, take}
+import std.text.utf8.{decode_lossy}
 import std.time.{Instant, Timestamp}
 
 /// The folder the servers' own are in, beside `network.toml`.
@@ -269,12 +281,30 @@ enum Doing {
     Asleep
 }
 
+// Where what's typed to a server goes. Its supervisor says so with the first it says, `console` or anything
+// else, and till then the lines wait.
+enum Typing {
+    Waiting
+    // Down the socket that its supervisor speaks on.
+    Socket
+    // Into the pipe it was started with: it's a program from before there was that socket.
+    Pipe
+}
+
 // A server of the network: its supervisor's process, and the channel between them, none till it has come.
 struct Hosted {
     plan: Planned
     folder: String
     child: Child? = none
+    // The process's ID where the program before this one in this process started it, or 0.
+    kept: u32 = 0
     channel: Conn? = none
+    // What it and its server read and write, once it speaks on that and not on the pipes, what has come of
+    // a line there, and what's to be typed once it's known where.
+    console: Conn? = none
+    wrote: List<u8> = List<u8>()
+    typing: Typing = Typing.Waiting
+    untyped: List<String> = List<String>()
     said: List<u8> = List<u8>()
     doing: Doing = Doing.Down
     // Whether it's off till a player goes to it (`deep-sleep`), and what it said as it last fell asleep.
@@ -286,12 +316,21 @@ struct Hosted {
     // Whether it's stopping, and whether a restart it was asked for since starts it once it has.
     leaving: bool = false
     returns: bool = false
+    // Whether it's to restart for an update that another server runs already, once it's up if it's starting.
+    outdated: bool = false
     // Whether it was told to stop from here, and not only said that it's stopping, as one that restarts may.
     told: bool = false
     // The server's process, which a restart changes, or 0 till it's said.
     pid: u32 = 0
     // Since when its supervisor has ended, while its last lines may still come.
     over_at: Instant? = none
+}
+
+impl Hosted {
+    // Whether its supervisor runs.
+    fn runs(self) -> bool {
+        return self.child != none or self.kept != 0
+    }
 }
 
 struct Host {
@@ -302,7 +341,11 @@ struct Host {
     out: Log
     gate: Proxy
     plan: NetworkPlan
+    // What `network.toml` said as the network started.
+    text: String
     servers: List<Hosted> = List<Hosted>()
+    // The supervisors that another program started, and that have ended, each with how.
+    reaped: List<(u32, Status)> = List<(u32, Status)>()
     typed: Receiver<ConsoleInput>
     // The server what's typed goes to, or none for the network itself.
     talking: usize? = none
@@ -318,6 +361,21 @@ struct Host {
     // one that is, with the process it had and since when.
     to_restart: List<usize> = List<usize>()
     restarting: (usize, u32, Instant)? = none
+    // The server that has put another program in place for all of them, an update, till it runs it itself.
+    updating: usize? = none
+    // An `update` typed with no server up, for the first that is.
+    waiting: String? = none
+    // The server whose update can still be undone, and whether one lasts that this process is still to go
+    // over to. The program that's asked whether it can go on from here, which file that was, whether it said
+    // so, and when one was last asked.
+    trying: usize? = none
+    renews: bool = false
+    asking: Child? = none
+    asked: (u64, i64) = (0, 0)
+    can_go: bool = false
+    asked_at: Instant
+    // Whether it couldn't be put in this process's place, which is tried again.
+    failed_once: bool = false
     // The last the entry was told of who's on the network, empty for one that hasn't been, and when that was
     // last looked at.
     crowd_told: String = String()
@@ -346,6 +404,25 @@ const LAST_OUTPUT_MS: u64 = 500
 
 // How long one server's restart is waited for before the next one's, in ms.
 const RESTART_MS: u64 = 90000
+
+/// What this program is started with, before anything else, to say whether it can go on from the network that's
+/// written down in the open file whose number comes next, and to go on from it, in the process that wrote it.
+pub const READS_NETWORK: str = "--internal-network-reads"
+pub const GOES_ON: str = "--internal-network-goes-on"
+
+// The last it says then: that it can, or why not. A program from before it could says neither.
+const CAN_GO: str = "it can go on"
+const CANT_GO: str = "it can't go on: "
+
+// How long it has to answer, how long what the gate's still sending is waited for once it has, and how long
+// it is till this process tries again where it couldn't be put in its place, in ms.
+const ANSWER_MS: u64 = 30000
+const SENDS_MS: u64 = 30000
+const AGAIN_MS: u64 = 10000
+
+// How a network that's written down begins, and in which format it is: another's is another program's.
+const STATE: str = "calcite-network"
+const STATE_FORMAT: i32 = 1
 
 impl Host {
     fn say(mut self, level: Level, message: String) {
@@ -426,9 +503,18 @@ impl Host {
         self.servers[i].doing = Doing.Down
         self.servers[i].slept = none
         self.servers[i].failed = false
+        self.servers[i].outdated = false
         self.fell.retain(|f| f.0 != i)
         let id = self.servers[i].plan.id.copy()
         let setup = self.servers[i].plan.setup.copy()
+        // What it and its server write comes on a socket, which can go on to the next program in this process,
+        // where a pipe can't. A system that hands no program a socket has the pipes.
+        var theirs: i64 = -1
+        self.servers[i].console = none
+        if let ok((mine, other)) = self.net.pair() {
+            self.servers[i].console = some(mine)
+            theirs = other
+        }
         // Before what the network was given, where a `--` may end the options.
         // It may sleep, as this process starts it again, and not its supervisor.
         var arguments: List<String> = [String(NETWORKED), String("--gate-socket"), self.gate.local.copy(), String("--gate-port"), "{self.gate.port}", String(GATE_SENDS), String(GATE_PARTS), String(SUPERVISOR_SLEEP), String("--member"), id.copy(), String("--network"), self.all(false).join(","), String("--network-names"), self.all(true).join(BETWEEN), String("--network-entry"), self.plan.entry.copy()]
@@ -443,8 +529,10 @@ impl Host {
         if not setup.rules.is_empty() { arguments.extend([String("--member-rules"), rules_line(setup.rules)]) }
         if let rate = setup.tick_rate { arguments.extend([String("--member-tick-rate"), "{rate}"]) }
         if setup.idle ?? false { arguments.push(String("--member-idle")) }
+        if theirs >= 0 { arguments.push("{NETWORK_CONSOLE}{theirs}") }
         arguments.extend(self.arguments.copy())
-        let command = Command.new(self.program.copy()).dir(self.servers[i].folder.copy()).args(arguments).env(String(NETWORK_KEY), hex(self.gate.key_for(i)))
+        var command = Command.new(self.program.copy()).dir(self.servers[i].folder.copy()).args(arguments).env(String(NETWORK_KEY), hex(self.gate.key_for(i)))
+        if theirs >= 0 { command = command.pass(theirs) }
         var failed = String()
         let spawned: Child? = match command.stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).spawn() {
             ok(c) => some(c),
@@ -453,7 +541,9 @@ impl Host {
                 none
             },
         }
+        close_socket(theirs)
         let child = spawned else {
+            if let c = self.servers[i].console.take() { self.net.close(c, 0) }
             self.say(Level.Error, failed)
             self.servers[i].failed = true
             self.fell.push((i, 1))
@@ -464,6 +554,9 @@ impl Host {
         self.servers[i].child = some(child)
         self.servers[i].channel = none
         self.servers[i].said.clear()
+        self.servers[i].wrote.clear()
+        self.servers[i].typing = Typing.Waiting
+        self.servers[i].untyped.clear()
         self.servers[i].doing = Doing.Starting
         self.servers[i].pid = 0
         self.gate.server_starting(i)
@@ -498,10 +591,17 @@ impl Host {
     fn heard(mut self, i: usize, line: String) {
         let loc = self.gate.locale
         let id = self.servers[i].plan.id.copy()
+        if self.servers[i].typing == Typing.Waiting {
+            self.servers[i].typing = if line == "console" { Typing.Socket } else { Typing.Pipe }
+            let lines = self.servers[i].untyped.copy()
+            self.servers[i].untyped.clear()
+            for typed in lines { self.write_line(i, typed) }
+        }
         if line == "up" {
             self.servers[i].doing = Doing.Up
             self.gate.server_up(i)
             self.say(Level.Info, log_network_up(loc, id.copy()))
+            if let typed = self.waiting.take() { self.type_to(i, typed) }
             var all = true
             for s in self.servers { all = all and (s.doing == Doing.Up or s.doing == Doing.Asleep) }
             if all and not self.told_up {
@@ -525,6 +625,8 @@ impl Host {
             self.servers[i].doing = Doing.Starting
             self.stays(i)
             self.gate.server_again(i)
+            // The one before it has ended, so there's none to undo it.
+            if self.trying == some(i) { self.lasts() }
         } else if line == "stopping" {
             // Told to in the game, say, or as nobody's on it. One told to from here has been seen to.
             if not self.servers[i].leaving { self.leaves(i) }
@@ -535,6 +637,20 @@ impl Host {
             self.servers[i].slept = slept_of(line[7..].copy())
         } else if line.starts_with("gate ") {
             self.gate.heard(line[5..], i)
+        } else if line == "updated" {
+            self.updating = some(i)
+            self.trying = some(i)
+        } else if line == "lasts" {
+            if self.trying == some(i) { self.lasts() }
+        } else if line == "undone" {
+            // The new program didn't last, so the others stay on the one they have.
+            self.updating = none
+            self.trying = none
+            for at in 0..self.servers.len() {
+                if not self.servers[at].outdated { continue }
+                self.servers[at].outdated = false
+                self.to_restart.retain(|waits| waits != at)
+            }
         } else if line.starts_with("pid ") {
             let pid = u32.parse(line[4..]) ?? 0
             self.servers[i].pid = pid
@@ -544,6 +660,7 @@ impl Host {
                     self.say(Level.Info, log_network_restarted(loc, id.copy(), ms_since(since)))
                 }
             }
+            if self.updating == some(i) { self.follow(i) }
             if i == self.gate.entry {
                 self.gate.pages_of(pid)
                 self.crowd_told = String()
@@ -554,12 +671,29 @@ impl Host {
         }
     }
 
-    // What the server `i` wrote, each line after its ID.
-    fn show(self, i: usize) {
+    // What came on the server `i`'s console.
+    fn read_console(mut self, i: usize) {
+        let c = self.servers[i].console else return
+        _ = self.net.read(c, mut self.servers[i].wrote)
+    }
+
+    // What the server `i` wrote, each line after its ID, and with `all` what's there of one that hasn't ended.
+    fn show(mut self, i: usize, all: bool = false) {
         var lines = List<String>()
         if let c = self.servers[i].child {
             while let line = c.read_line(0) { lines.push(line) }
         }
+        var from: usize = 0
+        for at in 0..self.servers[i].wrote.len() {
+            if self.servers[i].wrote[at] != 10 { continue }
+            lines.push(decode_lossy(self.servers[i].wrote, from, at).trim_suffix("\r"))
+            from = at + 1
+        }
+        if all and from < self.servers[i].wrote.len() {
+            lines.push(decode_lossy(self.servers[i].wrote, from, self.servers[i].wrote.len()))
+            from = self.servers[i].wrote.len()
+        }
+        if from > 0 { self.servers[i].wrote = self.servers[i].wrote[from..] }
         if lines.is_empty() { return }
         for line in lines { println("[{self.servers[i].plan.id}] {line}") }
         // Where it isn't a terminal that's read, as in a container, it's read as it comes too.
@@ -571,6 +705,12 @@ impl Host {
         let loc = self.gate.locale
         self.read_channel(i)
         if let c = self.servers[i].channel.take() { self.net.close(c, 0) }
+        self.read_console(i)
+        self.show(i, all: true)
+        if let c = self.servers[i].console.take() { self.net.close(c, 0) }
+        let kept = self.servers[i].kept
+        self.reaped.retain(|r| r.0 != kept)
+        self.servers[i].kept = 0
         // The last it wrote, which can come after its end.
         if let c = self.servers[i].child.take() {
             let id = self.servers[i].plan.id.copy()
@@ -606,6 +746,8 @@ impl Host {
         self.servers[i].leaving = false
         self.servers[i].returns = false
         self.servers[i].told = false
+        if self.updating == some(i) { self.updating = none }
+        if self.trying == some(i) { self.trying = none }
         if returns {
             self.start(i)
         } else if i == self.gate.entry and not self.stopping and self.servers[i].doing == Doing.Down and self.goes_on() {
@@ -616,7 +758,7 @@ impl Host {
     // The server `i` stops, or is told to: a restart it was asked for before that is off.
     fn leaves(mut self, i: usize) {
         self.to_restart.retain(|at| at != i)
-        self.servers[i].leaving = self.servers[i].child != none
+        self.servers[i].leaving = self.servers[i].runs()
         self.servers[i].returns = false
     }
 
@@ -630,7 +772,7 @@ impl Host {
     // Whether any server is.
     fn running(self) -> bool {
         for s in self.servers {
-            if s.child != none { return true }
+            if s.runs() { return true }
         }
         return false
     }
@@ -647,20 +789,34 @@ impl Host {
         return self.fell[self.fell.len() - 1].1
     }
 
-    // Writes `line` to the server `i`'s console.
+    // Types `line` to the server `i`.
     fn type_to(mut self, i: usize, line: String) {
         let loc = self.gate.locale
         let id = self.servers[i].plan.id.copy()
         if is_stop(line) {
             self.leaves(i)
-            self.servers[i].told = self.servers[i].child != none
+            self.servers[i].told = self.servers[i].runs()
+        }
+        if not self.servers[i].runs() {
+            self.say(Level.Warn, log_network_not_running(loc, id))
+        } else if self.servers[i].typing == Typing.Waiting and self.servers[i].console != none {
+            self.servers[i].untyped.push(line.copy())
+        } else {
+            self.write_line(i, line)
+        }
+    }
+
+    // Writes `line` to where the server `i` reads it.
+    fn write_line(mut self, i: usize, line: String) {
+        if self.servers[i].typing == Typing.Socket {
+            if let c = self.servers[i].console { self.net.write(c, "{line}\n".to_bytes()) }
+            return
         }
         var failed: String? = none
         if let c = self.servers[i].child {
             if let err(e) = c.write_text("{line}\n") { failed = some("{e}") }
-        } else {
-            self.say(Level.Warn, log_network_not_running(loc, id.copy()))
         }
+        let (loc, id) = (self.gate.locale, self.servers[i].plan.id.copy())
         if let why = failed { self.say(Level.Warn, log_network_not_told(loc, id, why)) }
     }
 
@@ -668,13 +824,17 @@ impl Host {
     fn begin_stop(mut self) {
         self.stopping = true
         self.to_restart.clear()
+        self.updating = none
+        self.waiting = none
+        self.trying = none
+        self.renews = false
         self.gate.stop_moving()
     }
 
     fn stop_all(mut self) {
         self.begin_stop()
         for i in 0..self.servers.len() {
-            if self.servers[i].child != none { self.type_to(i, String("stop")) }
+            if self.servers[i].runs() { self.type_to(i, String("stop")) }
         }
     }
 
@@ -683,19 +843,23 @@ impl Host {
         let loc = self.gate.locale
         if let (i, _, since) = self.restarting {
             let waited = ms_since(since) >= RESTART_MS
-            if not waited and self.servers[i].child != none { return }
+            if not waited and self.servers[i].runs() { return }
             let id = self.servers[i].plan.id.copy()
             if waited { self.say(Level.Warn, log_network_not_restarted(loc, id.copy(), RESTART_MS / 1000)) }
             self.restarting = none
         }
         if self.to_restart.is_empty() { return }
         let i = self.to_restart.remove(0)
-        if self.servers[i].child == none {
+        if not self.servers[i].runs() {
             self.start(i)
             return
         }
-        // One that has only just been started is new already.
-        if self.servers[i].doing != Doing.Up { return }
+        if self.servers[i].doing != Doing.Up {
+            // One that has only just been started is new already, but for one from before an update.
+            if self.servers[i].outdated { self.to_restart.push(i) }
+            return
+        }
+        self.servers[i].outdated = false
         self.restarting = some((i, self.servers[i].pid, unsafe { Instant.now() }))
         self.type_to(i, String("restart"))
     }
@@ -716,8 +880,213 @@ impl Host {
     // that crashed too often. One that was stopped, or that sleeps, stays so, and so does one on its way there.
     fn restart_all(mut self) {
         for i in 0..self.servers.len() {
-            let runs = self.servers[i].child != none and not self.servers[i].leaving
+            let runs = self.servers[i].runs() and not self.servers[i].leaving
             if runs or self.servers[i].failed { self.restart(i) }
+        }
+    }
+
+    // The server `i` runs the program that an update has put there for all of them, so the others that run
+    // restart for it. One that's off has it as it starts.
+    fn follow(mut self, i: usize) {
+        let loc = self.gate.locale
+        let id = self.servers[i].plan.id.copy()
+        self.updating = none
+        var others = List<String>()
+        for at in 0..self.servers.len() {
+            if at == i or not self.servers[at].runs() or self.servers[at].leaving { continue }
+            self.servers[at].outdated = true
+            if not self.to_restart.contains(at) { self.to_restart.push(at) }
+            others.push(self.servers[at].plan.id.copy())
+        }
+        let after: String? = if others.is_empty() { none } else { some(others.join(", ")) }
+        self.say(Level.Info, log_network_updated(loc, id, after))
+    }
+
+    // What an update has put there can't be undone any more, by the server that runs it, so this process is to
+    // run it too.
+    fn lasts(mut self) {
+        self.trying = none
+        self.renews = true
+        self.can_go = false
+        if let had = self.asking.take() {
+            var c = had
+            c.kill()
+            _ = c.wait()
+        }
+    }
+
+    // Whether nothing's on its way that the next program in this process couldn't go on with: every server
+    // that runs is up, and speaks on a socket.
+    fn settled(self) -> bool {
+        if self.stopping or self.trying != none or self.updating != none or self.waiting != none { return false }
+        if self.restarting != none or not self.to_restart.is_empty() { return false }
+        for i in 0..self.servers.len() {
+            if self.gate.awaits_supervisor(i) { return false }
+        }
+        for s in self.servers {
+            if not s.runs() { continue }
+            if s.doing != Doing.Up or s.leaving or s.channel == none or s.console == none or s.typing != Typing.Socket { return false }
+        }
+        return true
+    }
+
+    // Goes over to the program an update put there, once everything's settled: it's asked whether it can go on
+    // from here, and then put in this process's place, which it does.
+    fn go_over(mut self) {
+        if not self.renews { return }
+        if let asked = self.asking.take() {
+            var c = asked
+            if c.try_wait() == none {
+                if ms_since(self.asked_at) >= ANSWER_MS {
+                    c.kill()
+                } else {
+                    self.asking = some(c)
+                    return
+                }
+            }
+            let said = c.wait().text().trim()
+            self.can_go = said.ends_with(CAN_GO)
+            self.asked_at = unsafe { Instant.now() }
+            if not self.can_go { self.stays_old(if let at = said.find(CANT_GO) { said[at + CANT_GO.len()..] } else { String() }) }
+            return
+        }
+        for i in 0..self.servers.len() {
+            if self.servers[i].runs() and self.servers[i].typing == Typing.Pipe {
+                self.stays_old(String())
+                return
+            }
+        }
+        if not self.settled() { return }
+        if self.can_go and stamp(self.program) != self.asked { self.can_go = false }
+        if self.can_go {
+            if ms_since(self.asked_at) < SENDS_MS and self.gate.busy() { return }
+            self.become_next()
+            return
+        }
+        if self.failed_once and ms_since(self.asked_at) < AGAIN_MS { return }
+        var failed = String()
+        match unnamed(self.written(false).bytes()) {
+            ok(f) => {
+                match Command.new(self.program.copy()).args([String(READS_NETWORK), "{f.raw()}"]).pass(f.raw()).stdin(Stdio.Null).stdout(Stdio.Pipe).stderr(Stdio.Null).spawn() {
+                    ok(c) => {
+                        self.asked = stamp(self.program)
+                        if let ok(waker) = self.net.waker() { c.wake_on(waker) }
+                        self.asking = some(c)
+                    },
+                    err(e) => failed = "{e}",
+                }
+                if let err(_) = f.close() {}
+            },
+            err(e) => failed = e,
+        }
+        self.asked_at = unsafe { Instant.now() }
+        if not failed.is_empty() { self.stays_old(failed) }
+    }
+
+    // Says that this process goes on as the program it is, for `why`, where that's known.
+    fn stays_old(mut self, why: String) {
+        self.renews = false
+        let loc = self.gate.locale
+        self.say(Level.Warn, log_network_stays_old(loc, if why.is_empty() { none } else { some(why.copy()) }))
+    }
+
+    // Puts the next program in this process's place, to go on from here. It returns only if that can't be, and
+    // everything goes on as it was.
+    fn become_next(mut self) {
+        // What's typed and the signals so far are this program's to take.
+        if let input = self.typed.next() {
+            self.typed_in(input)
+            return
+        }
+        if pending() { return }
+        self.out.flush()
+        let left = self.written(true)
+        var failed = String()
+        var late: ConsoleInput? = none
+        match unnamed(left.bytes()) {
+            ok(f) => {
+                var command = Command.new(self.program.copy()).args([String(GOES_ON), "{f.raw()}"]).args(self.arguments.copy()).pass(f.raw())
+                for s in left.sockets { command = command.pass(s) }
+                late = self.typed.next()
+                if late == none {
+                    // A signal that comes from here on waits for the next program. There's always to be one,
+                    // then: if it can't be put here now, that's tried again.
+                    hold()
+                    if let err(e) = command.exec() { failed = "{e}" }
+                }
+                if let err(_) = f.close() {}
+            },
+            err(e) => failed = e,
+        }
+        left.undo()
+        if let input = late {
+            self.typed_in(input)
+            return
+        }
+        let loc = self.gate.locale
+        if not self.failed_once { self.say(Level.Warn, log_network_stays_old(loc, some(failed))) }
+        self.failed_once = true
+        self.can_go = false
+        self.asked_at = unsafe { Instant.now() }
+    }
+
+    // This network, for the next program in this process, which has it as a `State`.
+    fn written(self, real: bool) -> Parting {
+        var to = Parting.new(self.net, real)
+        to.w.string(String(STATE), 64)
+        to.w.i32(STATE_FORMAT)
+        to.w.byte_array(self.text.to_bytes())
+        self.gate.write_to(mut to)
+        to.w.i32(if let i = self.talking { i32.wrap(i) } else { -1 })
+        to.w.u8(self.code)
+        to.w.count(self.fell.len())
+        for (i, code) in self.fell {
+            to.w.count(i)
+            to.w.u8(code)
+        }
+        to.w.i32(self.gate.places ?? 0)
+        to.w.bool(self.gate.hides_names)
+        for s in self.servers {
+            to.w.string(s.folder.copy(), 32767)
+            for b in [s.sleeps, s.failed, s.told, s.doing == Doing.Asleep, s.runs()] { to.w.bool(b) }
+            if not s.runs() { continue }
+            to.w.i64(i64(if let c = s.child { c.id() } else { s.kept }))
+            to.w.i64(i64(s.pid))
+            if let c = s.channel { to.conn(c) }
+            to.w.byte_array(s.said)
+            if let c = s.console { to.conn(c) }
+            to.w.byte_array(s.wrote)
+        }
+        return to
+    }
+
+    // `update`, typed to the network. One server does it for all of them, and is the first to run what it
+    // puts there: the entry, or else the first that's up. With none up it waits for one, and has one that's
+    // asleep start.
+    fn update(mut self, line: String) {
+        let loc = self.gate.locale
+        var order: List<usize> = [self.gate.entry]
+        for i in 0..self.servers.len() {
+            if i != self.gate.entry { order.push(i) }
+        }
+        for i in order {
+            if self.servers[i].doing == Doing.Up and not self.servers[i].leaving {
+                self.type_to(i, line)
+                return
+            }
+        }
+        self.say(Level.Info, log_network_update_waits(loc, line.copy()))
+        self.waiting = some(line.copy())
+        for s in self.servers {
+            if s.doing == Doing.Starting and not s.leaving { return }
+        }
+        for i in order {
+            if self.servers[i].doing == Doing.Asleep {
+                let id = self.servers[i].plan.id.copy()
+                self.say(Level.Info, log_network_starting(loc, id))
+                self.start(i)
+                return
+            }
         }
     }
 
@@ -786,17 +1155,43 @@ impl Host {
             }
         } else if first == "start" and of != none {
             let i = of ?? 0
-            if self.servers[i].child != none {
+            if self.servers[i].runs() {
                 self.say(Level.Warn, log_network_running_already(loc, words[1].copy()))
             } else if not self.stopping {
                 self.start(i)
             }
+        } else if first == "upgrade" or (first == "update" and words.contains("--plugins")) {
+            // What these change besides the program is one server's: its world's backup, its plugins.
+            self.say(Level.Warn, log_network_one_server(loc, if first == "upgrade" { first } else { String("update --plugins") }))
+        } else if first == "update" {
+            self.update(line)
         } else {
             self.say(Level.Info, log_network_help(loc, String(NETWORK_ITSELF)))
         }
     }
 
+    fn typed_in(mut self, input: ConsoleInput) {
+        match input {
+            ConsoleInput.Line(line) => self.command(line),
+            ConsoleInput.Halt => self.stop_all(),
+        }
+    }
+
+    // How the server `i`'s supervisor ended, if it has.
+    fn over(self, i: usize) -> Status? {
+        if let c = self.servers[i].child { return c.try_wait() }
+        if self.servers[i].kept == 0 { return none }
+        for (pid, status) in self.reaped {
+            if pid == self.servers[i].kept { return some(status) }
+        }
+        return none
+    }
+
     fn wait_ms(self) -> i64 {
+        // Nothing says that a supervisor another program started has ended, but that its channel closed.
+        for s in self.servers {
+            if s.kept != 0 and s.channel == none { return SENDING_MS }
+        }
         if self.gate.sending() { return SENDING_MS }
         return if self.gate.has_connections() { TURN_MS } else { IDLE_MS }
     }
@@ -817,31 +1212,42 @@ impl Host {
                 }
                 break
             }
+            for i in 0..self.servers.len() {
+                if its { break }
+                let c = self.servers[i].console else continue
+                if e != Event.Received(c) and e != Event.Closed(c) { continue }
+                its = true
+                self.read_console(i)
+                if e == Event.Closed(c) {
+                    self.net.close(c, 0)
+                    self.servers[i].console = none
+                }
+            }
             if its { continue }
             _ = self.gate.handle(e)
             while let (i, c, said) = self.gate.take_supervisor() { self.join(i, c, said) }
         }
+        for s in self.servers {
+            if s.kept == 0 { continue }
+            while let ended = reap() { self.reaped.push(ended) }
+            break
+        }
         for i in 0..self.servers.len() {
             self.show(i)
-            var over: Status? = none
-            if let c = self.servers[i].child { over = c.try_wait() }
-            let status = over else continue
+            let status = self.over(i) else continue
             // Its last lines, such as that it's asleep, can still be on their way. The channel closes
-            // after them, and one that ended at once may not have been seen to come.
-            if self.servers[i].channel != none or self.gate.awaits_supervisor(i) {
+            // after them, and one that ended at once may not have been seen to come. What it wrote does too,
+            // but for what something it started goes on writing.
+            let comes = self.servers[i].channel != none or self.gate.awaits_supervisor(i)
+            if comes or self.servers[i].console != none {
                 let since = self.servers[i].over_at ?? unsafe { Instant.now() }
                 self.servers[i].over_at = some(since)
-                if ms_since(since) < LAST_LINES_MS { continue }
+                if ms_since(since) < if comes { LAST_LINES_MS } else { LAST_OUTPUT_MS } { continue }
             }
             self.servers[i].over_at = none
             self.ended(i, status)
         }
-        while let input = self.typed.next() {
-            match input {
-                ConsoleInput.Line(line) => self.command(line),
-                ConsoleInput.Halt => self.stop_all(),
-            }
-        }
+        while let input = self.typed.next() { self.typed_in(input) }
         while let s = take() {
             if s == Signal.User2 { self.restart_all() }
             if s != Signal.Interrupt and s != Signal.Terminate and s != Signal.Hangup { continue }
@@ -869,7 +1275,213 @@ impl Host {
             }
         }
         self.net.flush()
+        self.go_over()
     }
+
+    // Goes on till there's nothing to stay for, and ends.
+    fn run(mut self) -> never {
+        while self.goes_on() { self.turn() }
+        _ = self.net.drain(2000)
+        let loc = self.gate.locale
+        self.say(Level.Info, log_network_all_stopped(loc))
+        self.out.flush()
+        exit(self.status())
+    }
+}
+
+// The size of the file at `path` and when it was last written, by which it's told from another put there since.
+fn stamp(path: String) -> (u64, i64) {
+    return match metadata(path) {
+        ok(m) => (m.size, m.modified.unix_ms),
+        err(_) => (0, 0),
+    }
+}
+
+// `bytes` in a file that has no name any more, which only this program has open, and one it's handed to.
+fn unnamed(bytes: own List<u8>) -> File ! String {
+    let path = ".calcite-network-{hex(random_bytes(8))}"
+    let f = match create_new(path.copy(), 0o600) {
+        ok(f) => f,
+        err(e) => fail "{path}: {e}",
+    }
+    var failed: String? = none
+    if let err(e) = remove_file(path.copy()) { failed = some("{e}") }
+    if failed == none {
+        if let err(e) = f.write_parts([(0, bytes)], false) { failed = some("{e}") }
+    }
+    if let why = failed {
+        if let err(_) = f.close() {}
+        fail "{path}: {why}"
+    }
+    return f
+}
+
+// A network as the program before this one in the process wrote it down (`Host.written`).
+struct State {
+    text: String
+    plan: NetworkPlan
+    gate: GateState
+    talking: usize?
+    code: u8
+    fell: List<(usize, u8)>
+    places: i32
+    hides_names: bool
+    servers: List<(Hosted, Line?, Line?)>
+}
+
+// All that's in the open file `fd`, which stays open.
+fn all_in(fd: String) -> List<u8> ! FsError {
+    // Not `read`, which would go on from where the program that wrote it is.
+    let f = try open_read("/dev/fd/{fd}")
+    let bytes = try f.read_part(0, usize.wrap(try f.size()))
+    try f.close()
+    return bytes
+}
+
+// The state in the open file `fd`, which stays open.
+fn state_in(fd: String) -> State ! String {
+    let bytes = match all_in(fd.copy()) {
+        ok(b) => b,
+        err(e) => fail "/dev/fd/{fd}: {e}",
+    }
+    var r = Reader.new(bytes)
+    match r.string(64) {
+        ok(s) => if s != STATE { fail String("not a network's state") },
+        err(e) => fail e.message,
+    }
+    let format = match r.i32() {
+        ok(f) => f,
+        err(e) => fail e.message,
+    }
+    if format != STATE_FORMAT { fail "a network's state of format {format}, not {STATE_FORMAT}" }
+    let text = match r.byte_array_in_left() {
+        ok(b) => String.from_utf8(b) ?? String(),
+        err(e) => fail e.message,
+    }
+    let plan = try read_plan(text, Locale.En)
+    return match rest_of_state(mut r, text, plan) {
+        ok(s) => s,
+        err(e) => fail e.message,
+    }
+}
+
+fn rest_of_state(r: mut Reader, text: String, plan: own NetworkPlan) -> State ! DecodeError {
+    let gate = try GateState.read_from(mut r)
+    var there = List<String>()
+    for s in plan.servers { there.push(s.id.copy()) }
+    if gate.ids() != there { fail DecodeError { message: "other servers than {NETWORK_FILE}'s" } }
+    let n = there.len()
+    let talking = try r.i32()
+    let code = try r.u8()
+    var fell = List<(usize, u8)>()
+    for _ in 0..try r.count(65536) {
+        let i = usize.wrap(try r.varint())
+        let with = try r.u8()
+        if i < n { fell.push((i, with)) }
+    }
+    let places = try r.i32()
+    let hides_names = try r.bool()
+    var servers = List<(Hosted, Line?, Line?)>()
+    for planned in plan.servers {
+        var s = Hosted { plan: planned.copy(), folder: try r.string(32767) }
+        s.sleeps = try r.bool()
+        s.failed = try r.bool()
+        s.told = try r.bool()
+        if try r.bool() { s.doing = Doing.Asleep }
+        if not try r.bool() {
+            servers.push((s, none, none))
+            continue
+        }
+        s.doing = Doing.Up
+        s.typing = Typing.Socket
+        s.kept = u32.wrap(try r.i64())
+        s.pid = u32.wrap(try r.i64())
+        let channel = try Line.read_from(mut r)
+        s.said = try r.byte_array_in_left()
+        let console = try Line.read_from(mut r)
+        s.wrote = try r.byte_array_in_left()
+        servers.push((s, some(channel), some(console)))
+    }
+    return State { text: text.copy(), plan: plan, gate: gate, talking: if talking < 0 or usize.wrap(talking) >= n { none } else { some(usize.wrap(talking)) }, code: code, fell: fell, places: places, hides_names: hides_names, servers: servers }
+}
+
+/// Whether this program is started to say whether it can go on from a network that runs, `raw` being its whole
+/// command line, or to go on from it: it does then, and doesn't return.
+pub fn takes_network_over(program: String, raw: List<String>) {
+    if raw.len() < 2 { return }
+    if raw[0] == READS_NETWORK {
+        match state_in(raw[1].copy()) {
+            ok(_) => {
+                println(CAN_GO)
+                flush()
+                exit(0)
+            },
+            err(e) => {
+                println("{CANT_GO}{e}")
+                flush()
+                exit(1)
+            },
+        }
+    }
+    if raw[0] == GOES_ON { go_on_hosting(program, raw[1].copy(), raw[2..]) }
+}
+
+// Goes on as the network's process from the state in the open file `fd`, which the program before this one in
+// the process left. If it can't, the servers' supervisors stop them, as they do wherever the network's gone.
+fn go_on_hosting(program: String, fd: String, all: List<String>) -> never {
+    let state = match state_in(fd.copy()) {
+        ok(s) => s,
+        err(e) => {
+            eprintln(e)
+            exit(1)
+        },
+    }
+    close_socket(i64.parse(fd) ?? -1)
+    handle()
+    handle([Signal.User1, Signal.User2])
+    let loc = first_locale(state.text)
+    let net = match Net.new() {
+        ok(n) => n,
+        err(e) => refuse(loc, "{network_need(loc, NetworkNeed.Sockets)}: {e}"),
+    }
+    if let err(e) = net.wake_on_signal() { refuse(loc, "{network_need(loc, NetworkNeed.Signals)}: {e}") }
+    let gate = match Proxy.from_state(net, state.gate) {
+        ok(g) => g,
+        err(e) => refuse(loc, "{network_need(loc, NetworkNeed.Port)}: {e}"),
+    }
+    // The log goes on where it was, and isn't put away as a start puts away the one from before.
+    let out = unsafe { Log.open(String("logs"), Timestamp { unix_ms: 0 }) }
+    let now = unsafe { Instant.now() }
+    var host = Host { program: program.copy(), arguments: all.copy(), net: net, out: out, gate: gate, plan: state.plan, text: state.text, typed: reads_console(net, loc), told_up: true, crowd_at: now, asked_at: now }
+    host.talking = state.talking
+    host.code = state.code
+    host.fell = state.fell
+    var servers = state.servers
+    while not servers.is_empty() {
+        let (left, channel, console) = servers.remove(0)
+        var s = left
+        if let line = channel { s.channel = line.taken(net) }
+        if let line = console { s.console = line.taken(net) }
+        if s.plan.id == host.plan.entry { host.gate.entry = host.servers.len() }
+        host.servers.push(s)
+    }
+    host.gate.places = some(state.places)
+    host.gate.hides_names = state.hides_names
+    host.gate_words()
+    let version = if BUILD_TAG.is_empty() { short_commit() } else { build_label(String(BUILD_TAG)) }
+    let spoken = host.gate.locale
+    host.say(Level.Info, log_network_goes_on(spoken, version))
+    host.run()
+}
+
+// What's typed into this process's console, from now on.
+fn reads_console(net: Net, loc: Locale) -> Receiver<ConsoleInput> {
+    let typed = Receiver<ConsoleInput>()
+    match net.waker() {
+        ok(waker) => _ = unsafe { Thread.spawn(ConsoleReader { to: typed.sender(), waker: waker, note: StopNote.new(-1) }) },
+        err(e) => refuse(loc, "{network_need(loc, NetworkNeed.Console)}: {e}"),
+    }
+    return typed
 }
 
 // Says why the network can't start, before anything was, and ends.
@@ -970,12 +1582,8 @@ pub fn host_network(program: String, all: List<String>) -> never {
         },
     }
     out = unsafe { Log.open(String("logs"), now) }
-    let typed = Receiver<ConsoleInput>()
-    match net.waker() {
-        ok(waker) => _ = unsafe { Thread.spawn(ConsoleReader { to: typed.sender(), waker: waker, note: StopNote.new(-1) }) },
-        err(e) => refuse(spoken, "{network_need(spoken, NetworkNeed.Console)}: {e}"),
-    }
-    var host = Host { program: program.copy(), arguments: all.copy(), net: net, out: out, gate: gate, plan: plan.copy(), typed: typed, crowd_at: unsafe { Instant.now() } }
+    let began = unsafe { Instant.now() }
+    var host = Host { program: program.copy(), arguments: all.copy(), net: net, out: out, gate: gate, plan: plan.copy(), text: text, typed: reads_console(net, spoken), crowd_at: began, asked_at: began }
     var members = List<Member>()
     for i in 0..plan.servers.len() {
         let s = plan.servers[i].copy()
@@ -1008,9 +1616,5 @@ pub fn host_network(program: String, all: List<String>) -> never {
     }
     host.say(Level.Info, log_network_starting(loc, ids.join(", ")))
     for i in first { host.start(i) }
-    while host.goes_on() { host.turn() }
-    _ = host.net.drain(2000)
-    host.say(Level.Info, log_network_all_stopped(loc))
-    host.out.flush()
-    exit(host.status())
+    host.run()
 }

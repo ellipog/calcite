@@ -1,13 +1,16 @@
 /// A network of real servers, one of which can't hand its players over to a new process as it restarts:
 /// `restart` has it stop and start again as one of the network's, under the supervisor it has, on the same
 /// world, and the network's `stop` then ends every process there is. SIGUSR2 to the network restarts them
-/// all the same way, and one that's stopped while it waits for its turn stays stopped. Skipped on Windows, where there's no network.
+/// all the same way, and one that's stopped while it waits for its turn stays stopped. `update` typed to the
+/// network has every server run the new program, and then the network's own process, and so does its rollback
+/// with the one before, but one that doesn't start is the lobby's alone to try. Skipped on Windows, where there's no network.
 module test.network_restart
 
 import calcite.{main as server_main}
 import std.env.{os, variable}
 import std.fs.{make_dir_all, temp_dir, write_text}
 import std.path.{join}
+import std.http.server.{Server}
 import std.process.{Child, Command, Stdio, current_exe, exit}
 import std.thread.{sleep}
 import test.support.server_console.{Console, clear_folder, give_program, give_settings, give_vanilla, leave_waiting_world}
@@ -23,10 +26,13 @@ const TWO: str = #"
     "#
 
 const UP: str = "Every server is up"
+const LETS_GO: str = "so this one lets go"
+const GOES_OVER: str = "The network itself runs Calcite "
 const STOPS_FIRST: str = "so it stops and then starts again"
 
-fn spawn(exe: String, base: String) -> Child {
-    return Command.new(exe).args(["--port", "0"]).dir(base.copy()).env("CALCITE_CI_ROLE", "server").stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
+fn spawn(exe: String, base: String, web: Server) -> Child {
+    // The servers ask `web` for updates, which they do for a test only with `--hot-test`.
+    return Command.new(exe).args(["--port", "0", "--hot-test", "files"]).dir(base.copy()).env("CALCITE_CI_ROLE", "server").env("CALCITE_UPDATER_TEST_PORT", "{web.port}").stdin(Stdio.Pipe).stdout(Stdio.Pipe).stderr(Stdio.Stdout).own_group().spawn()!
 }
 
 // How many times `text` was said.
@@ -76,13 +82,14 @@ fn check_restarts() {
     write_text(join(base.copy(), "network.toml"), String(TWO))!
     write_text(join(base.copy(), "eula.txt"), "eula=true\n")!
     let exe = give_program(base.copy(), variable("CALCITE_TEST_SERVER") ?? current_exe())
+    var web = Server.listen(0)!
     // The server's own world is there before the plugin's.
-    var console = Console { server: spawn(exe, base) }
+    var console = Console { server: spawn(exe, base, web) }
     console.hear(0, UP)
     console.stop()
     leave_waiting_world("{base}/servers/survival")
 
-    console = Console { server: spawn(exe, base) }
+    console = Console { server: spawn(exe, base, web) }
     console.hear(0, UP)
     console.enter(String("restart survival"))
     console.hear(0, STOPS_FIRST)
@@ -114,13 +121,48 @@ fn check_restarts() {
     console.hear(from, "survival is up")
     both_answer(mut console)
 
+    // The lobby puts the new program there and is the first to run it. Players would stay on it, and survival
+    // stops first here too.
+    // It takes none while the process it had before its last restart is still there.
+    let handed = times(console, "lobby has restarted, in ")
+    hear_times(mut console, LETS_GO, handed)
+    var restarts = times(console, "survival has restarted, in ")
+    console.update(mut web, variable("CALCITE_TEST_SERVER") ?? current_exe())
+    console.hear(0, "The program has changed and lobby runs it. These restart for it too, one after another: survival")
+    hear_times(mut console, "survival has restarted, in ", restarts + 1)
+    for id in ["lobby", "survival"] {
+        if not console.lines.any(|line| line == "[{id}] The update runs") { console.give_up("{id} doesn't run the new program") }
+    }
+    // The network's own process runs it last, the same process: a program says that with no server's name.
     let group = console.server.id()
+    console.hear(0, GOES_OVER)
+    if not console.lines.any(|line| line == "The update runs") { console.give_up(String("the network doesn't run the new program")) }
+    both_answer(mut console)
+    // And back. What the new program says as it starts isn't said again.
+    hear_times(mut console, LETS_GO, handed + 1)
+    let ran = times(console, "The update runs")
+    restarts = times(console, "survival has restarted, in ")
+    console.enter(String("update rollback"))
+    hear_times(mut console, "The program has changed and lobby runs it", 2)
+    hear_times(mut console, "survival has restarted, in ", restarts + 1)
+    hear_times(mut console, GOES_OVER, 2)
+    both_answer(mut console)
+    if times(console, "The update runs") != ran { console.give_up(String("a server runs the new program after the rollback")) }
+    // One that doesn't start: the lobby stays as it is, with the program it had put back, and so does survival.
+    hear_times(mut console, LETS_GO, handed + 2)
+    console.update(mut web, String("/usr/bin/false"), up: false)
+    console.hear(0, "rolled back to previous binary")
+    both_answer(mut console)
+    if times(console, GOES_OVER) != 2 { console.give_up(String("the network went over to a program that doesn't start")) }
+    if times(console, "The program has changed") != 2 or times(console, "survival has restarted, in ") != restarts + 1 { console.give_up(String("the others restarted for a program that doesn't start")) }
+
     console.stop()
     for _ in 0..200 {
         if not any_left(group) { break }
         unsafe { sleep(50000000) }
     }
     if any_left(group) { console.give_up(String("a process of the network's is still there")) }
+    web.shutdown(1000)
     clear_folder(base)
 }
 

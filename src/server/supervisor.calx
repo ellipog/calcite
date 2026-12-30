@@ -69,6 +69,9 @@
 /// first ticks, `died` as it crashes, and the server's own `gate …` and `pages …`, with `pid PID` as
 /// another process takes over; and is told `tell LINE`, a line for the server, and `stop`. The channel
 /// closing means the network's gone: the server stops.
+/// Its input and output, which are its servers' too, are pipes to the network, and where sockets can be
+/// handed to a program, one socket in their place (`NETWORK_CONSOLE`), which the network's process can hand
+/// on to the program that an update of its own puts in its place. `console` is the first it says then.
 /// A server that crashes over and over isn't waited for on its port, which it doesn't have: its
 /// supervisor ends, and the network says so. Nor does one sleep, or restart into another program.
 module server.supervisor
@@ -111,6 +114,18 @@ import std.time.{Instant, Timestamp}
 /// What a network starts a supervisor with, and the variable that has its key, in hex.
 pub const NETWORKED: str = "--networked"
 pub const NETWORK_KEY: str = "CALCITE_NETWORK_KEY"
+
+/// What a network gives a supervisor its end of the socket for its input and output with: a program from
+/// before it leaves this alone, and goes on with the pipes it was started with.
+pub const NETWORK_CONSOLE: str = "-Dcalcite.networkConsole="
+
+// The command line `all` without that, which is the supervisor's alone, and the socket.
+fn console_of(all: List<String>) -> (List<String>, i32?) {
+    let at = all.position(|a| a.starts_with(NETWORK_CONSOLE)) else return (all.copy(), none)
+    var rest = all.copy()
+    let given = rest.remove(at)
+    return (rest, i32.parse(given[NETWORK_CONSOLE.len()..]))
+}
 
 // The command line `all` without `--networked`, which is the supervisor's alone, and where it's there the
 // name of the network's local socket, which the server's told too.
@@ -396,6 +411,12 @@ pub struct SleepLimits {
 /// started with, till the server stops, or it's told to end while parked. With `woken` it's the
 /// supervisor of a server that slept, which goes on from there. It never returns.
 pub fn supervise(program: String, all: List<String>, woken: own Woken?, limits: SleepLimits = SleepLimits {}) -> never {
+    let libc = Libc.open()
+    let (given, console) = console_of(all)
+    var has_console = false
+    if let l = libc {
+        if let socket = console { has_console = l.speak_on(socket) }
+    }
     handle()
     handle([Signal.User1, Signal.User2])
     let net = match Net.new() {
@@ -417,19 +438,19 @@ pub fn supervise(program: String, all: List<String>, woken: own Woken?, limits: 
     if let err(e) = net.wake_on_signal() {
         out.log(String(THREAD), Level.Warn, log_supervisor_signals_warn(loc, "{e}"))
     }
-    let libc = Libc.open()
     // On Linux the servers a hot restart starts, which its old server leaves as it ends, become
     // this process's children, so it learns how each ended.
     if let l = libc {
         l.subreaper()
     }
-    let (arguments, network) = network_of(all)
+    let (arguments, network) = network_of(given)
     var s = Supervisor { program: program.copy(), arguments: arguments, net: net, out: out, config: config.copy(), libc: libc, limits: limits }
     if let socket = network {
         match net.connect_local(socket) {
             ok(c) => {
                 net.write(c, supervisor_hello(from_hex(variable(String(NETWORK_KEY)) ?? String()) ?? []))
                 s.parent = some(c)
+                if has_console { s.tell_parent(String("console")) }
             },
             err(e) => {
                 s.say(Level.Error, log_supervisor_channel_failed(loc, "{e}"))
@@ -1082,6 +1103,9 @@ impl Supervisor {
         } else if what == "stopping" {
             if not self.stopping { self.tell_parent(String("stopping")) }
             self.stopping = true
+        } else if what == "updated" or what == "undone" or what == "lasts" {
+            // The other servers of its network run the same program, and so does the network itself.
+            self.tell_parent(what.copy())
         } else if what == "exit" and words.len() >= 2 {
             self.exit_code = some(u8.parse(words[1]) ?? 1)
             // It couldn't say in time that it's asleep, so it ended as any that stops.
@@ -2535,6 +2559,15 @@ impl Libc {
             let f = self.lib.symbol(String("dup2")).to_fn<extern "C" fn(i32, i32) -> i32>()
             f(from, to)
         }
+    }
+
+    // Has this process read and write on the socket `fd` from now on, and what it starts, in place of the
+    // streams it was started with.
+    fn speak_on(self, fd: i32) -> bool {
+        var all = true
+        for stream in 0..3 { all = self.dup2(fd, stream) == stream and all }
+        self.close(fd)
+        return all
     }
 
     fn close(self, fd: i32) {
