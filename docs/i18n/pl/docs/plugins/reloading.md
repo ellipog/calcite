@@ -7,6 +7,8 @@ description: Jak wczytać nową wersję wtyczki na działającym serwerze za pom
 
 Poleceniem `/plugin reload <id>` zastąpisz działającą wtyczkę jej aktualną wersją z katalogu `plugins/`. Gracze mogą w tym czasie pozostać na serwerze. Polecenie `/plugin reload <id> --cascade` wczyta następnie także wtyczki, które od niej zależą. Szczegóły znajdziesz w sekcji [Usługi](#services). Polecenie `/plugin reload all` ponownie wczytuje wszystkie działające wtyczki w pierwotnej kolejności. Polecenia te są dostępne dla właścicieli serwera (poziom uprawnień 4) i z konsoli.
 
+Polecenie uruchamia też od nowa wtyczkę [wyłączoną z powodu awarii](capabilities-and-budgets.md#faults), z jej obecnego pliku. Działa ona wtedy tak jak po ponownym uruchomieniu serwera: jej awarie liczą się od zera, a jej wcześniejsze polecenia, węzły uprawnień, zadania, paski bossów i otwarte menu znikają. Zapisane rekordy pozostają. Wcześniejsze uchwyty do jej usług zwracają `stale_handle`, więc wtyczka, która je wywołuje, musi wyszukać je ponownie. Polecenie `/plugin reload` wydane w konsoli nie wywołuje `command_preprocess` dla wskazanej wtyczki, aby uszkodzona wtyczka nie policzyła tego jako kolejnej awarii.
+
 ## Jak przebiega zmiana wersji {#what-happens}
 
 1. Odpowiedź na polecenie otrzymujesz od razu. Host przygotowuje nową wersję poza wątkiem ticków. Tak jak przy uruchamianiu serwera odnajduje plik wtyczki na podstawie jej identyfikatora, sprawdza go i ustala uprawnienia wtyczki. Następnie rozpakowuje, kompiluje lub kopiuje bibliotekę natywną albo kompiluje moduł WASM.
@@ -61,7 +63,7 @@ W poniższych sytuacjach serwer odmawia ponownego wczytania wtyczki i pozostawia
 - Serwer nagrywa lub odtwarza dane wejściowe. Nagranie nie może zawierać nowego kodu wtyczki.
 - Serwer właśnie się zatrzymuje lub uruchamia ponownie.
 - Serwer już przygotowuje inną zmianę wersji.
-- Wtyczka nie działa, brakuje jej pliku lub dwa pliki mają ten sam identyfikator wtyczki.
+- Wtyczka ani nie działa, ani nie została wyłączona z powodu awarii, brakuje jej pliku lub dwa pliki mają ten sam identyfikator wtyczki.
 - Bieżąca lub nowa wersja ma ustawienie `reloadable = false` w pliku `plugin.toml`.
 - Wtyczka jest aktualnie używanym lokalnym dostawcą tożsamości lub tłumaczy protokół aktywnego połączenia.
 - Wtyczka trafiła do kwarantanny z powodu awarii albo jest wtyczką natywną, którą od uruchomienia serwera wczytano ponownie już 32 razy.

@@ -7,6 +7,8 @@ description: Putting a plugin's new version in place on a running server with /p
 
 `/plugin reload <id>` puts the new version of a running plugin, as its file in `plugins/` is now, in place of the version running, with players online. `/plugin reload <id> --cascade` reloads the plugins that depend on it after it, as [services](#services) describes. `/plugin reload all` does it for every running plugin, in load order. Server owners (permission level 4) and the console can run it.
 
+It also starts a plugin again that was [disabled for its faults](capabilities-and-budgets.md#faults), from its file as it is now. That one is as fresh as after a restart: its faults count from zero, and its commands, permission nodes, tasks, boss bars and open menus of before are gone. Its saved records stay. Handles to its services from before are `stale_handle`, so a plugin that calls them has to look them up again. The console's `/plugin reload` doesn't fire `command_preprocess` for the plugin it names, so one that's broken doesn't count it as another fault.
+
 ## What happens
 
 1. The command answers at once. The new version is made ready off the tick: the host finds the plugin's file by its ID, checks it and decides its capabilities as a start does, and extracts, builds or copies its native library, or compiles its WASM module.
@@ -61,7 +63,7 @@ The server refuses a reload, and the old version runs on, where:
 - inputs are being recorded or replayed, since a recording can't hold a plugin's new code;
 - the server is stopping or restarting;
 - another reload is being made ready;
-- the plugin isn't running, its file is gone, or two files have its ID;
+- the plugin is neither running nor disabled for its faults, its file is gone, or two files have its ID;
 - the running or the new version sets `reloadable = false` in `plugin.toml`;
 - the plugin is the local identity provider in use, or is translating a live connection;
 - crashes have put the plugin in quarantine, or a native plugin has been reloaded 32 times in this run;

@@ -7,6 +7,8 @@ description: Colocar a nova versão de um plugin em um servidor rodando com /plu
 
 `/plugin reload <id>` coloca a nova versão de um plugin em execução, como o arquivo dele em `plugins/` está agora, no lugar da versão que está rodando, com os jogadores online. `/plugin reload <id> --cascade` recarrega depois dele os plugins que dependem dele, como [serviços](#services) explica. `/plugin reload all` faz isso com todo plugin em execução, na ordem de carregamento. Donos do servidor (nível de permissão 4) e o console podem executá-lo.
 
+O comando também inicia de novo um plugin [desativado por suas falhas](capabilities-and-budgets.md#faults), a partir do arquivo como está agora. Ele fica como após uma reinicialização: as falhas são contadas do zero, e os comandos, nós de permissão, tarefas, barras de chefe e menus abertos de antes não existem mais. Os registros salvos continuam. Os handles antigos dos serviços dele dão `stale_handle`, então um plugin que os chama precisa procurá-los de novo. O `/plugin reload` do console não dispara `command_preprocess` para o plugin que ele nomeia, para que um plugin quebrado não conte isso como outra falha.
+
 ## O que acontece {#what-happens}
 
 1. O comando responde na hora. A nova versão é preparada fora do tick: o host encontra o arquivo do plugin pelo ID, verifica-o e decide as capacidades dele como uma inicialização faz, e extrai, compila ou copia a biblioteca nativa dele, ou compila o módulo WASM dele.
@@ -61,7 +63,7 @@ O servidor recusa um recarregamento, e a versão antiga continua rodando, quando
 - as entradas estão sendo gravadas ou reproduzidas, já que uma gravação não consegue guardar o código novo de um plugin;
 - o servidor está parando ou reiniciando;
 - outro recarregamento já está sendo preparado;
-- o plugin não está rodando, o arquivo dele sumiu, ou dois arquivos têm o ID dele;
+- o plugin nem está rodando nem foi desativado por suas falhas, o arquivo dele sumiu, ou dois arquivos têm o ID dele;
 - a versão em execução ou a nova define `reloadable = false` em `plugin.toml`;
 - o plugin é o provedor de identidade local em uso, ou está traduzindo uma conexão ativa;
 - crashes puseram o plugin em quarentena, ou um plugin nativo já foi recarregado 32 vezes nesta execução;
