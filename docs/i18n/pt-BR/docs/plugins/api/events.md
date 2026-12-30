@@ -2099,7 +2099,7 @@ Resultado do arremesso solicitado. Requer `world_write`. Só a instância do plu
 
 ## entity_change_block
 
-Uma entidade está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura ou um jogador pisoteia terra arada, um jogador come um pedaço de bolo, põe uma vela nele, enche uma composteira ou colhe bagas brilhantes, uma flecha em chamas acende TNT, uma garrafa de água arremessada apaga um fogo, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.
+Uma entidade está prestes a mudar um bloco: um enderman pega ou deixa um, um bloco em queda se assenta, uma ovelha pasta, um zumbi quebra uma porta, uma criatura ou um jogador pisoteia terra arada, um jogador come um pedaço de bolo, põe uma vela nele, enche uma composteira, colhe bagas brilhantes, ilumina minério de redstone, derrete neve fofa ou inclina uma gotejafolha grande, uma flecha em chamas acende TNT, uma garrafa de água arremessada apaga um fogo, um devastador ou um wither quebra o que está no caminho, ou um barco uma vitória-régia. Cancelar mantém o bloco. Um bloco em queda recusado some e não solta nada.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |
@@ -2530,7 +2530,7 @@ Um jogador soltou um item que estava usando, como um arco ou um escudo, antes de
 
 ## player_step
 
-O passo de um jogador está prestes a afundar uma placa de pressão, pisotear terra arada ou quebrar um ovo de tartaruga. Se for cancelado, o bloco fica como está, e uma placa sobre a qual o jogador continue é perguntada de novo a cada tick. Um passo em uma linha de armadilha não é avisado.
+O passo de um jogador está prestes a afundar uma placa de pressão, pisotear terra arada, quebrar um ovo de tartaruga ou inclinar uma gotejafolha grande, ou é sobre minério de redstone. Se for cancelado, o bloco fica como está, e uma placa sobre a qual o jogador continue é perguntada de novo a cada tick. Um passo em uma linha de armadilha não é avisado.
 
 | ID | Desde | Escopos | Cancelável | Recurso |
 | --- | --- | --- | --- | --- |

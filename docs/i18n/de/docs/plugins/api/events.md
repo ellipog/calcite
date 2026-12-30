@@ -2099,7 +2099,7 @@ Das Ergebnis des vorgemerkten Wurfs. Erfordert `world_write`. Nur die anfragende
 
 ## entity_change_block
 
-Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob oder ein Spieler zertrampelt Ackerboden, ein Spieler isst von einem Kuchen, steckt eine Kerze darauf, füllt einen Komposter oder pflückt Leuchtbeeren, ein brennender Pfeil zündet TNT, eine geworfene Wasserflasche löscht ein Feuer, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
+Eine Entität ändert gleich einen Block: Ein Enderman nimmt oder setzt einen, ein fallender Block landet, ein Schaf grast, ein Zombie bricht eine Tür auf, ein Mob oder ein Spieler zertrampelt Ackerboden, ein Spieler isst von einem Kuchen, steckt eine Kerze darauf, füllt einen Komposter, pflückt Leuchtbeeren, bringt Redstone-Erz zum Leuchten, schmilzt Pulverschnee oder neigt ein großes Tropfblatt, ein brennender Pfeil zündet TNT, eine geworfene Wasserflasche löscht ein Feuer, ein Verwüster oder Wither zerstört, was im Weg ist, oder ein Boot ein Seerosenblatt. Bei einem Abbruch bleibt der Block. Ein abgelehnter fallender Block verschwindet und lässt nichts fallen.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |
@@ -2530,7 +2530,7 @@ Ein Spieler hat einen benutzten Gegenstand losgelassen, etwa einen Bogen oder Sc
 
 ## player_step
 
-Der Schritt eines Spielers drückt gleich eine Druckplatte, zertrampelt Ackerboden oder zerbricht ein Schildkrötenei. Bei einem Abbruch bleibt der Block, wie er ist. Bei einer Platte, auf der er stehen bleibt, kommt das Ereignis in jedem Tick erneut. Ein Schritt auf Stolperdraht wird nicht gemeldet.
+Der Schritt eines Spielers drückt gleich eine Druckplatte, zertrampelt Ackerboden, zerbricht ein Schildkrötenei, neigt ein großes Tropfblatt oder trifft auf Redstone-Erz. Bei einem Abbruch bleibt der Block, wie er ist. Bei einer Platte, auf der er stehen bleibt, kommt das Ereignis in jedem Tick erneut. Ein Schritt auf Stolperdraht wird nicht gemeldet.
 
 | ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
 | --- | --- | --- | --- | --- |

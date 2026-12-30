@@ -2099,7 +2099,7 @@ Resultado del lanzamiento solicitado. Requiere `world_write`. Solo lo recibe la 
 
 ## entity_change_block
 
-Una entidad está a punto de cambiar un bloque: un enderman coge o deja uno, un bloque que cae se asienta, una oveja pasta, un zombi rompe una puerta, una criatura o un jugador pisotea tierra de cultivo, un jugador come de una tarta, le pone una vela, llena un compostador o recoge bayas luminosas, una flecha en llamas prende dinamita, una botella de agua arrojada apaga un fuego, un devastador o un wither rompe lo que le estorba, o una barca un nenúfar. Cancelar deja el bloque como está. Un bloque que cae y se rechaza desaparece y no suelta nada.
+Una entidad está a punto de cambiar un bloque: un enderman coge o deja uno, un bloque que cae se asienta, una oveja pasta, un zombi rompe una puerta, una criatura o un jugador pisotea tierra de cultivo, un jugador come de una tarta, le pone una vela, llena un compostador, recoge bayas luminosas, ilumina mena de redstone, derrite nieve polvo o inclina una foliogota grande, una flecha en llamas prende dinamita, una botella de agua arrojada apaga un fuego, un devastador o un wither rompe lo que le estorba, o una barca un nenúfar. Cancelar deja el bloque como está. Un bloque que cae y se rechaza desaparece y no suelta nada.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |
@@ -2530,7 +2530,7 @@ Un jugador soltó un objeto que estaba usando, como un arco o un escudo, antes d
 
 ## player_step
 
-El paso de un jugador está a punto de hundir una placa de presión, pisotear tierra de cultivo o romper un huevo de tortuga. Si se cancela, el bloque queda como está, y por una placa sobre la que siga se vuelve a preguntar cada tick. No se avisa de un paso sobre un cable trampa.
+El paso de un jugador está a punto de hundir una placa de presión, pisotear tierra de cultivo, romper un huevo de tortuga o inclinar una foliogota grande, o cae sobre mena de redstone. Si se cancela, el bloque queda como está, y por una placa sobre la que siga se vuelve a preguntar cada tick. No se avisa de un paso sobre un cable trampa.
 
 | ID | Desde | Ámbitos | Cancelable | Funcionalidad |
 | --- | --- | --- | --- | --- |

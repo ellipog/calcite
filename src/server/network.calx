@@ -69066,6 +69066,10 @@ impl Network {
         let (x, y, z) = at
         if self.kept_from(con, ACT_STEP, x, y, z, self.levels[d].what_at(x, y, z)) { return }
         self.send_level_events_with(d, mut con)
+        // Plugins are asked as long as it's level, and not of how it tilts on. Recorded on Paper 26.4.1 (round 167).
+        if self.plugins_listen(EVENT_PLAYER_STEP) or self.plugins_listen(EVENT_ENTITY_CHANGE_BLOCK) {
+            if let to = self.levels[d].tilted_by(x, y, z) { if not self.step_let(mut con, x, y, z) or not self.player_change_let(mut con, at, to) { return } }
+        }
         let lent_maps = self.maps_acquire(d)
         self.levels[d].tilt_by(x, y, z)
         self.maps_release(d, lent_maps)
@@ -131046,11 +131050,14 @@ impl Network {
         match stepped {
             Stepped.Magma => self.player_hurt_by(mut con, "hot_floor", 1.0f32),
             Stepped.Ore((x, y, z)) => {
-                let lent_maps = self.maps_acquire(d)
-                self.levels[d].light_ore(x, y, z)
-                self.maps_release(d, lent_maps)
-                self.make_drops_for(mut con)
-                self.send_level_events_with(d, mut con)
+                // Paper has a step of it each tick, and asks of its lighting as long as it isn't lit. Recorded on Paper 26.4.1 (round 167).
+                if self.step_let(mut con, x, y, z) and self.ore_let(mut con, x, y, z) {
+                    let lent_maps = self.maps_acquire(d)
+                    self.levels[d].light_ore(x, y, z)
+                    self.maps_release(d, lent_maps)
+                    self.make_drops_for(mut con)
+                    self.send_level_events_with(d, mut con)
+                }
             },
             Stepped.Egg((x, y, z)) => self.player_egg(mut con, x, y, z, 100),
             Stepped.Shrieker(at) => {
@@ -131311,7 +131318,8 @@ impl Network {
                 BlockEffect.Melted((x, y, z)) => {
                     // Powder snow melted by them burning in it, before their fire's put out,
                     // where they may interact there, mob griefing or not, as a player (D698).
-                    if con.player.fire > 0 and self.player_may_interact(con, d, x, z) and not self.kept_from(con, ACT_BUILD, x, y, z, self.levels[d].what_at(x, y, z)) {
+                    // Kept by a plugin, it puts them out all the same (round 167).
+                    if con.player.fire > 0 and self.player_may_interact(con, d, x, z) and not self.kept_from(con, ACT_BUILD, x, y, z, self.levels[d].what_at(x, y, z)) and self.player_change_let(mut con, (x, y, z), f.ids.air_state) {
                         self.levels[d].melt(x, y, z)
                         self.make_drops_for(mut con)
                         self.send_level_events_with(d, mut con)
@@ -135591,11 +135599,14 @@ impl Network {
                 }
             }
         }
+        // Ore that's kept from lighting takes the click all the same, unless a block goes there.
+        let stays_dark = f.is_a(f.block(state), "RedStoneOreBlock") and not self.ore_let(mut con, x, y, z)
+        if con.closing or con.gone or con.player.removed or con.player.dim != d { return none }
         var missing = List<String>()
         let items = self.items.take() else return some(0)
         let lent_maps = self.maps_acquire(d)
         let navigation = self.begin_block_navigation(d)
-        let used = if is_kept_off { Used.Empty } else if let left = instead {
+        let used = if is_kept_off { Used.Empty } else if stays_dark { if who.block_item and who.can_place { Used.Pass } else { Used.Done } } else if let left = instead {
             self.used_with_item(d, f, p, items, state, (x, y, z), left, use_item, mut handed, mut missing)
         } else {
             self.used_with_item(d, f, p, items, state, (x, y, z), who, use_item, mut handed, mut missing)
@@ -144264,6 +144275,18 @@ impl Network {
         return may
     }
 
+    // Whether plugins let the redstone ore at `x`, `y`, `z` light up as the player steps on it, hits it or clicks it (CAL-2839). Any other block,
+    // and one that's lit, they aren't asked of.
+    fn ore_let(mut self, con: mut Connection, x: i32, y: i32, z: i32) -> bool {
+        if not self.plugins_listen(EVENT_ENTITY_CHANGE_BLOCK) { return true }
+        let d = con.player.dim
+        let shared = self.levels[d].shared_env() else return true
+        let Env { facts: f, .. } = shared.value
+        let state = self.levels[d].read_block(x, y, z) else return true
+        if not f.is_a(f.block(state), "RedStoneOreBlock") or f.state_lit(state) { return true }
+        return self.player_change_let(mut con, (x, y, z), f.with_lit_fast(state, true))
+    }
+
     // A block the player starts to dig hit (D376): their main hand's enchantments' `hit_block`
     // effects, `dig_hit_effects`, then the block's own, `attack`, a note
     // block's counting `PLAY_NOTEBLOCK` whether it plays or not (CAL-164).
@@ -144280,6 +144303,7 @@ impl Network {
         if effects {
             self.dig_hit_effects(mut con, f, state, x, y, z)
         }
+        if not self.ore_let(mut con, x, y, z) { return }
         let by = event_source_of(con)
         let lent_maps = self.maps_acquire(d)
         match attack(f, mut self.levels[d], state, x, y, z, by) {
