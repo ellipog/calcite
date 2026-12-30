@@ -673,7 +673,7 @@ Uma ação cujo nome começa com `get_` só olha e responde com o que encontrou,
 | `get_sees` | 1, ou 0 onde um plugin esconde algo do jogador. | `uuid`. |
 | `get_client` | O que o servidor sabe do cliente do jogador, como `brand`, `address`, `input` e `idle_ms`. `loaded` é 1 quando ele já tem o mundo ao redor. `made` está lá, como 1, para um jogador criado por um plugin, que não tem cliente. | |
 | `get_respawn` | Onde a cama ou a âncora fariam o jogador renascer: `dimension`, `at`, `yaw` e `pitch`. | |
-| `get_break` | O que impediria o jogador de quebrar um bloco, cada item com 1 e só quando se aplica: `refused`, que o que ele segura não consegue no modo criativo, como uma espada, `stays`, que só mestres de jogo podem, e `barred`, o modo de jogo em que ele está. Com `xp`, também quanta experiência o bloco dá, `xp`, descoberta por um teste quando nada o impede, o bloco pode dar alguma e o servidor não está no meio de um passo. | `pos` e `xp`, 0 ou 1. |
+| `get_break` | O que impediria o jogador de quebrar um bloco, cada item com 1 e só quando se aplica: `refused`, que o que ele segura não consegue no modo criativo, como uma espada, `stays`, que só mestres de jogo podem, e `barred`, o modo de jogo em que ele está. Com `xp`, também quanta experiência o bloco dá, `xp`, descoberta por um teste quando nada o impede, o bloco pode dar alguma e o servidor não está no meio de um passo. Com `drops`, em um `"block_break"` em que um plugin fez o jogador quebrar outros blocos, também o que o bloco do evento dá agora, `drops`, se o jogador já segura outra coisa, como quando a ferramenta se gasta. | `pos`, e `xp` e `drops`, 0 ou 1. |
 | `get_stat`, `get_cooldown` | `count` ou `ticks`. | `kind` e `value`, ou `group`. |
 
 E de um mundo, com `world_act`:
