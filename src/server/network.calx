@@ -144,7 +144,7 @@ import server.fake_entities.{FakeEntities, FakeLook, FakeProfile, ShownEntity, i
 import server.shown_mobs.{ShownMob, as_shown, trimmed_entity, trims}
 import server.type_displays.{Anchor as DisplayAnchor, AnchorKey as DisplayKey, Models as DisplayModels, TypeDisplays}
 import std.nbt.{Tag as PluginTag, encode_any as encode_plugin_tag}
-import world.entities.{CompactFalling, DeferredEntityItem, Enchanted, Entity, FALLING, IsoMobLane, MobClaims, MobSight, hopper_reach_of, run_iso_mob_lane, same_place, same_places, sight_of}
+import world.entities.{CompactFalling, DeferredEntityItem, Enchanted, Entity, FALLING, IsoMobLane, MobClaims, MobSight, TickStreak, hopper_reach_of, run_iso_mob_lane, same_place, same_places, sight_of}
 import plugin.abi_v1.{EVENT_ITEM_PICKUP, EVENT_BLOCK_BREAK_CHECK, EVENT_BLOCK_BREAK_COMMITTED, EVENT_ITEM_PICKUP_COMMITTED}
 import plugin.abi_v1.{Abilities as PluginAbilities, ExperienceStatus as PluginExperienceStatus, FoodStatus as PluginFoodStatus, Merchant as PluginMerchant}
 import plugin.abi_v1.{ADOPTION_KEPT, ADOPTION_RECONFIGURED, ADOPTION_TRANSFERRED, CAPS_GRANTED, EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_JOIN, EVENT_TICK_END, EVENT_TICK_START, FEATURES_ALL, HANDLE_PLAYER, HANDLE_WORLD, Location as PluginLocation, PlayerInfo as DirectoryInfo, SCOPE_GLOBAL, SCOPE_REGION, STATUS_BAD_LAYOUT, Uuid as PluginUuid}
@@ -30932,11 +30932,19 @@ impl Network {
                     es.tracked_snap_gen = es.tracked_gen
                 }
                 order.reserve(es.tracked_snap.len())
-                for (id, player) in es.tracked_snap {
-                    if not player and (es.list.tnt_quiet(id) or es.list.non_player_hidden(id)) {
-                        continue
+                let check_tnt = es.list.has_tnt_quiet()
+                let check_hidden = es.list.has_any_hidden_chunks()
+                if not check_tnt and not check_hidden {
+                    for pair in es.tracked_snap {
+                        order.push(pair)
                     }
-                    order.push((id, player))
+                } else {
+                    for (id, player) in es.tracked_snap {
+                        if not player and ((check_tnt and es.list.tnt_quiet(id)) or (check_hidden and es.list.non_player_hidden(id))) {
+                            continue
+                        }
+                        order.push((id, player))
+                    }
                 }
             }
         }
@@ -68983,7 +68991,7 @@ impl Network {
                 turn.at = es.list.lend_turn(k, mut turn.list.value, lf, f, self.levels[d], self.items!, turn.players!.value)
                 var stream = regions.value.lend_random(k, base)
                 if stream.taping() {
-                    stream.site = "entities:{id}"
+                    stream.set_site("entities:{id}")
                 }
                 turn.list.value.level_random = some(stream)
                 if self.profiler.active {
@@ -69789,9 +69797,13 @@ impl Network {
             }
             loop {
                 if falling_streak_ok {
-                    let can_fast_land = can_fast_land_base and not self.levels[d].has_drops() and not self.levels[d].has_events() and self.levels[d].queue.is_empty()
-                    let cf_limit = fast_es.list.peek_next_reg_entered(before)
-                    if fast_es.list.has_compact_before(cf_limit) {
+                    // Profiling needs the individual type, and watched entities can call plugins.
+                    let unwatched = not self.profiler.active and not watched_here
+                    let (cf_limit, next) = fast_es.list.peek_streak(before, unwatched)
+                    var streak = next
+                    let compact = fast_es.list.has_compact_before(cf_limit)
+                    let can_fast_land = (compact or streak == TickStreak.Falling) and can_fast_land_base and not self.levels[d].has_drops() and not self.levels[d].has_events() and self.levels[d].queue.is_empty()
+                    if compact {
                         let p_cf_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0u64 }
                         if let r = fast_es.list.level_random.take() { self.levels[d].give_back_random(r) }
                         if let p = fast_es.list.pois.take() { self.levels[d].give_back_pois(p) }
@@ -69851,7 +69863,7 @@ impl Network {
                             continue
                         }
                     }
-                    if fast_es.list.next_is_falling(before) {
+                    if streak == TickStreak.Falling {
                         let p_fs_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0u64 }
                         if let r = fast_es.list.level_random.take() { self.levels[d].give_back_random(r) }
                         if let p = fast_es.list.pois.take() { self.levels[d].give_back_pois(p) }
@@ -69875,10 +69887,10 @@ impl Network {
                             last_read_ck = none
                             continue
                         }
+                        // Even a zero-length batch can skip turns in non-ticking chunks.
+                        streak = fast_es.list.peek_streak(before, unwatched).1
                     }
-                    // Profiling needs the individual type, and watched entities can call plugins.
-                    let unwatched = not self.profiler.active and not watched_here
-                    if self.portal_known_of.is_empty() and fast_es.list.next_in_item_streak(before, unwatched) {
+                    if streak == TickStreak.Items and self.portal_known_of.is_empty() {
                         let include_others = unwatched and self.hit_orders.is_empty() and not self.has_effect_writes()
                         let p_is_0 = if self.profiler.active { self.profiler.clock_ns() } else { 0u64 }
                         let (is_ran, is_ekind, is_cx, is_cz, item_stop) = fast_es.list.tick_item_streak(before, f, m, t, fast_lf.damage, codecs, mut self.levels[d], min_y, fast, mut pending_sounds, players, include_others)
@@ -69895,9 +69907,9 @@ impl Network {
                             last_read_ck = none
                             continue
                         }
+                        streak = fast_es.list.peek_streak(before, unwatched).1
                     }
-                    // The profiler times each one's turn, and a watched one's is told of.
-                    if not self.profiler.active and not watched_here and fast_es.list.next_is_prop(before) {
+                    if streak == TickStreak.Props {
                         if fast_es.list.tick_prop_streak(before, self.levels[d], min_y) > 0usize {
                             last_read_ck = none
                             continue
@@ -69909,11 +69921,9 @@ impl Network {
                     yielded_for_slow = true
                     break
                 }
-                if fast_es.list.has_pending_rider() {
-                    if fast_es.list.prepare_next_rider(f, m, self.levels[d]) != none {
-                        yielded_for_slow = true
-                        break
-                    }
+                if fast_es.list.prepare_next_rider(f, m, self.levels[d]) != none {
+                    yielded_for_slow = true
+                    break
                 }
                 pending_sounds.clear()
                 if let (iso_id, iso_ekind, iso_ecx, iso_ecz, iso_dt) = fast_es.list.try_consume_iso_next(before, mut pending_sounds) {
@@ -70305,7 +70315,7 @@ impl Network {
             if single and self.taping_levels {
                 if let id = active_id {
                     if let stream = mut es.list.level_random {
-                        stream.site = "entities:{id}"
+                        stream.set_site("entities:{id}")
                     }
                 }
             }
@@ -94096,6 +94106,7 @@ impl Network {
             lf.frog_food = entity_tag_kinds(r.value, "frog_food") ?? List<u32>()
             lf.nautilus_hostiles = entity_tag_kinds(r.value, "nautilus_hostiles") ?? List<u32>()
             lf.followable_friendly = entity_tag_kinds(r.value, "followable_friendly_mobs") ?? List<u32>()
+            lf.refresh_near_kind_flags()
             lf.regular_goat_horns = synced_tag_names(r.value, "instrument", "regular_goat_horns")
             lf.screaming_goat_horns = synced_tag_names(r.value, "instrument", "screaming_goat_horns")
             // Dynamic entity-type movement tags (CAL-1441).
@@ -94793,6 +94804,22 @@ impl Network {
             var p = self.follower_of_with(c, lf, f, player_illager)
             p.elsewhere = true
             out.push(p)
+        }
+        var other_dims_have_entities = false
+        for k in 0..self.entities.len() {
+            if k == d {
+                continue
+            }
+            if let cx_eb_chk = self.entities[k] {
+                let other = cx_eb_chk.value else panic("empty es")
+                if other.list.has_any_entities() {
+                    other_dims_have_entities = true
+                    break
+                }
+            }
+        }
+        if not other_dims_have_entities {
+            return out
         }
         let wanted = list.targets_away()
         for id in wanted {
