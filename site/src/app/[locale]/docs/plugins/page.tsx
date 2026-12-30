@@ -178,6 +178,7 @@ export default async function Plugins({ params }: { params: Promise<{ locale: st
 				/>
 
 				<Markdown source={section(drafts, '#web-link', { includeHeading: true })} path={samplesPath} routes={r} sectionLinkAria={aria} />
+				<Markdown source={section(drafts, '#servers', { includeHeading: true })} path={samplesPath} routes={r} sectionLinkAria={aria} />
 
 				<Heading id="settled" aria={aria}>{pl.settledTitle}</Heading>
 				<Lead>{pl.settledLead}</Lead>

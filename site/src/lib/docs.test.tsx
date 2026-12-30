@@ -82,11 +82,15 @@ for (const locale of LOCALES) {
 	test(`${locale}: plugin samples resolve to the developer overview`, () => {
 		assert.equal(links['plugins/samples/README.md'], localePath(locale, PLUGIN_DOCS));
 		const path = localizedPath('plugins/samples/README.md', locale);
-		const source = section(read(path), '#web-link', { includeHeading: true });
+		const samples = read(path);
+		const source = ['#web-link', '#servers'].map((id) => section(samples, id, { includeHeading: true })).join('\n\n');
 		const html = renderToStaticMarkup(<Markdown source={source} path={path} routes={links} />);
 		assert.ok(html.includes('id="web-link"'), locale);
 		assert.ok(html.includes(SITE.blob + 'plugins/samples/weblink/weblink.calx'), locale);
 		assert.ok(html.includes(`href="${localePath(locale, '/docs/web-pages')}"`), locale);
+		assert.ok(html.includes('id="servers"'), locale);
+		assert.ok(html.includes(SITE.blob + 'plugins/samples/servers/servers.calx'), locale);
+		assert.ok(html.includes(`href="${localePath(locale, '/docs/network')}"`), locale);
 		assert.ok(!html.includes('modded_showcase.calx'), locale);
 	});
 
