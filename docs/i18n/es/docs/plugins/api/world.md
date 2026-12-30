@@ -928,7 +928,7 @@ Muestra a los jugadores otros biomas en el mundo seleccionado, cambiando los ID 
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.177 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
@@ -947,7 +947,7 @@ Borra en la barrera de tick la tabla de biomas que este plugin puso con `world_s
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.177 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);

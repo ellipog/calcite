@@ -928,7 +928,7 @@ Visar spelare andra biomer i den valda världen genom att byta ut biom-ID:n bara
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.177 | global, server, live | `virtual` | `virtual` | versionstålig |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
@@ -947,7 +947,7 @@ Tar vid tick-barriären bort biomtabellen som den här pluginen har satt med `wo
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.177 | global, server, live | `virtual` | `virtual` | versionstålig |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | versionstålig |
 
 ```c
 int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);

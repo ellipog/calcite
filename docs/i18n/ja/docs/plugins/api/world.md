@@ -928,7 +928,7 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.177 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
@@ -947,7 +947,7 @@ int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uin
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.177 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);

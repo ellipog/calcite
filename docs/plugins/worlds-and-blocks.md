@@ -201,8 +201,8 @@ The calls that change them run in the global instance on any loaded world, need 
 | `world_set_difficulty(world, difficulty)` | 0 peaceful, 1 easy, 2 normal or 3 hard. | `bad_argument` for another number. |
 | `world_set_time(world, ticks)` | Sets the world's default clock. From then on the world has a time of its own, which `/time` run in it moves too. | `bad_argument` for negative ticks. `unsupported` for a world without a clock. |
 | `world_set_weather(world, weather, ticks)` | 0 clear, 1 rain or 2 thunder, for that long. Fires `"weather_change"`. | `bad_argument` for another number or a duration below 1. `unsupported` for a world without weather. |
-| `world_set_biome_remap(world, pairs)` | Remaps biome IDs on the wire as little-endian `u32` `(from, to)` pairs (up to 65,536 bytes) without changing saved chunks, and broadcasts updated biomes to viewers. Needs `virtual`. | `bad_argument` for misaligned, oversized or out-of-range pairs. `stale_handle`. |
-| `world_clear_biome_remap(world)` | Clears any active packet-level biome remap on the world and broadcasts original biomes to viewers. Needs `virtual`. | `stale_handle`. |
+| `world_set_biome_remap(world, pairs)` | Since API 1.178, shows players other biomes without changing saved chunks. `pairs` holds little-endian `u32` pairs, a biome's ID and the one to show for it, up to 65,536 bytes. A new table replaces the world's old one, another plugin's too. Needs `virtual`, not `world_write`. | `bad_argument` for a wrong length, too many bytes or an ID out of range. |
+| `world_clear_biome_remap(world)` | Since API 1.178, brings the real biomes back where this plugin set the table. Needs `virtual`, not `world_write`. | |
 
 ### Void damage
 

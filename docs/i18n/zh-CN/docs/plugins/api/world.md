@@ -928,7 +928,7 @@ int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* 
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.177 | global, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
@@ -947,7 +947,7 @@ int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uin
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.177 | global, server, live | `virtual` | `virtual` | 不绑定协议版本 |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | 不绑定协议版本 |
 
 ```c
 int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);

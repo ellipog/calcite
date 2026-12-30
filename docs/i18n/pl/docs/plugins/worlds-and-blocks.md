@@ -201,8 +201,8 @@ Funkcje zmieniające ustawienia działają w instancji globalnej dla dowolnego w
 | `world_set_difficulty(world, difficulty)` | Ustawia poziom trudności. 0 oznacza pokojowy, 1 łatwy, 2 normalny, a 3 trudny. | `bad_argument` dla innej liczby. |
 | `world_set_time(world, ticks)` | Ustawia domyślny zegar świata. Od tej chwili świat ma własny czas, który można też zmieniać poleceniem `/time` wykonanym w tym świecie. | `bad_argument` dla ujemnej liczby ticków. `unsupported` dla świata bez zegara. |
 | `world_set_weather(world, weather, ticks)` | Ustawia pogodę na podaną liczbę ticków. 0 oznacza bezchmurne niebo, 1 deszcz, a 2 burzę. Wywołuje zdarzenie `"weather_change"`. | `bad_argument` dla innej liczby lub czasu trwania krótszego niż 1 tick. `unsupported` dla świata bez pogody. |
-| `world_set_biome_remap(world, pairs)` | Przemapowuje ID biomów w pakietach jako pary little-endian `u32` `(from, to)` (do 65 536 bajtów) bez zmiany zapisanych chunków i rozsyła zaktualizowane biomy graczom. Wymaga `virtual`. | `bad_argument` dla złego wyrównania, przekroczenia limitu lub ID spoza zakresu. `stale_handle`. |
-| `world_clear_biome_remap(world)` | Usuwa aktywne przemapowanie biomów w świecie i rozsyła graczom oryginalne biomy. Wymaga `virtual`. | `stale_handle`. |
+| `world_set_biome_remap(world, pairs)` | Od API 1.178: pokazuje graczom inne biomy bez zmiany zapisanych chunków. `pairs` zawiera pary `u32` little-endian, ID biomu i ID pokazywane zamiast niego, najwyżej 65 536 bajtów. Nowa tabela zastępuje poprzednią tabelę świata, także innej wtyczki. Wymaga `virtual`, nie `world_write`. | `bad_argument` dla złej długości, zbyt wielu bajtów lub ID spoza zakresu. |
+| `world_clear_biome_remap(world)` | Od API 1.178: przywraca prawdziwe biomy, jeśli tabelę ustawiła ta wtyczka. Wymaga `virtual`, nie `world_write`. | |
 
 ### Obrażenia od pustki {#void-damage}
 

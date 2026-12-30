@@ -928,7 +928,7 @@ Pokazuje graczom inne biomy w wybranym świecie, zamieniając ID biomów tylko w
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.177 | global, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
@@ -947,7 +947,7 @@ Usuwa na barierze ticku tabelę biomów, którą ta wtyczka ustawiła przez `wor
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.177 | global, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | odporne na zmiany wersji |
 
 ```c
 int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);

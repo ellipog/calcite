@@ -928,7 +928,7 @@ Shows players other biomes in the selected world by replacing biome IDs in packe
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 611 | 1.177 | global, server, live | `virtual` | `virtual` | version-resilient |
+| 611 | 1.178 | global, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_set_biome_remap(uint64_t ctx, uint64_t world, const uint8_t* pairs_ptr, size_t pairs_len);
@@ -947,7 +947,7 @@ Clears the biome table this plugin set with `world_set_biome_remap` on the selec
 
 | ID | Since | Scopes | Capability | Feature | API |
 | --- | --- | --- | --- | --- | --- |
-| 612 | 1.177 | global, server, live | `virtual` | `virtual` | version-resilient |
+| 612 | 1.178 | global, server, live | `virtual` | `virtual` | version-resilient |
 
 ```c
 int32_t calcite_v1_world_clear_biome_remap(uint64_t ctx, uint64_t world);
