@@ -4,12 +4,13 @@
 module test.plugin_moved_blocks
 
 import std.env.{variable}
+import test.support.hostile.{stopped}
 import test.support.live_probe.{joined, lines, probe, probe_settings, server_on, step, went}
 import test.support.plugin_fixture.{live_fixture, run_child}
 
 const ID: str = "probe"
 
-const IMPORTS: str = "AbiError, BLOCK_FLAG_HELD_BY_BLOCK_ENTITY, BlockBox, LIVE_CALL_LEVEL_TICK, REGISTRY_BLOCK, STORAGE_KIND_ENERGY"
+const IMPORTS: str = "AbiError, BLOCK_FLAG_HELD_BY_BLOCK_ENTITY, BlockBox, LIVE_CALL_BLOCK_ENTITY_READ, LIVE_CALL_LEVEL_TICK, LIVE_CALL_STOP, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE, STORAGE_KIND_ENERGY"
 
 const CODE: str = #"
 struct Probe {
@@ -18,6 +19,8 @@ struct Probe {
 }
 
 fn register(ctx: GlobalCtx) ! AbiError {
+    _ = try ctx.registry_register(REGISTRY_BLOCK_ENTITY_TYPE, "box", nbt("\{blocks:['probe:box']\}"))
+    _ = try ctx.registry_register(REGISTRY_BLOCK, "box", nbt("\{template:'minecraft:stone',block_entity:'probe:box'\}"))
     _ = try ctx.registry_register(REGISTRY_BLOCK, "arrow", nbt("\{template:'minecraft:stone',properties:\{facing:['north','east','south','west']\},turned:[I;1,2,3,0],left_right:[I;2,1,0,3],front_back:[I;0,3,2,1]\}"))
 }
 
@@ -31,6 +34,9 @@ fn turned(ctx: LiveCtx, name: str, mirror: u32, rotation: u32) -> String {
 
 impl Probe {
     fn other(mut self, ctx: LiveCtx, what: u32, input: List<u8>) -> bool ! AbiError {
+        // It stops before the other does, and isn't asked any more then.
+        if what == LIVE_CALL_STOP { say(ctx, "probe stops") }
+        if what == LIVE_CALL_BLOCK_ENTITY_READ { say(ctx, "probe asked") }
         if what != LIVE_CALL_LEVEL_TICK or not self.armed { return false }
         let world = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
         if let err(_) = ctx.live_block_entity_read(world, 15, -60, 6) { return false }
@@ -102,12 +108,14 @@ impl Probe {
 }
 "#
 
-const OWNER_IMPORTS: str = "AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_REMOVE, BlockPlaceCall, LIVE_CALL_BLOCK_ENTITY_DATA, LIVE_CALL_BLOCK_ENTITY_READ, LIVE_CALL_LEVEL_TICK, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
+const OWNER_IMPORTS: str = "AbiError, BLOCK_CALLBACK_PLACE, BLOCK_CALLBACK_REMOVE, BlockPlaceCall, LIVE_CALL_BLOCK_ENTITY_DATA, LIVE_CALL_BLOCK_ENTITY_READ, LIVE_CALL_LEVEL_TICK, LIVE_CALL_SAVE, REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE"
 
 // Loaded after the probe, which has to hear of the clicks first. Counts for each crate in memory only, from its x on, and writes one down when it's asked to.
 const OWNER: str = #"
 struct Probe {
     counts: Map<i32, i32> = Map()
+    ticked: bool = false
+    world: u64 = 0
 }
 
 fn register(ctx: GlobalCtx) ! AbiError {
@@ -145,9 +153,19 @@ impl Probe {
             }
             return false
         }
-        if what == LIVE_CALL_LEVEL_TICK and self.counts.get(15) == some(3) {
-            self.counts.insert(15, 2)
-            say(ctx, "store ticks 3")
+        if what == LIVE_CALL_LEVEL_TICK {
+            // What it knows of the first tick that finds the three there.
+            let there = World { raw: u64(u32_le(input, 0)) | (u64(u32_le(input, 4)) << 32) }
+            if self.ticked or not self.counts.contains(15) { return false }
+            let ok(data) = ctx.live_block_entity_read(there, 15, -60, 6) else return false
+            if not text(data).contains("count:3,") { return false }
+            self.ticked = true
+            self.world = there.raw
+            say(ctx, "store ticks {self.counts.get(15) ?? -1}")
+            return false
+        }
+        if what == LIVE_CALL_SAVE and self.world != 0 {
+            say(ctx, "store saves, {text(try ctx.live_block_entity_read(World { raw: self.world }, 17, -60, 6)).contains("probe:box")}")
             return false
         }
         if what != LIVE_CALL_BLOCK_ENTITY_READ and what != LIVE_CALL_BLOCK_ENTITY_DATA { return false }
@@ -207,6 +225,11 @@ pub fn main() {
     got.push(ticked.join("; "))
     got.push(step(mut rig, alex, 10).join("; "))
     got.push(step(mut rig, alex, 11).join("; "))
+    rig.console(String("setblock 17 -60 6 probe:box"))
+    rig.tick_n(1)
+    _ = lines(mut rig)
+    stopped(mut rig)
+    got.push(lines(mut rig).join("; "))
     let holds = "holds \{count:106,id:\"store:crate\",x:9,y:-60,z:6\}"
     went(got.map(|l| l.replace(holds, "holds 106")), [
         "store asked 6; took \{count:106,id:\"store:crate\",x:6,y:-60,z:6\}; at once \{count:106,id:\"store:crate\",x:9,y:-60,z:6\}; store gone 6 had 106; store placed 9; store told 9 106",
@@ -222,5 +245,6 @@ pub fn main() {
         "store asked 15; probe put 3; store told 15 3; store ticks 3",
         "waiting conflict; store took 1 of 5; store told 16 4",
         "store asked 16; left true",
+        "probe stops; store saves, true",
     ])
 }
