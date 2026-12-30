@@ -78,6 +78,7 @@ Ett nätanrop körs för varje paket som dess klient skickar. Det körs på plug
 | --- | --- | --- |
 | `packet_intercept`, `packet_intercept_for`, `packet_read`, `packet_replace`, `packet_cancel`, `packet_send`, `handshake_read`, `handshake_replace` | `raw_packets` | `raw_packets` |
 | `channel_register`, `custom_payload_channel`, `custom_payload_send`, `config_task_register`, `config_task_finish`, `registry_remap`, `pack_registry_send` | `modded_clients` | `modded_clients` |
+| `player_reconfigure` | `player_admin`, `modded_clients` | `modded_clients` |
 
 `connection_player` kräver ingen behörighet. [Referensen](api/net.md) anger behörigheten för varje anslutnings- och ramanrop som en protokollöversättare använder.
 
@@ -188,19 +189,49 @@ Från ett nätanrop går det till anropets egen anslutning, i anslutningens aktu
 
 ### Rita på en karta {#drawing-on-a-map}
 
-Med `calcite.maps` kan du skicka en rektangel med pixlar till en anslutning. Det kräver `raw_packets` och protokoll 779. Kartans markeringar och sparade data bevaras. Senare uppdateringar från servern kan täcka teckningen. `filled_map(id)` skapar ett föremål för ett befintligt ID. `map_id(ctx, item)` läser det. Hämta skalan och låsstatusen med `live_map` i en liveinstans.
+Med `calcite.maps` kan du skicka en rektangel med pixlar till en anslutning. Det kräver `raw_packets` och protokoll 779. `Patch.send` behåller alltid markeringarna. Den sparade kartan förblir oförändrad. Senare uppdateringar från servern kan täcka teckningen. `filled_map(id)` skapar ett föremål för ett befintligt ID. `map_id(ctx, item)` läser det. Hämta skalan och låsstatusen med `live_map` i en liveinstans.
+
+Använd `send_markers` för att bara skicka markeringar. Om även pixlarna ska skickas i samma uppdatering anger du `markers: list` i `Patch.send_with_markers`. Båda listorna ersätter alla markeringar den här spelaren ser på kartan, även serverns. En tom lista tar bort dem. Senare kartuppdateringar kan ersätta dem igen. Använd `live_map_mark` för en sparad markering.
+
+`MarkerKind.named` godtar de 40 nycklar från grundspelet som `marker_names()` returnerar som en `List<String>`. Koordinaterna `x` och `y` för en `Marker` mäts i halva pixlar från mitten och går från -128 till 127. Positivt `x` pekar åt höger och positivt `y` nedåt. På varje axel motsvarar pixel `p` på ritytan markeringens koordinat `2 * p - 128`. `rotation` går från 0 till 15 i sextondels varv. Det valfria fältet `label` är vanlig text. SDK:n tillåter högst 256 markeringar och totalt 65 535 byte i modifierad UTF-8 för alla etiketter. Ogiltiga värden ger `bad_argument` innan någon del av uppdateringen skickas.
 
 Använd ett eget `Canvas` för varje vy som skiljer sig. `Canvas.new()` börjar genomskinlig. `Canvas.new(base)` tar 16 384 byte i radordning. `put` och `fill` visar bakgrunden när du anger `none`. Bytevärdena 0–3 ritar genomskinliga pixlar och 248–255 är ogiltiga. `draw` kontrollerar hela källan innan bilden beskärs till koordinaterna 0–127. `packed` kombinerar ett blocks `map_color` med en nyans från 0 till 3. Ge `Palette.from_rgb` dina 244 färger i ordning för bytevärdena 4–247. `nearest` kontrollerar högst 244 färger och returnerar 0 för alfa under 128.
 
+Om du har den ljusa nyansen av varje grundfärg ger du `Palette.from_bases` 61 värden i formatet `0xRRGGBB` i ordning från grundfärg 1 till 61. Då får du alla fyra nyanserna. För pixlar i formatet `0xAARRGGBB` använder `nearest_argb`, `pack_argb` och `draw_argb` som standard samma fasta RGB-vikter som `nearest` (`ColorMatch.Fixed`). Välj `ColorMatch.RedMean` för att anpassa vikterna för rött och blått efter det genomsnittliga rödvärdet i varje färgpar. Vid lika avstånd vinner det lägre bytevärdet.
+
+Även med cache kan omvandlingen av en detaljrik bild på 128 gånger 128 pixlar med många olika färger överskrida pluginens tickbudget. Omvandla bilden i `on_load` om du kan spara resultatet, eller dela upp bilden i remsor och omvandla dem under flera tick.
+
+Båda operationerna som tar listor godtar upp till 16 384 pixlar. För att rita krävs positiva mått och exakt en pixel per position i radordning, även utanför ritytan. Alfa under 128 döljer bakgrunden med bytevärdet 0. `Palette.argb` och `Patch.argb` exporterar bytevärdena 0–3 som noll och ogenomskinliga färger med alfa 255. Förhandsvisningen nedan placerar en ikon på 8 × 8 pixlar mitt på en hel karta.
+
 ```calx
 import calcite.{AbiError, LiveCtx, LiveMap, Player}
-import calcite.maps.{Canvas, HIGH, packed}
+import calcite.maps.{Canvas, ColorMatch, HIGH, Marker, MarkerKind, Palette, packed, send_markers}
+
+pub fn preview(bases: List<u32>, icon: List<u32>) -> List<u32> ! AbiError {
+    let palette = try Palette.from_bases(bases)
+    var canvas = try Canvas.new()
+    _ = try canvas.draw_argb(60, 60, 8, 8, icon, palette, ColorMatch.RedMean)
+    return try canvas.snapshot().argb(palette)
+}
 
 pub fn highlight(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
     _ = try canvas.fill(60, 60, 8, 8, some(try packed(4, HIGH)))
     let patch = canvas.changes() else return
     try patch.send(ctx, try ctx.player_connection(viewer), id, view.scale, (view.flags & 1) != 0)
     canvas.acknowledge(patch)
+}
+
+pub fn guidepost(ctx: LiveCtx, viewer: Player, id: i32, view: LiveMap, canvas: mut Canvas) ! AbiError {
+    let connection = try ctx.player_connection(viewer)
+    let locked = (view.flags & 1) != 0
+    let kind = try MarkerKind.named("minecraft:red_x")
+    let pins: List<Marker> = [Marker { kind: kind, x: -8, y: 24, rotation: 4, label: some(String("Depot")) }]
+    if let patch = canvas.changes() {
+        try patch.send_with_markers(ctx, connection, id, view.scale, locked, markers: pins)
+        canvas.acknowledge(patch)
+    } else {
+        try send_markers(ctx, connection, id, view.scale, locked, pins)
+    }
 }
 ```
 
@@ -229,7 +260,11 @@ Ett nätanrop kan inte röra världen. För att agera på en payload i spelet h�
 
 ## Konfigurationsuppgifter {#configuration-tasks}
 
-`config_task_register(name)` registrerar en uppgift vid laddningen. Varje anslutning ställer pluginuppgifterna i kö när den går in i konfigurationen, kör dem i den ordning de registrerades när serverns register har synkats med klienten, och slutför inte konfigurationen förrän var och en är slutförd.
+`config_task_register(name)` registrerar en uppgift vid laddningen. Vid inloggning kör anslutningen alla uppgifter i registreringsordning efter registersynkroniseringen och väntar tills var och en är klar.
+
+För att upprepa en uppgift för en spelare som redan är i spelet anropar du `player_reconfigure(player, task)` från spelarens region eller serverns omfång med både `player_admin` och `modded_clients`. Välj en uppgift som din plugin registrerade. Ett lyckat anrop köar begäran, och uppgiftens eget anrop visar att den genomfördes. En upptagen spelare ger `conflict`: en som sover, har en meny öppen, har föremål på markören eller i tillverkningsrutorna, eller nyss har anslutit eller teleporterats. Fråga igen lite senare. En klient som en plugin översätter eller som kom via en gateway ger `unsupported`, och det gör även alla begäranden medan servern spelar in eller spelar upp. Tickbarriären kan fortfarande släppa en begäran om spelaren blev upptagen i samma tick, en annan plugin frågade först eller servern stoppas, startas om eller byter register.
+
+Spelaren är kvar i världen och andra kan ansluta. När klienten har bekräftat bytet och synkroniserat registren körs bara den valda uppgiften. Använd `connection_state_write` och `connection_state_read` för att minnas en tidigare körning. Svara med `config_task_finish` i uppgiftens återanrop. Ett godkännande inleder den sista handskakningen med klienten. Spelaren kopplas från vid avslag, fel, om ägarens plugin inaktiveras eller byts ut eller om hela utbytet tar längre än 30 sekunder. De vanliga tidsgränserna för klientens bekräftelser gäller fortfarande. Under tiden kan spelaren inte göra något men fortfarande ta skada, så välj ett säkert ögonblick.
 
 En uppgift startar som ett `CALL_KIND_CONFIG_TASK`-anrop i nätomfånget, vars mål är uppgiftens handtag och vars indata är kanalerna som klienten har annonserat hittills, sammanfogade med NUL-bytes. Uppgiften kan slutföras i det anropet, eller vänta på klienten: medan den väntar kommer varje payload som klienten skickar på en av pluginens kanaler till uppgiften som ytterligare ett anrop, vars indata är kanalnamnet som en protokollsträng (dess längd som en VarInt, sedan UTF-8), sedan payloaden.
 

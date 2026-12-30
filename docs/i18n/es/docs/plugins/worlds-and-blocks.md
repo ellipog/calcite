@@ -333,6 +333,12 @@ La forma es la del propio bloque, sin contar nada de lo que lo rodea. En el mund
 
 La primera de estas llamadas hace que el servidor calcule todos los estados, una sola vez. Ese tiempo no cuenta para el presupuesto de tick de ningún plugin.
 
+### Puntos de interés {#points-of-interest}
+
+Desde la API 1.120, `point_of_interest(ctx, state)` de `calcite.blocks` devuelve un `PointOfInterest` o `none`. En la cabecera de una cama roja, `kind` vale `minecraft:home`. Los pies de la cama y las camas de paja carecen de punto de interés. El bloque de un plugin no tiene ninguno por ahora, tenga lo que tenga su plantilla. Las versiones posteriores pueden permitirlo.
+
+Para una campana, `kind` vale `minecraft:meeting`, `max_tickets` vale 32 y `valid_range` es de 6 bloques. El límite se mantiene aunque las criaturas ocupen plazas. Una colmena tiene un punto de interés con límite cero. La función convierte `not_found` de `block_poi(state)` en `none` y propaga los demás errores. Como `block_info`, no requiere un mundo ni permisos.
+
 ### Altura del fluido {#fluid-height}
 
 `FluidState.of(info)` lee un `BlockInfo` sin llamar al servidor. En un bloque seco, `entry` vale `none` y `amount` vale 0. Tanto una fuente (`source`) como un fluido que cae tienen una cantidad de 8. Usa `is_falling()` para comprobar si el fluido cae.
@@ -351,6 +357,14 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
     return here.height(above)
 }
 ```
+
+### Corriente de un fluido {#fluid-current}
+
+Desde la API 1.119, `block_fluid_current(world, pos, state)` da la dirección en la que fluye un fluido en un lugar, que es hacia donde empuja a las entidades. Es un vector de longitud 1, o cero si el bloque está seco o el fluido está quieto, y no dice nada de la fuerza del empuje. Pasa el resultado de `block_get` para la corriente actual, u otro estado para probarlo. Un borde puede desviar la corriente y una pared puede dirigir hacia abajo el agua que cae.
+
+Solo cuentan los vecinos cuyos cambios ya se aplicaron. En el ámbito del servidor, `block_get` muestra un bloque que la llamada acaba de poner, pero la corriente sigue siendo la de antes.
+
+Devuelve `bad_argument` para un estado o una altura no válidos, `out_of_region` si se cruza el límite de una región, `not_found` si un chunk vecino no está cargado o se está descargando, y `wrong_phase` en la llamada de un proveedor o en una comprobación de permisos.
 
 ## Hogueras {#campfires}
 
@@ -400,6 +414,32 @@ pub fn timers(ctx: RegionCtx, world: World, spawner: BlockPos, vault: BlockPos) 
 ```
 
 En el spawner, `target_cooldown_length` vale 36 000 ticks y `required_player_range` 14 bloques (1–128) de forma predeterminada. En la bóveda, `activation_range` y `deactivation_range` valen 4 y 4,5 bloques. Para `decode(state, bytes)` usa los `BlockData` correspondientes y la etiqueta guardada completa del mismo tick, de hasta 1 MiB. Si los tipos no coinciden se obtiene `bad_argument`. Los tiempos o alcances no válidos dan `bad_layout`.
+
+### Ajustes del spawner {#spawner-settings}
+
+Usa `calcite.spawners` para editar una instantánea. `SpawnerSettings.read` lee un spawner de criaturas. `decode(bytes)` espera la etiqueta guardada completa con el ID `minecraft:mob_spawner`. Un retraso de `-1` solicita un nuevo sorteo. Un alcance de jugador de `0` impide la activación y un valor negativo omite la comprobación de distancia.
+
+`TrialSettings.read` mantiene separados `normal` y `ominous`. `TrialConfig.Named` conserva la clave del registro. `TrialConfig.Inline` contiene las reglas de aparición y las recompensas con sus pesos. `targets(additional_players)` redondea hacia abajo después de contar a los jugadores que se suman al primero. El ejemplo prepara un cambio solo para la configuración ominosa incluida directamente.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.spawners.{TrialConfig, TrialSettings}
+
+pub fn wave_delay(ctx: RegionCtx, world: World, pos: BlockPos) -> List<u8>? ! AbiError {
+    var settings = try TrialSettings.read(ctx, world, pos)
+    let TrialConfig.Inline(current) = settings.ominous.copy() else return none
+    var wave = current
+    wave.ticks_between_spawn = 80
+    settings.ominous = TrialConfig.Inline(wave)
+    return some(try settings.patch())
+}
+```
+
+Al leer se comprueban los tipos de los campos para que puedas corregir valores guardados inusuales. `patch()` valida y devuelve solo los campos que difieren de la lectura original. Si nada cambió, devuelve una etiqueta compuesta vacía. Una lista modificada sustituye a la lista completa y conserva los campos adicionales de las entradas que mantengas.
+
+Llama a `block_entity_nbt_merge` en la misma función de retorno y sobre el bloque que leíste. Así pones el cambio en cola. Necesitas tanto `world_write` como `console`. El servidor comprueba el bloque y aplica sus propias reglas de guardado. Vuelve a leer el bloque después de cada combinación antes de editarlo de nuevo.
+
+En ambos tipos de spawner, cambiar `potentials` conserva la criatura ya elegida. La combinación no puede borrar claves. Si al sustituir `next_spawn` en un spawner de criaturas se perderían reglas, equipamiento u otros datos, `patch()` devuelve `bad_argument`. Sustituye `potentials` y establece `delay = -1` para que se haga otro sorteo al activarse. `SpawnPotential.of` valida la sintaxis del ID sin buscar la criatura. En los spawners de desafío, el tiempo de recarga y el alcance de detección de jugadores son de solo lectura.
 
 ## Restaurar cambios {#restoring-changes}
 
@@ -494,7 +534,7 @@ Algunas de las flags que suele tener un plugin de regiones, como cajas:
 | `enderpearl` | `ACT_WARP` | `minecraft:ender_pearl` |
 | `chorus-fruit-teleport` | `ACT_WARP` | `minecraft:chorus_fruit` |
 
-A una caja se le pregunta por el bloque que un jugador rompe o coloca, con su otra mitad, y no por lo que va con él. Una que conserva carteles, antorchas o raíles deja que alguien pique el bloque en el que están, lo que los suelta, y una que conserva la hierba corta, la nieve o el agua deja construir en ellas. Nombra también aquello sobre lo que están, o cancela `"block_break"` y `"block_place"`. No se vuelve a preguntar por lo que otro plugin haga de un bloque en `"block_place"`. Encender un creeper es `ACT_USE_ENTITY`, sobre el creeper, así que `lighter` no lo impide.
+A una caja se le pregunta por el bloque que un jugador rompe o coloca, con su otra mitad, y no por lo que va con él. Una que conserva carteles, antorchas o raíles deja que alguien pique el bloque en el que están, lo que los suelta, y una que conserva la hierba corta, la nieve o el agua deja construir en ellas. Nombra también aquello sobre lo que están, o cancela `"block_break"` y `"block_place"`. No se vuelve a preguntar por lo que otro plugin haga de un bloque en `"block_place"`. Encender un creeper es `ACT_USE_ENTITY`, sobre el creeper, así que `lighter` no lo impide. Los gólems y los withers son la excepción: si una caja rechaza el cambio de un bloque del patrón, o el cofre que deja un gólem de cobre, no se construye nada y todos los bloques se quedan.
 
 Poner un objeto en un marco y girarlo allí son la misma acción, y también lo son montar un mob y darle de comer. Una caja que impide que crezca `#minecraft:logs` deja un árbol sin tronco, así que nombra el brote para impedirlo entero. Las camas y los nexos de reaparición explotan sin una entidad detrás, así que solo los detiene una caja con `all_but` o sin `types`.
 

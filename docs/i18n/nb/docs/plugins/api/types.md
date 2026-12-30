@@ -666,6 +666,17 @@ Hvorfor en entitet spawnet.
 | `conversion` | 8 | En annen entitet forvandles, for eksempel når en zombielandsbyboer kureres. |
 | `other` | 9 | Andre årsaker, for eksempel en gjenstand som slippes, et prosjektil, en fallende blokk, en golem som bygges, eller et raid. |
 
+### OrbSource
+
+Belønningen som skapte en erfaringskule. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `bottle` | 0 | En erfaringsflaske knuste. |
+| `trade` | 1 | En kjøpmann ga en belønning for en handel. |
+| `breeding` | 2 | Dyr paret seg. |
+| `fishing` | 3 | En spiller dro inn en fangst. |
+
 ### WorldgenStage
 
 Trinn i chunkgenereringen som en leverandør for verdensgenerering kan erstatte eller pakke inn.
@@ -955,7 +966,7 @@ Det som flytter en entitet, `MoverType`.
 
 ### LiveField
 
-Et tall på en entitet som `live_entity_set` setter. Et som sier om noe stemmer, er 0 eller 1. Avstander er i blokker.
+Et tallfelt for en entitet. Flagg er 0 eller 1. Avstander måles i blokker.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
@@ -997,6 +1008,9 @@ Et tall på en entitet som `live_entity_set` setter. Et som sier om noe stemmer,
 | `damage_cooldown` | 80 | Hvor mange tick til en levende entitet bare tar den skaden som overstiger den forrige, `damageCooldownTime`: det gjelder så lenge tallet er over 10. |
 | `needs_sync` | 81 | Om stedet og farten sendes ved neste oppdatering, `needsSync`, selv om det ikke er tid for det ennå. |
 | `fishing_max_distance` | 82 | Hvor langt denne fiskekroken kan være fra fiskeren, i blokker, over 0 og opptil 512. Den starter på 32. Den nye grensen sjekkes neste tick eller når snøret sveives inn. |
+| `air_drag` | 83 | Skrivebeskyttet. Andelen av den loddrette farten som beholdes i lufta, med gjeldende justering av luftmotstanden for levende vesener. |
+| `default_gravity` | 84 | Skrivebeskyttet. Tyngdeakselerasjonen i blokker per tick i andre, også når tyngdekraften er slått av. Gjeldende attributtjusteringer og den lavere verdien for en gruvevogn i vann er med. |
+| `gravity` | 85 | Skrivebeskyttet. Det samme tallet, eller 0 så lenge tyngdekraften er slått av. Effekter som sakte fall er ikke med. |
 
 ### LiveSlot
 
@@ -1101,6 +1115,63 @@ Hvordan det står til med raidet til en angriper.
 | `victory` | 2 | Spillerne vant. |
 | `loss` | 3 | Angriperne vant. |
 | `stopped` | 4 | Avlyst. |
+
+### QuitCause
+
+Hvorfor en spiller forlot serveren.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `disconnected` | 0 | Den andre enden lukket forbindelsen, eller den nøyaktige årsaken er ukjent. |
+| `kicked` | 1 | Spilleren ble kastet ut, utestengt eller fjernet fra listen over tillatte spillere. |
+| `timed_out` | 2 | Fristen for lesing eller svar på en keep-alive-melding gikk ut. |
+| `fault` | 3 | Lesing, behandling eller koding av en pakke mislyktes. |
+| `server` | 4 | Serveren avsluttet økten av en annen grunn, for eksempel for mange meldinger. |
+| `transferred` | 5 | Porten slapp spilleren videre til en annen server. |
+| `replaced` | 6 | Den samme kontoen logget inn igjen, her eller på en annen server i nettverket. |
+| `idle` | 7 | Spilleren var inaktiv lenger enn serveren tillater. |
+
+### FishingHookProgress
+
+En endring mens fiskekroken flyter i vannet. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `lured` | 0 | En fisk begynner å nærme seg kroken. |
+| `bite` | 1 | En fisk biter på. Spilleren kan sveive den inn. |
+| `missed` | 2 | Fisken slapp taket før spilleren sveivet inn. |
+
+### HealSource
+
+Hva som gir helse tilbake i `entity_heal`. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `regeneration` | 0 | Regenereringseffekten gir entiteten helse tilbake. |
+| `passive` | 1 | En mob får helse tilbake av seg selv. |
+| `wither_spawn` | 2 | En wither får helse tilbake mens den dukker opp. |
+| `instant_effect` | 3 | En øyeblikkelig effekt gir helse tilbake. |
+| `peaceful` | 4 | Spilleren får helse tilbake fordi vanskelighetsgraden er Fredelig. |
+| `food` | 5 | En spiller får helse tilbake fra mat eller metthet. |
+| `interaction` | 6 | En spiller mater eller reparerer en mob. |
+| `wither_skull` | 7 | En witherskalle dreper en entitet og gir skytteren helse tilbake. |
+
+### LiveExplodeFlag
+
+Det `flags` i `live_explode_with_source` består av. Senere versjoner kan legge til flere.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `include_source` | 1 | Eksplosjonen kan også skade og skyve bort kilden. Vanlige vern gjelder. |
+
+### PauseHold
+
+De to spesielle verdiene for `ticks` i `server_pause_hold`.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `release` | 0 | Trekker tilbake denne pluginens forespørsel. |
+| `until_released` | 4294967295 | Gjelder til pluginen trekker den tilbake. |
 
 ## Minneoppsett {#layouts}
 
@@ -1902,7 +1973,7 @@ Det `data_folder_stat` fant. 24 byte, justert til 8 byte.
 
 ### GameEventInfo
 
-Hvordan serveren varsler lyttere om en innebygd spillhendelse. 8 byte, justert til 4 byte.
+Hvordan serveren varsler lyttere om en spillhendelse. 8 byte, justert til 4 byte.
 
 | Felt | Type | Forskyvning | Betydning |
 | --- | --- | --- | --- |

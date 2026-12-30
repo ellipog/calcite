@@ -666,6 +666,17 @@ Why an entity spawned.
 | `conversion` | 8 | Another entity converting, such as a zombie villager curing. |
 | `other` | 9 | Anything else, such as a drop, a projectile, a falling block, a golem that's built or a raid. |
 
+### OrbSource
+
+The award that created an experience orb. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `bottle` | 0 | An experience bottle broke. |
+| `trade` | 1 | A merchant rewarded a trade. |
+| `breeding` | 2 | Animals bred. |
+| `fishing` | 3 | A player reeled in a catch. |
+
 ### WorldgenStage
 
 The chunk generation stages a worldgen provider can replace or wrap.
@@ -955,7 +966,7 @@ What moves an entity, `MoverType`.
 
 ### LiveField
 
-A number of an entity's that `live_entity_set` sets. One that says whether something is so is 0 or 1. Distances are in blocks.
+A numeric field of an entity. Flags are 0 or 1. Distances are in blocks.
 
 | Value | Number | Means |
 | --- | --- | --- |
@@ -997,6 +1008,9 @@ A number of an entity's that `live_entity_set` sets. One that says whether somet
 | `damage_cooldown` | 80 | For how many more ticks a living entity takes only the damage past what last hurt it, `damageCooldownTime`: it counts while it's over 10. |
 | `needs_sync` | 81 | Whether its place and motion are sent at its next update, `needsSync`, though it may not be due one. |
 | `fishing_max_distance` | 82 | How far this fishing hook may be from its owner, in blocks, above 0 and up to 512. It starts at 32. The next tick or reel checks the new limit. |
+| `air_drag` | 83 | Read only. The fraction of vertical velocity kept in air, including the current drag modifier for living entities. |
+| `default_gravity` | 84 | Read only. Gravity in blocks per tick squared, whether or not it's turned off. Includes current attribute modifiers and a minecart's lower gravity in water. |
+| `gravity` | 85 | Read only. The same number, or 0 while gravity is turned off. Effects such as slow falling aren't included. |
 
 ### LiveSlot
 
@@ -1101,6 +1115,63 @@ What has become of a raider's raid.
 | `victory` | 2 | The players won. |
 | `loss` | 3 | The raiders won. |
 | `stopped` | 4 | Called off. |
+
+### QuitCause
+
+Why a player left.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `disconnected` | 0 | The connection closed from the other end or no more specific cause is known. |
+| `kicked` | 1 | A kick, ban or removal from the allowed list ended the session. |
+| `timed_out` | 2 | The read or keep-alive deadline expired. |
+| `fault` | 3 | Reading, handling or encoding a packet failed. |
+| `server` | 4 | The server ended the session for another reason, such as too many messages. |
+| `transferred` | 5 | The gate released the player to another server. |
+| `replaced` | 6 | The same account logged in again, here or on another server of the network. |
+| `idle` | 7 | The player did nothing for longer than the server allows. |
+
+### FishingHookProgress
+
+A change while a fishing hook bobs in water. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `lured` | 0 | A fish starts approaching the hook. |
+| `bite` | 1 | A fish bites. The angler can reel it in. |
+| `missed` | 2 | The bite expired before the angler reeled in. |
+
+### HealSource
+
+What restores health in `entity_heal`. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `regeneration` | 0 | The Regeneration effect heals the entity. |
+| `passive` | 1 | A mob recovers health on its own. |
+| `wither_spawn` | 2 | A wither heals as it spawns. |
+| `instant_effect` | 3 | An instant effect restores health. |
+| `peaceful` | 4 | Peaceful difficulty restores a player's health. |
+| `food` | 5 | A player heals from food or saturation. |
+| `interaction` | 6 | A player feeds or repairs a mob. |
+| `wither_skull` | 7 | A wither skull kills an entity and heals its shooter. |
+
+### LiveExplodeFlag
+
+What the `flags` of `live_explode_with_source` are made of. Later versions may add more.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `include_source` | 1 | The blast can hurt and push its source too. The usual protections apply. |
+
+### PauseHold
+
+The two special values for `ticks` in `server_pause_hold`.
+
+| Value | Number | Means |
+| --- | --- | --- |
+| `release` | 0 | Ends this plugin's hold. |
+| `until_released` | 4294967295 | Holds until the plugin releases it. |
 
 ## Layouts
 
@@ -1902,7 +1973,7 @@ What `data_folder_stat` found. 24 bytes, aligned to 8.
 
 ### GameEventInfo
 
-How the server notifies listeners of a built-in game event. 8 bytes, aligned to 4.
+How the server notifies listeners of a game event. 8 bytes, aligned to 4.
 
 | Field | Type | Offset | Means |
 | --- | --- | --- | --- |

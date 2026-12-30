@@ -1,0 +1,208 @@
+/// A Riptide spin can pass a pig and hit a cow. Passing a target leaves the spin
+/// running, and accepting one ends it. Record the two runtimes and replay on one and four workers.
+module test.plugin_spin_contact
+
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerAction, ServerboundSetCarriedItem, ServerboundUseItem}
+import protocol.state.{State}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, remove_dir_all, temp_dir, write}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, packet, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, recorded_with_data, replayed_with_data, run_child_on}
+import world.digging.{RELEASE_USE_ITEM}
+import world.pos.{BlockPos}
+
+const CODE: str = #"
+import calcite.{AbiError, LOG_LEVEL_INFO, RegionCtx, RegistryEntry}
+import calcite.attrs.{Priority, entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "contact", api: "1.117")
+pub struct Contact {
+    protected: Protected
+    pass: Pass
+    found: Found
+    other: Other
+}
+
+@entity_filter(types: "pig, armor_stand, player")
+pub struct Protected {}
+
+@on("player_spin_contact", filter: "Protected")
+pub fn pass(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.entity("entity") else fail AbiError { code: -1 }
+    assert(try Protected.has(ctx, entity))
+    // A player who has been hurt before isn't protected.
+    if (try ctx.entity_snapshot(entity)).health == 19.0f32 { return }
+    try Event.cancel(ctx, true)
+}
+
+@on("player_spin_contact", priority: Priority.Observe)
+pub fn found(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.entity("entity") else fail AbiError { code: -1 }
+    let player = e.player("player") else fail AbiError { code: -1 }
+    assert(player.raw != 0)
+    let snap = try ctx.entity_snapshot(entity)
+    let name = try ctx.id_name(RegistryEntry { raw: snap.kind })
+    try ctx.log(LOG_LEVEL_INFO, "{name} {try ctx.event_cancelled()}")
+}
+
+@on("player_attack_entity")
+pub fn other(ctx: RegionCtx, _given: Event) ! AbiError {
+    try ctx.log(LOG_LEVEL_INFO, "hand")
+}
+"#
+
+fn heard(rig: mut Rig) -> String {
+    let d = mut rig.server.driver.value else panic("no plugin")
+    var out = List<String>()
+    for n in d.host.take_notices() {
+        match n {
+            Notice.Log(_, _, text) => out.push(text.copy()),
+            Notice.Faulted(f) => panic("{f.handler}: {f.message}"),
+            _ => {},
+        }
+    }
+    return out.join(", ")
+}
+
+fn release(rig: mut Rig, alex: usize, sequence: i32) {
+    rig.console("tp Alex 0.5 -60 0.5 0 0")
+    rig.tick()
+    rig.accept_pending(alex)
+    rig.console(#"item replace entity Alex hotbar.0 with minecraft:trident[minecraft:enchantments={"minecraft:riptide":3}]"#)
+    rig.send(alex, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.tick_n(24)
+    rig.send(alex, packet(ServerboundUseItem { hand: 0, sequence: sequence, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+    rig.tick_n(12)
+    rig.send(alex, packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: sequence + 1 }, State.Play))
+    rig.tick()
+    let row = heard(mut rig)
+    assert(row.is_empty(), row)
+}
+
+fn move(rig: mut Rig, alex: usize, z: f64, expected: str) {
+    rig.send(alex, packet(ServerboundMovePlayerPos { x: 0.5, y: -60.0, z: z, flags: 0u8 }, State.Play))
+    rig.send(alex, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick()
+    let got = heard(mut rig)
+    assert(got == expected, "at {z} expected [{expected}], got [{got}]")
+}
+
+fn health(rig: mut Rig, tag: str) -> f64 {
+    let report = answer(mut rig, "data get entity @e[tag={tag},limit=1] Health")
+    let at = report.find(": ") else panic(report)
+    var value = report[at + 2..]
+    if value.ends_with("f") { value = value[..value.len() - 1] }
+    return f64.parse(value) ?? panic(report)
+}
+
+fn scene(rig: mut Rig) {
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("gamerule natural_health_regeneration false")
+    let alex = rig.join("Alex")
+    rig.console("gamemode survival Alex")
+    rig.console("fill -2 -60 -2 2 -59 10 minecraft:water")
+    release(mut rig, alex, 1)
+    rig.console(#"summon pig 0.5 -60 2.2 {NoAI:1b,Tags:["pass"]}"#)
+    let before = health(mut rig, "pass")
+    move(mut rig, alex, 2.0, "minecraft:pig true")
+    assert(health(mut rig, "pass") == before)
+    rig.console(#"summon cow 0.5 -60 4.2 {NoAI:1b,Health:100.0f,attributes:[{id:"minecraft:max_health",base:100.0d}],Tags:["hit"]}"#)
+    let full = health(mut rig, "hit")
+    move(mut rig, alex, 4.0, "minecraft:cow false")
+    assert(health(mut rig, "hit") < full)
+    move(mut rig, alex, 2.0, "")
+    rig.console("kill @e[tag=hit]")
+    rig.console("kill @e[tag=pass]")
+
+    // The two targets overlap the player in the same tick, in summon order.
+    release(mut rig, alex, 3)
+    rig.console(#"summon pig 0.2 -60 2.2 {NoAI:1b,Tags:["pass"]}"#)
+    rig.console(#"summon cow 0.9 -60 2.2 {NoAI:1b,Health:100.0f,attributes:[{id:"minecraft:max_health",base:100.0d}],Tags:["hit"]}"#)
+    move(mut rig, alex, 2.0, "minecraft:pig true, minecraft:cow false")
+    assert(health(mut rig, "pass") == before and health(mut rig, "hit") < full)
+    rig.console("kill @e[tag=hit]")
+    rig.console("kill @e[tag=pass]")
+
+    // Another player, first a protected one and then one who isn't.
+    let bob = rig.join("Bob")
+    rig.console("gamemode survival Bob")
+    rig.console("tag Bob add bob")
+    rig.console("tp Bob 0.5 -60 9.5")
+    rig.accept_pending(bob)
+    release(mut rig, alex, 5)
+    rig.console("tp Bob 0.5 -60 2.2")
+    rig.accept_pending(bob)
+    move(mut rig, alex, 2.0, "minecraft:player true")
+    assert(health(mut rig, "bob") == 20.0)
+    // It asks again while they're in reach.
+    rig.tick()
+    let again = heard(mut rig)
+    assert(again == "minecraft:player true", again)
+    rig.console("tp Alex 0.5 -60 0.5 0 0")
+    rig.accept_pending(alex)
+    rig.console("tp Bob 0.5 -60 9.5")
+    rig.accept_pending(bob)
+    rig.console("damage Bob 1 minecraft:generic")
+    rig.tick_n(24)
+    _ = heard(mut rig)
+    release(mut rig, alex, 7)
+    rig.console("tp Bob 0.5 -60 2.2")
+    rig.accept_pending(bob)
+    move(mut rig, alex, 2.0, "minecraft:player false")
+    assert(health(mut rig, "bob") < 19.0)
+    rig.console("tp Bob 0.5 -60 9.5")
+    rig.accept_pending(bob)
+
+    // A teleport the client hasn't answered doesn't keep the spin from a target.
+    release(mut rig, alex, 9)
+    rig.console(#"summon cow 0.5 -60 2.2 {NoAI:1b,Health:100.0f,attributes:[{id:"minecraft:max_health",base:100.0d}],Tags:["hit"]}"#)
+    rig.console("tp Alex 0.5 -60 2.0")
+    rig.tick()
+    let waiting = heard(mut rig)
+    assert(waiting == "minecraft:cow false", waiting)
+    assert(health(mut rig, "hit") < full)
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_SPIN_CONTACT_RECORD") {
+        set_workers(case_workers())
+        let (start, _) = recorded_with_data(dir.copy(), ["contact"], join(dir.copy(), "world"), exists("{dir}/plugins/contact.wasm"))
+        var rig = start
+        scene(mut rig)
+        stopped(mut rig)
+        _ = rig.server.take_logs()
+        write(join(dir, "inputs"), rig.server.take_log())!
+        return
+    }
+    if let dir = variable("CALCITE_SPIN_CONTACT_REPLAY") {
+        let workers = case_workers()
+        set_workers(workers)
+        var server = replayed_with_data(dir.copy(), ["contact"], join(dir.copy(), "world-{workers}"), exists("{dir}/plugins/contact.wasm"))
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        return
+    }
+    let prebuilt = variable("CALCITE_SPIN_CONTACT_FIXTURES")
+    let publish = "CALCITE_BUILD_SPIN_CONTACT_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["contact"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "contact", String(CODE), "\"events\"", runtime == "wasm", "1.117"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child_on("plugin_spin_contact", "CALCITE_SPIN_CONTACT_RECORD", dir.copy(), 1, true)
+        for workers in [1usize, 4usize] {
+            run_child_on("plugin_spin_contact", "CALCITE_SPIN_CONTACT_REPLAY", dir.copy(), workers, true)
+        }
+        remove_dir_all(dir)!
+        println("{runtime} spin contacts and 1 and 4 worker replay")
+    }
+    println("ok")
+}

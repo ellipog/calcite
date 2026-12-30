@@ -3,8 +3,8 @@ import type { CompareDict } from './compare';
 export const COMPARE_NB: CompareDict = {
 	title: 'Programvare for Minecraft-servere',
 	full: 'Programvare for Minecraft-servere: sammenligning av Paper, Fabric, Calcite og flere',
-	description: 'Hvilken Minecraft-server du bør velge: Vanilla, Paper, Purpur, Folia, Fabric, NeoForge, Pumpkin eller Calcite, og hvilke plugins og mods hver av dem kjører.',
-	lead: 'Hva som passer for deg, kommer an på hva du vil kjøre: plugins, mods eller ren vanilla. Her er åtte servere for Minecraft: Java Edition. Vi lager en av dem, Calcite.',
+	description: 'Hvilken Minecraft-server du bør velge: Vanilla, Paper, Purpur, Folia, Fabric, NeoForge, Pumpkin, Basalt eller Calcite, og hvilke plugins og mods hver av dem kjører.',
+	lead: 'Hva som passer for deg, kommer an på hva du vil kjøre: plugins, mods eller ren vanilla. Her er ni servere for Minecraft: Java Edition. Vi lager en av dem, Calcite.',
 	checked: 'Sjekket {date}',
 	nav: 'Serverprogramvare',
 	picks: {
@@ -38,7 +38,7 @@ export const COMPARE_NB: CompareDict = {
 			{
 				want: 'Du vil ha Java- og Bedrock-spillere på samme server',
 				pick: '[Paper](https://papermc.io/software/paper) eller [Calcite](/plugins/bedrock)',
-				text: 'Begge trenger en plugin. Paper har [Geyser](https://geysermc.org/). Calcite har [Bedrock Bridge](/plugins/bedrock), som kjører Geyser inne i serveren. Den er en forhåndsversjon, krever Java 21, og du må slå av omstartene som holder spillerne tilkoblet.',
+				text: 'Begge trenger en plugin. Paper har [Geyser](https://geysermc.org/). Calcite har [Bedrock Bridge](/plugins/bedrock), som kjører Geyser inne i serveren. Den er en forhåndsversjon, krever Java 21, og du må slå av omstartene som holder spillerne tilkoblet. [Basalt](https://basaltmc.org/docs/server/compatibility) har innebygd støtte for Bedrock, men bekrefter ikke identiteten til Bedrock-spillere. `/ban`, `/whitelist` og `max-players` hindrer dem ikke i å logge inn.',
 			},
 			{
 				want: 'Du vil ha Paper med flere innstillinger',
@@ -63,6 +63,7 @@ export const COMPARE_NB: CompareDict = {
 			['Fabric', 'Nei', 'Fabric', 'Ja, til en mod endrer det', 'Ja', 'Java 25', 'Apache-2.0'],
 			['NeoForge', 'Nei', 'NeoForge', 'Kommer an på modsene', 'Betaversjoner', 'Java 25', 'LGPL-2.1'],
 			['Pumpkin', 'Egne, og noen Paper-plugins', 'Nei', 'Ikke ferdig', 'Ja', 'Nei', 'GPL-3.0'],
+			['Basalt', 'Lua, Wasm, noen Bukkit-, Spigot- og Paper-plugins via Shim', 'Fabric, NeoForge, Forge (servermodder)', 'Ikke ferdig', 'Ja', 'Nei', 'GPL-3.0'],
 			['Calcite', 'Egne', 'Porterte mods, som Create', 'Ja', 'Ja', 'Nei', 'MIT'],
 		],
 	},
@@ -82,7 +83,7 @@ export const COMPARE_NB: CompareDict = {
 			},
 			{
 				q: 'Kan en Minecraft-server starte på nytt uten å kicke spillerne?',
-				a: 'Calcite kan det, på Linux og macOS. Den nye prosessen tar over tilkoblingene, så spillerne blir i verdenen og merker bare en kort pause. [Det tok 0,14 sekunder](/docs/hosting#how-long-it-takes) med to spillere i en liten verden, og tar lengre tid når det er mer å lagre. Med andre servere kan en proxy som [Velocity](https://papermc.io/software/velocity) flytte spillerne til en annen server mens den ene starter på nytt. Guiden har [stegene for hver måte](/docs/restart-without-kicking).',
+				a: 'Calcite kan det, på Linux og macOS. Den nye prosessen tar over tilkoblingene, så spillerne blir i verdenen og merker bare en kort pause. [Det tok 0,14 sekunder](/docs/hosting#how-long-it-takes) med to spillere i en liten verden, og tar lengre tid når det er mer å lagre. [Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3) kan også holde spillerne tilkoblet under omstart. En proxy som [Velocity](https://papermc.io/software/velocity) kan flytte spillerne til en annen server mens den ene starter på nytt. Guiden har [stegene for hver måte](/docs/restart-without-kicking).',
 			},
 			{
 				q: 'Kan en server kjøre Create og plugins samtidig?',
@@ -94,15 +95,15 @@ export const COMPARE_NB: CompareDict = {
 			},
 			{
 				q: 'Hvilke Minecraft-servere kjører uten Java?',
-				a: 'Calcite, skrevet i Calx, og Pumpkin, skrevet i Rust. De seks andre på denne siden trenger Java 25 for Minecraft 26.1 og nyere.',
+				a: 'Calcite (Calx), Pumpkin (Rust) og Basalt (C++). De seks andre på denne siden trenger Java 25 for Minecraft 26.1 og nyere.',
 			},
 			{
 				q: 'Kan én server kjøre både Paper-plugins og mods?',
-				a: 'Paper laster ikke mods, og Fabric og NeoForge laster ikke Paper-plugins. [Arclight](https://github.com/IzzelAliz/Arclight) er et separat prosjekt som gir mod loadere støtte for Bukkit-plugins. Sjekk at det støtter Minecraft-versjonen din.',
+				a: '[Basalt 26.4.1.3](https://github.com/BasaltProject/Server/releases/tag/v26.4.1.3) kan laste noen Paper-plugins sammen med servermodder for Fabric, NeoForge og Forge. Sjekk hver plugin og mod før du bytter. Paper laster ikke mods, og Fabric og NeoForge laster ikke Paper-plugins. [Arclight](https://github.com/IzzelAliz/Arclight) er et separat prosjekt som gir mod loadere støtte for Bukkit-plugins. Sjekk at det støtter Minecraft-versjonen din.',
 			},
 			{
 				q: 'Kan Bedrock-spillere bli med?',
-				a: 'Ja, med en plugin: [Geyser](https://geysermc.org/) på Paper og [Bedrock Bridge](/plugins/bedrock) på Calcite. Bedrock Bridge krever Java 21, og du må slå av omstartene som holder spillerne tilkoblet. [Pumpkin](https://pumpkinmc.org/) slipper dem inn uten plugin, men nettsiden deres sier at den ikke er ferdig.',
+				a: 'Ja, med en plugin: [Geyser](https://geysermc.org/) på Paper og [Bedrock Bridge](/plugins/bedrock) på Calcite. Bedrock Bridge krever Java 21, og du må slå av omstartene som holder spillerne tilkoblet. [Pumpkin](https://pumpkinmc.org/) slipper dem inn uten plugin, men nettsiden deres sier at den ikke er ferdig. [Basalt](https://basaltmc.org/docs/server/compatibility) har innebygd støtte for Bedrock, men bekrefter ikke identiteten til Bedrock-spillere. `/ban`, `/whitelist` og `max-players` hindrer dem ikke i å logge inn.',
 			},
 		],
 	},
