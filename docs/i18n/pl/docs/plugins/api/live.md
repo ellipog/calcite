@@ -774,7 +774,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_set
 
-Ustawia jedną z właściwości liczbowych bytu.
+Ustawia zapisywalną wartość liczbową bytu. Zapis w polu tylko do odczytu zwraca `unsupported`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ W razie powodzenia zwraca 0.
 
 ## live_entity_get
 
-Odczytuje jedną z właściwości liczbowych bytu, które ustawia `live_entity_set`. Na razie jest to tylko `fishing_max_distance`, a każda inna zwraca `unsupported`. Zwraca `bad_argument` dla bytu bez tej właściwości i dla właściwości, która nie istnieje, oraz `stale_handle` dla bytu, którego już nie ma.
+Odczytuje `fishing_max_distance`, `air_drag`, `default_gravity` lub `gravity`. Inne znane pola i niedostępne wartości ruchu zwracają `unsupported`, nieznane pola i pytanie o długość żyłki dla bytu innego niż haczyk zwracają `bad_argument`, a brak bytu daje `stale_handle`.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |

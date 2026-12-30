@@ -335,7 +335,7 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Dodawanie bytu, upuszczanie stosu przedmiotów i usuwanie bytu. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Umieszczanie bytu we wskazanym miejscu, przesuwanie go na tyle, na ile pozwalają bloki, ustawianie jego prędkości i przenoszenie go do innego świata. |
 | `live_entity_set` | Ustawia jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`, na przykład zdrowie w połówkach serca, czas palenia się w tickach lub odległość upadku w blokach. |
-| `live_entity_get` | Odczytuje jedną właściwość liczbową wskazaną przez `LIVE_FIELD_*`. Na razie jest to tylko `LIVE_FIELD_FISHING_MAX_DISTANCE`, czyli jak daleko od właściciela może być haczyk wędki. Większość pozostałych podają `live_entity` i `live_entity_read`. |
+| `live_entity_get` | Odczytuje `LIVE_FIELD_FISHING_MAX_DISTANCE` dla haczyka lub jedno z poniższych pól ruchu. Inne wartości udostępniają `live_entity` i `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Odczyt i scalanie zapisanych danych bytu tak jak w poleceniu `/data`. Te funkcje działają wolniej od pozostałych. |
 | `live_entity_kept`, `live_entity_keep` | Dostęp do własnych danych wtyczki przechowywanych w dowolnym bycie i zapisywanych razem z nim. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Zadawanie obrażeń, stosowanie skutków ataku, dodawanie lub usuwanie efektu, wysyłanie zdarzenia bytu do klientów i wykonywanie zamachu ręką. |
@@ -348,6 +348,10 @@ Polecenia, struktury i przedmioty mogą zapisywać dane NBT w bycie blokowym bez
 | `live_entity_watch` | Zgłasza zapotrzebowanie na wywołania `entity_load`, `entity_unload` i `entity_tick` dla bytów określonego typu z podstawowej wersji gry lub na wywołanie `item_come`. |
 | `live_watchers` | Zwraca graczy, którzy widzą ten byt. |
 | `live_collide`, `live_clip` | Sprawdzanie, jak daleko można przesunąć prostopadłościan i co przecina dany odcinek. |
+
+Od wersji API 1.130 wywołanie `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` podaje część prędkości pionowej zachowywaną w powietrzu. `LIVE_FIELD_DEFAULT_GRAVITY` podaje się w blokach na tick do kwadratu i obejmuje bieżące modyfikatory atrybutów. Wagonik ma 0,04, a w wodzie 0,005, natomiast kałamarnice zawsze mają 0,08. `LIVE_FIELD_GRAVITY` to ta sama liczba albo 0, gdy grawitacja jest wyłączona. Te pola tylko do odczytu opisują wartości przed efektami takimi jak powolne opadanie. Same nie wystarczą do przewidzenia następnej prędkości.
+
+Trzy pola są dostępne dla mobów, stojaków na zbroję, upuszczonych przedmiotów, kul doświadczenia, zapalonego TNT, spadających bloków, łodzi, wagoników, strzał, trójzębów i zwykłych pocisków miotanych, w tym śliny lamy. Inne byty, w tym gracze, kule ognia, rakiety, haczyki i własne typy, zwracają `unsupported`. Po usunięciu bytu sprawdź, czy zwrócono `stale_handle`.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` przyjmuje te same argumenty co `entity_swing` i działa od razu. W pierwszej połowie wymachu nie można rozpocząć kolejnego. Może go też zablokować przedmiot w ręce gracza. `live_entity_swing` nadal stosuje uderzenie trwające sześć ticków.
 
@@ -362,7 +366,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Uchwyt jest ważny, dopóki byt pozostaje w swoim świecie. Po przeniesieniu do innego świata powstaje tam nowy byt z nowym uchwytem, który zwraca `live_entity_level`. Gracze zachowują swoje uchwyty. Gdy byt zniknie, funkcje zwracają dla niego `not_found`. To normalna sytuacja, którą trzeba uwzględnić przy każdym wywołaniu.
+Uchwyt jest ważny, dopóki byt pozostaje w swoim świecie. Po przeniesieniu do innego świata powstaje tam nowy byt z nowym uchwytem, który zwraca `live_entity_level`. Gracze zachowują swoje uchwyty. Gdy byt zniknie, `live_entity` zwraca `not_found`, a `live_entity_get` zwraca `stale_handle`. To normalna sytuacja, którą trzeba uwzględnić przy każdym wywołaniu.
 
 Wywołanie `entity_dismount` pozwala wtyczce wybrać miejsce, w którym znajdzie się zsiadający pasażer. Zwróć `Vec3` lub pozostaw wybór serwerowi, nie zwracając niczego. Wywołanie `entity_seen` dotyczy tylko bytów, dla których w `live_entity_spawn_data` ustawiono opcję `when_seen`. W odpowiedzi zwróć dane przeznaczone dla danego gracza. Serwer wysyła klientom byt typu zdefiniowanego przez wtyczkę dopiero po jego `entity_load`. Dzięki temu klienci otrzymają na czas wszystko, co tam ustawisz, również dla bytu przywołanego poleceniem `/summon`.
 

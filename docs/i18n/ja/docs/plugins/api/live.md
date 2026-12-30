@@ -774,7 +774,7 @@ int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8
 
 ## live_entity_set
 
-エンティティの数値を 1 つ設定します。
+エンティティの書き込み可能な数値を設定します。読み取り専用フィールドに書き込むと `unsupported` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ int32_t calcite_v1_live_entity_swing_animation(uint64_t ctx, uint64_t entity, ui
 
 ## live_entity_get
 
-`live_entity_set` が設定するエンティティの数値を 1 つ読み取ります。現在読み取れるのは `fishing_max_distance` だけで、ほかは `unsupported` を返します。その数値を持たないエンティティや存在しない数値には `bad_argument`、もういないエンティティには `stale_handle` を返します。
+`fishing_max_distance`、`air_drag`、`default_gravity`、`gravity` を読み取ります。その他の既知のフィールドや取得できない運動値には `unsupported`、未知のフィールドや釣り針以外に対する糸の長さの照会には `bad_argument`、存在しないエンティティには `stale_handle` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |

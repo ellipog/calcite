@@ -335,7 +335,7 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Adicionam uma, soltam uma pilha, removem uma. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Colocam-na em um lugar, movem-na até onde os blocos deixam, definem a velocidade dela, levam-na para outro mundo. |
 | `live_entity_set` | Define um número dela, por um `LIVE_FIELD_*`: vida em meios corações, fogo em ticks, distância de queda em blocos e assim por diante. |
-| `live_entity_get` | Lê um número dela, por um `LIVE_FIELD_*`. Por enquanto só `LIVE_FIELD_FISHING_MAX_DISTANCE`, o quanto um anzol pode ficar longe de seu dono. `live_entity` e `live_entity_read` dão a maioria dos outros. |
+| `live_entity_get` | Lê `LIVE_FIELD_FISHING_MAX_DISTANCE` de um anzol ou um dos campos de movimento abaixo. Para outros valores, consulte `live_entity` e `live_entity_read`. |
 | `live_entity_read`, `live_entity_write` | Os dados salvos dela, lidos e mesclados como `/data` faz. Mais lentas que as outras. |
 | `live_entity_kept`, `live_entity_keep` | Os dados do próprio plugin em uma entidade, qualquer uma, salvos com ela. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Machucam-na, fazem o que segue um ataque, dão ou tiram um efeito, enviam o evento dela aos clientes, balançam o braço dela. |
@@ -348,6 +348,10 @@ Comandos, estruturas e itens põem NBT em uma entidade de bloco sem perguntar. `
 | `live_entity_watch` | Pede `entity_load`, `entity_unload` e `entity_tick` das entidades do vanilla de um tipo, ou `item_come`. |
 | `live_watchers` | Os jogadores que a veem. |
 | `live_collide`, `live_clip` | Até onde uma caixa pode se mover, e o que uma linha encontra. |
+
+Desde a API 1.130, `ctx.live_entity_get(e, LIVE_FIELD_AIR_DRAG)` informa a fração da velocidade vertical mantida no ar. `LIVE_FIELD_DEFAULT_GRAVITY` é medido em blocos por tick ao quadrado e inclui os modificadores atuais dos atributos. Um carrinho tem 0,04, ou 0,005 na água, e as lulas têm sempre 0,08. `LIVE_FIELD_GRAVITY` é o mesmo número, ou 0 enquanto a gravidade está desativada. Esses valores somente leitura vêm antes de efeitos como queda lenta e não bastam para prever a próxima velocidade.
+
+Os três campos valem para mobs, suportes de armadura, itens soltos, orbes de experiência, TNT ativada, blocos em queda, barcos, carrinhos, flechas, tridentes e projéteis arremessados comuns, incluindo cuspe de lhama. Outras entidades, como jogadores, bolas de fogo, foguetes, anzóis e tipos personalizados, retornam `unsupported`. Após a remoção, verifique se recebeu `stale_handle`.
 
 `live_entity_swing_animation(entity, hand, kind, duration, to_self)` recebe os mesmos argumentos de `entity_swing` e age na hora. A primeira metade do movimento impede outro. O item na mão do jogador também pode impedi-lo. `live_entity_swing` continua a usar um golpe de seis ticks.
 
@@ -362,7 +366,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 }
 ```
 
-Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que vai para outro mundo é outra entidade com outro handle lá, que `live_entity_level` dá. Os jogadores mantêm o deles. Quando uma entidade some, as funções dão `not_found` para ela. Isso não é um erro, só algo a verificar toda vez.
+Os handles continuam válidos enquanto a entidade está no mundo dela. Uma que vai para outro mundo é outra entidade com outro handle lá, que `live_entity_level` dá. Os jogadores mantêm o deles. Quando uma entidade some, `live_entity` retorna `not_found` e `live_entity_get` retorna `stale_handle`. Isso não é um erro, só algo a verificar toda vez.
 
 `entity_dismount` deixa o plugin escolher onde colocar quem desmonta: responda um `Vec3`, ou nada para o lugar do servidor. `entity_seen` só vem para entidades cujo `live_entity_spawn_data` pediu isso com `when_seen`, e é respondido com o payload para aquele jogador. Os clientes só recebem uma entidade dos tipos do plugin depois do `entity_load` dela, então o que é definido ali chega a eles a tempo, também para uma que `/summon` adicionou.
 

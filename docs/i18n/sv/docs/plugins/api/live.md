@@ -774,7 +774,7 @@ Returnerar 0 vid framgång.
 
 ## live_entity_set
 
-Sätter ett tal hos en entitet.
+Ställer in ett skrivbart talvärde för en entitet. Skrivning till ett skrivskyddat fält ger `unsupported`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Returnerar 0 vid framgång.
 
 ## live_entity_get
 
-Läser ett av de tal hos en entitet som `live_entity_set` sätter. Hittills är det bara `fishing_max_distance`, och alla andra ger `unsupported`. Ger `bad_argument` för en entitet som inte har talet och för ett tal som inte finns, och `stale_handle` för en entitet som är borta.
+Läser `fishing_max_distance`, `air_drag`, `default_gravity` eller `gravity`. Andra kända fält och rörelsevärden som saknas ger `unsupported`, okända fält och linlängd för annat än fiskekrokar ger `bad_argument` och en försvunnen entitet ger `stale_handle`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

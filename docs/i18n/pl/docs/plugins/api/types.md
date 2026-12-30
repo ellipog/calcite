@@ -966,7 +966,7 @@ Sposób przemieszczania bytu przez `live_entity_place`.
 
 ### LiveField
 
-Pole liczbowe bytu ustawiane przez `live_entity_set`. Pola logiczne przyjmują wartość 0 lub 1. Odległości podaje się w blokach.
+Pole liczbowe bytu. Flagi mają wartość 0 lub 1. Odległości podaje się w blokach.
 
 | Wartość | Liczba | Znaczenie |
 | --- | --- | --- |
@@ -1008,6 +1008,9 @@ Pole liczbowe bytu ustawiane przez `live_entity_set`. Pola logiczne przyjmują w
 | `damage_cooldown` | 80 | Liczba ticków pozostałych w liczniku, który ogranicza obrażenia żywego bytu do nadwyżki ponad ostatnio otrzymane obrażenia (`damageCooldownTime`). Ograniczenie obowiązuje, dopóki wartość licznika przekracza 10. |
 | `needs_sync` | 81 | Czy przy najbliższej aktualizacji bytu wysłać jego pozycję i ruch (`needsSync`), nawet jeśli zgodnie z harmonogramem nie trzeba jeszcze ich wysyłać. |
 | `fishing_max_distance` | 82 | Jak daleko od wędkarza może być ten haczyk, w blokach, powyżej 0 i do 512. Początkowo 32. Nowy limit jest sprawdzany w następnym ticku lub przy zwijaniu żyłki. |
+| `air_drag` | 83 | Tylko do odczytu. Część prędkości pionowej zachowywana w powietrzu, z uwzględnieniem bieżącego modyfikatora oporu u żywych bytów. |
+| `default_gravity` | 84 | Tylko do odczytu. Przyspieszenie grawitacyjne w blokach na tick do kwadratu, także gdy grawitacja jest wyłączona. Obejmuje bieżące modyfikatory atrybutów i mniejszą wartość dla wagonika w wodzie. |
+| `gravity` | 85 | Tylko do odczytu. Ta sama liczba albo 0, gdy grawitacja jest wyłączona. Nie obejmuje efektów takich jak powolne opadanie. |
 
 ### LiveSlot
 

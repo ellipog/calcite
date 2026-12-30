@@ -774,7 +774,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_entity_set
 
-Setzt einen Zahlenwert einer Entität.
+Setzt einen beschreibbaren Zahlenwert einer Entität. Bei schreibgeschützten Feldern kommt `unsupported` zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## live_entity_get
 
-Liest einen der Zahlenwerte einer Entität, die `live_entity_set` setzt. Bisher ist das nur `fishing_max_distance`, jeder andere liefert `unsupported`. Liefert `bad_argument` für eine Entität ohne diesen Wert und für einen Wert, den es nicht gibt, und `stale_handle` für eine Entität, die nicht mehr da ist.
+Liest `fishing_max_distance`, `air_drag`, `default_gravity` oder `gravity`. Andere Felder und nicht verfügbare Bewegungswerte ergeben `unsupported`, unbekannte Felder und die Abfrage der Schnurlänge ohne Angelhaken `bad_argument`, fehlende Entitäten `stale_handle`.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |

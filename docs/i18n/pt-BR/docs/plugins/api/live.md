@@ -774,7 +774,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_entity_set
 
-Define um número de uma entidade.
+Define um valor numérico gravável da entidade. Escrever em um campo somente leitura retorna `unsupported`.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |
@@ -2481,7 +2481,7 @@ Retorna 0 se a operação for bem-sucedida.
 
 ## live_entity_get
 
-Lê um dos números de uma entidade que `live_entity_set` define. Por enquanto só `fishing_max_distance`, e qualquer outro devolve `unsupported`. Devolve `bad_argument` para uma entidade que não tem esse número e para um número que não existe, e `stale_handle` para uma entidade que já não está lá.
+Lê `fishing_max_distance`, `air_drag`, `default_gravity` ou `gravity`. Retorna `unsupported` para outros campos conhecidos ou valores de movimento indisponíveis, `bad_argument` para campos desconhecidos ou o limite da linha em uma entidade que não seja um anzol e `stale_handle` se a entidade não existe mais.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

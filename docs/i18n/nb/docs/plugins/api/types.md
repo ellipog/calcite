@@ -966,7 +966,7 @@ Det som flytter en entitet, `MoverType`.
 
 ### LiveField
 
-Et tall på en entitet som `live_entity_set` setter. Et som sier om noe stemmer, er 0 eller 1. Avstander er i blokker.
+Et tallfelt for en entitet. Flagg er 0 eller 1. Avstander måles i blokker.
 
 | Virkning | Verdi | Betydning |
 | --- | --- | --- |
@@ -1008,6 +1008,9 @@ Et tall på en entitet som `live_entity_set` setter. Et som sier om noe stemmer,
 | `damage_cooldown` | 80 | Hvor mange tick til en levende entitet bare tar den skaden som overstiger den forrige, `damageCooldownTime`: det gjelder så lenge tallet er over 10. |
 | `needs_sync` | 81 | Om stedet og farten sendes ved neste oppdatering, `needsSync`, selv om det ikke er tid for det ennå. |
 | `fishing_max_distance` | 82 | Hvor langt denne fiskekroken kan være fra fiskeren, i blokker, over 0 og opptil 512. Den starter på 32. Den nye grensen sjekkes neste tick eller når snøret sveives inn. |
+| `air_drag` | 83 | Skrivebeskyttet. Andelen av den loddrette farten som beholdes i lufta, med gjeldende justering av luftmotstanden for levende vesener. |
+| `default_gravity` | 84 | Skrivebeskyttet. Tyngdeakselerasjonen i blokker per tick i andre, også når tyngdekraften er slått av. Gjeldende attributtjusteringer og den lavere verdien for en gruvevogn i vann er med. |
+| `gravity` | 85 | Skrivebeskyttet. Det samme tallet, eller 0 så lenge tyngdekraften er slått av. Effekter som sakte fall er ikke med. |
 
 ### LiveSlot
 

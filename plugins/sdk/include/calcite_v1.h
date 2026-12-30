@@ -32,8 +32,8 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 129u
-#define CALCITE_V1_ABI_VERSION 0x10081u
+#define CALCITE_V1_ABI_MINOR 130u
+#define CALCITE_V1_ABI_VERSION 0x10082u
 #define CALCITE_V1_FN_COUNT 506u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
@@ -671,6 +671,9 @@ extern "C" {
 #define CALCITE_V1_LIVE_FIELD_DAMAGE_COOLDOWN 80u
 #define CALCITE_V1_LIVE_FIELD_NEEDS_SYNC 81u
 #define CALCITE_V1_LIVE_FIELD_FISHING_MAX_DISTANCE 82u
+#define CALCITE_V1_LIVE_FIELD_AIR_DRAG 83u
+#define CALCITE_V1_LIVE_FIELD_DEFAULT_GRAVITY 84u
+#define CALCITE_V1_LIVE_FIELD_GRAVITY 85u
 #define CALCITE_V1_LIVE_SLOT_MAIN_HAND 0u
 #define CALCITE_V1_LIVE_SLOT_OFF_HAND 1u
 #define CALCITE_V1_LIVE_SLOT_FEET 2u
@@ -4189,7 +4192,7 @@ CALCITE_V1_IMPORT("live_entity_place") int32_t calcite_v1_live_entity_place(uint
 CALCITE_V1_IMPORT("live_entity_move") int32_t calcite_v1_live_entity_move(uint64_t ctx, uint64_t entity, uint32_t mover, const uint8_t* motion_ptr, size_t motion_len, uint8_t* out_ptr, size_t out_cap);
 /* Sets an entity's velocity. (ID 336) */
 CALCITE_V1_IMPORT("live_entity_motion") int32_t calcite_v1_live_entity_motion(uint64_t ctx, uint64_t entity, const uint8_t* motion_ptr, size_t motion_len, uint32_t sync);
-/* Sets one number of an entity. (ID 337) */
+/* Sets a writable number of an entity. Writing a read-only field returns `unsupported`. (ID 337) */
 CALCITE_V1_IMPORT("live_entity_set") int32_t calcite_v1_live_entity_set(uint64_t ctx, uint64_t entity, uint32_t what, double value);
 /* An entity's saved data, as `/data get entity` shows it. (ID 338) */
 CALCITE_V1_IMPORT("live_entity_read") int32_t calcite_v1_live_entity_read(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -4884,10 +4887,9 @@ CALCITE_V1_IMPORT("player_chunk_sent") int32_t calcite_v1_player_chunk_sent(uint
  * recording or replay, and `unsupported` in a call that can't reach their connection. (ID 464)
  */
 CALCITE_V1_IMPORT("player_sent_chunks") int32_t calcite_v1_player_sent_chunks(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
-/* Reads one of the numbers of an entity that `live_entity_set` sets. So far that's only
- * `fishing_max_distance`, and any other gives `unsupported`. Returns `bad_argument` for an entity
- * that doesn't have the number and for a number that doesn't exist, and `stale_handle` for an
- * entity that's gone. (ID 465)
+/* Reads `fishing_max_distance`, `air_drag`, `default_gravity` or `gravity`. Returns `unsupported`
+ * for other fields or an unavailable motion value, `bad_argument` for an unknown field or a line
+ * limit on a non-hook, and `stale_handle` for a missing entity. (ID 465)
  */
 CALCITE_V1_IMPORT("live_entity_get") int32_t calcite_v1_live_entity_get(uint64_t ctx, uint64_t entity, uint32_t what, double* out);
 /* Queues a hurt animation if the call succeeds. The entity takes no damage or knockback. Only
