@@ -787,14 +787,306 @@ pub struct WasmCompiler {
     engine: Raw
 }
 
+fn read_u32_leb(bytes: List<u8>, pos: mut usize, limit: usize) -> u32? {
+    var result: u32 = 0
+    var shift: u32 = 0
+    while pos < limit {
+        let b = bytes[pos]
+        pos += 1
+        let low = u32(b & 0x7f)
+        if shift == 28 and (b & 0xf0) != 0 { return none }
+        result |= low << shift
+        if (b & 0x80) == 0 { return some(result) }
+        shift += 7
+        if shift >= 35 { return none }
+    }
+    return none
+}
+
+fn read_i32_leb(bytes: List<u8>, pos: mut usize, limit: usize) -> i32? {
+    var result: i32 = 0
+    var shift: u32 = 0
+    while pos < limit {
+        let b = bytes[pos]
+        pos += 1
+        let low = i32(b & 0x7f)
+        if shift == 28 {
+            if (b & 0x80) != 0 { return none }
+            let sign_bits = b & 0x78
+            if sign_bits != 0x00 and sign_bits != 0x78 { return none }
+        }
+        result |= low << shift
+        shift += 7
+        if (b & 0x80) == 0 {
+            if shift < 32 and (b & 0x40) != 0 {
+                result |= (-1i32) << shift
+            }
+            return some(result)
+        }
+        if shift >= 35 { return none }
+    }
+    return none
+}
+
+fn write_u32_leb(out: mut List<u8>, value: u32) {
+    var v = value
+    loop {
+        var b = u8.wrap(v & 0x7f)
+        v >>= 7
+        if v != 0 { b |= 0x80 }
+        out.push(b)
+        if v == 0 { break }
+    }
+}
+
+fn skip_wasm_limits(bytes: List<u8>, pos: mut usize, end: usize) -> bool {
+    if pos >= end { return false }
+    let flags = bytes[pos]
+    pos += 1
+    if flags > 0x03 { return false }
+    if read_u32_leb(bytes, mut pos, end) == none { return false }
+    if (flags & 0x01) != 0 {
+        if read_u32_leb(bytes, mut pos, end) == none { return false }
+    }
+    return pos <= end
+}
+
+fn append_bytes(out: mut List<u8>, src: List<u8>, start: usize, end: usize) {
+    for i in start..end {
+        out.push(src[i])
+    }
+}
+
+// Exposes a module's shadow `__stack_pointer` (defined mutable i32 global 0) so the runtime can
+// save it before a call and restore it when a non-poisoning cutoff trap unwinds without running
+// guest epilogues. To avoid clobbering an unrelated mutable i32 global 0, we only match when it
+// is explicitly exported as `__stack_pointer`, or when its init expression is a 16-byte-aligned
+// `i32.const N` with `N >= 4096` and it is neither exported under another name nor named
+// otherwise in a `name` custom section (subsection 7). Returns `(none, ...)` when the original
+// bytes should be compiled untouched.
+fn expose_stack_pointer(bytes: List<u8>) -> (List<u8>?, String?) {
+    if bytes.len() < 8 { return (none, none) }
+    if bytes[0] != 0x00 or bytes[1] != 0x61 or bytes[2] != 0x73 or bytes[3] != 0x6d { return (none, none) }
+    if bytes[4] != 0x01 or bytes[5] != 0x00 or bytes[6] != 0x00 or bytes[7] != 0x00 { return (none, none) }
+
+    var pos: usize = 8
+    var global_imports: u32 = 0
+    var has_mutable_i32_global0 = false
+    var global0_looks_like_stack = false
+    var global0_name: String? = none
+    var has_global_section = false
+    var global_sec_end: usize = 0
+    var existing_export: String? = none
+    var exported_as_stack = false
+    var export_names = List<String>()
+    var has_export_section = false
+    var export_section_start: usize = 0
+    var export_payload_start: usize = 0
+    var export_section_end: usize = 0
+
+    while pos < bytes.len() {
+        let sec_start = pos
+        let sec_id = bytes[pos]
+        pos += 1
+        let sec_size = read_u32_leb(bytes, mut pos, bytes.len()) else return (none, none)
+        let payload_start = pos
+        if usize(sec_size) > bytes.len() - payload_start { return (none, none) }
+        let sec_end = payload_start + usize(sec_size)
+
+        if sec_id == 0 {
+            // Custom `name` section: check subsection 7 (global names) for global 0.
+            var p = payload_start
+            let sec_name_len = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+            if p > sec_end or usize(sec_name_len) > sec_end - p { return (none, none) }
+            let sec_name = utf8.decode_lossy(bytes, p, p + usize(sec_name_len))
+            p += usize(sec_name_len)
+            if sec_name == "name" {
+                while p < sec_end {
+                    let sub_id = bytes[p]
+                    p += 1
+                    let sub_size = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                    if p > sec_end or usize(sub_size) > sec_end - p { return (none, none) }
+                    let sub_end = p + usize(sub_size)
+                    if sub_id == 7 {
+                        let count = read_u32_leb(bytes, mut p, sub_end) else return (none, none)
+                        for _ in 0..count {
+                            let idx = read_u32_leb(bytes, mut p, sub_end) else return (none, none)
+                            let nlen = read_u32_leb(bytes, mut p, sub_end) else return (none, none)
+                            if p > sub_end or usize(nlen) > sub_end - p { return (none, none) }
+                            if idx == 0 {
+                                global0_name = some(utf8.decode_lossy(bytes, p, p + usize(nlen)))
+                            }
+                            p += usize(nlen)
+                        }
+                    }
+                    p = sub_end
+                }
+            }
+        } else if sec_id == 2 {
+            // Import section: count imported globals so we only touch a defined global 0.
+            var p = payload_start
+            let count = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+            for _ in 0..count {
+                let mod_len = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if p > sec_end or usize(mod_len) > sec_end - p { return (none, none) }
+                p += usize(mod_len)
+                let name_len = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if p > sec_end or usize(name_len) > sec_end - p { return (none, none) }
+                p += usize(name_len)
+                if p >= sec_end { return (none, none) }
+                let kind = bytes[p]
+                p += 1
+                if kind == 0 {
+                    if read_u32_leb(bytes, mut p, sec_end) == none { return (none, none) }
+                } else if kind == 1 {
+                    if p >= sec_end { return (none, none) }
+                    p += 1
+                    if not skip_wasm_limits(bytes, mut p, sec_end) { return (none, none) }
+                } else if kind == 2 {
+                    if not skip_wasm_limits(bytes, mut p, sec_end) { return (none, none) }
+                } else if kind == 3 {
+                    global_imports += 1
+                    if p > sec_end or sec_end - p < 2 { return (none, none) }
+                    p += 2
+                } else if kind == 4 {
+                    if p >= sec_end { return (none, none) }
+                    p += 1
+                    if read_u32_leb(bytes, mut p, sec_end) == none { return (none, none) }
+                } else {
+                    return (none, none)
+                }
+                if p > sec_end { return (none, none) }
+            }
+        } else if sec_id == 6 {
+            // Global section: record its end and inspect defined global 0.
+            has_global_section = true
+            global_sec_end = sec_end
+            if global_imports == 0 {
+                var p = payload_start
+                let count = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if count > 0 and p <= sec_end and sec_end - p >= 2 {
+                    let valtype = bytes[p]
+                    let mutability = bytes[p + 1]
+                    p += 2
+                    if valtype == 0x7f and mutability == 0x01 {
+                        has_mutable_i32_global0 = true
+                        if p < sec_end and bytes[p] == 0x41 {
+                            p += 1
+                            if let init_val = read_i32_leb(bytes, mut p, sec_end) {
+                                if p < sec_end and bytes[p] == 0x0b {
+                                    global0_looks_like_stack = init_val >= 4096 and (init_val & 15) == 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if sec_id == 7 {
+            // Export section: reuse an existing export for global 0, and track names for uniqueness.
+            has_export_section = true
+            export_section_start = sec_start
+            export_payload_start = payload_start
+            export_section_end = sec_end
+            var p = payload_start
+            let count = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+            for _ in 0..count {
+                let name_len = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if p > sec_end or usize(name_len) > sec_end - p { return (none, none) }
+                let name = utf8.decode_lossy(bytes, p, p + usize(name_len))
+                p += usize(name_len)
+                if p >= sec_end { return (none, none) }
+                let kind = bytes[p]
+                p += 1
+                let idx = read_u32_leb(bytes, mut p, sec_end) else return (none, none)
+                if p > sec_end { return (none, none) }
+                if kind == 0x03 and idx == 0 {
+                    if name == "__stack_pointer" {
+                        existing_export = some(name.copy())
+                        exported_as_stack = true
+                    } else if existing_export == none {
+                        existing_export = some(name.copy())
+                    }
+                }
+                export_names.push(name)
+            }
+        }
+
+        pos = sec_end
+    }
+
+    if pos != bytes.len() or not has_mutable_i32_global0 or not has_global_section {
+        return (none, none)
+    }
+    if exported_as_stack {
+        return (none, existing_export)
+    }
+    if existing_export != none {
+        // Exported under a non-stack name; leave it alone.
+        return (none, none)
+    }
+    if not global0_looks_like_stack {
+        return (none, none)
+    }
+    if let gname = global0_name {
+        if gname != "__stack_pointer" {
+            return (none, none)
+        }
+    }
+
+    var synthetic = String("__calcite_stack_pointer")
+    var suffix: u32 = 0
+    while export_names.contains(synthetic.copy()) {
+        synthetic = "__calcite_stack_pointer_{suffix}"
+        suffix += 1
+    }
+    let name_bytes = synthetic.to_bytes()
+    var entry = List<u8>()
+    write_u32_leb(mut entry, u32.wrap(name_bytes.len()))
+    append_bytes(mut entry, name_bytes, 0, name_bytes.len())
+    entry.push(0x03)
+    entry.push(0x00)
+
+    var out = List<u8>()
+    if has_export_section {
+        var p = export_payload_start
+        let count = read_u32_leb(bytes, mut p, export_section_end) else return (none, none)
+        var payload = List<u8>()
+        write_u32_leb(mut payload, count + 1)
+        append_bytes(mut payload, bytes, p, export_section_end)
+        append_bytes(mut payload, entry, 0, entry.len())
+        append_bytes(mut out, bytes, 0, export_section_start)
+        out.push(0x07)
+        write_u32_leb(mut out, u32.wrap(payload.len()))
+        append_bytes(mut out, payload, 0, payload.len())
+        append_bytes(mut out, bytes, export_section_end, bytes.len())
+    } else {
+        var payload = List<u8>()
+        write_u32_leb(mut payload, 1)
+        append_bytes(mut payload, entry, 0, entry.len())
+        append_bytes(mut out, bytes, 0, global_sec_end)
+        out.push(0x07)
+        write_u32_leb(mut out, u32.wrap(payload.len()))
+        append_bytes(mut out, payload, 0, payload.len())
+        append_bytes(mut out, bytes, global_sec_end, bytes.len())
+    }
+    return (some(out), some(synthetic))
+}
+
 impl WasmCompiler {
     /// Compiles `bytes` into a module, or gives Wasmtime's words.
     pub fn compile(self, bytes: List<u8>) -> WasmModule ! String {
-        let compiled = match unsafe { self.api.compile(self.engine, bytes) } {
-            ok(m) => m,
-            err(why) => fail why,
+        let (rewritten, stack_export) = expose_stack_pointer(bytes)
+        let compiled = match rewritten {
+            some(prepared) => match unsafe { self.api.compile(self.engine, prepared) } {
+                ok(m) => m,
+                err(why) => fail why,
+            },
+            none => match unsafe { self.api.compile(self.engine, bytes) } {
+                ok(m) => m,
+                err(why) => fail why,
+            },
         }
-        return WasmModule { api: self.api, compiled: compiled }
+        return WasmModule { api: self.api, compiled: compiled, stack_export: stack_export }
     }
 }
 
@@ -804,6 +1096,7 @@ impl WasmCompiler {
 pub struct WasmModule {
     api: Api
     compiled: Raw
+    stack_export: String? = none
 }
 
 impl WasmModule {
@@ -889,12 +1182,13 @@ impl WasmRuntime {
     pub fn load_compiled(self, id: String, precompiled: own WasmModule, granted: u64, limits: WasmLimits) -> WasmPlugin ! WasmError {
         let api = self.wasmtime.value.api
         var held = precompiled
+        let stack_export = held.stack_export.take()
         let compiled = held.take()
         var plugin = WasmPlugin {
             generation: Uuid.random(),
             api: api,
             engine: self.engine,
-            code: Shared(LinkedModule { api: api, compiled: compiled, linker: unsafe { api.new_linker(self.engine) } }),
+            code: Shared(LinkedModule { api: api, compiled: compiled, linker: unsafe { api.new_linker(self.engine) }, stack_export: stack_export }),
             id: id.copy(),
             granted: granted,
             limits: limits,
@@ -981,6 +1275,7 @@ struct LinkedModule {
     api: Api
     compiled: Raw
     linker: Raw
+    stack_export: String? = none
 }
 
 impl LinkedModule {
@@ -1541,6 +1836,8 @@ pub struct WasmInstance {
     // Its exported `memory`, for `memory_bytes`: empty where it exports none. Apart from
     // `exports`, so no export number reaches it (CAL-1733).
     memory: List<u64>
+    // Its mutable i32 `__stack_pointer` global (`global 0`), empty when the module has none.
+    stack_pointer: List<u64>
     /// Whether a fault left it unusable.
     pub poisoned: bool
     /// The calls it has run.
@@ -1615,6 +1912,7 @@ impl WasmInstance {
             exports: List<List<u64>>(),
             params: List<List<u8>>(),
             memory: List<u64>(),
+            stack_pointer: List<u64>(),
             poisoned: false,
             calls: 0,
             last_fuel: 0,
@@ -1653,6 +1951,12 @@ impl WasmInstance {
         }
         var memory = words(EXTERN_WORDS)
         if unsafe { api.export_memory(inst.ctx, mut instance, mut memory) } { inst.memory = memory }
+        if let name = source.code.value.stack_export {
+            var sp = words(EXTERN_WORDS)
+            if unsafe { api.export_global(inst.ctx, mut instance, name.copy(), mut sp) } {
+                inst.stack_pointer = sp
+            }
+        }
         return some(inst)
     }
 
@@ -1865,6 +2169,11 @@ impl WasmInstance {
         for (k, kind) in kinds.enumerate() {
             raw[2 * k] = if kind == WASM_I64 or kind == WASM_F64 { args[k] } else { u64(u32.wrap(args[k])) }
         }
+        let saved_sp = if not self.stack_pointer.is_empty() {
+            unsafe { self.api.global_get_i32(self.ctx, self.stack_pointer) }
+        } else {
+            none
+        }
         var trapped: Trapped? = none
         match unsafe { self.api.call(self.ctx, mut self.exports[at], mut raw) } {
             ok => {},
@@ -1903,6 +2212,13 @@ impl WasmInstance {
                 FaultKind.Time(_) => not (self.limits.replay_cutoff or (self.last_tick_timed_out and not self.limits.untimed)),
                 FaultKind.Fuel(_) => not self.limits.replay_cutoff,
                 _ => true,
+            }
+            if not self.poisoned {
+                if let sp = saved_sp {
+                    if not unsafe { self.api.global_set_i32(self.ctx, self.stack_pointer, sp) } {
+                        self.poisoned = true
+                    }
+                }
             }
             fail fault
         }
