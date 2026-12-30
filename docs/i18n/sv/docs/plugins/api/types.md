@@ -2113,5 +2113,5 @@ Räknare och flaggor för ett bi före nästa tick. 24 byte, justerat till 4.
 | `hive_delay` | `i32` | 4 | Väntetid innan biet får gå in i en kupa, minst noll. |
 | `crops` | `i32` | 8 | Antal grödor, minst noll. |
 | `since_sting` | `i32` | 12 | Tick sedan sticket, från 0 till 1200. |
-| `anger_ticks` | `i32` | 16 | Tick av ilska, minst noll. Noll avslutar tidtagningen och behåller målet. |
+| `anger_ticks` | `i32` | 16 | Tick av ilska, minst noll. Noll avslutar ilskan, och ett bi med AI släpper sitt mål vid nästa tick. |
 | `fields` | `u32` | 20 | Bitarna 1 ange tick utan nektar, 2 ange väntetid vid kupan, 4 ange antal grödor, 8 ange tick sedan sticket, 16 ange ilska, 32 ange nektar, 64 har nektar, 128 ange om biet har stuckit, 256 har stuckit. |

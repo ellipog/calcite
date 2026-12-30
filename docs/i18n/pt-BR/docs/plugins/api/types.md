@@ -2113,5 +2113,5 @@ Altera os contadores e indicadores da abelha de uma só vez. Campos não selecio
 | `hive_delay` | `i32` | 4 | Espera de zero ou mais ticks antes de entrar em uma colmeia. |
 | `crops` | `i32` | 8 | Quantidade de plantações igual ou superior a zero. |
 | `since_sting` | `i32` | 12 | Ticks desde a picada, de 0 a 1200. |
-| `anger_ticks` | `i32` | 16 | Ticks de raiva, a partir de zero. Zero encerra o temporizador e mantém o alvo. |
+| `anger_ticks` | `i32` | 16 | Ticks de raiva, a partir de zero. Zero encerra a raiva, e uma abelha com IA larga o alvo no tick seguinte. |
 | `fields` | `u32` | 20 | Bits 1 definir ticks sem néctar, 2 definir espera para a colmeia, 4 definir plantações, 8 definir ticks desde a picada, 16 definir raiva, 32 definir néctar, 64 tem néctar, 128 definir se já picou, 256 já picou. |

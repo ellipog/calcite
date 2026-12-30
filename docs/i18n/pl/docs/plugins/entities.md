@@ -135,7 +135,7 @@ Każda wartość `Reputation` zawiera surowe punkty. `weighted()` przypisuje wag
 
 ## Przemiany mobów {#mob-conversions}
 
-Używaj `calcite.conversions` w natywnej wtyczce z uprawnieniem `live`. Celem musi być żywy, lokalny mob z podstawowej wersji gry w całkowicie wczytanym chunku. `live_conversion_state` odczytuje stan jednego rodzaju przemiany bez przesuwania licznika ani losowania liczb. `live_conversion_edit` wprowadza zmianę od razu i zwraca `true` tylko wtedy, gdy coś się zmieniło. Ochrona może zablokować zmianę. Zajęty cel powoduje błąd `conflict`.
+Używaj `calcite.conversions` w natywnej wtyczce z uprawnieniem `live`. Celem musi być żywy, lokalny mob z podstawowej wersji gry w całkowicie wczytanym chunku. `live_conversion_state` odczytuje stan jednego rodzaju przemiany bez przesuwania licznika ani losowania liczb. `live_conversion_edit` wprowadza zmianę od razu i zwraca `true` tylko wtedy, gdy coś się zmieniło. Ochrona może zablokować zmianę. Zajęty cel powoduje błąd `conflict`. Gdy serwer przetwarza byty w kilku wątkach, podczas `LIVE_CALL_ENTITY_TICK` każdy cel jest zajęty. Użyj wtedy `LIVE_CALL_TICK_END`.
 
 Przykład skraca pozostały czas trwającego leczenia do maksymalnie 100 ticków i zachowuje UUID gracza.
 
@@ -153,7 +153,7 @@ pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
 
 Gdy odliczanie jest nieaktywne lub chodzi o zombifikację, `remaining` ma wartość `none`. SDK przyjmuje nieujemną liczbę ticków. Gdy licznik wskazuje zero, gra podejmie próbę przemiany w następnym ticku, w którym będą spełnione warunki. Nadal obowiązują zwykłe reguły pojawiania się mobów.
 
-`water` sprawdza, czy `zombie`, `husk` lub `frostbite` ma oczy pod wodą. `powder_snow` sprawdza, czy `skeleton`, `zombie`, `husk` lub `drowned` znajduje się w sypkim śniegu bez wyposażenia chroniącego przed zamarzaniem. Przekaż `none`, aby zatrzymać odliczanie i wyzerować czas ekspozycji. Wyłączenie SI wstrzymuje obie przemiany. Po ustaniu ekspozycji następny tick SI zeruje postęp danej przemiany.
+`water` sprawdza, czy `zombie`, `husk` lub `frostbite` ma oczy pod wodą. `powder_snow` sprawdza, czy `skeleton`, `zombie`, `husk` lub `drowned` znajduje się w sypkim śniegu bez wyposażenia chroniącego przed zamarzaniem. Przekaż `none`, aby zatrzymać odliczanie i wyzerować czas ekspozycji. Wyłączenie SI wstrzymuje obie przemiany. Po ustaniu ekspozycji następny tick SI zeruje postęp danej przemiany. Dotyczy to także przemiany rozpoczętej u moba, który nie jest na nią wystawiony.
 
 `cure` rozpoczyna leczenie `zombie_villager` lub zmienia pozostały czas. Leczenie trwa nawet przy wyłączonej SI. Tylko rozpoczęcie leczenia usuwa Osłabienie i nadaje Siłę. Użyj `quiet`, aby wyciszyć dźwięk rozpoczęcia. Siła ma własny czas działania. Ponowne wczytanie moba w trakcie leczenia ponownie nakłada efekty początkowe i może przedłużyć działanie Siły.
 
@@ -177,11 +177,11 @@ pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
 }
 ```
 
-Wyłączenie samej flagi `ignited` sprawia, że creeper zaczyna się kurczyć. SI może ponownie wywołać pęcznienie. Lont pali się nawet przy wyłączonej SI. O wybuchu decyduje zwykły tick. `elapsed` nie może przekraczać nowej wartości `duration` (od 1 do 32767 ticków). Postęp i kierunek nie są zapisywane. Naładowanie podwaja podstawowy promień (od 0 do 64).
+Wyłączenie samej flagi `ignited` sprawia, że creeper zaczyna się kurczyć. SI może ponownie wywołać pęcznienie. Lont pali się nawet przy wyłączonej SI. O wybuchu decyduje zwykły tick. `elapsed` nie może przekraczać nowej wartości `duration` (od 1 do 32767 ticków). Postęp i kierunek nie są zapisywane. Klienci nie otrzymują postępu ani czasu trwania, więc pokazywane pęcznienie może nie zgadzać się ze zmienionym lontem. Naładowanie podwaja podstawowy promień (od 0 do 64).
 
 Przekaż `none` do `MobTimer.limit_vex`, aby usunąć limit życia. `age_endermite` ustawia liczbę ticków przeżytych przez endermita. Tylko trwałość wstrzymuje licznik. Po osiągnięciu 2400 następny tick usuwa endermita nawet przy włączonej trwałości lub wyłączonej SI. W `cooldown_allay` wartość -1 wstrzymuje powielanie, a 0 na nie pozwala. `reset_allay` ustawia czas oczekiwania na 6000 ticków.
 
-Dla pszczół użyj `BeeTimers.read` i `BeeEdit`. Ustawienie `nectar` na `true` zeruje `without_nectar`. Jeśli pszczoła ma nektar, wartość dodatnia jest niedozwolona. Wyzerowanie `anger_ticks` pozostawia cel bez zmian. SI może ponownie rozgniewać pszczołę. Po wyłączeniu SI liczniki czasu od użądlenia i czasu bez nektaru zatrzymują się. Czas oczekiwania na wejście do ula nadal maleje. Gdy czas gniewu jest dodatni, czas gry w chwili zakończenia gniewu też musi być dodatni i mieścić się w typie `i64`.
+Dla pszczół użyj `BeeTimers.read` i `BeeEdit`. Ustawienie `nectar` na `true` zeruje `without_nectar`. Jeśli pszczoła ma nektar, wartość dodatnia jest niedozwolona. Wyzerowanie `anger_ticks` kończy gniew, a pszczoła z włączoną SI porzuca cel w następnym ticku. SI może ponownie rozgniewać pszczołę. `since_sting` nie jest zapisywane. Po wyłączeniu SI liczniki czasu od użądlenia i czasu bez nektaru zatrzymują się. Czas oczekiwania na wejście do ula nadal maleje. Gdy czas gniewu jest dodatni, czas gry w chwili zakończenia gniewu też musi być dodatni i mieścić się w typie `i64`.
 
 | Typ SDK | Odczyt | Zmiana |
 | --- | --- | --- |

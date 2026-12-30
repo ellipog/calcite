@@ -2113,5 +2113,5 @@ Zähler und Flags einer Biene vor dem nächsten Tick. 24 Byte, ausgerichtet auf 
 | `hive_delay` | `i32` | 4 | Wartezeit vor dem Eintritt in einen Bienenstock, mindestens null. |
 | `crops` | `i32` | 8 | Anzahl der Nutzpflanzen, mindestens null. |
 | `since_sting` | `i32` | 12 | Ticks seit dem Stich, von 0 bis 1200. |
-| `anger_ticks` | `i32` | 16 | Dauer der Wut in Ticks, mindestens null. Null beendet den Timer und lässt das Ziel unverändert. |
+| `anger_ticks` | `i32` | 16 | Dauer der Wut in Ticks, mindestens null. Null beendet die Wut, und eine Biene mit KI gibt ihr Ziel im nächsten Tick auf. |
 | `fields` | `u32` | 20 | Bits 1 Ticks ohne Nektar setzen, 2 Wartezeit am Stock setzen, 4 Anzahl der Nutzpflanzen setzen, 8 Ticks seit dem Stich setzen, 16 Wut setzen, 32 Nektarstatus setzen, 64 trägt Nektar, 128 Stichstatus setzen, 256 hat gestochen. |

@@ -2113,5 +2113,5 @@ Change a bee's counters and flags together. Unselected fields must be zero. 24 b
 | `hive_delay` | `i32` | 4 | Nonnegative delay before entering a hive. |
 | `crops` | `i32` | 8 | Nonnegative crop count. |
 | `since_sting` | `i32` | 12 | Ticks since stinging from 0 to 1200. |
-| `anger_ticks` | `i32` | 16 | Nonnegative ticks of anger. Zero ends the timer without changing the target. |
+| `anger_ticks` | `i32` | 16 | Nonnegative ticks of anger. Zero ends the anger, and a bee with AI drops its target on its next tick. |
 | `fields` | `u32` | 20 | Bits 1 set ticks without nectar, 2 set hive delay, 4 set crops, 8 set sting ticks, 16 set anger, 32 set nectar, 64 nectar present, 128 set stung, 256 stung. |

@@ -135,7 +135,7 @@ Cada `Reputation` contém os pontos originais. `weighted()` multiplica `major_ne
 
 ## Conversão de criaturas {#mob-conversions}
 
-Use `calcite.conversions` em um plugin nativo com `live`. O alvo precisa ser uma criatura local do jogo base, viva e em um chunk totalmente carregado. `live_conversion_state` lê uma conversão sem avançar o tempo nem sortear números. `live_conversion_edit` aplica a alteração na hora e só retorna `true` se algo mudou. A proteção pode impedir a alteração. Um alvo ocupado resulta em `conflict`.
+Use `calcite.conversions` em um plugin nativo com `live`. O alvo precisa ser uma criatura local do jogo base, viva e em um chunk totalmente carregado. `live_conversion_state` lê uma conversão sem avançar o tempo nem sortear números. `live_conversion_edit` aplica a alteração na hora e só retorna `true` se algo mudou. A proteção pode impedir a alteração. Um alvo ocupado resulta em `conflict`. Quando o servidor processa as entidades em várias threads, todos os alvos ficam ocupados durante `LIVE_CALL_ENTITY_TICK`. Nesse caso, use `LIVE_CALL_TICK_END`.
 
 Este exemplo limita a 100 ticks o tempo restante de uma cura em andamento e mantém o UUID do jogador.
 
@@ -153,7 +153,7 @@ pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
 
 Sem contagem ativa ou durante a zumbificação, `remaining` vale `none`. O SDK aceita quantidades de ticks iguais ou superiores a zero. Quando a contagem chega a zero, o jogo tenta a conversão no próximo tick em que as condições forem atendidas. As regras normais de geração continuam valendo.
 
-`water` verifica se `zombie`, `husk` ou `frostbite` está com os olhos debaixo d’água. `powder_snow` verifica se `skeleton`, `zombie`, `husk` ou `drowned` está na neve fofa sem equipamento que evite o congelamento. Passe `none` para parar a conversão e limpar a exposição. Desligar a IA pausa as duas conversões. Quando a exposição termina, o próximo tick da IA apaga o progresso correspondente.
+`water` verifica se `zombie`, `husk` ou `frostbite` está com os olhos debaixo d’água. `powder_snow` verifica se `skeleton`, `zombie`, `husk` ou `drowned` está na neve fofa sem equipamento que evite o congelamento. Passe `none` para parar a conversão e limpar a exposição. Desligar a IA pausa as duas conversões. Quando a exposição termina, o próximo tick da IA apaga o progresso correspondente. Isso também vale para uma conversão iniciada em um mob que não está exposto.
 
 `cure` inicia a cura de um `zombie_villager` ou altera o tempo restante. A cura continua mesmo com a IA desligada. Só o início remove Fraqueza e aplica Força. Use `quiet` para suprimir o som inicial. Força tem duração própria. Recarregar a criatura durante a cura aplica os efeitos iniciais de novo e pode prolongar a Força.
 
@@ -177,11 +177,11 @@ pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
 }
 ```
 
-Desativar apenas `ignited` faz o creeper começar a desinflar. A IA pode ativá-lo de novo. A contagem do pavio continua mesmo com a IA desligada. A explosão ocorre em um tick normal. `elapsed` não pode ultrapassar a nova `duration` (de 1 a 32767 ticks). O progresso e a direção não são salvos. A carga dobra o raio base (de 0 a 64).
+Desativar apenas `ignited` faz o creeper começar a desinflar. A IA pode ativá-lo de novo. A contagem do pavio continua mesmo com a IA desligada. A explosão ocorre em um tick normal. `elapsed` não pode ultrapassar a nova `duration` (de 1 a 32767 ticks). O progresso e a direção não são salvos. Os clientes não recebem o progresso nem a duração, então o inchaço que eles mostram pode não corresponder a um pavio alterado. A carga dobra o raio base (de 0 a 64).
 
 Passe `none` a `MobTimer.limit_vex` para remover o limite de vida. `age_endermite` define quantos ticks o endermite já viveu. Só a persistência pausa a contagem. Ao chegar a 2400, o próximo tick remove o endermite mesmo com persistência ou com a IA desligada. Em `cooldown_allay`, -1 suspende a duplicação e 0 a permite. `reset_allay` define uma recarga de 6000 ticks.
 
-Para abelhas, use `BeeTimers.read` e `BeeEdit`. Definir `nectar` como `true` zera `without_nectar`. Se a abelha tiver néctar, esse valor não pode ser positivo. Zerar `anger_ticks` mantém o alvo. A IA pode deixar a abelha com raiva de novo. Com a IA desligada, os contadores da picada e do tempo sem néctar param. O tempo de espera para entrar na colmeia continua diminuindo. Se a duração da raiva for positiva, o instante em que ela termina também precisa ser positivo e caber em um `i64`.
+Para abelhas, use `BeeTimers.read` e `BeeEdit`. Definir `nectar` como `true` zera `without_nectar`. Se a abelha tiver néctar, esse valor não pode ser positivo. Zerar `anger_ticks` encerra a raiva, e uma abelha com IA larga o alvo no tick seguinte. A IA pode deixar a abelha com raiva de novo. `since_sting` não é salvo. Com a IA desligada, os contadores da picada e do tempo sem néctar param. O tempo de espera para entrar na colmeia continua diminuindo. Se a duração da raiva for positiva, o instante em que ela termina também precisa ser positivo e caber em um `i64`.
 
 | Tipo do SDK | Leitura | Alteração |
 | --- | --- | --- |

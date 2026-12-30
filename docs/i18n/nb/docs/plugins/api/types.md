@@ -2113,5 +2113,5 @@ Endrer biens tellere og flagg samlet. Felt som ikke er valgt, må være null. 24
 | `hive_delay` | `i32` | 4 | Ventetid før bien går inn i en kube, minst null. |
 | `crops` | `i32` | 8 | Antall planter, minst null. |
 | `since_sting` | `i32` | 12 | Tikk siden stikket, fra 0 til 1200. |
-| `anger_ticks` | `i32` | 16 | Tikk med sinne, minst null. Null avslutter tidtakeren og beholder målet. |
+| `anger_ticks` | `i32` | 16 | Tikk med sinne, minst null. Null avslutter sinnet, og en bie med KI gir opp målet ved neste tikk. |
 | `fields` | `u32` | 20 | Bitene 1 angi tikk uten nektar, 2 angi ventetid ved kuben, 4 angi antall planter, 8 angi tikk siden stikket, 16 angi sinne, 32 angi nektar, 64 har nektar, 128 angi om bien har stukket, 256 har stukket. |

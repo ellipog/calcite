@@ -2113,5 +2113,5 @@ Cambia a la vez los contadores e indicadores de una abeja. Los campos sin selecc
 | `hive_delay` | `i32` | 4 | Espera de cero o más ticks antes de entrar en una colmena. |
 | `crops` | `i32` | 8 | Cantidad de cultivos igual o superior a cero. |
 | `since_sting` | `i32` | 12 | Ticks desde la picadura, de 0 a 1200. |
-| `anger_ticks` | `i32` | 16 | Ticks de enfado, de cero en adelante. Cero detiene el temporizador y conserva el objetivo. |
+| `anger_ticks` | `i32` | 16 | Ticks de enfado, de cero en adelante. Cero acaba con el enfado, y una abeja con IA abandona su objetivo en el siguiente tick. |
 | `fields` | `u32` | 20 | Bits 1 fijar ticks sin néctar, 2 fijar espera para la colmena, 4 fijar cultivos, 8 fijar ticks desde la picadura, 16 fijar enfado, 32 fijar néctar, 64 lleva néctar, 128 fijar si ha picado, 256 ya ha picado. |

@@ -135,7 +135,7 @@ Hver `Reputation` inneholder de opprinnelige poengene. `weighted()` vekter `majo
 
 ## Omdanning av skapninger {#mob-conversions}
 
-Bruk `calcite.conversions` i en native plugin med `live`. Målet må være en levende, lokal skapning fra grunnspillet i en helt innlastet chunk. `live_conversion_state` leser én type omdanning uten å flytte telleren eller trekke tilfeldige tall. `live_conversion_edit` gjør endringen straks og returnerer `true` bare hvis noe ble endret. Beskyttelse kan hindre endringen. Et opptatt mål gir `conflict`.
+Bruk `calcite.conversions` i en native plugin med `live`. Målet må være en levende, lokal skapning fra grunnspillet i en helt innlastet chunk. `live_conversion_state` leser én type omdanning uten å flytte telleren eller trekke tilfeldige tall. `live_conversion_edit` gjør endringen straks og returnerer `true` bare hvis noe ble endret. Beskyttelse kan hindre endringen. Et opptatt mål gir `conflict`. Når serveren behandler entiteter på flere tråder, er alle mål opptatt under `LIVE_CALL_ENTITY_TICK`. Bruk `LIVE_CALL_TICK_END` i stedet.
 
 Eksemplet begrenser gjenstående tid for en pågående kur til 100 tikk og beholder spillerens UUID.
 
@@ -153,7 +153,7 @@ pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
 
 Ved inaktiv nedtelling og zombifisering er `remaining` lik `none`. SDK-en tar imot tikk fra null og oppover. Null på nedtellingen betyr at spillet forsøker å omdanne skapningen ved neste tikk som oppfyller vilkårene. De vanlige reglene for spawning gjelder fortsatt.
 
-`water` sjekker om `zombie`, `husk` eller `frostbite` har øynene under vann. `powder_snow` sjekker om `skeleton`, `zombie`, `husk` eller `drowned` er i puddersnø uten utstyr som hindrer frysing. Send `none` for å stoppe nedtellingen og nullstille eksponeringen. Uten KI settes begge på pause. Når eksponeringen opphører, nullstilles fremdriften ved neste KI-tikk.
+`water` sjekker om `zombie`, `husk` eller `frostbite` har øynene under vann. `powder_snow` sjekker om `skeleton`, `zombie`, `husk` eller `drowned` er i puddersnø uten utstyr som hindrer frysing. Send `none` for å stoppe nedtellingen og nullstille eksponeringen. Uten KI settes begge på pause. Når eksponeringen opphører, nullstilles fremdriften ved neste KI-tikk. Det gjelder også hvis du starter en omdanning på en mob som ikke er eksponert.
 
 `cure` starter en kur for `zombie_villager` eller justerer tiden som gjenstår. Kuren fortsetter selv med KI slått av. Bare starten fjerner Svakhet og gir Styrke. Bruk `quiet` for å slå av startlyden. Styrke har sin egen varighet. Når en skapning lastes inn på nytt under kuren, får den starteffektene igjen, og Styrke kan vare lenger.
 
@@ -177,11 +177,11 @@ pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
 }
 ```
 
-Slår du bare av `ignited`, begynner creeperen å krympe. KI kan få den til å blåse seg opp igjen. Lunta brenner selv med KI av. Eksplosjonen utløses på et vanlig tikk. `elapsed` kan ikke overstige den nye verdien for `duration` (1 til 32767 tikk). Verken fremdrift eller retning lagres. Ladning dobler grunnradiusen (0 til 64).
+Slår du bare av `ignited`, begynner creeperen å krympe. KI kan få den til å blåse seg opp igjen. Lunta brenner selv med KI av. Eksplosjonen utløses på et vanlig tikk. `elapsed` kan ikke overstige den nye verdien for `duration` (1 til 32767 tikk). Verken fremdrift eller retning lagres. Klientene får ikke vite fremdriften eller varigheten, så oppblåsingen de viser, kan avvike fra en endret lunte. Ladning dobler grunnradiusen (0 til 64).
 
 Send `none` til `MobTimer.limit_vex` for å fjerne levetidsgrensen. `age_endermite` angir hvor mange tikk en endermite har levd. Bare varig lagring setter telleren på pause. Ved 2400 fjernes skapningen på neste tikk, selv med varig lagring eller KI av. I `cooldown_allay` hindrer -1 kopiering, og 0 tillater det. `reset_allay` setter ventetiden til 6000 tikk.
 
-Bruk `BeeTimers.read` og `BeeEdit` for bier. Setter du `nectar` til `true`, nullstilles `without_nectar`. Med nektar kan verdien ikke være positiv. Bien beholder målet når du nullstiller `anger_ticks`. KI kan gjøre bien sint igjen. Med KI av stopper tellerne for tid siden stikket og tid uten nektar. Ventetiden ved kuben fortsetter å gå. Hvis sinnet varer i mer enn null tikk, må også sluttiden i spillet være positiv og få plass i en `i64`.
+Bruk `BeeTimers.read` og `BeeEdit` for bier. Setter du `nectar` til `true`, nullstilles `without_nectar`. Med nektar kan verdien ikke være positiv. Nullstiller du `anger_ticks`, tar sinnet slutt, og en bie med KI gir opp målet ved neste tikk. KI kan gjøre bien sint igjen. `since_sting` lagres ikke. Med KI av stopper tellerne for tid siden stikket og tid uten nektar. Ventetiden ved kuben fortsetter å gå. Hvis sinnet varer i mer enn null tikk, må også sluttiden i spillet være positiv og få plass i en `i64`.
 
 | SDK-type | Les | Endre |
 | --- | --- | --- |

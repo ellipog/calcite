@@ -2113,5 +2113,5 @@ Zmienia razem liczniki i flagi pszczoły. Niewybrane pola muszą mieć wartość
 | `hive_delay` | `i32` | 4 | Nieujemny czas oczekiwania na wejście do ula. |
 | `crops` | `i32` | 8 | Nieujemna liczba upraw. |
 | `since_sting` | `i32` | 12 | Liczba ticków od użądlenia, od 0 do 1200. |
-| `anger_ticks` | `i32` | 16 | Nieujemna liczba ticków gniewu. Zero kończy odliczanie i zachowuje cel. |
+| `anger_ticks` | `i32` | 16 | Nieujemna liczba ticków gniewu. Zero kończy gniew, a pszczoła z włączoną SI porzuca cel w następnym ticku. |
 | `fields` | `u32` | 20 | Bity 1 ustaw ticki bez nektaru, 2 ustaw czas oczekiwania na wejście do ula, 4 ustaw liczbę upraw, 8 ustaw ticki od użądlenia, 16 ustaw gniew, 32 ustaw stan nektaru, 64 ma nektar, 128 ustaw stan użądlenia, 256 już użądliła. |

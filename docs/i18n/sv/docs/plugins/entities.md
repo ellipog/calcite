@@ -135,7 +135,7 @@ Varje `Reputation` innehåller de ursprungliga poängen. `weighted()` viktar `ma
 
 ## Omvandling av varelser {#mob-conversions}
 
-Använd `calcite.conversions` i en native plugin med `live`. Målet måste vara en levande, lokal varelse från grundspelet i en helt inläst chunk. `live_conversion_state` läser en typ av omvandling utan att flytta räknaren eller dra slumptal. `live_conversion_edit` tillämpar ändringen direkt och returnerar `true` bara om något ändrades. Skydd kan hindra ändringen. Ett upptaget mål ger `conflict`.
+Använd `calcite.conversions` i en native plugin med `live`. Målet måste vara en levande, lokal varelse från grundspelet i en helt inläst chunk. `live_conversion_state` läser en typ av omvandling utan att flytta räknaren eller dra slumptal. `live_conversion_edit` tillämpar ändringen direkt och returnerar `true` bara om något ändrades. Skydd kan hindra ändringen. Ett upptaget mål ger `conflict`. När servern behandlar entiteter på flera trådar är alla mål upptagna under `LIVE_CALL_ENTITY_TICK`. Använd då `LIVE_CALL_TICK_END`.
 
 Exemplet begränsar tiden som återstår för att bota en bybo till 100 tick och behåller spelarens UUID.
 
@@ -153,7 +153,7 @@ pub fn adjust_conversion(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
 
 Vid inaktiv nedräkning och zombifiering är `remaining` lika med `none`. Ange bara noll eller fler tick i SDK-anropen. När nedräkningen är på noll försöker spelet genomföra omvandlingen vid nästa tick som uppfyller villkoren. De vanliga reglerna för att skapa varelser gäller fortfarande.
 
-`water` kontrollerar om `zombie`, `husk` eller `frostbite` har ögonen under vatten. `powder_snow` kontrollerar om `skeleton`, `zombie`, `husk` eller `drowned` befinner sig i pudersnö utan utrustning som hindrar frysning. Ange `none` för att stoppa nedräkningen och nollställa exponeringen. När AI är avstängd pausas båda. När exponeringen upphör nollställs förloppet vid nästa AI-tick.
+`water` kontrollerar om `zombie`, `husk` eller `frostbite` har ögonen under vatten. `powder_snow` kontrollerar om `skeleton`, `zombie`, `husk` eller `drowned` befinner sig i pudersnö utan utrustning som hindrar frysning. Ange `none` för att stoppa nedräkningen och nollställa exponeringen. När AI är avstängd pausas båda. När exponeringen upphör nollställs förloppet vid nästa AI-tick. Det gäller också en omvandling som du startar på en mob som inte är exponerad.
 
 `cure` börjar bota en `zombie_villager` eller justerar tiden som återstår. Botandet fortsätter även med avstängd AI. Bara starten tar bort Svaghet och ger Styrka. Använd `quiet` för att stänga av startljudet. Styrka har en egen varaktighet. Om varelsen läses in igen under kuren får den starteffekterna på nytt och Styrka kan vara längre.
 
@@ -177,11 +177,11 @@ pub fn adjust_fuse(ctx: LiveCtx, entity: Entity) -> bool ! AbiError {
 }
 ```
 
-Om du bara stänger av `ignited` börjar creepern krympa. AI kan få den att svälla igen. Stubinen brinner även med AI avstängd. Explosionen utlöses vid ett vanligt tick. `elapsed` får inte överstiga det nya värdet på `duration` (1 till 32767 tick). Varken förloppet eller riktningen sparas. En laddning fördubblar grundradien (0 till 64).
+Om du bara stänger av `ignited` börjar creepern krympa. AI kan få den att svälla igen. Stubinen brinner även med AI avstängd. Explosionen utlöses vid ett vanligt tick. `elapsed` får inte överstiga det nya värdet på `duration` (1 till 32767 tick). Varken förloppet eller riktningen sparas. Klienterna får inte veta förloppet eller längden, så svällningen de visar kan skilja sig från en ändrad stubin. En laddning fördubblar grundradien (0 till 64).
 
 Ange `none` i `MobTimer.limit_vex` för att ta bort livstidsgränsen. `age_endermite` anger hur många tick en endermite har levt. Bara beständighet pausar räknaren. Vid 2400 tas varelsen bort vid nästa tick även om den är beständig eller har AI avstängd. I `cooldown_allay` hindrar -1 kopiering och 0 tillåter det. `reset_allay` ställer in väntetiden på 6000 tick.
 
-Använd `BeeTimers.read` och `BeeEdit` för bin. Om du sätter `nectar` till `true` nollställs `without_nectar`. Värdet får inte vara positivt om biet har nektar. När du nollställer `anger_ticks` behåller biet sitt mål. AI kan göra biet argt igen. Med AI avstängd pausas räknarna för tid sedan sticket och tid utan nektar. Väntetiden vid kupan fortsätter att minska. Om ilskan varar mer än noll tick måste även sluttiden i spelet vara positiv och få plats i en `i64`.
+Använd `BeeTimers.read` och `BeeEdit` för bin. Om du sätter `nectar` till `true` nollställs `without_nectar`. Värdet får inte vara positivt om biet har nektar. När du nollställer `anger_ticks` upphör ilskan, och ett bi med AI släpper sitt mål vid nästa tick. AI kan göra biet argt igen. `since_sting` sparas inte. Med AI avstängd pausas räknarna för tid sedan sticket och tid utan nektar. Väntetiden vid kupan fortsätter att minska. Om ilskan varar mer än noll tick måste även sluttiden i spelet vara positiv och få plats i en `i64`.
 
 | SDK-typ | Läs | Ändra |
 | --- | --- | --- |
