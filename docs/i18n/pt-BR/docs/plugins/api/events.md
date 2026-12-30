@@ -747,6 +747,10 @@ Um salvamento automático está começando. Os dados dos plugins são salvos jun
 | --- | --- | --- | --- | --- |
 | 44 | 1.0 | global | não | `core` |
 
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo, quando um plugin feito para o Paper mandou salvar só este. Só outros plugins com `follows = "paper"` são avisados. Omitido quando são todos os mundos. Opcional. |
+
 ## plugin_enabled
 
 Outro plugin terminou de carregar.

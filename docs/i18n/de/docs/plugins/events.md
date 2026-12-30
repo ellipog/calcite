@@ -1185,7 +1185,7 @@ Beide Ereignisse laufen an der nächsten Plugin-Barriere in der globalen Instanz
 | `"server_started"` | Nein | `game_port`? |
 | `"server_stopping"` | Nein | |
 | `"restart_handoff"` | Nein | |
-| `"autosave"` | Nein | |
+| `"autosave"` | Nein | `world`? |
 | `"whitelist_toggled"` | Nein | `on` |
 | `"whitelist_change"` | Ja | `name`, `uuid`, `add` |
 | `"query"` | Nein | `address`, `full`, `motd`*, `game_version`*, `map`*, `online`*, `max_players`*, `port`*, `host`*, `server_version`*, `players`*, `plugins`* |
@@ -1207,7 +1207,7 @@ Seit API 1.121 liefert `ctx.server_ticking_worlds()` `true`, während der Server
 
 Chunks, die vor der ersten Zuordnung zu Regionen geladen wurden, lösen kein `chunk_load` aus. Dazu gehören auch gespeicherte, dauerhaft geladene Chunks. Das Handle `chunk` des Ereignisses gilt nur während des Callbacks. Von `chunk_at` zurückgegebene Handles bleiben über Aufrufe hinweg gültig. Während `chunk_unload` kannst du den Chunk noch untersuchen. Schreibzugriffe liefern `not_found`.
 
-`"autosave"` tritt vor einem planmäßigen Speichervorgang auf und wenn der Server pausiert, weil niemand mehr online ist. Manuelles Speichern und Herunterfahren lösen es nicht aus. Datensätze, die du mit der Berechtigung `persistence` schreibst, werden dabei mitgespeichert. `"datapack_reload"` folgt auf ein erfolgreiches `/reload` oder eine erfolgreiche Änderung der Paketauswahl. Beide Ereignisse sind globale Benachrichtigungen ohne Nutzdaten. Ihre Handler können Welten und Spieler abfragen und teilen sich das aktuelle Tickbudget. Beide Ereignisse sind nicht abbrechbar.
+`"autosave"` tritt vor einem planmäßigen Speichervorgang auf und wenn der Server pausiert, weil niemand mehr online ist. Manuelles Speichern und Herunterfahren lösen es nicht aus. Ein Plugin mit `follows = "paper"` erhält es auch bei `/save-all` und mit `world` für eine einzelne Welt, die ein anderes solches Plugin speichert. Datensätze, die du mit der Berechtigung `persistence` schreibst, werden dabei mitgespeichert. `"datapack_reload"` folgt auf ein erfolgreiches `/reload` oder eine erfolgreiche Änderung der Paketauswahl. Beide Ereignisse sind globale Benachrichtigungen. Ihre Handler können Welten und Spieler abfragen und teilen sich das aktuelle Tickbudget. Beide Ereignisse sind nicht abbrechbar.
 
 `"whitelist_toggled"` und `"whitelist_change"` kommen nur, wenn sich etwas ändert: nicht für einen Spieler, der schon auf der Whitelist steht, und nicht, wenn sie zweimal eingeschaltet wird.
 

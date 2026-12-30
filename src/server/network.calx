@@ -58362,18 +58362,32 @@ impl Network {
                 let amount = int_or(m, "amount", 0)
                 if slot < 0 or slot > 7 { return refused }
                 if amount <= 0 { return done }
+                // One whose plugin worked it out and told its own listeners of it, so only the others are asked.
+                let is_told = int_or(m, "told", 0) != 0
                 match picked {
                     Picked.Entity(_, id) => {
+                        var left = amount
+                        if is_told {
+                            self.unheard_by(EVENT_ENTITY_ACT, plugin)
+                            let lent = self.take_entities(d)
+                            let (back, change) = self.wear_let(lent, d, id, usize.wrap(slot), amount)
+                            self.put_entities(d, back)
+                            self.heard_by_all()
+                            left = change
+                            if left <= 0 { return done }
+                        }
                         let items = self.items.take() else return LiveAnswer.Refused(STATUS_NOT_FOUND, "not ready")
                         let all = self.take_entities(d)
-                        let worn = self.wear_mob(all, d, id, usize.wrap(slot), amount, items)
+                        let worn = self.wear_mob(all, d, id, usize.wrap(slot), left, items, is_told)
                         self.put_entities(d, worn)
                         self.items = some(items)
                     },
                     Picked.Player(slot_on) => {
                         if slot > 5 { return refused }
                         var con = self.take_conn(slot_on) else return refused
-                        self.wear_worn(mut con, usize.wrap(slot), amount)
+                        if is_told {
+                            self.wear_told(mut con, usize.wrap(slot), amount, int_or(m, "asked", amount), plugin)
+                        } else { self.wear_worn(mut con, usize.wrap(slot), amount) }
                         self.put_conn(slot_on, con)
                     },
                 }
@@ -61091,6 +61105,11 @@ impl Network {
                 if not self.all_home() { return LiveAnswer.Refused(STATUS_WRONG_PHASE, "in the middle of something") }
                 if not self.save_all(true, true) { return LiveAnswer.Refused(STATUS_IO_ERROR, "the save failed") }
                 return LiveAnswer.Done(Tag.Byte(1))
+            },
+            // The plugin had the world saved and told its own listeners of it.
+            "saved" => {
+                self.tell_papers_saved(some(d), plugin)
+                return LiveAnswer.Done(Tag.End)
             },
             // Deletes what Paper keeps as the UUID of a closed world, so it gets another as it opens (CAL-2839).
             "forget_uuid" => {
@@ -77203,7 +77222,9 @@ impl Network {
             let seed = self.entity_seed(made)
             var e = ItemEntity.new(made, seed, mx, y, mz, one.copy())
             e.pickup_delay = 10
+            self.dropped_by = if self.plugins_listen(EVENT_ENTITY_COMING) { id } else { -1 }
             self.add_item(d, e, none)
+            self.dropped_by = -1
             if let (px, py, pz) = push {
                 var pushing = self.take_entities(d)
                 if let lent = pushing.list.lend(made) {
@@ -104180,12 +104201,13 @@ impl Network {
     // random make it; broken once it's taken all it can, one of it gone, its slot's entity event,
     // 47 for the main hand to 49 for the head, to those who see it, and its modifiers taken off,
     // `onEquippedItemBroken`. Its next tick's look sends the change, `detectEquipmentUpdates`.
-    fn wear_mob(mut self, es: own LevelEntities, d: usize, id: i32, slot: usize, amount: i32, items: ItemCodecs) -> LevelEntities {
+    // With `is_left`, `amount` is what its enchantments left of it already.
+    fn wear_mob(mut self, es: own LevelEntities, d: usize, id: i32, slot: usize, amount: i32, items: ItemCodecs, is_left: bool = false) -> LevelEntities {
         var all = es
         var mob = all.list.lend_mob(id) else return all
         let before = mob.living.equipment[slot].copy()
         let seen = if all.trackers.contains(id) { all.trackers[id].seen_by.copy() } else { List<i32>() }
-        self.wear_living(seen, d, mut mob.living, slot, amount, items)
+        if is_left { self.wear_living_by(seen, d, mut mob.living, slot, some(amount), amount, items, false) } else { self.wear_living(seen, d, mut mob.living, slot, amount, items) }
         let broke = match (before.copy(), mob.living.equipment[slot].copy()) {
             (some(_), none) => true,
             (some(s), some(after)) => count_of(after) < count_of(s),
@@ -106882,7 +106904,9 @@ impl Network {
                     let item_id = self.take_entity_id()
                     let seed = self.entity_seed(item_id)
                     let e = ItemEntity.new(item_id, seed, x, y + h, z, with_count(stack.copy(), 1) ?? stack.copy())
+                    self.dropped_by = if self.plugins_listen(EVENT_ENTITY_COMING) { id } else { -1 }
                     self.add_item(d, e, none)
+                    self.dropped_by = -1
                 }
             }
         }
@@ -143876,6 +143900,20 @@ impl Network {
         _ = self.wear_slot(mut con, slot, worn, amount, true)
     }
 
+    // Wear that the plugin `owner` gives what the player has in the equipment slot `worn`: `amount` is left of `asked` by its enchantments and
+    // the plugin's own listeners, so only the others are asked (CAL-2839). A creative player's wears too, as on Paper.
+    fn wear_told(mut self, con: mut Connection, worn: usize, amount: i32, asked: i32, owner: String) {
+        let slot = if worn == 0 { usize.wrap(36 + con.player.selected) } else if worn == 1 { 45usize } else { 10usize - worn }
+        self.unheard_by(EVENT_ITEM_DAMAGE, owner)
+        let rolled = self.roll_wear(mut con, slot, worn, asked, true, left: some(amount))
+        self.heard_by_all()
+        let wear = rolled else return
+        self.durability_changed(mut con, wear.stack, wear.left, wear.delta)
+        self.unheard_by(EVENT_ITEM_BREAK, owner)
+        _ = self.apply_wear(mut con, wear, worn, true)
+        self.heard_by_all()
+    }
+
     // `hurtWithoutBreaking(amount, player)` of what the player has in the equipment slot `worn`:
     // as `wear_worn` wears it, but its damage at most one under its most, so it's never broken
     // (CAL-954).
@@ -143895,13 +143933,14 @@ impl Network {
 
     // A stack in menu slot `slot`, held or worn in equipment slot `worn`, loses
     // `amount` after enchantments and plugins. A cancelled change leaves the action itself alone.
-    fn roll_wear(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32, breaks: bool) -> Wear? {
+    // With `left`, enchantments left so much of it already.
+    fn roll_wear(mut self, con: mut Connection, slot: usize, worn: usize, amount: i32, breaks: bool, left: i32? = none) -> Wear? {
         let stack = live_stack(con, slot) else return none
         let d = con.player.dim
         // A negative amount mends it, as `processDurabilityChange` passes one through as it is,
         // `change_item_damage`'s (CAL-681).
         let taken = self.items.take() else return none
-        let worked = self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild)
+        let worked = if let given = left { given } else { self.durability_in(d, stack.copy(), amount, taken, con.player.abilities.instabuild) }
         let now = match taken.component(stack, String("minecraft:damage")) {
             some(t) => t.number_int() ?? 0,
             none => 0,
@@ -145373,6 +145412,14 @@ impl Network {
             },
         }
         if not self.living_ready(d) { return false }
+        // Asked of as a click is, as recorded on Paper 26.4.1 (CAL-2839).
+        if self.plugins_listen(EVENT_PLAYER_ATTACK_ENTITY) {
+            var con = self.take_conn(slot) else return false
+            let whom = self.picked_id(on)
+            let goes = self.attack_let(mut con, d, whom, true)
+            self.put_conn(slot, con)
+            if not goes { return true }
+        }
         let waiting = self.attacking.take()
         self.attacking = some((slot, self.picked_id(on)))
         self.attack_deferred()
@@ -168939,6 +168986,7 @@ impl Network {
     fn save_command(mut self, source: Source, what: i32) -> i32 ! Failure {
         if what == SAVE_ALL or what == SAVE_FLUSH {
             self.success(source, Component.translatable("commands.save.saving", []), false)
+            self.tell_papers_saved(none, String())
             if not self.save_all(true, what == SAVE_FLUSH) {
                 fail Failure.alone(Component.translatable("commands.save.failed", []))
             }
@@ -207660,7 +207708,23 @@ impl Network {
     // A reload or autosave runs inside the current tick. Give its global handlers the
     // current directory without consuming pending joins, resetting budgets or draining
     // queued commands. save_level settles saved plugin records before it flushes them.
-    fn data_event(mut self, event: u32) {
+    // Tells the plugins made for Paper that the level `d` is saved, or all of them, though it's no autosave: by the plugin `by` or by a command
+    // (CAL-2839). Others aren't told, as what they keep isn't saved with it.
+    fn tell_papers_saved(mut self, d: usize?, by: String) {
+        if not self.follows_paper() or not self.plugins_listen(EVENT_AUTOSAVE) { return }
+        var input: List<u8> = []
+        if let level = d {
+            var fields = JavaHashMap<String, Tag>()
+            fields.insert(String("world"), Tag.Long(i64.wrap(self.plugin_world_handle(level))))
+            let ok(frame) = frame_event(fields) else return
+            input = frame
+        }
+        let whom = if let h = self.driver.value { h.host.papers_but(by) } else { [] }
+        for i in whom { self.data_event(EVENT_AUTOSAVE, input, some(i)) }
+    }
+
+    // Tells plugins of `event` with the fields in `input`, or none, or `only` one of them.
+    fn data_event(mut self, event: u32, input: List<u8> = [], only: usize? = none) {
         if not self.plugins_listen(event) { return }
         let slots = self.by_joining()
         var joined = List<usize>()
@@ -207679,7 +207743,7 @@ impl Network {
             d.host.bindings.online = some(directory)
             d.host.bindings.profiles = some(profiles)
             if let loan = whole { bind_whole(mut d.host, loan) }
-            _ = d.host.dispatch_event(event, SCOPE_GLOBAL, [10, 0])
+            _ = d.host.dispatch_event(event, SCOPE_GLOBAL, if input.is_empty() { [10, 0] } else { input.copy() }, only)
             if whole != none { drawn = unbind_whole(mut d.host) }
             d.host.bindings.profiles = previous_profiles
             d.host.bindings.online = previous_online

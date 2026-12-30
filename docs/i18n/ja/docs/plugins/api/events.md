@@ -747,6 +747,10 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | --- | --- | --- | --- | --- |
 | 44 | 1.0 | global | いいえ | `core` |
 
+| フィールド | 型 | 変更可能 | 説明 |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | いいえ | Paper 用に作られたプラグインがこのワールドだけを保存させた場合の、そのワールド。通知されるのは `follows = "paper"` のほかのプラグインだけです。すべてのワールドの場合は省かれます。 省略できます。 |
+
 ## plugin_enabled
 
 別のプラグインの読み込みが完了しました。

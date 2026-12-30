@@ -747,6 +747,10 @@ Rozpoczyna się automatyczny zapis. Obejmuje on także dane wtyczek.
 | --- | --- | --- | --- | --- |
 | 44 | 1.0 | global | nie | `core` |
 
+| Pole | Typ | Można zmienić | Opis |
+| --- | --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | nie | Świat, jeśli wtyczka przeznaczona dla Papera zapisała tylko ten jeden. Dowiadują się o tym wyłącznie inne wtyczki z `follows = "paper"`. Pomijane, gdy chodzi o wszystkie światy. Opcjonalne. |
+
 ## plugin_enabled
 
 Zakończono wczytywanie innej wtyczki.

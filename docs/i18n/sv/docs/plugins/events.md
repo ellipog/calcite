@@ -1185,7 +1185,7 @@ Händelsen `"piston_move"` körs i kolvens region före en utskjutning eller ind
 | `"server_started"` | nej | `game_port`? |
 | `"server_stopping"` | nej | |
 | `"restart_handoff"` | nej | |
-| `"autosave"` | nej | |
+| `"autosave"` | nej | `world`? |
 | `"whitelist_toggled"` | nej | `on` |
 | `"whitelist_change"` | ja | `name`, `uuid`, `add` |
 | `"query"` | nej | `address`, `full`, `motd`*, `game_version`*, `map`*, `online`*, `max_players`*, `port`*, `host`*, `server_version`*, `players`*, `plugins`* |
@@ -1207,7 +1207,7 @@ Sedan API 1.121 ger `ctx.server_ticking_worlds()` `true` medan servern är mitt 
 
 Chunkar som lästs in före den första ägarlayouten, även sparade tvångsinläsningar, utlöser inte `chunk_load`. Händelsens `chunk`-handtag är giltigt bara under dess återanrop; handtag som returneras av `chunk_at` förblir giltiga mellan anrop. Under `chunk_unload` kan den avgående chunken granskas, men skrivningar till den returnerar `not_found`.
 
-`"autosave"` utlöses före en schemalagd sparning och när servern pausar för att den är tom. Den utlöses inte för en manuell sparning eller avstängning. Sparade poster som skrivits med behörigheten `persistence` ingår i den sparningen. `"datapack_reload"` utlöses efter en lyckad `/reload` eller ändring av paketval. Båda är globala notifieringar med tom payload. De kan slå upp världar och spelare, delar den aktuella tickbudgeten och kan inte avbrytas.
+`"autosave"` utlöses före en schemalagd sparning och när servern pausar för att den är tom. Den utlöses inte för en manuell sparning eller avstängning. En plugin med `follows = "paper"` får den också vid `/save-all`, och med `world` för en enda värld som en annan sådan plugin sparar. Sparade poster som skrivits med behörigheten `persistence` ingår i den sparningen. `"datapack_reload"` utlöses efter en lyckad `/reload` eller ändring av paketval. Båda är globala notifieringar. De kan slå upp världar och spelare, delar den aktuella tickbudgeten och kan inte avbrytas.
 
 `"whitelist_toggled"` och `"whitelist_change"` utlöses bara när något ändras: inte för en spelare som redan står på vitlistan, och inte när den slås på två gånger.
 
