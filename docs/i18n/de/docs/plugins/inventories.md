@@ -48,8 +48,8 @@ Das Spielerinventar hat 41 Slots. Die Schnellzugriffsleiste belegt die Slots 0 b
 | Aufruf | Rückgabewert | Fehler |
 | --- | --- | --- |
 | `player_inventory(player)` | Das Inventar des Spielers. | `out_of_region`, `stale_handle`. |
-| `inventory_size(inventory)` | Die Anzahl der Slots (41). | `stale_handle` bei einem Handle aus einem anderen Aufruf oder wenn der Spieler den Server verlassen hat. `out_of_region`. |
-| `inventory_get(inventory, slot)` | Der Stapel im Slot als NBT oder eine leere Bytefolge bei einem leeren Slot. | `bad_argument` bei einer Slotnummer über 40. `stale_handle`, `out_of_region`. |
+| `inventory_size(inventory)` | Die Anzahl der Slots (41). | `stale_handle` bei einem Handle aus einem anderen Aufruf oder wenn der Spieler den Server verlassen hat. `out_of_region`. `conflict` bei einer [verworfenen Menübearbeitung](#virtual-containers). |
+| `inventory_get(inventory, slot)` | Der Stapel im Slot als NBT oder eine leere Bytefolge bei einem leeren Slot. | `bad_argument` bei einer Slotnummer über 40. `stale_handle`, `out_of_region`. `conflict` wie bei `inventory_size`. |
 | `inventory_set(inventory, slot, item)` | Legt einen Stapel in den Slot oder leert ihn bei einer leeren Bytefolge. Benötigt `world_write`. | `bad_argument` bei einer Slotnummer über 40, wenn dem Stapel eine Zeichenkette als `id` fehlt oder Komponenten nicht zu ihren Codecs passen. `bad_layout`, wenn `item` keine gültigen NBT-Daten enthält. `conflict` nach `player_drop_slot`, `player_drop_stack`, `player_grant_items` oder `player_item_transaction` im selben Aufruf. `stale_handle`, `out_of_region`. |
 
 Diese Aufrufe funktionieren auch mit anderen Inventaren. Das Inventar aus einem `"container_open"`-Handler kannst du ändern. Die Inventare aus `"inventory_click"`, `"virtual_menu"` und `"container_close"` kannst du nur lesen (Fehler `denied` bei `inventory_set`). Auf einen [virtuellen Behälter](#virtual-containers) kannst du während des Aufrufs zugreifen, der ihn geöffnet hat. Frag die jeweilige Größe mit `inventory_size` ab. Die Momentaufnahmen für `reserved_loot` sind schreibgeschützt.
@@ -179,6 +179,29 @@ Jeder Client zeigt übersetzte Namen in seiner eigenen Sprache an. `translation_
 `Rarity.read(ctx, item)` liefert die gespeicherte Seltenheit, `Rarity.Epic.set(mut item)` ändert sie. `name.rarity` berücksichtigt wie die Farbe des Namens auch Verzauberungen, aber keine inaktiven.
 
 Benutzerdefinierte Namen und Beschreibungen sind kursiv, sofern ihr Text nichts anderes festlegt. `upright(ctx, text)` macht aus einem `Text` ein Tag ohne Kursivschrift, für `item.set("custom_name", tag)` oder `item.lore_line`. `shown_lore(ctx, item)` liefert die Beschreibung so gefärbt und kursiv, wie der Tooltip sie zeigt.
+
+### Kompostieren, Spawn-Eier und Leder {#composting-spawn-eggs-and-leather}
+
+`calcite.item_info` sagt dir, was das Spiel über einen Gegenstand weiß. Dieses Beispiel zeigt, wie gut sich ein Stapel kompostieren lässt.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.item_info.{compost_chance}
+import calcite.items.{edit_item}
+
+pub fn compost_note(ctx: RegionCtx, stack: List<u8>) -> String ! AbiError {
+    let chance = try compost_chance(ctx, try edit_item(ctx, stack)) else return String("Doesn't compost")
+    return "Adds a layer {i32.saturate(chance * 100.0 + 0.5)}% of the time"
+}
+```
+
+`compost_chance(ctx, item, level)` ist die Wahrscheinlichkeit von 0 bis 1, dass ein einzelner Gegenstand einem Komposter mit `level` Schichten eine Schicht hinzufügt. `none` bedeutet, dass Komposter den Gegenstand nicht annehmen, und 0, dass sie ihn annehmen, ohne je eine Schicht zu gewinnen. Lass `level` weg, um nach einem Komposter mit einer Schicht zu fragen: In Vanilla gewinnt ein leerer immer die erste. Ab 7 Schichten ist die Wahrscheinlichkeit 0.
+
+Die Wahrscheinlichkeit richtet sich nach der Komponente `compostable` des Stapels und den geladenen Datenpaketen, auch nach `/reload`. Der Aufruf schlägt mit `unsupported` fehl, wenn ein Datenpaket sie von mehr als dem Komposter abhängig macht, etwa von einem Punktestand. Er braucht API 1.176. Um einen eigenen Blockzustand zu übergeben, rufst du [`item_compost_chance`](api/inventory.md#item_compost_chance) auf.
+
+`spawn_egg(ctx, "minecraft:pig")` liefert die ID des Spawn-Eis eines Mobs oder `none`, wenn er keines hat. Das Ei eines Plugins wird über seine ID gefunden, `brutes:brute_spawn_egg` für `brutes:brute`, und muss standardmäßig diesen Mob erscheinen lassen. `spawned_type(ctx, item)` liest, was ein Stapel erscheinen lässt.
+
+`shown_color(ctx, item)` liefert die Farbe eines gefärbten Gegenstands als RGB. Für Lederrüstung aus Vanilla ohne Färbung ist das `LEATHER_COLOR`, für jeden anderen ungefärbten Gegenstand `none`.
 
 ### Individuelle Gegenstandsbeschreibungen {#lore-per-viewer}
 
@@ -487,7 +510,7 @@ Dein Plugin kann ein Behältermenü ohne zugehörigen Block öffnen und die Gege
 | `inventory_set_virtual_title(inventory, title)` | Ändert bei einer solchen Bearbeitung den Titel, ohne das Menü zu schließen. | `unsupported` bei einem Amboss oder Trichter. `denied`, wenn das Inventar keine Bearbeitungskopie ist. |
 | `inventory_close_virtual(player, view)` | Schließt das Menü, sofern noch dieselbe Ansicht geöffnet ist. | Wie bei `inventory_edit_virtual`. |
 
-Schlägt ein einzelner Schreibvorgang fehl, verwirft der Server die gesamte Bearbeitung. Ändere bei einem mehrseitigen Menü die Slots und den Titel in derselben Bearbeitungskopie.
+Schlägt ein einzelner Schreibvorgang fehl, verwirft der Server die gesamte Bearbeitung. Gibt das Plugin API 1.174 oder neuer an, liefern `inventory_size` und `inventory_get` dafür danach `conflict`. Ändere bei einem mehrseitigen Menü die Slots und den Titel in derselben Bearbeitungskopie.
 
 `"virtual_menu"` meldet das Öffnen und Schließen des Menüs sowie die Klicks des Spielers. `/menu` öffnet eine Reihe mit einem Smaragd in der Mitte. Ein Klick darauf schließt das Menü:
 
@@ -674,6 +697,49 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` nennt die Fehlmengen in der Reihenfolge der Kosten und überspringt die Belohnungen. `StorageQuote.Overflow` nennt die Restmengen in der Reihenfolge der Belohnungen. Beide behalten Nullen bei. `StorageQuote.Fits` umfasst frühere Änderungen und enthält `none`, wenn sich insgesamt nichts ändert.
 
 Die Prüfung lässt den Plan unverändert und reserviert nichts. Prüfe die Größe der Anfrage mit `build`. Sende sie für denselben Spieler und kontrolliere später `player_item_sequence`. Der Tausch kann noch scheitern, wenn sich ein Platz geändert hat oder eine Belohnung an jemand anderen gebunden ist.
+
+### Ein ganzes Inventar bearbeiten {#editing-a-whole-inventory}
+
+`InventoryEdit` in `calcite.storage_plan` plant Änderungen an allen Plätzen eines Inventars, und `apply` schreibt sie im selben Aufruf. Verwende `of_player` für die 41 Plätze eines Spielers und `read` für jedes andere Handle, in das der Aufruf schreiben darf, etwa das aus `"container_open"` oder das eines virtuellen Behälters. Dafür brauchst du `world_write`, aber weder einen Befehl noch eine Gegenstandsnutzung. Gib API 1.56 oder neuer an. Eine ältere Version verbirgt inaktive Verzauberungen vor dem Plugin, sodass sie bei einer Bearbeitung verloren gehen können. Um ein verfolgtes Menü zu bearbeiten, gib API 1.174 oder neuer an.
+
+```calx
+import calcite.{AbiError, Inventory, Player, RegionCtx}
+import calcite.items.{new_item}
+import calcite.storage_plan.{InventoryEdit}
+
+/// Takes the whole price or nothing.
+pub fn charge(ctx: RegionCtx, player: Player, price: u32) -> bool ! AbiError {
+    var bag = try InventoryEdit.of_player(ctx, player)
+    if (try bag.take(ctx, try new_item("emerald"), price)) != price { return false }
+    _ = try bag.apply(ctx)
+    return true
+}
+
+/// Puts bread in a container. Returns how much went in.
+pub fn restock(ctx: RegionCtx, chest: Inventory) -> u32 ! AbiError {
+    var edit = try InventoryEdit.read(ctx, chest)
+    let put = try edit.add(ctx, try new_item("bread"), 200)
+    _ = try edit.apply(ctx)
+    return put
+}
+```
+
+| Methode | Wirkung |
+| --- | --- |
+| `add(ctx, item, n)` | Legt Gegenstände zuerst auf passende Stapel und dann auf leere Plätze. Gibt zurück, wie viele hineingelegt wurden. |
+| `take(ctx, item, n)`, `take_anywhere(ctx, item, n)` | Entnimmt passende Gegenstände in der Reihenfolge der Plätze. Gibt zurück, wie viele entnommen wurden. Nur `take_anywhere` berücksichtigt auch Rüstung und Nebenhand. |
+| `clear_type(id)`, `clear_exact(ctx, item)` | Leert die Plätze mit diesem Gegenstand, egal mit welchen Daten, oder nur die, deren ganzer Stapel samt Anzahl gleich ist. |
+| `clear()`, `clear_storage()` | Leert alle Plätze oder alle Lagerplätze. |
+| `set(slot, stack)`, `set_contents(stacks)`, `set_storage_contents(stacks)` | Ersetzt einen Platz, alle oder nur die Lagerplätze. Eine kürzere Liste leert den Rest. Eine längere schlägt mit `bad_argument` fehl. |
+| `stack(slot)`, `contents()`, `storage_contents()`, `stock(ctx, item)` | Liest das Inventar mit den geplanten Änderungen. |
+
+Lagerplätze sind die Plätze 0 bis 35 eines Spielers und alle Plätze jedes anderen Inventars. `add`, `take`, `clear_type`, `clear_exact` und `stock` beschränken sich darauf. Gegenstände werden wie in `StoragePlan` verglichen und gestapelt. Ein Stapel, der größer ist, als der Gegenstand erlaubt, bleibt unverändert, bis etwas davon entnommen wird. `of_player` reserviert die letzten fünf Plätze für Ausrüstung. Nur ein Plan aus `of_player` lässt sich mit `transaction()` verwenden. Bei `read` gelten standardmäßig alle Plätze als Lagerplätze, auch bei einem offenen Trichter mit 41 Plätzen. Gib mit `storage` an, wie viele der ersten Plätze Lagerplätze sind, und begrenze mit `maximum` die Stapel, die `add` bildet.
+
+`apply` schreibt alle geänderten Plätze oder keinen. Es schlägt mit `conflict` fehl, wenn dieser Aufruf einen davon seit dem Lesen geändert hat, mit `denied` bei einem schreibgeschützten Inventar und mit `bad_argument` bei einem gebundenen Gegenstand, der dort nicht liegen darf. Eine Bearbeitung aus einem früheren Aufruf schlägt mit `stale_handle` fehl. Lehnt der Server einen Schreibvorgang im Inventar eines Spielers ab, nachdem er einen früheren angenommen hat, löst `apply` stattdessen eine Panic aus. Das stoppt den Handler, verwirft alle seine Änderungen und zählt als [Fehler](capabilities-and-budgets.md#faults) des Plugins. Plane einen gebundenen Gegenstand deshalb nur für seinen Besitzer ein. Für einen Beleg übergib stattdessen `transaction()` an `player_item_transaction`.
+
+Wenn ein Schreibvorgang in einem verfolgten Menü fehlschlägt, verwirft der Server die Bearbeitung. `inventory_size` und `inventory_get` geben dann für dieses Handle `conflict` zurück, wenn das Plugin API 1.174 oder neuer angibt. Ein älteres Plugin liest weiterhin die verworfenen Stapel. Beginne die nächste Bearbeitung in einem späteren Aufruf.
+
+Verschiebe in `"container_open"` keine Gegenstände zwischen einem Spieler und einem Behälter. Öffnet sich der Behälter nicht, werden seine Änderungen verworfen, die des Spielers aber nicht. Dasselbe gilt für einen virtuellen Behälter, dessen Ansicht vorher geschlossen wird. Für einen Behälter, den gerade niemand öffnet, verwende [`Edit.set_slot`](worlds-and-blocks.md#put-items-back-into-a-container). Es prüft und setzt jeden Platz einzeln, daher kommt eine Änderung vielleicht nur zum Teil an.
 
 ## Gegenstände per Befehl werfen {#dropping-items-from-a-command}
 

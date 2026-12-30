@@ -117,7 +117,7 @@ export const STORE_PL: StoreDict = {
 		more: '+{n} więcej',
 		less: 'Mniej',
 	},
-	translation: { start: 'Przetłumacz na polski', rest: 'Przetłumacz resztę', loading: 'Przygotowywanie języka: {n}', translating: 'Trwa tłumaczenie…', done: 'Przetłumaczone przez przeglądarkę', original: 'Pokaż oryginał', again: 'Pokaż tłumaczenie', failed: 'Nie udało się przetłumaczyć tekstów.' },
+	translation: { start: 'Przetłumacz na polski', rest: 'Przetłumacz resztę', notes: 'Przetłumacz informacje o wydaniach', loading: 'Przygotowywanie języka: {n}', translating: 'Trwa tłumaczenie…', partial: 'Częściowo przetłumaczone przez przeglądarkę', done: 'Przetłumaczone przez przeglądarkę', original: 'Pokaż oryginał', again: 'Pokaż tłumaczenie', failed: 'Nie udało się przetłumaczyć tekstów.' },
 	clients: {
 		vanilla: 'Klient Vanilla',
 	},

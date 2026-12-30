@@ -11,7 +11,7 @@ Zugriff auf Inventare per Handle, virtuelle Container und Gegenstandsstapel im N
 
 ## inventory_size
 
-Wie viele Slots ein Inventar hat.
+Wie viele Slots ein Inventar hat. Liefert `conflict` für die Bearbeitung eines verfolgten Menüs, nachdem ein Schreibvorgang darin fehlgeschlagen ist, wenn das Plugin API 1.174 oder neuer angibt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ Gibt die Anzahl zurück. Die Anzahl der Slots.
 
 ## inventory_get
 
-Der Gegenstandsstapel in einem Slot.
+Der Gegenstandsstapel in einem Slot. Liefert `conflict` für die Bearbeitung eines verfolgten Menüs, nachdem ein Schreibvorgang darin fehlgeschlagen ist, wenn das Plugin API 1.174 oder neuer angibt.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -514,3 +514,22 @@ int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t requ
 | `scatter` | `bool` | Bei true fliegt der Gegenstand in eine zufällige Richtung, bei false in Blickrichtung des Spielers. |
 
 Gibt bei Erfolg 0 zurück.
+
+## item_compost_chance
+
+Die Wahrscheinlichkeit von 0 bis 1, dass ein einzelner Gegenstand eines Stapels einem Komposter eine Schicht hinzufügt. Sie richtet sich nach der Komponente `compostable` des Stapels und den geladenen Datenpaketen. Ein Komposter mit 7 oder mehr Schichten nimmt nichts an, daher ist sie dort 0. Gibt `not_found` für einen leeren Stapel oder einen Gegenstand zurück, den Komposter nicht annehmen, `unsupported`, wenn ein Datenpaket die Wahrscheinlichkeit von mehr als dem Blockzustand des Komposters abhängig macht, `bad_argument` für einen ungültigen Stapel oder Zustand und `wrong_phase` während des Ladens. Fehlerhaftes NBT oder zusätzliche Bytes danach ergeben `bad_layout`. Nur Komposterzustände sind gültig. Berechnungen und Regeln mit mehr als 256 Anbieterschritten ergeben ebenfalls `unsupported`, ebenso ein benanntes Prädikat, ein `uniform` oder `binomial`, dessen Grenzen oder Versuche selbst ausgelost werden, und ein `binomial`, dessen `p` keine einfache Zahl ist.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `stack` | `bytes` | Der Gegenstandsstapel als NBT. |
+| `state` | `u32` | Der Blockzustand des Komposters. In Vanilla gewinnt ein leerer immer die erste Schicht. |
+
+Ergebnis: `f64`. Die Wahrscheinlichkeit. 0 steht auch für einen Gegenstand, den Komposter annehmen, ohne je eine Schicht zu gewinnen.

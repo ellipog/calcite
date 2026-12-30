@@ -1,5 +1,6 @@
 /// Persistent scoreboard teams in the live server. Keep the key while working
-/// with a team, and read it again after a server restart.
+/// with a team, and read it again after a server restart. Listing the teams
+/// requires API 1.171.
 module teams
 
 import calcite.{AbiError, LiveCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED}
@@ -10,6 +11,8 @@ import std.nbt.{Tag, parse_snbt}
 
 const MAX_METADATA: usize = 262144
 const MAX_LIST: usize = 1048576
+const MAX_TEAM_NAME: usize = 128
+const MAX_HOLDER: usize = 1024
 
 fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
 fn malformed() -> AbiError { return AbiError { code: STATUS_BAD_LAYOUT } }
@@ -98,7 +101,7 @@ pub struct TeamKey {
 impl TeamKey {
     fn check(self) ! AbiError {
         if self.serial <= 0 { fail invalid() }
-        try check_name(self.name, 128)
+        try check_name(self.name, MAX_TEAM_NAME)
     }
 
     /// Read the score holders in game order. Over 4096 holders or 1 MiB
@@ -106,6 +109,30 @@ impl TeamKey {
     pub fn members(self, ctx: LiveCtx) -> List<String> ! AbiError {
         try self.check()
         return try read_members(try ctx.live_team_members(self.name, self.serial))
+    }
+
+    /// Read every holder of a team of any size, also past the limits of `members`. Requires
+    /// API 1.171.
+    pub fn all_members(self, ctx: LiveCtx) -> List<String> ! AbiError {
+        try self.check()
+        var out = List<String>()
+        loop {
+            let page = try ctx.live_team_page(self.name, self.serial, u32.wrap(out.len()))
+            if not (try add_page(mut out, page)) { return out }
+        }
+    }
+
+    /// Put any number of holders on this team, off the teams they're on. Gives how many
+    /// moved. They go in groups of up to 256, so an error can leave some moved. A holder on a
+    /// team whose name exceeds 128 UTF-8 bytes gives `budget_exceeded` before anyone moves.
+    pub fn add(self, ctx: LiveCtx, holders: List<String>) -> i32 ! AbiError {
+        return try move_all(ctx, holders, none, some(self.copy()))
+    }
+
+    /// Take holders off this team, leaving alone those who aren't on it. Gives how many
+    /// left. They go in groups like those of `add`.
+    pub fn take_off(self, ctx: LiveCtx, holders: List<String>) -> i32 ! AbiError {
+        return try move_all(ctx, holders, some(self.copy()), none)
     }
 
     /// Apply only the supplied fields. True if the team changed.
@@ -155,10 +182,47 @@ fn component(fields: LinkedMap<String, Tag>, key: str) -> Tag ! AbiError {
     return value
 }
 
+// Adds one page of names to `out`. False for the page without bytes that ends them.
+fn add_page(out: mut List<String>, page: List<u8>) -> bool ! AbiError {
+    if page.is_empty() { return false }
+    let Tag.List(rows) = try one_tag(page) else fail malformed()
+    if rows.is_empty() { fail malformed() }
+    for row in rows {
+        let Tag.String(name) = row else fail malformed()
+        out.push(name.copy())
+    }
+    return true
+}
+
+/// Names on the main scoreboard: `kind` 1 its objectives, 2 its teams, 3 the entries it keeps
+/// scores for. Reads every page.
+pub fn board_names(ctx: LiveCtx, kind: u32) -> List<String> ! AbiError {
+    var out = List<String>()
+    loop {
+        let page = try ctx.live_scoreboard_names(kind, u32.wrap(out.len()))
+        if not (try add_page(mut out, page)) { return out }
+    }
+}
+
 impl LiveTeam {
+    /// The name of every team in the game's order.
+    pub fn names(ctx: LiveCtx) -> List<String> ! AbiError {
+        return try board_names(ctx, 2)
+    }
+
+    /// Snapshots for the names accepted by `live_team`. Use `names` to include
+    /// teams whose names are empty or exceed 128 UTF-8 bytes.
+    pub fn all(ctx: LiveCtx) -> List<LiveTeam> ! AbiError {
+        var out = List<LiveTeam>()
+        for name in try LiveTeam.names(ctx) {
+            if not name.is_empty() and name.len() <= MAX_TEAM_NAME { out.push(try LiveTeam.named(ctx, name)) }
+        }
+        return out
+    }
+
     /// Read a team by name. A missing team gives `not_found`.
     pub fn named(ctx: LiveCtx, name: String) -> LiveTeam ! AbiError {
-        try check_name(name, 128)
+        try check_name(name, MAX_TEAM_NAME)
         let team = try LiveTeam.decode(try ctx.live_team(name))
         if team.key.name != name { fail malformed() }
         return team
@@ -167,7 +231,7 @@ impl LiveTeam {
     /// The team of a score holder, or `none` if unassigned. For an entity's
     /// scoreboard name, use `ctx.live_team_entry(entity)`.
     pub fn of(ctx: LiveCtx, holder: String) -> LiveTeam? ! AbiError {
-        try check_name(holder, 1024)
+        try check_name(holder, MAX_HOLDER)
         let bytes = try ctx.live_team_of(holder)
         if bytes.is_empty() { return none }
         return some(try LiveTeam.decode(bytes))
@@ -274,6 +338,50 @@ fn endpoint(key: TeamKey?) -> (String, i32) ! AbiError {
     return (team.name.copy(), team.serial)
 }
 
+// Moves each holder from the team it's on now, or only those on `source`, in batches the
+// server takes. A batch is all of one team, as one move has one source.
+fn move_all(ctx: LiveCtx, holders: List<String>, source: TeamKey?, destination: TeamKey?) -> i32 ! AbiError {
+    var groups = List<(TeamKey?, List<String>)>()
+    var seen = Set<String>()
+    for name in holders {
+        if seen.contains(name) { continue }
+        seen.insert(name.copy())
+        var from: TeamKey? = none
+        match LiveTeam.of(ctx, name) {
+            ok(team) => {
+                if let t = team { from = some(t.key.copy()) }
+            },
+            err(e) => {
+                // Someone on a team too large to read isn't on `source`, if that one still reads.
+                let key = source else fail e
+                if e.code != STATUS_BUDGET_EXCEEDED or name.len() > MAX_HOLDER { fail e }
+                _ = try LiveTeam.named(ctx, key.name)
+                continue
+            },
+        }
+        if from == destination or (source != none and from != source) { continue }
+        var at = groups.len()
+        for i in 0..groups.len() {
+            if groups[i].0 == from and groups[i].1.len() < 256 { at = i }
+        }
+        if at == groups.len() { groups.push((from, List<String>())) }
+        groups[at].1.push(name.copy())
+    }
+    // A move checks both keys. With no move, still distinguish an empty
+    // selection from a team that was removed or replaced.
+    if groups.is_empty() {
+        let endpoint_to_check = if source != none { source.copy() } else { destination.copy() }
+        if let key = endpoint_to_check {
+            try key.check()
+            _ = try ctx.live_team_page(key.name, key.serial, 0)
+        }
+        return 0
+    }
+    var moved = 0
+    for (from, names) in groups { moved += try move_members(ctx, names, from, destination) }
+    return moved
+}
+
 /// Move 1 to 256 distinct score holders and return the number changed. Both
 /// keys and every current membership must match, even on a no-op. A source
 /// of `none` requires unassigned holders. A destination of `none` removes them.
@@ -296,6 +404,17 @@ fn sample_team() -> LinkedMap<String, Tag> {
     "#)!
     let Tag.Compound(fields) = tag else panic("expected a team")
     return fields
+}
+
+@test
+fn pages_add_their_names_until_one_is_empty() {
+    var out = List<String>()
+    assert(add_page(mut out, to_bytes(parse_snbt("[red,'blue team']")!))! and out == [String("red"), String("blue team")])
+    assert(not add_page(mut out, [])! and out.len() == 2)
+    for bad in ["[]", "\{\}", "[1]", "red"] {
+        let err(e) = add_page(mut out, to_bytes(parse_snbt(String(bad))!)) else panic("took {bad}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
 }
 
 @test

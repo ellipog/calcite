@@ -361,14 +361,14 @@ Det som servern anropar en liveinstans för, utöver anropen som alla pluginer f
 | `player_join` | 21 | En spelare anslöt och finns i världen, eller fanns där när instansen startade. Indata: spelarens handtag som en little-endian `u64`. |
 | `player_leave` | 22 | En spelare är på väg att lämna och är inte sparad än: spelaren kan fortfarande läsas och ändras. Indata: spelarens handtag som en little-endian `u64`. |
 | `payload` | 23 | En spelares klient skickade en egen payload på en kanal vars namnrymd är pluginens id, registrerad eller inte. Indata: spelarens handtag som en little-endian `u64`, kanalen med längden före som en little-endian `u32`, sedan data i payloaden. |
-| `block_entity_data` | 24 | Servern lade NBT i en av pluginens blockentiteter: `/data`, `/setblock`, `/fill` och `/clone`, en struktur, eller föremålet den placerades från. Eller så kom den in i världen utan blockets `place`, med eller utan NBT, eftersom `strict` i `/setblock`, `/fill`, `/clone` och `/place template` utelämnar det. Anropet kommer efter blockets `place` när det finns ett, när steget som gjorde det slutar. Det som en struktur lade där har `calcite:placed`, en byte med värdet 1, även i en genererad chunk, tills `live_block_entity_write` lägger något annat där. Det som `live_block_entity_write` lägger där meddelas inte. Indata: världens handtag som en little-endian `u64`, X, Y och Z som little-endian `i32` och blocktillståndet som en little-endian `u32`, sedan det som den innehåller nu, så som `live_block_entity_read` ger det. |
+| `block_entity_data` | 24 | Servern lade NBT i en av pluginens blockentiteter: `/data`, `/setblock`, `/fill` och `/clone`, en struktur, eller föremålet den placerades från. Eller så kom den in i världen utan blockets `place`, med eller utan NBT, eftersom `strict` i `/setblock`, `/fill`, `/clone` och `/place template` utelämnar det. Anropet kommer efter blockets `place` när det finns ett, när steget som gjorde det slutar. Det som en struktur lade där har `calcite:placed`, en byte med värdet 1, även i en genererad chunk, tills `live_block_entity_write` lägger något annat där. Det som pluginens egen `live_block_entity_write` lägger där meddelas inte. Det som en annan plugin lägger där meddelas sedan 1.173. Indata: världens handtag som en little-endian `u64`, X, Y och Z som little-endian `i32` och blocktillståndet som en little-endian `u32`, sedan det som den innehåller nu, så som `live_block_entity_read` ger det. |
 | `container_read` | 25 | En hopper, hopper-minecart, dropper eller crafter vill lägga en stack i ett av pluginens block vars definition har `container`, eller ta en ur det. Indata: världens handtag som en little-endian `u64`, X, Y och Z som little-endian `i32`, blocktillståndet som en little-endian `u32` och sidan det nås från som en little-endian `u32`. Svara med ingenting när det inte finns någon behållare nu. Annars svarar du med byten 1 och sedan, för varje plats som sidan når, i ordning, dess nummer och stackens längd som little-endian `u32` och stacken. Kommer även när en annan plugins instans når blocket med `live_container` och liknande, vilket kräver `container_shared`; anger den ingen sida är sidan 6, som gäller alla platser. |
 | `container_may` | 26 | Om en stack får läggas i en plats som `container_read` gav, `canPlaceItem` och `canPlaceItemThroughFace`, eller tas ur den, `canTakeItem` och `canTakeItemThroughFace`. Indata är som för `container_read`, sedan platsen och 1 för att ta eller 0 för att lägga in som little-endian `u32`, och stacken: den som läggs in, eller hela stacken i platsen. Svara med byten 1 om det är tillåtet, eller 0. En plugin som svarar på `container_fits` får bara den här frågan för en stack som ska tas. |
 | `container_set` | 27 | En plats som `container_read` gav innehåller nu en annan stack. Indata är som för `container_read`, sedan platsen som en little-endian `u32` och stacken. |
 | `chunk_watch` | 28 | En spelares klient är på väg att få en chunk med blockentiteter från pluginen: använd `live_block_entity_write` på det som har ändrats i dem sedan dess, så får klienten det. Indata: spelarens handtag som en little-endian `u64`, sedan som för `chunk_load`. |
 | `block_fit` | 29 | `/setblock` eller `/fill` är på väg att placera ett av pluginens block vars definition har återanropet `shape`, eller en struktur gjorde det nyss, `updateFromNeighbourShapes`. Indata: världens handtag som en little-endian `u64`, X, Y och Z som little-endian `i32` och blocktillståndet som en little-endian `u32`. Svara med tillståndet det får bland blocken omkring sig som en little-endian `u32`, eller ingenting för att lämna det som det är. Egenskaper som kommandot anger behåller sina värden. |
 | `projectile_hit` | 30 | En projektil träffade ett block, vilket som helst, när ett av pluginens block har återanropet `projectile`. Det kommer när steget som gjorde det slutar: ett kastat föremål är borta då, och det som blev av det har hänt, fast ingenting blev av det när blockets definition har det i `absorbs`. Indata: världens, projektilens och dess ägares handtag som little-endian `u64`, det sista 0 när det inte är en spelare här, blockets X, Y och Z som little-endian `i32`, dess tillstånd och sidan som little-endian `u32`, var den träffade som tre little-endian `f64`, projektilens typ med längden före som en little-endian `u32`, sedan stacken som ett kastat föremål eller en pil är, om det finns någon. |
-| `block_entity_read` | 31 | Servern är på väg att läsa en av pluginens blockentiteter: `/data`, `/clone`, `/loot`, `/execute if`, eller en spelare som sparar ett strukturblock, plockar blocket med dess data eller kopierar det med F3+I. Använd `live_block_entity_write` på det som har ändrats i den. Ett strukturblock som redstone får att spara hittar det som skrevs senast. Indata är som för `block_fit`. Inget svar. |
+| `block_entity_read` | 31 | Servern är på väg att läsa en av pluginens blockentiteter: `/data`, `/clone`, `/loot`, `/execute if`, eller en spelare som sparar ett strukturblock, plockar blocket med dess data eller kopierar det med F3+I. Använd `live_block_entity_write` på det som har ändrats i den. Sedan 1.173 kommer det också före en annan plugins `live_block_entity_read`, som kan ske mitt i ett tick. Ett strukturblock som redstone får att spara hittar det som skrevs senast. Indata är som för `block_fit`. Inget svar. |
 | `block_mined` | 32 | En spelare bröt ett block, direkt efter att `mineBlock` slet på det som spelaren håller och innan blocket släpper något. Indata: spelarens och världens handtag som little-endian `u64`, X, Y och Z som little-endian `i32`, tillståndet blocket hade som en little-endian `u32`, 1 som en little-endian `u32` när `mineBlock` anropades eller 0 i kreativt läge, och sedan stacken som nu finns i spelarens huvudhand. Inget svar. |
 | `entity_hit` | 33 | En spelares attack träffade en levande entitet, eller ett spjuts stöt gjorde det, precis före vapnets `hurtEnemy`: skadan är gjord, men vapnet är inte slitet än. Handen är den med vapnet. Ett rustningsställ kan inte läsas eller ändras under anropet. Indata är `EntityInteractCall`. Inget svar. |
 | `entity_seen` | 40 | En spelare börjar se en entitet vars `live_entity_spawn_data` bad om det. Indata är `LiveEntityCall`, sedan spelarens handtag som en little-endian `u64`. Svara med den payload spelaren får med den, eller ingenting för en som inte ska få mer än paketen för en vanlig entitet. |
@@ -382,6 +382,8 @@ Det som servern anropar en liveinstans för, utöver anropen som alla pluginer f
 | `storage_read` | 61 | En annan plugins instans läser resurslagret i ett av pluginens block vars definition har `storage`, med `live_storage_read`. Indata: världens handtag som `u64`, X, Y och Z som `i32`, blocktillståndet som `u32`, sidan som `u32` (6 när ingen anges) och resurstypen som `u32` (`StorageKind`), alla little-endian. Svara ingenting när blocket inte har ett lager av den typen på den sidan, annars byten 1 och sedan varje vy med sin längd före som `u32`: variantens längd som `u32`, varianten, och mängden och kapaciteten som `i64`. En variant är tom när det inte finns någon resurs, och alltid för energi. Annars är den resursens körtids-ID som `u32`, följt av en namnlös binär NBT-compound om den har komponenter. |
 | `storage_move` | 62 | En annan plugins instans lägger in en resurs i, eller tar ut den ur, ett av pluginens block vars definition har `storage`, med `live_storage_move`. Indata som för `storage_read`, sedan det mesta som ska flyttas som `i64`, 1 för att ta ut eller 0 för att lägga in som `u32`, 1 för att bara simulera eller 0 för att flytta som `u32`, och varianten, alla tal little-endian. Bara samma resurs med samma komponenter flyttas. Svara med mängden som flyttades, eller skulle flyttas, som `i64`. Ändra ingenting vid simulering. Kontrollera först och skriv sist: anroparen får `service_failed` när anropet misslyckas, även om resursen redan har flyttats. Jämför komponenter som NBT och inte byte för byte, eftersom nycklarna kan komma i vilken ordning som helst. Utan komponenter finns ingen compound, och en tom compound är ogiltig. Svara 0 när inget flyttas: uteblivet svar på en verklig flytt räknas som ett misslyckande. |
 | `storage_slot_move` | 63 | En annan plugins instans lägger in en resurs i, eller tar ut den ur, en enda plats eller tank i ett av pluginens block vars definition har `storage`, med `live_storage_slot_move`. Indata som för `storage_move`, med platsen som `u32` i little-endian före varianten. Platserna räknas från 0 i den ordning som pluginen listar sina vyer i `storage_read` för samma sida, så ta med tomma också: en plats måste behålla sitt nummer. Svara bara byten 0, och flytta ingenting, när lagret inte går att nå plats för plats, annars byten 1 och mängden som flyttades, eller skulle flyttas, som `i64` i little-endian: 0 för en plats som inte finns. Resten är som för `storage_move`. |
+| `item_storage_read` | 64 | En annan plugins instans läser med `live_item_storage_read` vad ett av pluginens föremål innehåller, när definitionen har `storage`. Indata: typen som `u32` i little-endian (`StorageKind`), sedan en stack med ett föremål, som i live-anropen. Svara som för `storage_read`: ingenting när föremålet inte innehåller något av den typen, annars byten 1 och vyerna. |
+| `item_storage_move` | 65 | En annan plugins instans frågar med `live_item_storage_move` vad ett av pluginens föremål blir till när en resurs läggs i eller tas ut, när definitionen har `storage`. Indata: typen som `u32` (`StorageKind`), det mesta som ska flyttas som `i64`, 1 för att ta ut eller 0 för att lägga in som `u32`, stacken med ett föremål med sin längd före som `u32`, och varianten som för `storage_move`, alla tal little-endian. Svara ingenting när föremålet inte innehåller något av den typen, annars byten 1, mängden som flyttades som `i64` och stacken så som den är då, med ett föremål eller tom. Ändra inget annat: anroparen får kasta svaret, och då har inget hänt. |
 
 ### LiveWatch
 
@@ -841,6 +843,7 @@ Det som gäller för ett blocktillstånd, som bitarna i `BlockInfo.flags`. Testa
 | `random_ticks` | 1024 | Det får slumpmässiga ticks, som grödor får. |
 | `collides` | 2048 | Något kan stöta i det: dess kollisionsform är inte tom. |
 | `falls` | 4096 | Det faller när inget håller det uppe, som sand, ett städ, byggnadsställningar och hängande spetsig droppsten gör. |
+| `held_by_block_entity` | 8192 | Bara dess blockentitet hindrar en kolv från att flytta det, så `BlockInfo.push` är `blocked` fast själva blocket skulle gå att flytta, som en kista. Det som flyttar block med deras data kan ta det med sig. Obsidian eller ett block som säger att det är `immoveable` går inte. |
 
 ### PushReaction
 
@@ -994,7 +997,7 @@ Ett talfält för en entitet. Flaggor är 0 eller 1. Avstånd anges i block.
 | `gliding` | 64 | Om en levande entitet glider, med eller utan elytra. Servern stoppar en spelare som inte kan glida vid spelarens nästa tick. |
 | `closed` | 65 | Om ingenting kan sätta sig på den utom genom `live_entity_ride` med `force` eller `/ride`. Pluginens egna entiteter är alltid så. Sparas inte. |
 | `shaken` | 66 | En båt eller en minecart skakar som en som träffas gör, med den här skadan, som sjunker med 1 per tick: den går sönder när nästa träff tar skadan över 40. |
-| `sitting` | 67 | Om en varg, katt, papegoja eller nautilus är i sin sittande ställning. |
+| `sitting` | 67 | Om en varg, katt, papegoja eller nautilus är i sin sittande ställning. Sedan 1.175 även om en räv eller panda sitter. |
 | `float_ticks` | 68 | Hur många tickar en spelare har svävat i luften, ensam och på det som spelaren styr: servern kastar ut den som svävar längre än 80. Sätt 0 varje tick för en som hålls uppe. |
 | `furnace_fuel` | 69 | En ugn-minecarts bränsle, i tickar. |
 | `step_height` | 70 | Grundvärdet för en levande entitets attribut step height, i block. Sparas. |
@@ -1013,6 +1016,52 @@ Ett talfält för en entitet. Flaggor är 0 eller 1. Avstånd anges i block.
 | `air_drag` | 83 | Skrivskyddat. Andelen av den lodräta hastigheten som behålls i luften, inklusive den aktuella justeringen av luftmotstånd för levande varelser. |
 | `default_gravity` | 84 | Skrivskyddat. Tyngdaccelerationen i block per tick i kvadrat, även när tyngdkraften är avstängd. Aktuella attributmodifierare och det lägre värdet för en gruvvagn i vatten räknas med. |
 | `gravity` | 85 | Skrivskyddat. Samma tal, eller 0 så länge tyngdkraften är avstängd. Effekter som långsamt fall räknas inte med. |
+| `interested` | 86 | Om en räv eller varg lägger huvudet på sned. En räv med AI och utan ett levande mål slutar vid nästa tick. |
+| `crouching` | 87 | Om en räv hukar sig. Med AI och utan ett levande mål slutar den vid nästa tick. |
+| `sleeping` | 88 | Om en räv sover. Med AI väcks den av vatten, åskväder eller ett mål. |
+| `pouncing` | 89 | Om en räv kastar sig över ett byte. Det ändrar bara dess ställning och får den inte att hoppa. |
+| `faceplanted` | 90 | Om en räv sitter fast med huvudet i snön. Med AI kommer den loss efter ungefär 2 sekunder. |
+| `defending` | 91 | Om en räv försvarar någon den litar på. Det upphör när den förlorar sitt mål. |
+| `rolling` | 92 | Om en panda rullar. Det pågår i 32 tickar och tar sedan slut. |
+| `on_back` | 93 | Om en panda ligger på rygg. |
+| `sneezing` | 94 | Om en panda är på väg att nysa. Skriver du 0 avbryts det, och `sneeze_ticks` blir 0. |
+| `sneeze_ticks` | 95 | Hur många tickar en panda har varit på väg att nysa, 0 till 20. Medan `sneezing` är på nyser den vid ticken efter 20. |
+| `eating_ticks` | 96 | Hur många tickar en panda har ätit, 0 till 32767, eller 0 när den inte äter. Om den inte sitter, eller inte håller i något, slutar den vid nästa tick. |
+| `unhappy_ticks` | 97 | Hur många tickar till en panda skakar på huvudet, 0 till 32767. |
+| `lying` | 98 | Om en katt ligger ner. |
+| `head_up` | 99 | Om en katt kopplar av med höjt huvud, som precis innan den lägger sig på en säng. |
+| `rearing` | 100 | Om en häst, en åsna, en mula, en odöd häst eller en isbjörn står på bakbenen. En häst står kvar så tills du skriver 0, någon sätter sig på den eller den stegrar sig av sig själv. |
+| `dashing` | 101 | Om en kamel eller nautilus rusar framåt. Skriver du 1 börjar väntetiden till nästa rusning, men djuret får ingen knuff framåt. |
+| `dancing` | 102 | Om en allay eller piglin dansar. Skriver du 0 slutar den. Skriver du 1 dansar en piglin tills du stoppar den. `live_mob_spot_set` med en jukebox får en allay att börja. |
+| `playing_dead` | 103 | Om en axolotl spelar död. Skriver du 1 för en med AI pågår det i 200 tickar, som efter ett slag. |
+| `shivering` | 104 | Om en strider huttrar och går långsammare. Med AI kontrollerar den på nytt varje tick vad den står i. |
+| `resting` | 105 | Om en fladdermus hänger och vilar. Med AI flyger den iväg när det inte finns ett fast block ovanför den. |
+| `sniffer_state` | 106 | Vad en sniffer gör: 0 ingenting, 1 glädjer sig, 2 sniffar, 3 vädrar, 4 söker, 5 gräver, 6 reser sig upp. Det hörs när den övergår till 1, 2, 3 eller 6. När den gräver släpper den ett frö efter 120 tickar. |
+| `golem_state` | 107 | Vad en koppargolem gör vid en kista: 0 ingenting, 1 tar ut ett föremål, 2 hittar inget att ta, 3 lägger in ett föremål, 4 har inte plats för det. |
+| `wet` | 108 | Skrivskyddat. Om en varg är våt, tills den har skakat sig torr. |
+| `max_temper` | 109 | Skrivskyddat. Det högsta temperament som en häst, kamel eller lama av den sorten kan ha. Ju närmare det värdet, desto lättare låter djuret sig tämjas. |
+| `going_home` | 110 | Skrivskyddat. Om en sköldpadda är på väg till sin hemstrand. |
+| `laying_egg` | 111 | Skrivskyddat. Om en sköldpadda gräver för att lägga sina ägg. |
+| `school_size` | 112 | Skrivskyddat. Hur många fiskar det finns i stimmet som den här torsken, laxen eller tropiska fisken leder, den själv medräknad, eller 1. |
+| `max_school_size` | 113 | Skrivskyddat. Hur många fiskar av den sorten ett stim kan ha. |
+| `shearable` | 114 | Skrivskyddat. Om en sax skulle göra något nu, för ett får, en mooshroom, en bogged, en snögolem, en svavelkub eller en koppargolem. |
+| `can_explode` | 115 | Skrivskyddat. Om en svavelkub har ett block som exploderar och inte är antänd än. |
+| `aggressive` | 116 | Om en mobb är aggressiv, som när den anfaller: en zombie höjer armarna och ett skelett siktar. Med AI ändrar dess anfall det igen. |
+| `screaming` | 117 | Om en enderman gapar och skriker i stället för att ge ifrån sig sina vanliga ljud. Med AI ändras det när den hittar eller förlorar ett mål. |
+| `stared_at` | 118 | Om en enderman har märkt att en spelare stirrar på den. Med AI upphör det när den förlorar sitt mål. |
+| `charging` | 119 | Om en vex rusar fram, en ghast är på väg att skjuta, eller en piglin eller pillager laddar sitt armborst. När du slår på det ändras bara hur mobben ser ut, och inget anfall startar. |
+| `spell` | 120 | Trollformeln som en evoker eller illusioner visar: 0 ingen, 1 frammana vexar, 2 huggtänder, 3 färga ett får rött, 4 försvinna, 5 blända. Ingenting kastas. Med AI sätter slutet på nästa trollformel den till 0. |
+| `celebrating` | 121 | Om en häxa, illager eller ravager firar, som angripare gör när en by faller. |
+| `laser` | 122 | Om en guardians laser är på. Skriver du 1 riktas den mot guardianens mål, eller så får du `conflict` så länge den inte har något. |
+| `portals` | 123 | Om en wither kan gå genom portaler. Det kan den bara om du slår på det, och det sparas inte. |
+| `drinking_ticks` | 124 | Hur många tickar till en häxa dricker sin brygd, 0 till 32767, eller 0 när den inte dricker. Skrivning ger `conflict` så länge häxan inte dricker. |
+| `laser_ticks` | 125 | Hur många tickar en guardian har anfallit, med början vid -10, och -10 när den inte anfaller. Lasern slås på vid 0 och träffar vid 80, eller vid 60 för en elder guardian. Skrivning ger `conflict` så länge den inte anfaller. |
+| `dance_ticks` | 126 | Hur många tickar till en piglin dansar. Skriver du 0 slutar den, och med 2147483647 dansar den tills du stoppar den. |
+| `ticks_outside_raid` | 127 | Hur nära en angripare är att lämna sin räd, 0 till 32767. Räden räknar upp medan angriparen är overksam utanför en by, och släpper den vid 30. |
+| `gone_in_peaceful` | 128 | Skrivskyddat. Om svårighetsgraden fredlig tar bort en mobb av den här sorten. |
+| `moving` | 129 | Skrivskyddat. Om en guardian simmar någonstans. |
+| `active` | 130 | Skrivskyddat. Om en creaking är aktiv, som den blir när en spelare i närheten har tittat på den. |
+| `drinking` | 131 | Skrivskyddat. Om en häxa dricker en brygd, även under den sista tick då räknaren står på noll. |
 
 ### LiveSlot
 
@@ -1216,6 +1265,50 @@ Vad `flags` i `loot_table_add` består av. En bitmängd.
 | Värde | Nummer | Betydelse |
 | --- | --- | --- |
 | `data_packs` | 1 | Lägg till poolerna även där ett av världens datapaket har tabellen. |
+
+### LiveMobLink
+
+En annan entitet som en mobb håller sig till eller är ute efter, för `live_mob_link`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `tongue_target` | 0 | Det en groda siktar på med tungan. |
+| `caravan_head` | 1 | Laman som den här laman följer. |
+| `caravan_tail` | 2 | Skrivskyddat. Laman som följer den här laman. |
+| `school_leader` | 3 | Skrivskyddat. Fisken som den här torsken, laxen eller tropiska fisken följer. |
+| `target` | 4 | Skrivskyddat. Vem en mobb är ute efter. |
+| `wololo_target` | 5 | Fåret som en evoker färgar rött med sin trollformel. |
+| `head_target` | 6 | Vem det mittersta huvudet på en wither är ute efter. Med AI sätter nästa tick tillbaka det på witherns eget mål. |
+| `left_head_target` | 7 | Vem det vänstra huvudet på en wither är ute efter. Med AI skjuter huvudet så länge målet syns inom 30 block, och släpper det annars. |
+| `right_head_target` | 8 | Detsamma för det högra huvudet på en wither. |
+
+### LiveMobSpot
+
+Ett block som en mobb har i minnet, för `live_mob_spot`.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `jukebox` | 0 | Jukeboxen som en allay dansar till. |
+| `flight` | 1 | Blocket som en fladdermus flyger mot. Den väljer ofta ett annat av sig själv. |
+| `treasure` | 2 | Skatten som en delfin visar vägen till. När den får mat och ger sig av letar den efter en ny. |
+
+### LiveRaidCount
+
+Vad `live_raid_set` ändrar hos en räd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `omen` | 0 | Dess omennivå, 0 till 5. Över 1 har den en bonusvåg, och när den har kommit förblir nivån över 1. |
+| `waves` | 1 | Hur många vågor den har före bonusvågen, 1 till 32767, och inte färre än som har kommit. En våg efter den sjunde har få angripare eller inga, och det gäller även bonusvågen efter den. |
+
+### BlockCheck
+
+Hur ett blocktillstånd skulle klara sig på en position, som bitarna från `block_check`. Testa de bitar du behöver, för senare versioner kan sätta fler. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `survives` | 1 | Det kan stå kvar där, som en fackla ovanpå sten. Att något annat är i vägen räknas inte. |
+| `suffocates` | 2 | Den som har huvudet i det kvävs. En shulkerlåda måste vara stängd. |
 
 ## Layouter {#layouts}
 
@@ -2198,3 +2291,36 @@ Räknare och flaggor för ett bi före nästa tick. 24 byte, justerat till 4.
 | `since_sting` | `i32` | 12 | Tick sedan sticket, från 0 till 1200. |
 | `anger_ticks` | `i32` | 16 | Tick av ilska, minst noll. Noll avslutar ilskan, och ett bi med AI släpper sitt mål vid nästa tick. |
 | `fields` | `u32` | 20 | Bitarna 1 ange tick utan nektar, 2 ange väntetid vid kupan, 4 ange antal grödor, 8 ange tick sedan sticket, 16 ange ilska, 32 ange nektar, 64 har nektar, 128 ange om biet har stuckit, 256 har stuckit. |
+
+### LiveRaid
+
+En räd i en värld. 64 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `ticks` | `i64` | 0 | Hur många tickar den har pågått. |
+| `id` | `i32` | 8 | Dess id i sin värld. Det kan vara noll. |
+| `raid_status` | `u32` | 12 | En `LiveRaidStatus`. |
+| `x` | `i32` | 16 | X för dess mitt. |
+| `y` | `i32` | 20 | Y för dess mitt. |
+| `z` | `i32` | 24 | Z för dess mitt. |
+| `omen` | `i32` | 28 | Dess omennivå, 0 till 5. |
+| `waves` | `i32` | 32 | Hur många vågor den har före bonusvågen. |
+| `spawned` | `i32` | 36 | Hur många vågor som har kommit, bonusvågen inräknad. |
+| `raiders` | `i32` | 40 | Hur många angripare som är med. |
+| `heroes` | `i32` | 44 | Hur många spelare `live_raid_heroes` ger. |
+| `health` | `f32` | 48 | Hälsan hos dess inlästa angripare sammanlagt. |
+| `started` | `u32` | 52 | 1 när den har börjat skicka vågor. |
+| `active` | `u32` | 56 | 1 så länge dess mitt är inläst. |
+| `bonus` | `u32` | 60 | 1 om den har en bonusvåg. |
+
+### BlockSignals
+
+Redstonesignalerna vid ett block. Varje fält har 4 bitar per sida, 0 till 15: ner i de 4 lägsta, sedan upp, norr, söder, väster och öster. 16 byte, justerat till 4.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `received` | `u32` | 0 | Vad blocket på varje sida ger det här. |
+| `direct` | `u32` | 4 | Vad blocket på varje sida driver det här direkt med, som en repeterare gör med blocket framför sig. |
+| `given` | `u32` | 8 | Vad det här blocket ger blocket på varje sida. |
+| `dust` | `u32` | 12 | Styrkan hos redstonedammet på varje sida, 0 för alla andra block. |

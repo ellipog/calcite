@@ -13,13 +13,13 @@ bun run dev
 
 The site is then at http://localhost:3000. Under `next dev` it also serves two internal pages, which a production build leaves out:
 
-- `/brand`, the brand guide: the mark, colors, type, the Bayer patterns, motion and the charts;
+- `/brand-guide`, the brand guide: the mark, colors, type, the Bayer patterns, motion and the charts;
 - `/components`, every component the site is built from, in each of its states.
 
 | Command | What it does |
 |---|---|
 | `bun run dev` | The site and the internal pages, reloading as files change |
-| `bun run build` | Regenerates `src/lib/data.ts`, then builds the public site, including the Store, Studio and Admin |
+| `bun run build` | Regenerates `src/lib/data.ts`, then builds the public site, including the Store, Forums, Studio and Admin |
 | `bun run build:internal` | The same, with the internal pages in it |
 | `bun run start` | Serves the last build |
 | `bun run typecheck` | TypeScript, without building |
@@ -38,11 +38,13 @@ The site is then at http://localhost:3000. Under `next dev` it also serves two i
 | `/` | `src/app/[locale]/page.tsx`, with numbers from `src/lib/data.ts`, the hot restart and crash measurements and the comparison with vanilla from `docs/hosting.md`'s tables, the compatibility search over the guide, the differences in `rig/differences/` and the protocol bot's scenarios in `src/rig/session.calx` (`compatibilityIndex()` in `src/lib/repo.ts`), the count of cases for each step of world generation from `cases/<probe>/*.json`, and the `/sethome` handler in `src/components/site/plugin-preview.tsx`, copied from `src/test/plugin_sdk.calx` |
 | `/benchmarks` | `src/lib/data.ts` and the SteelMC runs read by `src/lib/steelmc.ts` |
 | `/minecraft-server-software` | `src/lib/i18n/compare.ts` and its translations, with the speeds from `src/lib/data.ts`. What it says about the other servers is looked up by hand, on the day in `CHECKED` |
+| `/brand` | `src/lib/i18n/brand.ts`, with the files of the logo drawn by `src/lib/brand/logo.ts` and served from `/brand-files/` |
 | `/github` | `src/lib/i18n/github.ts`, with numbers counted in `src/lib/github.ts` from the pull requests and CI runs that `.github/workflows/github-stats.yml` lists once a day (`tools/github_stats.calx`) in `charts/other/github-stats/events.json` on the `media` branch. A webhook on the repo sends each new one to `/api/github`, `/api/github/changes` tells the open pages, and `/api/github/pulls` lists a model's pull requests for the models' chart (`src/lib/github-live.ts`). The key in the webhook's address has its SHA-256 there as `KEY_HASH`, so a new key needs a new hash |
 | `/docs` and `/docs/*` | `docs/guide/README.md` and the pages it lists, then `plugins/api/HOST_API.md` and the plugin guide pages it lists, then the plugin ABI reference in `docs/plugins/api/`, in the order its `README.md` lists them |
 | `/docs/plugins` | The plugins overview, in the docs frame: sections of `plugins/api/HOST_API.md` and `plugins/samples/README.md`, and the samples' code |
 | `/profile` and `/profile/*` | The profiler's viewer, `src/components/profile/`, and the profiles servers upload to `/api/profiles` |
 | `/plugins` and `/plugins/*` | The plugin directory's `/api/v1` routes: the plugins and mod ports, the creators, the Studio and the Admin pages, from `src/components/store/` |
+| `/forums` and `/forums/<id>` | The [Forums](#forums) components in `src/components/store/forum*.tsx` call the directory's [`/api/v1/forum` and `/api/v1/forum/<id>` routes](../src/directory/routes.calx) |
 | `/download` | GitHub Releases (`src/lib/releases.ts`) and each build's `nightly.json`, which `.github/workflows/nightly.yml` publishes beside the archives, read at most every 5 minutes; shows dated nightlies (last 30 days) with changelogs plus maintenance builds for older Minecraft versions. Its setup is `src/components/site/setup/` and `src/lib/setup/`, with Calcite's own defaults from `src/server/config.calx` by way of `src/lib/data.ts` |
 | `/minecraft/<version>` | A page for each Minecraft version from 26.4.1 on that has a build, made from the same releases as `/download` ([Minecraft versions](#minecraft-versions)) |
 | `/minecraft-motd-editor`, `/server-properties-generator` and `/pregeneration-calculator` | The tools for people who run a server, any server: `src/components/site/tools/`, with their texts in `src/lib/i18n/tools.ts` and its translations. The first two are the parts of the download page's setup |
@@ -55,9 +57,34 @@ Russian covers the site, the README, the operator guides, the plugin overview an
 
 The Store gives each plugin creator's own translations priority. If a field is missing, it uses the default text when that is in the reader's language, then the creator's English version, then the default. `sourceOf()` in `src/lib/store/listing.ts` estimates the language from characters and common words. It assumes English when the text is ambiguous.
 
-When the browser supports the Translator API for a language pair, it can translate summaries, descriptions and release notes locally. Choose the target language on a listing or browse page, or use the translation button to download a language. Text from a second language may need another click. The Store remembers when a reader chooses to see originals. Search matches both the original and the translated summary. Search engines and link cards get the creator's text.
+When the browser supports the Translator API for a language pair, it can translate summaries, descriptions and release notes locally. Choose the target language on a listing or browse page, or use the translation button to download a language. When a page has more than one source language, the status shows whether the translation is partial. Each extra language download needs a click. You can start one directly under **Releases** for untranslated notes. The Store remembers when a reader chooses to see originals. Search matches both the original and the translated summary. Search engines and link cards get the creator's text.
 
-`src/lib/store/translation.ts` keeps code, links, settings and known names intact. It uses the command list to identify subcommands and conservatively keeps likely arguments for unlisted commands. Put commands in backticks to make their boundaries clear. `src/components/store/translated.tsx` shows the translated text and status together, with a retry if translation fails or a download stalls for 30 seconds.
+`src/lib/store/translation.ts` keeps code, links, settings and known names intact. It uses the command list to identify subcommands and conservatively keeps likely arguments for unlisted commands. In Chinese and Japanese text it also keeps lists of options such as `toggle、on、off` intact. Put commands in backticks to make their boundaries clear. `src/components/store/translated.tsx` shows the translated text and status together, with a retry if translation fails or a download stalls for 30 seconds.
+
+### Forums
+
+Upgrade the directory with the forum off first. Older versions reject the entire `[forum]` section. Once the new version is running, enable the forum in the [directory settings](../src/directory/settings.calx) and restart the directory. Set `mode = "read_only"` to allow reading and searching while suspending all changes, including moderation.
+
+```toml
+[forum]
+mode = "on"
+```
+
+Open **Forums** next to **Plugins** and **Creators** to search threads and replies using at least three characters. Filter results by area, plugin, version or type. Guides link to `/forums?area=guide` and downloads to `/forums?area=release`. Under **Discussions** on a plugin or mod port page, a comment starts a thread for the selected release or all versions. All ten site languages share the same posts. The interface text lives in `src/lib/i18n/forum-*.ts`.
+
+Posts, GitHub logins and account IDs are public. Sign in through the Store to post, edit or delete your own messages, vote, save threads or report a post. Saving adds the thread to **Saved** without sending notifications. Whoever asked a question can mark a reply as the solution. When you delete the first post, any replies remain below a placeholder. Your post disappears from public views and search immediately. If someone reported it, admins retain the report, the text at the time and your account ID until they dismiss the report or erase the evidence.
+
+Admins can open **Moderation** on a post to lock the thread, hide or delete the post, block the author, hide all of their posts or erase their forum data. Hiding the first post hides the whole thread, including replies by other people. **Blocked accounts** also lets admins block or erase by GitHub account ID. **Reports** opens the reported post even on a withdrawn release. Admins can compare the current text with the latest 20 reports and their reasons. See [Store operations](../docs/store-operations.md#forum) for blocks, erasure and webhooks.
+
+When `sessionStorage` is available, drafts survive reloads in the same tab and stay separate by account. Posting or choosing **Cancel** clears the draft. Titles allow 110 characters. Messages allow 4,000 characters across 100 lines, with at most two consecutive blank lines. Comments and replies have no title.
+
+For local development, use a separate store and keys. Run `calx src/directory/service.calx directory.toml` from the repository root. With the example listener, start Next from `site/` with `CALCITE_DIRECTORY_URL=http://127.0.0.1:8640 bun run dev`. Next forwards `/api/v1/*` to the directory.
+
+The Store, docs and downloads check forum status in the browser with a four-second timeout and a ten-second cache. Links stay hidden until the first successful check. If a refresh fails, the tab keeps the last known mode so an open editor stays available. A successful `off` response hides discussions. The directory enforces access on every request.
+
+Studio and Admin are prebuilt. Forum routes check status on the server with a 750 ms timeout. Thread pages also read the directory to set the page title and return HTTP 404 for missing or inaccessible threads. Use a trusted directory URL and keep these responses out of shared caches.
+
+To test sign-in, serve both processes behind one origin. Set the directory's `public_url` to that origin with a trailing slash. Route `/auth/callback/directory` to the directory and register its full URL in both `sign_in.redirect_url` and the GitHub OAuth app. See [Store operations](../docs/store-operations.md) for the proxy and admin settings.
 
 ### Benchmark numbers
 
@@ -192,7 +219,7 @@ src/app/                 icons, the site's card, robots.txt, the sitemap and the
 src/components/ui/       the components, each drawn in the brand's dither
 src/components/site/     pieces of the public pages: the header, the footer and its ground, the strip of steps, the charts, the page and docs navs
 src/components/profile/  the profile viewer
-src/components/store/    the Store, Creator Studio and Admin
+src/components/store/    the Store, Forums, Creator Studio and Admin
 src/lib/                 the brand's math and tiles, the Markdown parser, what's read from the repo
 src/lib/i18n/            the site's text in each language
 scripts/                 data.ts, tiles.ts, banner.tsx, readme.tsx, chart.tsx and chart/, post.tsx and posts/
@@ -242,6 +269,6 @@ The site is self-hosted on Elliot's VPS behind Cloudflare; any host that runs Ne
 
 The Store deployment uses `STORE_BUILD=public` to include the Store without the brand and component pages. `STORE_PRIVATE=0` removes the staging password gate without enabling indexing.
 
-Until `STORE_INDEXABLE=1` is set and deployed, Store pages say `noindex, nofollow` and the sitemap leaves the Store out. Creator Studio and the admin pages stay `noindex` either way.
+Until `STORE_INDEXABLE=1` is set and deployed, Store pages including `/forums` say `noindex, nofollow` and the sitemap leaves them out. Individual threads, Creator Studio and the admin pages stay `noindex` either way.
 
 Outside the Store, pages are static except `/download`, which is regenerated in the background when it's more than 5 minutes old, and `/github`, `/minecraft/[version]` and `/profile/[id]`, which are drawn on each visit.

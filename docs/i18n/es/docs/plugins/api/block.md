@@ -465,3 +465,104 @@ int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t*
 | `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición del bloque en ese mundo. |
 
 Resultado: [`layout:BlockConditions`](types.md#blockconditions). Las condiciones en este bloque.
+
+## block_traits
+
+Lo que `block_info` no dice de un estado de bloque: sus sonidos, qué más sostienen sus caras y lo que el bloque le pide a un pistón. No lee ningún mundo. Los sonidos proceden de los paquetes cargados al iniciar el servidor. Devuelve `bad_argument` para un número que no es un estado, y `wrong_phase` donde lo hace `block_info` o antes de que se lean los paquetes de datos. El soporte de cada cara solo tiene en cuenta la forma. Se siguen aplicando reglas de colocación como `unstable_bottom_center`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 604 | 1.176 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_traits(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `state` | `u32` | El ID del estado de bloque en ejecución. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre. `push` es lo que el bloque le pide a un pistón: `push_pull`, `push`, `popped`, `immoveable` o `ignore_entity`. `BlockInfo.push` es lo que hace entonces un pistón. `occludes` (Byte) es 1 si puede ocultar las caras de los bloques contiguos. `center` y `rigid` (Int) tienen un bit por cada cara que sostiene un farol o un raíl, numerados como en `BlockInfo.sturdy`. `sounds` es su conjunto de sonidos, escrito como en un paquete de datos. `sound_set` es la clave de ese conjunto y falta en el conjunto silencioso del juego. Otras versiones pueden añadir claves y reacciones que no conozcas.
+
+## block_shape_at
+
+Las cajas de la forma de un estado tal como son en una posición, sin ninguna entidad en mente. Las flores y el bambú quedan descentrados, una caja de shulker está tan abierta como la de ahí y un pistón en movimiento está donde lo tiene su entidad de bloque. Se puede probar cualquier estado, haya lo que haya ahí. Nunca carga un chunk. Devuelve `bad_argument` para un estado, un tipo o una altura que no existe, `not_found` si el chunk no está completo o se está descargando, `out_of_region` fuera de la región que llama y `wrong_phase` en una consulta de permisos o una llamada de `mob_ai`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 605 | 1.176 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_shape_at(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t kind, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición en ese mundo. |
+| `state` | `u32` | El ID del estado de bloque en ejecución, como el que da `block_get`. |
+| `kind` | [`enum:BlockShapeKind`](types.md#blockshapekind) | Qué forma. |
+
+Resultado: `bytes`. Cajas como las de `block_shape`, en bloques desde la esquina menor del bloque. Nada para una forma vacía.
+
+## block_ray
+
+Lo que una línea toca del bloque de una posición, vaya adonde vaya. Los bloques que haya en medio no la detienen. Si toca el bloque y su fluido, da ambos, primero el más cercano y, en caso de empate, el bloque. Nunca carga un chunk. Devuelve `bad_argument` para un punto o una altura fuera del mundo, `conflict` si ahí espera todavía un cambio de bloque de esta llamada del servidor y, por lo demás, lo mismo que `block_shape_at`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 606 | 1.176 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_ray(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | El único bloque que se comprueba. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Dónde empieza la línea. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Dónde termina. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Qué forma del bloque cuenta. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Qué fluidos cuentan. |
+
+Resultado: [`layouts:LiveRayHit`](types.md#liverayhit). Un `LiveRayHit` por contacto. Si la línea no toca nada o no tiene longitud, la lista queda vacía.
+
+## block_signals
+
+Las señales de redstone en una posición. El polvo apunta hacia donde se lo permiten los bloques que lo rodean, así que todos los chunks a 3 bloques o menos tienen que estar completos, no estar descargándose y, en una llamada de región, ser de la región. Si no, devuelve `not_found` o `out_of_region`, nunca una suposición. Los cambios pendientes de la misma llamada aún no cuentan. Devuelve `conflict` si las `block_rules` de un plugin deciden la energía de este bloque o de uno a 2 bloques como máximo, `unsupported` para un bloque cuya señal el servidor no conoce, `bad_argument` para una altura fuera del mundo y `wrong_phase` en una consulta de permisos o una llamada de `mob_ai`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 607 | 1.176 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_signals(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición en ese mundo. |
+
+Resultado: [`layout:BlockSignals`](types.md#blocksignals). Las señales en sus seis lados.
+
+## block_check
+
+Si un estado de bloque podría mantenerse en una posición y si asfixiaría a alguien ahí. No coloca nada. Todos los chunks a 1 bloque o menos tienen que estar completos y, en una llamada de región, ser de la región. Los cambios pendientes de la misma llamada aún no cuentan. Devuelve `unsupported` para un bloque cuya regla el servidor no conoce y, por lo demás, lo mismo que `block_shape_at`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 608 | 1.176 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_check(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint32_t* out);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición en ese mundo. |
+| `state` | `u32` | El ID en ejecución del estado de bloque que se prueba. |
+
+Resultado: `u32`. Bits de `BlockCheck`.

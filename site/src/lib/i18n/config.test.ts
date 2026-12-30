@@ -5,6 +5,7 @@ import config from '../../../next.config';
 import { calciteSettings, read } from '@/lib/repo';
 import { DIRECTORY_LOCALES } from '@/lib/store/listing';
 import { getClientDict } from './client';
+import { getForumDict } from './forum';
 import { getServerDict } from './server';
 import { SETTING_ABOUT } from './settings-docs';
 import { getStoreDict } from './store';
@@ -173,7 +174,7 @@ function checkTranslation(en: unknown, translated: unknown, key: string) {
 for (const locale of LOCALES) {
 	if (locale === 'en') continue;
 	test(`${locale} preserves the placeholders in every English string`, () => {
-		for (const get of [getClientDict, getServerDict, getStoreDict]) {
+		for (const get of [getClientDict, getServerDict, getStoreDict, getForumDict]) {
 			checkTranslation(get('en'), get(locale), get.name);
 		}
 	});

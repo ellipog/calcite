@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråga. `block_entity_data` säger det, med datan efter 24 byte värld, position och tillstånd. Det kommer efter `place`, men `/setblock` och `/fill` med `strict` utelämnar `place`, så ta emot en blockentitet som du inte känner till där också.
+Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråga. `block_entity_data` säger det, med datan efter 24 byte värld, position och tillstånd. Det kommer efter `place`, men `/setblock` och `/fill` med `strict` utelämnar `place`, så ta emot en blockentitet som du inte känner till där också. Sedan API 1.173 gäller det också en annan plugins `live_block_entity_write`, och dess `live_block_entity_read` frågar först med `block_entity_read`. Så tar en plugin som flyttar block med sig det du har i minnet.
 
 ### Monstergeneratorer {#spawners}
 
@@ -359,7 +359,9 @@ Använd `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Lägger till en, släpper en stack, tar bort en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Sätter den någonstans, flyttar den så långt som block låter den, sätter dess hastighet, tar den till en annan värld. |
 | `live_entity_set` | Sätter ett tal för den, efter en `LIVE_FIELD_*`: hälsa i halva hjärtan, eld i tickar, fallsträcka i block och så vidare. |
-| `live_entity_get` | Läser `LIVE_FIELD_FISHING_MAX_DISTANCE` för en fiskekrok eller ett av rörelsefälten nedan. Se `live_entity` och `live_entity_read` för andra värden. |
+| `live_entity_get` | Läser `LIVE_FIELD_FISHING_MAX_DISTANCE` för en fiskekrok, ett av rörelsefälten nedan eller [vad en mobb håller på med](entities.md#mob-states). Se `live_entity` och `live_entity_read` för andra värden. |
+| `live_mob_link`, `live_mob_link_set` | Entiteten som en mobb håller sig till eller är ute efter: det en groda siktar på med tungan, laman före eller efter i karavanen, fisken som ett stim följer, en mobbs mål, vem vart och ett av en withers huvuden är ute efter. |
+| `live_mob_spot`, `live_mob_spot_set` | Blocket som en mobb har i minnet: en allays jukebox, dit en fladdermus flyger, en delfins skatt. Du hittar typer för dem under [Mobbars tillstånd](entities.md#mob-states). |
 | `live_entity_read`, `live_entity_write` | Dess sparade data, läst och sammanfogad som `/data` gör. Långsammare än de andra. |
 | `live_entity_kept`, `live_entity_keep` | Pluginens egen data på en entitet, vilken som helst, sparad med den. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Skadar den, gör det som följer på en attack, ger eller tar bort en effekt, skickar dess händelse till klienter, svingar dess arm. |
@@ -367,6 +369,7 @@ Använd `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`
 | `live_entity_hurt_animation` | Visar träffen direkt utan att orsaka skada. Tar samma argument som `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Att rida, vem som rider, var en ryttare sitter. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Kontrollera `raid_status` innan du använder rädens id. Lämna den nuvarande räden innan du går med i en annan. Ange false till `live_raider_leave` för att en räd i närheten inte ska ta tillbaka angriparen. En skyddsregel vid angriparen eller rädens mitt kan hindra ändringen. |
+| `live_raids`, `live_raid_heroes`, `live_raid_set` | Räderna i en värld, vilka som har stridit i en av dem och dess omennivå eller antal vågor. `Raids` i `calcite.raids` hittar en räd efter id eller plats. En skyddsregel vid rädens mitt kan neka en ändring. |
 | `live_entity_stack`, `live_entity_stack_set` | Det som den håller, bär eller är, efter en `LIVE_SLOT_*`. `LIVE_SLOT_ITEM` läser eller ersätter hela stapeln med komponenter. En ram eller ett litet eller stort eldklot tar ett föremål. Vid tömning får eldklotet tillbaka en eldladdning. För pilar och treuddar återställs standardstapeln för upplockning. Föremålsvisningen behåller sina andra inställningar. Den här platsen öppnar aldrig ett fordons förråd. Före 1.93 nådde den bara släppta föremål och plugintyper. Andra ger `bad_argument`, även andra kastade föremål. En treudd i luften behåller den lojalitet och glans som den kastades med. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | Det som klienter får veta om den: synkade värden, data när de börjar se den, ett eget spawnpaket från modden, synkade värden på entiteter som inte är pluginens. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dess låda, ett block som den går igenom, och vad blocken som den är i gör med den. |
@@ -465,6 +468,7 @@ Använd `ArrowEdit` på vanliga pilar och spektralpilar. Ange minst ett fält. `
 | `live_player_cooldown`, `live_player_using` | Ett föremåls nedkylning, och att hålla inne användning. |
 | `live_player_stack_cooldown` | Gruppen i stapelns `use_cooldown` eller föremålets ID om gruppen saknas. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Ger ett framstegs kriterium, lägger till i en statistik, läser en. |
+| `live_player_revoke` | Tar tillbaka ett kriterium i ett framsteg, eller alla. [`calcite.advancements`](players.md#advancements) läser dem med tidpunkter. |
 | `live_player_stat_edit` | Rätta en statistikräknare utan att ändra poängen. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om skyddet runt spawn, världsgränsen och andra pluginers skydd låter dem, eller någon som inte är inloggad, ändra ett block, och om deras spelläge gör det. |
 | `live_guarded` | Om andra pluginers skydd låter pluginen själv ändra det som finns på en position. |
@@ -549,6 +553,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` är det som kom fram. `unconfirmed` är det som ingen av ändarna svarar för: misslyckas målets plugin kan den ha lagrat resursen, så den läggs inte tillbaka, eftersom den då kunde dubbleras. Resursen går förlorad när uttaget förbrukade nästan all tid som hängvakten lämnar, för då kan ingen av ändarna tillfrågas igen. Det är troligast i `start` eller med ett lågt `crash-hang-seconds`. Den ger `conflict` när en annan plugin skyddar någon av ändarna, innan något flyttas. Enbart simulering kontrollerar inte skyddet, så fråga `guarded` om du använder `extract` och `insert` själv. `calcite.energy` gör samma sak för energi i samma form som Team Reborn Energy.
 
 `slot(n)` begränsar ett lager till en av dess platser eller tankar, räknade från 0 så som `views` listar dem: `tank.slot(1).move_to(...)`. Utan `calcite.transfer` är det `live_storage_slot_move`. Ägaren svarar då även på `storage_slot_move`, eller med byten 0 när lagret inte har platser som går att nå. Då blir resultatet `unsupported`, och det blir det även vid simulering när ägaren inte svarar alls. Det som målet ändå inte tar emot går tillbaka till samma plats, så om inget kan läggas in där blir det kvar i `unconfirmed`.
+
+Föremål kan också innehålla något, till exempel en tank eller ett batteri. Då har deras definition `storage: 1b`, och instansen svarar på `item_storage_read` och `item_storage_move`. En annan plugin använder `HeldItems`, `HeldFluids` eller `HeldEnergy` från `calcite.transfer` med en stack med ett föremål: `fill_from(ctx, tank, ...)` fyller det från ett blocks lager, och `empty_into(ctx, tank, ...)` tömmer det dit. När de är klara har blocket redan ändrats, men föremålet bara i `stack`. Använd dem därför bara med ett föremål som pluginen får ändra, och lägg tillbaka `stack` på sin plats direkt efteråt. Annars finns det som flyttades två gånger, eller så går det förlorat. `stack` kan då vara ett annat föremål eller tom, så ha en plats för det som kommer tillbaka. Föremålen i en större stack hanteras ett i taget. Det finns från plugin-API 1.172.
 
 ## Menyer {#menus}
 
@@ -641,6 +647,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` kontrollerar alla poster innan någon flyttas. Ange 1 till 256 olika poster. Använd `none` som källa för poster utan lag eller som mål för att lämna laget. Ändrad lagtillhörighet eller ändrat serienummer ger `conflict`.
 
+`LiveTeam.names(ctx)` listar alla lag med API 1.171. `LiveTeam.all(ctx)` läser de lag vars namn inte är tomma och ryms inom gränsen på 128 byte i UTF-8 för `live_team`. `key.add(ctx, holders)` lägger hur många poster som helst i laget och tar bort dem från lagen de var i. Om någon av dem är i ett lag med längre namn flyttas ingen, och du får `budget_exceeded`. `key.take_off(ctx, holders)` tar bort dem som är i laget och lämnar resten i fred. Båda returnerar hur många poster som flyttades. De flyttar högst 256 åt gången, så vid ett fel kan några redan vara flyttade. `key.all_members(ctx)` läser ett lag av valfri storlek, även över gränserna för `members`.
+
 Lagnamn får ta högst 128 byte i UTF-8 och varje post högst 1 024. En ögonblicksbild eller ändring får ta högst 256 KiB. Medlemslistan får innehålla högst 4 096 poster. Varje lista får ta högst 1 MiB. En överskriden gräns ger `budget_exceeded`. Ett större lag kan fortfarande ändras och få fler medlemmar så länge namnet, inställningarna och medlemmarna tar högst 1 MiB tillsammans.
 
 ### Blockeffekter {#block-effects}
@@ -686,6 +694,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 De direkta anropen använder namnlösa NBT-sammansättningar. En saknad poängpost ger noll byte. `serial`, `value` och `expected` har typen `Int`. `criterion` är en sträng. `slots` listar visningsplatsernas namn i ID-ordning. `hearts`, `auto_update`, `read_only` och `locked` är `Byte`-flaggor med värdet 0 eller 1. `title` och `label` är textkomponenter i lagringsformatet. Fältet `type` i `format` kan vara `minecraft:blank`, `minecraft:fixed` med en komponent i `value` eller `minecraft:styled` med stilfält. Senare versioner kan lägga till fält, platser och format. SDK:n ger dig ett format den inte känner till i `other_format`.
 
 Sätt `clear_label` eller `clear_format` till `Byte` 1 och utelämna motsvarande fält. Tomma ändringar, okända eller upprepade nycklar, motstridiga fält och felaktiga typer ger `bad_argument`. Namnen på mål och poster måste ha innehåll. Varje namn får omfatta högst 32 767 UTF-16-kodenheter och 65 535 byte i modifierad UTF-8. NBT-svar och ändringar över 256 KiB eller med fler än 64 nivåer ger `budget_exceeded`.
+
+API 1.171 kan lista resultattavlan, ändra vad visningsplatserna visar och ta bort ett mål. Det här visar poängen bara i spelarlistan, tömmer sidofältet och tar bort förra rundans mål:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` och `LiveObjective.all` omfattar alla mål, eller bara dem med ett visst kriterium, till exempel det som `Statistic.criterion()` ger. `shown_in` hittar målet på en plats. `show` sätter ett mål på en plats i stället för det som var där, och `show_only` tar även bort det från de andra. `DisplaySlot.TeamSidebar(color)` är sidofältet för spelare i ett lag med den färgen. De här anropen returnerar false om inget ändrades. `remove` tar även bort målets poäng. Spelet tillåter ett mål med tomt namn, men inga andra anrop kan läsa det, så bara `names` tar med det.
+
+`score_entries` listar alla poster, `scores_of` läser alla poäng för en och `reset_scores` tar bort posten med alla poängen. En post vars sista mål har tagits bort står kvar tills den nollställs. De direkta anropen är `live_scoreboard_names` och `live_team_page`, med högst 4 096 namn per sida, `live_display_slot`, `live_objective_remove` och `live_entry_reset`.
 
 ### Märken på kartor {#marks-on-maps}
 
@@ -836,7 +864,7 @@ De flesta av de här dök upp när Create-modden gjordes om till en plugin.
 - **Vad klienter kan få pluginen att minnas.** En payload kan ange vilken position, spelare eller vilket tal som helst. Begränsa hur mycket som behålls för varje spelare, och kasta det vid `player_leave`.
 - **Ett gammalt handtag.** En entitet i en annan värld har ett annat handtag. Behåll UUID:n för det som måste vara, och slå upp dem med `live_entity_by_uuid`.
 - **Ett svar på `craft` som beror på mer än rutnätet.** Servern behåller varje svar.
-- **Recept med en `craft`-hanterare.** Båda anropen använder svar som servern sparat. `live_craft` hoppar över obesvarade recept. `live_craft_preview` stannar vid det första och ger `pending`. Vanlig tillverkning ger svaret, så det kan fortsätta vara `pending` tills någon provar det rutnätet. Ett liveanrop kan inte starta ett annat. Av samma skäl kommer inte `entity_save` och `block_entity_read` under ett anrop: `live_entity_read` ger det som senast behölls.
+- **Recept med en `craft`-hanterare.** Båda anropen använder svar som servern sparat. `live_craft` hoppar över obesvarade recept. `live_craft_preview` stannar vid det första och ger `pending`. Vanlig tillverkning ger svaret, så det kan fortsätta vara `pending` tills någon provar det rutnätet. Ett liveanrop kan inte starta ett annat. Av samma skäl kommer inte `entity_save` under ett anrop: `live_entity_read` ger det som senast behölls.
 - **Ett debugbygge i bruk.** Se [gränser](#limits).
 
 ## Testning {#testing}

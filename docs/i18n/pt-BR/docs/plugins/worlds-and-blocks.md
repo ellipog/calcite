@@ -407,8 +407,11 @@ Estas dizem como é um estado de bloco onde quer que ele seja colocado, tanto pa
 | --- | --- | --- |
 | `block_info(state)` | Um [`BlockInfo`](api/types.md#blockinfo): o bloco, a dureza e a resistência a explosões, a luz que ele emite e a que ele tira, o fluido e a entidade de bloco, como ele queima, as faces firmes, o que um pistão faz com ele, o item que o coloca, o quanto ele escorrega, a cor dele em um mapa e bits `BLOCK_FLAG_` como sólido, substituível, que cai ou que precisa de ferramenta. | `bad_argument` para um número que não é um estado. `wrong_phase` durante o carregamento. |
 | `block_shape(state, kind)` | As caixas da colisão, com `BLOCK_SHAPE_KIND_COLLISION`, ou do contorno para o qual um jogador aponta, com `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes cada, e nenhuma para uma forma vazia. | O mesmo, e `bad_argument` para outro tipo de forma. |
+| `block_traits(state)` | Desde a API 1.176, o que um bloco pede a um pistão, seus sons e quais faces sustentam um lampião ou um trilho. | O mesmo que `block_info`, e `wrong_phase` até os pacotes de dados serem lidos. |
 
 `calcite.blocks` lê as respostas para você. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` e `sturdy(info, face)` recebem um `BlockInfo`. `collision(ctx, state)` e `outline(ctx, state)` dão uma lista de `ShapeBox`, e `top(boxes)`, até que altura elas chegam.
+
+Fogo e lava são perguntas separadas. `catches_fire(info)` diz se o fogo pode se espalhar para um bloco, e `burns_away(info)`, se pode destruí-lo. Com um bloco alagado, nenhuma das duas coisas acontece. `lit_by_lava(info)` diz se a lava por perto pode pôr fogo nele. A lava incendeia um baú, para o qual o fogo não se espalha, mas não um fardo de feno, que queima.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
@@ -427,9 +430,29 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 }
 ```
 
-A forma é a do próprio bloco, sem contar nada do que está em volta. No mundo, flores, bambus, espeleotemas pontiagudos e alguns outros ficam um pouco fora do centro, e caixas de shulker, pistões em movimento, andaimes e neve fofa mudam de forma conforme o que contêm ou quem pergunta.
+`BlockTraits.read(ctx, state)` lê `block_info` e `block_traits` juntos. `reaction` é o que o bloco pede a um pistão, e `info.push`, o que um pistão faz com ele. Um baú não pede nada especial e mesmo assim não sai do lugar, por causa da entidade de bloco. `supports(face, support)` diz se uma face sustenta uma alavanca, um lampião ou um trilho. `sounds` tem os sons do bloco conforme os pacotes de dados carregados.
+
+A forma é a do próprio bloco, sem contar nada do que está em volta. No mundo, flores, bambus, espeleotemas pontiagudos e alguns outros ficam um pouco fora do centro, e caixas de shulker, pistões em movimento, andaimes e neve fofa mudam de forma conforme o que contêm ou quem pergunta. Para a forma no lugar em que está, veja [Um bloco onde ele está](#a-block-where-it-stands).
 
 A primeira dessas chamadas faz o servidor calcular todos os estados, uma única vez. Esse tempo não conta para o orçamento de tick de nenhum plugin.
+
+### Nomes de blocos {#block-names}
+
+`block_name(ctx, state)`, de `calcite.item_names`, dá o nome pelo qual os jogadores conhecem um bloco, como um texto que cada cliente mostra no próprio idioma. Precisa da API 1.176.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{block_name}
+import calcite.kit.{to_bytes}
+
+pub fn show_block(ctx: RegionCtx, player: Player, state: u32) ! AbiError {
+    try ctx.player_send(player, to_bytes(try block_name(ctx, state)), true)
+}
+```
+
+Não monte a chave de tradução a partir do ID do bloco. Uma tocha, uma placa, uma cabeça ou um estandarte em uma parede tem o nome do que fica de pé, e os clientes não têm nenhum texto para um estandarte de parede. [`id_translation_key`](api/id.md#id_translation_key) dá a chave certa de um bloco, um item ou um tipo de entidade.
+
+O bloco de um plugin recebe uma chave no namespace do plugin, `block.smith.deco.lamp` para `smith:deco/lamp`, que o seu pacote de recursos pode traduzir. Sem tradução, os jogadores veem o caminho com iniciais maiúsculas, `Deco Lamp`.
 
 ### Pontos de interesse {#points-of-interest}
 
@@ -463,6 +486,43 @@ Desde a API 1.119, `block_fluid_current(world, pos, state)` dá a direção em q
 Só contam as alterações já aplicadas nos vizinhos. No escopo do servidor, `block_get` mostra um bloco que a chamada acabou de colocar, mas a corrente ainda é a de antes.
 
 Retorna `bad_argument` para estado ou altura inválidos, `out_of_region` ao cruzar o limite de uma região, `not_found` se um chunk vizinho não estiver carregado ou estiver sendo descarregado, e `wrong_phase` na chamada de um provedor ou em uma verificação de permissão.
+
+### Um bloco onde ele está {#a-block-where-it-stands}
+
+Desde a API 1.176, estas chamadas leem um bloco na posição dele, em uma região ou no escopo do servidor. Elas nunca carregam um chunk nem tomam por ar um que falta. Em uma verificação de permissão ou chamada de `mob_ai`, retornam `wrong_phase`.
+
+| Chamada | Retorna | Falha com |
+| --- | --- | --- |
+| `block_shape_at(world, pos, state, kind)` | As caixas que `state` teria ali, no formato de `block_shape`. Flores ficam fora do centro, e uma caixa de shulker está tão aberta quanto a que está ali. | `bad_argument` para um estado, tipo ou altura que não existe. `not_found` onde o chunk não está completo ou está sendo descarregado. `out_of_region` fora da região que chama. |
+| `block_ray(world, pos, from, to, blocks, fluids)` | Onde uma linha encontra este único bloco e o fluido dele, o mais próximo primeiro, e por qual lado. Blocos no caminho não a param. | O mesmo, e `conflict` para um bloco que esta chamada do servidor acabou de colocar. |
+| `block_signals(world, pos)` | Os sinais de redstone nos seis lados dele, como [`BlockSignals`](api/types.md#blocksignals). | `not_found` ou `out_of_region` para qualquer chunk a até 3 blocos. `conflict` onde as `block_rules` de um plugin decidem a energia por perto. |
+| `block_check(world, pos, state)` | Bits de [`BlockCheck`](api/types.md#blockcheck): se `state` poderia ficar ali e se sufocaria alguém. | `not_found` ou `out_of_region` para qualquer chunk a até 1 bloco. |
+
+```calx
+import calcite.{AbiError, BlockPos, LIVE_CLIP_OUTLINE, LiveRayHit, RegionCtx, Vec3, World}
+import calcite.placed_blocks.{Signals, fit, passable}
+import calcite.rays.{Ray}
+
+pub fn has_room(ctx: RegionCtx, world: World, pos: BlockPos, state: u32) -> bool ! AbiError {
+    return (try passable(ctx, world, pos)) and (try fit(ctx, world, pos, state)).survives
+}
+
+pub fn looked_at(ctx: RegionCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 5.0)
+    ray.blocks = LIVE_CLIP_OUTLINE
+    return try ray.first_loaded(ctx, world, |_hit| true)
+}
+
+pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    return (try Signals.read(ctx, world, pos)).powered()
+}
+```
+
+`passable` segue a colisão, e `bounding_box`, o contorno. Um portão de cerca aberto tem caixa, mas não para ninguém. `collision_at` e `outline_at` dão todas as caixas em coordenadas do mundo.
+
+Para cada lado, `Signals` tem o que o bloco dali dá a este (`received`), a energia que ele dá diretamente (`direct`), o que este dá para aquele lado (`given`) e a força do pó dali (`dust`). `power()` é o pó mais forte que dá um sinal a ele, ou 15 se só outra coisa dá. Blocos colocados antes na mesma chamada ainda não contam, nem para `block_check`.
+
+`Ray.on_block` testa um bloco. `Ray.first_loaded` percorre até `limit` blocos, 256 por padrão, e falha no primeiro que não consegue ler, então um contato nunca fica atrás de uma lacuna. Uma linha que cruza mais de `limit` blocos falha com `bad_argument` antes de ler qualquer um. Instâncias live usam `Ray.first_block` e `Signals.live` no lugar. No escopo do servidor, o raio atravessa os blocos removidos nesta chamada. Ao encontrar um bloco que a chamada definiu como algo diferente de ar, a busca para com `conflict` até que a mudança entre em vigor.
 
 ## Leitura de placas {#reading-signs}
 

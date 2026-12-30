@@ -22,7 +22,7 @@ description: Find, install, update, remove and roll back plugins with /plugin.
 | `/plugin rollback` | Says what undoing the last change does. `/plugin rollback confirm` does it |
 | `/plugin reload <id>`, `/plugin reload all` | Loads a plugin's file again while the server runs ([Reloading](../plugins/reloading.md)) |
 
-In chat, a store plugin's name opens its page, and the buttons after it do the next step. A button that changes the server only puts its command in your chat box, so nothing happens until you send it.
+In chat, a plugin's name shows more about it, and the title of that answer opens its page in the store. The button at the right does the next step. A button that changes the server only puts its command in your chat box, so nothing happens until you send it.
 
 From RCON, the answers go to the server's log. RCON can install, update, remove or roll back plugins only with `restart-into-from-rcon=true`.
 

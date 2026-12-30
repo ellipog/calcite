@@ -1,16 +1,20 @@
-/// Plan additions and removals over a detached selection of player storage.
-/// Only a later player_item_transaction can apply the replacements.
+/// Plan additions and removals before any item moves. A StoragePlan covers a selection of player
+/// storage, and only a later player_item_transaction can apply it. An InventoryEdit covers any whole
+/// inventory a call can write, and applies itself in that call.
 module storage_plan
 
 import abi
-import calcite.{AbiError, REGISTRY_DATA_COMPONENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_CONFLICT}
+import calcite.{AbiError, Inventory, Player, REGISTRY_DATA_COMPONENT_TYPE, STATUS_BAD_ARGUMENT, STATUS_CONFLICT}
 import item_nbt.{item_bytes, same_item_tag, same_stack}
 import item_transactions.{ItemTransaction}
 import items.{ItemEdit}
-import kit.{Ctx, checked, one_tag}
-import std.nbt.{Tag}
+import kit.{Ctx, checked, one_tag, to_bytes}
+import std.nbt.{Tag, parse_snbt}
 
 const LIMIT: usize = 262144
+const ITEM_LIMIT: usize = 2097152
+const PLAYER_SIZE: u32 = 41
+const PLAYER_STORAGE: u32 = 36
 
 fn invalid() -> AbiError { return AbiError { code: STATUS_BAD_ARGUMENT } }
 
@@ -23,9 +27,9 @@ struct Stack {
 
 // Ignore only the root count. Private data, component removals and inactive
 // enchantments all distinguish stacks. Keep nested counts too.
-fn read(bytes: List<u8>) -> Stack ! AbiError {
+fn read(bytes: List<u8>, limit: usize = LIMIT) -> Stack ! AbiError {
     if bytes.is_empty() { return Stack { key: Shared(Tag.End) } }
-    if bytes.len() > LIMIT { fail invalid() }
+    if bytes.len() > limit { fail invalid() }
     let Tag.Compound(fields) = try one_tag(bytes) else fail invalid()
     let Tag.String(id) = fields.find("id") else fail invalid()
     if id.is_empty() or id == "minecraft:air" { fail invalid() }
@@ -77,7 +81,28 @@ fn one_of<C: Ctx>(ctx: C, item: ItemEdit) -> List<u8> ! AbiError {
 struct Cell {
     slot: u32
     before: Shared<List<u8>>
+    was: Stack
     now: Stack
+}
+
+fn cell_of(slot: u32, before: List<u8>, limit: usize = LIMIT) -> Cell ! AbiError {
+    let was = try read(before, limit)
+    return Cell { slot, before: Shared(before.copy()), was: was.copy(), now: was }
+}
+
+fn changed(cell: Cell) -> bool {
+    return cell.was.count != cell.now.count or not same_item_tag(cell.was.key.value, cell.now.key.value)
+}
+
+fn swaps(cells: List<Cell>) -> ItemTransaction? ! AbiError {
+    var plan = ItemTransaction.new()
+    var any = false
+    for cell in cells {
+        if not changed(cell) { continue }
+        try plan.replace(cell.slot, cell.before.value, try encode(cell.now))
+        any = true
+    }
+    return if any { some(plan) } else { none }
 }
 
 /// Stacks in selection order, including changes already planned.
@@ -117,7 +142,7 @@ impl StoragePlan {
             let bit = 1u64 << u64(slot)
             if (seen & bit) != 0 { fail AbiError { code: STATUS_CONFLICT } }
             seen |= bit
-            plan.cells.push(Cell { slot, before: Shared(before.copy()), now: try read(before) })
+            plan.cells.push(try cell_of(slot, before))
         }
         return plan
     }
@@ -217,14 +242,316 @@ impl StoragePlan {
     /// Produce one replacement per changed slot, or none for no net change.
     /// The host compares each original stack again when staging the request.
     pub fn transaction(self) -> ItemTransaction? ! AbiError {
-        var plan = ItemTransaction.new()
-        var changed = false
-        for cell in self.cells {
-            let was = try read(cell.before.value)
-            if was.count == cell.now.count and same_item_tag(was.key.value, cell.now.key.value) { continue }
-            try plan.replace(cell.slot, cell.before.value, try encode(cell.now))
-            changed = true
-        }
-        return if changed { some(plan) } else { none }
+        return try swaps(self.cells)
     }
+}
+
+/// Every slot of one inventory with the changes planned so far. Read it, plan and apply it in one
+/// call. Nothing moves before `apply`, so an edit you drop changes nothing.
+///
+/// Storage is where items are put away. For a player that's slots 0 to 35, without the armor and
+/// the off hand. `add`, `take`, `clear_type`, `clear_exact` and `stock` keep to it.
+///
+/// Declare API 1.56 or newer. An older version hides inactive enchantments from the plugin, so an
+/// edit could lose them. To edit a tracked menu, declare 1.174 or newer. An older version can still
+/// read an edit that the server has discarded.
+pub struct InventoryEdit {
+    inventory: Inventory
+    player_inventory: bool = false
+    storage: StoragePlan
+    rest: StoragePlan
+}
+
+impl InventoryEdit {
+    /// All 41 slots of a player in this region.
+    pub fn of_player<C: Ctx>(ctx: C, player: Player, maximum: u32 = 99) -> InventoryEdit ! AbiError {
+        var raw = 0u64
+        _ = try checked(abi.player_inventory(ctx.token_of(), player.raw, mut raw))
+        var edit = try InventoryEdit.read(ctx, Inventory { raw }, storage: some(PLAYER_STORAGE), maximum: maximum)
+        edit.player_inventory = true
+        return edit
+    }
+
+    /// Any inventory this call has a handle for, such as the one in container_open. All slots
+    /// are storage unless you say how many to use, counting from the first. `maximum`, from 1 to
+    /// 99, caps the stacks that `add` makes. Use `of_player` for a player's own inventory.
+    pub fn read<C: Ctx>(ctx: C, inventory: Inventory, storage: u32? = none, maximum: u32 = 99) -> InventoryEdit ! AbiError {
+        let size = try checked(abi.inventory_size(ctx.token_of(), inventory.raw))
+        var stacks = List<List<u8>>()
+        for slot in 0..size {
+            var held = List<u8>()
+            _ = try checked(abi.inventory_get(ctx.token_of(), inventory.raw, u32.wrap(slot), mut held))
+            stacks.push(held)
+        }
+        return try InventoryEdit.of_stacks(inventory, stacks, storage, maximum)
+    }
+
+    fn of_stacks(inventory: Inventory, stacks: List<List<u8>>, storage: u32?, maximum: u32) -> InventoryEdit ! AbiError {
+        let size = u32.wrap(stacks.len())
+        let kept = storage ?? size
+        if kept > size or maximum < 1 or maximum > 99 { fail invalid() }
+        var edit = InventoryEdit { inventory, storage: StoragePlan { maximum }, rest: StoragePlan { maximum } }
+        for (i, held) in stacks.enumerate() {
+            let cell = try cell_of(u32.wrap(i), held, ITEM_LIMIT)
+            if cell.slot < kept { edit.storage.cells.push(cell) } else { edit.rest.cells.push(cell) }
+        }
+        return edit
+    }
+
+    fn cells(self) -> List<Cell> {
+        var all = self.storage.cells.copy()
+        all.extend(self.rest.cells)
+        return all
+    }
+
+    fn put(mut self, slot: usize, stack: Stack) {
+        let kept = self.storage.cells.len()
+        if slot < kept { self.storage.cells[slot].now = stack.copy() } else { self.rest.cells[slot - kept].now = stack.copy() }
+    }
+
+    // Read every stack before the first one is planned, so a bad one leaves the plan alone.
+    fn fill(mut self, size: usize, stacks: List<List<u8>>) ! AbiError {
+        if stacks.len() > size { fail invalid() }
+        var ready = List<Stack>()
+        for held in stacks { ready.push(try read(held, ITEM_LIMIT)) }
+        while ready.len() < size { ready.push(Stack { key: Shared(Tag.End) }) }
+        for (slot, stack) in ready.enumerate() { self.put(slot, stack) }
+    }
+
+    pub fn size(self) -> u32 { return u32.wrap(self.storage.cells.len() + self.rest.cells.len()) }
+
+    /// How many of the first slots are storage.
+    pub fn storage_size(self) -> u32 { return u32.wrap(self.storage.cells.len()) }
+
+    /// What a slot holds after the planned changes, as inventory_get gives it. Empty bytes are an
+    /// empty slot.
+    pub fn stack(self, slot: u32) -> List<u8> ! AbiError {
+        if slot >= self.size() { fail invalid() }
+        let (at, kept) = (usize(slot), self.storage.cells.len())
+        return try shown(if at < kept { self.storage.cells[at].copy() } else { self.rest.cells[at - kept].copy() })
+    }
+
+    /// Every slot in order, with empty bytes for the empty ones.
+    pub fn contents(self) -> List<List<u8>> ! AbiError {
+        var out = List<List<u8>>()
+        for cell in self.cells() { out.push(try shown(cell)) }
+        return out
+    }
+
+    /// The storage slots of `contents`.
+    pub fn storage_contents(self) -> List<List<u8>> ! AbiError {
+        var out = List<List<u8>>()
+        for cell in self.storage.cells { out.push(try shown(cell)) }
+        return out
+    }
+
+    /// The storage stacks that would merge with the sample. `exact` also has the sample's count.
+    pub fn stock<C: Ctx>(self, ctx: C, item: ItemEdit) -> Stock ! AbiError {
+        return try self.storage.stock(ctx, item)
+    }
+
+    /// Put items away: on stacks that match first, then in empty slots. Returns how many went in,
+    /// like StoragePlan.insert. The item is a sample, so its own count doesn't matter.
+    pub fn add<C: Ctx>(mut self, ctx: C, item: ItemEdit, quantity: u32) -> u32 ! AbiError {
+        return try self.storage.insert(ctx, item, quantity)
+    }
+
+    /// Take matching items out of storage in slot order. Returns how many came out, like
+    /// StoragePlan.remove. Compare it with `quantity` before you apply the edit to take all or
+    /// nothing.
+    pub fn take<C: Ctx>(mut self, ctx: C, item: ItemEdit, quantity: u32) -> u32 ! AbiError {
+        return try self.storage.remove(ctx, item, quantity)
+    }
+
+    /// `take`, then the same from the slots that aren't storage: a player's armor and off hand.
+    pub fn take_anywhere<C: Ctx>(mut self, ctx: C, item: ItemEdit, quantity: u32) -> u32 ! AbiError {
+        let stored = try self.take(ctx, item, quantity)
+        return stored + try self.rest.remove(ctx, item, quantity - stored)
+    }
+
+    /// Replace one slot, in storage or not. Pass bytes as inventory_get gives them, empty to clear.
+    pub fn set(mut self, slot: u32, stack: List<u8>) ! AbiError {
+        if slot >= self.size() { fail invalid() }
+        self.put(usize(slot), try read(stack, ITEM_LIMIT))
+    }
+
+    /// Replace every slot, armor and off hand too. Slots past the end of the list are cleared. A
+    /// longer list than the inventory fails.
+    pub fn set_contents(mut self, stacks: List<List<u8>>) ! AbiError {
+        let size = usize(self.size())
+        try self.fill(size, stacks)
+    }
+
+    /// `set_contents` for the storage slots alone.
+    pub fn set_storage_contents(mut self, stacks: List<List<u8>>) ! AbiError {
+        let size = self.storage.cells.len()
+        try self.fill(size, stacks)
+    }
+
+    /// Clear every slot, armor and off hand too.
+    pub fn clear(mut self) {
+        for slot in 0..self.size() { self.put(usize(slot), Stack { key: Shared(Tag.End) }) }
+    }
+
+    pub fn clear_storage(mut self) {
+        for slot in 0..self.storage.cells.len() { self.put(slot, Stack { key: Shared(Tag.End) }) }
+    }
+
+    /// Clear the storage slots with this item, whatever its data and count. Returns how many items
+    /// that takes out.
+    pub fn clear_type(mut self, id: String) -> u32 {
+        let full = if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+        var gone = 0u32
+        for i in 0..self.storage.cells.len() {
+            let same = if let Tag.Compound(key) = self.storage.cells[i].now.key.value { key["id"] == Tag.String(full.copy()) } else { false }
+            if not same { continue }
+            gone += self.storage.cells[i].now.count
+            self.storage.cells[i].now = Stack { key: Shared(Tag.End) }
+        }
+        return gone
+    }
+
+    /// Clear the storage slots whose whole stack equals the item, its count too. Returns how many
+    /// slots that is.
+    pub fn clear_exact<C: Ctx>(mut self, ctx: C, item: ItemEdit) -> u32 ! AbiError {
+        let found = try self.stock(ctx, item)
+        for slot in found.exact { self.put(usize(slot), Stack { key: Shared(Tag.End) }) }
+        return u32.wrap(found.exact.len())
+    }
+
+    /// Write the changed slots and return how many there are. All of them change or none do. Needs
+    /// `world_write`. Fails with conflict if this call has changed one of them since it was read,
+    /// or if an earlier write has already discarded this tracked screen's edit. Other errors are
+    /// those of inventory_set, for example denied for a read-only inventory. The writes land
+    /// once the call succeeds. An edit from an earlier call fails with stale_handle.
+    ///
+    /// If the server refuses a write to a player's inventory after it took one, this panics. That
+    /// stops the handler, drops everything it changed and counts as a fault of the plugin. In
+    /// another inventory the earlier stacks are put back and you get the error.
+    pub fn apply<C: Ctx>(own self, ctx: C) -> u32 ! AbiError {
+        let (token, raw) = (ctx.token_of(), self.inventory.raw)
+        var writes = List<(u32, Shared<List<u8>>, List<u8>)>()
+        for cell in self.cells() {
+            if changed(cell) { writes.push((cell.slot, cell.before.copy(), try encode(cell.now))) }
+        }
+        // Even a no-op must still refer to a live inventory.
+        if writes.is_empty() { _ = try checked(abi.inventory_size(token, raw)) }
+        for (slot, before, _) in writes {
+            var held = List<u8>()
+            _ = try checked(abi.inventory_get(token, raw, slot, mut held))
+            if held != before.value { fail AbiError { code: STATUS_CONFLICT } }
+        }
+        for (i, (slot, _, after)) in writes.enumerate() {
+            let status = abi.inventory_set(token, raw, slot, after)
+            if status >= 0 { continue }
+            // A handler can go on after this error, so nothing it wrote may stay behind. The writes
+            // of some events, like effect_apply, land later. By then a drunk potion is a bottle, and
+            // writing the old stack back would bring the potion back. No other inventory that takes
+            // writes has as many slots as a player's.
+            assert(i == 0 or self.size() != PLAYER_SIZE, "slot {slot} of a player refused its stack with {AbiError { code: status }.name()}")
+            for back in 0..i { assert(abi.inventory_set(token, raw, writes[back].0, writes[back].1.value) >= 0, "couldn't undo an inventory edit") }
+            fail AbiError { code: status }
+        }
+        return u32.wrap(writes.len())
+    }
+
+    /// The same changes for player_item_transaction, or none for no net change. Use it in a command
+    /// or an item use that needs a receipt. Only a plan from `of_player` can do this.
+    pub fn transaction(self) -> ItemTransaction? ! AbiError {
+        if not self.player_inventory or self.size() != PLAYER_SIZE { fail invalid() }
+        return try swaps(self.cells())
+    }
+}
+
+fn shown(cell: Cell) -> List<u8> ! AbiError {
+    return if changed(cell) { try encode(cell.now) } else { cell.before.value.copy() }
+}
+
+fn made(id: str, count: i32, more: str = "") -> List<u8> {
+    return to_bytes(parse_snbt("\{id:'minecraft:{id}',count:{count}{more}\}")!)
+}
+
+// A bag with a named stone at 3, stones at 35 and 40, a helmet at 39 and 90 eggs at 5, more than fit.
+fn sample_bag() -> InventoryEdit {
+    var stacks = List<List<u8>>()
+    for _ in 0..41 { stacks.push([]) }
+    stacks[3] = made("stone", 7, ",components:\{'minecraft:custom_name':'Rock'\}")
+    stacks[5] = made("egg", 90)
+    stacks[35] = made("stone", 2)
+    stacks[39] = made("iron_helmet", 1)
+    stacks[40] = made("stone", 1)
+    var edit = InventoryEdit.of_stacks(Inventory { raw: 1 }, stacks, some(PLAYER_STORAGE), 99)!
+    edit.player_inventory = true
+    return edit
+}
+
+fn occupied(edit: InventoryEdit) -> List<u32> {
+    var out = List<u32>()
+    for (slot, held) in edit.contents()!.enumerate() { if not held.is_empty() { out.push(u32.wrap(slot)) } }
+    return out
+}
+
+@test
+fn clearing_storage_leaves_armor_and_off_hand() {
+    let bag = sample_bag()
+    assert(bag.size() == 41 and bag.storage_size() == 36 and bag.storage_contents()!.len() == 36)
+    var stored = bag.copy()
+    stored.clear_storage()
+    assert(occupied(stored) == [39u32, 40])
+    var all = bag.copy()
+    all.clear()
+    assert(occupied(all).is_empty() and occupied(bag) == [3u32, 5, 35, 39, 40])
+    // By type the name doesn't matter. The off hand isn't storage.
+    var typed = bag.copy()
+    assert(typed.clear_type("stone") == 9 and occupied(typed) == [5u32, 39, 40] and typed.clear_type("minecraft:stone") == 0)
+}
+
+@test
+fn whole_contents_are_replaced_or_nothing_is() {
+    let bag = sample_bag()
+    var whole = bag.copy()
+    whole.set_contents([made("apple", 3), []])!
+    assert(occupied(whole) == [0u32])
+    var stored = bag.copy()
+    stored.set_storage_contents([[], made("apple", 3)])!
+    assert(occupied(stored) == [1u32, 39, 40])
+    var long = List<List<u8>>()
+    for _ in 0..42 { long.push([]) }
+    let err(whole_long) = whole.set_contents(long) else panic("replaced 42 slots")
+    _ = long.pop()
+    let err(stored_long) = stored.set_storage_contents(long) else panic("replaced 41 storage slots")
+    // The second stack is no stack, so the first one isn't planned either.
+    var kept = bag.copy()
+    let err(broken) = kept.set_contents([made("apple", 3), made("apple", 0)]) else panic("took an empty count")
+    let err(past) = kept.set(41, []) else panic("wrote slot 41")
+    let err(beyond) = kept.stack(41) else panic("read slot 41")
+    for e in [whole_long, stored_long, broken, past, beyond] { assert(e.code == STATUS_BAD_ARGUMENT) }
+    assert(kept.contents()! == bag.contents()! and kept.transaction()! == none)
+}
+
+@test
+fn slots_walk_both_ways_and_keep_oversized_stacks() {
+    var bag = sample_bag()
+    // A stack of more than fits is left as it is unless something changes it.
+    assert(bag.stack(5)! == made("egg", 90))
+    bag.set(5, made("egg", 80))!
+    assert(read(bag.stack(5)!)!.count == 80)
+    for slot in 0..bag.size() { if bag.stack(slot)!.is_empty() { bag.set(slot, made("dirt", 1))! } }
+    for back in 1..=bag.size() {
+        let slot = bag.size() - back
+        if read(bag.stack(slot)!)!.count == 1 { bag.set(slot, [])! }
+    }
+    assert(occupied(bag) == [3u32, 5, 35])
+    // Only a player's inventory can become a player transaction.
+    let chest = InventoryEdit.of_stacks(Inventory { raw: 1 }, [[], []], none, 99)!
+    let err(other) = chest.transaction() else panic("a chest isn't a player")
+    let err(more) = InventoryEdit.of_stacks(Inventory { raw: 1 }, [[]], some(2), 99) else panic("more storage than slots")
+    let err(cap) = InventoryEdit.of_stacks(Inventory { raw: 1 }, [], none, 0) else panic("stacks of nothing")
+    // An open hopper also has 41 slots. A storage limit does not turn it into a player.
+    var hopper = InventoryEdit.of_stacks(Inventory { raw: 1 }, bag.contents()!, some(36), 99)!
+    hopper.clear()
+    let err(menu) = hopper.transaction() else panic("took a player payment from a hopper")
+    assert(InventoryEdit.of_stacks(Inventory { raw: 1 }, bag.contents()!, none, 99)!.storage_size() == 41)
+    for e in [other, more, cap, menu] { assert(e.code == STATUS_BAD_ARGUMENT) }
+    assert(chest.storage_size() == 2)
 }

@@ -1,0 +1,227 @@
+/// A plugin reads the loaded advancements and a player's progress in one from a command, built
+/// natively and for the sandbox. The console does the granting, so what it reads is the server's own.
+module test.plugin_advancements
+
+import nbt.snbt.{parse}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import plugin.wasm.{WasmConfig}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import server.log.{Entry}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{copy_dir_all, make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import std.process.{Command, current_exe}
+import test.support.hostile.{Rig, Vanilla, load_vanilla_data, open_server, stopped, with_registries}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, typed}
+import world.advancements.{Advancement, Advancements}
+
+const TRAIL: str = #"
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.advancements.{Advancement, AdvancementProgress}
+import calcite.attrs.{command, plugin}
+import calcite.kit.{Source, Text}
+import std.nbt.{Tag}
+
+@plugin(id: "trail", api: "1.171")
+pub struct Trail {
+    look: Look
+}
+
+@command("look")
+pub fn look(ctx: RegionCtx, src: Source, what: String) -> Text {
+    let p = src.player() else return Text.plain("players only")
+    return match told(ctx, p, what) {
+        ok(line) => Text.plain(line),
+        err(e) => Text.plain("failed with {e.name()}"),
+    }
+}
+
+fn told(ctx: RegionCtx, p: Player, what: String) -> String ! AbiError {
+    return match what {
+        "ids" => try listed(ctx),
+        "tree" => try tree(ctx),
+        "errors" => try refused(ctx, p),
+        _ => try progress(ctx, p),
+    }
+}
+
+// More than fit on one page, so the second has to go on where the first stopped.
+fn listed(ctx: RegionCtx) -> String ! AbiError {
+    let ids = try Advancement.ids(ctx)
+    var seen = Set<String>()
+    for id in ids { seen.insert(id.copy()) }
+    return "{ids.len()} listed, {seen.len()} different, {ids[0]} to {ids[ids.len() - 1]}"
+}
+
+fn place(a: Advancement) -> String {
+    let named = match a.name { Tag.String(s) => s.copy(), _ => String("styled") }
+    return "{a.id} {named} parent {a.parent.copy() ?? "none"} root {a.root.copy() ?? "none"} children [{a.children.join(",")}]"
+}
+
+fn tree(ctx: RegionCtx) -> String ! AbiError {
+    let both = try Advancement.read(ctx, "trail:both")
+    var criteria = both.criteria.copy()
+    criteria.sort()
+    let needs = both.requirements.map(|group| group.join("|")).join("&")
+    let d = both.display else return String("no display")
+    let shown = "{d.frame} background {d.background.copy() ?? "none"} toast {d.show_toast} chat {d.announce_to_chat} hidden {d.hidden}"
+    assert(d.title == Tag.String("Both") and d.description == Tag.String("Two of three"))
+    let leaf = try Advancement.read(ctx, "trail:leaf")
+    assert(leaf.display == none)
+    let lost = try Advancement.read(ctx, "trail:lost")
+    return "{place(both)} [{criteria.join(",")}] {needs} {shown}; {place(leaf)}; {place(lost)}"
+}
+
+fn progress(ctx: RegionCtx, p: Player) -> String ! AbiError {
+    let now = try ctx.server_now_millis()
+    let both = try AdvancementProgress.read(ctx, p, "trail:both")
+    var has = both.awarded()
+    var needs = both.remaining()
+    has.sort()
+    needs.sort()
+    for name in has {
+        let at = both.obtained(name) else return "no time for {name}"
+        if at > now or now - at > 60000 { return "{name} at {at}, now {now}" }
+    }
+    // The older call answers from a copy made ahead of the command.
+    assert(both.done == (try ctx.player_advancement_done(p, "trail:both")))
+    return "{if both.done { "done" } else { "open" }} has [{has.join(",")}] needs [{needs.join(",")}]"
+}
+
+fn refused(ctx: RegionCtx, p: Player) -> String ! AbiError {
+    var out = List<String>()
+    for id in ["trail:absent", "Bad ID", "minecraft:", "a:b:c"] {
+        let info = match ctx.advancement_info(String(id)) { ok(_) => "read", err(e) => e.name() }
+        let mine = match ctx.player_advancement(p, String(id)) { ok(_) => "read", err(e) => e.name() }
+        let page = match ctx.advancement_list(String(id)) { ok(_) => "read", err(e) => e.name() }
+        assert(info == mine and mine == page, "{id}: {info}, {mine}, {page}")
+        out.push(String(info))
+    }
+    let old = Player { raw: p.raw + (1u64 << 32) }
+    out.push(String(match ctx.player_advancement(old, "trail:both") { ok(_) => "read", err(e) => e.name() }))
+    return out.join(" ")
+}
+"#
+
+// Vanilla's data with a small tree of its own after the rest, and every ID there is, in order.
+fn data() -> (Vanilla, List<String>) {
+    let base = load_vanilla_data()
+    let criteria = #"criteria:{left:{trigger:"minecraft:impossible"},right:{trigger:"minecraft:impossible"},spare:{trigger:"minecraft:impossible"}}"#
+    let go = #"criteria:{go:{trigger:"minecraft:impossible"}},requirements:[[go]]"#
+    let display = #"display:{title:"Both",description:"Two of three",icon:{id:"minecraft:map"},frame:goal,show_toast:0b,announce_to_chat:0b,hidden:1b}"#
+    var all = base.advancements.value.all.copy()
+    var registries = base.registries.value.copy()
+    let at = registries.find_reloadable(String("advancement"))!
+    for (id, value) in [
+        ("trail:root", "\{{go},display:\{title:\"Trail\",description:\"\",icon:\{id:\"minecraft:stick\"\},announce_to_chat:0b\}\}"),
+        ("trail:both", "\{parent:\"trail:root\",{criteria},requirements:[[left],[right,spare]],{display}\}"),
+        ("trail:leaf", "\{parent:\"trail:both\",{go}\}"),
+        ("trail:lost", "\{parent:\"trail:absent\",{go}\}"),
+    ] {
+        all.push(Advancement.of(String(id), parse(value)!))
+        registries.reloadable[at].add(Identifier.parse(String(id))!, none)
+    }
+    let ids = all.map(|a| a.id.copy())
+    var v = with_registries(base, registries)
+    var logs = List<Entry>()
+    v.advancements = Shared(Advancements.made(all, mut logs))
+    v.world.advancements = some(v.advancements.copy())
+    v.world.settings.command_spam_threshold_seconds = 0
+    return (v, ids)
+}
+
+fn started(dir: String, runtime: String, vanilla: Vanilla) -> Rig {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), trusted: [String("trail")] }
+    settings.budgets.tick_ms = 5000
+    if runtime == "wasm" { settings.wasm = some(WasmConfig { allow_download: true }) }
+    var host = PluginHost.start(settings, [])
+    for n in host.take_notices() {
+        if let Notice.Refused(id, problem) = n { panic("{id}: {why(problem, Locale.En)}") }
+    }
+    assert(host.plugins.len() == 1 and host.plugins[0].runtime == runtime)
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), join(dir, "world"), true)
+    srv.install_plugins(host)
+    let port = srv.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+}
+
+fn looks(rig: mut Rig, client: usize, what: str, wanted: String) {
+    let got = typed(mut rig, client, "trail:look {what}")
+    assert(got == wanted, "{what}: expected {wanted}, got {got}")
+}
+
+fn exercise(dir: String, runtime: String) {
+    let (vanilla, ids) = data()
+    assert(ids.len() > 1024, "one page has them all")
+    var rig = started(dir, runtime, vanilla)
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    rig.tick()
+    looks(mut rig, steve, "ids", "{ids.len()} listed, {ids.len()} different, {ids[0]} to trail:lost")
+    let both = "trail:both styled parent trail:root root trail:root children [trail:leaf] [left,right,spare] left&right|spare goal background none toast false chat false hidden true"
+    looks(mut rig, steve, "tree", "{both}; trail:leaf trail:leaf parent trail:both root trail:root children []; trail:lost trail:lost parent none root none children []")
+    looks(mut rig, steve, "errors", String("not_found bad_argument bad_argument bad_argument stale_handle"))
+
+    let nothing = "open has [] needs [left,right,spare]"
+    looks(mut rig, steve, "mine", String(nothing))
+    for (command, wanted) in [
+        ("grant Steve only trail:both left", "open has [left] needs [right,spare]"),
+        ("grant Steve only trail:both spare", "done has [left,spare] needs [right]"),
+        ("revoke Steve only trail:both left", "open has [spare] needs [left,right]"),
+        ("grant Steve only trail:both", "done has [left,right,spare] needs []"),
+        ("revoke Steve only trail:both", nothing),
+    ] {
+        rig.console("advancement {command}")
+        rig.tick()
+        looks(mut rig, steve, "mine", String(wanted))
+        looks(mut rig, alex, "mine", String(nothing))
+    }
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("{f.handler}: {f.message}") }
+        }
+        d.host.shutdown()
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_ADVANCEMENTS_DIR") {
+        let runtime = variable("CALCITE_ADVANCEMENTS_RUNTIME")!
+        let workers = case_workers()
+        set_workers(workers)
+        exercise(dir, runtime.copy())
+        println("{runtime} advancement reads, {workers} workers")
+        return
+    }
+    let prebuilt = variable("CALCITE_ADVANCEMENTS_FIXTURES")
+    let publish = "CALCITE_BUILD_ADVANCEMENTS_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["trail"]) {
+        let dir = temp_dir()!
+        let plugins = join(dir.copy(), "plugins")
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), plugins.copy())!
+        } else {
+            assert(build_plugin(dir.copy(), "trail", String(TRAIL), "\"commands\"", runtime == "wasm", "1.171"), "building trail needs calx")
+        }
+        if let root = variable(publish) {
+            make_dir_all(root.copy())!
+            copy_dir_all(plugins, join(root, String(runtime)))!
+        } else {
+            for workers in [1, 4] {
+                let child = Command.new(current_exe()).arg("plugin_advancements").env("CALCITE_ADVANCEMENTS_DIR", dir.copy()).env("CALCITE_ADVANCEMENTS_RUNTIME", String(runtime)).env("CALCITE_CASE_WORKERS", "{workers}").output()!
+                assert(child.status.success(), "{runtime} on {workers} workers: {child.text()}{child.error_text()}")
+                print(child.text())
+            }
+        }
+        remove_dir_all(dir)!
+    }
+    println("ok")
+}

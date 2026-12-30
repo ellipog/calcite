@@ -11,7 +11,7 @@ description: 读取和更改物品栏，创建物品，并打开没有对应方�
 
 ## inventory_size
 
-获取物品栏的槽位数。
+获取物品栏的槽位数。如果插件声明了 API 1.174 或更高版本，对受跟踪菜单的编辑有一次写入失败后，读取该编辑会返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -29,7 +29,7 @@ int32_t calcite_v1_inventory_size(uint64_t ctx, uint64_t inventory);
 
 ## inventory_get
 
-槽位中的物品堆。
+槽位中的物品堆。如果插件声明了 API 1.174 或更高版本，对受跟踪菜单的编辑有一次写入失败后，读取该编辑会返回 `conflict`。
 
 | ID | 引入版本 | 作用域 | 能力 | 特性 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -514,3 +514,22 @@ int32_t calcite_v1_player_drop_stack(uint64_t ctx, uint64_t player, int64_t requ
 | `scatter` | `bool` | 为 true 时向随机方向抛出物品。为 false 时朝玩家注视的方向抛出。 |
 
 成功时返回 0。
+
+## item_compost_chance
+
+物品堆中的单个物品为堆肥桶增加一层的概率，范围为 0 到 1。取决于物品堆的 `compostable` 组件和已加载的数据包。达到 7 层的堆肥桶不再接受任何物品，因此概率为 0。物品堆为空或堆肥桶不接受该物品时返回 `not_found`。数据包让概率取决于堆肥桶方块状态以外的因素时返回 `unsupported`。物品堆或状态无效时返回 `bad_argument`。加载期间返回 `wrong_phase`。NBT 格式错误或末尾有多余字节时返回 `bad_layout`。只接受堆肥桶的方块状态。算术运算和需要超过 256 步提供器求值的规则也会返回 `unsupported`。具名谓词、上下限或次数本身也要抽取的 `uniform` 或 `binomial`，以及 `p` 不是普通数字的 `binomial` 也一样。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 609 | 1.176 | region, global, worldgen, net, storage, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_item_compost_chance(uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, uint32_t state, double* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `stack` | `bytes` | NBT 格式的物品堆。 |
+| `state` | `u32` | 堆肥桶的方块状态。在原版中，空堆肥桶总能得到第一层。 |
+
+结果： `f64`. 概率。堆肥桶接受但永远不会增加层数的物品也是 0。

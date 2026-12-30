@@ -407,8 +407,11 @@ De här säger hur ett blocktillstånd är var det än placeras, för vanillas b
 | --- | --- | --- |
 | `block_info(state)` | En [`BlockInfo`](api/types.md#blockinfo): blocket, dess hårdhet och explosionsmotstånd, ljuset det ger och tar, dess vätska och blockentitet, hur det brinner, dess stadiga sidor, vad en kolv gör med det, föremålet som placerar det, hur halt det är, dess färg på en karta, och `BLOCK_FLAG_`-bitar som solitt, ersättningsbart, fallande eller kräver verktyg. | `bad_argument` för ett tal som inte är ett tillstånd. `wrong_phase` under laddningen. |
 | `block_shape(state, kind)` | Lådorna i dess kollision, för `BLOCK_SHAPE_KIND_COLLISION`, eller i konturen en spelare pekar på, för `BLOCK_SHAPE_KIND_OUTLINE`. 48 byte var, och inga för en tom form. | Detsamma, och `bad_argument` för en annan sorts form. |
+| `block_traits(state)` | Sedan API 1.176: vad ett block ber en kolv om, dess ljud och vilka sidor som håller uppe en lykta eller en räls. | Detsamma som `block_info`, och `wrong_phase` tills datapaketen har lästs. |
 
 `calcite.blocks` läser svaren åt dig. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` och `sturdy(info, face)` tar en `BlockInfo`. `collision(ctx, state)` och `outline(ctx, state)` ger en lista med `ShapeBox`, och `top(boxes)` hur högt de når.
+
+Eld och lava är olika frågor. `catches_fire(info)` säger om eld kan sprida sig till ett block, och `burns_away(info)` om den kan förstöra blocket. Med ett vattenfyllt block händer ingetdera. `lit_by_lava(info)` säger om lava i närheten kan sätta eld på det. Lava antänder en kista, som eld inte sprider sig till, men inte en höbal, som brinner.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
@@ -427,9 +430,29 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 }
 ```
 
-Formen är blockets egen, utan hänsyn till det som finns runt om. I världen står blommor, bambu, spetsig droppsten och några få till lite vid sidan av mitten, och shulkerlådor, kolvar i rörelse, byggnadsställningar och pudersnö ändrar form efter vad de innehåller eller vem som frågar.
+`BlockTraits.read(ctx, state)` läser `block_info` och `block_traits` tillsammans. `reaction` är vad blocket ber en kolv om och `info.push` vad en kolv gör med det. En kista ber inte om något särskilt och står ändå kvar, på grund av sin blockentitet. `supports(face, support)` säger om en sida håller uppe en spak, en lykta eller en räls. `sounds` har blockets ljud så som de inlästa datapaketen ger dem.
+
+Formen är blockets egen, utan hänsyn till det som finns runt om. I världen står blommor, bambu, spetsig droppsten och några få till lite vid sidan av mitten, och shulkerlådor, kolvar i rörelse, byggnadsställningar och pudersnö ändrar form efter vad de innehåller eller vem som frågar. Formen på plats beskrivs under [Ett block där det står](#a-block-where-it-stands).
 
 Det första av de här anropen får servern att räkna ut alla tillstånd, en enda gång. Den tiden räknas inte in i en plugins tickbudget.
+
+### Blocknamn {#block-names}
+
+`block_name(ctx, state)` i `calcite.item_names` ger namnet som spelarna känner ett block under, som text som varje klient visar på sitt eget språk. Det kräver API 1.176.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{block_name}
+import calcite.kit.{to_bytes}
+
+pub fn show_block(ctx: RegionCtx, player: Player, state: u32) ! AbiError {
+    try ctx.player_send(player, to_bytes(try block_name(ctx, state)), true)
+}
+```
+
+Bygg inte översättningsnyckeln av blockets ID. En fackla, en skylt, ett huvud eller en fana på en vägg har den ståendes namn, och klienter har ingen text alls för en fana på en vägg. [`id_translation_key`](api/id.md#id_translation_key) ger rätt nyckel för ett block, ett föremål eller en entitetstyp.
+
+En plugins block får en nyckel i pluginens namnrymd, `block.smith.deco.lamp` för `smith:deco/lamp`, som ditt resurspaket kan översätta. Utan översättning ser spelarna sökvägen med stor bokstav i varje ord, `Deco Lamp`.
 
 ### Intressepunkter {#points-of-interest}
 
@@ -463,6 +486,43 @@ Sedan API 1.119 ger `block_fluid_current(world, pos, state)` riktningen som en v
 Bara genomförda ändringar hos grannarna räknas. I serveromfånget visar `block_get` ett block som anropet just har satt, men strömmen är fortfarande den från innan.
 
 Funktionen ger `bad_argument` för ogiltigt tillstånd eller ogiltig höjd, `out_of_region` över en regiongräns, `not_found` om en grannchunk inte är inläst eller håller på att laddas ur, och `wrong_phase` i anropet till en leverantör eller i en behörighetskontroll.
+
+### Ett block där det står {#a-block-where-it-stands}
+
+Sedan API 1.176 läser de här anropen ett block på dess position, i en region eller i serveromfånget. De läser aldrig in en chunk och tar aldrig en som saknas för luft. I en behörighetskontroll eller ett `mob_ai`-anrop ger de `wrong_phase`.
+
+| Anrop | Returnerar | Misslyckas med |
+| --- | --- | --- |
+| `block_shape_at(world, pos, state, kind)` | Lådorna som `state` skulle ha där, i samma format som `block_shape`. Blommor står vid sidan av mitten, och en shulkerlåda är lika öppen som den som står där. | `bad_argument` för ett tillstånd, en sort eller en höjd som inte finns. `not_found` där chunken inte är helt inläst eller är på väg ut. `out_of_region` utanför den anropande regionen. |
+| `block_ray(world, pos, from, to, blocks, fluids)` | Var en linje träffar just det här blocket och dess vätska, det närmaste först, och på vilken sida. Block emellan stoppar den inte. | Detsamma, och `conflict` för ett block som det här serveranropet just har satt. |
+| `block_signals(world, pos)` | Redstonesignalerna på dess sex sidor, som [`BlockSignals`](api/types.md#blocksignals). | `not_found` eller `out_of_region` för varje chunk inom 3 block. `conflict` där `block_rules` i en plugin avgör styrkan i närheten. |
+| `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck)-bitar: om `state` kunde stå kvar där, och om det skulle kväva någon. | `not_found` eller `out_of_region` för varje chunk inom 1 block. |
+
+```calx
+import calcite.{AbiError, BlockPos, LIVE_CLIP_OUTLINE, LiveRayHit, RegionCtx, Vec3, World}
+import calcite.placed_blocks.{Signals, fit, passable}
+import calcite.rays.{Ray}
+
+pub fn has_room(ctx: RegionCtx, world: World, pos: BlockPos, state: u32) -> bool ! AbiError {
+    return (try passable(ctx, world, pos)) and (try fit(ctx, world, pos, state)).survives
+}
+
+pub fn looked_at(ctx: RegionCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 5.0)
+    ray.blocks = LIVE_CLIP_OUTLINE
+    return try ray.first_loaded(ctx, world, |_hit| true)
+}
+
+pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    return (try Signals.read(ctx, world, pos)).powered()
+}
+```
+
+`passable` går efter kollisionen och `bounding_box` efter konturen. En öppen grind har en låda men stoppar ingen. `collision_at` och `outline_at` ger alla lådor i världskoordinater.
+
+För varje sida har `Signals` vad blocket där ger det här (`received`), vad det driver det direkt med (`direct`), vad det här ger åt den sidan (`given`) och styrkan hos redstonedammet där (`dust`). `power()` är det starkaste dammet som ger blocket en signal, eller 15 om bara något annat gör det. Block som satts tidigare i samma anrop räknas inte ännu, inte heller för `block_check`.
+
+`Ray.on_block` testar ett block. `Ray.first_loaded` går igenom högst `limit` block, 256 som standard, och misslyckas vid det första det inte kan läsa, så en träff ligger aldrig bakom en lucka. En linje som korsar fler än `limit` block misslyckas med `bad_argument` innan den läser något. Liveinstanser använder `Ray.first_block` och `Signals.live` i stället. I serverkontexten går strålen genom block som det här anropet har tagit bort. Vid ett block som anropet satt till något annat än luft stannar sökningen med `conflict` tills ändringen träder i kraft.
 
 ## Läsa skyltar {#reading-signs}
 

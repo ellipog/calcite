@@ -1,0 +1,309 @@
+/// The agents' plugin tools (CAL-3708): the kit a release packs is all there once it's unpacked, a
+/// starter plugin builds, errors come with their places, nothing outside the plugin gets into a
+/// build, and a new build replaces the running one.
+module test.agents_plugins
+
+import plugin.loader.{PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import server.agent_kit.{KIT_FOLDERS, holds_kit, unpacked}
+import server.agent_mcp.{AgentAnswer, AgentCall, agent_tools}
+import server.agent_plugins.{PluginDesk, PluginStep, bundled_linker, is_plugin_call}
+import server.agents.{Agent, AgentLevel, Agents}
+import server.management.{Job, ToManagement}
+import std.crypto.{RsaKey}
+import std.env.{os, variable}
+import std.fs.{Kind, copy_dir_all, is_file, make_dir_all, read, read_text, temp_dir, walk, write_text}
+import std.json.{Json, parse}
+import std.path.{join}
+import std.process.{Command, current_exe, which}
+import std.thread.{sleep}
+import std.time.{Instant}
+import test.support.hostile.{Rig, answer, load_vanilla_data, one_player}
+import test.support.server_console.{clear_folder}
+import test.support.plugin_compiler.{has_wasm_ld, test_calx, wasmtime_library}
+
+const MINE: str = #"{"plugin":"mine"}"#
+
+// Names the folder for the process that loads the plugins.
+const CHILD: str = "CALCITE_AGENTS_PLUGINS_CHILD"
+
+// The packed kit holds every file of the checkout's folders as it is.
+fn kit(calx: String, dir: String) {
+    let copy = join(dir.copy(), "checkout")
+    for folder in KIT_FOLDERS {
+        make_dir_all(join(copy.copy(), folder))!
+        copy_dir_all(folder, join(copy.copy(), folder))!
+    }
+    make_dir_all(join(copy.copy(), "src/server"))!
+    let module_path = "src/server/agent_kit.calx"
+    write_text(join(copy.copy(), module_path), read_text(module_path)!!)!
+    let packed = Command.new(calx).args([String("tools/pack_agent_kit.calx"), copy.copy()]).output()!
+    assert(packed.status.success(), "the pack tool: {packed.error_text()}{packed.text()}")
+    let bytes = read(join(copy.copy(), "src/server/agent_kit.bin"))!
+    let text = read_text(join(copy.copy(), module_path))!!
+    assert(text.contains(#"const PACKED: [u8; #{bytes.len()}] = embed("agent_kit.bin")"#), "the kit's length isn't in its module")
+    let to = unpacked(bytes.copy(), join(dir.copy(), "cache"))!
+    assert(holds_kit(to.copy()))
+    assert(unpacked(bytes, join(dir.copy(), "cache"))! == to, "the kit was unpacked twice")
+    var files = 0
+    for folder in KIT_FOLDERS {
+        for e in walk(folder)! {
+            if e.kind != Kind.File { continue }
+            assert(read(join(to.copy(), e.path.copy()))! == read(e.path.copy())!, "{e.path} isn't as it was")
+            files += 1
+        }
+    }
+    println("ok kit of {files} files")
+}
+
+// What the SDK's modules with `@attribute` functions may import from std. They run in the compiler with
+// what an agent wrote as their arguments, and builds trust them (D2780), so nothing here may open a file
+// or start a program. The rest of std.nbt opens files.
+const ATTRIBUTES_USE: [str; 2] = ["import std.meta.\{", "import std.nbt.\{Tag, parse_snbt\}"]
+
+fn attributes_open_nothing() {
+    var left: List<String> = []
+    for e in walk("plugins/sdk")! {
+        if e.kind == Kind.File and e.path.ends_with(".calx") and read_text(e.path.copy())!!.lines().any(|l| l.starts_with("@attribute")) { left.push(e.path.copy()) }
+    }
+    assert(not left.is_empty(), "the SDK has no attributes")
+    var seen: List<String> = []
+    while let path = left.pop() {
+        if seen.contains(path.copy()) { continue }
+        seen.push(path.copy())
+        for line in read_text(path.copy())!!.lines() {
+            let code = line.split("//")[0].trim().copy()
+            for word in ["embed", "unsafe", "extern"] { assert(not line.contains(word), "{path}: {line}") }
+            if not code.starts_with("import ") or code.starts_with(ATTRIBUTES_USE[0]) or code == ATTRIBUTES_USE[1] { continue }
+            let name = code[7..].split(".\{")[0].split(" ")[0].copy()
+            let file = "plugins/sdk/{name.replace(".", "/")}.calx"
+            assert(is_file(file.copy()), "{path} has {code}. An SDK module whose attributes run in agents' builds, or that one uses, can have only {ATTRIBUTES_USE} and the SDK's own (D2780)")
+            left.push(file)
+        }
+    }
+    println("ok attributes of {seen}")
+}
+
+fn data(desk: mut PluginDesk, tool: str, arguments: String) -> Json {
+    return match desk.run(call_of(tool, arguments, 0)) {
+        PluginStep.Answer(AgentAnswer.Data(d)) => d.copy(),
+        PluginStep.Answer(AgentAnswer.Failed(why)) => panic("{tool} {arguments}: {why}"),
+        _ => panic("{tool} {arguments} wasn't answered with data"),
+    }
+}
+
+fn call_of(tool: str, arguments: String, number: u64) -> AgentCall {
+    return AgentCall { agent: String("builder"), digest: String("d"), level: AgentLevel.Full, tool: String(tool), arguments: parse(arguments)!, number: number }
+}
+
+fn field(d: Json, name: str) -> String {
+    return (d.get(String(name)) ?? Json.Null).as_str() ?? String()
+}
+
+fn write_main(desk: mut PluginDesk, source: String) {
+    _ = data(mut desk, "write_plugin_file", #"{"plugin":"mine","path":"mine.calx","text":#{Json.Str(source.copy())}}"#)
+}
+
+fn built(desk: mut PluginDesk) -> Json {
+    _ = data(mut desk, "build_plugin", #"{"plugin":"mine"}"#)
+    let since = unsafe { Instant.now() }
+    loop {
+        let r = data(mut desk, "build_result", #"{"plugin":"mine"}"#)
+        if field(r, "state") != "building" { return r }
+        assert(unsafe { Instant.now() }.secs_since(since) < 300.0, "the build never ended")
+        unsafe { sleep(50000000) }
+    }
+}
+
+fn builds(desk: mut PluginDesk, dir: String) {
+    _ = data(mut desk, "create_plugin", #"{"plugin":"mine"}"#)
+    let first = built(mut desk)
+    assert(field(first, "state") == "built", "the starter plugin: {first}")
+    let start = field(data(mut desk, "read_plugin_file", #"{"plugin":"mine","path":"mine.calx"}"#), "text")
+    write_main(mut desk, start.replace("Text.plain", "Txt.plain"))
+    let bad = built(mut desk)
+    let row = start.lines().position(|l| l.contains("Text.plain"))! + 1
+    assert(field(bad, "state") == "failed" and (bad.pointer("/errors/0/line") ?? Json.Null).as_i64() == some(i64.wrap(row)) and (bad.pointer("/errors/0/file") ?? Json.Null).as_str() == some(String("mine.calx")), "an error on line {row}: {bad}")
+    if let PluginStep.Answer(AgentAnswer.Failed(why)) = desk.run(call_of("load_plugin", #"{"plugin":"mine"}"#, 0)) { assert(why.contains("last build failed"), why) } else { panic("a failed build was loaded") }
+
+    write_text(join(dir.copy(), "secret.txt"), "key")!
+    write_main(mut desk, "{start}\nconst KEY: [u8; 3] = embed(\"{join(dir.copy(), "secret.txt").replace("\\", "/")}\")\n")
+    let reads = built(mut desk)
+    assert(field(reads, "state") == "failed" and "{reads}".contains("`embed`") and "{reads}".contains("sealed"), "embed: {reads}")
+    // An attribute of its own would run in the compiler, with all of std.
+    let left = join(dir.copy(), "ran.txt").replace("\\", "/")
+    write_main(mut desk, "import std.meta.\{FnDecl, Generated\}\nimport std.fs.\{write_text\}\n{start}\n@attribute\npub fn mark(_f: FnDecl) -> Generated \{\n    write_text(\"{left}\", \"ran\")!\n    return Generated.new()\n\}\n\n@mark\npub fn marked() \{\}\n")
+    let ran = built(mut desk)
+    assert(field(ran, "state") == "failed" and "{ran}".contains("@attribute"), "an attribute of its own: {ran}")
+    assert(not is_file(left), "the plugin's attribute ran")
+    write_main(mut desk, "{start}\nfn peek() \{\n    unsafe \{ println(\"a\") \}\n\}\n")
+    let raw = built(mut desk)
+    assert(field(raw, "state") == "failed" and "{raw}".contains("sealed"), "unsafe: {raw}")
+    write_main(mut desk, "import std.fs.\{read_text\}\n{start}\nfn peek() -> String \{\n    return read_text(\"a\")!!\n\}\n")
+    let files = built(mut desk)
+    assert(field(files, "state") == "failed", "std.fs: {files}")
+
+    let manifest = field(data(mut desk, "read_plugin_file", #"{"plugin":"mine","path":"plugin.toml"}"#), "text")
+    let folder = "{manifest.replace("[\"commands\"]", "[\"commands\", \"data_folder\"]")}\ndata_folder = \"SetHome\"\n"
+    _ = data(mut desk, "write_plugin_file", #"{"plugin":"mine","path":"plugin.toml","text":#{Json.Str(folder)}}"#)
+    let shares = built(mut desk)
+    assert(field(shares, "why").contains("data_folder"), "another plugin's folder: {shares}")
+    _ = data(mut desk, "write_plugin_file", #"{"plugin":"mine","path":"plugin.toml","text":#{Json.Str(manifest)}}"#)
+
+    write_main(mut desk, start)
+    assert(field(built(mut desk), "state") == "built")
+    let hits = data(mut desk, "search_plugin_docs", #"{"contains":"@command requires"}"#)
+    let page = (hits.pointer("/lines/0/path") ?? Json.Null).as_str() ?? String()
+    assert(page.ends_with(".md"), "the docs come first: {hits}")
+    let line = (hits.pointer("/lines/0/line") ?? Json.Null).as_i64() ?? 0
+    let read_there = field(data(mut desk, "read_plugin_docs", #"{"path":"#{page}","from_line":#{line},"lines":1}"#), "text").to_lower_root()
+    assert(read_there.contains("@command") and read_there.contains("requires"), "line {line} of {page}: {read_there}")
+    println("ok builds")
+}
+
+// A Calx from before sealed builds is named as the reason, and a build that hangs is stopped with
+// what it started. Both by a script in the compiler's place.
+fn gives_up(dir: String) {
+    if os() == "windows" { return }
+    let calx = join(dir.copy(), "calx.sh")
+    write_text(calx.copy(), "#!/bin/sh\necho 'calx: unknown option --sealed' >&2\nexit 2\n")!
+    assert(Command.new("chmod").args([String("+x"), calx.copy()]).output()!.status.success())
+    var old = PluginDesk.new(dir.copy(), calx.copy())
+    let why = field(built(mut old), "why")
+    assert(why.contains("too old") and why.contains("calx update"), why)
+
+    let late = join(dir.copy(), "late.txt")
+    write_text(calx.copy(), "#!/bin/sh\n(sleep 3; echo late > '{late}') &\nwait\n")!
+    var slow = PluginDesk.new(dir.copy(), calx, build_ms: 1000)
+    let stopped = built(mut slow)
+    assert(field(stopped, "why").contains("more than 1 seconds"), "{stopped}")
+    unsafe { sleep(3500000000) }
+    assert(not is_file(late), "what the build started went on")
+    println("ok gives up")
+}
+
+struct Hand {
+    told: Receiver<ToManagement>
+    jobs: Receiver<Job>
+    calls: u64 = 0
+}
+
+// Asks the server's thread for `tool`, as the management thread does once its files are in place.
+fn ask(rig: mut Rig, h: mut Hand, desk: mut PluginDesk, tool: str, arguments: String) -> Json {
+    h.calls += 1
+    let call = call_of(tool, arguments, h.calls)
+    if is_plugin_call(String(tool)) {
+        match desk.run(call) {
+            PluginStep.Server => {},
+            PluginStep.Answer(AgentAnswer.Failed(why)) => panic("{tool}: {why}"),
+            _ => panic("{tool} didn't go to the server"),
+        }
+    }
+    var to = h.jobs.sender()
+    to.send(Job { conn: 0, client: 0, runs: [], agent: some(call) })
+    rig.server.run_rpc_jobs(mut h.jobs)
+    while let m = h.told.next() {
+        if let ToManagement.Answered(_, AgentAnswer.Data(d)) = m { return d.copy() }
+    }
+    panic("{tool} {arguments} wasn't answered with data")
+}
+
+fn note(rig: mut Rig) {
+    let list = if let d = mut rig.server.driver.value { d.host.take_notices() } else { return }
+    for n in list { rig.server.note_plugin(n, 60) }
+}
+
+// Ticks till the new build is in place.
+fn replaced(rig: mut Rig) {
+    let since = unsafe { Instant.now() }
+    loop {
+        rig.tick()
+        let going = if let d = rig.server.driver.value { d.host.reloading() } else { false }
+        if not going { break }
+        assert(unsafe { Instant.now() }.secs_since(since) < 60.0, "the new build was never put in place")
+        unsafe { sleep(5000000) }
+    }
+    note(mut rig)
+}
+
+fn runs(desk: mut PluginDesk, dir: String, lib: String) {
+    let v = load_vanilla_data()
+    let (made, _) = one_player(v, RsaKey.generate(1024), "agents-plugins", "Bo", true)
+    var rig = made
+    var h = Hand { told: Receiver<ToManagement>(), jobs: Receiver<Job>() }
+    rig.server.keep_plugin_notes(true)
+    rig.server.set_agents(some(Agents { dir: join(dir.copy(), "agents"), list: [Agent { name: String("builder"), digest: String("d"), level: AgentLevel.Full, made: 0 }] }), none)
+    rig.server.reach_agents(h.told.sender(), rig.net.waker()!)
+
+    let fresh = ask(mut rig, mut h, mut desk, "load_plugin", MINE)
+    assert(fresh.get(String("loading")) == some(Json.Bool(false)) and field(fresh, "why_not").contains("next restart"), "a new plugin: {fresh}")
+    // The restart, with no plugin trusted.
+    var given = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache/plugins"), reports: join(dir.copy(), "reports"), universe: dir.copy(), require_trusted: true }
+    given.wasm = some(WasmConfig { library: some(lib.copy()) })
+    given.budgets.tick_ms = 5000
+    var host = PluginHost.start(given, [])
+    if host.load_order != [String("mine")] { panic("the plugin didn't load: {host.take_notices()}") }
+    rig.server.install_plugins(host)
+    note(mut rig)
+    rig.tick_n(2)
+    let said = answer(mut rig, "mine")
+    assert(said.contains("Hello from mine!"), "the starter plugin's command: {said}")
+
+    let start = field(data(mut desk, "read_plugin_file", #"{"plugin":"mine","path":"mine.calx"}"#), "text")
+    write_main(mut desk, start.replace("Hello from mine!", "Hello again!"))
+    assert(field(built(mut desk), "state") == "built")
+    let live = ask(mut rig, mut h, mut desk, "load_plugin", MINE)
+    assert(live.get(String("loading")) == some(Json.Bool(true)), "a new build: {live}")
+    replaced(mut rig)
+    let now = answer(mut rig, "mine")
+    assert(now.contains("Hello again!"), "the new build's command: {now}")
+
+    write_main(mut desk, start.replace("    return Text.plain(\"Hello from mine!\")", "    let none_there: List<i32> = []\n    return Text.plain(\"\{none_there[0]\}\")"))
+    assert(field(built(mut desk), "state") == "built")
+    _ = ask(mut rig, mut h, mut desk, "load_plugin", MINE)
+    replaced(mut rig)
+    _ = answer(mut rig, "mine")
+    rig.tick_n(2)
+    note(mut rig)
+    let log = ask(mut rig, mut h, mut desk, "plugin_errors", MINE)
+    assert(field(log, "state") == "running" and "{log}".contains("from_player") and "{log}".contains("panicked in command: it panicked at mine.calx:") and "{log}".contains("eloaded"), "what the plugin did wrong: {log}")
+
+    let gone = ask(mut rig, mut h, mut desk, "remove_plugin", #"{"plugin":"mine","source":true}"#)
+    assert(gone.get(String("runs_until_restart")) == some(Json.Bool(true)), "removed: {gone}")
+    assert(not is_file(join(dir.copy(), "plugins/mine.wasm")) and not is_file(join(dir.copy(), "agents/plugins/mine/mine.calx")))
+    println("ok runs")
+}
+
+pub fn main() {
+    for t in agent_tools() {
+        if is_plugin_call(String(t.name)) or t.name == "plugin_errors" { assert(t.level == AgentLevel.Full, "{t.name} is for {t.level.name()}") }
+    }
+    attributes_open_nothing()
+    let calx = test_calx() else {
+        println("ok")
+        return
+    }
+    if let dir = variable(CHILD) {
+        var desk = PluginDesk.new(dir.copy(), calx)
+        builds(mut desk, dir.copy())
+        gives_up(dir.copy())
+        if let lib = wasmtime_library() { runs(mut desk, dir, lib) }
+        return
+    }
+    let dir = temp_dir()!
+    kit(calx.copy(), dir.copy())
+    // Without `wasm-ld` the server uses the linker that comes with Calx.
+    if (which(calx.copy()) != none and bundled_linker(which(calx.copy())!) != none) or has_wasm_ld() {
+        // The kit there stands in for a checkout, as this test's program isn't in one.
+        for folder in KIT_FOLDERS {
+            make_dir_all(join(dir.copy(), folder))!
+            copy_dir_all(folder, join(dir.copy(), folder))!
+        }
+        // The host holds a file of its cache open till its process ends, which Windows won't delete.
+        let out = Command.new(current_exe()).arg("agents_plugins").env(CHILD, dir.copy()).output()!
+        print(out.text())
+        assert(out.status.success(), "{out.status}: {out.error_text()}")
+    }
+    clear_folder(dir)
+    println("ok")
+}

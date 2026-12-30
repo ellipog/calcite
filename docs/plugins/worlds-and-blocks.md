@@ -407,8 +407,11 @@ These say what a block state is like wherever it's placed, for vanilla's blocks 
 | --- | --- | --- |
 | `block_info(state)` | A [`BlockInfo`](api/types.md#blockinfo): the block, its hardness and blast resistance, the light it gives off and takes, its fluid and block entity, how it burns, its sturdy faces, what a piston does to it, the item that places it, how slippery it is, its color on a map, and `BLOCK_FLAG_` bits such as solid, replaceable, falling or needing a tool. | `bad_argument` for a number that isn't a state. `wrong_phase` during the load. |
 | `block_shape(state, kind)` | The boxes of its collision, for `BLOCK_SHAPE_KIND_COLLISION`, or of the outline a player points at, for `BLOCK_SHAPE_KIND_OUTLINE`. 48 bytes each, and none for an empty shape. | The same, and `bad_argument` for another kind. |
+| `block_traits(state)` | Since API 1.176, what a block asks of a piston, its sounds, and which faces hold up a lantern or a rail. | The same as `block_info`, and `wrong_phase` until the data packs are read. |
 
 `calcite.blocks` reads the answers for you. `breakable`, `burns`, `waterlogged`, `pushable`, `has(info, flags)` and `sturdy(info, face)` take a `BlockInfo`. `collision(ctx, state)` and `outline(ctx, state)` give a list of `ShapeBox`es, and `top(boxes)` how high they reach.
+
+Fire and lava are separate questions. `catches_fire(info)` is whether fire can spread to a block, and `burns_away(info)` whether it can destroy it. A waterlogged block does neither. `lit_by_lava(info)` is whether lava nearby can set fire to it. Lava lights a chest, which fire doesn't spread to, but not a hay bale, which burns.
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
@@ -427,9 +430,29 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 }
 ```
 
-The shape is the block's own, before anything around it counts. In the world, flowers, bamboo, pointed dripstone and a few others stand a little off center, and shulker boxes, moving pistons, scaffolding and powder snow change shape with what they hold or who asks.
+`BlockTraits.read(ctx, state)` reads `block_info` and `block_traits` together. `reaction` is what the block asks of a piston and `info.push` what a piston does with it. A chest asks for nothing special and still stays put, because of its block entity. `supports(face, support)` says whether a face holds up a lever, a lantern or a rail. `sounds` has the block's sounds as the loaded data packs give them.
+
+The shape is the block's own, before anything around it counts. In the world, flowers, bamboo, pointed dripstone and a few others stand a little off center, and shulker boxes, moving pistons, scaffolding and powder snow change shape with what they hold or who asks. For the shape there, see [A block where it stands](#a-block-where-it-stands).
 
 The first of these calls makes the server work out every state, once. That time doesn't count toward a plugin's tick budget.
+
+### Block names
+
+`block_name(ctx, state)` in `calcite.item_names` gives what players call a block, as text that each client shows in its own language. It needs API 1.176.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{block_name}
+import calcite.kit.{to_bytes}
+
+pub fn show_block(ctx: RegionCtx, player: Player, state: u32) ! AbiError {
+    try ctx.player_send(player, to_bytes(try block_name(ctx, state)), true)
+}
+```
+
+Don't build the translation key from the block's ID. A torch, sign, head or banner on a wall goes by the name of the standing one, and clients have no text at all for a wall banner. [`id_translation_key`](api/id.md#id_translation_key) gives the right key for a block, an item or an entity type.
+
+A plugin's block gets a key in the plugin's namespace, `block.smith.deco.lamp` for `smith:deco/lamp`, which your resource pack can translate. Without a translation, players see the path in title case, `Deco Lamp`.
 
 ### Points of interest
 
@@ -463,6 +486,43 @@ Since API 1.119, `block_fluid_current(world, pos, state)` gives the direction a 
 Only committed neighbors count. In the server scope `block_get` shows a block the call has just set, but the current is still the one from before.
 
 It returns `bad_argument` for an invalid state or height, `out_of_region` across a region's edge, `not_found` where a neighboring chunk isn't loaded or is being unloaded, and `wrong_phase` in a provider's call or a permission check.
+
+### A block where it stands
+
+Since API 1.176, these calls read a block at its position, in a region or the server scope. They never load a chunk or take a missing one for air. In a permission check or a `mob_ai` call they give `wrong_phase`.
+
+| Call | Returns | Fails with |
+| --- | --- | --- |
+| `block_shape_at(world, pos, state, kind)` | The boxes `state` would have there, as `block_shape` gives them. Flowers are off center, and a shulker box is as open as the one there. | `bad_argument` for a state, kind or height there isn't. `not_found` where the chunk isn't full or is being unloaded. `out_of_region` outside the calling region. |
+| `block_ray(world, pos, from, to, blocks, fluids)` | Where a line meets this one block and its fluid, nearer first, and on which side. Blocks in between don't stop it. | The same, and `conflict` for a block this server call has just set. |
+| `block_signals(world, pos)` | The redstone signals on its six sides, as [`BlockSignals`](api/types.md#blocksignals). | `not_found` or `out_of_region` for any chunk within 3 blocks. `conflict` where a plugin's `block_rules` decides the power nearby. |
+| `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck) bits: whether `state` could stay there, and whether it would suffocate someone. | `not_found` or `out_of_region` for any chunk within 1 block. |
+
+```calx
+import calcite.{AbiError, BlockPos, LIVE_CLIP_OUTLINE, LiveRayHit, RegionCtx, Vec3, World}
+import calcite.placed_blocks.{Signals, fit, passable}
+import calcite.rays.{Ray}
+
+pub fn has_room(ctx: RegionCtx, world: World, pos: BlockPos, state: u32) -> bool ! AbiError {
+    return (try passable(ctx, world, pos)) and (try fit(ctx, world, pos, state)).survives
+}
+
+pub fn looked_at(ctx: RegionCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 5.0)
+    ray.blocks = LIVE_CLIP_OUTLINE
+    return try ray.first_loaded(ctx, world, |_hit| true)
+}
+
+pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    return (try Signals.read(ctx, world, pos)).powered()
+}
+```
+
+`passable` goes by the collision and `bounding_box` by the outline. An open fence gate has a box but stops nobody. `collision_at` and `outline_at` list all boxes in world coordinates.
+
+For each side, `Signals` has what the block there gives this one (`received`), what it powers it with directly (`direct`), what this one gives that side (`given`) and the power of dust there (`dust`). `power()` is the strongest dust that gives it a signal, or 15 if only something else does. Blocks set earlier in the same call don't count yet, for `block_check` either.
+
+`Ray.on_block` tests one block. `Ray.first_loaded` goes through up to `limit` blocks, 256 by default, and fails at the first one it can't read, so a hit is never behind a gap. A line that crosses more than `limit` blocks fails with `bad_argument` before it reads any. Live instances use `Ray.first_block` and `Signals.live` instead. In the server scope the ray passes through blocks this call has removed. A block it has set to a non-air state stops the search with `conflict` until the change takes effect.
 
 ## Reading signs
 

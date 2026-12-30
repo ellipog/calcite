@@ -81,7 +81,7 @@ import plugin.storage_instance.{PinnedRecovery, StorageFactory}
 import plugin.wasm.{PinnedSidecar, WasmConfig}
 import plugin.wasm_sidecar.{beside_server}
 import plugin.escape.{escaped_path}
-import plugin.notices.{entries, ops_chat}
+import plugin.notices.{entries, ops_chat, ops_tone}
 import plugin.pack.{describe, pack_plugin, warning}
 import server.config.{CalciteConfig, default_text}
 import server.heartbeat.{DEFAULT_URL as HEARTBEAT_URL, Heartbeat, ID_FILE as HEARTBEAT_ID_FILE, INITIAL_DELAY_MS as HEARTBEAT_INITIAL_DELAY_MS, INTERVAL_MS as HEARTBEAT_INTERVAL_MS, send_once as heartbeat_send_once, suppressed_by_env as heartbeat_suppressed_by_env}
@@ -105,7 +105,7 @@ import server.i18n.{RestartWait, log_restart_start_failed, log_restart_starts_ag
 import server.i18n.{log_anti_seed_cracker, log_generators_quarantined, log_generators_refused, log_generators_unusable, log_open_files_few, log_paper_settings, log_paper_settings_left, log_seed_key_made, log_seed_key_no_random, log_seed_key_not_saved, log_seed_key_unreadable, log_seed_key_unusable}
 import server.plugin_set.{BACKUPS, PluginPaths, RestoreProblem, restore_at_boot, restore_pending, rollback_point}
 import plugin.manifest.{id_problem}
-import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint}
+import server.plugin_store.{StoreLine, changed_since, installed_plugins, reload_lines, rollback_hint, store_card}
 import server.configuration.{CodeOfConduct, Configuration, ResourcePack, read_codes, resource_pack, server_links}
 import server.plugin_resource_pack.{settings as plugin_resource_pack_settings}
 import server.i18n.{log_convert_done, log_convert_failed, log_convert_start, log_convert_there, log_storage_needs_journal, log_storage_other}
@@ -141,6 +141,7 @@ import server.rcon.{Rcon}
 import server.restart.{Adoption, QueryPlace, RconPlace, Restarter, adopt_control, held_by, program_path, receive, receive_prewarmed}
 import server.start_pulse.{StartPulse}
 import server.handoff.{Control, SwitchResult, canonical_listen_ip, hold, listen_label, listen_why}
+import server.card.{Tone}
 import server.commands.{RestartAsk, UpdateAsk, UpgradeAsk}
 import server.status.{ServerStatus, check_icon, icon_file}
 import server.contain.{ContainTest}
@@ -292,21 +293,25 @@ fn say(out: mut Log, level: Level, message: String, look: own Look) {
     out.write("Server thread", level, message, look)
 }
 
-// A line on the server thread that the player who asked from chat for what it's about, `by` as
+// A line on the server thread about an update that the player who asked from chat for it, `by` as
 // `Network.tell_asker` takes them, is told too; 0, as for the console or RCON, tells no one.
 fn answer(out: mut Log, network: mut Network, by: u64, level: Level, message: own String) {
-    network.tell_asker(by, message.copy())
+    network.tell_asker(by, message.copy(), Tone.of(level))
     say(mut out, level, message, Look.Plain)
 }
 
 // What `/plugin` says, to the player `client` is, and to the console where it asked or `logged`
 // says it's told too.
 fn tell_lines(out: mut Log, network: mut Network, lines: List<StoreLine>, client: u64, logged: bool) {
+    var plain = List<String>()
     for l in lines {
-        network.tell_asker_chat(client, l.chat.copy())
-        if client == 0 or logged {
-            say(mut out, l.level, l.plain.copy(), Look.Plain)
-        }
+        if l.plain.is_empty() { continue }
+        plain.push(l.plain.copy())
+        if client == 0 or logged { say(mut out, l.level, l.plain.copy(), Look.Plain) }
+    }
+    network.tell_asker_card(client, store_card(lines), plain.join("\n"))
+    for l in lines {
+        if l.bar { network.tell_asker_bar(client, l.chat.get_string(Language.empty())) }
     }
 }
 
@@ -344,7 +349,7 @@ pub fn reload_updated(out: mut Log, network: mut Network, ids: List<String>, cli
     }
     var lines = reload_lines(asked, taped, live, idle, out.locale())
     let theirs = reload_lines(asked, taped, live, idle, network.asker_locale(client))
-    for i in 0..lines.len() { lines[i].chat = theirs[i].chat.copy() }
+    for i in 0..lines.len() { lines[i] = lines[i].read_as(theirs[i]) }
     tell_lines(mut out, mut network, lines, client, true)
 }
 
@@ -375,8 +380,8 @@ fn tell_restart_asker(out: mut Log, network: mut Network, by: u64) {
     if by == 0 or network.stopping() {
         return
     }
-    for line in said {
-        network.tell_asker(by, line.copy())
+    for (level, line) in said {
+        network.tell_asker(by, line.copy(), Tone.of(level))
     }
 }
 
@@ -477,7 +482,9 @@ fn agent_side(here: AgentsHere?, written: Properties, system_password: String?, 
     let agents = found.agents else return none
     let keystore_password = tls_keystore_password(system_password, written.get(String("management-server-tls-keystore-password")) ?? String())
     let secrets = Secrets.of([written.copy()], [config.velocity_secret.copy(), keystore_password])
-    return some(AgentSide { agents: agents.list.copy(), secrets: secrets, logs: AGENT_LOGS, dir: String("."), web: web })
+    var calx = variable("CALX") ?? String()
+    if calx.is_empty() { calx = String("calx") }
+    return some(AgentSide { agents: agents.list.copy(), secrets: secrets, logs: AGENT_LOGS, dir: String("."), calx: calx, web: web })
 }
 
 // Whether only this computer can reach what listens on `host`.
@@ -3768,6 +3775,7 @@ fn serve(arguments: List<String>, given: List<String>, replaying: String?, packe
         network.take_facts(facts)
     }
     network.install_plugins(plugins)
+    network.keep_plugin_notes(config.agent_tools)
     for e in network.note_startup_plugins() {
         out.entry("Server thread", e)
     }
@@ -4783,6 +4791,13 @@ fn is_ending(network: Network) -> bool {
     return network.stopping() or network.stop_queued()
 }
 
+// Only the gap between the first two ticks of a login wake is available.
+enum WakeLogin {
+    Off
+    AwaitingBeat
+    Preparing
+}
+
 // The server's ticks, as many a second as its tick rate says, 20 to begin with (CAL-360), with the
 // network's events handled as they come between them, as vanilla's `runServer` runs them, and what's
 // typed into the console, as `tickConnection` runs it. A sprint's ticks run one after another, with
@@ -4816,7 +4831,13 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
     var traced = String()
     var events = List<Event>()
     let start_now = unsafe { Instant.now() }.nanos_since(start)
-    var next = start_now + restarter.first_tick_delay(network.tick_nanos())
+    let interval = network.tick_nanos()
+    let first_wait = restarter.first_tick_delay(interval)
+    var next = start_now + first_wait
+    var wake = WakeLogin.Off
+    if first_wait == 0 and interval > 0 and network.begin_login_wake() {
+        wake = WakeLogin.AwaitingBeat
+    }
     var overload = OverloadTracker.new(next)
     var running_report = RunningReport.asked(start_now)
     var deadline: u64 = 0
@@ -5076,7 +5097,10 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                 while let ev = up.next_event() {
                     match ev {
                         UpdateEvent.Log(level, msg) => say(mut out, level, msg, Look.Plain),
-                        UpdateEvent.PluginLog(level, msg, client) => answer(mut out, mut network, client, level, msg),
+                        UpdateEvent.PluginLog(level, msg, client, card) => {
+                            network.tell_asker_card(client, card, msg.copy())
+                            say(mut out, level, msg, Look.Plain)
+                        },
                         UpdateEvent.PluginLines { lines, client, logged } => tell_lines(mut out, mut network, lines, client, logged),
                         UpdateEvent.PluginBar(text, client) => network.tell_asker_bar(client, text),
                         UpdateEvent.PluginNames(names) => network.give_plugin_names(names),
@@ -5314,6 +5338,9 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                 next = now
                 overload.reset(next, now)
             }
+            if wake == WakeLogin.Preparing and now < next and not events.is_empty() and not ran_console and not signalled {
+                network.prepare_waking_player(now)
+            }
             // With `rig-gate`, a due tick waits till the levels' chunk work is done, up to a cap,
             // and each player's client has said it's read the time packets and chunk batches' ends
             // it was sent (CAL-501, CAL-539).
@@ -5429,6 +5456,7 @@ fn run(net: Net, network: mut Network, start: Instant, console: mut Receiver<Con
                 // The supervisor's hang guard hears the server ticks (CAL-1038), and the crash
                 // rig's directives are read.
                 restarter.beat(net, mut network)
+                wake = if wake == WakeLogin.AwaitingBeat { WakeLogin.Preparing } else { WakeLogin.Off }
                 restarter.crash_test(mut network, mut out)
                 // A stop typed into the console stops the server in the tick that runs it (D432).
                 if network.stopping() {
@@ -5753,6 +5781,7 @@ pub fn plugin_notices(network: mut Network, out: mut Log, backups_dir: String? =
     } else { return }
     var refused = List<String>()
     for n in notices {
+        network.note_plugin(n, window)
         // Some are about a file or the whole folder.
         if let Notice.Refused(id, _) = n {
             if id != dir and id_problem(id.copy()) == none { refused.push(id.copy()) }
@@ -5770,7 +5799,7 @@ pub fn plugin_notices(network: mut Network, out: mut Log, backups_dir: String? =
             for loc in Locale.all() {
                 texts.push(ops_chat(n.copy(), loc, window) ?? String())
             }
-            network.tell_ops(texts)
+            network.tell_ops(texts, ops_tone(n))
         }
     }
     // Plugins are refused only as the server starts. Where the last plugin change put in the file

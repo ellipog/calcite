@@ -39,7 +39,7 @@ import random.taped.{TapedRandom}
 import registry.components.{CONTAINER_STACK_DEPTH, ItemCodecs}
 import world.analog_output.{slots_signal}
 import world.arrow.{Arrow, ArrowAttack, ArrowHit, BlockStruck, OwnerView, Target}
-import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_names}
+import world.attributes.{Attributes, Snapshot, Wearing, attribute_id, slot_name_str, slot_names}
 import world.entity_facts.{attribute_max}
 import world.body.{Body, BodyFacts, EntitySound, PLAYER_PORTAL_DELAY, PORTAL_DELAY, PROJECTILE_PORTAL_DELAY, VEHICLE_PORTAL_DELAY, insecure_uuid, push_between}
 import chat.component.{Component}
@@ -68,6 +68,7 @@ import world.damage.{Aim, Damage, DamageTypes, NO_WOLF_RETALIATION, ShotAim}
 import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motion_direction, cart_top_pose, horse_dismount, strider_dismount}
 import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, TNT_STATE, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value}
 import plugin.filters.{KindSet}
+import world.mob_fields.{MobStateEdit, StateEffects}
 import world.mob_timers.{MobTimerEdit, TimerEffects}
 import plugin.equipment.{EquipmentChange}
 import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_STALE_HANDLE}
@@ -3071,7 +3072,7 @@ pub struct Entities {
     // Each row is an entity's ID, its species (`NOT_MOB` for one that's no mob, `UNSORTED` for one
     // not known yet) and its place in `home`.
     non_player_sections: OpenHashMap<i64, List<(i32, i32, usize)>> = OpenHashMap<i64, List<(i32, i32, usize)>>()
-    // Positions in sections excluding thrown items, in the same hit order.
+    // Positions in sections excluding arrows and thrown items, in the same hit order.
     non_thrown_slots: OpenHashMap<i64, List<usize>> = OpenHashMap<i64, List<usize>>()
     thrown_in_section: OpenHashMap<i64, usize> = OpenHashMap<i64, usize>()
     removed_since_prune: bool = false
@@ -4824,8 +4825,8 @@ impl Entities {
                 }
                 // A player has no row, and one that's lent out has no kind to see.
                 let kind = self.entity_kind(entry.0)
-                if entry.0 != i32.MIN and (entry.1 == u32.MAX or (kind != 0u8 and kind != 6u8)) {
-                    panic("CALCITE_CHECK_ENTITIES ({phase}): section {key} leaves {entry.0} out of what isn't thrown")
+                if entry.0 != i32.MIN and (entry.1 == u32.MAX or (kind != 0u8 and kind != 5u8 and kind != 6u8)) {
+                    panic("CALCITE_CHECK_ENTITIES ({phase}): section {key} leaves {entry.0} out of what isn't shot or thrown")
                 }
             }
             if next != slots.len() {
@@ -6745,21 +6746,24 @@ impl Entities {
     // (CAL-1358).
     fn redirect_named(self, name: str) -> bool {
         return match self.redirectable {
-            some(names) => names.contains(String(name)),
-            none => vanilla_redirectable(String(name)),
+            some(names) => names.any(|n| n == name),
+            none => VANILLA_REDIRECTS.any(|n| n == name),
         }
     }
 
     // Vanilla only redirects fireballs and wind charges. A pack can make any projectile a target.
     fn projectile_kinds(self) -> i32 {
+        var kinds = 700 & ~SHOT_KINDS
         if let names = self.redirectable {
             for name in names {
-                if not vanilla_redirectable(name) {
-                    return 700
+                if name == "minecraft:arrow" or name == "minecraft:spectral_arrow" or name == "minecraft:trident" {
+                    kinds |= 16
+                } else if not VANILLA_REDIRECTS.any(|n| name == n) {
+                    kinds |= 32
                 }
             }
         }
-        return 700 & ~32
+        return kinds
     }
 
     // Whether the entity `e` is a projectile of `#redirectable_projectile` as the packs have it,
@@ -15850,6 +15854,18 @@ impl Entities {
         }))
     }
 
+    /// Whether `take_rider_told` has anything of `vehicle`, looked at where it is: this is asked of
+    /// every vehicle each time the entities are put back, and taking a mob out copies all of it.
+    pub fn has_rider_told(self, vehicle: i32) -> bool {
+        let i = self.at.get(vehicle) else return false
+        let e = self.stores[self.home[i]].rows[self.offset[i]] else return false
+        return match e.value! {
+            Entity.Mob(m) => m.value!.living.has_rider_told(),
+            Entity.Stand(s) => s.value!.living.has_rider_told(),
+            _ => false,
+        }
+    }
+
     /// What of the effects of the living entity `vehicle` changed since, for the players riding it
     /// to be told, taken (CAL-701).
     pub fn take_rider_told(mut self, vehicle: i32) -> List<RiderTold> {
@@ -20544,7 +20560,7 @@ impl Entities {
         let y0 = section(b.min_y - 4.0)
         let y1 = section(b.max_y + 0.0)
         let non_player_only = not remote and (kinds & PLAYERS) == 0
-        let skip_thrown = not remote and not merging and (kinds & (32 | LENT)) == 0 and not self.non_thrown_slots.is_empty()
+        let skip_thrown = not remote and not merging and (kinds & (SHOT_KINDS | LENT)) == 0 and not self.non_thrown_slots.is_empty()
         let has_thrown = not self.thrown_off.is_empty()
         let has_players = if remote { not self.area_players.is_empty() } else if non_player_only { false } else { not self.players_in.is_empty() }
         let plain_source = self.commanding or (self.at.reader == none and self.shot_cause == none)
@@ -38923,7 +38939,7 @@ impl Entities {
             var leaving_thrown = false
             if index < self.sections[key].len() and self.sections[key][index].0 == id {
                 let hi = usize(self.sections[key][index].1)
-                if hi < self.hot.len() and self.hot[hi].kind_bit == 32 {
+                if hi < self.hot.len() and self.hot[hi].kind_bit & SHOT_KINDS != 0 {
                     leaving_thrown = true
                 }
                 if let grid = self.push_sections.get(key) { self.push_grids[grid].stacks.forget(index) }
@@ -39031,9 +39047,9 @@ impl Entities {
         }
     }
 
-    // Start the index on the first thrown item. Removed slots stay tombstones until compaction.
+    // Start the index on the first arrow or thrown item. Removed slots stay tombstones until compaction.
     fn index_non_thrown(mut self, key: i64, pos: usize, row: usize) {
-        if row < self.hot.len() and self.hot[row].kind_bit == 32 {
+        if row < self.hot.len() and self.hot[row].kind_bit & SHOT_KINDS != 0 {
             self.thrown_in_section.insert(key, (self.thrown_in_section.get(key) ?? 0usize) + 1usize)
             if not self.non_thrown_slots.contains(key) {
                 var slots = List<usize>()
@@ -41039,21 +41055,26 @@ fn wears_any(worn: List<Tag?>) -> bool {
 /// leaves them, as the items' codecs `items` read it with the item's own components.
 pub fn worn_masks(items: ItemCodecs, worn: List<Tag?>) -> List<Mask> {
     var out = List<Mask>()
-    let names = slot_names()
-    for i in 0..worn.len().min(names.len()) {
+    for i in 0..worn.len().min(8) {
         let stack = worn[i] else continue
-        let Tag.Compound(v) = items.component(stack, String("minecraft:mob_visibility")) ?? Tag.End else continue
-        let Tag.Compound(e) = items.component(stack, String("minecraft:equippable")) ?? Tag.End else continue
-        if not (e.contains("slot") and e["slot"] == Tag.Str(names[i].copy())) {
-            continue
-        }
-        if not (v.contains("targeting_entity_types") and v.contains("visibility")) {
-            continue
-        }
-        let Tag.Float(visibility) = v["visibility"].copy() else continue
-        out.push(Mask { types: items.holder_set_entries("minecraft:entity_type", v["targeting_entity_types"].copy()), visibility: visibility })
+        if let m = worn_mask(items, stack, i) { out.push(m) }
     }
     return out
+}
+
+/// What `worn_masks` has of `stack` alone, worn in the slot `slot`.
+pub fn worn_mask(items: ItemCodecs, stack: Tag, slot: usize) -> Mask? {
+    if not items.may_mask(stack) { return none }
+    let Tag.Compound(v) = items.component(stack, String("minecraft:mob_visibility")) ?? Tag.End else return none
+    let Tag.Compound(e) = items.component(stack, String("minecraft:equippable")) ?? Tag.End else return none
+    if not (e.contains("slot") and e["slot"] == Tag.Str(String(slot_name_str(slot)))) {
+        return none
+    }
+    if not (v.contains("targeting_entity_types") and v.contains("visibility")) {
+        return none
+    }
+    let Tag.Float(visibility) = v["visibility"].copy() else return none
+    return some(Mask { types: items.holder_set_entries("minecraft:entity_type", v["targeting_entity_types"].copy()), visibility: visibility })
 }
 
 // The entity's box.
@@ -41703,6 +41724,21 @@ impl Entities {
         } else return none
         if changed { self.invalidate_hot(i) }
         return some(changed)
+    }
+
+    /// Changes what the mob `id` is doing, where `timer_here` has it (D3030): whether it took that,
+    /// none where it isn't here.
+    pub fn edit_mob_state(mut self, id: i32, lf: LivingFacts, edit: MobStateEdit, effects: mut StateEffects) -> bool? {
+        let i = self.at.get(id) else return none
+        let took = {
+            let row = mut self.stores[self.home[i]].rows[self.offset[i]] else return none
+            let entity = mut row.value else return none
+            let Entity.Mob(held) = mut entity else return none
+            let m = mut held.value else return none
+            edit.apply(mut m, lf, mut effects)
+        }
+        if took { self.invalidate_hot(i) }
+        return some(took)
     }
 
     /// A projectile still in its store, including an owner that has since left.
@@ -42387,9 +42423,11 @@ const BLAST_KINDS: i32 = 2047 | FALLING | BOATS | CARTS | PLAYERS | PROPS | KNOT
 // `found`'s kinds of what `unliving_target` takes (CAL-860).
 const UNLIVING_KINDS: i32 = HANGING | 2048 | 1024 | FALLING | 512 | PICKED
 
-fn vanilla_redirectable(name: String) -> bool {
-    return name == "minecraft:fireball" or name == "minecraft:wind_charge" or name == "minecraft:breeze_wind_charge"
-}
+// `found`'s kinds of arrows and tridents, and of thrown items.
+const SHOT_KINDS: i32 = 16 | 32
+
+// `#redirectable_projectile` as vanilla has it.
+const VANILLA_REDIRECTS: [str; 3] = ["minecraft:fireball", "minecraft:wind_charge", "minecraft:breeze_wind_charge"]
 
 // The entity `e` of the ID `id` as a projectile's target, where it's one `is_unliving_target`
 // names that's alive, `isAlive`, so `canBeHitByProjectile` (CAL-860); none otherwise.
@@ -44665,7 +44703,7 @@ fn orb_merge_groups_use_each_owners_live_rows() {
     list.end_tick()
 }
 
-// A search that skips thrown items by `non_thrown_slots` finds what a search through whole sections
+// A search that skips arrows and thrown items by `non_thrown_slots` finds what a search through whole sections
 // does, in the same order, as entities and players come, move between two sections and go.
 @test
 fn projectile_edits_wait_for_the_hit_and_the_owner() {
@@ -44692,6 +44730,22 @@ fn projectile_edits_wait_for_the_hit_and_the_owner() {
 }
 
 @test
+fn only_projectiles_a_pack_redirects_are_searched() {
+    var list = Entities.new()
+    let plain = 700 & ~SHOT_KINDS
+    assert(list.projectile_kinds() == plain)
+    let vanilla: List<String> = [String("minecraft:breeze_wind_charge"), String("minecraft:fireball"), String("minecraft:wind_charge")]
+    for (name, kinds) in [("minecraft:fireball", plain), ("minecraft:arrow", plain | 16), ("minecraft:spectral_arrow", plain | 16), ("minecraft:trident", plain | 16), ("minecraft:snowball", plain | 32), ("minecraft:fishing_bobber", plain | 32)] {
+        var names = vanilla.copy()
+        names.push(String(name))
+        list.redirectable = some(names)
+        assert(list.projectile_kinds() == kinds, "{name}: {list.projectile_kinds()}")
+        assert(list.redirect_named(name))
+    }
+    assert(not list.redirect_named("minecraft:arrow"))
+}
+
+@test
 fn searches_that_skip_thrown_items_miss_nothing() {
     var list = Entities.new()
     list.set_check_entities(true)
@@ -44704,7 +44758,7 @@ fn searches_that_skip_thrown_items_miss_nothing() {
         let (x, z) = (f64(roll & 15) + 0.5, f64(roll >> 4 & 15) + 0.5)
         let y = if roll >> 8 & 3 == 0 { 81.0 } else { 70.0 }
         let id = step + 1
-        // It fills, empties and fills again, so sections are compacted with and without thrown items.
+        // It fills, empties and fills again, so sections are compacted with and without arrows and thrown items.
         let filling = step / 500 % 2 == 0
         let what = roll >> 10 & 15
         if here.is_empty() or (what < 12) == filling {
@@ -44712,6 +44766,8 @@ fn searches_that_skip_thrown_items_miss_nothing() {
                 list.add_orb(ExperienceOrb.new(id, i64(id), x, y, z, 3))
             } else if what % 8 == 1 {
                 list.place_player(id, x, y, z)
+            } else if what % 8 < 5 {
+                list.add_arrow(Arrow.dispensed(id, i64(id), x, y, z, Tag.End, false))
             } else {
                 list.add_thrown(ThrownItem.snowball_thrown(id, i64(id), x, y, z, (1i64, 2i64), Tag.End))
             }
@@ -44728,11 +44784,15 @@ fn searches_that_skip_thrown_items_miss_nothing() {
                 var moved = ball
                 moved.body.y = y
                 list.give_back_thrown(moved)
+            } else if let shot = list.lend_arrow(one) {
+                var moved = shot
+                moved.body.y = y
+                list.give_back_arrow(moved)
             }
         }
         list.check_hot("test")
         let b = Aabb { min_x: x - 6.0, min_y: 60.0, min_z: z - 6.0, max_x: x + 6.0, max_y: 90.0, max_z: z + 6.0 }
-        for kinds in [2, 2 | PLAYERS, 700 & ~32, -1 ^ LENT ^ 32] {
+        for kinds in [2, 2 | PLAYERS, 700 & ~SHOT_KINDS, 700 & ~16, 700 & ~32, -1 ^ LENT ^ SHOT_KINDS] {
             let quick = list.found(b, -1, kinds)
             let index = list.non_thrown_slots.copy()
             for (key, slots) in index {

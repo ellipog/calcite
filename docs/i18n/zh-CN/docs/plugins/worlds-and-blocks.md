@@ -407,8 +407,11 @@ pub fn furnace_progress(ctx: RegionCtx, world: World, pos: BlockPos) -> FurnaceP
 | --- | --- | --- |
 | `block_info(state)` | 一个 [`BlockInfo`](api/types.md#blockinfo)：方块、硬度和爆炸抗性、发出和阻挡的光、流体和方块实体、燃烧特性、稳固的面、活塞对它的作用、放置它的物品、滑度、在地图上的颜色，以及表示实心、可替换、会下落、需要工具等的 `BLOCK_FLAG_` 位。 | 数字不是方块状态时返回 `bad_argument`。加载期间返回 `wrong_phase`。 |
 | `block_shape(state, kind)` | `BLOCK_SHAPE_KIND_COLLISION` 返回碰撞箱，`BLOCK_SHAPE_KIND_OUTLINE` 返回玩家指向的轮廓。每个框 48 字节，形状为空时不返回任何框。 | 同上，其他种类返回 `bad_argument`。 |
+| `block_traits(state)` | 从 API 1.176 起，返回方块对活塞的要求、它的声音，以及哪些面能支撑灯笼或铁轨。 | 与 `block_info` 相同，数据包读取之前也返回 `wrong_phase`。 |
 
 `calcite.blocks` 可替你读取这些结果。`breakable`、`burns`、`waterlogged`、`pushable`、`has(info, flags)` 和 `sturdy(info, face)` 接受一个 `BlockInfo`。`collision(ctx, state)` 和 `outline(ctx, state)` 返回 `ShapeBox` 列表，`top(boxes)` 返回它们的最高处。
+
+火和熔岩要分开判断。`catches_fire(info)` 表示火能否蔓延到方块，`burns_away(info)` 表示火能否将其烧毁。含水方块两者都不会发生。`lit_by_lava(info)` 表示附近的熔岩能否将其点燃。熔岩能点燃箱子，但火不会蔓延到箱子；干草捆会燃烧，但熔岩不会点燃它。
 
 ```calx
 import calcite.{AbiError, BlockPos, RegionCtx, World}
@@ -427,9 +430,29 @@ fn floor_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f64? ! AbiError 
 }
 ```
 
-返回的是方块自身的形状，不考虑周围的情况。在世界中，花、竹子、滴水石锥等少数方块会稍微偏离中心，潜影盒、移动中的活塞、脚手架和细雪的形状会随其内容或查询者而变化。
+`BlockTraits.read(ctx, state)` 同时读取 `block_info` 和 `block_traits`。`reaction` 是方块对活塞的要求，`info.push` 是活塞对它的实际作用。箱子没有特别要求，但由于有方块实体，仍然不会移动。`supports(face, support)` 说明某个面能否支撑拉杆、灯笼或铁轨。`sounds` 是已加载的数据包为该方块设定的声音。
+
+返回的是方块自身的形状，不考虑周围的情况。在世界中，花、竹子、滴水石锥等少数方块会稍微偏离中心，潜影盒、移动中的活塞、脚手架和细雪的形状会随其内容或查询者而变化。方块在世界中某处的形状，请参阅[放置在世界中的方块](#a-block-where-it-stands)。
 
 首次使用这些调用时，服务器会计算所有状态，且只计算一次。这段时间不计入插件的 tick 预算。
+
+### 方块名称 {#block-names}
+
+`calcite.item_names` 中的 `block_name(ctx, state)` 以文本形式返回玩家所见的方块名称，每个客户端都用自己的语言显示。需要 API 1.176。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.item_names.{block_name}
+import calcite.kit.{to_bytes}
+
+pub fn show_block(ctx: RegionCtx, player: Player, state: u32) ! AbiError {
+    try ctx.player_send(player, to_bytes(try block_name(ctx, state)), true)
+}
+```
+
+不要用方块 ID 拼出翻译键。墙上的火把、告示牌、头颅和旗帜使用立着的那种方块的名称，而客户端根本没有墙上旗帜的文本。[`id_translation_key`](api/id.md#id_translation_key) 返回方块、物品或实体类型的正确键。
+
+插件方块的键位于插件的命名空间中，例如 `smith:deco/lamp` 对应 `block.smith.deco.lamp`，可由资源包翻译。没有翻译时，玩家看到的是各单词首字母大写的路径 `Deco Lamp`。
 
 ### 兴趣点 {#points-of-interest}
 
@@ -463,6 +486,43 @@ pub fn fluid_height(ctx: RegionCtx, world: World, pos: BlockPos) -> f32 ! AbiErr
 相邻方块只计入已生效的变化。在服务器作用域中，`block_get` 能看到本次调用刚放置的方块，但流向仍是放置之前的。
 
 状态或高度无效时返回 `bad_argument`，跨越区域边界时返回 `out_of_region`，相邻区块未加载或正在卸载时返回 `not_found`，在提供者的调用或权限检查中返回 `wrong_phase`。
+
+### 放置在世界中的方块 {#a-block-where-it-stands}
+
+从 API 1.176 起，这些调用可以在区域或服务器作用域中读取某个位置上的方块。它们从不加载区块，也不会把缺失的区块当作空气。在权限检查或 `mob_ai` 调用中，它们返回 `wrong_phase`。
+
+| 调用 | 返回 | 失败情况 |
+| --- | --- | --- |
+| `block_shape_at(world, pos, state, kind)` | `state` 在该处会有的框，格式与 `block_shape` 相同。花会偏离中心，潜影盒的开启程度与该处的潜影盒相同。 | 状态、种类或高度不存在时返回 `bad_argument`。区块未完全加载或正在卸载时返回 `not_found`。在调用区域之外返回 `out_of_region`。 |
+| `block_ray(world, pos, from, to, blocks, fluids)` | 线段在何处、从哪一面命中这一个方块及其流体，较近的在前。中间的方块不会阻挡它。 | 同上，对本次服务器调用刚放置的方块返回 `conflict`。 |
+| `block_signals(world, pos)` | 它六个面上的红石信号，以 [`BlockSignals`](api/types.md#blocksignals) 返回。 | 3 格内的任何区块都可能导致 `not_found` 或 `out_of_region`。插件的 `block_rules` 决定附近的能量时返回 `conflict`。 |
+| `block_check(world, pos, state)` | [`BlockCheck`](api/types.md#blockcheck) 位：`state` 能否留在该处，以及是否会使人窒息。 | 1 格内的任何区块都可能导致 `not_found` 或 `out_of_region`。 |
+
+```calx
+import calcite.{AbiError, BlockPos, LIVE_CLIP_OUTLINE, LiveRayHit, RegionCtx, Vec3, World}
+import calcite.placed_blocks.{Signals, fit, passable}
+import calcite.rays.{Ray}
+
+pub fn has_room(ctx: RegionCtx, world: World, pos: BlockPos, state: u32) -> bool ! AbiError {
+    return (try passable(ctx, world, pos)) and (try fit(ctx, world, pos, state)).survives
+}
+
+pub fn looked_at(ctx: RegionCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 5.0)
+    ray.blocks = LIVE_CLIP_OUTLINE
+    return try ray.first_loaded(ctx, world, |_hit| true)
+}
+
+pub fn would_light(ctx: RegionCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    return (try Signals.read(ctx, world, pos)).powered()
+}
+```
+
+`passable` 依据碰撞箱，`bounding_box` 依据轮廓。打开的栅栏门有框，但不会挡住任何人。`collision_at` 和 `outline_at` 以世界坐标给出所有框。
+
+对于每个面，`Signals` 给出那里的方块给予此方块的信号（`received`）、对它的直接充能（`direct`）、此方块给予该面的信号（`given`）以及那里红石粉的强度（`dust`）。`power()` 是给予它信号的红石粉中最强的强度；如果只有其他来源给予信号，则为 15。同一次调用中先前放置的方块还不算在内，`block_check` 也是如此。
+
+`Ray.on_block` 检查一个方块。`Ray.first_loaded` 最多经过 `limit` 个方块，默认 256 个，并在第一个无法读取的方块处失败，因此命中点绝不会在空缺之后。如果线段经过的方块超过 `limit` 个，则在读取任何方块之前就以 `bad_argument` 失败。live 实例改用 `Ray.first_block` 和 `Signals.live`。在服务器作用域内，射线会穿过本次调用移除的方块。遇到本次调用设为非空气状态的方块时，在改动生效前，搜索会停止并返回 `conflict`。
 
 ## 读取告示牌 {#reading-signs}
 

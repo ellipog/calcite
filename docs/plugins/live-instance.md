@@ -322,7 +322,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 }
 ```
 
-Commands, structures and items put NBT into a block entity without asking. `block_entity_data` says so, with the data after 24 bytes of world, position and state. It comes after `place`, but `/setblock` and `/fill` with `strict` leave `place` out, so take in a block entity you don't know there too.
+Commands, structures and items put NBT into a block entity without asking. `block_entity_data` says so, with the data after 24 bytes of world, position and state. It comes after `place`, but `/setblock` and `/fill` with `strict` leave `place` out, so take in a block entity you don't know there too. Another plugin's `live_block_entity_write` says so too since API 1.173, and its `live_block_entity_read` asks with `block_entity_read` first. So a plugin that moves blocks takes along what you keep in memory.
 
 ### Spawners
 
@@ -359,7 +359,9 @@ Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on th
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Add one, drop a stack, take one away. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Put it somewhere, move it as far as blocks let it, set its velocity, take it to another world. |
 | `live_entity_set` | Sets one number of it, by a `LIVE_FIELD_*`: health in half hearts, fire in ticks, fall distance in blocks and so on. |
-| `live_entity_get` | Reads `LIVE_FIELD_FISHING_MAX_DISTANCE` on a fishing hook or one of the motion fields below. For other values see `live_entity` and `live_entity_read`. |
+| `live_entity_get` | Reads `LIVE_FIELD_FISHING_MAX_DISTANCE` on a fishing hook, one of the motion fields below or [what a mob is doing](entities.md#mob-states). For other values see `live_entity` and `live_entity_read`. |
+| `live_mob_link`, `live_mob_link_set` | The entity a mob keeps to or is after: what a frog's tongue goes for, the llama ahead or behind in a caravan, the fish a school follows, a mob's target, whom each of a wither's heads is after. |
+| `live_mob_spot`, `live_mob_spot_set` | The block a mob keeps in mind: an allay's jukebox, where a bat flies, a dolphin's treasure. [Mob states](entities.md#mob-states) has types for these. |
 | `live_entity_read`, `live_entity_write` | Its saved data, read and merged as `/data` does. Slower than the others. |
 | `live_entity_kept`, `live_entity_keep` | The plugin's own data on an entity, any entity, saved with it. |
 | `live_entity_hurt`, `live_entity_attacked`, `live_entity_effect`, `live_entity_event`, `live_entity_swing` | Hurt it, do what follows from an attack, give or take an effect, send its event to clients, swing its arm. |
@@ -367,6 +369,7 @@ Use `edit` (`live_spawner_edit`) or `edit_cart` (`live_cart_spawner_edit`) on th
 | `live_entity_hurt_animation` | Shows the hit immediately without damage. Takes the same arguments as `entity_hurt_animation`. |
 | `live_entity_ride`, `live_entity_riders`, `live_entity_seat`, `live_entity_held` | Riding, who rides, where a rider sits. |
 | `live_raider`, `live_raider_join`, `live_raider_leave` | Check `raid_status` before using the raid ID. Leave one raid before joining another. Pass false to `live_raider_leave` to keep a raid nearby from taking the raider back. A protection rule at the raider or the raid center can refuse the change. |
+| `live_raids`, `live_raid_heroes`, `live_raid_set` | The raids of a world, who fought in one, and its omen level or number of waves. `Raids` in `calcite.raids` finds one by ID or by place. A protection rule at the raid center can refuse a change. |
 | `live_entity_stack`, `live_entity_stack_set` | What it holds, wears or is, by a `LIVE_SLOT_*`. `LIVE_SLOT_ITEM` reads or replaces the whole stack, including its components. A frame or a small or large fireball takes one item. Clearing a fireball restores a fire charge. Clearing the pickup stack of an arrow or trident restores its default. An item display keeps its other settings. This slot never opens a vehicle inventory. Before 1.93 it reached only dropped items and plugin types. Others give `bad_argument`, and so do other thrown items. A trident in flight keeps the loyalty and glint it was thrown with. |
 | `live_entity_slot`, `live_entity_client`, `live_entity_spawn_data`, `live_entity_extra` | What clients are told of it: synced values, data as they start to see it, a spawn packet of the mod's own, synced values on entities that aren't the plugin's. |
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Its box, a block it goes through, and what the blocks it's in do to it. |
@@ -465,6 +468,7 @@ Use `ArrowEdit` on ordinary and spectral arrows. Set at least one field. `pickup
 | `live_player_cooldown`, `live_player_using` | An item's cooldown, and holding down use. |
 | `live_player_stack_cooldown` | The stack's `use_cooldown` group, or its item ID when it has no group. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
+| `live_player_revoke` | Take back an advancement's criterion, or all of them. [`calcite.advancements`](players.md#advancements) reads them with their times. |
 | `live_player_stat_edit` | Correct a statistic without changing scores. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection, the world border and other plugins' guards let them, or someone who isn't online, change a block, and whether their game mode does. |
 | `live_guarded` | Whether other plugins' guards let the plugin itself change what's at a position. |
@@ -549,6 +553,8 @@ fn pour(ctx: LiveCtx, tank: FluidStorage, into: FluidStorage, fluid: FluidVarian
 `amount` is what arrived. `unconfirmed` is what neither end answers for: where the target's plugin fails, it may have stored the resource, so it isn't put back, which could double it. The resource is lost where taking it used up nearly all the time the hang watchdog leaves, since then neither end can be asked again. That's likeliest in `start` or with a low `crash-hang-seconds`. It gives `conflict` where another plugin guards either end, before anything moves. Simulating alone doesn't see a guard, so ask `guarded` where you use `extract` and `insert` yourself. `calcite.energy` does the same for energy in the shape of Team Reborn Energy.
 
 `slot(n)` narrows a storage down to one of its slots or tanks, counted from 0 as `views` lists them: `tank.slot(1).move_to(...)`. Without `calcite.transfer` that's `live_storage_slot_move`. Its owner answers `storage_slot_move` too for that, or the byte 0 where its storage has no slots to reach. Then it's `unsupported`, as it is when simulating where the owner doesn't answer at all. What the target doesn't take after all goes back into the same slot, so where nothing can be put into that slot, it stays `unconfirmed`.
+
+Items can hold something too, such as a tank or a battery. Their definition has `storage: 1b` then, and the instance answers `item_storage_read` and `item_storage_move`. Another plugin uses `HeldItems`, `HeldFluids` or `HeldEnergy` from `calcite.transfer` with a stack of one: `fill_from(ctx, tank, ...)` fills it from a block's storage, and `empty_into(ctx, tank, ...)` empties it into one. When they return, the block has already changed, but the item only in `stack`. So use them only with an item that's the plugin's to change, and put `stack` back in its slot right after: otherwise what moved is there twice, or lost. `stack` can be another item then, or empty, so have a place for whatever comes back. The items of a larger stack go one by one. This is from plugin API 1.172.
 
 ## Menus
 
@@ -641,6 +647,8 @@ pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
 
 `move_members` checks all 1 to 256 distinct entries before moving any. Pass `none` as the source for unassigned entries or as the destination to leave. A changed membership or serial gives `conflict`.
 
+`LiveTeam.names(ctx)` lists every team with API 1.171. `LiveTeam.all(ctx)` reads the teams whose names aren't empty and fit the 128-byte UTF-8 limit of `live_team`. `key.add(ctx, holders)` puts any number of entries on the team, off the teams they were on. If one of them is on a team with a longer name, it moves nobody and gives `budget_exceeded`. `key.take_off(ctx, holders)` removes those who are on it and ignores the rest. Both return how many entries moved. They move up to 256 at a time, so an error can leave some moved. `key.all_members(ctx)` reads a team of any size, past the limits of `members`.
+
 Names can use 128 UTF-8 bytes and entries 1,024 each. A snapshot or edit can use 256 KiB. A roster read returns up to 4,096 entries. Each list can use 1 MiB. Going over a limit gives `budget_exceeded`. A larger team can still be edited and take more members, up to 1 MiB for its name, settings and members together.
 
 ### Block effects
@@ -686,6 +694,26 @@ pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
 The raw calls use unnamed NBT compounds. A missing score returns zero bytes. `serial`, `value` and `expected` are `Int` fields. `criterion` is a string. `slots` lists slot names in ID order. `hearts`, `auto_update`, `read_only` and `locked` are `Byte` flags, 0 or 1. `title` and `label` are saved text components. The `type` in `format` is `minecraft:blank`, `minecraft:fixed` with a component in `value`, or `minecraft:styled` with style fields. Later versions can add fields, slots and formats. The SDK gives you a format it doesn't know in `other_format`.
 
 Set `clear_label` or `clear_format` to `Byte` 1 and omit the corresponding field. Empty edits, unknown or repeated keys, contradictory fields and wrong types give `bad_argument`. Objective and holder names must be nonempty and fit both 32,767 UTF-16 units and 65,535 modified UTF-8 bytes each. An NBT reply or edit over 256 KiB or nested more than 64 levels deep gives `budget_exceeded`.
+
+API 1.171 can list the scoreboard, change what its display slots show and remove an objective. This shows the points in the player list alone, empties the sidebar and removes the last round's objectives:
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{DisplaySlot, LiveObjective, clear_slot}
+
+pub fn end_round(ctx: LiveCtx) ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    _ = try points.show_only(ctx, some(DisplaySlot.PlayerList))
+    _ = try clear_slot(ctx, DisplaySlot.Sidebar)
+    for o in try LiveObjective.all(ctx, some(String("dummy"))) {
+        if o.key.name.starts_with("round.") { try o.key.remove(ctx) }
+    }
+}
+```
+
+`LiveObjective.names` and `LiveObjective.all` cover every objective, or only those with one criterion, such as the one `Statistic.criterion()` gives. `shown_in` finds the objective in a slot. `show` puts an objective in a slot in place of what was there, and `show_only` also takes it out of the others. `DisplaySlot.TeamSidebar(color)` is the sidebar for players on a team of that color. These calls return false if nothing changed. `remove` takes the objective's scores with it. The game allows an objective with an empty name, but no other call can read it, so only `names` includes it.
+
+`score_entries` lists every entry, `scores_of` reads all scores of one and `reset_scores` drops the entry with all of them. An entry whose last objective was removed stays listed until it's reset. The raw calls are `live_scoreboard_names` and `live_team_page`, with up to 4,096 names a page, `live_display_slot`, `live_objective_remove` and `live_entry_reset`.
 
 ### Marks on maps
 
@@ -836,7 +864,7 @@ Most of these came up while the Create mod was made into a plugin.
 - **What clients can make the plugin remember.** A payload can name any position, player or number. Limit how much is kept for each player, and drop it at `player_leave`.
 - **An old handle.** An entity in another world has another handle. Keep UUIDs for what has to last, and look them up with `live_entity_by_uuid`.
 - **An answer to `craft` that depends on more than the grid.** The server keeps each answer.
-- **Recipes with a `craft` handler.** Both calls use answers the server has kept. `live_craft` skips unanswered recipes. `live_craft_preview` stops at the first with `pending`. Normal crafting supplies the answer, so it can stay `pending` until someone tries that grid. A live call cannot start another. For the same reason `entity_save` and `block_entity_read` don't come during a call: `live_entity_read` gives what was kept last.
+- **Recipes with a `craft` handler.** Both calls use answers the server has kept. `live_craft` skips unanswered recipes. `live_craft_preview` stops at the first with `pending`. Normal crafting supplies the answer, so it can stay `pending` until someone tries that grid. A live call cannot start another. For the same reason `entity_save` doesn't come during a call: `live_entity_read` gives what was kept last.
 - **A debug build in use.** See [limits](#limits).
 
 ## Testing
