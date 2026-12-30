@@ -47,6 +47,52 @@ In normalen Regionsereignissen, Aufgaben, die einem Spieler folgen, und Regionsb
 
 Findet der Server die Entität nicht, erhältst du `stale_handle`. Liegt sie in einer anderen Region, erhältst du `out_of_region`.
 
+## Chunk-Zugriff und Entitätsabfragen {#chunk-access-and-entity-queries}
+
+Ab API 1.154 prüft `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` alle Chunks zwischen den beiden Ecken einschließlich der Grenzen. Bei vertauschten Grenzen, mehr als 1024 Chunks oder einem Chunk außerhalb des `i32`-Bereichs für Blockkoordinaten erhältst du `bad_argument`. Ein veraltetes Welt-Handle ergibt `stale_handle`.
+
+Eine Region liefert nur dann wahr, wenn sie alle Chunks besitzt. Vorübergehend an diesen Aufruf verliehene Chunks zählen mit. Für einen gültigen Bereich ergibt sie im Serverkontext mit `whole_world` wahr, im globalen und im Live-Kontext falsch. Sie nennt keinen Besitzer und garantiert weder geladene Chunks noch Schreibrechte oder späteren Zugriff.
+
+In `calcite.regions` prüfen `owns_chunk`, `owns_block` und `owns_location` ein Quadrat mit einem Radius von 0 bis 15 Chunks. Der Standardwert ist 0. `owns_entity` gibt bei `out_of_region` falsch zurück und reicht andere Fehler weiter.
+
+`ctx.entities_in_box_filtered(world, box, filter)` verwendet eine `BlockBox` und einen `Filter`, den dieses Plugin beim letzten Laden registriert hat. Positionsprüfung, Momentaufnahme und Reihenfolge entsprechen `entities_in_box`. Der Filter erweitert den Zugriff nicht.
+
+Die SDK-Funktionen `entities` und `nearest` akzeptieren einen optionalen Filter. Sie prüfen die genaue Position in einer `Aabb` einschließlich der unteren und ausschließlich der oberen Grenzen. `nearest` nimmt einen `Vec3`-Punkt und behält bei gleichem Abstand den ersten Treffer. Jede Achse braucht eine positive Länge und der Punkt endliche Koordinaten.
+
+`count_in_block` liefert außerhalb der Region `none` und für einen zugänglichen Block ohne Treffer `some(0)`.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
+## Angriffswaffen {#attack-weapons}
+
+Verwende `AttackWeapon.read(ctx, entity)` in einer Region oder mit `whole_world`. Für einen Spieler übergib das Ergebnis von `ctx.player_entity(player)`. In einer Live-Instanz verwendest du `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). Der Aufruf liest den aktuellen Stapel. Vorgemerkte Änderungen werden erst mit ihrer Übernahme wirksam.
+
+Das Feld `source` hat den Typ `WeaponSource`. Bei Spielern hat die Hand, die gerade zusticht, Vorrang. Danach folgen der laufende Wirbelangriff und schließlich die Haupthand. Auch mit einem Gegenstand in der Hand kann ein Spieler einen unbewaffneten Wirbelangriff ausführen. Kreaturen und Rüstungsständer verwenden die Haupthand. Das optionale Feld `item` ist eine unabhängige Kopie vom Typ `ItemEdit`. Änderungen daran lassen die Entität unberührt.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.items.{ItemEdit}
+import calcite.weapons.{AttackWeapon, SavedLauncher}
+
+pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
+    let hit = try AttackWeapon.read(ctx, arrow)
+    if let SavedLauncher.Crossbow = hit.saved_launcher() { return hit.item.copy() }
+    return none
+}
+```
+
+Pfeile und Spektralpfeile speichern die Waffe getrennt vom aufhebbaren Gegenstand. `saved_launcher()` erkennt Bogen und Armbrust an der gespeicherten ID und behält andere IDs als `SavedLauncher.Other(id)` bei. Ein Befehl kann den Stapel setzen und Treffer können die Waffe verschleißen, bis sie zerbricht. Die ID allein verrät nicht, wie der Pfeil abgeschossen wurde. Dreizack, Schneeball und Eiskugel verwenden jeweils ihren eigenen Stapel. Das SDK behält unbekannte Quellen als `WeaponSource.Other(name)` bei. Feuerwerksraketen haben keinen Waffenplatz.
+
 ## Fallengelassene Gegenstände {#dropped-items}
 
 Verwende `calcite.dropped_items` für ein `minecraft:item` in einer Region oder mit `whole_world`. Die beiden optionalen UUIDs haben unterschiedliche Aufgaben. `owner` beschränkt das Aufheben auf einen Spieler. `thrower` hält fest, wer den Gegenstand geworfen hat. `ready_for` prüft nur Besitzer und Wartezeit. Auch die Bindung des Stapels, Schutzregeln, Ereignisse und Platz im Inventar spielen eine Rolle. Trichter ignorieren Besitzer und Wartezeit, Mobs ignorieren den Besitzer.
@@ -120,6 +166,7 @@ Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehl
 | Aufruf | Wirkung | Fehler |
 | --- | --- | --- |
 | `entity_snapshot(entity)` | Liest den Zustand der Entität wie oben beschrieben. | `stale_handle`, `out_of_region`. |
+| `entity_weapon(entity)` | Liest die aktuelle Quelle und den optionalen Stapel. | `out_of_region`, `bad_argument` bei anderen Typen, `unsupported` oder `wrong_phase` bei fehlendem Zugriff auf die Ansicht, `budget_exceeded` über 1 MiB. Ist die Entität einem anderen Thread zugewiesen, liefert der Aufruf `conflict`. |
 | `entities_in_box(world, box)` | Liefert zuerst die Spieler in der Reihenfolge ihres Beitritts, dann alle übrigen Entitäten nach Entitäts-ID sortiert. | `out_of_region`, wenn mindestens ein Chunk des Bereichs außerhalb der Region liegt. `bad_argument` bei vertauschten Grenzen oder mehr als 1024 Chunks. `stale_handle`, wenn die Welt nicht geladen ist. |
 | `entity_filter(spec)` | Liefert den Filter für die Angaben in `spec`, einem NBT-Compound mit den optionalen Schlüsseln `types`, `type_tag` und `category`. Dasselbe `spec` ergibt immer denselben Filter. [`@entity_filter`](events.md#entity-filters) ruft die Funktion auf. | `bad_argument` bei einem unbekannten Schlüssel, einer unbekannten Kategorie oder einem Wert vom falschen Typ. `bad_layout`, wenn die Bytes kein NBT-Compound ergeben. `budget_exceeded` bei mehr als 64 Filtern in einem Plugin. `not_found` nach dem Laden für einen Filter, den das Plugin nie erstellt hat. |
 | `entity_matches(entity, filter)` | Gibt an, ob eine Entität, auch ein Spieler, einem Filter entspricht. | `bad_handle` oder `stale_handle` bei einem Filter, der nicht dem Plugin gehört. `out_of_region`. |
@@ -130,6 +177,7 @@ Jeder Aufruf, dem du eine Entität übergibst, kann auch mit `stale_handle` fehl
 | `entity_swing(entity, hand, kind, duration, to_self)` | Merkt einen Schwung vor, ohne die Angriffsstärke zurückzusetzen. Haupthand 0, Nebenhand 1. Art 0 ohne Animation, 1 für einen Schlag, 2 für einen Stich. Dauer in Ticks. Mit `to_self` sieht auch der Spieler die Bewegung. In der ersten Hälfte eines früheren Schwungs, oder wenn sich der Gegenstand in der Hand des Spielers nicht schwingen lässt, gelingt der Aufruf ohne Schwung. Ein Schwung lässt sich nicht vorzeitig beenden. Ein langer verdeckt daher die Hälfte seiner Dauer alle anderen Schwünge des Wesens. | `bad_argument`, wenn das Wesen nicht lebt, Hand oder Art unbekannt sind oder die Dauer negativ ist. `out_of_region`. |
 | `projectile_hit_entity(projectile, target, use_point, at)` | Fordert einen Treffer auf eine andere Entität an. Vor `projectile_hit` prüft der Server erneut beide Entitäten, ihre Chunks, die Region und den Schutz. Bei Abbruch fliegt das Projektil am Ziel vorbei. Nichts passiert, wenn das Projektil das Ziel im Flug nicht treffen könnte: ein Gegenstand oder eine Markierung, ein Spieler, den der Besitzer nicht verletzen darf, ein Pfeil, der in einem Block steckt, oder ein Dreizack, der seinen Schaden schon verursacht hat. Der Punkt legt den Ort des Spielereignisses beim Aufprall fest, ohne das Projektil zu versetzen oder den Flug fortzusetzen. | `bad_argument` bei einem ungültigen Punkt oder wenn die Quelle kein Projektil oder selbst das Ziel ist. `out_of_region` bei verschiedenen Welten oder einem Punkt außerhalb der Region. |
 | `entity_damage(entity, amount, source, attacker)` | Fügt wie `/damage` nach den Schadensregeln des Servers Schaden zu. `source` gibt die Schadensart an, `attacker` einen Mob aus dieser Region oder das Null-Handle, falls es keinen Angreifer gibt. Der Schaden wird keinem Spieler zugerechnet. Hat ein Spieler den Mob in den letzten 100 Ticks verletzt, zählt die Tötung trotzdem für ihn. | `bad_argument` bei negativem oder nicht endlichem Schaden, wenn `source` keine Schadensart ist oder wenn ein Spieler oder ein gezähmtes Tier mit Besitzer angreift. `out_of_region`. |
+| `entity_damage_with(entity, amount, source, context)` | Reiht einen Treffer mit `DamageSource` ein. `damage_type` ist das Handle der Schadensart. `direct` gibt die direkte Entität an, `attacker` den Angreifer und Flag 512 eine Position. Weitere Flags und `reserved` müssen null sein. Übergib ein Netzwerk-NBT-Compound von bis zu 4096 Byte. Der Treffer zählt auch, wenn `direct` oder `attacker` bis dahin verschwunden ist, etwa ein Schneeball nach seinem eigenen Treffer. API 1.128. | `bad_argument` bei ungültiger Quelle, Menge oder Länge. `bad_layout` bei ungültigem NBT. `out_of_region`. Im eigenen Zug eines Mobs nicht verfügbar. |
 | `entity_hurt_animation(entity, yaw, viewer, to_self)` | Merkt einen sichtbaren Treffer ohne Schaden oder Rückstoß vor. Pro Aufruf lässt sich ein Empfänger wählen, `none` steht für alle Spieler, die die Entität verfolgen. Spieler verfolgen sich nicht selbst, daher zeigt erst `to_self` den Treffer auch dem betroffenen Spieler. `yaw` gibt an, woher der Treffer kommt, in Grad von vorn im Uhrzeigersinn. Der Wert neigt die Kamera des betroffenen Spielers, alle anderen sehen bei jedem Winkel dieselbe Animation. | `bad_argument` bei einer nicht lebenden Entität oder einem nicht endlichen Winkel. `stale_handle` für einen Empfänger, der gegangen oder tot ist. `out_of_region`, wenn Entität oder Empfänger außerhalb der Region ist. |
 | `entity_heal(entity, amount)` | Heilt die Entität höchstens bis zu ihrer maximalen Gesundheit. | `bad_argument` bei einem negativen oder nicht endlichen Wert. `out_of_region`. |
 | `entity_add_effect(entity, effect, duration, amplifier, flags)` | Fügt einen Statuseffekt hinzu. `duration` gibt die Dauer in Ticks an, −1 steht für unbegrenzte Dauer. Für `flags` gilt 1 für Umgebungseffekte, 2 für sichtbare Partikel und 4 für ein sichtbares Symbol. | `bad_argument` bei einer Dauer von 0 oder unter −1, einer Verstärkerstufe außerhalb von 0 bis 255 oder einem unbekannten Flag. `out_of_region`. |
@@ -175,6 +223,24 @@ pub fn ring(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Das Plugin benötigt `events` und `world_write`. Am Rand einer Region kann der Suchbereich über die Regionsgrenze hinausragen. Dann schlägt `entities_in_box` mit `out_of_region` fehl.
+
+## Entitätsvorlagen {#entity-templates}
+
+`EntityTemplate.parse(ctx, text)` liest bis zu 64 KiB SNBT mit höchstens 64 Verschachtelungsebenen. Wenn du bereits einen Verbund hast, verwende `EntityTemplate.from_nbt(ctx, tag)`. Beide lösen die Zeichenkette `id` als Entitätstyp auf. `id()` liefert den vollständigen Namen und `nbt()` eine neue Kopie. Du kannst die Vorlage zwischen Aufrufen aufbewahren.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx, Vec3, World}
+import calcite.entity_templates.{EntityTemplate}
+
+pub fn pig(ctx: RegionCtx, world: World, at: Vec3) -> Entity ! AbiError {
+    let pet = try EntityTemplate.parse(ctx, #"{id:pig,Tags:['pet']}"#)
+    return try pet.spawn(ctx, world, at)
+}
+```
+
+Gib die Position beim Erzeugen an. Vorlagen erlauben kein `Pos`, `leash` oder `RaidId` auf der obersten Ebene. `UUID`, `UUIDMost`, `UUIDLeast`, `Passengers`, `Riding` und `RootVehicle` sind auf jeder Ebene reserviert, auch in eigenen Daten. Andere Verweise, etwa ein Besitzer, ein Team oder die Erinnerungen des Gehirns, werden unverändert kopiert.
+
+`spawn` löst den Namen erneut auf und ruft `entity_spawn` in einer Region oder auf dem Server mit `whole_world` auf. Es braucht `world_write`. Bei einer ID ohne weitere Daten gelten die üblichen Standardwerte. Beim Einlesen wird nicht geprüft, ob sich der Typ beschwören lässt. Jede angenommene Anfrage reserviert ein neues Handle. Die Welt kann die Erzeugung nach dem Aufruf noch ablehnen.
 
 ## Anzeige- und Interaktionsentitäten {#displays-and-interactions}
 
@@ -239,6 +305,43 @@ Der Mob befolgt eine Anweisung einmal, bei seinem nächsten KI-Schritt. Seine ei
 Eine Anweisung verfällt, wenn der Mob in seinem nächsten Zug keinen KI-Schritt ausführt, etwa mit `NoAI`, oder wenn sein Chunk keine Entitäten tickt. Solange `/tick freeze` aktiv ist, wartet sie. Was kein Mob ist, ergibt `unsupported`, ebenso ein Enderdrache und ein Mannequin. Ein Mob in einer anderen Region ergibt `out_of_region`. Welche Ziele ein Mob annimmt und was `mob_attack` treffen kann, ist wie bei der [Mob-KI](providers.md#mob-ai).
 
 ## Ausrüstung von Kreaturen {#mob-equipment}
+
+`WornEquipment.read` liest die Ausrüstung eines Lebewesens außer Spielern, auch von Rüstungsständern und Schaufensterpuppen. Verwende bei einer Live-Instanz `live`. Die Gegenstände sind Kopien. `ItemEquipment.read` berücksichtigt Änderungen am Stapel. `ItemEquipment.defaults(ctx, id)` liefert die Vorgaben eines neuen Gegenstands. Ohne Vorgabe wählt `preferred_slot()` die Haupthand. Das Beispiel zählt passende Modifikatoren, auch ausgeblendete. Die Anzahl gibt keinen Rüstungswert an. Die Liste zeigt auch Modifikatoren, die nicht wirken: Ein späterer mit demselben Attribut und derselben ID ersetzt einen früheren, und ein zerbrochener Gegenstand wendet keinen an.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.equipment.{ItemEquipment, Slot, WornEquipment}
+
+pub fn boot_modifiers(ctx: RegionCtx, entity: Entity) -> usize ! AbiError {
+    let gear = try WornEquipment.read(ctx, entity)
+    let boots = try gear.item(ctx, Slot.Feet) else return 0
+    let stats = try ItemEquipment.read(ctx, boots)
+    return stats.for_attribute("minecraft:armor", some(Slot.Feet)).len()
+}
+```
+
+Mit `ModifierEdits` änderst du mehrere Modifikatoren an einer unabhängigen Kopie vom Typ `ItemEdit`. Das Beispiel entfernt einen früheren Rüstungsbonus, falls vorhanden, und fügt auf dem Platz für die Füße einen Rüstungspunkt hinzu. Ist `trail:boots` für `armor` schon vorhanden, schlägt die Änderung fehl. Um das Inventar zu ändern, schreibst du den Gegenstand separat zurück.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.equipment.{EquipmentModifier, ModifierDisplay, ModifierEdits}
+import calcite.items.{ItemEdit, Modifier}
+
+pub fn upgrade_boot_bonus(ctx: RegionCtx, item: mut ItemEdit) -> bool ! AbiError {
+    let bonus = Modifier { attribute: "armor", id: "trail:boots", amount: 1.0, slot: "feet" }
+    let edits = ModifierEdits {
+        remove: [(String("armor"), String("trail:old_boots"))],
+        insert: [EquipmentModifier { modifier: bonus, display: ModifierDisplay.Default }],
+    }
+    return try edits.apply(ctx, mut item)
+}
+```
+
+Das Paar aus Attribut und Modifikator-ID kennzeichnet einen Eintrag. Namen ohne Namensraum und Namen mit führendem `:` verwenden `minecraft`. Verschiedene Attribute können dieselbe ID verwenden. `insert` hängt neue Einträge in der angegebenen Reihenfolge an. `update` erfordert ein vorhandenes Paar und ändert Betrag, Operation und Ausrüstungsplatz. Darstellung und Listenposition bleiben erhalten. `ItemEdit.modifier` fügt weiterhin einen einzelnen Eintrag hinzu oder aktualisiert ihn.
+
+`remove` nimmt Paare entgegen. `remove_slots` entfernt jeden Eintrag vollständig, der für einen der gewählten Plätze gilt. `any` umfasst alle Plätze, `hand` beide Hände und `armor` auch den Körper, ausgenommen den Sattel. Andere Einträge behalten ihre Reihenfolge. Einzelne Änderungen scheitern bei doppelten Paaren, beim Aktualisieren eines gleichzeitig über den Platz entfernten Eintrags oder bei unbekannten Feldern in einem ausstehenden Eintrag oder seiner Darstellung. Verwende `replace` allein, um eine geordnete Liste festzulegen, Duplikate zu bereinigen oder mit `some([])` alle Modifikatoren zu entfernen. Für die Darstellung stehen `Default`, `Hidden` und `Override(Tag)` mit eigenem, auf Wunsch formatiertem Text zur Wahl.
+
+`apply` prüft zuerst den gesamten bearbeiteten Gegenstand. Bei einem Fehler bleiben die bisherigen Änderungen erhalten. Nur wenn sich die wirksame Liste ändert, erhältst du true. Eine leere Änderung, eine Entfernung ohne Treffer oder eine gleichwertige Liste ergibt false und lässt geerbte Werte und ausstehende Änderungen unangetastet.
 
 `MobEquipment.read(ctx, mob)` erfasst die gespeicherte Ausrüstung einer Kreatur und die Grundchancen, mit denen sie diese fallen lässt. Verwende `RegionCtx` oder `ServerCtx` mit `whole_world`. Die Entitätsdaten dürfen höchstens 1 MiB groß sein. Für Spieler, Rüstungsständer und Schaufensterpuppen gibt es diese Würfe nicht. `occupied()` listet die belegten Plätze in Spielreihenfolge auf, zuerst die Hände, dann die Rüstung von den Füßen bis zum Kopf, Körperpanzer und Sattel. `item(ctx, slot)` liefert eine unabhängige Kopie des Gegenstands oder `none`.
 

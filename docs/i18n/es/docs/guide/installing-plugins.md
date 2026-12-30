@@ -46,6 +46,8 @@ Solo una reversión reinicia el servidor por sí misma. Para lo demás, usa `/re
 
 Todo viene de la tienda oficial. El servidor comprueba la firma de la tienda y el SHA-256 del archivo antes de colocar un plugin, y no se puede omitir. Si has configurado un [directorio de plugins](configuration.md#the-plugin-directory) propio, `/plugin` no instala desde él. Usa `/update --plugins`.
 
+Si la descarga tarda, la consola muestra cada 10 segundos cuánto lleva, y el jugador que usó el comando lo ve encima de la barra de acceso rápido. Si usas `/restart` mientras tanto, el servidor avisa de que espera al plugin y se reinicia cuando termina el cambio.
+
 ## Eliminar un plugin {#removing-a-plugin}
 
 Un plugin que otro necesita no se puede eliminar antes que ese otro.

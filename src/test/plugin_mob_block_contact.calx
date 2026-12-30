@@ -1,0 +1,219 @@
+/// Stop one fire while leaving its neighbor alone, including on replay. Check filtering, a
+/// separate piston push and the normal behavior with the listener quarantined.
+module test.plugin_mob_block_contact
+
+import plugin.abi_v1.{EVENT_MOB_BLOCK_CONTACT}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import registry.builtin.{builtin_entries}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy_dir_all, read, read_text, remove_dir_all, temp_dir, write, write_text}
+import std.net.{Net}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{Rig, answer, load_vanilla_data_for, open_server_on, stopped}
+import test.support.plugin_fixture.{build_plugin, case_workers, fixture_runtimes, published, run_child, run_child_on}
+
+const FOOTING: str = #"
+import calcite.{AbiError, BlockPos, LOG_LEVEL_INFO, RegionCtx, RegistryEntry, STATUS_DENIED, STATUS_UNSUPPORTED, World}
+import calcite.attrs.{Priority, entity_filter, on, plugin}
+import calcite.kit.{Event}
+
+@plugin(id: "footing", api: "1.139")
+pub struct Footing {
+    pigs: Pigs
+    guard: Guard
+    seen: Seen
+}
+
+@entity_filter(types: "pig")
+pub struct Pigs {}
+
+@on("mob_block_contact", filter: "Pigs")
+pub fn guard(ctx: RegionCtx, e: Event) ! AbiError {
+    let pig = e.entity("entity")!
+    let who = try ctx.entity_snapshot(pig)
+    assert(who.entity == pig.raw and who.health > 0.0f32)
+    assert((try ctx.id_name(RegistryEntry { raw: who.kind })) == "minecraft:pig")
+    let at = e.get<BlockPos>("pos")!
+    let world = World { raw: e.get<u64>("world")! }
+    assert((try ctx.entity_world(pig)).raw == world.raw)
+    assert((try ctx.block_get(world, at)) == e.get<u32>("state")!)
+    let err(nbt) = ctx.entity_nbt_read(pig) else fail AbiError { code: -1 }
+    assert(nbt.code == STATUS_UNSUPPORTED)
+    var edit = e.copy()
+    let err(update) = edit.set(ctx, "pos", at) else fail AbiError { code: -2 }
+    assert(update.code == STATUS_DENIED)
+    if at.x == 4 { try Event.cancel(ctx, true) }
+}
+
+@on("mob_block_contact", priority: Priority.Observe, filter: "Pigs")
+pub fn seen(ctx: RegionCtx, e: Event) ! AbiError {
+    let at = e.get<BlockPos>("pos")!
+    let name = try ctx.block_state_name(e.get<u32>("state")!)
+    let refused = try ctx.event_cancelled()
+    let err(change) = Event.cancel(ctx, not refused) else fail AbiError { code: -3 }
+    assert(change.code == STATUS_DENIED)
+    let block = if name.starts_with("minecraft:fire") { String("fire") } else { name }
+    try ctx.log(LOG_LEVEL_INFO, "{at.x} {block} {refused}")
+}
+"#
+
+fn notices(host: mut PluginHost) -> List<String> {
+    var lines = List<String>()
+    for n in host.take_notices() {
+        if let Notice.Faulted(f) = n { panic("block contact listener {f.handler}: {f.message}") }
+        if let Notice.Log(_, _, text) = n { lines.push(text.copy()) }
+    }
+    return lines
+}
+
+fn kind_of(name: str) -> u32 {
+    return u32.wrap(builtin_entries(7).position(|n| n == name)!)
+}
+
+fn check(rig: mut Rig, conditions: String) {
+    let result = answer(mut rig, "execute {conditions}")
+    assert(result.contains("Test passed"), "{conditions} gave {result}")
+}
+
+fn scene(rig: mut Rig, active: bool) -> List<String> {
+    let start = rig.game_time() + 40
+    let steve = rig.join("Steve", some(start))
+    rig.console("gamerule spawn_mobs false")
+    rig.console("gamerule random_tick_speed 0")
+    rig.console("difficulty normal")
+    rig.console("tp Steve 0.5 -60 0.5")
+    rig.accept_pending(steve)
+    rig.console("fill 3 -61 4 6 -61 8 minecraft:netherrack")
+    // Center the pig exactly between two cells. A cow in the same column is outside the filter.
+    rig.console("summon minecraft:pig 5.0 -60 4.5 \{NoAI:1b,Silent:1b,Tags:[\"both\"]\}")
+    rig.console("summon minecraft:cow 4.5 -60 8.5 \{NoAI:1b,Silent:1b,Tags:[\"aside\"]\}")
+    rig.tick_n(4)
+    assert(rig.server.mob_contacts_heard_for_test(0, kind_of("pig")) == (active, active))
+    assert(rig.server.mob_contacts_heard_for_test(0, kind_of("cow")) == (active, false))
+    assert(rig.server.lands_heard_for_test(0, kind_of("pig")) == (false, false))
+
+    rig.console("setblock 4 -60 4 minecraft:fire")
+    rig.console("setblock 4 -60 8 minecraft:fire")
+    rig.tick_n(2)
+    let left = if active { 10 } else { 9 }
+    check(mut rig, "if entity @e[tag=both,nbt=\{Health:{left}.0f\}]")
+    check(mut rig, "if entity @e[tag=aside,nbt=\{Health:9.0f\}]")
+    rig.console("setblock 5 -60 4 minecraft:fire")
+    rig.tick()
+    check(mut rig, "if entity @e[tag=both,nbt=\{Health:9.0f\}]")
+
+    rig.console("setblock 5 -60 4 minecraft:air")
+    rig.console("setblock 4 -60 4 minecraft:cobweb")
+    rig.tick()
+    rig.console("setblock 4 -60 4 minecraft:campfire[lit=false]")
+    rig.tick()
+    rig.console("setblock 4 -60 4 minecraft:air")
+
+    // The pig's turn comes before the moving piston. Its box stops short
+    // of the rose until this tick's second half-block of piston travel.
+    rig.console("setblock 4 -61 2 minecraft:dirt")
+    rig.console("setblock 4 -60 2 minecraft:wither_rose")
+    rig.console("setblock 4 -60 0 minecraft:piston[facing=south]")
+    rig.console("setblock 4 -60 -1 minecraft:redstone_block")
+    rig.tick()
+    rig.console("summon minecraft:pig 4.5 -60 1.4 \{NoAI:1b,Silent:1b,Tags:[\"pushed\"]\}")
+    rig.tick()
+    check(mut rig, "if entity @e[tag=pushed] {if active { "unless" } else { "if" }} data entity @e[tag=pushed,limit=1] active_effects[0]")
+    var got = {
+        let driver = mut rig.server.driver.value else panic("missing block contact driver")
+        notices(mut driver.host)
+    }
+    if active {
+        assert(got == [
+            "4 fire true", "4 fire true", "4 fire true", "5 fire false",
+            "4 minecraft:cobweb true", "4 minecraft:wither_rose true",
+        ], "mob contacts through piston push {got}")
+    } else {
+        assert(got.is_empty(), "unexpected mob contacts {got}")
+    }
+
+    // The piston has finished pushing. The next tick starts with the pig
+    // in the rose, so the pig's own walk asks again.
+    rig.tick()
+    check(mut rig, "if entity @e[tag=pushed] {if active { "unless" } else { "if" }} data entity @e[tag=pushed,limit=1] active_effects[0]")
+    let driver = mut rig.server.driver.value else panic("missing block contact driver")
+    let again = notices(mut driver.host)
+    if active {
+        assert(again == ["4 minecraft:wither_rose true"], "contact after piston push {again}")
+    } else {
+        assert(again.is_empty(), "unexpected contact after piston push {again}")
+    }
+    got.extend(again)
+    return got
+}
+
+fn exercise(dir: String, active: bool, replay: bool) {
+    let workers = case_workers()
+    set_workers(workers)
+    var settings = Settings { dir: join(dir.copy(), "plugins"), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy(), replays: replay, trusted: ["footing"], wasm: some(WasmConfig { allow_download: true }) }
+    settings.budgets.tick_ms = 500
+    if not active { settings.quarantined = ["footing"] }
+    let (vanilla, host) = load_vanilla_data_for(PluginHost.start(settings, []))
+    assert(host.listens(EVENT_MOB_BLOCK_CONTACT) == active)
+    let net = Net.new()!
+    let link = if replay { Link.replay(read("{dir}/inputs")!)! } else { Link.record(net) }
+    var server = open_server_on(vanilla, link, "{dir}/world-{active}-{replay}-{workers}", true, not replay)
+    server.install_plugins(host)
+    server.reseed_levels(0, 1685)
+    if replay {
+        let report = server.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        let driver = mut server.driver.value else panic("missing replay driver")
+        let got = notices(mut driver.host)
+        assert(not got.is_empty() and got.join("\n") == read_text("{dir}/events")!!, "mob contact replay changed {got}")
+        driver.host.shutdown()
+        return
+    }
+    let port = server.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+    let trace = scene(mut rig, active)
+    stopped(mut rig)
+    if active {
+        write_text("{dir}/events", trace.join("\n"))!
+        _ = rig.server.take_logs()
+        write("{dir}/inputs", rig.server.take_log())!
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_MOB_BLOCK_CONTACT_CONTROL") {
+        exercise(dir, false, false)
+        return
+    }
+    if let dir = variable("CALCITE_MOB_BLOCK_CONTACT_RECORD") {
+        exercise(dir, true, false)
+        return
+    }
+    if let dir = variable("CALCITE_MOB_BLOCK_CONTACT_REPLAY") {
+        exercise(dir, true, true)
+        return
+    }
+    let prebuilt = variable("CALCITE_MOB_BLOCK_CONTACT_FIXTURES")
+    let publish = "CALCITE_BUILD_MOB_BLOCK_CONTACT_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["footing"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "footing", String(FOOTING), "\"events\"", runtime == "wasm", "1.139"))
+        }
+        if not published(dir.copy(), publish, runtime) {
+            run_child("plugin_mob_block_contact", "CALCITE_MOB_BLOCK_CONTACT_CONTROL", dir.copy(), true)
+            run_child("plugin_mob_block_contact", "CALCITE_MOB_BLOCK_CONTACT_RECORD", dir.copy(), true)
+            for workers in [1usize, 4usize] {
+                run_child_on("plugin_mob_block_contact", "CALCITE_MOB_BLOCK_CONTACT_REPLAY", dir.copy(), workers, true)
+            }
+            remove_dir_all(dir)!
+            println("{runtime} mob contacts and control, 1 and 4 worker replay passed")
+        }
+    }
+    println("ok")
+}

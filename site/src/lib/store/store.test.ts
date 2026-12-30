@@ -675,15 +675,17 @@ test("a port's page has its tag, the original mod and who made it, in every lang
 	}
 });
 
-test('the store distinguishes settings that always need the owner’s approval from per-player visibility', () => {
+test('the store distinguishes capabilities that always need the owner’s approval from per-player visibility', () => {
 	const project = catalogueOf(NEWEST)[0];
 	const first = project.releases[0];
-	first.entry = { ...first.entry, capabilities: [], owner_granted_capabilities: ['ore_settings', 'visibility_control'] };
+	first.entry = { ...first.entry, capabilities: [], owner_granted_capabilities: ['ore_settings', 'pause_hold', 'visibility_control', 'broadcast_filter'] };
 	for (const locale of LOCALES) {
 		const d = getStoreDict(locale);
 		const html = renderToStaticMarkup(createElement(StoreProvider, { d, categories: [] }, createElement(AppRouterContext.Provider, { value: {} as never }, createElement(ProjectPage, { project, publisher: null, description: null }))));
 		assert.ok(html.includes(`${d.capabilities.ore_settings}<small> ${d.page.alwaysGrant}</small>`), locale);
+		assert.ok(html.includes(`${d.capabilities.pause_hold}<small> ${d.page.alwaysGrant}</small>`), locale);
 		assert.ok(html.includes(`${d.capabilities.visibility_control}<small> ${d.page.ownerGrant}</small>`), locale);
+		assert.ok(html.includes(`${d.capabilities.broadcast_filter}<small> ${d.page.ownerGrant}</small>`), locale);
 	}
 });
 

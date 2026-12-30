@@ -109,3 +109,27 @@ int32_t calcite_v1_task_cancel_all(uint64_t ctx, uint32_t* out);
 ```
 
 结果： `u32`. 取消的任务数。
+
+## task_schedule_until_leave
+
+安排跟随玩家、实体或区块的单次或重复任务。区域句柄在到达屏障前是临时的。如果所有者在任务待执行时离开，任务会保留原句柄，预定在下一个任务刻全局执行一次 `on_leave`。通常的预算和取消规则仍然适用。指定全局实例为所有者会返回 `bad_argument`。临时实体若在 600 个游戏刻内始终未出现，即视为已离开。单次任务到期时，如果其区块尚未完全加载，任务会继续等待并稍后运行，而 `task_schedule` 会丢弃它。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 556 | 1.159 | region, global, server, live | 无 | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_task_schedule_until_leave(uint64_t ctx, uint32_t owner, uint64_t key, uint32_t delay, uint32_t period, uint32_t callback, uint32_t on_leave, const uint8_t* captures_ptr, size_t captures_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `owner` | [`enum:TaskOwner`](types.md#taskowner) | 任务跟随的对象类型。 |
+| `key` | `u64` | 所有者的句柄。指定玩家实体时，任务跟随该玩家。 |
+| `delay` | `u32` | 首次执行前等待的刻数。 |
+| `period` | `u32` | 两次执行之间的刻数，0 表示只执行一次。 |
+| `callback` | `u32` | 插件的 `on_call` 收到的回调编号。 |
+| `on_leave` | `u32` | 在全局作用域中传给 `on_call` 的回调编号。回调收到原来的捕获数据，无法访问区域。 |
+| `captures` | `bytes` | 任务运行所需的数据，由插件编码。 |
+
+结果： [`handle:task`](README.md#handles). 任务。

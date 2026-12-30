@@ -69,7 +69,7 @@ pub fn join(ctx: RegionCtx, e: Event) ! AbiError {
 
 ## アカウントのプロフィール {#account-profiles}
 
-API 1.112 以降、`player_profile_by_name` と `player_profile_by_uuid` で照会をキューに入れられるのは、`GlobalCtx` または `ServerCtx` からだけです。後者には `whole_world` が必要です。先に `events` と `net_http` を要求し、`"player_profile_result"` を購読してください。名前には ASCII の英数字とアンダースコアを 1～16 文字使えます。
+API 1.160 以降、`player_profile_by_name` と `player_profile_by_uuid` で照会をキューに入れられるのは、`GlobalCtx` または `ServerCtx` からだけです。後者には `whole_world` が必要です。先に `events` と `net_http` を要求し、`"player_profile_result"` を購読してください。名前には ASCII の英数字とアンダースコアを 1～16 文字使えます。
 
 プロバイダー、サービスハンドラー、コマンドの入力候補を返す処理、`server_stopping` の処理、プラグインのアンロード中は照会をキューに入れられません。コマンドがエラーを返すと、そのコマンドがキューに入れた照会は破棄されます。
 
@@ -89,7 +89,7 @@ import calcite.attrs.{command, on, plugin}
 import calcite.kit.{Event, Text}
 import calcite.profiles.{ProfileResult}
 
-@plugin(id: "profilecheck", api: "1.112")
+@plugin(id: "profilecheck", api: "1.160")
 pub struct ProfileCheck {
     lookup: Lookup
     ready: Ready
@@ -146,6 +146,24 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 
 `next()` の結果にはワールドと X、Z があります。`key()` は下位 32 ビットに X、上位 32 ビットに Z を格納します。`rewind()` で先頭に戻ります。退出したプレイヤーや、死亡してどのワールドにもいないプレイヤーには `stale_handle`、別のリージョンのプレイヤーには `out_of_region`、クライアントの再設定中やワールドの移動中は `wrong_phase`、記録や再生中に表示が非公開の間は `not_found`、接続を参照できない呼び出しでは `unsupported` を返します。
 
+## レシピブック {#recipe-book}
+
+プレイヤーのエンティティを読み取れるリージョン、サーバー、ライブの各呼び出しで `RecipeBook.read(ctx, player)` を使えます。複合タグ全体を一度に読み取るので、`entity_nbt_read` の上限である 1 MiB が適用されます。すでにタグがある場合は `RecipeBook.from_nbt(tag)` を使います。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.recipe_book.{RecipeBook}
+
+pub fn highlighted(ctx: RegionCtx, player: Player, id: String) -> bool? ! AbiError {
+    let book = (try RecipeBook.read(ctx, player)) else return none
+    return some(book.highlighted.contains(id))
+}
+```
+
+`recipeBook` がなければ `none` が返ります。空のブックには空の集合が 2 つあります。`known` は習得済みのレシピ、`highlighted` はまだ表示対象としてマークされているレシピです。どちらも名前空間付き ID の保存順を保持します。リロードで削除されたレシピの ID がどちらの集合にも残ることがあります。習得済みでもその場でクラフトできるとは限りません。
+
+`crafting`、`furnace`、`blast_furnace`、`smoker` の `open` は各タブが開いているか、`filtering` はプレイヤーがクラフト可能なレシピだけを表示するフィルターを選んだかを示します。
+
 ## プレイヤーの変更 {#changing-a-player}
 
 | 呼び出し | 動作 | 失敗するステータス |
@@ -169,6 +187,7 @@ pub fn visible(ctx: RegionCtx, p: Player) -> i32 ! AbiError {
 | `player_set_abilities(player, abilities)` | 能力を変更し、クライアントに送信します。`player_admin` が必要です。 | 15 を超えるフラグ、飛行可能でない飛行、0 から 1 の範囲外の速度は `bad_argument`。 |
 | `player_kick(player, reason)` | 理由付きでプレイヤーを切断します（`/kick` と同様）。切断はキューに入れられます。呼び出しを行ったハンドラまたはコールバックが戻ると、`player_kick` が `/kick` のときのように発火し、キャンセルされるとプレイヤーはここに残ります。呼び出し元は、自身の `player_kick` ハンドラで結果を確認できます。`player_admin` が必要です。 | 理由が NBT テキストコンポーネントでない場合は `bad_argument` または `bad_layout`。`player_kick` または `player_transfer` ハンドラ内では `denied`。プレイヤーが退出中の場合は `stale_handle`。 |
 | `player_transfer(player, server, port)` | `/transfer` と同じようにプレイヤーを別のサーバーに送ります。送信はキューに入ります。呼び出したハンドラーやコールバックが戻ると `/transfer` と同じように `"player_transfer"` が発火し、キャンセルされると送信は取りやめになります。呼び出した側は結果を自分の `"player_transfer"` ハンドラーで確認します。`player_admin` が必要です。 | `server` が空か 32767 バイトを超える場合、またはポートが 1 から 65535 の範囲外の場合は `bad_argument`。`"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
+| `player_change_server(player, server)` | プレイヤーを今の接続のまま、[ネットワーク](../guide/network.md)内の別のサーバーに、`network.toml` での ID で送ります。移動はキューに入ります。呼び出したハンドラーやコールバックが戻ると `"player_change_server"` が発火し、キャンセルされると移動は取りやめになります。移動先に空きができるまで、プレイヤーはここで遊び続けます。空きがなければここに残り、理由がチャットで伝えられます。`player_admin` が必要です。 | ネットワークにないサーバーには `not_found`。このサーバー自身には `bad_argument`。`"player_change_server"` または `"player_transfer"` ハンドラーの中では `denied`。退出中のプレイヤーには `stale_handle`。 |
 | `player_connection(player)` | [カスタムペイロードと生のパケット](raw-packets.md)に使う、プレイヤーの接続。`player_login` と `configuration_start` のハンドラーでは、まだオンラインでない、イベントの対象のプレイヤーにも使えます。 | オンラインでない、または離れようとしているプレイヤーは `stale_handle`。 |
 | `connection_player(connection)` | ネットワークスレッドで使う、逆の呼び出し：カスタムペイロードを送ったプレイヤーなど、現在の呼び出しの対象になっている接続のプレイヤー。 | net の呼び出しの外、または接続がプレイ中になる前は `wrong_phase`。 |
 
@@ -278,6 +297,12 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
     try show(ctx, player)
 }
 ```
+
+## 一時的な同盟 {#temporary-allies}
+
+API 1.112 以降、`world_write` を持つプラグインは、同じリージョンにいるプレイヤーとスコアボードのチームを一時的に同盟関係にできます。たとえば `ctx.player_set_ally_rule(player, "camp:visit", "keepers")` を呼ぶと、警備のモブが訪問者を通します。標的の選択や範囲攻撃などで味方を判定するとき、そのチームのモブと防具立ては味方として扱われます。すでにプレイヤーを追っているモブも、ほとんどが追跡をやめます。プレイヤーに攻撃されても反撃しません。プレイヤーのペットは休戦の対象になりません。プレイヤーの所属チーム、PvP、直接ダメージのルールは変わりません。チームが存在しない場合は、その名前のチームができるまで一致しません。
+
+キーは自分のプラグインの名前空間で 128 バイト以内にします。同じキーはルールを置き換えます。ルールは全プラグイン合わせてプレイヤーごとに 4 個までで、5 個目は `budget_exceeded` になります。今後のバージョンで増えることがあります。`player_ally_rules(player)` は、この呼び出しで保留中の変更を含む自分のルールを、`{"camp:visit": {team: "keepers"}}` のようなネットワーク形式の NBT コンパウンドで返します。今後のバージョンでフィールドが増えることがあります。`player_remove_ally_rule(player, key)` で 1 件削除できます。呼び出しに失敗すると変更は破棄されます。切断、プラグインの停止や再読み込み、サーバーの再起動でルールは失効します。
 
 ## タイトル、満腹度、本 {#titles-food-and-books}
 

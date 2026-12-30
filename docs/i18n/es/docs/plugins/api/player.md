@@ -1500,13 +1500,149 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 
 Devuelve 0 si la operación se completa correctamente.
 
+## player_ally_rules
+
+Lee las reglas temporales de alianza de este plugin para un jugador, incluidos los cambios de esta llamada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+
+Resultado: `bytes`. Un compuesto NBT en formato de red con un compuesto por cada clave de regla, que contiene su `team`. Versiones posteriores pueden añadir campos.
+
+## player_set_ally_rule
+
+Añade o sustituye una regla para un jugador. Mientras exista el equipo indicado, las comprobaciones de alianza incluyen a sus criaturas y soportes para armaduras. La pertenencia al equipo y el PvP siguen igual. Una quinta clave entre todos los plugins devuelve `budget_exceeded`. Versiones posteriores pueden permitir más. Las reglas caducan al desconectarse, desactivar o recargar el plugin o reiniciar el servidor.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `key` | `str` | Una clave del espacio de nombres de este plugin, de hasta 128 bytes. |
+| `team` | `str` | El nombre del equipo, de hasta 128 bytes: letras ASCII, dígitos, puntos, guiones bajos, guiones o signos más, como en `/team add`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_remove_ally_rule
+
+Elimina una regla de este plugin para el jugador. Si la clave no existe, no cambia nada.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `key` | `str` | Una clave del espacio de nombres de este plugin, de hasta 128 bytes. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_change_server
+
+Envía a un jugador a otro servidor de la red con la conexión que ya tiene. El envío queda en cola. Cuando retorna el manejador o callback que hizo la llamada, se dispara `player_change_server`, y cancelarlo descarta el envío. El jugador sigue jugando aquí hasta que el otro servidor tenga sitio para él. Si no lo tiene, se queda y el chat le dice por qué. Devuelve `not_found` para un servidor que no está en la red, `bad_argument` para este mismo y `denied` en un manejador de `player_transfer` o `player_change_server`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador, en esta región. |
+| `server` | `str` | El ID del servidor en `network.toml`. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_menu_view
+
+Lee el menú confirmado durante una llamada de región o servidor con acceso al inventario. Devuelve `wrong_phase` durante el turno de una criatura, mientras un clic o una receta ocupa el menú, cuando faltan las entidades necesarias o si un servicio, un proveedor o `mob_ai` consulta una pantalla con seguimiento. Devuelve `denied` si la pantalla no tiene seguimiento o pertenece a otro complemento, `conflict` si el contenedor dejó de ser válido o adquirió una `LootTable`, `unsupported` para una pantalla de una instancia en vivo y `budget_exceeded` si supera 1 MiB.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 526 | 1.147 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_menu_view(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre. La pila opcional `carried` acompaña a `viewer` (Long), `serial` (Long), `window` (Int), `state` (Int), `menu` (String), `size` (Int). El compuesto `contents` usa índices decimales y omite los huecos vacíos. Los campos adicionales dependen del menú. Se lee con `MenuView.read`. Los campos adicionales forman uno de estos grupos (`view` + `revision` (Long), `furnace` (IntArray), `brewing` (IntArray), `selected` (Int) + `choices` (List<String>), `hint` + `active` (Int) + `offers` (List<Compound>)). `menu` contiene el ID del menú, `mount` para una montura o `inventory` para la cuadrícula de fabricación del jugador. El fabricador incluye las nueve entradas y excluye la ranura del resultado. Las versiones posteriores pueden añadir campos.
+
+## player_sound_with
+
+Como `player_sound` con ajustes opcionales. El paquete incluye el alcance fijo. El servidor lo envía al destinatario a cualquier distancia.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 532 | 1.151 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_sound_with(uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador. |
+| `sound` | `str` | El ID del sonido, como `minecraft:entity.enderman.teleport`. |
+| `category` | [`enum:SoundCategory`](types.md#soundcategory) | El control de volumen con el que suena. |
+| `at` | [`layout:Vec3`](types.md#vec3) | En qué punto del mundo del jugador. |
+| `volume` | `f32` | Volumen, 1 para el normal. |
+| `pitch` | `f32` | Tono, 1 para el normal. |
+| `options` | [`layout:SoundOptions`](types.md#soundoptions) | Ajustes opcionales de variante, codificación y alcance del sonido. Deja en cero los campos que no uses. |
+
+Devuelve 0 si la operación se completa correctamente.
+
+## player_sky
+
+Lee la hora y el clima configurados para un jugador, incluidos los cambios pendientes de esta llamada. La hora personal solo afecta al reloj predeterminado. Un jugador de otra región da `out_of_region`. Las versiones posteriores pueden añadir más valores a `mode` y `weather`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 536 | 1.153 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_player_sky(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | El jugador de esta región. |
+
+Resultado: `bytes`. Un compuesto NBT con `mode` y `ticks` de `player_set_time`, `weather` de `player_set_weather` (enteros) y `has_weather` (byte). Si hay un reloj predeterminado, `clock` contiene `name`, `ticks`, `fraction` y `rate` tal como los enviaría el servidor.
+
 ## player_profile_by_name
 
 Encola una consulta de perfil por nombre de cuenta. Suscríbete primero a `player_profile_result`. No se admiten consultas desde proveedores, manejadores de servicios, autocompletado de comandos o `server_stopping`, ni al retirar el plugin de la memoria.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 493 | 1.112 | global, server, live | `net_http` | `core` | independiente de la versión del protocolo |
+| 557 | 1.160 | global, server, live | `net_http` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_profile_by_name(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint32_t cache_only, int64_t* out);
@@ -1525,7 +1661,7 @@ Encola una consulta de perfil por UUID. Suscríbete primero a `player_profile_re
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 494 | 1.112 | global, server, live | `net_http` | `core` | independiente de la versión del protocolo |
+| 558 | 1.160 | global, server, live | `net_http` | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_player_profile_by_uuid(uint64_t ctx, const uint8_t* uuid_ptr, size_t uuid_len, uint32_t cache_only, int64_t* out);

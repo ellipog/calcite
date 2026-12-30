@@ -1,13 +1,13 @@
-/// Detached mob spawner and trial spawner settings. Read a saved block entity,
-/// edit the settings locally and ask for the changed fields to merge.
+/// Mob spawners and trial spawners. Read saved settings for a block merge
+/// or use a live instance to inspect and change the running spawner.
 module spawners
 
 import block_data.{BlockCtx}
-import calcite.{AbiError, BlockPos, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, World}
+import calcite.{AbiError, BlockPos, Entity, LiveCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, STATUS_BUDGET_EXCEEDED, World}
 import item_nbt.{item_size_with_limit, same_item_tag}
 import kit.{one_tag, to_bytes}
 import pack_entries.{resource_key}
-import std.nbt.{Tag}
+import std.nbt.{Tag, parse_snbt}
 
 const LIMIT: usize = 1048576
 
@@ -19,11 +19,15 @@ fn saved(bytes: List<u8>, kind: str) -> LinkedMap<String, Tag> ! AbiError {
     if bytes.len() > LIMIT { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
     let root = try one_tag(bytes)
     if let err(_) = item_size_with_limit(root, LIMIT) { fail bad() }
+    return try of_kind(root, kind)
+}
+
+fn of_kind(root: Tag, kind: str) -> LinkedMap<String, Tag> ! AbiError {
     let Tag.Compound(data) = root else fail bad()
     if let Tag.String(id) = data.find("id") {
         if id != kind { fail invalid() }
     } else { fail bad() }
-    return data
+    return data.copy()
 }
 
 fn integer(value: Tag) -> i32 ! AbiError {
@@ -249,6 +253,13 @@ impl SpawnerSettings {
 
     pub fn decode(bytes: List<u8>) -> SpawnerSettings ! AbiError {
         let m = try saved(bytes, "minecraft:mob_spawner")
+        var settings = try Self.from_fields(m)
+        let ok(original) = settings.fields() else fail bad()
+        settings.before = original
+        return settings
+    }
+
+    fn from_fields(m: LinkedMap<String, Tag>) -> SpawnerSettings ! AbiError {
         var settings = SpawnerSettings {
             delay: try number(m, "Delay", 20),
             min_delay: try number(m, "MinSpawnDelay", 200),
@@ -270,8 +281,6 @@ impl SpawnerSettings {
             let data = settings.next_spawn.copy() ?? spawn(LinkedMap<String, Tag>())
             settings.potentials = [SpawnPotential { data }]
         }
-        let ok(original) = settings.fields() else fail bad()
-        settings.before = original
         return settings
     }
 
@@ -293,7 +302,10 @@ impl SpawnerSettings {
     /// read it again before the next edit. The list doesn't reroll the next spawn.
     pub fn patch(self) -> List<u8> ! AbiError {
         let ok(fields) = self.fields() else fail invalid()
-        let edits = try changes(self.before, fields)
+        return try self.encode_edits(try changes(self.before, fields))
+    }
+
+    fn encode_edits(self, edits: LinkedMap<String, Tag>) -> List<u8> ! AbiError {
         if (edits.contains("MinSpawnDelay") or edits.contains("MaxSpawnDelay")) and self.min_delay > self.max_delay { fail invalid() }
         var out = LinkedMap<String, Tag>()
         for (key, value) in edits {
@@ -486,5 +498,319 @@ impl TrialSettings {
         let edits = try changes(self.before, fields)
         for (_, value) in edits { try check_config(value) }
         return to_bytes(Tag.Compound(edits))
+    }
+}
+
+// A bad ID in a reply means the host sent the wrong kind of state. A caller
+// decoding saved block data can instead have picked the wrong block.
+fn live_fields(bytes: List<u8>, kind: str) -> LinkedMap<String, Tag> ! AbiError {
+    if bytes.len() > LIMIT { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+    let ok(root) = one_tag(bytes) else fail bad()
+    if let err(_) = item_size_with_limit(root, LIMIT) { fail AbiError { code: STATUS_BUDGET_EXCEEDED } }
+    let ok(fields) = of_kind(root, kind) else fail bad()
+    return fields
+}
+
+fn flag(fields: LinkedMap<String, Tag>, name: str) -> bool ! AbiError {
+    let Tag.Byte(n) = fields.find(String(name)) else fail bad()
+    if n != 0 and n != 1 { fail bad() }
+    return n == 1
+}
+
+/// A block or minecart spawner at the time of the call. The two gates alone
+/// do not guarantee a tick or a successful spawn.
+pub struct LiveSpawner {
+    /// Change the numbers here, then call edit or edit_cart on the snapshot.
+    pub settings: SpawnerSettings
+    pub player_in_range: bool
+    pub spawner_blocks_work: bool
+    // Keep the baseline with the snapshot even if the plugin replaces settings.
+    before: LinkedMap<String, Tag>
+}
+
+impl LiveSpawner {
+    pub fn read(ctx: LiveCtx, world: World, pos: BlockPos) -> LiveSpawner ! AbiError {
+        return try Self.decode(try ctx.live_spawner(world, pos.x, pos.y, pos.z))
+    }
+
+    pub fn read_cart(ctx: LiveCtx, cart: Entity) -> LiveSpawner ! AbiError {
+        return try Self.decode(try ctx.live_cart_spawner(cart))
+    }
+
+    pub fn decode(bytes: List<u8>) -> LiveSpawner ! AbiError {
+        let m = try live_fields(bytes, "minecraft:mob_spawner")
+        let in_range = try flag(m, "player_in_range")
+        let works = try flag(m, "spawner_blocks_work")
+        // Live replies always have all seven effective numbers at full width.
+        for key in ["Delay", "MinSpawnDelay", "MaxSpawnDelay", "SpawnCount", "MaxNearbyEntities", "RequiredPlayerRange", "SpawnRange"] {
+            let Tag.Int(_) = m.find(String(key)) else fail bad()
+        }
+        var settings = try SpawnerSettings.from_fields(m)
+        let ok(before) = settings.fields() else fail bad()
+        settings.before = before.copy()
+        return LiveSpawner { settings, player_in_range: in_range, spawner_blocks_work: works, before }
+    }
+
+    /// The changed numbers as shorts, or no bytes if nothing changed. Changing
+    /// the next spawn or potentials here gives bad_argument.
+    pub fn patch(self) -> List<u8> ! AbiError {
+        let ok(fields) = self.settings.fields() else fail invalid()
+        let edits = try difference(self.before, fields)
+        if edits.contains("SpawnData") or edits.contains("SpawnPotentials") { fail invalid() }
+        if edits.is_empty() { return [] }
+        return try self.settings.encode_edits(edits)
+    }
+
+    /// Apply to the same block and read it again before the next edit. With
+    /// no local changes, return false without calling the host.
+    pub fn edit(self, ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+        let bytes = try self.patch()
+        if bytes.is_empty() { return false }
+        return try ctx.live_spawner_edit(world, pos.x, pos.y, pos.z, bytes)
+    }
+
+    /// Apply to the same cart. An unchanged snapshot makes no host call.
+    pub fn edit_cart(self, ctx: LiveCtx, cart: Entity) -> bool ! AbiError {
+        let bytes = try self.patch()
+        if bytes.is_empty() { return false }
+        return try ctx.live_cart_spawner_edit(cart, bytes)
+    }
+
+    /// Reroll the delay and, where possible, the next spawn. No spawn attempt.
+    pub fn reset(ctx: LiveCtx, world: World, pos: BlockPos) ! AbiError {
+        try ctx.live_spawner_reset(world, pos.x, pos.y, pos.z)
+    }
+
+    /// Reset a spawner minecart and read it again to see the result.
+    pub fn reset_cart(ctx: LiveCtx, cart: Entity) ! AbiError {
+        try ctx.live_cart_spawner_reset(cart)
+    }
+}
+
+/// How the running server obtained one trial spawner configuration.
+pub enum TrialSource {
+    /// A data pack entry.
+    Named
+    /// Saved with the block.
+    Inline
+    /// None of its own. A name that didn't exist as the block loaded also
+    /// ends up here, as loading drops it.
+    Default
+    /// A reload took the entry away while the block was loaded.
+    Missing
+    /// A source from a later API version, by the name the server gave it.
+    Other(String)
+}
+
+pub struct TrialMode {
+    pub source: TrialSource
+    /// The saved key for Named and Missing, and for Other where it has one.
+    pub key: String?
+    pub rules: TrialRules
+}
+
+impl TrialMode {
+    fn read(m: LinkedMap<String, Tag>, mode: str) -> TrialMode ! AbiError {
+        let Tag.String(origin) = m.find("{mode}_source") else fail bad()
+        let source = match origin {
+            "named" => TrialSource.Named,
+            "inline" => TrialSource.Inline,
+            "default" => TrialSource.Default,
+            "missing" => TrialSource.Missing,
+            _ => TrialSource.Other(origin.copy()),
+        }
+        let name_key = "{mode}_key"
+        let key: String? = if let held = m.find(name_key) {
+            let Tag.String(name) = held else fail bad()
+            some(name.copy())
+        } else { none }
+        if (source == TrialSource.Named or source == TrialSource.Missing) and key == none { fail bad() }
+        let Tag.Compound(fields) = m.find("{mode}_config") else fail bad()
+        // What the server runs on is read as it is, even where an edit
+        // couldn't write it.
+        return TrialMode { source, key, rules: try TrialRules.read(fields) }
+    }
+}
+
+/// Effective rules for both modes, including any fallback. Read again after
+/// a data pack reload. See trials.TrialSpawner for the phase and timers.
+pub struct LiveTrialSpawner {
+    pub normal: TrialMode
+    pub ominous: TrialMode
+    pub target_cooldown_length: i32
+    pub required_player_range: i32
+    /// Only the difficulty and game rule checks.
+    pub can_spawn: bool
+}
+
+impl LiveTrialSpawner {
+    pub fn read(ctx: LiveCtx, world: World, pos: BlockPos) -> LiveTrialSpawner ! AbiError {
+        return try Self.decode(try ctx.live_trial_spawner(world, pos.x, pos.y, pos.z))
+    }
+
+    pub fn decode(bytes: List<u8>) -> LiveTrialSpawner ! AbiError {
+        let m = try live_fields(bytes, "minecraft:trial_spawner")
+        let Tag.Int(cooldown) = m.find("target_cooldown_length") else fail bad()
+        let Tag.Int(range) = m.find("required_player_range") else fail bad()
+        return LiveTrialSpawner {
+            normal: try TrialMode.read(m, "normal"), ominous: try TrialMode.read(m, "ominous"),
+            target_cooldown_length: cooldown, required_player_range: range, can_spawn: try flag(m, "can_spawn"),
+        }
+    }
+}
+
+fn live_example() -> LinkedMap<String, Tag> {
+    let tag = parse_snbt(#"
+{
+        id:'minecraft:mob_spawner',Delay:20,MinSpawnDelay:200,MaxSpawnDelay:800,
+        SpawnCount:4,MaxNearbyEntities:40000,RequiredPlayerRange:40000,SpawnRange:4,
+        SpawnData:{entity:{id:'minecraft:pig'}},player_in_range:1b,spawner_blocks_work:0b,extra:1
+    }
+"#)!
+    let Tag.Compound(m) = tag else panic("expected spawner")
+    return m.copy()
+}
+
+@test
+fn live_edits_only_write_changed_numbers() {
+    var view = LiveSpawner.decode(to_bytes(Tag.Compound(live_example())))!
+    assert(view.player_in_range and not view.spawner_blocks_work)
+    assert(view.settings.max_nearby_entities == 40000 and view.settings.potentials.len() == 1)
+    assert(view.patch()!.is_empty())
+    view.settings.delay = -1
+    // This has the same low bits as the original range. It still changes the value.
+    view.settings.required_player_range = -25536
+    let edits = one_tag(view.patch()!)!
+    assert(same_item_tag(edits, parse_snbt(#"{Delay:-1s,RequiredPlayerRange:-25536s}"#)!))
+    // The settings know what was read too, for a merge into the saved block.
+    assert(same_item_tag(one_tag(view.settings.patch()!)!, edits))
+    view.settings.spawn_count = 0
+    view.settings.spawn_range = 32767
+    view.settings.max_nearby_entities = 1
+    view.settings.min_delay = 0
+    view.settings.max_delay = 0
+    view.settings.required_player_range = -32768
+    let all = view.patch()!
+    assert(all.len() <= 512)
+    let Tag.Compound(fields) = one_tag(all)! else panic("expected edits")
+    assert(fields.len() == 7)
+    for (_, value) in fields {
+        let Tag.Short(_) = value else panic("expected a short")
+    }
+    view.settings.min_delay = 1
+    let err(order) = view.patch() else panic("inverted delays")
+    assert(order.code == STATUS_BAD_ARGUMENT)
+    view.settings.max_delay = 32768
+    let err(wide) = view.patch() else panic("narrowed an edit")
+    assert(wide.code == STATUS_BAD_ARGUMENT)
+    view.settings.max_delay = 1
+    view.settings.delay = -2
+    let err(delay) = view.patch() else panic("bad delay")
+    assert(delay.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn live_edits_refuse_spawn_data_changes() {
+    var m = live_example()
+    m.insert("SpawnPotentials", Tag.List([]))
+    var view = LiveSpawner.decode(to_bytes(Tag.Compound(m)))!
+    assert(view.settings.potentials.is_empty())
+    view.settings.delay = 3
+    view.settings.potentials.push(SpawnPotential.of("pig")!)
+    let err(list) = view.patch() else panic("ignored potentials")
+    assert(list.code == STATUS_BAD_ARGUMENT)
+    view.settings.potentials.clear()
+    view.settings.next_spawn = none
+    let err(removed) = view.patch() else panic("ignored removal")
+    assert(removed.code == STATUS_BAD_ARGUMENT)
+    let other = parse_snbt(#"{id:'minecraft:mob_spawner',SpawnData:{entity:{id:'minecraft:husk'}},SpawnPotentials:[]}"#)!
+    view.settings = SpawnerSettings.decode(to_bytes(other))!
+    let err(replaced) = view.patch() else panic("ignored new spawn")
+    assert(replaced.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn live_read_requires_effective_numbers_and_gates() {
+    for key in [
+        "Delay", "MinSpawnDelay", "MaxSpawnDelay", "SpawnCount", "MaxNearbyEntities",
+        "RequiredPlayerRange", "SpawnRange", "player_in_range", "spawner_blocks_work",
+    ] {
+        var m = live_example()
+        _ = m.remove(String(key))
+        let err(e) = LiveSpawner.decode(to_bytes(Tag.Compound(m))) else panic("missing {key}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    for (key, value) in [
+        ("Delay", Tag.Short(20)), ("player_in_range", Tag.Byte(2)),
+        ("spawner_blocks_work", Tag.Int(0)), ("SpawnData", Tag.String("pig")),
+    ] {
+        var m = live_example()
+        m.insert(String(key), value.copy())
+        let err(e) = LiveSpawner.decode(to_bytes(Tag.Compound(m))) else panic("bad {key}")
+        assert(e.code == STATUS_BAD_LAYOUT)
+    }
+    var extra = to_bytes(Tag.Compound(live_example()))
+    extra.push(0u8)
+    let err(trailing) = LiveSpawner.decode(extra) else panic("trailing byte")
+    assert(trailing.code == STATUS_BAD_LAYOUT)
+    let err(large) = LiveSpawner.decode("x".repeat(LIMIT + 1).to_bytes()) else panic("over budget")
+    assert(large.code == STATUS_BUDGET_EXCEEDED)
+    // Few bytes can still take up a lot of room once they are read.
+    var rows = List<Tag>()
+    for _ in 0..200000 { rows.push(Tag.Compound(LinkedMap<String, Tag>())) }
+    var wide = live_example()
+    wide.insert("extra", Tag.List(rows))
+    let small = to_bytes(Tag.Compound(wide))
+    assert(small.len() < LIMIT)
+    let err(grown) = LiveSpawner.decode(small) else panic("over the decoded budget")
+    assert(grown.code == STATUS_BUDGET_EXCEEDED)
+}
+
+@test
+fn live_trials_keep_the_source_of_each_mode() {
+    let named = parse_snbt(#"
+{
+        id:'minecraft:trial_spawner',normal_source:named,normal_key:'pack:hall',
+        normal_config:{total_mobs:8.5f,spawn_potentials:[{data:{entity:{id:'minecraft:pig'}},weight:1}]},
+        ominous_source:inline,ominous_config:{loot_tables_to_eject:[]},
+        target_cooldown_length:0,required_player_range:128,can_spawn:1b
+    }
+"#)!
+    let first = LiveTrialSpawner.decode(to_bytes(named))!
+    assert(first.target_cooldown_length == 0 and first.required_player_range == 128 and first.can_spawn)
+    assert(first.normal.source == TrialSource.Named and first.normal.key == some(String("pack:hall")))
+    assert(first.normal.rules.targets(1)! == (10, 3) and first.normal.rules.potentials.len() == 1)
+    assert(first.ominous.source == TrialSource.Inline and first.ominous.key == none)
+    assert(first.ominous.rules.rewards.is_empty() and first.normal.rules.rewards.len() == 2)
+    let fallback = parse_snbt(#"
+{
+        id:'minecraft:trial_spawner',normal_source:default,normal_config:{},
+        ominous_source:missing,ominous_key:'Bad key',ominous_config:{},
+        target_cooldown_length:36000,required_player_range:14,can_spawn:0b
+    }
+"#)!
+    let second = LiveTrialSpawner.decode(to_bytes(fallback))!
+    assert(second.normal.source == TrialSource.Default and second.normal.key == none and not second.can_spawn)
+    assert(second.ominous.source == TrialSource.Missing and second.ominous.key == some(String("Bad key")))
+    assert(second.ominous.rules.targets(0)! == (6, 2))
+    let Tag.Compound(m) = fallback else panic("expected trial")
+    // A later server can have another source, and a saved value an edit would
+    // refuse is still read.
+    var later = m.copy()
+    later.insert("normal_source", Tag.String("dimension"))
+    later.insert("normal_key", Tag.String("Some key"))
+    later.insert("ominous_config", parse_snbt(#"{total_mobs:-1.0f,spawn_range:0}"#)!)
+    let odd = LiveTrialSpawner.decode(to_bytes(Tag.Compound(later)))!
+    assert(odd.normal.source == TrialSource.Other("dimension") and odd.normal.key == some(String("Some key")))
+    assert(odd.ominous.rules.total_mobs == -1.0f32 and odd.ominous.rules.spawn_range == 0)
+    for (key, value) in [
+        ("normal_source", Tag.String("named")), ("normal_source", Tag.Int(1)), ("ominous_key", Tag.Int(1)),
+        ("normal_config", Tag.String("x")), ("ominous_config", parse_snbt(#"{total_mobs:many}"#)!),
+        ("target_cooldown_length", Tag.Byte(1)), ("required_player_range", Tag.String("x")), ("can_spawn", Tag.Byte(-1)),
+    ] {
+        var wrong = m.copy()
+        wrong.insert(String(key), value.copy())
+        let err(e) = LiveTrialSpawner.decode(to_bytes(Tag.Compound(wrong))) else panic("bad {key}")
+        assert(e.code == STATUS_BAD_LAYOUT)
     }
 }

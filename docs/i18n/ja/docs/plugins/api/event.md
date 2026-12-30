@@ -11,7 +11,7 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 
 ## event_subscribe
 
-プラグインをイベントに登録します。ホストはプラグインが購読したイベントだけを配信するので、未購読のイベントにはコストがかかりません。一部のイベントには `events` のほかにも権限が必要で、なければ `missing_capability` を返します。`block_break_check`、`block_break_committed`、`item_pickup_committed`、`world_restore_result` には `action_audit`、`observe` より前の優先度の `player_break_check` には `protect_mining`、`player_mined` と `player_break_result` には `mine_as_player`、`virtual_menu` には `virtual` が必要です。 `player_teleport_result` には `world_write` も必要です。`player_profile_result` には `net_http` も必要です。
+プラグインをイベントに登録します。ホストはプラグインが購読したイベントだけを配信するので、未購読のイベントにはコストがかかりません。一部のイベントには `events` のほかにも権限が必要で、なければ `missing_capability` を返します。`block_break_check`、`block_break_committed`、`item_pickup_committed`、`world_restore_result` には `action_audit`、`observe` より前の優先度の `player_break_check` には `protect_mining`、`player_mined` と `player_break_result` には `mine_as_player`、`virtual_menu` には `virtual` が必要です。 `player_teleport_result` と `terrain_result` には `world_write` も必要です。`plugin_broadcast` には `broadcast_filter` が必要です。`service_change` の購読には `messaging` も必要です。`player_profile_result` には `net_http` も必要です。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ int32_t calcite_v1_event_flags(uint64_t ctx, uint32_t* out);
 
 ## event_subscribe_filtered
 
-フィルターを通るエンティティについてだけイベントを購読します。それ以外ではハンドラーは呼ばれません。`entity_death`、`entity_land`、`player_attack_entity`、`player_interact_entity`、`effect_apply`、`entity_effect_tick`、`projectile_hit`、`projectile_enter_liquid`、`portal_use` で使え、ほかのイベントでは `bad_argument` を返します。どちらの飛翔体イベントでも、フィルターの対象は飛翔体そのものです。フィルターの有無にかかわらず、プラグインは同じイベントを優先度ごとに 1 回だけ購読でき、2 回目は `conflict` を返します。
+フィルターを通るエンティティについてだけイベントを購読します。それ以外ではハンドラーは呼ばれません。`entity_death`、`entity_land`、`mob_block_contact`、`player_attack_entity`、`player_spin_contact`、`player_interact_entity`、`effect_apply`、`entity_effect_tick`、`sulfur_launch`、`projectile_hit`、`projectile_enter_liquid`、`portal_use` で使え、ほかのイベントでは `bad_argument` を返します。どちらの飛翔体イベントでも、フィルターの対象は飛翔体そのものです。フィルターの有無にかかわらず、プラグインは同じイベントを優先度ごとに 1 回だけ購読でき、2 回目は `conflict` を返します。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | ハンドラーなしでは破壊を拒否するかどうか。 |
 
 成功時は 0 を返します。
+
+## event_mend_plan
+
+`item_mend` 中に、対象、修繕量、残す経験値へのそれまでの変更を反映した今回の修繕案を確認します。キャンセルされた場合や対象が無効な場合は経験値を消費しません。このイベント以外では `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+結果: `bytes`. Int 型の `target`、`amount`、`spent`、`left` と Byte 型の `cancelled` を含む無名の NBT コンパウンド。修繕量の上限は対象の損傷量です。後続のハンドラーがこの案を変更できます。

@@ -186,7 +186,39 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 
 `keys()` 列出分节中的名称，`paths()` 列出所有层级中每个键的路径。`set_defaults` 和 `add_default` 设置备用值。`is_set` 会忽略这些值，`has` 则会将其计入。`section` 返回独立的副本。`set` 和 `remove` 只修改内存中的副本。`encode()` 生成经过验证的 TOML，不包含注释和备用值。在加载阶段，`write_defaults` 会将分节中的值（包括备用值）补充到 `config.toml` 中缺少它们的位置。
 
+重新加载时可以保留 `SectionPath`，再将最新设置传给 `read` 或 `defaults`。可以从 `SectionPath.root()` 开始，也可以解析 TOML 路径。`child` 把整个字符串作为一个键添加，所以示例中的 `north.east` 是一个组名。用 `parent` 返回上一级，或用 `relative_to` 获取相对于上级分节的路径。`install` 在该路径放入一个表，内容是显式设置的值的副本，并替换那里已有的任何本地值，即使它不是表。它会保留目标位置的默认值，也不会更改文件。
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
 `get_bools` 读取布尔值数组，`get_numbers` 读取整数或浮点数数组。只要有一个值类型错误，读取就会失败。`fill_defaults` 补齐现有默认值中缺少的项，包括表内的项，并完整保留已有数组。要叠加多层默认值，请先用优先的一层调用 `set_defaults`，再用下一层调用 `fill_defaults`。`get_defaults()` 返回默认值的独立副本，其中也包括被当前设置覆盖的值。
+
+读取混合数组时，`array(path)` 优先选取文件中的整个数组，空数组也一样。键缺失或值的类型不符时，选取默认数组。没有默认数组则返回 `none`。`array_or(path, fallback)` 使用传入的列表代替配置中的默认值，省略时使用 `[]`。`is_array(path)` 检查文件中的值，只有键缺失时才检查默认值。路径无效或穿过标量时仍会报错。
+
+以下示例只保留每波数量在 1 到 64 之间的值。若配置为 `waves.sizes = [4, "8", false, 0, 4]`，则返回 `[4, 8, 4]`。
+
+```calx
+import calcite.configuration.{Section}
+
+fn wave_sizes(settings: Section) -> List<i64> ! String {
+    let values = try settings.array("waves.sizes") else return []
+    return values.i64s().filter(|n| n >= 1 and n <= 64)
+}
+```
+
+`ConfigArray` 的方法跳过不兼容的元素，保留顺序和重复项，不会再次尝试默认值。`strings()` 接受字符串、数字和布尔值。`bools()` 接受布尔值和大小写完全匹配的字符串 `"true"`、`"false"`。`sections()` 只选取表。
+
+`i8s()`、`i16s()`、`i32s()` 和 `i64s()` 会检查十进制文本的取值范围，也接受基本多文种平面（BMP）中的十进制数字。整数缩窄时保留低位。`i8s()` 会把 128 转为 −128，跳过 `"128"`。浮点数向零截断，越界时取相应边界值，NaN 转为零。转为 8 位或 16 位整数时，先把浮点数转为 `i32`，再取低位。`f32s()` 和 `f64s()` 接受数字文本、NaN 和无穷大。需要有限值时请自行检查。
+
+`utf16_units()` 接受恰好占一个 UTF-16 码元的字符串，也取数字转为 `i32` 后的低 16 位。结果为 `u16` 值。修改独立的 `items` 列表后，用 `settings.set(path, Toml.Array(values.items))` 写回快照。
 
 用 `get_rgb` 读取 24 位整数颜色。对于含有 `x`、`y` 和 `z` 的表，`get_block_pos` 要求值为 32 位有符号整数，`get_vector` 则接受有限数值。`get_location` 还要求 `world` 字段提供世界名称。角度 `yaw` 和 `pitch` 以度为单位，默认为零。默认值可以补全各个字段。整个设置缺失时返回 `none`。字段不全或类型错误时会报错。
 

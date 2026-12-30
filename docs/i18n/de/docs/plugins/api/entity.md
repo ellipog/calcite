@@ -491,3 +491,62 @@ int32_t calcite_v1_entity_nbt_remove(uint64_t ctx, uint64_t entity, const uint8_
 | `name` | `str` | Ein wörtlicher Feldname von 1 bis 65535 Byte. |
 
 Gibt bei Erfolg 0 zurück.
+
+## entity_damage_with
+
+Reiht einen Treffer mit Quelle und Plugin-Daten ein. Der Server legt die Schadensregeln fest. Der Treffer zählt auch, wenn `direct` oder `attacker` bis dahin verschwunden ist, etwa ein Schneeball nach seinem eigenen Treffer.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 504 | 1.128 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amount, const uint8_t* source_ptr, size_t source_len, const uint8_t* context_ptr, size_t context_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Die Entität, die Schaden erleidet. |
+| `amount` | `f32` | Endlicher, nicht negativer Schaden vor der Rüstung. |
+| `source` | [`layout:DamageSource`](types.md#damagesource) | Nur Flag 512 für eine Position ist erlaubt. Ein Angreifer braucht eine direkte Entität. Beide dürfen weder Spieler noch Tiere mit Besitzer sein. |
+| `context` | `bytes` | Ein Netzwerk-NBT-Compound von bis zu 4096 Byte. Der Decoder hat ein Kontingent von 16384 Byte. Leere Bytes gelten als leeres Compound. |
+
+Gibt bei Erfolg 0 zurück.
+
+## entity_weapon
+
+Liest den aktuellen Stapel für den Angriff. Andere Entitätstypen liefern `bad_argument`. Bei eingeschränkter Sicht kann `unsupported` oder `wrong_phase` auftreten. Antworten über 1 MiB ergeben `budget_exceeded`. Ist die Entität einem anderen Thread zugewiesen, liefert der Aufruf `conflict`.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 529 | 1.148 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Eine Entität dieser Region oder mit `whole_world` eine beliebige geladene Entität. |
+
+Ergebnis: `bytes`. Ein namenloser NBT-Verbund mit der Zeichenkette `source` (`main_hand`, `off_hand`, `spin`, `arrow`, `spectral_arrow`, `trident`, `snowball` oder `ice_ball`) und dem optionalen Stapel `item`. `AttackWeapon.read` prüft den Stapel.
+
+## entities_in_box_filtered
+
+Liest dieselben Positionen in derselben Reihenfolge wie `entities_in_box`. Nur Entitäten, die den registrierten Filter erfüllen, bleiben erhalten. Der Filter prüft die Momentaufnahmen selbst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 539 | 1.154 | region, server, live | keine | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_entities_in_box_filtered(uint64_t ctx, uint64_t world, const uint8_t* box_ptr, size_t box_len, uint64_t filter, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `box` | [`layout:BlockBox`](types.md#blockbox) | Die Blockgrenzen einschließlich der Randblöcke. |
+| `filter` | [`handle:filter`](README.md#handles) | Ein von diesem Plugin registrierter Filter. |
+
+Ergebnis: [`layouts:EntitySnapshot`](types.md#entitysnapshot). Passende Momentaufnahmen in Abfragereihenfolge.

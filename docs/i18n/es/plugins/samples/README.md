@@ -48,6 +48,12 @@ Web link publica las páginas de un programa de esta máquina en la dirección c
 
 Compila [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) desde `weblink/` con `calx build --plugin weblink.calx` o `calx build --target wasm32 weblink.calx`. Instala el binario junto a [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). En `plugins/weblink/config.toml`, define `path`, por ejemplo `"/"`, y la dirección del programa en `address`, por ejemplo `"127.0.0.1:8000"`. Con `require-trusted-plugins=true` hay que concederle `web`. Consulta [Páginas web](../../docs/plugins/web-pages.md).
 
+## Servers {#servers}
+
+Servers lleva a los jugadores de un servidor de una [red](../../docs/guide/network.md) a otro. La pantalla de Esc tiene un botón que muestra los demás servidores, `/server` muestra la misma lista y `/server <id>` va directo a uno. Los comandos usan `servers.use`.
+
+Compila [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) desde `servers/` con `calx build --plugin servers.calx` o `calx build --target wasm32 servers.calx`. Pon el binario y [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) en el `plugins/` de la red, junto a `network.toml`: todos los servidores los reciben de ahí. En `plugins/servers/config.toml`, `button`, `title` e `icon` fijan los textos y el icono que los acompaña, `icons` da un icono a los servidores, por ejemplo `["survival=iron_sword"]`, y `hidden` deja servidores fuera de la lista. Con `require-trusted-plugins=true` necesita permisos para `player_admin` y `virtual`.
+
 ## Demostración para clientes con mods {#modded-client-showcase}
 
 Compila [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) desde `modded_showcase/` con `calx build --plugin modded_showcase.calx` o `calx build --target wasm32 modded_showcase.calx`. Instala el binario junto a [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Necesita concesiones de `registries` y `modded_clients`, en `[plugins.modded_showcase]` de `plugins/capabilities.toml`.

@@ -22,6 +22,8 @@ import registry.codecs.{full_codec}
 import registry.components.{bind_item_views, resource_codecs}
 import registry.network.{network_codec}
 import registry.loot.{condition_direct, context_float_direct, context_int_direct}
+import plugin.loot_additions.{LootAddition}
+import registry.loot_additions.{add_loot}
 import registry.loot_tables.{loot_table, modifier_typed, slot_source_typed}
 import registry.recipes.{recipe}
 import registry.providers.{enchantment_provider, trial_spawner_config}
@@ -32,9 +34,11 @@ import registry.tags.{load_tags, load_tags_checked}
 import registry.validation.{check_loot}
 import registry.variants.{variant_full}
 import resources.identifier.{Identifier}
+import server.i18n.{Locale}
 import server.log.{Entry}
 import std.fs.{make_dir_all, remove_dir_all, remove_file, temp_dir, write}
 import std.text.utf8.{decode_lossy}
+import worldgen.placement_domain.{check_biomes}
 
 // A problem loading the registries, as vanilla keeps one in its `loadingErrors`: under the key of
 // the element it's about, by the registry and the element, a registry's own under
@@ -61,19 +65,20 @@ impl Order for Problem {
 /// SNBT syntax error's message is given in, or `none` for its key.
 pub fn load_registries(resources: Resources, lang: own Language?, logs: mut List<Entry>) -> Registries? {
     var ignored = true
-    return load_inner(resources, lang, mut logs, none, mut ignored)
+    return load_inner(resources, lang, mut logs, none, Locale.En, mut ignored)
 }
 
-pub fn load_with_plugins(resources: mut Resources, lang: own Language?, logs: mut List<Entry>, custom: Shared<PluginRegistries>?) -> Registries? {
+/// `load_registries` with what plugins registered in `custom`. Calcite's own lines about it are in `loc` too.
+pub fn load_with_plugins(resources: mut Resources, lang: own Language?, logs: mut List<Entry>, custom: Shared<PluginRegistries>?, loc: Locale = Locale.En) -> Registries? {
     var read_ok = true
-    let got = load_inner(resources, lang, mut logs, custom, mut read_ok)
+    let got = load_inner(resources, lang, mut logs, custom, loc, mut read_ok)
     if not read_ok {
         resources.snapshot_ok = false
     }
     return got
 }
 
-fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, custom: Shared<PluginRegistries>?, read_ok: mut bool) -> Registries? {
+fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, custom: Shared<PluginRegistries>?, loc: Locale, read_ok: mut bool) -> Registries? {
     var made = List<Registry>()
     var files = List<List<Resource>>()
     for name in synced_names() {
@@ -111,7 +116,7 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
         if not t.read_ok {
             read_ok = false
         }
-        if t.failed {
+        if t.failed != none {
             return none
         }
     }
@@ -123,7 +128,7 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
     var refs = Refs.new()
     var fulls = List<List<List<u8>>>()
     var codecs = resource_codecs(registries, lang)
-    let contents = read_contents(mut codecs, registries, files, resources, mut refs, mut problems, mut fulls, mut read_ok)
+    var contents = read_contents(mut codecs, registries, files, resources, mut refs, mut problems, mut fulls, mut read_ok)
     // What `promotePartial` logged as the entries were read: a biome's carvers, features or
     // spawners that didn't read, at ERROR with its codec's prefix (CAL-1101).
     for line in refs.logged {
@@ -133,13 +138,12 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
     // Then each synchronized registry has the entries that were read, in order, as
     // `ResourceManagerRegistryLoadTask` registers them, and then its tags, which need what they
     // name to be there.
-    var unbound = List<List<Identifier>>()
     for i in 0..registries.synced.len() {
         var r = Registry.new(registries.synced[i].name.copy(), true)
         for k in 0..contents[i].len() {
-            if let bytes = contents[i][k] {
+            if let bytes = contents[i][k].take() {
                 r.add(registries.synced[i].entries[k].copy(), registries.synced[i].packs[k])
-                r.contents.push(bytes.copy())
+                r.contents.push(bytes)
                 if k < fulls[i].len() {
                     r.full.push(fulls[i][k].copy())
                 }
@@ -151,17 +155,33 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
                 return none
             }
         }
-        match load_tags_checked(resources, mut r, mut logs, mut read_ok) {
-            ok(u) => unbound.push(u),
-            err(_) => return none,
-        }
         registries.synced[i] = r
     }
-    for w in 0..registries.world.len() {
-        match load_tags_checked(resources, mut registries.world[w], mut logs, mut read_ok) {
-            ok(u) => unbound.push(u),
-            err(_) => return none,
+    var synced_unbound = List<List<Identifier>>()
+    for t in tag_each(resources, mut registries.synced) {
+        for e in t.logs {
+            logs.push(e.copy())
         }
+        if not t.read_ok {
+            read_ok = false
+        }
+        if t.failed != none {
+            return none
+        }
+        synced_unbound.push(t.unbound.copy())
+    }
+    var world_unbound = List<List<Identifier>>()
+    for t in tag_each(resources, mut registries.world) {
+        for e in t.logs {
+            logs.push(e.copy())
+        }
+        if not t.read_ok {
+            read_ok = false
+        }
+        if t.failed != none {
+            return none
+        }
+        world_unbound.push(t.unbound.copy())
     }
     // Pack numbering and tags are final. Deferred holder references can also name plugin entries.
     if let plugins = custom {
@@ -177,24 +197,21 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
     // named and never came is an error. A world registry's references are by its place after
     // the synchronized ones.
     let synced_count = registries.synced.len()
-    for i in 0..synced_count {
-        freeze(registries.synced[i], i, unbound[i], refs, mut problems)
-    }
-    for w in 0..registries.world.len() {
-        freeze(registries.world[w], synced_count + w, unbound[synced_count + w], refs, mut problems)
-    }
+    freeze_all(registries.synced, 0, synced_unbound, refs, mut problems)
+    freeze_all(registries.world, synced_count, world_unbound, refs, mut problems)
     // Then the trades', the enchantment providers' and the trial spawners' contents, which
     // vanilla reads with the world registries, `WORLDGEN_REGISTRIES`, so what's wrong with them is
     // logged with what's wrong with the rest, before any is validated (CAL-1200); read once the
     // others are frozen, as nothing names them, each registry, entry and tag one names must be
     // there as it's read (CAL-160, CAL-217).
     codecs.frozen = true
-    let trades = match read_trades(mut codecs, registries, resources, mut problems, mut logs, mut read_ok) {
+    var trades = match read_trades(mut codecs, registries, resources, mut problems, mut logs, mut read_ok) {
         ok(t) => t,
         err(_) => return none,
     }
-    match check_structure_types(registries, resources, mut problems, mut read_ok) {
-        ok => {},
+    let cats = cats_spawn_in(registries)
+    let (structure_spawns, spawns_logs) = match check_structure_types_and_spawns(registries, resources, cats, mut problems, mut read_ok) {
+        ok(pair) => pair,
         err(_) => return none,
     }
     if not problems.is_empty() {
@@ -210,12 +227,26 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
             check_markers(r, mut problems)
         }
     }
+    // `Biome.validateRegistry`: each biome's features' placement modifiers must cover a domain in
+    // XZ within [-16, 31], checked once for each placed feature across all biomes.
+    match check_biomes(resources, registries) {
+        ok(found) => {
+            let biome_registry = Identifier { namespace: "minecraft", path: String("worldgen/biome") }
+            for p in found {
+                add(mut problems, Problem { registry: biome_registry.copy(), element: p.biome.copy(), exception: p.exception.copy() })
+            }
+        },
+        err(e) => {
+            logs.push(Entry.error(e))
+            return none
+        },
+    }
     if not problems.is_empty() {
         log_problems(problems, mut logs)
         return none
     }
     // Then the reloadable registries, with the others frozen and their tags bound.
-    let read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs, mut read_ok) {
+    var read = match read_reloadables(codecs, registries, resources, if let c = custom { c.value.loot.entries.copy() } else { [] }, loc, mut problems, mut logs, mut read_ok) {
         ok(r) => r,
         err(_) => return none,
     }
@@ -228,18 +259,19 @@ fn load_inner(resources: Resources, lang: own Language?, logs: mut List<Entry>, 
     if not loot_checked(read, mut logs) {
         return none
     }
-    for r in read {
-        registries.reloadable.push(r.copy())
+    read.reverse()
+    while let r = read.pop() {
+        registries.reloadable.push(r)
     }
-    for r in trades {
-        registries.reloadable.push(r.copy())
+    trades.reverse()
+    while let r = trades.pop() {
+        registries.reloadable.push(r)
     }
     // And what the structures spawn (CAL-309).
-    let cats = cats_spawn_in(registries)
-    match read_structure_spawns(resources, cats, mut logs, mut read_ok) {
-        ok(r) => registries.reloadable.push(r),
-        err(_) => return none,
+    for e in spawns_logs {
+        logs.push(e.copy())
     }
+    registries.reloadable.push(structure_spawns)
     if not functions_list(resources) {
         return none
     }
@@ -278,40 +310,40 @@ fn functions_list(resources: Resources) -> bool {
 /// boot cache left them out. `none` if a problem stops the reload, logged in `logs` with the
 /// rest, as `load_registries` logs it. `lang` is as there.
 pub fn reload_registries(resources: Resources, old: Registries, lang: own Language?, logs: mut List<Entry>) -> Registries? {
-    var builtin = List<Registry>()
-    for r in old.builtin {
-        match retagged(resources, r, mut logs) {
-            ok(t) => builtin.push(t),
-            err(_) => return none,
-        }
+    return reload_with_plugins(resources, old, lang, mut logs, [])
+}
+
+/// `reload_registries` with what plugins add to the loot tables, `loot`. Calcite's own lines about it are in `loc` too.
+pub fn reload_with_plugins(resources: Resources, old: Registries, lang: own Language?, logs: mut List<Entry>, loot: List<LootAddition>, loc: Locale = Locale.En) -> Registries? {
+    let builtin = match retag_each(resources, old.builtin, mut logs) {
+        ok(l) => l,
+        err(_) => return none,
     }
-    var synced = List<Registry>()
-    for r in old.synced {
-        match retagged(resources, r, mut logs) {
-            ok(t) => synced.push(t),
-            err(_) => return none,
-        }
+    let synced = match retag_each(resources, old.synced, mut logs) {
+        ok(l) => l,
+        err(_) => return none,
     }
-    var named = old.world.copy()
-    if old.world.is_empty() {
-        named = match world_registries(resources, mut logs) {
+    let world = if old.world.is_empty() {
+        let named = match world_registries(resources, mut logs) {
             ok(w) => w,
             err(_) => return none,
         }
-    }
-    var world = List<Registry>()
-    for r in named {
-        match retagged(resources, r, mut logs) {
-            ok(t) => world.push(t),
+        match retag_each(resources, named, mut logs) {
+            ok(l) => l,
+            err(_) => return none,
+        }
+    } else {
+        match retag_each(resources, old.world, mut logs) {
+            ok(l) => l,
             err(_) => return none,
         }
     }
-    var registries = Registries { synced: synced, builtin: builtin, world: world, item_extensions: old.item_extensions.copy(), spawned: old.spawned.copy() }
+    var registries = Registries { synced: synced, builtin: builtin, world: world, item_extensions: old.item_extensions.copy(), spawned: old.spawned.copy(), custom_game_events: old.custom_game_events.copy() }
     var codecs = resource_codecs(registries, lang)
     codecs.frozen = true
     var problems = List<Problem>()
     var ignored_read_ok = true
-    let read = match read_reloadables(mut codecs, registries, resources, mut problems, mut logs, mut ignored_read_ok) {
+    var read = match read_reloadables(codecs, registries, resources, loot, loc, mut problems, mut logs, mut ignored_read_ok) {
         ok(r) => r,
         err(_) => return none,
     }
@@ -324,8 +356,9 @@ pub fn reload_registries(resources: Resources, old: Registries, lang: own Langua
     if not loot_checked(read, mut logs) {
         return none
     }
-    for r in read {
-        registries.reloadable.push(r.copy())
+    read.reverse()
+    while let r = read.pop() {
+        registries.reloadable.push(r)
     }
     for r in old.reloadable {
         if r.name.path == "villager_trade" or r.name.path == "trade_set" or r.name.path == "enchantment_provider" or r.name.path == "trial_spawner" or r.name.is_named(String("calcite:structure_spawns")) {
@@ -336,6 +369,39 @@ pub fn reload_registries(resources: Resources, old: Registries, lang: own Langua
         return none
     }
     return some(registries)
+}
+
+struct Retagged {
+    reg: Registry? = none
+    logs: List<Entry>
+    failed: String? = none
+}
+
+fn retag_each(resources: Resources, regs: List<Registry>, logs: mut List<Entry>) -> List<Registry> ! String {
+    var out = List<Retagged>()
+    out.reserve(regs.len())
+    for _ in 0..regs.len() {
+        out.push(Retagged { logs: List<Entry>() })
+    }
+    parallel for i in 0usize..regs.len() {
+        var rlogs = List<Entry>()
+        match retagged(resources, regs[i], mut rlogs) {
+            ok(r) => out[i] = Retagged { reg: some(r), logs: rlogs },
+            err(e) => out[i] = Retagged { logs: rlogs, failed: some(e) },
+        }
+    }
+    var result = List<Registry>()
+    result.reserve(regs.len())
+    for i in 0usize..out.len() {
+        for e in out[i].logs {
+            logs.push(e.copy())
+        }
+        if let e = out[i].failed {
+            fail e.copy()
+        }
+        result.push(out[i].reg.take()!)
+    }
+    return result
 }
 
 // `r` with its tags loaded again from `resources`, as `loadPendingTags` loads a frozen
@@ -373,34 +439,85 @@ fn world_registries(resources: Resources, logs: mut List<Entry>) -> List<Registr
 // it's read. They're read together, in `RegistryDataLoader.RELOADABLE_REGISTRIES`' order, so an
 // entry of one can name one of another, which is checked once they're all read, as each is
 // frozen (CAL-153), the advancements among them (CAL-164); what's wrong goes in `problems`.
-fn read_reloadables(codecs: mut Codecs, registries: Registries, resources: Resources, problems: mut List<Problem>, logs: mut List<Entry>, read_ok: mut bool) -> List<Registry> ! String {
+fn read_reloadables(codecs_in: own Codecs, registries: Registries, resources: Resources, loot: List<LootAddition>, loc: Locale, problems: mut List<Problem>, logs: mut List<Entry>, read_ok: mut bool) -> List<Registry> ! String {
+    var codecs = codecs_in
     let names: List<String> = [String("loot_table"), String("predicate"), String("context_float_provider"), String("context_int_provider"), String("item_modifier"), String("slot_source"), String("advancement"), String("recipe")]
     for n in names {
         codecs.reloading.push("minecraft:{n}")
     }
     let codecs_of: List<usize> = [loot_table(mut codecs), condition_direct(mut codecs), context_float_direct(mut codecs), context_int_direct(mut codecs), modifier_typed(mut codecs), slot_source_typed(mut codecs), advancement(mut codecs), recipe(mut codecs)]
+    codecs.share_defs()
     var refs = Refs.new()
     var read = List<Registry>()
-    var unbound = List<List<Identifier>>()
-    // Each registry's entries are read before any registry's tags: reading one names the others
-    // only in `refs`, and loading a registry's tags changes only that registry.
+    // Each registry's entries are read before any registry's tags, then tags load in parallel and
+    // logs/problems/errors replay per registry in exact sequential order.
     let lists = list_each(resources, names)
     var got = read_each(codecs, codecs_of, lists, registries, resources)
+    var parsed_ok = List<bool>()
+    parsed_ok.reserve(got.len())
+    for _ in 0..got.len() {
+        parsed_ok.push(false)
+    }
     var at: usize = 0
-    for k in 0..names.len() {
-        var r = try take_listed(names[k], lists[k], mut got, mut at, resources, mut refs, mut problems, mut logs, mut read_ok)
-        // Each loads its tags once its entries are in, `TagLoader.loadTagsForRegistry` with
-        // `ElementLookup.fromGetters`, which makes a placeholder for an entry a tag needs that
-        // never came, as a synchronized registry's are made (CAL-497).
-        r.synced = true
-        unbound.push(try load_tags_checked(resources, mut r, mut logs, mut read_ok))
-        r.synced = false
+    for k in 0..lists.len() {
+        if lists[k].failed != none {
+            break
+        }
+        let id = Identifier { namespace: "minecraft", path: names[k].copy() }
+        var r = Registry.new(id, true)
+        let prefix_len = names[k].len() + 1
+        for f in lists[k].files {
+            let j = at
+            at += 1
+            if let bytes = got[j].bytes.take() {
+                let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
+                r.add(entry, some(f.pack))
+                r.contents.push(bytes)
+                parsed_ok[j] = true
+            }
+        }
         read.push(r)
     }
-    codecs.reloading.clear()
-    for k in 0..read.len() {
-        freeze(read[k], RELOADING + k, unbound[k], refs, mut problems)
+    let tagged = tag_each(resources, mut read)
+    var unbound = List<List<Identifier>>()
+    unbound.reserve(read.len())
+    at = 0
+    for k in 0..lists.len() {
+        for e in lists[k].logs {
+            logs.push(e.copy())
+        }
+        if let e = lists[k].failed {
+            fail e.copy()
+        }
+        let id = Identifier { namespace: "minecraft", path: names[k].copy() }
+        let prefix_len = names[k].len() + 1
+        for f in lists[k].files {
+            let j = at
+            at += 1
+            take_refs(mut refs, mut got[j].refs)
+            if not got[j].read_ok {
+                read_ok = false
+            }
+            if not parsed_ok[j] {
+                let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
+                let pack = resources.pack_id(f.pack)
+                add(mut problems, Problem { registry: id.copy(), element: entry.copy(), exception: "java.lang.IllegalStateException: Failed to parse {entry.to_string()} from pack {pack}\nCaused by: {got[j].cause}" })
+            }
+        }
+        for e in tagged[k].logs {
+            logs.push(e.copy())
+        }
+        if not tagged[k].read_ok {
+            read_ok = false
+        }
+        if let e = tagged[k].failed {
+            fail e.copy()
+        }
+        unbound.push(tagged[k].unbound.copy())
+        read[k].synced = false
     }
+    if not loot.is_empty() { add_loot(codecs, codecs_of[0], registries, mut read, loot, resources, loc, mut logs) }
+    freeze_all(read, RELOADING, unbound, refs, mut problems)
     return read
 }
 
@@ -418,9 +535,11 @@ fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources,
     let set = trade_set(mut codecs)
     let provider = enchantment_provider(mut codecs)
     let trial = trial_spawner_config(mut codecs)
+    var frozen = codecs.copy()
+    frozen.share_defs()
     let names: List<String> = [String("villager_trade"), String("trade_set"), String("enchantment_provider"), String("trial_spawner")]
     let lists = list_each(resources, names)
-    var got = read_each(codecs, [trade, set, provider, trial], lists, registries, resources)
+    var got = read_each(frozen, [trade, set, provider, trial], lists, registries, resources)
     var at: usize = 0
     let trades = try take_listed(names[0], lists[0], mut got, mut at, resources, mut refs, mut problems, mut logs, mut read_ok)
     var sets = try take_listed(names[1], lists[1], mut got, mut at, resources, mut refs, mut problems, mut logs, mut read_ok)
@@ -434,84 +553,86 @@ fn read_trades(codecs: mut Codecs, registries: Registries, resources: Resources,
     return [trades, sets, providers, configs]
 }
 
-// `Structure.DIRECT_CODEC`'s dispatch on `type`, `STRUCTURE_TYPE.byNameCodec()`, as vanilla reads
-// each structure with the other world registries' entries: one whose `type` is missing, isn't an
-// identifier or names no structure type is a problem, and fails the load (CAL-1256). Calcite's
-// worldgen reads the rest of each structure as it starts and says what's wrong with that; a file
-// that isn't a JSON map is left to it too. The files were listed, and what that logged logged,
-// with the world registries.
-fn check_structure_types(registries: Registries, resources: Resources, problems: mut List<Problem>, read_ok: mut bool) ! String {
-    let types = registries.find_builtin(String("worldgen/structure_type")) else return
+struct StructScan {
+    cause: String? = none
+    spawns: List<u8>? = none
+    read_ok: bool = true
+}
+
+// Single parallel pass over `worldgen/structure/*.json`: validates `type` (CAL-1256) and extracts
+// `calcite:structure_spawns` (CAL-309) in one JSON parse per file, preserving exact log/problem order.
+fn check_structure_types_and_spawns(registries: Registries, resources: Resources, cats: List<String>, problems: mut List<Problem>, read_ok: mut bool) -> (Registry, List<Entry>) ! String {
+    let types = registries.find_builtin(String("worldgen/structure_type"))
     let name = String("worldgen/structure")
     let id = Identifier { namespace: "minecraft", path: name.copy() }
     let prefix_len = name.len() + 1
-    var ignored = List<Entry>()
-    for f in try resources.list(name.copy(), String(".json"), mut ignored) {
-        let bytes = match resources.read_shared(f) {
+    var spawns_logs = List<Entry>()
+    let files = try resources.list(name.copy(), String(".json"), mut spawns_logs)
+    var cat_set = Set<String>()
+    for c in cats {
+        cat_set.insert(c.copy())
+    }
+    var scanned = List<StructScan>()
+    scanned.reserve(files.len())
+    for _ in 0..files.len() {
+        scanned.push(StructScan {})
+    }
+    parallel for i in 0usize..files.len() {
+        let bytes = match resources.read_shared(files[i]) {
             ok(b) => b,
             err(_) => {
-                read_ok = false
+                scanned[i] = StructScan { read_ok: false }
                 continue
             },
         }
         let ok(json) = parse_resource_json(bytes.value) else continue
         let Json.Object(members) = json else continue
-        let why = match get(members, String("type")) {
-            some(value) => match as_string(value) {
-                some(text) => match Identifier.read_codec(text) {
-                    ok(kind) => if registries.builtin[types].id(kind) == none {
-                        some("Unknown registry key in ResourceKey[minecraft:root / minecraft:worldgen/structure_type]: {kind.to_string()}")
-                    } else {
-                        none
+        var cause: String? = none
+        if let t_idx = types {
+            cause = match get(members, String("type")) {
+                some(value) => match as_string(value) {
+                    some(text) => match Identifier.read_codec(text) {
+                        ok(kind) => if registries.builtin[t_idx].id(kind) == none {
+                            some("Unknown registry key in ResourceKey[minecraft:root / minecraft:worldgen/structure_type]: {kind.to_string()}")
+                        } else {
+                            none
+                        },
+                        err(e) => some(e),
                     },
-                    err(e) => some(e),
+                    none => some("Not a string: {json_text(value)}"),
                 },
-                none => some("Not a string: {json_text(value)}"),
-            },
-            none => some("No key type in MapLike[{json_text(Json.Object(members.copy()))}]"),
+                none => some("No key type in MapLike[{json_text(Json.Object(members.copy()))}]"),
+            }
         }
-        if let cause = why {
-            let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
-            let pack = resources.pack_id(f.pack)
-            let exception = "java.lang.IllegalStateException: Failed to parse {entry.to_string()} from pack {pack}\nCaused by: java.lang.IllegalStateException: {cause}"
-            add(mut problems, Problem { registry: id.copy(), element: entry, exception: exception })
+        let entry_path = files[i].id.path[prefix_len..files[i].id.path.len() - 5]
+        let is_cat = cat_set.contains("{files[i].id.namespace}:{entry_path}")
+        var sp_bytes: List<u8>? = none
+        if let tag = spawns_tag(Json.Object(members), is_cat) {
+            var out = List<u8>()
+            if let ok = tag.write_any(mut out) {
+                sp_bytes = some(out)
+            }
         }
+        scanned[i] = StructScan { cause: cause, spawns: sp_bytes }
     }
-}
-
-// What the structures spawn in place of their biomes' mobs, `Structure.spawnOverrides`, as
-// Calcite's own registry `calcite:structure_spawns` (CAL-309), which the server's natural
-// spawning reads, as the world registries keep no contents: each structure by its ID, in the
-// order of its file's identifier, `{adapted, overrides, cats}`, `adapted` whether its
-// terrain adaptation grows its box, `adjustBoundingBox`, `cats` whether it's in `cats`, the
-// structures in `#cats_spawn_in` as the registries load, and `overrides` each category's
-// `{piece, spawns}` by its serialized name, `piece` whether it holds by pieces, `spawns` its
-// mobs as the codec writes them. Worldgen reads the structures and says what's wrong with them;
-// one that doesn't read here isn't in it.
-fn read_structure_spawns(resources: Resources, cats: List<String>, logs: mut List<Entry>, read_ok: mut bool) -> Registry ! String {
     var r = Registry.new(Identifier { namespace: "calcite", path: "structure_spawns" }, false)
-    let name = String("worldgen/structure")
-    let prefix_len = name.len() + 1
-    for f in try resources.list(name, String(".json"), mut logs) {
-        let entry = Identifier { namespace: f.id.namespace.copy(), path: f.id.path[prefix_len..f.id.path.len() - 5] }
-        let bytes = match resources.read_shared(f) {
-            ok(b) => b,
-            err(_) => {
-                read_ok = false
-                continue
-            },
+    for i in 0usize..files.len() {
+        if not scanned[i].read_ok {
+            read_ok = false
+            continue
         }
-        let ok(json) = parse_resource_json(bytes.value) else continue
-        let tag = spawns_tag(json, cats.contains(entry.to_string())) else continue
-        var out = List<u8>()
-        match tag.write_any(mut out) {
-            ok => {},
-            err(_) => continue,
+        let entry = Identifier { namespace: files[i].id.namespace.copy(), path: files[i].id.path[prefix_len..files[i].id.path.len() - 5] }
+        if let cause = scanned[i].cause.take() {
+            let pack = resources.pack_id(files[i].pack)
+            let exception = "java.lang.IllegalStateException: Failed to parse {entry.to_string()} from pack {pack}\nCaused by: java.lang.IllegalStateException: {cause}"
+            add(mut problems, Problem { registry: id.copy(), element: entry.copy(), exception: exception })
         }
-        r.add(entry, some(f.pack))
-        r.contents.push(out)
+        if let bytes = scanned[i].spawns.take() {
+            r.add(entry, some(files[i].pack))
+            r.contents.push(bytes)
+        }
     }
-    return r
+    return (r, spawns_logs)
 }
 
 /// The structures in `#cats_spawn_in`, by ID, which `CatSpawner` spawns a cat in (CAL-309), as
@@ -545,7 +666,7 @@ fn spawns_tag(json: Json, cats: bool) -> Tag? {
     var by = JavaHashMap<String, Tag>()
     if let ov = overrides {
         for o in ov {
-            let Json.Object(om) = o.value.copy() else continue
+            let Json.Object(om) = o.value else continue
             let piece = match get(om, String("bounding_box")) {
                 some(v) => as_string(v) == some(String("piece")),
                 none => false,
@@ -620,7 +741,8 @@ fn listed_trades(bytes: List<u8>, trades: Registry) -> List<u8> {
 // in the registry's turn, whether it failed and whether every file could be read.
 struct Tagged {
     logs: List<Entry>
-    failed: bool = false
+    unbound: List<Identifier> = List<Identifier>()
+    failed: String? = none
     read_ok: bool = true
 }
 
@@ -641,8 +763,8 @@ fn tag_each(resources: Resources, regs: mut List<Registry>) -> List<Tagged> {
 fn tag_one(resources: Resources, r: mut Registry) -> Tagged {
     var t = Tagged { logs: List<Entry>() }
     match load_tags_checked(resources, mut r, mut t.logs, mut t.read_ok) {
-        ok(_) => {},
-        err(_) => t.failed = true,
+        ok(u) => t.unbound = u,
+        err(e) => t.failed = some(e),
     }
     return t
 }
@@ -767,26 +889,54 @@ fn take_refs(into: mut Refs, from: mut Refs) {
     from.logged.clear()
 }
 
-// `MappedRegistry.freeze` of `r`, the registry `refs` know as `at`: the entries its tags or
-// others named that never came, `unbound` from its tags, or else the tags named that it hasn't.
-fn freeze(r: Registry, at: usize, unbound: List<Identifier>, refs: Refs, problems: mut List<Problem>) {
-    var values = unbound.copy()
-    var tags = List<Identifier>()
+// `MappedRegistry.freeze` over a slice of registries starting at index `offset` in `refs`,
+// partitioning `refs.values` and `refs.tags` in a single O(V + T) pass instead of scanning
+// all refs once per registry.
+fn freeze_all(regs: List<Registry>, offset: usize, unbounds: List<List<Identifier>>, refs: Refs, problems: mut List<Problem>) {
+    let n = regs.len()
+    var val_buckets = List<List<Identifier>>()
+    var tag_buckets = List<List<Identifier>>()
+    val_buckets.reserve(n)
+    tag_buckets.reserve(n)
+    for _ in 0usize..n {
+        val_buckets.push(List<Identifier>())
+        tag_buckets.push(List<Identifier>())
+    }
     for (place, id) in refs.values {
-        if place == at and r.network_id(id) == none {
-            values.push(id.copy())
+        if place >= offset and place - offset < n {
+            val_buckets[place - offset].push(id.copy())
         }
     }
     for (place, id) in refs.tags {
-        if place == at and not r.has_tag(id) {
-            tags.push(id.copy())
+        if place >= offset and place - offset < n {
+            tag_buckets[place - offset].push(id.copy())
         }
     }
-    let name = r.name.copy()
-    if not values.is_empty() {
-        add(mut problems, Problem { registry: root(), element: name.copy(), exception: "java.lang.IllegalStateException: Unbound values in registry ResourceKey[minecraft:root / {name.to_string()}]: [{listed(values)}]" })
-    } else if not tags.is_empty() {
-        add(mut problems, Problem { registry: root(), element: name.copy(), exception: "java.lang.IllegalStateException: Unbound tags in registry ResourceKey[minecraft:root / {name.to_string()}]: [{listed(tags)}]" })
+    for i in 0usize..n {
+        var values = unbounds[i].copy()
+        for id in val_buckets[i] {
+            if regs[i].network_id(id) == none {
+                values.push(id.copy())
+            }
+        }
+        var tags = List<Identifier>()
+        if not tag_buckets[i].is_empty() {
+            var known_tags = Set<String>()
+            for t in regs[i].tags {
+                known_tags.insert(t.name.to_string())
+            }
+            for id in tag_buckets[i] {
+                if not known_tags.contains(id.to_string()) {
+                    tags.push(id.copy())
+                }
+            }
+        }
+        let name = regs[i].name.copy()
+        if not values.is_empty() {
+            add(mut problems, Problem { registry: root(), element: name.copy(), exception: "java.lang.IllegalStateException: Unbound values in registry ResourceKey[minecraft:root / {name.to_string()}]: [{listed(values)}]" })
+        } else if not tags.is_empty() {
+            add(mut problems, Problem { registry: root(), element: name.copy(), exception: "java.lang.IllegalStateException: Unbound tags in registry ResourceKey[minecraft:root / {name.to_string()}]: [{listed(tags)}]" })
+        }
     }
 }
 
@@ -805,6 +955,8 @@ fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Re
         codec_of.push(codec)
         full_of.push(full_codec(codecs, registries.synced[i].name.path) ?? variant_full(codecs, registries.synced[i].name.path))
     }
+    var frozen = codecs.copy()
+    frozen.share_defs()
     // Every entry of every registry, read at once on `std.pool`'s threads (CAL-1817), each
     // changing only its own `SyncedGot`, then taken in order, by registry and then entry.
     var jobs = List<(usize, usize)>()
@@ -820,7 +972,7 @@ fn read_contents(codecs: mut Codecs, registries: Registries, files: List<List<Re
     }
     parallel for j in 0usize..jobs.len() {
         let (i, k) = jobs[j]
-        got[j] = read_synced(codecs, codec_of[i], full_of[i], resources, files[i][k], registries)
+        got[j] = read_synced(frozen, codec_of[i], full_of[i], resources, files[i][k], registries)
     }
     var out = List<List<List<u8>?>>()
     var at: usize = 0

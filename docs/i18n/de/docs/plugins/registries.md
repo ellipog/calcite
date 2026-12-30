@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Aufrufe {#calls}
 
-Diese Aufrufe sind nur in der globalen Instanz während des Ladens verfügbar. Für `recipe_register` gibt es einen [eigenen Abschnitt](#recipes).
+Diese Aufrufe sind nur in der globalen Instanz während des Ladens verfügbar. Für `recipe_register` und `loot_table_add` gibt es eigene Abschnitte: [Rezepte](#recipes) und [Beutetabellen](#loot-tables).
 
 | Aufruf | Wirkung | Mögliche Fehler |
 | --- | --- | --- |
@@ -99,6 +99,24 @@ import calcite.registry_sets.{RegistrySet}
 fn accepts(ctx: RegionCtx, block: RegistryEntry) -> bool ! AbiError {
     let logs = try RegistrySet.tag(REGISTRY_BLOCK, "minecraft:logs")
     return try logs.contains(ctx, block)
+}
+```
+
+In einer nativen Live-Instanz löst `set.snapshot(ctx)` ein Tag in Packreihenfolge auf oder prüft eine explizite Liste in Einfügereihenfolge. Der `RegistrySnapshot` enthält jeden Namen genau einmal. Ein leeres Tag ist gültig. Ein fehlendes Tag liefert `not_found`, Beutetabellen und Dimensionen liefern `unsupported`. Ein Tag-Snapshot überspringt stillgelegte Gegenstände und behält die Reihenfolge der übrigen Einträge bei. Für explizite Listen funktioniert `set.explicit_snapshot(ctx)` in jedem Geltungsbereich, auch in WebAssembly.
+
+Lies die Anzahl mit `len()`, durchlaufe `names()` oder prüfe einen gespeicherten Namen mit `contains_name`. Mit `contains(ctx, entry)` prüfst du ein aktuelles Handle. `entries(ctx)` löst alle Namen erneut auf. Schlägt eine Suche fehl, bekommst du keine Teilliste. Ein in der Live-Instanz gespeicherter Snapshot behält seine Namen auch nach `/reload`. Erstelle einen neuen Snapshot der ursprünglichen Menge, um Änderungen zu sehen. `/plugin reload` ersetzt die Live-Instanz und verwirft ihre Snapshots.
+
+`intersection` und `difference` behalten die Reihenfolge der linken Seite bei. `union` hängt neue Namen in der Reihenfolge der rechten Seite an. Verschiedene Registrys zu kombinieren führt auch bei leeren Snapshots zu `bad_argument`.
+
+```calx
+import calcite.{AbiError, LiveCtx, REGISTRY_BLOCK}
+import calcite.registry_sets.{RegistrySet}
+
+fn available_logs(ctx: LiveCtx, excluded: RegistrySet) -> List<String> ! AbiError {
+    let logs = try RegistrySet.tag(REGISTRY_BLOCK, "logs")
+    let all = try logs.snapshot(ctx)
+    let skip = try excluded.snapshot(ctx)
+    return (try all.difference(skip)).names()
 }
 ```
 
@@ -125,7 +143,23 @@ Ausgelassene Felder behalten ihren Wert. Ein erfolgreicher Aufruf stellt die Än
 
 In jedem Gültigkeitsbereich erhältst du mit `ctx.id_resolve(REGISTRY_GAME_EVENT, "minecraft:step")` das Handle eines Schritts. Übergebe es an `ctx.game_event_info`, um die Reichweite (`range`) von 16 Blöcken und die Frequenz (`frequency`) von 1 zu lesen. Dafür brauchst du keine zusätzliche Berechtigung. Ein Live-Plugin kann das Ereignis mit `live_game_event` senden.
 
-Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz. Für ein eigenes Ereignis eines Plugins liefert der Aufruf `unsupported`.
+Die Reichweite bestimmt, welche Chunk-Abschnitte der Server durchsucht. Jeder Empfänger prüft auch seinen eigenen Abstand. Mit `id_in_tag` kannst du die aktuellen Tags der Datenpakete abfragen. Bei einer Frequenz von 0 hat das Ereignis keine Schwingungsfrequenz.
+
+Ab API 1.122 kann ein Plugin für eigene Ereignisse Reichweite und Frequenz festlegen. Übergib beim Laden die Registry `REGISTRY_GAME_EVENT`, den Namen `bell` und dieses NBT-Compound an `registry_register`.
+
+```snbt
+{notification:{radius:8,frequency:4}}
+```
+
+Im Namensraum `camp` lautet die ID `camp:bell`. Damit Sensoren die Glocke hören, trage die ID in `data/minecraft/tags/game_event/vibrations.json` in einem Datenpaket ein. Ein Live-Plugin kann dann `live_game_event` mit dieser ID aufrufen. Nach dem Neuladen gelten die Tags der neuen Pakete.
+
+Ein `radius` von 16 reicht für jeden Empfänger im Spiel. Ein Sculk-Sensor hört bis zu 8 Blöcke weit, ein kalibrierter Sensor, ein Wärter oder ein Hilfsgeist bis zu 16. Ein größerer Wert gibt dem Server nur mehr Chunk-Abschnitte zu durchsuchen. Bei einem Plugin für eine ältere API bleibt ein solches `notification` reine Daten und der Server schreibt eine Warnung ins Log.
+
+Ältere API-Versionen und Definitionen ohne `notification` reservieren nur den Namen. Das Lesen der Einstellungen liefert `unsupported`, das Senden des Ereignisses `not_found`.
+
+## Effekte und Tränke {#effects-and-potions}
+
+`calcite.status_effects` ist in jedem Kontext verfügbar. `EffectType.read(ctx, speed, 1)` (`effect_info`) liefert die Farbe und die Kategorie von Schnelligkeit II. Die Liste `modifiers` zeigt, um wie viel sich die Bewegungsgeschwindigkeit ändert. `potion_effects(ctx, potion, 0.5f32)` liefert eine `List<ItemEffect>` mit halbierter Dauer, abgerundet auf ganze Ticks, mindestens einen. Mit `effect(ctx, dose)` erhältst du die Definition des Effekts in der Stärke dieser Dosis. Die Aufrufe verwenden Registry-Handles. Sie wenden keine Effekte an und lassen eigene Effekte der Flasche aus.
 
 ## Tag-Dateien {#tag-files}
 
@@ -151,6 +185,38 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 
 `TagFile.read` und `TagFile.json` behalten die Reihenfolge und mehrfache Verweise innerhalb einer Datei bei. Ohne Namespace gilt `minecraft`. Der Server führt die Pakete der Reihe nach zusammen, löst verschachtelte Tags auf und behält jeden Eintrag beim ersten Auftreten. Mit `replace: true` verwirfst du die Beiträge früherer Pakete. Mit `live_tag` liest du die aktuellen Mitglieder.
 
+## Dialoglisten {#dialog-lists}
+
+Erstelle mit `calcite.dialog_lists` ein Menü für ein Datenpaket. Speichere das zurückgegebene JSON unter `data/garden/dialog/guide.json` und definiere das Tag unter `data/garden/tags/dialog/trails.json`. Soll dein Plugin die Antwort erhalten, lies den Abschnitt zu [virtuellen Dialogen](virtual-objects.md#dialogs).
+
+```calx
+import calcite.{AbiError}
+import calcite.dialog_lists.{DialogList, DialogRef, Dialogs}
+import calcite.pack_entries.{pack_path}
+import std.json.{Json}
+
+pub fn guide_file() -> (String, Json) ! AbiError {
+    let trails = DialogList { title: Json.Str("Trails"), dialogs: Dialogs.Tag("garden:trails") }
+    let guide = DialogList {
+        title: Json.Str("Guide"),
+        dialogs: Dialogs.Entries([
+            DialogRef.Named("minecraft:server_links"),
+            DialogRef.Inline(try trails.json()),
+        ]),
+        columns: 1,
+    }
+    return (try pack_path("dialog", "garden:guide"), try guide.json())
+}
+```
+
+`Dialogs.Tag` nimmt die Tag-ID für die gesamte Liste ohne `#` entgegen. `Dialogs.Entries` behält die Reihenfolge und Wiederholungen von benannten und direkt eingebetteten Dialogen bei. `DialogList.read` akzeptiert auch eine leere Liste oder ein einzelnes Ziel. `json` schreibt ein einzelnes Ziel ohne umgebende Liste. Namen und Tags ohne Namensraum erhalten `minecraft`.
+
+`columns` hat den Standardwert 2 und muss positiv sein. `button_width` hat den Standardwert 150 und reicht von 1 bis 1024. Für `after_action` mit dem Wert `none` musst du `pause` auf false setzen. `DialogList.live` liest die ausgewählte Paketdatei anhand ihrer ID. Beim Laden der Pakete löst der Server IDs und Tags auf und prüft formatierten Text, Aktionen, Inhaltselemente und Eingabefelder.
+
+`/reload` liest die Tags erneut ein und behält die beim Start geladenen Dialogdefinitionen bei. Nach einer Änderung an einer Dialogdatei kann `DialogList.live` die neue Fassung lesen. Die Spieler erhalten bis zum nächsten Serverstart noch die alte Fassung.
+
+Um eine Liste mit [`dialog_show`](virtual-objects.md#pause-screen-dialogs) anzuzeigen oder über den Esc-Bildschirm zu öffnen, wandle ihr JSON mit `to_bytes(parse_snbt("{json}")!)` in NBT um. `to_bytes` liegt in `calcite.kit` und `parse_snbt` in `std.nbt`. Beide Aufrufe nehmen höchstens 64 Verschachtelungsebenen an. Eine Datei in einem Datenpaket kann mehr haben.
+
 ## Registrierbare Einträge {#what-can-be-registered}
 
 | Registry | Schlüssel der Definition |
@@ -163,10 +229,11 @@ pub fn tools_file() -> (String, Json) ! AbiError {
 | `REGISTRY_FLUID` | `block` ist der Flüssigkeitsblock. Seine Eigenschaft `level` steht mit 0 für eine Quelle, 1 bis 7 für abnehmende Füllstände und 8 für fallende Flüssigkeit. Ohne Block fließt die Flüssigkeit nicht. `bucket` ist der Eimer, den Spieler und Werfer füllen und leeren können. `tick_rate` bestimmt den Abstand zwischen Schritten in Ticks (Standardwert 5). `spread` gibt die Reichweite auf ebenem Boden von 1 bis 8 an (Standardwert 4). Da die Vanilla-Regeln keine Distanzen von 4 bis 6 vorsehen, ergeben diese 3. Wasser hat eine Reichweite von 7. `slope_distance` bestimmt den Suchradius für einen Weg nach unten von 1 bis 8 (Standardwert 4). `source_conversion` lässt zwei Quellen eine dritte bilden (standardmäßig aktiv). `turns_lava` enthält zwei Blockzustände, etwa `minecraft:oak_log[axis=x]`, für die Umwandlung benachbarter Lavaquellen und fließender Lava. `physics` regelt die Bewegung. `none` entspricht Luft (Standardwert), `water` erlaubt Schwimmen, Treiben und Ertrinken wie in Wasser, `lava` bremst wie flache Lava, verursacht aber keinen Brandschaden und lässt Gegenstände sinken. `translation_key` ist der Schlüssel, den der Client für den Namen übersetzt (standardmäßig der des Blocks, `block.<namespace>.<path>`). `fall_distance` bestimmt den verbleibenden Anteil der Fallstrecke nach jeder Bewegung zwischen 0 und 1 (Standardwerte 0 für `water`, 0,5 für `lava` und 1 für `none`). Andere Flüssigkeiten verdrängen diese Flüssigkeit nur, wenn das Datenpaket des Plugins ihren Block wie Wasser und Lava dem Block-Tag `minecraft:washed_away_by_fluids` zuordnet. Alle Plugins zusammen können 29 Flüssigkeiten registrieren. |
 | `REGISTRY_MENU` | `slots`, `screen`. |
 | `REGISTRY_PARTICLE_TYPE` | `always_show`, `codec`. |
+| `REGISTRY_GAME_EVENT` | Optionales `notification` mit genau zwei Ganzzahlen, `radius` von 0 bis 128 und `frequency` von 0 bis 15. Mit diesen Einstellungen darf die vollständige ID bis zu 256 Byte lang sein. |
 | `REGISTRY_SOUND_EVENT` | `range` ist die feste Hörweite. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec` sowie `fallback` als Vanilla-Argumenttyp (Standardwert `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category` ist `beneficial`, `harmful` oder `neutral`. `color` verwendet das Format `0xRRGGBB`. Hinzu kommt `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category` ist `beneficial`, `harmful` oder `neutral`. `color` verwendet das Format `0xRRGGBB`. Hinzu kommt `instant`. `modifiers` listet auf, was er ändert, solange er anhält, jeweils mit `attribute`, einem Vanilla-Attribut, das nur einmal vorkommen darf, `amount` als Wert je Stufe und `operation`: `add_value` (Standard), `add_multiplied_base` oder `add_multiplied_total`. Alles andere, was er bewirkt, übernimmt das Plugin. Spieler und Mobs behalten ihn beim Speichern, und `/effect` vergibt ihn über seine ID. Ein Client erfährt nur davon, wenn eine Neuzuordnung ihn enthält. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id` benennt die Grafik im Atlas `map_decorations` des Clients (standardmäßig die eigene ID). `show_on_item_frame` bestimmt die Sichtbarkeit auf Karten in Rahmen (standardmäßig aus). `track_count` bestimmt, ob die Markierung zum Limit von 256 Dekorationen zählt, ab dem die Karte keine weiteren Banner annimmt (standardmäßig aus). Mit [`live_map_mark`](live-instance.md#marks-on-maps) setzt du solche Markierungen auf Karten. Clients, die den Typ nicht kennen, erhalten sie nicht. |
 
 Für fehlende Schlüssel gelten die Standardwerte. Unbekannte Schlüssel bleiben erhalten. Blöcke und Entitätstypen unterstützen außerdem `callbacks` für die vom Plugin implementierten Methoden (siehe unten). Biome und Schadensarten behalten die übergebene Definition bei. Der Host prüft [Verzauberungen](#enchantments) mit demselben Codec wie ein Datenpaket.
@@ -238,6 +305,10 @@ pub fn study(ctx: RegionCtx, e: Event) ! AbiError {
 ```
 
 Probiere mit einem Schwert in der Hand `/enchant @s runes:edge 2` aus. `level_on` liest aktive Stufen, `stored_in` gespeicherte Stufen und `book` erstellt ein verzaubertes Buch. `Levels.of` wählt die Komponente für ein `ItemEdit`. Bei `Levels.set` entfernt 0 die Verzauberung. Werte von 1 bis 255 setzen die Stufe ohne Prüfung der üblichen Grenzen und Konflikte. Rufe vor dem Erstellen des Stapels `Levels.put` auf.
+
+Prüfe nach dem Laden den Gegenstandstyp mit `supports(ctx, id, edit.item_id())` ([`enchantment_supports`](api/inventory.md#enchantment_supports)) aus `calcite.enchantments`. Mit `primary: true` prüfst du, ob der Gegenstand zu den primären Gegenständen zählt. Bei einem normalen Buch (`minecraft:book`) entfällt diese Prüfung bei der Auswahl nach Stufen. `conflicts(ctx, a, b)` ([`enchantment_conflicts`](api/inventory.md#enchantment_conflicts)) prüft Ausschlüsse in beide Richtungen und erkennt auch zweimal dieselbe Verzauberung als Konflikt. Nutze `levels.conflicts(ctx, id)` für aktive oder gespeicherte Stufen. Ein unbekannter Name führt auch dann zu einem Fehler, wenn bereits ein Konflikt vorliegt.
+
+`preview(ctx, edit, 20, 42)` ([`item_enchantment_preview`](api/inventory.md#item_enchantment_preview)) liefert für Kosten von 20 Stufen und den Startwert 42 eine unabhängige `List` von Paaren (vollständige Verzauberungs-ID, Stufe) in der Reihenfolge der Auswahl. Die Auswahl verwendet den Wert von `enchantable` auf dem Stapel und `minecraft:in_enchanting_table`. Mit `tag: ""` stehen alle Verzauberungen zur Wahl. Ein fehlendes Tag führt zu einem Fehler. Kommt nichts infrage, bleibt die Liste leer. Bei einem normalen Buch zeigt die Vorschau, welche Stufen gespeichert werden können. Prüfe vorhandene Stufen vor dem Kombinieren separat. Gegenstand, Inventar, Erfahrung und Startwert des Spielers bleiben unverändert. Die Vorschau endet vor den letzten Schritten am Verzauberungstisch. Hat der Tisch für ein normales Buch mehrere Verzauberungen ausgewählt, entfernt er eine davon nach dem Zufallsprinzip. Bleibt mindestens eine übrig, wählt er einen Hinweis aus.
 
 Vanilla-Clients erhalten den Eintrag bei der Konfiguration. Ergänze die ID in einem Datenpaket im Tag `#minecraft:in_enchanting_table`, damit die Verzauberung am Zaubertisch angeboten wird. Verwende nach einem Neustart dieselbe ID. Eine doppelte ID in einem Paket verhindert das Laden. Beim Neuladen darf keine Verzauberung entfallen.
 
@@ -491,6 +562,26 @@ Die Live-Aufrufe lesen die Datei aus dem ausgewählten Paket mit der höchsten P
 
 Für ein `ItemEdit` unterstützen `ArmorTrim.set` und `ArmorTrim.read` sowohl benannte als auch direkt eingebettete Einträge. Dasselbe gilt für `set_banner_layers` und `banner_layers`. Eingebettete Beschreibungen von Rüstungsbesätzen verwenden `Tag`. Verwende `TrimMaterialRef.set` für eine Schmiedezutat. `set_painting` und `set_pottery_pattern` erwarten Registrierungsschlüssel. Mit `build` prüfst du die Verweise.
 
+### Platzierte Banner und verzierte Krüge {#placed-banners-and-decorated-pots}
+
+Lies geladene Blöcke in deiner Region oder verwende `whole_world` im Serverkontext. Lies den Block, bevor du Änderungen daran einreihst. `PlacedBanner.read` ermittelt die Grundfarbe aus dem Blockzustand und erhält die Formatierung des Namens und die Reihenfolge der Muster. `DecoratedPot.read` erfasst den Inhalt, ohne den Krug zu öffnen. Beide lesen gespeicherte Daten mit `decode(ctx, state, bytes)`.
+
+Die Seiten `back`, `left`, `right` und `front` richten sich nach der Blickrichtung des Krugs. Jede Seite kann eine `ItemEdit`-Vorlage enthalten. Eine fehlende Angabe bleibt von einem ausdrücklich gesetzten Ziegel unterscheidbar. Mit `pot_decorations(ctx, item)` liest du dieselben Seiten eines Gegenstands. Die Verzierungen behalten inaktive Verzauberungen. Sowohl die Vorlagen der Seiten als auch der Stapel im Krug behalten gespeicherte Stückzahlen von 1 bis 99 bei, selbst wenn die aktuelle Stapelgrenze niedriger ist. Prüfe jeden Stapel vor dem Schreiben mit `build(ctx)`.
+
+`PotContents.Empty` steht für einen leeren Krug, `PotContents.Item` für einen gespeicherten Stapel und `PotContents.Loot` für eine noch nicht ausgewertete Beutetabelle mit ihrem Startwert. Ein numerischer Wert für `LootTableSeed` wird abgerundet. Fehlt er, gilt 0. Ohne `LootTable` wird der Startwert ignoriert.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, World}
+import calcite.artwork.{DecoratedPot, PlacedBanner}
+
+pub fn describe_pair(ctx: RegionCtx, world: World, flag: BlockPos, vase: BlockPos) -> String ! AbiError {
+    let banner = try PlacedBanner.read(ctx, world, flag)
+    let pot = try DecoratedPot.read(ctx, world, vase)
+    let front = if let side = pot.decorations.front { side.item_id() } else { "-" }
+    return "{banner.base_color} {banner.layers.len()} {front}"
+}
+```
+
 ## Rezepte {#recipes}
 
 Mit `recipe_register(name, definition)` fügst du beim Laden des Plugins ein Rezept hinzu. `definition` enthält JSON-Text im Format eines Datenpaketrezepts mit vollständigem `type`. Dafür brauchst du `registries`.
@@ -560,6 +651,50 @@ Mit `plugin-reload-registry-policy=reconfigure` gibst du in `on_load` die vollst
 
 Der Aufruf liefert `bad_argument` bei einer unlesbaren oder über 8.192 Byte großen Definition sowie bei einem Namen mit mehr als 256 Byte oder einem fremden Namensraum. Ein bereits vergebener Name führt zu `conflict`. Bei mehr als 256 Rezepten für ein Plugin oder insgesamt mehr als 1.024 Rezepten folgt `budget_exceeded`. Nach dem Laden erhältst du `wrong_phase`.
 
+## Beutetabellen {#loot-tables}
+
+`loot_table_add(table, definition, flags)` fügt einer Beutetabelle beim Laden des Plugins Pools hinzu. Die Tabelle kann aus Vanilla, einem Datenpaket oder dem Plugin selbst stammen. Der Aufruf benötigt `registries` und API 1.157.
+
+`definition` ist JSON-Text, der nur `pools` enthält, geschrieben wie in der Tabelle eines Datenpakets. Die Pools werden nach denen der Tabelle ausgewertet, in der Ladereihenfolge der Plugins. Der Server fügt sie beim Laden der Datenpakete ein, also beim Start und bei jedem `/reload`. Beim Auswerten der Tabelle läuft daher kein Plugin-Code.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+Mit `flags` 0 bleibt eine Tabelle aus einem Datenpaket der Welt so, wie das Paket sie vorgibt. Übergib `LOOT_ADD_DATA_PACKS`, um die Pools auch dort hinzuzufügen.
+
+Kann der Server eine Ergänzung nicht verwenden, lässt er sie weg und protokolliert den Grund mit dem Namen des Plugins: Die Tabelle fehlt, die Pools sind nicht lesbar oder sie verweisen auf etwas, das es nicht gibt. Würden die Pools eines Plugins das Laden der Datenpakete verhindern, etwa durch eine Tabelle, die sich selbst enthält, entfallen alle Ergänzungen dieses Plugins.
+
+Standardmäßig muss das Plugin beim Neuladen dieselben Ergänzungen in derselben Reihenfolge anmelden. Mit `plugin-reload-registry-policy=reconfigure` ersetzt die neue Liste die alte, und die Tabellen ändern sich beim nächsten `/reload`.
+
+Ein Server mit Ergänzungen nutzt den Startcache nicht und startet deshalb langsamer. Eine lange Kette von Tabellen, die jeweils die nächste mehrfach nennen, kann das Laden stark verlangsamen. Pools, mit denen die Tabelle über 512 Ebenen tief würde, werden ausgelassen. Nach dem nächsten `/reload` sind die Pools eines deaktivierten Plugins weg.
+
+Der Aufruf liefert `bad_argument`, wenn die Tabelle keine ID oder über 256 Byte lang ist, wenn die Definition über 8192 Byte groß ist oder etwas anderes als eine nicht leere Liste `pools` enthält, und bei anderen Flags. Bei mehr als 256 Ergänzungen für ein Plugin oder insgesamt mehr als 1024 folgt `budget_exceeded`. Nach dem Laden erhältst du `wrong_phase`.
+
 ## Instrumente und Jukebox-Titel {#instruments-and-jukebox-songs}
 
 Mit `calcite.sounds` erstellst du JSON für ein Datenpaket. Speichere das Ergebnis von `song_file()` vor dem Packen als `data/bells/jukebox_song/chime.json`. Für ein Instrument übergibst du ein `Instrument<Json>` an `Instrument.json` und verwendest `data/bells/instrument/chime.json`. Zeiten sind in Sekunden angegeben. Mit `registries` registriert `register_sound` beim Laden ein Klangereignis.
@@ -612,6 +747,10 @@ Mit `live` liest `BlockSoundSet.live` die Datei mit der höchsten Priorität fü
 Dateien im Ordner `data/` eines Plugins und in anderen Datenpaketen können dessen Blöcke, Gegenstände, Komponenten, Flüssigkeiten und Entitätstypen anhand ihrer IDs verwenden. Dies gilt für Rezepte, Tags, Beutetabellen, Fortschritte, Verzauberungen und Blocktransformationen.
 
 Das Datenpaket eines Plugins lädt nach den Paketen der Welt und hat damit Vorrang. Sollen die Pakete der Welt die mitgelieferten Inhalte wie bei einer Fabric-Mod ändern oder entfernen können, lege eine `pack.mcmeta` neben `data/` ab, entweder in `plugins/<id>/` oder auf der obersten Ebene des `.calcite`-Pakets. Ergänze neben `pack` den Eintrag `"calcite": {"below_world": true}`. Das Paket lädt dann direkt nach dem Vanilla-Paket.
+
+Eine Datei, die von der Konfiguration des Plugins abhängt, kann beim Laden des Plugins entstehen: `data_pack_file(path, contents)` fügt sie für diesen Start dem Datenpaket des Plugins hinzu, vor einer mitgelieferten Datei unter demselben Pfad. Baue Dateien, die die Weltgenerierung ändern, aus der Rückgabe von `worldgen_config_offer`. Das ist die Konfiguration, die die Welt behält. So passen ihre neuen Chunks auch dann zu den alten, wenn jemand die Einstellungen ändert.
+
+Die Welt behält eine Konfiguration, die für eine Dimension mit ihrem Namen angeboten wurde, etwa `minecraft:overworld`, aber keine für `*`. Das Plugin zählt dann als eines, das diese Dimension generiert: Der Server startet nicht mit der Welt, wenn das Plugin fehlt oder ein Update die ältere Version nicht in [`continues`](worldgen.md) nennt. Nur nativ laufende Plugins können Dateien hinzufügen. Enthält das eigene Paket des Plugins einen Link oder einen Ordner, wo es eine Datei hinzufügt, steht das im Log und das ganze Paket wird ausgelassen. Eine Welt, die eine solche Konfiguration behält, startet dann auch nicht.
 
 Der `type` eines Rezepts kann ein vom Plugin registrierter `recipe_serializer` sein. Der Server prüft lediglich, ob die Datei ein Objekt mit bekanntem Typ enthält. Das Rezept erscheint in keinem Rezeptbuch, kann aber in Fortschritten und Rezept-Tags verwendet werden. Die [Live-Instanz](live-instance.md#data-packs) des Plugins liest die Datei selbst mit `live_resource`.
 

@@ -103,3 +103,42 @@ int32_t calcite_v1_recipe_holders_stream(uint64_t ctx, uint64_t offset, uint8_t*
 | `offset` | `u64` | Första byte att läsa. Varje anrop ger högst 1 MiB. Gå fram med antalet mottagna byte tills resultatet är tomt, med övriga argument oförändrade. Läs allt i ett och samma återanrop, eftersom recepten kan ändras mellan två. |
 
 Resultat: `bytes`. Antal typer och deras register-ID:n som VarInt, följt av antalet recept som VarInt. Varje recept har sin identifierare, serialiserarens register-ID som VarInt och vanillas kodade receptdata.
+
+## data_pack_file
+
+Lägger till en fil i den här pluginens eget datapaket, `plugin/<id>`, som om pluginen hade den med sig. Använd det för filer som beror på pluginens konfiguration. Den går före en fil som pluginen har med sig på samma sökväg, och ett andra anrop för en sökväg ersätter det första. Filerna gäller bara den här starten, så lägg till dem varje gång pluginen laddas. Bara för en plugin som körs native, som med `data/` i ett paket. En WASM-plugin får `unsupported`. Med `require-trusted-plugins=true` utelämnas de om inte pluginen är betrodd. En plugin som lägger till filer kan inte laddas om medan servern körs.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 506 | 1.134 | global, bara laddningsfasen | `registries` | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_data_pack_file(uint64_t ctx, const uint8_t* path_ptr, size_t path_len, const uint8_t* contents_ptr, size_t contents_len);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `path` | `str` | Filens sökväg i paketet, `data/<namespace>/` och mer, till exempel `data/kettle/recipe/infusion.json`, på högst 200 byte. Varje del har bara små bokstäver, siffror, `_`, `-` och `.`, högst 100 av dem, börjar eller slutar inte med `.` och är inte ett namn som Windows öppnar som en enhet, till exempel `con`. Allt annat ger `bad_argument`, liksom en fil där en annan tillagd fil behöver en mapp. |
+| `contents` | `bytes` | Filens byte. |
+
+Returnerar 0 vid framgång.
+
+## loot_table_add
+
+Lägger till pooler i en loot-tabell vid laddningen. De slås efter tabellens egna, i den ordning pluginerna laddas, och läggs till på nytt varje gång datapaketen laddas. Ingen pluginkod körs när tabellen slås. Servern loggar ett tillägg som den inte kan använda och laddar tabellen utan det. Som standard kräver ändringar en omstart. Med `plugin-reload-registry-policy=reconfigure` ersätter en omladdning hela listan för denna plugin, och tabellerna följer efter vid nästa `/reload`. Gränserna är 256 tillägg per plugin och 1024 totalt.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 548 | 1.157 | global, bara laddningsfasen | `registries` | `custom_registries` | versionstålig |
+
+```c
+int32_t calcite_v1_loot_table_add(uint64_t ctx, const uint8_t* table_ptr, size_t table_len, const uint8_t* definition_ptr, size_t definition_len, uint32_t flags);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `table` | `str` | Tabellens id, till exempel `minecraft:chests/simple_dungeon` eller `minecraft:blocks/stone`, högst 256 byte. |
+| `definition` | `str` | Datapaket-JSON på högst 8192 byte: ett objekt som bara innehåller `pools`, en lista med loot-pooler som inte är tom. |
+| `flags` | `u32` | `LootAdd`-flaggor. 0 lämnar en tabell från ett av världens datapaket orörd, och `data_packs` lägger till poolerna även där. |
+
+Returnerar 0 vid framgång.

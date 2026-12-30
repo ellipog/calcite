@@ -1,0 +1,201 @@
+// The same bytes can begin a task or be the reply that finishes it. A
+// declined login query and an empty answer have identical inputs too.
+module test.plugin_net_payload
+
+import plugin.abi_v1.{CALL_KIND_MESSAGE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, SCOPE_NET, STATUS_OK}
+import plugin.isolation.{Budget}
+import plugin.loader.{Driver, Notice, PluginHost, Settings}
+import plugin.net_hooks.{ConnHooks, NetActions, TaskStep, connection_handle}
+import plugin.wasm.{WasmConfig}
+import resources.identifier.{Identifier}
+import std.env.{variable}
+import std.fs.{copy_dir_all, exists, temp_dir}
+import std.path.{join}
+import test.support.plugin_fixture.{build_plugin, fixture_runtimes, published, run_child}
+
+const HANDSHAKE: str = #"
+import calcite.{AbiError, CALL_KIND_CONFIG_TASK, CALL_KIND_MESSAGE, ConfigTask, GlobalCtx, NetCtx, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, STATUS_WRONG_PHASE}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+import calcite.negotiation.{NetPayload, current_connection}
+
+@plugin(id: "handshake", api: "1.150")
+pub struct Handshake {
+    check: Check
+}
+
+pub struct Check {}
+
+impl Part for Check {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register("handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", (1u32 << PROTOCOL_STATE_CONFIGURATION) | (1u32 << PROTOCOL_STATE_LOGIN) | (1u32 << PROTOCOL_STATE_PLAY))
+        _ = try ctx.config_task_register("greet")
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE and kind != CALL_KIND_CONFIG_TASK { return none }
+        let ctx = NetCtx { token: token }
+        let got = match NetPayload.from_input(ctx, data) {
+            ok(part) => part,
+            err(e) => {
+                // A bare message invocation after dispatch has no payload.
+                if e.code == STATUS_WRONG_PHASE and data == [6u8] {
+                    let err(again) = ctx.net_payload_kind() else return some(-10)
+                    if again.code == STATUS_WRONG_PHASE { return some(0) }
+                }
+                return some(e.code)
+            },
+        }
+        if NetPayload.read(ctx)! != got { return some(-11) }
+        // The kind belongs to this call, and not to a plugin it asks for something.
+        let witness = ctx.service_lookup("witness", "kind", "1")!
+        if let err(e) = ctx.service_call(witness, 0, []) { return some(e.code) }
+        if NetPayload.read(ctx)! != got { return some(-16) }
+        let con = current_connection()
+        if kind == CALL_KIND_CONFIG_TASK {
+            let err(no_channel) = ctx.custom_payload_channel() else return some(-12)
+            if no_channel.code != STATUS_WRONG_PHASE { return some(-13) }
+        } else if target != 0 or ctx.custom_payload_channel()! != "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" {
+            return some(-14)
+        }
+        let answer: u8 = match got {
+            NetPayload.TaskStart(names) => {
+                assert(names == [String("0handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")] and data == String("0handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").to_bytes())
+                1
+            },
+            NetPayload.TaskReply(channel, bytes) => {
+                assert(channel == "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" and bytes.is_empty() and data == String("0handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").to_bytes())
+                ctx.config_task_finish(con, ConfigTask { raw: target }, true, [])!
+                2
+            },
+            NetPayload.LoginDeclined(channel) => {
+                assert(channel == "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" and data.is_empty())
+                3
+            },
+            NetPayload.LoginReply(channel, bytes) => {
+                assert(channel == "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" and bytes == data)
+                if bytes.is_empty() { 4 } else { 7 }
+            },
+            NetPayload.ConfigPayload(channel, bytes) => {
+                assert(channel == "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" and bytes == [0u8, 255, 0])
+                5
+            },
+            NetPayload.PlayPayload(channel, bytes) => {
+                assert(channel == "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" and bytes == [0u8, 255, 0])
+                6
+            },
+            NetPayload.Other(_, _) => return some(-15),
+        }
+        ctx.custom_payload_send(con, "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", [answer])!
+        return some(0)
+    }
+}
+"#
+
+const WITNESS: str = #"
+import calcite.{AbiError, CALL_KIND_SERVICE, GlobalCtx, NetCtx, STATUS_WRONG_PHASE}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "witness", api: "1.150")
+pub struct Witness {
+    kind: Kind
+}
+
+pub struct Kind {}
+
+impl Part for Kind {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.service_export("kind", "1")
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_SERVICE { return none }
+        let err(e) = NetCtx { token: token }.net_payload_kind() else return some(-20)
+        return some(if e.code == STATUS_WRONG_PHASE { 0 } else { -21 })
+    }
+}
+"#
+
+fn received(con: mut ConnHooks, wanted: u8) {
+    let out = con.take_outbox()
+    assert(out.len() == 1 and out[0].channel == "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" and out[0].payload == [wanted], "expected {wanted}, received {out}")
+}
+
+fn exercise(dir: String) {
+    var settings = Settings { dir: join(dir.copy(), "plugins"), universe: dir.copy(), cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), trusted: ["handshake", "witness"] }
+    settings.budgets.tick_ms = 500
+    if exists("{dir}/plugins/handshake.wasm") { settings.wasm = some(WasmConfig { allow_download: true }) }
+    let host = PluginHost.start(settings, [])
+    assert(host.find("handshake") == some(0usize) and host.find("witness") != none)
+    var hooks = host.bindings.net_hooks()
+    var driver = some(Driver { host: host })
+    let channel = Identifier.parse("handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")!
+    let register = Identifier.parse("minecraft:register")!
+    for generation in [6u64, 7u64] {
+        var con = ConnHooks { handle: connection_handle(5, generation).raw }
+        for want in [3u8, 4, 7] {
+            var query = NetActions()
+            assert(query.send(hooks, PROTOCOL_STATE_LOGIN, "handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", [23]) == STATUS_OK)
+            _ = hooks.apply(mut con, 0, PROTOCOL_STATE_LOGIN, query)
+            let transaction = con.take_outbox()[0].transaction
+            let data: List<u8>? = if want == 3 { none } else if want == 4 { some(List<u8>()) } else { some([0u8, 255, 0]) }
+            assert(hooks.login_answer_with(mut driver, mut con, transaction, data))
+            assert(not hooks.login_answer_with(mut driver, mut con, transaction, none))
+            received(mut con, want)
+        }
+        hooks.begin_configuration(mut con)
+        _ = con.take_outbox()
+        _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_CONFIGURATION, register, String("0handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").to_bytes(), 0)
+        let task = hooks.task_list()[0].handle
+        for visit in 0..2 {
+            if visit == 1 {
+                assert(hooks.repeat_task(mut con, 0, task))
+                _ = con.take_outbox()
+            }
+            assert(hooks.next_task_with(mut driver, mut con, 11) == TaskStep.Waiting)
+            received(mut con, 1)
+            assert(hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_CONFIGURATION, channel, [], 12) == some(TaskStep.Done))
+            received(mut con, 2)
+        }
+        _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_CONFIGURATION, channel, [0u8, 255, 0], 13)
+        received(mut con, 5)
+        hooks.begin_play(mut con)
+        _ = con.take_outbox()
+        _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_PLAY, register, String("handshake:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").to_bytes(), 14)
+        _ = hooks.payload_with(mut driver, mut con, PROTOCOL_STATE_PLAY, channel, [0u8, 255, 0], 15)
+        received(mut con, 6)
+        if let d = mut driver {
+            let bare = d.host.call(0, "check", SCOPE_NET, Budget.Tick, CALL_KIND_MESSAGE, 0, [6])
+            assert(bare.code() == 0)
+        }
+    }
+    if let d = mut driver {
+        for notice in d.host.take_notices() {
+            if let Notice.Faulted(f) = notice { panic("{f.handler}: {f.message}") }
+        }
+        d.host.shutdown()
+    }
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_NET_PAYLOAD_DIR") {
+        exercise(dir)
+        return
+    }
+    let prebuilt = variable("CALCITE_NET_PAYLOAD_FIXTURES")
+    let publish = "CALCITE_BUILD_NET_PAYLOAD_FIXTURES"
+    for runtime in fixture_runtimes(prebuilt.copy(), publish, ["handshake", "witness"]) {
+        let dir = temp_dir()!
+        if let root = prebuilt {
+            copy_dir_all(join(root, String(runtime)), join(dir.copy(), "plugins"))!
+        } else {
+            assert(build_plugin(dir.copy(), "handshake", String(HANDSHAKE), "\"modded_clients\", \"messaging\"", runtime == "wasm", "1.150"))
+            assert(build_plugin(dir.copy(), "witness", String(WITNESS), "\"modded_clients\", \"messaging\"", runtime == "wasm", "1.150"))
+        }
+        if published(dir.copy(), publish, runtime) { continue }
+        run_child("plugin_net_payload", "CALCITE_NET_PAYLOAD_DIR", dir)
+        println("{runtime} task inputs, login replies and messages")
+    }
+    println("ok")
+}

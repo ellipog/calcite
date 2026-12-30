@@ -11,7 +11,7 @@ Abonnement på hendelser, endring og avbryting av den aktive hendelsen og hendel
 
 ## event_subscribe
 
-Lar pluginen abonnere på en hendelse. Hosten sender bare ut hendelser som minst én plugin abonnerer på, så ubrukte hendelser koster ingenting. Noen hendelser krever en rettighet i tillegg til `events`, og gir `missing_capability` uten den: `action_audit` for `block_break_check`, `block_break_committed`, `item_pickup_committed` og `world_restore_result`, `protect_mining` for `player_break_check` med en prioritet under `observe`, `mine_as_player` for `player_mined` og `player_break_result`, og `virtual` for `virtual_menu`. `player_teleport_result` krever også `world_write`. `player_profile_result` trenger også `net_http`.
+Lar pluginen abonnere på en hendelse. Hosten sender bare ut hendelser som minst én plugin abonnerer på, så ubrukte hendelser koster ingenting. Noen hendelser krever en rettighet i tillegg til `events`, og gir `missing_capability` uten den: `action_audit` for `block_break_check`, `block_break_committed`, `item_pickup_committed` og `world_restore_result`, `protect_mining` for `player_break_check` med en prioritet under `observe`, `mine_as_player` for `player_mined` og `player_break_result`, og `virtual` for `virtual_menu`. `player_teleport_result` og `terrain_result` krever også `world_write`. `plugin_broadcast` krever `broadcast_filter`. Abonnement på `service_change` krever også `messaging`. `player_profile_result` trenger også `net_http`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -152,7 +152,7 @@ Resultat: [`enum:EventFlag`](types.md#eventflag). Bitene i `EventFlag`.
 
 ## event_subscribe_filtered
 
-Abonnerer på en hendelse for entitetene et filter slipper gjennom, så håndtereren ikke kalles for de andre. Det virker for `entity_death`, `entity_land`, `player_attack_entity`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `projectile_hit`, `projectile_enter_liquid` og `portal_use`, og gir `bad_argument` for andre hendelser. For begge prosjektilhendelsene sjekker filteret selve prosjektilet. En plugin kan abonnere på en hendelse én gang per prioritet, med eller uten filter. Andre gang returneres `conflict`.
+Abonnerer på en hendelse for entitetene et filter slipper gjennom, så håndtereren ikke kalles for de andre. Det virker for `entity_death`, `entity_land`, `mob_block_contact`, `player_attack_entity`, `player_spin_contact`, `player_interact_entity`, `effect_apply`, `entity_effect_tick`, `sulfur_launch`, `projectile_hit`, `projectile_enter_liquid` og `portal_use`, og gir `bad_argument` for andre hendelser. For begge prosjektilhendelsene sjekker filteret selve prosjektilet. En plugin kan abonnere på en hendelse én gang per prioritet, med eller uten filter. Andre gang returneres `conflict`.
 
 | ID | Siden | Kontekster | Rettighet | Funksjon | API |
 | --- | --- | --- | --- | --- | --- |
@@ -189,3 +189,17 @@ int32_t calcite_v1_event_set_required(uint64_t ctx, uint32_t event, uint32_t pri
 | `required` | `bool` | Om brudd avvises uten håndtereren. |
 
 Returnerer 0 når kallet lykkes.
+
+## event_mend_plan
+
+Under `item_mend` kan du se forslaget for dette trinnet med alle endringer hittil i mål, mengde og gjenværende erfaring. Avbrytes reparasjonen eller er målet ugyldig, brukes ingen erfaring. Utenfor hendelsen returneres `wrong_phase`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 514 | 1.137 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_event_mend_plan(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En navnløs NBT-sammensetning med Int-feltene `target`, `amount`, `spent` og `left` og Byte-feltet `cancelled`. Mengden begrenses av skaden på målet. Senere behandlere kan endre forslaget.
