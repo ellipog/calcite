@@ -6,6 +6,7 @@ module test.plugin_java_outside
 
 import std.fs.{make_dir_all, remove_dir_all, temp_dir, write, write_text}
 import std.path.{join}
+import std.thread.{sleep}
 import std.time.{Instant}
 import test.support.hostile.{answer_fast}
 import test.support.java_class.{jar_of}
@@ -24,6 +25,7 @@ commands:
   ask: {}
   talk: {}
   long: {}
+  joins: {}
   lost: {}
 endfile
 class probe/Main extends org/bukkit/plugin/java/JavaPlugin
@@ -76,6 +78,26 @@ ldc text "enabled
 invokestatic probe/Main.log (Ljava/lang/String;)V
 return
 end
+method slow ()V public static
+ldc text "@URL@1300
+invokestatic probe/Main.read (Ljava/lang/String;)Ljava/lang/String;
+invokestatic probe/Main.log (Ljava/lang/String;)V
+return
+end
+method joins ()V public static
+new java/lang/Thread
+dup
+lambda java/lang/Runnable.run () ()V static probe/Main.slow ()V ()V
+invokespecial java/lang/Thread.<init> (Ljava/lang/Runnable;)V
+astore_0
+aload_0
+invokevirtual java/lang/Thread.start ()V
+aload_0
+invokevirtual java/lang/Thread.join ()V
+ldc text "joined
+invokestatic probe/Main.log (Ljava/lang/String;)V
+return
+end
 method talk ()V public static
 new java/net/Socket
 dup
@@ -125,6 +147,13 @@ invokestatic probe/Main.log (Ljava/lang/String;)V
 goto done
 label quick
 aload_3
+ldc text "joins
+invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
+ifeq asks_once
+invokestatic probe/Main.joins ()V
+goto done
+label asks_once
+aload_3
 ldc text "ask
 invokevirtual java/lang/String.equals (Ljava/lang/Object;)Z
 ifeq loses
@@ -146,6 +175,7 @@ invokestatic probe/Main.log (Ljava/lang/String;)V
 iconst_1
 ireturn
 catch from to failed java/io/IOException
+catch from to failed java/lang/IllegalStateException
 end
 endclass
 "#
@@ -171,7 +201,7 @@ pub fn main() {
     assert(s.log.map(|l| l.trim_prefix("[web] ").copy()).filter(|l| l == "900" or l == "enabled") == ["900", "enabled"], "it's enabled once its thread has the answer: {s.log} {s.faults}")
     s.log.clear()
     // Until the first tick it may wait for up to a minute, which is past where its call would be over on the real
-    // clock if that didn't leave the wait out (CAL-3082).
+    // clock if that didn't leave the wait out (CAL-3082, D3119).
     if let d = mut s.rig.server.driver.value {
         d.host.plugins[0].guard.budgets.tick_ms = 500
         d.host.plugins[0].guard.budgets.hold_ms = 500
@@ -180,11 +210,36 @@ pub fn main() {
     s.listen()
     assert(s.log == ["[web] 1300"] and s.faults.is_empty(), "a wait longer than its call may take: {s.log} {s.faults}")
     s.log.clear()
+    s.rig.tick_n(2)
+    // In a tick the wait counts. With a short time for a call, one and a half seconds here, a wait ends with a quarter of that left:
+    // the plugin hears of it and goes on, and isn't cut off with all in its file. So it is for its own wait and for one for its thread.
+    let still = "here, since the whole server stands still meanwhile. A scheduled task or another thread can"
+    for (command, heard_of) in [("long", "java.io.IOException: Calcite can't wait any longer for {peers.url}1300 {still}"),
+        ("joins", "java.lang.IllegalStateException: Thread.join waited for something from outside for as long as the server can stand still.")] {
+        if let d = mut s.rig.server.driver.value {
+            d.host.plugins[0].guard.budgets.tick_ms = 500
+            d.host.plugins[0].guard.budgets.hold_ms = 1000
+        }
+        let since = unsafe { Instant.now() }
+        _ = answer_fast(mut s.rig, command)
+        let took = unsafe { Instant.now() }.nanos_since(since) / 1000000
+        s.listen()
+        assert(s.log.len() == 1 and s.log[0].contains(heard_of) and s.faults.is_empty() and took >= 1100, "{command} in a short time: {s.log} {s.faults}, after {took} ms")
+        s.log.clear()
+        s.rig.tick_n(2)
+    }
     if let d = mut s.rig.server.driver.value {
         d.host.plugins[0].guard.budgets.tick_ms = 1500
         d.host.plugins[0].guard.budgets.hold_ms = 5000
     }
-    s.rig.tick_n(2)
+    // Its thread has its answer once that has come.
+    for _ in 0..100 {
+        s.rig.tick_n(1)
+        s.listen()
+        if not s.log.is_empty() { break }
+        unsafe { sleep(50000000) }
+    }
+    heard(mut s, "web", ["1300"], "the thread that was waited for goes on")
     let began = unsafe { Instant.now() }
     _ = answer_fast(mut s.rig, "ask")
     assert(unsafe { Instant.now() }.nanos_since(began) >= 290000000, "the server stood still")

@@ -7549,10 +7549,11 @@ impl PluginHost {
         let since = if holds { some(self.held_stamp()) } else { none }
         let beside = budget == Budget.Live or (budget == Budget.Load and self.running)
         let real_since = if holds or beside { some(self.real_stamp()) } else { none }
+        var waits_end = 0u64
         if holds {
             self.plugins[i].guard.again = again or slot == SLOT_SUGGEST or (kind == CALL_KIND_EVENT and comes_again(u32.wrap(subject)))
             self.plugins[i].guard.over = self.held_for() >= self.settings.hold_all_ns
-            self.begin_paper_call(i)
+            waits_end = self.begin_paper_call(i)
         }
         var live_clock: [u64; CLOCK_CELLS] = [0; CLOCK_CELLS]
         let previous_clock = self.bindings.service_clock
@@ -7597,7 +7598,7 @@ impl PluginHost {
             self.note_held(i, handler, wall, held)
         }
         if let start = real_since { self.note_real(start, beside) }
-        if holds { self.end_paper_call(i) }
+        if holds { self.end_paper_call(i, waits_end) }
         if holds and kind != CALL_KIND_TASK and self.plugins[i].guard.over and self.out_of_time(i, out) and not self.plugins[i].guard.again { self.note_missed(id, handler) }
         if not tick_limited { _ = self.plugins[i].guard.swap_tick_cutoff(saved_cutoff) }
         if kind == CALL_KIND_RPC or kind == CALL_KIND_CALLBACK or kind == CALL_KIND_LIVE or (kind == CALL_KIND_PROVIDER and scope == SCOPE_WORLDGEN) {
@@ -9662,18 +9663,26 @@ impl PluginHost {
         return (now, if let s = self.services { s.value.folders.waited_so_far() } else { 0 })
     }
 
-    // A call of the plugin `i`, made for Paper, ends before the hang restart comes, and so does what it waits for.
-    fn begin_paper_call(mut self, i: usize) {
-        if self.settings.paper_end_ns == 0 or not self.plugins[i].manifest.follows_paper or self.call_clock.is_set() { return }
+    // A call of the plugin `i`, made for Paper, ends before the hang restart comes, and what it waits for before that. Gives when an outer
+    // call's waits end, for `end_paper_call`.
+    fn begin_paper_call(mut self, i: usize) -> u64 {
+        if self.settings.paper_end_ns == 0 or not self.plugins[i].manifest.follows_paper or self.call_clock.is_set() { return if let s = self.services { s.value.folders.ends_ns } else { 0 } }
         let left = self.settings.paper_end_ns.saturating_sub(self.held_for()).max(1)
         self.plugins[i].guard.tick_left_ns = left
         self.plugins[i].guard.slow_call_ns = self.settings.slow_call_ns
-        if let s = mut self.services { s.value.folders.ends_ns = unsafe { cx_clock_ns() } + left }
+        let most = self.plugins[i].guard.held_most_ns()
+        var before = 0u64
+        if let s = mut self.services {
+            before = s.value.folders.begin_paper_call(left.min(most))
+            self.plugins[i].guard.waits_apart = not s.value.folders.is_ticking()
+        }
+        return before
     }
 
-    fn end_paper_call(mut self, i: usize) {
+    fn end_paper_call(mut self, i: usize, before: u64) {
         self.plugins[i].guard.tick_left_ns = 0
-        if let s = mut self.services { s.value.folders.ends_ns = 0 }
+        self.plugins[i].guard.waits_apart = false
+        if let s = mut self.services { s.value.folders.ends_ns = before }
     }
 
     // Counts a call that began at `start`, without what it waited, which is counted already. `beside` is one
@@ -12104,6 +12113,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             wasm.limits.began_ns = if p.guard.call_clock_is_set() { 0 } else { start.wall }
             wasm.limits.real_end_ns = p.guard.real_end_ns(budget)
             wasm.limits.ends_with_tick = p.guard.ends_with_tick(budget)
+            wasm.limits.waits_apart = p.guard.waits_apart
             wasm.limits.host_state = state
             wasm.limits.real_start_ns = if p.guard.ends_with_tick(budget) { unsafe { cx_clock_ns() } } else { 0 }
             wasm.limits.notice_ns = if p.guard.ends_with_tick(budget) { wasm.limits.real_start_ns + p.guard.slow_call_ns } else { 0 }
@@ -12151,6 +12161,7 @@ fn invoke_backend(p: mut Plugin, runtimes: mut List<dyn Runtime>, bindings: Bind
             wasm.limits.backstop_ns = 0
             wasm.limits.real_end_ns = 0
             wasm.limits.ends_with_tick = false
+            wasm.limits.waits_apart = false
             wasm.limits.notice_ns = 0
             wasm.limits.host_state = 0
             wasm.limits.tick_cutoff_ns = 0
