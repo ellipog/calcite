@@ -2205,6 +2205,12 @@ fn find_passers_of(es: Entities, a: Mob, what: Sought) -> List<Passer> {
     return es.passers(a, what)
 }
 
+// The rows of those of `ids` the brain mob `a` remembers and has none of, `Mob.load_near`.
+fn find_near_of(es: mut Entities, a: Mob, lf: LivingFacts, ids: List<i32>) -> List<Shared<Near>> {
+    es.not_lent(a.living.body.id)
+    return es.near_held_back(a, lf, ids)
+}
+
 fn has_species_of(es: Entities, s: i32) -> bool {
     es.not_lent(-1)
     return es.species_here.any(|k| k == s or k == UNSORTED)
@@ -16731,7 +16737,7 @@ impl Entities {
     /// (`client_landed`), farmland trample draws, `fall_hurt` (`causeFallDamage`'s hurt), and
     /// `clientVehicleIsFloating`. Returns whether it floats and its position after landing.
     pub fn take_wake_ctx<B>(mut self, leave_bed: WakeBedWriter<B, Entities>?) -> WakeCtx<B, Entities> {
-        return WakeCtx<B, Entities> { cache: self.path_types.take()!, destroy_on_leave: true, leave_bed, find_prey: some(find_prey_of), has_species: some(has_species_of), find_kin: some(find_kin_of), find_passers: some(find_passers_of) }
+        return WakeCtx<B, Entities> { cache: self.path_types.take()!, destroy_on_leave: true, leave_bed, find_prey: some(find_prey_of), has_species: some(has_species_of), find_kin: some(find_kin_of), find_passers: some(find_passers_of), find_near: some(find_near_of) }
     }
 
     pub fn steered_land<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, id: i32, delta: (f64, f64, f64), ground: bool, dy_last: f64, rests: bool, allow_flight: bool, fast_lava: bool, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) -> (bool, (f64, f64, f64)) {
@@ -30639,7 +30645,9 @@ impl Entities {
                 }
                 a.near_went = self.hurt_by_went(a, lf, players)
                 a.near_away = self.trackers_away(a, lf, players)
-                a.near = self.brain_near(a, lf, players)
+                let held = not self.everyone and a.may_hold_near(self.game_time)
+                a.near = self.brain_near(a, lf, players, held)
+                a.near_held = held
                 a.check_near = self.check_entities
                 if self.check_entities {
                     var ids = Set<i32>()
@@ -30673,6 +30681,7 @@ impl Entities {
                     a.near_items = self.items_for(a, lf, f, items)
                 }
             } else {
+                a.near_held = false
                 if not a.near.is_empty() {
                     a.near.clear()
                 }
@@ -31408,6 +31417,12 @@ impl Entities {
             self.tramples(mut a.living, a.mob_griefing, a.species == BAT)
         }
         if stopped {
+            if a.near_held {
+                // Its level may change them before it goes on.
+                let more = self.near_held_back(a, lf, a.held_ids())
+                a.add_near(more)
+                a.near_held = false
+            }
             var told = List<Told>()
             if not a.told.is_empty() {
                 told = a.told.copy()
@@ -31426,6 +31441,7 @@ impl Entities {
         a.tick_end(sounds.len())
         if brained and a.species != WARDEN {
             a.near.clear()
+            a.near_held = false
         }
         a.forget_kin()
         // IronGolem.doPush can still select a nearby mob before updatePersistentAnger.
@@ -33212,8 +33228,9 @@ impl Entities {
     // mobs, armor stands and players whose boxes meet its own grown by its follow range, as `found`
     // finds them, each player in its place in its section among the rest (CAL-190, CAL-938), then
     // those its memories hold, `watched`, wherever they are in the level, then the level's other
-    // players, in their order.
-    pub fn brain_near(mut self, a: Mob, lf: LivingFacts, players: List<Follower>) -> List<Shared<Near>> {
+    // players, in their order. Where `held`, the mobs and stands it remembers near it are left out, for
+    // `near_held_back` to find once a behavior asks.
+    pub fn brain_near(mut self, a: Mob, lf: LivingFacts, players: List<Follower>, held: bool) -> List<Shared<Near>> {
         let id = a.living.body.id
         // Every player where any sensor that reads what's near is due; the mobs and stands its box
         // meets only where one reads the whole box, else those its memories hold (CAL-2665).
@@ -33231,9 +33248,10 @@ impl Entities {
             }
         }
         let shared_nl = a.nearest_living_shared()
-        let scalars = a.watched_scalar()
+        let scalars = a.watched_scalar(not held)
         let wu = a.watched_uuids()
-        let nl_len = if let nl = shared_nl { nl.value.len() } else { 0usize }
+        let nl_players = if held { a.living_players() } else { List<i32>() }
+        let nl_len = if held { nl_players.len() } else if let nl = shared_nl { nl.value.len() } else { 0usize }
         if not need_all_players and tempters.is_empty() and a.living.last_damage == none and a.living.hurt_by_mob == none {
             if nl_len == 0usize and scalars.is_empty() and wu.is_empty() {
                 return List<Shared<Near>>()
@@ -33279,7 +33297,16 @@ impl Entities {
         } else {
             out.reserve(nl_len + scalars.len() + if need_all_players { players.len() } else { 0usize })
         }
-        if let nl = shared_nl {
+        if held {
+            for o in nl_players {
+                if not need_all_players and self.players_in.contains(o) and not watched_player_ids.contains(o) {
+                    watched_player_ids.push(o)
+                }
+            }
+            if self.check_entities {
+                self.check_kinds(a, lf)
+            }
+        } else if let nl = shared_nl {
             for o in nl.value {
                 if o == id {
                     continue
@@ -33376,6 +33403,46 @@ impl Entities {
             }
         }
         return out
+    }
+
+    // What the brain mob `a` reads of those of `ids`, the mobs and stands it remembers near it, that
+    // `brain_near` held back.
+    fn near_held_back(mut self, a: Mob, lf: LivingFacts, ids: List<i32>) -> List<Shared<Near>> {
+        let id = a.living.body.id
+        let site_dimension = a.job_site_dimension() ?? self.dimension.copy()
+        let kind = i32.wrap(a.living.kind)
+        self.near_mark += 1
+        while self.near_marks.len() < self.offset.len() {
+            self.near_marks.push(0)
+        }
+        for n in a.near {
+            if let idx = self.at.get(n.value.id) {
+                self.near_marks[idx] = self.near_mark
+            }
+        }
+        var out = List<Shared<Near>>()
+        out.reserve(ids.len())
+        for o in ids {
+            if o == id {
+                continue
+            }
+            if let idx = self.at.get(o) {
+                self.push_near(o, idx, site_dimension, kind, lf, mut out)
+            }
+        }
+        return out
+    }
+
+    // With `CALCITE_CHECK_ENTITIES`, that the brain mob `a` keeps the kind of each mob and stand it
+    // remembers near it.
+    fn check_kinds(self, a: Mob, lf: LivingFacts) {
+        let nl = a.nearest_living_shared() else return
+        for o in nl.value {
+            let idx = self.at.get(o) else continue
+            if let n = self.near_now(o, idx, self.dimension, lf) {
+                a.require_kind_kept(n.value)
+            }
+        }
     }
 
     // The mobs and armor stands the box of the brain mob `a` meets that `brain_near` didn't look up, whose
