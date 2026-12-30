@@ -62,11 +62,9 @@ pub struct ClassInfo {
     /// For one that `jrt.byte_buddy` made, the class it extends, whose code its objects' methods are where it
     /// says nothing else. -1 for any other.
     pub behind: i32 = -1
-    /// Where what it is begins in `Vm.above`, and how many of those are its. A bit of `kinds` is for every 64th class: with none, it's none
-    /// of those.
+    /// Where its words in `Vm.above` begin, and how many it has.
     above_at: usize = 0
-    above_many: usize = 0
-    kinds: u64 = 0
+    above_words: usize = 0
 }
 
 /// Methods the library calls on whatever class an object has. The generated code fills them in, for
@@ -2278,9 +2276,12 @@ pub struct Vm {
     static_refs: List<Ref> = []
     static_prims: List<i64> = []
     started: List<Setup> = []
-    /// What each class is, 32 classes by a number: which 32 in the high half, and a bit for each in the low one. A class's are side by side
-    /// and in order.
-    above: List<u64> = []
+    /// What each class is besides itself: some words side by side, with a bit for each that it is. Only a class that others are has a bit,
+    /// and `ranks` says which, or `NO_RANK`. Those that most classes are have the first ones, so most classes have a few words. After
+    /// each class's comes an empty one, and the first is for a class that's nothing else.
+    above: List<u64> = [0]
+    ranks: List<u32> = []
+    ranked: u32 = 0
     class_objects: Map<i32, Ref> = Map()
     pub singles: Map<i32, Ref> = Map()
     /// The constants of each of the plugin's enums something has looked for by name, so the next look
@@ -2980,9 +2981,18 @@ impl Vm {
 
     // Reads the table of classes that the converter writes. A line has how many bytes of its name are those of the one before
     // it, a letter for what it is, the rest of the name, how many references and numbers its objects have, and its parent, and
-    // then what else it is but itself, its parent and an `Object`: `34iStatus 1 1 1203 1197,1201`.
+    // then what else it is but itself, its parent and an `Object`: `34iStatus 1 1 1203 7,31`. Those are by their ranks, and the
+    // first line has the classes with one, in order.
     fn read_classes(mut self, table: str) {
         var at: usize = 0
+        while at < table.len() and table.byte_at(at) != b'\n' {
+            let above = read_number(table, mut at)
+            while self.ranks.len() <= above { self.ranks.push(NO_RANK) }
+            self.ranks[above] = self.ranked
+            self.ranked += 1
+            if at < table.len() and table.byte_at(at) == b',' { at += 1 }
+        }
+        at += 1
         var name = String()
         while at < table.len() {
             let shared = read_number(table, mut at)
@@ -3002,13 +3012,11 @@ impl Vm {
             if not has_parent { at += 1 }
             self.classes.push(ClassInfo { name: name.copy(), refs: refs, prims: prims, is_known: kind != b'u', is_elsewhere: kind == b'e', is_interface: kind == b'i', is_abstract: kind == b'a', parent: if has_parent { i32.wrap(parent) } else { -1 } })
             self.started.push(Setup.Unused)
-            self.put_above(id, id)
             self.put_above(id, usize.wrap(OBJECT))
             if has_parent { self.put_above(id, parent) }
             while at < table.len() and table.byte_at(at) != b'\n' {
                 at += 1
-                let above = read_number(table, mut at)
-                self.put_above(id, above)
+                self.put_rank(id, u32.wrap(read_number(table, mut at)))
             }
             at += 1
         }
@@ -3668,16 +3676,14 @@ impl Vm {
 
     /// Whether every `class` is an `above`.
     pub fn extends(self, class: i32, above: i32) -> bool {
-        let c = usize.wrap(class)
-        if (self.classes[c].kinds >> u32.wrap(above & 63)) & 1 == 0 { return false }
         if class == above { return true }
-        let block = u64.wrap(above) >> 5
-        let from = self.classes[c].above_at
-        for i in from..from + self.classes[c].above_many {
-            let one = self.above[i]
-            if one >> 32 >= block { return one >> 32 == block and (one >> u32.wrap(above & 31)) & 1 == 1 }
-        }
-        return false
+        let up = usize.wrap(above)
+        if up >= self.ranks.len() { return false }
+        let rank = self.ranks[up]
+        let c = usize.wrap(class)
+        // Past a class's words there's an empty one, so nothing here depends on the answer.
+        let word = usize(rank / 64).min(self.classes[c].above_words)
+        return (self.above[self.classes[c].above_at + word] >> (rank % 64)) & 1 == 1
     }
 
     pub fn is_a(self, o: Ref, class: i32) -> bool {
@@ -4396,44 +4402,49 @@ impl Vm {
 
     /// Has `class` extend `above`, too.
     pub fn put_above(mut self, class: usize, above: usize) {
-        self.put_block(class, (u64(above) >> 5 << 32) | (1u64 << u32.wrap(above % 32)))
+        if class == above { return }
+        while self.ranks.len() <= above { self.ranks.push(NO_RANK) }
+        if self.ranks[above] == NO_RANK {
+            self.ranks[above] = self.ranked
+            self.ranked += 1
+        }
+        let rank = self.ranks[above]
+        self.put_rank(class, rank)
     }
 
     // Has `class` be all that `up` is.
     fn put_all_above(mut self, class: usize, up: usize) {
         self.put_above(class, up)
-        for i in 0..self.classes[up].above_many {
-            let one = self.above[self.classes[up].above_at + i]
-            self.put_block(class, one)
+        for i in 0..self.classes[up].above_words {
+            let word = self.above[self.classes[up].above_at + i]
+            if word != 0 {
+                self.give_words(class, i + 1)
+                self.above[self.classes[class].above_at + i] |= word
+            }
         }
     }
 
-    fn put_block(mut self, class: usize, block: u64) {
+    fn put_rank(mut self, class: usize, rank: u32) {
+        let word = usize(rank / 64)
+        self.give_words(class, word + 1)
+        self.above[self.classes[class].above_at + word] |= 1u64 << (rank % 64)
+    }
+
+    // Has a class have at least `many` words. They stand side by side, so all of them move to the end if others came after them.
+    fn give_words(mut self, class: usize, many: usize) {
         let from = self.classes[class].above_at
-        let many = self.classes[class].above_many
-        self.classes[class].kinds |= (block & 0xffffffff) << u32.wrap((block >> 32 & 1) * 32)
-        for i in from..from + many {
-            if self.above[i] >> 32 == block >> 32 {
-                self.above[i] |= block
-                return
-            }
-        }
-        // They stand side by side, so all of them move to the end if others came after them.
-        if from + many != self.above.len() {
+        let had = self.classes[class].above_words
+        if had >= many { return }
+        if had == 0 or from + had + 1 != self.above.len() {
             self.classes[class].above_at = self.above.len()
-            for i in from..from + many {
-                let one = self.above[i]
-                self.above.push(one)
+            for i in from..from + had {
+                let word = self.above[i]
+                self.above.push(word)
             }
+            self.above.push(0)
         }
-        self.above.push(block)
-        self.classes[class].above_many += 1
-        var at = self.above.len() - 1
-        while at > self.classes[class].above_at and self.above[at - 1] > block {
-            self.above[at] = self.above[at - 1]
-            at -= 1
-        }
-        self.above[at] = block
+        for _ in had..many { self.above.push(0) }
+        self.classes[class].above_words = many
     }
 
     // Whether the array class `a` is a `b`, which its elements decide: an `Integer[]` is a
@@ -5469,3 +5480,6 @@ fn name_number(name: String) -> u32 {
     for i in from..name.len() { n = (n ^ u32(name.byte_at(i))).wrapping_mul(16777619) }
     return n ^ (n >> 15)
 }
+
+// The rank of a class that no other is.
+const NO_RANK: u32 = 4294967295
