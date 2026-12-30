@@ -900,3 +900,24 @@ int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_
 | `max_z` | `i32` | Highest chunk Z. |
 
 Result: `bool`. True for the whole server scope or when the region owns every chunk, including temporary loans. False in global and live calls.
+
+## world_drop_item
+
+Queues a supplied stack as an item entity without touching an inventory. Checks bindings inside the stack and whether it can be saved before reserving an ID. Uses `entity_spawn` scope, protection and cancellation. No player drop events.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | version-resilient |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `at` | [`layout:Vec3`](types.md#vec3) | The position in the calling region. |
+| `stack` | `bytes` | A nonempty stack as NBT, at most 262144 bytes. |
+| `settings` | `bytes` | An optional NBT compound of up to 1024 bytes. Accepts `Health`, `Age` and `PickupDelay` as shorts and `Owner` and `Thrower` as UUIDs. The pickup delay defaults to ten ticks. |
+
+Result: [`handle:entity`](README.md#handles). The reserved entity. A later refusal can leave this handle stale.

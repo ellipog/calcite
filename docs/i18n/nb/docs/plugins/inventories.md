@@ -50,7 +50,7 @@ Inventaret har 41 plasser. 0 til 8 er hotbaren, 9 til 35 er resten av hovedinven
 | `player_inventory(player)` | Spillerens inventar. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | Antall plasser, 41. | `stale_handle` for et handle fra et annet kall eller en spiller som har logget ut. `out_of_region`. |
 | `inventory_get(inventory, slot)` | Stabelen på plassen som NBT, eller en tom bytesekvens hvis plassen er tom. | `bad_argument` for en plass etter 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Legger en stabel på plassen eller tømmer den ved en tom bytesekvens. Krever `world_write`. | `bad_argument` for en plass etter 40, en stabel uten `id` som streng eller komponenter som ikke passer med kodekene. `bad_layout` hvis `item` ikke er NBT. `conflict` etter `player_grant_items` eller `player_item_transaction` i samme kall. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Legger en stabel på plassen eller tømmer den ved en tom bytesekvens. Krever `world_write`. | `bad_argument` for en plass etter 40, en stabel uten `id` som streng eller komponenter som ikke passer med kodekene. `bad_layout` hvis `item` ikke er NBT. `conflict` etter `player_drop_slot`, `player_drop_stack`, `player_grant_items` eller `player_item_transaction` i samme kall. `stale_handle`, `out_of_region`. |
 
 Disse kallene virker også på andre inventarer. Inventaret en håndterer for `"container_open"` får, kan endres. De fra `"inventory_click"`, `"virtual_menu"` og `"container_close"` er skrivebeskyttet, så `inventory_set` gir `denied`. En [virtuell beholder](#virtual-containers) kan brukes så lenge kallet som åpnet den, kjører. Alle disse har egne størrelser, så sjekk med `inventory_size`. Øyeblikksbildene for `reserved_loot` er skrivebeskyttet.
 
@@ -556,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` viser hvor mye som mangler for hver kostnad i rekkefølge, og hopper over belønningene. `StorageQuote.Overflow` viser hvor mye som ikke fikk plass, i samme rekkefølge som belønningene. Begge beholder nuller. `StorageQuote.Fits` inkluderer tidligere endringer og inneholder `none` hvis det ikke er noen nettoendring.
 
 Beregningen lar planen stå uendret og reserverer ingenting. Kall `build` for å sjekke størrelsen på forespørselen. Send den for samme spiller og kontroller `player_item_sequence` senere. Byttet kan fortsatt mislykkes hvis innholdet på en plass har endret seg eller en belønning er bundet til en annen spiller.
+
+## Kaste gjenstander med en kommando {#dropping-items-from-a-command}
+
+Med `world_write` kan en vanlig spillerkommando legge ett kast i kø for spilleren som kjører kommandoen. `drop_selected` bruker `player_drop_slot` på den valgte plassen i hotbaren (0 til 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Bruk `drop_slot` eller `drop_equipment` for andre plasser. Plassene 9 til 35 er resten av inventaret, 36 til 39 er føtter, bein, bryst og hode, og 40 er den andre hånden. `drop_stack` bruker `player_drop_stack` til å kaste en stabel som pluginen oppgir, uten å ta noe fra inventaret. Spilleren kan ikke kaste bundne gjenstander eller bokser som inneholder dem.
+
+Et vellykket kall legger bare kastet i kø. Forespørselen forkastes hvis kommandoen mislykkes, gir et feilsvar eller er ukjent. Både `item_drop` og `entity_spawn` må tillate kastet. Hvis en av dem avviser det eller innholdet på den valgte plassen endres, tar kastet ingenting fra inventaret. Det samme gjelder hvis spilleren har flyttet seg, byttet verden, spillmodus eller valgt plass, eller åpnet eller lukket en meny siden kallet, også når den samme kommandoen gjorde det. Når kastet avvises, ser spilleren at kommandoen mislyktes og ingen av svarene fra den, men de andre endringene dens blir stående. Endrer du antallet som skal kastes, påvirker det bare hvor mange gjenstander som dukker opp i verden.
+
+Abonner på `player_drop_result` i regionen med `events` og `world_write`. Bruk `DropResult.read(e)` til å lese `.reason`, `.slot`, `.removed`, `.emitted` og `.entity`. Gi `request` et positivt tall slik at du kjenner igjen resultatet. Hvis pluginen lastes inn på nytt eller spillerens økt avsluttes, kan resultatet utebli. Serveren kan også hoppe over meldingen når budsjettet for hendelser er brukt opp. Et nytt forsøk med samme tall kan føre til to kast.
 
 ## Gi et helt utstyrssett {#giving-a-whole-kit}
 

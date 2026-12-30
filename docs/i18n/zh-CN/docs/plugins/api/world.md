@@ -900,3 +900,24 @@ int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_
 | `max_z` | `i32` | 区块 Z 坐标上限。 |
 
 结果： `bool`. 在服务器作用域内，或区域拥有所有区块（包括临时借用的区块）时为真。全局调用和实时调用均返回假。
+
+## world_drop_item
+
+将提供的物品堆作为掉落物加入生成队列，不改动物品栏。预留 ID 前会检查物品堆及其内容的绑定，并确认物品堆可以保存。作用域、保护和取消规则与 `entity_spawn` 相同。不会触发玩家丢弃物品的事件。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | 所在世界。 |
+| `at` | [`layout:Vec3`](types.md#vec3) | 调用方所在区域内的位置。 |
+| `stack` | `bytes` | 非空物品堆的 NBT，最多 262144 字节。 |
+| `settings` | `bytes` | 可选的 NBT 复合标签，最多 1024 字节。`Health`、`Age` 和 `PickupDelay` 使用短整型，`Owner` 和 `Thrower` 使用 UUID。默认拾取延迟为十刻。 |
+
+结果： [`handle:entity`](README.md#handles). 预留的实体。如果生成请求随后被拒绝，此句柄可能会失效。

@@ -143,6 +143,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` admite valores de -32768 a 32767. A los 6000 ticks el objeto desaparece. `FROZEN_AGE` detiene el envejecimiento. `pickup_delay` admite de 0 a 32767 ticks. Algunos mobs también comprueban esta espera. `NEVER_PICKUP` impide que la espera termine. Cualquiera de los dos valores especiales impide combinar las pilas. Pon el campo correspondiente a 0 para reiniciar la vida del objeto o terminar la espera. Una instancia en vivo puede cambiar los tiempos al instante con `live_set_age` y `live_set_pickup_delay`.
 
+Usa `DropEdit.spawn` para indicar una posición exacta con `Vec3` o `DropEdit.scatter` para elegir un punto al azar en el bloque `BlockPos`. Este último obtiene tres valores del generador del plugin con `random_float`, elige un punto en la mitad central de cada eje y baja la coordenada Y en 0.125 bloques, la mitad de la altura del objeto.
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+Puedes indicar `owner` y `thrower`. Al crear el objeto no se admiten `clear_owner` ni `clear_thrower`. La espera predeterminada para recogerlo es de 10 ticks.
+
+Ambas llamadas requieren `world_write`. Antes de reservar un ID, `world_drop_item` comprueba que la pila se puede guardar y que ni ella ni su contenido están vinculados. Se aplican las reglas de protección y cancelación de `entity_spawn`, así que el handle devuelto es provisional. No se descuentan objetos a ningún jugador ni se emite un recibo. No se disparan `item_drop` ni `player_drop_result`.
+
 ## Nubes de efecto de área {#area-effect-clouds}
 
 Usa `CloudState.read` con una `minecraft:area_effect_cloud` existente en una región o con `whole_world`. La llamada lee todo el NBT de la entidad. Aquí solo se puede consultar el UUID del propietario. Las duraciones guardadas aún no tienen aplicado el factor de escala. `custom_color` solo indica un color fijado explícitamente.

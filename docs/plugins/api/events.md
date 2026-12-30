@@ -1967,3 +1967,21 @@ Fires once for the root traveler after `portal_use` and any `player_teleport` ed
 | `before` | `vec3` | no | The movement used to calculate the exit. For a player this is the last movement known to the server. A vehicle can use its driver's movement. It can differ from the stored velocity. |
 | `proposed` | `vec3` | no | The default absolute velocity after the portal turns or resets the movement, in blocks per tick. It can be past what `velocity` accepts. |
 | `velocity` | `vec3` | yes | An absolute velocity for this trip, initially absent. Each component must be finite and between -10 and 10 blocks per tick, inclusive. Even a value equal to `proposed` makes the motion absolute. Clear it to keep the usual relative flags. Optional. |
+
+## player_drop_result
+
+The outcome of a staged drop. Requires `world_write`. Only the requesting plugin receives it, while that load and player session still exist. Failed commands discard the request.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 123 | 1.169 | region | no | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | no | The player who ran the command. |
+| `request` | `i64` | no | The number passed to the call. |
+| `slot` | `i32` | no | The source slot, or -1 for a supplied stack. |
+| `removed` | `i32` | no | How many left the inventory. Zero on refusal or for a supplied stack. |
+| `emitted` | `i32` | no | How many appeared in the world after any edits. Zero on refusal. |
+| `entity` | [`handle:entity`](README.md#handles) | no | The new item entity, only on success. Optional. |
+| `reason` | `str` | no | `dropped` on success, `denied` for a refused drop or `changed` if its preconditions no longer hold. |

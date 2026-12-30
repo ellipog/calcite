@@ -50,7 +50,7 @@ El inventario de un jugador tiene 41 ranuras: de 0 a 8 la barra rápida, de 9 a 
 | `player_inventory(player)` | El inventario del jugador. | `out_of_region`, `stale_handle`. |
 | `inventory_size(inventory)` | El número de ranuras, 41. | `stale_handle` para un handle de otra llamada o de un jugador que se ha ido. `out_of_region`. |
 | `inventory_get(inventory, slot)` | El stack de una ranura como NBT, o bytes vacíos para una ranura vacía. | `bad_argument` para una ranura por encima de 40. `stale_handle`, `out_of_region`. |
-| `inventory_set(inventory, slot, item)` | Pone un stack en una ranura, o la vacía con bytes vacíos. Requiere `world_write`. | `bad_argument` para una ranura por encima de 40, un stack sin un `id` de tipo cadena o componentes que no coinciden con sus codecs. `bad_layout` si `item` no es NBT. `conflict` después de `player_grant_items` o `player_item_transaction` en la misma llamada. `stale_handle`, `out_of_region`. |
+| `inventory_set(inventory, slot, item)` | Pone un stack en una ranura, o la vacía con bytes vacíos. Requiere `world_write`. | `bad_argument` para una ranura por encima de 40, un stack sin un `id` de tipo cadena o componentes que no coinciden con sus codecs. `bad_layout` si `item` no es NBT. `conflict` después de `player_drop_slot`, `player_drop_stack`, `player_grant_items` o `player_item_transaction` en la misma llamada. `stale_handle`, `out_of_region`. |
 
 Estas llamadas también funcionan con otros inventarios: el que recibe un manejador de `"container_open"`, que se puede cambiar; los de solo lectura que dan `"inventory_click"`, `"virtual_menu"` y `"container_close"` (`denied` para `inventory_set`); y un [contenedor virtual](#virtual-containers) mientras se ejecuta la llamada que lo abrió. Tienen sus propios tamaños, así que consulta `inventory_size`. Las instantáneas de `reserved_loot` son de solo lectura.
 
@@ -556,6 +556,25 @@ pub fn lunch(ctx: RegionCtx, plan: StoragePlan) -> (Stock, StorageQuote) ! AbiEr
 `StorageQuote.Missing` indica cuánto falta para cada cobro, en orden, y omite las recompensas. `StorageQuote.Overflow` indica cuánto sobra de cada recompensa, en orden. Ambos conservan los ceros. `StorageQuote.Fits` incluye los cambios previos y contiene `none` si no hay cambios netos.
 
 La consulta deja el plan intacto y no reserva nada. Llama a `build` para comprobar el tamaño de la solicitud. Envíala para el mismo jugador y comprueba después `player_item_sequence`. El intercambio aún puede fallar si ha cambiado una ranura o una recompensa está vinculada a otra persona.
+
+## Soltar objetos desde un comando {#dropping-items-from-a-command}
+
+Con `world_write`, un comando normal de jugador puede poner en cola un lanzamiento solo para quien lo ejecuta. `drop_selected` usa `player_drop_slot` con la ranura seleccionada de la barra rápida (de 0 a 8).
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.player_drops.{WHOLE_STACK, drop_selected}
+
+pub fn drop_hand(ctx: RegionCtx, player: Player, request: i64) ! AbiError {
+    try drop_selected(ctx, player, request, WHOLE_STACK)
+}
+```
+
+Para otras ranuras, usa `drop_slot` o `drop_equipment`. Las ranuras de 9 a 35 corresponden al resto del inventario, de 36 a 39 a los pies, las piernas, el pecho y la cabeza, y la 40 a la mano secundaria. `drop_stack` usa `player_drop_stack` para lanzar una pila proporcionada por el plugin sin retirar nada del inventario. No se pueden lanzar objetos vinculados ni cajas que los contengan.
+
+Una llamada correcta solo pone el lanzamiento en cola. Si el comando falla, devuelve una respuesta de error o no se reconoce, se descarta la solicitud. Tanto `item_drop` como `entity_spawn` deben permitir el lanzamiento. Si alguno lo rechaza o cambia la ranura de origen, no se retira nada. Tampoco si, desde la llamada, quien ejecuta el comando se movió, cambió de mundo, de modo de juego o de ranura seleccionada, o abrió o cerró un menú, aunque lo hiciera el mismo comando. Cuando se rechaza el lanzamiento, esa persona ve que el comando falló y ninguna de sus respuestas, pero los demás cambios del comando se mantienen. Editar la cantidad que se va a lanzar solo cambia cuántos objetos aparecen en el mundo.
+
+Suscríbete a `player_drop_result` en la región con `events` y `world_write`. Usa `DropResult.read(e)` para consultar `.reason`, `.slot`, `.removed`, `.emitted` y `.entity`. Elige un número positivo para `request` y úsalo para identificar el resultado. Si se recarga el plugin o se pierde la sesión del jugador, el resultado puede no llegar. El servidor también puede omitir el aviso si se agota el presupuesto de los eventos. Reintentar con el mismo número puede provocar dos lanzamientos.
 
 ## Entregar un kit completo {#giving-a-whole-kit}
 

@@ -900,3 +900,24 @@ int32_t calcite_v1_region_owns_chunks(uint64_t ctx, uint64_t world, int32_t min_
 | `max_z` | `i32` | Größte Z-Koordinate der Chunks. |
 
 Ergebnis: `bool`. Wahr im Serverbereich oder wenn alle Chunks zur Region gehören, auch vorübergehend zugewiesene. Falsch bei globalen und Live-Aufrufen.
+
+## world_drop_item
+
+Reiht den übergebenen Stapel als Gegenstandsentität ein, ohne ein Inventar zu ändern. Vor der Reservierung einer ID prüft der Server die Bindungen des Stapels und seines Inhalts sowie die Speicherbarkeit des Stapels. Für Geltungsbereich, Schutz und Abbruch gelten die Regeln von `entity_spawn`. Es werden keine Ereignisse für das Wegwerfen durch Spieler ausgelöst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 584 | 1.169 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_world_drop_item(uint64_t ctx, uint64_t world, const uint8_t* at_ptr, size_t at_len, const uint8_t* stack_ptr, size_t stack_len, const uint8_t* settings_ptr, size_t settings_len, uint64_t* out);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `at` | [`layout:Vec3`](types.md#vec3) | Die Position in der Region des Aufrufers. |
+| `stack` | `bytes` | Ein nicht leerer Stapel als NBT, höchstens 262144 Byte. |
+| `settings` | `bytes` | Ein optionaler NBT-Verbund mit höchstens 1024 Byte. `Health`, `Age` und `PickupDelay` sind kurze Ganzzahlen, `Owner` und `Thrower` sind UUIDs. Die Wartezeit vor dem Aufheben beträgt standardmäßig zehn Ticks. |
+
+Ergebnis: [`handle:entity`](README.md#handles). Die reservierte Entität. Wird das Erzeugen später abgelehnt, kann das Handle ungültig werden.

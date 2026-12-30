@@ -143,6 +143,24 @@ pub fn reserve(ctx: RegionCtx, item: Entity, player: Uuid) ! AbiError {
 
 `age` kan vara mellan -32768 och 32767. Föremålet försvinner efter 6000 tick. `FROZEN_AGE` stoppar åldrandet. `pickup_delay` kan vara mellan 0 och 32767 tick. Vissa mobbar kontrollerar också väntetiden. `NEVER_PICKUP` stoppar nedräkningen. Båda specialvärdena hindrar sammanslagning. Sätt motsvarande fält till 0 för att starta om livslängden eller avsluta väntetiden. En liveinstans kan ändra tiderna direkt med `live_set_age` och `live_set_pickup_delay`.
 
+Använd `DropEdit.spawn` för en exakt position med `Vec3` eller `DropEdit.scatter` för en slumpvis vald punkt i blocket som `BlockPos` anger. Det senare anropet hämtar tre värden från pluginens slumptalsström med `random_float`, väljer en punkt i den mittersta halvan av varje axel och sänker Y med 0.125 block, halva föremålets höjd.
+
+```calx
+import calcite.{AbiError, BlockPos, Entity, RegionCtx, Uuid, World}
+import calcite.dropped_items.{DropEdit}
+import calcite.items.{new_item}
+
+pub fn drop_reward(ctx: RegionCtx, world: World, pos: BlockPos, player: Uuid) -> Entity ! AbiError {
+    let item = try new_item("minecraft:emerald")
+    let edit = DropEdit { owner: some(player) }
+    return try edit.scatter(ctx, world, pos, item)
+}
+```
+
+Ange `owner` och `thrower` vid behov. Du kan inte använda `clear_owner` eller `clear_thrower` när föremålet skapas. Som standard kan det plockas upp efter 10 tick.
+
+Båda anropen kräver `world_write`. Innan ett ID reserveras kontrollerar `world_drop_item` att stapeln kan sparas och att varken den eller innehållet är bundet. Reglerna för skydd och avbrott i `entity_spawn` gäller fortfarande, så handtaget du får tillbaka är preliminärt. Inga föremål dras från någon spelare och inget kvitto utfärdas. Varken `item_drop` eller `player_drop_result` utlöses.
+
 ## Moln med områdeseffekt {#area-effect-clouds}
 
 Använd `CloudState.read` på en befintlig `minecraft:area_effect_cloud` i en region eller med `whole_world`. Anropet läser entitetens alla NBT-data. Ägarens UUID är skrivskyddat här. De sparade effekternas varaktighet anges före skalning. `custom_color` visar bara en uttryckligen angiven färg.
