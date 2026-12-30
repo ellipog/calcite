@@ -2933,3 +2933,26 @@ int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | An entity in any loaded world. |
 
 Result: `bytes`. The same compound and size limit as `entity_weapon`. Read it with `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Change a statistic immediately without awarding points or resetting an objective. Checks the count including pending changes. Returns `conflict` for a different count or an ambiguous key, `not_found` for an unknown statistic and `bad_argument` for an invalid change or a result outside 0 through 2147483647.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | The player. |
+| `kind` | `str` | The statistic's type, `minecraft:custom` or `minecraft:used` for example. |
+| `name` | `str` | What it counts. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | The change to apply. |
+| `amount` | `i32` | The new count or the amount to add or subtract. |
+| `expected` | `i32` | The count to match, or -1 to skip the comparison. |
+
+Returns the count. The resulting count.

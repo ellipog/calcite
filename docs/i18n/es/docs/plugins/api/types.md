@@ -1197,6 +1197,16 @@ De qué se compone `flags` de `SoundOptions`. Un conjunto de bits.
 | `inline` | 2 | Envía la definición completa, incluso si el cliente conoce el sonido por un ID. |
 | `range` | 4 | Usa `range`. Requiere `inline`. |
 
+### StatisticEdit
+
+Cambio directo de una estadística de un jugador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `set` | 1 | Sustituye el contador por un valor no negativo. |
+| `increase` | 2 | Suma una cantidad positiva. |
+| `decrease` | 3 | Resta una cantidad positiva. |
+
 ## Disposiciones {#layouts}
 
 Las disposiciones son registros fijos little-endian, iguales en C, Calx y WASM. Los desplazamientos y tamaños se expresan en bytes.

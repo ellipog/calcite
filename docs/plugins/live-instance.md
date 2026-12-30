@@ -414,6 +414,7 @@ Handles stay valid while the entity is in its world. One that goes to another wo
 | `live_player_cooldown`, `live_player_using` | An item's cooldown, and holding down use. |
 | `live_player_stack_cooldown` | The stack's `use_cooldown` group, or its item ID when it has no group. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Give an advancement's criterion, add to a statistic, read one. |
+| `live_player_stat_edit` | Correct a statistic without changing scores. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Whether spawn protection, the world border and other plugins' guards let them, or someone who isn't online, change a block, and whether their game mode does. |
 | `live_guarded` | Whether other plugins' guards let the plugin itself change what's at a position. |
 
@@ -443,6 +444,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 Use `named` with a short or namespaced ID. For built-in counters use a name only, as in `StatisticKind.Custom.named("jump")`. The server checks the name on each read or award. An unknown name gives `not_found`. A known statistic starts at zero.
 
 `award` adds one by default. A zero or negative amount gives `bad_argument`. The server caps the count at `2147483647` and updates matching scoreboard objectives as usual.
+
+Use `set_count`, `increase` or `decrease` to correct a count. Each returns the new value. An optional expected count includes changes already earned this tick. A mismatch gives `conflict`. Adding or subtracting requires a positive amount. A result outside 0 through 2147483647 gives `bad_argument`. Neither failure changes the count.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` creates a scoreboard objective for a built-in statistic. Pass `none` for the default title. An existing objective stays as it is and gives `false`. Awards and resets affect the score. Corrections leave it alone. It may follow another statistic. A new one stays after the plugin is gone, so put the plugin's ID in its name.
 
 ## Containers and stacks
 

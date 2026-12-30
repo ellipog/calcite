@@ -2933,3 +2933,26 @@ int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | Uma entidade de qualquer mundo carregado. |
 
 Resultado: `bytes`. O mesmo composto e limite de tamanho de `entity_weapon`. Use `AttackWeapon.live` para ler.
+
+## live_player_stat_edit
+
+Altera uma estatística imediatamente sem conceder pontos nem redefinir objetivos. Confere a contagem com as alterações pendentes. Retorna `conflict` se o total for diferente ou a chave for ambígua, `not_found` para uma estatística desconhecida e `bad_argument` para uma alteração inválida ou um resultado fora do intervalo de 0 a 2147483647.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | O jogador. |
+| `kind` | `str` | O tipo da estatística, `minecraft:custom` ou `minecraft:used`, por exemplo. |
+| `name` | `str` | O que ela conta. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | A alteração a aplicar. |
+| `amount` | `i32` | A nova contagem ou o valor a somar ou subtrair. |
+| `expected` | `i32` | A contagem esperada ou -1 para pular a comparação. |
+
+Retorna a quantidade. A contagem resultante.

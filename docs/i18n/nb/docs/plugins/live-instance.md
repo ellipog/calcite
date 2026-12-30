@@ -414,6 +414,7 @@ Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en an
 | `live_player_cooldown`, `live_player_using` | Nedkjølingen for et item, og det å holde inne bruk. |
 | `live_player_stack_cooldown` | Gruppen fra `use_cooldown` i stabelen, eller gjenstandens ID hvis gruppen mangler. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Gir et kriterium i en advancement, legger til i en statistikk, leser en. |
+| `live_player_stat_edit` | Rett en statistikkverdi uten å endre poengene. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om beskyttelsen rundt spawn, verdensgrensen og andre plugins' vern lar spilleren, eller noen som ikke er pålogget, endre en blokk, og om spillmodusen gjør det. |
 | `live_guarded` | Om andre plugins' vern lar pluginen selv endre det som er på en posisjon. |
 
@@ -443,6 +444,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` tar en kort ID eller en ID med navnerom. Innebygde tellere velges bare med navn, som i `StatisticKind.Custom.named("jump")`. Serveren sjekker navnet hver gang telleren leses eller økes. Et ukjent navn gir `not_found`. En kjent statistikk starter på null.
 
 `award` legger til én som standard. Null eller et negativt tall gir `bad_argument`. Serveren begrenser telleren til `2147483647` og oppdaterer de tilhørende målene på poengtavlen som vanlig.
+
+`set_count`, `increase` og `decrease` retter telleren og gir den nye verdien. Den valgfrie forventede verdien omfatter økninger som allerede er opptjent i dette tikket. Avvik gir `conflict`. Bruk et positivt tall for å legge til eller trekke fra. Et resultat utenfor 0 til 2147483647 gir `bad_argument`. Begge feilene lar telleren stå uendret.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` lager et mål på poengtavlen for en innebygd statistikk. Bruk `none` for standardtittelen. Hvis målet finnes, forblir det uendret og kallet gir `false`. Tildeling og nullstilling påvirker poengene. Rettelser lar dem stå uendret. Det kan følge en annen statistikk. Et nytt mål blir stående etter at pluginen er borte, så ta med ID-en til pluginen i navnet.
 
 ## Beholdere og stabler {#containers-and-stacks}
 

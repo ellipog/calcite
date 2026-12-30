@@ -2933,3 +2933,26 @@ int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* ou
 | `entity` | [`handle:entity`](README.md#handles) | Eine Entität in einer beliebigen geladenen Welt. |
 
 Ergebnis: `bytes`. Derselbe Verbund und dieselbe Größenbegrenzung wie bei `entity_weapon`. Zum Lesen dient `AttackWeapon.live`.
+
+## live_player_stat_edit
+
+Ändert eine Statistik sofort, ohne Punkte zu vergeben oder ein Ziel zurückzusetzen. Berücksichtigt ausstehende Änderungen. Liefert `conflict` bei abweichendem Zählerstand oder mehrdeutigem Schlüssel, `not_found` bei unbekannter Statistik und `bad_argument` bei ungültiger Änderung oder einem Ergebnis außerhalb von 0 bis 2147483647.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler. |
+| `kind` | `str` | Der Typ der Statistik, `minecraft:custom` oder `minecraft:used` zum Beispiel. |
+| `name` | `str` | Was gezählt wird. |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | Die gewünschte Änderung. |
+| `amount` | `i32` | Der neue Zählerstand oder der zu addierende oder abzuziehende Betrag. |
+| `expected` | `i32` | Der erwartete Zählerstand oder -1, um den Vergleich auszulassen. |
+
+Gibt die Anzahl zurück. Der neue Zählerstand.

@@ -414,6 +414,7 @@ Handtag är giltiga så länge entiteten är i sin värld. En som går till en a
 | `live_player_cooldown`, `live_player_using` | Ett föremåls nedkylning, och att hålla inne användning. |
 | `live_player_stack_cooldown` | Gruppen i stapelns `use_cooldown` eller föremålets ID om gruppen saknas. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Ger ett framstegs kriterium, lägger till i en statistik, läser en. |
+| `live_player_stat_edit` | Rätta en statistikräknare utan att ändra poängen. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om skyddet runt spawn, världsgränsen och andra pluginers skydd låter dem, eller någon som inte är inloggad, ändra ett block, och om deras spelläge gör det. |
 | `live_guarded` | Om andra pluginers skydd låter pluginen själv ändra det som finns på en position. |
 
@@ -443,6 +444,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` tar ett kort ID eller ett ID med namnrymd. Inbyggda räknare väljs bara med namn, som i `StatisticKind.Custom.named("jump")`. Servern kontrollerar namnet varje gång räknaren läses eller ökas. Ett okänt namn ger `not_found`. En känd statistik börjar på noll.
 
 `award` lägger till ett som standard. Noll eller ett negativt tal ger `bad_argument`. Servern begränsar räknaren till `2147483647` och uppdaterar motsvarande mål på poängtavlan som vanligt.
+
+`set_count`, `increase` och `decrease` rättar räknaren och ger det nya värdet. Det valfria förväntade värdet omfattar ökningar som redan tjänats in under denna tick. En avvikelse ger `conflict`. Använd ett positivt tal för att lägga till eller dra ifrån. Ett resultat utanför 0 till 2147483647 ger `bad_argument`. Båda felen lämnar värdet oförändrat.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` skapar ett mål på poängtavlan för en inbyggd statistikräknare. Ange `none` för standardrubriken. Ett befintligt mål lämnas orört och anropet ger `false`. Tilldelning och nollställning påverkar poängen. Rättelser lämnar dem orörda. Det kan följa en annan statistik. Ett nytt mål finns kvar när pluginen är borta, så ta med pluginens ID i namnet.
 
 ## Behållare och stackar {#containers-and-stacks}
 

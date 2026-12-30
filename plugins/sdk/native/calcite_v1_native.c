@@ -4312,4 +4312,12 @@ int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t*
     return t->world_sound_with(t->host, ctx, world, sound_ptr, sound_len, category, at_ptr, at_len, volume, pitch, options_ptr, options_len);
 }
 
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected) {
+    const CalciteHostV1* t = calcite_v1_table;
+    if (t == NULL || t->fn_count <= 534u || (size_t)t->struct_size < offsetof(CalciteHostV1, live_player_stat_edit) + sizeof(t->live_player_stat_edit) || t->live_player_stat_edit == NULL) {
+        return CALCITE_V1_STATUS_UNSUPPORTED;
+    }
+    return t->live_player_stat_edit(t->host, ctx, player, kind_ptr, kind_len, name_ptr, name_len, operation, amount, expected);
+}
+
 #endif

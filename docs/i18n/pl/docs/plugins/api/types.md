@@ -1197,6 +1197,16 @@ Z czego składa się `flags` w `SoundOptions`. Zbiór bitów.
 | `inline` | 2 | Wyślij pełną definicję, nawet jeśli klient zna dźwięk pod identyfikatorem. |
 | `range` | 4 | Użyj `range`. Wymaga `inline`. |
 
+### StatisticEdit
+
+Bezpośrednia zmiana statystyki gracza.
+
+| Wartość | Liczba | Znaczenie |
+| --- | --- | --- |
+| `set` | 1 | Zastępuje licznik wartością nieujemną. |
+| `increase` | 2 | Dodaje wartość dodatnią. |
+| `decrease` | 3 | Odejmuje wartość dodatnią. |
+
 ## Układy rekordów {#layouts}
 
 Układy określają rekordy o stałej strukturze w formacie little-endian, identyczne w C, Calx i WASM. Przesunięcia i rozmiary są podane w bajtach.

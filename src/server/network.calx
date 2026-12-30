@@ -311,6 +311,7 @@ import server.search_wait.{SearchLog}
 import server.i18n.{anti_xray_layers, log_craft_not_stack, log_entities_unread, log_queue_too_deep, log_sets_too_deep, log_spawns_too_deep, log_type_missing, mspt_anti_xray}
 import server.i18n.{log_pack_registry_unfit, log_pack_registry_unread}
 import server.saved_guards.{read_saved_guards}
+import plugin.abi_v1.{STATISTIC_EDIT_DECREASE, STATISTIC_EDIT_INCREASE, STATISTIC_EDIT_SET}
 import server.i18n.{log_damaged_item_receipts, log_large_broadcast, log_large_workstation_event, log_plugin_asset_conflict, log_plugin_assets_behind_velocity, log_plugin_resource_pack, log_plugin_web, log_restart_unclaimed, log_world_delete_failed, log_world_rollback_failed, log_world_snapshot_failed, plugin_invalid_provider_starts}
 import plugin.abi_v1.{CALL_KIND_LIVE, CtxToken, HostV1, Invocation, LIVE_CALL_ATTACK_BLOCK, LIVE_CALL_ATTACK_ENTITY, LIVE_CALL_BLOCK_FIT, LIVE_CALL_CHUNK_LOAD, LIVE_CALL_CHUNK_UNLOAD, LIVE_CALL_CHUNK_WATCH, LIVE_CALL_ITEM_USE, LIVE_CALL_ITEM_USE_ON, LIVE_CALL_LEVEL_TICK, LIVE_CALL_PROJECTILE_HIT, LIVE_CALL_SAVE, LIVE_CALL_START, LIVE_CALL_STOP, LIVE_CALL_TICK_END, LIVE_CALL_USE_BLOCK, LIVE_CALL_USE_ENTITY, LIVE_SIGNAL_ANALOG, LIVE_SIGNAL_BEST, LIVE_SIGNAL_DIRECT_FROM, LIVE_SIGNAL_DIRECT_TO, LIVE_SIGNAL_FROM, LIVE_UPDATE_CLIENTS, LIVE_UPDATE_COMPARATORS, LIVE_UPDATE_INDIRECT, LIVE_UPDATE_NEIGHBORS, LIVE_UPDATE_NEIGHBORS_EXCEPT, LIVE_UPDATE_ONE, LIVE_UPDATE_SHAPES, LivePortalExit, REGISTRY_ITEM, SCOPE_LIVE, STATUS_BAD_ARGUMENT, STATUS_INTERNAL, STATUS_NOT_FOUND, STATUS_PENDING}
 import plugin.callbacks.{delay_of, handled as answered_handled}
@@ -563,7 +564,7 @@ import world.sources.{hook_placed, lectern_page, plate_signal, take_lectern_book
 import world.spawners.{SpawnerPlayer, SpawnerView, Spawners, patrol_offset, trader_id}
 import world.structure_mobs.{BRAIN_READ, CHANGED_AS_DEFINED, LIVE_GROUP, LIVE_MADE, LIVE_PASSENGERS, LIVE_RANDOM, LiveMobs, SEEDED_UUID, load_logged, made_on, made_on_named, skipped_entity, with_registry_structure_tags}
 import world.spawn.{BORDER_HALF, Candidate, DEFAULT_RESPAWN_RADIUS, SpawnSearch, candidate_count, fits, fixup_height, search_radius}
-import world.stats.{PlayerStats, stat_ids}
+import world.stats.{PlayerStats, StatEdit, StatEditError, stat_ids}
 
 // What a command fails with where there's no team called `name`.
 fn no_team(name: String) -> Failure {
@@ -22009,14 +22010,19 @@ impl Network {
             if not self.playing(i) {
                 continue
             }
+            var edited = false
             if let cx_cb_sh = mut self.connections[i] {
                 if let con_sh = mut cx_cb_sh.value {
                     con_sh.player.attributes.share_instances()
+                    edited = con_sh.player.stats.edited
+                    con_sh.player.stats.edited = false
                 }
             }
             if let cx_cb_11888 = self.connections[i] {
                 let con = cx_cb_11888.value else panic("empty conn")
-                let progress = all_progress or whole or journal_progress_due(con.accepted, prev_slot, cur_slot, progress_shares)
+                // A shop can take from a statistic and give an item in one call, so a count a
+                // plugin corrected goes in the same batch as the inventory.
+                let progress = all_progress or whole or edited or journal_progress_due(con.accepted, prev_slot, cur_slot, progress_shares)
                 self.push_deferred_player_saves(con, con.player.stats, progress, mut saves)
             }
         }
@@ -195984,6 +195990,20 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_player_stat_edit(mut self, ctx: CtxToken, player: AbiHandle, kind: String, name: String, operation: u32, amount: i32, expected: i32) -> i32 {
+        if expected < -1 { return STATUS_BAD_ARGUMENT }
+        let change = match operation {
+            STATISTIC_EDIT_SET => StatEdit.Set(amount),
+            STATISTIC_EDIT_INCREASE => StatEdit.Credit(amount),
+            STATISTIC_EDIT_DECREASE => StatEdit.Debit(amount),
+            _ => return STATUS_BAD_ARGUMENT,
+        }
+        var n = unsafe { network_at(self.at) }
+        let result = n.value.on_live_player_stat_edit(player, kind, name, change, if expected == -1 { none } else { some(expected) })
+        unsafe { _ = n.into_ptr() }
+        return result
+    }
+
     fn live_player_stat_value(mut self, ctx: CtxToken, player: AbiHandle, kind: String, name: String) -> i32 {
         let n = unsafe { network_at(self.at) }
         let status = n.value.on_live_player_stat_value(player, kind, name)
@@ -202681,6 +202701,13 @@ impl Network {
             }
         }
         let criteria = criteria_named(criterion, self.items) else return STATUS_NOT_FOUND
+        // An award counts for the objectives there are as it's made, and those of this call still
+        // wait for the player's next packet or tick.
+        for i in 0..self.connections.len() {
+            var con = self.take_conn(i) else continue
+            if con.player.stats.has_scored() { self.stat_scores(mut con) }
+            self.put_conn(i, con)
+        }
         self.world.scoreboard.create(Objective { name: name.copy(), criteria: criteria.copy(), display_name: shown.to_nbt(), hearts: criteria == "health" })
         self.scoring_changed()
         return 1
@@ -202694,6 +202721,19 @@ impl Network {
         let (changes, _) = self.world.scoreboard.set_value(holder, objective, value, none, fresh)
         self.tell_scoreboard(changes)
         return STATUS_OK
+    }
+
+    fn on_live_player_stat_edit(mut self, player: AbiHandle, kind: String, name: String, change: StatEdit, expected: i32?) -> i32 {
+        let slot = self.plugin_slot(player.raw) else return STATUS_STALE_HANDLE
+        let (type_of, counted) = (whole_id(kind), whole_id(name))
+        if not self.live_stat_known(type_of, counted) { return STATUS_NOT_FOUND }
+        let held = mut self.connections[slot] else return STATUS_STALE_HANDLE
+        let c = mut held.value else return STATUS_STALE_HANDLE
+        return match c.player.stats.edit(type_of, counted, change, expected) {
+            ok(value) => value,
+            err(StatEditError.Conflict) | err(StatEditError.Collision) => STATUS_CONFLICT,
+            err(StatEditError.Invalid) => STATUS_BAD_ARGUMENT,
+        }
     }
 
     // Only unlocking creates a missing score, as `/scoreboard players enable` does. A missing one

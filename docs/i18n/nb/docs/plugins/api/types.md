@@ -1197,6 +1197,16 @@ Det `flags` i `SoundOptions` består av. Et sett med bitflagg.
 | `inline` | 2 | Send hele definisjonen, også for en lyd klienten kjenner med en ID. |
 | `range` | 4 | Bruk `range`. Krever `inline`. |
 
+### StatisticEdit
+
+En direkte endring av en spillers statistikk.
+
+| Virkning | Verdi | Betydning |
+| --- | --- | --- |
+| `set` | 1 | Sett telleren til en verdi som ikke er negativ. |
+| `increase` | 2 | Legg til en positiv verdi. |
+| `decrease` | 3 | Trekk fra en positiv verdi. |
+
 ## Minneoppsett {#layouts}
 
 Minneoppsettene bruker faste poster i little-endian-format, likt i C, Calx og WASM. Forskyvninger og størrelser angis i byte.

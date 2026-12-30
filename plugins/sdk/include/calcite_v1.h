@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 151u
-#define CALCITE_V1_ABI_VERSION 0x10097u
-#define CALCITE_V1_FN_COUNT 534u
+#define CALCITE_V1_ABI_MINOR 152u
+#define CALCITE_V1_ABI_VERSION 0x10098u
+#define CALCITE_V1_FN_COUNT 535u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -760,6 +760,9 @@ extern "C" {
 #define CALCITE_V1_SOUND_FLAG_SEED 1u
 #define CALCITE_V1_SOUND_FLAG_INLINE 2u
 #define CALCITE_V1_SOUND_FLAG_RANGE 4u
+#define CALCITE_V1_STATISTIC_EDIT_SET 1u
+#define CALCITE_V1_STATISTIC_EDIT_INCREASE 2u
+#define CALCITE_V1_STATISTIC_EDIT_DECREASE 3u
 
 #define CALCITE_V1_EVENT_STATUS_PING 0u
 #define CALCITE_V1_EVENT_PRE_AUTH 1u
@@ -2699,6 +2702,7 @@ typedef struct CalciteHostV1 {
     int32_t (*net_payload_kind)(void* host, uint64_t ctx, uint32_t* out);
     int32_t (*player_sound_with)(void* host, uint64_t ctx, uint64_t player, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
     int32_t (*world_sound_with)(void* host, uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+    int32_t (*live_player_stat_edit)(void* host, uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5364,6 +5368,12 @@ CALCITE_V1_IMPORT("player_sound_with") int32_t calcite_v1_player_sound_with(uint
  * sent the sound, and the client still fades it out by its volume. (ID 533)
  */
 CALCITE_V1_IMPORT("world_sound_with") int32_t calcite_v1_world_sound_with(uint64_t ctx, uint64_t world, const uint8_t* sound_ptr, size_t sound_len, uint32_t category, const uint8_t* at_ptr, size_t at_len, float volume, float pitch, const uint8_t* options_ptr, size_t options_len);
+/* Change a statistic immediately without awarding points or resetting an objective. Checks the
+ * count including pending changes. Returns `conflict` for a different count or an ambiguous key,
+ * `not_found` for an unknown statistic and `bad_argument` for an invalid change or a result
+ * outside 0 through 2147483647. (ID 534)
+ */
+CALCITE_V1_IMPORT("live_player_stat_edit") int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

@@ -1197,6 +1197,16 @@ Det som `flags` i `SoundOptions` består av. En bitmängd.
 | `inline` | 2 | Skicka hela definitionen, även för ett ljud som klienten känner till med ett ID. |
 | `range` | 4 | Använd `range`. Kräver `inline`. |
 
+### StatisticEdit
+
+En direkt ändring av en spelares statistik.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `set` | 1 | Ersätt räknarens värde med ett icke-negativt tal. |
+| `increase` | 2 | Lägg till ett positivt belopp. |
+| `decrease` | 3 | Dra av ett positivt belopp. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.

@@ -1197,6 +1197,16 @@ Do que `flags` de `SoundOptions` é feito. Um conjunto de bits.
 | `inline` | 2 | Envia a definição completa, mesmo que o cliente conheça o som por um ID. |
 | `range` | 4 | Usa `range`. Exige `inline`. |
 
+### StatisticEdit
+
+Alteração direta de uma estatística do jogador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `set` | 1 | Substitui a contagem por um valor não negativo. |
+| `increase` | 2 | Soma um valor positivo. |
+| `decrease` | 3 | Subtrai um valor positivo. |
+
 ## Layouts {#layouts}
 
 Layouts são registros fixos little-endian, iguais em C, Calx e WASM. Deslocamentos e tamanhos são em bytes.

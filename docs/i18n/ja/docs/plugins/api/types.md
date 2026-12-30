@@ -1197,6 +1197,16 @@ tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成した�
 | `inline` | 2 | クライアントが ID で知っている音でも、定義全体を送ります。 |
 | `range` | 4 | `range` を使います。`inline` も必要です。 |
 
+### StatisticEdit
+
+プレイヤーの統計値の直接変更。
+
+| 値 | 数値 | 意味 |
+| --- | --- | --- |
+| `set` | 1 | カウントを 0 以上の値に置き換える。 |
+| `increase` | 2 | 正の値を加算する。 |
+| `decrease` | 3 | 正の値を減算する。 |
+
 ## レイアウト {#layouts}
 
 レイアウトは固定のリトルエンディアンレコードで、C、Calx、WASM で共通です。オフセットとサイズの単位はバイトです。
