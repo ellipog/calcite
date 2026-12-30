@@ -53,7 +53,7 @@ Resultado: [`layouts:PlayerInfo`](types.md#playerinfo). Um registro por jogador 
 
 ## server_broadcast
 
-Envia uma mensagem do sistema a todos os jogadores online ou aos que têm uma permissão. A distribuição ocorre na barreira do mesmo tick.
+Envia uma mensagem do sistema a todos os jogadores online ou aos que têm uma permissão. A distribuição ocorre na barreira do mesmo tick. Retorna `denied` durante `plugin_broadcast`, inclusive em serviços chamados por um manipulador.
 
 | ID | Desde | Escopos | Capacidade | Recurso | API |
 | --- | --- | --- | --- | --- | --- |

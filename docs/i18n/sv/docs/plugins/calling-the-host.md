@@ -63,7 +63,7 @@ pub fn count(ctx: GlobalCtx) ! AbiError {
 | `server_tick` | Tickar sedan världen skapades, vanillas speltid. | `unsupported` på världsgenereringens arbetare. |
 | `server_now_millis` | Millisekunder sedan Unix-epoken, läst en gång i början av ticken och inspelad, så att varje anropare i ticken ser samma tid. Inte i världsgenereringen. | |
 | `server_players` | En `PlayerInfo` för varje inloggad spelare som vid tickens start, i en fast ordning. Inte i världsgenereringen. | `wrong_phase` där värden inte har någon spelarkatalog, som under laddningen. |
-| `server_broadcast` | Skickar ett systemmeddelande till konsolen och varje inloggad spelare, eller bara till spelare med en behörighet. Bara i region- och globalomfången. | `bad_argument` om bytena inte är en textkomponent, meddelandet är över 1 MiB eller behörigheten inte är en giltig nod. `budget_exceeded` när anropet använder upp effektbytena. |
+| `server_broadcast` | Köar ett systemmeddelande till alla inloggade spelare eller bara dem med en viss behörighet. Konsolen får normalt en kopia. Kan användas i omfången region, global och server. | `bad_argument` om bytena inte är en textkomponent, meddelandet är över 1 MiB eller behörigheten inte är en giltig nod. `budget_exceeded` när anropet använder upp effektbytena. `denied` under `plugin_broadcast`, även i tjänster som hanteraren anropar. |
 | `server_protocol` | Protokollversionen som servern talar. | |
 | `server_game_version` | Minecraft-versionen, som `26.4.1`. | |
 | `server_plugins` | Aktiva pluginer i inläsningsordning, ett par `id version` per rad utan byggmetadata. Utanför världsgenereringen. Kräver `messaging`. | `budget_exceeded` över 1 MiB. |

@@ -1887,3 +1887,20 @@ Ett `/place structure`-kommando slutförde placeringen i alla chunkar utan fel. 
 | `min` | `block_pos` | nej | Delarnas lägsta koordinater efter placeringen, inklusive gränserna. |
 | `max` | `block_pos` | nej | Delarnas högsta koordinater efter placeringen, inklusive gränserna. |
 | `piece_count` | `i32` | nej | Antalet delar i den slutliga strukturstarten. |
+
+## plugin_broadcast
+
+Ett tilläggs systemmeddelande är klart vid barriären. Kräver `broadcast_filter`. Om händelsen avbryts skickas meddelandet varken till spelarna eller konsolen.
+
+| Id | Sedan | Omfång | Kan avbrytas | Funktion |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | ja | `core` |
+
+| Fält | Typ | Ändringsbart | Beskrivning |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nej | ID för insticksprogrammet som skickade meddelandet. Ett insticksprogram tar även emot sina egna meddelanden. |
+| `message` | `text` | ja | Textkomponenten som ska skickas. |
+| `permission` | `str` | nej | Den ursprungliga behörighetsnoden eller en tom sträng för alla. |
+| `players` | [`list:handle:player`](README.md#handles) | nej | Anslutna spelare med behörighet i den ordning de anslöt. Ingen hanterare kan lägga till spelare. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Hoppa över dessa spelare. Den nya listan ersätter tidigare undantag. Okända eller upprepade handtag har ingen effekt. Valfritt. |
+| `console` | `bool` | ja | Om konsolen ska få en kopia. Startvärdet är sant. |

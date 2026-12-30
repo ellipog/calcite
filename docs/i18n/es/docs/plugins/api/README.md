@@ -7,7 +7,7 @@ description: Cómo funciona la API de plugins de Calcite, con la convención de 
 
 Generado por tools/gen_plugin_abi.calx a partir de plugins/api/v1/calcite_v1.toml. No editar a mano.
 
-Versión 1.145, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Versión 1.146, a partir de [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). El diseño está en [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 La ABI estable y plana entre Calcite y sus plugins. Los plugins nativos usan la tabla del host que reciben en `calcite_v1_bind`; los de WASM importan las mismas funciones del módulo `calcite_v1`. Los argumentos son valores simples de C y WASM: enteros, flotantes, identificadores de 64 bits, un token de contexto y pares de puntero y longitud en la memoria del propio plugin.
 
@@ -197,6 +197,7 @@ El plugin solicita capacidades en `plugin.toml`. Por defecto recibe las que el a
 | `reserved_loot` | 33 | no | Reserva cofres y barriles sin abrir según su tabla de botín. En modo estricto, incluso los plugins de confianza necesitan permiso explícito. |
 | `ore_settings` | 34 | no | Cambia cuatro ajustes de minerales en `calcite.properties` para el próximo inicio. El propietario debe conceder este permiso explícitamente, incluso para plugins de confianza con `require-trusted-plugins=false`. |
 | `pause_hold` | 35 | no | Permite que el servidor siga procesando ticks sin jugadores. El propietario debe conceder esta capacidad de forma explícita incluso a los plugins de confianza. La denegación tiene prioridad. |
+| `broadcast_filter` | 36 | no | Lee y filtra los mensajes del sistema enviados con `server_broadcast`, incluidos el permiso y los destinatarios. En modo estricto se requiere una autorización explícita incluso para los plugins de confianza. |
 
 ### Importaciones por capacidad {#imports-by-capability}
 

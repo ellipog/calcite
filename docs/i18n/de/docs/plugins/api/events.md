@@ -1887,3 +1887,20 @@ Ein Befehl `/place structure` hat alle Chunks fehlerfrei bearbeitet. Das Ereigni
 | `min` | `block_pos` | nein | Die kleinsten Koordinaten aller Teile nach der Platzierung, jeweils einschließlich. |
 | `max` | `block_pos` | nein | Die größten Koordinaten aller Teile nach der Platzierung, jeweils einschließlich. |
 | `piece_count` | `i32` | nein | Die Anzahl der Teile im fertigen Strukturstart. |
+
+## plugin_broadcast
+
+Eine Systemnachricht eines Plugins steht an der Barriere bereit. Erfordert `broadcast_filter`. Ein Abbruch verhindert die Zustellung an Spieler und Konsole.
+
+| ID | Seit | Gültigkeitsbereiche | Abbrechbar | Merkmal |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | ja | `core` |
+
+| Feld | Typ | Änderbar | Beschreibung |
+| --- | --- | --- | --- |
+| `plugin` | `str` | nein | ID des sendenden Plugins. Ein Plugin erhält auch seine eigenen Ankündigungen. |
+| `message` | `text` | ja | Die zu sendende Textkomponente. |
+| `permission` | `str` | nein | Der ursprüngliche Berechtigungsknoten. Eine leere Zeichenfolge steht für alle. |
+| `players` | [`list:handle:player`](README.md#handles) | nein | Berechtigte Spieler in der Reihenfolge ihres Beitritts. Handler können keine Spieler hinzufügen. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | ja | Diese Spieler auslassen. Eine neue Liste ersetzt alle bisherigen Ausschlüsse. Unbekannte oder doppelte Handles wirken sich nicht aus. Optional. |
+| `console` | `bool` | ja | Ob die Konsole eine Kopie erhält. Anfangs wahr. |

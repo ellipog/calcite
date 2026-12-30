@@ -7,7 +7,7 @@ description: So funktioniert die Plugin-API von Calcite. Hier findest du die Auf
 
 Von tools/gen_plugin_abi.calx aus plugins/api/v1/calcite_v1.toml generiert. Nicht bearbeiten.
 
-Version 1.145, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
+Version 1.146, basierend auf [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml). Den Entwurf findest du in [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) (D2274).
 
 Die stabile, flache ABI zwischen Calcite und seinen Plugins. Native Plugins greifen über die an `calcite_v1_bind` übergebene Host-Tabelle darauf zu. WASM-Plugins importieren dieselben Funktionen aus dem Modul `calcite_v1`. Als Argumente dienen ausschließlich einfache C- und WASM-Werte: Ganzzahlen, Gleitkommazahlen, 64-Bit-Handles, ein Kontexttoken sowie Paare aus Zeiger und Länge für den eigenen Speicher des Plugins.
 
@@ -197,6 +197,7 @@ Ein Plugin fordert seine Berechtigungen in `plugin.toml` an. Standardmäßig erh
 | `reserved_loot` | 33 | nein | Ungeöffnete Truhen und Fässer anhand ihrer Beutetabelle reservieren. Im strengen Modus brauchen selbst vertrauenswürdige Plugins eine ausdrückliche Freigabe. |
 | `ore_settings` | 34 | nein | Ändert vier Erzeinstellungen in `calcite.properties` für den nächsten Start. Der Betreiber muss dies ausdrücklich erlauben, auch bei vertrauenswürdigen Plugins mit `require-trusted-plugins=false`. |
 | `pause_hold` | 35 | nein | Lässt einen leeren Server weiterticken. Auch bei vertrauenswürdigen Plugins ist eine ausdrückliche Freigabe durch den Betreiber nötig. Ein Verbot hat Vorrang. |
+| `broadcast_filter` | 36 | nein | Systemnachrichten von `server_broadcast` lesen und filtern, einschließlich Berechtigung und Empfänger. Im strengen Modus müssen Betreiber dies auch vertrauenswürdigen Plugins ausdrücklich erlauben. |
 
 ### Importe nach Berechtigung {#imports-by-capability}
 

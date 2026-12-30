@@ -1887,3 +1887,20 @@ Un comando `/place structure` terminó de colocar la estructura en todos los chu
 | `min` | `block_pos` | no | Las coordenadas mínimas de las piezas tras la colocación, incluidas. |
 | `max` | `block_pos` | no | Las coordenadas máximas de las piezas tras la colocación, incluidas. |
 | `piece_count` | `i32` | no | La cantidad de piezas del inicio de estructura final. |
+
+## plugin_broadcast
+
+Un mensaje del sistema de un plugin está listo en la barrera. Requiere `broadcast_filter`. Cancelarlo impide el envío a los jugadores y a la consola.
+
+| ID | Desde | Ámbitos | Cancelable | Funcionalidad |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | sí | `core` |
+
+| Campo | Tipo | Mutable | Descripción |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | ID del plugin que envió el anuncio. Un plugin también recibe sus propios anuncios. |
+| `message` | `text` | sí | El componente de texto que se enviará. |
+| `permission` | `str` | no | El nodo de permiso original o una cadena vacía para todos. |
+| `players` | [`list:handle:player`](README.md#handles) | no | Jugadores conectados con permiso en orden de entrada. Ningún manejador puede añadir jugadores. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | sí | Omite a estos jugadores. La lista nueva sustituye las exclusiones anteriores. Los identificadores desconocidos o duplicados no tienen efecto. Opcional. |
+| `console` | `bool` | sí | Indica si la consola recibe una copia. El valor inicial es verdadero. |

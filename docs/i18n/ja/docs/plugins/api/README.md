@@ -7,7 +7,7 @@ description: Calcite のプラグイン API の仕組み。呼び出し規約、
 
 tools/gen_plugin_abi.calx が plugins/api/v1/calcite_v1.toml から生成したファイルです。手動で編集しないでください。
 
-バージョン 1.145。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
+バージョン 1.146。定義元は [`plugins/api/v1/calcite_v1.toml`](../../../../../../plugins/api/v1/calcite_v1.toml)、設計は [`docs/plugins/DESIGN.md`](../../../../../plugins/DESIGN.md) にあります（D2274）。
 
 Calcite とプラグインの間の安定したフラットな ABI です。ネイティブプラグインは `calcite_v1_bind` に渡されたホストテーブルを使い、WASM プラグインは `calcite_v1` モジュールから同じ関数をインポートします。引数は単純な C と WASM の値に限られます。整数、浮動小数点数、64 ビットハンドル、コンテキストトークン、プラグイン自身のメモリを指すポインターと長さの組です。
 
@@ -197,6 +197,7 @@ Calcite とプラグインの間の安定したフラットな ABI です。ネ�
 | `reserved_loot` | 33 | いいえ | ルートテーブルに応じて未開封のチェストと樽を予約します。厳格モードでは、信頼済みのプラグインにも明示的な許可が必要です。 |
 | `ore_settings` | 34 | いいえ | 次回起動時に使う `calcite.properties` の鉱石設定を 4 項目変更します。`require-trusted-plugins=false` でも、信頼済みのプラグインでも、所有者の明示的な許可が必要です。 |
 | `pause_hold` | 35 | いいえ | 無人のサーバーでティックを継続します。信頼されたプラグインでも所有者の明示的な許可が必要です。拒否が優先されます。 |
+| `broadcast_filter` | 36 | いいえ | `server_broadcast` が送るシステムメッセージとその権限や宛先を読み取り、配信を制御します。厳格モードでは信頼済みのプラグインでも明示的な許可が必要です。 |
 
 ### 権限別インポート {#imports-by-capability}
 

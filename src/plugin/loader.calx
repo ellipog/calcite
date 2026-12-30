@@ -51,7 +51,7 @@ import plugin.async_io.{Completion, IoTape, MemoryTape}
 import plugin.carry.{Carried, rebase}
 import plugin.virtual.{Spec, VirtualOp}
 import plugin.abi_v1.{STATUS_PENDING}
-import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_TAB_COMPLETE}
+import plugin.abi_v1.{EVENT_HOT_RESTART_ADOPT, EVENT_PLAYER_CHANGE_SERVER, EVENT_PLAYER_JOIN, EVENT_PLAYER_KICK, EVENT_PLAYER_QUIT, EVENT_PLAYER_TRANSFER, EVENT_PLUGIN_BROADCAST, EVENT_TAB_COMPLETE}
 import plugin.service_host.{Broadcast, Departures, LiveInputs, ServerFacts, ServiceHost, ServiceUndo, Snapshot}
 import plugin.services.{Delivery, Finder, Firing, Follows, MAX_BEHIND, MAX_BEHIND_BYTES, MAX_RETAINED, MAX_RETAINED_BYTES, Message, Place, PostSnapshot, Scheduled, Scheduler, SchedulerSnapshot, Target, loading_chunk}
 import plugin.callbacks.{answer_ok}
@@ -470,6 +470,8 @@ pub enum Notice {
     /// claim.
     InvalidBlockRulesOverride
     RestoreFailed(String)
+    /// The filter and the fields it changed, never the announcement or its audience.
+    BroadcastFiltered(String, String)
     /// A line a plugin logged: its ID, level and text.
     Log(String, u32, String)
     /// A fault in a plugin's call.
@@ -4689,7 +4691,7 @@ fn seal_safe_event(event: u32) -> bool {
         // What went as entities ticked is told once they have (CAL-2896).
         EVENT_ENTITY_REMOVE => true,
         EVENT_WEATHER_CHANGE | EVENT_DATAPACK_RELOAD | EVENT_SERVER_STARTED | EVENT_SERVER_STOPPING | EVENT_AUTOSAVE | EVENT_PLUGIN_ENABLED | EVENT_PLUGIN_DISABLED | EVENT_PLAYER_TELEPORT_RESULT | EVENT_WORLD_RESTORE_RESULT => true,
-        EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE => true,
+        EVENT_WORLD_STATE_CHANGE | EVENT_GAME_RULE_CHANGE | EVENT_PLUGIN_BROADCAST => true,
         _ => false,
     }
 }
@@ -8406,6 +8408,18 @@ impl PluginHost {
                 }
                 if let f = out.fault { if f.disabled { outcome.disabled = true } }
                 if scope == SCOPE_NET and out.fault == none { outcome.actions.push((plugin, out.effects.actions.copy())) }
+                if event == EVENT_PLUGIN_BROADCAST and out.fault == none and out.code() >= 0 {
+                    var changes = List<String>()
+                    if let next = out.effects.cancelled {
+                        if next != outcome.cancelled { changes.push("cancelled={next}") }
+                    }
+                    if not out.effects.event_input.is_empty() and out.effects.event_input != current {
+                        changes.extend(out.effects.touched)
+                    }
+                    if not changes.is_empty() {
+                        self.notices.push(Notice.BroadcastFiltered(self.plugins[plugin].manifest.id.copy(), changes.join(", ")))
+                    }
+                }
                 outcome.cancelled = out.effects.cancelled ?? outcome.cancelled
                 if event == EVENT_PLAYER_USE_ITEM and out.fault == none and out.status != none and out.code() >= 0 {
                     if let plan = out.effects.grant {
@@ -10519,6 +10533,14 @@ impl PluginHost {
                 if kept.knows_entity(id) and finder.place_of(Target.Entity(id)) == Place.Gone { kept.erase_entity(id) }
             }
         }
+    }
+
+    /// A broadcast already being filtered cannot queue another one for the next barrier.
+    pub fn filter_broadcast(mut self, frame: List<u8>) -> EventOutcome {
+        if let services = mut self.services { services.value.filtering_broadcast = true }
+        let outcome = self.dispatch_fields(EVENT_PLUGIN_BROADCAST, SCOPE_GLOBAL, frame)
+        if let services = mut self.services { services.value.filtering_broadcast = false }
+        return outcome
     }
 
     pub fn take_broadcasts(mut self) -> List<Broadcast> {

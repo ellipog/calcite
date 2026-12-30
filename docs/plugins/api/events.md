@@ -1887,3 +1887,20 @@ A `/place structure` command finished placing all chunks without errors. Fires o
 | `min` | `block_pos` | no | The lowest coordinates of the final piece bounds, inclusive. |
 | `max` | `block_pos` | no | The highest coordinates of the final piece bounds, inclusive. |
 | `piece_count` | `i32` | no | The number of pieces in the final start. |
+
+## plugin_broadcast
+
+A plugin's system message is ready at the barrier. Requires `broadcast_filter`. Cancelling stops delivery to players and the console.
+
+| ID | Since | Scopes | Cancellable | Feature |
+| --- | --- | --- | --- | --- |
+| 118 | 1.146 | global | yes | `core` |
+
+| Field | Type | Mutable | Description |
+| --- | --- | --- | --- |
+| `plugin` | `str` | no | ID of the sending plugin. A plugin receives its own announcements too. |
+| `message` | `text` | yes | The text component to send. |
+| `permission` | `str` | no | The original permission node, or an empty string for everyone. |
+| `players` | [`list:handle:player`](README.md#handles) | no | Eligible online players, in join order. No handler can add a player. |
+| `excluded_recipients` | [`list:handle:player`](README.md#handles) | yes | Skip these players. Replacing the list replaces prior exclusions. Unknown and duplicate handles have no effect. Optional. |
+| `console` | `bool` | yes | Whether to send a copy to the console. Starts true. |

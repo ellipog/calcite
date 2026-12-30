@@ -53,7 +53,7 @@ Wynik: [`layouts:PlayerInfo`](types.md#playerinfo). Jeden rekord na każdego gra
 
 ## server_broadcast
 
-Wysyła wiadomość systemową do wszystkich graczy online lub tylko do tych, którzy mają wskazane uprawnienie. Wiadomość jest rozsyłana przy barierze synchronizacji w tym samym ticku.
+Wysyła wiadomość systemową do wszystkich graczy online lub tylko do tych, którzy mają wskazane uprawnienie. Wiadomość jest rozsyłana przy barierze synchronizacji w tym samym ticku. Zwraca `denied` podczas `plugin_broadcast`, również w usługach wywołanych przez procedurę obsługi.
 
 | ID | Od wersji | Zakresy | Uprawnienie | Funkcja | API |
 | --- | --- | --- | --- | --- | --- |
