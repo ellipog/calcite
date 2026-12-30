@@ -348,7 +348,37 @@ Kommandon, strukturer och föremål lägger NBT i en blockentitet utan att fråg
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Dess låda, ett block som den går igenom, och vad blocken som den är i gör med den. |
 | `live_entity_watch` | Ber om `entity_load`, `entity_unload` och `entity_tick` för vanillas entiteter av en typ, eller om `item_come`. |
 | `live_watchers` | Spelarna som ser den. |
-| `live_collide`, `live_clip` | Hur långt en låda kan flytta sig, och vad en linje möter. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Hur långt en låda kan flytta sig, och vad en linje möter. |
+
+`live_clip` ger fortfarande en enda `LiveHit`. `live_clip_hits` ger en `LiveRayHit` per träff med `fluid` satt till 0 för ett block eller 1 för en vätska. Samma cell kan ge båda träffarna, den närmaste först. Vid exakt samma avstånd kommer blocket först. När vätskor är avstängda är blockträffarna oförändrade. Ändpunkterna ligger kvar och otillgängliga celler hoppas över.
+
+`Ray.directed` tar en startpunkt, en riktning skild från noll och en ändlig räckvidd i block. `Ray.first_block` skickar varje träff på ett block eller en vätska till filtret som en `LiveRayHit` och returnerar den första godkända träffen som `LiveRayHit?`. Exemplet `first_water` bortser från block, även väggar.
+
+`Ray.first` testar även boxarna som `live_entities` ger för masken. Båda listorna läses innan filtren körs. Om linjen börjar i en entitetsbox får du startpunkten utan sida. En linje med längden noll saknar mål. Ange `padding` från 0 till 4096 för att enbart utöka entitetsboxarna.
+
+Resultatet kan vara `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` eller `RayTarget.Entity`. En entitet vinner bara om den är mer än `1e-7` block närmare än den godkända träffen på ett block eller en vätska. Utgå från spelarens ögon och uteslut spelaren själv som i `aim`.
+
+`inside` är 1 när formen innehåller punkten en tusendel längs den ursprungliga linjen. Resultatet behåller den punkten. Bara när avstånden jämförs räknar `Ray.first` avståndet till träffen som noll om startpunkten ligger i den träffade cellen. Cellen omfattar de nedre gränserna men utesluter de övre.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
 
 `source` anger vilket volymreglage i `SoundSource` som gäller. En zombie har ett eget stegljud i `step`. Om `step` saknas, kontrollera `step_from_block`. För en spelare är värdet `true` och blocket under fötterna avgör ljudet. För ett bi är värdet `false` och det finns inget vanligt stegljud. Bara mobbar har `volume` och `ambient_interval`. Intervallet mäts i tick. En skyltdocka har inget av fälten.
 
@@ -586,11 +616,12 @@ Lägg till `SpawnRule` i `spawn_conditions` för att djuren ska dyka upp naturli
 
 I ett liveanrop fungerar också funktioner i region- och det globala scopet som inte går efter en region: `log`, `id_resolve`, `player_send`, `data_read` och `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` och så vidare. De fungerar för vilken spelare som helst, var de än är, och kräver samma behörigheter som annars. Det som de ändrar händer när anropet är slut, och inte alls om det misslyckas.
 
-De här fungerar inte, och har en livefunktion i stället:
+De här vanliga funktionerna är inte tillgängliga i ett liveanrop.
 
-| I stället för | Som ger | Använd |
+| I stället för | Som ger | Alternativ |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Anropa funktionen i region- eller serveromfång. |
 | `entity_spawn` och andra anrop på en regions entiteter | `wrong_phase` eller `unsupported` | `live_entity_spawn` och de andra |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -636,7 +667,7 @@ impl Notes {
 | Minne | `plugin-heap-mb`, 256 MiB som standard, eller pluginens egen `heap-mb` i `plugins/capabilities.toml`, upp till 1024. Det rymmer allt som instansen håller, så länge den kör. |
 | Logg | 128 rader eller 64 KiB i ett anrop. |
 | `live_blocks_read` | 4 096 block. |
-| `live_clip` | 4 096 block längs varje axel. |
+| `live_clip`, `live_clip_hits` | 4 096 block längs varje axel. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33 554 432 block som lådan och dess väg går över, och en väg på 1 000 längs varje axel. |
 | `live_tick_schedule` | 72 000 tickar. |
 | Positioner | 30 000 000 block från mitten längs x och z, och 20 000 000 längs y. |

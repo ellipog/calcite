@@ -241,6 +241,7 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 | Wywołanie | Działanie | Błędy |
 | --- | --- | --- |
 | `block_get(world, pos)` | Zwraca stan bloku w podanym miejscu według stanu świata w chwili wywołania. Dla dostawcy `mob_ai` w fazie `sense` jest to stan sprzed ruchu jakiegokolwiek bytu w tym ticku, a w fazie `act` stan z początku tury moba, uwzględniający zmiany z wcześniejszych tur. W wywołaniu `combat` liczy się stan z chwili trafienia. Powyżej i poniżej świata funkcja zwraca `minecraft:void_air`. | `out_of_region` dla innego świata lub pozycji poza regionem wywołania. `not_found`, jeśli chunk nie jest w pełni wczytany. `stale_handle`, jeśli świat nie jest wczytany. `wrong_phase` w wywołaniu dostawcy uprawnień. |
+| `block_conditions(world, pos)` | Stan bloku, biom, temperatura, opady i reguła duszenia w tym miejscu. | `bad_argument`, `out_of_region`, `not_found`, `conflict`, `wrong_phase`, `stale_handle`, `unsupported`. |
 | `block_set(world, pos, state, flags)` | Po pomyślnym zakończeniu wywołania ustawia stan bloku w podanym miejscu, tak jak `setBlock` z flagami `flags` w standardowym Minecrafcie. Zobacz, [kiedy serwer ustawia bloki](#when-blocks-are-set). | `bad_argument` dla pozycji powyżej lub poniżej świata, nieprawidłowego stanu lub nieznanej flagi. `out_of_region` dla innego świata lub pozycji poza regionem wywołania. `not_found`, jeśli chunk nie jest w pełni wczytany. `budget_exceeded` po przekroczeniu 32 768 bloków w jednym wywołaniu, wliczając wywołane w nim usługi. `stale_handle`, jeśli świat nie jest wczytany. `wrong_phase` w wywołaniu `mob_ai`, `combat`, `block_rules` lub dostawcy uprawnień. |
 | `block_decay_leaves(world, pos, state)` | Dodaje do kolejki naturalny tick liści, które nie są trwałe i mają odległość 7. W chwili zapisu stan liści musi się nadal zgadzać. Obowiązują zwykłe zasady ochrony, przetwarzania ticków i wypadania przedmiotów. Jeśli wywołasz tę funkcję podczas losowych ticków chunków, serwer wykona operację po ich zakończeniu. | Jak w `block_set`. |
 | `blocks_read(world, box)` | Odczytuje wszystkie stany bloków w obszarze `BlockBox`, włącznie z oboma narożnikami. Zwraca je jako wartości `u32` w porządku little-endian, kolejno według Y, Z i X, więc X zmienia się najszybciej. Limit wynosi 4096 bloków, np. sześcian 16 × 16 × 16. Każdy blok jest odczytywany tak jak przez `block_get`. | `bad_argument` dla ponad 4096 bloków lub odwróconych granic na którejkolwiek osi. `out_of_region` dla innego świata lub obszaru sięgającego do chunka poza regionem wywołania. `not_found`, jeśli choć jeden chunk w obszarze nie jest w pełni wczytany. Funkcja nic wtedy nie odczytuje. `stale_handle`, jeśli świat nie jest wczytany. `wrong_phase` w wywołaniu dostawcy uprawnień. |
@@ -248,6 +249,21 @@ Przy zapisie podajesz flagi [`BlockUpdate`](api/types.md#blockupdate), tak jak w
 | `block_entity_nbt_read(world, pos)` | Zwraca dane NBT bytu blokowego w takiej postaci, jaką pokazuje `/data get block`. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Scala podane dane NBT z danymi bytu blokowego, tak jak `/data merge block`, i wysyła wynik do klientów. | `out_of_region`. `not_found`, jeśli nie ma tam bytu blokowego. `bad_layout`, jeśli bajty nie tworzą pojedynczego tagu NBT, i `bad_argument`, jeśli nie jest to tag złożony. `denied` bez uprawnienia `console` w przypadku bloków, których dane w standardowym Minecrafcie mogą zmieniać tylko operatorzy. Należą do nich bloki poleceń, pulpity, tabliczki, wiszące tabliczki, generatory potworów i generatory prób. `budget_exceeded` po przekroczeniu 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Ustawia tabelę łupów i ziarno dla wczytanego bloku pojemnika w tym regionie, tak jak `/data merge block`. Łupy pozostają do wylosowania. Funkcja wymaga uprawnienia `world_write`. Aby w tym samym wywołaniu przypisać łupy nowo postawionemu pojemnikowi, dodaj tę operację do kolejki po `block_set`. Wartość zero oznacza użycie standardowego źródła losowości. | `bad_argument` dla nieprawidłowego identyfikatora tabeli lub bloku, który nie przechowuje tabeli łupów. |
+
+### Biom, klimat i duszenie w miejscu bloku {#biome-climate-and-suffocation-at-a-block}
+
+Od wersji API 1.144 konteksty `RegionCtx` i `ServerCtx` mogą odczytać [`BlockConditions`](api/types.md#blockconditions) z w pełni wczytanego chunka. `ChunkView.biome` pobiera próbkę co czwarty blok wzdłuż każdej osi. `block_conditions` odczytuje biom ustalony dla dokładnych współrzędnych z uwzględnieniem zmian wprowadzonych przez `fillbiome`. Wywołanie w regionie widzi dotychczasowy blok do chwili zastosowania oczekujących zmian.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, RegistryEntry, World}
+
+fn biome_name(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let here = try ctx.block_conditions(world, pos)
+    return try ctx.id_name(RegistryEntry { raw: here.biome })
+}
+```
+
+`temperature` uwzględnia poziom morza w tym świecie. `downfall` może wynosić zero również przy udanym odczycie. Brak danych klimatycznych daje `not_found`. `suffocating` uwzględnia bieżącą regułę bloku, w tym położenie wieka shulkerowej skrzyni. Obrażenia zależą też od pozycji i odporności bytu. Jeśli po zapisie wywołanie serwerowe zwróci `conflict`, ponów odczyt po zastosowaniu zmiany.
 
 ### Ustawione sztandary {#placed-banners}
 

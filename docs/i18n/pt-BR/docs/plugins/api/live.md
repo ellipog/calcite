@@ -2893,3 +2893,25 @@ int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8
 | `damage` | `str` | Tipo de dano usado para escolher o som do jogador ferido e verificar a armadura do lobo. Um tipo desconhecido retorna `not_found`. |
 
 Resultado: `bytes`. Um composto NBT sempre inclui `source` (Int, um valor de `SoundSource`), `step_from_block` (Byte, 0 ou 1) e os IDs de som `swim`, `splash`, `fast_splash` (String). Os IDs opcionais do tipo String são `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Sons indisponíveis ou desativados são omitidos. Se faltar `step`, o valor 1 indica que o bloco sob os pés determina o som e 0 indica que não há som de passos habitual. Só os mobs têm `volume` (Float) e `ambient_interval` (Int, em ticks). Um manequim não tem nenhum dos dois. Ignore as chaves desconhecidas adicionadas no futuro.
+
+## live_clip_hits
+
+Percorre as células na ordem de `live_clip` com os extremos originais, até 4096 blocos por eixo. Se o segmento atingir um bloco e um fluido na mesma célula, retorna os dois contatos, o mais próximo primeiro. Em caso de empate exato, o bloco vem primeiro.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | O mundo. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Onde começa. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Onde termina. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Que forma de cada bloco conta. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Que fluidos contam. |
+
+Resultado: [`layouts:LiveRayHit`](types.md#liverayhit). Um `LiveRayHit` por contato. Com os fluidos desativados, só restam os contatos com blocos. Se não houver contato ou o segmento tiver comprimento zero, a lista fica vazia.

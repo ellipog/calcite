@@ -2893,3 +2893,25 @@ int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8
 | `damage` | `str` | プレイヤーの被ダメージ音の選択とオオカミの鎧の判定に使うダメージの種類。未知の種類では `not_found` を返します。 |
 
 結果: `bytes`. NBT 複合タグには必ず `source`（Int、`SoundSource` の値）、`step_from_block`（Byte、0 または 1）、音の ID `swim`、`splash`、`fast_splash`（String）が入ります。任意の String 型の ID は `small_fall`、`big_fall`、`hurt`、`death`、`step`、`ambient`、`celebrate`、`bucket` です。利用できない音や無効な音は省略します。`step` がない場合、1 なら足元のブロックで足音が決まり、0 なら通常の足音はありません。`volume`（Float）と `ambient_interval`（Int、ティック単位）は Mob のみにあり、マネキンにはどちらもありません。後から追加された未知のキーは無視してください。
+
+## live_clip_hits
+
+元の両端点を使い、各軸で最大 4096 ブロックまで `live_clip` と同じ順序でマスをたどります。同じマスでブロックと液体の両方に当たると、両方の交点を近い順に返します。距離が完全に等しい場合はブロックが先です。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `from` | [`layout:Vec3`](types.md#vec3) | 始点。 |
+| `to` | [`layout:Vec3`](types.md#vec3) | 終点。 |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | 各ブロックのどの形を数えるか。 |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | どの液体を数えるか。 |
+
+結果: [`layouts:LiveRayHit`](types.md#liverayhit). 交点ごとに `LiveRayHit` を 1 件返します。液体を対象外にするとブロックの交点だけになります。交点がない場合や長さ 0 の線分では空のリストを返します。

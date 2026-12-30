@@ -2893,3 +2893,25 @@ int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8
 | `damage` | `str` | A damage type for the player’s hurt sound and the wolf’s armor check. An unknown type gives `not_found`. |
 
 Result: `bytes`. An NBT compound. Required fields are `source` (Int, a `SoundSource` value), `step_from_block` (Byte, 0 or 1) and the sound IDs `swim`, `splash`, `fast_splash` (String). The optional String IDs are `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Unavailable or disabled sounds are omitted. Without `step`, 1 means the block underfoot supplies the sound and 0 means no usual footstep. Only mobs have `volume` (Float) and `ambient_interval` (Int, ticks). A mannequin has neither. Ignore unknown keys added later.
+
+## live_clip_hits
+
+Visit cells in `live_clip` order with the original endpoints, up to 4,096 blocks per axis. If the line hits both a block and a fluid in one cell, return both, nearer first. An exact tie puts the block first.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | The world. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Where it starts. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Where it ends. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Which shape of each block counts. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Which fluids count. |
+
+Result: [`layouts:LiveRayHit`](types.md#liverayhit). One `LiveRayHit` per contact. With fluids disabled, only block hits remain. A miss or a zero-length line gives an empty list.

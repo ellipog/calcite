@@ -2893,3 +2893,25 @@ int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8
 | `damage` | `str` | Schadensart für das Verletzungsgeräusch des Spielers und die Prüfung der Wolfsrüstung. Eine unbekannte Art ergibt `not_found`. |
 
 Ergebnis: `bytes`. Ein NBT-Compound enthält immer `source` (Int, ein Wert aus `SoundSource`), `step_from_block` (Byte, 0 oder 1) und die Geräusch-IDs `swim`, `splash`, `fast_splash` (String). Weitere mögliche IDs vom Typ String sind `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Nicht verfügbare oder abgeschaltete Geräusche fehlen. Fehlt `step`, bestimmt bei 1 der Block unter den Füßen das Geräusch. Bei 0 gibt es kein gewöhnliches Schrittgeräusch. Nur Mobs haben `volume` (Float) und `ambient_interval` (Int, in Ticks). Eine Schaufensterpuppe hat beides nicht. Ignoriere unbekannte Schlüssel, die später hinzukommen.
+
+## live_clip_hits
+
+Durchläuft die Zellen in der Reihenfolge von `live_clip` mit den ursprünglichen Endpunkten, höchstens 4096 Blöcke je Achse. Trifft die Strecke in einer Zelle Block und Flüssigkeit, kommen beide Treffer zurück, der nähere zuerst. Bei genau gleichem Abstand kommt der Block zuerst.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Die Welt. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Der Startpunkt. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Der Endpunkt. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Welche Form jedes Blocks zählt. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Welche Flüssigkeiten zählen. |
+
+Ergebnis: [`layouts:LiveRayHit`](types.md#liverayhit). Ein `LiveRayHit` je Treffer. Ohne Flüssigkeiten bleiben nur Blocktreffer. Ohne Treffer oder bei einer Strecke der Länge null bleibt die Liste leer.

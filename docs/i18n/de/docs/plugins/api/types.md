@@ -1994,3 +1994,31 @@ Zugehörigkeit eines Angreifers zu einem Überfall in seiner Welt. 32 Byte, ausg
 | `leader` | `u32` | 20 | 1, wenn er diese Welle anführt. Ein Patrouillenführer muss keine Welle anführen. |
 | `active` | `u32` | 24 | 1, solange der Überfall läuft. Nach seinem Ende bleibt der Wert noch eine Weile 1. Ist das Zentrum des Überfalls nicht geladen, ist er 0. |
 | `can_join` | `u32` | 28 | 1, wenn die Kreatur rekrutiert werden darf. Gesundheit, Leerlaufzeit und Position spielen ebenfalls eine Rolle. |
+
+### BlockConditions
+
+Blockzustand, Biom und Klima an einem geladenen Block. 24 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Handle des Registry-Eintrags für das an genau diesem Block ermittelte Biom. |
+| `temperature` | `f32` | 8 | Temperatur nach Anwendung des Biommodifikators und der Höhenkorrektur für den Meeresspiegel dieser Welt. |
+| `downfall` | `f32` | 12 | Niederschlagswert desselben Bioms, unabhängig vom aktuellen Wetter. |
+| `state` | `u32` | 16 | Die Laufzeit-ID des Blockzustands. |
+| `suffocating` | `u32` | 20 | 1, wenn der Block hier Ersticken verursacht, sonst 0. Bei einer Shulkerkiste muss der Deckel geschlossen sein. |
+
+### LiveRayHit
+
+Ein Treffer der Strecke auf einen Block oder eine Flüssigkeit. 48 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Die X-Koordinate des Treffers. |
+| `y` | `f64` | 8 | Die Y-Koordinate des Treffers. |
+| `z` | `f64` | 16 | Die Z-Koordinate des Treffers. |
+| `block_x` | `i32` | 24 | Die X-Koordinate der Zelle. |
+| `block_y` | `i32` | 28 | Die Y-Koordinate der Zelle. |
+| `block_z` | `i32` | 32 | Die Z-Koordinate der Zelle. |
+| `side` | `u32` | 36 | Die getroffene Seite (0 unten, 1 oben, 2 Norden, 3 Süden, 4 Westen, 5 Osten). |
+| `fluid` | `u32` | 40 | 1 für eine Flüssigkeit, 0 für einen Block. |
+| `inside` | `u32` | 44 | 1, wenn der Punkt bei einem Tausendstel der ursprünglichen Strecke innerhalb der Form liegt, sonst 0. Bei 1 ist dieser Punkt der gemeldete Treffer. |

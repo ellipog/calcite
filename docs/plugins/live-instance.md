@@ -348,7 +348,37 @@ Commands, structures and items put NBT into a block entity without asking. `bloc
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Its box, a block it goes through, and what the blocks it's in do to it. |
 | `live_entity_watch` | Asks for `entity_load`, `entity_unload` and `entity_tick` of vanilla's entities of a type, or for `item_come`. |
 | `live_watchers` | The players who see it. |
-| `live_collide`, `live_clip` | How far a box can move, and what a line meets. |
+| `live_collide`, `live_clip`, `live_clip_hits` | How far a box can move, and what a line meets. |
+
+`live_clip` still returns a single `LiveHit`. `live_clip_hits` returns a `LiveRayHit` for each contact, with `fluid` set to 0 for a block or 1 for a fluid. A cell can give both hits, nearer first. The block comes first on an exact tie. Disabling fluids leaves the same block hits as before. The line keeps its endpoints and skips unavailable cells.
+
+`Ray.directed` takes a start, a nonzero direction and a finite reach in blocks. `Ray.first_block` passes each block or fluid contact to your predicate as a `LiveRayHit` and returns the first match as `LiveRayHit?`. The `first_water` example ignores blocks, even walls.
+
+`Ray.first` also tests the boxes returned by `live_entities` with the requested mask. It reads both lists before running either predicate. A start inside an entity box gives the starting point and no face. A zero-length line gives no target. Set `padding` from 0 to 4096 to expand only the entity boxes.
+
+The result can be `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` or `RayTarget.Entity`. An entity wins only if it is closer than the accepted block or fluid by more than `1e-7` blocks. When casting from a player’s eyes, exclude that player as `aim` does.
+
+`inside` is 1 when the shape contains the point one thousandth along the original line. That point stays in the result. For ranking only, `Ray.first` counts this contact at distance zero if the start lies in the hit cell. The cell includes its lower bounds and excludes its upper bounds.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
 
 `source` identifies the `SoundSource` volume control. A zombie has its own `step`. When `step` is absent, check `step_from_block`. For a player it is `true`, so the block underfoot determines the sound. For a bee it is `false`, so there is no usual footstep. Only mobs have `volume` and `ambient_interval`. The interval is in ticks. A mannequin has neither field.
 
@@ -586,11 +616,12 @@ Add `SpawnRule` entries to `spawn_conditions` for natural spawning. A rule witho
 
 In a live call, functions of the region and global scope that don't go by a region work too: `log`, `id_resolve`, `player_send`, `data_read` and `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send` and so on. They work for any player, wherever they are, and need the same capabilities as elsewhere. What they change happens once the call has ended, and not at all if it fails.
 
-These don't work, and have a live function instead:
+These ordinary calls are unavailable in a live callback.
 
 | Instead of | Which gives | Use |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Call it in region or server scope. |
 | `entity_spawn` and other calls on a region's entities | `wrong_phase` or `unsupported` | `live_entity_spawn` and the others |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -636,7 +667,7 @@ impl Notes {
 | Memory | `plugin-heap-mb`, 256 MiB by default, or the plugin's own `heap-mb` in `plugins/capabilities.toml`, up to 1024. It holds everything the instance keeps, for as long as it runs. |
 | Log | 128 lines or 64 KiB in one call. |
 | `live_blocks_read` | 4,096 blocks. |
-| `live_clip` | 4,096 blocks along each axis. |
+| `live_clip`, `live_clip_hits` | 4,096 blocks along each axis. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33,554,432 blocks that the box and its way go over, and a way of 1,000 along each axis. |
 | `live_tick_schedule` | 72,000 ticks. |
 | Positions | 30,000,000 blocks from the middle along x and z, and 20,000,000 along y. |

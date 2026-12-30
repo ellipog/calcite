@@ -1994,3 +1994,31 @@ En angripers deltakelse i raid i sin verden. 32 byte, justert til 8 byte.
 | `leader` | `u32` | 20 | 1 hvis angriperen leder denne bølgen. En patruljeleder trenger ikke lede en bølge. |
 | `active` | `u32` | 24 | 1 hvis raidet er i gang. Verdien er 1 en stund etter at raidet er over, og 0 mens sentrum av raidet ikke er lastet inn. |
 | `can_join` | `u32` | 28 | 1 hvis skapningen kan rekrutteres. Helse, tid uten aktivitet og posisjon spiller også inn. |
+
+### BlockConditions
+
+Tilstand, biom og klima for én innlastet blokk. 24 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Håndtaket til registeroppføringen for biomet som er fastsatt akkurat ved denne blokken. |
+| `temperature` | `f32` | 8 | Temperaturen etter biomets justering og høydejusteringen ut fra havnivået i denne verdenen. |
+| `downfall` | `f32` | 12 | Nedbørsverdien for samme biom, uavhengig av været nå. |
+| `state` | `u32` | 16 | Blokktilstandens ID ved kjøring. |
+| `suffocating` | `u32` | 20 | 1 hvis blokken fører til kvelning her, ellers 0. En shulkerboks må ha lukket lokk. |
+
+### LiveRayHit
+
+Ett treff på en blokk eller en væske langs linjen. 48 byte, justert til 8 byte.
+
+| Felt | Type | Forskyvning | Betydning |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | X-koordinaten til treffpunktet. |
+| `y` | `f64` | 8 | Y-koordinaten til treffpunktet. |
+| `z` | `f64` | 16 | Z-koordinaten til treffpunktet. |
+| `block_x` | `i32` | 24 | X-koordinaten til cellen. |
+| `block_y` | `i32` | 28 | Y-koordinaten til cellen. |
+| `block_z` | `i32` | 32 | Z-koordinaten til cellen. |
+| `side` | `u32` | 36 | Siden den møtte (0 ned, 1 opp, 2 nord, 3 sør, 4 vest, 5 øst). |
+| `fluid` | `u32` | 40 | 1 for en væske, 0 for en blokk. |
+| `inside` | `u32` | 44 | 1 hvis punktet en tusendel langs den opprinnelige linjen ligger inne i formen, ellers 0. Ved 1 er dette punktet treffpunktet som returneres. |

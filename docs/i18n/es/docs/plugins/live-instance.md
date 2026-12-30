@@ -348,7 +348,37 @@ Los comandos, las estructuras y los objetos ponen NBT en una entidad de bloque s
 | `live_entity_box`, `live_entity_through`, `live_entity_block_effects` | Su caja, un bloque que atraviesa, y lo que le hacen los bloques en los que está. |
 | `live_entity_watch` | Pide `entity_load`, `entity_unload` y `entity_tick` de las entidades de vanilla de un tipo, o `item_come`. |
 | `live_watchers` | Los jugadores que la ven. |
-| `live_collide`, `live_clip` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+| `live_collide`, `live_clip`, `live_clip_hits` | Hasta dónde puede moverse una caja, y con qué se encuentra una línea. |
+
+`live_clip` sigue devolviendo un solo `LiveHit`. `live_clip_hits` devuelve un `LiveRayHit` por impacto, con `fluid` igual a 0 para un bloque o 1 para un fluido. Una celda puede dar ambos impactos, primero el más cercano. En un empate exacto va primero el bloque. Al desactivar los fluidos se mantienen los mismos impactos con bloques. Los extremos no cambian y se omiten las celdas no disponibles.
+
+`Ray.directed` recibe un inicio, una dirección no nula y un alcance finito en bloques. `Ray.first_block` pasa cada impacto con un bloque o fluido a tu filtro como `LiveRayHit` y devuelve la primera coincidencia como `LiveRayHit?`. El ejemplo `first_water` ignora los bloques, incluso las paredes.
+
+`Ray.first` también prueba las cajas que devuelve `live_entities` para la máscara indicada. Lee ambas listas antes de aplicar los filtros. Si la línea empieza dentro de una caja de entidad, devuelve el inicio sin cara. Una línea de longitud cero no tiene objetivo. Usa `padding` de 0 a 4096 para ampliar solo las cajas de las entidades.
+
+El resultado puede ser `RayTarget.Block(LiveRayHit)`, `RayTarget.Fluid(LiveRayHit)` o `RayTarget.Entity`. La entidad solo tiene prioridad si está más de `1e-7` bloques por delante del impacto aceptado con el bloque o fluido. Si el rayo parte de los ojos de un jugador, excluye a ese jugador como en `aim`.
+
+`inside` vale 1 cuando la forma contiene el punto a una milésima del recorrido original. El resultado conserva ese punto. Solo al comparar distancias, `Ray.first` cuenta este impacto a distancia cero si el inicio está en la celda alcanzada. La celda incluye los límites inferiores y excluye los superiores.
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
 
 `source` identifica el control de volumen de `SoundSource`. Un zombi tiene su propio sonido en `step`. Si falta `step`, consulta `step_from_block`. Para un jugador vale `true` y el bloque bajo los pies determina el sonido. Para una abeja vale `false` y no hay sonido de pasos habitual. Solo los mobs tienen `volume` y `ambient_interval`. El intervalo se mide en ticks. Un maniquí no tiene ninguno de los dos campos.
 
@@ -586,11 +616,12 @@ Añade entradas `SpawnRule` a `spawn_conditions` para la aparición natural. Una
 
 En una llamada live también funcionan las funciones del ámbito de región y global que no dependen de una región: `log`, `id_resolve`, `player_send`, `data_read` y `data_write`, `task_schedule`, `message_send`, `async_file`, `custom_payload_send`, etc. Funcionan para cualquier jugador, esté donde esté, y necesitan las mismas capacidades que en otros sitios. Lo que cambian ocurre cuando la llamada ha terminado, y no ocurre si falla.
 
-Estas no funcionan, y tienen en su lugar una función live:
+Estas funciones ordinarias no están disponibles en una llamada live.
 
-| En lugar de | Que da | Usa |
+| En lugar de | Que da | Alternativa |
 | --- | --- | --- |
 | `block_get`, `block_set`, `blocks_read`, `blocks_write` | `out_of_region` | `live_block_get`, `live_block_set`, `live_blocks_read` |
+| `block_conditions` | `out_of_region` | Úsala en el ámbito de región o de servidor. |
 | `entity_spawn` y otras llamadas sobre las entidades de una región | `wrong_phase` o `unsupported` | `live_entity_spawn` y las demás |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -636,7 +667,7 @@ Para esto `part_call` tiene que pasar `CALL_KIND_ASYNC`, y un plugin que tambié
 | Memoria | `plugin-heap-mb`, 256 MiB por defecto, o el `heap-mb` propio del plugin en `plugins/capabilities.toml`, hasta 1024. Contiene todo lo que guarda la instancia, mientras esté en marcha. |
 | Registro | 128 líneas o 64 KiB en una llamada. |
 | `live_blocks_read` | 4.096 bloques. |
-| `live_clip` | 4.096 bloques en cada eje. |
+| `live_clip`, `live_clip_hits` | 4.096 bloques en cada eje. |
 | `live_collide`, `live_entity_move`, `live_entity_box` | 33.554.432 bloques que abarquen la caja y su recorrido, y un recorrido de 1.000 en cada eje. |
 | `live_tick_schedule` | 72.000 ticks. |
 | Posiciones | 30.000.000 de bloques desde el centro en x y z, y 20.000.000 en y. |

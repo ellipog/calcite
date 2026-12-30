@@ -241,6 +241,7 @@ Skrivningar tar [`BlockUpdate`](api/types.md#blockupdate)-flaggor, som vanillas 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
 | `block_get(world, pos)` | Blocktillståndet på en position, från världen som den är medan anropet körs. I `mob_ai`s `sense` är det som den var innan någon entitet rörde sig den här ticken, i `act` som den är när mobbens tur börjar, med det som tidigare turer ändrade, och i ett `combat`-anrop som den är vid träffen. Ovanför och under världen är det `minecraft:void_air`. | `out_of_region` för en annan värld eller en position utanför den anropande regionen. `not_found` där dess chunk inte är helt inläst. `stale_handle` för en värld som inte är inläst. `wrong_phase` i en behörighetsleverantörs anrop. |
+| `block_conditions(world, pos)` | Blocktillstånd, biom, temperatur, nederbördsvärde och kvävningsregel på den här positionen. | `bad_argument`, `out_of_region`, `not_found`, `conflict`, `wrong_phase`, `stale_handle`, `unsupported`. |
 | `block_set(world, pos, state, flags)` | Sätter blocktillståndet på en position, som vanillas `setBlock` gör med `flags`, när anropet har lyckats. Se [När block sätts](#when-blocks-are-set). | `bad_argument` för en position ovanför eller under världen, ett tillstånd som inte finns eller en okänd flagga. `out_of_region` för en annan värld eller en position utanför den anropande regionen. `not_found` där dess chunk inte är helt inläst. `budget_exceeded` efter 32 768 block i ett anrop, dess tjänsters inräknade. `stale_handle` för en värld som inte är inläst. `wrong_phase` i ett `mob_ai`-, `combat`- eller `block_rules`-anrop eller en behörighetsleverantörs anrop. |
 | `block_decay_leaves(world, pos, state)` | Köar ett naturligt tick för löv med persistent=false och avstånd 7. Samma kontroller, budget och ordning som `block_set`. Ett lyckat anrop köar bara begäran. Ändrade tillstånd, andra block, löv med stöd, permanenta löv och skyddade platser hoppas över. Vanliga tickregler och föremålsdroppar gäller. Begärs det medan chunkarna får sina slumpmässiga tick körs det efter dem. | Samma som `block_set`. |
 | `blocks_read(world, box)` | Varje tillstånd i en `BlockBox`, båda hörnen inräknade, som little-endian `u32` i ordningen Y, sedan Z, sedan X, så att X ändras snabbast. Högst 4 096 block, som en kub på 16 gånger 16 gånger 16. Varje block som `block_get` läser det. | `bad_argument` för mer än 4 096 block eller en sida åt fel håll. `out_of_region` för en annan värld eller en låda som når en chunk utanför den anropande regionen. `not_found`, utan att något läses, där en chunk i lådan inte är helt inläst. `stale_handle` för en värld som inte är inläst. `wrong_phase` i en behörighetsleverantörs anrop. |
@@ -248,6 +249,21 @@ Skrivningar tar [`BlockUpdate`](api/types.md#blockupdate)-flaggor, som vanillas 
 | `block_entity_nbt_read(world, pos)` | En blockentitets NBT, som `/data get block` visar den. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Slår ihop NBT med en blockentitet, som `/data merge block` gör, och skickar den till klienter. | `out_of_region`. `not_found` där det inte finns någon blockentitet. `bad_layout` för bytes som inte är en NBT-tagg, `bad_argument` för en som inte är ett compound. `denied` utan `console` för blocken som vanilla bara låter operatörer sätta data på: kommandoblock, läspulpeter, skyltar, hängande skyltar, spawners och trial spawners. `budget_exceeded` över 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Sätter den oslagna loot-tabellen och seeden för en inläst blockbehållare i den här regionen, som `/data merge block` gör. Kräver `world_write`. Ställ den i kö efter `block_set` för att utrusta en nyss placerad behållare i samma anrop. Noll använder den vanliga slumpkällan. | `bad_argument` för ett ogiltigt tabell-id eller ett block som inte behåller en loot-tabell. |
+
+### Biom, klimat och kvävning vid ett block {#biome-climate-and-suffocation-at-a-block}
+
+Från och med API 1.144 kan `RegionCtx` och `ServerCtx` läsa [`BlockConditions`](api/types.md#blockconditions) från en helt inläst chunk. `ChunkView.biome` läser vart fjärde block längs varje axel. `block_conditions` läser det biom som fastställts för de exakta koordinaterna, inklusive ändringar från `fillbiome`. Ett regionanrop ser det aktuella blocket tills väntande ändringar träder i kraft.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, RegistryEntry, World}
+
+fn biome_name(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let here = try ctx.block_conditions(world, pos)
+    return try ctx.id_name(RegistryEntry { raw: here.biome })
+}
+```
+
+`temperature` tar hänsyn till havsnivån i den här världen. `downfall` kan vara noll även när läsningen lyckas. Saknade klimatdata ger `not_found`. `suffocating` följer blockets aktuella regel, inklusive hur locket på en shulkerlåda står. Om en entitet tar skada beror också på position och immunitet. Om ett serveranrop får `conflict` efter en skrivning, läs på nytt när ändringen har trätt i kraft.
 
 ### Placerade fanor {#placed-banners}
 

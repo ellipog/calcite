@@ -241,6 +241,7 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | Chamada | Faz | Falha com |
 | --- | --- | --- |
 | `block_get(world, pos)` | O estado de bloco em uma posição, do mundo como ele está enquanto a chamada roda. No `sense` de `mob_ai` é como estava antes de qualquer entidade se mover neste tick, em `act` como está no início do turno do mob, com o que os turnos anteriores mudaram, e em uma chamada `combat` como está no momento do golpe. Acima e abaixo do mundo é `minecraft:void_air`. | `out_of_region` para outro mundo ou uma posição fora da região que chama. `not_found` onde o chunk dela não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `wrong_phase` na chamada de um provedor de permissões. |
+| `block_conditions(world, pos)` | Estado do bloco, bioma, temperatura, precipitação e regra de sufocamento nesta posição. | `bad_argument`, `out_of_region`, `not_found`, `conflict`, `wrong_phase`, `stale_handle`, `unsupported`. |
 | `block_set(world, pos, state, flags)` | Define o estado de bloco em uma posição, como o `setBlock` do vanilla faz com `flags`, depois que a chamada dá certo. Veja [Quando os blocos são definidos](#when-blocks-are-set). | `bad_argument` para uma posição acima ou abaixo do mundo, um estado que não existe ou uma flag desconhecida. `out_of_region` para outro mundo ou uma posição fora da região que chama. `not_found` onde o chunk dela não está totalmente carregado. `budget_exceeded` ao passar de 32.768 blocos em uma chamada, contando os dos serviços dela. `stale_handle` para um mundo que não está carregado. `wrong_phase` em uma chamada `mob_ai`, `combat` ou `block_rules` ou na chamada de um provedor de permissões. |
 | `block_decay_leaves(world, pos, state)` | Enfileira um tick natural para folhas não persistentes a distância 7. Usa as verificações, o limite e a ordem de `block_set`. O sucesso só confirma a inclusão na fila. Ignora estados alterados, outros blocos, folhas com suporte ou persistentes e posições protegidas. Valem as regras e os itens soltos de costume. Se for pedido enquanto os chunks recebem seus ticks aleatórios, ele roda depois deles. | O mesmo que `block_set`. |
 | `blocks_read(world, box)` | Todos os estados em um `BlockBox`, incluindo os dois cantos, como `u32`s little-endian na ordem Y, depois Z, depois X, então X muda mais rápido. No máximo 4.096 blocos, como um cubo de 16 por 16 por 16. Cada bloco como `block_get` o lê. | `bad_argument` para mais de 4.096 blocos ou um lado invertido. `out_of_region` para outro mundo ou uma caixa que alcança um chunk fora da região que chama. `not_found`, sem ler nada, onde um chunk da caixa não está totalmente carregado. `stale_handle` para um mundo que não está carregado. `wrong_phase` na chamada de um provedor de permissões. |
@@ -248,6 +249,21 @@ As escritas recebem flags [`BlockUpdate`](../../../../../docs/plugins/api/types.
 | `block_entity_nbt_read(world, pos)` | O NBT de uma entidade de bloco, como `/data get block` o mostra. | `out_of_region`, `not_found`. |
 | `block_entity_nbt_merge(world, pos, nbt)` | Mescla NBT em uma entidade de bloco, como `/data merge block` faz, e a envia aos clientes. | `out_of_region`. `not_found` onde não há entidade de bloco. `bad_layout` para bytes que não são uma única tag NBT, `bad_argument` para uma que não é um compound. `denied` sem `console` para os blocos em que o vanilla só deixa operadores definir dados: blocos de comando, atris, placas, placas suspensas, geradores de criaturas e geradores do desafio. `budget_exceeded` acima de 1 MiB. |
 | `container_set_loot_table(world, pos, table, seed)` | Define a tabela de saque ainda não gerada e a semente de um contêiner carregado nesta região, como `/data merge block`. Requer `world_write`. Chame depois de `block_set` para configurar um contêiner recém-colocado na mesma chamada. Zero usa a fonte aleatória normal. | `bad_argument` se o ID for inválido ou o bloco não aceitar uma tabela de saque. |
+
+### Bioma, clima e sufocamento em um bloco {#biome-climate-and-suffocation-at-a-block}
+
+A partir da API 1.144, `RegionCtx` e `ServerCtx` podem ler [`BlockConditions`](api/types.md#blockconditions) de um chunk totalmente carregado. `ChunkView.biome` coleta uma amostra a cada quatro blocos em cada eixo. `block_conditions` lê o bioma determinado para as coordenadas exatas, incluindo mudanças feitas por `fillbiome`. Uma chamada de região vê o bloco atual até que as gravações pendentes entrem em vigor.
+
+```calx
+import calcite.{AbiError, BlockPos, RegionCtx, RegistryEntry, World}
+
+fn biome_name(ctx: RegionCtx, world: World, pos: BlockPos) -> String ! AbiError {
+    let here = try ctx.block_conditions(world, pos)
+    return try ctx.id_name(RegistryEntry { raw: here.biome })
+}
+```
+
+`temperature` leva em conta o nível do mar deste mundo. `downfall` pode ser zero mesmo quando a leitura tem sucesso. A falta de dados climáticos resulta em `not_found`. `suffocating` segue a regra atual do bloco, inclusive a posição da tampa de uma caixa de shulker. O dano também depende da posição e da imunidade da entidade. Se uma chamada de servidor receber `conflict` após uma gravação, repita a leitura quando a alteração entrar em vigor.
 
 ### Estandartes colocados {#placed-banners}
 

@@ -446,3 +446,22 @@ int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t*
 | `chunk` | [`handle:chunk`](README.md#handles) | En chunk i denne regionen fra `chunk_at` eller den gjeldende `chunk_load`-hendelsen. |
 
 Resultat: `bytes`. Chunkens X og Z som `i32` i little-endian, deretter starter fram til slutten. Hver start og hver del begynner med lengden på nyttelasten som `u32`, uten å regne med selve lengdefeltet. En start inneholder lengden på ID-en i UTF-8 som `u32`, antall referanser som `i32`, antall deler som `u32`, ID-en og delene i lagret rekkefølge. Hver del inneholder lengden på typen i UTF-8 som `u32`, en `BlockBox` der yttergrensene er med, og typen, som er tom hvis den er ukjent. Hopp over eventuelle gjenværende byte på slutten av hver post.
+
+## block_conditions
+
+Leser en helt innlastet chunk uten å laste inn eller generere terreng. Gir `bad_argument` utenfor byggehøyden, `not_found` når blokk-, biom- eller klimadata mangler, `out_of_region` utenfor regionen som kaller, og `conflict` når serverkallet ser en ventende blokkendring. En tilgangssjekk eller et `mob_ai`-kall får `wrong_phase`. Kall uten tilgang til verdener får `unsupported`. Et ugyldig verdenshåndtak gir `stale_handle`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Verdenen som skal leses. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Blokkens posisjon i denne verdenen. |
+
+Resultat: [`layout:BlockConditions`](types.md#blockconditions). Forholdene ved denne blokken.

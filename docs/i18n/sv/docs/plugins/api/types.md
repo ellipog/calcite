@@ -1994,3 +1994,31 @@ En angripares deltagande i räder i dess värld. 32 byte, justerat till 8.
 | `leader` | `u32` | 20 | 1 om angriparen leder den här vågen. En patrulledare behöver inte leda en våg. |
 | `active` | `u32` | 24 | 1 om räden är i gång. Värdet är 1 en stund efter att räden är över, och 0 medan rädens mitt inte är inläst. |
 | `can_join` | `u32` | 28 | 1 om varelsen får rekryteras. Hälsa, inaktiv tid och position spelar också roll. |
+
+### BlockConditions
+
+Tillstånd, biom och klimat för ett inläst block. 24 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | Handtaget till registerposten för det biom som har fastställts vid just det här blocket. |
+| `temperature` | `f32` | 8 | Temperaturen efter biomets justering och höjdjusteringen utifrån havsnivån i den här världen. |
+| `downfall` | `f32` | 12 | Nederbördsvärdet för samma biom, oberoende av det aktuella vädret. |
+| `state` | `u32` | 16 | Blocktillståndets ID vid körning. |
+| `suffocating` | `u32` | 20 | 1 om blocket orsakar kvävning här, annars 0. En shulkerlåda måste ha stängt lock. |
+
+### LiveRayHit
+
+En träff på ett block eller en vätska längs linjen. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | Träffpunktens X-koordinat. |
+| `y` | `f64` | 8 | Träffpunktens Y-koordinat. |
+| `z` | `f64` | 16 | Träffpunktens Z-koordinat. |
+| `block_x` | `i32` | 24 | Cellens X-koordinat. |
+| `block_y` | `i32` | 28 | Cellens Y-koordinat. |
+| `block_z` | `i32` | 32 | Cellens Z-koordinat. |
+| `side` | `u32` | 36 | Sidan den mötte (0 ned, 1 upp, 2 norr, 3 söder, 4 väster, 5 öster). |
+| `fluid` | `u32` | 40 | 1 för en vätska, 0 för ett block. |
+| `inside` | `u32` | 44 | 1 om punkten en tusendel längs den ursprungliga linjen ligger i formen, annars 0. Vid 1 är det den punkten som returneras som träffpunkt. |

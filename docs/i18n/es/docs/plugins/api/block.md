@@ -446,3 +446,22 @@ int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t*
 | `chunk` | [`handle:chunk`](README.md#handles) | Un chunk de esta región obtenido con `chunk_at` o del evento `chunk_load` actual. |
 
 Resultado: `bytes`. X y Z del chunk como `i32` en little-endian, seguidos de los inicios hasta el final. Cada inicio y cada pieza comienzan con la longitud de sus datos como `u32`, sin contar el propio campo de longitud. Un inicio contiene la longitud del ID en UTF-8 como `u32`, el número de referencias como `i32`, el número de piezas como `u32`, el ID y las piezas en el orden guardado. Cada pieza contiene la longitud del tipo en UTF-8 como `u32`, una `BlockBox` con límites inclusivos y el tipo, vacío si se desconoce. Omite los bytes que sobren al final de cada registro.
+
+## block_conditions
+
+Lee un chunk completamente cargado sin cargar ni generar terreno. Devuelve `bad_argument` fuera de los límites de altura, `not_found` si faltan datos del bloque, del bioma o del clima, `out_of_region` fuera de la región que llama y `conflict` si la llamada de servidor ve un cambio de bloque pendiente. Una consulta de permisos o una llamada de `mob_ai` recibe `wrong_phase`. Sin acceso a los mundos devuelve `unsupported`. Un identificador de mundo no válido devuelve `stale_handle`.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 522 | 1.144 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo que se consulta. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | La posición del bloque en ese mundo. |
+
+Resultado: [`layout:BlockConditions`](types.md#blockconditions). Las condiciones en este bloque.

@@ -348,7 +348,37 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 它的碰撞箱、它穿过的方块，以及它所在的方块对它的影响。 |
 | `live_entity_watch` | 请求某个类型的原版实体的 `entity_load`、`entity_unload` 和 `entity_tick`，或请求 `item_come`。 |
 | `live_watchers` | 能看到它的玩家。 |
-| `live_collide`、`live_clip` | 盒子能移动多远，以及一条线会碰到什么。 |
+| `live_collide`、`live_clip`、`live_clip_hits` | 盒子能移动多远，以及一条线会碰到什么。 |
+
+`live_clip` 仍只返回一个 `LiveHit`。`live_clip_hits` 为每次命中返回一个 `LiveRayHit`，其中 `fluid` 为 0 表示方块，为 1 表示流体。同一格内可以返回两次命中，较近的在前。距离完全相等时方块在前。禁用流体后，方块命中与原来相同。线段端点保持不变，无法读取的格子会被跳过。
+
+`Ray.directed` 接受起点、非零方向和以方块为单位的有限距离。`Ray.first_block` 将每次方块或流体命中以 `LiveRayHit` 传给筛选函数，返回类型为 `LiveRayHit?`，取第一个符合条件的命中。示例 `first_water` 忽略所有方块，包括墙壁。
+
+`Ray.first` 还会检查 `live_entities` 按指定掩码返回的包围盒。两份列表都读完后才执行筛选。若起点位于实体包围盒内，命中点就是起点，没有命中面。零长度线段没有目标。将 `padding` 设为 0 到 4096，只扩大实体的包围盒。
+
+结果可以是 `RayTarget.Block(LiveRayHit)`、`RayTarget.Fluid(LiveRayHit)` 或 `RayTarget.Entity`。只有实体比已接受的方块或流体命中点更近，且距离差大于 `1e-7` 格时，才优先选择实体。若从玩家眼睛发射射线，请像 `aim` 那样排除该玩家本人。
+
+若从原线段起点前进全长的千分之一后落在形状内部，`inside` 为 1。返回的命中点保持不变。仅在比较距离时，如果起点位于命中的格内，`Ray.first` 才将这种命中的距离视为零。各轴的范围包含下限，不包含上限。
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
 
 `source` 指明使用 `SoundSource` 中的哪个音量控制项。僵尸在 `step` 中有自己的脚步声。若没有 `step`，请检查 `step_from_block`。玩家的值为 `true`，脚步声由脚下的方块决定。蜜蜂的值为 `false`，没有常规脚步声。仅生物有 `volume` 和 `ambient_interval`，间隔以游戏刻为单位。假人没有这两个字段。
 
@@ -586,11 +616,12 @@ pub fn pig_files() -> (Json, Json) ! AbiError {
 
 在 live 调用中，区域和全局作用域中不依赖区域的函数也可以使用：`log`、`id_resolve`、`player_send`、`data_read` 和 `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` 等。它们对任何位置的任何玩家都有效，所需能力与在别处相同。它们的更改在调用结束后发生，调用失败则完全不会发生。
 
-以下函数不可用，请改用 live 函数：
+在 live 回调中无法使用下列常规函数。
 
-| 代替 | 它返回 | 使用 |
+| 代替 | 它返回 | 替代方式 |
 | --- | --- | --- |
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
+| `block_conditions` | `out_of_region` | 在区域或服务器作用域中调用。 |
 | `entity_spawn` 以及对区域内实体的其他调用 | `wrong_phase` 或 `unsupported` | `live_entity_spawn` 及其他函数 |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -636,7 +667,7 @@ impl Notes {
 | 内存 | `plugin-heap-mb`，默认 256 MiB，或 `plugins/capabilities.toml` 中该插件自己的 `heap-mb`，最高 1024。实例运行期间保存的所有内容都在其中。 |
 | 日志 | 一次调用 128 行或 64 KiB。 |
 | `live_blocks_read` | 4,096 个方块。 |
-| `live_clip` | 每个轴 4,096 个方块。 |
+| `live_clip`、`live_clip_hits` | 每个轴 4,096 个方块。 |
 | `live_collide`、`live_entity_move`、`live_entity_box` | 盒子及其路径覆盖 33,554,432 个方块，且路径在每个轴上为 1,000。 |
 | `live_tick_schedule` | 72,000 刻。 |
 | 位置 | x 和 z 距中心 30,000,000 个方块，y 为 20,000,000。 |

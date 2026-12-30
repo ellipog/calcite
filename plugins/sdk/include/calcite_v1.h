@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define CALCITE_V1_ABI_MAJOR 1u
-#define CALCITE_V1_ABI_MINOR 143u
-#define CALCITE_V1_ABI_VERSION 0x1008fu
-#define CALCITE_V1_FN_COUNT 522u
+#define CALCITE_V1_ABI_MINOR 144u
+#define CALCITE_V1_ABI_VERSION 0x10090u
+#define CALCITE_V1_FN_COUNT 524u
 #define CALCITE_V1_PLUGIN_EVENT_BASE 65536u
 
 /* The call succeeded. */
@@ -2080,6 +2080,44 @@ CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, leader) == 20, "CalciteV1
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, active) == 24, "CalciteV1LiveRaider.active is at 24");
 CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRaider, can_join) == 28, "CalciteV1LiveRaider.can_join is at 28");
 
+/* The state, biome and climate at one loaded block. */
+typedef struct CalciteV1BlockConditions {
+    uint64_t biome;
+    float temperature;
+    float downfall;
+    uint32_t state;
+    uint32_t suffocating;
+} CalciteV1BlockConditions;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1BlockConditions) == 24, "CalciteV1BlockConditions is 24 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, biome) == 0, "CalciteV1BlockConditions.biome is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, temperature) == 8, "CalciteV1BlockConditions.temperature is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, downfall) == 12, "CalciteV1BlockConditions.downfall is at 12");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, state) == 16, "CalciteV1BlockConditions.state is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1BlockConditions, suffocating) == 20, "CalciteV1BlockConditions.suffocating is at 20");
+
+/* One contact with a block or a fluid along the line. */
+typedef struct CalciteV1LiveRayHit {
+    double x;
+    double y;
+    double z;
+    int32_t block_x;
+    int32_t block_y;
+    int32_t block_z;
+    uint32_t side;
+    uint32_t fluid;
+    uint32_t inside;
+} CalciteV1LiveRayHit;
+CALCITE_V1_STATIC_ASSERT(sizeof(CalciteV1LiveRayHit) == 48, "CalciteV1LiveRayHit is 48 bytes");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, x) == 0, "CalciteV1LiveRayHit.x is at 0");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, y) == 8, "CalciteV1LiveRayHit.y is at 8");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, z) == 16, "CalciteV1LiveRayHit.z is at 16");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, block_x) == 24, "CalciteV1LiveRayHit.block_x is at 24");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, block_y) == 28, "CalciteV1LiveRayHit.block_y is at 28");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, block_z) == 32, "CalciteV1LiveRayHit.block_z is at 32");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, side) == 36, "CalciteV1LiveRayHit.side is at 36");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, fluid) == 40, "CalciteV1LiveRayHit.fluid is at 40");
+CALCITE_V1_STATIC_ASSERT(offsetof(CalciteV1LiveRayHit, inside) == 44, "CalciteV1LiveRayHit.inside is at 44");
+
 /* The table a native plugin is handed at `calcite_v1_bind`. Its slots are in function ID order,
  * and each takes `host` first. A minor version only appends slots, so a plugin checks `fn_count`,
  * `struct_size` and non-NULL slots before calling through the table, as the SDK's shim does.
@@ -2613,6 +2651,8 @@ typedef struct CalciteHostV1 {
     int32_t (*item_enchantment_preview)(void* host, uint64_t ctx, const uint8_t* stack_ptr, size_t stack_len, int32_t cost, int64_t seed, const uint8_t* tag_ptr, size_t tag_len, uint8_t* out_ptr, size_t out_cap);
     int32_t (*item_defaults)(void* host, uint64_t ctx, uint64_t item, uint8_t* out_ptr, size_t out_cap);
     int32_t (*live_entity_sounds)(void* host, uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*block_conditions)(void* host, uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+    int32_t (*live_clip_hits)(void* host, uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
 } CalciteHostV1;
 
 /* The host's ABI version. A plugin built against a later minor version checks features before
@@ -5219,6 +5259,18 @@ CALCITE_V1_IMPORT("item_defaults") int32_t calcite_v1_item_defaults(uint64_t ctx
  * would be random. (ID 521)
  */
 CALCITE_V1_IMPORT("live_entity_sounds") int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8_t* damage_ptr, size_t damage_len, uint8_t* out_ptr, size_t out_cap);
+/* Reads a full chunk without loading or generating terrain. Returns `bad_argument` outside build
+ * height, `not_found` for missing blocks, biomes or climate data, `out_of_region` beyond the
+ * calling region and `conflict` for a pending block write visible to a server call. A permission
+ * vote or `mob_ai` call gets `wrong_phase`. Calls without access to levels get `unsupported`. An
+ * invalid world handle gives `stale_handle`. (ID 522)
+ */
+CALCITE_V1_IMPORT("block_conditions") int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
+/* Visit cells in `live_clip` order with the original endpoints, up to 4,096 blocks per axis. If
+ * the line hits both a block and a fluid in one cell, return both, nearer first. An exact tie puts
+ * the block first. (ID 523)
+ */
+CALCITE_V1_IMPORT("live_clip_hits") int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
 
 /* Read before anything else. A plugin whose major version differs from the host's is refused with
  * a clear message (D35). Returns The ABI version the plugin was built against, as `major << 16 |

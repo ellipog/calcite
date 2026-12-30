@@ -2893,3 +2893,25 @@ int32_t calcite_v1_live_entity_sounds(uint64_t ctx, uint64_t entity, const uint8
 | `damage` | `str` | Tipo de daño para elegir el sonido del jugador herido y comprobar la armadura del lobo. Un tipo desconocido devuelve `not_found`. |
 
 Resultado: `bytes`. Un compuesto NBT incluye siempre `source` (Int, un valor de `SoundSource`), `step_from_block` (Byte, 0 o 1) y los ID de sonido `swim`, `splash`, `fast_splash` (String). Los ID opcionales de tipo String son `small_fall`, `big_fall`, `hurt`, `death`, `step`, `ambient`, `celebrate`, `bucket`. Se omiten los sonidos no disponibles o desactivados. Si falta `step`, el valor 1 indica que el bloque bajo los pies determina el sonido y el 0 que no hay sonido de pasos habitual. Solo los mobs tienen `volume` (Float) y `ambient_interval` (Int, en ticks). Un maniquí no tiene ninguno de los dos. Ignora las claves desconocidas que se añadan más adelante.
+
+## live_clip_hits
+
+Recorre las celdas en el orden de `live_clip` con los extremos originales, hasta 4096 bloques por eje. Si el segmento toca un bloque y un fluido en la misma celda, devuelve ambos impactos, primero el más cercano. En un empate exacto va primero el bloque.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 523 | 1.144 | live | `live` | `live` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_live_clip_hits(uint64_t ctx, uint64_t world, const uint8_t* from_ptr, size_t from_len, const uint8_t* to_ptr, size_t to_len, uint32_t blocks, uint32_t fluids, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `from` | [`layout:Vec3`](types.md#vec3) | Dónde empieza. |
+| `to` | [`layout:Vec3`](types.md#vec3) | Dónde termina. |
+| `blocks` | [`enum:LiveClip`](types.md#liveclip) | Qué forma de cada bloque cuenta. |
+| `fluids` | [`enum:LiveClipFluid`](types.md#liveclipfluid) | Qué fluidos cuentan. |
+
+Resultado: [`layouts:LiveRayHit`](types.md#liverayhit). Un `LiveRayHit` por impacto. Al desactivar los fluidos solo quedan los impactos con bloques. Si no hay impacto o el segmento tiene longitud cero, la lista está vacía.

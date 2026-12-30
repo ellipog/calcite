@@ -1994,3 +1994,31 @@ A raider's membership in its world's raids. 32 bytes, aligned to 8.
 | `leader` | `u32` | 20 | 1 if it leads this wave. A patrol leader need not lead a wave. |
 | `active` | `u32` | 24 | 1 if its raid is running. It stays 1 for a while after the raid is over, and is 0 while the raid's center isn't loaded. |
 | `can_join` | `u32` | 28 | 1 if the mob allows recruitment. Its health, idle time and position still matter. |
+
+### BlockConditions
+
+The state, biome and climate at one loaded block. 24 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `biome` | `u64` | 0 | The resolved biome's registry entry handle at this exact block. |
+| `temperature` | `f32` | 8 | Temperature after the biome's modifier and the height adjustment for this world's sea level. |
+| `downfall` | `f32` | 12 | The same biome's downfall, independent of current weather. |
+| `state` | `u32` | 16 | The runtime block-state ID. |
+| `suffocating` | `u32` | 20 | 1 if the block suffocates here, 0 otherwise. A shulker box must have its lid closed. |
+
+### LiveRayHit
+
+One contact with a block or a fluid along the line. 48 bytes, aligned to 8.
+
+| Field | Type | Offset | Means |
+| --- | --- | --- | --- |
+| `x` | `f64` | 0 | The X coordinate of the contact. |
+| `y` | `f64` | 8 | The Y coordinate of the contact. |
+| `z` | `f64` | 16 | The Z coordinate of the contact. |
+| `block_x` | `i32` | 24 | The X coordinate of the cell. |
+| `block_y` | `i32` | 28 | The Y coordinate of the cell. |
+| `block_z` | `i32` | 32 | The Z coordinate of the cell. |
+| `side` | `u32` | 36 | The side it met (0 down, 1 up, 2 north, 3 south, 4 west, 5 east). |
+| `fluid` | `u32` | 40 | 1 for a fluid, 0 for a block. |
+| `inside` | `u32` | 44 | 1 if the point one thousandth along the original line lies inside the shape, otherwise 0. When 1, that point is the reported contact. |

@@ -348,7 +348,37 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_box`、`live_entity_through`、`live_entity_block_effects` | 当たり判定、通り抜けるブロック、中にいるブロックがそのエンティティにすること。 |
 | `live_entity_watch` | ある種類のバニラのエンティティの `entity_load`、`entity_unload`、`entity_tick`、または `item_come` を求めます。 |
 | `live_watchers` | それが見えているプレイヤー。 |
-| `live_collide`、`live_clip` | 箱がどこまで動けるか、線が何に当たるか。 |
+| `live_collide`、`live_clip`、`live_clip_hits` | 箱がどこまで動けるか、線が何に当たるか。 |
+
+`live_clip` は従来どおり `LiveHit` を 1 件返します。`live_clip_hits` は交点ごとに `LiveRayHit` を返し、`fluid` はブロックなら 0、液体なら 1 です。同じマスで両方に当たると近い順に返し、距離が完全に等しいときはブロックを先に返します。液体を対象外にしたときのブロックの交点は従来と同じです。両端点は動かさず、読み取れないマスは飛ばします。
+
+`Ray.directed` には始点、ゼロでない方向、ブロック単位の有限の射程を渡します。`Ray.first_block` はブロックや液体との各交点を `LiveRayHit` として判定関数に渡し、最初に条件を満たす交点を `LiveRayHit?` で返します。例の `first_water` は壁を含むすべてのブロックを無視します。
+
+`Ray.first` は指定したマスクで `live_entities` が返す当たり判定も調べます。両方のリストを読み取ってから条件を評価します。始点がエンティティの箱の中なら、始点が交点で面はありません。長さ 0 の線分に対象はありません。`padding` を 0 から 4096 に設定するとエンティティの箱だけを広げられます。
+
+結果は `RayTarget.Block(LiveRayHit)`、`RayTarget.Fluid(LiveRayHit)`、`RayTarget.Entity` のいずれかです。エンティティが優先されるのは、条件を満たすブロックや液体の交点より近く、距離の差が `1e-7` ブロックを超える場合だけです。プレイヤーの目からレイを飛ばすときは、`aim` のように本人を除外してください。
+
+元の線分の始点から長さの 1000 分の 1 だけ進んだ点が形状の中にあると `inside` は 1 です。返される交点はそのままです。`Ray.first` は距離を比較するときに限り、始点がそのマス内にあればこの交点までの距離を 0 とします。マスの各座標の下限は含み、上限は含みません。
+
+```calx
+import calcite.{AbiError, LIVE_CLIP_FLUID_WATER, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_PLAYERS, LiveCtx, LiveRayHit, Player, Vec3, World}
+import calcite.rays.{Ray, RayTarget}
+
+pub fn first_water(ctx: LiveCtx, world: World, eye: Vec3, look: Vec3) -> LiveRayHit? ! AbiError {
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    return try ray.first_block(ctx, world, |hit| hit.fluid == 1)
+}
+
+pub fn aim(ctx: LiveCtx, player: Player, look: Vec3) -> RayTarget? ! AbiError {
+    let me = try ctx.live_player(player)
+    let eye = Vec3 { x: me.x, y: me.eye_y, z: me.z }
+    var ray = try Ray.directed(eye, look, 24.0)
+    ray.fluids = LIVE_CLIP_FLUID_WATER
+    let kinds = LIVE_ENTITIES_LIVING | LIVE_ENTITIES_PLAYERS
+    return try ray.first(ctx, World { raw: me.world }, kinds, |_| true, |other| other.entity != me.entity)
+}
+```
 
 `source` はどの `SoundSource` の音量設定を使うかを示します。ゾンビには固有の足音 `step` があります。`step` がない場合は `step_from_block` を確認してください。プレイヤーなら `true` で、足元のブロックで足音が決まります。ミツバチなら `false` で、通常の足音はありません。`volume` と `ambient_interval` は Mob のみが持ち、間隔の単位はティックです。マネキンにはどちらのフィールドもありません。
 
@@ -586,11 +616,12 @@ pub fn pig_files() -> (Json, Json) ! AbiError {
 
 live 呼び出しの中では、リージョンとグローバルのスコープの関数のうち、リージョンに依存しないものも使えます。`log`、`id_resolve`、`player_send`、`data_read` と `data_write`、`task_schedule`、`message_send`、`async_file`、`custom_payload_send` などです。どこにいるプレイヤーにも使え、必要な権限はほかの場所と同じです。変更は呼び出しが終わってから行われ、呼び出しが失敗すると何も起きません。
 
-次のものは使えないので、代わりに live 関数を使います。
+次の通常の関数は live コールバックでは使えません。
 
-| 代わりに使わないもの | 返すもの | 使うもの |
+| 代わりに使わないもの | 返すもの | 代替手段 |
 | --- | --- | --- |
 | `block_get`、`block_set`、`blocks_read`、`blocks_write` | `out_of_region` | `live_block_get`、`live_block_set`、`live_blocks_read` |
+| `block_conditions` | `out_of_region` | リージョンまたはサーバーのスコープで呼び出します。 |
 | `entity_spawn` など、リージョンのエンティティへの呼び出し | `wrong_phase` または `unsupported` | `live_entity_spawn` など |
 | `entity_by_uuid` | `wrong_scope` | `live_entity_by_uuid` |
 | `player_teleport_request` | `wrong_phase` | `live_entity_place` |
@@ -636,7 +667,7 @@ impl Notes {
 | メモリ | `plugin-heap-mb`、既定値 256 MiB。または `plugins/capabilities.toml` にあるプラグイン自身の `heap-mb` で、最大 1024 です。実行している間にインスタンスが持つすべてのものが入ります。 |
 | ログ | 1 回の呼び出しで 128 行または 64 KiB。 |
 | `live_blocks_read` | 4,096 ブロック。 |
-| `live_clip` | 各軸 4,096 ブロック。 |
+| `live_clip`、`live_clip_hits` | 各軸 4,096 ブロック。 |
 | `live_collide`、`live_entity_move`、`live_entity_box` | 箱とその経路が通る 33,554,432 ブロックと、各軸 1,000 の経路。 |
 | `live_tick_schedule` | 72,000 ティック。 |
 | 位置 | 中心から x と z で 30,000,000 ブロック、y で 20,000,000 ブロック。 |
