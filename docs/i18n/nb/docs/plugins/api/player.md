@@ -1499,3 +1499,79 @@ int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t ta
 | `task` | [`handle:config_task`](README.md#handles) | En konfigureringsoppgave registrert av dette programtillegget. |
 
 Returnerer 0 når kallet lykkes.
+
+## player_ally_rules
+
+Leser de midlertidige alliansereglene denne pluginen har satt for en spiller, inkludert endringer i dette kallet.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+
+Resultat: `bytes`. En sammensatt NBT-tagg i nettverksformat med en sammensatt tagg for hver regelnøkkel, som har `team`. Senere versjoner kan legge til felt.
+
+## player_set_ally_rule
+
+Legger til eller erstatter en regel for en spiller. Så lenge laget finnes, regnes lagets skapninger og rustningsstativer som allierte. Lagmedlemskap og PvP forblir uendret. En femte nøkkel til sammen for alle plugins gir `budget_exceeded`. Senere versjoner kan tillate flere. Reglene utløper når spilleren kobler fra, pluginen deaktiveres eller lastes på nytt, eller serveren starter på nytt.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `key` | `str` | En nøkkel i navnerommet til denne pluginen, på opptil 128 byte. |
+| `team` | `str` | Lagnavn på opptil 128 byte: ASCII-bokstaver, tall, punktum, understrek, bindestrek eller plusstegn, som i `/team add`. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_remove_ally_rule
+
+Fjerner en av reglene denne pluginen har satt for spilleren. En manglende nøkkel har ingen virkning.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `key` | `str` | En nøkkel i navnerommet til denne pluginen, på opptil 128 byte. |
+
+Returnerer 0 når kallet lykkes.
+
+## player_change_server
+
+Sender en spiller til en annen server i nettverket på forbindelsen spilleren allerede har. Flyttingen legges i kø. Når håndtereren eller callbacken som utførte kallet, returnerer, utløses `player_change_server`, og avbryter du, droppes flyttingen. Spilleren spiller videre her til den andre serveren har plass. Har den ikke det, blir spilleren her og får vite hvorfor i chatten. Returnerer `not_found` for en server som ikke er med i nettverket, `bad_argument` for denne serveren og `denied` i en håndterer for `player_transfer` eller `player_change_server`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | region, server, live | `player_admin` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_player_change_server(uint64_t ctx, uint64_t player, const uint8_t* server_ptr, size_t server_len);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Spilleren i denne regionen. |
+| `server` | `str` | Serverens ID i `network.toml`. |
+
+Returnerer 0 når kallet lykkes.

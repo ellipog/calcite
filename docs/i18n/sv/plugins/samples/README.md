@@ -48,6 +48,12 @@ Web link lägger ut sidorna från ett program på den här maskinen på adressen
 
 Bygg [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) i `weblink/` med `calx build --plugin weblink.calx` eller `calx build --target wasm32 weblink.calx`. Lägg binärfilen bredvid [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). I `plugins/weblink/config.toml` anger du `path`, till exempel `"/"`, och programmets adress i `address`, till exempel `"127.0.0.1:8000"`. Med `require-trusted-plugins=true` måste den få behörigheten `web`. Se [Webbsidor](../../docs/plugins/web-pages.md).
 
+## Servers {#servers}
+
+Servers tar spelare från en server i ett [nätverk](../../docs/guide/network.md) till en annan. Esc-skärmen får en knapp som visar de andra servrarna, `/server` visar samma lista, och `/server <id>` går direkt till en av dem. Kommandona använder `servers.use`.
+
+Bygg [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) i `servers/` med `calx build --plugin servers.calx` eller `calx build --target wasm32 servers.calx`. Lägg binärfilen och [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) i nätverkets `plugins/`, bredvid `network.toml`: alla servrar får dem därifrån. I `plugins/servers/config.toml` anger `button`, `title` och `icon` texterna och ikonen bredvid dem, `icons` ger servrar en ikon, till exempel `["survival=iron_sword"]`, och `hidden` utelämnar servrar ur listan. Med `require-trusted-plugins=true` behöver den tillåtelse för `player_admin` och `virtual`.
+
 ## Exempel med moddad klient {#modded-client-showcase}
 
 Bygg [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) från `modded_showcase/` med `calx build --plugin modded_showcase.calx` eller `calx build --target wasm32 modded_showcase.calx`. Installera binären bredvid [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Operatören måste bevilja `registries` och `modded_clients`, under `[plugins.modded_showcase]` i `plugins/capabilities.toml`.
