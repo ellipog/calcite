@@ -310,6 +310,7 @@ import server.agent_control.{Control, command_answer, controls, read_control, se
 import server.agent_mcp.{AgentAnswer, AgentCall}
 import server.agent_player.{AgentPlayers, FromPlayers, PLAYING_MAX, player_name as agent_player_name, player_uuid, plays as plays_tool}
 import server.agent_view.{Items}
+import server.agent_plugins.{PluginNotes, left_undone, noted_plugin}
 import server.agent_tools.{AgentMemory, AgentTicks, AgentView, run_agent_call}
 import render.colors.{WATER}
 import server.agent_world.{AgentEntities, AgentEntity, AgentTop, AgentWorld, Box3, LOOK_DOWN}
@@ -14461,6 +14462,10 @@ pub struct Network {
     agents: Agents? = none
     agents_broken: String? = none
     agents_to: Sender<ToManagement>? = none
+    // What's been said of each plugin, for agents (CAL-3708).
+    plugin_notes: PluginNotes = PluginNotes {}
+    // Whether they're kept: with `agent-tools` on, from before the plugins' first notices.
+    keeps_plugin_notes: bool = false
     agents_waker: Waker? = none
     // Whether the agents' thread has heard that the server runs, and their calls still to run.
     agents_told: bool = false
@@ -16006,6 +16011,20 @@ impl Network {
             if host_plugin(out, id.copy()) == none { out.push(HostPlugin { id: id.copy(), state: PluginState.Refused }) }
         }
         return out
+    }
+
+    /// Has `note_plugin` keep what it's given, where agents may ask for it.
+    pub fn keep_plugin_notes(mut self, on: bool) {
+        self.keeps_plugin_notes = on
+    }
+
+    /// Keeps what the log says of the plugin a notice is about, for the agents' `plugin_errors`.
+    pub fn note_plugin(mut self, n: PluginNotice, seconds: i32) {
+        if not self.keeps_plugin_notes { return }
+        let id = noted_plugin(n) else return
+        for e in notice_entries(n, Locale.En, seconds) {
+            self.plugin_notes.add(id, self.world.game_time, if e.level == LogLevel.Error { "error" } else if e.level == LogLevel.Warn { "warn" } else { "info" }, e.message)
+        }
     }
 
     /// Whether the server's inputs are recorded or replayed, so its plugins stay as they are
@@ -187601,7 +187620,7 @@ impl Network {
         while let job = self.agent_jobs.pop_first() {
             // Its worlds are saved and closed, so a change made now would be lost.
             if self.halted {
-                if let call = job.agent { self.tell_agents(ToManagement.Answered(call.number, AgentAnswer.Failed(String("The server is stopping, so nothing was done")))) }
+                if let call = job.agent { self.tell_agents(ToManagement.Answered(call.number, left_undone(call.tool, "The server is stopping"))) }
                 continue
             }
             self.rpc_job(job)
@@ -188179,7 +188198,7 @@ impl Network {
             // `/agents remove` may have run since the call was let in.
             let kept = if let a = self.agents { a.named(call.agent) } else { none }
             let may = if let a = kept { a.level == call.level and a.digest == call.digest } else { false }
-            let answer: AgentAnswer? = if not may { some(AgentAnswer.Failed(String("This agent's key was removed"))) } else if plays_tool(call.tool) { self.agent_plays(call) } else if controls(call.tool) { self.agent_controls(call) } else { some(run_agent_call(mut self, call)) }
+            let answer: AgentAnswer? = if not may { some(left_undone(call.tool, "This agent's key was removed")) } else if plays_tool(call.tool) { self.agent_plays(call) } else if controls(call.tool) { self.agent_controls(call) } else { some(run_agent_call(mut self, call)) }
             if let a = answer { self.tell_agents(ToManagement.Answered(call.number, a.copy())) }
             return
         }
@@ -188397,6 +188416,38 @@ impl AgentView for Network {
 
     fn agent_plugins(self) -> List<PluginRow> {
         return self.plugin_rows()
+    }
+
+    fn agent_load(mut self, id: String) -> String? {
+        if not self.agent_runs_plugin(id) { return some(String("It isn't running yet, and starts at the next restart. The command restart keeps the players on")) }
+        // A recording can't hold new code (D2316).
+        if self.taped() { return some(String("The server records or replays its inputs, so the new build starts at the next restart")) }
+        if self.stopping() or self.restart_in_progress() { return some(String("The server is stopping or restarting, and starts it then")) }
+        if self.driver.value == none { return some(String("The server has no plugins running")) }
+        let asked = if let d = mut self.driver.value { d.host.ask_reload(some([id.copy()]), false) } else { ReloadAsked.Nothing }
+        return match asked {
+            ReloadAsked.Readying(_) => {
+                self.plugin_notes.clear(id)
+                none
+            },
+            ReloadAsked.Busy => some(String("Another plugin is being reloaded. Ask again soon")),
+            _ => some(String("It isn't running, and starts at the next restart")),
+        }
+    }
+
+    fn agent_runs_plugin(self, id: String) -> bool {
+        for p in self.host_plugins() {
+            if p.id == id { return p.runs() }
+        }
+        return false
+    }
+
+    fn agent_notes(self, id: String) -> AgentAnswer {
+        var state = "not on the server"
+        for p in self.host_plugins() {
+            if p.id == id { state = if p.runs() { "running" } else if p.state == PluginState.Refused { "refused" } else { "stopped" } }
+        }
+        return self.plugin_notes.answer(id, state)
     }
 }
 

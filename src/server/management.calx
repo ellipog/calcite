@@ -24,6 +24,7 @@ import server.log.{Level, Log}
 import protocol.ids.{PROTOCOL_VERSION, game_version}
 import server.agent_files.{is_file_call, run_file_call}
 import server.agent_mcp.{AgentAnswer, AgentCall, MCP_MAX, MCP_PATH, McpRequest, mcp_answer, read_mcp, speaks}
+import server.agent_plugins.{PluginDesk, PluginStep, is_plugin_call}
 import server.agent_secrets.{Secrets}
 import server.agents.{Agent, agent_with, log_agent}
 import server.log.{Entry}
@@ -60,6 +61,8 @@ pub struct AgentSide {
     pub logs: String
     /// The server's folder, with its settings and its log.
     pub dir: String
+    /// The `calx` agents' plugins are built with (CAL-3708).
+    pub calx: String = "calx"
     /// Whether vanilla's management server is on too. Without it, everything but `/mcp` is a 404.
     pub web: bool
     /// How long an agent's connection may go without asking or taking anything.
@@ -157,7 +160,9 @@ pub struct Management {
 impl Task for Management {
     fn run(own self) {
         thread_name("Management")
+        let desk = if let side = self.agents { PluginDesk.new(side.dir, side.calx) } else { PluginDesk.new(".", "calx") }
         var s = Serving {
+            desk: desk,
             net: self.net,
             secret: self.secret,
             origins: self.origins,
@@ -188,6 +193,11 @@ impl Task for Management {
         s.schedule(self.heartbeat)
         s.serve()
     }
+}
+
+// Whether a tool that works on files needs the server's thread after them.
+fn needs_server(tool: String) -> bool {
+    return tool == "load_plugin" or tool == "remove_plugin"
 }
 
 // The status a heartbeat sends before the server's state is told: not started.
@@ -310,6 +320,8 @@ struct Serving {
     port: u16
     tls: bool
     agents: AgentSide?
+    // The plugins agents write, and the build under way.
+    desk: PluginDesk
     // How many tools agents have asked for, which numbers them in the logs.
     calls: u64
     // The calls that aren't answered yet.
@@ -820,8 +832,8 @@ impl Serving {
                 if let asking = self.log_call(id, call) {
                     // Until the server runs nothing answers a call it's needed for, and if its start fails
                     // nothing ever does.
-                    let files = is_file_call(call)
-                    if (not self.running and not files) or self.open.len() >= AGENT_CALLS {
+                    let files = is_file_call(call) or is_plugin_call(call.tool)
+                    if (not self.running and (not files or needs_server(call.tool))) or self.open.len() >= AGENT_CALLS {
                         let why = String(if self.open.len() >= AGENT_CALLS { "Too many calls are waiting, so nothing was done. Try again later" } else { "The server is still starting, so nothing was done. Try again soon" })
                         self.log_done(asking, some(why.copy()))
                         self.agent_reply(i, "200 OK", some(mcp_answer(id, AgentAnswer.Failed(why))))
@@ -877,7 +889,22 @@ impl Serving {
         let side = self.agents.copy() else return
         var may = false
         for a in side.agents { may = may or (a.name == call.agent and a.digest == call.digest) }
-        self.answered(call.number, if may { run_file_call(side.dir, side.secrets, call) } else { AgentAnswer.Failed(String("This agent's key was removed")) })
+        if not may {
+            self.answered(call.number, AgentAnswer.Failed(String("This agent's key was removed")))
+            return
+        }
+        if not is_plugin_call(call.tool) {
+            self.answered(call.number, run_file_call(side.dir, side.secrets, call))
+            return
+        }
+        match self.desk.run(call) {
+            PluginStep.Answer(a) => self.answered(call.number, a),
+            // Its files are in place, and the server's thread does the rest and answers.
+            PluginStep.Server => {
+                self.jobs.send(Job { conn: 0, client: 0, runs: [], agent: some(call) })
+                self.game.wake()
+            },
+        }
     }
 
     // The call of this number answered by the server's thread, with every secret in the answer hidden.
