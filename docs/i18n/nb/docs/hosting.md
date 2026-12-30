@@ -623,3 +623,8 @@ Begge innstillingene står i calcite.properties og leses når serveren starter:
 | --- | --- | --- |
 | `deep-sleep` | `false` | `true` slår av serveren når ingen er pålogget, og starter den igjen når noen logger på |
 | `deep-sleep-after-seconds` | 60 | Hvor mange sekunder ingen skal ha vært pålogget før serveren går i dvale, minst 1 |
+
+Begge de eksperimentelle miljøvariablene er slått av som standard. Du kan sette dem hver for seg før du starter Calcite med dvalemodus aktivert.
+
+- `CALCITE_ONE_PAGE=1` På Linux x86-64 med glibc kan overvåkingsprosessen klare seg med én side i minnet mellom forespørslene. Prosessoversikten kan vise tom kommandolinje og tomt miljø fram til prosessen våkner. Hvis oppstartsargumentene, miljøet og den lagrede tilstanden ikke får plass på én side, venter prosessen som vanlig.
+- `CALCITE_EARLY_WAKE=1` På en server i frakoblet modus uten programtillegg eller proxy kan terrenget begynne å lastes mellom de to første tikkene når én spiller kommer tilbake alene. Det kan endre rekkefølgen på tildelingen av entitets-ID-er i forhold til konsollkommandoer. Spilleren kommer fortsatt inn i verden under et tikk.

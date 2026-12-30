@@ -623,3 +623,8 @@ Oba ustawienia znajdziesz w pliku calcite.properties. Serwer odczytuje je przy u
 | --- | --- | --- |
 | `deep-sleep` | `false` | Przy `true` serwer wyłącza się, gdy nikt nie jest połączony, i uruchamia się ponownie, gdy ktoś dołącza |
 | `deep-sleep-after-seconds` | 60 | Liczba sekund bez połączonych graczy, po której serwer przechodzi w stan uśpienia. Wartość minimalna to 1 |
+
+Obie eksperymentalne zmienne środowiskowe są domyślnie wyłączone. Każdą z nich możesz ustawić osobno przed uruchomieniem Calcite z włączonym głębokim uśpieniem.
+
+- `CALCITE_ONE_PAGE=1` W systemie Linux x86-64 z glibc proces nadzorujący może trzymać w pamięci tylko jedną stronę między żądaniami. Do chwili wybudzenia procesu monitor systemu może pokazywać pusty wiersz poleceń i pustą listę zmiennych środowiskowych. Jeśli argumenty startowe, środowisko i zapisany stan nie mieszczą się na jednej stronie, proces czeka jak zwykle.
+- `CALCITE_EARLY_WAKE=1` Na serwerze w trybie offline bez wtyczek i proxy, gdy wraca tylko jeden gracz, wczytywanie terenu może się rozpocząć między pierwszym a drugim tickiem. Może to zmienić kolejność przydzielania identyfikatorów bytów względem poleceń z konsoli. Gracz nadal wchodzi do świata podczas ticka.

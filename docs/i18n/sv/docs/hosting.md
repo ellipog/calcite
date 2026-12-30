@@ -623,3 +623,8 @@ Båda inställningarna finns i calcite.properties och läses när servern starta
 | --- | --- | --- |
 | `deep-sleep` | `false` | `true` stänger av servern när ingen är inloggad och startar den igen när någon ansluter |
 | `deep-sleep-after-seconds` | 60 | Hur många sekunder ingen ska ha varit inloggad innan servern går i viloläge, minst 1 |
+
+Båda de experimentella miljövariablerna är avstängda som standard. Du kan ange dem var för sig innan du startar Calcite med viloläge aktiverad.
+
+- `CALCITE_ONE_PAGE=1` På Linux x86-64 med glibc kan övervakningsprocessen klara sig med en enda sida i minnet mellan förfrågningarna. Processverktyg kan visa en tom kommandorad och en tom miljö tills processen vaknar. Om startargumenten, miljön och det sparade tillståndet inte ryms på en sida väntar processen som vanligt.
+- `CALCITE_EARLY_WAKE=1` På en server i offlineläge utan insticksprogram eller proxy kan terrängen börja läsas in mellan de två första tickarna när en enda spelare återvänder. Det kan ändra i vilken ordning entitets-ID:n tilldelas i förhållande till konsolkommandon. Spelaren kommer fortfarande in i världen under ett tick.

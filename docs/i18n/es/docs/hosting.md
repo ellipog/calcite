@@ -623,3 +623,8 @@ Los dos ajustes están en calcite.properties y se leen cuando arranca el servido
 | --- | --- | --- |
 | `deep-sleep` | `false` | `true` apaga el servidor mientras no hay nadie conectado y lo vuelve a arrancar cuando alguien entra |
 | `deep-sleep-after-seconds` | 60 | Cuántos segundos sin nadie conectado pasan antes de que el servidor se duerma, 1 como mínimo |
+
+Las dos variables de entorno experimentales están desactivadas de forma predeterminada. Puedes activar cada una por separado antes de iniciar Calcite con la suspensión profunda habilitada.
+
+- `CALCITE_ONE_PAGE=1` En Linux x86-64 con glibc, el supervisor puede mantener una sola página en memoria entre solicitudes. Los monitores de procesos pueden mostrar la línea de comandos y el entorno en blanco hasta que se despierte. Si los argumentos de inicio, el entorno y el estado guardado no caben en una página, el supervisor espera como de costumbre.
+- `CALCITE_EARLY_WAKE=1` En un servidor en modo sin conexión, sin plugins ni proxy, el terreno de un jugador que vuelve solo puede empezar a cargarse entre los dos primeros ticks. Esto puede cambiar el orden de asignación de los identificadores de entidad con respecto a los comandos de la consola. El jugador sigue entrando al mundo durante un tick.

@@ -40,6 +40,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__x86_64__) && defined(__LP64__) && defined(__GLIBC__) && __has_include(<sys/rseq.h>)
+#include <asm/prctl.h>
+#include <linux/futex.h>
+#include <sys/auxv.h>
+#include <sys/rseq.h>
+#if defined(ARCH_SHSTK_STATUS) && defined(F_SEAL_FUTURE_WRITE) && defined(SYS_rseq)
+#define CAN_PARK
+// The ordinary listener still works with a loader from before glibc 2.35.
+#pragma weak __rseq_offset
+#pragma weak __rseq_size
+#endif
+#endif
+
 // `no_instrument_function`, as a build with hooks in each function, such as tools/stack_depth.calx makes,
 // would call them where they're unmapped.
 #define DOZE __attribute__((section("calcite_doze"), noinline, optnone, no_stack_protector, no_instrument_function)) static
@@ -53,7 +66,7 @@ enum {
     STRAY_MS = 30000,
     // The most it looks at of what a client sent: more than the longest handshake there is.
     LOOK = 4096,
-    PAGE_AT_LEAST = 4096,
+    PARK_PAGE = 4096,
     MAGIC = 0x455a4f44,
 };
 
@@ -104,7 +117,14 @@ typedef struct Doze {
         int32_t n;
         uint8_t pong[16];
     } u;
-    _Alignas(PAGE_AT_LEAST) uint8_t look[LOOK];
+    uint8_t *look;
+#ifdef CAN_PARK
+    // Only the packed listener can discard its stack. All its persistent data,
+    // including the argument strings, then lives in the shared handoff page.
+    Passed *shared;
+    uintptr_t low, high, top, vdso, rseq;
+    unsigned int rseq_size;
+#endif
 } Doze;
 
 DOZE long call(long n, long a, long b, long c, long d, long e, long f) {
@@ -150,6 +170,20 @@ DOZE void unmap(uintptr_t from, uintptr_t to, uintptr_t keep, uintptr_t keep_end
     if (keep_end < to) call(SYS_munmap, (long)keep_end, (long)(to - keep_end), 0, 0, 0, 0);
 }
 
+#ifdef CAN_PARK
+// Only the single-threaded sleep image gets here. After the last call into
+// libc, detach the kernel's references before giving up the thread mapping.
+DOZE int release_thread(Doze *d) {
+    struct robust_list_head *head;
+    size_t size;
+    if (call(SYS_get_robust_list, 0, (long)&head, (long)&size, 0, 0, 0) != 0) return 0;
+    if (size != sizeof *head || !head || head->list.next != &head->list || head->list_op_pending) return 0;
+    if (call(SYS_rseq, (long)d->rseq, d->rseq_size, RSEQ_FLAG_UNREGISTER, RSEQ_SIG, 0, 0) != 0) return 0;
+    if (call(SYS_set_robust_list, 0, size, 0, 0, 0, 0) != 0) return 0;
+    return call(SYS_set_tid_address, 0, 0, 0, 0, 0, 0) > 0;
+}
+#endif
+
 // Gives back all the memory the process has but the loop's code, `d`, the stack, and what's at the
 // thread pointer, where the system itself still writes (restartable sequences). It goes by the
 // system's own list of what's mapped, a line each: `FROM-TO`, both in hex, then the rest, where a
@@ -159,6 +193,9 @@ DOZE void shed(Doze *d) {
     uintptr_t stack = (uintptr_t)__builtin_frame_address(0);
 #if defined(__x86_64__)
     __asm__("movq %%fs:0, %0" : "=r"(thread));
+#ifdef CAN_PARK
+    if (d->shared && release_thread(d)) thread = 0;
+#endif
 #else
     __asm__("mrs %0, tpidr_el0" : "=r"(thread));
 #endif
@@ -172,7 +209,18 @@ DOZE void shed(Doze *d) {
         for (long i = 0; i < n; i++) {
             char c = (char)d->look[i];
             if (c == '\n') {
+#ifdef CAN_PARK
+                // The loop needs neither the vDSO nor the preceding vvar pages.
+                // Still protect our text if a pathname happens to contain "[v".
+                if (d->shared && from <= d->vdso) own = 0;
+#endif
                 if (stack >= from && stack < to) {
+#ifdef CAN_PARK
+                    if (d->shared && d->top > stack && d->top < to) {
+                        d->low = from;
+                        d->high = to;
+                    }
+#endif
                     // What it used of the stack as it started is given back, and grows no more.
                     uintptr_t low = (stack - 4 * page) & ~(page - 1);
                     if (low > from) call(SYS_madvise, (long)from, (long)(low - from), MADV_DONTNEED, 0, 0, 0);
@@ -196,6 +244,7 @@ DOZE void shed(Doze *d) {
         }
     }
     call(SYS_close, d->maps, 0, 0, 0, 0, 0);
+    d->maps = -1;
 }
 
 // The VarInt at `*at` of the `n` bytes at `p`: 1 and past it, 0 where it isn't all there, or -1 where
@@ -369,7 +418,53 @@ DOZE int take(Doze *d, uint32_t *at) {
 // takes, and nothing runs. `u.event`'s number is a connection's, or one of these.
 enum { OF_LISTENER = MOST, OF_SIGNALS, OF_INPUT };
 
-DOZE int wait_for_it(Doze *d) {
+#ifdef CAN_PARK
+// Enter with no clients. The kernel writes the event into the handoff page
+// when the wait ends. Keep just this page of text resident in the meantime.
+// Each wake starts a fresh call chain below the old argument strings.
+DOZE __attribute__((noreturn, aligned(PARK_PAGE))) void park(Doze *d) {
+    uintptr_t here = (uintptr_t)park;
+    for (int i = 0; i < 2; i++) {
+        uintptr_t start = i ? here + PARK_PAGE : d->code;
+        uintptr_t end = i ? d->code_end : here;
+        if (start >= end) continue;
+        // Calling the regular stub here would fault its page back in.
+        long nr = SYS_madvise;
+        __asm__ volatile("syscall" : "+a"(nr) : "D"(start), "S"(end - start), "d"(MADV_DONTNEED) : "rcx", "r11", "memory");
+    }
+    // No stack access from MADV_DONTNEED until the new call. The syscall
+    // instruction clobbers rcx and r11. All other live inputs stay in registers.
+    __asm__ volatile(
+        "mov %[top], %%rsp\n\t"
+        "syscall\n\t"
+        "mov %[file], %%rdi\n\t"
+        "mov %[size], %%esi\n\t"
+        "mov %[advise], %%eax\n\t"
+        "syscall\n\t"
+        "mov %[poll], %%rdi\n\t"
+        "mov %[event], %%rsi\n\t"
+        "mov $1, %%edx\n\t"
+        "mov $-1, %%r10d\n\t"
+        "xor %%r8d, %%r8d\n\t"
+        "mov $8, %%r9d\n\t"
+        "mov %[wait], %%eax\n\t"
+        "syscall\n\t"
+        "mov %[state], %%rdi\n\t"
+        "mov %%rax, %%rsi\n\t"
+        "call doze\n\t"
+        "ud2"
+        :
+        : "a"((long)SYS_madvise), "D"(d->low), "S"(d->high - d->low), "d"((long)MADV_DONTNEED),
+          [top] "r"(d->top), [file] "r"(d->shared), [poll] "r"((long)d->poll),
+          [event] "r"(&d->u.event), [state] "r"(d),
+          [size] "i"(PARK_PAGE), [advise] "i"(SYS_madvise), [wait] "i"(SYS_epoll_pwait)
+        : "rcx", "r8", "r9", "r10", "r11", "memory");
+    __builtin_unreachable();
+}
+#endif
+
+DOZE int wait_for_it(Doze *d, long n) {
+    if (n != 0) goto received;
     for (;;) {
         long most = -1;
         if (d->passed.clients > 0) {
@@ -386,7 +481,11 @@ DOZE int wait_for_it(Doze *d) {
                 if (most < 0 || left < most) most = left;
             }
         }
-        long n = call(SYS_epoll_pwait, d->poll, (long)&d->u.event, 1, most, 0, 8);
+#ifdef CAN_PARK
+        if (most < 0 && d->low) park(d);
+#endif
+        n = call(SYS_epoll_pwait, d->poll, (long)&d->u.event, 1, most, 0, 8);
+received:
         if (n == 0 || n == -EINTR) continue;
         if (n < 0) return WOKE_LOST;
         uint32_t of = (uint32_t)d->u.event.data.u64;
@@ -422,7 +521,14 @@ DOZE void wake(Doze *d, int why) {
         if (c->fd >= 0 && c->stage == SENDING) drop(d, c);
         if (c->fd >= 0) call(SYS_fcntl, c->fd, F_SETFD, 0, 0, 0, 0);
     }
-    call(SYS_pwrite64, d->state, (long)&d->passed, sizeof d->passed, 0, 0, 0);
+#ifdef CAN_PARK
+    if (d->shared) {
+        // Sealing prevents write(2). This mapping predates the seal.
+        for (size_t i = 0; i < sizeof(Passed); i++)
+            ((uint8_t *)d->shared)[i] = ((uint8_t *)&d->passed)[i];
+    } else
+#endif
+        call(SYS_pwrite64, d->state, (long)&d->passed, sizeof d->passed, 0, 0, 0);
     *d->letter = 'w';
     // Another program would start with it ignored, as this one's runtime has it.
     for (uint32_t i = 0; i < 8; i++) d->u.action[i] = 0;
@@ -437,9 +543,14 @@ DOZE void wake(Doze *d, int why) {
     for (;;) call(SYS_exit_group, 1, 0, 0, 0, 0, 0);
 }
 
-DOZE void doze(Doze *d) {
+// park enters here again with the result of epoll_pwait and a fresh stack.
+// The packet scratch space never has to survive a wait without clients.
+DOZE __attribute__((used, noreturn)) void doze(Doze *d, long n) {
+    uint8_t look[LOOK];
+    d->look = look;
     if (d->maps >= 0) shed(d);
-    wake(d, wait_for_it(d));
+    wake(d, wait_for_it(d, n));
+    __builtin_unreachable();
 }
 
 // The section's ends, which the linker gives.
@@ -516,13 +627,24 @@ void calcite_doze_hold(int32_t on) {
     sigprocmask(on ? SIG_BLOCK : SIG_UNBLOCK, &set, NULL);
 }
 
+#ifdef CAN_PARK
+static int one_page(void) {
+    const char *one = getenv("CALCITE_ONE_PAGE");
+    return one && strcmp(one, "1") == 0;
+}
+#endif
+
 // Puts this program in its own place, to wait for the server to be wanted on the listening socket
 // `listener`, answering the server list with the packet `status`, none where it's empty, and to have
 // `kept` once it wakes. It returns only if it can't, and nothing's changed then.
 void calcite_doze_enter(int64_t listener, const uint8_t *status, uint64_t status_len, const uint8_t *kept, uint64_t kept_len) {
+    unsigned flags = MFD_CLOEXEC;
+#ifdef CAN_PARK
+    if (one_page()) flags |= MFD_ALLOW_SEALING;
+#endif
     // 8 is MFD_NOEXEC_SEAL, which a kernel from before 6.3 doesn't know.
-    int state = (int)syscall(SYS_memfd_create, "calcite-doze", MFD_CLOEXEC | 8);
-    if (state < 0) state = (int)syscall(SYS_memfd_create, "calcite-doze", MFD_CLOEXEC);
+    int state = (int)syscall(SYS_memfd_create, "calcite-doze", flags | 8);
+    if (state < 0) state = (int)syscall(SYS_memfd_create, "calcite-doze", flags);
     int exe = open_own();
     int port = (int)listener;
     char **envp = NULL;
@@ -578,6 +700,78 @@ static void go_on(Doze *d) {
     munmap(d, sizeof *d);
 }
 
+#ifdef CAN_PARK
+// Use only the unused tail of the existing handoff page. Leave the file's
+// status and saved data in place, followed by Doze, the two vectors and their
+// strings. If any of it doesn't fit, keep the ordinary listener.
+static Doze *pack(Doze *d) {
+    if (!one_page() || d->page != PARK_PAGE || !d->argv || !d->envp) return d;
+    if (!&__rseq_offset || !&__rseq_size || !__rseq_size) return d;
+    // Discarding frames would leave unmatched calls on a hardware shadow stack.
+    unsigned long features = 0;
+    if (syscall(SYS_arch_prctl, ARCH_SHSTK_STATUS, &features) == 0) {
+        if (features & ARCH_SHSTK_SHSTK) return d;
+    } else if (errno != EINVAL) return d;
+    int fd = d->state;
+    struct stat saved;
+    if (fstat(fd, &saved) != 0 || saved.st_nlink || saved.st_size < (off_t)sizeof(Passed) || saved.st_size > PARK_PAGE) return d;
+    size_t offset = __builtin_align_up((size_t)saved.st_size, _Alignof(Doze));
+    size_t used = offset + sizeof(Doze) + 2 * sizeof(char *);
+    if (used > PARK_PAGE) return d;
+    char **vectors[] = {d->argv, d->envp};
+    char **stage = NULL;
+    size_t count = 2;
+    for (int i = 0; i < 2; i++) {
+        for (char **s = vectors[i]; *s; s++) {
+            size_t len = strlen(*s) + 1;
+            if (i == 1 && len > sizeof STAGE && *s + sizeof STAGE == d->letter) stage = s;
+            used += sizeof(char *) + len;
+            if (used > PARK_PAGE) return d;
+            count++;
+        }
+    }
+    if (!stage || fcntl(fd, F_GET_SEALS) < 0 || fchmod(fd, 0600) != 0 || ftruncate(fd, PARK_PAGE) != 0) return d;
+    // A hint at the far end of the stack's 2 MiB window lets both share a
+    // leaf page table. Leave address selection and guard checks to Linux.
+    const uintptr_t span = 2 * 1024 * 1024;
+    uintptr_t top = (uintptr_t)d->argv;
+    uintptr_t hint = top & ~(span - 1);
+    if (top - hint < span * 3 / 4) hint += span - PARK_PAGE;
+    uint8_t *page = mmap((void *)hint, PARK_PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (page == MAP_FAILED) return d;
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL) != 0) {
+        munmap(page, PARK_PAGE);
+        return d;
+    }
+    // From here on only the shared mapping can return the clients to the
+    // supervisor. No pointers into the original stack may survive a wait.
+    Doze *copy = (Doze *)(page + offset);
+    *copy = *d;
+    copy->shared = (Passed *)page;
+    copy->top = top & ~(uintptr_t)15;
+    char **out = (char **)(copy + 1);
+    char *text = (char *)(out + count);
+    for (int i = 0; i < 2; i++) {
+        if (i == 0) copy->argv = out;
+        else copy->envp = out;
+        for (char **s = vectors[i]; *s; s++) {
+            size_t len = strlen(*s) + 1;
+            if (s == stage) copy->letter = text + sizeof STAGE;
+            *out++ = text;
+            memcpy(text, *s, len);
+            text += len;
+        }
+        *out++ = NULL;
+    }
+    copy->vdso = getauxval(AT_SYSINFO_EHDR);
+    copy->rseq = (uintptr_t)__builtin_thread_pointer() + __rseq_offset;
+    copy->rseq_size = __rseq_size;
+    // glibc may report only the used prefix of the 32-byte registration.
+    if (copy->rseq_size < 32) copy->rseq_size = 32;
+    return copy;
+}
+#endif
+
 // Where this start of the program is the one that waits, waits, and returns only if it can't.
 void calcite_doze_stage(void) {
     Doze *d = doze_new();
@@ -625,7 +819,10 @@ void calcite_doze_stage(void) {
     // Another thread would lose its memory too. None has been started, or it keeps all it has.
     struct stat tasks;
     if (stat("/proc/self/task", &tasks) == 0 && tasks.st_nlink == 3) d->maps = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    doze(d);
+#ifdef CAN_PARK
+    if (d->maps >= 0) d = pack(d);
+#endif
+    doze(d, 0);
 }
 
 // Where this start of the program is the one after it waited: why it woke, the listening socket, and
@@ -685,12 +882,14 @@ int32_t calcite_doze_reads(const uint8_t *p, uint32_t n, int32_t list, uint32_t 
 int32_t calcite_doze_waits(int64_t listener, int64_t input, const uint8_t *status, uint64_t status_len, uint32_t *clients) {
     Doze *d = doze_new();
     if (!d) return -1;
+    uint8_t look[LOOK];
+    d->look = look;
     d->passed.listener = (int32_t)listener;
     d->input = (int32_t)input;
     d->state = memfd_create("calcite-doze-test", MFD_CLOEXEC);
     d->passed.status_len = status_len;
     int why = -1;
-    if (d->state >= 0 && whole_write(d->state, status, status_len) && doze_watch(d)) why = wait_for_it(d);
+    if (d->state >= 0 && whole_write(d->state, status, status_len) && doze_watch(d)) why = wait_for_it(d, 0);
     *clients = d->passed.clients;
     for (int i = 0; i < MOST; i++) {
         if (d->passed.client[i].fd >= 0) drop(d, &d->passed.client[i]);

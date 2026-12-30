@@ -623,3 +623,8 @@ Both settings are in calcite.properties and are read when the server starts:
 | --- | --- | --- |
 | `deep-sleep` | `false` | `true` shuts the server down while nobody is online, and starts it again when somebody joins |
 | `deep-sleep-after-seconds` | 60 | How long nobody has been online before the server goes to sleep, 1 or more |
+
+Two experimental environment variables are off by default. Set either one before starting Calcite with deep sleep enabled.
+
+- `CALCITE_ONE_PAGE=1` On Linux x86-64 with glibc, the supervisor can keep just one page resident between requests. Process monitors may show a blank command line and environment until it wakes. If the startup arguments, environment and saved state do not fit in one page, the usual listener stays in use.
+- `CALCITE_EARLY_WAKE=1` If one player rejoins an offline server without plugins or a proxy, the server can start loading terrain between its first two ticks. This can change the order of entity IDs relative to console commands. The player still enters the world on a tick.

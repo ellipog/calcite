@@ -623,3 +623,8 @@ Beide Einstellungen stehen in calcite.properties und werden beim Serverstart gel
 | --- | --- | --- |
 | `deep-sleep` | `false` | Mit `true` fährt der Server herunter, wenn niemand online ist, und startet beim nächsten Beitritt erneut. |
 | `deep-sleep-after-seconds` | 60 | Anzahl der Sekunden, die der Server leer sein muss, bevor er einschläft. Mindestwert 1. |
+
+Beide experimentellen Umgebungsvariablen sind standardmäßig deaktiviert. Du kannst sie einzeln setzen, bevor du Calcite mit aktiviertem Tiefschlaf startest.
+
+- `CALCITE_ONE_PAGE=1` Unter Linux auf x86-64 mit glibc kann der überwachende Prozess zwischen Anfragen mit einer einzigen Seite im Arbeitsspeicher auskommen. Bis zum Aufwachen können die Befehlszeile und die Umgebung in der Prozessanzeige leer sein. Passen Startargumente, Umgebung und gespeicherter Zustand nicht auf eine Seite, wartet der Prozess wie gewohnt.
+- `CALCITE_EARLY_WAKE=1` Auf einem Server im Offline-Modus ohne Plugins oder Proxy kann der Server das Gelände für einen einzelnen zurückkehrenden Spieler schon zwischen den ersten beiden Ticks laden. Dadurch kann sich die Reihenfolge der Vergabe von Entitäts-IDs im Verhältnis zu Konsolenbefehlen ändern. Der Spieler betritt die Welt weiterhin während eines Ticks.

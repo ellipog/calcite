@@ -41602,6 +41602,96 @@ impl Network {
         return none
     }
 
+    fn can_prepare_login(self) -> bool {
+        if self.settings.online_mode or self.settings.velocity_secret != none or self.world.settings.rig_gate { return false }
+        if self.link.recording() or self.link.replaying() or self.has_plugins() or self.net_hooks.active() { return false }
+        return self.configuration.pack == none and self.configuration.codes.is_empty()
+    }
+
+    /// Start the overworld's existing worker while the first tick runs. Its
+    /// normal shutdown owns it even if the client leaves before asking for chunks.
+    pub fn begin_login_wake(mut self) -> bool {
+        if not self.can_prepare_login() { return false }
+        if not self.entities.is_empty() {
+            if let cell = mut self.entities[0] {
+                if let level = mut cell.value {
+                    if let jobs = mut level.jobs { jobs.start() }
+                }
+            }
+        }
+        return true
+    }
+
+    // Only advance the normal pack offer. Leave all other queued packets,
+    // especially FinishConfiguration and any play input, for the tick.
+    fn waking_packs(self, con: Connection) -> bool {
+        var selected = false
+        for s in self.scheduled {
+            if s.conn.id() != con.conn.id() { return false }
+            let ScheduledPacket.Other(boxed) = s.packet else return false
+            match boxed.value {
+                Inbound.About(_) => {},
+                Inbound.Configuration(ConfigurationIn.SelectKnownPacks(_)) if not selected => selected = true,
+                _ => return false,
+            }
+        }
+        return selected
+    }
+
+    /// Between the first beat and the next tick, advance a lone login on
+    /// the server thread. Leave the final acknowledgement for the tick.
+    pub fn prepare_waking_player(mut self, now: u64) {
+        if not self.can_prepare_login() or not self.ready() or self.stopping() or self.stop_due or self.restart_in_progress() { return }
+        if not self.console_lines.is_empty() or not self.menu_wait.is_empty() { return }
+        var only: usize? = none
+        for i in 0..self.connections.len() {
+            if self.connections[i] == none { continue }
+            if only != none { return }
+            only = some(i)
+        }
+        let slot = only else return
+        var packs = false
+        if let cell = self.connections[slot] {
+            let c = cell.value else return
+            if c.closing or c.gone or c.held or c.transferred or c.arriving or c.registry_configuring or c.requested_configuration != none or c.hooks.own_login() { return }
+            if c.phase == Phase.Login {
+                if c.login != LoginState.Verifying or c.deferred_auth != none { return }
+            } else if c.phase == Phase.Configuration {
+                if is(c.task, Task.SynchronizeRegistries) {
+                    if not self.waking_packs(c) { return }
+                    packs = true
+                } else if not is(c.task, Task.PrepareSpawn) or not c.prepare.found {
+                    return
+                } else if c.prepare.ticketed {
+                    // A worker wake can be just one of hundreds for the same
+                    // ticket. Wait for the full terrain and the ordered read batch.
+                    if self.reads_missing() or not self.levels[c.prepare.dim].around_done(c.prepare.chunk(), SPAWN_RADIUS) { return }
+                }
+            } else { return }
+        }
+        if packs { self.run_scheduled(now) }
+        var con = self.take_conn(slot) else return
+        if not con.closing and not con.gone and not con.held {
+            if con.phase == Phase.Login {
+                self.verify(mut con)
+            } else if is(con.task, Task.PrepareSpawn) and con.prepare.found {
+                // Commit completed reads on this thread in their original order.
+                // IDs can be assigned earlier relative to a later console command.
+                let first = not con.prepare.ticketed
+                if not first { self.entities_taken() }
+                self.prepare_place(mut con)
+                if first and con.prepare.ticketed { self.ensure_advancements() }
+                if con.prepare.ready {
+                    // Let the acknowledgement travel while the recipe table is built.
+                    self.flush_one_batched(mut con, true)
+                    self.ensure_recipes()
+                }
+            }
+        }
+        self.put_conn(slot, con)
+        self.flush()
+    }
+
     // A configuration's tick at `now`, as the configuration listener's `tick`: a keep-alive if
     // one is due, then the current task's tick.
     fn tick_configuration(mut self, con: mut Connection, now: u64) {
@@ -41623,6 +41713,10 @@ impl Network {
                 }
             }
         }
+        self.prepare_place(mut con)
+    }
+
+    fn prepare_place(mut self, con: mut Connection) {
         // Once the player's place is found, the spawn ticket loads the chunks 3 around it, and
         // the place is ready once they're full, which in a flat world, or one whose chunks are
         // read before the tick, is the first tick, as soon as vanilla's can be. If the ticket
