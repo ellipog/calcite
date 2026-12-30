@@ -272,6 +272,26 @@ Requieren un manifiesto de la API 1.1 y funcionan con un jugador de la región q
 | `player_set_food(player, food, saturation)` | Fija ambos y avisa al cliente. El agotamiento se mantiene. Requiere `world_write`. | `bad_argument` fuera de esos rangos. |
 | `player_open_book(player, book)` | Abre un libro escrito en la pantalla del jugador sin dárselo. `book` es una pila de objetos NBT. El cliente no avisa cuando se pasa una página ni cuando se cierra el libro, así que usa un [diálogo](virtual-objects.md) para confirmar algo. Requiere `virtual`. | `bad_argument` salvo que la pila sea un `minecraft:written_book` con `written_book_content`, o por encima de 1 MiB. |
 
+Con `WritableBook` y `WrittenBook` de `calcite.books` editas una copia independiente. Aquí `.signed` crea una copia firmada. El borrador conserva una página y el jugador ve dos. Abrir el libro requiere `virtual`. El cliente no avisa al pasar de página.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+Ambos tipos usan `.read(ctx, item)` para copiar los datos del libro desde un `ItemEdit`. `.write(ctx, mut item)` valida el libro antes de modificar el editor. `.build(ctx)` crea una pila nueva de libros. La numeración de páginas de `.set_page` empieza en 1.
+
+`BookText` contiene la cadena original `raw` y la cadena filtrada opcional `filtered`. `BookPage` usa componentes de texto NBT para ambas. Un libro sin firmar admite hasta 100 páginas, con un máximo de 1024 unidades de código UTF-16 por página. El título de un libro firmado admite hasta 32 unidades y `generation` va de 0 a 3. El servidor valida las páginas con formato de los libros firmados.
+
 `player_post_effects` lee la lista ordenada de sombreadores que el cliente aplica al mundo. `player_set_post_effects` recibe una lista de identificadores y `player_change_post_effect` uno solo y un indicador. Ambas devuelven si cambió la lista. Una lista vacía elimina todos los efectos. Los cambios suelen llegar al cliente al final del tick. `player_resend_post_effects` solicita otro paquete si la llamada tiene éxito. Cambiar o reenviar requiere `world_write`.
 
 Usa una lista NBT sin nombre de cadenas con un máximo de 1024 identificadores y 1 MiB antes y después de completar los espacios de nombres. Cada identificador completo admite 32 767 bytes ASCII. Un NBT mal formado da `bad_layout`, un identificador no válido o una lista demasiado grande da `bad_argument`. Si una lista guardada supera estos límites, leerla, cambiar una entrada o reenviarla da `budget_exceeded`. Aún puedes reemplazarla o vaciarla.

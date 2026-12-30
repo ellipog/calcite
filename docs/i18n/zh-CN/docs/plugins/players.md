@@ -272,6 +272,26 @@ pub fn back(ctx: RegionCtx, e: Event) ! AbiError {
 | `player_set_food(player, food, saturation)` | 设置这两个值并通知客户端。消耗度保持不变。需要 `world_write`。 | 超出上述范围时返回 `bad_argument`。 |
 | `player_open_book(player, book)` | 在玩家的屏幕上打开一本成书，但不把书交给玩家。`book` 是一个 NBT 物品堆。客户端不会告知翻页或关闭书本，因此需要玩家确认时请使用[对话框](virtual-objects.md)。需要 `virtual`。 | 物品堆不是带有 `written_book_content` 的 `minecraft:written_book`，或超过 1 MiB 时返回 `bad_argument`。 |
 
+用 `calcite.books` 中的 `WritableBook` 和 `WrittenBook` 编辑独立的副本。这个例子用 `.signed` 生成一份签名副本。草稿仍只有一页，玩家看到的成书有两页。打开书需要 `virtual`。客户端不会通知服务器玩家何时翻页。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.books.{BookPage, BookText, WritableBook}
+import calcite.kit.{Text}
+
+pub fn show_guide(ctx: RegionCtx, player: Player) ! AbiError {
+    var draft = WritableBook {}
+    try draft.add_page(BookText.plain("Welcome"))
+    var guide = try draft.signed(BookText.plain("Guide"), "Ridge")
+    try guide.add_page(try BookPage.from_text(ctx, Text.parse("<gold>Follow the trail"), none))
+    try ctx.player_open_book(player, try guide.build(ctx))
+}
+```
+
+两种类型都用 `.read(ctx, item)` 从 `ItemEdit` 复制书本数据。`.write(ctx, mut item)` 先验证书本，再修改编辑器。`.build(ctx)` 创建新的书本物品堆。`.set_page` 的页码从 1 开始。
+
+`BookText` 包含原始字符串 `raw` 和可选的过滤后字符串 `filtered`。`BookPage` 的这两个字段都使用 NBT 文本组件。未签名的书最多有 100 页，每页最多 1024 个 UTF-16 代码单元。成书标题最多 32 个代码单元，`generation` 的范围是 0 到 3。服务器会验证成书中带格式的书页。
+
 `player_post_effects` 按顺序读取客户端对世界应用的着色器列表。`player_set_post_effects` 接受一组 ID，`player_change_post_effect` 接受一个 ID 和一个标记。两者均返回列表是否改变。传入空列表可清除所有效果。客户端通常在刻末收到更改。`player_resend_post_effects` 会在调用成功后请求重新发包。更改或重发需要 `world_write`。
 
 使用无名的 NBT 字符串列表，最多 1,024 个 ID，补全命名空间前后均不得超过 1 MiB。每个完整 ID 最长 32,767 个 ASCII 字节。NBT 格式错误返回 `bad_layout`，无效的 ID 或超限的列表返回 `bad_argument`。如果保存的列表已超限，读取、修改单项或重发时返回 `budget_exceeded`。仍可替换或清空整个列表。
