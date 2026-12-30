@@ -18,10 +18,10 @@ import tools.jar2calcite.licences.{UNSAID, data_notices, packed_in, terms}
 import tools.jar2calcite.loaders.{Boot, LibraryJar, Member, Missed, World, new_world, open_library, ours}
 import tools.jar2calcite.maven.{Artifact, CENTRAL, GAME, Store, artifact, is_not_there, open_store}
 import tools.jar2calcite.moved.{put_back}
-import tools.jar2calcite.pack.{Ask, Events, PACKETS, Plan, asks_for, events_in, events_of, first_start, likely_size, made_of, makes_worlds, most_module, pack, plan, plugin_id, plugins_in, server_files, short_events, too_large, unheard, why_unheard, write_all, write_data}
+import tools.jar2calcite.pack.{Ask, Events, PACKETS, Plan, asks_for, events_in, events_of, first_start, is_silent, likely_size, made_of, makes_worlds, most_module, pack, plan, plugin_id, plugins_in, server_files, short_events, too_large, unheard, why_unheard, write_all, write_data}
 import tools.jar2calcite.needs.{needs_of}
 import tools.jar2calcite.old_names.{names_for, with_new_classes}
-import tools.jar2calcite.program.{Program, shown}
+import tools.jar2calcite.program.{About, Note, Program, shown}
 import tools.jar2calcite.reflect.{build}
 import tools.jar2calcite.rewrites.{is_nashorn}
 import tools.jar2calcite.sorting.{Bunch, MOST_DANGER, Tie, apart, Card, card, danger, may_ask, may_lack, smaller, sorted, why_together, with_askers}
@@ -52,6 +52,9 @@ Turns a Java plugin for Bukkit or Paper into a Calcite plugin. No Java is needed
       stop the rest. With --apart, those that only ask each other with events get bundles of their own.
   calx tools/jar2calcite.calx --inspect PLUGIN.jar...
       Says what's in the jar, what works differently on Calcite and what's missing. Makes nothing.
+  calx tools/jar2calcite.calx --details ...
+      Lists each thing that's missing and each place where something only shows as the plugin runs. Without it
+      the report counts them, and names the first few of what the plugin itself calls.
   calx tools/jar2calcite.calx --traces ...
       The same as without it, for a plugin whose errors in the log also say where in its code they are.
       It runs somewhat slower. Use it to find out what's wrong.
@@ -103,6 +106,9 @@ const APART: str = "--apart"
 const TABLE: str = "--table"
 /// The option for a bundle that's passed on.
 const TO_SHARE: str = "--to-share"
+/// The option for a report that lists what it only counts otherwise, and how many of a kind it names without that.
+const DETAILS: str = "--details"
+const FEW: usize = 5
 const RUNTIME: str = "tools/jar2calcite/runtime"
 /// The classes Paper has, for a plugin that looks for one by its name.
 const PAPER: str = "tools/jar2calcite/paper.txt"
@@ -215,12 +221,17 @@ fn plain_args(all: List<String>) -> List<String> {
                 wrong("{TABLE} takes the file to write what's missing to")
             }
             i += 1
-        } else if all[i] != TRACES and all[i] != OFFLINE and all[i] != TO_SHARE and all[i] != APART {
+        } else if all[i] != TRACES and all[i] != OFFLINE and all[i] != TO_SHARE and all[i] != APART and all[i] != DETAILS {
             out.push(all[i].copy())
         }
         i += 1
     }
     return out
+}
+
+// Whether the report lists everything.
+fn wants_all() -> bool {
+    return args().any(|a| a == DETAILS)
 }
 
 // The folder for the bundles of `--each`, or nothing without it.
@@ -636,7 +647,8 @@ fn tell_differences(p: PluginJar, notes: List<String>, alone: bool) {
 fn tell_libraries(p: Program) {
     let used = p.world.libraries.filter(|l| l.is_used and not l.is_plugins).map(|l| l.name.copy())
     if not used.is_empty() {
-        say("  it has code of {listed(used)} in it. Their licences are in the bundle, under licenses/")
+        let which = if used.len() <= FEW or wants_all() { listed(used) } else { "{listed(used[..FEW])} and {used.len() - FEW} other libraries" }
+        say("  it has code of {which} in it. Their licences are in the bundle, under licenses/")
     }
     for l in p.world.libraries {
         if l.is_used and not l.is_plugins {
@@ -751,15 +763,8 @@ fn better_apart(jars: List<String>, r: Ready, out: String) -> List<String> ! Err
 fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside: Beside) -> usize? ! Error {
     let alone = r.group.all.len() == 1
     let p = try convert(r)
-    let missing = left_of(p)
-    let in_libraries = p.only_libraries.copy()
-    let places = p.places.copy()
-    let nowhere = nowhere_of(p)
-    let unasked = p.unasked()
-    let others = others_of(p)
-    let deaf = unheard(p)
-    let late = too_late(r, p)
-    let asks = asks_for(p, paths_in(r.group))
+    let found = findings_of(r, p)
+    let asks = found.asks.copy()
     let events = events_of(p)
     let asks_within = events.asks_all.any(|e| events.listens.contains(e)) or events.tells_all.any(|e| events.listens.contains(e))
     var marked = as_plugin.copy()
@@ -768,7 +773,6 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
     // Somebody else's menu is nobody's to refuse, though each that has one listens to every click.
     marked.listens = events.listens.filter(|e| not is_of_menus(e))
 
-    let notes = p.reflected.notes.copy()
     let statistics = [("bStats", "bstats/"), ("FastStats", "faststats/")].filter(|s| p.files.any(|f| f.name.contains(s.1)))
     let notices = try notices_of(p)
     tell_libraries(p)
@@ -814,18 +818,65 @@ fn make_bundle(r: Ready, as_plugin: Plan, out: String, started: Instant, beside:
     for l in beside.lines {
         say_whole("  {l}")
     }
-    for name in deaf {
-        say("  {why_unheard(name)}")
+    // What it asks for is said with its bundle.
+    tell_findings(found, " in the log", false)
+    return none
+}
+
+// What an owner should know of the plugins in a program that only shows once it's known what they get to.
+struct Findings {
+    left: SortedMap<String, String>
+    in_libraries: Set<String>
+    places: Map<String, Set<String>>
+    partly: SortedMap<String, String>
+    nowhere: Nowhere
+    others: Others
+    unasked: List<String>
+    deaf: List<String>
+    late: List<String>
+    asks: List<Ask>
+    notes: SortedMap<String, Note>
+    // Whether nothing at all is missing, for other versions either.
+    is_whole: bool
+}
+
+fn findings_of(r: Ready, p: Program) -> Findings {
+    let nowhere = nowhere_of(p)
+    let is_whole = p.missing.is_empty() and p.licensed_away.is_empty() and (nowhere.classes.is_empty() or nowhere.maybe_of.is_empty())
+    return Findings {
+        left: left_of(p),
+        in_libraries: p.only_libraries.copy(),
+        places: p.places.copy(),
+        partly: p.partly.copy(),
+        nowhere: nowhere,
+        others: others_of(p),
+        unasked: p.unasked(),
+        deaf: unheard(p),
+        late: too_late(r, p),
+        asks: asks_for(p, paths_in(r.group)),
+        notes: p.reflected.notes.copy(),
+        is_whole: is_whole,
     }
-    for l in late {
+}
+
+// Says what's found, with what can stop the plugin first: what its own code calls and isn't there, then what it asks for
+// and what never happens, and at the end what only may matter.
+fn tell_findings(f: Findings, where_it_shows: str, says_asks: bool) {
+    let all = wants_all()
+    var is_short = tell_own(f, where_it_shows, all)
+    is_short = tell_unasked(f.unasked, all) or is_short
+    is_short = tell_nowhere(f.nowhere, all) or is_short
+    if says_asks { tell_asks(f.asks) }
+    for name in f.deaf {
+        if all or not is_silent(name) { say("  {why_unheard(name)}") }
+    }
+    for l in f.late {
         say("  {l}")
     }
-    tell_missing(missing, in_libraries, places, " in the log", false)
-    tell_others(others, false)
-    tell_nowhere(nowhere)
-    tell_unasked(unasked)
-    tell_notes(notes)
-    return none
+    is_short = tell_rest(f, where_it_shows, all) or is_short
+    is_short = tell_others(f.others, all) or is_short
+    is_short = tell_notes(f.notes, all) or is_short
+    if is_short { say("  --inspect {DETAILS} with the same jars lists what's only counted here") }
 }
 
 // The plugins that Paper enables before the worlds are made and that do something with them then.
@@ -1393,56 +1444,113 @@ fn left_there(folder: String, made: List<String>, plugins: List<String>, is_each
     return out
 }
 
-// What depends on something that's only worked out as the plugin runs: first in its own code, and then in
-// its libraries'.
-fn tell_notes(notes: SortedMap<String, bool>) {
+// What depends on something that's only worked out as the plugin runs. With `all` it's a line for each place, first in the
+// plugin's own code and then in its libraries', and else one for each kind with how many there are, which it says then.
+fn tell_notes(notes: SortedMap<String, Note>, all: bool) -> bool {
     for by_library in [false, true] {
-        for (note, in_library) in notes {
-            if in_library == by_library {
-                say("  {note}")
+        for (text, n) in notes {
+            if n.in_library == by_library and (all or n.about == About.Owner) {
+                say("  {text}")
             }
         }
     }
+    if all { return false }
+    var is_short = false
+    for (topic, what, why) in [
+        (About.Names, "looks for classes, methods or fields that only show as it runs", "If something in it does nothing or is missing, that can be why"),
+        (About.Written, "saves or reads objects whose classes its code doesn't say", "If something it saves is missing or fails, that can be why"),
+    ] {
+        var (mine, others) = (0usize, 0usize)
+        for (_, n) in notes {
+            if n.about != topic { continue }
+            if n.in_library { others += 1 } else { mine += 1 }
+        }
+        if mine + others == 0 { continue }
+        let places = if others == 0 { how_many(mine, "place") } else if mine == 0 { "{how_many(others, "place")} of the libraries in it" } else { "{how_many(mine, "place")} of its own and {others} of the libraries in it" }
+        say("  it {what}, in {places}. That can't all be checked before. {why}")
+        is_short = true
+    }
+    return is_short
 }
 
-// What's called and isn't there: first by the plugins' own code, and then by the libraries it uses. What its own code only
-// looks for by a name has a line of its own, as a plugin that does so often has another way.
-// What's of a part of Java that hardly anything gets to has a line for the whole part, and each only for a look at
-// the jar, `lists_parts`.
-fn tell_missing(missing: SortedMap<String, String>, in_libraries: Set<String>, places: Map<String, Set<String>>, where_it_shows: str, lists_parts: bool) {
-    for by_library in [false, true] {
-        var lines: List<String> = []
-        var sought: List<String> = []
-        for (what, needed_by) in missing {
-            if in_libraries.contains(what) != by_library or part_of(what) != none {
-                continue
-            }
-            if what.ends_with(BY_NAME) and not by_library {
-                sought.push("    {what}, in {needed_by}")
-            } else {
-                lines.push("    {what}, in {needed_by}")
-            }
+// What the plugins' own code calls and isn't there. Without `all` it's the first few, and says whether that's not all.
+fn tell_own(f: Findings, where_it_shows: str, all: bool) -> bool {
+    var lines: List<String> = []
+    var count = 0
+    for (what, needed_by) in f.left {
+        if f.in_libraries.contains(what) or part_of(what) != none or what.ends_with(BY_NAME) {
+            continue
         }
-        if by_library and not lines.is_empty() {
-            say("  {lines.len()} things that libraries it uses call aren't there. That only matters where the plugin's use of one gets that far:")
-        } else if not lines.is_empty() {
-            say("  {lines.len()} things it calls aren't there. It works until it gets to one, and that fails with a NoSuchMethodError{where_it_shows}:")
-        }
-        for l in lines {
-            say(l)
-        }
-        if not sought.is_empty() {
-            say("  {sought.len()} things it looks for by their names aren't there. A plugin that looks first often has another way, so this may not matter:")
-        }
-        for l in sought {
-            say(l)
+        count += 1
+        let line = if all { "    {what}, in {needed_by}" } else { "    {in_short(what)}, in {needed_by.replace("/", ".")}" }
+        // Several forms of one are the same in short.
+        if not lines.any(|l| l.split(", in ")[0] == line.split(", in ")[0]) { lines.push(line) }
+    }
+    if count == 0 {
+        if f.left.is_empty() { say("  everything {if f.is_whole { "" } else { "else " }}it calls is there") }
+        return false
+    }
+    say("  {count} things it calls aren't there. It works until it gets to one, and that fails with a NoSuchMethodError{where_it_shows}:")
+    return tell_first(lines, all)
+}
+
+// A line for each, or without `all` for the first few. Whether that's not all of them.
+fn tell_first(lines: List<String>, all: bool) -> bool {
+    let shows = if all { lines.len() } else { lines.len().min(FEW) }
+    for l in lines[..shows] {
+        say(l)
+    }
+    if shows < lines.len() { say("    and {lines.len() - shows} more") }
+    return shows < lines.len()
+}
+
+// `a/B.name(I)V` as somebody can search for it, `a.B.name`. What has a reason after it stays as it is.
+fn in_short(what: String) -> String {
+    let end = what.find("(") ?? (what.find(":") ?? what.len())
+    return if what.contains(": ") or what[..end].contains(" ") or not what.contains("/") { what.copy() } else { what[..end].replace("/", ".") }
+}
+
+@test
+fn what_is_missing_is_short_without_its_types() {
+    assert(in_short("a/B.name(I)V") == "a.B.name", "a method")
+    assert(in_short("a/B.field:La/C;") == "a.B.field", "a field")
+    assert(in_short("the event a/B") == "the event a/B", "an event")
+    assert(in_short("a/B.name(I)V: it has no end") == "a/B.name(I)V: it has no end", "what can't be converted")
+}
+
+// What isn't there and may not matter: what the plugin only looks for by a name, as it often has another way then, what
+// libraries call, and parts of Java that hardly anything gets to. Whether it only counts some of it.
+fn tell_rest(f: Findings, where_it_shows: str, all: bool) -> bool {
+    let end = if all { ":" } else { "" }
+    var sought: List<String> = []
+    var others: List<String> = []
+    for (what, needed_by) in f.left {
+        if part_of(what) != none { continue }
+        if f.in_libraries.contains(what) {
+            others.push("    {what}, in {needed_by}")
+        } else if what.ends_with(BY_NAME) {
+            sought.push("    {what}, in {needed_by}")
         }
     }
-    for part in in_parts(missing, places) {
+    if not sought.is_empty() {
+        say("  {sought.len()} things it looks for by their names aren't there. A plugin that looks first often has another way, so this may not matter{end}")
+        if all { for l in sought { say(l) } }
+    }
+    if not others.is_empty() {
+        say("  {others.len()} things that libraries it uses call aren't there. That only matters where the plugin's use of one gets that far{end}")
+        if all { for l in others { say(l) } }
+    }
+    if not f.partly.is_empty() {
+        say("  {f.partly.len()} things it calls aren't there for every object the library can give it{end}")
+        if all { for (what, those) in f.partly { say("    {what}, {those}") } }
+    }
+    let parts = in_parts(f.left, f.places)
+    for part in parts {
         let (count, few) = (part.lines.len(), part.users.len() == 1)
         say("  {count} {if count == 1 { "thing" } else { "things" }} of Java's for {part.is_for} {if count == 1 { "isn't" } else { "aren't" }} there, only used by {users_named(part.users)}. The plugin works until it gets to {if few { "that" } else { "one of those" }}, and then it fails with a NoSuchMethodError{where_it_shows}")
-        tell_each(if lists_parts { part.lines.copy() } else { [] })
+        tell_each(if all { part.lines.copy() } else { [] })
     }
+    return not all and not (sought.is_empty() and others.is_empty() and f.partly.is_empty() and parts.is_empty())
 }
 
 // What it wants a capability for that the server's functions it calls don't say themselves.
@@ -1489,7 +1597,8 @@ fn others_of(p: Program) -> Others {
     return out
 }
 
-fn tell_others(o: Others, lists_them: bool) {
+// Whether it only counts some of it.
+fn tell_others(o: Others, lists_them: bool) -> bool {
     if not o.gone.is_empty() {
         say("  {o.gone.len()} things it can use are other versions of Minecraft's or Paper's, and {GAME} hasn't got them either. It fails where it gets to one, as on Paper")
         tell_each(if lists_them { o.gone.copy() } else { [] })
@@ -1501,6 +1610,7 @@ fn tell_others(o: Others, lists_them: bool) {
     if o.game_absent {
         say("  The vanilla server's jar isn't on this machine, so some of what counts as missing may be other versions' too, and another machine can count less. `calx oracle/fetch.calx` downloads it")
     }
+    return not lists_them and not (o.gone.is_empty() and o.older.is_empty())
 }
 
 fn tell_each(lines: List<String>) {
@@ -1509,13 +1619,11 @@ fn tell_each(lines: List<String>) {
     }
 }
 
-// The methods of its own entities that the game would ask, and nobody does here.
-fn tell_unasked(names: List<String>) {
-    if names.is_empty() { return }
+// The methods of its own entities that the game would ask, and nobody does here. Whether that's not all of them.
+fn tell_unasked(names: List<String>, all: bool) -> bool {
+    if names.is_empty() { return false }
     say("  {names.len()} methods of its own entities, which Minecraft asks on Paper, aren't asked:")
-    for name in names {
-        say("    {name}")
-    }
+    return tell_first(names.map(|n| "    {n}"), all)
 }
 
 // The classes it names that nobody has, a line for each.
@@ -1545,21 +1653,44 @@ fn nowhere_of(p: Program) -> Nowhere {
     return out
 }
 
-fn tell_nowhere(n: Nowhere) {
+// Whether it only counts some of them.
+fn tell_nowhere(n: Nowhere, all: bool) -> bool {
+    var is_short = false
     for (library, lines) in n.licensed_away {
         say("  {lines.len()} things it calls are in {library}, which is left out for its licence. It works until it gets to one, and that fails with a NoClassDefFoundError:")
-        for l in lines {
-            say(l)
-        }
+        is_short = tell_first(lines, all) or is_short
     }
     if n.classes.is_empty() {
-        return
+        return is_short
     }
     let maybe = if n.maybe_of.is_empty() { String() } else { ". Some of them may be of {listed(n.maybe_of)} instead, which couldn't be got" }
-    say("  {n.classes.len()} classes it can use aren't in it or in Paper, such as those of other plugins. It fails with a NoClassDefFoundError if it gets to one, as on Paper without them{maybe}:")
-    for l in n.classes {
-        say(l)
+    let whose = if all { String(":") } else { ". They're in {homes_of(n.classes)}" }
+    say("  {n.classes.len()} classes it can use aren't in it or in Paper, such as those of other plugins. It fails with a NoClassDefFoundError if it gets to one, as on Paper without them{maybe}{whose}")
+    if all { for l in n.classes { say(l) } }
+    return not all or is_short
+}
+
+// The packages of the classes in these lines by their first three parts, those with the most first, as a hint at whose
+// they are.
+fn homes_of(lines: List<String>) -> String {
+    var counts = SortedMap<String, usize>()
+    for l in lines {
+        let parts = l.trim().split(",")[0].split(".")
+        let home = if parts.len() < 2 { parts[0].copy() } else { parts[..(parts.len() - 1).min(3)].join(".") }
+        counts.insert(home.copy(), (counts.get(home) ?? 0) + 1)
     }
+    var homes: List<(usize, String)> = []
+    for (home, n) in counts { homes.push((n, home.copy())) }
+    homes.sort_by(|a, b| b.0.cmp(a.0))
+    let names = homes[..homes.len().min(FEW)].map(|h| h.1.copy())
+    return if homes.len() > FEW { "{names.join(", ")} and {homes.len() - FEW} other packages" } else { listed(names) }
+}
+
+@test
+fn classes_that_are_nowhere_are_told_by_their_packages() {
+    let lines = ["    com.shop.api.Shop, which a/B.c needs", "    com.shop.api.event.Sold, which a/B.c needs", "    Loose, which a/B.d needs"].map(|l| String(l)).to_list()
+    let homes = homes_of(lines)
+    assert(homes.starts_with("com.shop.api") and homes.contains("Loose"), homes)
 }
 
 // The plugins it can use that aren't in the bundle, and in none that's made with it.
@@ -1735,39 +1866,14 @@ fn inspect(files: List<String>) ! Error {
         _ = try one.jar.kept_files()
     }
     var p = try convert(r)
-    say("  {p.functions.len()} methods can run, with {p.lambdas.len()} lambdas and {p.handlers.len()} event handlers")
+    if wants_all() { say("  {p.functions.len()} methods can run, with {p.lambdas.len()} lambdas and {p.handlers.len()} event handlers") }
+    tell_events(events_of(p), alone)
+    let found = findings_of(r, p)
+    tell_findings(found, "", true)
     tell_libraries(p)
-    for name in unheard(p) {
-        say("  {why_unheard(name)}")
-    }
-    for l in too_late(r, p) {
-        say("  {l}")
-    }
-    let events = events_of(p)
-    tell_events(events, alone)
-    tell_asks(asks_for(p, paths_in(r.group)))
-
-    tell_notes(p.reflected.notes)
-    let nowhere = nowhere_of(p)
-    tell_nowhere(nowhere)
-    tell_unasked(p.unasked())
-    if not p.partly.is_empty() {
-        say("  {p.partly.len()} things it calls aren't there for every object the library can give it:")
-        for (what, those) in p.partly {
-            say("    {what}, {those}")
-        }
-    }
-    let left = left_of(p)
-    let others = others_of(p)
-    if left.is_empty() {
-        let is_all = p.missing.is_empty() and p.licensed_away.is_empty() and (nowhere.classes.is_empty() or nowhere.maybe_of.is_empty())
-        say("  everything {if is_all { "" } else { "else " }}it calls is there")
-    }
-    tell_missing(left, p.only_libraries, p.places, "", true)
-    tell_others(others, true)
     let file = given_after(args(), TABLE)
     if not file.is_empty() {
-        try write(file, needs_of(mut p, left, mains_of(r), path.join(root(), VANILLA)).to_bytes())
+        try write(file, needs_of(mut p, found.left, mains_of(r), path.join(root(), VANILLA)).to_bytes())
     }
 }
 
@@ -1787,9 +1893,9 @@ fn write_calx(jars: List<String>, out: String) ! Error {
     for (what, needed_by) in missing {
         say("  {what}, in {needed_by}")
     }
-    tell_nowhere(nowhere)
-    tell_unasked(unasked)
-    tell_others(others, false)
+    _ = tell_nowhere(nowhere, true)
+    _ = tell_unasked(unasked, true)
+    _ = tell_others(others, false)
     for (n, one) in r.group.all.enumerate() {
         tell_differences(one, r.notes[n], r.group.all.len() == 1)
     }
