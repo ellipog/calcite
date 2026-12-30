@@ -541,6 +541,22 @@ Por qué se movió un jugador. Hoy `player_move_block` solo informa de `walk`.
 | `vehicle` | 2 | Un vehículo que monta el jugador. |
 | `pushed` | 3 | Por el empuje de una entidad, un pistón o el agua. |
 
+### TeleportRelative
+
+Qué partes del teletransporte son relativas al empezar el evento. Un conjunto de bits.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `x` | 1 | Desplazarse con respecto a la coordenada X actual del jugador. |
+| `y` | 2 | Desplazarse con respecto a la coordenada Y actual del jugador. |
+| `z` | 4 | Desplazarse con respecto a la coordenada Z actual del jugador. |
+| `yaw` | 8 | Girar con respecto a la orientación horizontal actual del jugador. |
+| `pitch` | 16 | Girar con respecto a la inclinación vertical actual del jugador. |
+| `velocity_x` | 32 | Conservar la velocidad en el eje X. |
+| `velocity_y` | 64 | Conservar la velocidad en el eje Y. |
+| `velocity_z` | 128 | Conservar la velocidad en el eje Z. |
+| `rotate_velocity` | 256 | Rotar el vector de velocidad según el cambio de orientación horizontal y vertical antes de conservar sus componentes. |
+
 ### TeleportCause
 
 Por qué se teletransporta a un jugador fuera de la reaparición.
@@ -650,6 +666,17 @@ Por qué apareció una entidad.
 | `conversion` | 8 | La conversión de otra entidad, como al curar a un aldeano zombi. |
 | `other` | 9 | Cualquier otro caso, como un objeto soltado, un proyectil, un bloque que cae, un gólem construido o una invasión. |
 
+### OrbSource
+
+La recompensa que creó un orbe de experiencia. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `bottle` | 0 | Se rompió una botella de experiencia. |
+| `trade` | 1 | Un comerciante recompensó un intercambio. |
+| `breeding` | 2 | Se reprodujeron animales. |
+| `fishing` | 3 | Un jugador recogió una captura al pescar. |
+
 ### WorldgenStage
 
 Las etapas de generación de chunks que un proveedor de generación del mundo puede reemplazar o envolver.
@@ -662,6 +689,7 @@ Las etapas de generación de chunks que un proveedor de generación del mundo pu
 | `surface_and_carvers` | 3 | Aplica las reglas de superficie combinadas y excava cuevas y cañones. El valor 4 no representa una etapa independiente. |
 | `features` | 5 | Coloca elementos del terreno y piezas de estructuras. |
 | `initial_mobs` | 6 | Genera las primeras criaturas del chunk. Un envoltorio puede conservar o suprimir la aparición de criaturas de vanilla y añadir entidades, pero no puede inspeccionar ni modificar las criaturas de vanilla. |
+| `complete` | 9 | Genera un chunk independiente a partir de aire, con sus biomas y elementos del terreno. Calcite calcula los mapas de altura. Las herramientas omiten la aparición inicial de mobs de vanilla y comparan las entidades que proporciona el generador. Solo en las herramientas del generador. |
 
 ### PathType
 
@@ -939,7 +967,7 @@ Lo que mueve a una entidad, `MoverType`.
 
 ### LiveField
 
-Un número de una entidad que cambia `live_entity_set`. El que indica si algo se cumple es 0 o 1. Las distancias son en bloques.
+Campo numérico de una entidad. Los indicadores valen 0 o 1. Las distancias se miden en bloques.
 
 | Valor | Número | Significado |
 | --- | --- | --- |
@@ -981,6 +1009,9 @@ Un número de una entidad que cambia `live_entity_set`. El que indica si algo se
 | `damage_cooldown` | 80 | Durante cuántos ticks más una entidad viva solo recibe el daño que supere al último, `damageCooldownTime`: cuenta mientras pasa de 10. |
 | `needs_sync` | 81 | Si su lugar y movimiento se envían en su próxima actualización, `needsSync`, aunque no le toque todavía. |
 | `fishing_max_distance` | 82 | Lo lejos que puede estar este anzuelo de quien lo lanzó, en bloques, más de 0 y hasta 512. Empieza en 32. El nuevo límite se comprueba en el siguiente tick o al recoger el sedal. |
+| `air_drag` | 83 | Solo lectura. Fracción de la velocidad vertical que se conserva en el aire, incluido el modificador de resistencia actual de los seres vivos. |
+| `default_gravity` | 84 | Solo lectura. Gravedad en bloques por tick al cuadrado, aunque esté desactivada. Incluye los modificadores actuales de los atributos y la gravedad menor de una vagoneta en el agua. |
+| `gravity` | 85 | Solo lectura. El mismo número, o 0 mientras la gravedad está desactivada. No incluye efectos como la caída lenta. |
 
 ### LiveSlot
 
@@ -1085,6 +1116,63 @@ En qué ha quedado la incursión de un asaltante.
 | `victory` | 2 | Ganaron los jugadores. |
 | `loss` | 3 | Ganaron los asaltantes. |
 | `stopped` | 4 | Se canceló. |
+
+### QuitCause
+
+Por qué se fue un jugador.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `disconnected` | 0 | El otro extremo cerró la conexión o se desconoce la causa exacta. |
+| `kicked` | 1 | Una expulsión, un bloqueo o la exclusión de la lista de admitidos puso fin a la sesión. |
+| `timed_out` | 2 | Se agotó el tiempo de espera de lectura o de respuesta a un keep-alive. |
+| `fault` | 3 | Falló la lectura, el procesamiento o la codificación de un paquete. |
+| `server` | 4 | El servidor terminó la sesión por otro motivo, como el envío de demasiados mensajes. |
+| `transferred` | 5 | La pasarela liberó al jugador para pasar a otro servidor. |
+| `replaced` | 6 | La misma cuenta volvió a iniciar sesión, aquí o en otro servidor de la red. |
+| `idle` | 7 | El jugador estuvo inactivo más tiempo del que permite el servidor. |
+
+### FishingHookProgress
+
+Un cambio mientras el anzuelo flota en el agua. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `lured` | 0 | Un pez comienza a acercarse al anzuelo. |
+| `bite` | 1 | Un pez pica. El jugador puede recoger el sedal. |
+| `missed` | 2 | El pez escapó antes de que el jugador recogiera el sedal. |
+
+### HealSource
+
+Qué restaura la salud en `entity_heal`. Versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `regeneration` | 0 | El efecto de regeneración cura a la entidad. |
+| `passive` | 1 | Una criatura recupera salud por sí sola. |
+| `wither_spawn` | 2 | Un wither se cura al aparecer. |
+| `instant_effect` | 3 | Un efecto instantáneo restaura la salud. |
+| `peaceful` | 4 | Un jugador recupera salud gracias a la dificultad pacífica. |
+| `food` | 5 | Un jugador se cura gracias a la comida o la saturación. |
+| `interaction` | 6 | Un jugador alimenta o repara a una criatura. |
+| `wither_skull` | 7 | Una calavera de wither mata a una entidad y cura a quien la disparó. |
+
+### LiveExplodeFlag
+
+De qué se componen los `flags` de `live_explode_with_source`. Las versiones posteriores pueden añadir más.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `include_source` | 1 | La explosión también puede dañar y empujar a la entidad que la causó. Se aplican las protecciones habituales. |
+
+### PauseHold
+
+Los dos valores especiales de `ticks` en `server_pause_hold`.
+
+| Valor | Número | Significado |
+| --- | --- | --- |
+| `release` | 0 | Retira la petición de este plugin. |
+| `until_released` | 4294967295 | Se mantiene hasta que el plugin la retire. |
 
 ## Disposiciones {#layouts}
 
@@ -1886,7 +1974,7 @@ Lo que encontró `data_folder_stat`. 24 bytes, con alineación de 8.
 
 ### GameEventInfo
 
-Cómo avisa el servidor a los receptores de un evento de juego integrado. 8 bytes, con alineación de 4.
+Cómo avisa el servidor a los oyentes de un evento de juego. 8 bytes, con alineación de 4.
 
 | Campo | Tipo | Desplazamiento | Significado |
 | --- | --- | --- | --- |

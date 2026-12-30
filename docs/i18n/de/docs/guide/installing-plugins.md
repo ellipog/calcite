@@ -46,6 +46,8 @@ Nur bei einem Rollback startet der Server von selbst neu. Für alle anderen Änd
 
 Alle Plugins stammen aus dem offiziellen Store. Vor der Installation prüft der Server die Signatur des Stores und die SHA-256-Prüfsumme der Datei. Diese Prüfung lässt sich nicht überspringen. Wenn du ein eigenes [Plugin-Verzeichnis](configuration.md#the-plugin-directory) eingerichtet hast, kannst du daraus mit `/plugin` keine Plugins installieren. Verwende dafür `/update --plugins`.
 
+Dauert der Download länger, zeigt die Konsole alle 10 Sekunden den Fortschritt an. Wer den Befehl im Spiel ausgeführt hat, sieht ihn über der Schnellzugriffsleiste. Verwendest du währenddessen `/restart`, meldet der Server, dass er auf das Plugin wartet, und startet neu, sobald die Änderung abgeschlossen ist.
+
 ## Ein Plugin entfernen {#removing-a-plugin}
 
 Wenn ein anderes Plugin von diesem Plugin abhängt, musst du zuerst das abhängige Plugin entfernen.

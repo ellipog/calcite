@@ -426,7 +426,7 @@ Cada proveedor indica la característica que necesita. Un plugin puede comprobar
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Las ops antiguas de almacenamiento de chunks enteros, que no se pueden reclamar. En su lugar, un plugin ofrece el almacenamiento de un mundo con `storage_claim`. Los archivos de su almacén admiten `storage_file_read_at`, `storage_file_write_at` y `storage_file_size`. `storage_current_handle` devuelve el handle del almacén en cualquier llamada de almacenamiento. Consulta [almacenamiento de chunks](../../../../../docs/plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | La IA de un tipo de mob, en una fase de solo lectura y otra que modifica, y las metas que añaden los plugins. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Búsquedas de rutas y costes de nodos para mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Los spawners naturales y especiales. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Los spawners naturales y especiales. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Daño, armadura, encantamientos, retroceso, ataques de barrido, escudos y el enfriamiento de daño. Consulta [Combate](#combat). |
 | `"physics"` | `providers` | 0 `move` | Desplazamiento antes de la colisión de las criaturas controladas por el servidor y reclamadas por el proveedor. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | El comportamiento de los bloques, tanto personalizados como de vanilla. Consulta [Reglas de bloques](#block-rules). |
@@ -443,7 +443,9 @@ La [referencia de proveedores](../../../../../docs/plugins/api/providers.md) ind
 
 Se enrutan hoy: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Reclamar cualquier otro proveedor falla con `unsupported`, así que un plugin con un `@override` para él no carga. Se llama a todas las ops de estos proveedores. Una reclamación de `"worldgen"` hecha sin `stages:` solo cubre la etapa `terrain`.
 
-Reclama una categoría como `minecraft:monster` para `natural`, o `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` o `minecraft:wandering_trader` para `special`. Ambas operaciones devuelven una lista NBT binaria (vacía para suprimir) o el byte `0` para vanilla. Usa `provider_claim_ops` para activar `caps` y cambiar los límites globales, regionales o locales de una categoría. Reclama `minecraft:spawner` o `minecraft:trial_spawner` para delegar, omitir o sustituir SpawnData en un ciclo o intento. Se excluyen las vagonetas y la generación al crear chunks.
+Reclama una categoría como `minecraft:monster` para `natural`, o `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` o `minecraft:wandering_trader` para `special`. Ambas operaciones devuelven una lista NBT binaria (vacía para suprimir) o el byte `0` para vanilla. Usa `provider_claim_ops` para activar `caps` y cambiar los límites globales, regionales o locales de una categoría. Reclama `minecraft:spawner` o `minecraft:trial_spawner` para delegar, omitir o sustituir SpawnData en un ciclo o intento. Se excluye la generación al crear chunks.
+
+Reclama `minecraft:spawner_minecart` por separado para `spawner_minecart` (operación 6, API 1.126). El servidor consulta una vez antes de los intentos de `SpawnCount` de cada ciclo que toca ejecutar. Usa `cart` para distinguir las vagonetas durante la llamada aunque compartan un bloque. El identificador no concede acceso a la entidad. No lo guardes. `world` indica la dimensión y `pos` el bloque que ocupa la vagoneta. Devuelve el byte `0` para usar `spawn_data`, el byte `1` para omitir todos los intentos sin reiniciar la espera o un compuesto SpawnData de reemplazo para este ciclo. Si la respuesta es incorrecta, el tipo es desconocido o se trata de un jugador, se usan los datos originales.
 
 Reclama `minecraft:raid` para `raid_wave`. Se llama una vez tras elegir el bloque y antes de sortear la composición. Delegar devuelve el marcador de vanilla, no las criaturas. Omitir cuenta una oleada y conserva la cuenta atrás normal. El servidor valida toda la lista con los máximos por tipo, dificultad, oleada y bonificación, incluidos los jinetes que añade y monta. Las posiciones quedan dentro del bloque a la altura de vanilla. El servidor conserva el estado, la barra, el presagio, los capitanes y el seguimiento de criaturas y oleadas.
 
@@ -495,5 +497,25 @@ Reclamar una tabla de vanilla de `blocks/`, `chests/`, `barrels/`, `dispensers/`
 El proveedor 10, operación 0 (`offers`), solo se ejecuta al generar ofertas. Reclama `minecraft:villager` o `minecraft:wandering_trader`. Las capas se ejecutan por prioridad descendente y orden de carga, antes del reemplazo elegido. Delega una sola vez con la entrada original: `provider_call_next` llama a la siguiente capa o devuelve las ofertas de vanilla; `provider_call_vanilla` devuelve ese mismo lote sin volver a generarlo.
 
 Tras el ID `u32` en little-endian viene un compuesto NBT sin nombre con `trader` y `profession` como cadenas y `level` como entero. El comerciante ambulante usa `minecraft:none` y nivel 1. Devuelve una lista NBT sin nombre de ofertas guardadas (`buy`, `sell`, `buyB` opcional y los campos de precio, existencias y XP). Una lista vacía suprime el lote; un fallo o una lista inválida conserva vanilla. La reposición, los precios, el pago y la XP siguen a cargo del servidor.
+
+En un `@override`, pasa `op` e `input` a `TradeDraw.read`. Para una llamada directa usa `TradeDraw.from_input` con el identificador de la operación incluido. Esta función añade un libro a las ofertas de un bibliotecario de nivel 2 a partir de la respuesta de `call_next`.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` devuelve copias independientes en el orden del sorteo. Cada `TradeItem` admite de 1 a 99 unidades. Los componentes indicados para el pago deben coincidir exactamente. Solo en el resultado puedes eliminar un componente con un compuesto vacío bajo una clave que empiece por `!`. `write_offers` comprueba los valores numéricos guardados y limita a 1 MiB tanto el tamaño codificado como la memoria contabilizada. El servidor valida los nombres de los objetos y componentes y calcula el precio para el cliente.
 
 Referencia (en inglés): [proveedor](../../../../../docs/plugins/api/provider.md), [proveedores](../../../../../docs/plugins/api/providers.md).

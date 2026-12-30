@@ -119,6 +119,7 @@ export const CLIENT_ES: ClientDict = {
 		language: 'Idioma',
 		chooseLanguage: 'Elegir idioma',
 		suggestedLanguage: 'Sugerido',
+		darkTheme: 'Tema oscuro',
 	},
 	code: {
 		copy: 'copiar',

@@ -120,6 +120,25 @@ Använd sökvägar som `craft/rank` med små ASCII-bokstäver, siffror, `_`, `-`
 
 `copy_to(mut target, false)` behåller befintliga värden. Skicka in `true` för att skriva över värden med samma nyckel. `bytes()` kodar en namnlös sammansatt NBT-tagg med relativa sökvägar. `read_bytes(bytes)` ersätter innehållet och `read_bytes(bytes, false)` slår ihop data och väljer de inlästa värdena vid konflikter. Gränsen är 64 nästlade behållare och 2 MiB för både kodade data och beräknad minnesanvändning. Om importen misslyckas förblir innehållet oförändrat.
 
+### Data på en egen blockentitet {#data-on-a-custom-block-entity}
+
+Använd `BlockIdentity` med en typ som din plugin har registrerat. Anropa `initialize` med ett nytt positivt serienummer när blocket placeras. Vid ett senare regionanrop kontrollerar `load_data(ctx, serial)` typen, världen, positionen och serienumret. Om ingen post har sparats än får du ett tomt `PersistentData`.
+
+`save_data` kräver `world_write` och ersätter hela posten när anropet har lyckats. Fram till dess ger `load_data` den gamla, så läs in en gång, ändra posten och spara den. Den sista sparningen i ett anrop gäller. Använd `remove` eller `clear` för att ta bort nycklar. Hela blockentiteten måste rymmas inom 1 MiB, annars misslyckas sparningen med `budget_exceeded`. Ett block som tar det här blockets plats börjar med en tom post. En post som inte går att läsa ger `bad_layout`, och du återställer den genom att spara ett tomt `PersistentData`.
+
+Synkronisering är aktiverad som standard. Registrera typen med `sync:0b` för att utelämna posten från vanliga klientuppdateringar. Kommandon och säkerhetskopior kan kopiera data. Förvara hemligheter och kontrollera ägarskap separat.
+
+```calx
+import calcite.{AbiError, RegionCtx}
+import calcite.block_instances.{BlockIdentity}
+
+pub fn set_enabled(ctx: RegionCtx, machine: BlockIdentity, serial: i64, enabled: bool) ! AbiError {
+    var data = try machine.load_data(ctx, serial)
+    if enabled { try data.set("enabled", true) } else { try data.remove("enabled") }
+    try machine.save_data(ctx, serial, data)
+}
+```
+
 ## Dataanrop {#data-calls}
 
 Dessa fungerar i en region och i den globala instansen, och kräver `persistence`.
@@ -166,6 +185,62 @@ fn home_limit(ctx: RegionCtx, world: String) -> i64 ! AbiError {
 ```
 
 `keys()` listar namnen i ett avsnitt och `paths()` sökvägen till varje nyckel på alla nivåer. `set_defaults` och `add_default` anger reservvärden. `is_set` bortser från dem och `has` räknar med dem. `section` ger en fristående kopia. `set` och `remove` ändrar kopian i minnet. `encode()` ger kontrollerad TOML utan kommentarer och reservvärden. Vid inläsning lägger `write_defaults` till de av avsnittets värden som saknas i `config.toml`, även reservvärdena.
+
+Behåll en `SectionPath` mellan omladdningar och skicka de senaste inställningarna till `read` eller `defaults`. Börja med `SectionPath.root()` eller läs in en TOML-sökväg. `child` lägger till en enda nyckel precis som den skrivs. Här är `north.east` alltså namnet på en grupp. Använd `parent` för att gå upp en nivå eller `relative_to` för att få sökvägen från ett överordnat avsnitt. `install` lägger en tabell med en kopia av de uttryckligen angivna värdena på sökvägen och ersätter alla lokala värden där, även ett som inte är en tabell. Målets standardvärden och filen förblir oförändrade.
+
+```calx
+import calcite.configuration.{Section, SectionPath}
+
+fn store_group(settings: mut Section, name: String, values: Section) -> String ! String {
+    let groups = try SectionPath.parse("groups")
+    let target = try groups.child(name)
+    try target.install(mut settings, values)
+    return target.path()
+}
+```
+
+`get_bools` läser en lista med booleska värden och `get_numbers` en lista med heltal eller flyttal. Ett enda värde av fel typ gör att läsningen misslyckas. `fill_defaults` fyller i standardvärden som saknas, även i tabeller. Befintliga listor lämnas orörda. För att lägga standardvärden i lager anropar du `set_defaults` med dem som ska gälla först och sedan `fill_defaults` med nästa. `get_defaults()` ger en separat kopia av standardvärdena, även de som inställningarna åsidosätter.
+
+Använd `get_rgb` för att läsa en 24-bitarsfärg som ett heltal. I en tabell med `x`, `y` och `z` kräver `get_block_pos` 32-bitars heltal med tecken och `get_vector` godtar ändliga tal. `get_location` kräver också ett världsnamn i `world`. Vinklarna `yaw` och `pitch` anges i grader och är som standard noll. Standardvärden kan fylla i enskilda fält. Om inställningen saknas får du `none`. En ofullständig inställning eller fel typ ger ett fel.
+
+```toml
+tint = 0x34abde
+origin = { x = 2, y = 64, z = -8 }
+offset = { x = -0.5, y = 1, z = 0 }
+reward = '{id:"minecraft:emerald",count:3}'
+
+[gates.'north.east']
+world = "minecraft:overworld"
+x = -2
+y = 64.25
+z = 0.5
+yaw = 90
+```
+
+Spara hela dimensions-ID:t i `world`. Sökningen kräver en exakt matchning. Använd `minecraft:overworld` för övervärlden. Kortformen `overworld` ger ingen träff. Använd `NamedLocation.capture(ctx, at)` för att hämta det och `resolve(ctx)` för att hitta den inlästa världen när du behöver platsen. Sökningen läser aldrig in en värld. I samma ögonblicksbild ersätter `set_rgb`, `set_block_pos`, `set_vector` och `set_location` hela den berörda inställningen i minnet.
+
+```calx
+import calcite.configuration.{NamedLocation, Section, quote}
+
+fn destination(settings: Section, name: String) -> NamedLocation? ! String {
+    return try settings.get_location("gates.{quote(name)}")
+}
+```
+
+När föremålsregistren är tillgängliga läser `settings.get_item(ctx, "reward")` en hel stapel ur en SNBT-sträng. Innan `settings.set_item(ctx, "reward", item)` ändrar ögonblicksbilden kontrollerar den att stapeln bevaras när den skrivs och läses tillbaka. Båda anropen använder värdens föremålskontroller och begränsar SNBT-texten till 2 MiB. Inget av dem ändrar inventariet.
+
+Om inställningen för föremålet saknas ger läsningen `none`. Fel av typen `String` anger sökvägen och vad som gick fel vid tolkningen eller valideringen. Gränsen på 64 nivåer med nästlade behållare gäller hela stapeln, inklusive roten och komponenterna.
+
+```calx
+import calcite.{RegionCtx}
+import calcite.configuration.{Section}
+
+fn set_reward_count(ctx: RegionCtx, settings: mut Section, path: String, count: i32) ! String {
+    var item = try settings.get_item(ctx, path) else return
+    item.set_amount(count)
+    try settings.set_item(ctx, path, item)
+}
+```
 
 ## Serverns inställningar för att dölja malm {#server-ore-settings}
 

@@ -426,7 +426,7 @@ Die Tabelle nennt für jeden Provider das erforderliche Feature. Mit `has_featur
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Die älteren Speicheroperationen für ganze Chunks lassen sich nicht übernehmen. Stelle den Speicher einer Welt stattdessen mit `storage_claim` bereit. Für die Speicherdateien stehen `storage_file_read_at`, `storage_file_write_at` und `storage_file_size` zur Verfügung. Bei jedem Speicheraufruf liefert `storage_current_handle` das Speicher-Handle. Siehe [Chunk-Speicher](../../../../plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | KI eines Mob-Typs mit einer Lese- und einer Änderungsphase sowie von Plugins hinzugefügte KI-Ziele. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Wegsuche und Knotenkosten für Mobs. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Natürliches Spawnen und besondere Spawnmechanismen. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Natürliches Spawnen und besondere Spawnmechanismen. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Schaden, Rüstung, Verzauberungen, Rückstoß, Rundumschläge, Schilde und Schadensabklingzeit. Siehe [Kampf](#combat). |
 | `"physics"` | `providers` | 0 `move` | Bewegung der registrierten servergesteuerten Mobs vor der Kollisionsprüfung. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Verhalten eigener Blöcke und Vanilla-Blöcke. Siehe [Blockregeln](#block-rules). |
@@ -443,7 +443,9 @@ Die [Provider-Referenz](api/providers.md) beschreibt das Byteformat der Ein- und
 
 Derzeit weitergeleitet: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Die Registrierung für einen anderen Provider ergibt `unsupported`. Ein Plugin mit einem entsprechenden `@override` wird daher nicht geladen. Für die aufgeführten Provider ruft der Host alle Operationen auf. Eine Registrierung für `"worldgen"` ohne `stages:` umfasst nur den Schritt `terrain`.
 
-Registriere `spawning` für eine Mob-Kategorie mit Namensraum wie `minecraft:monster`, um `natural` zu nutzen. Für `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` oder `minecraft:wandering_trader` verwendest du `special`. Beide Operationen liefern eine binäre NBT-Liste (leer zum Unterdrücken des Spawnens) oder das Byte `0` für Vanilla. Mit `provider_claim_ops` aktivierst du `caps` für eine Kategorie und überschreibst ihr globales, regionales oder lokales Limit. Registriere `minecraft:spawner` oder `minecraft:trial_spawner`, um einen fälligen Zyklus oder Versuch weiterzureichen, zu überspringen oder die SpawnData zu ersetzen. Spawnen aus Loren und während der Chunk-Generierung wird nicht weitergeleitet.
+Registriere `spawning` für eine Mob-Kategorie mit Namensraum wie `minecraft:monster`, um `natural` zu nutzen. Für `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` oder `minecraft:wandering_trader` verwendest du `special`. Beide Operationen liefern eine binäre NBT-Liste (leer zum Unterdrücken des Spawnens) oder das Byte `0` für Vanilla. Mit `provider_claim_ops` aktivierst du `caps` für eine Kategorie und überschreibst ihr globales, regionales oder lokales Limit. Registriere `minecraft:spawner` oder `minecraft:trial_spawner`, um einen fälligen Zyklus oder Versuch weiterzureichen, zu überspringen oder die SpawnData zu ersetzen. Die Chunk-Generierung bleibt davon ausgenommen.
+
+Registriere `minecraft:spawner_minecart` separat für `spawner_minecart` (Operation 6, API 1.126). Der Server fragt einmal vor den `SpawnCount` Versuchen eines fälligen Zyklus. Mit `cart` lassen sich selbst zwei Loren im selben Block während des Aufrufs unterscheiden. Das Handle gewährt keinen Zugriff auf die Entität. Speichere es nicht. `world` bezeichnet die Dimension und `pos` den Block, in dem sich die Lore befindet. Byte `0` übernimmt `spawn_data`, Byte `1` überspringt alle Versuche, ohne die Wartezeit zurückzusetzen. Ein neues SpawnData-Compound gilt nur für diesen Zyklus. Bei einer fehlerhaften Antwort, einem unbekannten Entitätstyp oder dem Spielertyp bleiben die ursprünglichen Daten in Kraft.
 
 Registriere `minecraft:raid` für `raid_wave`. Der Server ruft die Operation einmal auf, nachdem er den Block für die Welle gewählt hat und bevor er die Zusammensetzung auswürfelt. Beim Weiterreichen erhältst du die Vanilla-Markierung und keine ausgewürfelten Mobs. Beim Überspringen rückt der Überfall um eine Welle vor. Der übliche Countdown bleibt erhalten. Der Server prüft die vollständige Ersatzwelle einschließlich der automatisch hinzugefügten Reiter und Reittiere gegen die Vanilla-Höchstwerte für Typ, Schwierigkeitsgrad, Welle und Bonusstatus. Die Positionen bleiben innerhalb des gewählten Blocks auf Vanilla-Höhe. Der Host verwaltet weiterhin den Zustand des Überfalls, die Bossleiste, das Omen, die Hauptleute, die Zuordnung der Angreifer und den Wellenzähler.
 
@@ -495,5 +497,25 @@ Die Registrierung von Vanilla-Tabellen unter `blocks/`, `chests/`, `barrels/`, `
 Provider 10, Operation 0 (`offers`), läuft nur, wenn der Server neue Angebote auswählt. Registriere `minecraft:villager` oder `minecraft:wandering_trader`. Die Wrapper laufen nach absteigender Priorität und bei Gleichstand in Ladereihenfolge. Anschließend folgt der vorrangige Ersatz. Reiche die ursprüngliche Eingabe einmal weiter. Mit `provider_call_next` erreichst du die nächste Schicht oder Vanilla. Mit `provider_call_vanilla` erhältst du dieselben Vanilla-Angebote ohne erneute Ziehung.
 
 Nach der Operations-ID als `u32` in Little-Endian-Reihenfolge folgt ein unbenannt übertragenes NBT-Compound mit den Zeichenketten `trader` und `profession` sowie dem Ganzzahlfeld `level`. Fahrende Händler verwenden `minecraft:none` und Stufe 1. Gib eine unbenannte NBT-Liste mit den gespeicherten Angebots-Compounds zurück. Sie enthalten `buy`, `sell`, optional `buyB` sowie die gespeicherten Felder für Preis, Vorrat und Erfahrungspunkte. Eine leere Liste unterdrückt diese Angebote. Bei einem Fehler oder einer ungültigen Liste verwendet der Server die Vanilla-Angebote. Der Server verwaltet weiterhin Nachschub, Preise, Zahlungen und Erfahrungspunkte.
+
+Übergebe in einem `@override` die Werte `op` und `input` an `TradeDraw.read`. Für einen direkten Aufruf erwartet `TradeDraw.from_input` die Daten einschließlich der Operations-ID. Diese Funktion ergänzt die Antwort von `call_next` für einen Bibliothekar der Stufe 2 um ein Buch.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` liefert unabhängige Kopien in der Reihenfolge der Ziehung. Die Anzahl pro `TradeItem` liegt zwischen 1 und 99. Bei der Bezahlung müssen die angegebenen Komponenten genau übereinstimmen. Nur beim Ergebnis lässt sich eine Komponente mit einem leeren Verbund unter einem Schlüssel mit dem Präfix `!` entfernen. `write_offers` prüft die gespeicherten Zahlen und begrenzt sowohl die kodierte Größe als auch den angerechneten Speicherbedarf auf je 1 MiB. Der Server prüft die Namen der Gegenstände und Komponenten und berechnet den Preis für den Kunden.
 
 Weitere Informationen findest du in der Referenz zu [Provider-Funktionen](api/provider.md) und [Providern](api/providers.md).

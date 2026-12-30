@@ -420,7 +420,7 @@ Gibt bei Erfolg 0 zurück.
 
 ## player_entity
 
-Gibt die Entität eines lokalen Spielers für `entity_snapshot` zurück. Bei Respawn, Weltwechsel oder Verbindungsabbruch wird das Handle ungültig. Auch die übrigen Entitätsfunktionen akzeptieren es. Nur `entity_remove` und `entity_nbt_merge` geben für Spieler `denied` zurück.
+Gibt die Entität eines lokalen Spielers für `entity_snapshot` zurück. Bei Respawn, Weltwechsel oder Verbindungsabbruch wird das Handle ungültig. Auch die übrigen Entitätsfunktionen akzeptieren es. Nur `entity_remove`, `entity_nbt_merge` und `entity_nbt_remove` geben für Spieler `denied` zurück.
 
 | ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
@@ -1480,3 +1480,79 @@ int32_t calcite_v1_player_teleport_request(uint64_t ctx, uint64_t player, const 
 | `to` | [`layout:Location`](types.md#location) | Das absolute Ziel. |
 
 Ergebnis: `i64`. Eine positive Anfragenummer. Die Ankunft steht noch aus.
+
+## player_reconfigure
+
+Fordert für einen Spieler im Spiel eine erneute Konfiguration an. Erfordert zusätzlich `modded_clients`. An der nächsten Tick-Barriere zählt die erste Anfrage pro Spieler. Nach dem Registry-Abgleich läuft nur die ausgewählte Aufgabe dieses Plugins. Mit `config_task_finish` im Netzwerk-Callback der Aufgabe lässt du den Spieler weiterspielen oder weist den Client ab. Erfolg bedeutet, dass die Anfrage eingereiht wurde. Liefert `conflict` bei einem beschäftigten Spieler, `unsupported` bei einem übersetzten oder über ein Gateway verbundenen Client und während einer Aufzeichnung, `denied` bei der Aufgabe eines anderen Plugins und `wrong_phase` bei einem Spieler, der tot ist oder schon konfiguriert wird.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 484 | 1.100 | region, server, live | `player_admin` | `modded_clients` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_reconfigure(uint64_t ctx, uint64_t player, uint64_t task);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `task` | [`handle:config_task`](README.md#handles) | Eine von diesem Plugin registrierte Konfigurationsaufgabe. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_ally_rules
+
+Liest die vorübergehenden Bündnisregeln dieses Plugins für einen Spieler einschließlich der Änderungen im aktuellen Aufruf.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 493 | 1.112 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_ally_rules(uint64_t ctx, uint64_t player, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+
+Ergebnis: `bytes`. Ein NBT-Compound im Netzwerkformat mit einem Compound für jeden Regelschlüssel, das `team` enthält. Spätere Versionen können Felder ergänzen.
+
+## player_set_ally_rule
+
+Fügt eine Regel für einen Spieler hinzu oder ersetzt sie. Solange das genannte Team existiert, zählen dessen Kreaturen und Rüstungsständer als Verbündete. Teammitgliedschaft und PvP bleiben unverändert. Ein fünfter Schlüssel über alle Plugins hinweg ergibt `budget_exceeded`. Spätere Versionen können mehr erlauben. Die Regeln verfallen beim Verlassen des Servers, beim Deaktivieren oder Neuladen des Plugins und beim Serverneustart.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 494 | 1.112 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_set_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len, const uint8_t* team_ptr, size_t team_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `key` | `str` | Ein Schlüssel im Namensraum dieses Plugins mit höchstens 128 Byte. |
+| `team` | `str` | Teamname mit höchstens 128 Byte: ASCII-Buchstaben, Ziffern, Punkte, Unterstriche, Bindestriche oder Pluszeichen, wie bei `/team add`. |
+
+Gibt bei Erfolg 0 zurück.
+
+## player_remove_ally_rule
+
+Entfernt eine Regel dieses Plugins für den Spieler. Ein fehlender Schlüssel hat keine Wirkung.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 495 | 1.112 | region, server, live | `world_write` | `core` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_player_remove_ally_rule(uint64_t ctx, uint64_t player, const uint8_t* key_ptr, size_t key_len);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | Der Spieler in dieser Region. |
+| `key` | `str` | Ein Schlüssel im Namensraum dieses Plugins mit höchstens 128 Byte. |
+
+Gibt bei Erfolg 0 zurück.

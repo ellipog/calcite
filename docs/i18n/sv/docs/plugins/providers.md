@@ -426,7 +426,7 @@ Varje leverantör namnger featuren som den behöver. En plugin kan kontrollera e
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | De äldre lagringsåtgärderna för hela chunkar, som det inte går att göra anspråk på. En plugin erbjuder en världs lagring med `storage_claim` i stället. Dess lagerfiler stöder `storage_file_read_at`, `storage_file_write_at` och `storage_file_size`. `storage_current_handle` returnerar lagringshandtaget i alla lagringsanrop. Se [chunklagring](../../../../../docs/plugins/STORAGE.md) (på engelska). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | En mobbtyps AI, i en skrivskyddad fas och en ändrande fas, och målen som pluginer lägger till. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Vägsökningar och nodkostnader för mobbar. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Naturliga och särskilda spawners. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Naturliga och särskilda spawners. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Skada, rustning, förtrollningar, knuff, svep, sköldar och skadenedkylningen. Se [Strid](#combat). |
 | `"physics"` | `providers` | 0 `move` | Förflyttning före kollision för serverstyrda mobbar med anspråk. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Blockbeteende, för egna och vanilla-block. Se [Blockregler](#block-rules). |
@@ -443,7 +443,9 @@ Varje leverantör namnger featuren som den behöver. En plugin kan kontrollera e
 
 Routas i dag: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Att göra anspråk på någon annan leverantör misslyckas med `unsupported`, så en plugin med en `@override` för den laddas inte. Varje åtgärd för de här leverantörerna anropas. Ett `"worldgen"`-anspråk som görs utan `stages:` täcker bara steget `terrain`.
 
-Gör anspråk på `spawning` på en mobbkategori med namnrymd som `minecraft:monster` för `natural`, eller på `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` för `special`. Båda åtgärderna returnerar en binär NBT-lista (tom för att undertrycka) eller byte `0` för vanilla. Använd `provider_claim_ops` för att aktivera `caps` på en kategori och åsidosätta dess globala, regionala eller lokala gräns. Gör anspråk på `minecraft:spawner` eller `minecraft:trial_spawner` för att delegera, hoppa över eller ersätta SpawnData för en förfallen cykel eller ett förfallet försök. Gruvvagnar och spawning under chunkgenerering dirigeras inte.
+Gör anspråk på `spawning` på en mobbkategori med namnrymd som `minecraft:monster` för `natural`, eller på `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` eller `minecraft:wandering_trader` för `special`. Båda åtgärderna returnerar en binär NBT-lista (tom för att undertrycka) eller byte `0` för vanilla. Använd `provider_claim_ops` för att aktivera `caps` på en kategori och åsidosätta dess globala, regionala eller lokala gräns. Gör anspråk på `minecraft:spawner` eller `minecraft:trial_spawner` för att delegera, hoppa över eller ersätta SpawnData för en förfallen cykel eller ett förfallet försök. Spawning under chunkgenerering dirigeras inte.
+
+Gör ett separat anspråk på `minecraft:spawner_minecart` för `spawner_minecart` (åtgärd 6, API 1.126). Servern frågar en gång före de försök som `SpawnCount` anger för varje aktuell cykel. Använd `cart` för att skilja vagnarna åt under anropet även om de står i samma block. Handtaget ger ingen åtkomst till entiteten. Spara det inte. `world` anger dimensionen och `pos` blocket där vagnen står. Returnera byte `0` för att använda `spawn_data`, byte `1` för att hoppa över alla försök utan att starta om väntetiden eller ett nytt SpawnData-compound som bara gäller denna cykel. Vid ogiltiga svar, okända entitetstyper eller spelartypen används ursprungliga data.
 
 Gör anspråk på `minecraft:raid` för `raid_wave`. Servern anropar den en gång efter att vågens block valts, innan sammansättningen slumpas. Delegering returnerar vanilla-markören, inte de slumpade mobbarna. Att hoppa över flyttar fram en våg och behåller den vanliga nedräkningen. Servern validerar hela ersättningen mot vanillas maxvärden för varje typ, svårighetsgrad, våg och bonusstatus, inklusive de vanliga ryttarna som den lägger till och sätter upp. Positioner stannar inom det valda blocket på vanilla-höjd. Värden behåller rädens tillstånd, bossmätaren, omenet, kaptenerna, spårningen av plundrare och räkningen av vågor.
 
@@ -495,5 +497,25 @@ Ett anspråk på en vanilla-tabell under `blocks/`, `chests/`, `barrels/`, `disp
 Leverantör 10, åtgärd 0 (`offers`), körs bara när servern drar nya erbjudanden. Gör anspråk på `minecraft:villager` eller `minecraft:wandering_trader`. Omslutningar körs efter fallande prioritet, sedan laddningsordning, följt av den vinnande ersättningen. Delegera en gång med den ursprungliga indatan: `provider_call_next` går till nästa lager eller till vanilla; `provider_call_vanilla` returnerar samma vanilla-omgång utan att dra igen.
 
 Åtgärdens id som en little-endian `u32` föregår ett NBT-compound som är namnlöst på tråden med strängarna `trader` och `profession` och en int `level`. Vandrande handlare använder `minecraft:none` och nivå 1. Returnera en namnlös NBT-lista med sparade erbjudande-compounds (`buy`, `sell`, valfri `buyB`, och sparade fält för pris, lager och XP). En tom lista undertrycker omgången; en krasch eller ogiltig lista faller tillbaka på vanilla. Servern äger fortfarande påfyllning, priser, betalningar och XP.
+
+I en `@override` skickar du `op` och `input` till `TradeDraw.read`. Vid ett direkt anrop använder du `TradeDraw.from_input` med operations-id:t kvar i indata. Den här funktionen tar emot svaret från `call_next` och lägger till en bok sist bland erbjudandena från en bibliotekarie på nivå 2.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` ger oberoende kopior i den ordning erbjudandena drogs. Antalet för varje `TradeItem` är 1 till 99. De komponenter som anges för betalningen måste stämma exakt. Endast i resultatet kan du ta bort en komponent med en tom sammansatt tagg under en nyckel som börjar med `!`. `write_offers` kontrollerar de sparade talen och begränsar både kodad storlek och beräknad minnesåtgång till 1 MiB vardera. Servern kontrollerar föremålens och komponenternas namn och beräknar priset för kunden.
 
 Referens: [provider](api/provider.md), [providers](api/providers.md).

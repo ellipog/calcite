@@ -426,7 +426,7 @@ W tabeli znajdziesz funkcję wymaganą przez każdego dostawcę. Zanim z niej sk
 | `"chunk_storage"` | `dynamic_worlds` | 0 `load`, 1 `save`, 2 `flush` | Starsze operacje zapisu i odczytu całych chunków, których nie można przejąć. Do obsługi przechowywania danych świata użyj `storage_claim`. Pliki magazynu obsługują `storage_file_read_at`, `storage_file_write_at` i `storage_file_size`. Funkcja `storage_current_handle` zwraca uchwyt magazynu przy każdym wywołaniu dotyczącym przechowywania danych. Zobacz [Przechowywanie chunków](../../../../plugins/STORAGE.md). |
 | `"mob_ai"` | `providers` | 0 `sense`, 1 `act`, 2 `goal` | Sztuczna inteligencja danego typu moba z fazą tylko do odczytu i fazą wprowadzania zmian oraz cele dodawane przez wtyczki. |
 | `"pathfinding"` | `providers` | 0 `find_path`, 1 `node_cost` | Wyznaczanie ścieżek i koszty węzłów dla mobów. |
-| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave` | Naturalne i specjalne mechanizmy pojawiania się mobów. |
+| `"spawning"` | `providers` | 0 `natural`, 1 `special`, 2 `spawner_block`, 3 `trial_spawner`, 4 `caps`, 5 `raid_wave`, 6 `spawner_minecart` | Naturalne i specjalne mechanizmy pojawiania się mobów. |
 | `"combat"` | `providers` | 0 `damage`, 1 `attack_strength`, 2 `invulnerability`, 3 `knockback`, 4 `shield`, 5 `sweep` | Obrażenia, zbroja, zaklęcia, odrzut, ataki zamaszyste, tarcze i okres niewrażliwości na obrażenia. Zobacz [Walka](#combat). |
 | `"physics"` | `providers` | 0 `move` | Ruch mobów objętych rejestracją i sterowanych przez serwer przed uwzględnieniem kolizji. |
 | `"block_rules"` | `providers` | 0 `neighbor_changed`, 1 `random_tick`, 2 `redstone_power` | Zachowanie bloków dodanych przez wtyczki i bloków z wersji Vanilla. Zobacz [Reguły bloków](#block-rules). |
@@ -443,7 +443,9 @@ W [dokumentacji dostawców](api/providers.md) znajdziesz format bajtowy danych w
 
 Obecnie obsługiwane: `"auth"`, `"block_rules"`, `"combat"`, `"feature"`, `"fluid_rules"`, `"loot"`, `"mob_ai"`, `"pathfinding"`, `"permissions"`, `"physics"`, `"spawning"`, `"trades"`, `"worldgen"`. Próba zarejestrowania innego dostawcy zwraca `unsupported`, więc wtyczka z odpowiadającym mu atrybutem `@override` się nie załaduje. Serwer wywołuje wszystkie operacje wymienionych dostawców. Rejestracja `"worldgen"` bez `stages:` obejmuje tylko etap `terrain`.
 
-Zarejestruj dostawcę `spawning` dla kategorii mobów z przestrzenią nazw, np. `minecraft:monster`, aby obsłużyć operację `natural`. W przypadku mechanizmów specjalnych wybierz `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` lub `minecraft:wandering_trader` i użyj `special`. Obie operacje zwracają binarną listę NBT (pustą, aby zablokować pojawienie się mobów) lub bajt `0` dla logiki Vanilla. Użyj `provider_claim_ops`, aby włączyć `caps` dla danej kategorii i zmienić jej limit globalny, regionalny lub lokalny. Zarejestruj się dla `minecraft:spawner` lub `minecraft:trial_spawner`, aby w bieżącym cyklu lub przy bieżącej próbie przekazać obsługę danych SpawnData dalej, pominąć je lub zastąpić. Dostawca nie obsługuje wagoników ani pojawiania się mobów podczas generowania chunków.
+Zarejestruj dostawcę `spawning` dla kategorii mobów z przestrzenią nazw, np. `minecraft:monster`, aby obsłużyć operację `natural`. W przypadku mechanizmów specjalnych wybierz `minecraft:phantom`, `minecraft:patrol`, `minecraft:cat`, `minecraft:zombie_siege` lub `minecraft:wandering_trader` i użyj `special`. Obie operacje zwracają binarną listę NBT (pustą, aby zablokować pojawienie się mobów) lub bajt `0` dla logiki Vanilla. Użyj `provider_claim_ops`, aby włączyć `caps` dla danej kategorii i zmienić jej limit globalny, regionalny lub lokalny. Zarejestruj się dla `minecraft:spawner` lub `minecraft:trial_spawner`, aby w bieżącym cyklu lub przy bieżącej próbie przekazać obsługę danych SpawnData dalej, pominąć je lub zastąpić. Dostawca nie obsługuje pojawiania się mobów podczas generowania chunków.
+
+Zarejestruj osobno `minecraft:spawner_minecart` dla operacji `spawner_minecart` (6, API 1.126). Serwer pyta raz przed rozpoczęciem prób określonych przez `SpawnCount` w danym cyklu. Użyj `cart`, aby podczas wywołania rozróżnić wagoniki, nawet gdy zajmują ten sam blok. Uchwyt nie daje dostępu do bytu. Nie zapisuj go. `world` wskazuje wymiar, a `pos` blok zajmowany przez wagonik. Zwróć bajt `0`, aby użyć `spawn_data`, bajt `1`, aby pominąć wszystkie próby bez ponownego ustawiania czasu oczekiwania, albo nowy tag złożony SpawnData na ten cykl. Jeśli odpowiedź jest błędna lub typ bytu jest nieznany albo wskazuje gracza, serwer używa pierwotnych danych.
 
 Zarejestruj się dla `minecraft:raid`, aby obsłużyć `raid_wave`. Serwer wywołuje tę operację raz, po wybraniu bloku, w którym pojawi się fala, a przed wylosowaniem jej składu. Przekazanie operacji dalej zwraca znacznik wersji Vanilla bez listy wylosowanych mobów. Pominięcie fali przesuwa licznik o jedną falę i zachowuje zwykłe odliczanie. Serwer sprawdza cały proponowany skład względem limitów wersji Vanilla dla każdego typu, poziomu trudności i numeru fali, z uwzględnieniem tego, czy jest to fala dodatkowa. Wlicza też jeźdźców, których standardowo dodaje i umieszcza na wierzchowcach. Pozycje pozostają w obrębie wybranego bloku na wysokości ustalonej przez grę. Host nadal zarządza stanem najazdu, paskiem bossa, efektem omenu i kapitanami, śledzi najeźdźców i zlicza fale.
 
@@ -495,5 +497,25 @@ Próba rejestracji dla tabeli z wersji Vanilla w `blocks/`, `chests/`, `barrels/
 Dla dostawcy 10 serwer wywołuje operację 0 (`offers`) tylko przy losowaniu nowych ofert. Zarejestruj się dla `minecraft:villager` lub `minecraft:wandering_trader`. Funkcje opakowujące działają w kolejności malejącego priorytetu, a przy remisie według kolejności ładowania. Po nich działa wybrana wtyczka zastępująca. Możesz przekazać operację dalej raz, z oryginalnymi danymi wejściowymi. Funkcja `provider_call_next` przechodzi do kolejnej warstwy lub do logiki Vanilla, a `provider_call_vanilla` zwraca ten sam zestaw ofert z wersji Vanilla bez ponownego losowania.
 
 Po identyfikatorze operacji typu `u32` zapisanym w kolejności little-endian następuje przesyłany bez nazwy znacznik NBT typu compound z polami tekstowymi `trader` i `profession` oraz polem `level` typu int. Wędrowni handlarze mają profesję `minecraft:none` i poziom 1. Zwróć nienazwaną listę NBT zawierającą zapisane oferty w postaci znaczników typu compound z polami `buy`, `sell`, opcjonalnym `buyB` oraz zapisanymi polami ceny, zapasów i punktów doświadczenia. Pusta lista usuwa cały zestaw ofert. W razie awarii lub nieprawidłowej listy serwer użyje ofert z wersji Vanilla. Serwer nadal odpowiada za uzupełnianie zapasów, ceny, płatności i punkty doświadczenia.
+
+W `@override` przekaż `op` i `input` do `TradeDraw.read`. Przy bezpośrednim wywołaniu użyj `TradeDraw.from_input` z danymi zawierającymi identyfikator operacji. Ta funkcja pobiera odpowiedź z `call_next` i dodaje książkę na końcu listy ofert bibliotekarza na poziomie 2.
+
+```calx
+import calcite.{AbiError}
+import calcite.trade_offers.{TradeDraw, TradeItem, TradeOffer, read_offers, write_offers}
+
+fn add_book(op: u32, input: List<u8>, delegated: List<u8>) -> List<u8> ! AbiError {
+    let draw = try TradeDraw.read(op, input)
+    if draw.profession != "minecraft:librarian" or draw.level != 2 { return delegated.copy() }
+    var offers = try read_offers(delegated)
+    var book = TradeOffer.new(TradeItem.new("minecraft:emerald"), TradeItem.new("minecraft:book"))
+    book.buy_b = some(TradeItem.new("minecraft:leather", 2))
+    book.xp = 3
+    offers.push(book)
+    return try write_offers(offers)
+}
+```
+
+`read_offers` zwraca niezależne kopie w kolejności losowania. Każdy `TradeItem` obejmuje od 1 do 99 sztuk. Składniki wskazane dla przedmiotów użytych do zapłaty muszą być dokładnie zgodne. Tylko w wyniku można usunąć składnik za pomocą pustego znacznika złożonego pod kluczem rozpoczynającym się od `!`. `write_offers` sprawdza zapisane liczby i stosuje limit 1 MiB osobno dla rozmiaru po zakodowaniu oraz naliczonego zużycia pamięci. Serwer sprawdza nazwy przedmiotów i składników oraz oblicza cenę dla klienta.
 
 Szczegóły znajdziesz w dokumentacji [funkcji dostawców](api/provider.md) i [dostawców](api/providers.md).
