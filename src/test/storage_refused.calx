@@ -444,6 +444,11 @@ impl StorageInstance for MemoryInstance {
     }
 
     fn load(mut self, kind: RecordKind, pos: ChunkPos) -> InstanceRead {
+        var ignored: SectionState? = none
+        return self.load_for_edit(kind, pos, mut ignored)
+    }
+
+    fn load_for_edit(mut self, kind: RecordKind, pos: ChunkPos, base: mut SectionState?) -> InstanceRead {
         self.read = none
         let got = self.load_revision(kind, pos)
         match got {
@@ -454,7 +459,11 @@ impl StorageInstance for MemoryInstance {
         }
         return match got {
             RevisionRead.Found(_, some(nbt)) => InstanceRead.Present(nbt.copy()),
-            RevisionRead.Sections(_, state) => InstanceRead.Present(join_chunk_sections(state)),
+            RevisionRead.Sections(_, state) => {
+                let bytes = join_chunk_sections(state)
+                base = some(state)
+                InstanceRead.Present(bytes)
+            },
             RevisionRead.Failed(_, why) => InstanceRead.Corrupt(why.copy()),
             _ => InstanceRead.Absent,
         }
@@ -1126,6 +1135,129 @@ fn saves_without_a_read(dir: String) {
     check(w.provider.calls().contains("read 4"), "a new instance wasn't asked what it has")
     check(events(w.lines).is_empty(), "saves on known revisions were refused: {events(w.lines)}")
     check(w.close() == none, "the store didn't close")
+}
+
+// A duplicate neither advances a revision nor retires the first save before the provider
+// flushes. A crash before that loses the provider's copy, not the journal's.
+fn duplicate_entity_save(dir: String) {
+    var w = open_world(dir, "duplicate-entity")
+    w.save(1, "same")
+    _ = w.provider.calls()
+    w.save(1, "same")
+    check(w.provider.calls().is_empty(), "a duplicate save went to the provider")
+    check(w.source.snapshot(w.id)!.len() == 1, "a duplicate changed the pending journal")
+    check(w.provider.after_a_crash().has(RecordKind.Entities, 1) == none, "the provider flushed too early")
+    check(w.entities.sync() == none, "the original save didn't flush")
+    check(w.provider.after_a_crash().has(RecordKind.Entities, 1) == some(nbt_of(at(1), "same")), "the flush skipped the original")
+    w.save(1, "other")
+    check(w.entities.write([(at(1), none)], 1, mut w.lines).all_written(), "a delete failed")
+    w.save(1, "other")
+    check(w.provider.has(RecordKind.Entities, 1) == some(nbt_of(at(1), "other")), "a delete left an obsolete base")
+    check(w.close() == none, "the duplicate store didn't close")
+}
+
+// The first edit reads its base. The next one uses the accepted sections, but not after
+// the instance closed, even if the new process used the same revision number.
+fn edited_sections_without_a_read(dir: String) {
+    var w = open_world(dir, "edited-sections", by_section: true)
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    save_chunk(mut chunks, 3, 1, mut lines)
+    save_chunk(mut chunks, 3, 2, mut lines)
+    _ = w.provider.calls()
+    save_chunk(mut chunks, 3, 3, mut lines)
+    check(w.provider.calls() == calls_of(["save 3"]), "a chunk just edited was read again")
+    let edits = w.source.snapshot(w.id)!
+    check(edits.len() == 3 and edits[2].sections!.base == 2 and not edits[2].sections!.snapshot, "the next edit wasn't a delta on the accepted revision")
+    let lost = w.provider.after_a_crash()
+    check(lost.sections_of(3) == none, "the provider flushed before the crash")
+    check(w.entities.drain() == none and chunks.drain() == none and w.stores.drain_rest().is_empty(), "the edited store didn't drain")
+    var theirs = sections_with([(0, 3), (2, 9)])
+    theirs.revision = 3
+    w.provider.put_sections(3, theirs)
+    _ = w.provider.calls()
+    save_chunk(mut chunks, 3, 4, mut lines)
+    check(w.provider.calls().contains("read 3"), "the reopened store reused an old base")
+    holds_chunk(w.provider, 3, sections_with([(0, 4)]), "after a drain")
+    var loaded = sections_with([(0, 9), (1, 8)])
+    loaded.revision = 15
+    w.provider.put_sections(4, loaded)
+    _ = chunks.read_chunk(at(4), mut lines)
+    _ = w.provider.calls()
+    loaded.revision = 1
+    check(chunks.write([(at(4), some(loaded.encode_snapshot()!))], 1, mut lines).all_written(), "a duplicate IO save failed")
+    save_chunk(mut chunks, 4, 5, mut lines)
+    check(w.provider.calls() == calls_of(["save 4"]), "the first edit reread its loaded base")
+    holds_chunk(w.provider, 4, sections_with([(0, 5)]), "the first edit after a load")
+    check(w.provider.sections_of(4)!.revision == 16, "the first edit lost its revision fence")
+    check(chunks.close() == none and w.close() == none, "the edited store didn't close")
+}
+
+// A section as a chunk's save has it: a byte for its blocks, sky light if it has any, and its biomes and
+// height.
+fn real_section(y: u8, block: u8, light: u8?) -> List<u8> {
+    var out: List<u8> = [1, 0, 12]
+    out.extend("block_states".to_bytes())
+    out.push(block)
+    if let value = light {
+        out.extend([7u8, 0, 8])
+        out.extend("SkyLight".to_bytes())
+        out.extend([0u8, 0, 8, 0])
+        for _ in 0..2048 { out.push(value) }
+    }
+    out.extend([1u8, 0, 6])
+    out.extend("biomes".to_bytes())
+    out.extend([1u8, 1, 0, 1])
+    out.extend("Y".to_bytes())
+    out.extend([y, 0])
+    return out
+}
+
+// A chunk of two sections, each with its block and light, saved with its light on or without any.
+fn real_chunk(values: List<(u8, u8)>, lit: bool) -> SectionState {
+    var state = SectionState()
+    for (i, (block, light)) in values.enumerate() {
+        state.sections.insert(u32.wrap(i), real_section(u8.wrap(i), block, if lit { some(light) } else { none }))
+    }
+    if lit {
+        var on: List<u8> = [1, 0, 9]
+        on.extend("isLightOn".to_bytes())
+        on.push(1)
+        state.metadata.insert("isLightOn", on)
+    }
+    return state
+}
+
+// The save without a chunk's light has only its changed section to give, and so has the one with it that
+// comes next. What's read in between has no light, also after a crash.
+fn old_light_is_kept_but_not_read(dir: String) {
+    var w = open_world(dir, "old-light", by_section: true)
+    var direct = w.stores.checkpoint()!
+    var chunks = w.stores.take(RecordKind.Chunk)!
+    var lines = List<Entry>()
+    let times = moments(4)
+    let saves = [
+        real_chunk([(1, 5), (2, 6)], true),
+        real_chunk([(1, 5), (3, 6)], true),
+        real_chunk([(1, 5), (4, 6)], false),
+        real_chunk([(1, 5), (4, 7)], true),
+    ]
+    for (i, save) in saves.enumerate() {
+        check(direct.write_batch(RecordKind.Chunk, [(at(3), Contents.Sections(save.copy()))], mut lines, [some(times[i])]) == [Checkpointed.Saved], "save {i} of the chunk failed: {lines}")
+        let journal = w.source.snapshot(w.id)!
+        check(journal.len() == i + 1, "the journal has {journal.len()} saves after save {i}")
+        let entry = journal[i].section_entry()!!
+        if i > 0 { check(not entry.snapshot and entry.sections.len() == 1 and entry.sections[0].0 == 1, "save {i} has {entry.sections.len()} sections") }
+        if i == 2 {
+            let kept = w.provider.sections_of(3)!
+            check(kept.metadata.contains("calcite:old_light") and not kept.metadata.contains("isLightOn"), "the old light isn't marked")
+            check(kept.sections[1] == real_section(1, 4, some(6)), "the changed section lost its old light")
+        }
+        let got = chunks.read(at(3), mut lines)!!
+        check("{got}".contains("SkyLight") == (i != 2), "after save {i} the chunk reads as {got}")
+    }
+    holds_chunk(w.provider, 3, saves[3].copy(), "the last save")
+    check(chunks.close() == none and w.close() == none, "the store didn't close")
 }
 
 // A store let go of for a hot restart that's taken back asks again: the new process may have saved.
@@ -4636,6 +4768,9 @@ pub fn main() {
     changed_by_another(dir)
     chunk_changed_by_another(dir)
     saves_without_a_read(dir)
+    duplicate_entity_save(dir)
+    edited_sections_without_a_read(dir)
+    old_light_is_kept_but_not_read(dir)
     changed_since_it_was_known(dir)
     first_saves_without_a_read(dir)
     first_saves_by_region(dir)
