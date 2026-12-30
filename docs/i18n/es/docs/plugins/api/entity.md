@@ -512,3 +512,21 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | Un compuesto NBT de red de hasta 4096 bytes. El decodificador dispone de 16384 bytes de cuota. Los bytes vacíos cuentan como un compuesto vacío. |
 
 Devuelve 0 si la operación se completa correctamente.
+
+## entity_active_item
+
+Lee el objeto en uso en la última actualización. La función debe tener acceso a la entidad local. Los cambios de ranura pendientes no afectan a la lectura.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Un jugador, una criatura viva o un soporte para armaduras. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre de hasta 1 MiB. Está vacío si no se usa ningún objeto o si no hay una pila utilizable. En los demás casos contiene `hand` (Int, 0 para la mano principal o 1 para la secundaria), `item` (Compound), `duration` y `remaining` (Int) y, a veces, `block_delay` (Int, solo para jugadores). Los tiempos son ticks con signo. `remaining` puede ser negativo.

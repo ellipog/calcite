@@ -47,6 +47,34 @@ Los eventos regionales, las tareas que siguen a un jugador y los comandos region
 
 Falla con `stale_handle` para una entidad que no encuentra y con `out_of_region` para una que está en otra región.
 
+## Objeto en uso {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` lee el objeto que usaba un jugador, una criatura viva o un soporte para armaduras en la última actualización. `ActiveUse.player(ctx, player)` busca la entidad con `player_entity`. Ambos usan `entity_active_item` en `RegionCtx` o `ServerCtx`. La función debe tener acceso a la entidad local. No hace falta ningún permiso adicional. En `LiveCtx`, `ActiveUse.live(ctx, entity)` usa `live_entity_active_item` con el permiso `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+La lectura no cambia nada y omite los cambios de ranura pendientes. Si no hay un objeto en uso o una pila utilizable, el compuesto NBT sin nombre está vacío y se obtiene `none`. En los demás casos, `hand` es un Int (`HAND_MAIN` = 0 o `HAND_OFF` = 1) e `item` es un Compound que se lee como una copia de tipo `ItemEdit`. Usa `item_id()` y `amount()` para consultar la pila.
+
+`duration`, `remaining` y el campo opcional `block_delay` son valores Int con signo en ticks. Solo `remaining` puede ser negativo. `elapsed()` resta `remaining` de `duration` en `i64`. Solo los jugadores pueden tener un tiempo de espera para bloquear. El cálculo tiene en cuenta los valores predeterminados, las sustituciones y las eliminaciones. `blocking()` devuelve true si existe ese tiempo de espera y ya ha transcurrido. No predice impactos ni daños.
+
+La lectura falla si el identificador ya no es válido, la entidad no es un ser vivo, falta el vínculo con la entidad, la región no corresponde o la respuesta supera 1 MiB.
+
+## Controles de la entidad {#actor-controls}
+
+En `LiveCtx`, `ActorControls.read(ctx, entity)` de `calcite.actor_controls` llama a `live_actor_controls` con el permiso `live`. Siempre devuelve `horizontal_collision` y `vertical_collision`. Si faltan datos del terreno o de los bloques, `climbing` vale `none`. La lectura nunca solicita chunks.
+
+Para un jugador, `source` es `ControlSource.Player` con las últimas teclas recibidas en `PlayerKeys`. Los bits de `input_flags` corresponden a `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) y `sprint()` (64). La izquierda es positiva en `sideways_axis()` y el avance en `forward_axis()`. Las teclas opuestas se anulan. La lectura no deduce el ángulo de giro del jugador ni si intenta subir.
+
+Para criaturas y soportes para armaduras, `ControlSource.Mob` contiene un `MobControls` con `body_yaw`, `sideways`, `upward`, `forward` y `jumping`. La lectura no mide el desplazamiento ni predice el movimiento. Falla si el identificador ya no es válido, la entidad es remota o no es un ser vivo, o la respuesta supera los 1024 bytes.
+
 ## Objetos soltados {#dropped-items}
 
 Usa `calcite.dropped_items` con un `minecraft:item` en una región o con `whole_world`. Los dos UUID opcionales cumplen funciones distintas. `owner` limita la recogida a un jugador. `thrower` registra quién lanzó el objeto. `ready_for` solo comprueba el propietario y la espera. También influyen la vinculación de la pila, la protección, los eventos y el espacio del inventario. Las tolvas ignoran el propietario y la espera, y los mobs ignoran el propietario.

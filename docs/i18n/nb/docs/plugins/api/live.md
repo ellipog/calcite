@@ -2874,3 +2874,39 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z-koordinat. |
 
 Resultat: `bytes`. En sammensetning med de samme nøklene som `live_environment` gir.
+
+## live_entity_active_item
+
+Leser gjenstanden som var i bruk ved siste oppdatering i den aktive instansen. Ventende endringer i plasser påvirker ikke avlesningen.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spiller, en levende mob eller et rustningsstativ. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1 MiB. Den er tom når ingen gjenstand er i bruk eller det mangler en brukbar stabel. Ellers inneholder den `hand` (Int, 0 for hovedhånden eller 1 for den andre hånden), `item` (Compound), `duration` og `remaining` (Int) og eventuelt `block_delay` (Int, bare for spillere). Tidene er antall tikk med fortegn. `remaining` kan være negativ.
+
+## live_actor_controls
+
+Leser gjeldende styringssignaler og kollisjonsflagg med tillatelsen `live`. Utelater `climbing` når det mangler data. Ber aldri om chunker.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spiller, en levende mob eller et rustningsstativ. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning på opptil 1024 byte. `horizontal_collision`, `vertical_collision` og det valgfrie feltet `climbing` er av typen Byte (0 eller 1). Spillere har `input_flags` (Int, 0–127). Mobber og rustningsstativer har `body_yaw`, `sideways`, `upward`, `forward` (Float) og `jumping` (Byte, 0 eller 1).

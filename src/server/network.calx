@@ -9,6 +9,7 @@ module server.network
 import plugin.abi_v1.{EVENT_DRAGON_CLOUD, EVENT_SULFUR_CUBE_SWALLOW, EVENT_SULFUR_LAUNCH}
 import plugin.abi_v1.{EVENT_THROWN_EGG_HATCH, EVENT_ITEM_DAMAGE, EVENT_ITEM_MEND, EVENT_MOB_ITEM_DAMAGE}
 import plugin.abi_v1.{CAP_MODDED_CLIENTS}
+import plugin.abi_v1.{STATUS_OUT_OF_REGION}
 import plugin.net_hooks.{CraftingTransfer, MAX_PAYLOAD}
 import plugin.recipes.{prepare as prepare_recipe_stream}
 import world.menu.{transfer_crafting}
@@ -429,7 +430,7 @@ import world.consumable.{CONSUME_LISTENERS, Consumable, bad_omen, listener_order
 import world.cooldowns.{ItemCooldowns, cooldown_ticks}
 import world.effects.{ActiveEffect, BLINDNESS, FREEZING, OOZING, WEAKNESS, WIND_CHARGED, DARKNESS, Details, SPEED, SLOWNESS, BAD_OMEN, HERO_OF_THE_VILLAGE, RAID_OMEN, DOLPHINS_GRACE, GLOWING, HEALS, HUNGER, NAUSEA, POISON, effect_id, effect_names, contents_color, potion_effects, BREATH_OF_THE_NAUTILUS, TRIAL_OMEN, CONDUIT_POWER, FIRE_RESISTANCE, HASTE, INFESTED, INSTANT_DAMAGE, INSTANT_HEALTH, JUMP_BOOST, LEVITATION, MINING_FATIGUE, NO_HURT, REGENERATION, RESISTANCE, SLOW_FALLING, WATER_BREATHING, WITHER, WITHER_HURT, contents_effects, jump_boost_power}
 import world.player_effects.{EffectEvent, PlayerEffects}
-import world.living.{Barter, FireballFired, Flung, Hunt, Laid, Spilled, Spread, Tossed, aim_of, BodyWear, read_icon, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, DragonStrike, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, armor_share, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
+import world.living.{Barter, FireballFired, Flung, Hunt, ItemInUse, Laid, Spilled, Spread, Tossed, aim_of, BodyWear, read_icon, WornLocated, infested_silverfish, webs_about, drawn_block, ArmorStand, BODY_SLOT, StandUse, Beat, Blast, DragonStrike, FallingHurt, Fell, Creep, CrossbowShot, Death, Fanged, Fired, Hurled, Hurt, Living, LivingFacts, Removal, Removed, RiderTold, Shown, Split, Stab, StabDue, Kinetic, KineticCondition, kinetic_of, player_reach_of, StandBreak, StandHurt, StandHurter, Stepped, Ward, armor_share, climbable_at, climbable_state, in_wall_at, random_teleport_spot, vec3_of, view_vector}
 import world.bucket.{Poured, empty_contents, pickup_block, pours_into}
 import world.clip.{BlockHit, clip_chosen, border_collides, box_within_border, forgets_on_way, shape_clip, clip_collider, clip_including_border, clip_outline, clip_outline_fluids, clip_outline_sources, clip_visual, within_border}
 import world.difficulty.{LocalDifficulty, Moon, moon_brightness}
@@ -3475,6 +3476,99 @@ fn in_entity_box(box: BlockBox, x: f64, y: f64, z: f64) -> bool {
     return bx >= box.min_x and bx <= box.max_x and by >= box.min_y and by <= box.max_y and bz >= box.min_z and bz <= box.max_z
 }
 
+fn usable_action_stack(stack: Tag) -> bool ! i32 {
+    let Tag.Compound(item) = stack else fail STATUS_BAD_LAYOUT
+    let Tag.Str(id) = item.find("id") else fail STATUS_BAD_LAYOUT
+    if id.is_empty() { fail STATUS_BAD_LAYOUT }
+    if let count = item.find("count") {
+        let Tag.Int(n) = count else fail STATUS_BAD_LAYOUT
+        if n < 0 { fail STATUS_BAD_LAYOUT }
+        if n == 0 { return false }
+    }
+    return id != "minecraft:air" and id != ":air" and id != "air"
+}
+
+fn readable_actor(con: Connection, entity: u64) -> i32 {
+    if con.player.plugin_entity != entity or con.player.removed or con.player.waiting_for_respawn or con.closing or con.gone { return STATUS_STALE_HANDLE }
+    if con.registry_configuring or con.registry_join_waiting { return STATUS_WRONG_PHASE }
+    return STATUS_OK
+}
+
+enum ActorRead {
+    ActiveItem,
+    Controls,
+}
+
+// Read a single actor, without reconstructing a move or writing its last climbable block.
+struct ControlSample {
+    horizontal: bool
+    vertical: bool
+    climbing: bool?
+    gliding: bool
+    block: (i32, i32, i32)
+    fields: JavaHashMap<String, Tag>
+}
+
+fn living_controls(l: Living) -> ControlSample {
+    var fields = JavaHashMap<String, Tag>()
+    fields.insert(String("body_yaw"), Tag.Float(l.y_body_rot))
+    fields.insert(String("sideways"), Tag.Float(l.xxa))
+    fields.insert(String("upward"), Tag.Float(l.yya))
+    fields.insert(String("forward"), Tag.Float(l.zza))
+    fields.insert(String("jumping"), Tag.Byte(if l.jumping { 1 } else { 0 }))
+    return ControlSample { horizontal: l.body.horizontal_collision, vertical: l.body.vertical_collision,
+        climbing: l.climbing_override(), gliding: l.gliding, block: l.body.block(), fields: fields }
+}
+
+// Encode only on request. The held slot may have changed and a broken
+// stack can disappear before the flag is cleared.
+fn put_active_item(active: own ItemInUse?, delay: i32?, out: mut List<u8>) -> i32 {
+    var fields = JavaHashMap<String, Tag>()
+    if let current = active {
+        let usable = match usable_action_stack(current.stack) { ok(v) => v, err(status) => return status }
+        if usable {
+            fields.insert(String("hand"), Tag.Int(current.hand))
+            fields.insert(String("duration"), Tag.Int(current.duration))
+            fields.insert(String("remaining"), Tag.Int(current.remaining))
+            if let ticks = delay { fields.insert(String("block_delay"), Tag.Int(ticks)) }
+            fields.insert(String("item"), current.stack)
+        }
+    }
+    let tag = Tag.Compound(fields)
+    if not tag.fits_depth(MAX_DEPTH) { return STATUS_BUDGET_EXCEEDED }
+    var bytes = List<u8>()
+    if let err(_) = tag.write_any(mut bytes) { return STATUS_BUDGET_EXCEEDED }
+    if bytes.len() > MAX_PAYLOAD { return STATUS_BUDGET_EXCEEDED }
+    out = bytes
+    return STATUS_OK
+}
+
+fn mob_active_item(at: u64, out: mut List<u8>) -> i32 {
+    if at == 0 { return STATUS_UNSUPPORTED }
+    let mob = unsafe { mob_at(at) }
+    let gone = mob.value.living.body.removed
+    let active = mob.value.living.item_in_use()
+    unsafe { _ = mob.into_ptr() }
+    if gone { return STATUS_STALE_HANDLE }
+    return put_active_item(active, none, mut out)
+}
+
+fn entity_active_now(list: Entities, id: i32, out: mut List<u8>) -> i32 {
+    if list.remote_entity(id) { return STATUS_CONFLICT }
+    if list.live_place(id) == none { return STATUS_STALE_HANDLE }
+    let (gone, active) = list.read_living(id, |l| (l.body.removed, l.item_in_use())) else return STATUS_BAD_ARGUMENT
+    if gone { return STATUS_STALE_HANDLE }
+    return put_active_item(active, none, mut out)
+}
+
+fn active_item_at(at: u64, handle: AbiHandle, out: mut List<u8>) -> i32 {
+    if at == 0 or not handle.is(HANDLE_ENTITY) or handle.generation() != MOB_HANDLE_GENERATION { return STATUS_STALE_HANDLE }
+    let es = unsafe { level_entities_at(at) }
+    let status = entity_active_now(es.value.list, i32.wrap(handle.index()), mut out)
+    unsafe { _ = es.into_ptr() }
+    return status
+}
+
 /// The entities of the worlds as a plugin's call reads them, of the network at `network`: a level's own
 /// are found as the call asks, as they're with the level while it writes blocks (CAL-3041).
 struct LentEntities {
@@ -3590,6 +3684,20 @@ impl LentRegionEntities for LentEntities {
             if let ev = self.entity_in_dim(dim, w, id) { return some(ev) }
         }
         return none
+    }
+
+    fn active_item(self, raw: u64, world: u64, out: mut List<u8>) -> i32 {
+        if self.world_filter != 0 and self.world_filter != world { return STATUS_OUT_OF_REGION }
+        if let (actor, _, at) = self.striker {
+            if raw == actor.snapshot.entity {
+                if world != actor.world { return STATUS_OUT_OF_REGION }
+                return mob_active_item(at, mut out)
+            }
+        }
+        for dim in 0..self.count {
+            if self.worlds.value[dim].0 == world { return active_item_at(self.place(dim), AbiHandle { raw: raw }, mut out) }
+        }
+        return STATUS_STALE_HANDLE
     }
 
     fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead {
@@ -3761,6 +3869,15 @@ impl LentRegionEntities for TurnEntities {
         return found
     }
 
+    fn active_item(self, raw: u64, world: u64, out: mut List<u8>) -> i32 {
+        if world != self.subject.world {
+            let rest = self.rest else return STATUS_OUT_OF_REGION
+            return rest.active_item(raw, world, mut out)
+        }
+        if raw == self.subject.snapshot.entity { return mob_active_item(self.mob, mut out) }
+        return active_item_at(self.at, AbiHandle { raw: raw }, mut out)
+    }
+
     fn entity_nbt(self, raw: u64, region_world: u64) -> EntityNbtRead {
         if raw != self.subject.snapshot.entity {
             return if self.entity(raw, region_world) == none { EntityNbtRead.Missing } else { EntityNbtRead.Empty }
@@ -3867,6 +3984,22 @@ fn sent_chunks_now(network: u64, player: u64, world: u64, pos: (i32, i32)?, out:
 impl LentPlayers for PlayersNow {
     fn sent(self, player: u64, world: u64, at: (i32, i32)?, out: mut List<u8>) -> (i32, bool) {
         return sent_chunks_now(self.network, player, world, at, mut out)
+    }
+
+    fn active_item(self, player: u64, entity: u64, world: u64, out: mut List<u8>) -> i32 {
+        if self.leaving == some(player) { return STATUS_STALE_HANDLE }
+        let network = unsafe { network_at(self.network) }
+        let at = network.value.conn_of(player)
+        var status = STATUS_STALE_HANDLE
+        if at != 0 {
+            let con = unsafe { conn_at(at) }
+            if network.value.plugin_world_handle(con.value.player.dim) == world {
+                status = network.value.player_active_item(con.value, entity, mut out)
+            }
+            unsafe { _ = con.into_ptr() }
+        }
+        unsafe { _ = network.into_ptr() }
+        return status
     }
 
     fn nbt(self, player: u64) -> Tag? {
@@ -173285,8 +173418,7 @@ impl Network {
         }
         let stack = con.player.use_item.copy() else return (false, 0.0f32, false)
         let Tag.Compound(c) = self.stack_component(stack.copy(), String("minecraft:blocks_attacks")) ?? Tag.End else return (false, 0.0f32, false)
-        let delay = if c.contains("block_delay_seconds") { c["block_delay_seconds"].number_float() ?? 0.0f32 } else { 0.0f32 }
-        if con.player.use_duration - con.player.use_remaining < round_float(delay * 20.0f32) {
+        if con.player.use_duration - con.player.use_remaining < block_delay_ticks(c) {
             return (false, 0.0f32, false)
         }
         let d = con.player.dim
@@ -173413,8 +173545,7 @@ impl Network {
         }
         let stack = con.player.use_item.copy() else return (false, 0.0f32, false)
         let Tag.Compound(c) = self.stack_component(stack.copy(), String("minecraft:blocks_attacks")) ?? Tag.End else return (false, 0.0f32, false)
-        let delay = if c.contains("block_delay_seconds") { c["block_delay_seconds"].number_float() ?? 0.0f32 } else { 0.0f32 }
-        if con.player.use_duration - con.player.use_remaining < round_float(delay * 20.0f32) {
+        if con.player.use_duration - con.player.use_remaining < block_delay_ticks(c) {
             return (false, 0.0f32, false)
         }
         let d = con.player.dim
@@ -182218,6 +182349,11 @@ fn using_item(con: Connection) -> bool {
     return i32(con.player.entity_data.byte(LIVING_FLAGS)) & 1 > 0
 }
 
+fn block_delay_ticks(c: JavaHashMap<String, Tag>) -> i32 {
+    let delay = if c.contains("block_delay_seconds") { c["block_delay_seconds"].number_float() ?? 0.0f32 } else { 0.0f32 }
+    return round_float(delay * 20.0f32)
+}
+
 // The effect `e` a splash adds at the scale `scale` and the stack's `duration_scale`, as
 // `ThrownSplashPotion.onHitAsPotion` makes it (D527): `mapDuration` of it, for ever or none as it
 // is, else its ticks times both, half up, `(int)`; at its amplifier, ambience and particles, its
@@ -189527,6 +189663,182 @@ fn hidden_swing_still_spends_attack_strength() {
 }
 
 @test
+fn active_item_reads_do_not_advance_use() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    var con = server.take_conn(slot)!
+    var serial = 0u64
+    let entity = player_handle(mut con.player, mut serial)
+    var out = List<u8>()
+    con.player.inventory.items[0] = some(stack_of("minecraft:iron_sword"))
+    con.player.use_item = some(stack_of("minecraft:shield"))
+    assert(server.player_active_item(con, entity, mut out) == STATUS_OK)
+    let empty = out.copy()
+    assert(tag_of(empty, DEFAULT_QUOTA) == some(Tag.Compound(JavaHashMap<String, Tag>())))
+    con.player.entity_data.set_flag(LIVING_FLAGS, 1, true)
+    con.player.entity_data.set_flag(LIVING_FLAGS, 2, true)
+    con.player.use_duration = 72000
+    con.player.use_remaining = 71995
+    // This server binds names only. The item-use replay checks the default on a real shield.
+    for (stack, wait) in [
+        (parse_compound(#"{id:"minecraft:shield",components:{"minecraft:blocks_attacks":{block_delay_seconds:0.25f}}}"#)!, 5),
+        (parse_compound(#"{id:"minecraft:shield",components:{"minecraft:blocks_attacks":{}}}"#)!, 0),
+        (parse_compound(#"{id:"minecraft:shield",components:{"minecraft:blocks_attacks":{block_delay_seconds:0.5f}}}"#)!, 10),
+        (parse_compound(#"{id:"minecraft:shield",components:{"!minecraft:blocks_attacks":{}}}"#)!, -1),
+    ] {
+        con.player.use_item = some(stack.copy())
+        assert(server.player_active_item(con, entity, mut out) == STATUS_OK)
+        let Tag.Compound(fields) = tag_of(out, DEFAULT_QUOTA)! else panic("missing action")
+        assert(fields["item"] == stack and fields["hand"] == Tag.Int(1))
+        assert(fields["duration"] == Tag.Int(72000) and fields["remaining"] == Tag.Int(71995))
+        if wait < 0 { assert(not fields.contains("block_delay")) }
+        else { assert(fields["block_delay"] == Tag.Int(wait)) }
+        assert(con.player.use_remaining == 71995 and con.player.use_item == some(stack.copy()))
+    }
+    con.player.use_item = some(stack_of("minecraft:crossbow"))
+    con.player.use_remaining = -1
+    assert(server.player_active_item(con, entity, mut out) == STATUS_OK)
+    let Tag.Compound(crossbow) = tag_of(out, DEFAULT_QUOTA)! else panic("missing crossbow")
+    assert(crossbow["remaining"] == Tag.Int(-1))
+    con.player.use_item = none
+    assert(server.player_active_item(con, entity, mut out) == STATUS_OK and out == empty)
+    con.player.use_item = some(parse_compound(#"{id:"minecraft:shield",count:0}"#)!)
+    assert(server.player_active_item(con, entity, mut out) == STATUS_OK and out == empty)
+    assert(server.player_active_item(con, entity + 1, mut out) == STATUS_STALE_HANDLE)
+    con.registry_configuring = true
+    assert(server.player_active_item(con, entity, mut out) == STATUS_WRONG_PHASE)
+    con.registry_configuring = false
+    con.closing = true
+    assert(server.player_active_item(con, entity, mut out) == STATUS_STALE_HANDLE)
+    server.put_conn(slot, con)
+}
+
+@test
+fn active_item_reads_follow_the_live_mob() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    var mob = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), ZOMBIE, 0, 3, 91, 8.0, 64.0, 8.0)
+    mob.living.equipment[0] = some(stack_of("minecraft:iron_sword"))
+    mob.living.equipment[1] = some(stack_of("minecraft:bow"))
+    mob.living.start_using(1, 0)
+    _ = mob.living.updating_using(0)
+    var rows = server.take_entities(0)
+    rows.list.add_mob(mob)
+    var out = List<u8>()
+    assert(entity_active_now(rows.list, 3, mut out) == STATUS_OK)
+    let Tag.Compound(reply) = tag_of(out, DEFAULT_QUOTA)! else panic("absent mob use")
+    assert(reply["hand"] == Tag.Int(1) and reply["item"] == stack_of("minecraft:bow"))
+    assert(reply["remaining"] == Tag.Int(71999) and not reply.contains("block_delay"))
+    let same = out.copy()
+    server.put_entities(0, rows)
+    let handle = AbiHandle { raw: mob_handle(3) }
+    assert(active_item_at(server.entities_from(0), handle, mut out) == STATUS_OK and out == same)
+    assert(server.on_live_actor(handle, ActorRead.ActiveItem, mut out) == STATUS_OK and out == same)
+    assert(server.on_live_actor(AbiHandle { raw: mob_handle(91) }, ActorRead.ActiveItem, mut out) == STATUS_STALE_HANDLE)
+    assert(server.on_live_actor(AbiHandle { raw: 0 }, ActorRead.ActiveItem, mut out) == STATUS_BAD_HANDLE)
+}
+
+@test
+fn actor_controls_read_input_without_requesting_terrain() {
+    let net = Net.new()!
+    let (network, slot) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    var con = server.take_conn(slot)!
+    var serial = 0u64
+    let entity = player_handle(mut con.player, mut serial)
+    con.player.input_flags = 0xdbu8
+    con.player.horizontal_collision = true
+    con.player.vertical_collision = false
+    con.player.x = -12288.25
+    con.player.z = 8192.5
+    let before = server.levels[0].ticket_anchors(0).len()
+    assert(server.levels[0].read_block(-12289, 64, 8192) == none)
+    var out = List<u8>()
+    assert(server.player_controls(con, entity, mut out) == STATUS_OK)
+    let Tag.Compound(v) = tag_of(out, DEFAULT_QUOTA)! else panic("absent player controls")
+    assert(v["input_flags"] == Tag.Int(91) and not v.contains("body_yaw"))
+    assert(v["horizontal_collision"] == Tag.Byte(1) and v["vertical_collision"] == Tag.Byte(0))
+    assert(not v.contains("climbing"))
+    assert(con.player.input_flags == 0xdbu8)
+    con.player.mode = GameType.Spectator
+    assert(server.player_controls(con, entity, mut out) == STATUS_OK)
+    let Tag.Compound(spec) = tag_of(out, DEFAULT_QUOTA)! else panic("absent spectator")
+    assert(spec["climbing"] == Tag.Byte(0))
+    con.player.mode = GameType.Creative
+    con.player.abilities.flying = true
+    assert(server.player_controls(con, entity, mut out) == STATUS_OK)
+    let Tag.Compound(flight) = tag_of(out, DEFAULT_QUOTA)! else panic("absent flight")
+    assert(flight["climbing"] == Tag.Byte(0))
+    assert(server.levels[0].read_block(-12289, 64, 8192) == none)
+    assert(before == server.levels[0].ticket_anchors(0).len())
+    con.registry_configuring = true
+    assert(server.player_controls(con, entity, mut out) == STATUS_WRONG_PHASE)
+    con.registry_configuring = false
+    con.player.waiting_for_respawn = true
+    assert(server.player_controls(con, entity, mut out) == STATUS_STALE_HANDLE)
+    server.put_conn(slot, con)
+}
+
+@test
+fn actor_controls_keep_living_scope_and_owner() {
+    let net = Net.new()!
+    let (network, _) = ticking_server(net)
+    var server = network
+    assert(server.living_ready(0))
+    var mob = Mob.made(server.living_facts!, MobFacts.vanilla(0, [], []), ZOMBIE, 0, 3, 91, 8.0, 64.0, 8.0)
+    mob.living.y_body_rot = -137.5f32
+    mob.living.xxa = 0.25f32
+    mob.living.yya = 0.5f32
+    mob.living.zza = -0.75f32
+    mob.living.jumping = true
+    mob.living.never_climbs = true
+    mob.living.body.vertical_collision = true
+    var rows = server.take_entities(0)
+    rows.list.add_mob(mob)
+    var homes = Map<i32, usize>()
+    homes.insert(3, 0)
+    rows.list.migrate(homes, 2)
+    rows.list.begin_tick()
+    rows.list.begin_owner(1)
+    server.put_entities(0, rows)
+    var out = List<u8>()
+    let handle = AbiHandle { raw: mob_handle(3) }
+    assert(server.on_live_actor(handle, ActorRead.Controls, mut out) == STATUS_OUT_OF_REGION)
+    assert(server.on_live_actor(handle, ActorRead.ActiveItem, mut out) == STATUS_CONFLICT)
+    assert(out.is_empty())
+    var back = server.take_entities(0)
+    back.list.end_owner()
+    back.list.end_tick()
+    server.put_entities(0, back)
+    assert(server.on_live_actor(handle, ActorRead.Controls, mut out) == STATUS_OK)
+    let Tag.Compound(v) = tag_of(out, DEFAULT_QUOTA)! else panic("absent mob controls")
+    assert(not v.contains("input_flags") and v["body_yaw"] == Tag.Float(-137.5f32))
+    assert(v["sideways"] == Tag.Float(0.25f32) and v["upward"] == Tag.Float(0.5f32))
+    assert(v["forward"] == Tag.Float(-0.75f32) and v["jumping"] == Tag.Byte(1))
+    assert(v["climbing"] == Tag.Byte(0) and v["vertical_collision"] == Tag.Byte(1))
+}
+
+@test
+fn active_item_reads_reject_malformed_and_oversized_replies() {
+    var out = [9u8].to_list()
+    for bad in [Tag.End, parse_compound(#"{id:"minecraft:bow",count:-1}"#)!, parse_compound(#"{id:"minecraft:bow",count:1b}"#)!] {
+        let use = ItemInUse { hand: 0, duration: 72000, remaining: 2, stack: bad.copy() }
+        assert(put_active_item(some(use), none, mut out) == STATUS_BAD_LAYOUT and out == [9u8])
+    }
+    var pages = List<Tag>()
+    for _ in 0..17 { pages.push(Tag.Str("x".repeat(62000))) }
+    var stack = JavaHashMap<String, Tag>()
+    stack.insert(String("id"), Tag.Str("minecraft:bow"))
+    stack.insert(String("data"), Tag.List(pages))
+    let active = ItemInUse { hand: 0, duration: 72000, remaining: 2, stack: Tag.Compound(stack) }
+    assert(put_active_item(some(active), none, mut out) == STATUS_BUDGET_EXCEEDED and out == [9u8])
+}
+
+@test
 fn navigation_lends_the_level_slot_once() {
     let net = Net.new()!
     let (network, _) = ticking_server(net)
@@ -194761,6 +195073,20 @@ impl HostV1 for LentServer {
         return status
     }
 
+    fn live_entity_active_item(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_actor(entity, ActorRead.ActiveItem, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
+    fn live_actor_controls(mut self, ctx: CtxToken, entity: AbiHandle, out: mut List<u8>) -> i32 {
+        let n = unsafe { network_at(self.at) }
+        let status = n.value.on_live_actor(entity, ActorRead.Controls, mut out)
+        unsafe { _ = n.into_ptr() }
+        return status
+    }
+
     fn live_entity_stack_set(mut self, ctx: CtxToken, entity: AbiHandle, slot: u32, stack: List<u8>) -> i32 {
         var n = unsafe { network_at(self.at) }
         let status = n.value.on_live_entity_stack_set(entity, slot, stack)
@@ -198225,6 +198551,87 @@ impl Network {
         let items = self.items else return STATUS_UNSUPPORTED
         put_stack(items, given, mut out)
         return STATUS_OK
+    }
+
+    // The ordinary collision lookup can request a chunk. A plugin read must leave
+    // the cache alone, including the optional second read below an open trapdoor.
+    fn controls_climbing(self, d: usize, block: (i32, i32, i32), glides: bool) -> bool? {
+        if d >= self.levels.len() { return none }
+        let lf = self.living_facts else return none
+        let shared = self.levels[d].shared_env() else return none
+        let Env { facts: f, .. } = shared.value
+        let (x, y, z) = block
+        let state = self.levels[d].read_block(x, y, z) else return none
+        if glides and f.in_set(state, lf.glide_through) { return some(false) }
+        if f.in_set(state, lf.climbable) { return some(true) }
+        if not lf.is_open_trapdoor(f, state) { return some(false) }
+        if y == i32.MIN { return none }
+        let below = self.levels[d].read_block(x, y - 1, z) else return none
+        return some(climbable_state(lf, f, state, below))
+    }
+
+    fn write_controls(self, d: usize, sample: own ControlSample, out: mut List<u8>) -> i32 {
+        var climbing = sample.climbing
+        if climbing == none { climbing = self.controls_climbing(d, sample.block, sample.gliding) }
+        var fields = sample.fields
+        fields.insert(String("horizontal_collision"), Tag.Byte(if sample.horizontal { 1 } else { 0 }))
+        fields.insert(String("vertical_collision"), Tag.Byte(if sample.vertical { 1 } else { 0 }))
+        if let yes = climbing { fields.insert(String("climbing"), Tag.Byte(if yes { 1 } else { 0 })) }
+        var bytes = List<u8>()
+        if let err(_) = Tag.Compound(fields).write_any(mut bytes) { return STATUS_BAD_LAYOUT }
+        if bytes.len() > 1024 { return STATUS_BUDGET_EXCEEDED }
+        out = bytes
+        return STATUS_OK
+    }
+
+    fn player_controls(self, con: Connection, entity: u64, out: mut List<u8>) -> i32 {
+        let status = readable_actor(con, entity)
+        if status != STATUS_OK { return status }
+        var fields = JavaHashMap<String, Tag>()
+        fields.insert(String("input_flags"), Tag.Int(i32(con.player.input_flags & 0x7fu8)))
+        let block = (i32.saturate(con.player.x.floor()), i32.saturate(con.player.y.floor()), i32.saturate(con.player.z.floor()))
+        let excluded = con.player.mode == GameType.Spectator or con.player.abilities.flying
+        let sample = ControlSample { horizontal: con.player.horizontal_collision, vertical: con.player.vertical_collision,
+            climbing: if excluded { some(false) } else { none }, gliding: gliding(con), block: block, fields: fields }
+        return self.write_controls(con.player.dim, sample, mut out)
+    }
+
+    fn player_active_item(self, con: Connection, entity: u64, out: mut List<u8>) -> i32 {
+        let status = readable_actor(con, entity)
+        if status != STATUS_OK { return status }
+        if not using_item(con) { return put_active_item(none, none, mut out) }
+        let stack = con.player.use_item else return put_active_item(none, none, mut out)
+        let items = self.items else return STATUS_UNSUPPORTED
+        var delay: i32? = none
+        if let Tag.Compound(c) = items.component(stack, String("minecraft:blocks_attacks")) ?? Tag.End {
+            delay = some(block_delay_ticks(c))
+        }
+        let active = ItemInUse { hand: used_hand(con), stack: stack.copy(), duration: con.player.use_duration, remaining: con.player.use_remaining }
+        return put_active_item(some(active), delay, mut out)
+    }
+
+    fn on_live_actor(self, entity: AbiHandle, query: ActorRead, out: mut List<u8>) -> i32 {
+        if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+        let found = self.live_find(entity.raw) else return STATUS_STALE_HANDLE
+        match found {
+            LiveFound.Player(slot) => {
+                let held = self.connections[slot] else return STATUS_STALE_HANDLE
+                let con = held.value else return STATUS_STALE_HANDLE
+                if self.live_leaving != 0 and self.live_leaving == plugin_player(con) { return STATUS_STALE_HANDLE }
+                if query == ActorRead.Controls { return self.player_controls(con, entity.raw, mut out) }
+                return self.player_active_item(con, entity.raw, mut out)
+            },
+            LiveFound.Mob(d, id) => {
+                let held = self.entities[d] else return STATUS_STALE_HANDLE
+                let es = held.value else return STATUS_STALE_HANDLE
+                if query == ActorRead.ActiveItem { return entity_active_now(es.list, id, mut out) }
+                if es.list.remote_entity(id) { return STATUS_OUT_OF_REGION }
+                if es.list.live_place(id) == none { return STATUS_STALE_HANDLE }
+                let (gone, sample) = es.list.read_living(id, |l| (l.body.removed, living_controls(l))) else return STATUS_BAD_ARGUMENT
+                if gone { return STATUS_STALE_HANDLE }
+                return self.write_controls(d, sample, mut out)
+            },
+        }
     }
 
     fn on_live_entity_stack(mut self, entity: AbiHandle, slot: u32, out: mut List<u8>) -> i32 {

@@ -2874,3 +2874,39 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z 座標。 |
 
 結果: `bytes`. `live_environment` が返すものと同じキーを持つコンパウンド。
+
+## live_entity_active_item
+
+ライブインスタンスで前回の更新時に使用中だったアイテムを読み取ります。保留中のスロット変更は反映されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | プレイヤー、生きている Mob、または防具立て。 |
+
+結果: `bytes`. 最大 1 MiB の無名の NBT 複合タグです。使用中でない場合や使えるスタックがない場合は空です。それ以外は `hand`（Int、0 はメインハンド、1 はオフハンド）、`item`（Compound）、`duration` と `remaining`（Int）を含みます。プレイヤーのみ `block_delay`（Int）が入ることがあります。時間は符号付きのティック数で、`remaining` は負になることもあります。
+
+## live_actor_controls
+
+`live` 権限で現在の操作入力と衝突フラグを読み取ります。情報が足りない場合は `climbing` を省略します。チャンクは要求しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | プレイヤー、生きている Mob、または防具立て。 |
+
+結果: `bytes`. 最大 1024 バイトの無名の NBT 複合タグです。`horizontal_collision`、`vertical_collision`、任意の `climbing` は Byte（0 または 1）です。プレイヤーには `input_flags`（Int、0–127）があります。モブと防具立てには `body_yaw`、`sideways`、`upward`、`forward`（Float）と `jumping`（Byte、0 または 1）があります。

@@ -512,3 +512,21 @@ int32_t calcite_v1_entity_damage_with(uint64_t ctx, uint64_t entity, float amoun
 | `context` | `bytes` | En sammansatt NBT-tagg i nätverksformat på högst 4096 byte. Avkodaren har en kvot på 16384 byte. Tomma byte räknas som en tom sammansatt tagg. |
 
 Returnerar 0 vid framgång.
+
+## entity_active_item
+
+Läser föremålet som användes vid den senaste uppdateringen. Återanropet måste ha tillgång till den lokala entiteten. Väntande ändringar av platser påverkar inte avläsningen.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 510 | 1.136 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | En spelare, en levande mobb eller ett rustningsställ. |
+
+Resultat: `bytes`. En namnlös NBT-tagg av typen Compound på högst 1 MiB. Den är tom om inget föremål används eller om det saknas en användbar stack. Annars innehåller den `hand` (Int, 0 för huvudhanden eller 1 för den andra handen), `item` (Compound), `duration` och `remaining` (Int) samt ibland `block_delay` (Int, endast för spelare). Tiderna är antal tick med tecken. `remaining` kan vara negativt.

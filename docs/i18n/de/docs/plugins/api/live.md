@@ -2874,3 +2874,39 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Ergebnis: `bytes`. Ein Verbund mit denselben Schlüsseln wie bei `live_environment`.
+
+## live_entity_active_item
+
+Liest den bei der letzten Aktualisierung der Live-Instanz verwendeten Gegenstand. Ausstehende Änderungen an Slots beeinflussen die Abfrage nicht.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, ein lebender Mob oder ein Rüstungsständer. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit höchstens 1 MiB. Es ist leer, wenn gerade kein Gegenstand benutzt wird oder kein nutzbarer Stapel vorliegt. Sonst enthält es `hand` (Int, 0 für die Haupthand oder 1 für die Nebenhand), `item` (Compound), `duration` und `remaining` (Int) sowie optional `block_delay` (Int, nur bei Spielern). Alle Zeiten sind Tickzahlen mit Vorzeichen. `remaining` kann negativ sein.
+
+## live_actor_controls
+
+Liest mit der Berechtigung `live` die aktuellen Steuereingaben und Kollisionsflags. Bei fehlenden Daten entfällt `climbing`. Die Abfrage fordert keine Chunks an.
+
+| ID | Seit | Gültigkeitsbereiche | Berechtigung | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | versionsunabhängig |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beschreibung |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Ein Spieler, ein lebender Mob oder ein Rüstungsständer. |
+
+Ergebnis: `bytes`. Ein unbenanntes NBT-Compound mit höchstens 1024 Byte. `horizontal_collision`, `vertical_collision` und das optionale Feld `climbing` haben den Typ Byte (0 oder 1). Spieler haben `input_flags` (Int, 0–127). Mobs und Rüstungsständer haben `body_yaw`, `sideways`, `upward`, `forward` (Float) und `jumping` (Byte, 0 oder 1).

@@ -2874,3 +2874,39 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z. |
 
 Result: `bytes`. A compound with the keys `live_environment` gives.
+
+## live_entity_active_item
+
+Reads the item in use at the last update in the live instance. Pending slot edits have no effect on this read.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, living mob or armor stand. |
+
+Result: `bytes`. An unnamed NBT compound, at most 1 MiB. Empty when idle or without a usable stack. Otherwise it holds `hand` (Int, 0 main or 1 off), `item` (Compound), `duration` and `remaining` (Int), and optionally `block_delay` (Int, players only). Times are signed ticks. `remaining` can be negative.
+
+## live_actor_controls
+
+Reads current controls and collision flags with the `live` grant. Omits `climbing` when data is missing. Never requests chunks.
+
+| ID | Since | Scopes | Capability | Feature | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | version-resilient |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | A player, living mob or armor stand. |
+
+Result: `bytes`. An unnamed NBT compound up to 1024 bytes. `horizontal_collision`, `vertical_collision` and optional `climbing` are Byte (0 or 1). Players have `input_flags` (Int, 0–127). Mobs and armor stands have `body_yaw`, `sideways`, `upward`, `forward` (Float) and `jumping` (Byte, 0 or 1).

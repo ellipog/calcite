@@ -2874,3 +2874,39 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Coordenada Z. |
 
 Resultado: `bytes`. Um composto com as mesmas chaves que `live_environment` retorna.
+
+## live_entity_active_item
+
+Lê o item em uso na última atualização da instância ao vivo. Mudanças de slot pendentes não afetam a leitura.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um jogador, uma criatura viva ou um suporte de armaduras. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 1 MiB. Fica vazio se nenhum item estiver em uso ou se não houver uma pilha utilizável. Caso contrário, contém `hand` (Int, 0 para a mão principal ou 1 para a secundária), `item` (Compound), `duration` e `remaining` (Int) e, às vezes, `block_delay` (Int, só para jogadores). Os tempos são ticks com sinal. `remaining` pode ser negativo.
+
+## live_actor_controls
+
+Lê os controles atuais e os indicadores de colisão com a permissão `live`. Omite `climbing` se faltarem dados. Nunca solicita chunks.
+
+| ID | Desde | Escopos | Capacidade | Recurso | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | independente da versão do protocolo |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parâmetro | Tipo | Descrição |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | Um jogador, uma criatura viva ou um suporte de armaduras. |
+
+Resultado: `bytes`. Um composto NBT sem nome de até 1024 bytes. `horizontal_collision`, `vertical_collision` e o campo opcional `climbing` são Byte (0 ou 1). Jogadores têm `input_flags` (Int, 0–127). Criaturas e suportes de armaduras têm `body_yaw`, `sideways`, `upward`, `forward` (Float) e `jumping` (Byte, 0 ou 1).

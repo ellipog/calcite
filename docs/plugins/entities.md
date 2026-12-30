@@ -47,6 +47,34 @@ Normal region events, player-following tasks and region commands can query local
 
 It fails with `stale_handle` for an entity it can't find, and `out_of_region` for one in another region.
 
+## Active item use
+
+`ActiveUse.read(ctx, entity)` reads what a player, living mob or armor stand was using at the last update. `ActiveUse.player(ctx, player)` looks up the entity with `player_entity`. Both use `entity_active_item` in a `RegionCtx` or `ServerCtx`. The host must lend the local entity to the callback. No extra grant is needed. In a `LiveCtx`, `ActiveUse.live(ctx, entity)` uses `live_entity_active_item` with the `live` grant.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+The read changes nothing and ignores pending slot edits. An empty unnamed NBT compound gives `none` when idle or without a usable stack. Otherwise `hand` is an Int (`HAND_MAIN` = 0 or `HAND_OFF` = 1) and `item` is a Compound read as a detached `ItemEdit`. Use `item_id()` and `amount()` on the stack.
+
+`duration`, `remaining` and the optional `block_delay` are signed Int ticks. Only `remaining` may be negative. `elapsed()` subtracts `remaining` from `duration` in `i64`. Only players can have a delay. It accounts for defaults, overrides and removals. `blocking()` is true when a delay is present and the elapsed time has reached it. It cannot predict a hit or damage.
+
+The read fails for a stale handle, a nonliving entity, a missing binding, the wrong region or a reply over 1 MiB.
+
+## Actor controls
+
+In a `LiveCtx`, `ActorControls.read(ctx, entity)` from `calcite.actor_controls` calls `live_actor_controls` with the `live` grant. It always reports `horizontal_collision` and `vertical_collision`. If terrain or block data is missing, `climbing` is `none`. The read never requests chunks.
+
+For a player, `source` is `ControlSource.Player` with the last reported `PlayerKeys`. The `input_flags` bits are `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) and `sprint()` (64). Left is positive on `sideways_axis()` and forward on `forward_axis()`. Opposite keys cancel. The read infers neither yaw nor upward input for players.
+
+For mobs and armor stands, `ControlSource.Mob` carries `MobControls` with `body_yaw`, `sideways`, `upward`, `forward` and `jumping`. These inputs give no displacement or prediction. The read fails for a stale handle, a remote or nonliving entity, or a reply over 1024 bytes.
+
 ## Dropped items
 
 Use `calcite.dropped_items` with a `minecraft:item` in a region or with `whole_world`. The optional UUIDs have different roles. `owner` limits pickup to one player. `thrower` records who threw the item. `ready_for` checks the owner and delay only. Stack bindings, protection, events and inventory space still matter. Hoppers ignore both the owner and the delay, and mobs ignore the owner.

@@ -2874,3 +2874,39 @@ int32_t calcite_v1_live_environment_at(uint64_t ctx, uint64_t world, int32_t x, 
 | `z` | `i32` | Z 坐标。 |
 
 结果： `bytes`. 键与 `live_environment` 返回的相同的复合标签。
+
+## live_entity_active_item
+
+读取实时实例中上次更新时正在使用的物品。尚未生效的槽位改动不影响本次读取。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 511 | 1.136 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 玩家、有生命的生物或盔甲架。 |
+
+结果： `bytes`. 无名 NBT 复合标签，最多 1 MiB。未使用物品或没有可用物品堆时为空。否则包含 `hand`（Int，0 为主手，1 为副手）、`item`（Compound）、`duration` 和 `remaining`（Int），还可能包含 `block_delay`（Int，仅玩家）。时间以有符号的游戏刻数表示。`remaining` 可以为负。
+
+## live_actor_controls
+
+需要 `live` 权限。读取当前控制输入和碰撞标志。数据不足时省略 `climbing`，不会请求区块。
+
+| ID | 引入版本 | 作用域 | 能力 | 特性 | API |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 1.136 | live | `live` | `live` | 不绑定协议版本 |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 玩家、有生命的生物或盔甲架。 |
+
+结果： `bytes`. 无名 NBT 复合标签，最多 1024 字节。`horizontal_collision`、`vertical_collision` 和可选的 `climbing` 均为 Byte（0 或 1）。玩家有 `input_flags`（Int，0–127）。生物和盔甲架有 `body_yaw`、`sideways`、`upward`、`forward`（Float）和 `jumping`（Byte，0 或 1）。

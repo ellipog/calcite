@@ -1,19 +1,29 @@
 /// Checks what a live instance does to entities and players beyond reading and setting them
 /// (CAL-2676): boxes stopped by blocks and boats; its own entity type spawned, moved, ridden and
 /// its slots set; vanilla's spawned, read, written and hurt; its data kept on them; who sees what;
-/// an explosion; loot; and a player's cooldowns, advancements, statistics and use.
+/// an explosion; loot; what a player pressed and a mob moved into; and a player's cooldowns,
+/// advancements, statistics and use.
 module test.plugin_live_moves
 
+import plugin.loader.{Notice}
+import protocol.play.{ServerboundPlayerInput}
+import protocol.state.{State}
 import std.env.{variable}
-import test.support.hostile.{stopped}
-import test.support.live_probe.{hears, joined, lines, probe, probe_server, step, went}
-import test.support.plugin_fixture.{live_fixture, run_child}
+import std.fs.{read, read_text, write, write_text}
+import std.path.{join}
+import std.pool.{set_workers}
+import test.support.hostile.{packet, stopped}
+import test.support.live_probe.{hears, joined, lines, probe, recorded_server, replaying_server, step, went}
+import test.support.plugin_fixture.{case_workers, live_fixture, run_child_on}
 
 const ID: str = "probe"
+const SEED: i64 = 20261207
 
-const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_ENTITIES_ITEMS, LIVE_EXPLOSION_BLOCK, LIVE_FIELD_NO_PHYSICS, LIVE_MOVER_PISTON, LIVE_MOVER_SELF, Location, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, Vec3"
+const IMPORTS: str = "Aabb, AbiError, BlockBox, Entity, LIVE_ENTITIES_ITEMS, LIVE_EXPLOSION_BLOCK, LIVE_FIELD_BODY_YAW, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_XXA, LIVE_FIELD_ZZA, LIVE_MOVER_PISTON, LIVE_MOVER_SELF, Location, REGISTRY_ENTITY_TYPE, REGISTRY_ITEM, Vec3"
 
 const CODE: str = #"
+import calcite.active_items.{ActiveUse}
+import calcite.actor_controls.{ActorControls, ControlSource}
 import calcite.sent_chunks.{SentChunks}
 import std.bytes.{put_f32_le, u64_le}
 
@@ -74,6 +84,23 @@ fn spot(x: f64, y: f64, z: f64) -> Location {
     return Location { x: x, y: y, z: z, yaw: 90.0f32, pitch: 10.0f32 }
 }
 
+fn pig_controls(ctx: LiveCtx, pig: Entity) ! AbiError {
+    let before = try ActorControls.read(ctx, pig)
+    let ControlSource.Mob(still) = before.source else panic("expected mob controls")
+    assert(before.climbing == some(true))
+    assert(still.sideways == 0.0f32 and still.upward == 0.0f32 and still.forward == 0.0f32 and not still.jumping)
+    // Body yaw and movement inputs are independent of where the pig looks and how fast it goes.
+    try ctx.live_entity_set(pig, LIVE_FIELD_BODY_YAW, -37.5)
+    try ctx.live_entity_set(pig, LIVE_FIELD_XXA, -0.5)
+    try ctx.live_entity_set(pig, LIVE_FIELD_ZZA, 0.25)
+    let now = try ActorControls.read(ctx, pig)
+    let ControlSource.Mob(moving) = now.source else panic("lost mob controls")
+    assert(moving.body_yaw == -37.5f32 and moving.sideways == -0.5f32 and moving.forward == 0.25f32)
+    assert(moving.upward == 0.0f32 and not moving.jumping and now.climbing == some(true))
+    try ctx.live_entity_set(pig, LIVE_FIELD_BODY_YAW, f64(still.body_yaw))
+    try ctx.live_entity_set(pig, LIVE_FIELD_XXA, 0.0)
+    try ctx.live_entity_set(pig, LIVE_FIELD_ZZA, 0.0)
+}
 
 impl Probe {
     fn other(mut self, _ctx: LiveCtx, _target: u32, _input: List<u8>) -> bool ! AbiError {
@@ -86,6 +113,17 @@ impl Probe {
         let me = Entity { raw: (try ctx.live_player(player)).entity }
         let crate_ = Entity { raw: self.crate_ }
         let pig = Entity { raw: self.pig }
+        if n < 2 {
+            let state = try ActorControls.read(ctx, me)
+            let ControlSource.Player(keys) = state.source else panic("expected player controls")
+            assert(state.climbing == some(false))
+            if n == 0 {
+                assert(keys.flags == 89 and keys.forward() and keys.right() and keys.jump() and keys.sprint())
+                assert(keys.forward_axis() == 1 and keys.sideways_axis() == -1)
+            } else {
+                assert(keys.flags == 0 and keys.forward_axis() == 0 and keys.sideways_axis() == 0)
+            }
+        }
         if n == 0 {
             let box = Aabb { min_x: 40.0, min_y: -59.0, min_z: 0.0, max_x: 41.0, max_y: -58.0, max_z: 1.0 }
             say(ctx, "down {place(try ctx.live_collide(world, box, vec(0.0, -3.0, 0.0), nobody))}")
@@ -111,9 +149,21 @@ impl Probe {
         } else if n == 2 {
             say(ctx, "wall {place(try ctx.live_entity_move(crate_, LIVE_MOVER_SELF, vec(5.0, -5.0, 0.0)))} on ground {(try ctx.live_entity(crate_)).flags & 1}")
             say(ctx, "piston {place(try ctx.live_entity_move(crate_, LIVE_MOVER_PISTON, vec(0.0, 0.0, 0.4)))} {place(try ctx.live_entity_move(crate_, LIVE_MOVER_PISTON, vec(0.0, 0.0, 0.4)))}")
+            assert((try ActiveUse.live(ctx, pig)) == none)
+            let err(nonliving) = ActiveUse.live(ctx, crate_) else panic("a crate was using an item")
+            assert(nonliving.name() == "bad_argument")
+            let err(crate_error) = ActorControls.read(ctx, crate_) else panic("a crate had controls")
+            let err(wrong) = ActorControls.read(ctx, Entity { raw: player.raw }) else panic("accepted a player handle")
+            let err(gone) = ActorControls.read(ctx, Entity { raw: pig.raw ^ (1u64 << 32) }) else panic("accepted a stale pig")
+            assert(crate_error.name() == "bad_argument" and wrong.name() == "bad_handle" and gone.name() == "stale_handle")
             try ctx.live_entity_set(crate_, LIVE_FIELD_NO_PHYSICS, 1.0)
             say(ctx, "ghost {place(try ctx.live_entity_move(crate_, LIVE_MOVER_SELF, vec(1.0, 1.0, 0.0)))}")
+            // The pig can be read before the client sees it. It leaves the vine and hits the ground.
+            assert((try ctx.live_watchers(pig)).is_empty())
+            try pig_controls(ctx, pig)
             say(ctx, "pig {place(try ctx.live_entity_move(pig, LIVE_MOVER_SELF, vec(0.0, -1.0, 1.0)))}")
+            let moved = try ActorControls.read(ctx, pig)
+            assert(moved.vertical_collision and not moved.horizontal_collision and moved.climbing == some(false))
             if let err(x) = ctx.live_entity_move(me, LIVE_MOVER_SELF, vec(0.0, 0.0, 1.0)) { say(ctx, "me: {x.name()}") }
         } else if n == 3 {
             try ctx.live_entity_write(pig, nbt("\{Health:9f,Tags:['held']\}"))
@@ -165,12 +215,19 @@ impl Probe {
             try ctx.live_player_stack_set(player, 40, stack(stick, 1, ""))
             try ctx.live_player_using(player, 1, true)
             let p = try ctx.live_player(player)
+            let action = (try ActiveUse.live(ctx, me)) else panic("missing held use")
+            assert(action.hand == 1 and action.item.item_id() == "minecraft:stick" and action.duration == 72000)
+            assert(action.remaining == p.using_ticks and action.elapsed() == 0 and not action.blocking())
             say(ctx, "using {p.using_ticks} {p.flags & 1024}")
             try ctx.live_player_using(player, 1, false)
+            assert((try ActiveUse.live(ctx, me)) == none)
             say(ctx, "using {(try ctx.live_player(player)).flags & 1024}")
             if let err(x) = ctx.live_player_using(player, 0, true) { say(ctx, "empty hand: {x.name()}") }
             try ctx.live_player_stack_set(player, 40, stack(u32.wrap((try ctx.id_resolve(REGISTRY_ITEM, "probe:sandpaper")).raw), 1, ""))
             try ctx.live_player_using(player, 1, true)
+            let custom = (try ActiveUse.live(ctx, me)) else panic("missing custom use")
+            assert(custom.hand == 1 and custom.duration == 32 and custom.remaining == 32)
+            assert(custom.block_delay == none and custom.item.amount() == 1)
             say(ctx, "sanding {(try ctx.live_player(player)).using_ticks}")
             try ctx.live_player_using(player, 1, false)
         } else if n == 11 {
@@ -187,24 +244,24 @@ impl Probe {
 }
 "#
 
-pub fn main() {
-    if variable("CALCITE_LIVE_MOVES") == none {
-        let built = live_fixture("moves", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"") else return
-        run_child("plugin_live_moves", "CALCITE_LIVE_MOVES", built)
-        println("ok")
-        return
-    }
-    var rig = probe_server(variable("CALCITE_LIVE_MOVES")!, ID)
+fn recorded(dir: String) {
+    var rig = recorded_server(dir.copy(), ID, [], SEED)
+    rig.console(String("gamerule spawn_mobs false"))
+    var heard = List<String>()
     var got = List<String>()
     _ = lines(mut rig)
     let steve = joined(mut rig, "Steve")
-    for command in ["setblock 43 -59 0 stone", "setblock 43 -60 4 stone", "setblock 43 -59 4 stone", "summon oak_boat 40.5 -59 3.0 \{NoGravity:1b\}", "setblock 24 -60 24 dirt", "gamerule random_tick_speed 0"] {
+    for command in ["setblock 43 -59 0 stone", "setblock 43 -60 4 stone", "setblock 43 -59 4 stone", "setblock 44 -60 4 vine[west=true]", "summon oak_boat 40.5 -59 3.0 \{NoGravity:1b\}", "setblock 24 -60 24 dirt", "gamerule random_tick_speed 0"] {
         rig.console(String(command))
     }
     rig.tick_n(2)
     for n in 0..12 {
         rig.clients[steve].listening = true
+        if n < 2 {
+            rig.send(steve, packet(ServerboundPlayerInput { flags: if n == 0 { 89u8 } else { 0u8 } }, State.Play))
+        }
         let said = step(mut rig, steve, n)
+        heard.extend(said.copy())
         let quiet: List<String> = ["block_update", "section_blocks_update", "forget_level_chunk", "set_chunk_cache_center", "player_position"]
         got.push("{n}: {said} {hears(mut rig, steve).filter(|p| not quiet.contains(p))}")
         if n == 5 {
@@ -230,4 +287,34 @@ pub fn main() {
         "10: [cooldown 0 40 40 0, share 0 23 0 0 8, clear 23 0 8, grant true false, stat used: not_found, stat nothing: not_found, using 72000 1024, using 0, empty hand: not_found, sanding 32] [cooldown, cooldown, cooldown, cooldown, cooldown, cooldown, container_set_slot, update_advancements, set_entity_data]",
         "11: [] [add_entity, set_entity_data, move_entity_pos]",
     ])
+    _ = rig.server.take_logs()
+    write_text(join(dir.copy(), "said.txt"), heard.join("\n"))!
+    write(join(dir, "inputs"), rig.server.take_log())!
+}
+
+pub fn main() {
+    set_workers(case_workers())
+    if let dir = variable("CALCITE_LIVE_MOVES") {
+        recorded(dir)
+        return
+    }
+    if let dir = variable("CALCITE_LIVE_MOVES_REPLAY") {
+        var replay = replaying_server(dir.copy(), ID, [], SEED, read(join(dir.copy(), "inputs"))!)
+        let report = replay.replay_all()
+        assert(report.same() and report.compared > 0, report.to_string())
+        let d = mut replay.driver.value else panic("no plugins")
+        var said = List<String>()
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("fault in {f.handler}: {f.message}") }
+            if let Notice.Log(_, _, line) = n { said.push(line.copy()) }
+        }
+        assert(said.join("\n") == read_text(join(dir, "said.txt"))!!, "said in the replay:\n{said.join("\n")}")
+        return
+    }
+    let built = live_fixture("moves", ID, probe(IMPORTS, CODE), "\"live\", \"registries\", \"modded_clients\"", api: "1.136") else return
+    run_child_on("plugin_live_moves", "CALCITE_LIVE_MOVES", built, 1, true)
+    for workers in [1usize, 4usize] {
+        run_child_on("plugin_live_moves", "CALCITE_LIVE_MOVES_REPLAY", built, workers, workers == 1)
+    }
+    println("ok")
 }
