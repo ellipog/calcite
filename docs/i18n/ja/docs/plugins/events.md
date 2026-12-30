@@ -177,7 +177,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 
 エンティティは、指定したすべての引数を満たす必要があります。`types` は 1 つ以上のエンティティタイプの ID で、どれか一つに当てはまれば十分です。`type_tag` はエンティティタイプのタグで、`#` は付けません。`category` は `monster` や `creature` などのモブのカテゴリーです。`misc` は、アイテム、ボート、村人、プレイヤーなど、自然にスポーンしないものです。名前空間のない ID はバニラのもので、プラグイン独自のエンティティタイプも使えます。サーバーにないタイプやタグは何にも一致せず、ログに記録されます。タグは `/reload` の後に読み直されます。`Livestock.has(ctx, entity)` を使うと、どのリージョン呼び出しでも一つのエンティティについて調べられます。
 
-`filter` は `"entity_death"`、`"entity_land"`、`"mob_block_contact"`、`"player_attack_entity"`、`"player_spin_contact"`、`"player_interact_entity"`、`"effect_apply"`、`"entity_effect_tick"`、`"sulfur_launch"`、`"projectile_enter_liquid"`、`"projectile_hit"`、`"portal_use"` で使えます。`"projectile_hit"` と `"projectile_enter_liquid"` では、当たった相手ではなく飛翔体を見ます。一つのプラグインの中では、フィルター付きのハンドラーがそのイベントと優先度を占有するため、2 つ目には別の優先度を指定してください。1 つのプラグインが作れるフィルターは 64 個までです。
+`filter` は `"entity_death"`、`"entity_land"`、`"mob_block_contact"`、`"player_attack_entity"`、`"player_spin_contact"`、`"player_interact_entity"`、`"effect_apply"`、`"entity_effect_tick"`、`"sulfur_launch"`、`"projectile_enter_liquid"`、`"projectile_hit"`、`"portal_use"`、`"portal_exit"` で使えます。`"projectile_hit"` と `"projectile_enter_liquid"` では、当たった相手ではなく飛翔体を見ます。一つのプラグインの中では、フィルター付きのハンドラーがそのイベントと優先度を占有するため、2 つ目には別の優先度を指定してください。1 つのプラグインが作れるフィルターは 64 個までです。
 
 ## 呼び出し {#calls}
 
@@ -190,7 +190,7 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `event_cancel` | 現在のイベントをキャンセル、またはキャンセルを取り消します。 | `Observe` ハンドラー内、キャンセルできないイベントの場合、`"player_break_check"` や `"block_break_check"` の拒否を取り消そうとした場合は `denied`、イベントハンドラーの外では `wrong_phase`。 |
 | `event_cancelled` | 現在のイベントがこの時点でキャンセルされているかどうか。 | イベントハンドラーの外では `wrong_phase`。 |
 | `event_flags` | ハンドラーが現在のイベントに対してできることを `EVENT_FLAG_` のビットで返す。キャンセルできるか、フィールドを変更できるか、この時点でキャンセルされているか。 | イベントハンドラーの外では `wrong_phase`。 |
-| `event_set_field` | 現在のイベントの変更可能なフィールドを 1 つ、NBT で変更します。空のバイト列を渡すと、省略可能なフィールドを省きます。 | イベントにないフィールドは `not_found`、変更可能でないフィールドやもう変更できないフィールド、`Observe` ハンドラー内では `denied`、型の違う値や範囲外の値、未知のアイテムなど無効なアイテムや保存できないアイテムは `bad_argument`、`console` なしでコンソールの `"command_preprocess"` または `"player_sign_command"` のコマンドを変更しようとした場合は `missing_capability`。 |
+| `event_set_field` | 現在のイベントの変更可能なフィールドを 1 つ、NBT で変更します。空のバイト列を渡すと、省略可能なフィールドを省きます。 | イベントにないフィールドは `not_found`、変更可能でないフィールドやもう変更できないフィールド、`Observe` ハンドラー内では `denied`、型の違う値や範囲外の値、未知のアイテムなど無効なアイテムや保存できないアイテムは `bad_argument`、`console` なしでコンソールの `"command_preprocess"` または `"player_sign_command"` のコマンドを変更しようとした場合は `missing_capability`。`world_write` なしで `portal_exit` の `velocity` を設定または削除すると `missing_capability` が返ります。 |
 | `event_define` | 読み込み時に、`@event` 構造体からプラグイン独自のイベントを定義し、その ID を返します。 | 不正な名前やスキーマは `bad_argument`、1 回の読み込みで同じ名前を 2 回定義すると `conflict`、256 個を超えると `budget_exceeded`。 |
 | `event_lookup` | 読み込み時に、プラグイン ID とイベント名で別のプラグインのイベントを探します。`@on` がこれを呼び出します。 | そのプラグインが読み込まれていないか、そのイベントがない場合は `not_found`。 |
 | `event_fire` | プラグインのイベントを発火し、このスコープでその購読者を実行して、最終的にキャンセルされたかどうかとフィールドを返します。 | 別のプラグインのイベント、および `on_unload`、パーミッションプロバイダーの呼び出し、`mob_ai` 呼び出しの中では `denied`、不明なイベントは `not_found`、イベントのフィールドとちょうど一致しないペイロード、型の違う値を含むペイロード、同じフィールド名が 2 回あるか非最短形式で書かれたフィールド名のあるペイロード、文字列に生のゼロバイトを含むペイロード、1 MiB を超えるペイロードは、購読者がいてもいなくても `bad_argument`、読み込み時は `wrong_phase`。 |
@@ -207,7 +207,9 @@ pub fn lost(ctx: RegionCtx, e: Event) ! AbiError {
 | `"service_change"` | `messaging` |
 | `"virtual_menu"` | `virtual` |
 | `"player_teleport_result"` | `world_write` |
+| `"terrain_result"` | `world_write` |
 | `"plugin_broadcast"` | `broadcast_filter` |
+| `"player_profile_result"` | `net_http` |
 
 デフォルトでは、管理者が拒否しない限り、これらのイベントに必要な権限は要求すると付与されます。`require-trusted-plugins=true` の場合、`action_audit`、`protect_mining`、`mining_observer`、`visibility_control`、`reserved_loot`、`broadcast_filter`、`mine_as_player`、`mine_from_origin` は、`trusted-plugins` にあるプラグインでも、それぞれ `plugins/capabilities.toml` の `grant` が必要です。[権限](capabilities-and-budgets.md#capabilities)を参照してください。
 
@@ -377,6 +379,7 @@ pub fn corner(ctx: RegionCtx, e: Event) ! AbiError {
 | `"item_pickup_committed"` | いいえ | `player`, `record` |
 | `"world_restore_result"` | いいえ | `request`, `world`, `record` |
 | `"player_teleport_result"` | いいえ | `request`, `reason`, `world`?, `position`?, `yaw`?, `pitch`? |
+| `"player_profile_result"` | いいえ | `request`, `cached`, `status`, `profile`? |
 | `"item_consumed"` | はい | `player`, `item` |
 | `"inventory_click"` | はい | `player`, `inventory`, `slot`, `button`, `action`, `carried`?, `reserved_view`?, `reserved_by`?, `loot_prepare`?, `loot_approve`*? |
 | `"recipe_book_place"` | はい | `player`, `inventory`, `recipe`, `all` |
@@ -520,6 +523,8 @@ API 1.4 では、操作の記録が必要なプラグイン向けに `"block_bre
 API 1.5 で `"world_restore_result"` が加わりました。`world_restore` 呼び出しの結果です。呼び出したプラグインのグローバルインスタンスでだけ発火し、呼び出しの `request` 番号、`world` ハンドル、NBT コンパウンドの `record` を持ちます。購読には `action_audit` が必要です。プランと記録については[変更の復元](worlds-and-blocks.md#restoring-changes)を参照してください。
 
 移動結果を知るには `player_teleport_request` を使います。返された番号を `"player_teleport_result"` の `request` と照合してください。エラーやコマンドの失敗があれば移動は破棄されます。サーバーは通常の引き渡しの後に 1 ティックあたり最大 16 件の依頼を処理します。不足するチャンクを地形キューに依頼し、最大 100 回再試行します。転送先を変更する場合は、その場でチャンクが利用できる必要があります。結果は後のグローバル呼び出しで届きます。再読み込みや無効化で古いインスタンスへの通知は終了します。`moved` は同じ場所への移動でもサーバーが位置を設定したことを表します。クライアントの応答は待ちません。保留中の依頼が 16 件を超えると、各依頼の試行は 1 ティックに 1 回より少なくなります。地形キューに空きがないときの試行は、1,200 回までは回数に数えません。依頼は数秒待つことがあるため、より新しいテレポートの移動先からプレイヤーを連れ去る場合があります。保留できる依頼は 1 人につき 8 件、サーバー全体で 256 件で、全プラグインの合計です。プレイヤーが死亡中またはリスポーン待ちの場合も `unavailable` になります。サーバーが停止すると、保留中の依頼は結果なしで終わります。今後のバージョンで理由が追加される可能性があるため、知らない理由は移動しなかったものとして扱ってください。
+
+サーバーは `"player_profile_result"` を後のグローバル呼び出しで、[プロフィールを照会](players.md#account-profiles)したプラグインのインスタンスだけに送ります。キャッシュに結果がある場合も同じです。`request` を呼び出しが返した正の `i64` と照合してください。プラグインを無効化または再ロードすると、そのインスタンスへの配信は終了します。
 
 ブロックを取り除く前に保護するには `"player_break_check"` を使います。プラグインが要求した破壊も対象です。最初の打撃ですでにブロックの効果が発動していることがあります。ハンドラーは照会、ログ出力、キャンセルができます。後続のハンドラーは先の拒否を取り消せません。
 
@@ -743,6 +748,7 @@ API 1.62 以降、これらのメニューの `"inventory_click"` では `reserv
 | `"explosion"` | はい | `world`, `center`, `power`*, `blocks`*, `entities`, `cause`?, `source`?, `actor`? |
 | `"entity_target"` | はい | `entity`, `target`*? |
 | `"portal_use"` | はい | `entity`, `from`, `to`, `entry`, `gateway_exact`?, `gateway_link`?, `gateway_destination`*? |
+| `"portal_exit"` | いいえ | `entity`, `from`, `to`, `portal`, `destination`, `before`, `proposed`, `velocity`*? |
 
 次のプラグインバリアで `"entity_target"` はモブのターン中の最初の変更前のターゲットと現在のターゲットを比較します。同じなら発火しません。キャンセルすると以前のターゲットがまだ有効なら復元し、無効ならターゲットを解除します。すでに行った攻撃は取り消せません。
 
@@ -837,6 +843,12 @@ API 1.115 以降の `entry` (`BlockPos`) は、移動のきっかけになった
 
 API 1.125 以降、エンドゲートウェイを通る移動にはフィールドが 3 つ増えます。`gateway_exact` は保存された出口のブロックへ直接つながるかどうか、`gateway_link` はそのブロックです (ある場合)。`gateway_exact` が false の場合は、その近くに着地することがあります。`world_write` があれば、今回の移動が終わる同じワールド内の正確な座標を `gateway_destination` に設定できます。サーバーは出口の探索と生成を省き、リンクは変更しません。場所は移動と同じリージョンにある必要があり、そうでなければ `out_of_region` を返します。また、エンティティも含めて読み込み済みのチャンクでなければ `not_found` を返します。もっと遠い場所へは、キャンセルしてから `player_teleport` または `entity_teleport` を呼び出してください。フィールドを消すと通常の着地点を使います。キャンセルは引き続き優先され、プレイヤーの場合は通常どおり `player_teleport` が続きます。
 
+API 1.164 以降、ネザーポータル、エンドポータル、エンドゲートウェイを通る主体のエンティティに対して `"portal_exit"` が一度だけ発生します。`"portal_use"` と `"player_teleport"` での変更を終え、着地点と速度が決まってから適用するまでの間です。移動はまだ失敗することがあります。同乗者、後を追うエンティティ、観戦中のプレイヤーには個別に発生しません。コマンドによる移動や、後からエンダーパールの持ち主がテレポートするときにも発生しません。
+
+`entity` は `from` にいる移動主体で、フィルターはこれを選びます。プレイヤー以外は `entity_snapshot` で読みます。ここでは NBT を読めず、別のワールドへ移動するときは、ほかの呼び出しが `stale_handle` を返します。エンティティ自体を読んだり変更したりするには `portal_use` を使います。乗っているものはまだ `from` にいます。`portal` は元の経路（`nether`、`end`、`gateway`）を保ちます。`to` と `destination` は最終的なワールドと着地点の座標です。`before` は計算に使う移動量です。プレイヤーではサーバーが最後に把握した移動量を使い、乗り物では操縦者の移動量を使う場合があります。保存された速度と異なることがあります。`proposed` は通常の向きの変更やリセットを経た後の絶対速度です。`velocity` に設定できる範囲を超えることがあります。
+
+`world_write` があれば今回の `velocity` を設定できます。各成分は 1 ティックあたり -10 から 10 ブロックまでの有限値で、両端を含みます。最初はこのフィールドがありません。`proposed` と同じ値でも、設定すれば絶対速度になります。フィールドを削除すると、サーバーとクライアントは相対フラグを含む通常の動きを保ちます。このイベントはキャンセルできません。出口を作る前に移動を止めるには `portal_use` をキャンセルします。速度の指定が効くのは移動の瞬間だけです。静止する必要のあるエンティティは静止したままで、その後は物理演算で速度が変わることがあります。
+
 命中、ダメージ、回復、エンティティの移動のイベントは、サーバーのスレッドで 1 つずつ発火します。同じリージョンの中では、エンティティのティック順に発火します。リージョン間の順序には依存しないでください。
 
 `"entity_damage"` と `"entity_heal"` のハンドラーはティックの途中で実行されるため、遅いハンドラーがあるとティックが長くなります。モブの番の中では、ハンドラーはプレイヤーをティック開始時の状態で読み取りますが、プレイヤーのインベントリと NBT、同じワールドの他のエンティティは現在の状態で読み取ります。この NBT には、プレイヤーが乗っているものとエンダーパールは含まれません。NBT を読み取れるモブは、そのモブだけです。ハンドラーによる変更は、その番の後に適用されます。それまでの間、他のハンドラーからはプレイヤーのインベントリの変更は見えますが、NBT には反映されていません。攻撃を受けているプレイヤーにハンドラーが渡したアイテムは、その攻撃の残りの処理で使われるので、手に持たせたトーテムで命が助かります。
@@ -867,6 +879,7 @@ API 1.125 以降、エンドゲートウェイを通る移動にはフィール�
 | --- | --- | --- |
 | `"chunk_load"` | いいえ | `world`, `chunk`, `generated` |
 | `"chunk_unload"` | いいえ | `world`, `chunk` |
+| `"terrain_result"` | いいえ | `request`, `world`, `chunks` |
 | `"structure_placed"` | いいえ | `world`, `structure`, `pos`, `min`, `max`, `piece_count` |
 | `"brew_start"` | いいえ | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `ticks`* |
 | `"brew"` | はい | `world`, `pos`, `ingredient`, `bottles`, `recipes`, `results`*, `ticks` |
@@ -876,6 +889,10 @@ API 1.125 以降、エンドゲートウェイを通る移動にはフィール�
 | `"weather_change"` | はい | `world`, `raining`*, `thundering`* |
 | `"world_state_change"` | いいえ | `world`, `what`, `cause`, `before`, `after` |
 | `"game_rule_change"` | いいえ | `rule`, `cause`, `before`, `after` |
+
+[`terrain_request_batch`](worlds-and-blocks.md#looking-at-a-place-before-a-teleport) を呼び出したプラグインインスタンスだけが、後のグローバル呼び出しで `"terrain_result"` を受け取ります。`calcite.terrain` の `TerrainResult.read(e)` で読み取り、`request` を保存した番号と照合してください。`world` ハンドルはすでに失効していることがあります。`chunks` の各 `TerrainReport` には `x`、`z`、確認時のサーバーティック `tick`、`status` が入ります。重複も含めて要求順に並びます。`tick` は `ctx.server_tick()` と同じ時刻です。
+
+`ready`（`TerrainStatus.Ready`）はそのティックで地形が利用できたこと、`expired`（`TerrainStatus.Expired`）は待ち時間が切れたこと、`closed`（`TerrainStatus.Closed`）はワールドが閉じたことを示します。全行が `ready` でも、チャンクごとに準備ができた時刻は異なる場合があります。使う前にもう一度確認してください。結果を受け取ってもチャンクの読み込みは維持されず、呼び出し元のリージョンがチャンクを所有していることや、エンティティの準備ができていることも保証されません。今後のバージョンで状態が増えることがあり、その場合は `TerrainStatus.Other` として届きます。
 
 `"structure_placed"` は `pos` のリージョンで、`/place structure` がすべてのチャンクへの配置を終えると一度だけ発生します。`calcite.structure_starts.StructurePlacement` を `StructurePlacement.read(e)` で読み取ります。`min` から `max` までの両端を含む範囲が配置後のピース全体を囲みます。隙間を含むことがあり、ピースの外側で変更されたブロックは範囲外になることもあります。失敗した配置、不完全な配置、他のコマンド、自然生成では発生しません。このコマンドは開始データを保存しません。
 
@@ -956,4 +973,4 @@ API 1.121 以降、`ctx.server_ticking_worlds()` は、サーバーがいずれ�
 
 `events` と `messaging` を持つプラグインは、対応するプラグインの通知の後に、公開順でサービスごとに 1 回 `"service_change"` を受け取ります。購読後に他のプラグインで発生した変更だけが対象です。`export` は登録、それ以外の理由は登録解除を意味します。再読み込みが完了すると、ハンドルが変わらない場合でも、旧版の公開分を `reload` で通知してから新版の公開分を `export` で通知します。入れ替えに失敗した場合は通知しません。リスナーの持ち時間が尽きると、次のティックで新しい変更を通知する前に、実行できなかった優先度だけを再試行します。サーバーの停止時に `unload` の通知が届いた時点では、サービスはすでに利用できません。
 
-現在発火するもの：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"dragon_cloud"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_construct"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"mob_block_contact"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_progress"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、`"mob_block_contact"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_block_contact"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_server"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_quit"`、`"player_respawn"`、`"player_sign_command"`、`"player_slot_change"`、`"player_spin_contact"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_transfer"`、`"player_use_item"`、`"plugin_broadcast"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"service_change"`、`"sulfur_cube_swallow"`、`"sulfur_launch"`、`"smithing_prepare"`、`"status_ping"`、`"structure_placed"`、`"tab_complete"`、`"thrown_egg_hatch"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。
+現在発火するもの：`"anvil_prepare"`、`"autosave"`、`"block_break"`、`"block_break_check"`、`"block_break_committed"`、`"block_physics"`、`"block_place"`、`"block_placed"`、`"brew"`、`"brew_start"`、`"chunk_load"`、`"chunk_unload"`、`"command_preprocess"`、`"configuration_start"`、`"container_close"`、`"container_open"`、`"craft_item"`、`"datapack_reload"`、`"dragon_cloud"`、`"effect_apply"`、`"enchanting_apply"`、`"enchanting_prepare"`、`"entity_construct"`、`"entity_damage"`、`"entity_death"`、`"entity_effect_tick"`、`"entity_heal"`、`"entity_land"`、`"mob_block_contact"`、`"entity_remove"`、`"entity_spawn"`、`"entity_target"`、`"experience_orb_rules"`、`"explosion"`、`"falling_block_land"`、`"fishing_hook_progress"`、`"fishing_hook_state"`、`"game_rule_change"`、`"grindstone_prepare"`、`"hot_restart_adopt"`、`"inventory_click"`、`"item_consumed"`、`"item_damage"`、`"item_drop"`、`"item_mend"`、`"item_pickup"`、`"item_pickup_committed"`、`"jukebox_playlist_advance"`、`"mob_block_contact"`、 `"mob_item_damage"`、`"phantom_spawn"`、`"piston_committed"`、`"piston_move"`、`"player_action"`、`"player_advancement_awarded"`、`"player_attack_block"`、`"player_attack_entity"`、`"player_block_contact"`、`"player_boxes_changed"`、`"player_break_check"`、`"player_break_result"`、`"player_change_server"`、`"player_change_world"`、`"player_chat"`、`"player_client_tick_end"`、`"player_crafted"`、`"player_death"`、`"player_effect_removed"`、`"player_equipment_changed"`、`"player_experience_gain"`、`"player_interact_block"`、`"player_interact_entity"`、`"player_item_wear"`、`"player_join"`、`"player_kick"`、`"player_level_change"`、`"player_login"`、`"player_mined"`、`"player_move"`、`"player_move_block"`、`"player_natural_spawning"`、`"player_profile_result"`、`"player_quit"`、`"player_respawn"`、`"player_sign_command"`、`"player_slot_change"`、`"player_spin_contact"`、`"player_swing"`、`"player_teleport"`、`"player_teleport_result"`、`"player_transfer"`、`"player_use_item"`、`"plugin_broadcast"`、`"plugin_disabled"`、`"plugin_enabled"`、`"portal_exit"`、`"portal_use"`、`"pre_auth"`、`"projectile_enter_liquid"`、`"projectile_fired"`、`"projectile_hit"`、`"projectile_launch"`、`"projectile_prepare"`、`"recipe_book_place"`、`"redstone_change"`、`"resource_pack_status"`、`"server_started"`、`"server_stopping"`、`"service_change"`、`"sulfur_cube_swallow"`、`"sulfur_launch"`、`"smithing_prepare"`、`"status_ping"`、`"structure_placed"`、`"tab_complete"`、`"terrain_result"`、`"thrown_egg_hatch"`、`"tick_end"`、`"tick_start"`、`"virtual_interact"`、`"virtual_menu"`、`"weather_change"`、`"world_restore_result"`、`"world_state_change"`。サーバーはほかのイベントをまだ発火しません。

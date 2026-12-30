@@ -259,3 +259,35 @@ int32_t calcite_v1_network_servers(uint64_t ctx, uint8_t* out_ptr, size_t out_ca
 ```
 
 Resultat: `bytes`. En navnløs NBT-liste med compounds, én for hver server: strengene `id` og `name`, og bytene `entry` og `here`, som er 1 for serveren nye spillere kommer til og for denne.
+
+## plugin_description
+
+Leser beskrivelsen av en aktiv plugin og kontrollerer avhengighetene mot de aktive versjonene. Ved ny innlasting vises den gamle beskrivelsen til erstatningen tar over. En ugyldig ID gir `bad_argument`. En plugin som mangler eller er deaktivert, gir `not_found`. Beskrivelsen kan ha opptil 128 avhengigheter og 512 versjonssammenligninger. Teksten som undersøkes og resultatet har hver sin grense på 64 KiB. Overskridelser gir `budget_exceeded`. `server_plugins` forblir tilgjengelig. En plugin kan ennå ikke lese sin egen nye beskrivelse i `on_load`.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 540 | 1.155 | region, global, net, server, live | `messaging` | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_plugin_description(uint64_t ctx, const uint8_t* plugin_ptr, size_t plugin_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Type | Beskrivelse |
+| --- | --- | --- |
+| `plugin` | `str` | Tilleggets nøyaktige ID. |
+
+Resultat: `bytes`. En navnløs NBT-sammensetning. Strenger `id`, `name`, `version`. To long-verdier `api_major`, `api_minor`. Valgfri streng `mc_version`. Flaggbyte `reloadable`. Liste over sammensetninger sortert etter ID `dependencies` (`id`, `soft`, `state`). `state` (én av `absent`, `mismatch`, `matched`). Senere versjoner kan legge til flere tilstander.
+
+## server_build
+
+Les spillversjonen, protokollen og API-versjonen til serveren som kjører, og offentlige utgivelsesdata som ble lagt inn ved bygging. Lokale bygg kan mangle slike data.
+
+| ID | Siden | Kontekster | Rettighet | Funksjon | API |
+| --- | --- | --- | --- | --- | --- |
+| 541 | 1.155 | region, global, worldgen, net, storage, server, live | ingen | `core` | versjonsuavhengig |
+
+```c
+int32_t calcite_v1_server_build(uint64_t ctx, uint8_t* out_ptr, size_t out_cap);
+```
+
+Resultat: `bytes`. En navnløs NBT-sammensetning. Strengene `channel` og `game_version`, int-verdien `protocol`, long-verdiene `api_major` og `api_minor` og de valgfrie strengene `tag`, `commit`, `commit_time` og `base_time`. `channel` er `release`, `nightly`, `maintenance`, `custom` eller `dev`, og senere versjoner kan legge til flere. `tag` er en utgivelsestag som `v1.1.0`, `commit` en full commit-hash, og tidspunktene er i UTC, for eksempel `2026-12-25T03:27:28Z`.

@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `block_entity_data` sier fra om det, med dataene etter 24 byte med verden, posisjon og tilstand. Det kommer etter `place`, men `/setblock` og `/fill` med `strict` utelater `place`, så ta imot en blokkentitet du ikke kjenner, her også.
 
+### Skapningsgeneratorer {#spawners}
+
+Fra API 1.158 kan du lese en innlastet generator med `LiveSpawner.read` (`live_spawner`) eller en innlastet gruvevogn med generator via `read_cart` (`live_cart_spawner`). `player_in_range` sjekker om en spiller oppfyller vilkårene. `spawner_blocks_work` viser spillregelen separat. Eksemplet forlenger en kort nedtelling til 200 ticks og lar en ventende nullstilling stå.
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+Bruk `edit` (`live_spawner_edit`) eller `edit_cart` (`live_cart_spawner_edit`) på samme mål. Begge sender bare tallene som er endret, og gir false hvis ingenting endres. Hvis du har endret `next_spawn` eller `potentials`, feiler `edit` med `bad_argument`.
+
+`LiveSpawner.reset` (`live_spawner_reset`) og `reset_cart` (`live_cart_spawner_reset`) setter ventetiden med en gang. Hvis minst én vekt er positiv, trekkes neste skapning ved nullstilling. Nullstillingen sender hendelse 1 uten å prøve å skape noe. Hvis en beskyttelse nekter endringen eller nullstillingen, gir kallet `conflict`. En vogn som en annen region ticker, gir også `conflict`, selv når du bare leser den. Et mål som ikke er lastet inn eller ikke er en generator, gir `not_found`.
+
+`LiveTrialSpawner.read` (`live_trial_spawner`) gir bare lesetilgang til prøvegeneratoren. Både `normal` og `ominous` viser gjeldende regler i `rules`, kilden i `source` og en eventuell lagret nøkkel i `key`. `TrialSource.Missing` betyr at en omlasting fjernet oppføringen mens blokken var lastet inn, så reservereglene gjelder. Et navn som ikke fantes da blokken ble lastet inn, leses som `Default`. Senere versjoner kan legge til kilder, som leses som `Other`. `can_spawn` sjekker bare vanskelighetsgrad og spilleregler. Alle de tre lesekallene gir `budget_exceeded` for mer enn 1 MiB data.
+
 ## Entiteter {#entities}
 
 | Funksjon | Gjør |
@@ -332,6 +355,7 @@ Kommandoer, strukturer og items legger NBT i en blokkentitet uten å spørre. `b
 | `live_entity_by_uuid`, `live_entity_numbered` | Finner en etter UUID, eller etter nettverks-ID-en i en pakke fra en klient. |
 | `live_player_hook`, `live_hook_pull` | Finn spillerens krok og dra i snøret uten å sveive inn. Tom krok gir false. |
 | `live_hook_retrieve` | Sveiv inn kastet med stanga i hånd 0 eller 1. Kallet håndterer fangsten og gir kostnaden i holdbarhet. Legg til eventuell slitasje selv. Det kaster aldri ut på nytt. Det spiller ingen lyd. |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | Les et prosjektil, endre pila direkte eller sjekk et mulig mål. |
 | `live_entity_spawn`, `live_item_spawn`, `live_entity_remove` | Legger til en, slipper en stabel, fjerner en. |
 | `live_entity_place`, `live_entity_move`, `live_entity_motion`, `live_entity_level` | Setter den et sted, flytter den så langt blokkene lar den, setter farten, tar den med til en annen verden. |
 | `live_entity_set` | Setter ett tall for den, etter en `LIVE_FIELD_*`: helse i halve hjerter, brann i tick, falldistanse i blokker og så videre. |
@@ -405,6 +429,33 @@ Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en an
 
 `entity_dismount` lar pluginen sette ned en rytter: svar med en `Vec3`, eller ingenting for serverens sted. `entity_seen` kommer bare for entiteter der `live_entity_spawn_data` ba om det med `when_seen`, og besvares med payloaden til den spilleren. Klienter får først tilsendt en entitet av pluginens typer etter `entity_load`, så det som settes der, når dem i tide, også for en som `/summon` la til.
 
+### Prosjektiler {#projectiles}
+
+Bruk `calcite.projectiles` i en native instans med tillatelsen `live`. `ProjectileState.read` gir familien, eierens UUID hvis den finnes, og flaggene for flyging. En familie som en senere server legger til, kommer som `Other` med nummeret sitt. Alle bitene i eierens UUID kan være null. Felt som ikke gjelder, gir `none`. Tellere med fortegn beholder de lagrede verdiene. For piler og treforker avgjør `grounded_ticks` når de forsvinner. Telleren kan nullstilles.
+
+Eksemplet øker glødetiden for en spektralpil til 120 ticks hvis den kan treffe målet nå. Endringen følger pila selv om den treffer et annet mål.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` sjekker eier, kjøretøy, lag, tidligere kontakter og dragedeler. Kallet utløser ingen treff eller hendelser og gir ingen tillatelser. Rekkevidde, beskyttelse og skade vurderes separat. `projectile_hit_entity` legger fortsatt en forespørsel om treff i kø.
+
+Bruk `ArrowEdit` på vanlige piler og spektralpiler. Angi minst ett felt. `pickup` tar 0 (aldri), 1 (tillatt) eller 2 (bare i kreativ modus). `critical` er en boolsk verdi, `pierce` går fra 0 til 127 og `base_damage` må være et endelig tall fra og med 0 til og med 2147483647. Bare spektralpiler godtar `glow_ticks`, med minst 0 ticks.
+
+`apply` validerer hele endringen og bevarer bevegelse og kontakthistorikk. Den returnerer true ved endring og false ved like verdier. En senere feil i pluginen gjør ikke om endringen. Et ugyldig håndtak gir `bad_handle`, en entitet som er borte gir `stale_handle` og en ekstern entitet eller en i en annen verden gir `out_of_region`. Feil type eller ugyldig endring gir `bad_argument` og en kontakt på pause gir `conflict`.
+
 ## Spillere {#players}
 
 | Funksjon | Gjør |
@@ -414,6 +465,7 @@ Et handle er gyldig så lenge entiteten er i verdenen sin. En som går til en an
 | `live_player_cooldown`, `live_player_using` | Nedkjølingen for et item, og det å holde inne bruk. |
 | `live_player_stack_cooldown` | Gruppen fra `use_cooldown` i stabelen, eller gjenstandens ID hvis gruppen mangler. |
 | `live_player_grant`, `live_player_stat_add`, `live_player_stat_value` | Gir et kriterium i en advancement, legger til i en statistikk, leser en. |
+| `live_player_stat_edit` | Rett en statistikkverdi uten å endre poengene. |
 | `live_may_build`, `live_may_build_as`, `live_may_use` | Om beskyttelsen rundt spawn, verdensgrensen og andre plugins' vern lar spilleren, eller noen som ikke er pålogget, endre en blokk, og om spillmodusen gjør det. |
 | `live_guarded` | Om andre plugins' vern lar pluginen selv endre det som er på en posisjon. |
 
@@ -443,6 +495,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` tar en kort ID eller en ID med navnerom. Innebygde tellere velges bare med navn, som i `StatisticKind.Custom.named("jump")`. Serveren sjekker navnet hver gang telleren leses eller økes. Et ukjent navn gir `not_found`. En kjent statistikk starter på null.
 
 `award` legger til én som standard. Null eller et negativt tall gir `bad_argument`. Serveren begrenser telleren til `2147483647` og oppdaterer de tilhørende målene på poengtavlen som vanlig.
+
+`set_count`, `increase` og `decrease` retter telleren og gir den nye verdien. Den valgfrie forventede verdien omfatter økninger som allerede er opptjent i dette tikket. Avvik gir `conflict`. Bruk et positivt tall for å legge til eller trekke fra. Et resultat utenfor 0 til 2147483647 gir `bad_argument`. Begge feilene lar telleren stå uendret.
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` lager et mål på poengtavlen for en innebygd statistikk. Bruk `none` for standardtittelen. Hvis målet finnes, forblir det uendret og kallet gir `false`. Tildeling og nullstilling påvirker poengene. Rettelser lar dem stå uendret. Det kan følge en annen statistikk. Et nytt mål blir stående etter at pluginen er borte, så ta med ID-en til pluginen i navnet.
 
 ## Beholdere og stabler {#containers-and-stacks}
 
@@ -528,12 +594,45 @@ Begge deler krever `modded_clients`. Den sendes når kallet er ferdig. Fjerner k
 | `live_portal_exit` | Hvor en nether-portal fører. |
 | `live_scores`, `live_score_set`, `live_objective_add` | Mål på resultattavlen. |
 | `live_score_triggerable`, `live_score_set_triggerable` | Sjekk eller tillat én bruk av `/trigger`. Opplåsing oppretter en manglende poengsum med verdien 0. En eksisterende poengsum beholder verdien, visningsnavnet og tallformatet. Når kommandoen lykkes, låses poengsummen igjen. |
+| `live_team`, `live_team_of`, `live_team_entry` | Finn laget ut fra navnet eller en oppføring, eller hent oppføringen til en entitet. |
+| `live_team_members`, `live_team_edit`, `live_team_move` | List opp medlemmer, endre innstillinger eller flytt flere oppføringer sammen. |
+| `live_objective`, `live_objective_edit` | Les eller endre ett mål på hovedresultattavlen. |
+| `live_score`, `live_score_edit`, `live_score_reset` | Les, endre eller fjern poengsummen for én oppføring. |
 | `live_text_resolve` | Fyller inn poeng, selektorer og NBT i en tekst. |
 | `live_map`, `live_map_mark`, `live_map_unmark`, `live_map_mark_data` | Stedet og målestokken til et kart, og pluginens merker på det. |
 
 Fra og med API 1.97 kan en vibrasjon fra `live_particles` følge en enhet i bevegelse. Bruk `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` med enhetens UUID i `destination` og et positivt heltall i `arrival_in_ticks`. Den går til føttene. Sett `y_offset` i `destination` for å angi en høyde over dem, for eksempel 1.62 for øynene til en stående spiller. Målet må være i denne verdenen. Også med `far` eller `only` kan bare spillere som sporer enheten og målspilleren selv se partikkelen.
 
 `live_portal_exit` må kanskje laste chunker, og det kan ikke skje under et kall. Første gang gir den `conflict`, og det samme kallet gir svaret fra slutten av den ticken og i 100 tick. Husk derfor ønsket, og spør igjen neste tick.
+
+### Lag på resultattavlen {#scoreboard-teams}
+
+Live-kallene gjelder eksisterende lag. Du kan lese endringene med en gang. Vanlige kall for å opprette, fjerne eller formatere et lag eller tildele en spiller et lag blir fortsatt lagt i kø.
+
+`LiveTeam.named` søker etter det nøyaktige navnet. `LiveTeam.of` gir `none` for en oppføring uten lag. Da gir det direkte kallet `live_team_of` null byte. Nøkkelen `key` består av navnet og et positivt serienummer. Hent en ny nøkkel hvis serveren starter på nytt eller laget opprettes på nytt.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` leser hele medlemslisten. `key.edit` lar utelatte innstillinger stå og gir bare true når noe endres.
+
+`move_members` sjekker alle oppføringene før noen flyttes. Oppgi 1 til 256 forskjellige oppføringer. Bruk `none` som kilde for oppføringer uten lag eller som mål for å forlate laget. Endret lagtilhørighet eller serienummer gir `conflict`.
+
+Lagnavn kan ha opptil 128 byte i UTF-8 og hver oppføring opptil 1 024. Et øyeblikksbilde eller en endring kan bruke 256 KiB. Medlemslisten kan ha opptil 4 096 oppføringer. Hver liste kan bruke 1 MiB. Overskrides en grense, gir kallet `budget_exceeded`. Større lag kan fortsatt endres og få flere medlemmer så lenge navnet, innstillingene og medlemmene tar opptil 1 MiB til sammen.
 
 ### Blokkeffekter {#block-effects}
 
@@ -551,6 +650,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 Alle spillere i samme verden som er mindre enn 64 blokker unna, unntatt `player`, ser partiklene fra en knust blokk. Utelat `silent` for å spille av lyden også. Utelat `some(player)` for å ta med alle i nærheten. Send `BlockCue.brush_complete(state)` og `BlockCue.bone_meal()` på samme måte. Begge har også lyd. Partiklene fra beinmel avhenger av blokken klienten har på `pos`: den må være vann eller en blokk beinmel virker på. Pakken kan angi verdier fra -2048 til 2047 for `pos.y`.
+
+### Mål og poengsummer {#objectives-and-scores}
+
+Bruk `calcite.live_scores` fra `LiveCtx` i en native plugin med rettigheten `live` for å arbeide med hovedresultattavlen som lagres på serveren. `LiveObjective.named` gir et øyeblikksbilde, og med `key` i det leser og endrer du målet og poengsummene. `score` leser bare én oppføring og gir `none` hvis poengsummen mangler. Les på nytt for å se endringer. Det positive serienummeret `serial` gjelder bare til serveren startes på nytt. Mangler målet, får du `not_found`. Er det erstattet av et annet med samme navn, får du `conflict`.
+
+Eksemplet skjuler tallet for det skrivbare målet `points`. `edit_score` sammenligner verdien først, og `create_score` krever at poengsummen mangler. Hvis tallet allerede er skjult, returnerer eksemplet false.
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` tar en `ObjectiveEdit`. `edit_score` og `create_score` tar en `ScoreEdit`. Alle sjekker hele endringen på forhånd og returnerer true bare hvis noe ble endret. Endringer gjelder straks og blir stående selv om det oppstår en feil senere i samme tilbakekall. Utelatte felter beholder verdiene sine. Hver endring av et mål eller en poengsum som følges, sender høyst én oppdatering. `reset` fjerner én poengsum og returnerer false hvis den mangler. Bare verdien sammenlignes med `expected`. En annen verdi eller et forsøk på å skrive en skrivebeskyttet verdi gir `conflict`. En skrivebeskyttet poengsum kan fjernes, slik `/scoreboard players reset` gjør. En ny poengsum har ingen etikett hvis du ikke gir den en. På et mål med `auto_update` blir etiketten til visningsnavnet når en kommando, utløser eller et kriterium endrer poengsummen. Du kan fremdeles endre etikett og tallformat for en eksisterende poengsum. Nye poengsummer starter låst. Visningsendringer lar låsen for `/trigger` være i fred.
+
+De direkte kallene bruker navnløse NBT-sammensetninger. En manglende poengsum gir null byte. `serial`, `value` og `expected` har typen `Int`. `criterion` er en streng. `slots` lister navnene på visningsplassene i ID-rekkefølge. `hearts`, `auto_update`, `read_only` og `locked` er `Byte`-flagg med verdien 0 eller 1. `title` og `label` er tekstkomponenter i lagringsformatet. Feltet `type` i `format` kan være `minecraft:blank`, `minecraft:fixed` med en komponent i `value` eller `minecraft:styled` med stilfelter. Senere versjoner kan legge til felter, plasser og formater. SDK-en gir deg et format den ikke kjenner, i `other_format`.
+
+Sett `clear_label` eller `clear_format` til `Byte` 1 og utelat det tilsvarende feltet. Tomme endringer, ukjente eller gjentatte nøkler, motstridende felter og feil typer gir `bad_argument`. Navn på mål og oppføringer må ha innhold. Hvert navn kan ha opptil 32 767 UTF-16-enheter og 65 535 byte i modifisert UTF-8. Et NBT-svar eller en endring på over 256 KiB eller med mer enn 64 nivåer gir `budget_exceeded`.
 
 ### Merker på kart {#marks-on-maps}
 

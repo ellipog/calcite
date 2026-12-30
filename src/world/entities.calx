@@ -69,6 +69,9 @@ import world.dismount.{animal_dismount, boat_dismount, cart_dismount, cart_motio
 import world.entity_data.{AIR_SUPPLY, CROUCHING_FLAG, EntityData, FALL_FLYING_FLAG, GLOWING_FLAG, HOOKED_ENTITY, INVISIBLE_FLAG, NO_GRAVITY, POSE_ID, SHARED_FLAGS, SILENT, SPRINTING_FLAG, STANDING, TICKS_FROZEN, TNT_STATE, VEHICLE_DAMAGE, VEHICLE_HURT, VEHICLE_HURT_DIR, Value}
 import plugin.filters.{KindSet}
 import world.mob_timers.{MobTimerEdit, TimerEffects}
+import plugin.equipment.{EquipmentChange}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT, STATUS_STALE_HANDLE}
+import plugin.abi_v1.{LiveArrowEdit, LiveProjectile}
 import plugin.abi_v1.{LIVE_ENTITIES_ITEMS, LIVE_ENTITIES_LIVING, LIVE_ENTITIES_OTHERS, LIVE_ENTITIES_OWN, LIVE_MOVER_PISTON, LIVE_MOVER_SHULKER_BOX, LiveEntity}
 import plugin.abi_v1.{LIVE_FIELD_CLOSED, LIVE_FIELD_DAMAGE_COOLDOWN, LIVE_FIELD_FISHING_MAX_DISTANCE, LIVE_FIELD_FURNACE_FUEL, LIVE_FIELD_GLIDING, LIVE_FIELD_NO_ACTION_TIME, LIVE_FIELD_SHAKEN, LIVE_FIELD_SITTING, LIVE_FIELD_STEP_HEIGHT, LIVE_FIELD_XXA, LIVE_FIELD_ZZA}
 import plugin.abi_v1.{LIVE_FIELD_AIR, LIVE_FIELD_AIR_DRAG, LIVE_FIELD_BODY_YAW, LIVE_FIELD_DEFAULT_GRAVITY, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FIRE_IMMUNE, LIVE_FIELD_FIRE_TICKS, LIVE_FIELD_GLOWING, LIVE_FIELD_GRAVITY, LIVE_FIELD_HEAD_YAW, LIVE_FIELD_HEALTH, LIVE_FIELD_INVISIBLE, LIVE_FIELD_INVULNERABLE, LIVE_FIELD_ITEM_AGE, LIVE_FIELD_NEEDS_SYNC, LIVE_FIELD_NO_GRAVITY, LIVE_FIELD_NO_PHYSICS, LIVE_FIELD_ON_GROUND, LIVE_FIELD_PICKUP_DELAY, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_FIELD_SILENT, LIVE_FIELD_SNEAKING}
@@ -1941,6 +1944,13 @@ fn row_reach<B: EntityTicking>(e: Entity, b: Body, moves: f64, lf: LivingFacts, 
             // Speed past vanilla's hidden under its own, which takes over as its own ends, and
             // widens its span by more than a ram then pushes.
             for effect in m.living.effects {
+                // A plugin's own may change any of the three, and comes to more than it does now
+                // where one it hides is stronger.
+                if not effect.own_name.is_empty() and effect.hidden.any(|h| h.amplifier > effect.amplifier()) {
+                    walk = attribute_max(lf.movement_speed)
+                    fly = attribute_max(lf.flying_speed)
+                    follow = attribute_max(lf.follow_range)
+                }
                 if effect.id != SPEED {
                     continue
                 }
@@ -2204,6 +2214,12 @@ fn find_kin_of(es: Entities, a: Mob, asked: u32, one: i32?) -> List<Kin> {
 fn find_passers_of(es: Entities, a: Mob, what: Sought) -> List<Passer> {
     es.not_lent(a.living.body.id)
     return es.passers(a, what)
+}
+
+// The rows of those of `ids` the brain mob `a` remembers and has none of, `Mob.load_near`.
+fn find_near_of(es: mut Entities, a: Mob, lf: LivingFacts, ids: List<i32>) -> List<Shared<Near>> {
+    es.not_lent(a.living.body.id)
+    return es.near_held_back(a, lf, ids)
 }
 
 fn has_species_of(es: Entities, s: i32) -> bool {
@@ -7744,6 +7760,36 @@ impl Entities {
         return none
     }
 
+    /// A spawner cart's saved settings with its running integers overlaid.
+    /// Reading them must not lend the cart or invalidate the hopper search.
+    pub fn cart_spawner(self, id: i32) -> JavaHashMap<String, Tag>? {
+        let i = self.at.get(id) else return none
+        let store = self.scan_source(i) else return none
+        let slot = self.stores[store].rows[self.offset[i]] else return none
+        let Entity.Cart(cart) = slot.value else return none
+        if not cart.is_spawner() or cart.body.removed { return none }
+        var data = cart.spawner.copy()
+        for (key, value) in cart.spawner_wide { data.insert(key.copy(), value.copy()) }
+        return some(data)
+    }
+
+    /// Change only the validated short fields of an existing spawner cart.
+    /// Its position, inventory and tracked entity data are unchanged.
+    pub fn edit_cart_spawner(mut self, id: i32, changes: JavaHashMap<String, Tag>) -> bool {
+        let i = self.at.get(id) else return false
+        if self.nonlocal(i) { return false }
+        self.ensure_frozen_only(i)
+        let slot = mut self.stores[self.home[i]].rows[self.offset[i]] else return false
+        let Entity.Cart(cart) = mut slot.value else return false
+        if not cart.is_spawner() or cart.body.removed { return false }
+        for (key, value) in changes {
+            let Tag.Short(n) = value else continue
+            cart.spawner.insert(key.copy(), Tag.Short(n))
+            if not cart.spawner_wide.is_empty() { cart.spawner_wide.insert(key.copy(), Tag.Int(i32(n))) }
+        }
+        return true
+    }
+
     /// Whether the entity `id` is here and a furnace minecart (CAL-315).
     /// Whether the minecart `id` is a command block minecart (CAL-388).
     pub fn cart_command(self, id: i32) -> bool {
@@ -10162,6 +10208,14 @@ impl Entities {
             Entity.Prop(p) => some(p.kind),
             _ => none,
         }
+    }
+
+    /// The interpolation start on the visible row of an existing display.
+    pub fn display_start(self, id: i32) -> i32? {
+        let i = self.at.get(id) else return none
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let Entity.Prop(p) = row.value! else return none
+        return if p.body.removed { none } else { p.interpolation_delay() }
     }
 
     /// Takes the marker, interaction or display `id` out to be worked on, as `lend` takes an item
@@ -16732,7 +16786,7 @@ impl Entities {
     /// (`client_landed`), farmland trample draws, `fall_hurt` (`causeFallDamage`'s hurt), and
     /// `clientVehicleIsFloating`. Returns whether it floats and its position after landing.
     pub fn take_wake_ctx<B>(mut self, leave_bed: WakeBedWriter<B, Entities>?) -> WakeCtx<B, Entities> {
-        return WakeCtx<B, Entities> { cache: self.path_types.take()!, destroy_on_leave: true, leave_bed, find_prey: some(find_prey_of), has_species: some(has_species_of), find_kin: some(find_kin_of), find_passers: some(find_passers_of) }
+        return WakeCtx<B, Entities> { cache: self.path_types.take()!, destroy_on_leave: true, leave_bed, find_prey: some(find_prey_of), has_species: some(has_species_of), find_kin: some(find_kin_of), find_passers: some(find_passers_of), find_near: some(find_near_of) }
     }
 
     pub fn steered_land<B: CollisionBlocks + Warding, W: Wearing>(mut self, lf: LivingFacts, f: Facts, m: MovementStates, t: BodyFacts, blocks: mut B, items: W, id: i32, delta: (f64, f64, f64), ground: bool, dy_last: f64, rests: bool, allow_flight: bool, fast_lava: bool, sounds: mut List<EntitySound>, leave_bed: WakeBedWriter<B, Entities>?) -> (bool, (f64, f64, f64)) {
@@ -17408,7 +17462,7 @@ impl Entities {
         let i = self.at[id]
         let e_bx = self.take_live_row(i) else return false
         let e = unbox_entity(e_bx)
-        let checked = k == 2 or k == 3 or k == 4 or k == 6 or k == 7
+        let checked = checks_worn_slot(k)
         var took = false
         self.stores[self.home[i]].rows[self.offset[i]] = some(box_entity(match e {
             Entity.Mob(__mb201) => {
@@ -27962,6 +28016,23 @@ impl Entities {
         }
     }
 
+    /// Read a mob or armor stand in place, without transferring it out of its store.
+    pub fn read_living<R, F: Fn(Living) -> R>(self, id: i32, f: F) -> R? {
+        let i = self.at.get(id) else return none
+        let slot = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        return match slot.value! {
+            Entity.Mob(boxed) => {
+                let m = boxed.value else return none
+                some(f(m.living))
+            },
+            Entity.Stand(boxed) => {
+                let stand = boxed.value else return none
+                some(f(stand.living))
+            },
+            _ => none,
+        }
+    }
+
     /// What the mob or armor stand `id` uses or holds in its main hand, `getActiveItem`, as a
     /// shield asks of what hits it (CAL-214); none where it's neither or holds nothing.
     pub fn active_item(self, id: i32) -> Tag? {
@@ -30640,7 +30711,9 @@ impl Entities {
                 }
                 a.near_went = self.hurt_by_went(a, lf, players)
                 a.near_away = self.trackers_away(a, lf, players)
-                a.near = self.brain_near(a, lf, players)
+                let held = not self.everyone and a.may_hold_near(self.game_time) and a.works_in(self.dimension)
+                a.near = self.brain_near(a, lf, players, held)
+                a.near_held = held
                 a.check_near = self.check_entities
                 if self.check_entities {
                     var ids = Set<i32>()
@@ -30674,6 +30747,7 @@ impl Entities {
                     a.near_items = self.items_for(a, lf, f, items)
                 }
             } else {
+                a.near_held = false
                 if not a.near.is_empty() {
                     a.near.clear()
                 }
@@ -31354,6 +31428,9 @@ impl Entities {
             for k in 0..a.near.len() {
                 a.near[k] = Shared(self.near_since(a.near[k].value, players))
             }
+            if self.check_entities {
+                self.check_none_held(a)
+            }
         }
         a.level_random = self.level_random.take()
         if not after_squid {
@@ -31409,6 +31486,12 @@ impl Entities {
             self.tramples(mut a.living, a.mob_griefing, a.species == BAT)
         }
         if stopped {
+            if a.near_held {
+                // Its level may change them before it goes on.
+                let more = self.near_held_back(a, lf, a.held_ids())
+                a.add_near(more)
+                a.near_held = false
+            }
             var told = List<Told>()
             if not a.told.is_empty() {
                 told = a.told.copy()
@@ -31427,6 +31510,7 @@ impl Entities {
         a.tick_end(sounds.len())
         if brained and a.species != WARDEN {
             a.near.clear()
+            a.near_held = false
         }
         a.forget_kin()
         // IronGolem.doPush can still select a nearby mob before updatePersistentAnger.
@@ -33213,8 +33297,9 @@ impl Entities {
     // mobs, armor stands and players whose boxes meet its own grown by its follow range, as `found`
     // finds them, each player in its place in its section among the rest (CAL-190, CAL-938), then
     // those its memories hold, `watched`, wherever they are in the level, then the level's other
-    // players, in their order.
-    pub fn brain_near(mut self, a: Mob, lf: LivingFacts, players: List<Follower>) -> List<Shared<Near>> {
+    // players, in their order. Where `held`, the mobs and stands it remembers near it are left out, for
+    // `near_held_back` to find once a behavior asks.
+    pub fn brain_near(mut self, a: Mob, lf: LivingFacts, players: List<Follower>, held: bool) -> List<Shared<Near>> {
         let id = a.living.body.id
         // Every player where any sensor that reads what's near is due; the mobs and stands its box
         // meets only where one reads the whole box, else those its memories hold (CAL-2665).
@@ -33232,9 +33317,10 @@ impl Entities {
             }
         }
         let shared_nl = a.nearest_living_shared()
-        let scalars = a.watched_scalar()
+        let scalars = a.watched_scalar(not held)
         let wu = a.watched_uuids()
-        let nl_len = if let nl = shared_nl { nl.value.len() } else { 0usize }
+        let nl_players = if held { a.living_players() } else { List<i32>() }
+        let nl_len = if held { nl_players.len() } else if let nl = shared_nl { nl.value.len() } else { 0usize }
         if not need_all_players and tempters.is_empty() and a.living.last_damage == none and a.living.hurt_by_mob == none {
             if nl_len == 0usize and scalars.is_empty() and wu.is_empty() {
                 return List<Shared<Near>>()
@@ -33280,7 +33366,16 @@ impl Entities {
         } else {
             out.reserve(nl_len + scalars.len() + if need_all_players { players.len() } else { 0usize })
         }
-        if let nl = shared_nl {
+        if held {
+            for o in nl_players {
+                if not need_all_players and self.players_in.contains(o) and not watched_player_ids.contains(o) {
+                    watched_player_ids.push(o)
+                }
+            }
+            if self.check_entities {
+                self.check_kinds(a, lf)
+            }
+        } else if let nl = shared_nl {
             for o in nl.value {
                 if o == id {
                     continue
@@ -33377,6 +33472,57 @@ impl Entities {
             }
         }
         return out
+    }
+
+    // What the brain mob `a` reads of those of `ids`, the mobs and stands it remembers near it, that
+    // `brain_near` held back. Its job site isn't in another dimension, `works_in`; its brain may be out for
+    // its tick, so it isn't asked.
+    fn near_held_back(mut self, a: Mob, lf: LivingFacts, ids: List<i32>) -> List<Shared<Near>> {
+        let id = a.living.body.id
+        let site_dimension = self.dimension.copy()
+        let kind = i32.wrap(a.living.kind)
+        self.near_mark += 1
+        while self.near_marks.len() < self.offset.len() {
+            self.near_marks.push(0)
+        }
+        for n in a.near {
+            if let idx = self.at.get(n.value.id) {
+                self.near_marks[idx] = self.near_mark
+            }
+        }
+        var out = List<Shared<Near>>()
+        out.reserve(ids.len())
+        for o in ids {
+            if o == id {
+                continue
+            }
+            if let idx = self.at.get(o) {
+                self.push_near(o, idx, site_dimension, kind, lf, mut out)
+            }
+        }
+        return out
+    }
+
+    // With `CALCITE_CHECK_ENTITIES`, that the brain mob `a`, whose tick goes on, has each of those it
+    // remembers near it that's still here.
+    fn check_none_held(self, a: Mob) {
+        for o in a.held_ids() {
+            if o != a.living.body.id and self.at.contains(o) and not a.near.any(|n| n.value.id == o) {
+                panic("CALCITE_CHECK_ENTITIES (brain_near): the tick of {a.living.body.id} goes on without {o}, which it remembers")
+            }
+        }
+    }
+
+    // With `CALCITE_CHECK_ENTITIES`, that the brain mob `a` keeps the kind of each mob and stand it
+    // remembers near it.
+    fn check_kinds(self, a: Mob, lf: LivingFacts) {
+        let nl = a.nearest_living_shared() else return
+        for o in nl.value {
+            let idx = self.at.get(o) else continue
+            if let n = self.near_now(o, idx, self.dimension, lf) {
+                a.require_kind_kept(n.value)
+            }
+        }
     }
 
     // The mobs and armor stands the box of the brain mob `a` meets that `brain_near` didn't look up, whose
@@ -40424,6 +40570,120 @@ pub enum LiveTouch {
     Through((i32, i32, i32)?)
 }
 
+/// Only the sounds and game events produced by one equipment change.
+/// Each event follows the indicated number of sounds.
+pub struct EquipmentEffects {
+    pub sounds: List<EntitySound> = List<EntitySound>()
+    pub posted: List<(usize, (String, (f64, f64, f64), u32?, EventSource, bool))> = List<(usize, (String, (f64, f64, f64), u32?, EventSource, bool))>()
+}
+
+impl EquipmentEffects {
+    fn collect(mut self, living: mut Living, start: usize) {
+        var i = start
+        while i < living.shown.len() {
+            if let Shown.GameEvent(_) = living.shown[i] {
+                let Shown.GameEvent(event) = living.shown.remove(i) else panic("missing game event")
+                self.posted.push((living.shown_after.remove(i), event))
+            } else {
+                i += 1
+            }
+        }
+    }
+}
+
+// Compare the entire saved stack, including the count and inactive levels.
+fn same_saved_slot(a: Tag?, b: Tag?) -> bool {
+    let first = a else return b == none
+    let second = b else return false
+    return first.java_equals(second)
+}
+
+fn worn_change(living: Living, change: EquipmentChange) -> bool ! i32 {
+    if not living.alive() or living.dead_or_dying() { fail STATUS_STALE_HANDLE }
+    if not same_saved_slot(living.equipment[change.slot], change.before) { fail STATUS_CONFLICT }
+    return not same_saved_slot(living.equipment[change.slot], change.after)
+}
+
+// Hands and head accept any item in a command slot.
+fn checks_worn_slot(k: usize) -> bool {
+    return k == 2 or k == 3 or k == 4 or k == 6 or k == 7
+}
+
+fn worn_changes<W: Wearing>(e: Entity, items: W, changes: List<EquipmentChange>) -> u32 ! i32 {
+    var mask = 0u32
+    for (at, row) in changes.enumerate() {
+        let k = row.slot
+        if k >= 8 or (at > 0 and changes[at - 1].slot >= k) { fail STATUS_BAD_ARGUMENT }
+        match e {
+            Entity.Mob(held) => {
+                let m = held.value else fail STATUS_STALE_HANDLE
+                if m.is_frozen_cut() { fail STATUS_CONFLICT }
+                if not (try worn_change(m.living, row)) { continue }
+                if let stack = row.after {
+                    if checks_worn_slot(k) and mob_slot_for(m, items, stack) != k { fail STATUS_BAD_ARGUMENT }
+                }
+            },
+            Entity.Stand(held) => {
+                let a = held.value else fail STATUS_STALE_HANDLE
+                if not (try worn_change(a.living, row)) { continue }
+                if checks_worn_slot(k) and row.after != none and a.slot_of(items, row.after) != k { fail STATUS_BAD_ARGUMENT }
+            },
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+        mask |= 1u32 << u32.wrap(k)
+    }
+    return mask
+}
+
+impl Entities {
+    /// Only a settled, local row may be read and changed as one operation.
+    pub fn equipment_here(self, id: i32) -> bool {
+        let i = self.at.get(id) else return false
+        return not self.cut_active and self.running == none and not self.shown_by.contains(id) and
+            not self.nonlocal(i) and not self.reads_cut(i) and self.shot_cause != some(i)
+    }
+
+    /// Check the whole request before invalidating the row. The setters
+    /// keep hand use, skeleton goals and the next equipment diff in sync.
+    pub fn apply_equipment<W: Wearing>(mut self, id: i32, items: W, hard: bool, changes: List<EquipmentChange>, effects: mut EquipmentEffects) -> bool ! i32 {
+        if not self.equipment_here(id) { fail STATUS_CONFLICT }
+        let i = self.at[id]
+        var mask = 0u32
+        {
+            let holder = self.stores[self.home[i]].rows[self.offset[i]] else fail STATUS_STALE_HANDLE
+            mask = try worn_changes(holder.value!, items, changes)
+        }
+        if mask == 0 { return false }
+        self.invalidate_hot(i)
+        let row = mut self.stores[self.home[i]].rows[self.offset[i]] else fail STATUS_STALE_HANDLE
+        let e = mut row.value else fail STATUS_STALE_HANDLE
+        match mut e {
+            Entity.Mob(held) => {
+                let m = mut held.value else panic("empty mob")
+                let start = m.living.shown.len()
+                for change in changes {
+                    if mask & (1u32 << u32.wrap(change.slot)) != 0 {
+                        m.set_item_slot(items, change.slot, change.after, hard, mut effects.sounds)
+                    }
+                }
+                effects.collect(mut m.living, start)
+            },
+            Entity.Stand(held) => {
+                let a = mut held.value else panic("empty stand")
+                let start = a.living.shown.len()
+                for change in changes {
+                    if mask & (1u32 << u32.wrap(change.slot)) != 0 {
+                        a.put_on(items, change.slot, change.after, mut effects.sounds)
+                    }
+                }
+                effects.collect(mut a.living, start)
+            },
+            _ => fail STATUS_BAD_ARGUMENT,
+        }
+        return true
+    }
+}
+
 /// What `live_look` can't write itself of the entity it looked at: its type's name, a plugin's own
 /// type's ID or -1, what it rides or -1, an item entity's item, and what holds its lead or -1.
 pub struct LiveSeen {
@@ -40473,6 +40733,48 @@ impl LiveSounds {
     }
 }
 
+fn flight_state(family: u32, owner: (i64, i64)?, left: bool, shot: bool) -> LiveProjectile {
+    var value = LiveProjectile { family: family }
+    if let (most, least) = owner {
+        value.flags = 1
+        value.owner_most = u64.wrap(most)
+        value.owner_least = u64.wrap(least)
+    }
+    if left { value.flags |= 2 }
+    if shot { value.flags |= 4 }
+    return value
+}
+
+// Check the entire selection before taking the row. Even an equivalent edit
+// must have legal values, but it doesn't need to mark anything for a client.
+fn arrow_would_change(now: LiveProjectile, patch: LiveArrowEdit) -> bool? {
+    if now.family != 1 and now.family != 2 { return none }
+    let fields = patch.fields
+    if fields == 0 or fields > 31 or patch.reserved != 0 { return none }
+    var changed = false
+    if fields & 1 != 0 {
+        if patch.pickup < 0 or patch.pickup > 2 { return none }
+        changed = patch.pickup != now.pickup
+    }
+    if fields & 2 != 0 {
+        if patch.critical > 1 { return none }
+        if (patch.critical != 0) != (now.flags & 16 != 0) { changed = true }
+    }
+    if fields & 4 != 0 {
+        if patch.pierce < 0 or patch.pierce > 127 { return none }
+        if patch.pierce != now.pierce { changed = true }
+    }
+    if fields & 8 != 0 {
+        if not patch.base_damage.is_finite() or patch.base_damage < 0.0 or patch.base_damage > f64(i32.MAX) { return none }
+        if patch.base_damage != now.base_damage { changed = true }
+    }
+    if fields & 16 != 0 {
+        if now.family != 2 or patch.glow_ticks < 0 { return none }
+        if patch.glow_ticks != now.glow_ticks { changed = true }
+    }
+    return some(changed)
+}
+
 // What a plugin's live instance reads and changes of the entities here (CAL-2676).
 impl Entities {
     /// A timer belongs to the live mob. No worker, paused action or
@@ -40494,6 +40796,51 @@ impl Entities {
         } else return none
         if changed { self.invalidate_hot(i) }
         return some(changed)
+    }
+
+    /// A projectile still in its store, including an owner that has since left.
+    pub fn live_projectile(self, id: i32) -> LiveProjectile? {
+        let i = self.at.get(id) else return none
+        if self.nonlocal(i) { return none }
+        let row = self.stores[self.source(i)].rows[self.offset[i]] else return none
+        let entity = row.value else return none
+        if removed_of(entity) { return none }
+        return match entity {
+            Entity.Arrow(a) => {
+                let family = if a.trident { 3u32 } else if a.spectral { 2u32 } else { 1u32 }
+                var value = flight_state(family, a.owner, a.left_owner, a.shot)
+                if a.in_ground() { value.flags |= 8 }
+                value.pickup = a.pickup
+                value.grounded_ticks = a.life
+                if not a.trident {
+                    if a.crit() { value.flags |= 16 }
+                    value.pierce = i32(a.pierce())
+                    value.base_damage = a.base_damage
+                    if a.spectral { value.glow_ticks = a.duration }
+                }
+                some(value)
+            },
+            Entity.Thrown(p) => some(flight_state(4, p.owner, p.left_owner, p.shot)),
+            Entity.Fireball(b) => some(flight_state(5, b.owner, b.left_owner, b.shot)),
+            _ => none,
+        }
+    }
+
+    /// Edit only the selected fields of an arrow. Loading a saved entity here
+    /// would also read its motion, item and weapon again.
+    pub fn edit_live_arrow(mut self, id: i32, patch: LiveArrowEdit) -> bool? {
+        if self.hit_waits() { return none }
+        let now = self.live_projectile(id) else return none
+        let changed = arrow_would_change(now, patch) else return none
+        if not changed { return some(false) }
+        var arrow = self.lend_arrow(id) else return none
+        if patch.fields & 1 != 0 { arrow.pickup = patch.pickup }
+        if patch.fields & 2 != 0 { arrow.set_crit(patch.critical != 0) }
+        if patch.fields & 4 != 0 { arrow.set_pierce(patch.pierce) }
+        if patch.fields & 8 != 0 { arrow.base_damage = patch.base_damage }
+        if patch.fields & 16 != 0 { arrow.duration = patch.glow_ticks }
+        self.give_back_arrow(arrow)
+        return some(true)
     }
 
     /// The entities a live instance may be given whose boxes meet `b`, none that's gone, without
@@ -43233,6 +43580,30 @@ fn section_scan_handles_unordered_ends() {
 // A search that skips thrown items by `non_thrown_slots` finds what a search through whole sections
 // does, in the same order, as entities and players come, move between two sections and go.
 @test
+fn projectile_edits_wait_for_the_hit_and_the_owner() {
+    var list = Entities.new()
+    list.add_arrow(Arrow.dispensed(3, 7, 1.5, 64.0, 1.5, Tag.End, false))
+    let patch = LiveArrowEdit { fields: 1, pickup: 2 }
+    list.paused_hook = some(0)
+    assert(list.hit_waits() and list.edit_live_arrow(3, patch) == none)
+    list.paused_hook = none
+    var homes = Map<i32, usize>()
+    homes.insert(3, 0)
+    list.migrate(homes, 2)
+    list.begin_tick()
+    list.begin_owner(1)
+    assert(list.live_projectile(3) == none and list.edit_live_arrow(3, patch) == none)
+    list.end_owner()
+    list.begin_owner(0)
+    assert(list.live_projectile(3)!.pickup == 1)
+    assert(list.edit_live_arrow(3, patch) == some(true))
+    assert(list.live_projectile(3)!.pickup == 2)
+    list.end_owner()
+    list.end_tick()
+    assert(list.arrow(3).pickup == 2)
+}
+
+@test
 fn searches_that_skip_thrown_items_miss_nothing() {
     var list = Entities.new()
     list.set_check_entities(true)
@@ -43313,6 +43684,57 @@ fn player_order_follows_the_running_owner() {
     assert(not list.any_player_within_8(0.0, 0.0, 0.0, players))
     list.invalidate_near_players()
     assert(list.places[0].near_players == none)
+}
+
+@test
+fn spawner_cart_reads_and_edits_leave_the_entity_in_place() {
+    var es = Entities.new()
+    var raw = JavaHashMap<String, Tag>()
+    raw.insert("RequiredPlayerRange", Tag.Int(65537))
+    raw.insert("MaxNearbyEntities", Tag.Int(40000))
+    raw.insert("Delay", Tag.Short(30))
+    var lines = List<Entry>()
+    es.add_cart(Minecart.loaded(1, 1, String("minecraft:spawner_minecart"), raw, mut lines)!)
+    es.add_cart(Minecart.placed(2, 2, 0.5, 64.0, 0.5, String("minecraft:chest_minecart")))
+    es.add_prop(Prop.new(MARKER, 3, 3, 0))
+    es.place_dirty = false
+    let generation = es.hopper_gen
+    let saved = es.saved(1)
+    var data = es.cart_spawner(1)!
+    assert(data["RequiredPlayerRange"] == Tag.Int(65537) and data["MaxNearbyEntities"] == Tag.Int(40000))
+    data.insert("Delay", Tag.Int(1))
+    let again = es.cart_spawner(1)!
+    assert(again["Delay"] == Tag.Int(30) and es.saved(1) == saved)
+    assert(not es.place_dirty and es.hopper_gen == generation)
+
+    var changes = JavaHashMap<String, Tag>()
+    changes.insert("Delay", Tag.Short(-1))
+    changes.insert("RequiredPlayerRange", Tag.Short(1))
+    for id in [2, 3, 4] {
+        assert(es.cart_spawner(id) == none and not es.edit_cart_spawner(id, changes))
+    }
+    assert(es.edit_cart_spawner(1, changes))
+    assert(not es.place_dirty and es.hopper_gen == generation)
+    let edited = es.cart_spawner(1)!
+    assert(edited["Delay"] == Tag.Int(-1) and edited["RequiredPlayerRange"] == Tag.Int(1))
+    assert(edited["MaxNearbyEntities"] == Tag.Int(40000))
+    let Tag.Compound(after) = es.saved(1) else panic("missing cart")
+    assert(after["Delay"] == Tag.Short(-1) and after["RequiredPlayerRange"] == Tag.Short(1))
+    assert(after["MaxNearbyEntities"] == Tag.Short(i16.wrap(40000)))
+    assert(after["SpawnPotentials"] == data["SpawnPotentials"])
+    let lent = es.lend_cart(1)!
+    assert(es.cart_spawner(1) == none and not es.edit_cart_spawner(1, changes))
+    es.give_back_cart(lent)
+
+    // A reload only has the saved shorts to go on.
+    var reloaded = Entities.new()
+    reloaded.add_cart(Minecart.loaded(4, 4, String("minecraft:spawner_minecart"), after, mut lines)!)
+    let on_disk = reloaded.cart_spawner(4)!
+    assert(on_disk["MaxNearbyEntities"] == Tag.Short(i16.wrap(40000)))
+    changes.insert("SpawnCount", Tag.Short(2))
+    assert(reloaded.edit_cart_spawner(4, changes))
+    let narrow = reloaded.cart_spawner(4)!
+    assert(narrow["SpawnCount"] == Tag.Short(2))
 }
 
 // What changed of a holder just before it leaves by a portal or with its chunk is told as a slot's,

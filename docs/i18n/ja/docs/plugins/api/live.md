@@ -2934,13 +2934,506 @@ int32_t calcite_v1_live_entity_weapon(uint64_t ctx, uint64_t entity, uint8_t* ou
 
 結果: `bytes`. 複合タグとサイズ制限は `entity_weapon` と同じです。`AttackWeapon.live` で読み取ります。
 
+## live_player_stat_edit
+
+得点の加算や目標のリセットをせずに統計値を即座に変更する。保留中の変更を含めて値を比較する。不一致や曖昧なキーには `conflict`、不明な統計には `not_found`、不正な変更や結果が 0 から 2147483647 の範囲外になる場合には `bad_argument` を返す。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 534 | 1.152 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_player_stat_edit(uint64_t ctx, uint64_t player, const uint8_t* kind_ptr, size_t kind_len, const uint8_t* name_ptr, size_t name_len, uint32_t operation, int32_t amount, int32_t expected);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `player` | [`handle:player`](README.md#handles) | プレイヤー。 |
+| `kind` | `str` | 統計のタイプ。たとえば `minecraft:custom` や `minecraft:used`。 |
+| `name` | `str` | 数えるもの。 |
+| `operation` | [`enum:StatisticEdit`](types.md#statisticedit) | 適用する変更の種類。 |
+| `amount` | `i32` | 新しい値、または加算もしくは減算する量。 |
+| `expected` | `i32` | 一致を確認する値。比較を省略する場合は -1。 |
+
+件数を返します。 変更後の値。
+
+## live_team
+
+スコアボードの既存のチームを読み取ります。チームが見つからない場合は `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 542 | 1.156 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 空でない正確なチーム名。UTF-8 で 128 バイトを超えると `budget_exceeded` を返します。 |
+
+結果: `bytes`. 最大 256 KiB の無名の NBT 複合タグ。`name` は文字列、`serial` は正の整数、`count` はメンバー数を示す整数です。`title`、`prefix`、`suffix` はテキストコンポーネントです。整数 `color` は 0 から 15 で、-1 は色なしを表します。`friendly_fire` と `see_friendly_invisibles` は 0 または 1 のバイトです。文字列 `name_tag_visibility` と `death_message_visibility` は `always`、`never`、`hideForOtherTeams`、`hideForOwnTeam` のいずれか、`collision_rule` は `always`、`never`、`pushOtherTeams`、`pushOwnTeam` のいずれかです。今後のバージョンで色やルールが増えることがあります。
+
+## live_team_of
+
+スコアボードのエントリーが所属するチームを調べます。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 543 | 1.156 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_of(uint64_t ctx, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `holder` | `str` | 空でない正確なエントリー。UTF-8 で 1,024 バイトを超えると `budget_exceeded` を返します。 |
+
+結果: `bytes`. `live_team` と同じスナップショット。チームに所属していない場合は 0 バイトを返します。
+
+## live_team_entry
+
+エンティティのスコアボード上のエントリーを取得します。無効になったハンドルには `stale_handle` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 544 | 1.156 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_entry(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | 対象のエンティティ。プレイヤーも指定できます。 |
+
+結果: `str`. プレイヤーの名前、または他のエンティティの UUID を表す文字列。エンダードラゴンの部位にはドラゴンの UUID を返します。
+
+## live_team_members
+
+全メンバーをゲーム内の順序で読み取ります。チームが見つからない場合は `not_found`、シリアル番号が異なる場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 545 | 1.156 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_members(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 空でない正確なチーム名。UTF-8 で 128 バイトを超えると `budget_exceeded` を返します。 |
+| `serial` | `i32` | スナップショットに含まれる正のシリアル番号。サーバーの次回起動時には使えません。 |
+
+結果: `bytes`. 無名の NBT 文字列リスト。最大 4,096 件、合計 1 MiB までです。上限を超えると `budget_exceeded` を返します。
+
+## live_team_edit
+
+既存のチームを直ちに変更します。省略した設定の値は維持されます。値が変わったときだけ true を返します。チームが見つからない場合は `not_found`、シリアル番号が異なる場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 546 | 1.156 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_edit(uint64_t ctx, const uint8_t* name_ptr, size_t name_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `name` | `str` | 空でない正確なチーム名。UTF-8 で 128 バイトを超えると `budget_exceeded` を返します。 |
+| `serial` | `i32` | スナップショットに含まれる正のシリアル番号。サーバーの次回起動時には使えません。 |
+| `changes` | `bytes` | 空でない無名の NBT 複合タグ。最大 256 KiB です。`live_team` の設定を指定します。`name`、`serial`、`count` は読み取り専用です。未知のフィールドや不正な形式のデータには `bad_argument` を返します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_team_move
+
+移動元と移動先が同じでも、移動前に両チームと全エントリーを確認します。チームが見つからない場合は `not_found`、シリアル番号または所属先が異なる場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 547 | 1.156 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_team_move(uint64_t ctx, const uint8_t* source_ptr, size_t source_len, int32_t source_serial, const uint8_t* destination_ptr, size_t destination_len, int32_t destination_serial, const uint8_t* entries_ptr, size_t entries_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `source` | `str` | 移動元の正確なチーム名。空文字列を指定すると、どのチームにも所属しないエントリーだけを受け付けます。 |
+| `source_serial` | `i32` | チームの正のシリアル番号。チーム名が空なら 0 です。 |
+| `destination` | `str` | 移動先の正確なチーム名。チームから外す場合は空文字列を指定します。 |
+| `destination_serial` | `i32` | チームの正のシリアル番号。チーム名が空なら 0 です。 |
+| `entries` | `bytes` | 重複のない空でない文字列を 1 から 256 件含む無名の NBT リスト。各文字列は UTF-8 で最大 1,024 バイト、合計 1 MiB までです。無効なデータには `bad_argument`、上限を超えた場合は `budget_exceeded` を返します。移動後に移動先チームの名前、設定、メンバーの合計が 1 MiB を超える場合も同様です。 |
+
+件数を返します。 所属先が変わったエントリーの数。
+
+## live_spawner
+
+通常のモンスタースポナーの現在値を読みます。チャンクが読み込まれていないか、そこに該当するスポナーがなければ `not_found` を返します。1 MiB を超える応答は `budget_exceeded` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 549 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `bytes`. 最大 1 MiB の名前のない NBT コンパウンド。7 つのカウンターは int です。存在する場合は `SpawnData` と `SpawnPotentials` を含み、さらにバイト値 `player_in_range` と `spawner_blocks_work` を含みます。読み取りでは乱数を消費しません。
+
+## live_cart_spawner
+
+スポナー付きトロッコの現在値を読みます。読み込み済みのスポナー付きトロッコでなければ `not_found`、別のリージョンが処理している間は `conflict` を返します。1 MiB を超える応答は `budget_exceeded` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 550 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_cart_spawner(uint64_t ctx, uint64_t cart, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | スポナー付きトロッコ。 |
+
+結果: `bytes`. 最大 1 MiB の名前のない NBT コンパウンド。7 つのカウンターは int です。存在する場合は `SpawnData` と `SpawnPotentials` を含み、さらにバイト値 `player_in_range` と `spawner_blocks_work` を含みます。読み取りでは乱数を消費しません。
+
+## live_spawner_edit
+
+通常のモンスタースポナーを編集します。変更時には true を返します。拒否された場合、すべてのフィールドは元のままです。保護により変更できない場合は `conflict` を返します。`Delay` は -1 まで、`RequiredPlayerRange` は負の値も指定でき、ほかは 0 以上です。それ以外の値や、最小遅延が最大遅延を超える場合は `bad_argument` を返します。512 バイトを超えると `budget_exceeded` を返します。チャンクが読み込まれていないか、そこに該当するスポナーがなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 551 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_spawner_edit(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+| `changes` | `bytes` | 最大 512 バイトの名前のない NBT コンパウンド。`Delay`、`MinSpawnDelay`、`MaxSpawnDelay`、`SpawnCount`、`MaxNearbyEntities`、`RequiredPlayerRange`、`SpawnRange` のうち 1 つ以上を short で指定します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_cart_spawner_edit
+
+スポナー付きトロッコを編集します。変更時には true を返します。拒否された場合、すべてのフィールドは元のままです。保護により変更できない場合は `conflict` を返します。`Delay` は -1 まで、`RequiredPlayerRange` は負の値も指定でき、ほかは 0 以上です。それ以外の値や、最小遅延が最大遅延を超える場合は `bad_argument` を返します。512 バイトを超えると `budget_exceeded` を返します。読み込み済みのスポナー付きトロッコでなければ `not_found`、別のリージョンが処理している間は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 552 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_cart_spawner_edit(uint64_t ctx, uint64_t cart, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | スポナー付きトロッコ。 |
+| `changes` | `bytes` | 最大 512 バイトの名前のない NBT コンパウンド。`Delay`、`MinSpawnDelay`、`MaxSpawnDelay`、`SpawnCount`、`MaxNearbyEntities`、`RequiredPlayerRange`、`SpawnRange` のうち 1 つ以上を short で指定します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_spawner_reset
+
+通常のモンスタースポナーをすぐにリセットします。遅延を設定し、候補があれば次のスポーンを抽選してイベント 1 を送ります。スポーンは試みません。保護により変更できない場合は `conflict` を返します。遅延や重みが大きすぎて抽選できない場合は `bad_argument` を返します。チャンクが読み込まれていないか、そこに該当するスポナーがなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 553 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_spawner_reset(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+成功時は 0 を返します。
+
+## live_cart_spawner_reset
+
+スポナー付きトロッコをすぐにリセットします。遅延を設定し、候補があれば次のスポーンを抽選してイベント 1 を送ります。スポーンは試みません。保護により変更できない場合は `conflict` を返します。遅延や重みが大きすぎて抽選できない場合は `bad_argument` を返します。読み込み済みのスポナー付きトロッコでなければ `not_found`、別のリージョンが処理している間は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 554 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_cart_spawner_reset(uint64_t ctx, uint64_t cart);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `cart` | [`handle:entity`](README.md#handles) | スポナー付きトロッコ。 |
+
+成功時は 0 を返します。
+
+## live_trial_spawner
+
+このワールドの現在のデータパックに基づいてトライアルスポナーの両方のルールを読みます。チャンクが読み込まれていないか、そこに該当するスポナーがなければ `not_found` を返します。1 MiB を超える応答は `budget_exceeded` になります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 555 | 1.158 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_trial_spawner(uint64_t ctx, uint64_t world, int32_t x, int32_t y, int32_t z, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `x` | `i32` | X 座標。 |
+| `y` | `i32` | Y 座標。 |
+| `z` | `i32` | Z 座標。 |
+
+結果: `bytes`. 最大 1 MiB の名前のない NBT コンパウンド。各モードの有効な設定、出所、保存されたキーがあればその値を返します。`target_cooldown_length`、`required_player_range`、`can_spawn` も含みます。出所は `named`、`inline`、`default`、`missing` のいずれかで、今後のバージョンで増えることがあります。
+
+## live_entity_active_item
+
+ライブインスタンスで前回の更新時に使用中だったアイテムを読み取ります。保留中のスロット変更は反映されません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 560 | 1.161 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_entity_active_item(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | プレイヤー、生きている Mob、または防具立て。 |
+
+結果: `bytes`. 最大 1 MiB の無名の NBT 複合タグです。使用中でない場合や使えるスタックがない場合は空です。それ以外は `hand`（Int、0 はメインハンド、1 はオフハンド）、`item`（Compound）、`duration` と `remaining`（Int）を含みます。プレイヤーのみ `block_delay`（Int）が入ることがあります。時間は符号付きのティック数で、`remaining` は負になることもあります。
+
+## live_actor_controls
+
+`live` 権限で現在の操作入力と衝突フラグを読み取ります。情報が足りない場合は `climbing` を省略します。チャンクは要求しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 561 | 1.161 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_actor_controls(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | プレイヤー、生きている Mob、または防具立て。 |
+
+結果: `bytes`. 最大 1024 バイトの無名の NBT 複合タグです。`horizontal_collision`、`vertical_collision`、任意の `climbing` は Byte（0 または 1）です。プレイヤーには `input_flags`（Int、0–127）があります。モブと防具立てには `body_yaw`、`sideways`、`upward`、`forward`（Float）と `jumping`（Byte、0 または 1）があります。
+
+## live_projectile_state
+
+ライブインスタンスの飛び道具を読み取ります。命中やイベントは発生しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 562 | 1.162 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_projectile_state(uint64_t ctx, uint64_t projectile, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | ローカルの飛び道具です。 |
+
+結果: [`layout:LiveProjectile`](types.md#liveprojectile). 種類、所有者、フラグ、該当する各フィールドのスナップショットです。
+
+## live_arrow_edit
+
+すべての変更を検証してから矢を直接更新します。変更があれば true、同じ値なら false を返します。その後にプラグインが失敗しても変更は残ります。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 563 | 1.162 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_arrow_edit(uint64_t ctx, uint64_t projectile, const uint8_t* patch_ptr, size_t patch_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | ローカルの通常の矢または光の矢です。 |
+| `patch` | [`layout:LiveArrowEdit`](types.md#livearrowedit) | 変更するフィールドです。接触処理の中断中は `conflict` を返します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_projectile_can_hit
+
+所有者、乗り物、チーム、接触履歴、ドラゴンの部位を考慮して、現在の飛行中に命中できるか確認します。命中も権限の付与も行いません。距離、保護、ダメージは別に判定します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 564 | 1.162 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_projectile_can_hit(uint64_t ctx, uint64_t projectile, uint64_t target);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `projectile` | [`handle:entity`](README.md#handles) | ローカルの飛び道具です。 |
+| `target` | [`handle:entity`](README.md#handles) | 同じワールドにいる対象候補のエンティティです。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_objective
+
+メインのスコアボードから目的を一つ読み取ります。スコアは列挙しません。目的がなければ `not_found` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 565 | 1.163 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_objective(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+
+結果: `bytes`. `serial`、`criterion`、`title`、`hearts`、`auto_update`、`read_only`、`slots` と任意の `format` を含む無名の NBT 複合タグ。型と上限はライブインスタンスのガイドにあります。後のバージョンでフィールド、スロット、形式が増えることがあります。
+
+## live_objective_edit
+
+目的のタイトル、表示方法、自動更新設定、数値形式を編集します。変更があれば true を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 566 | 1.163 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_objective_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `serial` | `i32` | 今回のサーバー起動後に `live_objective` が返したシリアル番号。目的が置き換わっていれば `conflict` を返します。 |
+| `changes` | `bytes` | `title`、`hearts`、`auto_update`、`format`、`clear_format` のうち変更する項目を含む無名の NBT 複合タグ。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score
+
+一つのエントリーのスコアを読み取ります。スコアがなくても作成しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 567 | 1.163 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `serial` | `i32` | `live_objective` が返したシリアル番号。 |
+| `holder` | `str` | スコアを持つエントリーの正確な名前。 |
+
+結果: `bytes`. スコアがなければ 0 バイト。あれば `value`、`locked` と任意の `label`、`format` を含む無名の NBT 複合タグ。
+
+## live_score_edit
+
+値が引き続き一致する場合にスコアを編集します。変更があれば true を返します。値が異なる場合や読み取り専用の値に書き込む場合は `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 568 | 1.163 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_edit(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, const uint8_t* changes_ptr, size_t changes_len);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `serial` | `i32` | `live_objective` が返したシリアル番号。 |
+| `holder` | `str` | スコアを持つエントリーの正確な名前。 |
+| `changes` | `bytes` | 現在の値を示す `expected` と、`value`、`label`、`clear_label`、`format`、`clear_format` のうち変更する項目を含む無名の NBT 複合タグ。スコアがない場合に作成するには、`expected` を省略して `value` を指定します。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_score_reset
+
+値が引き続き一致する場合に、読み取り専用のものも含めてスコアを一つ削除します。スコアがなければ false、値が異なれば `conflict` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 569 | 1.163 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_score_reset(uint64_t ctx, const uint8_t* objective_ptr, size_t objective_len, int32_t serial, const uint8_t* holder_ptr, size_t holder_len, int32_t expected);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `objective` | `str` | 目的の名前。 |
+| `serial` | `i32` | `live_objective` が返したシリアル番号。 |
+| `holder` | `str` | スコアを持つエントリーの正確な名前。 |
+| `expected` | `i32` | 照合するスコアの値。ロック状態、ラベル、数値形式は比較しません。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
+## live_equipment_apply
+
+モブや防具立ての装備を一度に変更します。ワールド、UUID、種類、対象の全スロットが一致している必要があります。スロットが変わっている場合、保護ルールが拒否した場合、リージョンがそのエンティティを処理中の場合は `conflict` になります。エンティティがもういないか指定と異なる場合は `stale_handle`、チャンクが完全に読み込まれていない場合は `not_found`、プレイヤーや生物ではないエンティティ、スロットに合わないアイテムの場合は `bad_argument` になります。変更があったかどうかを返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 570 | 1.165 | live | `live` | `live` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_live_equipment_apply(uint64_t ctx, uint64_t entity, uint64_t world, const uint8_t* uuid_ptr, size_t uuid_len, uint64_t kind, const uint8_t* changes_ptr, size_t changes_len, uint32_t quiet);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | エンティティ。プレイヤーのものは指定できません。 |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `uuid` | [`layout:Uuid`](types.md#uuid) | UUID。 |
+| `kind` | [`handle:registry_entry`](README.md#handles) | エンティティの種類。 |
+| `changes` | `bytes` | 1 個から 8 個の複合タグを含む NBT リスト。送信時もメモリ上でも 1 MiB 以内、入れ子は 64 段までです。超えると `budget_exceeded` になります。各タグは重複しない `slot`（`LiveSlot` の整数値）と、保存形式のスタック `before` と `after` を持ちます。空のスロットには空の複合タグを使います。 |
+| `quiet` | `bool` | この変更の音を鳴らしません。 |
+
+該当する場合は 1、そうでなければ 0 を返します。
+
 ## live_conversion_state
 
 ローカルのモブについて、指定した種類の変化の状態を読み取ります。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 531 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 573 | 1.167 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t track, uint8_t* out_ptr, size_t out_cap);
@@ -2959,7 +3452,7 @@ int32_t calcite_v1_live_conversion_state(uint64_t ctx, uint64_t entity, uint32_t
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 532 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 574 | 1.167 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t track, const uint8_t* patch_ptr, size_t patch_len);
@@ -2979,7 +3472,7 @@ int32_t calcite_v1_live_conversion_edit(uint64_t ctx, uint64_t entity, uint32_t 
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 533 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 575 | 1.167 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer, uint8_t* out_ptr, size_t out_cap);
@@ -2998,7 +3491,7 @@ int32_t calcite_v1_live_mob_timer(uint64_t ctx, uint64_t entity, uint32_t timer,
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 534 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 576 | 1.167 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t timer, int32_t ticks);
@@ -3018,7 +3511,7 @@ int32_t calcite_v1_live_mob_timer_set(uint64_t ctx, uint64_t entity, uint32_t ti
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 535 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 577 | 1.167 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -3036,7 +3529,7 @@ int32_t calcite_v1_live_creeper_fuse(uint64_t ctx, uint64_t entity, uint8_t* out
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 536 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 578 | 1.167 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);
@@ -3055,7 +3548,7 @@ int32_t calcite_v1_live_creeper_fuse_edit(uint64_t ctx, uint64_t entity, const u
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 537 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 579 | 1.167 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_ptr, size_t out_cap);
@@ -3073,7 +3566,7 @@ int32_t calcite_v1_live_bee_timers(uint64_t ctx, uint64_t entity, uint8_t* out_p
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 538 | 1.150 | live | `live` | `live` | プロトコルバージョンに非依存 |
+| 580 | 1.167 | live | `live` | `live` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_live_bee_timers_edit(uint64_t ctx, uint64_t entity, const uint8_t* patch_ptr, size_t patch_len);

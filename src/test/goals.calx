@@ -29,6 +29,9 @@
 module test.goals
 
 import nbt.tag.{Tag}
+import nbt.snbt.{parse as parse_snbt}
+import plugin.abi_v1.{STATUS_BAD_ARGUMENT, STATUS_CONFLICT}
+import plugin.equipment.{EquipmentChange}
 import random.source.{RandomSource}
 import registry.builtin.{builtin_entries}
 import registry.registry.{Registry, Tag as RegistryTag}
@@ -43,7 +46,7 @@ import world.entity_facts.{path_block_tag_blocks, path_block_tag_names, path_flu
 import world.experience_orb.{Follower, Mask}
 import world.goals.{Breed, PlayerOrder, player_choices, nearest_player_in, nearest_avoided_in, FLAG_LOOK, FLAG_MOVE, Goal, GoalSelector, Kin, Looker, Melee, Sensing, TEMPT_COW, TEMPT_HORSE_FOOD, TEMPT_LLAMA_FOOD, TEMPT_NAUTILUS_BUCKET_FOOD, TEMPT_NAUTILUS_TAMING, TEMPT_PIG, TEMPT_RABBIT_FOOD, Temptations, nearest_avoided, nearest_enemy, nearest_player, sees}
 import world.inside.{Rain, GatewayExit, Gateways}
-import world.entities.{Entities, Stabber}
+import world.entities.{Entities, EquipmentEffects, Stabber}
 import world.living.{Kinetic, KineticCondition, LivingFacts, Reach, Shown, StabDue, Ward, after_absorb, Warding}
 import world.loot.{LootParams}
 import math.mth.{RAD_TO_DEG, table_atan2}
@@ -267,13 +270,20 @@ impl NavLevel for World {
     }
 }
 
-// Nothing worn has components.
-struct Items {}
+// Only the equipment test gives a helmet its slot and sound.
+struct Items {
+    helmet: bool = false
+}
 
 impl Wearing for Items {
     fn worn_component(self, stack: Tag, name: String) -> Tag? {
-        _ = stack
-        _ = name
+        if self.helmet and name == "minecraft:equippable" {
+            let Tag.Compound(fields) = stack else return none
+            let Tag.Str(id) = fields.find("id") else return none
+            if id == "minecraft:iron_helmet" {
+                return some(parse_snbt(#"{slot:head,equip_sound:'minecraft:item.armor.equip_iron'}"#)!)
+            }
+        }
         return none
     }
 
@@ -1245,6 +1255,76 @@ fn weapons() {
     println("weapons: the melee goal taken out, its hold let go")
 }
 
+// A late rejection and a no-op must leave the drawn bow alone. On
+// success, only the new events go back to the caller, in sound order.
+fn equipment_while_drawing(s: Setup) {
+    let grass = default_of(s.f, "minecraft:grass_block")
+    var w = World { set: List<(i32, i32, i32, u32)>(), ground: grass }
+    var cache = PathTypeCache()
+    var a = mob(s, SKELETON, "skeleton", 0.5, 0.5, 159)
+    let bow = parse_snbt(#"{id:'minecraft:bow',count:1}"#)!
+    a.living.equipment[0] = some(bow.copy())
+    a.reassess_weapon(false, 0)
+    let players: List<Follower> = [enemy(1, 10.5, 0.5, false)]
+    for _ in 0..100 {
+        a.game_time = w.time + 1
+        var shown = List<Shown>()
+        tick(s, mut a, mut w, mut cache, players, mut shown)
+        if a.living.using_item() { break }
+    }
+    assert(a.living.using_item())
+    a.living.body.first_tick = false
+    a.living.post(String("minecraft:step"), none, 9)
+    let epoch = a.hand_epoch
+    var expected = a.living.body.random
+    let seed = expected.next_long()
+    let old = ingot(100)
+    a.living.equipment[1] = some(old.copy())
+
+    var list = Entities.new()
+    list.add_mob(a)
+    let items = Items { helmet: true }
+    let hand = EquipmentChange { slot: 0, before: some(bow.copy()), after: none }
+    let off = EquipmentChange { slot: 1, before: some(old.copy()), after: none }
+    let head = EquipmentChange { slot: 5, before: none, after: some(parse_snbt(#"{id:'minecraft:iron_helmet'}"#)!) }
+    let wrong = EquipmentChange { slot: 7, before: none, after: some(ingot(1)) }
+    var effects = EquipmentEffects {}
+    list.read_cut(2)
+    let err(cut) = list.apply_equipment(7, items, false, [hand.copy()], mut effects) else panic("edited a cut")
+    list.close_cut()
+    assert(cut == STATUS_CONFLICT)
+    let err(fit) = list.apply_equipment(7, items, false, [hand.copy(), head.copy(), wrong], mut effects) else panic("wore an ingot")
+    assert(fit == STATUS_BAD_ARGUMENT)
+    var stale = off.copy()
+    stale.before = some(ingot(99))
+    let err(conflict) = list.apply_equipment(7, items, false, [hand.copy(), stale], mut effects) else panic("missed a stale stack")
+    assert(conflict == STATUS_CONFLICT)
+    let same = EquipmentChange { slot: 0, before: some(bow.copy()), after: some(bow) }
+    let err(repeated) = list.apply_equipment(7, items, false, [hand.copy(), same.copy()], mut effects) else panic("wrote the same hand twice")
+    assert(repeated == STATUS_BAD_ARGUMENT)
+    assert(not list.apply_equipment(7, items, false, [same], mut effects)!)
+    let kept = list.mob(7)
+    assert(kept.hand_epoch == epoch and kept.living.using_item())
+    assert(kept.living.shown_after == [9usize] and effects.posted.is_empty() and effects.sounds.is_empty())
+
+    assert(list.apply_equipment(7, items, false, [hand, off, head], mut effects)!)
+    var changed = list.mob(7)
+    assert(changed.hand_epoch == epoch + 1 and not changed.living.using_item())
+    assert(changed.living.equipment[0] == none and changed.living.equipment[1] == none)
+    assert(changed.living.shown_after == [9usize])
+    assert(changed.living.take_game_events()[0].0 == "minecraft:step")
+    assert(effects.sounds.len() == 1 and effects.sounds[0].seed == some(seed))
+    assert(changed.living.body.random.next_long() == expected.next_long())
+    assert(effects.posted.len() == 4)
+    assert(effects.posted[0].1.0 == "minecraft:unequip")
+    assert(effects.posted[1].1.0 == "minecraft:item_interact_finish")
+    assert(effects.posted[2].1.0 == "minecraft:unequip")
+    assert(effects.posted[3].1.0 == "minecraft:equip")
+    for (i, event) in effects.posted.enumerate() {
+        assert(event.0 == if i == 3 { 1usize } else { 0usize })
+    }
+}
+
 // A skeleton with a bow in its main hand (CAL-159): its weapon goal its bow goal once it's
 // reassessed; a player 10 blocks off its target, its bow drawn from its main hand, `Shown.Worn`,
 // and the player shot at full power 60 ticks apart, drawn for 20 and 40 more on normal; and with
@@ -1872,6 +1952,7 @@ pub fn main() {
     villagers(s)
     weapons()
     skeleton(s)
+    equipment_while_drawing(s)
     spider(s)
     creeper(s)
     enderman(s)

@@ -47,6 +47,32 @@ pub fn walk(ctx: RegionCtx, e: Event) ! AbiError {
 
 見つからないエンティティに対しては `stale_handle`、ほかのリージョンのエンティティに対しては `out_of_region` で失敗します。
 
+## チャンクへのアクセスとエンティティの検索 {#chunk-access-and-entity-queries}
+
+API 1.154 以降では、`ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` で二つの角で囲まれた範囲の全チャンクを両端も含めて調べます。上下限が逆の場合、1024 チャンクを超える場合、ブロック座標が `i32` の範囲を外れるチャンクがある場合は `bad_argument`、ワールドのハンドルが古い場合は `stale_handle` になります。
+
+リージョンスコープでは、リージョンがすべてのチャンクを所有している場合に限り真になります。このコールバックに一時的に貸し出されたチャンクも対象です。有効な範囲なら、`whole_world` を持つサーバースコープでは真、グローバルスコープとライブスコープでは偽になります。所有者は分かりません。チャンクの読み込み、書き込み権限、次回のアクセスも保証されません。
+
+`calcite.regions` の `owns_chunk`、`owns_block`、`owns_location` は半径 0～15 チャンクの正方形を調べます。既定値は 0 です。`owns_entity` は `out_of_region` なら偽を返し、他のエラーはそのまま返します。
+
+`ctx.entities_in_box_filtered(world, box, filter)` には `BlockBox` と、このプラグインが今回のロード時に登録した `Filter` を渡します。位置の判定、スナップショット、順序は `entities_in_box` と同じで、アクセス範囲は広がりません。
+
+SDK の `entities` と `nearest` ではフィルターを省略できます。`Aabb` の下限を含み上限を含まない範囲で、正確な位置を判定します。`nearest` は `Vec3` の点を受け取り、同じ距離なら最初に一致したエンティティを選びます。各軸の幅は正にし、点の座標には有限の値を使います。
+
+`count_in_block` はリージョン外では `none`、アクセスできるブロックに該当するエンティティがいなければ `some(0)` を返します。
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## 攻撃に使う武器 {#attack-weapons}
 
 リージョン内または `whole_world` がある場合は `AttackWeapon.read(ctx, entity)` を使います。プレイヤーの場合は `ctx.player_entity(player)` の結果を渡します。ライブインスタンスでは `AttackWeapon.live(ctx, entity)`（`live_entity_weapon`） を使います。取得できるのは現在のスタックです。待機中の変更はコミット後に反映されます。
@@ -66,6 +92,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 ```
 
 矢と光の矢は発射に使う武器と拾えるアイテムを別々に保持します。`saved_launcher()` は保存された ID で弓とクロスボウを識別し、その他の ID は `SavedLauncher.Other(id)` として保持します。コマンドでスタックを指定でき、命中で武器が壊れることもあります。ID だけでは実際の発射方法はわかりません。トライデント、雪玉、氷玉はそれぞれ自身のスタックを使います。SDK は未知の取得元を `WeaponSource.Other(name)` として保持します。ロケット花火には武器スロットがありません。
+
+## 使用中のアイテム {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` は、プレイヤー、モブ、防具立てが前回の更新時に使っていたアイテムを読み取ります。`ActiveUse.player(ctx, player)` は `player_entity` でエンティティを取得します。どちらも `RegionCtx` または `ServerCtx` で `entity_active_item` を呼び出します。コールバックからローカルの対象エンティティにアクセスできれば、追加の権限は不要です。`LiveCtx` では `ActiveUse.live(ctx, entity)` が `live` 権限で `live_entity_active_item` を呼び出します。
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+読み取りは状態を変更せず、保留中のスロット変更も反映しません。アイテムを使っていない場合や使用できるスタックがない場合は、空の無名 NBT 複合タグを `none` として返します。それ以外では `hand` は Int（`HAND_MAIN` = 0、`HAND_OFF` = 1）です。`item` は Compound で、独立した `ItemEdit` として読み取れます。スタックの ID と個数は `item_id()` と `amount()` で取得します。
+
+`duration`、`remaining`、省略可能な `block_delay` は符号付き Int のティック数です。負の値を取れるのは `remaining` だけです。`elapsed()` は `i64` で `duration` から `remaining` を引きます。防御開始までの遅延はプレイヤーだけにあり、既定値、上書き、削除を反映します。遅延の値があり、その時間が経過すると `blocking()` が true になります。命中やダメージの予測はできません。プレイヤーの `duration` は使用を始めたときの長さです。モブの場合は、いま使っているスタックから計算されます。
+
+ハンドルが古い場合、生物以外のエンティティを指定した場合、必要なバインドがない場合、リージョンが違う場合、または応答が 1 MiB を超える場合は読み取りに失敗します。`entity_land` と `mob_item_damage` では、イベントの対象になっているモブ自身は読み取れず、`wrong_phase` になります。
+
+## エンティティの操作入力 {#actor-controls}
+
+`LiveCtx` では、`calcite.actor_controls` の `ActorControls.read(ctx, entity)` が `live` 権限で `live_actor_controls` を呼び出します。`horizontal_collision` と `vertical_collision` は常に取得できます。地形やブロックの情報が足りない場合、`climbing` は `none` です。チャンクは要求しません。
+
+プレイヤーの `source` は 最後に報告された `PlayerKeys` を持つ `ControlSource.Player` です。`input_flags` の各ビットは `forward()`（1）、`backward()`（2）、`left()`（4）、`right()`（8）、`jump()`（16）、`sneak()`（32）、`sprint()`（64）に対応します。`sideways_axis()` は左、`forward_axis()` は前が正です。逆方向のキーは互いに打ち消し合います。プレイヤーのヨー角や上方向の入力は推定しません。
+
+モブと防具立てでは、`ControlSource.Mob` の `MobControls` に `body_yaw`、`sideways`、`upward`、`forward`、`jumping` が入ります。移動量や移動予測は含まれません。ハンドルが古い場合、対象がリモートまたは生物以外のエンティティの場合、応答が 1024 バイトを超える場合は読み取りに失敗します。
 
 ## ドロップしたアイテム {#dropped-items}
 
@@ -295,6 +349,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 `DisplayEdit.apply` の最後の引数で、補間を開始するまでの遅延をティック単位で毎回指定します。サーバーはこの値を表示先に送りますが、保存はしません。`teleport_duration` は 0～59 ティックです。`Brightness` にはブロック光と天空光をそれぞれ 0～15 で指定します。`clear_brightness` を使うとこの設定を解除し、ワールドの明るさに戻せます。エディターは負の寸法や継続時間、有限値でない変換、長さがゼロの回転クォータニオンを拒否します。
 
+`DisplayEdit.update` は `entity_display_update` を使い、既存の表示エンティティ 1 体の設定変更をキューに入れます。内容の再読み込みはありません。`world_write` が必要です。この例では、変更前の開始遅延を返し、変換を全軸一律 2 倍の拡大に置き換えます。
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+設定を 1 つ以上指定します。`text`、`block`、`style`、`item_display` は指定できません。`matrix` を使うときは 16 個の `f32` 値を行ごとに並べ、`transformation` を省きます。`clear_brightness` でワールドの明るさに戻し、`glow_color_override` に `some(-1)` を指定すると発光色の指定を解除できます。
+
+`interpolation_delay` は `entity_display_delay` を呼び、サーバーが保持する符号付きの開始遅延をティック単位で読み取ります。クライアント側の残り時間はわかりません。`start_interpolation` を省くと、クライアントは開始時刻をそのまま使います。このとき `width`、`height`、`view_range`、`glow_color_override`、`teleport_duration` を変えても、再生中のアニメーションには影響しません。変形、`billboard`、`brightness`、影の設定、`interpolation_duration` を変えると、アニメーションが途中で飛びます。これらを途中で変えるときは、遅延に `some(0)` を渡し、`interpolation_duration` を残りのティック数にしてください。`DisplayEdit.update` は、同じ呼び出しでスポーンさせた表示エンティティや、`entity_spawn` ハンドラーに渡された表示エンティティにも使えます。遅延を明示すると、もう一度ゼロを指定した場合でも補間が最初から始まります。`teleport_duration` を設定したら、追跡情報が 1 回更新されてから表示エンティティを動かしてください。
+
+`entity_display_update` には 4096 バイト以内の無名の NBT コンパウンドを渡します。保存時のフィールド名に加え、必要に応じて int 型の `start_interpolation` を指定できます。`interpolation_duration`、`teleport_duration`、`glow_color_override` は int 型、`billboard` は文字列です。`view_range`、`shadow_radius`、`shadow_strength`、`width`、`height` は 0 以上の有限な float 値です。`brightness` には int 型の `block` と `sky` を含むコンパウンドを渡し、解除するときはバイト値 `0b` を渡します。`transformation` には 16 個の float 値を行順に並べたリストか、4 つの float リストを持つコンパウンドを指定します。`translation` と `scale` は各 3 要素、`left_rotation` と `right_rotation` は各 4 要素です。
+
 `ItemEdit` を使うには `DisplayEdit.spawn` に `DisplayKind.Item(some(stack))` を渡します。後からスタックを保持したまま `item_display` を変更できます。アイテムのコンポーネントをマージしてもスタック全体を確実に置き換えることはできません。ブロックを表示するには解決済みの `BlockData` を渡します。
 
 ## モブへの命令 {#mob-orders}
@@ -393,6 +473,27 @@ pub fn keep_sword(ctx: RegionCtx, mob: Entity) ! AbiError {
 ドロップ率には有限の非負値を指定します。`set_drop_chance(slot)` は既定値の `0.085` に戻します。同じスロットでは最後の編集が有効です。`apply(ctx)` は編集した確率だけを一度の `world_write` マージとしてキューに入れます。結果は後のコールバックで読み直します。ライブインスタンスでは `MobEquipment.live(ctx, mob)` と `apply_live(ctx)` で即時に変更できます。
 
 どちらの呼び出しもモブの状態を読み直します。編集対象のスロットでアイテムの種類、個数、コンポーネントのいずれかが変わっていれば、編集全体が `STATUS_CONFLICT` で失敗します。リージョンでは、この確認からキュー内のマージが実行されるまでに装備が変わることがあります。
+
+`EquipmentEdit.live(ctx, entity)` は、プレイヤー以外の生物のワールド、UUID、種類、保存済みの装備を記録します。この例では、衛兵にヘルメットと剣を一度に装備させます。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+`set` で 8 つのスロットのどれでも編集できます。空にするには `none` を渡します。`replace_armor` は `ArmorContents` を受け取り、足から頭までの 4 スロットを入れ替えます。`clear_armor()` はその 4 つを、`clear()` は 8 つすべてを空にします。
+
+`apply`（`live_equipment_apply`）はワールド、UUID、種類が変わっていないことを確認します。保存済みのアイテムは編集対象のスロットだけ照合します。競合や未対応のスタックがあるとエラーになります。変更はすべて即座にまとめて反映されるか、まったく反映されません。変更があれば `true`、すでに指定どおりなら `false` を返します。
+
+`quiet` の既定値は `false` です。`true` を渡すと、この編集で新たに発生する装備音だけを抑えます。各スロットに入るアイテムは通常のコマンドと同じ規則で決まります。モブがそのアイテムを使うとは限りません。ドロップ率は変わりません。
 
 ## 防具立て {#armor-stands}
 

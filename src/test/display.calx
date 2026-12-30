@@ -6,12 +6,13 @@
 /// from leaving its block (CAL-1110).
 module test.display
 
+import nbt.snbt.{parse as parse_snbt}
 import nbt.tag.{Tag}
 import server.log.{Entry}
 import math.joml.{svd_decompose}
 import world.collision.{Aabb}
-import world.display.{BLOCK_DISPLAY, INTERACTION, ITEM_DISPLAY, MARKER, Prop, TEXT_DISPLAY, air_state, prop_kind}
-import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_BRIGHTNESS, DISPLAY_INTERPOLATION_DELAY, DISPLAY_ITEM_CONTEXT, DISPLAY_LEFT_ROTATION, DISPLAY_RIGHT_ROTATION, DISPLAY_SCALE, DISPLAY_STYLE_FLAGS, DISPLAY_TELEPORT_DURATION, DISPLAY_TRANSLATION, DISPLAY_VIEW_RANGE, INTERACTION_RESPONSE, INTERACTION_WIDTH}
+import world.display.{BLOCK_DISPLAY, DisplaySettings, INTERACTION, ITEM_DISPLAY, MARKER, Prop, TEXT_DISPLAY, air_state, prop_kind}
+import world.entity_data.{DISPLAY_BILLBOARD, DISPLAY_BRIGHTNESS, DISPLAY_GLOW_COLOR, DISPLAY_HEIGHT, DISPLAY_INTERPOLATION_DELAY, DISPLAY_INTERPOLATION_DURATION, DISPLAY_ITEM_CONTEXT, DISPLAY_LEFT_ROTATION, DISPLAY_RIGHT_ROTATION, DISPLAY_SCALE, DISPLAY_SHADOW_RADIUS, DISPLAY_SHADOW_STRENGTH, DISPLAY_STYLE_FLAGS, DISPLAY_TELEPORT_DURATION, DISPLAY_TRANSLATION, DISPLAY_VIEW_RANGE, DISPLAY_WIDTH, INTERACTION_RESPONSE, INTERACTION_WIDTH}
 import world.entities.{Entities}
 
 fn check(got: String, want: String) {
@@ -67,7 +68,92 @@ fn saved_map(p: Prop) -> JavaHashMap<String, Tag> {
     return m.copy()
 }
 
+fn fields(s: str) -> JavaHashMap<String, Tag> {
+    let Tag.Compound(t) = parse_snbt(String(s))! else panic("expected settings")
+    return t.copy()
+}
+
+fn settings() {
+    for bad in [
+        #"{}"#, #"{text:wrong}"#, #"{width:2f,wrong:0f}"#, #"{height:-1f}"#, #"{view_range:1d}"#,
+        #"{teleport_duration:60}"#, #"{teleport_duration:-1}"#, #"{interpolation_duration:-1}"#,
+        #"{start_interpolation:1L}"#, #"{billboard:other}"#, #"{brightness:0}"#,
+        #"{brightness:{sky:15,block:16}}"#, #"{brightness:{sky:8b,block:8}}"#,
+        #"{brightness:{sky:0,block:0,extra:1}}"#, #"{brightness:{block:3}}"#,
+        #"{transformation:{translation:[1f,2f,3f],scale:[1f,1f,1f],left_rotation:[0f,0f,0f,0f],right_rotation:[0f,0f,0f,1f]}}"#,
+        #"{transformation:{translation:[1f,2f,3f],scale:[1f,1f,1f],left_rotation:[0f,0f,0f,1f],other:[0f,0f,0f]}}"#,
+    ] {
+        if DisplaySettings.read(fields(bad)) != none { panic("accepted {bad}") }
+    }
+    var invalid = fields(#"{width:3f}"#)
+    invalid.insert(String("shadow_radius"), Tag.Float(f32.from_bits(0x7fc00001)))
+    if DisplaySettings.read(invalid) != none { panic("accepted a nonfinite radius") }
+
+    var p = Prop.new(TEXT_DISPLAY, 19, 29, 0u32)
+    p.set_text(Tag.Str(String("timer")))
+    let values = fields(#"{start_interpolation:-7,interpolation_duration:12,teleport_duration:59,billboard:center,brightness:{block:9,sky:15},view_range:2f,shadow_radius:3f,shadow_strength:0.5f,width:1f,height:4f,glow_color_override:123}"#)
+    let edit = DisplaySettings.read(values) else panic("settings refused")
+    p.update_settings(edit)
+    check("{p.interpolation_delay()} {p.data.number(DISPLAY_INTERPOLATION_DURATION)} {p.data.number(DISPLAY_TELEPORT_DURATION)} {p.data.byte(DISPLAY_BILLBOARD)}", "some(-7) 12 59 3")
+    check("{p.data.float(DISPLAY_VIEW_RANGE)} {p.data.float(DISPLAY_SHADOW_RADIUS)} {p.data.float(DISPLAY_SHADOW_STRENGTH)} {p.data.float(DISPLAY_WIDTH)} {p.data.float(DISPLAY_HEIGHT)}", "2.0 3.0 0.5 1.0 4.0")
+    check("{p.data.number(DISPLAY_BRIGHTNESS) == ((9 << 4) | (15 << 20))} {p.data.number(DISPLAY_GLOW_COLOR)}", "true 123")
+    p.data.clear_dirty()
+    p.update_settings(edit)
+    check("{p.data.only_dirty_at(DISPLAY_INTERPOLATION_DELAY)}", "true")
+    p.data.clear_dirty()
+
+    var rows = List<f32>()
+    for v in SVD_CASES[3] { rows.push(v) }
+    var change = fields(#"{brightness:0b,glow_color_override:-1}"#)
+    for n in [15, 16, 17] {
+        var wrong = List<f32>()
+        for _ in 0..n { wrong.push(0.0f32) }
+        change.insert(String("transformation"), floats(wrong))
+        if DisplaySettings.read(change) != none { panic("accepted a bad matrix") }
+    }
+    change.insert(String("transformation"), floats(rows))
+    let matrix = DisplaySettings.read(change) else panic("matrix refused")
+    p.update_settings(matrix)
+    check("{p.data.vector(DISPLAY_TRANSLATION)} {p.data.is_dirty_at(DISPLAY_INTERPOLATION_DELAY)} {p.interpolation_delay()}", "some((1.5, 0.0, -0.5)) false some(-7)")
+    check("{p.data.number(DISPLAY_BRIGHTNESS)} {p.data.number(DISPLAY_GLOW_COLOR)}", "-1 -1")
+    let saved = saved_map(p)
+    check("{saved.contains("start_interpolation")} {saved.contains("brightness")} {saved["text"] == Tag.Str(String("timer"))}", "false false true")
+    for (name, value) in values {
+        if name != "start_interpolation" and name != "brightness" and name != "glow_color_override" and saved[name] != value {
+            panic("lost {name}")
+        }
+    }
+    var lines = List<Entry>()
+    let reloaded = Prop.loaded(TEXT_DISPLAY, 20, 30, 0u32, saved, mut lines) else panic("edited display didn't load")
+    check("{reloaded.interpolation_delay()} {reloaded.data.vector(DISPLAY_TRANSLATION)} {reloaded.text_given == some(Tag.Str(String("timer")))}", "some(0) some((1.5, 0.0, -0.5)) true")
+    var parts = JavaHashMap<String, Tag>()
+    parts.insert(String("transformation"), saved["transformation"].copy())
+    let transform = DisplaySettings.read(parts) else panic("saved transform refused")
+    var block = Prop.new(BLOCK_DISPLAY, 21, 31, 0u32)
+    block.update_settings(transform)
+    // A saved transformation sent back changes nothing.
+    for k in 0..SVD_CASES.len() {
+        var cells = List<f32>()
+        for v in SVD_CASES[k] { cells.push(v) }
+        var whole = JavaHashMap<String, Tag>()
+        whole.insert(String("transformation"), floats(cells))
+        let first = DisplaySettings.read(whole) else continue
+        var twin = Prop.new(BLOCK_DISPLAY, 23, 33, 0u32)
+        twin.update_settings(first)
+        var again = JavaHashMap<String, Tag>()
+        again.insert(String("transformation"), saved_map(twin)["transformation"].copy())
+        let back = DisplaySettings.read(again) else panic("saved transform {k} refused")
+        twin.data.clear_dirty()
+        twin.update_settings(back)
+        for slot in [DISPLAY_TRANSLATION, DISPLAY_LEFT_ROTATION, DISPLAY_SCALE, DISPLAY_RIGHT_ROTATION] {
+            if twin.data.is_dirty_at(slot) { panic("transform {k} changed field {slot}") }
+        }
+    }
+    check("{block.data.vector(DISPLAY_TRANSLATION)} {Prop.new(MARKER, 22, 32, 0u32).interpolation_delay()}", "some((1.5, 0.0, -0.5)) none")
+}
+
 pub fn main() {
+    settings()
     var lines = List<Entry>()
     check("{prop_kind(String("minecraft:marker"))} {prop_kind(String("minecraft:text_display"))} {prop_kind(String("minecraft:pig"))}", "some(0) some(4) none")
 

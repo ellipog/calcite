@@ -183,7 +183,7 @@ import world.warden.{Anger, Suspect, ANGRY, SUSPECT_VALID, SUSPECT_GONE, warden_
 import world.brain.{warden_sensors, warden_memories, warden_activities, MEMORY_ROAR_TARGET, MEMORY_DISTURBANCE_LOCATION, MEMORY_RECENT_PROJECTILE, MEMORY_IS_SNIFFING, MEMORY_IS_EMERGING, MEMORY_ROAR_SOUND_DELAY, MEMORY_DIG_COOLDOWN, MEMORY_ROAR_SOUND_COOLDOWN, MEMORY_TOUCH_COOLDOWN, MEMORY_VIBRATION_COOLDOWN, MEMORY_SONIC_BOOM_COOLDOWN, MEMORY_SONIC_BOOM_SOUND_COOLDOWN, MEMORY_SONIC_BOOM_SOUND_DELAY, ACTIVITY_EMERGE, ACTIVITY_ROAR, ACTIVITY_INVESTIGATE, SENSOR_WARDEN_ENTITY, LOOK_TARGET_ONLY, STOP_WARDEN}
 import world.entity_data.{FALL_FLYING_FLAG, ROARING, SNIFFING, EMERGING, DIGGING, warden_data, creaking_data, copper_golem_data}
 import world.brain.{creaking_sensors, creaking_activities, STOP_CREAKING, FIND_CREAKING, WHO_CAN_MOVE}
-import world.brain.{BrainEdit}
+import world.brain.{LivingKinds, BrainEdit}
 import world.brain.{copper_golem_sensors, copper_golem_activities, MEMORY_TRANSPORT_ITEMS_COOLDOWN_TICKS, MEMORY_VISITED_BLOCK_POSITIONS, MEMORY_UNREACHABLE_TRANSPORT_BLOCK_POSITIONS, TRANSPORT_TRAVELLING, TRANSPORT_QUEUING, TRANSPORT_INTERACTING, CONTAINER_PICKUP_ITEM, CONTAINER_PICKUP_NO_ITEM, CONTAINER_PLACE_ITEM, CONTAINER_PLACE_NO_ITEM}
 import storage.poi.{PoiRecord}
 import world.villager_brain.{held_sites, job_kinds, job_site_of, profession_at, FARMER, NITWIT, NO_PROFESSION, villager_activities}
@@ -1357,6 +1357,10 @@ const SORT_NO_PREY: u32 = 1u32 << 25u32
 // How many a search may find at most for it to look for just those, `search_near`.
 const NEAR_FEW: usize = 4
 
+// How many of those a brain remembers near it `find_closest_held` asks for first.
+const NEAR_FIRST: usize = 8
+const NEAR_ALL: usize = 0x7FFFFFFF
+
 // A search of those near a brain, `search_near`'s: the bits it asks for and what they are in one
 // it may find; and, where they're `few`, those that are, by ID and place in `near`.
 struct NearSearch {
@@ -1377,8 +1381,8 @@ impl NearSearch {
     }
 }
 
-fn next_few_in(s: NearSearch, ids: List<i32>, from: usize) -> (usize, usize?)? {
-    for i in from..ids.len() {
+fn next_few_in(s: NearSearch, ids: List<i32>, from: usize, to: usize) -> (usize, usize?)? {
+    for i in from..to {
         let want_id = ids[i]
         for j in 0..s.count {
             if s.ids[j] == want_id {
@@ -1395,6 +1399,71 @@ fn species_sort(species: i32) -> u32 {
 
 fn category_sort(category: i32) -> u32 {
     return (u32.wrap(category) << 10u32) & SORT_CATEGORY
+}
+
+// The bit of a species among those near a brain, in the first 64 or the rest, the last for any past it.
+@inline
+fn species_bits(sort: u32) -> (u64, u64) {
+    let sp_idx = sort & SORT_SPECIES
+    let clamped = if sp_idx < 127u32 { sp_idx } else { 127u32 }
+    let bit = 1u64 << u64(clamped & 63u32)
+    let hi_m = 0u64.wrapping_sub(u64(clamped >> 6u32))
+    return (bit & ~hi_m, bit & hi_m)
+}
+
+@inline
+fn category_bit(sort: u32) -> u16 {
+    return u16.wrap(1u32 << ((sort & SORT_CATEGORY) >> 10u32))
+}
+
+// The IDs of the living entities `brain` remembers near it, and in its lists of piglins, hoglins and babies,
+// which it may have last looked at before those near it. One in more than one list is there more than once.
+fn remembered(brain: Brain) -> List<i32> {
+    var out = brain.entities(MEMORY_NEAREST_LIVING_ENTITIES)
+    for memory in [MEMORY_NEAREST_VISIBLE_ADULT_PIGLINS, MEMORY_NEARBY_ADULT_PIGLINS, MEMORY_NEAREST_VISIBLE_ADULT_HOGLINS, MEMORY_VISIBLE_VILLAGER_BABIES] {
+        if let ids = brain.entities_shared(memory) {
+            for id in ids.value {
+                out.push(id)
+            }
+        }
+    }
+    return out
+}
+
+// Adds the living entity `id` to what a brain keeps of the kinds near it.
+fn note_kind(kinds: mut LivingKinds, id: i32, species: i32, category: i32) {
+    if species == PLAYER {
+        kinds.players.push(id)
+        return
+    }
+    let (lo, hi) = species_bits(species_sort(species))
+    kinds.kinds_lo |= lo
+    kinds.kinds_hi |= hi
+    kinds.categories |= category_bit(category_sort(category))
+}
+
+// Whether `kinds` may have one that is `want` in the bits `mask`. Only its kind and category are kept, as
+// the rest may change before its brain next looks.
+fn may_have(kinds: LivingKinds, mask: u32, want: u32) -> bool {
+    if mask & SORT_SPECIES == SORT_SPECIES {
+        let (lo, hi) = species_bits(want)
+        if (kinds.kinds_lo & lo) | (kinds.kinds_hi & hi) == 0u64 {
+            return false
+        }
+    }
+    if mask & SORT_CATEGORY == SORT_CATEGORY and kinds.categories & category_bit(want) == 0u16 {
+        return false
+    }
+    return true
+}
+
+// Whether a search for those that are `want` in the bits `mask` may find one `brain` remembers near it.
+fn may_remember(brain: Brain, mask: u32, want: u32) -> bool {
+    if mask == 0u32 {
+        return true
+    }
+    let kinds = brain.living_kinds else return true
+    return may_have(kinds, mask, want)
 }
 
 fn sort_of(n: Near) -> u32 {
@@ -2152,6 +2221,9 @@ pub type KinFinder<C> = fn(C, Mob, u32, i32?) -> List<Kin>
 /// Finds the mobs a llama's or a parrot's goals ask for (CAL-2823).
 pub type PasserFinder<C> = fn(C, Mob, Sought) -> List<Passer>
 
+/// Finds what a mob's brain reads of those of its remembered neighbors that it has no row of yet.
+pub type NearFinder<C> = fn(mut C, Mob, LivingFacts, List<i32>) -> List<Shared<Near>>
+
 pub struct WakeCtx<B, C> {
     pub player_order: Shared<PlayerOrder>? = none
     pub cache: PathTypeCache
@@ -2165,6 +2237,8 @@ pub struct WakeCtx<B, C> {
     pub find_kin: KinFinder<C>? = none
     /// How `sought` finds others; none where its level has no others to find (CAL-2823).
     pub find_passers: PasserFinder<C>? = none
+    /// How `load_near` finds the neighbors `brain_near` held back; none where it holds none back.
+    pub find_near: NearFinder<C>? = none
 }
 
 /// A mob.
@@ -2814,6 +2888,11 @@ pub struct Mob {
     /// `LivingEntity.tick` skipped `aiStep` and it pushes nothing (CAL-823).
     pub gone_before_ai: bool = false
     pub near: List<Shared<Near>> = List<Shared<Near>>()
+    /// Whether the mobs and stands its brain remembers near it aren't all in `near`, for `load_near` to
+    /// find them if a behavior asks for one.
+    pub near_held: bool = false
+    // How many of those its brain remembers a search goes through at most, `find_closest_held`.
+    near_first: usize = NEAR_ALL
     // Those in `near` as its brain's searches ask for them, in the same order, made at the first of
     // a brain's tick and dropped as it ends, `sort_near` (CAL-2665): each one's ID, and its kind,
     // category and what else a search tells them apart by, `SORT_` bits. Where `near_place` found
@@ -16180,13 +16259,10 @@ impl Mob {
             let st = sort_of(self.near[k].value)
             self.near_sorts.push(st)
             flags_or |= st
-            let sp_idx = st & SORT_SPECIES
-            let clamped = if sp_idx < 127u32 { sp_idx } else { 127u32 }
-            let bit = 1u64 << u64(clamped & 63u32)
-            let hi_m = 0u64.wrapping_sub(u64(clamped >> 6u32))
-            sp_lo |= bit & ~hi_m
-            sp_hi |= bit & hi_m
-            cat_mask |= u16.wrap(1u32 << ((st & SORT_CATEGORY) >> 10u32))
+            let (lo, hi) = species_bits(st)
+            sp_lo |= lo
+            sp_hi |= hi
+            cat_mask |= category_bit(st)
         }
         self.near_flags_or = flags_or
         self.near_species_lo = sp_lo
@@ -16311,28 +16387,147 @@ impl Mob {
         return (0u32, 0u32)
     }
 
+    /// Whether `brain_near` may leave out the mobs and stands its brain remembers near it this tick: no
+    /// sensor that reads them is due, nor anything else that goes through them all, none it holds went this
+    /// tick (`near_went`, set before), and its brain knows what kinds they are.
+    pub fn may_hold_near(self, now: i64) -> bool {
+        self.require_live_ai("may_hold_near")
+        if self.ai_claimed or self.ai_wrapped or not self.ghosts.is_empty() or not self.near_went.is_empty() {
+            return false
+        }
+        if self.species == ALLAY or self.species == WARDEN or self.species == GOAT or nautilus_kind(self.species) {
+            return false
+        }
+        let b = self.live_ai[0].brain else return false
+        if b.living_kinds == none {
+            return false
+        }
+        let (box_due, living_due, _) = self.sensors_due()
+        return not box_due and not living_due and not self.can_gossip_now(now)
+    }
+
+    /// The IDs of those `brain_near` held back.
+    pub fn held_ids(self) -> List<i32> {
+        self.require_live_ai("held_ids")
+        let b = self.live_ai[0].brain else return List<i32>()
+        return remembered(b)
+    }
+
+    /// The players its brain remembers near it, where it may hold the rest back.
+    pub fn living_players(self) -> List<i32> {
+        self.require_live_ai("living_players")
+        let b = self.live_ai[0].brain else return List<i32>()
+        let kinds = b.living_kinds else return List<i32>()
+        return kinds.players.copy()
+    }
+
+    /// With `CALCITE_CHECK_ENTITIES`, that its brain's kinds have the mob or stand `n` it remembers.
+    pub fn require_kind_kept(self, n: Near) {
+        let b = self.live_ai[0].brain else return
+        let kinds = b.living_kinds else return
+        let both = SORT_SPECIES | SORT_CATEGORY
+        if not may_have(kinds, both, sort_of(n) & both) {
+            panic("CALCITE_CHECK_ENTITIES (living_kinds): the brain of {self.living.body.id} remembers {n.id}, but not that it has a {type_name(n.species)} near it")
+        }
+    }
+
+    // Before a search for `pick` and `which`: those its level held back found, where one may fit.
+    fn load_near_for<C, B: CollisionBlocks>(mut self, brain: Brain, pick: i32, which: i32, lf: LivingFacts, rows: mut C, wake_ctx: WakeCtx<B, C>) {
+        if not self.near_held {
+            return
+        }
+        let (mask, want) = self.sort_wanted(pick, which)
+        if may_remember(brain, mask, want) {
+            self.load_near(brain, lf, mut rows, wake_ctx)
+        }
+    }
+
+    // `find_closest_among` where neighbors may be held back. The brain remembers them nearest first and one
+    // near the front mostly fits, so it's asked of the first few before the rest are found.
+    fn find_closest_held<C, B: CollisionBlocks>(mut self, brain: mut Brain, pick: i32, which: i32, within: f64, riders_too: bool, lf: LivingFacts, f: Facts, m: MovementStates, blocks: B, rows: mut C, wake_ctx: WakeCtx<B, C>) -> i32? {
+        if self.near_held {
+            let (mask, want) = self.sort_wanted(pick, which)
+            if may_remember(brain, mask, want) {
+                if brain.living_matches_visible {
+                    let find = wake_ctx.find_near else panic("neighbors held back with nothing to find them")
+                    var ids = List<i32>()
+                    if let all = brain.entities_shared(MEMORY_NEAREST_LIVING_ENTITIES) {
+                        for i in 0..all.value.len().min(NEAR_FIRST) {
+                            ids.push(all.value[i])
+                        }
+                    }
+                    let more = find(mut rows, self, lf, ids)
+                    self.add_near(more)
+                    self.near_first = NEAR_FIRST
+                    let found = self.find_closest_among(mut brain, pick, which, within, riders_too, f, m, blocks)
+                    self.near_first = NEAR_ALL
+                    if found != none {
+                        return found
+                    }
+                }
+                self.load_near(brain, lf, mut rows, wake_ctx)
+            }
+        }
+        return self.find_closest_among(mut brain, pick, which, within, riders_too, f, m, blocks)
+    }
+
+    // Those its brain remembers near it that its level held back, found and put in `near`.
+    fn load_near<C, B: CollisionBlocks>(mut self, brain: Brain, lf: LivingFacts, rows: mut C, wake_ctx: WakeCtx<B, C>) {
+        if not self.near_held {
+            return
+        }
+        let find = wake_ctx.find_near else panic("neighbors held back with nothing to find them")
+        self.near_held = false
+        let more = find(mut rows, self, lf, remembered(brain))
+        self.add_near(more)
+    }
+
+    /// Those held back, found by its level, put in `near`.
+    pub fn add_near(mut self, more: own List<Shared<Near>>) {
+        for n in more {
+            if self.check_near {
+                for k in 0..self.near_unread.len() {
+                    if self.near_unread[k].0 == n.value.id {
+                        _ = self.near_unread.remove(k)
+                        break
+                    }
+                }
+            }
+            self.near.push(n.copy())
+        }
+        self.unsort_near()
+    }
+
+    // With `CALCITE_CHECK_ENTITIES`, that nothing its brain goes through all of its neighbors for was
+    // held back.
+    fn require_loaded(self, what: str) {
+        if self.check_near and self.near_held {
+            panic("CALCITE_CHECK_ENTITIES (brain_near): {what} with the neighbors of {self.living.body.id} held back")
+        }
+    }
+
     // A search of its brain's visible living entities for those that are `want` in the bits
     // `mask`, `sort_wanted`'s: which of `near` they are where they're few, so that it needn't look
     // the others up one by one. Where its brain may hold one that isn't in `near`, a player that
     // respawned or, asked of `went`, one gone this tick, or many fit, it looks at each.
-    fn search_near(mut self, mask: u32, want: u32, went: bool) -> NearSearch {
+    fn search_near(mut self, brain: Brain, mask: u32, want: u32, went: bool) -> NearSearch {
+        if self.check_near and self.near_held and self.near_first == NEAR_ALL and may_remember(brain, mask, want) {
+            panic("CALCITE_CHECK_ENTITIES (brain_near): {self.living.body.id} searches with neighbors that may fit held back")
+        }
         self.sort_near()
         var s = NearSearch { mask: mask, want: want, went: went }
         if mask == 0u32 or not self.ghosts.is_empty() or (went and not self.near_went.is_empty()) {
             return s
         }
         if mask & SORT_SPECIES == SORT_SPECIES {
-            let sp_idx = want & SORT_SPECIES
-            let clamped = if sp_idx < 127u32 { sp_idx } else { 127u32 }
-            let bit = 1u64 << u64(clamped & 63u32)
-            let word = if clamped < 64u32 { self.near_species_lo } else { self.near_species_hi }
-            if (word & bit) == 0u64 {
+            let (lo, hi) = species_bits(want)
+            if (self.near_species_lo & lo) | (self.near_species_hi & hi) == 0u64 {
                 s.few = true
                 return s
             }
         }
         if mask & SORT_CATEGORY == SORT_CATEGORY {
-            if (self.near_cat_mask & u16.wrap(1u32 << ((want & SORT_CATEGORY) >> 10u32))) == 0u16 {
+            if (self.near_cat_mask & category_bit(want)) == 0u16 {
                 s.few = true
                 return s
             }
@@ -16360,7 +16555,7 @@ impl Mob {
     // and its index in `self.near` (`none` only for rare `ghosts`/`near_went` entries).
     fn next_near(mut self, s: NearSearch, ids: List<i32>, from: usize) -> (usize, usize?)? {
         if s.few {
-            let found = next_few_in(s, ids, from)
+            let found = next_few_in(s, ids, from, ids.len().min(self.near_first))
             if self.check_near {
                 let each = self.next_each(s, ids, from)
                 let at = if let (i, _) = found { i } else { ids.len() }
@@ -16375,11 +16570,14 @@ impl Mob {
     }
 
     fn next_each(mut self, s: NearSearch, ids: List<i32>, from: usize) -> (usize, usize?)? {
-        for i in from..ids.len() {
+        for i in from..ids.len().min(self.near_first) {
             if let k = self.near_place(ids[i]) {
                 if self.near_sorts[k] & s.mask == s.want {
                     return some((i, some(k)))
                 }
+            } else if self.near_held {
+                // `search_near` has it that no one held back may fit.
+                continue
             } else if (if s.went { self.held_besides(ids[i]) } else { self.near_besides(ids[i]) }) != none {
                 return some((i, none))
             }
@@ -16461,17 +16659,18 @@ impl Mob {
     /// (CAL-1253).
     pub fn watched(self) -> List<i32> {
         self.require_live_ai("watched")
-        return self.watched_filtered(true)
+        return self.watched_filtered(true, true)
     }
 
     /// Same as `watched()`, omitting `MEMORY_NEAREST_LIVING_ENTITIES` so callers can read it via
     /// `nearest_living_shared()` without cloning the list.
-    pub fn watched_scalar(self) -> List<i32> {
+    /// `lists` are the grown piglins and hoglins and the villager babies it remembers.
+    pub fn watched_scalar(self, lists: bool) -> List<i32> {
         self.require_live_ai("watched_scalar")
-        return self.watched_filtered(false)
+        return self.watched_filtered(false, lists)
     }
 
-    fn watched_filtered(self, include_nearest_living: bool) -> List<i32> {
+    fn watched_filtered(self, include_nearest_living: bool, lists: bool) -> List<i32> {
         var out = List<i32>()
         let b = self.live_ai[0].brain else return out
         if let t = self.trading {
@@ -16513,28 +16712,28 @@ impl Mob {
         }
         if b.pres_mask0 != 0u64 or b.pres_mask1 != 0u64 {
             // Read held entity-list memories directly from slots without copying lists or allocating
-            // literal arrays.
+            // literal arrays. Without `include_nearest_living` or `lists`, whoever asks looks those up.
             if include_nearest_living and b.has(MEMORY_NEAREST_LIVING_ENTITIES) {
                 if let Memo.Entities(xs) = b.slots[usize.wrap(MEMORY_NEAREST_LIVING_ENTITIES)].value {
                     for id in xs { out.push(id) }
                 }
             }
-            if b.has(MEMORY_NEAREST_VISIBLE_ADULT_PIGLINS) {
+            if lists and b.has(MEMORY_NEAREST_VISIBLE_ADULT_PIGLINS) {
                 if let Memo.Entities(xs) = b.slots[usize.wrap(MEMORY_NEAREST_VISIBLE_ADULT_PIGLINS)].value {
                     for id in xs { out.push(id) }
                 }
             }
-            if b.has(MEMORY_NEARBY_ADULT_PIGLINS) {
+            if lists and b.has(MEMORY_NEARBY_ADULT_PIGLINS) {
                 if let Memo.Entities(xs) = b.slots[usize.wrap(MEMORY_NEARBY_ADULT_PIGLINS)].value {
                     for id in xs { out.push(id) }
                 }
             }
-            if b.has(MEMORY_NEAREST_VISIBLE_ADULT_HOGLINS) {
+            if lists and b.has(MEMORY_NEAREST_VISIBLE_ADULT_HOGLINS) {
                 if let Memo.Entities(xs) = b.slots[usize.wrap(MEMORY_NEAREST_VISIBLE_ADULT_HOGLINS)].value {
                     for id in xs { out.push(id) }
                 }
             }
-            if b.has(MEMORY_VISIBLE_VILLAGER_BABIES) {
+            if lists and b.has(MEMORY_VISIBLE_VILLAGER_BABIES) {
                 if let Memo.Entities(xs) = b.slots[usize.wrap(MEMORY_VISIBLE_VILLAGER_BABIES)].value {
                     for id in xs { out.push(id) }
                 }
@@ -16856,7 +17055,7 @@ impl Mob {
     // panicking, `canMate`.
     fn find_closest<B: CollisionBlocks>(mut self, brain: mut Brain, pick: i32, within: f64, f: Facts, m: MovementStates, blocks: B) -> i32? {
         let (mask, want) = self.sort_wanted(pick, 0)
-        let search = self.search_near(mask, want, true)
+        let search = self.search_near(brain, mask, want, true)
         if search.empty() {
             return none
         }
@@ -17339,9 +17538,11 @@ impl Mob {
             let (x0, y0, z0) = (b.min_x - follow, b.min_y - follow, b.min_z - follow)
             let (x1, y1, z1) = (b.max_x + follow, b.max_y + follow, b.max_z + follow)
             var found = List<(f64, i32)>()
+            var kinds = LivingKinds {}
             let my_id = self.living.body.id
             for k in 0..self.near.len() {
                 if self.near[k].value.alive and self.near[k].value.id != my_id and self.near[k].value.bounds.intersects(x0, y0, z0, x1, y1, z1) {
+                    note_kind(mut kinds, self.near[k].value.id, self.near[k].value.species, self.near[k].value.category)
                     found.push((self.distance_sqr_to(self.near[k].value.x, self.near[k].value.y, self.near[k].value.z), self.near[k].value.id))
                 }
             }
@@ -17355,6 +17556,7 @@ impl Mob {
                 tested.push(-1i8)
             }
             brain.set_nearest_living(ids, tested)
+            brain.note_living(kinds)
         } else if kind == SENSOR_HURT_BY {
             // `HurtBySensor`: what last hurt it within 40 ticks, with the entity behind it, living
             // or not (CAL-505), and the living entity behind it; that one forgotten once it isn't
@@ -17639,7 +17841,7 @@ impl Mob {
             // `VillagerBabiesSensor`: its visible living entities that are baby villagers, which
             // it may see, in their order.
             var babies = List<i32>()
-            let search = self.search_near(SORT_SPECIES | SORT_BABY, species_sort(VILLAGER) | SORT_BABY, false)
+            let search = self.search_near(brain, SORT_SPECIES | SORT_BABY, species_sort(VILLAGER) | SORT_BABY, false)
             if let lent = brain.lend_visible(MEMORY_NEAREST_VISIBLE_LIVING_ENTITIES) {
                 var seen = lent
                 var from: usize = 0
@@ -17963,7 +18165,7 @@ impl Mob {
     // leaves them out, `!body.hasPassenger(mob)` (CAL-530).
     fn find_closest_among<B: CollisionBlocks>(mut self, brain: mut Brain, pick: i32, which: i32, within: f64, riders_too: bool, f: Facts, m: MovementStates, blocks: B) -> i32? {
         let (mask, want) = self.sort_wanted(pick, which)
-        let search = self.search_near(mask, want, true)
+        let search = self.search_near(brain, mask, want, true)
         if search.empty() {
             return none
         }
@@ -18093,7 +18295,7 @@ impl Mob {
     // sensor tick.
     fn find_any_and_within<B: CollisionBlocks>(mut self, brain: mut Brain, pick: i32, which: i32, within: f64, f: Facts, m: MovementStates, blocks: B) -> (bool, i32?) {
         let (mask, want) = self.sort_wanted(pick, which)
-        let search = self.search_near(mask, want, true)
+        let search = self.search_near(brain, mask, want, true)
         if search.empty() {
             return (false, none)
         }
@@ -18243,6 +18445,12 @@ impl Mob {
         d.running = true
         if timed(kind) {
             start_deed(mut d, now, mut random)
+            if let Behavior.Sleep(_) = kind {
+                // As it lies down it closes doors, looking who else comes through them.
+                if brain.has(MEMORY_DOORS_TO_CLOSE) {
+                    self.load_near(brain, lf, mut rows, wake_ctx)
+                }
+            }
             self.start_behavior(mut brain, kind, mut d.keep, now, mut random, lf, f, m, blocks, min_y, mut sounds)
         }
         return true
@@ -18299,7 +18507,7 @@ impl Mob {
             },
             Behavior.LookSometimes(look) => {
                 // An armadillo's at players, a hoglin's at anything living (CAL-200).
-                let near = if look.player { self.find_closest(mut brain, PICK_PLAYER, f64(look.max_dist_sqr), f, m, blocks) } else { self.find_closest_of(mut brain, PICK_ANY, 0, f64(look.max_dist_sqr), f, m, blocks) }
+                let near = if look.player { self.find_closest(mut brain, PICK_PLAYER, f64(look.max_dist_sqr), f, m, blocks) } else { self.find_closest_held(mut brain, PICK_ANY, 0, f64(look.max_dist_sqr), true, lf, f, m, blocks, mut rows, wake_ctx) }
                 let found = near else return false
                 // `Ticker.tickDownAndCheck`: at 0, its count drawn from the level's random less
                 // one, not yet; else down one, and now where that's 0.
@@ -18316,7 +18524,13 @@ impl Mob {
             },
             // `AnimalMakeLove.checkExtraStartConditions`: in love, with a partner it sees,
             // `findValidBreedPartner`.
-            Behavior.MakeLove(_) => return self.in_love > 0 and self.find_closest(mut brain, PICK_PARTNER, 0.0, f, m, blocks) != none,
+            Behavior.MakeLove(_) => {
+                if self.in_love <= 0 {
+                    return false
+                }
+                self.load_near_for(brain, PICK_PARTNER, 0, lf, mut rows, wake_ctx)
+                return self.find_closest(mut brain, PICK_PARTNER, 0.0, f, m, blocks) != none
+            },
             Behavior.FollowAdult(follow) => {
                 let (least, most, speed) = follow
                 // A camel's waits while it won't move, `triggerIf(not refuseToMove)` (CAL-207).
@@ -18449,6 +18663,7 @@ impl Mob {
                     remember_door(mut brain, self.dimension, ahead)
                 }
                 if brain.has(MEMORY_DOORS_TO_CLOSE) {
+                    self.load_near(brain, lf, mut rows, wake_ctx)
                     self.close_doors(mut brain, some(passed), some(ahead), f, blocks, mut swung, mut random, mut sounds)
                 }
                 return true
@@ -18544,6 +18759,7 @@ impl Mob {
                 return self.validate_poi(mut brain, memory, job_kinds(kinds, lf.acquirable_jobs), f, blocks, sounds.len())
             },
             Behavior.CompetitorScan(_) => {
+                self.load_near(brain, lf, mut rows, wake_ctx)
                 self.scan_competitors(mut brain)
                 return true
             },
@@ -18580,7 +18796,10 @@ impl Mob {
                     none => true,
                 }
             },
-            Behavior.YieldJobSite(speed) => return self.yield_job_site(mut brain, speed, sounds.len()),
+            Behavior.YieldJobSite(speed) => {
+                self.load_near(brain, lf, mut rows, wake_ctx)
+                return self.yield_job_site(mut brain, speed, sounds.len())
+            },
             Behavior.AssignProfession(_) => return self.assign_profession(mut brain, sounds),
             Behavior.ResetProfession(_) => {
                 // `ResetProfession`: one with a profession, but a nitwit, no experience and at
@@ -18602,6 +18821,7 @@ impl Mob {
                 }
                 let pick = if i.breed { PICK_BREEDABLE } else { PICK_SPECIES }
                 let range = f64(i.range * i.range)
+                self.load_near_for(brain, pick, i.species, lf, mut rows, wake_ctx)
                 let (any_found, found_id) = self.find_any_and_within(mut brain, pick, i.species, range, f, m, blocks)
                 if not any_found {
                     return false
@@ -18662,7 +18882,7 @@ impl Mob {
                 let pick = if l.species == LOOK_TARGET_ONLY { PICK_TARGET } else if l.species == LOOK_ANY { PICK_ANY } else if l.species == LOOK_LOVED { PICK_LOVED } else if by_category { PICK_CATEGORY } else { PICK_SPECIES }
                 let which = if by_category { l.category } else { l.species }
                 // Its own passengers aren't looked at, `!body.hasPassenger` (CAL-530).
-                let id = self.find_closest_among(mut brain, pick, which, within, false, f, m, blocks) else return false
+                let id = self.find_closest_held(mut brain, pick, which, within, false, lf, f, m, blocks, mut rows, wake_ctx) else return false
                 brain.set(MEMORY_LOOK_TARGET, Memo.Look(Tracker.Entity(Follow { id: id, eyes: true })))
                 return true
             },
@@ -18837,6 +19057,7 @@ impl Mob {
                     // (CAL-200): the nearest of the living entities it sees, but a zoglin or a
                     // creeper, that it may attack, `isEntityAttackable`; its target, its trouble
                     // reaching one forgotten.
+                    self.load_near_for(brain, PICK_ZOGLIN_PREY, 0, lf, mut rows, wake_ctx)
                     let id = self.find_closest_of(mut brain, PICK_ZOGLIN_PREY, 0, -1.0, f, m, blocks) else return false
                     let n = self.near_of(id) else return false
                     if not can_attack_near(n) {
@@ -19352,6 +19573,7 @@ impl Mob {
                 if not self.can_hunt() or self.baby() {
                     return false
                 }
+                self.load_near(brain, lf, mut rows, wake_ctx)
                 let nearest = brain.entities(MEMORY_NEAREST_VISIBLE_ADULT_PIGLINS)
                 for id in nearest {
                     if let n = self.near_of(id) {
@@ -19517,7 +19739,10 @@ impl Mob {
                 let (speed, close) = v
                 return self.to_village(mut brain, speed, close, lf, f, blocks, mut wake_ctx.cache, min_y)
             },
-            Behavior.PlayTag(_) => return self.play_tag(mut brain, mut random, lf, f, blocks, mut wake_ctx.cache, min_y),
+            Behavior.PlayTag(_) => {
+                self.load_near(brain, lf, mut rows, wake_ctx)
+                return self.play_tag(mut brain, mut random, lf, f, blocks, mut wake_ctx.cache, min_y)
+            },
             Behavior.SocializeAtBell(_) => {
                 // `SocializeAtBell`: one time in 100, from the level's random, where its meeting
                 // point's in its dimension within 4 of its middle and it sees a villager, the
@@ -19530,6 +19755,7 @@ impl Mob {
                 if g.dimension != self.dimension or not self.near_middle(g.pos, 4.0) {
                     return false
                 }
+                self.load_near_for(brain, PICK_SPECIES, VILLAGER, lf, mut rows, wake_ctx)
                 let (any_found, found_id) = self.find_any_and_within(mut brain, PICK_SPECIES, VILLAGER, 32.0, f, m, blocks)
                 if not any_found {
                     return false
@@ -20614,6 +20840,7 @@ impl Mob {
     // experience keeps it, the other, a tie's keeper, forgetting it, `selectWinner`, another's
     // forgotten by the level once its tick's done.
     fn scan_competitors(mut self, brain: mut Brain) {
+        self.require_loaded("a villager looks for competitors")
         let g = brain.place(MEMORY_JOB_SITE) else return
         var pois = self.pois.take() ?? Pois.new(0, 0)
         let at = pois.type_at(g.pos)
@@ -20686,6 +20913,7 @@ impl Mob {
     }
 
     fn yield_job_site_now(mut self, brain: mut Brain, speed: f32, heard: usize) -> bool {
+        self.require_loaded("a villager yields a job site")
         if self.baby() {
             return false
         }
@@ -20800,6 +21028,7 @@ impl Mob {
     // mob of its own kind within 2 of the door's middle whose `PATH` memory's path is started and
     // not done, and has last passed the door or heads for it.
     fn others_coming(mut self, brain: Brain, door: (i32, i32, i32)) -> bool {
+        self.require_loaded("a door is closed")
         let (x, y, z) = door
         let ids = brain.entities_shared(MEMORY_NEAREST_LIVING_ENTITIES) else return false
         for id in ids.value {
@@ -20843,6 +21072,17 @@ impl Mob {
         let b = self.live_ai[0].brain else return none
         let g = b.place(MEMORY_JOB_SITE) else return none
         return some(g.dimension.copy())
+    }
+
+    /// Whether its job site, where it has one, is in `dimension`.
+    pub fn works_in(self, dimension: String) -> bool {
+        self.require_live_ai("works_in")
+        let b = self.live_ai[0].brain else return true
+        if not b.has(MEMORY_JOB_SITE) {
+            return true
+        }
+        let g = b.place(MEMORY_JOB_SITE) else return true
+        return g.dimension == dimension
     }
 
     /// A villager's profession, experience and job site as a mob near it sees them (CAL-160): its
@@ -26297,6 +26537,7 @@ impl Mob {
             return false
         }
         let me = self.living.body.id
+        self.require_loaded("a baby plays tag")
         let friends = brain.entities(MEMORY_VISIBLE_VILLAGER_BABIES)
         var chased_me = false
         var chased = List<i32>()

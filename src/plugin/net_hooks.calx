@@ -14,6 +14,7 @@
 /// network does exactly what vanilla's does.
 module plugin.net_hooks
 
+import plugin.abi_v1.{NET_PAYLOAD_KIND_CONFIG_PAYLOAD, NET_PAYLOAD_KIND_LOGIN_DECLINED, NET_PAYLOAD_KIND_LOGIN_REPLY, NET_PAYLOAD_KIND_PLAY_PAYLOAD, NET_PAYLOAD_KIND_TASK_REPLY, NET_PAYLOAD_KIND_TASK_START}
 import plugin.abi_v1.{AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_FRAME, CALL_KIND_MESSAGE, CALL_KIND_PACKET, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FRAME_DIRECTION_CLOSED as ABI_FRAME_DIRECTION_CLOSED, HANDLE_CONFIG_TASK, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, PRIORITY_OBSERVE, PROTOCOL_STATE_CONFIGURATION, PROTOCOL_STATE_HANDSHAKE, PROTOCOL_STATE_LOGIN, PROTOCOL_STATE_PLAY, PROTOCOL_STATE_STATUS, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, TRANSLATE_FLAG_OWN_LOGIN}
 import plugin.abi_v1.{REGISTRY_BLOCK, REGISTRY_BLOCK_ENTITY_TYPE}
 import plugin.block_views.{BlockView}
@@ -80,6 +81,11 @@ pub interface NetPlugins {
     /// connection `connection`, a `connection` handle, with `kind` a `CALL_KIND_*` and `target`
     /// and `input` as it says, and gives back what the plugin's host calls asked for.
     fn call(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>) -> NetActions
+
+    /// The same call with the source of its input. Zero for a packet or frame.
+    fn call_input(mut self, plugin: u32, kind: u32, target: u64, connection: u64, input: List<u8>, payload_kind: u32) -> NetActions {
+        return self.call(plugin, kind, target, connection, input)
+    }
 
     fn in_state(mut self, state: u32) {}
     fn enabled(self, plugin: u32) -> bool { return true }
@@ -1054,6 +1060,9 @@ pub struct NetHooks {
     pub server_remap: RemapTable = RemapTable()
     /// What a vanilla client is sent for custom blocks.
     pub block_view: BlockView = BlockView()
+    /// The first of the plugins' own effects' IDs, past every one where there are none. A client is
+    /// only sent those its remapping or the server's gives.
+    pub own_effects: u32 = u32.MAX
     pub registered: Declarations = Declarations()
     /// The interceptions, as `out_key` keys them, whose rejected replacement was reported.
     warned: List<u64> = List<u64>()
@@ -1081,15 +1090,15 @@ pub struct NetHooks {
 
 impl NetHooks {
     // The loader owns libraries and heaps, so it cannot be copied into a dyn value.
-    fn dispatch<T: NetPlugins>(mut self, driver: mut T?, state: u32, plugin: u32, kind: u32, target: u64, con: ConnHooks, input: List<u8>) -> NetActions {
+    fn dispatch<T: NetPlugins>(mut self, driver: mut T?, state: u32, plugin: u32, kind: u32, target: u64, con: ConnHooks, input: List<u8>, payload_kind: u32 = 0) -> NetActions {
         if let d = mut driver {
             d.in_state(state)
             d.sync_conn(con)
-            return d.call(plugin, kind, target, con.handle, input)
+            return d.call_input(plugin, kind, target, con.handle, input, payload_kind)
         }
         self.plugins.in_state(state)
         self.plugins.sync_conn(con)
-        return self.plugins.call(plugin, kind, target, con.handle, input)
+        return self.plugins.call_input(plugin, kind, target, con.handle, input, payload_kind)
     }
 
     /// Whether any plugin registered a channel, a task or a packet interception: when not, the
@@ -1448,10 +1457,14 @@ impl Declarations {
     /// Resolve a network message target only for its owner in the open state.
     /// Targets index the server's declaration order across all plugins.
     pub fn message_channel(self, plugin: u32, state: u32, target: u64) -> String? {
-        if state > PROTOCOL_STATE_PLAY or target >= u64(self.channels.len()) { return none }
+        if not self.owns_message(plugin, state, target) { return none }
+        return some(self.channels[usize.wrap(target)].name.copy())
+    }
+
+    pub fn owns_message(self, plugin: u32, state: u32, target: u64) -> bool {
+        if state > PROTOCOL_STATE_PLAY or target >= u64(self.channels.len()) { return false }
         let i = usize.wrap(target)
-        if self.channels[i].plugin != plugin or self.channels[i].states & (1u32 << state) == 0 { return none }
-        return some(self.channels[i].name.copy())
+        return self.channels[i].plugin == plugin and self.channels[i].states & (1u32 << state) != 0
     }
 
     /// Who owns this exact configuration task, including its generation.
@@ -1973,7 +1986,7 @@ impl NetHooks {
             }
             con.current = some(at)
             con.task_started_at = some(now_ms)
-            let actions = self.dispatch(mut driver, PROTOCOL_STATE_CONFIGURATION, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con, con.announced_channels())
+            let actions = self.dispatch(mut driver, PROTOCOL_STATE_CONFIGURATION, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con, con.announced_channels(), NET_PAYLOAD_KIND_TASK_START)
             self.apply_settings(mut con, task.plugin, actions)
             match self.apply(mut con, task.plugin, PROTOCOL_STATE_CONFIGURATION, actions) {
                 some(TaskStep.Refused(reason)) => return TaskStep.Refused(reason),
@@ -2034,7 +2047,7 @@ impl NetHooks {
                     var w = Writer.new()
                     w.string(name, 32767)
                     w.raw(payload)
-                    let actions = self.dispatch(mut driver, state, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con, w.into_bytes())
+                    let actions = self.dispatch(mut driver, state, task.plugin, CALL_KIND_CONFIG_TASK, task.handle.raw, con, w.into_bytes(), NET_PAYLOAD_KIND_TASK_REPLY)
                     self.apply_settings(mut con, task.plugin, actions)
                     return match self.apply(mut con, task.plugin, state, actions) {
                         some(TaskStep.Done) => some(self.next_task_with(mut driver, mut con, now_ms)),
@@ -2043,7 +2056,8 @@ impl NetHooks {
                 }
             }
         }
-        let actions = self.dispatch(mut driver, state, c.plugin, CALL_KIND_MESSAGE, u64(index), con, payload)
+        let kind = if state == PROTOCOL_STATE_CONFIGURATION { NET_PAYLOAD_KIND_CONFIG_PAYLOAD } else { NET_PAYLOAD_KIND_PLAY_PAYLOAD }
+        let actions = self.dispatch(mut driver, state, c.plugin, CALL_KIND_MESSAGE, u64(index), con, payload, kind)
         self.apply_settings(mut con, c.plugin, actions)
         return match self.apply(mut con, c.plugin, state, actions) {
             some(TaskStep.Done) => some(self.next_task_with(mut driver, mut con, now_ms)),
@@ -2065,7 +2079,8 @@ impl NetHooks {
         let index = con.queries.get(transaction) else return false
         _ = con.queries.remove(transaction)
         let c = self.registered.channels[index].copy()
-        let actions = self.dispatch(mut driver, PROTOCOL_STATE_LOGIN, c.plugin, CALL_KIND_MESSAGE, u64(index), con, payload.copy() ?? List<u8>())
+        let kind = if payload == none { NET_PAYLOAD_KIND_LOGIN_DECLINED } else { NET_PAYLOAD_KIND_LOGIN_REPLY }
+        let actions = self.dispatch(mut driver, PROTOCOL_STATE_LOGIN, c.plugin, CALL_KIND_MESSAGE, u64(index), con, payload.copy() ?? List<u8>(), kind)
         self.apply_settings(mut con, c.plugin, actions)
         _ = self.apply(mut con, c.plugin, PROTOCOL_STATE_LOGIN, actions)
         return true

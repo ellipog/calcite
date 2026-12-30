@@ -324,6 +324,29 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 
 コマンド、構造物、アイテムは、確認なしにブロックエンティティに NBT を入れます。`block_entity_data` がそれを知らせ、ワールド、位置、ステートの 24 バイトの後にデータが続きます。これは `place` の後に届きますが、`strict` 付きの `/setblock` と `/fill` は `place` を省くので、知らないブロックエンティティはここでも受け入れてください。
 
+### スポナー {#spawners}
+
+API 1.158 から、読み込み済みのモンスタースポナーは `LiveSpawner.read`（`live_spawner`）、スポナー付きトロッコは `read_cart`（`live_cart_spawner`）で読み取れます。`player_in_range` は条件を満たすプレイヤーがいるかを調べます。ゲームルールの値は `spawner_blocks_work` で別に確認できます。この例では残り時間が 200 ティック未満なら 200 ティックまで延ばします。リセット待ちの状態は変えません。
+
+```calx
+import calcite.{AbiError, BlockPos, LiveCtx, World}
+import calcite.spawners.{LiveSpawner}
+
+pub fn slow_spawner(ctx: LiveCtx, world: World, pos: BlockPos) -> bool ! AbiError {
+    var spawner = try LiveSpawner.read(ctx, world, pos)
+    if spawner.settings.delay >= 0 and spawner.settings.delay < 200 {
+        spawner.settings.delay = 200
+    }
+    return try spawner.edit(ctx, world, pos)
+}
+```
+
+同じ対象に `edit`（`live_spawner_edit`）または `edit_cart`（`live_cart_spawner_edit`）を使います。どちらも変更した数値だけを送り、変更がなければ false を返します。`next_spawn` または `potentials` を変更していると、`edit` は `bad_argument` で失敗します。
+
+`LiveSpawner.reset`（`live_spawner_reset`）と `reset_cart`（`live_cart_spawner_reset`）は待ち時間をすぐに設定します。重みが正の候補があれば次のスポーンを抽選します。リセットはイベント 1 を送り、スポーンは試みません。保護によって編集やリセットが拒否されると `conflict` を返します。別のリージョンが処理しているトロッコも、読み取りだけの場合を含めて `conflict` を返します。対象が読み込まれていないか、スポナーでなければ `not_found` を返します。
+
+`LiveTrialSpawner.read`（`live_trial_spawner`）はトライアルスポナーの読み取り専用です。`normal` と `ominous` はそれぞれ有効なルール `rules`、その取得元 `source`、保存されていればキー `key` を返します。`TrialSource.Missing` は、ブロックが読み込まれている間にリロードで項目がなくなったことを示し、代替のルールが適用されます。ブロックの読み込み時に存在しなかった名前は `Default` になります。今後のバージョンで増えた取得元は `Other` になります。`can_spawn` は難易度とゲームルールだけを調べます。3 つの読み取りはいずれも、データが 1 MiB を超えると `budget_exceeded` を返します。
+
 ## エンティティ {#entities}
 
 | 関数 | すること |
@@ -332,6 +355,7 @@ fn write_machine(c: LiveCtx, world: World, x: i32, y: i32, z: i32, heat: i32, li
 | `live_entity_by_uuid`、`live_entity_numbered` | UUID で、またはクライアントのパケットが示すネットワーク ID で 1 体を見つけます。 |
 | `live_player_hook`, `live_hook_pull` | プレイヤーの釣り針を探し、糸を巻き取らずに引きます。何も掛かっていない場合は false を返します。 |
 | `live_hook_retrieve` | 手 0 または 1 の釣竿で今回の針を回収します。釣果を処理し、耐久値の消費量を返します。必要なら自分で耐久値を減らしてください。新たに針を投げることはありません。音は鳴りません。 |
+| `live_projectile_state`, `live_arrow_edit`, `live_projectile_can_hit` | 飛び道具を読み取る、矢を直接変更する、または対象候補を調べます。 |
 | `live_entity_spawn`、`live_item_spawn`、`live_entity_remove` | エンティティを加える、スタックを落とす、エンティティを取り除く。 |
 | `live_entity_place`、`live_entity_move`、`live_entity_motion`、`live_entity_level` | ある場所に置く、ブロックが許すところまで動かす、速度を設定する、別のワールドに移す。 |
 | `live_entity_set` | `LIVE_FIELD_*` の数値を 1 つ設定します。ハート半分単位の体力、ティック単位の炎、ブロック単位の落下距離など。 |
@@ -405,6 +429,33 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 
 `entity_dismount` では、乗り手を降ろす場所をプラグインが決められます。`Vec3` で応答するか、何も応答せずサーバーの場所に任せます。`entity_seen` は、`live_entity_spawn_data` で `when_seen` を付けて求めたエンティティでだけ届き、そのプレイヤーに送るペイロードで応答します。プラグインの種類のエンティティは、`entity_load` の後にはじめてクライアントに送られるので、そこで設定したものは、`/summon` で加えられたエンティティでも間に合います。
 
+### 飛び道具 {#projectiles}
+
+`live` 権限を持つネイティブインスタンスで `calcite.projectiles` を使います。`ProjectileState.read` は種類、所有者の UUID（任意）、飛行フラグを返します。後のサーバーで追加された種類は、番号付きの `Other` になります。所有者の UUID は全桁がゼロの場合もあります。該当しないフィールドは `none` です。符号付きのカウンターは格納値を保ちます。矢とトライデントの `grounded_ticks` は消滅判定用のカウンターで、リセットされることがあります。
+
+この例では、現在の対象に命中できる場合に光の矢の発光時間を 120 ティックまで延ばします。別の対象に当たっても変更は矢に残ります。
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.projectiles.{ArrowEdit, ProjectileState}
+
+pub fn prepare_spectral_arrow(ctx: LiveCtx, projectile: Entity, target: Entity) -> bool ! AbiError {
+    let state = try ProjectileState.read(ctx, projectile)
+    let ticks = state.glow_ticks else return false
+    if ticks >= 120 { return false }
+    let allowed = try ProjectileState.can_hit(ctx, projectile, target)
+    if not allowed { return false }
+    let edit = ArrowEdit { glow_ticks: some(120) }
+    return try edit.apply(ctx, projectile)
+}
+```
+
+`ProjectileState.can_hit` は所有者、乗り物、チーム、接触履歴、ドラゴンの部位を調べます。命中やイベントは発生せず、権限も付与しません。距離、保護、ダメージは別に判定します。`projectile_hit_entity` は従来どおり命中の要求をキューに入れます。
+
+通常の矢と光の矢には `ArrowEdit` を使います。フィールドを一つ以上設定します。`pickup` は 0（禁止）、1（許可）、2（クリエイティブのみ）です。`critical` は真偽値、`pierce` は 0 から 127、`base_damage` は 0 以上 2147483647 以下の有限値です。`glow_ticks` に 0 以上の値を指定できるのは光の矢だけです。
+
+`apply` はすべての変更を検証し、運動状態と接触履歴を保ちます。変更があれば true、同じ値なら false を返します。その後にプラグインが失敗しても変更は残ります。無効なハンドルは `bad_handle`、消滅したエンティティは `stale_handle`、リモートまたは別ワールドのエンティティは `out_of_region`、種類や変更内容の誤りは `bad_argument`、接触処理の中断中は `conflict` になります。
+
 ## プレイヤー {#players}
 
 | 関数 | すること |
@@ -414,6 +465,7 @@ fn add_cart(c: LiveCtx, kind: RegistryEntry, world: World, x: f64, y: f64, z: f6
 | `live_player_cooldown`、`live_player_using` | アイテムのクールダウンと、使用ボタンを押し続けること。 |
 | `live_player_stack_cooldown` | スタックの `use_cooldown` のグループを使い、グループがなければアイテム ID を使います。 |
 | `live_player_grant`、`live_player_stat_add`、`live_player_stat_value` | 進捗の条件を与える、統計に加える、統計を読み取る。 |
+| `live_player_stat_edit` | スコアを変えずに統計値を修正します。 |
 | `live_may_build`、`live_may_build_as`、`live_may_use` | スポーン地点の保護、ワールドボーダー、ほかのプラグインの保護が、そのプレイヤーやオンラインでない人にブロックの変更を許すかどうかと、ゲームモードが許すかどうか。 |
 | `live_guarded` | ある位置にあるものをプラグイン自身が変えることを、ほかのプラグインの保護が許すかどうか。 |
 
@@ -443,6 +495,20 @@ pub fn award_uses(ctx: LiveCtx, player: Player, item: RegistryEntry) -> i32 ! Ab
 `named` には短い ID または名前空間付きの ID を渡します。組み込みカウンターは `StatisticKind.Custom.named("jump")` のように名前でのみ指定できます。サーバーは読み取りや加算のたびに名前を確認します。未知の名前には `not_found` を返します。既知の統計の初期値はゼロです。
 
 `award` は既定で 1 を加算します。ゼロまたは負の値を指定すると `bad_argument` を返します。サーバーはカウントの上限を `2147483647` とし、対応するスコアボードの目標を通常どおり更新します。
+
+`set_count`、`increase`、`decrease` はカウントを修正して新しい値を返します。任意の期待値には、このティックですでに獲得した分も含めます。一致しない場合は `conflict` を返します。加減する量には正の数を指定します。結果が 0 から 2147483647 の範囲を外れると `bad_argument` を返します。どちらのエラーでも値は変わりません。
+
+```calx
+import calcite.{AbiError, LiveCtx, Player}
+import calcite.statistics.{StatisticKind}
+
+pub fn undo_jump(ctx: LiveCtx, player: Player, displayed: i32) -> i32 ! AbiError {
+    let jumps = StatisticKind.Custom.named("jump")
+    return try jumps.decrease(ctx, player, expected: some(displayed))
+}
+```
+
+`add_objective` は組み込みの統計に対応するスコアボードの目標を作ります。既定のタイトルを使うには `none` を渡します。すでに目標があればそのまま残し、`false` を返します。獲得やリセットはスコアに反映されますが、値を修正してもスコアは変わりません。すでにある目標は別の統計を数えている場合があります。作った目標はプラグインを外しても残るため、名前にプラグインの ID を入れてください。
 
 ## コンテナとスタック {#containers-and-stacks}
 
@@ -528,12 +594,45 @@ fn send(c: LiveCtx, player: Player, channel: String, data: List<u8>) ! AbiError 
 | `live_portal_exit` | ネザーポータルの行き先。 |
 | `live_scores`、`live_score_set`、`live_objective_add` | スコアボードの目的。 |
 | `live_score_triggerable`、`live_score_set_triggerable` | `/trigger` を 1 回使えるか確認したり、使用を許可したりします。ロックを解除すると、スコアがなければ 0 で作成します。既存の値、表示名、数値の書式は変わりません。コマンドが成功すると再びロックされます。 |
+| `live_team`、`live_team_of`、`live_team_entry` | 名前やエントリーからチームを調べたり、エンティティのエントリーを取得したりします。 |
+| `live_team_members`、`live_team_edit`、`live_team_move` | メンバーの一覧の取得、設定の変更、エントリーの一括移動を行います。 |
+| `live_objective`、`live_objective_edit` | メインのスコアボード上の目的を一つ読み取り、編集します。 |
+| `live_score`、`live_score_edit`、`live_score_reset` | 一つのエントリーのスコアを読み取り、編集、削除します。 |
 | `live_text_resolve` | テキストの中のスコア、セレクター、NBT を埋めます。 |
 | `live_map`、`live_map_mark`、`live_map_unmark`、`live_map_mark_data` | 地図の場所と縮尺、そこにあるプラグインの印。 |
 
 API 1.97 以降、`live_particles` の振動パーティクルは移動中のエンティティを追跡できます。`destination` に対象の UUID を使った `{type:'minecraft:entity',source_entity:[I;1,2,3,4]}` を、`arrival_in_ticks` に正の整数を指定します。既定では対象の足元に向かいます。送信先の `y_offset` で足元からの高さを指定できます。立っているプレイヤーの目の高さなら 1.62 です。対象は同じワールドにいる必要があります。`far` や `only` を使っても、対象を追跡中のプレイヤーと対象のプレイヤー本人にしか見えません。
 
 `live_portal_exit` はチャンクを読み込む必要がある場合がありますが、呼び出しの間には読み込めません。最初は `conflict` を返し、そのティックの終わりから 100 ティックの間、同じ呼び出しが答えを返します。求めたことを覚えておき、次のティックでもう一度呼び出してください。
+
+### スコアボードのチーム {#scoreboard-teams}
+
+ライブ呼び出しでは既存のチームを扱い、変更をすぐに読み取れます。チームの作成、削除、書式設定やプレイヤーの割り当てを行う通常の呼び出しは引き続きキューに入ります。
+
+`LiveTeam.named` はチーム名の完全一致で検索します。所属先がない場合、`LiveTeam.of` は `none` を返し、`live_team_of` を直接呼ぶと 0 バイトが返ります。チームの `key` は名前と正のシリアル番号の組です。サーバーを再起動したりチームを作り直したりした後はキーを取り直してください。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.teams.{LiveTeam, TeamEdit, move_members}
+
+pub fn move_to_team(ctx: LiveCtx, holder: String, name: String) -> i32 ! AbiError {
+    let target = try LiveTeam.named(ctx, name)
+    let current = try LiveTeam.of(ctx, holder)
+    let source = if let team = current { some(team.key.copy()) } else { none }
+    return try move_members(ctx, [holder.copy()], source, some(target.key.copy()))
+}
+
+pub fn disable_friendly_fire(ctx: LiveCtx, name: String) -> bool ! AbiError {
+    let team = try LiveTeam.named(ctx, name)
+    return try team.key.edit(ctx, TeamEdit { friendly_fire: some(false) })
+}
+```
+
+`key.members(ctx)` はメンバー全員を読み取ります。`key.edit` は省略した設定を維持し、値が変わったときだけ true を返します。
+
+`move_members` は重複のない 1 から 256 件のエントリーをすべて確認してから移動します。所属先がない場合は移動元に、チームから外す場合は移動先に `none` を渡します。所属先やシリアル番号が異なると `conflict` を返します。
+
+チーム名は UTF-8 で 128 バイト、各エントリーは 1,024 バイトまでです。スナップショットと変更データはそれぞれ 256 KiB までです。メンバー一覧は最大 4,096 件で、各リストは 1 MiB が上限です。上限を超えると `budget_exceeded` を返します。それより大きいチームも設定の変更はでき、名前、設定、メンバーの合計が 1 MiB 以内ならメンバーを追加できます。
 
 ### ブロックの演出 {#block-effects}
 
@@ -551,6 +650,33 @@ pub fn preview_log(ctx: LiveCtx, world: World, pos: BlockPos, player: Player) ! 
 ```
 
 この例では、同じワールド内で距離が 64 ブロック未満のプレイヤーのうち、`player` 以外にブロック破壊時のパーティクルを表示します。`silent` を省略すると音も鳴ります。`some(player)` を省略すると付近の全員が対象になります。`BlockCue.brush_complete(state)` と `BlockCue.bone_meal()` も同じ方法で送れます。どちらも音が鳴ります。骨粉のパーティクルは、クライアント側で `pos` にあるブロックによって決まり、水か骨粉を使えるブロックでなければ表示されません。パケットで表現できる `pos.y` の範囲は -2048 から 2047 までです。
+
+### 目的とスコア {#objectives-and-scores}
+
+永続化されるメインのスコアボードには、`live` 権限のあるネイティブの `LiveCtx` から `calcite.live_scores` でアクセスします。`LiveObjective.named` はスナップショットを返し、その `key` で目的とスコアを読み書きします。`score` は一つのエントリーだけを読み取り、スコアがなければ `none` を返します。変更後は読み直してください。正の整数 `serial` は今回のサーバー起動中だけ有効です。目的がなければ `not_found`、同名の別の目的に置き換わっていれば `conflict` を返します。
+
+この例は書き込み可能な目的 `points` の数値を非表示にします。`edit_score` は先に数値を比較し、`create_score` はスコアが存在しないことを条件に新規作成します。すでに空欄なら false を返します。
+
+```calx
+import calcite.{AbiError, LiveCtx}
+import calcite.live_scores.{LiveObjective, ScoreEdit}
+import calcite.scoreboards.{ScoreFormat}
+
+pub fn blank_score(ctx: LiveCtx, holder: String) -> bool ! AbiError {
+    let points = (try LiveObjective.named(ctx, "points")).key
+    let blank = ScoreEdit { format: some(ScoreFormat.Blank) }
+    if let current = try points.score(ctx, holder) {
+        return try points.edit_score(ctx, holder, current.value, blank)
+    }
+    return try points.create_score(ctx, holder, 0, blank)
+}
+```
+
+`edit` は `ObjectiveEdit` を、`edit_score` と `create_score` は `ScoreEdit` を受け取ります。どちらも先に編集内容全体を検証し、変更があった場合だけ true を返します。変更は直ちに反映され、同じコールバックの後続処理でエラーが起きても残ります。省略したフィールドの値は変わりません。追跡中の目的やスコアの編集では、更新通知は 1 回につき最大 1 件です。`reset` はスコアを一つ削除し、なければ false を返します。`expected` と比較するのは数値だけです。値が一致しない場合や、読み取り専用の値を書き換える場合は `conflict` を返します。読み取り専用のスコアも `/scoreboard players reset` と同じように削除できます。新しいスコアには、指定しない限りラベルがありません。`auto_update` が有効な目的では、コマンド、トリガー、基準によってスコアが変わると、ラベルが対象の表示名になります。既存のスコアのラベルと数値形式は編集できます。新しいスコアはロックされています。表示を編集しても `/trigger` のロック状態は変わりません。
+
+低レベルの呼び出しでは無名の NBT 複合タグを使います。スコアがなければ 0 バイトを返します。`serial`、`value`、`expected` は `Int` です。`criterion` は文字列です。`slots` は表示スロット名を ID 順に並べたリストです。`hearts`、`auto_update`、`read_only`、`locked` は 0 または 1 の `Byte` フラグです。`title` と `label` は保存形式のテキストコンポーネントです。`format` の `type` は `minecraft:blank`、`value` にコンポーネントを持つ `minecraft:fixed`、またはスタイルのフィールドを持つ `minecraft:styled` です。後のバージョンでフィールド、スロット、形式が増えることがあります。SDK が知らない形式は `other_format` で受け取れます。
+
+`clear_label` または `clear_format` に `Byte` の 1 を指定し、対応する設定フィールドは省略します。空の編集、未知または重複したキー、矛盾するフィールド、型の誤りは `bad_argument` になります。目的とエントリーの名前はそれぞれ空にできず、UTF-16 で 32,767 符号単位、修正 UTF-8 で 65,535 バイトまでです。NBT の応答や編集が 256 KiB を超えるか、64 階層より深くなると `budget_exceeded` になります。
 
 ### 地図の印 {#marks-on-maps}
 

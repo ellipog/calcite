@@ -1174,6 +1174,47 @@ Die zwei besonderen Werte für `ticks` bei `server_pause_hold`.
 | `release` | 0 | Beendet die Anforderung dieses Plugins. |
 | `until_released` | 4294967295 | Gilt, bis das Plugin sie aufhebt. |
 
+### NetPayloadKind
+
+Anlass des Netzwerkaufrufs. In späteren Versionen können weitere Fälle hinzukommen, eine Eingabe mit einem dieser Fälle behält ihn aber.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `task_start` | 1 | Eine Konfigurationsaufgabe beginnt. Die Eingabe enthält die vom Client gemeldeten Kanäle, getrennt durch NUL-Bytes. |
+| `task_reply` | 2 | Eine Konfigurationsaufgabe erhält den Kanal als Protokollstring, gefolgt von den Nutzdaten. |
+| `login_declined` | 3 | Der Client hat eine Anmeldeanfrage abgelehnt. Die Eingabe ist leer. |
+| `login_reply` | 4 | Der Client hat eine Anmeldeanfrage beantwortet. Die Nutzdaten können leer sein. |
+| `config_payload` | 5 | Ein Kanal erhielt während der Konfiguration Nutzdaten außerhalb der laufenden Aufgabe seines Besitzers. |
+| `play_payload` | 6 | Ein Kanal erhielt im Spiel Nutzdaten. |
+
+### SoundFlag
+
+Woraus `flags` von `SoundOptions` besteht. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `seed` | 1 | `seed` verwenden, auch null. |
+| `inline` | 2 | Die vollständige Definition senden, auch wenn der Client den Sound unter einer ID kennt. |
+| `range` | 4 | `range` verwenden. Erfordert `inline`. |
+
+### StatisticEdit
+
+Direkte Änderung einer Spielerstatistik.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `set` | 1 | Den Zähler durch einen nichtnegativen Wert ersetzen. |
+| `increase` | 2 | Einen positiven Betrag addieren. |
+| `decrease` | 3 | Einen positiven Betrag abziehen. |
+
+### LootAdd
+
+Woraus `flags` von `loot_table_add` besteht. Eine Bitmenge.
+
+| Wert | Zahl | Bedeutung |
+| --- | --- | --- |
+| `data_packs` | 1 | Fügt die Pools auch dort hinzu, wo ein Datenpaket der Welt die Tabelle liefert. |
+
 ## Layouts {#layouts}
 
 Layouts sind feste Datensätze in Little-Endian-Reihenfolge, die in C, Calx und WASM identisch sind. Offsets und Größen sind in Byte angegeben.
@@ -2032,6 +2073,46 @@ Schaden durch die Leere für Lebewesen in einer geladenen Welt. 16 Byte, ausgeri
 | `offset` | `f64` | 0 | Höhe relativ zur unteren Baugrenze. Negative Werte legen die Grenze für den Schaden darunter. Der Standardwert ist -64. Schaden entsteht erst unterhalb dieser Schwelle. |
 | `amount` | `f32` | 8 | Schaden pro Treffer vor den üblichen Schadensregeln. Bei null entfällt der Treffer. |
 | `enabled` | `u32` | 12 | 1 bei aktiver Regel, sonst 0. |
+
+### SoundOptions
+
+Optionale Einstellungen für Klangvariante, Kodierung und Hörweite. Ungenutzte Felder auf null setzen. 16 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Mit Bit 1 diesen Startwert, auch null, verwenden, ohne eine Zufallszahl der Welt zu verbrauchen. |
+| `range` | `f32` | 8 | Mit Bit 4 ein endlicher, nicht negativer Radius in Blöcken. Erfordert Bit 2. |
+| `flags` | `u32` | 12 | Bits von `SoundFlag`: 1 für den Startwert, 2 für die vollständige Definition auch bei bekannter ID und 4 für eine feste Reichweite kombinieren. Andere Bits sind ungültig. |
+
+### LiveProjectile
+
+Aktueller Zustand des Projektils. Unbenutzte Felder sind null. Werte mit Vorzeichen werden wie gespeichert zurückgegeben, auch bei ungewöhnlichen Zählerständen. 48 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | Die oberen 64 Bit der Besitzer-UUID. `flags & 1` zeigt einen Besitzer auch bei einer UUID aus lauter Nullen an. |
+| `owner_least` | `u64` | 8 | Die unteren 64 Bit der Besitzer-UUID. |
+| `base_damage` | `f64` | 16 | Grundschaden von normalen Pfeilen und Spektralpfeilen. |
+| `grounded_ticks` | `i32` | 24 | Zähler für das Verschwinden feststeckender Pfeile und Dreizacke. Er kann zurückgesetzt werden und misst kein Alter. |
+| `glow_ticks` | `i32` | 28 | Dauer des Leuchtens in Ticks nach einem Treffer mit einem Spektralpfeil. |
+| `family` | `u32` | 32 | 1 Pfeil, 2 Spektralpfeil, 3 Dreizack, 4 Wurfgeschoss (auch Angelhaken und Raketen), 5 Feuerkugel (auch Shulker-Geschosse). Spätere Versionen können Familien hinzufügen. |
+| `flags` | `u32` | 36 | 1 Besitzer vorhanden, 2 Besitzer verlassen, 4 abgeschossen, 8 steckt fest (Pfeile und Dreizacke), 16 kritisch (nur Pfeile). |
+| `pickup` | `i32` | 40 | Aufheben von Pfeilen und Dreizacken. 0 nie, 1 erlaubt, 2 nur im Kreativmodus. |
+| `pierce` | `i32` | 44 | Durchschlagsstufe von normalen Pfeilen und Spektralpfeilen. |
+
+### LiveArrowEdit
+
+Ausgewählte Änderungen an einem normalen Pfeil oder Spektralpfeil. Nicht ausgewählte Werte werden ignoriert. 32 Byte, ausgerichtet auf 8.
+
+| Feld | Typ | Offset | Bedeutung |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Endlicher Wert von 0 bis einschließlich 2147483647. |
+| `fields` | `u32` | 8 | Kombiniere 1 Aufheben, 2 kritisch, 4 Durchschlag, 8 Grundschaden und 16 Leuchtdauer. Wähle mindestens ein Feld und setze keine weiteren Bits. |
+| `pickup` | `i32` | 12 | 0 nie, 1 erlaubt, 2 nur im Kreativmodus. |
+| `critical` | `u32` | 16 | 0 aus, 1 ein. |
+| `pierce` | `i32` | 20 | Durchschlagsstufe von 0 bis 127. |
+| `glow_ticks` | `i32` | 24 | Mindestens 0 Ticks, nur für Spektralpfeile. |
+| `reserved` | `u32` | 28 | Muss auch dann null sein, wenn andere Felder ignoriert werden. |
 
 ### LiveConversion
 

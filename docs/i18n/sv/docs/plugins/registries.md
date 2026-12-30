@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## Anrop {#calls}
 
-De här anropen fungerar bara i den globala instansen medan pluginen laddas. `recipe_register` har ett [eget avsnitt](#recipes).
+De här anropen fungerar bara i den globala instansen medan pluginen laddas. `recipe_register` och `loot_table_add` har egna avsnitt: [recept](#recipes) och [loot-tabeller](#loot-tables).
 
 | Anrop | Gör | Misslyckas med |
 | --- | --- | --- |
@@ -233,7 +233,7 @@ Om du vill visa en lista med [`dialog_show`](virtual-objects.md#pause-screen-dia
 | `REGISTRY_SOUND_EVENT` | `range`, det fasta avståndet som det hörs på. |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`. |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`; `fallback`, en vanilla-argumenttyp (standard `brigadier:string`). |
-| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` eller `neutral`; `color`, `0xRRGGBB`; `instant`. |
+| `REGISTRY_MOB_EFFECT` | `category`, `beneficial`, `harmful` eller `neutral`; `color`, `0xRRGGBB`; `instant`. `modifiers` är en lista över det den ändrar så länge den varar, var och en med `attribute`, ett vanilla-attribut som bara får stå en gång, `amount` som mängd per nivå och `operation`: `add_value` (standard), `add_multiplied_base` eller `add_multiplied_total`. Allt annat den gör sköter pluginen. Spelare och mobbar behåller den när de sparas, och `/effect` ger den med dess ID. En klient får bara veta om den när en ommappning innehåller den. |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`, dess sprite i klientens `map_decorations`-atlas (standard dess eget id); `show_on_item_frame`, om den ritas på en karta i en ram (standard false); `track_count`, om den räknas mot de 256 dekorationer som en karta kan ha innan den inte tar emot fler fanor (standard false). Märken av den sätts på kartor med [`live_map_mark`](live-instance.md#marks-on-maps). En klient utan den får dem inte skickade. |
 
 Nycklar som en post inte har får sina standardvärden, och nycklar som värden inte känner till behålls. Block och entitetstyper tar också `callbacks`, metoderna som deras plugin hanterar åt dem, nedan. Biomer och skadetyper behåller definitionen oförändrad. Värden kontrollerar [förtrollningar](#enchantments) med samma kodek som för datapaket.
@@ -645,11 +645,84 @@ Använd `GridIngredient` och `IngredientPart` från `calcite.ingredients` för e
 
 Med `Json` från `std.json` kräver `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` en bok med namnet Notes. Du kan också kontrollera `ItemName`, `Lore`, `ItemModel`, `CustomModelData`, `PotionContents` och `PotionDurationScale`. Ange varje villkor högst en gång. Det gällande värdet för varje angiven komponent måste stämma, även när det är ett standardvärde. Ytterligare komponenter är tillåtna. `recipe_register` kontrollerar hela receptet.
 
+`calcite.recipes` har fyra valfria hjälptyper. För varje typ ger `.json()` ett `Json`-värde. Anropa `.register(ctx)` vid inläsning för att registrera receptet med `recipe_register`.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` använder en `Cooker` (`Furnace`, `BlastFurnace`, `Smoker` eller `Campfire`). Sätt `ticks` till 1–32767 och `experience` till 0–32767. För lägereldar måste erfarenhetsvärdet vara noll.
+
+Använd `CraftingRecipe` med `CraftingGrid.Shaped(rows, keys)`, `Shapeless(ingredients)` eller `Transmute(input, material, count)`. I recept med och utan fast form kan `GridIngredient` kontrollera en föremålstagg eller komponenter.
+
+Använd `StonecuttingRecipe` för stenhuggaren. `SmithingRecipe` tar `SmithingResult.Transform(RecipeResult)` eller `SmithingResult.Trim(pattern)`. Rustningsdekorationer kräver alla tre ingrediensgrupperna, `template`, `base` och `addition`. Vid tillagning, stenhuggning, smide och omvandling ska varje lista innehålla minst ett vanligt föremålsnamn från Minecraft. Taggar kan inte användas här.
+
+`RecipeResult` innehåller `item`, `count` och det valfria fältet `components` med värden av typen `IngredientPart`. Servern kontrollerar fortfarande registerposter, ägarskap, stapelgränser, mönster och receptets storlek. I `Transmute` är `count` antalet materialrutor, 1 till 8. Resultatet måste ha antalet 1 och inga komponenter, och indata, material och resultat får inte ha något föremål gemensamt. `SmithingResult.Transform` kräver också antalet 1. En lista får inte nämna samma föremål två gånger.
+
 Ett recept med samma namn i ett datapaket har företräde. Som standard måste en plugin ange samma recept när den laddas om.
 
 Med `plugin-reload-registry-policy=reconfigure` anger du hela listan i `on_load`. Behåll namnet för att ändra ett recept, välj ett nytt namn för att lägga till ett recept eller utelämna receptet för att ta bort det. Vid en lyckad omladdning behålls pluginernas ordning och servern uppdaterar receptböckerna och förhandsvisningarna i öppna tillverkningsfönster. Om servern nekar omladdningen gäller de gamla recepten fortfarande.
 
 Anropet misslyckas med `bad_argument` för en definition som inte går att läsa eller är över 8192 byte, eller ett namn över 256 byte eller i en annan namnrymd, `conflict` för ett namn som redan används, `budget_exceeded` efter 256 recept för pluginen eller 1024 för alla pluginer, och `wrong_phase` efter laddningen.
+
+## Loot-tabeller {#loot-tables}
+
+`loot_table_add(table, definition, flags)` lägger till pooler i en loot-tabell medan pluginen laddas. Tabellen kan komma från vanilla, ett datapaket eller pluginen själv. Anropet kräver `registries` och API 1.157.
+
+`definition` är JSON-text som bara innehåller `pools`, skriven som i ett datapakets tabell. Poolerna slås efter tabellens egna, i den ordning pluginerna laddas. Servern lägger till dem när den laddar datapaketen, vid start och vid varje `/reload`, så ingen pluginkod körs när tabellen slås.
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+Med `flags` 0 förblir en tabell från ett av världens datapaket som paketet har den. Ange `LOOT_ADD_DATA_PACKS` för att lägga till poolerna även där.
+
+Servern utelämnar ett tillägg som den inte kan använda och loggar varför, med pluginens namn: tabellen finns inte, poolerna går inte att läsa eller så anger de något som saknas. Om en plugins pooler skulle hindra datapaketen från att laddas, till exempel med en tabell som innehåller sig själv, utelämnas alla tillägg från den pluginen.
+
+Som standard måste en omladdad plugin deklarera samma tillägg i samma ordning. Med `plugin-reload-registry-policy=reconfigure` ersätter den nya listan den gamla, och tabellerna ändras vid nästa `/reload`.
+
+En server med tillägg använder inte startcachen och tar därför längre tid att starta. En lång kedja av tabeller där var och en nämner nästa flera gånger kan göra laddningen mycket långsam. Pooler som skulle göra tabellen djupare än 512 nivåer utelämnas. Efter nästa `/reload` är en inaktiverad plugins pooler borta.
+
+Anropet ger `bad_argument` om tabellen inte är ett id eller är över 256 byte, om definitionen är över 8192 byte eller innehåller något annat än en lista `pools` som inte är tom, och vid andra flaggor. Det ger `budget_exceeded` vid fler än 256 tillägg för pluginen eller 1024 för alla, och `wrong_phase` efter laddningen.
 
 ## Instrument och jukeboxlåtar {#instruments-and-jukebox-songs}
 

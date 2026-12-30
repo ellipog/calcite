@@ -77,7 +77,7 @@ grant = ["registries"]
 
 ## 呼び出し {#calls}
 
-これらの呼び出しは、プラグインの読み込み中にグローバルインスタンスでのみ使えます。`recipe_register` は[専用の節](#recipes)で説明しています。
+これらの呼び出しは、プラグインの読み込み中にグローバルインスタンスでのみ使えます。`recipe_register` と `loot_table_add` は、それぞれ専用の節で説明しています：[レシピ](#recipes)、[ルートテーブル](#loot-tables)。
 
 | 呼び出し | 動作 | 失敗するステータス |
 | --- | --- | --- |
@@ -233,7 +233,7 @@ pub fn guide_file() -> (String, Json) ! AbiError {
 | `REGISTRY_SOUND_EVENT` | `range`（聞こえる固定の距離）。 |
 | `REGISTRY_RECIPE_SERIALIZER` | `codec`。 |
 | `REGISTRY_COMMAND_ARGUMENT_TYPE` | `codec`、`fallback`（バニラの引数の種類、既定値 `brigadier:string`）。 |
-| `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。 |
+| `REGISTRY_MOB_EFFECT` | `category`（`beneficial`、`harmful`、`neutral` のいずれか）、`color`（`0xRRGGBB`）、`instant`。`modifiers` は効果が続く間の変更のリストです。各項目の `attribute` はバニラの属性で、同じものは一度しか指定できません。`amount` はレベルごとの量、`operation` は `add_value`（既定）、`add_multiplied_base`、`add_multiplied_total` のいずれかです。それ以外の働きはプラグインが行います。プレイヤーとモブは保存後も効果を保ち、`/effect` では ID で付与できます。クライアントには、再マッピングに含まれる場合だけ伝えられます。 |
 | `REGISTRY_MAP_DECORATION_TYPE` | `asset_id`（クライアントの `map_decorations` アトラスにあるスプライト、既定値は自分の ID）、`show_on_item_frame`（額縁の中の地図にも描くかどうか、既定値 false）、`track_count`（256 個の装飾の上限に数えるかどうか。超えると地図は旗を受け付けません。既定値 false）。この種類の印は [`live_map_mark`](live-instance.md#marks-on-maps) で地図に付けます。この種類を持たないクライアントには送られません。 |
 
 エントリにないキーは既定値になり、ホストが知らないキーは保持されます。ブロックとエンティティの種類は `callbacks` も受け取ります。これはプラグインが代わりに処理するメソッドで、下で説明します。バイオームとダメージの種類の定義はそのまま保持されます。[エンチャント](#enchantments)はデータパックと同じコーデックで検証されます。
@@ -645,11 +645,84 @@ impl Part for Recipes {
 
 `std.json` の `Json` を使った `try GridIngredient.Matching("book", [IngredientPart.CustomName(Json.Str("Notes"))]).json()` は、Notes という名前の本を要求します。ほかに `ItemName`、`Lore`、`ItemModel`、`CustomModelData`、`PotionContents`、`PotionDurationScale` を指定できます。各条件は一度だけ指定してください。指定した各コンポーネントは既定値を含む実効値が一致する必要があります。ほかのコンポーネントが付いていても構いません。`recipe_register` はレシピ全体を検証します。
 
+`calcite.recipes` には必要に応じて使えるヘルパーが 4 種類あります。いずれも `.json()` で `Json` を返します。ロード時に `.register(ctx)` を呼ぶと `recipe_register` でレシピを登録します。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.recipes.{Cooker, CookingCategory, CookingRecipe, RecipeResult}
+
+pub fn register_kiln(ctx: GlobalCtx) ! AbiError {
+    let kiln = CookingRecipe {
+        name: "blue_glass",
+        cooker: Cooker.Furnace,
+        input: ["lapis_lazuli"],
+        result: RecipeResult { item: "blue_stained_glass", count: 2 },
+        ticks: 100,
+        experience: 0.25f32,
+        category: CookingCategory.Blocks,
+        group: "colored_glass",
+    }
+    try kiln.register(ctx)
+}
+```
+
+`CookingRecipe` の `Cooker` には `Furnace`、`BlastFurnace`、`Smoker`、`Campfire` のいずれかを指定します。`ticks` は 1～32767、`experience` は 0～32767 です。焚き火では経験値を 0 にします。
+
+`CraftingRecipe` には `CraftingGrid.Shaped(rows, keys)`、`Shapeless(ingredients)`、`Transmute(input, material, count)` のいずれかを使います。定形と不定形のレシピでは `GridIngredient` でアイテムタグやコンポーネントを照合できます。
+
+石切台には `StonecuttingRecipe` を使います。`SmithingRecipe` には `SmithingResult.Transform(RecipeResult)` または `SmithingResult.Trim(pattern)` を指定します。装飾には `template`、`base`、`addition` の 3 組の入力がすべて必要です。調理、石切り、鍛冶、変換の材料には、Minecraft 標準のアイテム名を 1 つ以上含むリストを使います。タグは使えません。
+
+`RecipeResult` には `item`、`count` と、省略可能な `components` を指定します。コンポーネントには `IngredientPart` の値を使います。サーバーは引き続きレジストリの項目、所有権、スタック上限、模様、レシピのサイズを確認します。`Transmute` の `count` は素材スロットの数で、1～8 です。完成品は個数を 1 にし、コンポーネントは付けられません。入力、素材、完成品に同じアイテムは使えません。`SmithingResult.Transform` の完成品も個数は 1 です。1 つのリストに同じアイテムを 2 回書くことはできません。
+
 同じ名前のデータパックのレシピがあれば、そちらが優先されます。既定では、プラグインのリロード時に同じレシピを宣言する必要があります。
 
 `plugin-reload-registry-policy=reconfigure` の場合は、`on_load` ですべてのレシピを宣言します。変更するレシピには同じ名前を使い、追加するレシピには新しい名前を付けます。削除するレシピは宣言から外します。リロードに成功すると、プラグインの順序は変わらず、レシピ本と開いているクラフト画面の出力プレビューが更新されます。サーバーがリロードを拒否した場合は、元のレシピが引き続き使われます。
 
 読み取れない定義、8192 バイトを超える定義、256 バイトを超える名前、別の名前空間の名前は `bad_argument`、使用済みの名前は `conflict`、プラグインのレシピが 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
+
+## ルートテーブル {#loot-tables}
+
+`loot_table_add(table, definition, flags)` は、プラグインの読み込み中にルートテーブルへプールを追加します。対象はバニラ、データパック、プラグイン自身のどのテーブルでもかまいません。`registries` と API 1.157 が必要です。
+
+`definition` は `pools` だけを含む JSON テキストで、データパックのテーブルと同じ書き方をします。追加したプールは、テーブル自身のプールの後に、プラグインの読み込み順で抽選されます。サーバーは起動時と `/reload` のたびに、データパックを読み込むときに追加します。そのため、抽選時にプラグインのコードは実行されません。
+
+```calx
+import calcite.{AbiError, GlobalCtx}
+import calcite.attrs.{plugin}
+import calcite.kit.{Part}
+
+@plugin(id: "tags", name: "Tags", version: "0.1.0")
+pub struct Tags {
+    loot: Loot
+}
+
+pub struct Loot {}
+
+impl Part for Loot {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        // One dungeon chest in ten gets an extra name tag.
+        try ctx.loot_table_add(String("minecraft:chests/simple_dungeon"), String(#"
+            {
+              "pools": [{
+                "rolls": 1,
+                "condition": { "type": "minecraft:random_chance", "chance": 0.1 },
+                "entries": [{ "type": "minecraft:item", "name": "minecraft:name_tag" }]
+              }]
+            }
+        "#), 0)
+    }
+}
+```
+
+`flags` が 0 の場合、ワールドのデータパックが提供するテーブルはそのまま残ります。そこにも追加するには `LOOT_ADD_DATA_PACKS` を渡します。
+
+使えない追加は除外され、理由がプラグイン名とともにログに記録されます。テーブルが存在しない場合、プールを読み取れない場合、存在しないものを参照している場合です。自分自身を含むテーブルのように、プラグインのプールが原因でデータパックを読み込めなくなる場合は、そのプラグインの追加がすべて除外されます。
+
+既定では、プラグインのリロード時に同じ追加を同じ順序で宣言する必要があります。`plugin-reload-registry-policy=reconfigure` の場合は、新しい一覧が古い一覧を置き換え、テーブルは次の `/reload` で変わります。
+
+追加があるサーバーは起動キャッシュを使わないため、起動に時間がかかります。各テーブルが次のテーブルを何度も参照する長い連鎖があると、読み込みが非常に遅くなることがあります。テーブルが 512 階層を超えるプールは除外されます。無効になったプラグインのプールは、次の `/reload` でなくなります。
+
+テーブルが ID でないか 256 バイトを超える場合、定義が 8192 バイトを超えるか空でない `pools` のリスト以外を含む場合、その他のフラグを渡した場合は `bad_argument` で失敗します。プラグインの追加が 256 個、または全プラグインの合計が 1024 個を超えると `budget_exceeded`、読み込み後は `wrong_phase` で失敗します。
 
 ## 楽器とジュークボックスの曲 {#instruments-and-jukebox-songs}
 

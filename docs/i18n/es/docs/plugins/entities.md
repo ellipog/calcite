@@ -47,6 +47,32 @@ Los eventos regionales, las tareas que siguen a un jugador y los comandos region
 
 Falla con `stale_handle` para una entidad que no encuentra y con `out_of_region` para una que está en otra región.
 
+## Acceso a chunks y consultas de entidades {#chunk-access-and-entity-queries}
+
+Desde la API 1.154, `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` comprueba todos los chunks entre las dos esquinas, ambas incluidas. Devuelve `bad_argument` si los límites están invertidos, hay más de 1024 chunks o algún chunk queda fuera del rango `i32` de coordenadas de bloque. Un identificador de mundo obsoleto da `stale_handle`.
+
+Una región devuelve verdadero solo si posee todos los chunks. Los prestados para esta llamada también cuentan. Para un área válida, el ámbito de servidor con `whole_world` devuelve verdadero. Los ámbitos global y en vivo devuelven falso. El resultado no identifica al propietario ni garantiza que los chunks estén cargados, que puedas escribir o que conserves el acceso en otra llamada.
+
+En `calcite.regions`, `owns_chunk`, `owns_block` y `owns_location` comprueban un cuadrado de radio de 0 a 15 chunks. El valor predeterminado es 0. `owns_entity` devuelve falso ante `out_of_region` y propaga los demás errores.
+
+`ctx.entities_in_box_filtered(world, box, filter)` usa una `BlockBox` y un `Filter` que este plugin registró en la carga actual. Conserva la prueba de posición, la instantánea y el orden de `entities_in_box` sin ampliar el acceso.
+
+Las funciones del SDK `entities` y `nearest` aceptan un filtro opcional. Comprueban posiciones exactas dentro de una `Aabb`, incluidos los límites inferiores y excluidos los superiores. `nearest` recibe un punto `Vec3` y elige la primera coincidencia si las distancias son iguales. Usa una longitud positiva en cada eje y un punto de coordenadas finitas.
+
+`count_in_block` devuelve `none` fuera de la región y `some(0)` para un bloque accesible sin coincidencias.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## Armas de ataque {#attack-weapons}
 
 Usa `AttackWeapon.read(ctx, entity)` en una región o con `whole_world`. Para un jugador, pasa el resultado de `ctx.player_entity(player)`. En una instancia en vivo usa `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). La lectura muestra la pila actual. Los cambios en cola surten efecto al confirmarse.
@@ -66,6 +92,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 ```
 
 Las flechas normales y espectrales guardan el arma por separado del objeto que se recoge. `saved_launcher()` reconoce el arco o la ballesta por el ID guardado y conserva los demás ID como `SavedLauncher.Other(id)`. Un comando puede definir esa pila y los impactos pueden desgastar el arma hasta romperla. El ID por sí solo no indica cómo se disparó la flecha. Los tridentes, las bolas de nieve y las bolas de hielo usan su propia pila. El SDK conserva un origen desconocido como `WeaponSource.Other(name)`. Los cohetes de fuegos artificiales carecen de ranura de arma.
+
+## Objeto en uso {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` lee el objeto que usaba un jugador, una criatura viva o un soporte para armaduras en la última actualización. `ActiveUse.player(ctx, player)` busca la entidad con `player_entity`. Ambos usan `entity_active_item` en `RegionCtx` o `ServerCtx`. La función debe tener acceso a la entidad local. No hace falta ningún permiso adicional. En `LiveCtx`, `ActiveUse.live(ctx, entity)` usa `live_entity_active_item` con el permiso `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+La lectura no cambia nada y omite los cambios de ranura pendientes. Si no hay un objeto en uso o una pila utilizable, el compuesto NBT sin nombre está vacío y se obtiene `none`. En los demás casos, `hand` es un Int (`HAND_MAIN` = 0 o `HAND_OFF` = 1) e `item` es un Compound que se lee como una copia de tipo `ItemEdit`. Usa `item_id()` y `amount()` para consultar la pila.
+
+`duration`, `remaining` y el campo opcional `block_delay` son valores Int con signo en ticks. Solo `remaining` puede ser negativo. `elapsed()` resta `remaining` de `duration` en `i64`. Solo los jugadores pueden tener un tiempo de espera para bloquear. El cálculo tiene en cuenta los valores predeterminados, las sustituciones y las eliminaciones. `blocking()` devuelve true si existe ese tiempo de espera y ya ha transcurrido. No predice impactos ni daños. En los jugadores, `duration` es la duración con la que empezó el uso. En los mobs se calcula a partir del montón que usan ahora.
+
+La lectura falla si el identificador ya no es válido, la entidad no es un ser vivo, falta el vínculo con la entidad, la región no corresponde o la respuesta supera 1 MiB. En `entity_land` y `mob_item_damage` no se puede leer el mob del propio evento y se obtiene `wrong_phase`.
+
+## Controles de la entidad {#actor-controls}
+
+En `LiveCtx`, `ActorControls.read(ctx, entity)` de `calcite.actor_controls` llama a `live_actor_controls` con el permiso `live`. Siempre devuelve `horizontal_collision` y `vertical_collision`. Si faltan datos del terreno o de los bloques, `climbing` vale `none`. La lectura nunca solicita chunks.
+
+Para un jugador, `source` es `ControlSource.Player` con las últimas teclas recibidas en `PlayerKeys`. Los bits de `input_flags` corresponden a `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) y `sprint()` (64). La izquierda es positiva en `sideways_axis()` y el avance en `forward_axis()`. Las teclas opuestas se anulan. La lectura no deduce el ángulo de giro del jugador ni si intenta subir.
+
+Para criaturas y soportes para armaduras, `ControlSource.Mob` contiene un `MobControls` con `body_yaw`, `sideways`, `upward`, `forward` y `jumping`. La lectura no mide el desplazamiento ni predice el movimiento. Falla si el identificador ya no es válido, la entidad es remota o no es un ser vivo, o la respuesta supera los 1024 bytes.
 
 ## Objetos soltados {#dropped-items}
 
@@ -295,6 +349,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 El último argumento de `DisplayEdit.apply` fija un nuevo retardo en ticks para iniciar la interpolación. El servidor lo envía a los espectadores y lo omite al guardar. `teleport_duration` admite de 0 a 59 ticks. `Brightness` fija la luz de bloque y la del cielo, ambas de 0 a 15. `clear_brightness` elimina el ajuste y la entidad vuelve a usar la luz del mundo. El editor rechaza dimensiones y duraciones negativas, transformaciones con valores no finitos y cuaterniones de rotación de longitud cero.
 
+`DisplayEdit.update` usa `entity_display_update` para poner en cola los ajustes de una entidad de visualización existente sin volver a cargar su contenido. Requiere `world_write`. Este ejemplo devuelve el retardo de inicio anterior y sustituye la transformación por una escala uniforme de 2.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+Indica al menos un ajuste. Omite `text`, `block`, `style` e `item_display`. Si usas `matrix`, pasa 16 valores `f32` por filas y omite `transformation`. Usa `clear_brightness` para recuperar la luz del mundo y asigna `some(-1)` a `glow_color_override` para quitar el color de brillo.
+
+`interpolation_delay` llama a `entity_display_delay` para leer el retardo de inicio con signo que registra el servidor en ticks. No indica cuánto tiempo queda en el cliente. Si omites `start_interpolation`, el cliente conserva su momento de inicio. En ese caso, cambiar `width`, `height`, `view_range`, `glow_color_override` o `teleport_duration` no afecta a una animación en curso. Cambiar la transformación, `billboard`, `brightness`, los ajustes de sombra o `interpolation_duration` hace que dé un salto. Para cambiarlos a mitad de la animación, pasa `some(0)` como retardo y pon en `interpolation_duration` los ticks que quedan. `DisplayEdit.update` también acepta una entidad de visualización generada en la misma llamada o la que recibe un manejador de `entity_spawn`. Cualquier retardo explícito la reinicia, incluso si vuelves a indicar cero. Tras fijar `teleport_duration`, espera una actualización de seguimiento antes de mover la entidad.
+
+`entity_display_update` recibe un compuesto NBT sin nombre de hasta 4096 bytes. Usa los nombres de los campos guardados y, si lo necesitas, el entero `start_interpolation`. `interpolation_duration`, `teleport_duration` y `glow_color_override` son enteros. `billboard` es una cadena. `view_range`, `shadow_radius`, `shadow_strength`, `width` y `height` son valores de tipo float finitos y no negativos. Para `brightness`, envía un compuesto con los enteros `block` y `sky` o el byte `0b` para quitar el ajuste. `transformation` admite una lista de 16 valores float por filas o un compuesto con cuatro listas de valores float. `translation` y `scale` llevan 3 valores cada una, y `left_rotation` y `right_rotation`, 4 cada una.
+
 Usa `DisplayEdit.spawn` con `DisplayKind.Item(some(stack))` para un `ItemEdit`. Las ediciones posteriores permiten cambiar `item_display` y conservar la pila. Combinar componentes de objetos no garantiza que se reemplace la pila entera. Para mostrar un bloque, proporciona un `BlockData` resuelto.
 
 ## Órdenes a mobs {#mob-orders}
@@ -393,6 +473,27 @@ Una probabilidad base de `0` omite la tirada normal de equipo. Hasta `1` inclusi
 Usa valores finitos y no negativos. `set_drop_chance(slot)` restablece el valor predeterminado de `0.085`. Prevalece la última edición de cada ranura. `apply(ctx)` pone en cola una sola operación de combinación con `world_write` que incluye solo las probabilidades editadas. Vuelve a leerlas en una llamada posterior para ver el resultado. Una instancia en vivo usa `MobEquipment.live(ctx, mob)` y `apply_live(ctx)` para aplicar el cambio de inmediato.
 
 Ambas llamadas vuelven a leer los datos de la criatura. Si ha cambiado el objeto, la cantidad o los componentes de alguna ranura editada, se rechaza toda la edición con `STATUS_CONFLICT`. En una región el equipo aún puede cambiar entre esta comprobación y la ejecución de la operación en cola.
+
+`EquipmentEdit.live(ctx, entity)` registra el mundo, el UUID, el tipo y el equipo guardado de una entidad viva que no sea un jugador. Este ejemplo equipa a un guardia con casco y espada en una sola operación.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Usa `set` para editar cualquiera de las ocho ranuras. Pasa `none` para vaciarla. `replace_armor` recibe un `ArmorContents` y reemplaza las cuatro ranuras de los pies a la cabeza. `clear_armor()` vacía esas cuatro y `clear()` vacía las ocho.
+
+`apply` (`live_equipment_apply`) comprueba que el mundo, el UUID y el tipo sigan coincidiendo. Solo compara los objetos guardados en las ranuras que has editado. Un conflicto o una pila incompatible produce un error. Los cambios se aplican todos juntos de inmediato o no se aplica ninguno. Devuelve `true` si algo cambió y `false` si todo ya coincidía.
+
+`quiet` vale `false` de forma predeterminada. Pasar `true` silencia solo los sonidos de equipamiento que generaría esta edición. Las reglas habituales de los comandos determinan qué cabe en cada ranura. Puede que la criatura no use el objeto. Las probabilidades de que lo suelte no cambian.
 
 ## Soportes para armaduras {#armor-stands}
 

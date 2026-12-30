@@ -1919,3 +1919,51 @@ Outro plugin começou ou deixou de exportar um serviço. Requer `events` e `mess
 | `name` | `str` | não | O nome público do serviço, sem o prefixo `live:`. |
 | `version` | `str` | não | A versão exportada, sem metadados de compilação. |
 | `reason` | `str` | não | `export` adiciona um registro. Os avisos `reload`, `unload`, `faults` e `budget` removem um registro. |
+
+## terrain_result
+
+Envia os resultados à instância do plugin que os solicitou. Cada linha descreve uma verificação anterior. Verifique o chunk novamente antes de usá-lo.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 120 | 1.154 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número positivo que `terrain_request_batch` retorna. |
+| `world` | [`handle:world`](README.md#handles) | não | O mundo solicitado. O identificador pode ter expirado. |
+| `chunks` | `nbt` | não | Na ordem do pedido, incluindo duplicatas. Cada composto contém as coordenadas de chunk `x` e `z`, o `tick` do servidor e um `status` de `ready`, `expired` ou `closed`. `tick` é o momento da verificação, como `server_tick` informa. Versões futuras podem adicionar mais estados. |
+
+## player_profile_result
+
+Resultado para a instância do plugin que fez a consulta. Requer `net_http`. Recarregar ou desativar o plugin interrompe a entrega. As chamadas em andamento ocupam suas vagas até o servidor recolher as respostas.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 121 | 1.160 | global | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `request` | `i64` | não | O número positivo retornado pela consulta. Se um comando responder com erro, o servidor descartará as consultas que ele enfileirou. |
+| `cached` | `bool` | não | Resultado encontrado no cache de perfis compartilhado e de tamanho limitado, inclusive se a resposta salva for negativa. |
+| `status` | `i32` | não | `ok` se houver um perfil, `not_found` se nenhuma conta corresponder ou uma consulta só ao cache não encontrar nada, `io_error` se os serviços de contas falharam ou estão em pausa após falhas, `budget_exceeded` se o perfil for grande demais. |
+| `profile` | `nbt` | não | UUID, nome e propriedades com assinaturas opcionais. O servidor pode agrupar as propriedades por nome ao montar o evento. Opcional. |
+
+## portal_exit
+
+Disparado uma vez para a entidade que atravessa o portal quando o ponto de chegada e a velocidade já foram definidos, após `portal_use` e as mudanças de `player_teleport`. O filtro seleciona essa entidade. A viagem ainda pode falhar. Definir ou remover `velocity` exige `world_write`. O evento não pode ser cancelado. Cancele `portal_use` para impedir uma viagem.
+
+| ID | Desde | Escopos | Cancelável | Recurso |
+| --- | --- | --- | --- | --- |
+| 122 | 1.164 | region | não | `core` |
+
+| Campo | Tipo | Mutável | Descrição |
+| --- | --- | --- | --- |
+| `entity` | [`handle:entity`](README.md#handles) | não | A entidade que viaja, no mundo de origem. Se não for um jogador, leia com `entity_snapshot`. O NBT dela não pode ser lido aqui e, a caminho de outro mundo, as outras chamadas retornam `stale_handle`. |
+| `from` | [`handle:world`](README.md#handles) | não | O mundo de onde ela sai. |
+| `to` | [`handle:world`](README.md#handles) | não | O mundo de destino após as alterações. |
+| `portal` | `str` | não | A rota original, `nether`, `end` ou `gateway`. |
+| `destination` | `vec3` | não | As coordenadas finais de chegada em `to`. |
+| `before` | `vec3` | não | O movimento usado no cálculo. Para um jogador, é o último movimento conhecido pelo servidor. Um veículo pode usar o movimento de quem o conduz. Esse valor pode diferir da velocidade armazenada. |
+| `proposed` | `vec3` | não | A velocidade absoluta padrão depois de mudar de direção ou zerar a velocidade, em blocos por tick. Pode passar do que `velocity` aceita. |
+| `velocity` | `vec3` | sim | Velocidade absoluta para esta viagem. O campo começa ausente. Cada componente deve ser finito e ficar entre -10 e 10 blocos por tick, inclusive. Mesmo com o valor de `proposed`, a velocidade passa a ser absoluta. Remova o campo para manter os sinalizadores relativos habituais. Opcional. |

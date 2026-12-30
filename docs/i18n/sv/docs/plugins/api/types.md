@@ -1174,6 +1174,47 @@ De två särskilda värdena för `ticks` i `server_pause_hold`.
 | `release` | 0 | Återkallar den här pluginens begäran. |
 | `until_released` | 4294967295 | Gäller tills pluginen återkallar den. |
 
+### NetPayloadKind
+
+Orsaken till nätverksanropet. Senare versioner kan lägga till fler fall, men indata som redan har ett av dem behåller det.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `task_start` | 1 | En konfigurationsuppgift börjar. Indata listar de kanaler som klienten har anmält, åtskilda av NUL-byte. |
+| `task_reply` | 2 | En konfigurationsuppgift tar emot kanalen som en protokollsträng följd av nyttolasten. |
+| `login_declined` | 3 | Klienten avböjde en fråga vid inloggning. Indata är tomma. |
+| `login_reply` | 4 | Klienten besvarade en fråga vid inloggning. Nyttolasten kan vara tom. |
+| `config_payload` | 5 | En kanal tog emot data under konfigurationen utanför ägarens pågående uppgift. |
+| `play_payload` | 6 | En kanal tog emot data under spel. |
+
+### SoundFlag
+
+Det som `flags` i `SoundOptions` består av. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `seed` | 1 | Använd `seed`, även noll. |
+| `inline` | 2 | Skicka hela definitionen, även för ett ljud som klienten känner till med ett ID. |
+| `range` | 4 | Använd `range`. Kräver `inline`. |
+
+### StatisticEdit
+
+En direkt ändring av en spelares statistik.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `set` | 1 | Ersätt räknarens värde med ett icke-negativt tal. |
+| `increase` | 2 | Lägg till ett positivt belopp. |
+| `decrease` | 3 | Dra av ett positivt belopp. |
+
+### LootAdd
+
+Vad `flags` i `loot_table_add` består av. En bitmängd.
+
+| Värde | Nummer | Betydelse |
+| --- | --- | --- |
+| `data_packs` | 1 | Lägg till poolerna även där ett av världens datapaket har tabellen. |
+
 ## Layouter {#layouts}
 
 Layouter är fasta little-endian-poster, likadana i C, Calx och WASM. Förskjutningar och storlekar anges i byte.
@@ -2032,6 +2073,46 @@ Skada från tomrummet för levande varelser i en inläst värld. 16 byte, juster
 | `offset` | `f64` | 0 | Höjd i förhållande till den nedre bygggränsen. Negativa värden placerar skadegränsen under bygggränsen. Standardvärdet är -64. Skada uppstår först under skadegränsen. |
 | `amount` | `f32` | 8 | Skada per träff före vanliga skaderegler. Noll hoppar över träffen. |
 | `enabled` | `u32` | 12 | 1 om regeln är aktiv, annars 0. |
+
+### SoundOptions
+
+Valfria inställningar för ljudvariant, kodning och räckvidd. Sätt oanvända fält till noll. 16 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `seed` | `i64` | 0 | Med bit 1 används detta frö, även noll, utan att förbruka ett slumptal från världen. |
+| `range` | `f32` | 8 | Med bit 4 en ändlig, icke-negativ radie i block. Kräver bit 2. |
+| `flags` | `u32` | 12 | Bitar från `SoundFlag`: 1 för frö, 2 för att skicka hela definitionen även för ett känt ID och 4 för fast räckvidd. Övriga bitar är ogiltiga. |
+
+### LiveProjectile
+
+Projektilens aktuella tillstånd. Oanvända fält är noll. Värden med tecken läses som de är lagrade, även ovanliga räknarvärden. 48 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `owner_most` | `u64` | 0 | De högsta 64 bitarna i ägarens UUID. `flags & 1` anger att ägaren finns även om alla bitar i UUID-värdet är noll. |
+| `owner_least` | `u64` | 8 | De lägsta 64 bitarna i ägarens UUID. |
+| `base_damage` | `f64` | 16 | Grundskada för vanliga pilar och spektralpilar. |
+| `grounded_ticks` | `i32` | 24 | Räknare för när fastsittande pilar och treuddar försvinner. Den kan nollställas och mäter inte åldern. |
+| `glow_ticks` | `i32` | 28 | Hur många tick en spektralpil får målet att glöda. |
+| `family` | `u32` | 32 | 1 pil, 2 spektralpil, 3 treudd, 4 kastat föremål (även fiskekrokar och raketer), 5 eldklot (även shulkerkulor). Senare versioner kan lägga till familjer. |
+| `flags` | `u32` | 36 | 1 har ägare, 2 har lämnat ägaren, 4 avfyrad, 8 sitter fast (pilar och treuddar), 16 kritisk (bara pilar). |
+| `pickup` | `i32` | 40 | Upplockning av pilar och treuddar. 0 aldrig, 1 tillåten, 2 bara i kreativt läge. |
+| `pierce` | `i32` | 44 | Genomträngningsnivå för vanliga pilar och spektralpilar. |
+
+### LiveArrowEdit
+
+Valda ändringar av en vanlig pil eller spektralpil. Värden som inte valts ignoreras. 32 byte, justerat till 8.
+
+| Fält | Typ | Förskjutning | Betydelse |
+| --- | --- | --- | --- |
+| `base_damage` | `f64` | 0 | Ändligt värde från och med 0 till och med 2147483647. |
+| `fields` | `u32` | 8 | Kombinera 1 upplockning, 2 kritisk, 4 genomträngning, 8 grundskada och 16 glödtid. Välj minst ett fält och inga andra bitar. |
+| `pickup` | `i32` | 12 | 0 aldrig, 1 tillåten, 2 bara i kreativt läge. |
+| `critical` | `u32` | 16 | 0 av, 1 på. |
+| `pierce` | `i32` | 20 | Genomträngningsnivå från 0 till 127. |
+| `glow_ticks` | `i32` | 24 | Minst 0 tick, bara för spektralpilar. |
+| `reserved` | `u32` | 28 | Måste vara noll även när andra fält ignoreras. |
 
 ### LiveConversion
 

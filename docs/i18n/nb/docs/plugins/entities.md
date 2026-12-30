@@ -47,6 +47,32 @@ Vanlige regionhendelser, oppgaver som følger en spiller og regionkommandoer kan
 
 Kallet gir `stale_handle` hvis entiteten ikke finnes, og `out_of_region` hvis den er i en annen region.
 
+## Tilgang til chunker og søk etter entiteter {#chunk-access-and-entity-queries}
+
+Fra API 1.154 sjekker `ctx.region_owns_chunks(world, min_x, min_z, max_x, max_z)` alle chunkene mellom de to hjørnene, med begge hjørnene inkludert. Omvendte grenser, mer enn 1024 chunker eller en chunk utenfor `i32`-området for blokkkoordinater gir `bad_argument`. Et utdatert verdenshåndtak gir `stale_handle`.
+
+En region gir bare sann hvis den eier alle chunkene. Chunker lånt ut til dette kallet teller med. For et gyldig område gir serverkonteksten med `whole_world` sann. Global kontekst og live-kontekst gir usann. Resultatet sier ikke hvem som eier chunkene og garanterer verken at de er lastet inn, at du kan skrive eller at du har tilgang ved neste kall.
+
+I `calcite.regions` sjekker `owns_chunk`, `owns_block` og `owns_location` et kvadrat med radius fra 0 til 15 chunker. Standardverdien er 0. `owns_entity` gir usann ved `out_of_region` og sender andre feil videre.
+
+`ctx.entities_in_box_filtered(world, box, filter)` tar en `BlockBox` og et `Filter` som programtillegget registrerte da det sist ble lastet inn. Posisjonstesten, øyeblikksbildet og rekkefølgen er de samme som for `entities_in_box`. Filteret utvider ikke tilgangen.
+
+SDK-funksjonene `entities` og `nearest` tar et valgfritt filter. De tester nøyaktige posisjoner i en `Aabb` med nedre grenser inkludert og øvre grenser utelatt. `nearest` tar et punkt av typen `Vec3` og velger første treff ved lik avstand. Bruk positiv lengde langs hver akse og et punkt med endelige koordinater.
+
+`count_in_block` gir `none` utenfor regionen og `some(0)` for en tilgjengelig blokk uten treff.
+
+```calx
+import calcite.{AbiError, BlockPos, Filter, RegionCtx, World}
+import calcite.geometry.{block_bounds}
+import calcite.regions.{entities, owns_block}
+
+pub fn count_in_block(ctx: RegionCtx, world: World, at: BlockPos, wanted: Filter) -> usize? ! AbiError {
+    if not (try owns_block(ctx, world, at)) { return none }
+    let matches = try entities(ctx, world, block_bounds(at), filter: some(wanted))
+    return some(matches.len())
+}
+```
+
 ## Våpen i angrep {#attack-weapons}
 
 Bruk `AttackWeapon.read(ctx, entity)` i en region eller med `whole_world`. For en spiller sender du inn resultatet fra `ctx.player_entity(player)`. I en live-instans bruker du `AttackWeapon.live(ctx, entity)` (`live_entity_weapon`). Kallet leser stabelen slik den er nå. Endringer i kø får virkning når de er gjennomført.
@@ -66,6 +92,34 @@ pub fn saved_crossbow(ctx: RegionCtx, arrow: Entity) -> ItemEdit? ! AbiError {
 ```
 
 Vanlige piler og spektralpiler lagrer våpenet og gjenstanden som kan plukkes opp, hver for seg. `saved_launcher()` kjenner igjen bue og armbrøst på den lagrede ID-en og beholder andre ID-er som `SavedLauncher.Other(id)`. En kommando kan angi stabelen, og treff kan slite ut våpenet. ID-en alene sier ikke hvordan pilen ble skutt. Treforker, snøballer og iskuler bruker sin egen stabel. SDK-et beholder ukjente kilder som `WeaponSource.Other(name)`. Fyrverkeriraketter har ingen våpenplass.
+
+## Gjenstand i bruk {#active-item-use}
+
+`ActiveUse.read(ctx, entity)` leser gjenstanden en spiller, en levende skapning eller et rustningsstativ brukte ved siste oppdatering. `ActiveUse.player(ctx, player)` finner entiteten med `player_entity`. Begge bruker `entity_active_item` i `RegionCtx` eller `ServerCtx`. Tilbakekallet må ha tilgang til den lokale entiteten. Det kreves ingen ekstra tillatelse. I `LiveCtx` bruker `ActiveUse.live(ctx, entity)` kallet `live_entity_active_item` med tillatelsen `live`.
+
+```calx
+import calcite.{AbiError, Player, RegionCtx}
+import calcite.active_items.{ActiveUse}
+
+pub fn using_player_item(ctx: RegionCtx, player: Player) -> String? ! AbiError {
+    let active = try ActiveUse.player(ctx, player) else return none
+    return some("{active.item.item_id()} {active.elapsed()}/{active.duration}")
+}
+```
+
+Lesingen endrer ingenting og ser bort fra ventende endringer i inventarplassene. Hvis ingen gjenstand er i bruk eller det mangler en brukbar stabel, er den navnløse NBT-sammensetningen tom og resultatet blir `none`. Ellers er `hand` en Int (`HAND_MAIN` = 0 eller `HAND_OFF` = 1) og `item` en Compound som leses som en egen `ItemEdit`. Bruk `item_id()` og `amount()` på stabelen.
+
+`duration`, `remaining` og det valgfrie feltet `block_delay` er antall tikk med fortegn av typen Int. Bare `remaining` kan være negativ. `elapsed()` trekker `remaining` fra `duration` i `i64`. Bare spillere kan ha en forsinkelse før blokkering. Den tar hensyn til standardverdier, overstyringer og fjerning. `blocking()` gir true hvis forsinkelsen finnes og har gått ut. Det sier ingenting om treff eller skade. For spillere er `duration` varigheten bruken startet med. For mobber regnes den ut fra stabelen de bruker nå.
+
+Lesingen mislykkes hvis handlet er utdatert, entiteten ikke er levende, bindingen mangler, regionen er feil eller svaret er større enn 1 MiB. I `entity_land` og `mob_item_damage` kan ikke hendelsens egen mob leses, og du får `wrong_phase`.
+
+## Styring av entiteter {#actor-controls}
+
+I en `LiveCtx` bruker `ActorControls.read(ctx, entity)` fra `calcite.actor_controls` kallet `live_actor_controls` med tillatelsen `live`. Du får alltid `horizontal_collision` og `vertical_collision`. Hvis det mangler data om terrenget eller blokkene, er `climbing` lik `none`. Kallet ber aldri om chunker.
+
+For spillere er `source` en `ControlSource.Player` med siste tastestatus i `PlayerKeys`. Bitene i `input_flags` svarer til `forward()` (1), `backward()` (2), `left()` (4), `right()` (8), `jump()` (16), `sneak()` (32) og `sprint()` (64). Venstre gir positiv verdi på `sideways_axis()` og framover på `forward_axis()`. Motsatte retninger opphever hverandre. Kallet anslår verken spillerens dreievinkel eller styresignal oppover.
+
+For mobber og rustningsstativer inneholder `ControlSource.Mob` en `MobControls` med `body_yaw`, `sideways`, `upward`, `forward` og `jumping`. Kallet måler ingen forflytning og forutsier ingen bevegelse. Det mislykkes hvis handlet er utdatert, entiteten er ekstern eller ikke er levende, eller svaret overstiger 1024 byte.
 
 ## Gjenstander på bakken {#dropped-items}
 
@@ -295,6 +349,32 @@ pub fn label(ctx: RegionCtx, panel: Entity, button: Entity, name: String) ! AbiE
 
 Det siste argumentet til `DisplayEdit.apply` angir en ny forsinkelse i tikk før interpolasjonen starter. Serveren sender den til alle som ser visningen, og utelater den ved lagring. `teleport_duration` godtar 0 til 59 tikk. `Brightness` setter blokklys og himmellys fra 0 til 15 hver. `clear_brightness` fjerner overstyringen, slik at verden lyser opp visningen igjen. Redigereren avviser negative mål og varigheter, transformasjoner med ikke-endelige verdier og rotasjonskvaternioner med lengde null.
 
+`DisplayEdit.update` bruker `entity_display_update` til å legge nye innstillinger for én eksisterende visningsentitet i kø uten å laste innholdet på nytt. Det krever `world_write`. Eksempelet gir tilbake den forrige startforsinkelsen og erstatter transformasjonen med en skalering på 2 langs alle akser.
+
+```calx
+import calcite.{AbiError, Entity, RegionCtx}
+import calcite.displays.{DisplayEdit, interpolation_delay}
+
+pub fn resize_display(ctx: RegionCtx, panel: Entity) -> i32 ! AbiError {
+    let previous = try interpolation_delay(ctx, panel)
+    let matrix: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let edit = DisplayEdit { interpolation_duration: some(10) }
+    try edit.update(ctx, panel, some(0), some(matrix))
+    return previous
+}
+```
+
+Angi minst én innstilling. Utelat `text`, `block`, `style` og `item_display`. Bruker du `matrix`, oppgir du 16 `f32`-verdier rad for rad og utelater `transformation`. Bruk `clear_brightness` for å få tilbake lyset fra verden og sett `glow_color_override` til `some(-1)` for å fjerne den valgte glødefargen.
+
+`interpolation_delay` kaller `entity_display_delay` for å lese startforsinkelsen som serveren holder rede på, i tikk med fortegn. Den sier ikke hvor mye tid som gjenstår hos klienten. Utelater du `start_interpolation`, beholder klienten starttidspunktet. Da påvirker ikke endringer i `width`, `height`, `view_range`, `glow_color_override` og `teleport_duration` en animasjon som er i gang. Endrer du transformasjonen, `billboard`, `brightness`, skyggeinnstillingene eller `interpolation_duration`, hopper animasjonen. Skal du endre disse underveis, angir du `some(0)` som forsinkelse og setter `interpolation_duration` til antall tikk som gjenstår. `DisplayEdit.update` virker også på en visningsentitet det samme kallet har opprettet, eller en som en `entity_spawn`-behandler får beskjed om. Angir du en forsinkelse, starter interpolasjonen på nytt selv om du oppgir null en gang til. Angi `teleport_duration` og vent på neste sporingsoppdatering før du flytter visningsentiteten.
+
+`entity_display_update` tar en navnløs NBT-compound på opptil 4096 byte. Bruk feltnavnene fra lagringen og eventuelt heltallet `start_interpolation`. `interpolation_duration`, `teleport_duration` og `glow_color_override` er heltall. `billboard` er en streng. `view_range`, `shadow_radius`, `shadow_strength`, `width` og `height` er endelige, ikke-negative verdier av typen float. For `brightness` sender du en compound med heltallene `block` og `sky` eller byteverdien `0b` for å fjerne overstyringen. `transformation` tar en liste med 16 float-verdier rad for rad eller en compound med fire lister med float-verdier. `translation` og `scale` har 3 verdier hver, `left_rotation` og `right_rotation` har 4 hver.
+
 Bruk `DisplayEdit.spawn` med `DisplayKind.Item(some(stack))` for en `ItemEdit`. Senere kan du endre `item_display` og beholde stabelen. Sammenslåing av gjenstandskomponenter erstatter ikke nødvendigvis hele stabelen. For en blokkvisning gir du en ferdig oppslått `BlockData`.
 
 ## Ordrer til mobs {#mob-orders}
@@ -393,6 +473,27 @@ En grunnsjanse på `0` hopper over den vanlige utstyrstrekningen. Til og med `1`
 Bruk endelige, ikke-negative verdier. `set_drop_chance(slot)` gjenoppretter standardverdien `0.085`. Den siste endringen per plass gjelder. `apply(ctx)` legger én sammenslåing med `world_write` i køen med bare de endrede sjansene. Les på nytt i et senere tilbakekall for å se resultatet. En live-instans kan bruke `MobEquipment.live(ctx, mob)` og `apply_live(ctx)` for å gjøre endringen straks.
 
 Begge kallene leser skapningens data på nytt. Hvis gjenstanden, antallet eller komponentene har endret seg på en av plassene du redigerer, avvises hele endringen med `STATUS_CONFLICT`. I en region kan utstyret fortsatt endre seg mellom denne kontrollen og sammenslåingen som ligger i kø.
+
+`EquipmentEdit.live(ctx, entity)` registrerer verden, UUID, type og lagret utstyr for en levende entitet som ikke er en spiller. Her får en vakt hjelm og sverd i samme operasjon.
+
+```calx
+import calcite.{AbiError, Entity, LiveCtx}
+import calcite.equipment.{EquipmentEdit, Slot}
+import calcite.items.{new_item}
+
+pub fn equip_guard(ctx: LiveCtx, guard: Entity) -> bool ! AbiError {
+    var gear = try EquipmentEdit.live(ctx, guard)
+    gear.set(Slot.Head, some(try new_item("minecraft:iron_helmet")))
+    gear.set(Slot.MainHand, some(try new_item("minecraft:iron_sword")))
+    return try gear.apply(ctx, true)
+}
+```
+
+Bruk `set` for å endre en av de åtte plassene. Send inn `none` for å tømme den. `replace_armor` tar en `ArmorContents` og erstatter innholdet på de fire plassene fra føttene til hodet. `clear_armor()` tømmer disse fire og `clear()` tømmer alle åtte.
+
+`apply` (`live_equipment_apply`) sjekker at verden, UUID og type fortsatt stemmer. Bare de lagrede gjenstandene på plassene du har redigert, blir sammenlignet. En konflikt eller en stabel som ikke støttes, gir en feil. Alle endringene utføres straks i én operasjon, ellers blir utstyret stående uendret. Du får `true` hvis noe ble endret og `false` hvis alt allerede stemte.
+
+`quiet` er `false` som standard. Med `true` demper du bare lydene som ville oppstått når utstyret ble tatt på i denne operasjonen. De vanlige kommandoreglene avgjør hva som passer på hver plass. Det er ikke sikkert at skapningen bruker gjenstanden. Sjansen for å slippe den er uendret.
 
 ## Rustningsstativer {#armor-stands}
 
