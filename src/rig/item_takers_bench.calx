@@ -1,0 +1,120 @@
+module rig.item_takers_bench
+
+// Times the server's tick with dropped items that hopper minecarts, piglins or villagers nearby have no
+// room for, beside the same items alone.
+//
+//     calx run --release src/rig/item_takers_bench.calx -- [--cases carts_alone,carts,carts_boxes,mobs_alone,piglins,villagers,piglins_unwanted,villagers_unwanted]
+//
+// The unwanted cases aren't run unless named: the same mobs near items they'd never pick up.
+
+import resources.identifier.{Identifier}
+import std.cli.{cli}
+import std.crypto.{RsaKey}
+import std.env.{variable}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.net.{Net}
+import std.path.{join}
+import std.process.{Command, current_exe, exit}
+import std.time.{Instant}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
+import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, stopped}
+import world.pos.{BlockPos}
+
+fn box_nbt() -> String {
+    var slots = List<String>()
+    for i in 0..27 { slots.push("\{slot:{i},item:\{id:\"minecraft:diamond\",count:64\}\}") }
+    let inside = slots.join(",")
+    return "id:\"minecraft:shulker_box\",count:1,components:\{\"minecraft:container\":[{inside}]\}"
+}
+
+fn full(item: str) -> String {
+    var slots = List<String>()
+    for _ in 0..8 { slots.push("\{id:\"{item}\",count:64\}") }
+    return slots.join(",")
+}
+
+fn run(case: String, dir: String, players: usize, drops: usize, rounds: usize) {
+    var vanilla = load_vanilla_data()
+    vanilla.world.settings.max_players = 1000
+    let net = Net.new()!
+    let world = join(dir, "world")
+    let files = PlayerFiles { folder: "{world}/players/data" }
+    var srv = open_server(vanilla, net, RsaKey.generate(1024), world.copy(), true)
+    make_dir_all(files.folder.copy())!
+    srv.set_spawn(Spawn { dimension: Identifier.parse("overworld")!, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }, 0, some(files.copy()))
+    srv.open_saving(files, world.copy())
+    let port = srv.listen("127.0.0.1", 0)!
+    var rig = Rig { net: net, server: srv, port: port, clients: [], now: 0, loud: false }
+    rig.console("gamerule spawn_mobs false")
+    assert(rig.join("Watcher") == 0, "refused")
+    rig.console("tp Watcher 15.5 -50 40.5")
+    rig.tick()
+    rig.accept_pending(0)
+    for _ in 0..40 { rig.tick() }
+    let stack = if case == "carts_boxes" { box_nbt() } else { String("id:\"minecraft:cobblestone\",count:64") }
+    var held = List<String>()
+    for k in 0..5 { held.push("\{Slot:{k}b,{stack}\}") }
+    let inside = held.join(",")
+    let carts = case.starts_with("carts")
+    for i in 0..players {
+        let x = i % 10 * 3
+        let z = i / 10 * 3
+        if carts and case != "carts_alone" { assert(answer(mut rig, "summon hopper_minecart {x}.5 -60 {z}.5 \{Items:[{inside}]\}").contains("Summoned"), "no hopper_minecart") }
+        if case.starts_with("piglins") { assert(answer(mut rig, "summon piglin {x}.5 -60 {z}.5 \{IsImmuneToZombification:1b,CanPickUpLoot:1b,PersistenceRequired:1b,Inventory:[{full("minecraft:gold_nugget")}]\}").contains("Summoned"), "no piglin") }
+        if case.starts_with("villagers") { assert(answer(mut rig, "summon villager {x}.5 -60 {z}.5 \{VillagerData:\{profession:\"minecraft:farmer\",level:1,type:\"minecraft:plains\"\},Inventory:[{full("minecraft:bread")}]\}").contains("Summoned"), "no villager") }
+        for _ in 0..drops {
+            let what = if carts { "rotten_flesh" } else if case.ends_with("unwanted") { "soul_torch" } else if case == "piglins" { "gold_nugget" } else { "wheat_seeds" }
+            let said = answer(mut rig, "summon item {x}.5 -60 {z}.5 \{Item:\{id:\"minecraft:{what}\",count:64\},Motion:[0d,0d,0d],Age:-32768\}")
+            assert(said.contains("Summoned"), said)
+        }
+    }
+    for _ in 0..40 { rig.tick() }
+    var taken = List<f64>()
+    for _ in 0..rounds {
+        rig.settle()
+        rig.now += 50000000
+        let began = unsafe { Instant.now() }
+        rig.server.tick(rig.now)
+        taken.push(unsafe { Instant.now() }.secs_since(began) * 1000000.0)
+    }
+    let left = answer(mut rig, "execute if entity @e[type=item]")
+    assert(drops == 0 or left.contains("{players * drops}"), "drops were taken: {left}")
+    taken.sort_by(|a, b| a.total_cmp(b))
+    println("{case},{players},{taken[taken.len() / 2]:.1},{taken[0]:.1}")
+    stopped(mut rig)
+}
+
+@cli(name: "item-takers")
+struct Args {
+    /// The cases to run.
+    cases: String = "carts_alone,carts,carts_boxes,mobs_alone,piglins,villagers"
+    /// How many carts or mobs, each count a run of its own.
+    players: String = "20,100"
+    /// How many stacks lie at each.
+    drops: i64 = 10
+    /// Ticks timed.
+    rounds: i64 = 100
+}
+
+pub fn main() {
+    if let dir = variable("CALCITE_TAKERS_BENCH_DIR") {
+        let spec = variable("CALCITE_TAKERS_BENCH_CASE")!.split(",")
+        run(spec[0].copy(), dir, usize.parse(spec[1])!, usize.parse(spec[2])!, usize.parse(spec[3])!)
+        return
+    }
+    let args = Args.parse()
+    println("case,takers,median us a tick,best us a tick")
+    for case in args.cases.split(",") {
+        for n in args.players.split(",") {
+            let dir = temp_dir()!
+            let child = Command.new(current_exe()).env("CALCITE_TAKERS_BENCH_DIR", dir.copy()).env("CALCITE_TAKERS_BENCH_CASE", "{case},{n},{args.drops},{args.rounds}").output()!
+            if not child.status.success() {
+                println("{case} with {n}: {child.text()}{child.error_text()}")
+                exit(1)
+            }
+            print(child.text())
+            remove_dir_all(dir)!
+        }
+    }
+}
