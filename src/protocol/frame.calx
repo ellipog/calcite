@@ -3,6 +3,7 @@
 /// writes them.
 module protocol.frame
 
+import protocol.compression.{decompress_borrowed_range}
 import protocol.wire.{DecodeError}
 import std.net.{Conn, Event, Net}
 
@@ -40,7 +41,9 @@ impl FrameReader {
         }
         self.compact()
         let cur = self.data.len()
-        self.data.reserve(n)
+        if n > self.data.capacity() - cur {
+            self.data.reserve(n)
+        }
         unsafe {
             _ = memcpy(self.data.as_mut_ptr().add(cur), bytes.as_ptr(), n)
             self.data.set_len(cur + n)
@@ -84,9 +87,7 @@ impl FrameReader {
         }
     }
 
-    /// Like `next`, and when `strip_zero` is true and the frame begins with a `0u8` uncompressed
-    /// marker, strips that byte while copying so the caller avoids an extra `memmove`.
-    pub fn next_with_zero_strip(mut self, strip_zero: bool) -> (List<u8>, bool)? ! DecodeError {
+    fn parse_frame_span(mut self) -> (usize, usize)? ! DecodeError {
         let left = self.data.len() - self.at
         if left == 0usize {
             self.compact()
@@ -133,7 +134,13 @@ impl FrameReader {
             self.compact()
             return none
         }
-        let start = self.at + header
+        return some((self.at + header, length))
+    }
+
+    /// Like `next`, and when `strip_zero` is true and the frame begins with a `0u8` uncompressed
+    /// marker, strips that byte while copying so the caller avoids an extra `memmove`.
+    pub fn next_with_zero_strip(mut self, strip_zero: bool) -> (List<u8>, bool)? ! DecodeError {
+        let (start, length) = try self.parse_frame_span() else return none
         var copy_start = start
         var copy_len = length
         var stripped = false
@@ -156,6 +163,31 @@ impl FrameReader {
             self.at = 0
         }
         return some((body, stripped))
+    }
+
+    /// Reads the next whole frame and decompresses it in place from `self.data` with `threshold`
+    /// without allocating an intermediate copy of the compressed bytes.
+    pub fn next_decompressed(mut self, threshold: i32) -> List<u8>? ! DecodeError {
+        let (start, length) = try self.parse_frame_span() else return none
+        let end = start + length
+        match decompress_borrowed_range(self.data, start, end, threshold) {
+            ok(pkt) => {
+                self.at = end
+                if self.at == self.data.len() {
+                    self.data.clear()
+                    self.at = 0
+                }
+                return some(pkt)
+            },
+            err(e) => {
+                self.at = end
+                if self.at == self.data.len() {
+                    self.data.clear()
+                    self.at = 0
+                }
+                fail e
+            },
+        }
     }
 
     // Drops the bytes already taken once they're most of the buffer, so it doesn't grow forever.

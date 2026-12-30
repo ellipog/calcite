@@ -4,7 +4,7 @@ module items
 
 import abi
 import calcite.{AbiError, Player, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, RegionCtx, STATUS_BAD_ARGUMENT, STATUS_BAD_LAYOUT, Uuid}
-import item_nbt.{item_bytes}
+import item_nbt.{item_bytes, same_component, same_stack}
 import kit.{Ctx, Nbt, checked, one_tag, plugin_id}
 import std.nbt.{Tag}
 
@@ -39,6 +39,120 @@ pub struct ModelData {
     pub flags: List<bool> = []
     pub strings: List<String> = []
     pub colors: List<i32> = []
+}
+
+/// Replace selected lists in custom_model_data. Omit a list to keep its
+/// current values or supply an empty list to clear that channel.
+pub struct ModelDataEdit {
+    pub floats: List<f32>? = none
+    pub flags: List<bool>? = none
+    pub strings: List<String>? = none
+    pub colors: List<i32>? = none
+}
+
+impl ModelData {
+    fn read(fields: LinkedMap<String, Tag>) -> ModelData ! AbiError {
+        var data = ModelData()
+        if let part = fields.find("floats") {
+            let Tag.List(numbers) = part else fail invalid()
+            for n in numbers {
+                let Tag.Float(value) = n else fail invalid()
+                data.floats.push(value)
+            }
+        }
+        if let part = fields.find("flags") {
+            let Tag.List(flags) = part else fail invalid()
+            for flag in flags {
+                let Tag.Byte(value) = flag else fail invalid()
+                if value != 0 and value != 1 { fail invalid() }
+                data.flags.push(value != 0)
+            }
+        }
+        if let part = fields.find("strings") {
+            let Tag.List(strings) = part else fail invalid()
+            for s in strings {
+                let Tag.String(value) = s else fail invalid()
+                data.strings.push(value.copy())
+            }
+        }
+        if let part = fields.find("colors") {
+            let Tag.List(colors) = part else fail invalid()
+            for color in colors {
+                let Tag.Int(value) = color else fail invalid()
+                // Existing colors can include the high byte from the game's
+                // RGB vector codec. Preserve it when editing another list.
+                data.colors.push(value)
+            }
+        }
+        return data
+    }
+}
+
+fn model_numbers(values: List<f32>) -> Tag ! AbiError {
+    var out = List<Tag>()
+    for value in values {
+        if not value.is_finite() { fail invalid() }
+        out.push(Tag.Float(value))
+    }
+    return Tag.List(out)
+}
+
+fn model_flags(values: List<bool>) -> Tag {
+    var out = List<Tag>()
+    for value in values { out.push(Tag.Byte(if value { 1 } else { 0 })) }
+    return Tag.List(out)
+}
+
+fn model_strings(values: List<String>) -> Tag {
+    var out = List<Tag>()
+    for value in values { out.push(Tag.String(value.copy())) }
+    return Tag.List(out)
+}
+
+// `known` are the item's own colors. The game stores one given as three numbers with its high byte
+// set, and what was read from an item can go back to it.
+fn model_colors(values: List<i32>, known: List<i32> = []) -> Tag ! AbiError {
+    var out = List<Tag>()
+    for value in values {
+        if (value < 0 or value > 16777215) and not known.contains(value) { fail invalid() }
+        out.push(Tag.Int(value))
+    }
+    return Tag.List(out)
+}
+
+impl ModelDataEdit {
+    fn replacements(self, before: LinkedMap<String, Tag>) -> LinkedMap<String, Tag> ! AbiError {
+        var fields = LinkedMap<String, Tag>()
+        if let values = self.floats { fields.insert("floats", try model_numbers(values)) }
+        if let values = self.colors {
+            var known = List<i32>()
+            if let Tag.List(colors) = before.find("colors") {
+                for color in colors {
+                    if let Tag.Int(value) = color { known.push(value) }
+                }
+            }
+            fields.insert("colors", try model_colors(values, known))
+        }
+        if let values = self.flags { fields.insert("flags", model_flags(values)) }
+        if let values = self.strings { fields.insert("strings", model_strings(values)) }
+        return fields
+    }
+}
+
+fn replace_channels(fields: mut LinkedMap<String, Tag>, changes: LinkedMap<String, Tag>) -> bool {
+    var changed = false
+    for (key, value) in changes {
+        let Tag.List(items) = value else continue
+        if let old = fields.find(key) {
+            if old == value { continue }
+        } else if items.is_empty() {
+            continue
+        }
+        if items.is_empty() { _ = fields.remove(key) }
+        else { fields.insert(key.copy(), value.copy()) }
+        changed = true
+    }
+    return changed
 }
 
 /// An attribute and modifier ID together identify one entry. Use the
@@ -115,15 +229,25 @@ pub struct ItemEffect {
     pub amplifier: i32 = 0
     pub particles: bool = true
     pub icon: bool = true
+    pub ambient: bool = false
 }
 
 impl ItemEffect {
+    /// A dose for a consumable.
     fn as_tag(self) -> Tag ! AbiError {
-        if self.ticks < -1 or self.amplifier < 0 or self.amplifier > 255 { fail invalid() }
+        if self.ticks < -1 { fail invalid() }
+        return try self.saved()
+    }
+
+    /// A dose as a potion saves it. The game keeps any duration there, so one that was read can be
+    /// written back.
+    pub fn saved(self) -> Tag ! AbiError {
+        if self.amplifier < 0 or self.amplifier > 255 { fail invalid() }
         var m = LinkedMap<String, Tag>()
         m.insert("id", Tag.String(try qualified(self.id.copy())))
         m.insert("duration", Tag.Int(self.ticks))
         m.insert("amplifier", Tag.Int(self.amplifier))
+        if self.ambient { m.insert("ambient", Tag.Byte(1i8)) }
         m.insert("show_particles", Tag.Byte(if self.particles { 1 } else { 0 }))
         m.insert("show_icon", Tag.Byte(if self.icon { 1 } else { 0 }))
         return Tag.Compound(m)
@@ -159,11 +283,107 @@ impl ViewerLore {
     }
 }
 
+/// Effective settings on the saved stack. A client can omit private component types.
+pub struct TooltipDisplay {
+    pub split_lines: bool = true
+    pub hide_tooltip: bool = false
+    pub hidden_components: List<String> = []
+}
+
+impl TooltipDisplay {
+    /// Tests the hidden list independently of the whole tooltip and the item's contents.
+    pub fn hides(self, name: String) -> bool ! AbiError {
+        let key = try qualified(name)
+        for id in self.hidden_components {
+            if (try qualified(id)) == key { return true }
+        }
+        return false
+    }
+
+    fn read(fields: LinkedMap<String, Tag>) -> TooltipDisplay ! AbiError {
+        var out = TooltipDisplay()
+        if let field = fields.find("split_lines") {
+            let Tag.Byte(split) = field else fail invalid()
+            if split != 0 and split != 1 { fail invalid() }
+            out.split_lines = split != 0
+        }
+        if let field = fields.find("hide_tooltip") {
+            let Tag.Byte(hide) = field else fail invalid()
+            if hide != 0 and hide != 1 { fail invalid() }
+            out.hide_tooltip = hide != 0
+        }
+        if let prior = fields.find("hidden_components") {
+            let Tag.List(entries) = prior else fail invalid()
+            for entry in entries {
+                let Tag.String(id) = entry else fail invalid()
+                out.hidden_components.push(try qualified(id))
+            }
+        }
+        return out
+    }
+}
+
+/// Omitted switches and unlisted components keep their settings.
+pub struct TooltipEdit {
+    pub split_lines: bool? = none
+    pub hide_tooltip: bool? = none
+    pub hide: List<String> = []
+    pub show: List<String> = []
+}
+
+impl TooltipEdit {
+    // Coalesce aliases before resolving each distinct component type.
+    fn requests(self) -> LinkedMap<String, bool> ! AbiError {
+        var out = LinkedMap<String, bool>()
+        for name in self.hide {
+            let key = try qualified(name)
+            if not out.contains(key) { out.insert(key, true) }
+        }
+        for name in self.show {
+            let key = try qualified(name)
+            if out.get(key) == some(true) { fail invalid() }
+            out.insert(key, false)
+        }
+        return out
+    }
+
+    fn apply(self, fields: mut LinkedMap<String, Tag>, requests: LinkedMap<String, bool>) -> bool ! AbiError {
+        let before = try TooltipDisplay.read(fields)
+        let split = self.split_lines ?? before.split_lines
+        let hide = self.hide_tooltip ?? before.hide_tooltip
+        var changed = split != before.split_lines or hide != before.hide_tooltip
+        var kept = Set<String>()
+        var hidden = List<Tag>()
+        for id in before.hidden_components {
+            if requests.get(id) == some(false) {
+                changed = true
+            } else {
+                kept.insert(id.copy())
+                hidden.push(Tag.String(id.copy()))
+            }
+        }
+        for (id, add) in requests {
+            if add and not kept.contains(id) {
+                changed = true
+                hidden.push(Tag.String(id.copy()))
+            }
+        }
+        if not changed { return false }
+        _ = fields.remove("split_lines")
+        _ = fields.remove("hide_tooltip")
+        _ = fields.remove("hidden_components")
+        if not split { fields.insert("split_lines", Tag.Byte(0i8)) }
+        if hide { fields.insert("hide_tooltip", Tag.Byte(1i8)) }
+        if not hidden.is_empty() { fields.insert("hidden_components", Tag.List(hidden)) }
+        return true
+    }
+}
+
 pub struct ItemEdit {
     id: String
     count: i32
     patch: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
-    inactive: Tag? = none
+    inactive: LinkedMap<String, Tag> = LinkedMap<String, Tag>()
 }
 
 /// Begin with the registered defaults. The host checks the final count
@@ -183,7 +403,9 @@ fn unpack(bytes: List<u8>) -> ItemEdit ! AbiError {
             let Tag.Int(n) = value else fail invalid()
             edit.count = n
         } else if key == "calcite:inactive_enchantments" {
-            edit.inactive = some(value.copy())
+            let Tag.Compound(groups) = value else fail invalid()
+            if groups.is_empty() { fail invalid() }
+            edit.inactive = groups.copy()
         } else if key == "components" {
             let Tag.Compound(parts) = value else fail invalid()
             for (name, part) in parts {
@@ -217,6 +439,15 @@ impl ItemEdit {
     pub fn item_id(self) -> String { return self.id.copy() }
     pub fn amount(self) -> i32 { return self.count }
     pub fn set_amount(mut self, count: i32) { self.count = count }
+
+    /// Keep the count and explicit patch, inheriting defaults from the new type.
+    /// Validate the result before returning a detached copy.
+    pub fn with_type<C: Ctx>(self, ctx: C, id: String) -> ItemEdit ! AbiError {
+        var next = self.copy()
+        next.id = try qualified(id)
+        _ = try next.build(ctx)
+        return next
+    }
 
     /// Inspect a pending change without expanding the item's default.
     pub fn change(self, name: String) -> Change ! AbiError {
@@ -254,12 +485,12 @@ impl ItemEdit {
         let parts = try item_bytes(Tag.Compound(self.patch.copy()))
         var out = List<u8>()
         _ = try checked(abi.item_make(ctx.token_of(), raw, self.count, parts, mut out))
-        let inactive = self.inactive else return out
+        if self.inactive.is_empty() { return out }
         // item_make takes only a patch. Reattach the stack's inactive levels and
         // have the strict host reader check the whole result before returning it.
         let Tag.Compound(fields) = try one_tag(out) else fail invalid()
         var root = fields.copy()
-        root.insert("calcite:inactive_enchantments", inactive.copy())
+        root.insert("calcite:inactive_enchantments", Tag.Compound(self.inactive.copy()))
         let made = try item_bytes(Tag.Compound(root))
         let component = try handle(ctx, REGISTRY_DATA_COMPONENT_TYPE, "minecraft:enchantments")
         var checked_levels = List<u8>()
@@ -276,6 +507,106 @@ impl ItemEdit {
         _ = try checked(abi.item_component(ctx.token_of(), bytes, raw, mut out))
         if out.is_empty() { return none }
         return some(try one_tag(out))
+    }
+
+    /// The component IDs in the patch, including removals. Use change to
+    /// distinguish the two. A pending value may still equal its default.
+    pub fn changed_keys(self) -> List<String> {
+        var keys = List<String>()
+        for (name, _) in self.patch { keys.push(name.trim_prefix("!").copy()) }
+        return keys
+    }
+
+    fn defaults<C: Ctx>(self, ctx: C) -> LinkedMap<String, Tag> ! AbiError {
+        let item = try handle(ctx, REGISTRY_ITEM, self.id.copy())
+        var out = List<u8>()
+        _ = try checked(abi.item_defaults(ctx.token_of(), item, mut out))
+        let Tag.Compound(fields) = try one_tag(out) else fail AbiError { code: STATUS_BAD_LAYOUT }
+        return fields
+    }
+
+    fn apply_changes(self, values: mut LinkedMap<String, Tag>) {
+        for (key, value) in self.patch {
+            if key.starts_with("!") {
+                _ = values.remove(key[1..].copy())
+            } else {
+                values.insert(key.copy(), value.copy())
+            }
+        }
+    }
+
+    /// Snapshot the effective components of the finished stack in one map.
+    pub fn components<C: Ctx>(self, ctx: C) -> LinkedMap<String, Tag> ! AbiError {
+        let saved = try unpack(try self.build(ctx))
+        var values = try saved.defaults(ctx)
+        saved.apply_changes(mut values)
+        return values
+    }
+
+    /// Is the effective value different from the registered default?
+    pub fn overridden<C: Ctx>(self, ctx: C, name: String) -> bool ! AbiError {
+        let key = try qualified(name)
+        let current = try self.component(ctx, key.copy())
+        let defaults = try self.defaults(ctx)
+        let before = defaults.find(key) else return current != none
+        let after = current else return true
+        return not same_component(key, before, after)
+    }
+
+    /// Copy selected overrides, removals and inactive levels. Inherited
+    /// defaults stay with the item type. Check the whole result.
+    pub fn with_changes<C: Ctx>(self, ctx: C, other: ItemEdit, take: FnMut(String) -> bool) -> ItemEdit ! AbiError {
+        let saved = try unpack(try other.build(ctx))
+        var next = self.copy()
+        // Inactive levels live outside the patch. An absent provider can
+        // leave only that part of a component. Ask the filter once either way.
+        var keys = saved.changed_keys()
+        for (key, _) in saved.inactive {
+            if not keys.contains(key) { keys.push(key.copy()) }
+        }
+        for key in keys {
+            if not take(key.copy()) { continue }
+            _ = next.inactive.remove(key.copy())
+            if saved.patch.contains("!{key}") {
+                try next.unset(key)
+                continue
+            }
+            if let value = saved.patch.find(key) {
+                try next.set(key, value)
+            } else {
+                // A previous removal would suppress these levels on reload.
+                _ = next.patch.remove("!{key}")
+            }
+            if let levels = saved.inactive.find(key) {
+                next.inactive.insert(key.copy(), levels.copy())
+            }
+        }
+        return try unpack(try next.build(ctx))
+    }
+
+    /// Compare effective values, leaving both inputs untouched. Inactive
+    /// enchantments are saved outside the component patch and always count.
+    pub fn matches_without<C: Ctx>(self, ctx: C, other: ItemEdit, except: List<String>, ignore_count: bool = false) -> bool ! AbiError {
+        var ignored = Set<String>()
+        for name in except {
+            let key = try qualified(name)
+            if ignored.contains(key) { continue }
+            _ = try handle(ctx, REGISTRY_DATA_COMPONENT_TYPE, key)
+            ignored.insert(key)
+        }
+        let left = try unpack(try self.build(ctx))
+        let right = try unpack(try other.build(ctx))
+        if left.id != right.id or (not ignore_count and left.count != right.count) { return false }
+        var a = try left.defaults(ctx)
+        var b = a.copy()
+        left.apply_changes(mut a)
+        right.apply_changes(mut b)
+        if left.inactive != right.inactive { return false }
+        for key in ignored {
+            _ = a.remove(key.copy())
+            _ = b.remove(key.copy())
+        }
+        return same_stack(Tag.Compound(a), Tag.Compound(b))
     }
 
     /// Copy one resolved value. Absence also overrides the destination's default.
@@ -331,48 +662,61 @@ impl ItemEdit {
         try self.set("item_model", Tag.String(try qualified(id)))
     }
 
+    /// Replace all four lists. New colors are 24-bit RGB values.
     pub fn model_data(mut self, data: ModelData) ! AbiError {
         var parts = LinkedMap<String, Tag>()
-        var numbers = List<Tag>()
-        for value in data.floats {
-            if not value.is_finite() { fail invalid() }
-            numbers.push(Tag.Float(value))
-        }
-        var flags = List<Tag>()
-        for value in data.flags { flags.push(Tag.Byte(if value { 1 } else { 0 })) }
-        var strings = List<Tag>()
-        for value in data.strings { strings.push(Tag.String(value.copy())) }
-        var colors = List<Tag>()
-        for value in data.colors {
-            if value < 0 or value > 16777215 { fail invalid() }
-            colors.push(Tag.Int(value))
-        }
-        parts.insert("floats", Tag.List(numbers))
-        parts.insert("flags", Tag.List(flags))
-        parts.insert("strings", Tag.List(strings))
-        parts.insert("colors", Tag.List(colors))
+        parts.insert("floats", try model_numbers(data.floats))
+        parts.insert("flags", model_flags(data.flags))
+        parts.insert("strings", model_strings(data.strings))
+        parts.insert("colors", try model_colors(data.colors))
         try self.set("custom_model_data", Tag.Compound(parts))
+    }
+
+    /// Resolve all four lists. A present component with empty lists is
+    /// distinct from a missing or explicitly removed component.
+    pub fn current_model_data<C: Ctx>(self, ctx: C) -> ModelData? ! AbiError {
+        let value = try self.component(ctx, "custom_model_data") else return none
+        let Tag.Compound(fields) = value else fail invalid()
+        return some(try ModelData.read(fields))
+    }
+
+    /// Apply only the given lists. Floats must be finite and new colors
+    /// 24-bit RGB. Colors the item already has can stay as they were read.
+    /// A no-op keeps an inherited value or removal intact.
+    pub fn edit_model_data<C: Ctx>(mut self, ctx: C, edit: ModelDataEdit) -> bool ! AbiError {
+        if edit.floats == none and edit.flags == none and edit.strings == none and edit.colors == none { return false }
+        var fields = try self.fields(ctx, "custom_model_data")
+        let changes = try edit.replacements(fields)
+        if not replace_channels(mut fields, changes) { return false }
+        try self.set("custom_model_data", Tag.Compound(fields))
+        return true
+    }
+
+    /// Read the effective settings, including the item's defaults.
+    pub fn current_tooltip<C: Ctx>(self, ctx: C) -> TooltipDisplay ! AbiError {
+        return try TooltipDisplay.read(try self.fields(ctx, "tooltip_display"))
+    }
+
+    /// Apply the whole edit together. Return false without changing the patch on a no-op.
+    pub fn edit_tooltip<C: Ctx>(mut self, ctx: C, edit: TooltipEdit) -> bool ! AbiError {
+        let requests = try edit.requests()
+        if requests.is_empty() and edit.split_lines == none and edit.hide_tooltip == none { return false }
+        for (key, _) in requests {
+            _ = try handle(ctx, REGISTRY_DATA_COMPONENT_TYPE, key.copy())
+        }
+        var fields = try self.fields(ctx, "tooltip_display")
+        if not (try edit.apply(mut fields, requests)) { return false }
+        // Even an empty record can override hidden entries inherited from the item.
+        try self.set("tooltip_display", Tag.Compound(fields))
+        return true
     }
 
     /// Replace this component's tooltip visibility without disturbing the
     /// other hidden entries or an item's whole-tooltip setting.
     pub fn show_component<C: Ctx>(mut self, ctx: C, name: String, visible: bool) ! AbiError {
-        let key = try qualified(name)
-        _ = try handle(ctx, REGISTRY_DATA_COMPONENT_TYPE, key.copy())
-        var options = try self.fields(ctx, "tooltip_display")
-        var hidden = List<Tag>()
-        var found = false
-        if let prior = options.find("hidden_components") {
-            let Tag.List(entries) = prior else fail invalid()
-            for entry in entries {
-                let Tag.String(id) = entry else fail invalid()
-                if id == key { found = true } else { hidden.push(entry.copy()) }
-            }
-        }
-        if found != visible { return }
-        if not visible { hidden.push(Tag.String(key)) }
-        options.insert("hidden_components", Tag.List(hidden))
-        try self.set("tooltip_display", Tag.Compound(options))
+        var edit = TooltipEdit()
+        if visible { edit.show.push(name.copy()) } else { edit.hide.push(name.copy()) }
+        _ = try self.edit_tooltip(ctx, edit)
     }
 
     pub fn cooldown(mut self, seconds: f32, group: String? = none) ! AbiError {
@@ -591,4 +935,81 @@ fn data_key<C: Ctx>(ctx: C, key: String) -> String ! AbiError {
     let id = "{owner}:{key}"
     if id == "calcite:item" { fail invalid() }
     return id
+}
+
+@test
+fn tooltip_edits_keep_existing_ids_in_order() {
+    var fields = LinkedMap<String, Tag>()
+    let base = TooltipDisplay.read(fields)!
+    assert(base.split_lines and not base.hide_tooltip and base.hidden_components.is_empty())
+    let initial = TooltipEdit { split_lines: some(false), hide_tooltip: some(true), hide: ["lore", "smith:charges", ":lore", "trim"] }
+    assert(initial.apply(mut fields, initial.requests()!)!)
+    let before = TooltipDisplay.read(fields)!
+    assert(before.hides("minecraft:lore")! and before.hides(":lore")! and not before.hides("charges")!)
+    let edit = TooltipEdit { hide: ["trim", "enchantments", "dyed_color"], show: ["lore", ":lore"] }
+    let requests = edit.requests()!
+    assert(requests.len() == 4)
+    assert(edit.apply(mut fields, requests)!)
+    assert(not edit.apply(mut fields, requests)!)
+    let after = TooltipDisplay.read(fields)!
+    assert(not after.split_lines and after.hide_tooltip and not after.hides("lore")!)
+    assert(after.hidden_components == ["smith:charges", "minecraft:trim", "minecraft:enchantments", "minecraft:dyed_color"])
+    assert(before.hides("lore")!)
+    let clear = TooltipEdit { split_lines: some(true), hide_tooltip: some(false), show: after.hidden_components.copy() }
+    assert(clear.apply(mut fields, clear.requests()!)!)
+    assert(fields.is_empty())
+    fields.insert("kept", Tag.Int(9))
+    assert(initial.apply(mut fields, initial.requests()!)!)
+    assert(fields["kept"] == Tag.Int(9))
+}
+
+@test
+fn tooltip_requests_reject_conflicts_and_bad_records() {
+    let both = TooltipEdit { hide: [":trim"], show: ["minecraft:trim"] }
+    let err(conflict) = both.requests() else panic("accepted conflicting settings")
+    assert(conflict.code == STATUS_BAD_ARGUMENT)
+    let edit = TooltipEdit { hide_tooltip: some(true) }
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("hidden_components", Tag.List([Tag.Int(4)]))
+    let err(bad) = edit.apply(mut fields, edit.requests()!) else panic("accepted a malformed component list")
+    assert(bad.code == STATUS_BAD_ARGUMENT and not fields.contains("hide_tooltip"))
+}
+
+@test
+fn model_lists_change_independently_and_preserve_the_original_color_bits() {
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("colors", Tag.List([Tag.Int(-1)]))
+    fields.insert("extra", Tag.Int(7))
+    let first = ModelDataEdit { floats: some([1.25f32]), strings: some([String("blue")]), flags: some([true, false]) }
+    let changes = first.replacements(fields)!
+    assert(replace_channels(mut fields, changes))
+    assert(not replace_channels(mut fields, changes))
+    let data = ModelData.read(fields)!
+    assert(data.colors == [-1] and data.floats == [1.25f32] and data.flags == [true, false] and data.strings == [String("blue")])
+    let clear = ModelDataEdit { flags: some([]), strings: some([]) }
+    let cleared = clear.replacements(fields)!
+    assert(replace_channels(mut fields, cleared))
+    assert(not fields.contains("flags") and not fields.contains("strings") and fields["extra"] == Tag.Int(7))
+    assert(not replace_channels(mut fields, cleared))
+    assert(ModelData.read(fields)!.colors == [-1])
+    // A color read from the item goes back beside a new one. One it doesn't have has to be plain RGB.
+    let same = ModelDataEdit { colors: some([-1]) }.replacements(fields)!
+    assert(not replace_channels(mut fields, same))
+    let more = ModelDataEdit { colors: some([-1, 255]) }.replacements(fields)!
+    assert(replace_channels(mut fields, more) and ModelData.read(fields)!.colors == [-1, 255])
+    let err(unknown) = ModelDataEdit { colors: some([-2]) }.replacements(fields) else panic("accepted a new color outside RGB")
+    assert(unknown.code == STATUS_BAD_ARGUMENT)
+}
+
+@test
+fn model_edits_validate_all_the_supplied_lists() {
+    let edit = ModelDataEdit { floats: some([1.0f32]), colors: some([0, 16777216]) }
+    let err(bad) = edit.replacements(LinkedMap<String, Tag>()) else panic("accepted invalid RGB")
+    assert(bad.code == STATUS_BAD_ARGUMENT)
+    let err(nan) = model_numbers([f32.from_bits(0x7fc0_0000)]) else panic("accepted non-finite model data")
+    assert(nan.code == STATUS_BAD_ARGUMENT)
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("flags", Tag.List([Tag.Byte(2)]))
+    let err(flag) = ModelData.read(fields) else panic("accepted invalid flag")
+    assert(flag.code == STATUS_BAD_ARGUMENT)
 }

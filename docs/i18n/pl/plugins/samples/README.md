@@ -48,6 +48,12 @@ Wtyczka Web link udostępnia strony programu działającego na tym komputerze po
 
 Skompiluj [`weblink.calx`](../../../../../plugins/samples/weblink/weblink.calx) w katalogu `weblink/` poleceniem `calx build --plugin weblink.calx` lub `calx build --target wasm32 weblink.calx`. Zainstaluj plik binarny obok pliku [`weblink.toml`](../../../../../plugins/samples/weblink/weblink.toml). W pliku `plugins/weblink/config.toml` ustaw ścieżkę `path`, np. `"/"`, i adres programu `address`, np. `"127.0.0.1:8000"`. Przy `require-trusted-plugins=true` wtyczka wymaga przyznania uprawnienia `web`. Zobacz [Strony internetowe](../../docs/plugins/web-pages.md).
 
+## Servers {#servers}
+
+Wtyczka Servers przenosi graczy między serwerami [sieci](../../docs/guide/network.md). Na ekranie Esc pojawia się przycisk z listą pozostałych serwerów, `/server` pokazuje tę samą listę, a `/server <id>` przenosi od razu na wybrany. Polecenia wymagają uprawnienia `servers.use`.
+
+Skompiluj [`servers.calx`](../../../../../plugins/samples/servers/servers.calx) w katalogu `servers/` poleceniem `calx build --plugin servers.calx` lub `calx build --target wasm32 servers.calx`. Umieść plik binarny i [`servers.toml`](../../../../../plugins/samples/servers/servers.toml) w `plugins/` sieci, obok `network.toml`: stamtąd trafią na wszystkie serwery. W `plugins/servers/config.toml` ustawienia `button`, `title` i `icon` określają teksty i ikonę przy nich, `icons` przypisuje serwerom ikony, np. `["survival=iron_sword"]`, a `hidden` pomija serwery na liście. Przy `require-trusted-plugins=true` wtyczka potrzebuje zgody na `player_admin` i `virtual`.
+
 ## Przykład obsługi klienta z modem {#modded-client-showcase}
 
 Skompiluj [`modded_showcase.calx`](../../../../../plugins/samples/modded_showcase/modded_showcase.calx) w katalogu `modded_showcase/` poleceniem `calx build --plugin modded_showcase.calx` lub `calx build --target wasm32 modded_showcase.calx`. Zainstaluj plik binarny obok pliku [`modded_showcase.toml`](../../../../../plugins/samples/modded_showcase/modded_showcase.toml). Przyznaj wtyczce uprawnienia `registries` i `modded_clients` w sekcji `[plugins.modded_showcase]` pliku `plugins/capabilities.toml`.

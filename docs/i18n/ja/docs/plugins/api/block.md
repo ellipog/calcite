@@ -391,13 +391,69 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 
 結果: `bytes`. ボックスごとに 48 バイト。最小の角の X、Y、Z、続いて最大の角の X、Y、Z を、ブロックの最小の角からのブロック単位で、リトルエンディアンの `f64` で表します。形が空なら何も返しません。フェンスの当たり判定のように、ボックスがブロックの外に出ることもあります。
 
+## block_fluid_current
+
+隣接する 4 列の反映済みのブロックから、ある状態の流体がその場所でどちらへ流れるかを計算します。同じ呼び出しで先に置いたブロックは含みません。結果は向きだけで、押す強さは分かりません。状態や高さが無効なら `bad_argument`、リージョンの境界を越えると `out_of_region`、隣のチャンクが読み込まれていないかアンロード中なら `not_found`、プロバイダーの呼び出しや権限の確認の中では `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | ワールド。 |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | 中心と東西南北の 4 ブロックは、このリージョンの読み込み済みチャンク内にある必要があります。 |
+| `state` | `u32` | 中心で試す実行時の状態 ID。 |
+
+結果: [`layout:Vec3`](types.md#vec3). 単位ベクトル。流体がない場合や流れがない場合はゼロベクトル。
+
+## block_poi
+
+このブロック状態に対応する関心地点を返します。利用条件は `block_info` と同じで、チャンクは読み込みません。有効な状態に関心地点がなければ `not_found`、無効な状態なら `bad_argument`、読み込み中やレジストリがない場合は `wrong_phase` を返します。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `state` | `u32` | 実行時のブロック状態 ID。 |
+
+結果: `bytes`. `type`（名前空間付き文字列）、`max_tickets`（Int、種類ごとの定員）、`valid_range`（Int、モブが到達したとみなす距離、単位はブロック）を持つ無名の NBT コンパウンド。今後のバージョンでキーや未知の種類が増えることがあります。
+
+## chunk_structure_starts
+
+完全に読み込まれたチャンク自身のインデックスにある構造物の開始データを保存順にコピーします。ピースの境界ボックスがない開始データは省きます。参照先をたどらず、チャンクを読み込みません。チャンクが完全な状態でなくなると `not_found` を、65536 バイトを超えると `budget_exceeded` を返し、部分的な結果は返しません。
+
+| ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| 引数 | 型 | 説明 |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | `chunk_at` または現在の `chunk_load` イベントで取得した、このリージョンのチャンク。 |
+
+結果: `bytes`. チャンクの X と Z をリトルエンディアンの `i32` で格納し、その後に末尾まで開始データが続きます。各開始データと各ピースの先頭には、長さフィールド自体を除いたペイロードの長さが `u32` で入ります。開始データは UTF-8 の ID の長さ（`u32`）、参照数（`i32`）、ピース数（`u32`）、ID、保存順に並んだピースで構成されます。各ピースには UTF-8 の種類名の長さ（`u32`）、両端を含む `BlockBox`、種類名が入ります。種類が不明な場合、種類名は空です。各レコードの末尾に残ったバイトは読み飛ばしてください。
+
 ## block_conditions
 
 地形の読み込みや生成を行わず、読み込みが完了したチャンクを参照する。建築可能な高さの範囲外では `bad_argument`、ブロック、バイオーム、気候のデータが欠けている場合は `not_found`、呼び出し元のリージョン外では `out_of_region`、サーバー側の呼び出しから未反映のブロック変更が見える場合は `conflict` を返す。権限の判定中や `mob_ai` の呼び出しでは `wrong_phase`、ワールドにアクセスできない呼び出しでは `unsupported` を返す。ワールドのハンドルが無効な場合は `stale_handle` を返す。
 
 | ID | 導入バージョン | スコープ | ケイパビリティ | 機能 | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.100 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
+| 522 | 1.144 | region, server, live | なし | `core` | プロトコルバージョンに非依存 |
 
 ```c
 int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);

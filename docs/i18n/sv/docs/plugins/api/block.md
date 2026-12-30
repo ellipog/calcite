@@ -391,13 +391,69 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 
 Resultat: `bytes`. 48 byte per låda: X, Y och Z för dess minsta hörn och sedan för dess största, som little-endian `f64`, i block från blockets minsta hörn. Ingenting för en tom form. En låda kan nå utanför blocket, som ett stakets kollision gör.
 
+## block_fluid_current
+
+Beräknar åt vilket håll vätskan i ett tillstånd strömmar på en plats, utifrån de genomförda blocken i de fyra intilliggande kolumnerna. Ett block som satts tidigare i samma anrop räknas inte. Resultatet är en riktning och säger inget om hur hårt vätskan knuffar. Ger `bad_argument` för ogiltigt tillstånd eller ogiltig höjd, `out_of_region` över en regiongräns, `not_found` om en grannchunk inte är inläst eller håller på att laddas ur, och `wrong_phase` i anropet till en leverantör eller i en behörighetskontroll.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | Världen. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | Mittblocket och dess fyra grannar måste ligga i inlästa chunks i den här regionen. |
+| `state` | `u32` | Tillståndets ID att prova i mitten. |
+
+Resultat: [`layout:Vec3`](types.md#vec3). En enhetsvektor eller noll för ett torrt block eller stillastående vätska.
+
+## block_poi
+
+Intressepunkten för det här blocktillståndet. Anropet är tillgängligt på samma villkor som `block_info` och läser ingen chunk. Det ger `not_found` för ett giltigt tillstånd utan intressepunkt, `bad_argument` för ett ogiltigt tillstånd och `wrong_phase` under inläsning eller när registren saknas.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `state` | `u32` | Blocktillståndets id vid körning. |
+
+Resultat: `bytes`. En namnlös NBT-sammansättning med `type` (sträng med namnrymd), `max_tickets` (Int, typens kapacitet) och `valid_range` (Int, hur nära en mob måste komma i block). Senare versioner kan lägga till nycklar, och typer du inte känner till.
+
+## chunk_structure_starts
+
+Kopierar de indexerade strukturstarter som hör till en fullständigt inläst chunk i sparad ordning. Hoppar över starter utan avgränsningslådor för delarna, följer inga referenser och läser inte in några chunkar. Ger `not_found` om chunken inte längre är helt inläst och `budget_exceeded` över 65536 byte, utan delresultat.
+
+| Id | Sedan | Omfång | Behörighet | Funktion | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | ingen | `core` | versionstålig |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parameter | Typ | Beskrivning |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | En chunk i den här regionen från `chunk_at` eller den aktuella händelsen `chunk_load`. |
+
+Resultat: `bytes`. Chunkens X och Z som `i32` i little-endian, sedan starter fram till slutet. Varje start och varje del börjar med nyttolastens längd som `u32`, utan att räkna med själva längdfältet. En start innehåller id-längden i UTF-8 som `u32`, antalet referenser som `i32`, antalet delar som `u32`, id och delarna i sparad ordning. Varje del innehåller typens längd i UTF-8 som `u32`, en `BlockBox` där gränserna ingår och typen, som är tom om den är okänd. Hoppa över eventuella återstående byte i slutet av varje post.
+
 ## block_conditions
 
 Läser en helt inläst chunk utan att läsa in eller generera terräng. Ger `bad_argument` utanför bygghöjden, `not_found` om block-, biom- eller klimatdata saknas, `out_of_region` utanför den anropande regionen och `conflict` om serveranropet ser en väntande blockändring. En behörighetskontroll eller ett `mob_ai`-anrop får `wrong_phase`. Anrop utan tillgång till världar får `unsupported`. Ett ogiltigt världshandtag ger `stale_handle`.
 
 | Id | Sedan | Omfång | Behörighet | Funktion | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.100 | region, server, live | ingen | `core` | versionstålig |
+| 522 | 1.144 | region, server, live | ingen | `core` | versionstålig |
 
 ```c
 int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);

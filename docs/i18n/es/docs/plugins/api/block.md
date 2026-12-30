@@ -391,13 +391,69 @@ int32_t calcite_v1_block_shape(uint64_t ctx, uint32_t state, uint32_t kind, uint
 
 Resultado: `bytes`. 48 bytes por caja: X, Y y Z de su esquina menor y luego de la mayor, como `f64` en little-endian, en bloques desde la esquina menor del bloque. Nada para una forma vacía. Una caja puede salirse del bloque, como la colisión de una valla.
 
+## block_fluid_current
+
+Calcula en qué dirección fluye el fluido de un estado en un lugar, a partir de los bloques ya aplicados en las cuatro columnas vecinas. Un bloque puesto antes en la misma llamada no cuenta. El resultado es una dirección y no dice nada de la fuerza del empuje. Devuelve `bad_argument` para un estado o una altura no válidos, `out_of_region` si se cruza el límite de una región, `not_found` si un chunk vecino no está cargado o se está descargando, y `wrong_phase` en la llamada de un proveedor o en una comprobación de permisos.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 497 | 1.119 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_fluid_current(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `world` | [`handle:world`](README.md#handles) | El mundo. |
+| `pos` | [`layout:BlockPos`](types.md#blockpos) | El bloque central y sus cuatro vecinos deben estar en chunks cargados de esta región. |
+| `state` | `u32` | El ID de estado que se prueba en el centro. |
+
+Resultado: [`layout:Vec3`](types.md#vec3). Un vector unitario o cero si el bloque está seco o el fluido está quieto.
+
+## block_poi
+
+El punto de interés de este estado de bloque. Está disponible en las mismas condiciones que `block_info` y no lee ningún chunk. Devuelve `not_found` para un estado válido sin punto de interés, `bad_argument` para un estado no válido y `wrong_phase` durante la carga o si faltan los registros.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 498 | 1.120 | region, global, worldgen, net, storage, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_block_poi(uint64_t ctx, uint32_t state, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `state` | `u32` | El ID del estado de bloque en ejecución. |
+
+Resultado: `bytes`. Un compuesto NBT sin nombre con `type` (cadena con espacio de nombres), `max_tickets` (Int, capacidad del tipo) y `valid_range` (Int, distancia en bloques a la que debe acercarse un mob). Las versiones posteriores pueden añadir claves, y tipos que no conozcas.
+
+## chunk_structure_starts
+
+Copia en el orden guardado los inicios de estructuras indexados que pertenecen a un chunk completo. Omite los inicios sin cajas de piezas, no sigue referencias ni carga chunks. Devuelve `not_found` si el chunk ya no está completo y `budget_exceeded` si supera los 65536 bytes, sin resultados parciales.
+
+| ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
+| --- | --- | --- | --- | --- | --- |
+| 516 | 1.141 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+
+```c
+int32_t calcite_v1_chunk_structure_starts(uint64_t ctx, uint64_t chunk, uint8_t* out_ptr, size_t out_cap);
+```
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `chunk` | [`handle:chunk`](README.md#handles) | Un chunk de esta región obtenido con `chunk_at` o del evento `chunk_load` actual. |
+
+Resultado: `bytes`. X y Z del chunk como `i32` en little-endian, seguidos de los inicios hasta el final. Cada inicio y cada pieza comienzan con la longitud de sus datos como `u32`, sin contar el propio campo de longitud. Un inicio contiene la longitud del ID en UTF-8 como `u32`, el número de referencias como `i32`, el número de piezas como `u32`, el ID y las piezas en el orden guardado. Cada pieza contiene la longitud del tipo en UTF-8 como `u32`, una `BlockBox` con límites inclusivos y el tipo, vacío si se desconoce. Omite los bytes que sobren al final de cada registro.
+
 ## block_conditions
 
 Lee un chunk completamente cargado sin cargar ni generar terreno. Devuelve `bad_argument` fuera de los límites de altura, `not_found` si faltan datos del bloque, del bioma o del clima, `out_of_region` fuera de la región que llama y `conflict` si la llamada de servidor ve un cambio de bloque pendiente. Una consulta de permisos o una llamada de `mob_ai` recibe `wrong_phase`. Sin acceso a los mundos devuelve `unsupported`. Un identificador de mundo no válido devuelve `stale_handle`.
 
 | ID | Desde | Ámbitos | Capacidad | Funcionalidad | API |
 | --- | --- | --- | --- | --- | --- |
-| 484 | 1.100 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
+| 522 | 1.144 | region, server, live | ninguna | `core` | independiente de la versión del protocolo |
 
 ```c
 int32_t calcite_v1_block_conditions(uint64_t ctx, uint64_t world, const uint8_t* pos_ptr, size_t pos_len, uint8_t* out_ptr, size_t out_cap);
